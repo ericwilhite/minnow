@@ -19,7 +19,7 @@ import type { NativeStatement } from "./statements.js";
 import { expandedRowLock, strongestRowLock } from "../../engine/row-locking.js";
 import type { CatalogView } from "../access/catalog.js";
 import type { PhysicalType } from "../types.js";
-import { columnSpellings, type ColumnTypes } from "./column-spelling.js";
+import { columnSpellings, compatiblePartitionKeys, type ColumnTypes } from "./column-spelling.js";
 import { outsideColumns } from "../../engine/subquery-places.js";
 import {
   bindNativePendingSelectShapes,
@@ -692,11 +692,13 @@ function prepareTypedQuery(
   plan = expandSourceColumnAliases(plan, columnsOf);
   plan = expandNaturalJoins(plan, columnsOf);
   const spelling = columnSpellings(front.physicalTypes, typeOf);
+  const compatiblePartitionKey = compatiblePartitionKeys(front.physicalTypes, typeOf);
   if (blockHasSubqueries(plan)) {
     plan = optimizeNativePlan(qualifyCorrelatedReferences(plan, front.columns), {
       resolvedNames: true,
       tableColumns: front.columns,
       spelling,
+      compatiblePartitionKey,
       ...nestedOption,
     });
     if (ctes !== undefined && sharedCtesParsed()) {

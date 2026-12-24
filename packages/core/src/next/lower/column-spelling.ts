@@ -242,3 +242,187 @@ export function columnSpellings(
   };
   return (block, column) => ofExpression(block, column);
 }
+
+function samePartitionKeyPhysicalType(a: PhysicalType, b: PhysicalType): boolean {
+  if ((a.kind === "int32" || a.kind === "int64") && (b.kind === "int32" || b.kind === "int64")) {
+    return true;
+  }
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "text" && b.kind === "text") return a.fixed === b.fixed;
+  if (a.kind === "timestamp" && b.kind === "timestamp") return a.zoned === b.zoned;
+  if (a.kind === "enum" && b.kind === "enum") return a.name === b.name;
+  if (a.kind === "json" && b.kind === "json") return a.binary === b.binary;
+  if (a.kind === "array" && b.kind === "array") {
+    return samePartitionKeyPhysicalType(a.element, b.element);
+  }
+  return true;
+}
+
+function physicalTypeOfMerged(type: MergedJoinType | undefined): PhysicalType | undefined {
+  switch (type?.tag) {
+    case "bool":
+      return { kind: "bool" };
+    case "int2":
+    case "int4":
+      return { kind: "int32", bits: 32 };
+    case "int8":
+      return { kind: "int64" };
+    case "float4":
+      return { kind: "float32" };
+    case "float8":
+      return { kind: "float64" };
+    case "numeric":
+      return { kind: "decimal", precision: null, scale: null };
+    case "text":
+      return { kind: "text" };
+    case "bpchar":
+      return { kind: "text", fixed: true };
+    case "date":
+      return { kind: "date" };
+    case "time":
+      return { kind: "time" };
+    case "timestamp":
+      return { kind: "timestamp", zoned: false };
+    case "timestamptz":
+      return { kind: "timestamp", zoned: true };
+    case "interval":
+      return { kind: "interval" };
+    case "uuid":
+      return { kind: "uuid" };
+    case "json":
+      return { kind: "json", binary: false };
+    case "jsonb":
+      return { kind: "json", binary: true };
+    default:
+      return undefined;
+  }
+}
+
+function hasNonByteCollation(expr: Expression): boolean {
+  if (expr.kind === "call" && expr.name === "COLLATE") {
+    const col = expr.arguments[1];
+    if (col?.kind === "literal" && typeof col.value === "string") {
+      const norm = col.value.trim().toLowerCase();
+      return norm !== "default" && norm !== "c" && norm !== "posix" && norm !== "ucs_basic";
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Checks whether an outer and inner LATERAL equality correlation pair has compatible partition key
+ * types for equality decorrelation (matching `lower/from.ts:sameLateralPartitionKeyType`). Returns
+ * `true` when either type cannot be determined ahead of lowering (optimistic).
+ */
+export function compatiblePartitionKeys(
+  types: ColumnTypes,
+  mergedTypeOf: MergedJoinColumnTypeLookup,
+): (
+  outerBlock: CompiledQuery,
+  outer: Expression,
+  innerBlock: CompiledQuery,
+  inner: Expression,
+) => boolean {
+  const ofExpr = (block: CompiledQuery, expr: Expression): PhysicalType | undefined => {
+    if (expr.kind === "column") {
+      const field = rowFieldSource(expr);
+      if (field !== undefined) {
+        const byField = ofSourceField(block, field.qualifier, field.ordinal);
+        if (byField !== undefined) return byField;
+      }
+      const byCol = ofSourceColumn(block, expr.reference);
+      if (byCol !== undefined) return byCol;
+    }
+    if (expr.kind === "case") {
+      const branchTypes = [
+        ...expr.branches.map((b) => ofExpr(block, b.then)),
+        ...(expr.otherwise === undefined ? [] : [ofExpr(block, expr.otherwise)]),
+      ].filter((t): t is PhysicalType => t !== undefined);
+      if (branchTypes.length > 0) {
+        const first = branchTypes[0]!;
+        if (branchTypes.every((t) => samePartitionKeyPhysicalType(first, t))) return first;
+      }
+    }
+    if (expr.kind === "call" && expr.name === "COUNT") return { kind: "int64" };
+    return physicalTypeOfMerged(
+      inferMergedExpressionType(expr, block, () => undefined, mergedTypeOf),
+    );
+  };
+  const ofBlockField = (inner: CompiledQuery, ordinal: number): PhysicalType | undefined => {
+    if (inner.select.some(({ expression }) => expression.kind === "wildcard")) {
+      if (
+        inner.select.length === 1 &&
+        inner.select[0]?.expression.kind === "wildcard" &&
+        inner.joins.length === 0
+      ) {
+        return ofSourceField(inner, inner.base.alias, ordinal);
+      }
+      return undefined;
+    }
+    const item = inner.select[ordinal];
+    return item === undefined ? undefined : ofExpr(inner, item.expression);
+  };
+  const ofSourceField = (
+    block: CompiledQuery,
+    qualifier: string,
+    ordinal: number,
+  ): PhysicalType | undefined => {
+    const source = [block.base, ...block.joins].find(({ alias }) => alias === qualifier);
+    if (source === undefined || ordinal < 0) return undefined;
+    if (source.derived !== undefined) return ofBlockField(source.derived, ordinal);
+    if (source.cte !== undefined) return ofBlockField(source.cte.body, ordinal);
+    if (source.windowed !== undefined) {
+      if (source.windowed.block.select.some(({ expression }) => expression.kind === "wildcard")) {
+        return undefined;
+      }
+      const baseLen = source.windowed.block.select.length;
+      if (ordinal < baseLen) {
+        const item = source.windowed.block.select[ordinal];
+        return item === undefined ? undefined : ofExpr(source.windowed.block, item.expression);
+      }
+      const win = source.windowed.windows[ordinal - baseLen];
+      if (win !== undefined && INTEGER_WINDOWS.has(win.name)) return { kind: "int64" };
+      return undefined;
+    }
+    if (source.recursive !== undefined) return ofBlockField(source.recursive.base, ordinal);
+    const columns = types.get(source.table);
+    if (columns === undefined) return undefined;
+    return [...columns.values()][ordinal];
+  };
+  const ofOutput = (block: CompiledQuery, name: string): PhysicalType | undefined => {
+    const item = block.select.find(({ alias }) => alias === name);
+    if (item !== undefined) return ofExpr(block, item.expression);
+    return block.select[0]?.expression.kind === "wildcard" && block.joins.length === 0
+      ? ofSourceColumn(block, `${block.base.alias}.${name}`)
+      : undefined;
+  };
+  const ofSourceColumn = (block: CompiledQuery, reference: string): PhysicalType | undefined => {
+    const dot = reference.indexOf(".");
+    const name = reference.slice(dot + 1);
+    const sources = [block.base, ...block.joins];
+    const source =
+      dot < 0
+        ? sources.length === 1
+          ? block.base
+          : undefined
+        : sources.find(({ alias }) => alias === reference.slice(0, dot));
+    if (source === undefined || source.columnAliases !== undefined) return undefined;
+    if (source.derived !== undefined) return ofOutput(source.derived, name);
+    if (source.cte !== undefined) return ofOutput(source.cte.body, name);
+    if (source.windowed !== undefined) {
+      const win = source.windowed.windows.find(({ alias }) => alias === name);
+      if (win !== undefined && INTEGER_WINDOWS.has(win.name)) return { kind: "int64" };
+      return ofOutput(source.windowed.block, name);
+    }
+    if (source.recursive !== undefined) return ofOutput(source.recursive.base, name);
+    return types.get(source.table)?.get(name);
+  };
+  return (outerBlock, outer, innerBlock, inner) => {
+    if (hasNonByteCollation(outer) || hasNonByteCollation(inner)) return false;
+    const outerType = ofExpr(outerBlock, outer);
+    const innerType = ofExpr(innerBlock, inner);
+    if (outerType === undefined || innerType === undefined) return true;
+    return samePartitionKeyPhysicalType(outerType, innerType);
+  };
+}

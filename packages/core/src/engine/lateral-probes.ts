@@ -70,9 +70,10 @@ import {
   mapChildExpressions,
   markScopedAliases,
   markSyntheticProbeBlock,
-  mergedJoinColumnsOf,
   mutationBaseExcludedJoinCount,
   recordDiscardedExists,
+  recordedJoinScopesOf,
+  recordJoinScopes,
   registerSharedCte,
   replaceDiscardedExists,
   scopedAliasesOf,
@@ -254,6 +255,18 @@ export function seeSource(block: CompiledQuery, alias: string): void {
   for (const condition of conditions) {
     const visible = scopedAliasesOf(condition);
     if (visible !== undefined) markScopedAliases(condition, [...visible, alias]);
+  }
+  for (const owner of [block, block.base]) {
+    const scopes = recordedJoinScopesOf(owner);
+    if (scopes.length === 0) continue;
+    recordJoinScopes(
+      owner,
+      scopes.map((scope) =>
+        scope.visibleAliases.includes(alias)
+          ? scope
+          : { ...scope, visibleAliases: [...scope.visibleAliases, alias] },
+      ),
+    );
   }
 }
 
@@ -801,8 +814,14 @@ function resolveBlockRefsForSharing(
   prefixJoins: readonly JoinPlan[],
   remainingJoins: readonly JoinPlan[],
   prefixAliases: ReadonlySet<string>,
+  mutationTargetBase: TableSource | null,
 ): ShareRefPlan | null {
-  const allSources: readonly TableSource[] = [prefixBase, ...prefixJoins, ...remainingJoins];
+  const allSources: readonly TableSource[] = [
+    ...(mutationTargetBase === null ? [] : [mutationTargetBase]),
+    prefixBase,
+    ...prefixJoins,
+    ...remainingJoins,
+  ];
   const colsListByAlias = new Map<string, readonly string[]>();
   for (const source of allSources) {
     const cols = prefixSourceColumns(source);
@@ -956,40 +975,40 @@ function resolveBlockRefsForSharing(
           enclosingNested,
         );
         if (
-          !checkExpr(join.left, false, visible, joinOnScope, null) ||
-          !checkExpr(join.right, false, visible, joinOnScope, null)
+          !checkExpr(join.left, "none", visible, joinOnScope, null) ||
+          !checkExpr(join.right, "none", visible, joinOnScope, null)
         ) {
           return false;
         }
-        if (join.on !== undefined && !checkExpr(join.on, false, visible, joinOnScope, null)) {
+        if (join.on !== undefined && !checkExpr(join.on, "none", visible, joinOnScope, null)) {
           return false;
         }
       }
       for (const item of nested.select) {
         if (item.expression.kind === "wildcard") continue;
-        if (!checkExpr(item.expression, false, visible, blockNestedScope, null)) return false;
+        if (!checkExpr(item.expression, "none", visible, blockNestedScope, null)) return false;
       }
       for (const pred of nested.predicates) {
         if (
-          !checkExpr(pred.left, false, visible, blockNestedScope, null) ||
-          !checkExpr(pred.right, false, visible, blockNestedScope, null)
+          !checkExpr(pred.left, "none", visible, blockNestedScope, null) ||
+          !checkExpr(pred.right, "none", visible, blockNestedScope, null)
         ) {
           return false;
         }
       }
       for (const pred of nested.having) {
         if (
-          !checkExpr(pred.left, false, visible, blockNestedScope, null) ||
-          !checkExpr(pred.right, false, visible, blockNestedScope, null)
+          !checkExpr(pred.left, "none", visible, blockNestedScope, null) ||
+          !checkExpr(pred.right, "none", visible, blockNestedScope, null)
         ) {
           return false;
         }
       }
       for (const group of nested.groupBy) {
-        if (!checkExpr(group, true, visible, blockNestedScope, nestedSelectAliases)) return false;
+        if (!checkExpr(group, "group", visible, blockNestedScope, nestedSelectAliases)) return false;
       }
       for (const order of nested.orderBy) {
-        if (!checkExpr(order.expression, true, visible, blockNestedScope, nestedSelectAliases))
+        if (!checkExpr(order.expression, "order", visible, blockNestedScope, nestedSelectAliases))
           return false;
       }
       for (const discarded of discardedExistsOf(nested)) {
@@ -1000,12 +1019,24 @@ function resolveBlockRefsForSharing(
 
     const checkExpr = (
       expr: Expression,
-      allowSelectAliasTop: boolean,
+      selectAliasMode: "none" | "order" | "group",
       visible: readonly TableSource[],
       nestedScope: NestedScope | null,
       nestedSelectAliases: ReadonlySet<string> | null,
     ): boolean => {
       if (expr.kind === "wildcard") return nestedScope !== null;
+      if (
+        expr.kind === "call" &&
+        expr.name === "COUNT" &&
+        expr.arguments.length === 1 &&
+        expr.arguments[0]?.kind === "wildcard"
+      ) {
+        for (const child of childExpressions(expr)) {
+          if (child === expr.arguments[0]) continue;
+          if (!checkExpr(child, "none", visible, nestedScope, null)) return false;
+        }
+        return true;
+      }
       if (expr.kind === "column") {
         const field = rowFieldSource(expr);
         if (field !== undefined) {
@@ -1060,7 +1091,7 @@ function resolveBlockRefsForSharing(
         }
         if (colName === null) return false;
         if (nestedScope !== null) {
-          if (allowSelectAliasTop && nestedSelectAliases?.has(colName) === true) return true;
+          if (selectAliasMode !== "none" && nestedSelectAliases?.has(colName) === true) return true;
           const state = nestedColumnState(nestedScope, colName);
           if (state === "local") return true;
           if (state === "unknown") return false;
@@ -1081,19 +1112,16 @@ function resolveBlockRefsForSharing(
           return true;
         }
         const matches = ownersOf(colName, visible);
-        if (allowSelectAliasTop && selectAliases.has(colName)) {
-          if (matches.length === 0) return true;
-          if (matches.length !== 1) return false;
-          const match = matches[0];
-          if (match === undefined) return false;
+        if (selectAliasMode === "order" && selectAliases.has(colName)) {
+          // PostgreSQL ORDER BY binds a bare output alias before input columns when unique.
           const matchingItems = block.select.filter((item) => item.alias === colName);
-          if (
-            matchingItems.length !== 1 ||
-            matchingItems[0]?.expression.kind !== "column" ||
-            (matchingItems[0].expression.reference !== colName &&
-              matchingItems[0].expression.reference !== `${match.owner}.${colName}`)
-          ) {
-            return false;
+          return matchingItems.length === 1;
+        }
+        if (selectAliasMode === "group" && selectAliases.has(colName)) {
+          // PostgreSQL GROUP BY prefers an input column when present, else a unique output alias.
+          if (matches.length === 0) {
+            const matchingItems = block.select.filter((item) => item.alias === colName);
+            return matchingItems.length === 1;
           }
         }
         if (matches.length !== 1) return false;
@@ -1113,21 +1141,21 @@ function resolveBlockRefsForSharing(
       }
       if (expr.kind === "window") {
         for (const p of expr.partitionBy) {
-          if (!checkExpr(p, false, visible, nestedScope, null)) return false;
+          if (!checkExpr(p, "none", visible, nestedScope, null)) return false;
         }
         for (const o of expr.orderBy) {
-          if (!checkExpr(o.expression, false, visible, nestedScope, null)) return false;
+          if (!checkExpr(o.expression, "none", visible, nestedScope, null)) return false;
         }
         if (
           expr.argument !== undefined &&
-          !checkExpr(expr.argument, false, visible, nestedScope, null)
+          !checkExpr(expr.argument, "none", visible, nestedScope, null)
         ) {
           return false;
         }
         return true;
       }
       for (const child of childExpressions(expr)) {
-        if (!checkExpr(child, false, visible, nestedScope, null)) return false;
+        if (!checkExpr(child, "none", visible, nestedScope, null)) return false;
       }
       return true;
     };
@@ -1141,6 +1169,7 @@ function resolveBlockRefsForSharing(
     const join = remainingJoins[i];
     if (join === undefined) continue;
     const priorVisible: readonly TableSource[] = [
+      ...(mutationTargetBase === null ? [] : [mutationTargetBase]),
       prefixBase,
       ...prefixJoins,
       ...remainingJoins.slice(0, i),
@@ -1168,30 +1197,30 @@ function resolveBlockRefsForSharing(
       }
     }
     if (
-      !main.checkExpr(join.left, false, stepVisible, null, null) ||
-      !main.checkExpr(join.right, false, stepVisible, null, null)
+      !main.checkExpr(join.left, "none", stepVisible, null, null) ||
+      !main.checkExpr(join.right, "none", stepVisible, null, null)
     ) {
       return null;
     }
-    if (join.on !== undefined && !main.checkExpr(join.on, false, stepVisible, null, null))
+    if (join.on !== undefined && !main.checkExpr(join.on, "none", stepVisible, null, null))
       return null;
   }
   for (const item of block.select) {
-    if (!main.checkExpr(item.expression, false, allSources, null, null)) return null;
+    if (!main.checkExpr(item.expression, "none", allSources, null, null)) return null;
   }
   for (const pred of block.having) {
     if (
-      !main.checkExpr(pred.left, false, allSources, null, null) ||
-      !main.checkExpr(pred.right, false, allSources, null, null)
+      !main.checkExpr(pred.left, "none", allSources, null, null) ||
+      !main.checkExpr(pred.right, "none", allSources, null, null)
     ) {
       return null;
     }
   }
   for (const group of block.groupBy) {
-    if (!main.checkExpr(group, true, allSources, null, null)) return null;
+    if (!main.checkExpr(group, "group", allSources, null, null)) return null;
   }
   for (const order of block.orderBy) {
-    if (!main.checkExpr(order.expression, true, allSources, null, null)) return null;
+    if (!main.checkExpr(order.expression, "order", allSources, null, null)) return null;
   }
 
   const predicateRefs = new Map<Predicate, ResolvedColumnRef[]>();
@@ -1205,8 +1234,8 @@ function resolveBlockRefsForSharing(
     const list: ResolvedColumnRef[] = [];
     const col = makeCollector(list, () => predicateTouchesNonPrefix.add(pred));
     if (
-      !col.checkExpr(pred.left, false, visible, null, null) ||
-      !col.checkExpr(pred.right, false, visible, null, null)
+      !col.checkExpr(pred.left, "none", visible, null, null) ||
+      !col.checkExpr(pred.right, "none", visible, null, null)
     ) {
       return null;
     }
@@ -1251,9 +1280,11 @@ export function shareLateralPrefix(
   nextAlias: () => string,
 ): number {
   if (!declaredTypesActive() || !isLateralPrefixSharingEnabled()) return index;
-  // Never rewrite synthetic UPDATE ... FROM / DELETE ... USING blocks, whose `block.base` is
-  // the mutation target and whose lowering keeps only `prepared.joins`.
-  if (mutationBaseExcludedJoinCount(block) > 0) return index;
+  const isMutationBlock = mutationBaseExcludedJoinCount(block) > 0;
+  // In synthetic UPDATE ... FROM / DELETE ... USING blocks, `block.base` is the mutation target
+  // and lowering keeps only `prepared.joins`. We may share `block.joins[0 .. index - 1]` only
+  // when at least two FROM joins precede `index` and they do not reference `block.base`.
+  if (isMutationBlock && index < 2) return index;
 
   const found: StructuredOuterRef[] = [];
   collectOutsideReferences(derived, new Set(), [], found);
@@ -1263,19 +1294,16 @@ export function shareLateralPrefix(
   // LATERALs keep the old plan and fixed memory unchanged.
   if (!repeats) return index;
 
-  const prefixJoins = block.joins.slice(0, index);
-  const prefixBase = block.base;
+  const prefixBase = isMutationBlock ? block.joins[0] : block.base;
+  if (prefixBase === undefined) return index;
+  const prefixJoins = isMutationBlock ? block.joins.slice(1, index) : block.joins.slice(0, index);
+  const mutationTargetBase = isMutationBlock ? block.base : null;
   const prefixAliases = new Set([prefixBase.alias, ...prefixJoins.map(({ alias }) => alias)]);
   const remainingJoins = block.joins.slice(index);
   if (hasPrefixWildcard(block, prefixAliases)) return index;
-  if (
-    remainingJoins.some(
-      (join) =>
-        join.using !== undefined ||
-        join.natural === true ||
-        mergedJoinColumnsOf(join) !== undefined,
-    )
-  )
+  // Unexpanded USING/NATURAL joins still need catalog expansion; expanded ones already hold
+  // resolved ON conditions and merged column expressions.
+  if (remainingJoins.some((join) => join.natural === true))
     return index;
 
   const shell: CompiledQuery = {
@@ -1302,6 +1330,7 @@ export function shareLateralPrefix(
     prefixJoins,
     remainingJoins,
     prefixAliases,
+    mutationTargetBase,
   );
   if (refPlan === null) return index;
 
@@ -1459,6 +1488,16 @@ export function shareLateralPrefix(
   // (including fallible ones such as `100/at AS r` that the outer query never reads).
   optimizeDerivedAfterBinding(cteBody, false);
   const cte = registerSharedCte("lateral", cteBody);
+  if (isMutationBlock) {
+    block.joins.splice(0, index, crossJoinPlan({ table: cte.name, alias: cteAlias, cte }));
+    block.predicates = keptPredicates;
+    available.clear();
+    available.add(block.base.alias);
+    available.add(cteAlias);
+    rewritten.clear();
+    recordLateralPrefixShared();
+    return 1;
+  }
   block.base = { table: cte.name, alias: cteAlias, cte };
   block.joins.splice(0, index);
   block.predicates = keptPredicates;

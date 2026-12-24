@@ -56,6 +56,7 @@ import {
   parseQuantified,
   recordDiscardedExists,
   recordedJoinScopesOf,
+  recordJoinScopes,
   rememberDecorrelatedOrigin,
   scalarFunctionNames,
   scopedAliasesOf,
@@ -206,6 +207,7 @@ export function optimizeNativePlan(
 
 let activeTableColumns: ReadonlyMap<string, readonly string[]> | undefined;
 let activeSpelling: OptimizeOptions["spelling"];
+let activeCompatiblePartitionKey: OptimizeOptions["compatiblePartitionKey"];
 
 /** How the column `reference` of `block`'s sources is spelled (`OptimizeOptions.spelling`). */
 export function columnSpelling(block: CompiledQuery, reference: Expression): Spelling | undefined {
@@ -222,8 +224,10 @@ function runOptimizePlan(
   const invalidCast = collectPlanAliases(optimized, aliases, declaredTypesActive());
   const prevTableColumns = activeTableColumns;
   const prevSpelling = activeSpelling;
+  const prevCompatiblePartitionKey = activeCompatiblePartitionKey;
   activeTableColumns = options.tableColumns;
   activeSpelling = options.spelling;
+  activeCompatiblePartitionKey = options.compatiblePartitionKey;
   try {
     optimizeBlock(
       optimized,
@@ -235,6 +239,7 @@ function runOptimizePlan(
   } finally {
     activeTableColumns = prevTableColumns;
     activeSpelling = prevSpelling;
+    activeCompatiblePartitionKey = prevCompatiblePartitionKey;
   }
   optimized.optimized = true;
   return optimized;
@@ -259,6 +264,13 @@ export interface OptimizeOptions {
   readonly tableColumns?: ReadonlyMap<string, readonly string[]>;
   /** The spelling of a column of `block`'s sources, or undefined when its type is not known. */
   readonly spelling?: (block: CompiledQuery, column: Expression) => Spelling | undefined;
+  /** Whether an outer and inner LATERAL equality correlation key pair share compatible partition types. */
+  readonly compatiblePartitionKey?: (
+    outerBlock: CompiledQuery,
+    outer: Expression,
+    innerBlock: CompiledQuery,
+    inner: Expression,
+  ) => boolean;
 }
 
 /**
@@ -1531,7 +1543,8 @@ function decorrelateLateralSources(
       .some((later) => later.full === true);
     if (
       declaredTypesActive() &&
-      (isLateralProbesForced() || lateralNeedsProbes(inner, available, cross, laterNullExtends))
+      (isLateralProbesForced() ||
+        lateralNeedsProbes(block, join, derived, inner, available, cross, laterNullExtends))
     ) {
       delete join.lateral;
       const { limitParameter, offsetParameter } = inner;
@@ -1705,6 +1718,9 @@ function decorrelateLateralSources(
  * its rows are not the inner rows grouped, numbered or joined by equal keys.
  */
 function lateralNeedsProbes(
+  block: CompiledQuery,
+  join: JoinPlan,
+  derived: CompiledQuery,
   inner: CompiledQuery,
   available: ReadonlySet<string>,
   cross: boolean,
@@ -1721,8 +1737,23 @@ function lateralNeedsProbes(
   // A later FULL outer join can null-extend this LATERAL row; computing the empty-group value
   // inside the probed derived subquery keeps outer-join NULLs distinct from empty groups.
   if (aggregate && (ranked || inner.having.length > 0 || !cross || laterNullExtends)) return true;
-  return extractCorrelation(clonePlanTree(inner), available, "LATERAL", true).some(
-    (key) => key.operator !== "=",
+  // Ranked LATERALs with derived column alias lists or anonymous-expression alias shadowing are
+  // handled directly by probe decorrelation without failing the equality shortcut.
+  if (
+    ranked &&
+    (join.columnAliases !== undefined ||
+      hasLateralColumnAliases(derived) ||
+      hasAnonymousExpressionSteal(derived) ||
+      hasAnonymousExpressionSteal(inner))
+  ) {
+    return true;
+  }
+  const keys = extractCorrelation(clonePlanTree(inner), available, "LATERAL", true);
+  return keys.some(
+    (key) =>
+      key.operator !== "=" ||
+      (activeCompatiblePartitionKey !== undefined &&
+        !activeCompatiblePartitionKey(block, key.outer, inner, key.inner)),
   );
 }
 
@@ -7943,6 +7974,20 @@ export function replacePlanReferences(
       join.on = replaceExpressionReferences(join.on, joinScoped);
     }
   }
+  for (const owner of [block, block.base]) {
+    const scopes = recordedJoinScopesOf(owner);
+    if (scopes.length === 0) continue;
+    let changed = false;
+    const updated = scopes.map((scope) => {
+      const scopeScoped = filterScopedReplacements(replacements, new Set(scope.visibleAliases));
+      if (scopeScoped.size === 0) return scope;
+      const nextExpr = replaceExpressionReferences(scope.expr, scopeScoped);
+      if (nextExpr === scope.expr) return scope;
+      changed = true;
+      return { ...scope, expr: nextExpr };
+    });
+    if (changed) recordJoinScopes(owner, updated);
+  }
   const visitSource = (
     source: TableSource,
     sourceReplacements: ReadonlyMap<string, Expression | null>,
@@ -10733,7 +10778,6 @@ function correlationComparison(
     return undefined;
   }
   const operator = predicate.operator as ComparisonOperator;
-  if (left.kind !== "column" || right.kind !== "column") return undefined;
   const sideOf = (expr: Extract<Expression, { kind: "column" }>): "inner" | "outer" | undefined => {
     const idSrc = identifierSource(expr);
     if (idSrc !== undefined) {
@@ -10760,11 +10804,44 @@ function correlationComparison(
     if (outerScope.has(alias)) return "outer";
     return undefined;
   };
-  const leftSide = sideOf(left);
-  const rightSide = sideOf(right);
-  if (leftSide === "inner" && rightSide === "outer") return { inner: left, outer: right, operator };
-  if (leftSide === "outer" && rightSide === "inner") {
-    return { inner: right, outer: left, operator: reverseComparison(operator) };
+  const isPureOuterExpression = (expr: Expression): boolean => {
+    if (expressionHasVolatileOrSequenceCall(expr)) return false;
+    let sawOuter = false;
+    let ok = true;
+    const visit = (node: Expression): void => {
+      if (!ok) return;
+      if (node.kind === "column") {
+        if (sideOf(node) === "outer") sawOuter = true;
+        else ok = false;
+        return;
+      }
+      if (node.kind === "subquery" || node.kind === "exists" || node.kind === "window") {
+        ok = false;
+        return;
+      }
+      for (const child of childExpressions(node)) visit(child);
+    };
+    visit(expr);
+    return ok && sawOuter;
+  };
+  if (left.kind === "column" && right.kind === "column") {
+    const leftSide = sideOf(left);
+    const rightSide = sideOf(right);
+    if (leftSide === "inner" && rightSide === "outer") return { inner: left, outer: right, operator };
+    if (leftSide === "outer" && rightSide === "inner") {
+      return { inner: right, outer: left, operator: reverseComparison(operator) };
+    }
+    return undefined;
+  }
+  // Allow non-volatile outer-only expressions (e.g. empty-group CASE from a prior equality
+  // LATERAL) to stay in equality decorrelation instead of escalating to probe subqueries.
+  if (comparisons && operator === "=") {
+    if (left.kind === "column" && sideOf(left) === "inner" && isPureOuterExpression(right)) {
+      return { inner: left, outer: right, operator };
+    }
+    if (right.kind === "column" && sideOf(right) === "inner" && isPureOuterExpression(left)) {
+      return { inner: right, outer: left, operator };
+    }
   }
   return undefined;
 }

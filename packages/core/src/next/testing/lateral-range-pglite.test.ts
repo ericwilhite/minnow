@@ -1515,25 +1515,39 @@ it.each(seedsFor("lateral-rewrite-fallback", [32301, 32302]))(
       expect(await compareOnAndOff(ambigSql)).toBe("42702");
       reach.reach("ambiguous duplicate column rejected");
 
-      // Structural fallback: mixed correlation key types (NUMERIC vs DOUBLE PRECISION) refuse in
-      // the equality-decorrelation shortcut (`0A000`), recover via probe decorrelation, increment
-      // the fallback counter, and match PostgreSQL's exact rows.
+      // Direct table mixed correlation key types (NUMERIC vs DOUBLE PRECISION) now route
+      // straight to probe decorrelation with zero fallbacks (S-4). Structural fallback still
+      // recovers when an opaque VALUES alias list hides a mixed key type until lowering.
       reach.beginHistory();
       await both("CREATE TABLE rf_mix_p(id INT PRIMARY KEY, d NUMERIC)");
       await both("CREATE TABLE rf_mix_e(id INT PRIMARY KEY, f DOUBLE PRECISION)");
       await both("INSERT INTO rf_mix_p VALUES (1, 1.0), (2, 1.00), (3, 2.5), (4, NULL)");
       await both("INSERT INTO rf_mix_e VALUES (1, 1.0), (2, 1.0), (3, 3.0)");
       resetLateralRewriteFallbackCounts();
-      const fallbackSql =
+      const directMixedSql =
         "SELECT p.id, l.n FROM rf_mix_p p, " +
         "LATERAL (SELECT count(*) AS n FROM rf_mix_e e WHERE e.f = p.d) l ORDER BY p.id";
-      const expectedFallback = await inPostgres(fallbackSql);
-      const forcedShortcut = await withLateralRewriteMode(
-        { sharePrefix: true, forceLateralProbes: false },
-        () => inMinnow(fallbackSql),
-      );
-      expect(forcedShortcut).toBe("0A000");
-      expect(await inMinnow(fallbackSql)).toEqual(expectedFallback);
+      expect(await inMinnow(directMixedSql)).toEqual(await inPostgres(directMixedSql));
+      expect(lateralRewriteFallbackCounts()).toEqual({
+        prefixSharing: 0,
+        equalityDecorrelation: 0,
+      });
+      // A bound parameter whose type (numeric) is only known at lowering time compared to a
+      // DOUBLE PRECISION inner key still triggers the equality-decorrelation fallback (0A000 -> probes).
+      const fallbackSql =
+        "SELECT p.id, l.n FROM (SELECT 1 AS id, $1 AS d) p, " +
+        "LATERAL (SELECT count(*) AS n FROM rf_mix_e e WHERE e.f = p.d) l ORDER BY p.id";
+      const fallbackCtx = {
+        ...core.context(),
+        parameterTypes: [{ kind: "decimal" as const, precision: null, scale: null }],
+      };
+      expect(() =>
+        withLateralRewriteMode({ sharePrefix: true, forceLateralProbes: false }, () =>
+          core.lowerer.lower(fallbackSql, fallbackCtx),
+        ),
+      ).toThrow();
+      const recovered = core.lowerer.lower(fallbackSql, fallbackCtx);
+      expect(recovered.kind).toBe("query");
       expect(lateralRewriteFallbackCounts().equalityDecorrelation).toBeGreaterThanOrEqual(1);
       reach.reach("fallback recovers from rewrite refusal");
 
@@ -2050,3 +2064,165 @@ it.each(seedsFor("next-lateral-outer-null-ext", [0x8c21, 0x8c22]))(
   },
   120_000,
 );
+
+it("keeps shared or compact plans with zero fallbacks across common LATERAL shapes and equality count(*) chains (S-4)", async () => {
+  core = await new StorageCore().open();
+  const tables = ["s4_p", "s4_e", "s4_q", "s4_dst"];
+  try {
+    for (const name of tables) await pg.exec(`DROP TABLE IF EXISTS ${name}`);
+    await both("CREATE TABLE s4_p(id INT PRIMARY KEY, a INT, k INT, d NUMERIC(10,2))");
+    await both(
+      "INSERT INTO s4_p VALUES (1,10,1,1.00),(2,20,2,2.00),(3,30,3,3.00),(4,40,4,1.00),(5,50,1,5.00),(6,60,NULL,NULL),(7,NULL,5,2.00)",
+    );
+    await both("CREATE TABLE s4_e(id INT PRIMARY KEY, k INT, v INT, f DOUBLE PRECISION)");
+    await both(
+      "INSERT INTO s4_e VALUES (1,1,5,1.0),(2,1,15,2.0),(3,2,25,1.0),(4,0,99,5.0),(5,NULL,35,3.0),(6,3,NULL,1.0),(7,2,25,2.0)",
+    );
+    await both("CREATE TABLE s4_q(id INT PRIMARY KEY, k INT)");
+    await both("INSERT INTO s4_q VALUES (1,1),(2,2),(3,2),(4,NULL)");
+    await both("CREATE TABLE s4_dst(id INT PRIMARY KEY, x INT)");
+    await both("INSERT INTO s4_dst VALUES (1,0),(2,0),(3,0),(4,0),(5,0),(6,0),(7,0)");
+
+    const countOps = (rel: Rel): number => {
+      let n = 1;
+      mapInputs(rel, (child) => {
+        n += countOps(child);
+        return child;
+      });
+      return n;
+    };
+    const totalOps = (sql: string): { ops: number; ctes: number } => {
+      const lowered = core.lowerer.lower(sql, core.context());
+      if (lowered.kind !== "query" && lowered.kind !== "modify") {
+        throw new Error(`unexpected kind: ${lowered.kind}`);
+      }
+      const plan = lowered.plan;
+      let ops = countOps(plan.root);
+      for (const cte of plan.ctePlans ?? []) ops += countOps(cte.plan);
+      return { ops, ctes: plan.ctePlans?.length ?? 0 };
+    };
+    const norm = (rows: ReadonlyArray<Record<string, unknown>>): string[] =>
+      rows.map((r) => JSON.stringify(Object.values(r).map((v) => (v === null ? null : String(v)))));
+
+    resetLateralRewriteFallbackCounts();
+
+    // 1..5: shapes that must share the prefix (ctes >= 1) and match PGlite with 0 fallbacks.
+    const sharedSelects: Array<{ label: string; sql: string; ordered?: boolean }> = [
+      {
+        label: "top-level count(*)",
+        sql: "SELECT count(*) AS c FROM s4_p p, LATERAL (SELECT max(e.v) AS x FROM s4_e e WHERE e.v < p.a) l1, LATERAL (SELECT min(e.v) AS y FROM s4_e e WHERE e.v > l1.x) l2",
+      },
+      {
+        label: "HAVING count(*)",
+        sql: "SELECT p.k, count(*) AS c FROM s4_p p, LATERAL (SELECT max(e.v) AS x FROM s4_e e WHERE e.v < p.a) l1, LATERAL (SELECT min(e.v) AS y FROM s4_e e WHERE e.v > l1.x) l2 GROUP BY p.k HAVING count(*) > 0 ORDER BY p.k NULLS LAST",
+        ordered: true,
+      },
+      {
+        label: "ORDER BY output alias matching input column",
+        sql: "SELECT p.id, coalesce(l2.y, -p.id) AS a FROM s4_p p, LATERAL (SELECT max(e.v) AS x FROM s4_e e WHERE e.v < p.a) l1, LATERAL (SELECT min(e.v) AS y FROM s4_e e WHERE e.v > l1.x) l2 ORDER BY a, p.id",
+        ordered: true,
+      },
+      {
+        label: "JOIN USING after chain",
+        sql: "SELECT p.id, k, l2.y, q.id AS qid FROM s4_p p CROSS JOIN LATERAL (SELECT max(e.v) AS x FROM s4_e e WHERE e.v < p.a) l1 CROSS JOIN LATERAL (SELECT min(e.v) AS y FROM s4_e e WHERE e.v > l1.x) l2 JOIN s4_q q USING (k) ORDER BY p.id, q.id",
+        ordered: true,
+      },
+      {
+        label: "outer ref inside inner JOIN ON in chain",
+        sql: "SELECT p.id, l2.v FROM s4_p p, LATERAL (SELECT e.v FROM s4_e e JOIN s4_q q ON q.k = p.k) l1, LATERAL (SELECT max(e.v) AS v FROM s4_e e WHERE e.v < l1.v) l2 ORDER BY p.id, l2.v NULLS LAST",
+        ordered: true,
+      },
+    ];
+    for (const { label, sql, ordered } of sharedSelects) {
+      const { ctes } = totalOps(sql);
+      expect(ctes, `${label} must share prefix`).toBeGreaterThanOrEqual(1);
+      const pgRows = norm((await pg.query<Record<string, unknown>>(sql)).rows);
+      const res = await core.execute(sql);
+      if (!("batches" in res)) throw new Error(`no rows: ${sql}`);
+      const mRows = norm(oracleRows(res));
+      if (ordered) expect(mRows, label).toEqual(pgRows);
+      else expect(mRows.sort(), label).toEqual(pgRows.sort());
+    }
+
+    // 4: UPDATE ... FROM p, LATERAL ..., LATERAL ... shares prefix and matches PGlite.
+    const updateSql =
+      "UPDATE s4_dst SET x = coalesce(l2.y, -1) FROM s4_p p, " +
+      "LATERAL (SELECT max(e.v) AS x FROM s4_e e WHERE e.v < p.a) l1, " +
+      "LATERAL (SELECT min(e.v) AS y FROM s4_e e WHERE e.v > l1.x) l2 " +
+      "WHERE s4_dst.id = p.id";
+    expect(totalOps(updateSql).ctes, "UPDATE ... FROM must share prefix").toBeGreaterThanOrEqual(1);
+    await both(updateSql);
+    const pgUpd = norm((await pg.query<Record<string, unknown>>("SELECT id, x FROM s4_dst ORDER BY id")).rows);
+    const mUpdRes = await core.execute("SELECT id, x FROM s4_dst ORDER BY id");
+    if (!("batches" in mUpdRes)) throw new Error("no rows");
+    expect(norm(oracleRows(mUpdRes)), "UPDATE ... FROM result").toEqual(pgUpd);
+
+    // 6 & 7: comma-join LATERAL LIMIT with alias list AS x(n) and mixed-type keys e.f = p.d -> 0 fallbacks.
+    for (const [label, sql] of [
+      [
+        "comma-join LATERAL LIMIT alias list",
+        "SELECT p.id, x.n FROM s4_p p, LATERAL (SELECT e.v FROM s4_e e WHERE e.k = p.k ORDER BY e.v LIMIT 1) AS x(n) ORDER BY p.id",
+      ],
+      [
+        "mixed-type keys",
+        "SELECT p.id, l.c FROM s4_p p, LATERAL (SELECT count(*) AS c FROM s4_e e WHERE e.f = p.d) l ORDER BY p.id",
+      ],
+    ] as const) {
+      const pgRows = norm((await pg.query<Record<string, unknown>>(sql)).rows);
+      const res = await core.execute(sql);
+      if (!("batches" in res)) throw new Error(`no rows: ${sql}`);
+      expect(norm(oracleRows(res)), label).toEqual(pgRows);
+    }
+
+    // 8: equality count(*) chains stay compact (<= base 22 ops at length 4) and linear through 6 and 10 at 64 MiB.
+    const eqChain = (len: number): string => {
+      const parts = ["FROM s4_p p"];
+      let prev = "p.k";
+      for (let i = 1; i <= len; i++) {
+        parts.push(`LATERAL (SELECT count(*) AS n FROM s4_e e WHERE e.k = ${prev}) l${String(i)}`);
+        prev = `l${String(i)}.n`;
+      }
+      return `SELECT p.id, l${String(len)}.n ${parts.join(", ")} ORDER BY p.id`;
+    };
+    const ops4 = totalOps(eqChain(4));
+    const ops6 = totalOps(eqChain(6));
+    const ops10 = totalOps(eqChain(10));
+    expect(ops4.ops, "chain-4 equality count(*) ops must not exceed base (22)").toBeLessThanOrEqual(24);
+    expect(ops6.ops, "chain-6 equality count(*) ops must grow linearly").toBeLessThanOrEqual(36);
+    expect(ops10.ops, "chain-10 equality count(*) ops must grow linearly").toBeLessThanOrEqual(56);
+
+    for (const len of [4, 6, 10]) {
+      const sql = eqChain(len);
+      const pgRows = norm((await pg.query<Record<string, unknown>>(sql)).rows);
+      const res = await core.execute(sql);
+      if (!("batches" in res)) throw new Error(`no rows: ${sql}`);
+      expect(norm(oracleRows(res)), `eq count(*) chain ${String(len)}`).toEqual(pgRows);
+    }
+    // Verify chain of 6 runs under a tight 64 MiB cap (was 53200 before S-4).
+    const smallDb = await MinnowDatabase.open({
+      backend: new MemoryBackend(),
+      memoryLimitBytes: 64 * 1024 * 1024,
+    });
+    try {
+      await smallDb.execute("CREATE TABLE s4_p(id INT PRIMARY KEY, a INT, k INT, d NUMERIC(10,2))");
+      await smallDb.execute(
+        "INSERT INTO s4_p VALUES (1,10,1,1.00),(2,20,2,2.00),(3,30,3,3.00),(4,40,4,1.00),(5,50,1,5.00),(6,60,NULL,NULL),(7,NULL,5,2.00)",
+      );
+      await smallDb.execute("CREATE TABLE s4_e(id INT PRIMARY KEY, k INT, v INT, f DOUBLE PRECISION)");
+      await smallDb.execute(
+        "INSERT INTO s4_e VALUES (1,1,5,1.0),(2,1,15,2.0),(3,2,25,1.0),(4,0,99,5.0),(5,NULL,35,3.0),(6,3,NULL,1.0),(7,2,25,2.0)",
+      );
+      const cap6 = await smallDb.execute(eqChain(6));
+      expect(cap6.rowCount).toBe(7);
+    } finally {
+      await smallDb.close();
+    }
+
+    expect(lateralRewriteFallbackCounts()).toEqual({
+      prefixSharing: 0,
+      equalityDecorrelation: 0,
+    });
+  } finally {
+    for (const name of tables) await pg.exec(`DROP TABLE IF EXISTS ${name}`);
+  }
+}, 90_000);
