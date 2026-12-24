@@ -3452,10 +3452,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
     }
     const memtables = [...state.view.memtables];
     const last = memtables[memtables.length - 1];
+    let dropped: Memtable | null = null;
     if (last?.state === "live") {
-      if (last.rowCount === 0 && [...last.deltas.values()].every((delta) => delta.entryCount === 0))
+      if (this.#isEmptyMemtable(last)) {
         memtables.pop();
-      else {
+        dropped = last;
+      } else {
         last.state = "frozen";
         last.measure();
       }
@@ -3563,6 +3565,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     await this.#replayStep(0, () => {
       this.#setView(state, { ...state.view, memtables: [...memtables, ...staged] });
     });
+    if (dropped !== null) this.#dropMemtable(dropped);
     this.maintenance.publishedReplays += 1;
     state.stagings.set(effect.transaction, {
       id: effect.transaction,
@@ -3801,13 +3804,19 @@ export class WritePathImpl implements WritePath, EngineHooks {
     if (last !== undefined && memtableTakes(last, def.schemaVersion, rows))
       return { memtable: last, created: false, frozen: null };
     let frozen: Memtable | null = null;
-    if (last?.state === "live") {
+    let dropped: Memtable | null = null;
+    const base =
+      this.#recovering && last?.state === "live" && this.#isEmptyMemtable(last)
+        ? ((dropped = last), memtables.slice(0, -1))
+        : memtables;
+    if (dropped === null && last?.state === "live") {
       last.state = "frozen";
       last.measure();
       frozen = last;
     }
+    const prev = base[base.length - 1];
     const firstRowId =
-      last === undefined ? state.nextRowId : Math.max(state.nextRowId, last.rowIdEnd);
+      prev === undefined ? state.nextRowId : Math.max(state.nextRowId, prev.rowIdEnd);
     const memtable = new Memtable(
       tableId,
       firstRowId,
@@ -3824,18 +3833,43 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#recovering ? KEY_DELTA_OBJECT_BYTES : 0,
     );
     this.#freezing(() => {
-      this.#setView(state, { ...state.view, memtables: [...memtables, memtable] });
+      this.#setView(state, { ...state.view, memtables: [...base, memtable] });
     });
+    if (dropped !== null) this.#dropMemtable(dropped);
     if (frozen !== null && !this.#recovering) this.#scheduleFlush();
     return { memtable, created: true, frozen };
   }
 
-  /** The first row id `memtable` may start at: past the memtables before it and every group. */
+  /** Whether a memtable holds no rows, no index delta entries, no deletions, and no build runs. */
+  #isEmptyMemtable(memtable: Memtable): boolean {
+    return (
+      memtable.rowCount === 0 &&
+      !hasDeltaEntries(memtable) &&
+      memtable.deletions.size === 0 &&
+      memtable.built === null
+    );
+  }
+
+  /** Releases a detached empty memtable once no reader holds the view that contained it. */
+  #dropMemtable(memtable: Memtable): void {
+    const held = this.#claimRelease([memtable]);
+    this.#holdRelease(
+      () => {
+        for (const item of held) item.releaseAll();
+      },
+      () => this.#memtableReleaseBytes(held),
+      "resident",
+    );
+  }
+
+  /** The first row id `memtable` may start at: past the non-empty memtables before it and every group. */
   #rowFloor(state: TableState, memtable: Memtable): number {
     const memtables = state.view.memtables;
     const at = memtables.indexOf(memtable);
-    const previous = at > 0 ? memtables[at - 1] : undefined;
-    if (previous !== undefined) return previous.rowIdEnd;
+    for (let k = at - 1; k >= 0; k--) {
+      const previous = need(memtables[k]);
+      if (previous.rowCount > 0) return previous.rowIdEnd;
+    }
     const groups = state.view.groups;
     return groups.count > 0 ? groups.get(groups.count - 1).lastRowId + 1 : 1;
   }
@@ -3844,10 +3878,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
   #liveAt(state: TableState, firstRowId: number, definition?: TableDef): Memtable {
     const memtables = [...state.view.memtables];
     const last = memtables[memtables.length - 1];
+    let dropped: Memtable | null = null;
     if (last?.state === "live") {
-      if (last.rowCount === 0 && [...last.deltas.values()].every((delta) => delta.entryCount === 0))
+      if (this.#isEmptyMemtable(last)) {
         memtables.pop();
-      else {
+        dropped = last;
+      } else {
         last.state = "frozen";
         last.measure();
       }
@@ -3867,6 +3903,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#recovering ? KEY_DELTA_OBJECT_BYTES : 0,
     );
     this.#setView(state, { ...state.view, memtables: [...memtables, memtable] });
+    if (dropped !== null) this.#dropMemtable(dropped);
     return memtable;
   }
 
@@ -5289,9 +5326,15 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const memtables = state.view.memtables;
     const last = memtables[memtables.length - 1];
     const def = this.#def(build.tableId);
+    let dropped: Memtable | null = null;
+    const base =
+      this.#recovering && last?.state === "live" && this.#isEmptyMemtable(last)
+        ? ((dropped = last), memtables.slice(0, -1))
+        : memtables;
+    const prev = base[base.length - 1];
     const created = new Memtable(
       build.tableId,
-      last === undefined ? state.nextRowId : Math.max(state.nextRowId, last.rowIdEnd),
+      prev === undefined ? state.nextRowId : Math.max(state.nextRowId, prev.rowIdEnd),
       def.schemaVersion,
       def.columns,
       [],
@@ -5301,7 +5344,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     );
     created.state = "frozen";
     created.built = build;
-    const frozen = last?.state === "live" ? last : null;
+    const frozen = dropped === null && last?.state === "live" ? last : null;
     if (frozen !== null) {
       frozen.state = "frozen";
       frozen.measure();
@@ -5311,13 +5354,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
         this.#setView(state, {
           ...state.view,
           runs: withBuiltRuns(new Map(state.view.runs), [created]),
-          memtables: [...memtables, created],
+          memtables: [...base, created],
         });
       });
     } catch (error) {
       if (frozen !== null) frozen.state = "live";
       throw error;
     }
+    if (dropped !== null) this.#dropMemtable(dropped);
     if (frozen !== null && !this.#recovering) this.#scheduleFlush();
     return { created, frozen };
   }

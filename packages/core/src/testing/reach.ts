@@ -17538,6 +17538,9 @@ export const STAGED_CREATE_INDEX_REACH = [
   "savepoint rollback across createIndex dropped staging",
   "pre-index inserts kept before createIndex while post-index staged",
   "dropped newly created index after staging",
+  "reopened staged createIndex deleted and updated across group and staged boundary",
+  "reopened spilled createIndex build dropped empty live memtable before build carrier",
+  "reopened staged createIndex passed checkIntegrity after immediate writes",
 ] as const;
 
 /** Post-bulk-load stall prevention and per-step backpressure wakeup (`idle.test.ts`). */

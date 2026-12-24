@@ -8,9 +8,10 @@
  *   - Rows inserted before `CREATE INDEX` in the same transaction remain emitted before the
  *     `createIndex` catalog effect, never pulled across the catalog boundary by `publishedRows`.
  */
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { createReach, STAGED_CREATE_INDEX_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
+import { MinnowDatabase } from "../owner/database.js";
 import { ProtocolClient } from "../owner/client.js";
 import { openOwner } from "../owner/native-boot.js";
 import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
@@ -18,7 +19,8 @@ import { SimBackend, SimDisk } from "../storage/sim-disk.js";
 import type { Statement } from "../access/modify.js";
 import type { Snapshot } from "../access/snapshot.js";
 import { need } from "../write/bytes.js";
-import type { WritePathImpl } from "../write/engine.js";
+import { WritePathImpl } from "../write/engine.js";
+import { rowLocator } from "../write/view.js";
 import {
   autocommit,
   batch,
@@ -26,6 +28,7 @@ import {
   Harness,
   INT,
   ints,
+  locators,
   rowsOf,
   rules,
   tableInput,
@@ -386,8 +389,65 @@ describe("staging writes after CREATE INDEX in the same transaction", () => {
           path = await harness.crash();
           reach.reach("replayed after commit crash with new index");
           await verifyPath(path, t, model, `seed ${String(seed)} commit-crash-replay`);
+
+          // Verify no completely empty memtable (no rows, no deltas, no build) sits ahead of staged.
+          const viewAfterCrash = need(path.state().tables.get(t));
+          for (const memtable of viewAfterCrash.memtables) {
+            const completelyEmpty =
+              memtable.rowCount === 0 &&
+              memtable.built === null &&
+              memtable.deletions.size === 0 &&
+              [...memtable.deltas.values()].every((delta) => delta.entryCount === 0);
+            expect(completelyEmpty).toBe(false);
+          }
+
+          // Immediately delete rows spanning BOTH committed groups and replayed staged memtables
+          // BEFORE quiesce/flush so segmentEnd & rowLocator must step past any rowless carrier.
+          const allRowIds = [...model.keys()].sort((a, b) => a - b);
+          if (allRowIds.length >= 6) {
+            const targetIds = [
+              need(allRowIds[0]),
+              need(allRowIds[1]),
+              need(allRowIds[allRowIds.length - 2]),
+              need(allRowIds[allRowIds.length - 1]),
+            ];
+            await autocommit(path, async (s) => {
+              const def = need(s.view.catalog.table(t));
+              const keys = new KeyBatch(FREE);
+              encodeKeyBatch(
+                "equality",
+                [{ vector: ints(targetIds), direction: "asc", nulls: "first" }],
+                { length: targetIds.length, selection: null },
+                keys,
+              );
+              const out = {
+                probes: new Int32Array(targetIds.length * 2 + 8),
+                locators: new Float64Array(targetIds.length * 2 + 8),
+                count: 0,
+              };
+              await s.view.index(t, need(def.primaryKey)).probe(keys, out);
+              keys.close();
+              const locs = Array.from(out.locators.subarray(0, out.count));
+              expect(locs).toHaveLength(targetIds.length);
+              await s.table(t).delete(batch(locators(locs, t)), null);
+              for (const id of targetIds) model.delete(id);
+              // Also insert an updated row right away in the same transaction.
+              const newId = nextId++;
+              const newVal = newId * 10 + (newId % 3);
+              await s.table(t).insert(batch(ints([newId]), ints([newVal])), null);
+              model.set(newId, newVal);
+            });
+            await verifyPath(path, t, model, `seed ${String(seed)} immediate post-reopen write`);
+            reach.reach(
+              "reopened staged createIndex deleted and updated across group and staged boundary",
+            );
+          }
+
           await path.quiesce();
           await harness.space.audit();
+          const integrity = await path.checkIntegrity();
+          expect(integrity.ok, integrity.issues.join("; ")).toBe(true);
+          reach.reach("reopened staged createIndex passed checkIntegrity after immediate writes");
           await verifyPath(path, t, model, `seed ${String(seed)} commit-crash-replay folded`);
           continue;
         }
@@ -450,12 +510,106 @@ describe("staging writes after CREATE INDEX in the same transaction", () => {
       expect(check.rows()).toEqual([[rows - 5000 + 1, 5000, rows]]);
     });
 
-    // Reopen under the same 32 MiB cap and verify the new index and every row survived.
-    await runSession(async (client) => {
-      const check = await client.query("SELECT count(*), sum(v) FROM t");
-      expect(check.rows()).toEqual([[rows, (rows * (rows + 1) * 3) / 2]]);
-      const probe = await client.query("SELECT id, v FROM t WHERE v = 359997");
-      expect(probe.rows()).toEqual([[119999, 359997]]);
+    // Reopen under the same 32 MiB cap and immediately run UPDATE and DELETE spanning the
+    // boundary between the flushed group (1..5000) and replayed staged rows (5001..rows).
+    const db = await MinnowDatabase.open({
+      backend,
+      durability: "relaxed",
+      memoryLimitBytes: cap,
     });
+    try {
+      await db.execute("UPDATE t SET v = v + 1 WHERE id BETWEEN 4500 AND 5500");
+      await db.execute("DELETE FROM t WHERE id BETWEEN 4800 AND 5200");
+      await db.execute("UPDATE t SET v = 0 WHERE v BETWEEN 12000 AND 20000");
+
+      const check = await db.query("SELECT count(*) FROM t");
+      expect(check.tuples()).toEqual([[rows - 401]]);
+      const probe = await db.query("SELECT id, v FROM t WHERE v = 359997");
+      expect(probe.tuples()).toEqual([[119999, 359997]]);
+      const integrity = await db.checkIntegrity();
+      expect(integrity.ok, integrity.issues.join("; ")).toBe(true);
+    } finally {
+      await db.close();
+    }
+  }, 60_000);
+
+  it("drops the emptied live memtable before a spilled createIndex build on replay and passes checkIntegrity", async () => {
+    const spy = vi.spyOn(WritePathImpl.prototype, "indexBuildBytes", "get").mockReturnValue(512);
+    const harness = new Harness("strict", "sim", 8);
+    try {
+      let path = await harness.open();
+      let t = 0;
+      await autocommit(path, async (s) => {
+        t =
+          (
+            await s.changeCatalog({
+              kind: "createTable",
+              table: tableInput("a", [column("id", INT, false), column("v", INT)]),
+            })
+          ).id ?? 0;
+        const ids = Array.from({ length: 30 }, (_, i) => 1000 + i);
+        const vals = ids.map((id) => id % 7);
+        await s.table(t).insert(batch(ints(ids), ints(vals)), null);
+      });
+      await path.quiesce();
+
+      const vCol = need(path.catalog.table(t)?.columns[1]).id;
+      const tx = await path.begin();
+      const s0 = tx.statement({ rules });
+      await s0.changeCatalog({
+        kind: "createIndex",
+        index: {
+          tableId: t,
+          name: "i1",
+          columnIds: [vCol],
+          unique: false,
+          role: "secondary",
+        },
+      });
+      await s0.end();
+      const s1 = tx.statement({ rules });
+      for (let off = 0; off < 60; off += 6) {
+        const ids = Array.from({ length: 6 }, (_, i) => off + i + 1);
+        await s1.table(t).insert(batch(ints(ids), ints(ids.map((id) => id % 7))), null);
+      }
+      await s1.end();
+      await (
+        await tx.commit(null)
+      ).durable;
+
+      path = await harness.crash();
+      const view = need(path.state().tables.get(t));
+      const emptyNonBuilt = view.memtables.filter(
+        (m) =>
+          m.rowCount === 0 &&
+          m.built === null &&
+          m.deletions.size === 0 &&
+          [...m.deltas.values()].every((delta) => delta.entryCount === 0),
+      );
+      expect(emptyNonBuilt).toHaveLength(0);
+      expect(view.memtables.some((m) => m.built !== null)).toBe(true);
+      expect(view.memtables.some((m) => m.staged !== null)).toBe(true);
+      reach.reach(
+        "reopened spilled createIndex build dropped empty live memtable before build carrier",
+      );
+
+      // Immediately delete across both flushed group (rowIds 1..30) and staged rows (31..).
+      await autocommit(path, async (s) => {
+        const locs = [
+          rowLocator(view, 1),
+          rowLocator(view, 15),
+          rowLocator(view, 30),
+          rowLocator(view, 31),
+          rowLocator(view, 40),
+        ];
+        await s.table(t).delete(batch(locators(locs, t)), null);
+      });
+      await path.quiesce();
+      const integrity = await path.checkIntegrity();
+      expect(integrity.ok, integrity.issues.join("; ")).toBe(true);
+      await harness.close();
+    } finally {
+      spy.mockRestore();
+    }
   }, 60_000);
 });

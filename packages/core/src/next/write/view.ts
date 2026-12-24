@@ -918,13 +918,19 @@ export const SPARSE_SEGMENTS = 16;
 export function segmentEnd({ memtables, groups }: TableView, segment: number): number {
   const next = segment + 1;
   if (next < groups.count) return groups.firstRowId(next);
-  return memtables[next - groups.count]?.firstRowId ?? Infinity;
+  for (let k = Math.max(0, next - groups.count); k < memtables.length; k++) {
+    const memtable = need(memtables[k]);
+    if (memtable.rowCount > 0) return memtable.firstRowId;
+  }
+  return Infinity;
 }
 
 /** Locates a row in the groups then memtables without pinning or building segment wrappers. */
 export function rowLocator({ memtables, groups }: TableView, rowId: number): number {
   for (let k = memtables.length - 1; k >= 0; k--) {
-    const first = need(memtables[k]).firstRowId;
+    const memtable = need(memtables[k]);
+    if (memtable.rowCount === 0) continue;
+    const first = memtable.firstRowId;
     if (first <= rowId) return packLocator(groups.count + k, rowId - first);
   }
   // Last group whose first row id ≤ rowId.
