@@ -17636,6 +17636,7 @@ export const STAGED_CREATE_INDEX_REACH = [
   "reopened staged createIndex deleted and updated across group and staged boundary",
   "reopened spilled createIndex build dropped empty live memtable before build carrier",
   "reopened staged createIndex passed checkIntegrity after immediate writes",
+  "replayed insert past rowless carrier after rolled-back staging",
 ] as const;
 
 /** Per-step backpressure wakeup (`idle.test.ts`). */

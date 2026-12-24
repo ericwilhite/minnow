@@ -721,4 +721,109 @@ describe("staging writes after CREATE INDEX in the same transaction", () => {
 
     await harness.close();
   }, 60_000);
+
+  it("replays an insert after a rowless memtable when rolled-back staging advanced nextRowId", async () => {
+    reach.beginHistory();
+    // 1) Seed a flushed group (30 rows, TableRoot.nextRowId = 31).
+    // 2) In tx1: spilled CREATE INDEX t_v (installs rowless build carrier m0), INSERT 4 rows
+    //    (live m1, catalog epoch 1).
+    // 3) Open savepoint sp, CREATE INDEX t_v2 (bumps catalog epoch to 2 and freezes m1, so m1
+    //    stays unstaged while post-sp rows stage), INSERT 32 rows (stages and advances
+    //    TableRoot.nextRowId > 60 while flushedThroughLsn stays before tx1), rollbackTo(sp),
+    //    commit tx1, and crash immediately before tx1 can flush.
+    // 4) On replay, spilled CREATE INDEX t_v installs rowless carrier m0 at nextRowId (> 60),
+    //    then INSERT opens live m1 at nextRowId and #replayInsertStep calls #rowFloor(state, m1),
+    //    which must skip rowless m0 to find floor lastGroup.lastRowId + 1.
+    const spy = vi.spyOn(WritePathImpl.prototype, "indexBuildBytes", "get").mockReturnValue(200);
+    const harness = new Harness("strict", "sim", 8);
+    try {
+      let path = await harness.open();
+      let t = 0;
+      await autocommit(path, async (s) => {
+        t = need(
+          (
+            await s.changeCatalog({
+              kind: "createTable",
+              table: tableInput("t", [column("id", INT, false), column("v", INT, false)]),
+            })
+          ).id,
+        );
+      });
+      const vCol = need(path.catalog.table(t)?.columns[1]?.id);
+      await autocommit(path, (s) =>
+        s
+          .table(t)
+          .insert(
+            batch(
+              ints(Array.from({ length: 30 }, (_, k) => k + 1)),
+              ints(Array.from({ length: 30 }, (_, k) => (k + 1) % 7)),
+            ),
+            null,
+          ),
+      );
+      await path.compact();
+      expect(need(path.state().tables.get(t)).groups.count).toBeGreaterThan(0);
+
+      const tx1 = await path.begin();
+      const s1 = tx1.statement({ rules });
+      await s1.changeCatalog({
+        kind: "createIndex",
+        index: { tableId: t, name: "t_v", columnIds: [vCol], unique: false, role: "secondary" },
+      });
+      await s1.end();
+      const s2 = tx1.statement({ rules });
+      await s2.table(t).insert(batch(ints([31, 32, 33, 34]), ints([1, 2, 3, 4])), null);
+      await s2.end();
+
+      const sp = tx1.savepoint();
+      const s3 = tx1.statement({ rules });
+      await s3.changeCatalog({
+        kind: "createIndex",
+        index: { tableId: t, name: "t_v2", columnIds: [vCol], unique: false, role: "secondary" },
+      });
+      await s3.end();
+      const s4 = tx1.statement({ rules });
+      for (let b = 0; b < 5; b++) {
+        const base = 100 + b * 8;
+        await s4
+          .table(t)
+          .insert(
+            batch(
+              ints(Array.from({ length: 8 }, (_, k) => base + k)),
+              ints(Array.from({ length: 8 }, (_, k) => (base + k) % 7)),
+            ),
+            null,
+          );
+      }
+      await s4.end();
+      const rootBeforeRollback = path.state().root.tables.find((tb) => tb.tableId === t);
+      expect(rootBeforeRollback?.staged.length).toBeGreaterThan(0);
+      expect(rootBeforeRollback?.nextRowId ?? 0).toBeGreaterThan(60);
+      tx1.rollbackTo(sp);
+      await (
+        await tx1.commit(null)
+      ).durable;
+
+      // Crash and reopen: replay must skip rowless build carrier m0 in #rowFloor() to replay
+      // rows 31..34 cleanly.
+      path = await harness.crash();
+      const afterCrash = need(path.state().tables.get(t));
+      expect(afterCrash.memtables.some((m) => m.rowCount === 0 && m.built !== null)).toBe(true);
+      const view = path.pin();
+      try {
+        const rows = await rowsOf(view, t);
+        expect(rows).toHaveLength(34);
+        expect(rows.map((r) => r[0])).toEqual(Array.from({ length: 34 }, (_, k) => k + 1));
+      } finally {
+        view.release();
+      }
+      await path.quiesce();
+      const integrity = await path.checkIntegrity();
+      expect(integrity.ok, integrity.issues.join("; ")).toBe(true);
+      reach.reach("replayed insert past rowless carrier after rolled-back staging");
+      await harness.close();
+    } finally {
+      spy.mockRestore();
+    }
+  }, 60_000);
 });

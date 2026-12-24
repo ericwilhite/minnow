@@ -928,9 +928,7 @@ export function segmentEnd({ memtables, groups }: TableView, segment: number): n
 /** Locates a row in the groups then memtables without pinning or building segment wrappers. */
 export function rowLocator({ memtables, groups }: TableView, rowId: number): number {
   for (let k = memtables.length - 1; k >= 0; k--) {
-    const memtable = need(memtables[k]);
-    if (memtable.rowCount === 0) continue;
-    const first = memtable.firstRowId;
+    const first = need(memtables[k]).firstRowId;
     if (first <= rowId) return packLocator(groups.count + k, rowId - first);
   }
   // Last group whose first row id ≤ rowId.

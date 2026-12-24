@@ -6266,7 +6266,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const last = state.view.memtables[state.view.memtables.length - 1];
       if (last?.state !== "live" || last.staged !== null || last.rowCount === 0 || last.bytes < cap)
         continue;
-      if (last.visibleRows(MAX_LSN) === last.rowCount) continue;
+      const epoch = tx.memtableCatalogEpoch.get(last);
+      if (epoch === undefined || epoch < 0) continue;
       const committed = this.#catalog.table(state.tableId);
       const now = tx.catalog.table(state.tableId);
       if (
@@ -6275,8 +6276,6 @@ export class WritePathImpl implements WritePath, EngineHooks {
         committed.indexes.some((index) => !now.indexes.some((other) => other.id === index.id))
       )
         continue;
-      const epoch = tx.memtableCatalogEpoch.get(last);
-      if (epoch === undefined || epoch < 0) continue;
       const currentEpoch = tx.tableCatalogEpoch.get(state.tableId) ?? 0;
       const firstStaged = state.view.memtables.find((m) => m.staged !== null);
       if (firstStaged !== undefined) {
@@ -10347,26 +10346,19 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // pure catalog epoch (no table catalog change before or between them), checked in O(1)
       // per memtable via TransactionImpl.memtableCatalogEpoch instead of rescanning `tx.undo`.
       let stagedEpoch: number | null = null;
-      let targetEpoch: number | null = null;
       for (const memtable of state.view.memtables) {
+        if (memtable.staged === null) continue;
         const epoch = tx.memtableCatalogEpoch.get(memtable);
-        if (memtable.staged !== null) {
-          if (epoch === undefined || epoch < 0) {
-            stagedEpoch = -1;
-            break;
-          }
-          stagedEpoch = epoch;
-        } else if (epoch !== undefined) {
-          targetEpoch = epoch;
+        if (epoch === undefined || epoch < 0) {
+          stagedEpoch = -1;
+          break;
         }
+        stagedEpoch = epoch;
       }
-      if (
-        stagedEpoch !== null &&
-        (stagedEpoch < 0 || stagedEpoch !== (tx.tableCatalogEpoch.get(state.tableId) ?? 0))
-      )
-        continue;
-      const allowedEpoch = stagedEpoch ?? targetEpoch;
-      if (allowedEpoch === null || allowedEpoch < 0) continue;
+      const currentEpoch = tx.tableCatalogEpoch.get(state.tableId) ?? 0;
+      if (stagedEpoch !== null && (stagedEpoch < 0 || stagedEpoch !== currentEpoch)) continue;
+      const allowedEpoch = stagedEpoch ?? currentEpoch;
+      if (allowedEpoch < 0) continue;
       let list: Memtable[] | null = null;
       let staged = false;
       for (const memtable of state.view.memtables) {
@@ -10697,13 +10689,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
           );
           this.#check();
           directory = directoryExtents(written.ref, written.pages);
-          // Also an index the transaction created or dropped since its rows took entries: the root
-          // names every run staged, so what it lists is what it reaches, and the fold retires them.
+          // Also an index the transaction created since its rows took entries: `memtable.deltas`
+          // is a superset of `partOf(memtable).runs` and includes indexes with zero staged keys,
+          // so the root names every run staged and the fold covers and retires them.
           const indexIds = new Set<number>(def.indexes.map((index) => index.id));
-          for (const memtable of memtables) {
+          for (const memtable of memtables)
             for (const indexId of memtable.deltas.keys()) indexIds.add(indexId);
-            for (const indexId of partOf(memtable).runs.keys()) indexIds.add(indexId);
-          }
           const sortedIndexIds = [...indexIds].sort((a, b) => a - b);
           entry = {
             transaction: id,
