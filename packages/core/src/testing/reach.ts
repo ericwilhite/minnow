@@ -17431,3 +17431,24 @@ export const STATEMENT_OWN_MEMORY_REACH = [
   "rows staged",
   "refused beside a flush that waits for it",
 ] as const;
+
+/** next/testing/lateral-range-pglite.test.ts: chained LATERALs (1..6) of mixed kinds and join types. */
+export const LATERAL_CHAIN_REACH = [
+  "chain of 1",
+  "chain of 2",
+  "chain of 3",
+  "chain of 4",
+  "chain of 5",
+  "chain of 6",
+  "range limit step",
+  "eq limit step",
+  "eq agg step",
+  "range agg step",
+  "spelling step",
+  "LEFT JOIN",
+  "CROSS JOIN",
+  "LEFT JOIN with condition",
+  "outer filter",
+  "rows",
+  "empty chain result",
+] as const;

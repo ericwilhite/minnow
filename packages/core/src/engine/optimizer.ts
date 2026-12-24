@@ -79,6 +79,7 @@ import {
   nameSetColumns,
   probeLateralSource,
   readsSpellings,
+  shareLateralPrefix,
   type RewrittenLateral,
 } from "./lateral-probes.js";
 import {
@@ -1367,7 +1368,9 @@ function decorrelateLateralSources(
     nextAlias.resolvedNames &&
     block.joins.some((join) => join.lateral === true);
   let lateralSequence = 0;
-  for (const [index, join] of block.joins.entries()) {
+  for (let index = 0; index < block.joins.length; index++) {
+    const join = block.joins[index];
+    if (join === undefined) continue;
     // The join condition of a rewritten source reads sources before a comma as well. The scopes of
     // the query's own ON conditions are checked by now.
     if (joinsAcrossCommas) clearCommaJoinBoundary(join);
@@ -1410,6 +1413,7 @@ function decorrelateLateralSources(
       delete join.lateral;
       const { limitParameter, offsetParameter } = inner;
       assertParameterizedLateralBounds(block, join, derived, inner, cross, isTopLevel);
+      index = shareLateralPrefix(block, index, inner, available, rewritten, nextAlias);
       const keys = probeLateralSource(block, index, inner, available, rewritten, nextAlias);
       available.add(join.alias);
       setLateralConditions(

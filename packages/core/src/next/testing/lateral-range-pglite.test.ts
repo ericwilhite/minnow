@@ -5,12 +5,21 @@
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
-import { createReach, LATERAL_RANGE_REACH } from "../../testing/reach.js";
+import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
+import { createReach, LATERAL_CHAIN_REACH, LATERAL_RANGE_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
+import { CteRows } from "../exec/cte-rows.js";
 import { observeRangeJoins } from "../exec/join-range.js";
+import type { Rel } from "../ir/ir.js";
 import type { LoweringContext } from "../lower/lowerer.js";
+import { mapInputs } from "../lower/tree.js";
+import { Governor } from "../memory/governor.js";
+import { MinnowDatabase } from "../owner/entries/index.js";
+import { MemoryBackend } from "../owner/entries/storage/memory.js";
+import { LiveStore } from "../owner/live-store.js";
+import { resultCell } from "../owner/result.js";
 import { oracleRows } from "./differential-adapter.js";
+import { setup, until } from "./live-runtime.test-support.js";
 import { StorageCore } from "./storage-core.js";
 
 /** Plans with the tables' statistics, as an open database does. */
@@ -31,6 +40,7 @@ beforeAll(async () => {
   await pg.exec("SET TIME ZONE 'UTC'");
 }, 60_000);
 afterEach(async () => {
+  vi.restoreAllMocks();
   observeRangeJoins(null);
   await core.close();
 });
@@ -195,7 +205,7 @@ const SECONDS = {
 
 const keysOf = <T extends object>(value: T) => Object.keys(value) as Array<keyof T & string>;
 
-it.each(seedsFor("next-lateral-range", [0x7c01, 0x7c02]))(
+it.each(seedsFor("next-lateral-range", [0x7c01, 0x7c02, 4410093]))(
   "matches PostgreSQL's rows for each outer row (seed %i)",
   async (seed) => {
     const reach = createReach<string>("lateral ranges", LATERAL_RANGE_REACH);
@@ -439,4 +449,314 @@ it("shares repeated outer-key distinct subplans across many LATERAL range joins"
   // Empty inner table stays identical to PostgreSQL.
   await both("DELETE FROM q");
   await matches(sql);
+}, 60_000);
+
+/** Total IR operator count across a physical plan's root, initPlans, and ctePlans. */
+function totalOperators(lowered: ReturnType<StorageCore["lowerer"]["lower"]>): number {
+  if (lowered.kind !== "query") throw new Error("Expected query plan");
+  let count = 0;
+  const visit = (rel: Rel): Rel => {
+    count++;
+    return mapInputs(rel, visit);
+  };
+  visit(lowered.plan.root);
+  for (const inner of [...lowered.plan.initPlans, ...(lowered.plan.ctePlans ?? [])])
+    visit(inner.plan);
+  return count;
+}
+
+const CHAIN_STEPS = {
+  "range limit step": (prev: string) =>
+    `SELECT q.id, q.k, q.at, q.n, q.f FROM q WHERE q.at < ${prev}.at ORDER BY q.at DESC, q.id LIMIT 1`,
+  "eq limit step": (prev: string) =>
+    `SELECT q.id, q.k, q.at, q.n, q.f FROM q WHERE q.k = ${prev}.k AND q.id > ${prev}.id ORDER BY q.id LIMIT 1`,
+  "eq agg step": (prev: string) =>
+    `SELECT max(q.id) AS id, max(q.k) AS k, max(q.at) AS at, sum(q.n) AS n, max(q.f) AS f FROM q WHERE q.k = ${prev}.k`,
+  "range agg step": (prev: string) =>
+    `SELECT max(q.id) AS id, max(q.k) AS k, max(q.at) AS at, sum(q.n) AS n, max(q.f) AS f FROM q WHERE q.at < ${prev}.at`,
+  "spelling step": (prev: string) =>
+    `SELECT q.id, q.k, q.at, ${prev}.n AS n, ${prev}.f AS f FROM q WHERE q.at <= ${prev}.at ORDER BY q.at DESC, q.id LIMIT 1`,
+} as const;
+type ChainStep = keyof typeof CHAIN_STEPS;
+
+const CHAIN_JOINS = {
+  "LEFT JOIN": (sub: string, alias: string) => `LEFT JOIN LATERAL (${sub}) ${alias} ON true`,
+  "CROSS JOIN": (sub: string, alias: string) => `CROSS JOIN LATERAL (${sub}) ${alias}`,
+  "LEFT JOIN with condition": (sub: string, alias: string) =>
+    `LEFT JOIN LATERAL (${sub}) ${alias} ON ${alias}.id IS NOT NULL AND o.id % 2 = 0`,
+} as const;
+type ChainJoin = keyof typeof CHAIN_JOINS;
+
+it.each(seedsFor("next-lateral-chain", [0x7d01, 0x7d02]))(
+  "matches PostgreSQL across mixed LATERAL chains of length 1..6 (seed %i)",
+  async (seed) => {
+    const reach = createReach<string>("lateral chains", LATERAL_CHAIN_REACH);
+    core = await new StorageCore().open();
+    await load(seed);
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 1, max: 6 }).chain((len) =>
+          fc.tuple(
+            fc.constant(len),
+            fc.array(fc.constantFrom<ChainStep>(...keysOf(CHAIN_STEPS)), {
+              minLength: len,
+              maxLength: len,
+            }),
+            fc.array(fc.constantFrom<ChainJoin>(...keysOf(CHAIN_JOINS)), {
+              minLength: len,
+              maxLength: len,
+            }),
+            fc.boolean(),
+          ),
+        ),
+        async ([len, steps, joins, filter]) => {
+          reach.beginHistory();
+          let from = "t o";
+          for (let i = 0; i < len; i++) {
+            const prev = i === 0 ? "o" : `x${String(i)}`;
+            const alias = `x${String(i + 1)}`;
+            const step = steps[i] ?? "range limit step";
+            const join = joins[i] ?? "LEFT JOIN";
+            from += ` ${CHAIN_JOINS[join](CHAIN_STEPS[step](prev), alias)}`;
+          }
+          const last = `x${String(len)}`;
+          const sql = `SELECT o.id, ${last}.id AS z, ${last}.n::text AS nt, ${last}.f::text AS ft FROM ${from}${filter ? " WHERE o.id % 3 <> 0" : ""}`;
+          const rows = await matches(sql);
+          reach.reach(`chain of ${String(len)}`);
+          for (const step of steps) reach.reach(step);
+          for (const join of joins) reach.reach(join);
+          if (filter) reach.reach("outer filter");
+          if (typeof rows !== "string") {
+            if (rows.length > 0) reach.reach("rows");
+            else reach.reach("empty chain result");
+          }
+        },
+      ),
+      { seed, numRuns: 60 },
+    );
+    reach.assertReached();
+  },
+  240_000,
+);
+
+it("runs chains of 10 of every kind at a 64 MiB cap and keeps plan growth linear", async () => {
+  core = await new StorageCore().open();
+  await load(4410093);
+  const chainSql = (n: number, body: (prev: string) => string) => {
+    let from = "t o";
+    for (let i = 1; i <= n; i++) {
+      const prev = i === 1 ? "o" : `x${String(i - 1)}`;
+      from += ` LEFT JOIN LATERAL (${body(prev)}) x${String(i)} ON true`;
+    }
+    return `SELECT o.id, x${String(n)}.id AS z FROM ${from}`;
+  };
+  const bodies: ReadonlyArray<readonly [string, (prev: string) => string]> = [
+    [
+      "range limit chain",
+      (p) => `SELECT q.id, q.k, q.at FROM q WHERE q.at < ${p}.at ORDER BY q.at DESC, q.id LIMIT 1`,
+    ],
+    [
+      "eq limit chain",
+      (p) =>
+        `SELECT q.id, q.k, q.at FROM q WHERE q.k = ${p}.k AND q.id > ${p}.id ORDER BY q.id LIMIT 1`,
+    ],
+    ["eq agg chain", (p) => `SELECT max(q.id) AS id, max(q.k) AS k FROM q WHERE q.k = ${p}.k`],
+    [
+      "range agg chain",
+      (p) => `SELECT max(q.id) AS id, max(q.at) AS at FROM q WHERE q.at < ${p}.at`,
+    ],
+  ];
+  for (const [label, body] of bodies) {
+    // Linear IR operator growth: doubling chain length must at most ~double total operators.
+    const ops2 = totalOperators(core.lowerer.lower(chainSql(2, body), core.context()));
+    const ops4 = totalOperators(core.lowerer.lower(chainSql(4, body), core.context()));
+    const ops8 = totalOperators(core.lowerer.lower(chainSql(8, body), core.context()));
+    expect(ops4, `${label} ops(4) vs ops(2)`).toBeLessThanOrEqual(2.5 * ops2);
+    expect(ops8, `${label} ops(8) vs ops(4)`).toBeLessThanOrEqual(2.3 * ops4);
+
+    // Chain of 10 must fit inside a 64 MiB cap and match PostgreSQL exactly.
+    const sql10 = chainSql(10, body);
+    const governor = new Governor(64 * 1024 * 1024);
+    const expected = await inPostgres(sql10);
+    const result = await core.execute(sql10, [], undefined, governor);
+    if (!("batches" in result)) throw new Error("Expected rows");
+    expect(texts(oracleRows(result)), `${label} n=10 at 64 MiB`).toEqual(expected);
+    expect(governor.usedBytes, `${label} leaked governor bytes`).toBe(0);
+    expect(core.spill.bytesInUse, `${label} leaked spill bytes`).toBe(0);
+  }
+  // Regression for exhaustiveOrder Infinity overflow on deep chains over empty tables.
+  await core.execute("CREATE TABLE et (id INT PRIMARY KEY, at INT)");
+  await core.execute("CREATE TABLE eq (id INT PRIMARY KEY, at INT)");
+  const deepEmpty = (() => {
+    let from = "et o";
+    for (let i = 1; i <= 16; i++) {
+      const p = i === 1 ? "o" : `x${String(i - 1)}`;
+      from += ` LEFT JOIN LATERAL (SELECT eq.id, eq.at FROM eq WHERE eq.at < ${p}.at ORDER BY eq.at DESC, eq.id LIMIT 1) x${String(i)} ON true`;
+    }
+    return `SELECT o.id, x16.id AS z FROM ${from}`;
+  })();
+  expect(totalOperators(core.lowerer.lower(deepEmpty, core.context()))).toBeLessThan(1000);
+}, 120_000);
+
+it("evaluates volatile outer expressions and WHERE predicates once per outer row", async () => {
+  core = await new StorageCore().open();
+  await load(19);
+  const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  try {
+    for (const table of ["t", "q"]) {
+      await db.execute(
+        `CREATE TABLE ${table} (id INT PRIMARY KEY, k INT, at INT, n NUMERIC, f DOUBLE PRECISION)`,
+      );
+      const pgRows = (await pg.query<Record<string, unknown>>(`SELECT * FROM ${table} ORDER BY id`))
+        .rows;
+      const values = pgRows
+        .map(
+          (r) =>
+            `(${[r.id, r.k, r.at, r.n, r.f].map((v) => (v === null ? "NULL" : String(v as number | string))).join(", ")})`,
+        )
+        .join(", ");
+      await db.execute(`INSERT INTO ${table} VALUES ${values}`);
+    }
+    const dbTexts = async (sql: string): Promise<string[]> => {
+      const res = await db.execute(sql);
+      const out: string[] = [];
+      for (let r = 0; r < res.rowCount; r++) {
+        const vals: Array<string | null> = [];
+        for (let c = 0; c < res.columns.length; c++) {
+          const v = resultCell(res, r, c);
+          vals.push(v === null ? null : String(v));
+        }
+        out.push(JSON.stringify(vals));
+      }
+      return out.sort();
+    };
+    const bothDb = async (sql: string) => {
+      await pg.exec(sql);
+      await db.execute(sql);
+    };
+    const matchDb = async (sql: string) => {
+      const expected = await inPostgres(sql);
+      expect(await dbTexts(sql), sql).toEqual(expected);
+    };
+    for (const seq of ["lat_seq_1", "lat_seq_2", "lat_seq_3"]) {
+      await pg.exec(`DROP SEQUENCE IF EXISTS ${seq}`);
+      await bothDb(`CREATE SEQUENCE ${seq}`);
+    }
+    // Volatile outer subquery read by a LATERAL probe must run once, not once per copy.
+    await matchDb(
+      "SELECT o.id, o.seq, x.v FROM (SELECT id, at, nextval('lat_seq_1') AS seq FROM t ORDER BY id) o LEFT JOIN LATERAL (SELECT q.id AS v FROM q WHERE q.at < o.at ORDER BY q.at DESC, q.id LIMIT 1) x ON true",
+    );
+    await matchDb("SELECT currval('lat_seq_1') AS c");
+
+    // Volatile outer subquery followed by a chain of 2 LATERALs must still run once.
+    await matchDb(
+      "SELECT o.id, o.seq, y.v FROM (SELECT id, at, nextval('lat_seq_2') AS seq FROM t ORDER BY id) o LEFT JOIN LATERAL (SELECT q.id, q.at FROM q WHERE q.at < o.at ORDER BY q.at DESC, q.id LIMIT 1) x ON true LEFT JOIN LATERAL (SELECT q.id AS v FROM q WHERE q.at < x.at ORDER BY q.at DESC, q.id LIMIT 1) y ON true",
+    );
+    await matchDb("SELECT currval('lat_seq_2') AS c");
+
+    // Volatile WHERE predicate must not run a second time inside the probe source.
+    await matchDb(
+      "SELECT count(*) AS n FROM t o LEFT JOIN LATERAL (SELECT q.id FROM q WHERE q.at < o.at ORDER BY q.at DESC, q.id LIMIT 1) x ON true WHERE nextval('lat_seq_3') > 0",
+    );
+    await matchDb("SELECT currval('lat_seq_3') AS c");
+  } finally {
+    await db.close();
+  }
+}, 60_000);
+
+it("supports EXPLAIN, prepared statements, live queries, and cancel/close cleanup on LATERAL chains", async () => {
+  core = await new StorageCore().open();
+  await load(23);
+  const chainSql =
+    "SELECT o.id, x3.id AS z FROM t o " +
+    "LEFT JOIN LATERAL (SELECT q.id, q.at FROM q WHERE q.at < o.at ORDER BY q.at DESC, q.id LIMIT 1) x1 ON true " +
+    "LEFT JOIN LATERAL (SELECT q.id, q.at FROM q WHERE q.at < x1.at ORDER BY q.at DESC, q.id LIMIT 1) x2 ON true " +
+    "LEFT JOIN LATERAL (SELECT q.id, q.at FROM q WHERE q.at < x2.at ORDER BY q.at DESC, q.id LIMIT 1) x3 ON true";
+
+  // Prepared statement executed repeatedly with different parameter values (reusing one PreparedPlan).
+  const paramSql = `${chainSql} WHERE o.id <= $1`;
+  const prepared = core.prepare(paramSql);
+  for (const bound of [5, 15, 30]) {
+    const expected = await inPostgres(paramSql, [bound]);
+    const { execution, release } = core.start(prepared, [bound]);
+    try {
+      let count = 0;
+      for (;;) {
+        const frame = await execution.results.next();
+        if (frame === null) break;
+        count += frame.payload.rowCount;
+        frame.release();
+      }
+      await Promise.all([execution.executed, execution.delivered]);
+      expect(count, `bound=${String(bound)}`).toBe(expected.length);
+    } finally {
+      release();
+    }
+    await matches(paramSql, [bound]);
+  }
+
+  // Cancel while materializing and while reading shared CTE rows releases all memory.
+  for (const hook of ["append", "read"] as const) {
+    const governor = new Governor(64 * 1024 * 1024);
+    const controller = new AbortController();
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver below
+    const orig = CteRows.prototype[hook] as (...args: unknown[]) => unknown;
+    const spy = vi.spyOn(CteRows.prototype, hook as "read").mockImplementation(function (
+      this: CteRows,
+      ...args: unknown[]
+    ) {
+      const out = orig.apply(this, args);
+      controller.abort(new Error("stop"));
+      return out as Promise<void>;
+    });
+    try {
+      await expect(core.execute(chainSql, [], controller.signal, governor)).rejects.toThrow(
+        "The query was cancelled",
+      );
+    } finally {
+      spy.mockRestore();
+    }
+    expect(governor.usedBytes, `cancel at ${hook}`).toBe(0);
+    expect(core.spill.bytesInUse, `spill at ${hook}`).toBe(0);
+  }
+
+  // EXPLAIN on a chained LATERAL query.
+  const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  try {
+    await db.execute("CREATE TABLE t (id INT PRIMARY KEY, at INT)");
+    await db.execute("CREATE TABLE q (id INT PRIMARY KEY, at INT)");
+    const exp = await db.explain(chainSql);
+    expect(exp.text).toContain("cteScan");
+  } finally {
+    await db.close();
+  }
+
+  // Live query over a chained LATERAL updates when underlying rows change.
+  const live = await setup();
+  try {
+    await live.client.query("CREATE TABLE t (id INT PRIMARY KEY, at INT)");
+    await live.client.query("CREATE TABLE q (id INT PRIMARY KEY, at INT)");
+    await live.client.query("INSERT INTO t VALUES (1, 10)");
+    await live.client.query("INSERT INTO q VALUES (1, 8), (2, 5)");
+    const liveSql =
+      "SELECT o.id, x2.id AS z FROM t o " +
+      "LEFT JOIN LATERAL (SELECT q.id, q.at FROM q WHERE q.at < o.at ORDER BY q.at DESC, q.id LIMIT 1) x1 ON true " +
+      "LEFT JOIN LATERAL (SELECT q.id, q.at FROM q WHERE q.at < x1.at ORDER BY q.at DESC, q.id LIMIT 1) x2 ON true ORDER BY o.id";
+    const store = new LiveStore<{ id: number; z: number | null }>(live.client, liveSql, [], {
+      key: "id",
+      table: "t",
+    });
+    const stop = store.subscribe(() => undefined);
+    try {
+      await store.refresh();
+      expect(store.getSnapshot().rows).toEqual([{ id: 1, z: 2 }]);
+      await live.client.query("INSERT INTO q VALUES (3, 7)");
+      await until(() => store.getSnapshot().rows[0]?.z === 3);
+      expect(store.getSnapshot().rows).toEqual([{ id: 1, z: 3 }]);
+    } finally {
+      stop();
+    }
+  } finally {
+    await live.close();
+  }
 }, 60_000);

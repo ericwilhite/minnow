@@ -36,6 +36,7 @@ import { isMinted, mint } from "./minted-names.js";
 import {
   blockHasOuterOnlyAggregate,
   blockHasVolatileOrSequenceCall,
+  blockReferencesOutside,
   collectOutsideReferences,
   columnSpelling,
   correlationKeyAlias,
@@ -52,6 +53,7 @@ import {
   blockHasRowWindow,
   childExpressions,
   clonePlanTree,
+  declaredTypesActive,
   expressionAliases,
   forEachBlockExpression,
   forEachNestedBlock,
@@ -60,6 +62,8 @@ import {
   isArrayAggregate,
   mapChildExpressions,
   markScopedAliases,
+  markSyntheticProbeBlock,
+  registerSharedCte,
   scopedAliasesOf,
 } from "./query.js";
 
@@ -672,6 +676,133 @@ export function outerColumns(
       );
     return { ref, value: castTo(value, TEXT), target: spelling.target };
   });
+}
+
+/** Whether `block` is an ungrouped aggregate whose probe rewrite reads its outer source twice. */
+const isUngroupedAggregate = (block: CompiledQuery): boolean =>
+  block.groupBy.length === 0 &&
+  (block.having.length > 0 || block.select.some(({ expression }) => hasAggregate(expression)));
+
+/** Whether `block.select` has a wildcard covering any alias in `aliases`. */
+function hasPrefixWildcard(block: CompiledQuery, aliases: ReadonlySet<string>): boolean {
+  return block.select.some(
+    ({ expression }) =>
+      expression.kind === "wildcard" &&
+      (expression.table === undefined || aliases.has(expression.table)),
+  );
+}
+
+/**
+ * Materializes `block`'s FROM prefix (`base` and `joins[0 .. index - 1]`) into a `SharedCte`
+ * when the upcoming LATERAL rewrite at `index` would otherwise duplicate an earlier LATERAL
+ * source, a volatile/sequence outer side, or a joined prefix under an ungrouped aggregate.
+ *
+ * Returns the updated index of the LATERAL join (`0` when materialized, `index` unchanged otherwise).
+ */
+export function shareLateralPrefix(
+  block: CompiledQuery,
+  index: number,
+  derived: CompiledQuery,
+  available: Set<string>,
+  rewritten: Map<JoinPlan, RewrittenLateral>,
+  nextAlias: () => string,
+): number {
+  if (!declaredTypesActive()) return index;
+  const found: StructuredOuterRef[] = [];
+  collectOutsideReferences(derived, new Set(), [], found);
+  const refs = [...new Map(found.map((ref) => [ref.key, ref])).values()];
+  const { prefix, repeats } = probePrefix(block, index, refs, rewritten);
+  const prefixJoins = block.joins.slice(0, index);
+  const volatilePrefix = blockHasVolatileOrSequenceCall({
+    ...block,
+    joins: prefixJoins,
+    predicates: [],
+    select: [],
+    groupBy: [],
+    having: [],
+    orderBy: [],
+  });
+  const shouldShare =
+    repeats || volatilePrefix || (prefix.joins.length > 0 && isUngroupedAggregate(derived));
+  if (!shouldShare) return index;
+
+  const prefixBase = block.base;
+  const prefixAliases = new Set([prefixBase.alias, ...prefixJoins.map(({ alias }) => alias)]);
+  if (hasPrefixWildcard(block, prefixAliases)) return index;
+  if (block.joins.slice(index).some((join) => join.using !== undefined || join.natural === true))
+    return index;
+
+  const shell: CompiledQuery = {
+    sql: "(lateral prefix)",
+    base: prefixBase,
+    joins: prefixJoins,
+    select: [],
+    predicates: [],
+    groupBy: [],
+    having: [],
+    orderBy: [],
+  };
+  if (blockReferencesOutside(shell)) return index;
+
+  const cteAlias = nextAlias();
+  const remainingJoins = block.joins.slice(index);
+  const scopedTargets: object[] = [...block.predicates, ...remainingJoins];
+  for (const join of remainingJoins) if (join.on !== undefined) scopedTargets.push(join.on);
+  for (const target of scopedTargets) {
+    const visible = scopedAliasesOf(target);
+    if (visible !== undefined) {
+      const updated = visible.filter((alias) => !prefixAliases.has(alias));
+      if (!updated.includes(cteAlias)) updated.push(cteAlias);
+      markScopedAliases(target, updated);
+    }
+  }
+
+  // Temporarily replace the prefix with a placeholder so `collectOutsideReferences` discovers
+  // every reference to `prefixAliases` in the rest of `block` while honoring nested shadowing.
+  block.base = { table: cteAlias, alias: cteAlias };
+  block.joins.splice(0, index);
+  const remainingRefs: StructuredOuterRef[] = [];
+  collectOutsideReferences(block, new Set(), [], remainingRefs);
+  const prefixRefs = [
+    ...new Map(
+      remainingRefs
+        .filter((ref) => prefixAliases.has(ref.reference.split(".")[0] ?? ""))
+        .map((ref) => [ref.key, ref]),
+    ).values(),
+  ];
+
+  const select: SelectItem[] =
+    prefixRefs.length === 0
+      ? [{ expression: { kind: "literal", value: 1 }, alias: "__lp_0" }]
+      : prefixRefs.map((ref, pos) => ({
+          expression: clonePlanTree(columnOf(ref)),
+          alias: `__lp_${String(pos)}`,
+        }));
+  const cteBody: CompiledQuery = markSyntheticProbeBlock(
+    {
+      sql: "(lateral prefix)",
+      base: prefixBase,
+      joins: prefixJoins,
+      select,
+      predicates: [],
+      groupBy: [],
+      having: [],
+      orderBy: [],
+    },
+    "lateral-prefix",
+  );
+  const cte = registerSharedCte("lateral", cteBody);
+  block.base = { table: cte.name, alias: cteAlias, cte };
+  if (prefixRefs.length > 0) {
+    replacePlanReferences(
+      block,
+      new Map(prefixRefs.map((ref, pos) => [ref.key, column(cteAlias, `__lp_${String(pos)}`)])),
+    );
+  }
+  available.clear();
+  available.add(cteAlias);
+  rewritten.clear();
+  return 0;
 }
 
 /**
