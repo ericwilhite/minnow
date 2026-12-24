@@ -17886,3 +17886,17 @@ export const DDL_TEXT_REACH = [
   "enum labels",
   "trigger body",
 ] as const;
+
+/** Cursors sent again after a reconnect (`cursor-reconnect`). */
+export const CURSOR_RECONNECT_REACH = [
+  "a cursor sent again",
+  "several cursors sent again at once",
+  "a statement beside a cursor sent again",
+  "a transaction beside a cursor sent again",
+  "a cursor lost with frames handed out",
+  "a write sent again",
+  "a query sent again",
+  "a cursor behind a write sent again",
+  "closed before its end",
+  "reconnected twice",
+] as const;

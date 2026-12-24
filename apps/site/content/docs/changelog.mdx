@@ -420,6 +420,11 @@ for the semver and stored-format compatibility policy.
   `checkIntegrity()` ran, the database kept the index entries of every row written after it began in
   memory, about 400 bytes for a row with three indexes. In the end, writes waited until the read was
   over. This memory is now freed as usual.
+- **Reads and writes after the owner tab changes (`@minnowdb/core`).** When the connection to the owner
+  was replaced while a cursor was opening, the cursor went on but blocked its session: every other
+  statement failed with "This session's cursor is still open" until the cursor ended. And a write that
+  the old connection's end had stopped, with nothing stored, could fail with
+  `MINNOW_QUERY_CANCELLED` or `MINNOW_SESSION_LOST`. Both now go on, and the write runs again, once.
 - **Fast `checkIntegrity()` under a small memory cap (`@minnowdb/core`).** The check no longer reads the
   same pages again and again when an index does not fit in memory. It finds the same problems as before.
   To check a large index it may write temporary data, but not when the store is nearly full. When other
