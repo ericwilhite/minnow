@@ -170,67 +170,66 @@ for the semver and stored-format compatibility policy.
 
 ### Changed
 
-- **Linear-growth shared prefixes for chained `LATERAL` queries (`@minnowdb/core`).**
+- **Linear-growth plans for chained `LATERAL` queries (`@minnowdb/core`).**
   Chained `LATERAL` subqueries in plain `SELECT` blocks that read an earlier `LATERAL` source now
-  materialize their non-volatile, non-recursive prefix once into a shared CTE (spilling when large)
-  with safe prefix-only `WHERE` predicates pushed inside and unused derived columns pruned, while
-  single `LATERAL` queries keep their direct unshared plan. Shared CTE scans also propagate JSON
-  document provenance and column-width bounds for admission sizing. Plan size and concurrent fixed
-  memory stay linear instead of doubling or tripling per step: chains of 10 (`range limit`,
-  `eq limit`, `eq agg`, `range agg`) now execute within a 64 MiB memory cap where chains of 4–5
-  previously hit `53200`. Exhaustive join ordering also handles `Infinity` cardinality estimates
-  without looping.
+  compute their shared non-volatile, non-recursive prefix once (spilling to temporary storage when
+  large), pushing safe `WHERE` filters into that prefix and dropping unused derived columns, while
+  single `LATERAL` queries keep their direct unshared plan. Plan size and concurrent fixed memory
+  now grow linearly instead of doubling or tripling per step: chains of 10 (`ORDER BY ... LIMIT`,
+  equality, and range aggregates) run inside a 64 MiB memory cap where chains of 4–5 previously hit
+  `53200`.
 - **Cooperative yielding on wide JSON and linear-time array `@>` (`@minnowdb/core`).**
-  `RowExpressionHost` now suspends and yields cooperatively on slice expiry inside `FilterOperator`
-  and `ProjectOperator` (fixing long synchronous stretches on 61 KB `text::json`, `json ->>`, and
-  `@>`), `jsonb_contains` adds an identical-span fast path and `O(n + m)` hash-indexed scalar
-  array containment preserving PostgreSQL's duplicate, numeric-equality, nesting, and top-level
-  scalar rules, and honors cancellation across yields.
-- **Bound zero-match overhead in `OrderedPage` walks (`@minnowdb/core`).** Filtered page walks now
-  start with a small 8-row probe and cap wasted budget while zero rows match before falling back
-  to a full scan, cutting zero-match overhead on JSON pages, JSON `min`/`max`, and windowed pages.
-- **Fast top-K window ranking for any bound `k` (`@minnowdb/core`).** `WindowOperator` now uses
-  `GroupedRows` with batch-coalesced ranking emission and per-partition slicing whenever
-  `k > TOP_K_FAST_MAX` (16), and `GroupTopKOperator` emits contiguous runs in batches instead of
-  one row per generator call, removing the slowdown on `rn = k` and `rn <= k` for large `k`.
-- **Synchronous batch kernel for bounded `NUMERIC(p, s)::text` casts (`@minnowdb/core`).**
-  Declared `NUMERIC(p, s)` casts with `0 <= s <= p <= 38` (at most 41 ASCII bytes) now run in the
-  synchronous precharged `ScalarText` batch kernel instead of routing through the resumable
-  row-by-row JSON/text frame.
-- **Use `OrderedPage` index walks for windowed `ORDER BY ... LIMIT` queries (`@minnowdb/core`).**
-  When a top-N sort directly follows a window whose order matches the sort and whose functions
-  never look past the current peer group (or when cutting only complete `PARTITION BY` partitions),
-  `orderedPages` now reads just the page (plus peers on the walked key prefix) from the matching
-  index instead of scanning and sorting the entire table.
-- **Switch inner index scans to page-key lookups under `ORDER BY ... LIMIT` (`@minnowdb/core`).**
-  `pageFirst` now re-evaluates `accessPath` when pushing a page's distinct keys into an inner
-  `indexRange` or non-unique `keyLookup`, replacing low-cardinality index scans (such as
-  `status = 'paid'`) with bounded `keyLookup` probes on the correlation key or a composite index,
-  and retains a bounded `fallbackRange` probe of the original index when skewed page keys exceed
-  the adaptive row cap.
-- **Share repeated subplans with three or more uses even on small tables (`@minnowdb/core`).**
+  Wide `text::json`, `json ->>`, and JSONB `@>` expressions (including large arrays and nested
+  arrays of objects, whether dynamic or constant on the right-hand side) now yield cooperatively to
+  the event loop in short slices and honor mid-flight cancellation. JSONB `@>` also adds an
+  identical-value fast path and linear-time scalar array matching while preserving PostgreSQL's
+  duplicate, numeric-equality, nesting, and top-level scalar rules.
+- **Lower overhead when an index page walk finds few or no matches (`@minnowdb/core`).**
+  Filtered `ORDER BY ... LIMIT` and `min()`/`max()` index walks now start with a small probe, cap
+  wasted work while zero rows match, and wait for enough sampled rows before extrapolating a
+  fallback so matching index pages are not abandoned prematurely.
+- **Adaptive bounded ranking for `ROW_NUMBER()`, `RANK()`, and `DENSE_RANK()` (`@minnowdb/core`).**
+  Top-N per group queries with `<= k` or `= k` (including bound parameters) now keep only the top
+  `k` rows per partition while `k` and the partition count are small, switch early to per-partition
+  in-memory sorting when `groups * k` is large, trim spilled runs to the top `k`, and emit contiguous
+  runs in batches so no value of `k` is slower than a full sort even under tight memory caps.
+- **Faster `NUMERIC(p, s)::text` casts (`@minnowdb/core`).**
+  Declared `NUMERIC(p, s)` casts with `0 <= s <= p <= 38` now run in the direct batch text-cast
+  path instead of routing row by row through the general formatter, including values past `2^53`
+  and scales above 15.
+- **Index-ordered paging for windowed `ORDER BY ... LIMIT` queries (`@minnowdb/core`).**
+  When `ORDER BY ... LIMIT` directly follows a window whose order matches the sort and whose
+  functions never look past the current peer group (or when cutting only complete `PARTITION BY`
+  partitions), Minnow reads only the needed page from the matching index instead of scanning and
+  sorting the whole table.
+- **Page-key index lookups for correlated subqueries under `ORDER BY ... LIMIT` (`@minnowdb/core`).**
+  When a paged outer query evaluates a correlated subquery whose inner filter uses a low-cardinality
+  index without column statistics (such as `status = 'paid'`), Minnow now looks up only the page's
+  distinct keys on the correlation index (or a composite index), and falls back to a bounded range
+  scan of the original index when skewed page keys match too many rows.
+- **Share repeated subqueries used three or more times (`@minnowdb/core`).**
   Repeated aggregates, `DISTINCT`s, and windows referenced three or more times now share one
-  `SharedRows` subplan regardless of estimated row count, avoiding redundant evaluations in
-  multi-use CTEs and multi-LATERAL range queries.
-- **Faster JSONB containment (`@>`) (`@minnowdb/core`).** `jsonb_contains` now precompiles constant
-  right-hand patterns once per batch, walks outer documents without per-row allocations, and exits
-  early once canonical key order passes the target key.
+  computed result even on small tables, avoiding redundant work in multi-use CTEs and multi-`LATERAL`
+  queries.
+- **Faster JSONB containment (`@>`) (`@minnowdb/core`).** Constant right-hand patterns are now
+  precompiled once per batch, outer documents are walked without per-row allocations, and key scans
+  stop early once canonical key order passes the target key.
 - **Index-ordered paging with JSON filters (`@minnowdb/core`).** `WHERE j->>'k' = …` and
   `WHERE j @> …` queries with `ORDER BY … LIMIT` now walk the ordering index and test only the
   needed prefix of rows instead of scanning the whole table.
 - **Faster filtered ordered-page queries (`@minnowdb/core`).** `WHERE prefix = … ORDER BY … LIMIT`
   and `SELECT min(x), max(x) WHERE prefix = …` queries no longer pre-scan up to 2,048 index entries
-  during sizing when `OrderedPage` already probes the same index (still falling back to segment
-  probing under tight memory caps).
+  during admission sizing when the page walk already probes the same index (still retrying under
+  tight memory caps).
 - **Index-end reads for `SELECT min(x), max(x)` together (`@minnowdb/core`).** Queries asking for
   both `min(x)` and `max(x)` on the same indexed column now probe both ends of the index instead of
-  scanning the table, turning `O(N)` scans into `O(1)` index probes.
+  scanning the table.
 - **Faster `TEXT` to `REAL` casts (`@minnowdb/core`).** Plain decimal text with at most 15 digits
   and 12 fractional digits now parses directly from UTF-8 bytes without allocating strings, matching
-  `strtof` with no double rounding.
+  PostgreSQL's single-precision rounding.
 - **Faster reads on medium-sized JSON documents (`@minnowdb/core`).** `->` and `->>` now read
-  documents up to 64 KiB (up from 4 KiB) in one pass, while checking slice deadlines against input
-  bytes read as well as output bytes so wide documents with short fields stay cooperative.
+  documents up to 64 KiB (up from 4 KiB) in one pass, checking slice deadlines against input bytes
+  read on wide documents while keeping small documents free of per-row overhead.
 - **Faster `UPDATE … FROM` and `DELETE … USING` with `OR` join conditions (`@minnowdb/core`).**
   Statements joining the target table on an `OR` of equalities (such as
   `WHERE t.a = s.a OR t.b = s.b`) now look up matching rows by arm in build order instead of

@@ -400,7 +400,7 @@ FROM orders
 WINDOW w AS (PARTITION BY customer_id ORDER BY placed_at)
 ```
 
-Top-N per group (`ROW_NUMBER()`, `RANK()`, or `DENSE_RANK() <= k`) uses a dedicated bounded fast path:
+Top-N per group (`ROW_NUMBER()`, `RANK()`, or `DENSE_RANK()` filtered by `<= k` or `= k`) keeps only the top `k` rows per partition when `k` and the group count are small, and switches to per-partition sorting when many groups or a large `k` would keep most rows anyway:
 
 ```sql
 SELECT category, name, revenue
