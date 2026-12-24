@@ -349,6 +349,10 @@ for the semver and stored-format compatibility policy.
   opened again after one transaction emptied a table with `TRUNCATE`, indexed it, and indexed another
   table. It reported "A root's table must carry every index its catalog has". It now opens and keeps
   working, also when `TRUNCATE` ran after the index was created.
+- **Large transactions after `TRUNCATE` (`@minnowdb/core`).** A transaction larger than the memory cap
+  could fail with `53200`, on every try, when it wrote to a table that was emptied with `TRUNCATE`
+  after an index was created on it, while the last changes to another table's new index were not
+  saved yet. It now commits.
 - **Several large indexes on one table (`@minnowdb/core`).** When one transaction created two or more
   indexes too large for memory and the app stopped twice before they were saved, one of them could
   come back empty, so queries that used it missed rows. All of them now come back complete.

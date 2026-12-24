@@ -10376,6 +10376,26 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   /**
+   * The committed root of `state` a stage's rows are added to. One with no rows may lack an index
+   * its checkpoint covers: a TRUNCATE after the index covers it, and another table's index build
+   * held the last root below both. Each index is empty there, so the root gets an empty one for
+   * every index of every catalog its cut may select, a dropped one's too while the cut can be
+   * below the DROP (assembly leaves out what the cut and the current catalog both lack).
+   */
+  #stagingBase(state: TableState, def: TableDef): TableRoot {
+    let root =
+      state.root ??
+      emptyTableRoot(def, state.nextRowId, state.flushedThroughLsn, state.truncatedLsn ?? 0);
+    if (!hasNoRows(root)) return root;
+    root = withEmptyIndexes(root, def);
+    for (const catalog of [this.#baseCatalog, ...this.#catalogHistory.map((at) => at.catalog)]) {
+      const then = catalog.table(state.tableId);
+      if (then !== undefined) root = withEmptyIndexes(root, then);
+    }
+    return root;
+  }
+
+  /**
    * One root with `tx`'s staging brought up to date in each table it touches: `adds` written as
    * staged groups and runs; memtables a rollback emptied or removed dropped (their extents
    * retired); with `final`, truncated memtables' tails marked deleted. The caller holds the lock.
@@ -10503,9 +10523,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             })),
           };
         }
-        const base =
-          state.root ??
-          emptyTableRoot(def, state.nextRowId, state.flushedThroughLsn, state.truncatedLsn ?? 0);
+        const base = this.#stagingBase(state, def);
         let end = 0;
         for (const memtable of memtables) end = Math.max(end, memtable.rowIdEnd);
         const others = base.staged.filter((staged) => staged.transaction !== id);
@@ -14540,6 +14558,16 @@ function hasNoRows(root: TableRoot): boolean {
   return root.groupCount === 0;
 }
 
+/** `root` and an index root with no runs for each index of `def` it lacks. */
+function withEmptyIndexes(root: TableRoot, def: TableDef): TableRoot {
+  const keyIndex = root.keyIndex ?? indexRoot(def, def.primaryKey, new Map());
+  const has = new Set([keyIndex, ...root.secondaryIndexes].map((index) => index?.indexId));
+  const missing = def.indexes.filter(({ id }) => id !== def.primaryKey && !has.has(id));
+  if (keyIndex === root.keyIndex && missing.length === 0) return root;
+  const added = missing.map((index) => need(indexRoot(def, index.id, new Map())));
+  return { ...root, keyIndex, secondaryIndexes: [...root.secondaryIndexes, ...added] };
+}
+
 /**
  * `root` with exactly the index roots `def` (the publishing root's catalog) has: dropped ones
  * leave. With `addBuilt`, an index the root lacks is added with no runs; only for a table quiet
@@ -14547,17 +14575,12 @@ function hasNoRows(root: TableRoot): boolean {
  */
 function withCatalogIndexes(root: TableRoot, def: TableDef, addBuilt = false): TableRoot {
   const ids = new Set(def.indexes.map((index) => index.id));
-  let keyIndex = root.keyIndex !== null && !ids.has(root.keyIndex.indexId) ? null : root.keyIndex;
-  const secondaryIndexes = root.secondaryIndexes.filter((index) => ids.has(index.indexId));
-  if (addBuilt) {
-    keyIndex ??= indexRoot(def, def.primaryKey, new Map());
-    for (const index of def.indexes)
-      if (
-        index.id !== def.primaryKey &&
-        !secondaryIndexes.some((candidate) => candidate.indexId === index.id)
-      )
-        secondaryIndexes.push(need(indexRoot(def, index.id, new Map())));
-  }
+  const kept = {
+    ...root,
+    keyIndex: root.keyIndex !== null && !ids.has(root.keyIndex.indexId) ? null : root.keyIndex,
+    secondaryIndexes: root.secondaryIndexes.filter((index) => ids.has(index.indexId)),
+  };
+  const { keyIndex, secondaryIndexes } = addBuilt ? withEmptyIndexes(kept, def) : kept;
   // Unchanged only if every index root is the same one (review B3-p2b-4 D2: a drop and a create
   // of the same count is a change).
   if (

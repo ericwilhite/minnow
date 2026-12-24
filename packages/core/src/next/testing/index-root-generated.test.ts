@@ -12,15 +12,16 @@
  * Generated: how a table came to have no root or an empty one (made earlier or in the same
  * transaction, truncated before, with or after the index, all rows deleted, dropped and made
  * again under its name), the DDL that logs an index (CREATE INDEX, and the ALTER TABLE that
- * rebuilds a foreign key's support), indexes dropped again, whether a build is written as sorted
- * pieces, strict and relaxed durability, and what follows the commit.
+ * rebuilds a foreign key's support), indexes dropped again, rows enough for a transaction to
+ * stage them before it commits, whether a build is written as sorted pieces, strict and relaxed
+ * durability, and what follows the commit.
  *
  * Limits: one writer and no older reader. Each kind of emptying is cut at ten steps spread
  * over its history from the index's log on, a random history at four
  * (`MINNOW_INDEX_ROOT_STEPS=all` cuts at every sync and one write in nine between). The memory cap is the
  * harness's own; the unmocked 32 MB case is index-root-cap.test.ts's.
  */
-import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
 import { createReach, INDEX_ROOT_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
@@ -73,12 +74,25 @@ const content = (model: Model) =>
     .sort((x, y) => (x.name < y.name ? -1 : 1));
 
 async function open(disk: SimDisk, durability: Durability) {
-  const harness = new Harness(durability, "sim", MEMTABLE_ROWS, disk);
+  // Only its transaction writes while a stage publishes, so the root it selects always takes it
+  // (write/engine.ts `#publishStaging`): one declined keeps every row in memory until the cap.
+  let staging = false;
+  const harness = new Harness(durability, "sim", MEMTABLE_ROWS, disk, {
+    rootSelectionBoundary: (at, kind) => {
+      if (kind !== "stage") return Promise.resolve();
+      if (at === "before" && staging) declined += 1;
+      staging = at === "before";
+      return Promise.resolve();
+    },
+  });
   const owner = await publicOwner({ core: new StorageCore(undefined, undefined, harness) });
   const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
   return { harness, path: owner.core.harness.path, db, close: () => owner.close() };
 }
 type Store = Awaited<ReturnType<typeof open>>;
+
+/** Stages declined at their root since the test began (counted at the next one's start). */
+let declined = 0;
 
 /** The user tables of an opened store, as a model, or why it is not one. */
 async function stored(store: Store): Promise<ReturnType<typeof content>> {
@@ -186,6 +200,9 @@ interface Unit {
 const reach = createReach("index roots", INDEX_ROOT_REACH);
 afterAll(() => {
   reach.assertReached();
+});
+beforeEach(() => {
+  declined = 0;
 });
 afterEach(() => {
   vi.restoreAllMocks();
@@ -348,6 +365,12 @@ async function history(
       const next = clone(model);
       const { publications } = store.path;
       const { stages } = store.path.maintenance;
+      // Tables whose durable root is empty and lacks an index the table has.
+      const lacking = store.path.state().root.tables.filter((root) => {
+        const has = new Set([root.keyIndex, ...root.secondaryIndexes].map((x) => x?.indexId));
+        const def = store.path.catalog.table(root.tableId);
+        return root.groupCount === 0 && def?.indexes.some((index) => !has.has(index.id)) === true;
+      });
       const named = new Set(store.path.state().root.tables.map((table) => table.tableId));
       const unnamed = unit.steps.some(
         ({ op, table }) =>
@@ -368,8 +391,19 @@ async function history(
       });
       settle();
       const staged = store.path.maintenance.stages - stages;
+      expect(declined, `${label}: stages declined by unit ${String(at)}`).toBe(0);
       if (unit.stages === true)
         expect(staged, `${label}: rows staged by unit ${String(at)}`).toBeGreaterThan(0);
+      if (
+        staged > 0 &&
+        lacking.some((root) =>
+          unit.steps.some(
+            ({ op, table }) =>
+              op === "insert" && store.path.catalog.tableByName(table)?.id === root.tableId,
+          ),
+        )
+      )
+        reach.reach("rows staged for an empty table whose root lacks its index");
       const held = store.path.pendingIndexBuilds > 0;
       const other = unit.after === "other flush" || unit.after === "other root";
       if (other) {
@@ -633,6 +667,67 @@ for (const [name, steps] of Object.entries(TEMPORARY))
     expect(taken).toBeGreaterThan(5);
   });
 
+/** `a` is empty, and the root has not the indexes the catalog of its stage's root has. */
+const STAGED: Record<string, readonly Unit[]> = {
+  "truncated after its index": [
+    { steps: [rows("a", 20)], after: "compact" },
+    HOLD,
+    { steps: [index("a"), index("b")], after: "none" },
+    { steps: [on("truncate", "a")], after: "other root" },
+    { steps: [on("drop", "b")], after: "none" },
+  ],
+  // Its older index keeps runs of entries and tombstones for rows no group has any more.
+  "all rows deleted": [
+    { steps: [index("a", "w"), rows("a", 20)], after: "compact" },
+    { steps: [on("delete", "a")], after: "compact" },
+    HOLD,
+    { steps: [index("a"), index("b")], after: "other root" },
+    { steps: [on("drop", "b")], after: "none" },
+  ],
+  // The root the stage makes claims an LSN below the index: its catalog lacks it too.
+  "indexed after the build that holds the root": [
+    { steps: [rows("a", 20), on("truncate", "a")], after: "compact" },
+    HOLD,
+    { steps: [index("b")], after: "other root" },
+    { steps: [index("a")], after: "none" },
+  ],
+  // `c`'s build holds the root between `a`'s index and its DROP: that root still has the index.
+  "its index dropped above the root": [
+    { steps: [rows("a", 20)], after: "compact" },
+    HOLD,
+    { steps: [index("a"), index("b")], after: "none" },
+    { steps: [on("truncate", "a")], after: "other root" },
+    { steps: [rows("c", 3)], after: "none" },
+    { steps: [index("c")], after: "none" },
+    { steps: [on("unindex", "a")], after: "none" },
+    { steps: [on("drop", "b")], after: "none" },
+  ],
+  "in no root, its index dropped above the root": [
+    { steps: [on("drop", "a")], after: "compact" },
+    HOLD,
+    { steps: [{ op: "create", table: "a", keyed: false }], after: "none" },
+    { steps: [index("a")], after: "none" },
+    { steps: [rows("a", 3), on("truncate", "a")], after: "none" },
+    { steps: [index("b")], after: "none" },
+    { steps: [on("unindex", "a")], after: "none" },
+  ],
+};
+for (const [name, units] of Object.entries(STAGED))
+  for (const durability of ["strict", "relaxed"] as const)
+    it(`stages rows of a table ${name} (${durability}): power lost beside it`, async () => {
+      reach.beginHistory();
+      const large: Unit = { steps: many("a"), after: "none", stages: true };
+      const last: Unit = { steps: [rows("a", 2)], after: "other flush" };
+      const taken = await history([...units, large, last], {
+        durability,
+        pieces: false,
+        sample: (step, unit, sync) => unit >= units.length && (sync || step % 7 === 0),
+        most: 20,
+        label: name,
+      });
+      expect(taken).toBeGreaterThan(10);
+    });
+
 for (const seed of seedsFor("next-index-root", [0x1007, 0x1008, 0x1009, 0x100a]))
   it(`keeps every index through random DDL and power loss (seed ${String(seed)})`, async () => {
     const random = mulberry32(seed);
@@ -650,7 +745,8 @@ for (const seed of seedsFor("next-index-root", [0x1007, 0x1008, 0x1009, 0x100a])
         for (let s = 0; s < count; s++) {
           const table = pick(NAMES);
           const at = random();
-          if (at < 0.22) steps.push(rows(table, some()));
+          if (at < 0.06) steps.push(...many(table));
+          else if (at < 0.22) steps.push(rows(table, some()));
           else if (at < 0.38) steps.push(on("truncate", table));
           else if (at < 0.46) steps.push(on("delete", table));
           else if (at < 0.54) steps.push(on("drop", table));
