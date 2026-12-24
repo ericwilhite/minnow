@@ -9,6 +9,36 @@ import { StorageCore } from "./storage-core.js";
 const literal = (v: string | null) =>
   v === null ? "NULL::text" : `'${v.replaceAll("'", "''")}'::text`;
 afterEach(() => vi.unstubAllEnvs());
+
+/** The rows with the elements of each array in one order. */
+const sortedArrays = (rows: unknown): unknown =>
+  (rows as Array<Record<string, unknown>>).map((row) => ({
+    ...row,
+    a: Array.isArray(row.a) ? row.a.map((item) => JSON.stringify(item)).sort() : row.a,
+  }));
+
+/**
+ * Each group's `string_agg(v,d)` is its values joined in some order: every character of the
+ * values, and of the delimiters of all of them but the one that came first.
+ */
+function expectJoined(
+  answer: ReadonlyArray<Record<string, unknown>>,
+  rows: ReadonlyArray<{ readonly v: string | null; readonly d: string | null; readonly k: number }>,
+): void {
+  const characters = (text: string): string => Array.from(text).sort().join("");
+  expect(answer.map(({ k }) => k)).toEqual([...new Set(rows.map(({ k }) => k))].sort());
+  for (const { k, a } of answer) {
+    const joined = rows.filter((row) => row.k === k && row.v !== null);
+    const possible = joined.map((first) =>
+      characters(joined.map(({ v, d }) => (v ?? "") + (d ?? "")).join("")).replace(
+        first.d ?? "",
+        "",
+      ),
+    );
+    if (joined.length === 0) expect(a).toBeNull();
+    else expect(possible).toContain(characters(String(a)));
+  }
+}
 for (const seed of seedsFor("sequence-sql", [47049, 47050]))
   it(`matches typed sequence aggregates and concatenation seed${String(seed)}`, async () => {
     // PGlite's timestamp-without-zone driver uses the process time zone; D1 is UTC.
@@ -94,7 +124,21 @@ for (const seed of seedsFor("sequence-sql", [47049, 47050]))
                   : typeof v === "object" && v !== null
                     ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, normalize(x)]))
                     : v;
-            expect(normalize(oracleRows(result))).toEqual(normalize(expected));
+            // Without ORDER BY the values come in any order (PostgreSQL documentation, 4.2.7), and
+            // PostgreSQL's sort for GROUP BY changes it.
+            const anyOrder = grouped && !ordered && !distinct;
+            const actual = oracleRows(result);
+            if (anyOrder && kind === "string") {
+              for (const answer of [actual, expected as typeof actual])
+                expectJoined(
+                  answer,
+                  rows.filter((_, i) => !filter || i % 2 === 0),
+                );
+              reach.reach("string in any order");
+            } else if (anyOrder) {
+              expect(sortedArrays(normalize(actual))).toEqual(sortedArrays(normalize(expected)));
+              reach.reach("array in any order");
+            } else expect(normalize(actual)).toEqual(normalize(expected));
             reach.reach(kind === "string" ? "string" : "typed array");
             if (kind === "numeric fixed") reach.reach("element modifiers");
             if (rows.some((r) => r.v === null)) reach.reach("NULL element");
@@ -115,6 +159,34 @@ for (const seed of seedsFor("sequence-sql", [47049, 47050]))
           examples: [
             [[], "string", false, false, false, false],
             [[], "text", false, false, false, false],
+            [
+              [
+                { v: "a", d: "-", k: 1 },
+                { v: "汉", d: "汉", k: 0 },
+                { v: "b", d: null, k: 1 },
+                { v: "a,b", d: "", k: 0 },
+                { v: "Ä", d: "-", k: 1 },
+              ],
+              "string",
+              false,
+              false,
+              true,
+              false,
+            ],
+            [
+              [
+                { v: "a", d: "-", k: 1 },
+                { v: "汉", d: "汉", k: 0 },
+                { v: "b", d: null, k: 1 },
+                { v: "a,b", d: "", k: 0 },
+                { v: "Ä", d: "-", k: 1 },
+              ],
+              "text",
+              false,
+              false,
+              true,
+              false,
+            ],
             [
               [
                 { v: null, d: "-", k: 0 },

@@ -7931,6 +7931,8 @@ export const ORDERED_WIDE_REACH = [
 ] as const;
 
 export const SEQUENCE_SQL_REACH = [
+  "array in any order",
+  "string in any order",
   "element modifiers",
   "string",
   "typed array",
