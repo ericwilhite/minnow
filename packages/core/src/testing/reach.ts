@@ -12840,7 +12840,7 @@ export const WAIT_CYCLES_REACH = [
   "refused with 53200",
 ] as const;
 
-/** Each write statement form alone at 22 to 64 MB (next/testing/write-form-pressure.test.ts). */
+/** Each write statement form alone at 22 to 64 MB (next/testing/write-form-pressure.test.fixture.ts). */
 export const WRITE_FORM_PRESSURE_REACH = [
   "finished: update",
   "finished: update from group by",

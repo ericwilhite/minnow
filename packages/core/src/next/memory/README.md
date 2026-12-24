@@ -963,7 +963,7 @@ the statement's own memory:
 `testing/sequence-memory-pglite.test.ts` compares whole statements with PostgreSQL.
 `memory/caller-wait.test.ts` and `memory/quiet-watch.test.ts` hold the governor laws;
 `testing/cursor-caller-wait-memory.test.ts` the production repros;
-`testing/write-form-pressure.test.ts` runs every write form at small caps, alone and beside other
+`testing/write-form-pressure-*.test.ts` run every write form at small caps, alone and beside other
 connections.
 
 Whether a refusal fits once the outside bytes leave is read from the safety order's own state
