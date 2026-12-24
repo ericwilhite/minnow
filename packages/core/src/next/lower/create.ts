@@ -35,11 +35,11 @@ import {
 } from "../../engine/optimizer.js";
 import {
   attachConstEval,
-  createAstConstEvaluator,
   getConstEval,
   withScalarConstEvaluator,
   type ScalarConstEvaluator,
-} from "./const-eval.js";
+} from "./active-const-eval.js";
+import { createAstConstEvaluator } from "./const-eval.js";
 import { ParameterTypes } from "./coerce.js";
 import { markEitherJoins } from "./either-joins.js";
 import { orderedPages } from "./ordered-page.js";

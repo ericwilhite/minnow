@@ -5,6 +5,7 @@
  */
 import type { ExecutorCosts } from "../ir/costs.js";
 import { createLowerer } from "../lower/create.js";
+import { evalConstScalar } from "../owner/const-eval.js";
 import type {
   LoweredModify,
   LoweredStatement,
@@ -61,7 +62,7 @@ export class LoweredDatabase {
   readonly catalog = new MemoryCatalog();
   readonly tables = new Map<number, Row[]>();
   readonly sequences = new Map<number, bigint>();
-  readonly lowerer = createLowerer();
+  readonly lowerer = createLowerer({ evalConst: evalConstScalar });
 
   context(): LoweringContext {
     return { catalog: this.catalog.view, statistics: { table: () => null }, costs: TEST_COSTS };

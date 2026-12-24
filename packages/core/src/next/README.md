@@ -4216,7 +4216,11 @@ not require a home cache directory.
   PostgreSQL's `transformAExprIn` does. A list that holds a column is compared in one common type
   (main's rule): PostgreSQL compares such an item on its own, a known divergence
   (testing/divergences.ts `in-list-over-columns`; the follow-up classifies references from
-  next/'s own scope analysis). NULLIF coerces both arguments to their common type before
+  next/'s own scope analysis), except under an untyped NULL, which each item is compared with on
+  its own. A quoted constant is converted while the statement is lowered, by the executor's own
+  kernel (`inputCast`, lower/coerce.ts), so a malformed one fails with its type's class 22 error
+  even where no row reaches it; a DEFAULT's length or range is checked only when it is used.
+  NULLIF coerces both arguments to their common type before
   either settles, so an untyped `$n` takes it. Common types (`matchTypes`) treat an untyped `$n` lowered
   before its type was deduced as unknown, enums as category E and json beside jsonb as
   unconvertible (42846); an untyped `$n` coerced to another type than the one deduced since is

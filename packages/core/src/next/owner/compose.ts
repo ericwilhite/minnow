@@ -1,6 +1,6 @@
 import { LiveRuntime } from "../live/runtime.js";
 import { MemoryAdmissionError } from "../memory-values.js";
-import { attachConstEval } from "../lower/const-eval.js";
+import { attachConstEval } from "../lower/active-const-eval.js";
 import { evalConstScalar } from "./const-eval.js";
 import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
 import { statementRuleReach } from "../exec/statement-reach.js";

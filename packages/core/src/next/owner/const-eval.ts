@@ -6,8 +6,9 @@
 import { ExecutionError } from "../exec/errors.js";
 import { compileExpr, type ParameterSlots } from "../exec/kernels/compile.js";
 import { ExpressionMemoryError, OutputArena, validAt } from "../exec/kernels/vectors.js";
+import { RowExpressionHost } from "../exec/row-expr-host.js";
 import type { ScalarExpr } from "../ir/ir.js";
-import type { ScalarConstResult } from "../lower/const-eval.js";
+import type { ScalarConstResult } from "../lower/active-const-eval.js";
 import type { PhysicalType } from "../types.js";
 import { decodeUtf8, type ByteCharge } from "../vector/varlen.js";
 import {
@@ -249,6 +250,16 @@ function encodeValueKey(
   }
 }
 
+/** A constant's jsonb input, `'{"a": 1}'::jsonb`. */
+function isJsonbInput(expr: ScalarExpr): boolean {
+  return (
+    expr.op === "cast" &&
+    expr.type.kind === "json" &&
+    expr.type.binary &&
+    expr.input.op === "literal"
+  );
+}
+
 export function evalConstScalar(expr: ScalarExpr): ScalarConstResult {
   const cacheKey = scalarExprCacheKey(expr);
   if (cacheKey !== null) {
@@ -282,6 +293,8 @@ export function evalConstScalar(expr: ScalarExpr): ScalarConstResult {
   };
   const arena = new OutputArena(charge, 1);
   try {
+    // The JSON kernels run on a host; outside a suspendable epoch it runs them to the end.
+    if (isJsonbInput(expr)) new RowExpressionHost(arena);
     const compiled = compileExpr(expr, { arena, params: EMPTY_PARAMS, input: [] });
     const vec = compiled.evaluate(ONE_ROW_BATCH, null);
     if (isNullAt0(vec)) {
@@ -296,7 +309,12 @@ export function evalConstScalar(expr: ScalarExpr): ScalarConstResult {
     });
   } catch (error) {
     if (error instanceof ExpressionMemoryError) return { ok: false, mayError: false };
-    if (error instanceof ExecutionError) return storeCache({ ok: false, mayError: true });
+    if (error instanceof ExecutionError)
+      return storeCache({
+        ok: false,
+        mayError: true,
+        error: { message: error.message, sqlState: error.sqlState },
+      });
     return { ok: false, mayError: false };
   } finally {
     arena.close();

@@ -20,6 +20,7 @@ import { StatementRules } from "../exec/statement-rules.js";
 import { compileTableRules } from "../exec/rules.js";
 import type { LoweringContext } from "../lower/lowerer.js";
 import { createLowerer } from "../lower/create.js";
+import { evalConstScalar } from "../owner/const-eval.js";
 import { directChunkReads } from "../exec/scan.js";
 import type { Governor } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
@@ -30,7 +31,7 @@ import type { NextCore, NextStatementResult } from "./differential-adapter.js";
 export class StorageCore implements NextCore {
   lastProfile: ExecutionProfile | null = null;
   readonly harness: Harness;
-  readonly lowerer = createLowerer();
+  readonly lowerer = createLowerer({ evalConst: evalConstScalar });
   readonly executor: ReturnType<typeof createExecutor>;
   readonly spill = new MemorySpillService();
   /** What lowering knows of the tables: nothing before `useStoredStatistics`. */

@@ -15,7 +15,8 @@ import {
   compileWithDeclaredTypes,
 } from "../../engine/query.js";
 import type { Expression } from "../../plan/model.js";
-import { coerce, ParameterTypes, type Typed } from "./coerce.js";
+import { withScalarConstEvaluator } from "./active-const-eval.js";
+import { coerce, ParameterTypes, withoutModifier, type Typed } from "./coerce.js";
 import { PlanningError } from "./errors.js";
 import { asBool, lowerExpression, type ExpressionState, type Scope } from "./expressions.js";
 import { integerLiteral, nullLiteral } from "./literals.js";
@@ -101,10 +102,16 @@ export function ruleReferences(
   return childExpressions(expression).flatMap(ruleReferences);
 }
 
-/** The default of `def` (assignment-cast to its type), or NULL. Reads no column. */
+/**
+ * The default of `def` (assignment-cast to its type), or NULL. Reads no column. A `stored` default
+ * is a definition no statement uses yet: PostgreSQL reads its constants then (`date DEFAULT 'bad'`
+ * is 22007), and applies the column's length and range when a row takes it (`varchar(3) DEFAULT
+ * 'abcdef'` is accepted, its use 22001).
+ */
 export function defaultValue(
   def: Pick<ColumnDef, "type" | "defaultSql" | "identitySequence">,
   state: ExpressionState,
+  stored = false,
 ): Typed {
   if (def.identitySequence !== null) {
     const id = integerLiteral(BigInt(def.identitySequence), { kind: "int64" });
@@ -125,7 +132,14 @@ export function defaultValue(
     },
   };
   const typed = lowerExpression(parseRule(def.defaultSql, null), noColumns, state);
-  return coerce(typed, def.type, "assignment", state.parameters);
+  if (!stored) return coerce(typed, def.type, "assignment", state.parameters);
+  const read =
+    typed.pending?.kind === "text"
+      ? coerce(typed, withoutModifier(def.type), "assignment", state.parameters)
+      : typed;
+  return withScalarConstEvaluator(undefined, () =>
+    coerce(read, def.type, "assignment", state.parameters),
+  );
 }
 
 /** A stored generated column's value over `scope` (the row it belongs to), cast to its type. */
@@ -177,7 +191,7 @@ export function lowerTableRules(table: TableDef, catalog: CatalogView): TableRul
     if (def.generatedSql !== null)
       generated.push({ columnId: def.id, expr: generatedValue(def, scope, state).expr });
     else if (def.defaultSql !== null || def.identitySequence !== null)
-      defaults.push({ columnId: def.id, expr: defaultValue(def, state).expr });
+      defaults.push({ columnId: def.id, expr: defaultValue(def, state, true).expr });
   }
   return { checks, generated, defaults };
 }

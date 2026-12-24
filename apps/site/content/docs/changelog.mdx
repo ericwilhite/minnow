@@ -537,6 +537,13 @@ for the semver and stored-format compatibility policy.
   ` 0,005.00`, not ` 0005.00`. In datetime templates, `TH` now applies only to the number right
   before it, `FM` only to the field right after it, and a field must be spelled in one case (or as
   `Month`, `Mon`, `Day`, `Dy`).
+- **Bad literals fail without rows (`@minnowdb/core`).** A quoted literal that its type cannot read,
+  such as `WHERE created_at = 'bad'`, now fails with PostgreSQL's error (`22007`, `22P02`, `22003`)
+  even when no row reaches it. Before, a query that found no rows accepted it, and the same query
+  failed once there was data. This covers every type and place: `WHERE`, `IN`, `BETWEEN`, `CASE`,
+  assignments, and `INSERT ... SELECT`. A string that is too long for a `VARCHAR(n)` column, or a number
+  too large for a `NUMERIC(p, s)` column, also fails when no row is written. `NULL IN (id, 'x')` no
+  longer reads `'x'` as a number.
 - **Quoted defaults of other types (`@minnowdb/core`).** `CREATE TABLE` accepts a default that needs a
   conversion, such as `count INTEGER DEFAULT '1'`, `active BOOLEAN DEFAULT 't'`, or
   `label TEXT DEFAULT 5`. Before, it failed with "Default source differs from declared type".

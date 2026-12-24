@@ -37,7 +37,7 @@ import {
   VOLATILE_FNS,
 } from "./aggregate-pushdown.js";
 import type { Typed } from "./coerce.js";
-import { evalActiveScalarConst } from "./const-eval.js";
+import { evalActiveScalarConst } from "./active-const-eval.js";
 import { columnsIn, mapColumns, TableRead, type PlanBuilder } from "./plan.js";
 import {
   conjunctsOf,

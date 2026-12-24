@@ -66,7 +66,7 @@ import {
   unfoldedScalarExpr,
   type Typed,
 } from "./coerce.js";
-import { evalActiveScalarConst } from "./const-eval.js";
+import { evalActiveScalarConst } from "./active-const-eval.js";
 import { PlanningError, unsupported } from "./errors.js";
 import { outerRowsRefusal } from "./shared-ctes.js";
 import {
