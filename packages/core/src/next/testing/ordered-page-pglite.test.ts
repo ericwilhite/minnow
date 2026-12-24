@@ -588,3 +588,59 @@ it("reads only the page of a window's input when order matches and functions do 
     text((await pg.query<Record<string, unknown>>(emptySql)).rows),
   );
 });
+
+it("keeps zero-match residual page walks within a small probe budget", async () => {
+  core = await new StorageCore().open();
+  await pg.exec("DROP TABLE IF EXISTS zpage");
+  await both("CREATE TABLE zpage (id INT PRIMARY KEY, k INT NOT NULL, v INT NOT NULL, j JSONB)");
+  await both("CREATE INDEX zpage_k_id ON zpage (k, id)");
+  await both(
+    `INSERT INTO zpage
+     SELECT g, (g * 7919) % 1000, g % 100, ('{"k":"k' || (g % 5) || '","n":' || g || '}')::jsonb
+     FROM generate_series(1, 20000) AS s(g)`,
+  );
+
+  // Finite budget (20k and 200k): zero-match walks give up after a tiny probe and never ramp batch size.
+  for (const [sql, budget, maxTested] of [
+    [
+      "SELECT id, j->>'k' AS k FROM zpage WHERE j->>'k' = 'missing' ORDER BY id LIMIT 100",
+      20_000,
+      24,
+    ],
+    [
+      "SELECT id, j->>'k' AS k FROM zpage WHERE j->>'k' = 'missing' ORDER BY id LIMIT 10",
+      200_000,
+      24,
+    ],
+    ["SELECT min(id)::text, max(id)::text FROM zpage WHERE j->>'k' = 'missing'", 200_000, 24],
+    [
+      "SELECT id, sum(v) OVER (ORDER BY id) AS r FROM zpage WHERE v < 0 ORDER BY id LIMIT 100",
+      20_000,
+      24,
+    ],
+    [
+      "SELECT id, sum(v) OVER (ORDER BY k, id) AS r FROM zpage WHERE v < 0 ORDER BY k, id LIMIT 100",
+      20_000,
+      16,
+    ],
+  ] as const) {
+    const page = await paged(sql, budget);
+    const expected = (await pg.query<Record<string, unknown>>(sql)).rows;
+    expect(text(page.rows), sql).toEqual(text(expected));
+    expect(page.found, sql).toBeNull();
+    expect(page.tested, sql).toBeLessThanOrEqual(maxTested);
+  }
+
+  // Matching residual filters still succeed and stay early under the same finite budget.
+  for (const sql of [
+    "SELECT id, j->>'k' AS k FROM zpage WHERE j->>'k' = 'k3' ORDER BY id LIMIT 20",
+    "SELECT min(id)::text, max(id)::text FROM zpage WHERE j->>'k' = 'k3'",
+    "SELECT id, sum(v) OVER (ORDER BY id) AS r FROM zpage WHERE v < 50 ORDER BY id LIMIT 20",
+  ]) {
+    const page = await paged(sql, 20_000);
+    const expected = (await pg.query<Record<string, unknown>>(sql)).rows;
+    expect(text(page.rows), sql).toEqual(text(expected));
+    expect(page.found, sql).not.toBeNull();
+    expect(page.found, sql).toBeDefined();
+  }
+});

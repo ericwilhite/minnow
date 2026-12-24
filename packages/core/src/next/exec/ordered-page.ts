@@ -63,6 +63,13 @@ const ROW_COST = 60;
  * filter's columns of every row, and the others' only near the rows it keeps.
  */
 const scanShare = (kept: number) => Math.min(1, 0.1 + 5 * kept);
+/** Small initial probe when a page walk has a residual filter, avoiding wasted work on zero-match filters. */
+const RESIDUAL_PROBE_ROWS = 8;
+/** Follow-up batch cap while zero rows have matched a residual filter. */
+const ZERO_MATCH_STEP_ROWS = 16;
+/** Maximum wasted cost budget while zero rows have matched a residual filter (finite budgets only). */
+const ZERO_MATCH_BUDGET_SHARE = 0.04;
+const ZERO_MATCH_BUDGET_CAP = 3_000;
 /** Tables up to this many rows are scanned: a page could not save anything. */
 const SMALL_TABLE_ROWS = 2 * BATCH_ROWS;
 /** Room for the bounds and the last row's key. */
@@ -262,8 +269,16 @@ class PageWalk {
   ): Promise<number | "empty" | null> {
     const { page } = this;
     const base = kept.length;
+    const zeroBudget = Number.isFinite(this.budget)
+      ? Math.min(this.budget * ZERO_MATCH_BUDGET_SHARE, ZERO_MATCH_BUDGET_CAP)
+      : Infinity;
+    const probe = Math.min(
+      RESIDUAL_PROBE_ROWS,
+      Math.max(wanted, Math.floor(this.budget / (2 * (STRETCH_COST + ROW_COST)))),
+    );
     this.#start(range, direction);
-    for (let rows = wanted; ;) {
+    // With a residual filter, start with a small probe and only scale batch size once rows match.
+    for (let rows = page.residual === null ? wanted : probe; ;) {
       const read = await this.#next(rows);
       const passing = page.residual === null ? null : await this.#passing(read, page.residual);
       if (passing === undefined) return null;
@@ -272,11 +287,16 @@ class PageWalk {
         if (kept.push(locator) - base === wanted) return locator;
       }
       if (read.length < rows) return "empty";
+      const found = kept.length - base;
       // Read on for the missing rows, at the share that passed so far.
       const share = Math.max(kept.length, 0.5) / Math.max(this.tested, 1);
-      const missing = (wanted - (kept.length - base)) / share;
+      const missing = (wanted - found) / share;
+      if (found === 0 && this.#spent >= zeroBudget) return null;
       if (this.#spent + this.#expected(missing) > this.budget * scanShare(share)) return null;
-      rows = Math.min(BATCH_ROWS, Math.max(16, Math.ceil(missing)));
+      rows =
+        found === 0
+          ? ZERO_MATCH_STEP_ROWS
+          : Math.min(BATCH_ROWS, Math.max(16, Math.ceil(missing)));
     }
   }
 
