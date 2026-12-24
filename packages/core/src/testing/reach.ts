@@ -17619,6 +17619,8 @@ export const IDB_SCRATCH_CACHE_REACH = [
   "left-overlap read filled from cache plus read-ahead",
   "ioBudget batched dirty writes with zero cache room",
   "dirty entries flushed to make room for read-ahead",
+  "read-ahead clamped above lower dirty entry",
+  "read across idbEnd after read-ahead flushed dirty tail",
 ] as const;
 
 /** Staging writes after CREATE INDEX in the same transaction (`staged-create-index.test.ts`). */

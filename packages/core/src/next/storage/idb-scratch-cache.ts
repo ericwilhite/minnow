@@ -699,7 +699,7 @@ export class IdbScratchCache implements EvictableCacheLike {
     const entries = this.#entries;
     let lowerBound = 0;
     let upperBound = idbEnd;
-    if (entries !== null && offset < this.#maxCachedEnd) {
+    if (entries !== null) {
       for (const entry of entries.values()) {
         const eStart = entry.offset;
         const eEnd = eStart + entry.bytes.byteLength;
@@ -911,15 +911,24 @@ export class IdbScratchCache implements EvictableCacheLike {
           }
         }
         const filled = await this.#tryReadAhead(fillStart, readEnd, idbEnd, fillTarget);
+        const nowIdbEnd = this.#hasIdbData ? Math.max(idbEnd, this.#idbEnd) : idbEnd;
+        const freshReadEnd = Math.min(end, nowIdbEnd);
         if (filled) {
-          if (readEnd < end) target.fill(0, readEnd - offset);
-          else {
+          if (readEnd < end) {
+            if (freshReadEnd > readEnd) {
+              await this.backing.readInto(
+                readEnd,
+                target.subarray(readEnd - offset, freshReadEnd - offset),
+              );
+            }
+            if (freshReadEnd < end) target.fill(0, freshReadEnd - offset);
+          } else {
             this.#live();
             return;
           }
         } else {
-          // Fallback: full backing read for `[offset, readEnd)` followed by full cache overlay.
-          const totalReadLen = readEnd - offset;
+          // Fallback: full backing read for `[offset, freshReadEnd)` followed by full cache overlay.
+          const totalReadLen = freshReadEnd - offset;
           if (totalReadLen === length) {
             await this.backing.readInto(offset, target);
           } else {

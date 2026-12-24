@@ -514,7 +514,9 @@ function makeTrackedBacking() {
 
 describe("IdbScratchCache generated batching, read-ahead, and I/O floor laws", () => {
   const reach = createReach("idb scratch cache", IDB_SCRATCH_CACHE_REACH);
-  const SEEDS = seedsFor("next-idb-scratch-cache", [0x5c7a1, 0x5c7a2, 0x5c7a3, 0x5c7a4]);
+  const SEEDS = seedsFor("next-idb-scratch-cache", [
+    1, 4, 5, 0x5c7a1, 0x5c7a2, 0x5c7a3, 0x5c7a4, 0x5c7a5, 0x5c7a6, 0x5c7a7,
+  ]);
 
   afterAll(() => {
     reach.assertReached();
@@ -665,6 +667,87 @@ describe("IdbScratchCache generated batching, read-ahead, and I/O floor laws", (
     }
   });
 
+  it("never overwrites a lower dirty entry or leaks charge during aligned read-ahead (W-1)", async () => {
+    reach.beginHistory();
+    const tracked = makeTrackedBacking();
+    const gov = makeGovernor(512 * 1024);
+    const ac = new AbortController();
+    const cache = new IdbScratchCache(
+      tracked.backing,
+      (c) => gov.register(c),
+      () => {
+        if (ac.signal.aborted) throw new OwnershipLostError(1);
+      },
+      ac.signal,
+    );
+    await cache.truncate(0);
+    // Write page 20 and flush+evict it so IDB holds [0..21*4096) with page 20 = 2.
+    await cache.write(20 * 4096, new Uint8Array(4096).fill(2));
+    cache.evict(512 * 1024);
+    await cache.readInto(20 * 4096, new Uint8Array(1));
+    cache.evict(512 * 1024);
+    expect(gov.used).toBe(0);
+
+    // Write dirty page 0 = 1, leaving #maxCachedEnd = 4096 < 20 * 4096.
+    await cache.write(0, new Uint8Array(4096).fill(1));
+    const chargeWithPage0 = gov.used;
+    expect(chargeWithPage0).toBe(IDB_SCRATCH_CONTROL_BYTES + 4096 + IDB_SCRATCH_ENTRY_BYTES);
+
+    // Read page 20: aligned 128 KiB read-ahead must clamp winStart >= 4096 and leave page 0 intact.
+    const page20 = new Uint8Array(4096);
+    await cache.readInto(20 * 4096, page20);
+    expect(page20[0]).toBe(2);
+    expect(gov.used).toBe(cache.residentBytes);
+
+    const page0 = new Uint8Array(4096);
+    await cache.readInto(0, page0);
+    expect(page0[0]).toBe(1);
+    reach.reach("read-ahead clamped above lower dirty entry");
+
+    await cache.truncate(0);
+    expect(gov.used).toBe(0);
+    expect(cache.residentBytes).toBe(0);
+    ac.abort();
+  });
+
+  it("refreshes idbEnd when read-ahead flushes and evicts a dirty tail (W-2)", async () => {
+    reach.beginHistory();
+    const K = 4096;
+    const tracked = makeTrackedBacking();
+    // 41 pages fits the 40-page dirty tail (160 KiB + overhead) but forces a flush+evict on read-ahead.
+    const gov = makeGovernor(41 * K);
+    const ac = new AbortController();
+    const cache = new IdbScratchCache(
+      tracked.backing,
+      (c) => gov.register(c),
+      () => {
+        if (ac.signal.aborted) throw new OwnershipLostError(1);
+      },
+      ac.signal,
+    );
+    await cache.truncate(0);
+    // Write [0, 20*K) = 1 and flush+evict to IDB so initial idbEnd = 20*K.
+    await cache.write(0, new Uint8Array(20 * K).fill(1));
+    cache.evict(100 * K);
+    await cache.readInto(0, new Uint8Array(1));
+    cache.evict(100 * K);
+    expect(gov.used).toBe(0);
+
+    // Write dirty tail [20*K, 60*K) = 2 in cache (40*K), leaving < 2 KiB free in governor.
+    await cache.write(20 * K, new Uint8Array(40 * K).fill(2));
+    // Read [18*K, 22*K) crossing old idbEnd (20*K): read-ahead flushes & evicts the dirty tail.
+    const out = new Uint8Array(4 * K);
+    await cache.readInto(18 * K, out);
+    expect([out[0], out[2 * K]]).toEqual([1, 2]);
+    expect(gov.used).toBe(cache.residentBytes);
+    reach.reach("read across idbEnd after read-ahead flushed dirty tail");
+
+    await cache.truncate(0);
+    expect(gov.used).toBe(0);
+    expect(cache.residentBytes).toBe(0);
+    ac.abort();
+  });
+
   it.each(SEEDS)(
     "matches a direct byte model across random writes, reads, releases, truncates, evictions, and I/O floors (seed %i)",
     async (seed) => {
@@ -724,7 +807,7 @@ describe("IdbScratchCache generated batching, read-ahead, and I/O floor laws", (
 
       await fc.assert(
         fc.asyncProperty(
-          fc.constantFrom(0, 128 * 1024, 512 * 1024),
+          fc.constantFrom(0, 41 * 4096, 128 * 1024, 512 * 1024),
           fc.constantFrom(0, 256 * 1024, 512 * 1024),
           fc.array(opArb, { minLength: 20, maxLength: 50 }),
           async (cacheLimit, ioLimit, ops) => {
@@ -758,6 +841,13 @@ describe("IdbScratchCache generated batching, read-ahead, and I/O floor laws", (
             const checkAccounting = () => {
               const total = gov.used + (ioBudget?.used ?? 0);
               expect(total).toBe(cache.residentBytes);
+              if (cache.residentEntries === 0) {
+                expect(total).toBe(0);
+              } else {
+                expect(total).toBeGreaterThanOrEqual(
+                  IDB_SCRATCH_CONTROL_BYTES + cache.residentEntries * IDB_SCRATCH_ENTRY_BYTES,
+                );
+              }
               expect(gov.used).toBeGreaterThanOrEqual(0);
               expect(gov.used).toBeLessThanOrEqual(cacheLimit);
               if (ioBudget !== null) {
