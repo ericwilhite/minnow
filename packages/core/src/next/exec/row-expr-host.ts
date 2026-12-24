@@ -365,6 +365,16 @@ export class RowExpressionHost implements JsonHost {
     dependencies.clear();
   }
 
+  cached(node: SlicedEvalNode, rows: Selection | null): Vector | undefined {
+    if (
+      this.#completed.get(node) === this.#epoch &&
+      sameSelection(this.#valueRows.get(node), rows)
+    ) {
+      return this.#values.get(node);
+    }
+    return undefined;
+  }
+
   evaluate(node: SlicedEvalNode, batch: Batch, rows: Selection | null): Vector {
     if (this.#completed.get(node) === this.#epoch) {
       if (sameSelection(this.#valueRows.get(node), rows)) {
@@ -439,6 +449,22 @@ export class RowExpressionHost implements JsonHost {
   }
 
   /**
+   * Begins a suspendable epoch without allocating a closure; pair with `endSuspendable(prev)`
+   * in a `finally` block.
+   */
+  beginSuspendable(): boolean {
+    this.check();
+    this.#epoch++;
+    const previous = this.#suspendable;
+    this.#suspendable = true;
+    return previous;
+  }
+
+  endSuspendable(previous: boolean): void {
+    this.#suspendable = previous;
+  }
+
+  /**
    * Runs `fn` synchronously until a variable expression yields on slice expiry, in which case
    * throws the suspended `RowRequest` so the caller can continue asynchronously via `resumeAsync`
    * without adding async overhead to fast batches.
@@ -446,9 +472,7 @@ export class RowExpressionHost implements JsonHost {
   evalOrSuspend<T>(fn: () => T): T {
     this.check();
     if (this.#nodes.length === 0) return fn();
-    this.#epoch++;
-    const previous = this.#suspendable;
-    this.#suspendable = true;
+    const previous = this.beginSuspendable();
     try {
       return fn();
     } finally {

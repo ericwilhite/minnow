@@ -74,6 +74,8 @@ export interface JsonHost {
   readonly volatileEpoch?: number;
   memory(node: SlicedEvalNode): JsonMemory;
   inputsConsumed?(node: SlicedEvalNode): void;
+  /** Returns this epoch's cached result for `(node, rows)` if already computed. */
+  cached?(node: SlicedEvalNode, rows: Selection | null): Vector | undefined;
   evaluate(node: SlicedEvalNode, batch: Batch, rows: Selection | null): Vector;
 }
 const hosts = new WeakMap<OutputArena, JsonHost>();
@@ -88,7 +90,8 @@ const FAST_JSON_BYTES = 4096;
 const EMPTY_BYTES = new Uint8Array(0);
 const EVERY_WORD = -2;
 /** Rows, and output/input bytes, a batch writer runs between deadline checks. */
-const CHECK_ROWS = 64;
+const CHECK_ROWS = 256;
+const WIDE_CHECK_ROWS = 64;
 const CHECK_BYTES = 32768;
 const WIDE_READ_CHECK_BYTES = 16384;
 /** Offsets are int32. */
@@ -119,6 +122,9 @@ export class JsonNode implements Compiled {
   /** A cast of a constant, `'{"a": 1}'::jsonb`, is parsed once: its input, and its result. */
   #constantInput: FlatVector | null = null;
   #constantResult: FlatVector | null = null;
+  /** Pre-evaluated `args[0]` passed from `evaluate()` into `run()` so non-constant casts avoid evaluating `args[0]` twice. */
+  #preEvalFirst: Vector | null = null;
+  #preEvalBatch: Batch | null = null;
   readonly #arena: OutputArena | null;
   constructor(
     readonly type: PhysicalType,
@@ -278,6 +284,8 @@ export class JsonNode implements Compiled {
     return this.#output;
   }
   evaluate(batch: Batch, rows: Selection | null): Vector {
+    const cached = this.host.cached?.(this, rows);
+    if (cached !== undefined) return cached;
     if (this.#scratch !== null) {
       const checkDue = (this.#fastChecks++ & 63) === 0 || this.#fastReadBytes >= CHECK_BYTES;
       if (checkDue) this.#fastReadBytes = 0;
@@ -289,6 +297,16 @@ export class JsonNode implements Compiled {
     if (this.#arena !== null) {
       const input = this.args[0]?.evaluate(batch, rows);
       if (input?.form === "constant") return this.#castConstant(input.value, batch, rows);
+      if (input !== undefined) {
+        this.#preEvalFirst = input;
+        this.#preEvalBatch = batch;
+        try {
+          return this.host.evaluate(this, batch, rows);
+        } finally {
+          this.#preEvalFirst = null;
+          this.#preEvalBatch = null;
+        }
+      }
     }
     return this.host.evaluate(this, batch, rows);
   }
@@ -746,8 +764,9 @@ export class JsonNode implements Compiled {
           this.#validity[row >>> 5] = (this.#validity[row >>> 5] ?? 0) | (1 << (row & 31));
         else next = at;
       }
+      const checkMask = wideInputs !== null ? WIDE_CHECK_ROWS - 1 : CHECK_ROWS - 1;
       if (
-        (k & (CHECK_ROWS - 1)) === CHECK_ROWS - 1 ||
+        (k & checkMask) === checkMask ||
         next - checked > CHECK_BYTES ||
         (wideInputs !== null && readBytes - checkedRead >= WIDE_READ_CHECK_BYTES)
       ) {
@@ -766,10 +785,15 @@ export class JsonNode implements Compiled {
     return true;
   }
   *run(batch: Batch, rows: Selection | null): SlicedJob<Vector> {
+    const preFirst = this.#preEvalBatch === batch ? this.#preEvalFirst : null;
+    this.#preEvalFirst = null;
+    this.#preEvalBatch = null;
     this.reset();
     this.#writing = false;
     // Child JSON kernels suspend before this node owns any variable bytes.
-    const vectors = this.args.map((arg) => arg.evaluate(batch, rows));
+    const vectors = this.args.map((arg, idx) =>
+      idx === 0 && preFirst !== null ? preFirst : arg.evaluate(batch, rows),
+    );
     // Only the selected rows (ascending, unique) cost work: the owner evaluates one row of a
     // batch at a time, so a pass over the whole batch per call would be quadratic in its length.
     const ascending = ascendingSelection(rows);

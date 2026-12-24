@@ -9,6 +9,7 @@ import { createReach, JSON_SUSPEND_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { MinnowDatabase } from "../owner/database.js";
+import { compileExpr } from "../exec/kernels/compile.js";
 import { OutputArena } from "../exec/kernels/vectors.js";
 import {
   ensureRowExpressionHost,
@@ -392,6 +393,42 @@ it("volatile random() and gen_random_uuid() are never re-evaluated on suspension
               expect(unique.size).toBe(200);
               for (const r of rows) expect(r.a).toBe(`v${String(r.id)}`);
             }
+
+            // 6. R5 mutant (filter retry uses a new epoch):
+            //    random() < 0.5 AND d->>'a' = 'v' || id AND id >= (SELECT min(id) FROM v)
+            //    suspends on d->>'a', then hits DeferredInitPlanError on the scalar subquery;
+            //    FilterOperator retries via host.continueAsync() in the SAME epoch so Math.random()
+            //    still runs exactly once per row (200 draws, never 400).
+            {
+              const draws: number[] = [];
+              const nextRand = makeSeededRandom(prngSeed + 4);
+              const spy = vi.spyOn(Math, "random").mockImplementation(() => {
+                const value = nextRand();
+                draws.push(value);
+                return value;
+              });
+              try {
+                const res = await withForcedYield(every, () =>
+                  db.query<{ id: number }>(
+                    `SELECT id FROM v
+                     WHERE random() < 0.5
+                       AND CASE WHEN d->>'a' = 'v' || id THEN id >= (SELECT min(id) FROM v) ELSE false END
+                     ORDER BY id`,
+                  ),
+                );
+                const rows = res.rows();
+                expect(
+                  draws.length,
+                  "filter init-plan retry after suspension must reuse the same volatile epoch",
+                ).toBe(200);
+                const expectedIds = draws
+                  .map((val, idx) => (val < 0.5 ? idx + 1 : -1))
+                  .filter((id) => id > 0);
+                expect(rows.map((r) => r.id)).toEqual(expectedIds);
+              } finally {
+                spy.mockRestore();
+              }
+            }
           },
         ),
         { seed, numRuns: 3 },
@@ -476,6 +513,55 @@ it("RowExpressionHost invalidates cached node output when the same node is evalu
     expect(calls).toBe(2);
     expect((v2.data as { values: Int32Array }).values[1]).toBe(12);
     expect((v2.data as { values: Int32Array }).values[3]).toBe(32);
+
+    // R5 mutant (random() memo ignores the selection):
+    // Evaluating the same compiled random() / gen_random_uuid() kernel on a different selection
+    // within the same volatile epoch must recompute rather than returning stale slots.
+    const compiledRandom = compileExpr(
+      { op: "call", fn: "random", args: [], type: { kind: "float64" } },
+      { arena, input: [], params: { slots: [] } },
+    );
+    const compiledUuid = compileExpr(
+      { op: "call", fn: "gen_random_uuid", args: [], type: { kind: "uuid" } },
+      { arena, input: [], params: { slots: [] } },
+    );
+    let drawIdx = 0;
+    const seqDraws = [0.11, 0.22, 0.33, 0.44];
+    const randSpy = vi.spyOn(Math, "random").mockImplementation(() => seqDraws[drawIdx++] ?? 0.99);
+    try {
+      const r1 = compiledRandom.evaluate(batch, selA) as FlatVector;
+      const rVals = (r1.data as { values: Float64Array }).values;
+      expect(drawIdx).toBe(2);
+      expect(rVals[0]).toBeCloseTo(0.11);
+      expect(rVals[2]).toBeCloseTo(0.22);
+      // Same selection hits memo (no extra draws).
+      compiledRandom.evaluate(batch, { rows: new Uint16Array([0, 2]), count: 2 });
+      expect(drawIdx).toBe(2);
+      // Different selection MUST miss memo and populate slots 1 and 3.
+      const r2 = compiledRandom.evaluate(batch, selB) as FlatVector;
+      const r2Vals = (r2.data as { values: Float64Array }).values;
+      expect(drawIdx).toBe(4);
+      expect(r2Vals[1]).toBeCloseTo(0.33);
+      expect(r2Vals[3]).toBeCloseTo(0.44);
+    } finally {
+      randSpy.mockRestore();
+    }
+
+    const u1 = compiledUuid.evaluate(batch, selA) as FlatVector;
+    const uBytes = (u1.data as { bytes: Uint8Array }).bytes;
+    const slotHex = (slot: number) =>
+      Array.from(uBytes.subarray(slot * 16, slot * 16 + 16))
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+    const u0Before = slotHex(0);
+    // Same selection hits memo.
+    compiledUuid.evaluate(batch, { rows: new Uint16Array([0, 2]), count: 2 });
+    expect(slotHex(0)).toBe(u0Before);
+    // Different selection MUST miss memo and write non-zero UUID v4 bytes into slots 1 and 3.
+    compiledUuid.evaluate(batch, selB);
+    expect(slotHex(1)).not.toBe("0".repeat(32));
+    expect(slotHex(3)).not.toBe("0".repeat(32));
+    expect((uBytes[16 + 6] ?? 0) & 0xf0).toBe(0x40);
   });
 });
 

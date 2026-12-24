@@ -490,6 +490,29 @@ function containsCompiledValue(
 ): boolean {
   if (aStart < aEnd && isSpace(a[aStart] ?? 0)) aStart = skipSpaceSync(a, aStart, aEnd);
   const aFirst = a[aStart] ?? 0;
+  if (depth === 0 && aFirst === OPEN_ARRAY && pattern.kind === "scalar") {
+    let at = aStart + 1;
+    while (at < aEnd) {
+      const c = a[at] ?? CLOSE_ARRAY;
+      if (isSpace(c)) {
+        at++;
+        continue;
+      }
+      if (c === CLOSE_ARRAY) return false;
+      const vStart = at;
+      const vEnd = skipValueSync(a, at, aEnd);
+      if (vEnd < 0) throw new TypeError("Malformed stored JSON");
+      if (
+        !isContainer(c) &&
+        sameScalarRange(a, vStart, vEnd, pattern.bytes, pattern.start, pattern.end, true)
+      )
+        return true;
+      at = vEnd;
+      while (at < aEnd && isSpace(a[at] ?? 0)) at++;
+      if (a[at] === COMMA) at++;
+    }
+    return false;
+  }
   if (pattern.kind === "scalar") {
     if (isContainer(aFirst)) return false;
     return sameScalarRange(a, aStart, aEnd, pattern.bytes, pattern.start, pattern.end, true);
@@ -1441,6 +1464,39 @@ function* containsValueRangeJob(
   return true;
 }
 
+/** Synchronous `a @> b` for small values (`< INSPECT_CHECK_BYTES`), avoiding per-row generators. */
+function containsRangeSync(
+  a: Uint8Array,
+  aStart: number,
+  aEnd: number,
+  b: Uint8Array,
+  bStart: number,
+  bEnd: number,
+): boolean {
+  if (aStart < aEnd && isSpace(a[aStart] ?? 0)) aStart = skipSpaceSync(a, aStart, aEnd);
+  if (bStart < bEnd && isSpace(b[bStart] ?? 0)) bStart = skipSpaceSync(b, bStart, bEnd);
+  if (a[aStart] !== OPEN_ARRAY || isContainer(b[bStart] ?? 0)) {
+    return containsValueRangeSync(a, aStart, aEnd, b, bStart, bEnd, 0);
+  }
+  let ai = aStart + 1;
+  while (ai < aEnd) {
+    const c = a[ai] ?? CLOSE_ARRAY;
+    if (isSpace(c)) {
+      ai++;
+      continue;
+    }
+    if (c === CLOSE_ARRAY) return false;
+    const avStart = ai;
+    const avEnd = skipValueSync(a, ai, aEnd);
+    if (avEnd < 0) throw new TypeError("Malformed stored JSON");
+    if (!isContainer(c) && sameScalarRange(a, avStart, avEnd, b, bStart, bEnd)) return true;
+    ai = avEnd;
+    while (ai < aEnd && isSpace(a[ai] ?? 0)) ai++;
+    if (a[ai] === COMMA) ai++;
+  }
+  return false;
+}
+
 /** `a @> b`: `containsValueRangeJob`, and a top-level array also contains a scalar equal to an element. */
 function* containsRangeJob(
   a: Uint8Array,
@@ -1591,15 +1647,22 @@ class JsonInspect implements Compiled, SlicedEvalNode {
               validity[words - 1] = rem === 0 ? 0xffff_ffff : (1 << rem) - 1;
             }
           } else {
+            const smallPattern = pattern.bytesLen < INSPECT_CHECK_BYTES;
             for (let k = 0; k < count; k++) {
               const row = rows[k] ?? 0;
               if (!flatNonNull && !isValidSlot(first, row)) continue;
               const aSlot = flatNonNull ? row : slotIndex(first, row);
               const aStart = aOffsets[aSlot] ?? 0;
               const aEnd = aOffsets[aSlot + 1] ?? 0;
-              values[row] = +(yield* containsCompiledJob(aBytes, aStart, aEnd, pattern, 0, slice));
+              const aLen = aEnd - aStart;
+              values[row] =
+                smallPattern &&
+                aLen < INSPECT_CHECK_BYTES &&
+                (!pattern.hasArray || aLen * pattern.bytesLen < 65_536)
+                  ? +containsCompiledValue(aBytes, aStart, aEnd, pattern, 0)
+                  : +(yield* containsCompiledJob(aBytes, aStart, aEnd, pattern, 0, slice));
               validity[row >>> 5] = (validity[row >>> 5] ?? 0) | (1 << (row & 31));
-              workBytes += aEnd - aStart;
+              workBytes += aLen;
               if (
                 slice !== null &&
                 ((k & (INSPECT_CHECK_ROWS - 1)) === INSPECT_CHECK_ROWS - 1 ||
@@ -1611,23 +1674,21 @@ class JsonInspect implements Compiled, SlicedEvalNode {
             }
           }
         } else {
+          const bLen = bEnd - bStart;
+          const smallB = bLen < INSPECT_CHECK_BYTES;
           for (let k = 0; k < count; k++) {
             const row = rows[k] ?? 0;
             if (!isValidSlot(first, row)) continue;
             const aSlot = slotIndex(first, row);
             const aStart = aOffsets[aSlot] ?? 0;
             const aEnd = aOffsets[aSlot + 1] ?? 0;
-            values[row] = +(yield* containsRangeJob(
-              aBytes,
-              aStart,
-              aEnd,
-              bBytes,
-              bStart,
-              bEnd,
-              slice,
-            ));
+            const aLen = aEnd - aStart;
+            values[row] =
+              smallB && aLen < INSPECT_CHECK_BYTES && aLen * bLen < 65_536
+                ? +containsRangeSync(aBytes, aStart, aEnd, bBytes, bStart, bEnd)
+                : +(yield* containsRangeJob(aBytes, aStart, aEnd, bBytes, bStart, bEnd, slice));
             validity[row >>> 5] = (validity[row >>> 5] ?? 0) | (1 << (row & 31));
-            workBytes += aEnd - aStart + (bEnd - bStart);
+            workBytes += aLen + bLen;
             if (
               slice !== null &&
               ((k & (INSPECT_CHECK_ROWS - 1)) === INSPECT_CHECK_ROWS - 1 ||
@@ -1639,6 +1700,40 @@ class JsonInspect implements Compiled, SlicedEvalNode {
           }
         }
       }
+    } else if (
+      first.form === "flat" &&
+      first.validity === null &&
+      second.form === "flat" &&
+      second.validity === null &&
+      selection === null
+    ) {
+      for (let row = 0; row < count; row++) {
+        const aStart = aOffsets[row] ?? 0;
+        const aEnd = aOffsets[row + 1] ?? 0;
+        const bStart = bOffsets[row] ?? 0;
+        const bEnd = bOffsets[row + 1] ?? 0;
+        const aLen = aEnd - aStart;
+        const bLen = bEnd - bStart;
+        values[row] =
+          aLen < INSPECT_CHECK_BYTES && bLen < INSPECT_CHECK_BYTES && aLen * bLen < 65_536
+            ? +containsRangeSync(aBytes, aStart, aEnd, bBytes, bStart, bEnd)
+            : +(yield* containsRangeJob(aBytes, aStart, aEnd, bBytes, bStart, bEnd, slice));
+        workBytes += aLen + bLen;
+        if (
+          slice !== null &&
+          ((row & (INSPECT_CHECK_ROWS - 1)) === INSPECT_CHECK_ROWS - 1 ||
+            workBytes >= INSPECT_CHECK_BYTES)
+        ) {
+          workBytes = 0;
+          if (slice.due()) yield;
+        }
+      }
+      const words = (count + 31) >>> 5;
+      for (let w = 0; w < words - 1; w++) validity[w] = 0xffff_ffff;
+      if (words > 0) {
+        const rem = count & 31;
+        validity[words - 1] = rem === 0 ? 0xffff_ffff : (1 << rem) - 1;
+      }
     } else {
       for (let k = 0; k < count; k++) {
         const row = rows[k] ?? 0;
@@ -1649,9 +1744,14 @@ class JsonInspect implements Compiled, SlicedEvalNode {
         const aEnd = aOffsets[aSlot + 1] ?? 0;
         const bStart = bOffsets[bSlot] ?? 0;
         const bEnd = bOffsets[bSlot + 1] ?? 0;
-        values[row] = +(yield* containsRangeJob(aBytes, aStart, aEnd, bBytes, bStart, bEnd, slice));
+        const aLen = aEnd - aStart;
+        const bLen = bEnd - bStart;
+        values[row] =
+          aLen < INSPECT_CHECK_BYTES && bLen < INSPECT_CHECK_BYTES && aLen * bLen < 65_536
+            ? +containsRangeSync(aBytes, aStart, aEnd, bBytes, bStart, bEnd)
+            : +(yield* containsRangeJob(aBytes, aStart, aEnd, bBytes, bStart, bEnd, slice));
         validity[row >>> 5] = (validity[row >>> 5] ?? 0) | (1 << (row & 31));
-        workBytes += aEnd - aStart + (bEnd - bStart);
+        workBytes += aLen + bLen;
         if (
           slice !== null &&
           ((k & (INSPECT_CHECK_ROWS - 1)) === INSPECT_CHECK_ROWS - 1 ||

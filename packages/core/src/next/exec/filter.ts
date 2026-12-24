@@ -126,6 +126,7 @@ export class FilterOperator implements Operator {
   readonly #hold = new TransferHold();
   readonly #sequenceAttempt: { value: number } | null;
   readonly #rowByRowSequences: boolean;
+  readonly #host: RowExpressionHost | null;
   #pending: Promise<void> | null = null;
   #aborted = false;
   #reason: unknown;
@@ -147,6 +148,7 @@ export class FilterOperator implements Operator {
         ? { ...context, sequenceAttempt: this.#sequenceAttempt }
         : context;
     this.#predicate = new Predicate(predicate, compileContext);
+    this.#host = rowHost ?? rowExpressionHostOf(context.arena) ?? null;
     context.ownOperator?.(this);
   }
   #deliver(batch: Batch, selection: Selection, transfer?: Transfer): PushResult {
@@ -177,12 +179,18 @@ export class FilterOperator implements Operator {
     }
     if (this.#sequenceAttempt !== null) this.#sequenceAttempt.value += 1;
     let selection: Selection;
-    const host = this.rowHost ?? rowExpressionHostOf(this.context.arena) ?? null;
+    const host = this.#host;
     try {
-      selection =
-        host && host.nodeCount > 0
-          ? host.evalOrSuspend(() => this.#predicate.select(batch))
-          : this.#predicate.select(batch);
+      if (host !== null && host.nodeCount > 0) {
+        const prev = host.beginSuspendable();
+        try {
+          selection = this.#predicate.select(batch);
+        } finally {
+          host.endSuspendable(prev);
+        }
+      } else {
+        selection = this.#predicate.select(batch);
+      }
     } catch (error) {
       if (isRowSuspension(error) && host) {
         const resolve = this.context.resolveInitPlan;
@@ -504,11 +512,13 @@ export class ProjectOperator implements Operator {
       ? exprs.map((expr) => (expr.op === "column" ? expr.index : -1))
       : null;
     this.#exprs = exprs.map((expr) => compileExpr(expr, compileContext));
+    this.#host = progress?.host ?? rowExpressionHostOf(context.arena) ?? null;
     this.#columns = new Array<Vector>(exprs.length);
     this.types = this.#exprs.map((expr) => expr.type);
     context.ownOperator?.(this);
   }
   readonly #context: CompileContext;
+  readonly #host: RowExpressionHost | null;
   /** End an ordinary borrow before an encoded subclass consumes the next step. */
   protected retireInput(): void {
     this.#check();
@@ -561,10 +571,18 @@ export class ProjectOperator implements Operator {
       }
       return true;
     };
-    const host = this.progress?.host ?? rowExpressionHostOf(this.#context.arena) ?? null;
+    const host = this.#host;
     try {
-      if (host && host.nodeCount > 0) host.evalOrSuspend(() => this.#evaluate(batch, 0));
-      else this.#evaluate(batch, 0);
+      if (host !== null && host.nodeCount > 0) {
+        const prev = host.beginSuspendable();
+        try {
+          this.#evaluate(batch, 0);
+        } finally {
+          host.endSuspendable(prev);
+        }
+      } else {
+        this.#evaluate(batch, 0);
+      }
     } catch (error) {
       if (isRowSuspension(error) && host) {
         const suspendAt = this.#evalIndex;

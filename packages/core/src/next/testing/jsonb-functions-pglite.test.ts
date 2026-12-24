@@ -761,3 +761,41 @@ it("yields cooperatively on wide JSON and array @>, hashes linear arrays, and ho
     await local.close();
   }
 }, 60_000);
+
+it("enforces PostgreSQL @> top-level vs nested array-scalar containment rules across small, wide, constant, and dynamic inputs (R5)", async () => {
+  await pair.run("DROP TABLE IF EXISTS j_nested_scalar");
+  await pair.run(
+    "CREATE TABLE j_nested_scalar (id INT PRIMARY KEY, a JSONB NOT NULL, b JSONB NOT NULL)",
+  );
+  await pair.run(`
+    INSERT INTO j_nested_scalar VALUES
+      (1, '[1, 2]'::jsonb, '1'::jsonb),
+      (2, '[1, 2]'::jsonb, '1.0'::jsonb),
+      (3, '{"x":[1, 2]}'::jsonb, '{"x":1}'::jsonb),
+      (4, '{"x":[1, 2]}'::jsonb, '{"x":[1]}'::jsonb),
+      (5, '[[1, 2]]'::jsonb, '1'::jsonb),
+      (6, '[[1, 2]]'::jsonb, '[1]'::jsonb),
+      (7, '[[1, 2]]'::jsonb, '[[1]]'::jsonb),
+      (8, '{"a":{"b":["k","m"]}}'::jsonb, '{"a":{"b":"k"}}'::jsonb),
+      (9, ('{"p":"' || repeat('x', 20000) || '","x":[1, 2]}')::jsonb, '{"x":1}'::jsonb),
+      (10, ('{"p":"' || repeat('x', 20000) || '","x":[1, 2]}')::jsonb, '{"x":[1]}'::jsonb),
+      (11, ('[[1, "' || repeat('x', 20000) || '"]]')::jsonb, '[1]'::jsonb)
+  `);
+  // Dynamic RHS (exercises both small sync containsRangeSync and wide yielding containsRangeJob).
+  await pair.compare("SELECT id, a @> b AS c FROM j_nested_scalar ORDER BY id");
+  await pair.compare("SELECT id FROM j_nested_scalar WHERE a @> b ORDER BY id");
+  // Constant RHS (exercises both small sync containsCompiledValue and wide yielding containsCompiledJob).
+  for (const rhs of [
+    "'1'::jsonb",
+    "'1.0'::jsonb",
+    "'{\"x\":1}'::jsonb",
+    "'{\"x\":[1]}'::jsonb",
+    "'[1]'::jsonb",
+    "'[[1]]'::jsonb",
+    '\'{"a":{"b":"k"}}\'::jsonb',
+  ]) {
+    await pair.compare(`SELECT id, a @> ${rhs} AS c FROM j_nested_scalar ORDER BY id`);
+    await pair.compare(`SELECT id FROM j_nested_scalar WHERE a @> ${rhs} ORDER BY id`);
+  }
+  await pair.run("DROP TABLE j_nested_scalar");
+}, 60_000);
