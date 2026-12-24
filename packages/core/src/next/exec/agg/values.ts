@@ -33,6 +33,7 @@ import { copy, fitsInt64, int64Words, setBigInt, setNumber, toBigInt } from "../
 import { scaleAt, specialAt } from "../kernels/numeric.js";
 import { slotOf } from "../kernels/vectors.js";
 import { arrayGrowth } from "./growth.js";
+import { noRoom } from "../errors.js";
 
 const TWO32 = 4294967296;
 /** A slot of a JS array of BigInts (its pointer). */
@@ -149,10 +150,7 @@ export class GroupValues {
   }
 
   #take(bytes: number): void {
-    if (!this.charge.allocate(bytes))
-      throw new RangeError(
-        `A ${String(bytes)}-byte group value store growth was refused by its grant`,
-      );
+    if (!this.charge.allocate(bytes)) throw noRoom("aggregate", bytes, "more group values");
     this.#charged += bytes;
   }
 

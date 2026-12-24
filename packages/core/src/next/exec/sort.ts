@@ -39,7 +39,6 @@ import { semanticStepBytes, type SemanticStep } from "./semantic-step.js";
 import { RecordCheckpoint } from "./record-checkpoint.js";
 import type { Grant } from "../memory/governor.js";
 import { MemoryAdmissionError, stringBytes } from "../memory/governor.js";
-import { retryGuard } from "../memory/retry-guard.js";
 import type { SpillService } from "../spill/contract.js";
 import { layoutOf, type PhysicalType } from "../types.js";
 import {
@@ -91,7 +90,8 @@ import {
 import { Slice, SLICE_ROWS, runSliced, runToEnd, type SlicedJob } from "./slices.js";
 import { PageWriter, SpillFiles, SpilledRun } from "./spill-pages.js";
 import { loanGuardedSpillCharge } from "./spill-charge.js";
-import { Charge, Pool, SpillIo, StagingCharge } from "./spill-pool.js";
+import { Charge, Pool, RowStep, SpillIo, StagingCharge } from "./spill-pool.js";
+import { noRoom } from "./errors.js";
 
 type MaybePromise<T> = T | Promise<T>;
 
@@ -1819,7 +1819,8 @@ class Sorter {
       (type) => type.kind !== "decimal" || (type.precision !== null && type.precision <= 38),
     );
     if (!this.decodes && boundedCoefficients && payload <= 64 * 1024) {
-      if (this.#rowStep !== null) throw new RangeError("A prepaid sort row could not be stored");
+      if (this.#rowStep !== null)
+        throw noRoom("sort", this.store.appendNeed(columns, row), "a row");
       this.#releaseCompaction();
       const options = this.#stagingOptions();
       const staging = new ColumnStore(this.spillTypes, this.pool, options);
@@ -2191,7 +2192,7 @@ class Sorter {
       this.profile.loans++;
       ids = await this.sliced(this.sortJob());
     }
-    if (ids === null) throw new RangeError("Sort scratch could not be allocated");
+    if (ids === null) throw noRoom("sort", store.rows * SCRATCH_PER_ROW, "the order of a run");
     const run = new SpilledRun();
     const spillTypes = this.spillTypes;
     const charge = new StagingCharge(this.pool, this.pages, spillTypes.length);
@@ -2479,7 +2480,7 @@ class Sorter {
         this.#useSemanticStep();
         return true;
       }
-      if (retried) throw new RangeError("A spill page's sort operands could not be decoded");
+      if (retried) throw noRoom("sort", needed, "a page's sort keys");
       retried = true;
       const step = held.charged + needed;
       this.#releaseCursor(cursor);
@@ -2889,28 +2890,17 @@ function* emitJob(
   rowNumber: number,
   slice: Slice,
 ): SlicedJob<void> {
-  const guard = retryGuard("sort emit");
-  let retryNeed = 0;
+  const step = new RowStep(emitter.sorter.io, "sort", "an output row");
   let done = 0;
   while (done < count) {
-    const added = emitter.take(range, from + done, count - done, rowNumber + done);
+    const most = step.held ? 1 : count - done;
+    const added = emitter.take(range, from + done, most, rowNumber + done);
     done += added;
-    if (added > 0) retryNeed = 0;
+    if (added > 0) step.end();
     if (done >= count && !emitter.full) return;
     if (emitter.out.rows === 0) {
-      const need = rowNeed(emitter, range, from + done);
-      const totalNeed = emitter.sorter.pool.used + need;
-      if (retryNeed > 0 && totalNeed <= retryNeed) {
-        throw new MemoryAdmissionError(
-          "Sort",
-          need,
-          emitter.sorter.pool.room,
-          "could not fund one output row after retry",
-        );
-      }
-      guard.round(totalNeed);
-      retryNeed = totalNeed;
-      yield emitter.sorter.io.need(need);
+      emitter.out.reset(true);
+      yield step.ask(rowNeed(emitter, range, from + done));
       continue;
     }
     const flushed = emitter.flush();
@@ -2980,7 +2970,7 @@ class HeldRow {
       )
         return;
       this.#drop();
-      if (attempt > 0) throw new RangeError("A held sort row could not be allocated");
+      if (attempt > 0) throw noRoom("sort", this.store.appendNeed(columns, row), "a held row");
       const operands = decodes ? operandBytes(types, keys, columns, row, row + 1) : 0;
       await sorter.io.need(this.store.appendNeed(columns, row) + operands);
     }

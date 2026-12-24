@@ -84,6 +84,8 @@ class WriteBuffers implements ByteCharge {
 }
 const PASS_SLOTS = 64;
 const PASS_METADATA_BYTES = PASS_SLOTS * 512;
+/** What the lookup and the partitions of a frozen pass take before their first row. */
+const FREEZE_BYTES = 32 << 10;
 
 interface Pass {
   readonly run: HashTape;
@@ -473,6 +475,11 @@ export class HybridAggregateOperator implements Operator {
         yield* this.#split(batch);
         return;
       }
+      // Without GROUP BY there is one group: no other groups' rows to set aside.
+      if (this.rel.groupBy.length === 0) {
+        yield* readValue(this.#evict(batch, keys));
+        return;
+      }
       yield* readValue(this.#freeze(previous));
       yield* readValue(this.#routeFrozen(batch));
       return;
@@ -553,7 +560,8 @@ export class HybridAggregateOperator implements Operator {
    * the size needed is asked, beside the room this pass's output batches take.
    */
   async #prepareKeys(batch: Batch, geometric: number): Promise<boolean> {
-    if (!this.#tight) {
+    // Without GROUP BY there is one group and no key; its state asks for its output's room.
+    if (!this.#tight || this.rel.groupBy.length === 0) {
       if (await this.#workspace.prepare(geometric, this.#controller.signal)) return true;
       if (this.shared.fixed || this.rel.groupBy.length === 0) return false;
       this.#tight = true;
@@ -606,6 +614,9 @@ export class HybridAggregateOperator implements Operator {
     if (!table) throw new Error("Variable scalar state needs eviction, not new-group spilling");
     // A freeze stops admission permanently for this pass, including key IDs assigned
     // in preparation but never transitioned. They are not resident groups.
+    // Keys read by now may have filled the pool past its size.
+    await this.#io.need(FREEZE_BYTES);
+    this.#check();
     this.#frozen = new FrozenGroups(this.#ioPool, groups);
     this.#frozen.build(table, () => this.#check());
     this.#hash.sealGroups(groups);

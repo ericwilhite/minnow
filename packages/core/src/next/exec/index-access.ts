@@ -57,6 +57,7 @@ import { SortOperator } from "./sort.js";
 import { bindParameter, nullParameter } from "./parameters.js";
 import { ModifyTargetSet, targetSetRoom } from "./modify-target-set.js";
 import { TableScan } from "./table-scan.js";
+import { noRoom } from "./errors.js";
 
 export type IndexRel = Extract<Rel, { op: "keyLookup" | "indexRange" }>;
 const EMPTY = new Uint8Array(0);
@@ -352,7 +353,7 @@ export function encodeIndexKey(
       specs[i] = { vector, direction: "asc", nulls: "last" };
     }
     const result = encodeKeyBatch("equality", specs, ONE_ROW_SELECTION, out);
-    if (!result.done) throw new RangeError("Prepaid index key workspace did not fit");
+    if (!result.done) throw noRoom("index key", result.requiredBytes, "its bytes");
     return out.key(0);
   }
   const tupleArena = new OutputArena(grant, 1);
@@ -370,7 +371,7 @@ export function encodeIndexKey(
       ONE_ROW_SELECTION,
       out,
     );
-    if (!result.done) throw new RangeError("Prepaid index key workspace did not fit");
+    if (!result.done) throw noRoom("index key", result.requiredBytes, "its bytes");
     return out.key(0);
   } catch (error) {
     if (error instanceof ExpressionMemoryError)
@@ -489,7 +490,7 @@ function writeArrayElementKey(
     }
   } catch (error) {
     if (error instanceof Error && (error.message === "denied" || error.message === "full"))
-      throw new RangeError("Prepaid index key workspace did not fit", { cause: error });
+      throw noRoom("index key", writer.length, "its bytes");
     throw error;
   }
   return writer.view();

@@ -182,14 +182,22 @@ it.each(seedsFor("aggregate-hybrid-new-groups", [0xb4b5, 0xb4b6]))(
             expect(new Map(sink.rows.map((r) => [r[0], r.slice(1).map(Number)]))).toEqual(
               new Map(expected.rows.map((r) => [r.k, [r.n, r.s, r.a, r.d].map(Number)])),
             );
-            expect(operator.profile.spilledRows).toBeGreaterThan(0);
+            // A pass holds 2,048 groups. Each of a group's three rows is written again for every
+            // pass that had no room for it.
+            const { spilledRows, collapsed } = operator.profile;
+            if (groups <= 6000)
+              expect(spilledRows).toBe(
+                3 * (Math.max(0, groups - 2048) + Math.max(0, groups - 4096)),
+              );
+            else expect(spilledRows).toBeGreaterThan(0);
             expect(operator.profile.passes).toBeGreaterThan(0);
             if (groups === 10000) expect(operator.profile.maxLevel).toBeGreaterThanOrEqual(2);
             if (operator.profile.maxLevel >= 2) reach.reach("recursive repartition");
-            if (reverse) {
-              expect(operator.profile.collapsed).toBeGreaterThan(0);
-              reach.reach("bounded job directory");
-            }
+            // One pending pass (`reverse`) joins the partitions a later pass still leaves, and
+            // these keys leave two or more of them from 4,099 groups on.
+            if (groups <= 6000) expect(collapsed).toBe(reverse && groups >= 4099 ? 1 : 0);
+            else if (reverse) expect(collapsed).toBeGreaterThan(0);
+            if (collapsed > 0) reach.reach("bounded job directory");
             reach.reach("resident update");
             reach.reach("new group spill");
             reach.reach("later pass");

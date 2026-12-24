@@ -88,6 +88,11 @@ export const SPILL_POOL_REACH = [
   "loan",
   "loan beside granted room",
   "granted room in use past its step",
+  "another holder took bytes during a loan",
+  "row's loan held while buffers were freed",
+  "row's loan held beside a buffer of the grant's",
+  "row asked again for more",
+  "row refused for asking the same again",
 ] as const;
 
 /** next/exec/sort-run-steps.test.ts: how a sort with little room wrote its runs. */
@@ -2070,6 +2075,40 @@ export const COLUMN_STORE_REACH = [
   "very wide rows take the smallest chunk",
   "chunk dropped behind the reader",
   "reset with several chunks",
+] as const;
+
+/** next/exec/column-store-need.test.ts: rows a store took with exactly the bytes it asked for. */
+export const COLUMN_STORE_NEED_REACH = [
+  "row from vectors with exactly its need",
+  "row from another store with exactly its need",
+  "new chunk",
+  "wide decimal row",
+  "existing rows became wide",
+  "two columns changed representation in one row",
+  "NULL row in a wide column",
+  "many rows refused partway",
+  "rows refused beside a wide column",
+] as const;
+
+/** next/exec/large-row-steps.test.ts: operators whose rows are large beside their room. */
+export const LARGE_ROW_STEP_REACH = [
+  "join",
+  "join of several spilled partitions",
+  "join padded its unmatched rows",
+  "join with wide decimals",
+  "top rows of a window",
+  "window value of another row",
+  "window default of another column",
+  "sort",
+  "a step borrowed the progress lane",
+  "growth refused",
+] as const;
+
+/** next/testing/open-memory.test.ts: opening a database at caps around the smallest that opens it. */
+export const OPEN_MEMORY_REACH = [
+  "opened",
+  "refused below the owner's minimum",
+  "refused for the opening's metadata",
 ] as const;
 
 /** Join output demand over every expression shape and placement (join-demand-expressions). */
@@ -5835,6 +5874,7 @@ export const WINDOW_PACKING_REACH = [
   "a blocked consumer",
   "a lazy default",
   "a column default",
+  "a large partition short of memory after small ones",
 ] as const;
 
 /** Complete owner validation and private selective materialization are independently observed. */
@@ -7851,6 +7891,22 @@ export const SPILL_DIFFERENTIAL_REACH = [
   "recent rows",
   "stored rows",
   "refused below its minimum",
+] as const;
+
+/** The same answers when memory is refused at any request, over a few very wide rows. */
+export const SPILL_REFUSAL_REACH = [
+  "GROUP BY",
+  "ORDER BY",
+  "join",
+  "semi join",
+  "mark join",
+  "set operation",
+  "window over small and large partitions",
+  "window of wide values",
+  "window over wide keys",
+  "not refused",
+  "completed",
+  "ended with 53200",
 ] as const;
 
 /** next/testing/spill-cost.test.ts: every operator that spills, on stored and on recent rows. */

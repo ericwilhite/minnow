@@ -316,4 +316,63 @@ describe("spilled SQL join/sort/group-by and lean point-read sizing vs PGlite", 
       }
     }
   });
+
+  it("finishes windows and joins of rows of several long texts at 28 to 64 MB", async () => {
+    const backend = new MemoryBackend();
+    const texts = ["t0", "t1", "t2"];
+    const statements = [
+      `CREATE TABLE lr_a (id INT PRIMARY KEY, k INT, ${texts.map((t) => `${t} TEXT`).join(", ")})`,
+      ...[1, 21, 41].map(
+        (from) =>
+          `INSERT INTO lr_a SELECT g, g % 3, repeat('a', 1 + (g * 7919) % 60000), repeat('b', 60000), repeat('c', 1 + (g * 7919) % 60000) FROM generate_series(${String(from)}, ${String(from + 19)}) s(g)`,
+      ),
+    ];
+    const setup = await MinnowDatabase.open({ backend, memoryLimitBytes: 256 << 20 });
+    for (const sql of statements) {
+      await pg.exec(sql);
+      await setup.execute(sql);
+    }
+    await setup.close();
+    // The rows themselves are 7 MB, so both sides are compared by the length of every text.
+    const queries = [
+      {
+        sql: "SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM lr_a) z WHERE rn <= 20",
+        rest: "rn::int AS rn",
+      },
+      {
+        sql: "SELECT *, lag(t1) OVER (PARTITION BY k ORDER BY id) AS before FROM lr_a",
+        rest: "length(before) AS before",
+      },
+      {
+        sql: "SELECT a.*, b.id AS other, b.t1 AS more FROM lr_a a FULL JOIN lr_a b ON a.id = b.id + 7",
+        rest: "other, length(more) AS more",
+      },
+    ];
+    const size = (value: unknown) =>
+      typeof value === "string" ? value.length : typeof value === "bigint" ? Number(value) : value;
+    const sorted = (rows: Array<Record<string, unknown>>) =>
+      rows
+        .map((row) =>
+          JSON.stringify(Object.fromEntries(Object.entries(row).map(([k, v]) => [k, size(v)]))),
+        )
+        .sort();
+    for (const { sql, rest } of queries) {
+      const lengths = texts.map((t) => `length(${t}) AS ${t}`).join(", ");
+      const want = sorted(
+        (await pg.query(`SELECT id, k, ${lengths}, ${rest} FROM (${sql}) q`)).rows as Array<
+          Record<string, unknown>
+        >,
+      );
+      for (const capMb of [28, 32, 48, 64]) {
+        const db = await MinnowDatabase.open({ backend, memoryLimitBytes: capMb << 20 });
+        try {
+          const got = sorted((await db.query(sql)).rows());
+          expect(got, `cap=${String(capMb)}MB ${sql}`).toEqual(want);
+          expect((await db.memoryStats()).loanedBytes).toBe(0);
+        } finally {
+          await db.close();
+        }
+      }
+    }
+  });
 });

@@ -653,6 +653,48 @@ describe("hash join: spill", () => {
       expect(multiRes.join.profile.forwardedPages).toBeGreaterThan(0);
     }, 120_000);
 
+  it("takes the keys of a batch in parts when they do not fit at once", async () => {
+    // An array key is encoded beside its page. At the join's minimum the keys of a page of these
+    // are more than the room left: 420 short rows, or 5 of 6,000 numbers.
+    const types: PhysicalType[] = [{ kind: "array", element: INT }, INT];
+    for (const [numbers, rows] of [
+      [30, 20_000],
+      [6000, 300],
+    ] as const) {
+      const tail = ",7".repeat(numbers);
+      const row = (i: number): Row => [`[${String(i)}${tail}]`, i];
+      const build = Array.from({ length: rows }, (_, i) => row(i));
+      const probe = Array.from({ length: 150 }, (_, i) => row(i * 2 + rows - 200));
+      for (const kind of ["inner", "full"] as const)
+        await check(spec(kind, types, types, 1), build, probe, { cap: "tight", slack: 0 });
+    }
+  });
+
+  it("does not load a wide row that no probe row can match", async () => {
+    // Every key falls into one partition of the first level and parts from the others in the next,
+    // so no wide build row meets a probe row. Loading one beside its page needs more than there is.
+    const part = (k: number, level: number) =>
+      levelHash(fmix32((k ^ HASH_SEED) >>> 0), level) >>> 28;
+    const keys: number[] = [];
+    for (let k = 0; keys.length < 5; k++)
+      if (part(k, 0) === 0 && !keys.some((other) => part(other, 1) === part(k, 1))) keys.push(k);
+    const [wide = 0, ...others] = keys;
+    const texts = Array.from({ length: 8 }, () => TEXT);
+    const types = [INT, ...texts];
+    const row = (k: number, bytes: number): Row => [
+      k,
+      ...texts.map((_, c) => String(c).repeat(bytes)),
+    ];
+    for (const kib of [120, 130])
+      for (const kind of ["inner", "left", "semi", "anti"] as const)
+        await check(
+          spec(kind, types, types, 1),
+          [row(wide, kib * 1024)],
+          others.map((k) => row(k, 8)),
+          { cap: "tight", slack: 0 },
+        );
+  });
+
   // `HashJoinSpec.oldestFirst`: each probe row meets its build rows in the order they came in.
   // UPDATE … FROM keeps the first, so a spill that changed the order would change what it writes.
   for (const seed of SEEDS)
@@ -1107,6 +1149,42 @@ describe("hash join: the spill pool's progress loans", () => {
       expect(poolUsedBeforeClose).toBe(0);
       expect(governor.usedBytes).toBe(0);
       expect(spill.bytesInUse).toBe(0);
+    }
+  });
+
+  it("keeps replay headroom beside a swapped build, so its replay takes no loans", async () => {
+    // Eight text columns: a joined row grows many output buffers. The swapped side would fill the
+    // pool, and each step of the replay would borrow from the lane that all queries share.
+    const texts = Array.from({ length: 8 }, () => TEXT);
+    const types = [INT, ...texts];
+    const row = (k: number, side: string, bytes: number): Row => [
+      k,
+      ...texts.map((_, c) => `${side}${String(c)}-${side.repeat(bytes)}`),
+    ];
+    const part0: number[] = [];
+    const others: number[] = [];
+    for (let k = 1; part0.length < 800 || others.length < 300; k++)
+      (levelHash(fmix32((k ^ HASH_SEED) >>> 0), 0) >>> 28 === 0 ? part0 : others).push(k);
+    const prototype = Governor.prototype as unknown as { grow: (...a: unknown[]) => boolean };
+    const { grow } = prototype;
+    prototype.grow = () => false;
+    try {
+      for (const rows of [650, 700, 750, 800]) {
+        const keys = part0.slice(0, rows);
+        const { join } = await check(
+          spec("inner", types, types, 1),
+          [
+            ...keys.map((k) => row(k, "b", 125)),
+            ...others.slice(0, 300).map((k) => row(k, "o", 1)),
+          ],
+          keys.map((k) => row(k, "p", 47)),
+          { cap: "tight", slack: 0, batchRows: 256, direct: false },
+        );
+        expect(join.profile.swappedPartitions, "swapped").toBeGreaterThan(0);
+        expect(join.profile.loans, `${String(rows)} rows`).toBe(0);
+      }
+    } finally {
+      prototype.grow = grow;
     }
   });
 

@@ -191,6 +191,47 @@ function randomKeys(random: () => number, collation: string | null = null): Sort
   }));
 }
 
+// The rows of an output batch are held past the sort's pool, and the abort closes the pool first.
+it.each([
+  { wideEvery: 10, room: 24 << 20, merged: false },
+  { wideEvery: 1, room: 6 << 20, merged: true },
+])("ends with its consumer's own error (merged: $merged)", async ({ wideEvery, room, merged }) => {
+  const types = [INT, TEXT];
+  const rows = Array.from({ length: 40 }, (_, i): Row => {
+    return [i, "w".repeat(i % wideEvery === 0 ? 300_000 : 300)];
+  });
+  const minimum = sortMinimumBytes(types);
+  const governor = new Governor(minimum + room);
+  const spill = new MemorySpillService();
+  const grant = await governor.admit({ label: "sort", minimumBytes: minimum, spillable: true });
+  const failure = new Error("the consumer failed");
+  const sort = new SortOperator(
+    {
+      types,
+      keys: [{ column: 0, direction: "asc", nulls: "last", collation: null }],
+      limit: null,
+      offset: 0,
+      withTies: false,
+    },
+    { grant, spill, queryId: 3 },
+    {
+      push: () => {
+        throw failure;
+      },
+      ready: () => Promise.resolve(),
+      finish: () => undefined,
+      abort: () => undefined,
+    },
+  );
+  await expect(drive(new ArraySource(batchesOf(types, rows, { batchRows: 4 })), sort)).rejects.toBe(
+    failure,
+  );
+  expect(sort.profile.spilledBytes > 0).toBe(merged);
+  await sort.closed;
+  expect(governor.usedBytes).toBe(0);
+  expect(spill.bytesInUse).toBe(0);
+});
+
 describe("sort", () => {
   for (const seed of SEEDS)
     for (const tight of [undefined, 64 * 1024])
