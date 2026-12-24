@@ -7946,6 +7946,8 @@ export const SPILL_DIFFERENTIAL_REACH = [
   "repeated keys spilled",
   "JSONB keys spilled",
   "array keys spilled",
+  "BIGINT keys spilled",
+  "TIMESTAMPTZ keys spilled",
   "recent rows",
   "stored rows",
   "refused below its minimum",

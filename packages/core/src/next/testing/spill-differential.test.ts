@@ -29,20 +29,25 @@ afterAll(async () => {
 type Reach = (typeof SPILL_DIFFERENTIAL_REACH)[number];
 
 const DDL =
-  "CREATE TABLE t(id INTEGER PRIMARY KEY, i INTEGER, w TEXT, n NUMERIC(14,3), f FLOAT8, b BOOLEAN, d JSONB, a NUMERIC[])";
+  "CREATE TABLE t(id INTEGER PRIMARY KEY, i INTEGER, w TEXT, n NUMERIC(14,3), f FLOAT8, b BOOLEAN, d JSONB, a NUMERIC[], l BIGINT, z TIMESTAMPTZ)";
 /**
  * `keys` different keys over `rows` rows, text up to `width` bytes, a few NULLs in each column.
  * Equal documents and arrays have two spellings: the number of one is `3`, of the next `3.0`.
+ * The 64-bit keys have both signs, and low words below and past 2^31: `l` is small, negative, a
+ * time in milliseconds, or past 2^53.
  */
 const load = (rows: number, keys: number, width: number): string => {
-  const k = `(g*7919)%${String(keys)}`;
+  const k = `(g*7919)%${String(keys)}`,
+    big = `((${k})/8)%4`;
   return (
     `INSERT INTO t SELECT g,CASE WHEN ${k}%97=5 THEN NULL ELSE ${k} END,` +
     `CASE WHEN ${k}%89=7 THEN NULL ELSE repeat(md5((${k})::text),1+(${k})%${String(Math.ceil(width / 32))}) END,` +
     `CASE WHEN ${k}%83=9 THEN NULL ELSE (${k})::numeric/8 END,` +
     `CASE WHEN g%79=11 THEN NULL ELSE (g%1000)*0.25 END,g%3=0,` +
     `CASE WHEN ${k}%73=3 THEN NULL ELSE ('{"n": '||(${k})::text||CASE WHEN g%2=0 THEN '.0' ELSE '' END||', "w": "'||repeat(md5((${k})::text),1+(${k})%${String(Math.ceil(width / 32))})||'"}')::jsonb END,` +
-    `CASE WHEN ${k}%71=2 THEN NULL WHEN g%2=0 THEN ARRAY[${k},NULL,1.50] ELSE ARRAY[(${k})::numeric(14,2),NULL,1.5] END FROM generate_series(1,${String(rows)}) x(g)`
+    `CASE WHEN ${k}%71=2 THEN NULL WHEN g%2=0 THEN ARRAY[${k},NULL,1.50] ELSE ARRAY[(${k})::numeric(14,2),NULL,1.5] END,` +
+    `CASE WHEN ${k}%67=4 THEN NULL WHEN ${big}=0 THEN ${k} WHEN ${big}=1 THEN -1234567::bigint*(${k}) WHEN ${big}=2 THEN 1700000000000+1234567::bigint*(${k}) ELSE 1152921504606846976+2147483659::bigint*(${k}) END,` +
+    `CASE WHEN ${k}%61=6 THEN NULL ELSE TIMESTAMPTZ '1969-12-01T00:00:00Z'+(${k})*INTERVAL '1234.567 seconds' END FROM generate_series(1,${String(rows)}) x(g)`
   );
 };
 
@@ -53,7 +58,22 @@ interface Statement {
   readonly shape: Reach;
   readonly keys: string;
 }
-const KEYS = ["i", "w", "n", "i,w", "w,n,b", "b,i", "d", "a", "d,b", "i,a"] as const;
+const KEYS = [
+  "i",
+  "w",
+  "n",
+  "i,w",
+  "w,n,b",
+  "b,i",
+  "d",
+  "a",
+  "d,b",
+  "i,a",
+  "l",
+  "z",
+  "l,z",
+  "l,w",
+] as const;
 const key = fc.constantFrom(...KEYS);
 const each = (keys: string, map: (column: string) => string): string =>
   keys.split(",").map(map).join(",");
@@ -65,7 +85,15 @@ const shown = (keys: string, from = ""): string =>
   each(keys, (c) => {
     if (c === "w") return `md5(${from}w) w,length(${from}w) wl`;
     if (c === "d") return `(${from}d->>'n')::float8 dn,md5(${from}d->>'w') dw`;
-    return c === "a" ? `${from}a[1]::float8 a1` : c === "n" ? `${from}n::text n` : from + c;
+    return c === "a"
+      ? `${from}a[1]::float8 a1`
+      : c === "n"
+        ? `${from}n::text n`
+        : c === "l"
+          ? `${from}l::text l`
+          : c === "z"
+            ? `extract(epoch from ${from}z)::text z`
+            : from + c;
   });
 const statement: fc.Arbitrary<Statement> = fc.oneof(
   key.map((keys): Statement => ({
@@ -204,6 +232,8 @@ it.each(seedsFor("spill-differential", [0x5d1f, 0x5d20, 0x5d21, 0x5d22]))(
                 for (const [column, kind] of [
                   ["d", "JSONB"],
                   ["a", "array"],
+                  ["l", "BIGINT"],
+                  ["z", "TIMESTAMPTZ"],
                 ] as const)
                   if (keyed.includes(column) && create.mock.calls.length > 0)
                     reach.reach(`${kind} keys spilled`);
