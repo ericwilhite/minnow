@@ -307,6 +307,8 @@ export interface WindowProfile {
   /** Rows ordered by the grouped sort (window-sort.ts), and its refusals (rows moved to the sort). */
   groupedRows: number;
   groupedFallbacks: number;
+  /** Consecutive 1-row partitions emitted by the vectorized single-row batch path. */
+  singleRowPartitions: number;
   sort: SortProfile;
 }
 
@@ -750,7 +752,11 @@ export class WindowOperator implements Operator {
         if (topK.skippedPartition && partCol >= 0) {
           const groups = new Int32Array(length);
           for (const i of live) groups[(ids[i] ?? 0) & store.chunkMask] = gids[i] ?? 0;
-          const partVec = topK.partitionColumnFor(groups, 0, length);
+          let partVec = topK.partitionColumnFor(groups, 0, length, this.#evaluator.pool);
+          while (partVec !== null && "needed" in partVec) {
+            await this.#evaluator.io.need(partVec.needed);
+            partVec = topK.partitionColumnFor(groups, 0, length, this.#evaluator.pool);
+          }
           if (partVec !== null) columns[partCol] = partVec;
         }
         const selection = { rows, count: rows.length };
@@ -780,7 +786,11 @@ export class WindowOperator implements Operator {
       grouped.prepareFallback();
       const store = grouped.store;
       for (let k = store.chunkCount - 1; k >= 0; k--) {
-        const columns = grouped.batchColumns(k);
+        let columns = grouped.batchColumns(k, this.#evaluator.pool);
+        while ("needed" in columns) {
+          await this.#evaluator.io.need(columns.needed);
+          columns = grouped.batchColumns(k, this.#evaluator.pool);
+        }
         const length = Math.min(store.chunkRows, store.rows - k * store.chunkRows);
         if (
           length > 0 &&
@@ -1294,6 +1304,7 @@ class Evaluator implements Operator {
     loans: 0,
     groupedRows: 0,
     groupedFallbacks: 0,
+    singleRowPartitions: 0,
     sort: undefined as unknown as SortProfile,
   };
 
@@ -1606,77 +1617,87 @@ class Evaluator implements Operator {
     const groups = groupOf.length;
     let p = 0;
     let pPos = starts[0] ?? 0;
-    while (p < groups && !this.context.stopped?.()) {
-      const batchStart = pPos;
-      let batchCount = 0;
-      while (p < groups && batchCount < BATCH_ROWS) {
-        const pEnd = starts[p + 1] ?? 0;
-        const avail = pEnd - pPos;
-        if (avail <= 0) {
-          p++;
-          pPos = starts[p] ?? pPos;
-          continue;
+    try {
+      while (p < groups && !this.context.stopped?.()) {
+        const batchStart = pPos;
+        let batchCount = 0;
+        while (p < groups && batchCount < BATCH_ROWS) {
+          const pEnd = starts[p + 1] ?? 0;
+          const avail = pEnd - pPos;
+          if (avail <= 0) {
+            p++;
+            pPos = starts[p] ?? pPos;
+            continue;
+          }
+          const take = Math.min(avail, BATCH_ROWS - batchCount);
+          if (skippedPart) batchGids.fill(groupOf[p] ?? 0, batchCount, batchCount + take);
+          batchCount += take;
+          pPos += take;
+          if (pPos >= pEnd) {
+            p++;
+            pPos = starts[p] ?? pPos;
+          }
         }
-        const take = Math.min(avail, BATCH_ROWS - batchCount);
-        if (skippedPart) batchGids.fill(groupOf[p] ?? 0, batchCount, batchCount + take);
-        batchCount += take;
-        pPos += take;
-        if (pPos >= pEnd) {
-          p++;
-          pPos = starts[p] ?? pPos;
-        }
-      }
-      if (batchCount === 0) break;
-      gatherStore.reset(true);
-      const step = new RowStep(this.io, "window", "a row of the first ranks");
-      let added = gatherStore.appendFrom(topK.store, gatherCols, ids, batchStart, batchCount);
-      while (added === 0) {
+        if (batchCount === 0) break;
         gatherStore.reset(true);
-        yield step.ask(gatherStore.appendFromNeed(topK.store, gatherCols, ids[batchStart] ?? 0));
-        added = gatherStore.appendFrom(topK.store, gatherCols, ids, batchStart, 1);
-      }
-      step.end();
-      if (added < batchCount) {
-        // A refusal ends the batch at the rows it has: the next one goes on from there.
-        batchCount = added;
-        pPos = batchStart + added;
-        while (p > 0 && (starts[p] ?? 0) > pPos) p--;
-      }
-      const columns: Vector[] = this.spec.types.map((_, c) => gatherStore.chunk(c, 0));
-      if (skippedPart) {
-        const partVec = topK.partitionColumnFor(batchGids, 0, batchCount);
-        if (partVec !== null) columns[partCol] = partVec;
-      }
-      const rankVec: FlatVector =
-        call.type.kind === "int32"
-          ? (() => {
-              for (let i = 0; i < batchCount; i++) output.i32[i] = ranks[batchStart + i] ?? 0;
-              return {
+        const step = new RowStep(this.io, "window", "a row of the first ranks");
+        let added = gatherStore.appendFrom(topK.store, gatherCols, ids, batchStart, batchCount);
+        while (added === 0) {
+          gatherStore.reset(true);
+          yield step.ask(gatherStore.appendFromNeed(topK.store, gatherCols, ids[batchStart] ?? 0));
+          added = gatherStore.appendFrom(topK.store, gatherCols, ids, batchStart, 1);
+        }
+        step.end();
+        if (added < batchCount) {
+          // A refusal ends the batch at the rows it has: the next one goes on from there.
+          batchCount = added;
+          pPos = batchStart + added;
+          while (p > 0 && (starts[p] ?? 0) > pPos) p--;
+        }
+        const columns: Vector[] = this.spec.types.map((_, c) => gatherStore.chunk(c, 0));
+        if (skippedPart) {
+          const partStep = new RowStep(this.io, "window", "a partition key dictionary");
+          let partVec = topK.partitionColumnFor(batchGids, 0, batchCount, this.pool);
+          while (partVec !== null && "needed" in partVec) {
+            yield partStep.ask(partVec.needed);
+            partVec = topK.partitionColumnFor(batchGids, 0, batchCount, this.pool);
+          }
+          partStep.end();
+          if (partVec !== null) columns[partCol] = partVec;
+        }
+        const rankVec: FlatVector =
+          call.type.kind === "int32"
+            ? (() => {
+                for (let i = 0; i < batchCount; i++) output.i32[i] = ranks[batchStart + i] ?? 0;
+                return {
+                  form: "flat",
+                  type: call.type,
+                  length: batchCount,
+                  validity: null,
+                  data: { layout: "i32", values: output.i32 },
+                };
+              })()
+            : {
                 form: "flat",
                 type: call.type,
                 length: batchCount,
                 validity: null,
-                data: { layout: "i32", values: output.i32 },
-              };
-            })()
-          : {
-              form: "flat",
-              type: call.type,
-              length: batchCount,
-              validity: null,
-              data: {
-                layout: "int64",
-                values: {
-                  repr: "safe",
-                  values: ranks.subarray(batchStart, batchStart + batchCount),
+                data: {
+                  layout: "int64",
+                  values: {
+                    repr: "safe",
+                    values: ranks.subarray(batchStart, batchStart + batchCount),
+                  },
                 },
-              },
-            };
-      columns.push(rankVec);
-      this.profile.rowsOut += batchCount;
-      if (this.downstream.push({ length: batchCount, columns, selection: null }) === "blocked")
-        yield this.downstream.ready();
-      if (this.slice.due()) yield;
+              };
+        columns.push(rankVec);
+        this.profile.rowsOut += batchCount;
+        if (this.downstream.push({ length: batchCount, columns, selection: null }) === "blocked")
+          yield this.downstream.ready();
+        if (this.slice.due()) yield;
+      }
+    } finally {
+      topK.releaseReconstruct();
     }
     return true;
   }
@@ -1808,7 +1829,13 @@ class Evaluator implements Operator {
         step.end();
         const columns: Vector[] = this.spec.types.map((_, c) => gatherStore.chunk(c, 0));
         if (skippedPart) {
-          const partVec = rows.partitionColumnFor(groupOf, p, added);
+          const partStep = new RowStep(this.io, "window", "a partition key dictionary");
+          let partVec = rows.partitionColumnFor(groupOf, p, added, this.pool);
+          while (partVec !== null && "needed" in partVec) {
+            yield partStep.ask(partVec.needed);
+            partVec = rows.partitionColumnFor(groupOf, p, added, this.pool);
+          }
+          partStep.end();
           if (partVec !== null) columns[partCol] = partVec;
         }
         for (let f = 0; f < this.spec.functions.length; f++) {
@@ -1818,6 +1845,7 @@ class Evaluator implements Operator {
           columns.push(this.#singleRowVector(call, output, columns, added));
         }
         this.profile.partitions += added;
+        this.profile.singleRowPartitions += added;
         if (this.#packs && added <= PACKED_PARTITION_ROWS) {
           if (!(yield* this.#pack(columns, added))) {
             yield* this.#pushPacked();
@@ -1831,6 +1859,7 @@ class Evaluator implements Operator {
         if (this.slice.due()) yield;
       }
     } finally {
+      rows.releaseReconstruct();
       gatherStore.close();
     }
   }

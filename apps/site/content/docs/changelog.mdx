@@ -215,7 +215,7 @@ for the semver and stored-format compatibility policy.
   balanced widest-fan-in passes, and yield regularly during multi-key radix sorting; `GROUP BY`
   bounds dictionary/constant variable-width aggregates per group, bulk-copies arenas when mostly
   live, and retries refused doubling with exact compacting growth instead of evicting; window
-  queries batch consecutive single-row partitions; and unique fixed-width point reads reserve only
+  queries batch consecutive single-row partitions and slice text-partition ordering; and unique fixed-width point reads reserve only
   what a point probe needs so they do not queue behind waiting writers.
 - **Faster (`@minnowdb/core`, `@minnowdb/export`, `@minnowdb/kysely`).** Text casts, `||`, text
   filters, `UNION`/`EXCEPT`/`INTERSECT`, joins, large sorts, point lookups, bulk writes, live queries,
