@@ -363,6 +363,10 @@ for the semver and stored-format compatibility policy.
   `42P01`, also when the table or index is dropped just before their turn.
 - **`checkIntegrity()` beside `DROP TABLE` (`@minnowdb/core`).** When a table was dropped while the check
   ran, the check could report damage ("Missing table state for catalog table") in a sound database.
+- **Quotes and comments in definitions (`@minnowdb/core`).** `ALTER TABLE t ADD COLUMN c TEXT DEFAULT '"'`
+  failed with "Invalid quoted identifier", and `SET DEFAULT ''';'` or a default in dollar quotes could be
+  cut off or refused. Text in quotes can now hold quotes, semicolons, comment marks, and dollar signs in
+  every definition. A statement that ends with a comment after its semicolon now works.
 - **More default values (`@minnowdb/core`).** `CREATE TABLE` and `ADD COLUMN` refused many plain
   defaults, such as `TIMESTAMPTZ DEFAULT '2020-01-01 00:00:00+00'`, `DATE DEFAULT DATE '2020-01-01'`,
   `BIGINT DEFAULT 9007199254740993`, `INTEGER DEFAULT '7'`, `TEXT DEFAULT 5`, and

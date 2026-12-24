@@ -17870,3 +17870,19 @@ export const DDL_TURNS_REACH = [
   "checkIntegrity() beside DDL",
   "after a rolled back transaction",
 ] as const;
+
+/** DDL with texts and names that hold SQL's own marks (`ddl-text-pglite`). */
+export const DDL_TEXT_REACH = [
+  "a text of double quotes alone",
+  "a semicolon in a text",
+  "a comment mark in a text",
+  "dollar-quoted",
+  "a comment with marks between words",
+  "a semicolon and a comment at the end",
+  "CHECK",
+  "generated column",
+  "view",
+  "CREATE TABLE AS",
+  "enum labels",
+  "trigger body",
+] as const;
