@@ -2512,6 +2512,9 @@ function gatherExactFlatVector(
   });
 }
 
+/** Slice interval for bulk write loops (keeps event-loop stretches well under 8 ms without excessive micro-yields). */
+const WRITE_SLICE_MS = 4;
+
 export class TableWriterImpl implements TableWriter {
   readonly tableId: number;
   readonly #meta: TableDefMeta;
@@ -2525,6 +2528,8 @@ export class TableWriterImpl implements TableWriter {
   #lastRowsUndo = -1;
   #lastRowsCatalog = -1;
   #lastRowsCommand = 0;
+  /** Coalesces taskClock.due() checks across repeated 1-row upsert/update calls. */
+  #singleClockTick = 0;
   /** Indexes of other tables' foreign keys that reference this table's keys. */
   readonly #referenced: ReadonlySet<number>;
 
@@ -2963,7 +2968,7 @@ export class TableWriterImpl implements TableWriter {
       const rows = contiguous ? null : activeRows(batch);
       const count = rows?.length ?? batch.length;
       const done = (): MaybePromise<number> =>
-        taskClock.due() ? yieldTask().then(() => count) : count;
+        this.#writeSliceDue(count) ? yieldTask().then(() => count) : count;
       return this.statement.after(this.#validate(batch.columns, rows, batch.length, null), () => {
         const pending = this.insertRows(batch.columns, rows, count);
         if (written !== null) {
@@ -3109,7 +3114,7 @@ export class TableWriterImpl implements TableWriter {
             ),
           );
           if (pending instanceof Promise) return pending.then(next);
-          if (offset < count && taskClock.due()) return yieldTask().then(next);
+          if (offset < count && taskClock.due(WRITE_SLICE_MS)) return yieldTask().then(next);
         }
       });
     return next();
@@ -3245,7 +3250,7 @@ export class TableWriterImpl implements TableWriter {
         done += take;
         // The next take is written after the probe's read: only while the statement is open.
         if (put instanceof Promise) return put.then(() => this.statement.guard(next));
-        if (done < plan.count && taskClock.due())
+        if (done < plan.count && taskClock.due(WRITE_SLICE_MS))
           return yieldTask().then(() => this.statement.guard(next));
       }
       if (rowIds !== null)
@@ -3704,7 +3709,7 @@ export class TableWriterImpl implements TableWriter {
     reader.skipRunsOutside(lowKey, highKey);
     const run = (first: number): Promise<void> | undefined => {
       for (let entry = first; entry < to; entry++) {
-        if (entry > first && ((entry - first) & 255) === 0 && taskClock.due())
+        if (entry > first && ((entry - first) & 255) === 0 && taskClock.due(WRITE_SLICE_MS))
           return yieldTask().then(() => this.statement.guard(() => run(entry)));
         const slot = delta.keyOf(entry);
         if (alone && delta.head(slot) === entry && delta.nextEntry(entry) < 0) continue;
@@ -3881,10 +3886,15 @@ export class TableWriterImpl implements TableWriter {
                 sources.map(({ vector }) => ({ vector, rows: rows.slice(from, to) })),
                 false,
               );
-        return this.statement.after(this.#inSteps(rowIds.length, this.def.columns, update), () =>
-          this.statement.after(this.statement.fireTriggers(), () =>
-            taskClock.due() ? yieldTask().then(() => rowIds.length) : rowIds.length,
-          ),
+        const { triggers } = this.statement;
+        const finish = (): MaybePromise<number> =>
+          this.#writeSliceDue(rowIds.length)
+            ? yieldTask().then(() => rowIds.length)
+            : rowIds.length;
+        const pending = this.#inSteps(rowIds.length, this.def.columns, update);
+        if (triggers === undefined) return settle(pending, finish);
+        return this.statement.after(pending, () =>
+          this.statement.after(this.statement.fireTriggers(), finish),
         );
       });
     });
@@ -4219,12 +4229,15 @@ export class TableWriterImpl implements TableWriter {
         if (rowIds.length === 0) return 0;
         const remove = (from: number, to: number) =>
           this.#delete(to - from === rowIds.length ? rowIds : rowIds.slice(from, to));
-        return this.statement.after(
-          this.#inSteps(rowIds.length, this.#deleteColumnDefs(), remove),
-          () =>
-            this.statement.after(this.statement.fireTriggers(), () =>
-              taskClock.due() ? yieldTask().then(() => rowIds.length) : rowIds.length,
-            ),
+        const { triggers } = this.statement;
+        const finish = (): MaybePromise<number> =>
+          this.#writeSliceDue(rowIds.length)
+            ? yieldTask().then(() => rowIds.length)
+            : rowIds.length;
+        const pending = this.#inSteps(rowIds.length, this.#deleteColumnDefs(), remove);
+        if (triggers === undefined) return settle(pending, finish);
+        return this.statement.after(pending, () =>
+          this.statement.after(this.statement.fireTriggers(), finish),
         );
       });
     });
@@ -4259,7 +4272,7 @@ export class TableWriterImpl implements TableWriter {
         const done = step(from, to);
         from = to;
         if (done instanceof Promise) return done.then(() => this.statement.guard(next));
-        if (from < count && taskClock.due())
+        if (from < count && taskClock.due(WRITE_SLICE_MS))
           return yieldTask().then(() => this.statement.guard(next));
       }
     };
@@ -4459,10 +4472,59 @@ export class TableWriterImpl implements TableWriter {
    * Read the published state directly: after relief we may need to price a new group, and making
    * a snapshot for that quote would charge a new metadata pin before admission.
    */
+  #writeSliceDue(count: number): boolean {
+    if (count <= 1 && (++this.#singleClockTick & 31) !== 0) return false;
+    return taskClock.due(WRITE_SLICE_MS);
+  }
+
   #markBytes(rowIds: readonly number[]): number {
+    const n = rowIds.length;
+    if (n === 0) return 0;
     const table = need(this.statement.tx.hooks.state().tables.get(this.tableId));
+    const seq = this.statement.seq;
+    // Fast path for 1-row updates/deletes (every ON CONFLICT DO UPDATE row): zero Map/array alloc.
+    if (n === 1) {
+      const rowId = rowIds[0] ?? 0;
+      const locator = rowLocator(table, rowId);
+      const segment = Math.floor(locator / 65_536);
+      const pos = locator % 65_536;
+      const markTable =
+        segment < table.groups.count
+          ? table.groupDeletes.byGroup.get(table.groups.groupId(segment))
+          : need(table.memtables[segment - table.groups.count]).deletions;
+      const q = MarkTable.quote(markTable, 1, seq, pos);
+      return q.net + q.copied;
+    }
+    // Single-segment fast path (nearly all batch updates/deletes): avoid Map/object allocation.
+    const firstRowId = rowIds[0] ?? 0;
+    const firstLocator = rowLocator(table, firstRowId);
+    const firstSegment = Math.floor(firstLocator / 65_536);
+    const firstBase = firstRowId - (firstLocator % 65_536);
+    const firstEnd = segmentEnd(table, firstSegment);
+    let k = 0;
+    let firstMaxPos = 0;
+    while (k < n) {
+      const r = rowIds[k] ?? 0;
+      if (r < firstBase || r >= firstEnd) break;
+      const pos = r - firstBase;
+      if (pos > firstMaxPos) firstMaxPos = pos;
+      k++;
+    }
+    if (k === n) {
+      const markTable =
+        firstSegment < table.groups.count
+          ? table.groupDeletes.byGroup.get(table.groups.groupId(firstSegment))
+          : need(table.memtables[firstSegment - table.groups.count]).deletions;
+      const q = MarkTable.quote(markTable, n, seq, firstMaxPos);
+      return q.net + q.copied;
+    }
     const counts = new Map<MarkTable | number, { added: number; maxPos: number }>();
-    for (let k = 0; k < rowIds.length;) {
+    const firstTarget =
+      firstSegment < table.groups.count
+        ? table.groups.groupId(firstSegment)
+        : need(table.memtables[firstSegment - table.groups.count]).deletions;
+    counts.set(firstTarget, { added: k, maxPos: firstMaxPos });
+    for (; k < n;) {
       const rowId = rowIds[k] ?? 0;
       const locator = rowLocator(table, rowId);
       const segment = Math.floor(locator / 65_536);
@@ -4475,7 +4537,7 @@ export class TableWriterImpl implements TableWriter {
       const end = segmentEnd(table, segment);
       const from = k;
       let maxPos = 0;
-      while (k < rowIds.length && (rowIds[k] ?? 0) >= base && (rowIds[k] ?? 0) < end) {
+      while (k < n && (rowIds[k] ?? 0) >= base && (rowIds[k] ?? 0) < end) {
         const pos = (rowIds[k] ?? 0) - base;
         if (pos > maxPos) maxPos = pos;
         k++;
@@ -4487,7 +4549,6 @@ export class TableWriterImpl implements TableWriter {
         if (maxPos > entry.maxPos) entry.maxPos = maxPos;
       }
     }
-    const seq = this.statement.seq;
     const quotes: Array<{ net: number; copied: number }> = [];
     for (const [target, { added, maxPos }] of counts)
       quotes.push(
@@ -4722,8 +4783,13 @@ export class TableWriterImpl implements TableWriter {
                     batch.columns,
                     rows,
                     batch.length,
-                  ))
-                    for (let k = 0; k < count; k++) copied.push(keys.key(k).slice());
+                  )) {
+                    const offsets = keys.offsets;
+                    const totalBytes = offsets[count] ?? 0;
+                    const slab = keys.writer.bytes.subarray(0, totalBytes).slice();
+                    for (let k = 0; k < count; k++)
+                      copied.push(slab.subarray(offsets[k] ?? 0, offsets[k + 1] ?? 0));
+                  }
                   return copied;
                 });
               }),
@@ -4731,7 +4797,7 @@ export class TableWriterImpl implements TableWriter {
         );
         return this.statement.after(encoded, () =>
           settle(this.#decideConflicts(batch, indexes, rows, keyed, out), () =>
-            taskClock.due() ? yieldTask() : undefined,
+            this.#writeSliceDue(rows.length) ? yieldTask() : undefined,
           ),
         );
       });
@@ -4756,8 +4822,9 @@ export class TableWriterImpl implements TableWriter {
         return vector?.form === "flat" && vector.validity === null;
       }),
     );
-    const seen = indexes.map(() => new Map<string, number>());
-    const rowTexts = new Array<string | undefined>(indexes.length);
+    const multiRow = rows.length > 1;
+    const seen = multiRow ? indexes.map(() => new Map<number | string, number>()) : null;
+    const rowKeys = multiRow ? new Array<number | string | undefined>(indexes.length) : null;
     const found: number[] = [];
     const indexCount = indexes.length;
     const decide = (k: number, from = 0, resolved = false): MaybePromise<void> => {
@@ -4767,7 +4834,7 @@ export class TableWriterImpl implements TableWriter {
         for (let i = from; i < indexCount; i++) {
           const index = need(indexes[i]);
           if (!noNulls[i] && this.#hasNullKey(index, batch.columns, row)) {
-            rowTexts[i] = undefined;
+            if (rowKeys !== null) rowKeys[i] = undefined;
             continue;
           }
           const key = need(keyed[i]?.[k]);
@@ -4787,31 +4854,44 @@ export class TableWriterImpl implements TableWriter {
             out.indexIds[row] = index.id;
             break;
           }
-          const text = byteString(key);
-          rowTexts[i] = text;
-          const earlier = seen[i]?.get(text);
-          if (earlier !== undefined) {
-            out.kinds[row] = ConflictKind.batch;
-            out.earlier[row] = earlier;
-            out.indexIds[row] = index.id;
-            break;
+          if (seen !== null && rowKeys !== null) {
+            const mapKey = shortKeyOrString(key);
+            rowKeys[i] = mapKey;
+            const earlier = seen[i]?.get(mapKey);
+            if (earlier !== undefined) {
+              out.kinds[row] = ConflictKind.batch;
+              out.earlier[row] = earlier;
+              out.indexIds[row] = index.id;
+              break;
+            }
           }
         }
-        if (out.kinds[row] === ConflictKind.none) {
+        if (seen !== null && rowKeys !== null && out.kinds[row] === ConflictKind.none) {
           for (let i = 0; i < indexCount; i++) {
-            const text = rowTexts[i];
+            const mapKey = rowKeys[i];
             const map = seen[i];
-            if (text !== undefined && map !== undefined && !map.has(text)) map.set(text, row);
+            if (mapKey !== undefined && map !== undefined && !map.has(mapKey)) map.set(mapKey, row);
           }
         }
         from = 0;
-        if ((k & 63) === 63 && k + 1 < rows.length && taskClock.due())
+        if ((k & 255) === 255 && k + 1 < rows.length && taskClock.due(WRITE_SLICE_MS))
           return yieldTask().then(() => this.statement.guard(() => decide(k + 1, 0, false)));
       }
       return undefined;
     };
     return decide(0);
   }
+}
+
+/** Packs keys of <= 6 bytes into a unique safe integer (length + bytes <= 51 bits) to avoid string allocs. */
+function shortKeyOrString(key: Uint8Array): number | string {
+  const len = key.length;
+  if (len <= 6) {
+    let acc = len;
+    for (let b = 0; b < len; b++) acc = acc * 256 + (key[b] ?? 0);
+    return acc;
+  }
+  return byteString(key);
 }
 
 /** A one-row vector of `type` whose only value is NULL. */
