@@ -18,8 +18,8 @@ import {
 } from "./test-support.js";
 import { rowLocator } from "./view.js";
 
-function need<T>(value: T | undefined, label: string): T {
-  if (value === undefined) throw new Error(`Missing ${label}`);
+function need<T>(value: T | null | undefined, label: string): T {
+  if (value === null || value === undefined) throw new Error(`Missing ${label}`);
   return value;
 }
 
