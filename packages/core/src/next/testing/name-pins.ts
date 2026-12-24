@@ -21,6 +21,18 @@ export const PIN_ROWS: readonly string[] = [
 ];
 
 export const NAME_PINS: Readonly<Record<string, readonly Pin[]>> = {
+  "LATERAL sees what is to its left": [
+    "SELECT p.id, x.a FROM p LEFT JOIN LATERAL (SELECT v AS a FROM e WHERE v < a ORDER BY v LIMIT 1) x ON true",
+    "SELECT p.id, x.a FROM p, LATERAL (SELECT v AS a FROM e WHERE v < a) x",
+    "SELECT p.id, x.a FROM p, LATERAL (SELECT v AS a FROM e WHERE v < z) x, (SELECT 1 AS z) y",
+    "SELECT p.id, x.a FROM p, q, LATERAL (SELECT v AS a FROM e WHERE v < a) x",
+    "SELECT p.id, x.c FROM p, LATERAL (SELECT count(*) AS c FROM q AS p WHERE p.id < a / 10) x",
+    "SELECT p.id, x.c FROM p, LATERAL (SELECT p.k AS c FROM q AS p WHERE p.id = a / 10) x",
+    "SELECT p.id, x.k FROM p, LATERAL (SELECT count(*) AS k FROM (SELECT v FROM e) i WHERE i.v > k) x",
+    "SELECT p.id, x.v, y.c FROM p, LATERAL (SELECT v FROM e WHERE e.k < p.k ORDER BY v LIMIT 2) x, LATERAL (SELECT x.v + p.id AS c) y",
+    "SELECT p.id, y.a FROM p, LATERAL (SELECT v AS a FROM e WHERE v < a) x, LATERAL (SELECT v AS b FROM e WHERE v < x.a) y(a)",
+    'SELECT x.id FROM e JOIN LATERAL (SELECT e.k AS "V", sum(q.id) AS pk FROM q GROUP BY "V") AS n (id, o) ON n.id = n.o, e x',
+  ],
   "a LATERAL output named as a column it reads": [
     "SELECT w.id, e.id FROM q w, LATERAL (SELECT count(*) AS id FROM q e WHERE id = w.k) e",
     "SELECT w.id, l.id FROM q w, LATERAL (SELECT count(*) AS id FROM q x WHERE id = w.k) l",

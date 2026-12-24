@@ -783,6 +783,16 @@ function runJoinScopeAndCorrelation(
       }
     }
   };
+  /** What the query in `source` reads outside itself: a LATERAL one also the sources before it. */
+  const sourceOuterScopes = (
+    block: CompiledQuery,
+    source: TableSource,
+    enclosing: ScopeChain | null,
+  ): ScopeChain | null => {
+    if (source.lateral !== true) return enclosing;
+    const sources = [block.base, ...block.joins];
+    return pushScope(sourcesScope(sources.slice(0, sources.indexOf(source))), enclosing);
+  };
   const validateBlockScope = (
     sub: CompiledQuery,
     subEnclosing: ScopeChain | null,
@@ -938,8 +948,7 @@ function runJoinScopeAndCorrelation(
       }
     }
     for (const source of [sub.base, ...sub.joins]) {
-      const sourceEnclosing =
-        source.lateral === true ? pushScope(subScope, subEnclosing) : subEnclosing;
+      const sourceEnclosing = sourceOuterScopes(sub, source, subEnclosing);
       if (source.derived !== undefined) {
         validateBlockScope(source.derived, sourceEnclosing, subForbidden, qualifyOuterInPlace);
       }
@@ -1142,7 +1151,7 @@ function runJoinScopeAndCorrelation(
         if (join.on !== undefined) visitJoin(join.on);
       }
       for (const source of allBlockSources) {
-        const sourceOuter = source.lateral === true ? pushScope(local, outerScopes) : outerScopes;
+        const sourceOuter = sourceOuterScopes(block, source, outerScopes);
         if (source.derived !== undefined) resolveBlock(source.derived, sourceOuter, false);
         source.union?.blocks.forEach((member) => resolveBlock(member, sourceOuter, false));
         if (source.windowed !== undefined) resolveBlock(source.windowed.block, sourceOuter, false);
@@ -1321,7 +1330,7 @@ function runJoinScopeAndCorrelation(
       }
     }
     for (const source of [block.base, ...block.joins]) {
-      const sourceOuter = source.lateral === true ? pushScope(local, outerScopes) : outerScopes;
+      const sourceOuter = sourceOuterScopes(block, source, outerScopes);
       if (source.derived !== undefined) resolveBlock(source.derived, sourceOuter, alreadyValidated);
       source.union?.blocks.forEach((member) => resolveBlock(member, sourceOuter, alreadyValidated));
       if (source.windowed !== undefined) {
