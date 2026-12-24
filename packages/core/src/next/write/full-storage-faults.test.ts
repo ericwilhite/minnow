@@ -8,7 +8,7 @@
  * - A sequence never gives a value twice (PostgreSQL `nextval`; docs, SQL, "Sequences").
  */
 import { expect, it, vi } from "vitest";
-import { StoreQuotaError, type StoreSession } from "../storage/contract.js";
+import { StoreCorruptionError, StoreQuotaError, type StoreSession } from "../storage/contract.js";
 import { QuotaDisk } from "../storage/quota-disk.test-support.js";
 import { WritePathClosedError, WritePathFailedError } from "../access/write-path.js";
 import { WritePathImpl } from "./engine.js";
@@ -321,6 +321,37 @@ it("says that the storage audit did not run, not that it found damage, when it w
   expect(audit).toHaveBeenCalledTimes(1);
   expect(path.storageFull).toBeInstanceOf(StoreQuotaError);
   expect(await ids(path, table)).toEqual([1]);
+  await harness.close();
+});
+
+it("does not take what a refused step left half done for damage", async () => {
+  const { harness, session, table } = await opened();
+  const { path, space } = harness;
+  await insert(path, table, 1, 1, 10);
+  const audit = space.audit.bind(space);
+  const release = session.releaseData.bind(session);
+  const found: unknown[] = [];
+  space.audit = async (signal) => {
+    // The check has begun when a writer beside it (a flush, say) is refused at the end of a seal,
+    // giving back the room its extent did not need. The audit finds it before it gives up.
+    const writer = space.beginWrite("a flush");
+    const builder = writer.open(1_000_000);
+    await builder.append([new Uint8Array(10_000)]);
+    session.releaseData = () => Promise.reject(refusal());
+    await settled(builder.seal());
+    session.releaseData = release;
+    await audit(signal).catch((error: unknown) => {
+      found.push(error);
+      throw error;
+    });
+  };
+  const report = await path.checkIntegrity();
+  expect(path.storageFull).toBeInstanceOf(StoreQuotaError);
+  expect(found).toEqual([expect.any(StoreCorruptionError)]);
+  expect(report).toMatchObject({ ok: true, storageOk: true, storageChecked: false, issues: [] });
+  const reopened = await harness.reopen();
+  expect(await reopened.checkIntegrity()).toMatchObject({ ok: true, storageChecked: true });
+  expect(await ids(reopened, table)).toEqual([1]);
   await harness.close();
 });
 

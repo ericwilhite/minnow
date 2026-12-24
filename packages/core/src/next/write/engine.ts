@@ -8054,6 +8054,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
           return this.#checkIntegrity(verifyIndexes, signal);
         }
         if (!isDamage(error)) throw error;
+        // A write beside the audit was refused, and stopped with its space half accounted for, in
+        // memory only: a reopen reads what is stored. The audit cannot tell that from damage.
+        if (this.storageFull !== null) return this.#checkIntegrity(verifyIndexes, signal);
         storageOk = false;
         storageError = error instanceof Error ? error.message : String(error);
         issues.push(storageError);
