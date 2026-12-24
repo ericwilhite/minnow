@@ -1601,6 +1601,7 @@ class Evaluator implements Operator {
     this.profile.groupedRows += rows.rows;
     const soleCall = this.spec.functions.length === 1 ? this.spec.functions[0] : undefined;
     if (
+      this.spec.streamRows === undefined &&
       soleCall?.frame === null &&
       (soleCall.fn === "row_number" || soleCall.fn === "rank" || soleCall.fn === "dense_rank")
     ) {
