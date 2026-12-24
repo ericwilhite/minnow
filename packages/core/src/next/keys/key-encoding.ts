@@ -622,11 +622,15 @@ export class KeyBatch {
     this.targetBytes = targetBytes;
     this.writer = new KeyWriter(initialBytes, charge);
     this.writer.target = targetBytes;
-    if (!charge.allocate(4 * 65)) {
-      // Roll back the writer's buffer: a failed constructor must hold nothing.
-      this.writer.close();
-      throw new RangeError("A key batch's minimum must be admitted");
+    let admitted = false;
+    try {
+      admitted = charge.allocate(4 * 65);
+    } finally {
+      // Roll back the writer's buffer: a failed constructor must hold nothing (the write path's
+      // budget refuses by throwing).
+      if (!admitted) this.writer.close();
     }
+    if (!admitted) throw new RangeError("A key batch's minimum must be admitted");
     this.offsets = new Int32Array(65);
   }
 

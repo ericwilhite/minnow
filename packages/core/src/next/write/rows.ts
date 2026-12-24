@@ -10,7 +10,6 @@ import type { GroupRoot, PageEntry } from "../format/manifest.js";
 import { directoryCacheFor } from "../page/directory-cache.js";
 import { VALUE_PART_BYTES } from "../page/large-value.js";
 import { ChunkReader } from "../page/reader.js";
-import type { ByteBudget } from "../storage/extents.js";
 import { layoutOf } from "../types.js";
 import type { FlatVector, Vector, VectorData } from "../vector/vector.js";
 import { MemtableMemoryError, need, type Charge } from "./bytes.js";
@@ -18,7 +17,7 @@ import { missingVector } from "./missing-value.js";
 import { allocateData, dataBytes } from "../vector/vector.js";
 import { isValid } from "../vector/validity.js";
 import { OBJECT_OVERHEAD_BYTES } from "../memory-values.js";
-import { ReadDeniedError } from "../storage/extents.js";
+import { allocateOr, ReadDeniedError, type ByteBudget } from "../storage/extents.js";
 import { ColumnChunk, gatherExactColumn, MEMORY_CHUNK_ROWS, sourceSlot } from "./columns.js";
 import { groupRootOf, type Memtable } from "./memtable.js";
 import { segmentEnd, type TableSnapshotImpl } from "./view.js";
@@ -346,12 +345,12 @@ function readColumns(
   let workspace = 0;
   const fund = (bytes: number): void => {
     if (charges === null) return;
-    if (!budget.allocate(bytes)) {
-      const ask = shortfall(bytes);
-      budget.free(workspace);
-      workspace = 0;
-      throw new ReadDeniedError(ask);
-    }
+    let ask = bytes;
+    const giveBack = () => {
+      ask = shortfall(bytes);
+      unfund();
+    };
+    if (!allocateOr(budget, bytes, giveBack)) throw new ReadDeniedError(ask);
     workspace += bytes;
   };
   const unfund = (): void => {

@@ -8,10 +8,13 @@
  * vectors, read from rows still in memory and from a stored group. And it reads only the indexed
  * columns (#70 round 8 review: over rows still in memory, 32 rows of four columns made a view of
  * every column for each row, 96 of them unsolicited).
+ *
+ * A read that is refused memory gives back what it charged, whether the budget returns false or
+ * throws, as the write path's does (`MetadataBudget`): nothing else knows of those bytes.
  */
 import { expect, it } from "vitest";
 import { ColumnChunk } from "./columns.js";
-import { readIndexedRows } from "./rows.js";
+import { readIndexedRows, readRows } from "./rows.js";
 import {
   autocommit,
   batch,
@@ -135,6 +138,77 @@ it("reads only the indexed columns of rows still in memory", async () => {
   } finally {
     if (view !== undefined) Object.defineProperty(ColumnChunk.prototype, "view", view);
     snapshot.release();
+    await h.close();
+  }
+});
+
+/** The write path's refusal (write/budget.ts `MetadataPressure`), not one the read knows. */
+class Pressure extends Error {}
+
+it.each(
+  [false, true].flatMap((stored) => [false, true].map((throws) => [stored, throws] as const)),
+)("gives back a refused read (stored rows %s, the budget throws %s)", async (stored, throws) => {
+  const h = new Harness("strict", "sim", stored ? 8 : undefined);
+  const path = await h.open();
+  let id = 0;
+  await autocommit(path, async (s) => {
+    const { id: created } = await s.changeCatalog({
+      kind: "createTable",
+      table: tableInput("t", [column("v", INT, false), column("w", TEXT, false)]),
+    });
+    id = created ?? 0;
+  });
+  const values = Array.from({ length: 24 }, (_, k) => k);
+  await autocommit(path, (s) =>
+    s.table(id).insert(batch(ints(values), texts(values.map((k) => `row ${String(k)}`))), null),
+  );
+  if (stored) {
+    await autocommit(path, (s) => s.table(id).insert(batch(ints([24]), texts(["last"])), null));
+    await path.quiesce();
+  }
+  try {
+    for (let refused = 0; ; refused++) {
+      const view = path.pin();
+      let held = 0,
+        allocations = 0;
+      const budget = {
+        allocate: (bytes: number) => {
+          if (allocations++ === refused) {
+            if (throws) throw new Pressure();
+            return false;
+          }
+          held += bytes;
+          return true;
+        },
+        free: (bytes: number) => {
+          held -= bytes;
+        },
+      };
+      let error: unknown = null;
+      try {
+        const table = view.table(id, { budget });
+        expect(table.segments[0]?.kind).toBe(stored ? "group" : "memory");
+        await readRows(
+          table,
+          values.map((k) => table.rowId(k)),
+          budget,
+          false,
+        );
+      } catch (thrown) {
+        error = thrown;
+      } finally {
+        // A snapshot keeps the group roots it read until it is released.
+        view.release();
+      }
+      expect(held, `allocation ${String(refused)}`).toBe(0);
+      if (allocations <= refused) {
+        expect(error).toBeNull();
+        expect(refused, "the workspace, then the columns").toBeGreaterThan(2);
+        break;
+      }
+      if (throws) expect(error).toBeInstanceOf(Pressure);
+    }
+  } finally {
     await h.close();
   }
 });

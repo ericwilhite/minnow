@@ -338,10 +338,10 @@ for the semver and stored-format compatibility policy.
   It also no longer hangs, or calls a sound index corrupt, when other queries hold the memory it needs.
 - **Statements that never finished under a small memory cap (`@minnowdb/core`).** With a cap such as
   32 MB, changing rows while other queries, `checkIntegrity()`, or `db.reindex()` ran could stop every
-  statement until the database was opened again. There were two causes, both fixed: a background
-  write that ran out of memory kept a lock, and rows could no longer be written to storage after an
-  index of their table was replaced while they were being written, alone or together with other
-  tables' indexes.
+  statement until the database was opened again. There were three causes, all fixed: a background
+  write that ran out of memory kept a lock, or kept up to 9 MB for good, and rows could no longer be
+  written to storage after an index of their table was replaced while they were being written, alone
+  or together with other tables' indexes.
 - **Grouped medians when memory is short (`@minnowdb/core`).** `percentile_cont()` with `GROUP BY`
   could fail with `TypeError: Missing reserved operator loan slot` when other queries used the memory.
   It now returns its rows.
