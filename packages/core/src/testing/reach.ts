@@ -17683,3 +17683,20 @@ export const KEYLESS_UNIQUE_REACH = [
   "NULL rows deleted",
   "flushed and compacted",
 ] as const;
+
+/** Ties and per-group cuts of text ordered by an ICU collation (`icu-ties-pglite`). */
+export const ICU_TIES_REACH = [
+  "WITH TIES",
+  "WITH TIES kept rows past the limit",
+  "WITH TIES after OFFSET",
+  "rank per group",
+  "dense_rank per group",
+  "row_number per group",
+  "partitioned by collated text",
+  "a second collated key",
+  "a key of another type first",
+  "NULL among the ties",
+  "ICU-equal texts of different bytes",
+  "in memory",
+  "spilled",
+] as const;

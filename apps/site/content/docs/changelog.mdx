@@ -339,6 +339,10 @@ for the semver and stored-format compatibility policy.
 
 ### Fixed
 
+- **Ties of language-sorted text (`@minnowdb/core`).** `FETCH FIRST n ROWS WITH TIES` and a filter on
+  `rank()`, `dense_rank()`, or `row_number()` such as `WHERE r <= 3` failed with a `RangeError` when
+  the text was ordered or partitioned by an ICU collation such as `"und-x-icu"`. They now return the
+  rows PostgreSQL returns.
 - **Wrong groups for large numbers and timestamps (`@minnowdb/core`).** When a `GROUP BY`, `DISTINCT`,
   `UNION`, `INTERSECT`, or `EXCEPT` over a `BIGINT`, `TIMESTAMP`, `TIMESTAMPTZ`, or `TIME` column did
   not fit in memory, one group could come back as two or more, each with a part of its rows. Values
