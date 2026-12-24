@@ -2516,8 +2516,8 @@ function gatherExactFlatVector(
 
 /** Slice interval for bulk write loops (keeps event-loop turns under 8 ms without yield overhead). */
 const WRITE_SLICE_MS = 2;
-/** Max rows per synchronous insert/step slice so bulk append + index delta growth stays bounded. */
-const INSERT_SLICE_ROWS = 1024;
+/** Max rows per synchronous update/delete step slice so index delta growth stays bounded. */
+const STEP_SLICE_ROWS = 1024;
 
 export class TableWriterImpl implements TableWriter {
   readonly tableId: number;
@@ -3198,7 +3198,7 @@ export class TableWriterImpl implements TableWriter {
           });
           tx.hooks.assignRollback?.();
         }
-        const take = Math.min(memtable.capacity, plan.count - done, INSERT_SLICE_ROWS),
+        const take = Math.min(memtable.capacity, plan.count - done),
           before = memtable.rowCount;
         const previous = tx.undo[this.#lastRowsUndo];
         const coalesce =
@@ -4268,7 +4268,7 @@ export class TableWriterImpl implements TableWriter {
     const next = (): MaybePromise<void> => {
       while (from < count) {
         const bytes = this.#oldRowBytes;
-        const maxStepRows = this.def.indexes.length > 1 ? 256 : INSERT_SLICE_ROWS;
+        const maxStepRows = this.def.indexes.length > 1 ? 256 : STEP_SLICE_ROWS;
         const rows =
           bytes === 0
             ? SMALL_STEP_ROWS
