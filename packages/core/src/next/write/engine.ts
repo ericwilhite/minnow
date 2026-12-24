@@ -1367,6 +1367,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
       return await WritePathImpl.#open(input, claim);
     } catch (error) {
       claim.release();
+      // Nothing above an open can fund its metadata and try again: the cap is too small (53200).
+      if (error instanceof ParseBudgetError)
+        throw new MemoryAdmissionError(
+          "Opening the database",
+          error.bytes,
+          input.governor.capBytes - input.governor.usedBytes,
+          "has no memory for its metadata",
+        );
       throw error;
     }
   }

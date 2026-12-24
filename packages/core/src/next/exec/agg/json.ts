@@ -1,4 +1,5 @@
 import { ownedController, ownedSignal } from "../../signals.js";
+import { noRoom } from "../errors.js";
 import { SemanticStep } from "../semantic-step.js";
 import { SequenceTransition, isSequenceAggregate, sequenceSortTypes } from "./sequence.js";
 import { arrayElementTag } from "../../vector/array-value.js";
@@ -375,7 +376,7 @@ export class JsonAggregateOperator implements Operator, JsonAggregateHost {
   *#takeMemory(bytes: number): SlicedJob<void> {
     if (!this.pool.allocate(bytes)) {
       yield this.pool.need(bytes, this.#ownGrant, this.#controller.signal);
-      if (!this.pool.allocate(bytes)) throw new Error("JSON serializer scratch not admitted");
+      if (!this.pool.allocate(bytes)) throw noRoom("aggregate", bytes, "a JSON value");
     }
   }
   forkSort(minimum: number, slot: number): Grant {
@@ -423,8 +424,7 @@ export class JsonAggregateOperator implements Operator, JsonAggregateHost {
     if (this.pool.allocate(n)) this.pool.free(n);
     else await this.pool.need(n, this.#ownGrant, this.#controller.signal);
     this.check();
-    if (store.append(vectors, null, row, 1) !== 1)
-      throw new Error("JSON group capture was not admitted");
+    if (store.append(vectors, null, row, 1) !== 1) throw noRoom("aggregate", n, "a group's row");
   }
   checkValueLength(length: number, copies = 2): void {
     this.#maxValue = Math.max(this.#maxValue, length);

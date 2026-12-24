@@ -26,7 +26,7 @@
  * resident limit.
  */
 import { isValidSlot, slotOf } from "./kernels/vectors.js";
-import { NumericOutOfRangeError } from "./errors.js";
+import { NumericOutOfRangeError, noRoom } from "./errors.js";
 import { isFloat8Final, WindowFloat, type Float8Final } from "./window-float.js";
 import { bigintBytes, MemoryAdmissionError } from "../memory/governor.js";
 import type { DecimalResult } from "./kernels/decimal-div.js";
@@ -273,8 +273,6 @@ export class PartitionStream {
   #n = -1;
   /** Peer groups in the partition (the counting pass), or −1 when not counted. */
   #totalGroups = -1;
-  /** The next row to output (diagnostics). */
-  #next = 0;
   #pages: WindowPage[] = [];
   /** Partition rows read (the next row the reader gives is `#read`). */
   #read = 0;
@@ -502,7 +500,11 @@ export class PartitionStream {
 
   *#readPage(run: SpilledRun, p: number, start: number): SlicedJob<WindowPage> {
     let loaded: WindowPage | null = null;
-    yield WindowPage.read(this.host.io, run, p, start, this.spec.types).then((page) => {
+    // An output row is a copy of one of the page's rows and a value for each gather, each in a
+    // buffer that at most doubles.
+    const copies = 1 + this.#gathers.filter((gather) => gather !== null).length;
+    const beside = copies * 2 * (run.pages[p]?.length ?? 0) + (64 << 10);
+    yield WindowPage.read(this.host.io, run, p, start, this.spec.types, beside).then((page) => {
       if (this.#closed) page.release();
       else {
         this.#pages.push(page);
@@ -600,7 +602,7 @@ export class PartitionStream {
                   .reclaimRoom(need, this.host.io.context.signal)
                   .then(() => undefined);
               if (state.last.append([vector], null, page.rows - 1, 1) !== 1)
-                throw new RangeError("A window last value does not fit the grant");
+                throw noRoom("window", need, "a partition's last value");
             }
           }
         }
@@ -660,10 +662,11 @@ export class PartitionStream {
     const bytes = capacity * this.#perRow() + this.#bigArrays * BIGINT_BYTES;
     // The new arrays are charged in full while the old ones are still live (governor rule 4:
     // the overlap), and the old charge goes once they are copied (review B7-p2d-1 #5).
-    if (!this.host.charge.allocate(bytes))
-      throw new RangeError(
-        `A window frame's rows do not fit the grant (rows ${String(this.#base)}…${String(this.#read)} kept from ${String(keep)}; next ${String(this.#next)} ready ${String(this.#next < this.#read && this.#ready(this.#next))} bounds ${this.#next < this.#read ? this.#calls.map((c) => JSON.stringify(this.#bounds(c, this.#next))).join(" ") : "-"}; ${this.#calls.map((c) => c.call.fn + (c.call.frame === null ? "" : " " + c.frame.unit + " " + c.frame.start.kind + ".." + c.frame.end.kind)).join(", ")})`,
-      );
+    if (!this.host.charge.allocate(bytes)) {
+      if (drop === 0) throw noRoom("window", bytes, "the rows of a frame");
+      this.#slide(drop);
+      return;
+    }
     const old = this.#ring;
     const arrays: Array<Float64Array | Uint8Array | bigint[]> = [];
     const ring = (this.#ring = new WindowOwner(arrays, this.host.charge, bytes));
@@ -725,8 +728,7 @@ export class PartitionStream {
    */
   #newBigArray(): bigint[] {
     const bytes = (Math.max(this.#capacity, 1024) + 1) * BIGINT_BYTES;
-    if (!this.host.charge.allocate(bytes))
-      throw new RangeError("A window frame's exact (bigint) values do not fit the grant");
+    if (!this.host.charge.allocate(bytes)) throw noRoom("window", bytes, "a frame's exact values");
     const ring = this.#ring;
     const arrays = ring?.value;
     if (ring === null || arrays == null) throw new RangeError("Window ring was not allocated");
@@ -787,8 +789,7 @@ export class PartitionStream {
     let changed = this.#changed?.value;
     if (changed == null || rows > changed.length) {
       const size = Math.max(rows, 2 * (changed?.length ?? 0), 512);
-      if (!this.host.charge.allocate(size))
-        throw new RangeError("A window stream's peer flags could not be allocated");
+      if (!this.host.charge.allocate(size)) throw noRoom("window", size, "a page's peer flags");
       changed = new Uint8Array(size);
       this.#changed?.release();
       this.#changed = new WindowOwner(changed, this.host.charge, size);
@@ -1376,7 +1377,6 @@ export class PartitionStream {
             break;
           }
           const page = yield* this.#readPage(run, p++, this.#read);
-          this.#next = next;
           const keep = this.#keepFrom(next);
           const { columns, rows } = page;
           const changed = this.#pageChanges(columns, rows);
@@ -1399,7 +1399,7 @@ export class PartitionStream {
                       .reclaimRoom(need, this.host.io.context.signal)
                       .then(() => undefined);
                   if (s.head.append([vector], null, r, 1) !== 1)
-                    throw new RangeError("A window head value does not fit the grant");
+                    throw noRoom("window", need, "a partition's first values");
                 }
               }
             }
@@ -1448,7 +1448,7 @@ export class PartitionStream {
               );
               const totalNeed = this.host.pool.used + need;
               if (borrowedRow === next && totalNeed <= borrowedNeed)
-                throw new RangeError("A window output row did not fit");
+                throw noRoom("window", need, "a row of results");
               singleRow = true;
               borrowedRow = next;
               borrowedNeed = totalNeed;
@@ -1578,10 +1578,10 @@ export class PartitionStream {
                 );
                 const totalNeed = this.host.pool.used + need;
                 if (borrowedRow === j && totalNeed <= borrowedNeed)
-                  throw new RangeError(
-                    refusedDecimal
-                      ? "A numeric frame result does not fit"
-                      : "A window value row did not fit",
+                  throw noRoom(
+                    "window",
+                    need,
+                    refusedDecimal ? "a frame's numeric result" : "a row of results",
                   );
                 singleRow = true;
                 borrowedRow = j;
@@ -1977,8 +1977,7 @@ export class PartitionStream {
         const row = i - page.start;
         let selection = this.#defaultRow?.value;
         if (selection == null) {
-          if (!this.host.charge.allocate(2))
-            throw new RangeError("A window default selection did not fit");
+          if (!this.host.charge.allocate(2)) throw noRoom("window", 2, "a default value");
           selection = new Uint16Array(1);
           this.#defaultRow = new WindowOwner(selection, this.host.charge, 2);
         }

@@ -240,7 +240,7 @@ it.each(seedsFor("packed-average-charge", [0xb463]))(
         bank.grow(groups);
         expect(bytes).toBe(cap);
         reach.reach("before-allocation");
-        expect(() => bank.grow(groups + 1)).toThrow("aggregation growth was refused");
+        expect(() => bank.grow(groups + 1)).toThrow(expect.objectContaining({ sqlState: "53200" }));
         expect(bytes).toBe(cap);
         reach.reach("resize-overlap");
         const nulls = Array.from({ length: 5 }, () => numbers(F64, [null]));
@@ -252,7 +252,7 @@ it.each(seedsFor("packed-average-charge", [0xb463]))(
             IDENTITY,
             1,
           ),
-        ).toThrow("aggregation growth was refused");
+        ).toThrow(expect.objectContaining({ sqlState: "53200" }));
         expect(bytes).toBe(cap);
         reach.reach("promotion-admission");
         for (const member of bank.members) member.close();

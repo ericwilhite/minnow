@@ -82,6 +82,12 @@ export interface IndexReader {
    * key emits matches in increasing row-id/locator order; a partial composite key
    * may span keys. Key stays immutable through close. */
   planProbe?(key: Uint8Array): IndexRangePlan;
+  /**
+   * Publication-stable minimum bytes for a complete exact-key probe when every complete key on
+   * this index uses the lean point-probe path (cannot widen across flushes), or `null` when a
+   * full range-cursor minimum is needed.
+   */
+  pointProbeMinimumBytes?(): number | null;
   /** Plan without native allocations or admission; range bounds must remain immutable. */
   planRange?(range: KeyRange, direction: "asc" | "desc"): IndexRangePlan;
   /** Optional captured native input. Retains existing owner-charged index arrays,

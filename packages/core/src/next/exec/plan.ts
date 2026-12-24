@@ -642,6 +642,9 @@ class BoundedGrant implements Grant {
   get loaned(): number {
     return this.#target.loaned;
   }
+  get lendable(): number | undefined {
+    return this.#target.lendable;
+  }
   allocate(bytes: number): boolean {
     return this.#target.allocated + bytes <= this.#minimum && this.#target.allocate(bytes);
   }

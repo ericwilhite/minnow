@@ -1052,7 +1052,7 @@ const randomHistories = (seed: number) => {
         for (let s = 0; s < count; s++) {
           const table = pick(NAMES);
           const at = random();
-          if (at < 0.06) steps.push(...many(table));
+          if (at < 0.06) for (const step of many(table)) steps.push(step);
           else if (at < 0.22) steps.push(rows(table, some()));
           else if (at < 0.38) steps.push(on("truncate", table));
           else if (at < 0.46) steps.push(on("delete", table));

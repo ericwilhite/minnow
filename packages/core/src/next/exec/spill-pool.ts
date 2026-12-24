@@ -25,6 +25,7 @@ import {
   type SpillFiles,
   type SpilledRun,
 } from "./spill-pages.js";
+import { noRoom } from "./errors.js";
 
 /** An operator's charge on its grant, tracking the peak it held. */
 export class Charge implements ByteCharge {
@@ -48,6 +49,16 @@ export class Charge implements ByteCharge {
 export class KeptCharge extends Charge {
   #kept = 0;
   #used = 0;
+  /**
+   * The grant past the room it keeps, for a pool's progress loan. Room that is kept but not in use
+   * would take in part of the loan, and the other could then hold the rest when it is repaid.
+   */
+  readonly loans: ByteCharge = {
+    allocate: (bytes) => super.allocate(bytes),
+    free: (bytes) => {
+      super.free(bytes);
+    },
+  };
   /** Holds `bytes`, those in use included, from now on. */
   keep(bytes: number): boolean {
     return this.#set(bytes, this.#used);
@@ -56,6 +67,7 @@ export class KeptCharge extends Charge {
     return this.#set(this.#kept, this.#used + bytes);
   }
   override free(bytes: number): void {
+    if (bytes > this.#used) throw new RangeError("A kept charge was given back more than it lent");
     this.#set(this.#kept, this.#used - bytes);
   }
   #set(kept: number, used: number): boolean {
@@ -81,6 +93,8 @@ export class Pool implements ByteCharge {
   #size: number;
   #base: number;
   #loan: Loan | null = null;
+  /** Where the loan's bytes are charged. */
+  readonly #loans: ByteCharge;
   /** Bytes added to the pool for the current step (from the grant or the loan). */
   #extra = 0;
   /** The part of `#extra` the loan paid for. */
@@ -99,6 +113,7 @@ export class Pool implements ByteCharge {
     readonly splitOverflow = false,
   ) {
     if (!charge.allocate(size)) throw new RangeError("A join's spill pool must be admitted");
+    this.#loans = charge instanceof KeptCharge ? charge.loans : charge;
     this.#size = size;
     this.#base = size;
   }
@@ -164,12 +179,18 @@ export class Pool implements ByteCharge {
    * Gives `bytes` back, overflow first. While a loan is out, the bytes that lie in it go first, so
    * that freeing as much as a step borrowed repays it. Not with `splitOverflow`: there a step
    * prepays all its room, and overflow freed within the step must not return it early.
+   *
+   * While a step is pinned, the pool's own bytes go first: the step was measured with the room of
+   * the buffers it replaces, which would otherwise return to the grant.
    */
   free(bytes: number): void {
+    if (bytes > this.used) throw new RangeError("A pool was given back more than it lent");
     const lent =
-      this.#loan === null || this.splitOverflow
-        ? 0
-        : Math.max(0, this.#used - Math.max(0, this.#size - this.#extra));
+      this.#pins > 0
+        ? this.#used
+        : this.#loan === null || this.splitOverflow
+          ? 0
+          : Math.max(0, this.#used - Math.max(0, this.#size - this.#extra));
     const fromOverflow = Math.min(Math.max(0, bytes - lent), this.#overflow);
     if (fromOverflow > 0) {
       this.charge.free(fromOverflow);
@@ -203,19 +224,19 @@ export class Pool implements ByteCharge {
     if (this.#loan !== null) {
       // trimStep returned unused backing, not the active loan's ownership. Refill
       // that same prepaid step without a second borrow or any new admission.
-      if (shortfall <= this.#trimmed && this.charge.allocate(shortfall)) {
+      if (shortfall <= this.#trimmed && this.#loans.allocate(shortfall)) {
         this.#trimmed -= shortfall;
         this.#size += shortfall;
         this.#lent += shortfall;
         this.#beginStep(shortfall);
         return;
       }
-      throw new RangeError("A join step needed a second progress loan before repaying its first");
+      throw noRoom(grant.label, shortfall, "a second progress loan before repaying its first");
     }
     const loan = await grant.borrow(shortfall, signal);
     this.loans++;
     this.largestLoan = Math.max(this.largestLoan, shortfall);
-    if (!this.charge.allocate(shortfall)) {
+    if (!this.#loans.allocate(shortfall)) {
       loan.repay();
       throw new RangeError("A progress loan could not be held");
     }
@@ -223,6 +244,30 @@ export class Pool implements ByteCharge {
     this.#size += shortfall;
     this.#lent = shortfall;
     this.#beginStep(shortfall);
+  }
+
+  /**
+   * Room for a step whose size is an estimate from above, `wanted`, and at least `atLeast`. An
+   * estimate never refuses: when no loan could be that large, the step takes the largest there is,
+   * and a row that really needs more is refused by its own request.
+   */
+  async needUpTo(
+    atLeast: number,
+    wanted: number,
+    grant: Grant,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (this.#used + wanted <= this.#size) return;
+    this.settle();
+    const shortfall = this.#used + wanted - this.#size;
+    if (shortfall > 0 && this.charge.allocate(shortfall)) {
+      this.#size += shortfall;
+      this.#beginStep(shortfall);
+      return;
+    }
+    const loan = this.#loan === null ? (grant.lendable ?? Infinity) : 0;
+    const most = this.#size - this.#used + loan;
+    await this.need(Math.max(atLeast, Math.min(wanted, most)), grant, signal);
   }
 
   /** Prepare a complete pool step. Ordinary overflow is independently funded: it
@@ -272,7 +317,7 @@ export class Pool implements ByteCharge {
     if (this.#steps !== 0 || this.#pins > 0 || this.#extra === 0 || !this.#consumed) return;
     const lent = this.#lent;
     if (lent > 0 && lent < this.#extra && this.#trimmed === 0 && this.#used <= this.#size - lent) {
-      this.charge.free(lent);
+      this.#loans.free(lent);
       this.#size -= lent;
       this.#extra -= lent;
       this.#lent = 0;
@@ -281,7 +326,8 @@ export class Pool implements ByteCharge {
       loan?.repay();
     }
     if (this.#used > this.#size - this.#extra) return;
-    this.charge.free(this.#extra);
+    this.#loans.free(this.#lent);
+    this.charge.free(this.#extra - this.#lent);
     this.#size -= this.#extra;
     this.#extra = 0;
     this.#lent = 0;
@@ -300,10 +346,12 @@ export class Pool implements ByteCharge {
       Math.max(0, this.#size - Math.max(this.#base, this.#used)),
     );
     if (unused > 0) {
-      this.charge.free(unused);
+      const lent = Math.min(this.#lent, unused);
+      this.#loans.free(lent);
+      this.charge.free(unused - lent);
       this.#size -= unused;
       this.#extra -= unused;
-      this.#lent -= Math.min(this.#lent, unused);
+      this.#lent -= lent;
       if (this.#loan !== null) this.#trimmed += unused;
     }
     if (this.#extra === 0) {
@@ -314,10 +362,16 @@ export class Pool implements ByteCharge {
     }
   }
 
+  /**
+   * Gives everything back to the charge. A buffer closed later (an aborted sort's output) still
+   * frees its bytes here, so they stay in `used`, and the charge gets none of them twice.
+   */
   close(): void {
     if (this.#overflow > 0) this.charge.free(this.#overflow);
+    this.#used += this.#overflow;
     this.#overflow = 0;
-    this.charge.free(this.#size);
+    this.#loans.free(this.#lent);
+    this.charge.free(this.#size - this.#lent);
     this.#size = this.#base;
     this.#pins = 0;
     this.#trimmed = 0;
@@ -325,6 +379,87 @@ export class Pool implements ByteCharge {
     this.#lent = 0;
     this.#consumed = false;
     this.#loan = null;
+  }
+}
+
+/**
+ * The charge of what a spilled partition keeps while its other side streams by: the rows of a
+ * sub-join or of one chunk, and their table. It takes from the grant first, so that the pool stays
+ * free for the steps beside it, and then the pool's idle room but the `keep` bytes those steps need.
+ *
+ * It never takes a step's room: while the pool holds one (`Pool.owes`), bytes from the grant would
+ * lie where the step's loan has to go back.
+ */
+export class SubCharge implements ByteCharge {
+  #fromGrant = 0;
+  constructor(
+    readonly grant: ByteCharge,
+    readonly pool: Pool,
+    readonly keep: number,
+  ) {}
+  allocate(bytes: number): boolean {
+    if (!this.pool.owes && this.grant.allocate(bytes)) {
+      this.#fromGrant += bytes;
+      return true;
+    }
+    return this.pool.lastingRoom - bytes >= this.keep && this.pool.allocate(bytes);
+  }
+  /** The grant's bytes go back first: others can use those. */
+  free(bytes: number): void {
+    const fromGrant = Math.min(bytes, this.#fromGrant);
+    if (fromGrant > 0) {
+      this.#fromGrant -= fromGrant;
+      this.grant.free(fromGrant);
+    }
+    const fromPool = bytes - fromGrant;
+    if (fromPool > 0) this.pool.free(fromPool);
+  }
+}
+
+/**
+ * The room for one row of a loop that gathers rows into buffers, for when not one row fits.
+ *
+ * The loop empties its buffers, asks here for what the row needs from empty, and comes back for
+ * that row alone (`held`). The room is pinned until then: a buffer sized for more rows, or one
+ * freed in between (which gives a loan back), would leave the row short again, and the loop would
+ * ask for the same room without end. So a row that is refused while its room is held was
+ * measured too low, or needs more than there is. It may ask again only for more than before; the
+ * same again is refused with SQLSTATE 53200.
+ */
+export class RowStep {
+  #release: (() => void) | null = null;
+  /** The pool's usage the last request made room for. */
+  #asked = 0;
+  constructor(
+    readonly io: SpillIo,
+    readonly operator: string,
+    readonly what: string,
+  ) {}
+
+  /** The next row's room is held: take that row alone, into the buffers as they are. */
+  get held(): boolean {
+    return this.#release !== null;
+  }
+
+  /** Room for one row of `bytes`, measured from the emptied buffers. */
+  async ask(bytes: number): Promise<void> {
+    const total = this.io.pool.used + bytes;
+    if (total <= this.#asked) throw noRoom(this.operator, bytes, this.what);
+    this.#unpin();
+    this.#asked = total;
+    await this.io.need(bytes);
+    this.#release = this.io.pool.pinStep();
+  }
+
+  /** The row was taken (or the loop ends): its room goes back once the buffers leave it. */
+  end(): void {
+    this.#unpin();
+    this.#asked = 0;
+  }
+
+  #unpin(): void {
+    this.#release?.();
+    this.#release = null;
   }
 }
 
@@ -354,6 +489,9 @@ export class StagingCharge implements ByteCharge {
     return this.pages.growthBound(this.#held + more, this.columns);
   }
 }
+
+/** Room asked for beside a page, for decoding it. */
+const DECODE_ROOM = 64 * 1024;
 
 /**
  * Spill page I/O in bounded steps over a pool (shared by the hash join and the sort): page reads
@@ -393,6 +531,12 @@ export class SpillIo {
     return this.pool.need(bytes, this.context.grant, this.context.signal);
   }
 
+  /** Room for a step estimated from above (see `Pool.needUpTo`). */
+  needUpTo(atLeast: number, wanted: number): Promise<void> {
+    if (this.context.need !== undefined) return this.context.need(wanted);
+    return this.pool.needUpTo(atLeast, wanted, this.context.grant, this.context.signal);
+  }
+
   /** Resets an output or staging store, shrinking its arenas while the pool holds a step. */
   reset(store: ColumnStore): void {
     store.reset(this.pool.owes);
@@ -421,7 +565,9 @@ export class SpillIo {
     const file = run.file;
     if (file === null) throw new RangeError("No such spill page");
     if (!this.pool.allocate(ref.length)) {
-      await this.need(ref.length);
+      // One loan covers the page and what decoding it adds (an aligned copy of a short buffer, a
+      // few BigInts); a second could not be had while the page holds the first.
+      await this.needUpTo(ref.length, ref.length + DECODE_ROOM);
       this.#checkOpen();
       if (!this.pool.allocate(ref.length)) throw new RangeError("A spill page could not be read");
     }
@@ -474,11 +620,12 @@ export class SpillIo {
   ): Promise<DecodedPage> {
     this.#checkOpen();
     let decoded = decodePage(page.bytes, types, this.pool);
-    if ("needed" in decoded) {
+    // An unaligned page is copied before its wide decimals can be sized: each may ask once.
+    for (let asked = 0; "needed" in decoded; asked++) {
+      if (asked === 2) throw new RangeError("A spill page could not be decoded");
       await this.need(decoded.needed);
       this.#checkOpen();
       decoded = decodePage(page.bytes, types, this.pool);
-      if ("needed" in decoded) throw new RangeError("A spill page could not be decoded");
     }
     if (decoded.alignedBytes !== undefined) {
       // Decoder views now own the aligned copy. Drop the original before giving its charge
@@ -550,7 +697,12 @@ export class SpillIo {
         // The input's payload is already owned. One loan funds the borrowed-row
         // views and page replacement together; no staging arena is copied first.
         const metadata = staging.types.length * SORT_ROW_VIEW_BYTES;
-        await this.need(staging.appendNeed(vectors, row) + metadata + 64 * 1024);
+        // Staging what fits its kept arenas asks for nothing, but the row's page is a new buffer.
+        const bytes = PageWriter.encodedBytes(
+          vectors.slice(0, staging.types.length).map((vector) => sortRowView(vector, row)),
+          1,
+        );
+        await this.need(Math.max(bytes, staging.appendNeed(vectors, row)) + metadata + 64 * 1024);
         const release = this.pool.pinStep();
         try {
           if (!this.pool.allocate(metadata)) throw new RangeError("Spill row views not admitted");
@@ -566,7 +718,12 @@ export class SpillIo {
               views,
               1,
             );
-            if (page === null) throw new RangeError("Prepaid spill row could not be encoded");
+            if (page === null)
+              throw noRoom(
+                this.context.grant.label,
+                this.pages.growthFor(views, 1),
+                "a row's page",
+              );
             if (run.write) await run.write(page, 1);
             else await this.files.append(run, page, 1);
             this.pages.shrinkIf(true);
@@ -598,19 +755,25 @@ export class SpillIo {
       // goes out as a page of its own before the next step.
       // The step is the row and the page it becomes: room for both at once.
       const rowBytes = staging.appendNeed(vectors, row);
-      // A failed append may already have grown some columns. appendNeed is the
-      // REMAINING growth, while the encoded page still contains the complete row.
-      // Existing retention + remaining growth bounds that page; retain overlap
-      // until both the row and page have left, even across internal arena frees.
+      // Both stay until the page is written, even across internal arena frees.
+      const pageBytes = this.pages.growthFor(
+        vectors.slice(0, staging.types.length).map((vector) => sortRowView(vector, row)),
+        1,
+      );
       const release = this.pool.pinStep();
       try {
-        await this.need(staging.retainedBytes + 2 * rowBytes + 64 * 1024);
+        await this.needUpTo(rowBytes + pageBytes, rowBytes + pageBytes + 64 * 1024);
         const one = staging.append(vectors, ids, from + done, 1);
-        if (one === 0) throw new RangeError("A spill staging row could not be allocated");
+        if (one === 0) throw noRoom(this.context.grant.label, rowBytes, "a row to spill");
         done += one;
         await this.flush(staging, run, header);
       } finally {
         release();
+      }
+      // Buffers the row made larger would keep the step's loan out, and the next step needs it.
+      if (this.pool.owes) {
+        staging.release();
+        this.pool.settle();
       }
     }
   }

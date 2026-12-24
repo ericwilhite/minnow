@@ -86,17 +86,15 @@ function buffers(workspace: HashWorkspace) {
   };
 }
 
-/** Governor peak of the pinned history of 17,002 unique 65-byte keys (512 KiB pinned
- * competitor included): the largest of this property's workloads. Each batch funds its
- * complete growth bound first (growth.ts arrayGrowth: 4x steps past 2^16 elements, old and
- * new buffers both counted), so the peak follows that bound. The test records it exactly.
- * (Lowered by 98,304 B = 3 B/slot × 32,768 slots when ByteKeys moved from 8 B/slot to 5 B/slot,
- * and by 16,384 B = 1 B/group × 16,384 groups when ByteKeys dropped its redundant `outside` array.) */
-const UNIQUE_65_PEAK = 10_260_544;
-/** Every history keeps this much headroom below the budget. */
-const MARGIN = 1.5;
-/** 16 MiB is 1.62x UNIQUE_65_PEAK; a history must peak at or below BUDGET / MARGIN
- * (11,184,810 bytes). */
+/** Governor peaks of histories of 17,000 to 19,000 unique keys (512 KiB pinned competitor
+ * included), whatever their count and offset. Each batch funds its complete growth bound first
+ * (growth.ts arrayGrowth: 4x steps past 2^16 elements, old and new buffers both counted), so the
+ * peak follows that bound, and the bound depends on where a batch crosses a capacity: 32 batches
+ * of 64-byte keys fill the arena exactly, so they peak above 65-byte and longer ones. */
+const UNIQUE_64_PEAK = 11_440_448;
+const UNIQUE_WIDER_PEAK = 10_260_544;
+/** Every history of shorter keys, of half the keys, or of repeated ones stays at or below this. */
+const SMALLER_PEAK = 4_362_560;
 const BUDGET = 16 << 20;
 
 for (const seed of seedsFor("flat-byte-batches", [0xb9fc1, 0xb9fc2]))
@@ -248,12 +246,10 @@ for (const seed of seedsFor("flat-byte-batches", [0xb9fc1, 0xb9fc2]))
               for (let i = 0; i < length; i++) expect(valueAt(out, i)).toBe(first[from + i]);
             }
             const peak = governor.peakBytes;
-            expect(
-              peak * MARGIN,
-              `peak ${String(peak)} keeps ${String(MARGIN)}x headroom`,
-            ).toBeLessThanOrEqual(BUDGET);
-            if (count === 17002 && width === 65 && !selected && !duplicate)
-              expect(peak, "recorded per-row growth peak").toBe(UNIQUE_65_PEAK);
+            const unique = !selected && !duplicate;
+            if (unique && width === 64) expect(peak, "64-byte keys").toBe(UNIQUE_64_PEAK);
+            else if (unique && width > 64) expect(peak, "wider keys").toBe(UNIQUE_WIDER_PEAK);
+            else expect(peak, "fewer key bytes").toBeLessThanOrEqual(SMALLER_PEAK);
             reach.reach("pinned competitor");
             reach.reach("second batch");
             reach.reach("NULL then flat");

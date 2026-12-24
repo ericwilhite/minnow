@@ -265,7 +265,7 @@ it("rejects unaffordable sparse domains and refunds a refused construction", () 
           allocated -= n;
         },
       }),
-  ).toThrow(/refused/);
+  ).toThrow(expect.objectContaining({ sqlState: "53200" }));
   expect(allocated).toBe(0);
 });
 

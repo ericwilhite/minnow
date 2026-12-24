@@ -52,6 +52,9 @@ export class DeferredGrant implements Grant {
   get loaned(): number {
     return this.#target?.loaned ?? 0;
   }
+  get lendable(): number | undefined {
+    return this.#target?.lendable;
+  }
   allocate(bytes: number): boolean {
     return this.#target?.allocate(bytes) ?? false;
   }

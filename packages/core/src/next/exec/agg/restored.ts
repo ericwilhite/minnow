@@ -1,5 +1,6 @@
 /** Pressure-only stable restoration. Saved fields/membership precede suffix rows;
  * one group is resident, no partial aggregate result is ever combined. */
+import { noRoom } from "../errors.js";
 import { MAX_BLOB_BYTES } from "../../access/space.js";
 import type { Rel } from "../../ir/ir.js";
 import type { Grant } from "../../memory/governor.js";
@@ -349,7 +350,12 @@ export class RestoredAggregateOperator {
                   1,
                 );
               }
-              if (!encoded) throw new Error("Saved fields exceeded restoration step");
+              if (!encoded)
+                throw noRoom(
+                  "aggregate",
+                  this.#pages.growthFor(payload, 1),
+                  "a saved group's page",
+                );
               this.#payload = {
                 ...this.#payload,
                 data: { layout: "varlen", offsets: this.#offsets, bytes: encoded },
@@ -374,7 +380,7 @@ export class RestoredAggregateOperator {
               );
               try {
                 if (this.#pool.withStep(() => tmp.append(record.columns, null, r, 1)) !== 1)
-                  throw new Error("Saved member row exceeded restoration step");
+                  throw noRoom("aggregate", tmp.appendNeed(record.columns, r), "a saved row");
                 const singleCols = tmp.vectors();
                 for (let i = 0; i < this.rel.groupBy.length; i++) {
                   const input = this.rel.groupBy[i],
@@ -396,7 +402,12 @@ export class RestoredAggregateOperator {
                     1,
                   );
                 }
-                if (!encoded) throw new Error("Saved fields exceeded restoration step");
+                if (!encoded)
+                  throw noRoom(
+                    "aggregate",
+                    this.#pages.growthFor(payload, 1),
+                    "a saved group's page",
+                  );
                 this.#payload = {
                   ...this.#payload,
                   data: { layout: "varlen", offsets: this.#offsets, bytes: encoded },
@@ -440,7 +451,8 @@ export class RestoredAggregateOperator {
             1,
           );
         }
-        if (!encoded) throw new Error("Saved fields exceeded restoration step");
+        if (!encoded)
+          throw noRoom("aggregate", this.#pages.growthFor(payload, 1), "a saved group's page");
         this.#payload = {
           ...this.#payload,
           data: { layout: "varlen", offsets: this.#offsets, bytes: encoded },
@@ -507,7 +519,7 @@ export class RestoredAggregateOperator {
         true,
       );
     if (this.#pool.withStep(() => this.#keys.append(keys, null, row, 1)) !== 1)
-      throw new Error("Restored key exceeded its admitted step");
+      throw noRoom("aggregate", need, "a saved group's key");
     if (this.#sharedStep) this.#pool.trimStep();
   }
   #number(vector: Vector | undefined, row: number): number {
@@ -591,7 +603,7 @@ export class RestoredAggregateOperator {
         await this.#pool.need(decoded.needed, this.#own, this.shared.signal, true);
         decoded = decodePage(bytes, types, this.#pool);
       }
-      if ("needed" in decoded) throw new Error("Saved fields exceeded decode admission");
+      if ("needed" in decoded) throw noRoom("aggregate", decoded.needed, "a saved group's values");
       try {
         if (tag === 0)
           for (let i = 0; i < this.#calls.length; i++) {
