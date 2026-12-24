@@ -71,6 +71,8 @@ interface OwnWait {
   readonly besideTransaction: boolean;
   /** The refused attempt it funds, when no statement awaits it: a commit may park it. */
   readonly funding: MetadataFunding | undefined;
+  /** When it began to wait (`performance.now()`). */
+  readonly since: number;
   left: boolean;
 }
 
@@ -1122,6 +1124,7 @@ export class WriteCredits {
         withdraw: ownedController(),
         besideTransaction,
         funding: awaited ? undefined : attempt,
+        since: performance.now(),
         left: false,
       };
       const leave = () => {
@@ -1328,6 +1331,13 @@ export class WriteCredits {
   /** The owner's own growth waiting in the governor (`#growTo`), until it leaves the queue. Credit
    * of its own going idle then checks it (`#ownCreditFreed`). */
   readonly #ownWaits = new Set<OwnWait>();
+  /** How long the owner's growth that has waited longest has waited; 0 when none waits. Not
+   * counted: growth that only a transaction's end lets go on, whatever else gives memory back. */
+  get waitedMs(): number {
+    for (const { since, besideTransaction } of this.#ownWaits)
+      if (!besideTransaction) return performance.now() - since;
+    return 0;
+  }
   #ownRecheck = false;
   /** The commit and merge accounts' `free`, and its watched form (`#watchFrees`). */
   readonly #frees: Array<{ account: Grant; free: Grant["free"]; watched: Grant["free"] }> = [];

@@ -11,8 +11,8 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createReach } from "../../testing/reach.js";
-import { seedsFor } from "../../testing/seeds.js";
+import { createReach, DECIMAL_COMPARE_SCALE_REACH } from "../../testing/reach.js";
+import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { ArraySource, BIG, CollectSink, INT, type Row } from "../exec/join-fixtures.js";
 import { drive } from "../exec/pipeline.js";
 import { compareDecimals } from "../exec/semantic.js";
@@ -28,7 +28,7 @@ import {
   windowRetainingMinimumBytes,
   type WindowSpec,
 } from "../exec/window.js";
-import type { DecimalKey } from "../keys/key-encoding.js";
+import { KeyWriter, type DecimalKey } from "../keys/key-encoding.js";
 import { Governor } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import type { PhysicalType } from "../types.js";
@@ -240,6 +240,169 @@ describe("compareDecimals and sort-keys special-value total order", () => {
       }
     }
   });
+
+  it.each(seedsFor("decimal-compare-far-scales", [47311, 47312]))(
+    "matches exact scaled BigInt oracle and KeyWriter order across near (diff=64) and far (thousands apart) scales (seed %i)",
+    (seed) => {
+      const reach = createReach("compareDecimals scale regimes", DECIMAL_COMPARE_SCALE_REACH);
+      const rng = mulberry32(seed);
+      const int = (bound: number) => Math.floor(rng() * bound);
+      const pick = <T>(items: readonly T[]): T => {
+        const item = items[int(items.length)];
+        if (item === undefined) throw new Error("empty pick");
+        return item;
+      };
+
+      const oracle = (a: DecimalKey, b: DecimalKey): number => {
+        const rank = (d: DecimalKey) =>
+          d.special === undefined ? 0 : d.special === "NaN" ? 2 : d.special === "Infinity" ? 1 : -1;
+        const ra = rank(a);
+        const rb = rank(b);
+        if (ra !== 0 || rb !== 0) return Math.sign(ra - rb);
+        const maxScale = Math.max(a.scale, b.scale);
+        const pa = a.coefficient * 10n ** BigInt(maxScale - a.scale);
+        const pb = b.coefficient * 10n ** BigInt(maxScale - b.scale);
+        return pa < pb ? -1 : pa > pb ? 1 : 0;
+      };
+
+      const encodeKey = (d: DecimalKey): Uint8Array => {
+        const w = new KeyWriter();
+        if (d.special !== undefined) w.decimalSpecial(d.special);
+        else w.decimal(d.coefficient, d.scale);
+        return w.bytes.slice(0, w.length);
+      };
+
+      const compareBytes = (x: Uint8Array, y: Uint8Array): number => {
+        const m = Math.min(x.length, y.length);
+        for (let i = 0; i < m; i++) {
+          const d = (x[i] ?? 0) - (y[i] ?? 0);
+          if (d !== 0) return d < 0 ? -1 : 1;
+        }
+        return x.length === y.length ? 0 : x.length < y.length ? -1 : 1;
+      };
+
+      const assertPair = (a: DecimalKey, b: DecimalKey, checkKey = true) => {
+        const expected = oracle(a, b);
+        expect(compareDecimals(a, b)).toBe(expected);
+        expect(compareDecimals(b, a)).toBe(expected === 0 ? 0 : -expected);
+        if (checkKey) {
+          expect(compareBytes(encodeKey(a), encodeKey(b))).toBe(expected);
+        }
+      };
+
+      // Deterministic boundary vectors covering all 4 scale regimes:
+      // 1) Exact near-scale boundary diff === 64 (kills POW10[min(absDiff, 63)]).
+      reach.beginHistory();
+      assertPair({ coefficient: 1n, scale: 0 }, { coefficient: 10n ** 64n, scale: 64 });
+      assertPair({ coefficient: 1n, scale: 0 }, { coefficient: 10n ** 64n + 1n, scale: 64 });
+      assertPair({ coefficient: -1n, scale: 0 }, { coefficient: -(10n ** 64n) - 1n, scale: 64 });
+      reach.reach("near scale boundary (diff 64)");
+
+      // 2) Far-scale (>64, up to thousands apart) negative sign, prefix digits, power-of-10
+      //    bit-length exponent boundaries (e.g. 10^k vs 10^k - 1), and trailing zeros.
+      for (const gap of [65, 66, 200, 1_000, 4_000]) {
+        const p = 10n ** BigInt(gap);
+        // Same adjusted exponent, strict prefix digits (kills missing endA !== endB tie-break).
+        assertPair({ coefficient: 12n, scale: 1 }, { coefficient: 123n * p, scale: 2 + gap });
+        assertPair({ coefficient: -12n, scale: 1 }, { coefficient: -123n * p, scale: 2 + gap });
+        // Trailing zeros equal across huge scale difference.
+        assertPair({ coefficient: 1200n, scale: 3 }, { coefficient: 12n * p, scale: 1 + gap });
+        // Power-of-10 bit-length boundary (1000 has bits=10, floor(9*log10(2))=2 < floor(10*log10(2))=3).
+        for (const exp of [3, 6, 9, 10, 19, 38, 64]) {
+          const tenK = 10n ** BigInt(exp);
+          assertPair({ coefficient: tenK, scale: 0 }, { coefficient: (tenK - 1n) * p, scale: gap });
+          assertPair(
+            { coefficient: -tenK, scale: 0 },
+            { coefficient: -(tenK - 1n) * p, scale: gap },
+          );
+        }
+        // Distinct magnitudes at far negative scales.
+        assertPair({ coefficient: -1n, scale: 0 }, { coefficient: -2n, scale: gap });
+        assertPair({ coefficient: -5n * p, scale: gap }, { coefficient: -3n, scale: 0 });
+      }
+      reach.reach("far scale exponent bound");
+      reach.reach("far scale negative sign");
+      reach.reach("far scale prefix digits");
+      reach.reach("far scale trailing zeros equal");
+
+      // 3) Huge zero scale (0e-1073741823) must not multiply or allocate huge powers of 10.
+      expect(
+        compareDecimals({ coefficient: 0n, scale: 1_073_741_823 }, { coefficient: 0n, scale: 0 }),
+      ).toBe(0);
+      expect(
+        compareDecimals({ coefficient: 0n, scale: 1_073_741_823 }, { coefficient: 5n, scale: 0 }),
+      ).toBe(-1);
+      expect(
+        compareDecimals({ coefficient: 0n, scale: 1_073_741_823 }, { coefficient: -5n, scale: 0 }),
+      ).toBe(1);
+      expect(
+        compareDecimals({ coefficient: 7n, scale: 1_073_741_823 }, { coefficient: 5n, scale: 0 }),
+      ).toBe(-1);
+      expect(
+        compareDecimals({ coefficient: -7n, scale: 1_073_741_823 }, { coefficient: -5n, scale: 0 }),
+      ).toBe(1);
+      reach.reach("huge scale zero");
+
+      // 4) Randomized fast-check-style sweep over scales 0..4,000, bit/ten/hex boundaries,
+      //    equal/near/far gaps, prefix digits, and transitivity.
+      const randomDecimal = (): DecimalKey => {
+        const mode = int(7);
+        let c: bigint;
+        if (mode === 0) c = 0n;
+        else if (mode === 1) c = 10n ** BigInt(int(80)) + BigInt(int(3) - 1);
+        else if (mode === 2) c = 2n ** BigInt(int(260)) + BigInt(int(3) - 1);
+        else if (mode === 3) c = 16n ** BigInt(int(65)) + BigInt(int(3) - 1);
+        else {
+          const digits = pick([1, 2, 5, 16, 19, 39, 65, 120]);
+          let s = String(1 + int(9));
+          while (s.length < digits) s += String(int(1_000_000_000)).padStart(9, "0");
+          c = BigInt(s.slice(0, digits));
+        }
+        return {
+          coefficient: int(2) === 0 ? c : -c,
+          scale: pick([0, 1, 2, 16, 63, 64, 65, 100, 500, 1_500, 3_000]),
+        };
+      };
+
+      const mutateNear = (a: DecimalKey): DecimalKey => {
+        const k = pick([0, 1, 2, 63, 64, 65, 66, 120, 600, 1_500]);
+        const mode = int(6);
+        if (mode === 0)
+          return { coefficient: a.coefficient * 10n ** BigInt(k), scale: a.scale + k };
+        if (mode === 1)
+          return {
+            coefficient: a.coefficient * 10n ** BigInt(k) + BigInt(int(5) - 2),
+            scale: a.scale + k,
+          };
+        if (mode === 2) return { coefficient: a.coefficient + BigInt(int(5) - 2), scale: a.scale };
+        if (mode === 3) return { coefficient: -a.coefficient, scale: a.scale + k };
+        if (mode === 4) {
+          const mag = a.coefficient < 0n ? -a.coefficient : a.coefficient;
+          const shifted = mag * 10n ** BigInt(k + 1) + BigInt(1 + int(9));
+          return { coefficient: a.coefficient < 0n ? -shifted : shifted, scale: a.scale + k + 1 };
+        }
+        return randomDecimal();
+      };
+
+      for (let i = 0; i < 400; i++) {
+        reach.beginHistory();
+        const a = randomDecimal();
+        const b = int(3) === 0 ? randomDecimal() : mutateNear(a);
+        if (a.scale === b.scale) reach.reach("equal scale");
+        assertPair(a, b, i % 10 === 0);
+        // Check transitivity on a third nearby value.
+        if (i % 4 === 0) {
+          const c = mutateNear(b);
+          const ab = compareDecimals(a, b);
+          const bc = compareDecimals(b, c);
+          const ac = compareDecimals(a, c);
+          if (ab <= 0 && bc <= 0) expect(ac).toBeLessThanOrEqual(0);
+          if (ab >= 0 && bc >= 0) expect(ac).toBeGreaterThanOrEqual(0);
+        }
+      }
+      reach.assertReached();
+    },
+  );
 
   it.each(["safe", "int64", "int128", "wide"] as const)(
     "compareRows, keysEqual, and markChanges honor decimal specials in %s tier",

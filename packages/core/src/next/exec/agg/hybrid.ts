@@ -920,29 +920,6 @@ export class HybridAggregateOperator implements Operator {
         if (this.push(batch) === "blocked") await this.ready();
       }
       await item.run.release();
-      // Sibling partitions on `#stack` have disjoint group keys and preserve each group's source
-      // order. Coalesce small sibling partitions into the same pass while they comfortably fit so
-      // a pass-0 fanout of 16 does not run 16 tiny passes when all spilled rows fit in 1-2 passes.
-      while (
-        !this.#hasEvicted() &&
-        this.#frozen === null &&
-        !this.#tight &&
-        this.#stack.length > 0
-      ) {
-        const next = this.#stack[this.#stack.length - 1];
-        if (next?.level !== item.level) break;
-        const capacity = this.#grants.stateCapacity(this.#hashGrant);
-        const estimatedNext = Math.max(64 * 1024, next.run.bytes * 2);
-        if (this.#workspace.used + estimatedNext + 2 * OUTPUT_TARGET_BYTES >= capacity * 0.75) {
-          break;
-        }
-        this.#stack.pop();
-        this.#passRows += next.run.rows;
-        for await (const batch of next.run.read(this.context.input)) {
-          if (this.push(batch) === "blocked") await this.ready();
-        }
-        await next.run.release();
-      }
       if (!this.#hasEvicted()) {
         const children = await this.#endPass();
         await this.#queue(children, item.level + 1);

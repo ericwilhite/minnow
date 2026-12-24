@@ -150,6 +150,7 @@ export function columnSpellings(
         : sources.find(({ alias }) => alias === reference.slice(0, dot));
     if (source === undefined || source.columnAliases !== undefined) return undefined;
     if (source.derived !== undefined) return ofOutput(source.derived, name);
+    if (source.cte !== undefined) return ofOutput(source.cte.body, name);
     if (source.union !== undefined) {
       const [first] = source.union.blocks;
       const position = first?.select.findIndex(({ alias }) => alias === name) ?? -1;

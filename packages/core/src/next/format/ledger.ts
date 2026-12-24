@@ -13,7 +13,7 @@
  *   the worker protocol's limit), and may have gaps. `resolvedThrough` is the highest S such that
  *   the client holds the outcome of every request ≤ S, or will never resend it and needs nothing
  *   kept for it: a read-only cursor whose rows have reached its caller, which may still be
- *   streaming (owner/sequence.ts "Rules").
+ *   streaming, or an administration command that still runs (owner/sequence.ts "Rules").
  * - `scope` is `transaction` for a statement the client sent inside an explicit transaction it
  *   opened (after BEGIN, before COMMIT or ROLLBACK), and `standalone` for everything else: an
  *   autocommit statement, BEGIN, COMMIT, ROLLBACK, a read. The client knows it; the owner cannot

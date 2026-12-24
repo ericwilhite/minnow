@@ -419,6 +419,7 @@ function bindQuotedIdentifiers(
   const names = (source: typeof plan.base): readonly string[] | undefined => {
     if (source.columnAliases !== undefined) return source.columnAliases;
     if (source.derived !== undefined) return blockOutputColumns(source.derived, columnsOf);
+    if (source.cte !== undefined) return blockOutputColumns(source.cte.body, columnsOf);
     if (source.union !== undefined) {
       const first = source.union.blocks[0];
       return first === undefined ? undefined : blockOutputColumns(first, columnsOf);
@@ -637,8 +638,8 @@ function prepareTypedQuery(
 ): CompiledQuery {
   const ctes = options?.ctes;
   declareCtes(parsed, ctes);
-  const front = statementCatalog(catalog, ctes);
-  const columnsOf = (name: string): readonly string[] | undefined => front.columns.get(name);
+  let front = statementCatalog(catalog, ctes);
+  let columnsOf = (name: string): readonly string[] | undefined => front.columns.get(name);
   assertNoUnnamedParameterizedLateral(parsed, columnsOf);
   bindQuotedIdentifiers(parsed, columnsOf);
   let plan = foldIdentifierCase(parsed, front.columns);
@@ -678,7 +679,7 @@ function prepareTypedQuery(
       columnsOf,
       outsideColumns,
     );
-  const typeOf = (tableName: string, columnName: string): MergedJoinType | undefined =>
+  let typeOf = (tableName: string, columnName: string): MergedJoinType | undefined =>
     front.columnTypes.get(tableName)?.get(columnName);
   const nestedOption = options?.nested === true ? { nested: true as const } : undefined;
   plan = bindNativePendingSelectShapes(plan, columnsOf, nestedOption, typeOf);
@@ -687,13 +688,21 @@ function prepareTypedQuery(
   plan = expandSourceColumnAliases(plan, columnsOf);
   plan = expandNaturalJoins(plan, columnsOf);
   const spelling = columnSpellings(front.physicalTypes, typeOf);
-  if (blockHasSubqueries(plan))
+  if (blockHasSubqueries(plan)) {
     plan = optimizeNativePlan(qualifyCorrelatedReferences(plan, front.columns), {
       resolvedNames: true,
       tableColumns: front.columns,
       spelling,
       ...nestedOption,
     });
+    if (ctes !== undefined && sharedCtesParsed()) {
+      declareCtes(plan, ctes);
+      front = statementCatalog(catalog, ctes);
+      columnsOf = (name: string): readonly string[] | undefined => front.columns.get(name);
+      typeOf = (tableName: string, columnName: string): MergedJoinType | undefined =>
+        front.columnTypes.get(tableName)?.get(columnName);
+    }
+  }
   groupFloatKeysAsFloats(plan, spelling);
   checkHavingNames(plan, columnsOf);
   plan = prepareColumnarShape(plan, columnsOf, typeOf);

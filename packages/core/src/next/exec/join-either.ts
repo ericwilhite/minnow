@@ -125,6 +125,8 @@ export function observeEitherJoins(next: typeof observer): void {
 /** The arms' groups of one join table's build rows. */
 export class EitherIndex {
   readonly #probes: Int32Array;
+  readonly #armPos: Int32Array | null;
+  readonly #armEnd: Int32Array | null;
 
   private constructor(
     readonly either: JoinEither,
@@ -139,8 +141,11 @@ export class EitherIndex {
     /** Each build row's chain (its first row + 1), or null: all rows are one chain. */
     readonly chains: Int32Array | null,
     readonly bytes: number,
+    readonly oldestFirst: boolean,
   ) {
     this.#probes = new Int32Array(either.arms.length * BATCH_ROWS);
+    this.#armPos = oldestFirst ? new Int32Array(either.arms.length) : null;
+    this.#armEnd = oldestFirst ? new Int32Array(either.arms.length) : null;
   }
 
   /** Builds the index in slices; null when the charge refuses its bytes. The caller frees `bytes`. */
@@ -149,13 +154,15 @@ export class EitherIndex {
     build: RangeBuild,
     charge: ByteCharge,
     slice: Slice,
+    oldestFirst = false,
   ): SlicedJob<EitherIndex | null> {
     const { rows, next } = build;
     const arms = either.arms.length;
     let buckets = 1;
     while (buckets < rows) buckets *= 2;
     const mask = buckets - 1;
-    const bytes = 4 * arms * (2 * rows + buckets + 1 + BATCH_ROWS) + 4 * rows;
+    const orderBytes = oldestFirst ? 8 * arms : 0;
+    const bytes = 4 * arms * (2 * rows + buckets + 1 + BATCH_ROWS) + 4 * rows + orderBytes;
     if (!charge.allocate(bytes)) return null;
     let kept = false;
     try {
@@ -234,6 +241,7 @@ export class EitherIndex {
         mask,
         count > 1 ? chains : null,
         bytes,
+        oldestFirst,
       );
     } finally {
       if (!kept) charge.free(bytes);
@@ -264,6 +272,7 @@ export class EitherIndex {
     limit: number,
     budget: number,
   ): number {
+    if (this.oldestFirst) return this.#offerOrdered(at, head, out, n, limit, budget);
     const { hashes, members, start, mask, chains, rows } = this;
     const probes = this.#probes;
     const arms = this.either.arms.length;
@@ -295,6 +304,86 @@ export class EitherIndex {
       if (pos < end) {
         at.pos = pos;
         break;
+      }
+    }
+    observer?.("offered", n - first);
+    return n;
+  }
+
+  /** K-way merges the arms' ascending build-row buckets so candidates arrive in build order once each. */
+  #offerOrdered(
+    at: EitherCursor,
+    head: number,
+    out: Int32Array | Uint32Array,
+    n: number,
+    limit: number,
+    budget: number,
+  ): number {
+    const { hashes, members, start, mask, chains, rows } = this;
+    const probes = this.#probes;
+    const armPos = this.#armPos;
+    const armEnd = this.#armEnd;
+    if (armPos === null || armEnd === null) throw new TypeError("Missing ordered arm cursors");
+    const arms = this.either.arms.length;
+    const { pk } = at;
+    const first = n;
+    if (head === 0) {
+      at.arm = arms;
+      at.pos = -1;
+      at.looked++;
+      return n;
+    }
+    if (at.pos < 0) {
+      for (let a = 0; a < arms; a++) {
+        const hash = probes[a * BATCH_ROWS + pk] as number;
+        if (hash === 0) {
+          armPos[a] = 0;
+          armEnd[a] = 0;
+        } else {
+          const bucket = a * (mask + 2) + (hash & mask);
+          armPos[a] = start[bucket] as number;
+          armEnd[a] = start[bucket + 1] as number;
+        }
+      }
+      at.pos = 0;
+    }
+    while (n < limit && at.looked < budget) {
+      let minRow = 0x7fffffff;
+      let stopped = false;
+      for (let a = 0; a < arms; a++) {
+        let pos = armPos[a] as number;
+        const end = armEnd[a] as number;
+        if (pos >= end) continue;
+        const hash = probes[a * BATCH_ROWS + pk] as number;
+        const own = a * rows;
+        while (pos < end) {
+          const row = members[pos] as number;
+          if (hashes[own + row] === hash && (chains === null || chains[row] === head)) break;
+          pos++;
+          if (++at.looked >= budget) {
+            stopped = true;
+            break;
+          }
+        }
+        armPos[a] = pos;
+        if (stopped) break;
+        if (pos < end) {
+          const row = members[pos] as number;
+          if (row < minRow) minRow = row;
+        }
+      }
+      if (stopped) break;
+      if (minRow === 0x7fffffff) {
+        at.arm = arms;
+        at.pos = -1;
+        at.looked++;
+        break;
+      }
+      out[n++] = minRow;
+      at.looked++;
+      for (let a = 0; a < arms; a++) {
+        const pos = armPos[a] as number;
+        if (pos < (armEnd[a] as number) && (members[pos] as number) === minRow) armPos[a] = pos + 1;
       }
     }
     observer?.("offered", n - first);

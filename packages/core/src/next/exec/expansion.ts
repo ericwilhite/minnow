@@ -316,7 +316,7 @@ function* rowBounds(
   register(plan.root);
   let measured = false;
   const batch = new Map<number, number>();
-  const sizesIn = (slots: ReadonlySet<number>): InputSizes => ({
+  const sizesIn = (slots: ReadonlySet<number>, cteSlots: ReadonlySet<number>): InputSizes => ({
     parameter: (slot) => {
       if (slot < plan.placeholderCount)
         return native !== null
@@ -326,7 +326,20 @@ function* rowBounds(
       const init = plan.initPlans.find((entry) => entry.slot === slot);
       if (init === undefined || slots.has(slot)) return Infinity;
       register(init.plan);
-      return columnInputBytes(init.plan, 0, sizesIn(new Set([...slots, slot]))) ?? Infinity;
+      return (
+        columnInputBytes(init.plan, 0, sizesIn(new Set([...slots, slot]), cteSlots)) ?? Infinity
+      );
+    },
+    cte: (slot, column, coefficient) => {
+      const entry = plan.ctePlans?.find((item) => item.slot === slot);
+      if (entry === undefined || cteSlots.has(slot)) return null;
+      register(entry.plan);
+      return columnInputBytes(
+        entry.plan,
+        column,
+        sizesIn(slots, new Set([...cteSlots, slot])),
+        coefficient,
+      );
     },
     source: (id, column) => {
       const rel = tables.get(id);
@@ -354,7 +367,7 @@ function* rowBounds(
       return expandedBytes(expr, bytesOf);
     },
   });
-  const sizes = sizesIn(new Set());
+  const sizes = sizesIn(new Set(), new Set());
   const counts = sites.some((site) => siteExprs(site).some(expandingJsonExpression))
     ? expandingJsonExpression
     : jsonExpression;

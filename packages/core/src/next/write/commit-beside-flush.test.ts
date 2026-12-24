@@ -112,6 +112,9 @@ it("a COMMIT goes before a flush that waits for memory", async () => {
 
       // The law's sums. Growth that may not use the progress reserve fits below it.
       const flushFits = rows + need <= ordinary;
+      // An integrity check gives its memory back to a write that waits for memory, and only then:
+      // nothing it holds helps a flush that waits for the transaction.
+      expect(credits.waitedMs > 0, `${label}: a write waits for memory`).toBe(flushFits);
       const commit = watch(Promise.resolve(credits.prepareCommit()));
       await turns();
       const together = rows + need + shape.commit > ordinary;

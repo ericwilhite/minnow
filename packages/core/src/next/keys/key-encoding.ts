@@ -149,13 +149,28 @@ function enumTable(type: EnumType): Map<number, Array<[Uint8Array, number]>> {
 
 /** The declaration rank of the label in `bytes[start … end)`. */
 export function enumRank(type: EnumType, bytes: Uint8Array, start: number, end: number): number {
+  const rank = enumRankOrNone(type, bytes, start, end);
+  if (rank < 0) throw new RangeError(`A value is not a label of enum ${type.name}`);
+  return rank;
+}
+
+/**
+ * `enumRank`, or −1 for text that is no label. A dictionary of text cast to an enum may hold such
+ * an entry: it is an error only for a row that is read.
+ */
+export function enumRankOrNone(
+  type: EnumType,
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+): number {
   for (const [label, rank] of enumTable(type).get(xxHash32(bytes, 0, start, end)) ?? []) {
     if (label.length !== end - start) continue;
     let same = true;
     for (let k = 0; k < label.length && same; k++) same = label[k] === bytes[start + k];
     if (same) return rank;
   }
-  throw new RangeError(`A value is not a label of enum ${type.name}`);
+  return -1;
 }
 
 /** A safe integer's decimal digits while `KeyWriter.decimal` encodes it (at most 16; the call is

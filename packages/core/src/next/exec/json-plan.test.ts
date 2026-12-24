@@ -146,6 +146,34 @@ it("accepts bound parameter documents in jsonInputsBounded and collects only doc
     type: jsonType,
   };
   expect(jsonInputsBounded(concatCast, valuesRel)).toBe(false);
+
+  // Shared CTE scans inherit bounded provenance from their CTE plan and guard against missing/cyclic slots.
+  const scanRel: Rel = {
+    id: 10,
+    op: "scan",
+    tableId: 1,
+    columns: [0],
+    filter: null,
+    runtimeFilters: [],
+    emitLocator: false,
+    output: [{ name: "v", type: jsonbType, nullable: true }],
+  };
+  const cteScanRel: Rel = {
+    id: 11,
+    op: "cteScan",
+    slot: 1,
+    output: [{ name: "v", type: jsonbType, nullable: true }],
+  };
+  const jsonbToText = {
+    op: "cast" as const,
+    input: { op: "column" as const, index: 0, type: jsonbType },
+    type: textType,
+  };
+  expect(jsonInputsBounded(jsonbToText, cteScanRel, undefined, new Map([[1, scanRel]]))).toBe(true);
+  expect(jsonInputsBounded(jsonbToText, cteScanRel, undefined, new Map())).toBe(false);
+  expect(jsonInputsBounded(jsonbToText, cteScanRel, undefined, new Map([[1, cteScanRel]]))).toBe(
+    false,
+  );
 });
 
 it.each(seedsFor("next-retaining-producer-graph", [0xb6a8, 0xb6a9]))(
@@ -328,4 +356,32 @@ it("accepts bound parameter documents in jsonInputsBounded and collects only doc
     type: jsonType,
   };
   expect(jsonInputsBounded(concatCast, valuesRel)).toBe(false);
+
+  // Shared CTE scans inherit bounded provenance from their CTE plan and guard against missing/cyclic slots.
+  const scanRel: Rel = {
+    id: 10,
+    op: "scan",
+    tableId: 1,
+    columns: [0],
+    filter: null,
+    runtimeFilters: [],
+    emitLocator: false,
+    output: [{ name: "v", type: jsonbType, nullable: true }],
+  };
+  const cteScanRel: Rel = {
+    id: 11,
+    op: "cteScan",
+    slot: 1,
+    output: [{ name: "v", type: jsonbType, nullable: true }],
+  };
+  const jsonbToText = {
+    op: "cast" as const,
+    input: { op: "column" as const, index: 0, type: jsonbType },
+    type: textType,
+  };
+  expect(jsonInputsBounded(jsonbToText, cteScanRel, undefined, new Map([[1, scanRel]]))).toBe(true);
+  expect(jsonInputsBounded(jsonbToText, cteScanRel, undefined, new Map())).toBe(false);
+  expect(jsonInputsBounded(jsonbToText, cteScanRel, undefined, new Map([[1, cteScanRel]]))).toBe(
+    false,
+  );
 });

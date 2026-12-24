@@ -2,6 +2,7 @@ import { LiveRuntime } from "../live/runtime.js";
 import { MemoryAdmissionError } from "../memory-values.js";
 import { attachConstEval } from "../lower/const-eval.js";
 import { evalConstScalar } from "./const-eval.js";
+import { withAddedDefault } from "./added-default.js";
 import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
 import { statementRuleReach } from "../exec/statement-reach.js";
 import { nativeTriggerFiringEnabled } from "./native-trigger-gate.js";
@@ -2570,7 +2571,18 @@ class ComposedSession implements EngineSession {
         signal: context.signal,
       });
       try {
-        if (lowered.change !== null) await statement.changeCatalog(lowered.change);
+        if (lowered.change !== null)
+          await statement.changeCatalog(
+            lowered.added === undefined
+              ? lowered.change
+              : await withAddedDefault(lowered.change, lowered.added, {
+                  statement,
+                  holderChain: tx.holderChain,
+                  governor: this.#engine.options.governor,
+                  statementTime: this.#statementTime(),
+                  signal: context.signal,
+                }),
+          );
         await statement.end();
       } catch (error) {
         statement.rollback();

@@ -170,6 +170,72 @@ for the semver and stored-format compatibility policy.
 
 ### Changed
 
+- **Linear-growth plans for chained `LATERAL` queries (`@minnowdb/core`).**
+  Chained `LATERAL` subqueries in plain `SELECT` blocks that read an earlier `LATERAL` source now
+  compute their shared non-volatile, non-recursive prefix once (spilling to temporary storage when
+  large), pushing safe `WHERE` filters into that prefix and dropping unused derived columns, while
+  single `LATERAL` queries keep their direct unshared plan. Plan size and concurrent fixed memory
+  now grow linearly instead of doubling or tripling per step: chains of 10 (`ORDER BY ... LIMIT`,
+  equality, and range aggregates) run inside a 64 MiB memory cap where chains of 4–5 previously hit
+  `53200`.
+- **Cooperative yielding on wide JSON and linear-time array `@>` (`@minnowdb/core`).**
+  Wide `text::json`, `json ->>`, and JSONB `@>` expressions (including large arrays and nested
+  arrays of objects, whether dynamic or constant on the right-hand side) now yield cooperatively to
+  the event loop in short slices and honor mid-flight cancellation. JSONB `@>` also adds an
+  identical-value fast path and linear-time scalar array matching while preserving PostgreSQL's
+  duplicate, numeric-equality, nesting, and top-level scalar rules.
+- **Lower overhead when an index page walk finds few or no matches (`@minnowdb/core`).**
+  Filtered `ORDER BY ... LIMIT` and `min()`/`max()` index walks now start with a small probe, cap
+  wasted work while zero rows match, and wait for enough sampled rows before extrapolating a
+  fallback so matching index pages are not abandoned prematurely.
+- **Adaptive bounded ranking for `ROW_NUMBER()`, `RANK()`, and `DENSE_RANK()` (`@minnowdb/core`).**
+  Top-N per group queries with `<= k` or `= k` (including bound parameters) now keep only the top
+  `k` rows per partition whenever `groups * k` is small compared to the input (or memory is tight),
+  switch to per-partition in-memory sorting only when most rows would be kept anyway and the input
+  fits comfortably in the memory budget, return to bounded per-partition tracking if later rows show
+  most rows can be discarded, trim spilled runs to the top `k`, and emit contiguous runs in batches.
+- **Faster `NUMERIC(p, s)::text` casts (`@minnowdb/core`).**
+  Declared `NUMERIC(p, s)` casts with `0 <= s <= p <= 38` now run in the direct batch text-cast
+  path instead of routing row by row through the general formatter, including values past `2^53`
+  and scales above 15.
+- **Index-ordered paging for windowed `ORDER BY ... LIMIT` queries (`@minnowdb/core`).**
+  When `ORDER BY ... LIMIT` directly follows a window whose order matches the sort and whose
+  functions never look past the current peer group (or when cutting only complete `PARTITION BY`
+  partitions), Minnow reads only the needed page from the matching index instead of scanning and
+  sorting the whole table.
+- **Page-key index lookups for correlated subqueries under `ORDER BY ... LIMIT` (`@minnowdb/core`).**
+  When a paged outer query evaluates a correlated subquery whose inner filter uses a low-cardinality
+  index without column statistics (such as `status = 'paid'`), Minnow now looks up only the page's
+  distinct keys on the correlation index (or a composite index), and falls back to a bounded range
+  scan of the original index when skewed page keys match too many rows.
+- **Share repeated subqueries used three or more times (`@minnowdb/core`).**
+  Repeated aggregates, `DISTINCT`s, and windows referenced three or more times now share one
+  computed result even on small tables, avoiding redundant work in multi-use CTEs and multi-`LATERAL`
+  queries.
+- **Faster JSONB containment (`@>`) (`@minnowdb/core`).** Constant right-hand patterns are now
+  precompiled once per batch, outer documents are walked without per-row allocations, and key scans
+  stop early once canonical key order passes the target key.
+- **Index-ordered paging with JSON filters (`@minnowdb/core`).** `WHERE j->>'k' = …` and
+  `WHERE j @> …` queries with `ORDER BY … LIMIT` now walk the ordering index and test only the
+  needed prefix of rows instead of scanning the whole table.
+- **Faster filtered ordered-page queries (`@minnowdb/core`).** `WHERE prefix = … ORDER BY … LIMIT`
+  and `SELECT min(x), max(x) WHERE prefix = …` queries no longer pre-scan up to 2,048 index entries
+  during admission sizing when the page walk already probes the same index (still retrying under
+  tight memory caps).
+- **Index-end reads for `SELECT min(x), max(x)` together (`@minnowdb/core`).** Queries asking for
+  both `min(x)` and `max(x)` on the same indexed column now probe both ends of the index instead of
+  scanning the table.
+- **Faster `TEXT` to `REAL` casts (`@minnowdb/core`).** Plain decimal text with at most 15 digits
+  and 12 fractional digits now parses directly from UTF-8 bytes without allocating strings, matching
+  PostgreSQL's single-precision rounding.
+- **Faster reads on medium-sized JSON documents (`@minnowdb/core`).** `->` and `->>` now read
+  documents up to 64 KiB (up from 4 KiB) in one pass, checking slice deadlines against input bytes
+  read on wide documents while keeping small documents free of per-row overhead.
+- **Faster `UPDATE … FROM` and `DELETE … USING` with `OR` join conditions (`@minnowdb/core`).**
+  Statements joining the target table on an `OR` of equalities (such as
+  `WHERE t.a = s.a OR t.b = s.b`) now look up matching rows by arm in build order instead of
+  comparing every pair of rows. On 30,000 rows joined to 10,000 rows, runtime drops from about 27 s
+  to about 0.3 s.
 - **Argument checks (`@minnowdb/core`).** SQL that is not a string, `params` that is not an array, and
   `SharedArrayBuffer`s (or views backed by one) are now refused at once with `TypeError`.
   `upsert(..., { conflictWhere })` also refuses cyclic or very deeply nested arrays.
@@ -216,9 +282,15 @@ for the semver and stored-format compatibility policy.
     and again, and no longer read one side of the join once for every row of the other.
   - Joins of tables with many `NUMERIC` columns complete under the same conditions.
   - `UPDATE ... FROM` with several matches takes the first source row in that case too.
-  - `GROUP BY` and `count(DISTINCT ...)` write fewer rows out, and sorts write fewer bytes per row.
-  - Reading one row by an integer, `UUID`, date, or timestamp key sets aside much less memory, so more
-    of these reads run at once.
+  - Spilled `ORDER BY` and `FETCH FIRST ... WITH TIES` queries use fewer runs and merge passes
+    under tight memory limits, avoid premature out-of-memory failures on wide `NUMERIC` and
+    multi-column text inputs, and rewrite less temporary data when many runs are merged.
+  - `GROUP BY` and `count(DISTINCT ...)` write fewer rows out, stay within the memory limit over
+    repeated text, `NUMERIC`, `JSON`, or array values, and run faster when memory is tight.
+  - Window queries where most partitions have a single row run several times faster, and sorting
+    many text partitions pauses often enough that other queries keep moving.
+  - Reading one row by an integer, `UUID`, date, or timestamp key sets aside much less memory, so
+    more of these reads run at once and they no longer queue behind a waiting writer.
 - **Faster (`@minnowdb/core`, `@minnowdb/export`, `@minnowdb/kysely`).** Text casts, `||`, text
   filters, `UNION`/`EXCEPT`/`INTERSECT`, joins, large sorts, point lookups, bulk writes, live queries,
   SQL parsing, database open, snapshot import, CSV export, and Kysely result decoding all do less
@@ -315,9 +387,12 @@ for the semver and stored-format compatibility policy.
 - **Faster window functions (`@minnowdb/core`).** `SUM`, `AVG`, `MIN`, and `MAX` of a `NUMERIC`
   column `OVER` a sliding frame, such as an average of the last 10 orders, are two to five times
   faster. `MIN` and `MAX` over long frames no longer read the whole frame again for each row. Many
-  small partitions, such as a total per customer, are about twice as fast. Window
+  small partitions, such as a total per customer, are about twice as fast on full scans while
+  ramping batch sizes from 1 row up to 2,048 so small `LIMIT` queries still stop after a few
+  partitions. Window
   `MIN` and `MAX` of floating point values now return the last of `0` and `-0` in the frame, as
-  PostgreSQL does.
+  PostgreSQL does. Top-N-per-group queries filtered with `WHERE rn = 1` (or `rn = k`) now also prune
+  higher ranks inside the window operator, matching `WHERE rn <= k`.
 - **Faster common table expressions (`@minnowdb/core`).** When a query uses a CTE, a view, or the same
   subquery more than once, its `GROUP BY`, `DISTINCT`, and window results are computed once and read
   by every use, as in PostgreSQL. Comparing the groups of a CTE with their own average is two to three
@@ -344,6 +419,30 @@ for the semver and stored-format compatibility policy.
   to end a busy worker, and by then every tab had sometimes given up with `OwnerUnreachableError` or
   `OutcomeUnknownError`. All tabs now wait up to `unresponsiveAfterMs` (10 seconds) more from the
   moment the worker is ended, so their waiting calls finish on the new worker.
+- **`ADD COLUMN` with a computed default (`@minnowdb/core`).** `ALTER TABLE ... ADD COLUMN` left the
+  rows already in the table `NULL`, without an error, when the default was more than a plain value:
+  `INTEGER[] DEFAULT ARRAY[1, 2]`, `TEXT DEFAULT upper('x')`, `INTEGER DEFAULT 1 + 2`, or
+  `TIMESTAMPTZ DEFAULT now()`. With `NOT NULL` it failed. Existing rows now read the default, as in
+  PostgreSQL. A default that differs for each row (`random()`, `gen_random_uuid()`,
+  `clock_timestamp()`, `nextval()`) is now refused with `0A000` when the table has rows. Rows that an
+  earlier version left `NULL` stay `NULL`: fill them with `UPDATE t SET c = DEFAULT WHERE c IS NULL`.
+- **`migrate()` after `ADD COLUMN ... DEFAULT` (`@minnowdb/core`).** When SQL's `ADD COLUMN` gave the
+  existing rows a value, `migrate()` could take that value for a backfill of the schema and fail with
+  "Backfills cannot be removed" or "Backfills cannot change". A plain default such as `DEFAULT 5` did
+  this when the schema had another default or none. The error could also come only on the app's next
+  start, after the first `migrate()` had changed the default. Such a value is no longer a backfill,
+  whatever happens to the column's default. A `.backfill(...)` that a schema declared still cannot be
+  removed or changed.
+- **More default values (`@minnowdb/core`).** `CREATE TABLE` and `ADD COLUMN` refused many plain
+  defaults, such as `TIMESTAMPTZ DEFAULT '2020-01-01 00:00:00+00'`, `DATE DEFAULT DATE '2020-01-01'`,
+  `BIGINT DEFAULT 9007199254740993`, `INTEGER DEFAULT '7'`, `TEXT DEFAULT 5`, and
+  `DOUBLE PRECISION DEFAULT 'NaN'`. `ADD COLUMN` also refused every `DATE`, `TIME`, `REAL`, `UUID`,
+  `INTERVAL`, `JSONB`, and `VARCHAR(n)` default. They now work.
+- **Definitions that are too large (`@minnowdb/core`).** A table definition larger than 4 MiB, for
+  example `ADD COLUMN notes TEXT DEFAULT` with a text of 5 MB, failed with `StoreCorruptionError`,
+  although nothing in the database was damaged. It now fails with SQLSTATE `54000`, and the message
+  names the definition, its size, and the limit. The change is not made, and the database works as
+  before.
 - **Ties of language-sorted text (`@minnowdb/core`).** `FETCH FIRST n ROWS WITH TIES` and a filter on
   `rank()`, `dense_rank()`, or `row_number()` such as `WHERE r <= 3` failed with a `RangeError` when
   the text was ordered or partitioned by an ICU collation such as `"und-x-icu"`. They now return the
@@ -396,13 +495,40 @@ for the semver and stored-format compatibility policy.
   and names a number, date, or other fixed-size column twice, such as
   `SELECT id, id AS key FROM t ORDER BY id LIMIT 3`, failed with "Invalid memory read columns" while
   the table's newest rows were still in memory. It now returns the rows.
+- **Sorting a value cast from an enum or JSON column (`@minnowdb/core`).** For rows already written to
+  storage, `ORDER BY status::text` with a `LIMIT`, in a window, or in an aggregate sorted by the
+  enum's own order, not by the text, and could return the wrong rows. `ORDER BY data::text` on a
+  `JSON` column failed, and `name::status` could report a value as invalid that was in a row the query
+  does not read.
+- **Comparing enum values (`@minnowdb/core`).** `WHERE status = 'shipped'` on a column of a
+  `CREATE TYPE ... AS ENUM` type failed with `0A000`, and so did `<>`, `<`, `>`, `BETWEEN`,
+  `IS DISTINCT FROM`, joins on two enum columns, and `MIN` and `MAX`. They now work and follow the
+  order in which the type lists its values, as in PostgreSQL. `column.sqlEnum()` columns are of such a
+  type too. In `name::status < 'shipped'`, a `name` that is not one of the type's values fails with
+  `22P02`, and only when the query reads that row.
+- **`checkIntegrity()` beside steady writes (`@minnowdb/core`).** The storage part of the check started
+  over each time the database wrote new pages, so in an app that writes all the time it might never
+  end, and never report damage. It now checks the state it began with, once, and writes go on beside it.
+  With a `memoryLimitBytes` of about 32 MB or less, a full check beside steady writes often still fails with
+  `53200`, because both do not fit: check at a quiet time, or pass `{ verifyIndexes: false }`.
+  A custom store's `StoreSession.audit()` now gets a second, optional argument, `turn`: run each step of
+  a long check in it.
+- **Writes beside a long `checkIntegrity()` (`@minnowdb/core`).** After about 190 more requests from the
+  same tab, every write and query waited until the check had ended, which on a large database can take
+  half a minute. The same happened beside `compact()`, `reindex()`, and `migrate()`. They no longer
+  wait. When memory is short, the check gives way to a write that has waited for about a second.
+- **Writes beside a long read (`@minnowdb/core`).** While a long query, an open cursor, or
+  `checkIntegrity()` ran, the database kept the index entries of every row written after it began in
+  memory, about 400 bytes for a row with three indexes. In the end, writes waited until the read was
+  over. This memory is now freed as usual.
 - **Fast `checkIntegrity()` under a small memory cap (`@minnowdb/core`).** The check no longer reads the
   same pages again and again when an index does not fit in memory. It finds the same problems as before.
   To check a large index it may write temporary data, but not when the store is nearly full. When other
   queries hold the memory it needs, it no longer reports a sound index as corrupt: it waits, checks more
   slowly, or fails with `53200`. A check that cannot go on for another reason, such as a failed read,
   now fails with that error instead of reporting damage. `db.close()` now ends running and queued
-  checks at once, where it used to wait for all of them.
+  checks at once, where it used to wait for all of them. A check that is refused memory always fails
+  with `MemoryAdmissionError`, never with an internal `ParseBudgetError`.
   A custom store may add the optional `StoreSession.estimateRoom()` to say how much it can still hold.
 - **Errors past a `LIMIT` (`@minnowdb/core`).** A query that already has the rows its `LIMIT` asks
   for no longer fails because of a later row, and `nextval()` no longer runs for rows it does not

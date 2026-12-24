@@ -51,7 +51,10 @@ import type { PhysicalType } from "../types.js";
 import { resolveDependencies, tableUsesObject } from "../access/catalog-dependencies.js";
 import { mint } from "../../engine/minted-names.js";
 import { ownedSequenceName } from "../access/catalog-names.js";
+import { catalogRecordSize } from "./catalog-records.js";
 import {
+  CATALOG_RECORD_BYTES,
+  CATALOG_SECTIONS,
   decodeCatalogStream,
   encodeCatalogStream,
   encodeCatalogChange,
@@ -284,8 +287,36 @@ export class Catalog implements CatalogView {
       if (error instanceof StoreCorruptionError) throw new CatalogChangeError(error.message);
       throw error;
     }
+    this.#checkSizes(next, logged);
     const id = createdId(logged[0] ?? null);
     return { catalog: next, logged, id };
+  }
+
+  /**
+   * 54000 (program_limit_exceeded): a change, or an object as the change leaves it, that is larger
+   * than one stored catalog record may be. It is refused here, before anything holds it. An object
+   * can outgrow its record by a small change: an index is stored with its table.
+   */
+  #checkSizes(next: Catalog, logged: readonly LoggedChange[]): void {
+    const refuse = (what: string, bytes: number) => {
+      if (bytes > CATALOG_RECORD_BYTES)
+        throw new CatalogChangeError(
+          `${what} would take ${String(bytes)} bytes to store, with its default values, past the limit of ${String(CATALOG_RECORD_BYTES)} bytes`,
+          "54000",
+        );
+    };
+    const [before, after] = [this.#data(), next.#data()];
+    for (const [kind, key] of CATALOG_SECTIONS) {
+      if (before[key] === after[key]) continue;
+      const known = new Set<unknown>(before[key]);
+      for (const record of after[key])
+        if (!known.has(record))
+          refuse(
+            `The definition of ${kind === "namedType" ? "type" : kind} ${"name" in record ? `"${record.name}"` : String(record.id)}`,
+            catalogRecordSize(kind, record),
+          );
+    }
+    for (const change of logged) refuse("This change", catalogRecordSize("change", change));
   }
 
   #nameTaken(name: string): boolean {

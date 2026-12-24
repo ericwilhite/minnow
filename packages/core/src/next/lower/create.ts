@@ -855,6 +855,7 @@ function lowerStatementText(text: string, context: LoweringContext): LoweredStat
         parameters: [],
         change: result.change,
         followUp: result.followUp,
+        ...(result.added === undefined ? {} : { added: result.added }),
       };
     }
   }

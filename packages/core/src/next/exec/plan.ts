@@ -43,6 +43,7 @@ import {
   expressionInputBytes,
   projectedInputBytes,
   sourceValueBytes,
+  type InputSizes,
 } from "./input-size-plan.js";
 import {
   chooseExpansion,
@@ -90,7 +91,7 @@ import type { JoinCheckpoint } from "./join-checkpoint.js";
 import type { WindowCheckpoint } from "./window-checkpoint.js";
 import { SeriesOperator } from "./series.js";
 import { JsonRowsOperator, jsonRowsDemand } from "./json-rows.js";
-import { rankingBounds } from "./window-topk-plan.js";
+import { rankingBounds, resolveRankingBound, type RankingBound } from "./window-topk-plan.js";
 import { Slice, runSliced, type SlicedJob } from "./slices.js";
 /** Immutable pipeline recipes; every execution instantiates its own operators and kernels. */
 import type { MaybePromise } from "../access/key-index.js";
@@ -149,6 +150,7 @@ import {
   jsonExpression,
   expandingJsonExpression,
   nativeTextExpression,
+  slicedJsonInspect,
 } from "../ir/json-expression.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { samePhysicalType, type PhysicalType } from "../types.js";
@@ -919,9 +921,10 @@ function condition(
   },
 ): VectorPredicate | null {
   if (expr === null) return null;
-  const host = jsonExpression(expr)
-    ? (options?.host ?? ensureRowExpressionHost(context.arena, { signal: options?.signal }))
-    : null;
+  const host =
+    jsonExpression(expr) || slicedJsonInspect(expr)
+      ? (options?.host ?? ensureRowExpressionHost(context.arena, { signal: options?.signal }))
+      : null;
   const parts = options?.threeValued === true ? [expr] : conjuncts(expr);
   const terms = parts.map((part) => compileExpr(part, context));
   const cols: Vector[] = [];
@@ -1525,8 +1528,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
   const fastConstant = inputOnly || fastPoint !== null ? null : compileFastConstant(plan);
   const windowBounds =
     options.windowTopK === false || plan.volatile
-      ? new Map<number, number>()
-      : rankingBounds(plan.root);
+      ? new Map<number, RankingBound>()
+      : rankingBounds(plan.root, plan.placeholderCount);
   const bindings = new Map<string, ReturnType<typeof bindCall>>();
   const resolveCall: CallResolver = (fn, args) => {
     const key = fn + JSON.stringify(args);
@@ -1620,6 +1623,46 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     };
   });
   const compiledCtePlans = (plan.ctePlans ?? []).map(compileInner);
+  const ctePlanMap = new Map((plan.ctePlans ?? []).map((entry) => [entry.slot, entry.plan]));
+  type CteTableRel = Extract<Rel, { op: "scan" | "keyLookup" | "indexRange" | "fetch" }>;
+  const cteTableSources = new Map<number, CteTableRel>();
+  if (ctePlanMap.size > 0) {
+    const collectCteSources = (rel: Rel): void => {
+      if (
+        rel.op === "scan" ||
+        rel.op === "keyLookup" ||
+        rel.op === "indexRange" ||
+        rel.op === "fetch"
+      ) {
+        cteTableSources.set(rel.id, rel);
+      }
+      if ("input" in rel) collectCteSources(rel.input);
+      if ("left" in rel && "right" in rel) {
+        collectCteSources(rel.left);
+        collectCteSources(rel.right);
+      }
+      if ("inputs" in rel) for (const child of rel.inputs) collectCteSources(child);
+      if (rel.op === "recursive") {
+        collectCteSources(rel.base);
+        collectCteSources(rel.step);
+      }
+    };
+    for (const cteRel of ctePlanMap.values()) collectCteSources(cteRel);
+  }
+  const withCteSizes = (base: Omit<InputSizes, "cte">): InputSizes => {
+    if (ctePlanMap.size === 0) return base;
+    const wrap = (visited: ReadonlySet<number>): InputSizes => ({
+      ...base,
+      cte(slot, column, coefficient) {
+        const entry = ctePlanMap.get(slot);
+        if (entry === undefined || visited.has(slot)) return null;
+        const next = new Set(visited);
+        next.add(slot);
+        return columnInputBytes(entry, column, wrap(next), coefficient);
+      },
+    });
+    return wrap(new Set());
+  };
   const volatileInitSlots = new Set<number>();
   for (const init of compiledInitPlans) {
     if (relContainsVolatile(init.originalRoot, volatileInitSlots)) {
@@ -2511,7 +2554,15 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         }
         const input = types(rel).slice(0, rel.columns.length);
         let compiler = 0;
-        for (const tuple of indexTuples(rel))
+        const measuredTuples =
+          rel.op === "keyLookup" && rel.fallbackRange !== undefined
+            ? [
+                ...indexTuples(rel),
+                ...(rel.fallbackRange.lower?.keys ? [rel.fallbackRange.lower.keys] : []),
+                ...(rel.fallbackRange.upper?.keys ? [rel.fallbackRange.upper.keys] : []),
+              ]
+            : indexTuples(rel);
+        for (const tuple of measuredTuples)
           compiler = Math.max(
             compiler,
             measureCompilerBuffers(
@@ -3320,14 +3371,20 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         const hasJsonExpr =
           rel.op !== "limit" &&
           (Array.isArray(exprs) ? exprs.some(jsonExpression) : jsonExpression(exprs as ScalarExpr));
+        const hasSlicedInspect =
+          !hasJsonExpr &&
+          rel.op !== "limit" &&
+          (Array.isArray(exprs)
+            ? exprs.some(slicedJsonInspect)
+            : slicedJsonInspect(exprs as ScalarExpr));
         if (hasJsonExpr && !isDirect(rel)) {
           const paramSlots = new Set<number>();
           if (
             rel.op === "project"
               ? (exprs as readonly ScalarExpr[]).some(
-                  (expr) => !jsonInputsBounded(expr, rel.input, paramSlots),
+                  (expr) => !jsonInputsBounded(expr, rel.input, paramSlots, ctePlanMap),
                 )
-              : !jsonInputsBounded(exprs as ScalarExpr, rel.input, paramSlots)
+              : !jsonInputsBounded(exprs as ScalarExpr, rel.input, paramSlots, ctePlanMap)
           )
             throw new UnsupportedPlanError("JSON document without a bounded source envelope", {
               construct: "function",
@@ -3521,12 +3578,13 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           stops: readonly Stop[] = [],
         ) => {
           context = untilStopped(context, stops);
-          const rowHost = hasJsonExpr
-            ? ensureRowExpressionHost(context.arena, {
-                signal: runtime?.signal,
-                grow: grant ? grantGrow(grant) : undefined,
-              })
-            : null;
+          const rowHost =
+            hasJsonExpr || hasSlicedInspect
+              ? ensureRowExpressionHost(context.arena, {
+                  signal: runtime?.signal,
+                  grow: grant ? grantGrow(grant) : undefined,
+                })
+              : null;
           if (rowHost !== null && grant !== undefined && rel.op === "filter") {
             rowHost.useSyncProgressFallback(grant);
           }
@@ -4476,12 +4534,24 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             },
             downstream,
           );
-          const bound = windowBounds.get(rel.id);
+          const bound = resolveRankingBound(windowBounds.get(rel.id), runtime?.params.slots);
+          let estimatedWindowRows: number | undefined;
+          if (rel.op === "window" && bound !== undefined && runtime !== undefined) {
+            let cur: Rel = rel.input;
+            while (cur.op === "project") cur = cur.input;
+            if (cur.op === "scan" && cur.filter === null) {
+              estimatedWindowRows = runtime.knownSourceRows(cur.tableId) ?? undefined;
+            }
+          }
           const windowSpec =
             rel.op === "window"
               ? {
                   types: physical.types,
                   ...(bound === undefined ? {} : { topK: bound }),
+                  ...(estimatedWindowRows === undefined
+                    ? {}
+                    : { estimatedRows: estimatedWindowRows }),
+                  ...(runtime === undefined ? {} : { roomBytes: runtime.sizingBytes }),
                   ...(checkpointableWindows.has(rel.id) ? { checkpointable: true } : {}),
                   partitionBy: rel.partitionBy.map(physical.index),
                   orderBy: (keys as ReturnType<typeof setupWindow>).orderBy.map((key) => ({
@@ -5661,16 +5731,20 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       if (keyColumns.length === 0) continue;
       semanticAggregates.set(id, { rel: planner.rel, input: planner.input, keyColumns });
       for (const key of keyColumns) {
-        columnInputBytes(planner.rel.input, key, {
-          parameter: () => 0,
-          source(logical, column) {
-            const source = sourceOf(logical);
-            const columns = jsonGroupSources.get(source) ?? new Set<number>();
-            columns.add(column);
-            jsonGroupSources.set(source, columns);
-            return 0;
-          },
-        });
+        columnInputBytes(
+          planner.rel.input,
+          key,
+          withCteSizes({
+            parameter: () => 0,
+            source(logical, column) {
+              const source = sourceOf(logical);
+              const columns = jsonGroupSources.get(source) ?? new Set<number>();
+              columns.add(column);
+              jsonGroupSources.set(source, columns);
+              return 0;
+            },
+          }),
+        );
       }
     }
     for (const planner of jsonGroups) {
@@ -5684,30 +5758,38 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           )
         )
           continue;
-        columnInputBytes(planner.rel.input, key, {
-          parameter: () => 0,
-          source(logical, column) {
-            const source = sourceOf(logical);
-            const columns = jsonGroupSources.get(source) ?? new Set<number>();
-            columns.add(column);
-            jsonGroupSources.set(source, columns);
-            return 0;
-          },
-        });
+        columnInputBytes(
+          planner.rel.input,
+          key,
+          withCteSizes({
+            parameter: () => 0,
+            source(logical, column) {
+              const source = sourceOf(logical);
+              const columns = jsonGroupSources.get(source) ?? new Set<number>();
+              columns.add(column);
+              jsonGroupSources.set(source, columns);
+              return 0;
+            },
+          }),
+        );
       }
     }
     for (const sort of structuralSorts.values())
       for (const key of sort.keys)
-        expressionInputBytes(key, sort.input, {
-          parameter: () => 0,
-          source(logical, column) {
-            const source = sourceOf(logical);
-            const columns = jsonGroupSources.get(source) ?? new Set<number>();
-            columns.add(column);
-            jsonGroupSources.set(source, columns);
-            return 0;
-          },
-        });
+        expressionInputBytes(
+          key,
+          sort.input,
+          withCteSizes({
+            parameter: () => 0,
+            source(logical, column) {
+              const source = sourceOf(logical);
+              const columns = jsonGroupSources.get(source) ?? new Set<number>();
+              columns.add(column);
+              jsonGroupSources.set(source, columns);
+              return 0;
+            },
+          }),
+        );
     for (const planner of jsonGroups) runtime.helperOnlyProgress(planner.rel.id);
     let opaqueConsumerStep = 0;
     runtime.groupKeyProgress((id, loanSlot, slots, largest, minimum, ordinary) => {
@@ -5863,7 +5945,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       // An unresolved width is a source's value, a literal's, or an expression's output.
       let fallback = Math.max(largest, jsonConstants, expansionDeliveredBytes(runtime));
       for (const bound of bounds.values()) fallback = Math.max(fallback, bound.progress / 4);
-      const sizes = {
+      const sizes = withCteSizes({
         parameter: (slot: number) => slots[slot] ?? largest,
         source: (source: number, column: number) =>
           jsonGroupColumnBytes.get(sourceOf(source))?.get(column) ??
@@ -5874,7 +5956,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             ? cut.phase.prefix.columnBytes(column)
             : undefined;
         },
-      };
+      });
       if (needsSemanticAggSort) {
         // Restored/external DISTINCT & GROUP BY internal sorts decode JSONB/ARRAY keys in compare
         // mode; fund their two-page operand workspace on loanSlot 1.
@@ -6005,10 +6087,14 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         const variable = planner.input.reduce((n, type, column) => {
           if (["text", "bytes", "json", "array", "enum", "decimal"].includes(type.kind)) {
             const width = json
-              ? columnInputBytes(planner.rel.input, column, {
-                  parameter: () => 0,
-                  source: () => 0,
-                })
+              ? columnInputBytes(
+                  planner.rel.input,
+                  column,
+                  withCteSizes({
+                    parameter: () => 0,
+                    source: () => 0,
+                  }),
+                )
               : null;
             return n + (json ? (width ?? jsonLiteralBytes) : literalBytes);
           }
@@ -6739,6 +6825,9 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         // Single values are first bounded by their pages' lengths, which needs no page read.
         exactValues = false,
         coarseValues = false as boolean,
+        // Skip the full indexRange sizing pre-scan when OrderedPage will read only a page from the
+        // same index; enable it on retry if whole-table sizing exceeds budgetRoom.
+        probePagedLookups = false,
         // A source's selected chunk was retained at sizing (`retainSourceRow`).
         rowRetained = false;
       const sizeBound: typeof boundSource = (
@@ -6853,6 +6942,9 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             // the facade (a native body's prepaid shares) the source is sized whole.
             const found =
               lookup === undefined ||
+              (!probePagedLookups &&
+                lookup.rel.page !== undefined &&
+                lookup.rel.page.instead !== true) ||
               !holdsAcrossAdmission(runtime.governor) ||
               compiledInitPlans.length > 0 ||
               keySlots.size > 0 ||
@@ -7089,6 +7181,42 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             io = Math.max(io, bound.io);
             progress = Math.max(progress, bound.progress);
           }
+          if (cteTableSources.size > 0) {
+            for (const [sourceId, cols] of jsonGroupSources) {
+              if (jsonGroupColumnBytes.has(sourceId)) continue;
+              const rel = cteTableSources.get(sourceId);
+              if (rel === undefined) continue;
+              for (const column of cols) {
+                const name = rel.columns[column];
+                const output = rel.op === "fetch" ? rel.input.output.length + column : column;
+                const type = rel.output[output]?.type;
+                if (name === undefined || type === undefined) continue;
+                const row = yield* readValue(
+                  sizeBound(
+                    runtime.sourceView(),
+                    {
+                      id: rel.id,
+                      tableId: rel.tableId,
+                      columns: [name],
+                      singleValueBound: true,
+                      types: [type],
+                      batchRows: 1,
+                      stagingBytes: 0,
+                      windowBytes: 0,
+                      rows: null,
+                    },
+                    runtime.governor,
+                    runtime.signal,
+                    1,
+                    1,
+                  ),
+                );
+                const columns = jsonGroupColumnBytes.get(sourceId) ?? new Map<number, number>();
+                columns.set(column, row.valueBytes ?? row.progress / 4);
+                jsonGroupColumnBytes.set(sourceId, columns);
+              }
+            }
+          }
           if (resultCopies > 1 && resultLayout?.sourceBacked && !hasInputSizedJson) {
             let resultProgress = 0;
             for (const source of sources) {
@@ -7181,6 +7309,17 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         // recipe or wait for memory the statement does not need: measure the values first.
         if (coarseValues && !exactValues && 2 * (minimum + progress) > budgetRoom) {
           exactValues = true;
+          continue;
+        }
+        if (
+          (overCap || tightHeadroom) &&
+          !probePagedLookups &&
+          sources.some((source) => {
+            const rel = lookupSizing.get(source.id)?.rel;
+            return rel?.page !== undefined && rel.page.instead !== true;
+          })
+        ) {
+          probePagedLookups = true;
           continue;
         }
         if ((overCap || tightHeadroom) && scannableLookups.get(runtime) !== undefined) {
@@ -7698,6 +7837,8 @@ function visitRel(
       return (
         node.keys.some((t) => checkAll(t)) ||
         check(node.arrayKeys) ||
+        checkAll(node.fallbackRange?.lower?.keys) ||
+        checkAll(node.fallbackRange?.upper?.keys) ||
         visitPage(node.page, onExpr, onSlot)
       );
     case "indexRange":
@@ -7893,6 +8034,27 @@ function remapRelParamSlots(node: Rel, slotMap: ReadonlyMap<number, number>): Re
         ...node,
         keys: node.keys.map((tuple) => tuple.map(mapE)),
         ...(node.arrayKeys === undefined ? {} : { arrayKeys: mapE(node.arrayKeys) }),
+        ...(node.fallbackRange === undefined
+          ? {}
+          : {
+              fallbackRange: {
+                ...node.fallbackRange,
+                lower:
+                  node.fallbackRange.lower === null
+                    ? null
+                    : {
+                        ...node.fallbackRange.lower,
+                        keys: node.fallbackRange.lower.keys.map(mapE),
+                      },
+                upper:
+                  node.fallbackRange.upper === null
+                    ? null
+                    : {
+                        ...node.fallbackRange.upper,
+                        keys: node.fallbackRange.upper.keys.map(mapE),
+                      },
+              },
+            }),
         ...mapPage(node),
       };
     case "indexRange":
@@ -8292,6 +8454,10 @@ function runPureConstantValidation(
           for (const k of tuple) foldExpr(k, owner);
         }
         if (node.arrayKeys !== undefined) foldExpr(node.arrayKeys, owner);
+        if (node.fallbackRange !== undefined) {
+          for (const k of node.fallbackRange.lower?.keys ?? []) foldExpr(k, owner);
+          for (const k of node.fallbackRange.upper?.keys ?? []) foldExpr(k, owner);
+        }
         return;
       case "indexRange":
         if (node.lower !== null) {

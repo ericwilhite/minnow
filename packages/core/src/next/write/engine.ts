@@ -3409,6 +3409,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           this.#nativeProgress,
           KEY_DELTA_OBJECT_BYTES,
         );
+        memtable.firstReader = this.shared.readers.next;
         memtable.rowCount = ref.rowCount;
         memtable.storedRows = ref.rowCount;
         memtable.mark(lsn);
@@ -3688,6 +3689,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // round 10 review: 512 tables of four indexes held 9.2 MB more than charged).
       this.#recovering ? KEY_DELTA_OBJECT_BYTES : 0,
     );
+    memtable.firstReader = this.shared.readers.next;
     this.#freezing(() => {
       this.#setView(state, { ...state.view, memtables: [...memtables, memtable] });
     });
@@ -3731,6 +3733,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#nativeProgress,
       this.#recovering ? KEY_DELTA_OBJECT_BYTES : 0,
     );
+    memtable.firstReader = this.shared.readers.next;
     this.#setView(state, { ...state.view, memtables: [...memtables, memtable] });
     return memtable;
   }
@@ -3922,6 +3925,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
   readonly #releasedStates = new WeakSet<TableState>();
   /** Of those, the ones whose memory has not been released yet (`#unknownReleases`). */
   #statesReleasing = 0;
+  /** Pins on published groups that older readers were re-pointed to (`WritePathStats`). */
+  #repointPins = 0;
   /** Held releases running now (`#holdRelease`): each free in one drains the governor. */
   #releasesRunning = 0;
 
@@ -3931,7 +3936,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * figure with part of it freed (`#unknownReleases`). Once it has run the queue is woken: the
    * conservative figures count again, and a waiting request is decided again beside them.
    */
-  #holdRelease(release: () => void, bytes?: () => number, figure?: "resident" | "live"): void {
+  #holdRelease(
+    release: () => void,
+    bytes?: () => number,
+    figure?: "resident" | "live",
+    since?: number,
+  ): void {
     this.shared.readers.holdUntilOlderClose(
       () => {
         this.#releasesRunning++;
@@ -3944,6 +3954,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       },
       bytes,
       figure,
+      since,
     );
   }
 
@@ -5143,6 +5154,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#memtableRows,
       this.#arenaPool,
     );
+    created.firstReader = this.shared.readers.next;
     created.state = "frozen";
     created.built = build;
     const frozen = last?.state === "live" ? last : null;
@@ -7745,8 +7757,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
         (sum, memtable) => sum + memtable.borrowedBytes,
         0,
       ),
-      repointedReaders: this.shared.readers.heldPins > 0 ? this.shared.readers.count : 0,
-      repointPins: this.shared.readers.heldPins,
+      repointedReaders: this.#repointPins > 0 ? this.shared.readers.count : 0,
+      repointPins: this.#repointPins,
       levelZeroRuns: runs,
       garbageBytes: space.waitingBytes,
       pins: space.pinCount,
@@ -7779,6 +7791,16 @@ export class WritePathImpl implements WritePath, EngineHooks {
     try {
       await abortable(before, signal);
       return await this.#checkIntegrity(options?.verifyIndexes ?? true, signal);
+    } catch (error) {
+      // A step that was refused memory names only itself, in a class of its own that no caller
+      // knows. To the caller it is the check that did not get its memory, and no sign of damage.
+      if (!isBudgetRefusal(error)) throw error;
+      throw new MemoryAdmissionError(
+        "checkIntegrity",
+        Math.max(1, error.bytes),
+        this.governorFree(),
+        "was refused memory: run it again once memory is free",
+      );
     } finally {
       done();
     }
@@ -8159,6 +8181,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       startSort: (grant) => this.#checkSort(input, grant),
       endSort: (sort) => this.#discardBuild(sort),
       hasDiskRoom: (bytes) => this.#hasTemporaryRoom(bytes, input),
+      writeWaitedMs: () => this.#credits.waitedMs,
     };
     const corrupt = (missing: number | null, orphans: number | null, issue: string) => {
       corruptIndexes.push({
@@ -9789,13 +9812,15 @@ export class WritePathImpl implements WritePath, EngineHooks {
           memtable.marksOutlive = true;
           memtable.deletions.pruneAt = through;
         }
-        // Folded deletions stay for readers older than this publication, then go (with the pin).
+        // Folded deletions stay for every reader older than this publication.
         const folded = state.view.groupDeletes;
-        this.#holdRelease(
-          () => {
-            folded.prune(through);
-            pin.release();
-            for (const memtable of flushed) {
+        this.#holdRelease(() => {
+          folded.prune(through);
+        });
+        // A memtable, only for those that can hold it (`Memtable.firstReader`).
+        for (const memtable of flushed)
+          this.#holdRelease(
+            () => {
               memtable.releaseAll();
               // Its marks up to `through` are in its group's bitmap: only later ones stay for the
               // views that read it as a source (#70 round 12 review: an idle writer kept them all).
@@ -9804,21 +9829,26 @@ export class WritePathImpl implements WritePath, EngineHooks {
                 memtable.deletions.pruneAt = null;
               }
               this.#published.delete(memtable);
-            }
+            },
+            // What stays charged after the publish below: borrowed chunks, the key deltas and the
+            // marks (`Memtable.releaseBytes`, `MarkTable.prunedBytes`), and its staging pin.
+            () =>
+              this.#memtableReleaseBytes([memtable]) +
+              (memtable.marksOutlive ? memtable.deletions.prunedBytes(through) : 0),
+            "resident",
+            memtable.firstReader,
+          );
+        // And the published group they are read from there (#82 round 4 review, P1: left out, a
+        // phase that could never fit waited on it instead of being refused).
+        this.#repointPins++;
+        this.#holdRelease(
+          () => {
+            this.#repointPins--;
+            pin.release();
           },
-          // What stays charged after the publish below: borrowed chunks, the key deltas and the
-          // marks (`Memtable.releaseBytes`, `MarkTable.prunedBytes`), the memtables' staging pins,
-          // and the published group's pin this release returns too (#82 round 4 review, P1: left
-          // out, a phase that could never fit waited on it instead of being refused).
-          () =>
-            this.#memtableReleaseBytes(flushed) +
-            flushed.reduce(
-              (sum, memtable) =>
-                sum + (memtable.marksOutlive ? memtable.deletions.prunedBytes(through) : 0),
-              0,
-            ) +
-            (pin.bytes ?? 0),
+          () => pin.bytes ?? 0,
           "resident",
+          flushed.reduce((first, { firstReader }) => Math.min(first, firstReader), Infinity),
         );
         for (const memtable of set) {
           const entry = item.published.get(memtable);
