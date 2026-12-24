@@ -446,6 +446,16 @@
   },
   {
     "file": "query.ts",
+    "message": "OVER is not supported for ordered-set aggregate X",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "Window functions are only allowed in the select list",
+    "state": "42P20"
+  },
+  {
+    "file": "query.ts",
     "message": "Unsupported EXTRACT field: X",
     "state": "0A000"
   },
@@ -573,6 +583,11 @@
     "file": "query.ts",
     "message": "UPDATE SET (columns) = (SELECT …) is not supported; assign each column its own scalar subquery",
     "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "Window functions are not allowed in UPDATE assignments",
+    "state": "42P20"
   },
   {
     "file": "query.ts",
@@ -777,11 +792,6 @@
   {
     "file": "query.ts",
     "message": "ANY_VALUE ORDER BY is not supported",
-    "state": "0A000"
-  },
-  {
-    "file": "query.ts",
-    "message": "OVER is not supported for ordered-set aggregate X",
     "state": "0A000"
   },
   {
@@ -1033,6 +1043,11 @@
     "file": "vector.ts",
     "message": "Unsupported vector type: X",
     "state": "0A000"
+  },
+  {
+    "file": "vector.ts",
+    "message": "Window functions are only allowed in the select list",
+    "state": "42P20"
   },
   {
     "file": "vector.ts",

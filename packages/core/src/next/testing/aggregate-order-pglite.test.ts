@@ -265,14 +265,20 @@ it.each(seeds)(
           async (fn, column, fraction, where, descending, grouped, over) => {
             reach.beginHistory();
             // With two faults, the one reported first is not part of the law.
-            // OVER is one fault here, and a FILTER of an integer another.
-            const window = column === "i" && !where.includes("(") && where !== "id" ? over : "";
+            // PostgreSQL types the FILTER first, so one that is not boolean comes before OVER.
+            const window =
+              where === "id" && descending && ["i", "f + 0", "round(n, 2)"].includes(column)
+                ? " OVER ()"
+                : column === "i" && !where.includes("(")
+                  ? over
+                  : "";
             const sql = `${fn}(${fn === "mode" ? "" : fraction}) WITHIN GROUP (ORDER BY ${column}${descending ? " DESC" : ""}) FILTER (WHERE ${where})${window}`;
             const code = await pair.compare(
               grouped ? `SELECT g, ${sql} FROM a GROUP BY g ORDER BY g` : `SELECT ${sql} FROM a`,
             );
             if (code !== null) {
               reach.reach(code);
+              if (window !== "" && code === "42804") reach.reach("42804 before OVER");
               return;
             }
             reach.reach(fn);

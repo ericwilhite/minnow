@@ -556,7 +556,8 @@ for the semver and stored-format compatibility policy.
 - **Which rule a `DELETE` broke (`@minnowdb/core`).** When a `DELETE` breaks both a `SET NULL` key on a
   `NOT NULL` column and a `NO ACTION` or `RESTRICT` key, the error is now the one PostgreSQL reports.
 - **Error codes (`@minnowdb/core`).** A stray backslash or brace is a syntax error (`42601`), not an
-  unsupported feature.
+  unsupported feature. A window function where none is allowed, such as in `WHERE`, fails with `42P20`.
+  An ordered-set aggregate with `OVER` reports a mistake in its `FILTER` or arguments first.
 - **SQL results (`@minnowdb/core`).**
   - `bool_and()`, `bool_or()`, and `every()` now ignore `NULL`s, and return `NULL` for a group with no
     other values, as PostgreSQL does.

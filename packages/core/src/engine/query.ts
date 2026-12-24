@@ -8103,6 +8103,31 @@ function containsWindow(expression: Expression): boolean {
   return childExpressions(expression).some(containsWindow);
 }
 
+export function orderedSetOverError(name: string): TypeError {
+  return new TypeError(`OVER is not supported for ordered-set aggregate ${name.toLowerCase()}`);
+}
+
+/** Refuses a window function where none may stand; PostgreSQL reads the call before its place. */
+function misplacedWindow(expressions: readonly Expression[], refusal: TypeError): TypeError {
+  const orderedSet = (expression: Expression): string | undefined => {
+    if (expression.kind === "window" && isOrderedSet(expression.name)) return expression.name;
+    for (const child of childExpressions(expression)) {
+      const found = orderedSet(child);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  };
+  for (const expression of expressions) {
+    const name = orderedSet(expression);
+    if (name !== undefined) return orderedSetOverError(name);
+  }
+  return refusal;
+}
+
+export function isOrderedSet(name: string): name is "PERCENTILE_CONT" | "PERCENTILE_DISC" | "MODE" {
+  return name === "PERCENTILE_CONT" || name === "PERCENTILE_DISC" || name === "MODE";
+}
+
 /** Whether an expression still contains an unresolved GROUPING call (T433). */
 function containsGrouping(expression: Expression): boolean {
   if (expression.kind === "call" && expression.name === "GROUPING") return true;
@@ -13579,7 +13604,10 @@ class Parser {
       throw new TypeError("Aggregate functions are not allowed in UPDATE assignments");
     }
     if (containsWindow(expression)) {
-      throw new TypeError("Window functions are not allowed in UPDATE assignments");
+      throw misplacedWindow(
+        [expression],
+        new TypeError("Window functions are not allowed in UPDATE assignments"),
+      );
     }
     return expression;
   }
@@ -17080,7 +17108,10 @@ class Parser {
           containsWindow,
         )
       )
-        throw new TypeError("aggregate function calls cannot contain window function calls");
+        throw misplacedWindow(
+          [...args, ...(aggregateOrderBy ?? []).map(({ expression }) => expression)],
+          new TypeError("aggregate function calls cannot contain window function calls"),
+        );
       if (upper === "ARRAY_AGG" && args[0] !== undefined) {
         args[0] = { kind: "call", name: "MINNOW_ARRAY_ELEMENT", arguments: [args[0]] };
       }
@@ -17210,8 +17241,20 @@ class Parser {
         branches: [{ when: condition, then: sorted.expression }],
       };
     }
-    if (recordDeclaredTypes && this.#isKeyword("OVER"))
-      throw new TypeError(`OVER is not supported for ordered-set aggregate ${name.toLowerCase()}`);
+    if (recordDeclaredTypes && this.#isKeyword("OVER")) {
+      // PostgreSQL refuses it once its own parts have types, before it reads the window. A
+      // window has no field for the fraction, which takes the place of the keys.
+      this.#keyword("OVER");
+      if (this.#peek().kind === "identifier") this.#index += 1;
+      else this.#overClause();
+      return {
+        kind: "window",
+        name,
+        partitionBy: direct,
+        orderBy: [],
+        argument: sorted.expression,
+      };
+    }
     if (this.#isKeyword("FILTER") || this.#isKeyword("OVER")) {
       throw new TypeError(`${name} does not support FILTER or OVER`);
     }
@@ -19517,7 +19560,10 @@ function lowerSelectBlock(
     ...orderBy.map((order) => order.expression),
   ];
   if (clauseExpressions.some(containsWindow)) {
-    throw new TypeError("Window functions are only allowed in the select list");
+    throw misplacedWindow(
+      clauseExpressions,
+      new TypeError("Window functions are only allowed in the select list"),
+    );
   }
   // A DISTINCT aggregate is an aggregate: it belongs where any other one does — anywhere in the
   // select list, including inside arithmetic — and nowhere an aggregate cannot go.
@@ -21325,6 +21371,27 @@ export function validateOffset(offset: number): number {
 }
 
 /**
+ * An ordered-set aggregate with OVER (next/ only, refused when it is lowered) reads the rows of
+ * a group, not the groups: there it is typed as the plain aggregate it was written as.
+ */
+function orderedSetOverGroups(
+  window: Extract<Expression, { kind: "window" }>,
+): Extract<Expression, { kind: "window" }> {
+  const { name, argument, partitionBy } = window;
+  if (argument === undefined || !isOrderedSet(name)) return window;
+  return {
+    ...window,
+    partitionBy: [],
+    argument: {
+      kind: "call",
+      name,
+      arguments: [copyLoweredStructured(argument), ...partitionBy],
+      aggregateOrderBy: [{ expression: argument, direction: "asc" }],
+    },
+  };
+}
+
+/**
  * Rewrites a block with window select items into a wrapper over a windowed source: the inner
  * block computes every non-window item plus hidden partition and ordering columns, the window
  * columns append after execution, and the wrapper projects the visible aliases and applies the
@@ -21399,9 +21466,10 @@ function desugarWindows(
 
   /** Registers one window under the output name the wrapper will read it by. */
   const registerWindow = (
-    expression: Extract<Expression, { kind: "window" }>,
+    written: Extract<Expression, { kind: "window" }>,
     alias: string,
   ): void => {
+    const expression = grouped ? orderedSetOverGroups(written) : written;
     // Full-text nodes evaluate against a scanned base table; a window's hidden columns
     // compute over the windowed wrapper where no such scan exists.
     const windowInputs = childExpressions(expression);

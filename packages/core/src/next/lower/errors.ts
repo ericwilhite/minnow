@@ -125,7 +125,7 @@ export const FRONT_END_STATES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^cannot (?:override (?:PARTITION|ORDER) BY clause of|copy) window /u, "42P20"],
   [/^aggregate functions are not allowed in /u, "42803"],
   [/^aggregate function calls cannot contain window function calls$/u, "42803"],
-  [/^window functions are not allowed in /u, "42P20"],
+  [/^window functions are (?:not allowed in|only allowed in the select list)/iu, "42P20"],
   [/^Ambiguous or missing column: /u, "42702"],
   [
     /not supported|is only supported|are supported only|supports? only|cannot (use|contain|select)|^Unsupported /u,

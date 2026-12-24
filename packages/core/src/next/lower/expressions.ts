@@ -35,6 +35,8 @@ import {
   FLOAT_KEY,
   OPERATOR_CHAIN,
   isUnboundedVarcharNode,
+  isOrderedSet,
+  orderedSetOverError,
 } from "../../engine/query.js";
 import { intervalArithmeticSource } from "../../engine/interval-arithmetic-sources.js";
 import { timestampLiteralSources } from "../../date-value.js";
@@ -2063,6 +2065,7 @@ function lowerExpressionBody(
     case "window":
       // The front end moves every allowed window into a windowed source; one left here sits where
       // PostgreSQL forbids it (WHERE, GROUP BY, an aggregate's argument).
+      if (isOrderedSet(expression.name)) throw orderedSetOverError(expression.name);
       throw new PlanningError("window functions are not allowed here", "42P20");
     case "fts":
       if (scope.fts) return scope.fts(expression, scope);

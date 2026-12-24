@@ -17400,7 +17400,7 @@ export const ORDERED_SET_FILTER_REACH = [
   ...["percentile_cont", "percentile_disc", "mode", "grouped"],
   ...["id % 2 = 0", "i > 0", "i <> 0", "n IS NOT NULL", "f = 1", "id < 0", "true", "NULL"],
   "EXISTS (SELECT 1)",
-  ...["22012", "42883", "42804", "42803", "42P20", "0A000"],
+  ...["22012", "42883", "42804", "42803", "42P20", "0A000", "42804 before OVER"],
 ] as const;
 
 /** next/testing/interval-arithmetic-pglite.test.ts: each operator, its refusals and its operands. */
