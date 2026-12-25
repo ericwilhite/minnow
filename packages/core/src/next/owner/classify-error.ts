@@ -235,8 +235,9 @@ type DirectRule = readonly [
 
 /**
  * Ordered direct-classification rules. Precedence matters for safety-critical unknown-outcome
- * errors and for newer stored formats vs. corruption:
- * `UnsupportedPageLayoutError` is intentionally omitted (writer refusal, SQLSTATE 0A000).
+ * errors and for newer stored formats vs. corruption. `UnsupportedPageLayoutError` has no rule: the
+ * writer raises it for a value it cannot store, never a reader for stored data, so its own SQLSTATE
+ * (0A000) classifies it.
  */
 const DIRECT_RULES: readonly DirectRule[] = [
   // 1. Unknown-outcome / already-published-without-result errors (safety-critical).
@@ -373,7 +374,8 @@ const DIRECT_RULES: readonly DirectRule[] = [
     CORRUPTION_FATAL,
   ],
 
-  // 6. Quota and required persistent-storage refusals.
+  // 6. Quota and required persistent-storage refusals. Without persistence the same open fails the
+  // same way until the user grants it, and no store was opened: the connection is not usable.
   [
     [OriginPersistenceRequiredError],
     ["OriginPersistenceRequiredError"],
@@ -422,15 +424,17 @@ const DIRECT_RULES: readonly DirectRule[] = [
     TRANSIENT,
     "25P03",
   ],
+  // PostgreSQL's SQLSTATE for a stale cached plan, also when a recorded failure kept only the code.
+  [[], ["PlanStaleError"], ["MINNOW_PLAN_STALE"], TRANSIENT, "0A000"],
   [
     [SnapshotSourceChangedError],
     ["SnapshotSourceChangedError"],
     ["MINNOW_SNAPSHOT_SOURCE_CHANGED"],
     TRANSIENT,
   ],
-  [[], ["PlanStaleError"], ["MINNOW_PLAN_STALE"], TRANSIENT, "0A000"],
-  // The parser's `SqlCompileError` (engine/errors.ts): matched by name/code, never imported,
-  // keeping the client bundle free of the SQL front end.
+  // The statement text is wrong: it fails the same way again, and nothing ran. The parser's
+  // `SqlCompileError` (engine/errors.ts) is matched by name/code, never imported, keeping the
+  // client bundle free of the SQL front end.
   [[], ["SqlCompileError"], ["MINNOW_SQL_COMPILE"], SQL_ERROR],
 
   // 10. Ledger-recorded failures carry only the original code.
@@ -514,11 +518,11 @@ function classifyRecord(
 
   for (const rule of DIRECT_RULES) {
     if (!matchesRule(error, name, code, rule)) continue;
-    const result = rule[3];
+    const [, , , result, defaultSqlState] = rule;
     if (typeof result === "function") {
       return result({ record, sqlState, code, effect, reason, reopenError, cause, walk });
     }
-    return withSqlState(result, sqlState ?? rule[4] ?? null);
+    return withSqlState(result, sqlState ?? defaultSqlState ?? null);
   }
 
   // Program limits without a SQLSTATE of their own on every path (PostgreSQL 54000,
