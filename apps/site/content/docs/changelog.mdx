@@ -11,221 +11,384 @@ for the semver and stored-format compatibility policy.
 
 ### Before you upgrade
 
+**Stored data**
+
 - **New stored format (`@minnowdb/core`).** The stored format is now `16` (manifest `19`). Databases
   written by `1.0.0-beta.1` through `1.0.0-beta.3` are **not** upgraded: opening one fails with
-  `DurableFormatError` and leaves its data unchanged. Export a snapshot with the beta that wrote it,
-  install this build, remove the old database with `deleteDatabase()` (or use a new name), open it,
-  call `importSnapshot()`, and open a new client. The snapshot format is still `1`, and snapshots
-  from all three betas can be imported. See
+  `DurableFormatError` and leaves its data unchanged. To keep the data, call `exportSnapshot()` while
+  your app still runs the beta that wrote it. Then install this build, remove the old database with
+  `deleteDatabase()` (or use a new name), open it, call `importSnapshot()`, and open a new client.
+  The snapshot format is still `1`, and snapshots from all three betas can be imported. See
   [Moving data from a beta](/docs/reference/versioning#moving-data-from-a-beta).
-- **Unsupported formats are no longer reported as corruption (`@minnowdb/core`).** A database in a
-  format this build cannot read now always fails with `DurableFormatError` (with subclasses
-  `UnsupportedCatalogError` and `UnsupportedEncodingError`), not `StoreCorruptionError`, and
-  `classifyError()` reports `kind: "unsupported-format"`. A snapshot from a newer Minnow fails with
-  `SnapshotVersionError`. Recovery code that resets on `"corruption"` will no longer delete a newer
-  database.
+- **Unsupported formats are no longer reported as damage (`@minnowdb/core`).** A database in a format
+  this build cannot read now always fails with `DurableFormatError`, not `StoreCorruptionError`, and
+  `classifyError()` reports the new `kind: "unsupported-format"`. If your code resets a database when
+  `kind` is `"corruption"`, it no longer deletes a healthy database that a newer build wrote.
+  `UnsupportedCatalogError` and `UnsupportedEncodingError` are subclasses of `DurableFormatError`.
+  A snapshot from a newer Minnow fails with the new `SnapshotVersionError`.
+- **Rows to repair by hand (`@minnowdb/core`).** Two fixed errors left wrong values that Minnow cannot
+  find for you, and a snapshot carries them along:
+  - `ADD COLUMN` with a computed default (such as `upper('x')` or `now()`) left existing rows `NULL`.
+    Fill them with `UPDATE t SET c = DEFAULT WHERE c IS NULL`.
+  - An `UPDATE` that handed a key from one row to another (`SET id = id + 1`, or a swap) could move
+    child rows to the wrong parent when the foreign key says `ON UPDATE CASCADE`. Check such tables.
+
+**API names and types**
+
 - **Canonical 1.0 names (`@minnowdb/core`, `@minnowdb/devtools`).** The public API drops its
-  `Native` prefix: `openNativeOwner` → `openOwner`, `NativeBootOptions` → `OwnerBootOptions`,
-  `NativeOwner` → `Owner`, `connectNativeClient` → `connectClient`,
-  `NativeClientConnectionOptions` → `ClientConnectionOptions`, `connectNativeWorkerClient` →
-  `connectWorkerClient`, `NativeWorkerClientOptions` → `WorkerClientOptions`,
-  `installNativeOwnerWorker` → `installOwnerWorker`, `NativeWorkerScope` → `OwnerWorkerScope`,
-  `installNativeBroker` → `installBroker`, `NativeLiveStore` → `LiveStore`,
+  `Native` prefix. Rename on upgrade: `openNativeOwner` → `openOwner`,
+  `NativeBootOptions` → `OwnerBootOptions`, `NativeOwner` → `Owner`, `connectNativeClient` →
+  `connectClient`, `NativeClientConnectionOptions` → `ClientConnectionOptions`,
+  `connectNativeWorkerClient` → `connectWorkerClient`, `NativeWorkerClientOptions` →
+  `WorkerClientOptions`, `installNativeOwnerWorker` → `installOwnerWorker`, `NativeWorkerScope`
+  → `OwnerWorkerScope`, `installNativeBroker` → `installBroker`, `NativeLiveStore` → `LiveStore`,
   `NativeKeyedLiveStore` → `KeyedLiveStore`, `NativeLiveOptions` → `LiveStoreOptions`,
   `NativeLiveDriver` → `LiveDriver`, `NativeStoreSnapshot` → `LiveStoreSnapshot`,
-  `NativeLiveState` → `LiveState`, `NativeLiveSnapshot` → `LiveSnapshot`; in `@minnowdb/devtools`,
-  `NativeDevtoolsAttachable` → `DevtoolsClient`, `DevtoolsNativeResult` → `DevtoolsResult`,
-  `DevtoolsNativeLiveStore` → `DevtoolsLiveStore`.
-- **Renamed field & removed exports (`@minnowdb/core`).** `classifyError()` now returns `sqlState`
-  instead of `sqlstate`. Removed deprecated `LiveQuery` (use `LiveStore`), unused `ClientOptions`
-  and `RelayLifecycle`, migration planner helpers from `@minnowdb/core/schema` (use `db.migrate()`),
-  and page storage helpers (`deleteDatabase`, `listDatabases`) from `@minnowdb/core/worker/*`
-  (import them from `@minnowdb/core/storage/*`).
-- **Core is a peer dependency (`@minnowdb/kysely`, `@minnowdb/react`, `@minnowdb/export`,
-  `@minnowdb/devtools`).** Install `@minnowdb/core` alongside any companion package.
-- **`AVG` over integers is `NUMERIC` (`@minnowdb/core`, `@minnowdb/kysely`).** `AVG` over
-  `SMALLINT`, `INTEGER`, or `BIGINT` (including window `AVG`) now returns an exact `NUMERIC` string
-  (e.g., `"2.5000000000000000"`), matching PostgreSQL. Cast with `::DOUBLE PRECISION` or use Kysely
-  `resultDecoding: { numeric: "number" }` when you want a JS number. `AVG` over floats still returns
-  `number`.
-- **`RETURNING *` with `UPDATE ... FROM` and `DELETE ... USING` (`@minnowdb/core`).** `RETURNING *`
-  now returns the target table's columns followed by the joined tables' columns, matching PostgreSQL
-  (previously target columns only). Use `RETURNING target.*` for the old output.
-- **`UNIQUE` columns in keyless tables (`@minnowdb/core`).** A `UNIQUE` column in a table with no
-  `PRIMARY KEY` now allows `NULL`s and is no longer treated as the row key unless declared `NOT NULL`.
-  Declare `PRIMARY KEY` or `UNIQUE NOT NULL` for batch `upsert`/`update`/`delete` and trigger
-  `UPDATE`/`DELETE`. Existing tables keep their current key.
+  `NativeLiveState` → `LiveState`, `NativeLiveSnapshot` → `LiveSnapshot`; in
+  `@minnowdb/devtools`, `NativeDevtoolsAttachable` → `DevtoolsClient`, `DevtoolsNativeResult` →
+  `DevtoolsResult`, `DevtoolsNativeLiveStore` → `DevtoolsLiveStore`.
+- **Renamed field (`@minnowdb/core`).** The result of `classifyError()` now has `sqlState` instead of
+  `sqlstate`, to match the errors.
+- **Removed exports (`@minnowdb/core`).** The deprecated `LiveQuery` type is gone (use `LiveStore`),
+  and so are the unused `ClientOptions` and `RelayLifecycle` types. `@minnowdb/core/schema` now
+  exports only the schema DSL, its row types, and `typedTable`; use `db.migrate()` instead of the
+  migration planner functions. The `@minnowdb/core/worker/*` entries no longer export page helpers
+  such as `deleteDatabase` and `listDatabases`; import them from `@minnowdb/core/storage/*`.
 - **`typedTable()` reads (`@minnowdb/core`).** `rows()` is replaced by `get(key)` and
-  `all({ where, orderBy, limit })`.
-- **Stricter argument, cursor, size, and SQL refusals (`@minnowdb/core`).**
-  - Non-string SQL, non-array `params`, and `SharedArrayBuffer` (or views backed by one) now throw
-    `TypeError` immediately.
-  - Inside a transaction, any statement other than `ROLLBACK`/`ABORT` issued while a cursor is open
-    now always throws `TypeError` regardless of result size. Cursors outside a transaction and
-    `streamCsv()`/`streamNdjson()` now start on first pull.
-  - Single stored values over 64 MiB (67,108,864 bytes) and single table/view/type/trigger
-    definitions over 4 MiB (4,194,304 bytes) are refused with SQLSTATE `54000` (`ExecutionError`
-    `MINNOW_VALUE_TOO_LARGE` for values).
-  - Imports that stored the replacement database before a later reopen or cleanup step failed now
-    throw `ImportPublishedError` (`MINNOW_IMPORT_PUBLISHED`, SQLSTATE `40003`, `retryable: false`)
-    instead of `MemoryAdmissionError` (`53200`).
-  - `ON DELETE RESTRICT` now always throws `RestrictViolationError` (`23001`, previously `23503`).
-    Invalid quoted literals now fail with `22007`/`22P02`/`22003` even when no rows match.
-    `ALTER TABLE ... ADD COLUMN` with a volatile default (`random()`, `gen_random_uuid()`,
-    `clock_timestamp()`, `nextval()`) fails with `0A000` on non-empty tables. Correlated
-    `FULL JOIN` subqueries fail with `0A000`; `COUNT(DISTINCT)` on `JSON` fails with `42883`;
-    duplicate aliases in `FROM` fail with `42712`; collation conflicts fail with `42P21`/`42P22`;
-    window functions in `WHERE` fail with `42P20`; stray `\`/`{` fail with `42601`; missing tables
-    in `reindex()`/`compact()` fail with `42P01`; dropping/renaming view-referenced columns fails
-    with `2BP01`.
-  - CTEs calling `random()`, `gen_random_uuid()`, or `nextval()` are now evaluated once per query
-    and shared across all references, matching PostgreSQL.
+  `all({ where, orderBy, limit })`. `update()` and `delete()` refuse duplicate keys.
+- **Core is a peer dependency (`@minnowdb/kysely`, `@minnowdb/react`, `@minnowdb/export`,
+  `@minnowdb/devtools`).** Install `@minnowdb/core` yourself, next to any companion package.
+- **Kysely types and connections (`@minnowdb/kysely`).** `fn.avg()` has a new type (see `AVG` below).
+  `bigint` casts, `nextval()`, `currval()`, `ABS`, and `MOD` are typed as `bigint`, which matches the
+  values they return. A second transaction on one connection, and any use of a released connection,
+  fail with `TypeError`. A transaction start that is rolled back before it is ready now fails instead
+  of reporting success. Two or more changes in one `alterTable()` are refused by name.
+
+**SQL results that change**
+
+- **`AVG` over integers is `NUMERIC` (`@minnowdb/core`, `@minnowdb/kysely`).** `AVG` over a
+  `SMALLINT`, `INTEGER`, or `BIGINT` column, with or without `OVER`, now returns an exact `NUMERIC`, as
+  PostgreSQL does. JavaScript gets the string `"2.5000000000000000"` where it got the number `2.5`. To
+  get a number, write `AVG(quantity)::DOUBLE PRECISION`, or use
+  `resultDecoding: { numeric: "number" }` in Kysely. `AVG` over `REAL` and `DOUBLE PRECISION`
+  columns, including `column.number()`, still returns a number.
+- **`RETURNING *` with other tables (`@minnowdb/core`).** In `UPDATE ... FROM` and `DELETE ... USING`,
+  `RETURNING *` now returns the columns of the target and then those of the other tables, as in
+  PostgreSQL. Use `RETURNING target.*` for the old result.
+- **`UNIQUE` columns take `NULL` in tables with no primary key (`@minnowdb/core`).** In a SQL table
+  with no `PRIMARY KEY`, a column declared only `UNIQUE` was made `NOT NULL` and became the row key.
+  It now takes any number of `NULL`s and is not a key. Batch `db.upsert()`, `db.update()`, and
+  `db.delete()`, and trigger bodies that `UPDATE` or `DELETE`, need a key: declare the column
+  `PRIMARY KEY` or `UNIQUE NOT NULL`. Existing tables keep the key they have.
+- **CTEs with random or sequence values (`@minnowdb/core`).** A CTE that calls `RANDOM()`,
+  `gen_random_uuid()`, or `NEXTVAL()` is now computed once, and every use reads the same rows. If those
+  rows do not fit under the memory cap, even with temporary storage, the query fails with `53200`.
+- **`TO_CHAR` templates (`@minnowdb/core`).** Number templates with a `0` before the point, a comma
+  between zeros, or a sign after the digits now give PostgreSQL's text: `TO_CHAR(5, '0,999.90')` is
+  ` 0,005.00`, not ` 0005.00`. In date and time templates, `TH` applies only to the number right before
+  it and `FM` only to the field right after it. A field must be spelled in one case (or as `Month`,
+  `Mon`, `Day`, `Dy`).
+- **Rows that tie (`@minnowdb/core`).** In `ORDER BY ... LIMIT` over a join, rows with equal sort values
+  can come in another order than before. Add a unique column to the `ORDER BY` if the order matters.
+- **`UPDATE ... FROM` with several matches (`@minnowdb/core`).** When more than one source row matches a
+  row, Minnow uses the first one it reads. A statement that did not fit in memory could use another
+  one; now it is always the same row. PostgreSQL does not say which row it uses, so make the match
+  unique if the value matters.
+- **Smaller result changes (`@minnowdb/core`).** Each now matches PostgreSQL:
+  - `bool_and()`, `bool_or()`, and `every()` ignore `NULL`s, and return `NULL` for a group with no other
+    values.
+  - `VARIANCE`, `STDDEV`, and their `_SAMP` forms return `NULL` for a group with one value.
+  - `UPPER`, `LOWER`, and `INITCAP` under `COLLATE "C"` change only ASCII letters.
+  - `SELECT *` over a `NATURAL JOIN` lists the shared columns in the first table's order.
+  - A column named by a word that PostgreSQL does not reserve is the column: `SELECT now FROM log` no
+    longer gives the time.
+  - A quoted table name used as a value, such as `json_agg("customers")`, is the whole row as JSON.
+  - `SUM` over `BIGINT` with a moving window no longer loses a unit near 9,007,199,254,740,991. Window
+    `MIN` and `MAX` return the last of `0` and `-0` in the frame.
+  - `~~` and its variants bind as tightly as `||`.
+
+**New refusals and changed error codes (`@minnowdb/core`)**
+
+- **Arguments.** SQL that is not a string, `params` that is not an array, and `SharedArrayBuffer`s (or
+  views backed by one) fail at once with `TypeError`. `upsert(..., { conflictWhere })` refuses cyclic or
+  very deeply nested arrays.
+- **Statements while a cursor is open.** Inside a transaction, a statement issued while a cursor is
+  open is now always refused with a `TypeError` until you finish or close the cursor. Before, it ran if
+  the cursor's rows were few enough, so a loop could pass on a small table and fail on real data.
+  `ROLLBACK` and `ABORT` still run, and close the cursor. See
+  [writing while a cursor is open](/docs/sql#writing-while-a-cursor-is-open).
+- **Size limits.** One stored value can hold 64 MiB (67,108,864 bytes); a larger one fails with
+  `ExecutionError` (`MINNOW_VALUE_TOO_LARGE`, SQLSTATE `54000`) before anything is stored. One table,
+  view, type, or trigger definition can hold 4 MiB (`54000`). A statement nested too deeply fails with
+  `54001`.
+- **Bad literals fail without rows.** A quoted literal that its type cannot read, such as
+  `WHERE created_at = 'bad'`, now fails with `22007`, `22008`, `22P02`, or `22003` even when no row
+  reaches it. So do a string that is too long for its `VARCHAR(n)` column and a number too large for its
+  `NUMERIC(p, s)` column in an `UPDATE` that finds no rows. A 60th second, such as `'10:20:60'`, is read
+  as the first of the next minute.
+- **`ADD COLUMN` with a value for each row.** A default that differs for each row (`random()`,
+  `gen_random_uuid()`, `clock_timestamp()`, `nextval()`) is refused with `0A000` when the table has rows.
+- **Lost connections.** A statement from a transaction whose connection ended is now always refused with
+  `SessionLostError` when it is retried. Before, it could run outside its transaction.
+- **`close()`.** `db.close()` drops a transaction that has not started yet, and its promise rejects. It
+  rejects with `StoreQuotaError` if commits with relaxed durability cannot be stored.
+- **Imports that were stored but reported as not stored.** If the imported database was stored but a
+  later step failed, `importSnapshot()` now fails with `ImportPublishedError`
+  (`MINNOW_IMPORT_PUBLISHED`, SQLSTATE `40003`, `mayHavePublished: true`, `retryable: false`). Before, it
+  was a `MemoryAdmissionError` (`53200`) that `classifyError()` called safe to retry.
+- **Damaged files and other databases.** An OPFS database whose log file is missing or cut short is
+  refused, not opened as if it were complete. `listDatabases()` and `deleteDatabase()` check that an
+  IndexedDB database belongs to Minnow 1.0 before they list or delete it.
+- **Changed SQLSTATEs.** These follow PostgreSQL:
+
+  | Statement                                                                             | SQLSTATE now            |
+  | ------------------------------------------------------------------------------------- | ----------------------- |
+  | A write refused by `ON DELETE RESTRICT` (`RestrictViolationError`)                    | `23001` (was `23503`)   |
+  | Two sources with one name in a `FROM` (`FROM t, t`)                                   | `42712` (was `42601`)   |
+  | A table's original name after it has an alias                                         | `42P01`                 |
+  | A `GROUP BY` constant that is not a position                                          | `42601`                 |
+  | `SELECT DISTINCT ... ORDER BY` of a column that is not selected                       | `42P10`                 |
+  | An unknown collation                                                                  | `42704`                 |
+  | Text whose collations disagree                                                        | `42P21` or `42P22`      |
+  | A window function where none is allowed, such as in `WHERE`                           | `42P20`                 |
+  | A recursive query that PostgreSQL refuses                                             | `42P19` or `42804`      |
+  | A stray backslash or brace                                                            | `42601`                 |
+  | `COUNT(DISTINCT ...)` over a `JSON` column                                            | `42883`                 |
+  | More than one character after `ESCAPE`                                                | `22025`                 |
+  | `reindex()` or `compact()` of a missing table                                         | `42P01`                 |
+  | Dropping or renaming a column that a view uses                                        | `2BP01`                 |
+  | A `FULL JOIN` with a side that reads the outer query                                  | `0A000`, not wrong rows |
+  | A subquery in a `MERGE` action that reads the outer row and uses an alias of it again | `0A000`, not wrong rows |
 
 ### Added
 
-- **`db.compact()` and automatic maintenance (`@minnowdb/core`).** `db.compact({ tableName, signal })`
-  flushes the log, compacts sparse row groups, merges index runs, and relocates tail extents to
-  shrink OPFS files (FTS tables reclaim only fully deleted groups). Background maintenance also
-  reclaims fully deleted groups on flush and compacts sparse or tiny groups online. See
+- **`db.compact()` (`@minnowdb/core`).** `db.compact({ tableName, signal })` rewrites tables with many
+  deleted rows, merges index data, empties the log, and shrinks the OPFS files after a large delete or
+  `DROP TABLE`. Tables with a full-text index only get back row groups in which every row was deleted.
+  Do not await it inside an open write transaction on the same client. See
   [Automatic maintenance](/docs/storage#automatic-maintenance--compacting-storage-compact).
-- **`MinnowError`, typed SQL errors, and `classifyError()` (`@minnowdb/core`).** Every coded Minnow
-  error now extends `MinnowError` with `.code` and `.sqlState`, and SQL/constraint errors arrive in
-  the page as their own exported classes (`UniqueViolationError`, `PlanningError`, `ExecutionError`,
-  etc.) with `tableName`, `columnName`, `constraintName`, and `indexName`. `classifyError()` adds
-  `OriginPersistenceRequiredError` (`kind: "quota"`) and `SqlCompileError` (`kind: "sql"`). See
-  [Error handling](/docs/engine/errors).
-- **Typed tables, arrays, and complete client types (`@minnowdb/core`).** `typedTable()` accepts a
-  database, client, or transaction, adds `insert(rows, { ignoreConflicts })`, preserves microsecond
-  `Date` precision on round-trip, and rejects duplicate keys in `update()`/`delete()`.
-  `column.array(element)` declares 1-D array columns. `MinnowClient` covers all client methods,
-  `catalog()` returns `SchemaCatalog`, snapshot progress types are exported, and shipped `.d.ts`
-  files compile with `skipLibCheck: false`.
-- **Device-aware default memory cap & multi-tab version negotiation (`@minnowdb/core`).** Default
-  `memoryLimitBytes` is 64 MiB when `navigator.deviceMemory <= 2`, 128 MiB at `<= 4`, and 256 MiB
-  otherwise. Tabs running different builds negotiate a shared protocol version and supersede only
-  when ranges do not overlap.
-- **Trees and graphs with `WITH RECURSIVE` and general `LATERAL` (`@minnowdb/core`).** Recursive
-  CTEs now support joins, subqueries, `EXISTS`/`IN`, cycle-stopping `UNION`, and variable-width
-  column types (`TEXT`, `NUMERIC`, `JSONB`, `BYTEA`, arrays). `LATERAL` subqueries support arbitrary
-  correlated predicates with `ORDER BY`, `LIMIT`, `OFFSET`, `GROUP BY`, `HAVING`, `DISTINCT`, and
-  views.
-- **More of PostgreSQL's SQL (`@minnowdb/core`).**
-  - `BOOLEAN` ↔ `INTEGER` casts; typed string constants (`TIMESTAMPTZ '...'`, `UUID '...'`,
-    `JSONB '...'`, `NUMERIC(p, s) '...'`, `BOOLEAN '...'`, enums); array casts (`ARRAY[]::INT[]`,
-    `= ANY($1::INT[])`); `TIME ± INTERVAL` and `TIME - TIME`; full interval scaling and arithmetic;
-    `ESCAPE` expressions on `LIKE`/`ILIKE`/`SIMILAR TO`.
-  - JSONB operators (`@>`, `<@`, `?`, `?|`, `?&`, `||`, `-`, `#>`, `#>>`), functions (`jsonb_set`,
-    `json[b]_typeof`, `json[b]_array_length`), set-returning functions (`json[b]_array_elements*`,
-    `json[b]_each*`, `json[b]_object_keys` with `LATERAL` and `WITH ORDINALITY`), and full
-    `JSONB`/array equality and ordering (`=`, `<`, `GROUP BY`, `DISTINCT`, joins, set ops).
-  - Array functions (`array_length`, `cardinality`, `array_position`, `array_lower`, `array_upper`,
-    `array_ndims`); `IS` after comparisons without parentheses, `ISNULL`/`NOTNULL`, PostgreSQL `~~`
-    precedence; `RANGE` interval window frames and `WINDOW` clause inheritance; `HAVING` without
-    `GROUP BY`; `ORDER BY` in any aggregate and `FILTER` on ordered-set aggregates; `LIMIT NULL`,
-    `OFFSET NULL`, `OFFSET` before `LIMIT`, and limits above 100,000; ASCII-only `UPPER`/`LOWER`/
-    `INITCAP` under `COLLATE "C"` and `COLLATE` inside aggregate `ORDER BY`; arbitrary subqueries
-    (`VALUES`, set ops, `WITH`, row `IN`, `UPDATE SET (a, b) = (SELECT ...)`, `INSERT INTO t (SELECT ...)`,
-    `MERGE ... USING (...) AS s(a, b)`).
-- **`onRestored` (`@minnowdb/devtools`) and `StoreSession` hooks (`@minnowdb/core`).** Devtools adds
-  `onRestored` to reconnect after a snapshot restore without reloading. Custom `StoreSession`
-  implementations gain optional `readDataRanges`, `estimateRoom`, and an `audit()` `turn` parameter.
+- **Automatic maintenance (`@minnowdb/core`).** Minnow now frees fully deleted row groups when it
+  flushes, and rewrites groups that are at least half deleted, or very small, in the background.
+  Readers keep working while it runs.
+- **`MinnowError` and typed SQL errors (`@minnowdb/core`).** Every coded Minnow error is now an
+  `instanceof MinnowError`, with a stable `code` and, where one applies, PostgreSQL's `sqlState`. SQL
+  failures arrive in the page as their own exported classes, such as `UniqueViolationError`,
+  `PlanningError`, and `ExecutionError`. Constraint errors also carry `tableName`, `columnName`,
+  `constraintName`, and `indexName`. See [Error handling](/docs/engine/errors).
+- **More from `classifyError()` (`@minnowdb/core`).** It now classifies
+  `OriginPersistenceRequiredError` (`kind: "quota"`) and `SqlCompileError` (`kind: "sql"`).
+- **Memory refusals say whether a retry can work (`@minnowdb/core`).** `MemoryAdmissionError` now has
+  `overCap`. It is `true` when the statement cannot fit even on an idle database. It is `false` when
+  open cursors, live queries, or other statements hold the memory; `classifyError()` then reports
+  `retryable: true`, and the statement can run after they close. See
+  [large values and the cap](/docs/engine/memory#large-values-and-the-cap).
+- **Typed tables and arrays (`@minnowdb/core`).** `typedTable()` accepts a `MinnowDatabase`, a
+  `MinnowDatabaseClient`, or a transaction, and adds `insert(rows, { ignoreConflicts })`. Timestamp
+  keys, filters, and writes accept ISO strings as well as `Date`, and a `Date` returned by a read
+  keeps its full microsecond precision when you pass it back. `column.array(element)` declares a
+  one-dimensional array column. See [typed table handles](/docs/schema#typed-table-handles).
+- **Complete client types (`@minnowdb/core`).** `MinnowClient` now declares every
+  `MinnowDatabaseClient` method, and `catalog()` returns the typed `SchemaCatalog`. New exported types:
+  `SnapshotExportProgress`, `SnapshotImportProgress`, and `ConnectionRefusedReason` (the type of
+  `ConnectionRefusedError.reason`). The published type declarations compile with `skipLibCheck: false`.
+- **Smaller default memory cap on phones (`@minnowdb/core`).** The default `memoryLimitBytes` is
+  64 MiB on devices that report 2 GB of memory or less, 128 MiB at 4 GB or less, and 256 MiB
+  otherwise. A value you pass always wins.
+- **Mixed versions in open tabs (`@minnowdb/core`).** Tabs running different Minnow builds now agree
+  on a protocol version they both support. A newer build replaces an older one only when they share
+  none, and a tab whose version is not supported is told at once instead of timing out.
+- **Trees and graphs with `WITH RECURSIVE` (`@minnowdb/core`).** The recursive part can join the rows of
+  the previous step with tables, subqueries, and other CTEs, and use `EXISTS` and `IN`. `UNION` without
+  `ALL` drops rows already found, so a walk over a cyclic graph ends. Columns can be `TEXT`, `NUMERIC`,
+  `JSONB`, `BYTEA`, or arrays. See
+  [recursive queries](/docs/sql/select#common-table-expressions-ctes--series).
+- **`LATERAL` with any condition (`@minnowdb/core`).** A `LATERAL` subquery with `ORDER BY`, `LIMIT`,
+  `OFFSET`, `GROUP BY`, `HAVING`, `DISTINCT`, or an aggregate may compare with the outer row in any way,
+  not only with `=`. So the latest price at or before each trade can return several columns. It also
+  works over views, inside a subquery, and in a trigger body. See [joins](/docs/sql/select#joins).
+- **JSONB (`@minnowdb/core`).** The operators `@>`, `<@`, `?`, `?|`, `?&`, `||`, and `-`, and `#>` and
+  `#>>` for `JSON` too. The functions `jsonb_set`, `jsonb_typeof`, and `jsonb_array_length`. In `FROM`:
+  `jsonb_array_elements`, `jsonb_array_elements_text`, `jsonb_each`, `jsonb_each_text`, and
+  `jsonb_object_keys`, with `LATERAL` and `WITH ORDINALITY`. All but `jsonb_set` also have a `json_`
+  form. A `?` after a value is the operator; any other `?` is still a placeholder.
+- **Comparing `JSONB`, arrays, and enums (`@minnowdb/core`).** `JSONB` and array values have equality and
+  order in conditions, joins, `GROUP BY`, `DISTINCT`, and set operations. `'1.0'::jsonb` equals
+  `'1'::jsonb`, and the order of keys does not matter. Values of a `CREATE TYPE ... AS ENUM` type
+  compare in the order the type lists them, also in joins, `MIN`, and `MAX`.
+- **Arrays (`@minnowdb/core`).** The functions `array_length`, `cardinality`, `array_position`,
+  `array_lower`, `array_upper`, and `array_ndims`, and casts to an array type: `ARRAY[]::INT[]`,
+  `'{1,2}'::INT[]`, `= ANY($1::INT[])`.
+- **Subqueries (`@minnowdb/core`).** `VALUES`, `UNION`, `INTERSECT`, `EXCEPT`, and `WITH` work wherever a
+  [subquery](/docs/sql/select#subqueries) does. New forms: `(a, b) IN (SELECT ...)`,
+  `UPDATE t SET (a, b) = (SELECT ...)`, `INSERT INTO t (SELECT ...)`, and
+  `MERGE ... USING (...) AS s(a, b)`. `UPDATE ... FROM` and `DELETE ... USING` accept a view.
+- **Casts, constants, and intervals (`@minnowdb/core`).** Casts between `BOOLEAN` and `INTEGER`. A type
+  name before a string constant, for every type (`TIMESTAMPTZ '...'`, `UUID '...'`, `JSONB '...'`).
+  Interval arithmetic (`INTERVAL '1 day' * n`, `interval - interval`), `TIME` plus or minus an
+  `INTERVAL`, and `TIME - TIME`. Many more plain `DEFAULT` values in `CREATE TABLE` and `ADD COLUMN`.
+- **Aggregates and windows (`@minnowdb/core`).** `ORDER BY` in any aggregate, with `COLLATE` too;
+  `FILTER` on `PERCENTILE_CONT`, `PERCENTILE_DISC`, and `MODE`; `DISTINCT` aggregates beside `ARRAY_AGG`,
+  `STRING_AGG`, and the JSON aggregates; `HAVING` without `GROUP BY`; window frames over time
+  (`RANGE BETWEEN INTERVAL '1 day' PRECEDING AND CURRENT ROW`); and `WINDOW w2 AS (w ...)`.
+- **Smaller SQL forms (`@minnowdb/core`).** `IS` after a comparison without parentheses, `ISNULL` and
+  `NOTNULL`, any text expression after `ESCAPE`, `LIMIT NULL`, `OFFSET NULL`, `OFFSET` before `LIMIT`, and
+  row counts above 100,000.
+- **Triggers (`@minnowdb/core`).** `RETURNING`, `ON CONFLICT`, `db.upsert()`, identity columns,
+  `nextval()`, and random defaults now work on tables with triggers. See
+  [what is still refused](/docs/sql/triggers#writing-to-a-table-that-has-a-trigger).
+- **Kysely (`@minnowdb/kysely`).** `fn.jsonAgg()`, `fn.toJson()`, `json_build_object`, the JSON helpers in
+  `kysely/helpers/postgres`, `alterColumn()` for defaults and `NOT NULL`, `dropType()`,
+  `createView().temporary()`, and `thenDoNothing()` in a merge now run.
+- **`onRestored` (`@minnowdb/devtools`).** This new option runs after a snapshot restore, so your app
+  can open a new client without a page reload.
+- **Custom stores (`@minnowdb/core`).** `StoreSession` in `@minnowdb/core/storage/contracts` has two new
+  optional methods, `readDataRanges` and `estimateRoom`, and `audit()` gets a second, optional argument,
+  `turn`. Existing implementations work without them.
 
 ### Changed
 
-- **Full-storage survival and self-recovery (`@minnowdb/core`).** When browser storage fills, reads
-  (`query()`, cursors, live queries, `readOnly` transactions, `exportSnapshot()`, `checkIntegrity()`,
-  and no-op `migrate()`) continue working while writes fail with `StoreQuotaError` without mutating
-  data. `checkIntegrity()` sets `storageChecked: false` when temporary space is unavailable. Minnow
-  automatically probes for free space and resumes writes without a reload or new client;
-  `SpaceFailedError` exposes `storageFull: true` and recovers automatically in-page as well as in a
-  worker. See [When storage is full](/docs/storage#when-storage-is-full).
-- **Retryable memory refusals and immediate startup errors (`@minnowdb/core`).**
-  `MemoryAdmissionError` adds `overCap` (`true` when the statement cannot fit even on an idle
-  database; `false` when active queries/cursors/live stores hold the memory, classified as
-  `retryable: true`). Deterministic startup failures surface on the first attempt instead of retrying
-  into `OwnerUnreachableError`.
-- **Higher concurrency, lighter cursors, and bigger statements (`@minnowdb/core`).** Request bursts
-  queue up to 4,096 pending requests (256 while a cursor is open, except inside an active
-  transaction), long transactions no longer block at 256 statements, `db.close()` completes cleanly
-  under heavy queues, open cursors retain far less memory, and statements allow up to 65,535
-  parameters and 16 MiB of SQL text.
-- **Snapshot streaming and compact imports (`@minnowdb/core`).** `exportSnapshotStream()` yields
-  512 KiB–1 MiB chunks (`onProgress` fires per chunk), and `importSnapshot()` writes normal-sized
-  row groups and index runs so restored tables need fewer IndexedDB transactions and no compaction.
-- **Query, storage, and write performance (`@minnowdb/core`, `@minnowdb/export`, `@minnowdb/kysely`).**
-  - **Index & paging paths:** index-only `count(*)`, index-ordered `ORDER BY ... LIMIT` (including
-    joins, windows, JSON filters, and keyset pagination), index-end `min()`/`max()`, newest-row-per-key
-    lookups, page-scoped correlated subqueries, batched index-range page reads, fast long `IN` /
-    `= ANY($1)` lookups, and automatic table-scan fallback for low-selectivity predicates.
-  - **Joins, CTEs & subqueries:** range joins, nearest-row joins, `IS NOT DISTINCT FROM` joins, and
-    `OR`-equality joins (including `UPDATE ... FROM` / `DELETE ... USING`) avoid nested-loop scans;
-    filter pushdown reaches across `GROUP BY`/`PARTITION BY`/`UNION`; shared CTEs, multi-use
-    subqueries, and long `LATERAL` chains compute shared prefixes once; nested `EXISTS` planning is
-    linear.
-  - **Execution & spilling:** faster JSON construction, single-pass `->`/`->>` reads up to 64 KiB,
-    precompiled/linear-time JSONB `@>` with cooperative yielding, faster text/regex/`TO_CHAR`/cast/
-    aggregate/window kernels, adaptive bounded top-N window ranking, batched block spilling under
-    tight `memoryLimitBytes`, batched row triggers and FK actions, bulk `DELETE` fast path, batched
-    IndexedDB cold reads and multi-table opens, and shorter main-thread pauses during large writes
-    and rollbacks.
-  - **Compatibility matrix notes:** updated ~55 stale 0.x notes in `sql-feature-matrix.json` to
-    reflect 1.0 behavior.
+- **Full browser storage (`@minnowdb/core`).** When the browser refuses more space, reads keep working:
+  queries, cursors, live queries, `readOnly` transactions, `exportSnapshot()`, `checkIntegrity()`, and
+  `migrate()` with an unchanged schema. See [When storage is full](/docs/storage#when-storage-is-full).
+  - Writes fail with `StoreQuotaError`, which now always means that nothing was stored. `DELETE` cannot
+    free space on a full disk. `importSnapshot()` is refused before it starts.
+  - After space is freed, writes work again on their own, also with `MinnowDatabase.open()`.
+  - Of the requests already sent when storage fills up, a plain read can fail with `StoreQuotaError`, a
+    write with `OutcomeUnknownError`, and one inside a transaction with `OwnerUnreachableError`. The last
+    two have the `StoreQuotaError` as their `cause`.
+  - `checkIntegrity()` cannot check the storage itself then, and its report has the new field
+    `storageChecked: false`. `SpaceFailedError` has the new field `storageFull`.
+- **Relaxed durability (`@minnowdb/core`).** `migrate()` now resolves as other relaxed commits do, without
+  waiting until it is stored.
+- **Startup refusals are immediate (`@minnowdb/core`).** Startup problems that a retry cannot fix, such
+  as an invalid database name or a full disk, fail on the first attempt with their own error instead of
+  `OwnerUnreachableError`. After you fix the cause, call `db.ready()` to start again.
+- **Request bursts (`@minnowdb/core`).** More than 256 requests at once now wait in a queue (up to
+  4,096) instead of failing with `RangeError`. While a cursor is open, the limit of 256 unfinished
+  requests still applies, except to the statements of an open transaction. Live queries wait in the
+  same queue. See
+  [many live queries at once](/docs/extensions/live-queries#bounds-refresh-and-failover).
+- **Bigger statements (`@minnowdb/core`).** A statement can have 65,535 parameters (it was 4,096), 16 MiB
+  of SQL text (it was 1 MiB), and thousands of `OR`, `AND`, or `UNION` parts.
+- **Cursors (`@minnowdb/core`, `@minnowdb/export`).** `streamCsv()`, `streamNdjson()`, and `db.cursor()`
+  outside a transaction run their query when you first read from them. An open cursor over a whole table
+  holds a few megabytes, where it could hold about 35 MB.
+- **Snapshots (`@minnowdb/core`).** `exportSnapshotStream()` yields chunks of 512 KiB to 1 MiB, and
+  `onProgress` reports once for each chunk, so a small export reports once. An import writes row groups
+  of the normal size, so it is faster and needs no compaction afterwards.
+- **Data larger than memory (`@minnowdb/core`).** Sorts, joins, groups, and window functions
+  over more data than the memory cap write to storage in large blocks and start under smaller caps. An
+  index can be larger than the cap: `CREATE INDEX`, `db.reindex()`, and migrations build it in parts.
+- **Checks under a small memory cap (`@minnowdb/core`).** `checkIntegrity()` checks the state it began
+  with, once, while writes go on. With a `memoryLimitBytes` of about 32 MB or less, a full check beside
+  steady writes can still fail with `53200`: check at a quiet time, or pass `{ verifyIndexes: false }`.
+- **Idle transactions (`@minnowdb/core`).** `TransactionIdleTimeoutError` reports the real timeout instead
+  of `0 ms`.
+
+### Faster
+
+- **Lists and pages (`@minnowdb/core`).** `ORDER BY ... LIMIT` with an index on the order reads only the
+  page, also with joins, windows, JSON filters, and keyset paging, and computes subqueries for that page
+  only. With an index on `(chat_id, sent_at)`, the newest 50 messages of a chat take about 3 ms in a
+  table of a million rows, from 50 to 70 ms before.
+- **Lookups (`@minnowdb/core`).** `min()` and `max()` read one end of an index, `count(*)` on an indexed
+  condition reads no rows, and the newest row of each key reads a few entries. Long `IN` and
+  `= ANY($1)` lists use the index when it helps, and a condition that matches most rows scans the table.
+- **Joins (`@minnowdb/core`).** Joins on a range, on the nearest row, on `IS NOT DISTINCT FROM`, and on an
+  `OR` of equalities no longer compare every pair of rows. This includes `UPDATE ... FROM` and
+  `DELETE ... USING`.
+- **Filters and subqueries (`@minnowdb/core`).** A filter on a `GROUP BY` or `PARTITION BY` column reaches
+  the table inside a subquery. A CTE, view, or subquery used several times is computed once. Planning
+  nested `EXISTS` no longer doubles with each level.
+- **Large writes (`@minnowdb/core`).** `UPDATE`, `DELETE`, and `MERGE` of many rows are two to three times
+  faster. Row triggers and foreign-key actions run for many rows at once, at about 0.01 ms a row. Long
+  writes and rollbacks run in short steps, so other work gets its turn. See
+  [speed of large writes](/docs/sql/triggers#speed-of-large-writes).
+- **Values (`@minnowdb/core`, `@minnowdb/export`, `@minnowdb/kysely`).** Reading and building JSON, text
+  functions, regular expressions, `TO_CHAR`, casts, aggregates, window functions, set operations, CSV
+  export, and Kysely result decoding all do less work.
+- **IndexedDB (`@minnowdb/core`).** The first query on a table, and opening a database with many tables,
+  read their data in a few large transactions instead of one for each page or table.
 
 ### Fixed
 
-- **SQL correctness (`@minnowdb/core`).**
-  - Fixed wrong aggregate totals over joins reading an `INTEGER` and a `DOUBLE PRECISION` column
-    from the same table, wrong `SELECT DISTINCT` results on `EXISTS (SELECT * ...)`, wrong spilled
-    `GROUP BY`/`DISTINCT`/set-op groups for negative or `> 2^31` integers and timestamps, and `SUM`
-    precision loss on large `BIGINT` moving windows.
-  - Fixed case-sensitive quoted names, reused subquery/join aliases, column lists on `UPDATE ... FROM`
-    / `DELETE ... USING`, dotted column names in correlated subqueries, `NATURAL JOIN` column order,
-    `MERGE` subquery scoping, `NULLIF` double-evaluating volatile expressions, `bool_and`/`bool_or`
-    `NULL` handling, `VARIANCE`/`STDDEV` edge cases, `TO_CHAR` formatting, `->`/`->>` returning `""`
-    instead of `NULL` after wide rows, enum comparisons and `ORDER BY enum::text`, `FETCH WITH TIES`
-    / top-N under ICU collations, `LIMIT` evaluating errors or `nextval()` past the limit, filter
-    pushdown across `FULL JOIN` or volatile predicates, `jsonb_build_*` returning `NULL` under memory
-    pressure, deterministic `UPDATE ... FROM` multi-match selection, and `DISTINCT` aggregates
-    combined with `ARRAY_AGG`/`STRING_AGG`/JSON aggregates.
-  - Fixed `ON UPDATE CASCADE` key-swap corruption moving child rows to the wrong parent, FK action
-    ordering across multiple keys on the same table, `ALTER TABLE ... ADD COLUMN` computed defaults
-    and `migrate()` backfill false positives, concurrent DDL from two tabs losing columns, quotes
-    and comments in DDL defaults, `column.array()` type-name normalization, and long read
-    transactions miscounting newer rows' `NULL`s.
-- **Durability, recovery, and low-memory stability (`@minnowdb/core`).**
-  - Fixed crash/power-loss reopen failures (`LogCorruptionError`), duplicate sequence values after
-    log-recycle faults, `DROP TABLE`/`DROP SEQUENCE` undo anomalies under relaxed durability,
-    large-write crash reopen drops, and `TRUNCATE` + `CREATE INDEX` / multi-index / mid-build-drop
-    recovery bugs; indexes larger than `memoryLimitBytes` now build and recover cleanly.
-  - Fixed hangs, deadlocks, and untyped `RangeError`s under tight `memoryLimitBytes` (large
-    `UPDATE`/`DELETE`/upsert, `COMMIT` beside waiting flushes, `nextval()` / `CTAS` / `TRUNCATE`,
-    window functions, correlated subqueries, wide text/JSON/array values, and idle open-reader
-    write loops).
-  - Fixed `checkIntegrity()` restarting under steady writes, blocking writes, misreporting transient
-    errors as corruption, or failing on concurrent `DROP TABLE`; fixed `db.compact()` on databases
-    with 100+ tables and large `NUMERIC` defaults; fixed `checkIntegrity()` and `compact()` failing
-    to cancel on `db.close()`.
-- **Multi-tab failover, cursors, live queries, and snapshots (`@minnowdb/core`).** Fixed Safari
-  frozen-worker recovery and broker-restart reconnects, closed-tab record leaks, lost-connection
-  transaction/cursor recovery, `for await` cursor loops past 256 frames, early cursor close
-  aborting transactions, unclosed cursor/live memory leaks, live queries staying errored after
-  transient memory refusals or missing non-PK updates, and snapshot export/import races or hung
-  follow-up queries after a failed import.
-- **Triggers & FTS (`@minnowdb/core`).** Generated/default values, `RETURNING`, `ON CONFLICT`, and
-  `db.upsert()` now work on tables with triggers; a single value over 16,384 characters is skipped
-  by FTS instead of disabling search for the whole column.
-- **Companion packages.**
-  - **`@minnowdb/kysely`:** fixed concurrent transactions on one connection, released-connection
-    guards, raw SQL `.stream()`, `bigint` return types (`ABS`, `MOD`, `nextval`, `currval`), and
-    previously refused forms (`fn.jsonAgg`, `fn.toJson`, Postgres JSON helpers, `alterColumn`,
-    `dropType`, `createView().temporary()`, `mergeInto().thenDoNothing()`).
-  - **`@minnowdb/react`:** fixed `useSuspenseLiveQuery` parameter changes during reveal,
-    render-time refresh, and error-boundary retry suspension.
-  - **`@minnowdb/export`:** `streamCsv()` no longer emits blank lines for zero-column results.
-  - **`@minnowdb/devtools`:** fixed automatic row cap with `LIMIT`/`OFFSET`/`FOR UPDATE`/comments,
-    statement splitting with columns named `begin`, explorer PK edits, multiline CSV headers,
-    sidebar refresh after all DDL, snapshot progress reporting and version warnings, error clearing,
-    `isOpen` after `destroy()`, and double-mount cleanup.
+- **Wrong totals over a join (`@minnowdb/core`).** In all three betas, an aggregate over a join could
+  return a wrong result when it read exactly two columns of one table, an `INTEGER` and a
+  `DOUBLE PRECISION`. No stored value was wrong.
+- **Wrong groups for large numbers and timestamps (`@minnowdb/core`).** When a `GROUP BY`, `DISTINCT`,
+  `UNION`, `INTERSECT`, or `EXCEPT` over `BIGINT` or time values did not fit in memory, one group could
+  come back as several, each with a part of its rows.
+- **Wrong rows without an error (`@minnowdb/core`).** Each of these now returns PostgreSQL's rows:
+  - `SELECT DISTINCT` of an `EXISTS (SELECT * ...)` with more `EXISTS` inside it.
+  - Names that differ only in case, and an alias that is used again inside a subquery or a join.
+  - Conditions with a subquery on renamed columns, or on a column with a dot in its name.
+  - `DELETE ... USING` and `UPDATE ... FROM` with a column list (`USING q AS z (a, b)`).
+  - An inner join followed by a `FULL JOIN`, and filters that moved across a `FULL JOIN` or past
+    `random()` or `nextval()`.
+  - `NULLIF(a, b)` with a random `a`, which was computed twice.
+  - `ORDER BY status::text` on an enum column with a `LIMIT` or a window.
+  - `->` and `->>`, which could return an empty string instead of `NULL` after a very long row.
+  - `jsonb_build_object()` and `jsonb_build_array()`, which could return `NULL` when memory was short.
+  - A long read transaction, which could count the `NULL`s of newer rows as its own.
+- **Errors past a `LIMIT` (`@minnowdb/core`).** A query that has the rows its `LIMIT` asks for no longer
+  fails because of a later row, and `nextval()` no longer runs for rows it does not return.
+- **SQL that was refused (`@minnowdb/core`).** `INSERT INTO t SELECT ..., NULL` works for a column of any
+  type, `NATURAL JOIN` works over subqueries and CTEs, `FETCH FIRST n ROWS WITH TIES` works with an ICU
+  collation, and quotes and comments work in every definition and default.
+- **Foreign keys (`@minnowdb/core`).** With `ON UPDATE CASCADE`, children stay with their own parent when
+  an `UPDATE` moves keys between rows. When a `DELETE` reaches a table through two foreign keys, the
+  actions run in PostgreSQL's order; before, a `CASCADE` could delete rows that a `RESTRICT` key
+  protects.
+- **Schema changes (`@minnowdb/core`).** `ADD COLUMN` with a computed default fills the existing rows.
+  When two tabs changed one table at the same time, one change could be lost with its data; both are
+  now kept. `migrate()` no longer takes a value from `ADD COLUMN ... DEFAULT` for a backfill and fails.
+  Statements that run during a change in another tab are planned again instead of failing.
+- **Opening after a crash or a power loss (`@minnowdb/core`).** Several exact moments could leave a
+  database that did not open (`LogCorruptionError`, "A logged delete names unknown row"), an index with
+  missing or deleted rows, or a table that came back without its rows after an undone `DROP`. Opening a database now first
+  makes sure that what it found is on disk.
+- **Repeated sequence values (`@minnowdb/core`).** After a storage error at one exact moment, `nextval()`
+  and generated keys could give out the same values again. They no longer do.
+- **Waits without end under a small memory cap (`@minnowdb/core`).** Large `UPDATE`s, `DELETE`s, and
+  upserts, and `COMMIT`, `nextval()`, `CREATE TABLE ... AS`, and `TRUNCATE` beside other statements, could
+  wait for memory that would never be freed. They now finish, or fail with `MemoryAdmissionError`
+  (`53200`). Plain `RangeError`s and other internal errors in this case are gone too. One wait remains:
+  do not wait for a large query on a second connection inside a transaction. See
+  [Memory](/docs/engine/memory).
+- **`checkIntegrity()` and `compact()` (`@minnowdb/core`).** The check no longer starts over beside steady
+  writes, holds up other requests, or reports damage when a table is dropped or memory is short.
+  `compact()` works with a hundred or more tables and with large `NUMERIC` defaults. `db.close()` ends
+  running checks at once.
+- **Idle databases (`@minnowdb/core`).** An idle database with an open reader no longer keeps writing to
+  storage after a large delete, and a long read no longer keeps the index entries of later writes in memory until it ends.
+- **Cursors and transactions (`@minnowdb/core`).** A `for await` loop that runs a statement for every
+  frame no longer fails at the 256th. Closing a cursor early no longer aborts its transaction. A
+  transaction can have any number of statements while other requests wait, and `COMMIT` and `ROLLBACK`
+  no longer run before the last of many statements sent at once. `close()` waits for open transactions
+  and no longer hangs among many requests.
+- **Live queries (`@minnowdb/core`).** They no longer miss some updates to columns outside the primary
+  key. When memory is short for a moment, they keep their last result and run again; the error shows
+  only after five seconds.
+- **Tabs and connections (`@minnowdb/core`).** Safari recovers from a frozen database worker and no
+  longer stalls when tabs reload. A write whose connection ended with nothing stored runs again, once.
+  Records of closed tabs are removed. Dropped cursors and live stores no longer hold memory.
+- **Imports and exports (`@minnowdb/core`).** A storage error during `importSnapshot()`, or an export
+  beside it, could leave every later query without an answer or failing. The database now opens itself
+  again.
+- **Full-text search (`@minnowdb/core`).** One value longer than 16,384 characters no longer turns off
+  `MATCH` and `BM25` for its whole column. That value is skipped.
+- **Kysely (`@minnowdb/kysely`).** Raw SQL `SELECT`s with `.stream()` stream instead of loading every row.
+- **React (`@minnowdb/react`).** `useSuspenseLiveQuery` no longer shows an error boundary when its
+  parameters change while React is still revealing content, no longer refreshes a query during render,
+  and suspends correctly when an error boundary resets during a retry.
+- **Export (`@minnowdb/export`).** `streamCsv()` no longer writes blank lines for a result with no
+  columns.
+- **Devtools (`@minnowdb/devtools`).** The automatic row cap no longer breaks queries that already have
+  a `LIMIT`, `OFFSET`, `FOR UPDATE`, or a trailing comment. Scripts split correctly around a column named
+  `begin`, a row stays visible after you edit its primary key, and CSV exports with line breaks in a
+  column name are correct. The sidebar refreshes after every DDL statement, snapshots show the bytes
+  copied and warn before they replace the database, a failed query clears the old rows, and mounting
+  twice in one container removes the first panel.
 
 ## 1.0.0-beta.3 — December 18, 2026
 
