@@ -72,6 +72,7 @@ import {
   isJsonAggregate,
 } from "./agg/json.js";
 import {
+  childrenOf,
   Recursion,
   recursesOverWideValues,
   recursiveStep,
@@ -254,7 +255,7 @@ import {
   slotOf,
   type Compiled,
 } from "./kernels/vectors.js";
-import { ReservedGrant } from "./admission.js";
+import { releaseIdle, ReservedGrant, returnIdleOnReclaim } from "./admission.js";
 import { LimitOperator } from "./limit.js";
 import { numbersRows, RowOrdinalOperator, type RowCounter } from "./row-ordinal.js";
 import { nullParameter, integerParameterBytes } from "./parameters.js";
@@ -748,10 +749,7 @@ function instantiate<T>(
       configurePlanFtsArena(runtime, resources.arena);
       runtime.dispose(() => resources.close());
       // Fixed buffers remain charged. Only unused holdings can be surrendered to another admission.
-      grant.onReclaimRequest(() => {
-        const free = grant.held - grant.allocated - grant.loaned;
-        if (free > 0) grant.release(free);
-      });
+      returnIdleOnReclaim(grant);
       return runtime.resource(
         () => {
           const value = setup(
@@ -1672,16 +1670,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       ) {
         cteTableSources.set(rel.id, rel);
       }
-      if ("input" in rel) collectCteSources(rel.input);
-      if ("left" in rel && "right" in rel) {
-        collectCteSources(rel.left);
-        collectCteSources(rel.right);
-      }
-      if ("inputs" in rel) for (const child of rel.inputs) collectCteSources(child);
-      if (rel.op === "recursive") {
-        collectCteSources(rel.base);
-        collectCteSources(rel.step);
-      }
+      for (const child of childrenOf(rel)) collectCteSources(child);
     };
     for (const cteRel of ctePlanMap.values()) collectCteSources(cteRel);
   }
@@ -1874,14 +1863,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       potentialHybridIds.add(rel.id);
     fts.inspect(rel);
     nextPhysicalId = Math.max(nextPhysicalId, rel.id + 1);
-    if (rel.op === "recursive") {
-      findIds(rel.base);
-      findIds(rel.step);
-    }
-    if ("input" in rel) findIds(rel.input);
-    if ("left" in rel) findIds(rel.left);
-    if ("right" in rel) findIds(rel.right);
-    if ("inputs" in rel) for (const input of rel.inputs) findIds(input);
+    for (const child of childrenOf(rel)) findIds(child);
   };
   findIds(plan.root);
   const readSources = new Map<number, ReadSource>();
@@ -1964,23 +1946,11 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           (rel.op === "filter" && expandingJsonExpression(rel.predicate)))) ||
       (rel.op === "aggregate" && rel.aggregates.some(isJsonAggregate));
     let hybrid = potentialHybridIds.has(rel.id);
-    if ("input" in rel) {
-      const child = findPhases(rel.input);
+    for (const input of childrenOf(rel)) {
+      const child = findPhases(input);
       json = child.json || json;
       hybrid = child.hybrid || hybrid;
     }
-    if ("left" in rel && "right" in rel) {
-      const left = findPhases(rel.left),
-        right = findPhases(rel.right);
-      json = left.json || right.json || json;
-      hybrid = left.hybrid || right.hybrid || hybrid;
-    }
-    if ("inputs" in rel)
-      for (const input of rel.inputs) {
-        const child = findPhases(input);
-        json = child.json || json;
-        hybrid = child.hybrid || hybrid;
-      }
     if (json) jsonDescendants.add(rel.id);
     if (hybrid) hybridDescendants.add(rel.id);
     return { json, hybrid };
@@ -2100,10 +2070,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
   const markPhases = (rel: Rel): void => {
     if (phaseParents.has(rel.id) && (rel.op === "aggregate" || rel.op === "distinct"))
       phaseCapable.add(rel.id);
-    if ("input" in rel) markPhases(rel.input);
-    if ("left" in rel) markPhases(rel.left);
-    if ("right" in rel) markPhases(rel.right);
-    if ("inputs" in rel) for (const input of rel.inputs) markPhases(input);
+    for (const child of childrenOf(rel)) markPhases(child);
   };
   markPhases(plan.root);
   const aggregatePlanners = new Map<
@@ -2314,10 +2281,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 if (!(grant instanceof ReservedGrant))
                   throw new TypeError("RETURNING needs atomic phase admission");
                 const release = grant.holdClose();
-                grant.onReclaimRequest(() => {
-                  const idle = grant.held - grant.allocated - grant.loaned;
-                  if (idle > 0) grant.release(idle);
-                });
+                returnIdleOnReclaim(grant);
                 const pool = new Pool(new Charge(grant), poolMinimum(runtime));
                 const classifyModifyRefusal = (missing: number, available: number): never =>
                   throwExpressionAdmissionError(
@@ -4796,10 +4760,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                   signal: runtime.signal,
                   host: keyRowHost,
                   releaseIdle: () => {
-                    const active = keyGrant;
-                    if (active === null) return;
-                    const idle = active.held - active.allocated - active.loaned;
-                    if (idle > 0) active.release(idle);
+                    if (keyGrant !== null) releaseIdle(keyGrant);
                   },
                   grow: (bytes: number) =>
                     growRequiredStep(runtime, keyGrant ?? grant, "join key expression", bytes),
@@ -4907,13 +4868,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     if (allocatedKeyGrant) {
                       dedicatedKeyGrant = allocatedKeyGrant;
                       runtime.keep(dedicatedKeyGrant);
-                      dedicatedKeyGrant.onReclaimRequest(() => {
-                        const free =
-                          allocatedKeyGrant.held -
-                          allocatedKeyGrant.allocated -
-                          allocatedKeyGrant.loaned;
-                        if (free > 0) allocatedKeyGrant.release(free);
-                      });
+                      returnIdleOnReclaim(dedicatedKeyGrant);
                       setKeyGrant(dedicatedKeyGrant);
                     }
                   }
@@ -5387,18 +5342,11 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         const sort = jsonStructuralSort(rel);
         if (sort) structuralSorts.set(rel.id, sort);
       }
-      if (rel.op === "recursive") {
-        visit(rel.base);
-        visit(rel.step);
-      }
+      for (const child of childrenOf(rel)) visit(child);
       if (rel.op === "join") {
-        visit(rel.left);
-        visit(rel.right);
         const lookup = recursiveLookups.get(rel.id);
         if (lookup !== undefined) visit(lookup);
-      } else if ("inputs" in rel) {
-        for (const input of rel.inputs) visit(input);
-      } else if ("input" in rel) visit(rel.input);
+      }
     };
     visit(plan.root);
     indexActive.set(runtime, active);
@@ -6777,14 +6725,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       const boundedScans = new Set<number>();
       const collect = (rel: Rel): void => {
         if (rel.op === "scan" && rel.filter === null) boundedScans.add(rel.id);
-        if (rel.op === "join") {
-          collect(rel.left);
-          collect(rel.right);
-        } else if (rel.op === "recursive") {
-          collect(rel.base);
-          collect(rel.step);
-        } else if ("inputs" in rel) for (const child of rel.inputs) collect(child);
-        else if ("input" in rel) collect(rel.input);
+        for (const child of childrenOf(rel)) collect(child);
       };
       collect(plan.root);
       // A cursor would hold the envelope for reading flushed recent rows for as long as its caller

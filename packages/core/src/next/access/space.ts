@@ -21,6 +21,12 @@ import type {
 export type { BlobRef, ByteBudget, ReadLease } from "../storage/extents.js";
 export { MAX_BLOB_BYTES, MAX_READ_BYTES, ReadDeniedError } from "../storage/extents.js";
 
+/** Shared no-allocation budget for read-only metadata/view lookups that never allocate. */
+export const DENY_ALL: import("../storage/extents.js").ByteBudget = {
+  allocate: () => false,
+  free: () => undefined,
+};
+
 /** Verified, cached reads (B1 `ExtentReader`). */
 export type SpaceReader = ExtentReader;
 /** Holds one root generation's extents until released (B1 `RootPin`). */

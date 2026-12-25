@@ -19,6 +19,7 @@ import {
   type CompileContext,
 } from "./kernels/compile.js";
 import { pushAndWait, type Operator, type Transfer } from "./pipeline.js";
+import { releaseIdle } from "./admission.js";
 import { ProjectOperator } from "./filter.js";
 import { ExpressionMemoryError, type Compiled } from "./kernels/vectors.js";
 import type { StatementRules } from "./statement-rules.js";
@@ -259,8 +260,7 @@ export class ReturningWriter implements Operator {
       }
       const kind = this.rel.kind as "insert" | "update" | "delete";
       this.pool.trimStep();
-      const idle = this.grant.held - this.grant.allocated - this.grant.loaned;
-      if (idle > 0) this.grant.release(idle);
+      releaseIdle(this.grant);
       const writeBatch = () =>
         Promise.resolve(
           this.#writer[kind](

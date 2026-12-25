@@ -16,6 +16,7 @@ import type { MaybePromise } from "../access/key-index.js";
 import type { Grant } from "../memory/governor.js";
 import type { PhysicalType } from "../types.js";
 import type { Batch } from "../vector/vector.js";
+import { releaseIdle } from "./admission.js";
 import { DeferredGrant } from "./deferred-grant.js";
 import { nullParameter } from "./parameters.js";
 import { drive, isPromise, type Operator, type SourceItem, type Transfer } from "./pipeline.js";
@@ -76,8 +77,7 @@ export class CteRows {
   /** The CTE gave its last row: what only its writer needed goes back. */
   async complete(): Promise<void> {
     await this.#queue.seal();
-    const idle = this.grant.held - this.grant.allocated - this.grant.loaned;
-    if (idle > 0) this.grant.release(idle);
+    releaseIdle(this.grant);
   }
 
   /** Every row, in the order the CTE gave them. */

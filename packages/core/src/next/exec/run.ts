@@ -67,13 +67,13 @@ import { RESULT_FRAME_TARGET_BYTES, RESULT_WINDOW_BYTES, ResultChannel } from ".
 import type { ResultAllocator } from "./result-buffer.js";
 import { ResultSink, resultFrameMetadataBytes, resultRowOverheadBytes } from "./result-sink.js";
 import type { ParameterSlots, CallResolver } from "./kernels/compile.js";
-import { ReservedGrant } from "./admission.js";
+import { releaseIdle, ReservedGrant, returnIdleOnReclaim } from "./admission.js";
 import type { CteRows } from "./cte-rows.js";
 import type { SharedRows } from "./shared-rows.js";
 import { accountsOf, DeferredGrant, deferredResultAllocator } from "./deferred-grant.js";
 import { ReadStep } from "./read-step.js";
 import { admitWorkingSet } from "../memory/working-set.js";
-import { MAX_BLOB_BYTES } from "../access/space.js";
+import { DENY_ALL, MAX_BLOB_BYTES } from "../access/space.js";
 import { refusedReadBytes } from "../page/read-ahead.js";
 import { StepLoans } from "../memory/step-loans.js";
 import {
@@ -157,13 +157,6 @@ interface ResourcePhase {
   readonly aborters: Array<(reason: unknown) => void>;
 }
 const HANDOFF = new Error("Producer retired at aggregation phase handoff");
-/**
- * The budget of the table views a query opens only to find what to retain: it allocates nothing.
- * One module-level object, so a view the transaction keeps holds no query's scope (#82 round 3
- * review, P1: two arrow functions made per call kept each finished query's runtime, and its
- * parameters, alive for as long as a read-only transaction was open: 80 of 80, +46 MB).
- */
-const DENY_ALL: ByteBudget = { allocate: () => false, free: () => undefined };
 
 /** Shared never-aborted signal for synchronous requests that do not allocate a per-request AbortController. */
 export const NEVER_ABORTED_SIGNAL: AbortSignal = ownedController().signal;
@@ -3088,10 +3081,7 @@ export class QueryExecution implements Execution {
     if (runtime === null) throw new TypeError("execution runtime missing");
     // An empty result window must not prevent admission of its producer. Allocated frame
     // bytes remain held until credit; unused holdings can be reclaimed at any time.
-    grant.onReclaimRequest(() => {
-      const unused = grant.held - grant.allocated - grant.loaned;
-      if (unused > 0) grant.release(unused);
-    });
+    returnIdleOnReclaim(grant);
     this.#sink = new ResultSink(
       columnTypesOf(this.plan),
       grant,
@@ -3906,8 +3896,7 @@ export async function runInitPlan(parent: QueryRuntime, inner: InnerPlan): Promi
       tightGrant.close();
     }
     capture.pool?.trimStep();
-    const idle = deferred.held - deferred.allocated - deferred.loaned;
-    if (idle > 0) deferred.release(idle);
+    releaseIdle(deferred);
     keepDeferred = true;
     parent.setInitPlanValue(slot, { vector: vec, bytes: exactNeed }, deferred, closeCaptured);
   } catch (error) {

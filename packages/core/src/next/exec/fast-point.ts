@@ -27,7 +27,7 @@ import {
   type Segment,
   type TableSnapshot,
 } from "../access/snapshot.js";
-import type { BlobRef, ByteBudget, SpaceReader } from "../access/space.js";
+import { DENY_ALL, type BlobRef, type SpaceReader } from "../access/space.js";
 import {
   MetadataReader,
   metadataCachesFor,
@@ -835,8 +835,6 @@ function isExactFullRangeEq(
     compareBytes(lowerKey, 0, lowerKey.length, upperKey, 0, upperKey.length) === 0
   );
 }
-
-const DENY_ALL: ByteBudget = { allocate: () => false, free: () => undefined };
 
 function isFatalFastError(error: unknown, signal: AbortSignal): boolean {
   return (

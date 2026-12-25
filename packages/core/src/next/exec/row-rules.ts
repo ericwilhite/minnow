@@ -1,4 +1,5 @@
 /** Execution-owned row-rule kernels. Cached programs never retain mutable buffers or grants. */
+import { DENY_ALL } from "../access/space.js";
 import type { TableDef } from "../access/catalog.js";
 import type { ScalarExpr } from "../ir/ir.js";
 import type { Vector } from "../vector/vector.js";
@@ -102,11 +103,7 @@ function outputMinimum(program: RuleProgram, capacity: number): number {
   let total = 0,
     largest = 0;
   for (const g of program.generated) {
-    const store = new ColumnStore(
-      [g.expr.type],
-      { allocate: () => false, free: () => undefined },
-      { chunkRows: capacity },
-    );
+    const store = new ColumnStore([g.expr.type], DENY_ALL, { chunkRows: capacity });
     const bytes = store.fixedBytes(capacity);
     store.close();
     total += bytes;

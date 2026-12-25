@@ -9,6 +9,7 @@ import { retryGuard } from "../memory/retry-guard.js";
 import type { PhysicalType } from "../types.js";
 import { BATCH_ROWS, type Batch, type Selection, type Vector } from "../vector/vector.js";
 import { varlenMatchesString } from "../vector/varlen.js";
+import { releaseIdle } from "./admission.js";
 import { ColumnStore } from "./column-store.js";
 import { compileExpr, type CompileContext } from "./kernels/compile.js";
 import {
@@ -499,8 +500,7 @@ export class UpsertWriter implements Operator {
     selection: Selection | null,
   ): Promise<void> {
     this.pool.trimStep();
-    const idle = this.grant.held - this.grant.allocated - this.grant.loaned;
-    if (idle > 0) this.grant.release(idle);
+    releaseIdle(this.grant);
     const input: Batch = { length: batchLength, selection, columns: tableCols };
     const inserted = this.scope
       ? await this.scope.withPrevalidated(this.table.id, () =>
@@ -612,8 +612,7 @@ export class UpsertWriter implements Operator {
       writes.push(value);
     }
     this.pool.trimStep();
-    const idle = this.grant.held - this.grant.allocated - this.grant.loaned;
-    if (idle > 0) this.grant.release(idle);
+    releaseIdle(this.grant);
     // The row just fetched is the update's old version: it need not read it again.
     const doUpdate = () =>
       Promise.resolve(
@@ -1019,8 +1018,7 @@ export class UpsertWriter implements Operator {
             }
             locatorVector.length = batch.length;
             this.pool.trimStep();
-            const idle = this.grant.held - this.grant.allocated - this.grant.loaned;
-            if (idle > 0) this.grant.release(idle);
+            releaseIdle(this.grant);
             // Do not mark prevalidated: TableWriter.update merges unassigned columns and validates
             // complete updated rows (including CHECKs) in one vectorized pass.
             let updated: number;

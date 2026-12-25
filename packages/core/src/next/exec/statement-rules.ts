@@ -1,4 +1,5 @@
 /** Statement bindings are funded by the root admission, and outlive all root/FK writer borrows. */
+import { releaseIdle } from "./admission.js";
 import { statementRuleReach } from "./statement-reach.js";
 import type { CatalogView } from "../access/catalog.js";
 import type { SpillService } from "../spill/contract.js";
@@ -271,8 +272,7 @@ export class StatementRules {
     } finally {
       if (kind === "validate") {
         pool.trimStep();
-        const idle = grant.held - grant.allocated - grant.loaned;
-        if (idle > 0) grant.release(idle);
+        releaseIdle(grant);
       }
     }
   }

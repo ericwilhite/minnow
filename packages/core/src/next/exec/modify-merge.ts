@@ -6,6 +6,7 @@ import type { Statement } from "../access/modify.js";
 import type { Grant } from "../memory/governor.js";
 import type { PhysicalType } from "../types.js";
 import type { Batch, Selection, Vector } from "../vector/vector.js";
+import { releaseIdle } from "./admission.js";
 import { ColumnStore } from "./column-store.js";
 import { compileExpr, countSequenceCalls, type CompileContext } from "./kernels/compile.js";
 import {
@@ -264,8 +265,7 @@ export class MergeWriter implements Operator {
 
   #releaseIdle(): void {
     this.pool.trimStep();
-    const idle = this.grant.held - this.grant.allocated - this.grant.loaned;
-    if (idle > 0) this.grant.release(idle);
+    releaseIdle(this.grant);
   }
 
   /**
