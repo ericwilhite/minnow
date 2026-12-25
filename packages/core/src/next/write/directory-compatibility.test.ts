@@ -171,7 +171,12 @@ it("maintains the canonical partition across every tail 0..4095 and reopens at c
   reach.beginHistory();
   const files = DirectoryFiles.load(await currentDirectoryFixture("packed-0")),
     locks = new SimLocks();
-  const reopenAt = new Set([1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4095, 4096]);
+  // Reopened with one page, with two, with nearly every page a tail can have, at every short tail
+  // and at a spread of the rest.
+  const reopens = (count: number) => {
+    const pages = partition(count).length;
+    return count <= 64 || pages <= 2 || pages >= 11 || count % 61 === 0;
+  };
   let db = await openDirectory(files, locks);
   try {
     deepStrictEqual(
@@ -186,7 +191,7 @@ it("maintains the canonical partition across every tail 0..4095 and reopens at c
         (await db.pages()).map((p) => p.groupCount),
         partition(count),
       );
-      if (reopenAt.has(count)) {
+      if (reopens(count)) {
         await db.stamp(count);
         await db.space.audit();
         await db.close();
