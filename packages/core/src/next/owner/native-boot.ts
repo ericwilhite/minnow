@@ -407,10 +407,13 @@ async function openResources(
     importing = false,
     notified = false;
   const failureListeners = new Set<(error: Error) => void>();
-  // Full storage is not a failure: the frozen write path still answers reads.
+  // Full storage is not a failure: the frozen write path still answers reads. While an import is
+  // replacing the store, its own recovery decides publication and reopen outcomes.
   const healthError = (): Error | null =>
-    path?.failure ??
-    (space?.failed && path?.storageFull == null ? new SpaceFailedError(space.failed) : null);
+    importing
+      ? null
+      : (path?.failure ??
+        (space?.failed && path?.storageFull == null ? new SpaceFailedError(space.failed) : null));
   const openedAt = performance.now();
   let fullWatch: StorageFullWatch | null = null,
     probing: Promise<void> | null = null,
