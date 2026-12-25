@@ -355,6 +355,18 @@ export const AGG_GROWTH_REACH = [
   "one group copied many values",
 ] as const;
 
+/** Reach of the certified grouped hash workspace property (`exec/agg/hash-bound.test.ts`). */
+export const AGG_HASH_BOUND_REACH = [
+  "flat keys",
+  "dictionary keys",
+  "composite key",
+  "NULL key",
+  "most groups",
+  "groups arrive over batches",
+  "text MIN/MAX",
+  "exact sums",
+] as const;
+
 /** next/testing/recursive-phase-pglite.test.ts: recursive queries beside a step with a phase. */
 export const RECURSIVE_PHASE_REACH = [
   "JOIN",
