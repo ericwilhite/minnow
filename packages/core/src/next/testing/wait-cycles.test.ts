@@ -28,7 +28,16 @@ const MIB = 1024 * 1024;
 const STILL_TURNS = 10 * QUIET_TICKS;
 const GROUPS = 97;
 
-type Beside = "nobody" | "a reader" | "a parked cursor";
+type Beside = "nobody" | "a reader" | "a reader of subqueries" | "a parked cursor";
+/** What a reader beside the statement asks over and over; five rows each. */
+const READS: Partial<Record<Beside, string>> = {
+  "a reader": "SELECT pad, count(*)::int AS c FROM b GROUP BY pad ORDER BY c, pad LIMIT 5",
+  // Asks for more than there is beside the statement, at these caps.
+  "a reader of subqueries":
+    "SELECT id, (SELECT count(*) FROM b x WHERE x.id < 100) AS a, (SELECT max(x.v) FROM b x) AS b, " +
+    "(SELECT min(x.u) FROM b x) AS c, (SELECT count(*) FROM b x WHERE x.g = 7) AS d " +
+    "FROM b ORDER BY pad, id LIMIT 5",
+};
 interface Shape {
   readonly cap: number;
   readonly rows: number;
@@ -110,11 +119,10 @@ async function run(shape: Shape): Promise<(Error & { sqlState?: string }) | null
         progress.running = false;
       });
     const reader = (async () => {
-      while (progress.running && beside === "a reader") {
+      const sql = READS[beside];
+      while (progress.running && sql !== undefined) {
         try {
-          const result = await other.query(
-            "SELECT pad, count(*)::int AS c FROM b GROUP BY pad ORDER BY c, pad LIMIT 5",
-          );
+          const result = await other.query(sql);
           expect(result.rows(), label).toHaveLength(5);
           progress.reads++;
           reach.reach("a reader finished beside the statement");
@@ -185,6 +193,12 @@ it.each(
   const refused = await run({ ...REPORTED, ...part });
   // Only a cursor's caller may keep memory it needs.
   if (part.beside !== "a parked cursor") expect(refused).toBeNull();
+});
+
+it.each([23, 24, 26])("ends an UPDATE and a reader of subqueries at %i MiB", async (cap) => {
+  reach.beginHistory();
+  const beside = "a reader of subqueries";
+  await run({ ...REPORTED, cap, trigger: false, beside, statement: "plain" });
 });
 
 it.each(seedsFor(SUITE, [1, 2, 3, 4]))("ends every statement (seed %i)", async (seed) => {

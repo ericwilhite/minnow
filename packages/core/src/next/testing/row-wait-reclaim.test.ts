@@ -222,6 +222,8 @@ for (const seed of seedsFor("next-row-wait-reclaim", [0x6201, 0x6202]))
 // Formerly KNOT_OWN_GRANT_STALL: after `#serve` completes a reclaim pass (`reclaimTried`),
 // `#members` sets `unasked: false` so the knot check counts the statement's own spillable grant
 // and refuses deterministically with 53200 (`MemoryAdmissionError`) instead of stalling.
+// Values of 3,000,000 bytes met it too until the writer staged its rows while there was still room
+// (`WritePathImpl.#stageBeforeRoomEnds`); those fit now (next test).
 it("refuses the spillable-grant metadata knot at 28 MiB with MemoryAdmissionError instead of stalling", async () => {
   Governor.stallAfterMs = 5_000;
   const core = new StorageCore();
@@ -231,7 +233,7 @@ it("refuses the spillable-grant metadata knot at 28 MiB with MemoryAdmissionErro
     await core.execute("CREATE TABLE t(id INT PRIMARY KEY, v TEXT)");
     await core.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')");
     await expect(
-      core.execute("UPDATE t SET v = $1", ["x".repeat(3_000_000)]),
+      core.execute("UPDATE t SET v = $1", ["x".repeat(3_500_000)]),
     ).rejects.toMatchObject({
       name: "MemoryAdmissionError",
       code: "MINNOW_MEMORY_ADMISSION",
@@ -245,6 +247,26 @@ it("refuses the spillable-grant metadata knot at 28 MiB with MemoryAdmissionErro
       { id: 3, v: "c" },
       { id: 4, v: "d" },
     ]);
+  } finally {
+    await core.close();
+  }
+}, 60_000);
+
+it("writes four values of 3,000,000 bytes at 28 MiB", async () => {
+  Governor.stallAfterMs = 5_000;
+  const core = new StorageCore();
+  Object.defineProperty(core.harness, "governor", { value: new Governor(28 * MiB) });
+  await core.open();
+  try {
+    await core.execute("CREATE TABLE t(id INT PRIMARY KEY, v TEXT)");
+    await core.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')");
+    const value = "x".repeat(3_000_000);
+    await core.execute("UPDATE t SET v = $1", [value]);
+    for (const id of [1, 2, 3, 4]) {
+      const row = await core.execute(`SELECT v FROM t WHERE id = ${String(id)}`);
+      if (!("batches" in row)) throw new Error("Expected SELECT rows");
+      expect(oracleRows(row)[0]?.v === value, `row ${String(id)}`).toBe(true);
+    }
   } finally {
     await core.close();
   }

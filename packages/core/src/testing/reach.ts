@@ -12941,6 +12941,7 @@ export const SLOW_STORAGE_REACH = [
 export const WAIT_CYCLES_REACH = [
   "finished beside nobody",
   "finished beside a reader",
+  "finished beside a reader of subqueries",
   "finished beside a parked cursor",
   "a reader finished beside the statement",
   "a reader refused beside the statement",
