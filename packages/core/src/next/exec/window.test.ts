@@ -4672,4 +4672,253 @@ describe("window: a streamed partition across ring slides", () => {
       }
     }
   });
+
+  it("cooperatively slices buffered flushes, liveRowIdsByChunkJob, O(1) plateau eviction, and decExact map reuse (Item 2)", async () => {
+    const intTypes: PhysicalType[] = [INT, INT, INT];
+    const ascOrder: SortColumn[] = [
+      { column: 1, direction: "asc", nulls: "last", collation: null },
+    ];
+    const mkIntBatch = (
+      offset: number,
+      len: number,
+      gFn: (i: number) => number,
+      vFn: (i: number) => number,
+    ): Batch => {
+      const g = new Int32Array(len);
+      const v = new Int32Array(len);
+      const id = new Int32Array(len);
+      for (let i = 0; i < len; i++) {
+        const idx = offset + i;
+        g[i] = gFn(idx);
+        v[i] = vFn(idx);
+        id[i] = idx;
+      }
+      return {
+        length: len,
+        selection: null,
+        columns: [
+          {
+            form: "flat",
+            type: INT,
+            length: len,
+            validity: null,
+            data: { layout: "i32", values: g },
+          },
+          {
+            form: "flat",
+            type: INT,
+            length: len,
+            validity: null,
+            data: { layout: "i32", values: v },
+          },
+          {
+            form: "flat",
+            type: INT,
+            length: len,
+            validity: null,
+            data: { layout: "i32", values: id },
+          },
+        ],
+      };
+    };
+
+    // 1. Wide NUMERIC: many groups hitting flush threshold in one batch queue excess groups
+    //    for cooperative `flushPendingJob(slice)` yielding, and `#reserveKeys` preserves all
+    //    exact/special values across growth without copying the exact Map.
+    {
+      const decTypes: PhysicalType[] = [
+        INT,
+        { kind: "decimal", precision: null, scale: null },
+        INT,
+      ];
+      const gov = new Governor(128 << 20);
+      const grant = await gov.admit({
+        label: "item2-dec",
+        minimumBytes: 64 << 20,
+        spillable: false,
+      });
+      const topK = new GroupedTopK(decTypes, [0], ascOrder, 20, "row_number", grant);
+      try {
+        const groups = 40;
+        const rows = 2048;
+        const g = new Int32Array(rows);
+        const id = new Int32Array(rows);
+        const coeffs = new Array<bigint>(rows);
+        const scales = new Int32Array(rows);
+        const specials = new Uint8Array(rows);
+        for (let i = 0; i < rows; i++) {
+          g[i] = i % groups;
+          id[i] = i;
+          if (i % 503 === 0) {
+            coeffs[i] = 0n;
+            scales[i] = 0;
+            specials[i] = 1; // NaN
+          } else {
+            coeffs[i] = BigInt(100_000 - i) * 100_000_000_000_000_000n;
+            scales[i] = 2;
+            specials[i] = 0;
+          }
+        }
+        const batch: Batch = {
+          length: rows,
+          selection: null,
+          columns: [
+            {
+              form: "flat",
+              type: INT,
+              length: rows,
+              validity: null,
+              data: { layout: "i32", values: g },
+            },
+            {
+              form: "flat",
+              type: { kind: "decimal", precision: null, scale: null },
+              length: rows,
+              validity: null,
+              data: {
+                layout: "decimal",
+                scale: null,
+                scales,
+                specials,
+                coefficients: { repr: "wide", values: coeffs },
+              },
+            },
+            {
+              form: "flat",
+              type: INT,
+              length: rows,
+              validity: null,
+              data: { layout: "i32", values: id },
+            },
+          ],
+        };
+        // Add 2 batches (>1024 -> 2048 -> 4096 triggers `#reserveKeys` growth with decExact).
+        expect(topK.add(batch)).toBe(true);
+        expect(topK.hasPendingFlushes).toBe(true);
+        const gen = topK.flushPendingJob(new Slice(0));
+        let yields = 0;
+        for (;;) {
+          const step = gen.next();
+          if (step.done) break;
+          yields++;
+        }
+        expect(yields).toBeGreaterThanOrEqual(4);
+        expect(topK.hasPendingFlushes).toBe(false);
+        expect(topK.add(batch)).toBe(true);
+        // Aborting mid-flushPendingJob preserves remaining queued groups so planEmit stays exact.
+        let ticks = 0;
+        await expect(
+          runSliced(topK.flushPendingJob(new Slice(0)), new Slice(0), () => {
+            if (++ticks === 2) throw new Error("abort flush");
+          }),
+        ).rejects.toThrow("abort flush");
+        expect(topK.hasPendingFlushes).toBe(true);
+        const plan = topK.planEmit();
+        if (plan === null) throw new Error("planEmit null");
+        expect(plan.totalOut).toBe(groups * 20);
+      } finally {
+        topK.close();
+        grant.close();
+      }
+      expect(gov.usedBytes).toBe(0);
+    }
+
+    // 2. Falling rank() <= 20 tie plateaus: 40,000 tied rows of 2 evicted when 2,048 rows of 1
+    //    arrive; deferred flush yields cleanly and leaves only the 2,048 rank-1 rows.
+    {
+      const gov = new Governor(64 << 20);
+      const grant = await gov.admit({
+        label: "item2-plateau",
+        minimumBytes: 32 << 20,
+        spillable: false,
+      });
+      const topK = new GroupedTopK(intTypes, [], ascOrder, 20, "rank", grant);
+      try {
+        for (let off = 0; off < 40_000; off += 2048) {
+          expect(
+            topK.add(
+              mkIntBatch(
+                off,
+                Math.min(2048, 40_000 - off),
+                () => 0,
+                () => 2,
+              ),
+            ),
+          ).toBe(true);
+        }
+        expect(topK.liveRows).toBe(40_000);
+        expect(
+          topK.add(
+            mkIntBatch(
+              40_000,
+              2048,
+              () => 0,
+              () => 1,
+            ),
+          ),
+        ).toBe(true);
+        expect(topK.hasPendingFlushes).toBe(true);
+        const gen = topK.flushPendingJob(new Slice(0));
+        while (!gen.next().done) {
+          // drain cooperatively
+        }
+        expect(topK.liveRows).toBe(2048);
+        expect(topK.evicted).toBe(40_000);
+        const plan = topK.planEmit();
+        if (plan === null) throw new Error("planEmit null");
+        expect(plan.totalOut).toBe(2048);
+        for (let i = 0; i < plan.totalOut; i++) expect(plan.ranks[i]).toBe(1);
+      } finally {
+        topK.close();
+        grant.close();
+      }
+      expect(gov.usedBytes).toBe(0);
+    }
+
+    // 3. Cooperative `liveRowIdsByChunkJob` yields under Slice(0) and matches `liveRowIdsByChunk`.
+    {
+      const gov = new Governor(64 << 20);
+      const grant = await gov.admit({
+        label: "item2-liveids",
+        minimumBytes: 32 << 20,
+        spillable: false,
+      });
+      const topK = new GroupedTopK(intTypes, [0], ascOrder, 4, "row_number", grant);
+      try {
+        for (let off = 0; off < 40_000; off += 2048) {
+          expect(
+            topK.add(
+              mkIntBatch(
+                off,
+                Math.min(2048, 40_000 - off),
+                (i) => i % 10_000,
+                (i) => (i * 48271) % 1_000_003,
+              ),
+            ),
+          ).toBe(true);
+        }
+        const gen = topK.liveRowIdsByChunkJob(new Slice(0));
+        let yields = 0;
+        let sliced = null;
+        for (;;) {
+          const step = gen.next();
+          if (step.done) {
+            sliced = step.value;
+            break;
+          }
+          yields++;
+        }
+        expect(yields).toBeGreaterThanOrEqual(4);
+        const sync = topK.liveRowIdsByChunk();
+        expect(sliced).not.toBeNull();
+        expect(Array.from(sliced?.ids ?? [])).toEqual(Array.from(sync.ids));
+        expect(Array.from(sliced?.gids ?? [])).toEqual(Array.from(sync.gids));
+        expect(Array.from(sliced?.offsets ?? [])).toEqual(Array.from(sync.offsets));
+      } finally {
+        topK.close();
+        grant.close();
+      }
+      expect(gov.usedBytes).toBe(0);
+    }
+  });
 });

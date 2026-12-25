@@ -2086,6 +2086,8 @@ interface TopKGroupState {
   sortedLen: Uint32Array;
   /** Batch-stamp marking whether group `g` was already recorded in `undoTouched` this batch. */
   touchGen: Uint32Array;
+  /** 1 while group `g` is waiting in `#flushQueue` for cooperative flushing (buffered mode). */
+  flushQueued: Uint8Array;
   threshHdr: Uint8Array;
   threshHi: Uint32Array;
   threshLo: Uint32Array;
@@ -2114,6 +2116,7 @@ function allocTopKKeys(
   charge: ByteCharge,
   chargeBytes: number,
   copy?: (idx: number, dst: TopKKeyArrays) => void,
+  reuseExact?: readonly (Map<number, ExactDecimal> | null)[],
 ): TopKKeyArrays[] | null {
   if (!charge.allocate(chargeBytes)) return null;
   return orderBy.map((o, idx) => {
@@ -2127,7 +2130,7 @@ function allocTopKKeys(
           hdr: new Uint8Array(cap),
           decScale: new Int32Array(cap),
           decSafe: new Float64Array(cap),
-          decExact: new Map<number, ExactDecimal>(),
+          decExact: reuseExact?.[idx] ?? new Map<number, ExactDecimal>(),
         }
       : {
           isDecimal: false,
@@ -2213,6 +2216,7 @@ export class GroupedTopK {
   #batchGen = 1;
   readonly #flushTail: number[] = [];
   readonly #flushMerge: number[] = [];
+  readonly #flushQueue: number[] = [];
   /** Diagnostic counter of stored-key comparisons during `dense_rank` insertion (O(N log k)). */
   denseComparisons = 0;
   /** Whether the last `shouldSwitchToGroupedRows` decision was based on definitive evidence (known size, anti-sorted stream, or exact decimals) rather than an unknown-size retention guess. */
@@ -2383,6 +2387,7 @@ export class GroupedTopK {
       distinct: new Uint32Array(0),
       sortedLen: new Uint32Array(0),
       touchGen: new Uint32Array(0),
+      flushQueued: new Uint8Array(0),
       threshHdr: new Uint8Array(0),
       threshHi: new Uint32Array(0),
       threshLo: new Uint32Array(0),
@@ -2423,6 +2428,11 @@ export class GroupedTopK {
   /** Whether flushing pending buffered tails and/or compacting dead rows can free space. */
   get canCompact(): boolean {
     return this.#evicted > 0 || this.#dirtyCount > 0;
+  }
+
+  /** Whether buffered groups are queued for cooperative flushing via `flushPendingJob`. */
+  get hasPendingFlushes(): boolean {
+    return this.#flushQueue.length > 0;
   }
 
   /**
@@ -2675,6 +2685,7 @@ export class GroupedTopK {
     const distinct = new Uint32Array(cap);
     const sortedLen = this.#useBuffered ? new Uint32Array(cap) : new Uint32Array(0);
     const touchGen = this.#useBuffered ? new Uint32Array(cap) : new Uint32Array(0);
+    const flushQueued = this.#useBuffered ? new Uint8Array(cap) : new Uint8Array(0);
     const threshHdr = new Uint8Array(cap);
     const threshHi = new Uint32Array(cap);
     const threshLo = new Uint32Array(cap);
@@ -2687,6 +2698,7 @@ export class GroupedTopK {
       if (this.#useBuffered) {
         sortedLen.set(old.sortedLen.subarray(0, g));
         touchGen.set(old.touchGen.subarray(0, g));
+        flushQueued.set(old.flushQueued.subarray(0, g));
       }
       threshHdr.set(old.threshHdr.subarray(0, g));
       threshHi.set(old.threshHi.subarray(0, g));
@@ -2701,6 +2713,7 @@ export class GroupedTopK {
       distinct,
       sortedLen,
       touchGen,
+      flushQueued,
       threshHdr,
       threshHi,
       threshLo,
@@ -2717,6 +2730,9 @@ export class GroupedTopK {
     if (needed <= this.#keyCap) return true;
     const old = this.#keys;
     const stored = this.#storedRows;
+    // Row IDs never change during `#reserveKeys`, so reuse each key's `decExact` Map in O(1)
+    // instead of copying every entry (which stalled for >30 ms on wide NUMERIC tables).
+    const reuseExact = old.map((k) => k.decExact);
     const copyOld = (idx: number, dst: TopKKeyArrays): void => {
       const prev = old[idx];
       if (prev === undefined) return;
@@ -2725,9 +2741,6 @@ export class GroupedTopK {
           dst.hdr.set(prev.hdr.subarray(0, stored));
           if (prev.decScale !== null) dst.decScale?.set(prev.decScale.subarray(0, stored));
           if (prev.decSafe !== null) dst.decSafe?.set(prev.decSafe.subarray(0, stored));
-        }
-        if (prev.decExact !== null && dst.decExact !== null) {
-          for (const [k, v] of prev.decExact) dst.decExact.set(k, v);
         }
       } else if (stored > 0) {
         dst.hi.set(prev.hi.subarray(0, stored));
@@ -2744,6 +2757,7 @@ export class GroupedTopK {
       this.charge,
       cap * this.#keyRowBytes,
       copyOld,
+      reuseExact,
     );
     if (next === null && this.#keyCap >= 16_384) {
       const gentleCap = Math.max(needed, this.#keyCap + Math.max(16_384, this.#keyCap >>> 2));
@@ -2756,6 +2770,7 @@ export class GroupedTopK {
           this.charge,
           cap * this.#keyRowBytes,
           copyOld,
+          reuseExact,
         );
       }
       if (next === null && needed < cap) {
@@ -2767,6 +2782,7 @@ export class GroupedTopK {
           this.charge,
           cap * this.#keyRowBytes,
           copyOld,
+          reuseExact,
         );
       }
     }
@@ -3204,28 +3220,46 @@ export class GroupedTopK {
       gs.sortedLen[g] = total;
       return;
     }
-    const emitRow = (id: number): void => {
-      if (outLen < kLimit) {
-        merge[outLen++] = id;
-      } else if (isRank && cmp(id, merge[kLimit - 1] ?? 0) === 0) {
-        merge[outLen++] = id;
-      } else {
-        this.#evicted++;
-      }
-    };
     while (i < sLen && j < tLen) {
       const a = list[i] ?? 0;
       const b = tail[j] ?? 0;
-      if (cmp(a, b) <= 0) {
-        emitRow(a);
+      const pickA = cmp(a, b) <= 0;
+      const pick = pickA ? a : b;
+      if (outLen < kLimit) {
+        merge[outLen++] = pick;
+      } else if (isRank && cmp(pick, merge[kLimit - 1] ?? 0) === 0) {
+        merge[outLen++] = pick;
+      } else {
+        // Both `list[i..sLen)` and `tail[j..tLen)` are sorted and >= `pick` > kth boundary:
+        // evict both remaining tails in O(1) (critical for large falling tie plateaus).
+        this.#evicted += sLen - i + (tLen - j);
+        i = sLen;
+        j = tLen;
+        break;
+      }
+      if (pickA) i++;
+      else j++;
+    }
+    while (i < sLen) {
+      const a = list[i] ?? 0;
+      if (outLen < kLimit || (isRank && cmp(a, merge[kLimit - 1] ?? 0) === 0)) {
+        merge[outLen++] = a;
         i++;
       } else {
-        emitRow(b);
-        j++;
+        this.#evicted += sLen - i;
+        break;
       }
     }
-    while (i < sLen) emitRow(list[i++] ?? 0);
-    while (j < tLen) emitRow(tail[j++] ?? 0);
+    while (j < tLen) {
+      const b = tail[j] ?? 0;
+      if (outLen < kLimit || (isRank && cmp(b, merge[kLimit - 1] ?? 0) === 0)) {
+        merge[outLen++] = b;
+        j++;
+      } else {
+        this.#evicted += tLen - j;
+        break;
+      }
+    }
     list.length = outLen;
     for (let m = 0; m < outLen; m++) list[m] = merge[m] ?? 0;
     gs.sortedLen[g] = outLen;
@@ -3235,9 +3269,40 @@ export class GroupedTopK {
     }
   }
 
+  /** Cooperatively drains queued post-batch group flushes in bounded slices (<= 8 ms). */
+  *flushPendingJob(slice: Slice): SlicedJob<void> {
+    const queue = this.#flushQueue;
+    if (queue.length === 0) return;
+    const queued = this.#groupState.flushQueued;
+    const sortedLen = this.#groupState.sortedLen;
+    const workLimit = this.#hasDecimalKey ? 128 : SLICE_ROWS;
+    let work = 0;
+    let q = 0;
+    try {
+      while (q < queue.length) {
+        const g = queue[q++] ?? 0;
+        queued[g] = 0;
+        const list = this.#pRows[g];
+        if (list !== undefined && list.length > (sortedLen[g] ?? 0)) {
+          work += list.length;
+          this.#flushGroup(g);
+          if (work >= workLimit) {
+            work = 0;
+            if (slice.due()) yield;
+          }
+        }
+      }
+    } finally {
+      if (q >= queue.length) queue.length = 0;
+      else if (q > 0) queue.splice(0, q);
+    }
+  }
+
   /** Flush all pending buffered tails synchronously (O(1) no-op when `#dirtyCount === 0`). */
   #flushAllPending(): void {
-    if (!this.#useBuffered || this.#dirtyCount === 0) return;
+    if (!this.#useBuffered || (this.#dirtyCount === 0 && this.#flushQueue.length === 0)) return;
+    this.#flushQueue.length = 0;
+    this.#groupState.flushQueued.fill(0);
     const groups = this.#parts.groups;
     const sortedLen = this.#groupState.sortedLen;
     for (let g = 0; g < groups; g++) {
@@ -3251,16 +3316,19 @@ export class GroupedTopK {
 
   /** Cooperatively flush all pending buffered tails in bounded slices. */
   *#flushAllPendingJob(slice: Slice): SlicedJob<void> {
-    if (!this.#useBuffered || this.#dirtyCount === 0) return;
+    if (!this.#useBuffered || (this.#dirtyCount === 0 && this.#flushQueue.length === 0)) return;
+    this.#flushQueue.length = 0;
+    this.#groupState.flushQueued.fill(0);
     const groups = this.#parts.groups;
     const sortedLen = this.#groupState.sortedLen;
+    const workLimit = this.#hasDecimalKey ? 128 : SLICE_ROWS;
     let work = 0;
     for (let g = 0; g < groups; g++) {
       const list = this.#pRows[g];
       if (list !== undefined && list.length > (sortedLen[g] ?? 0)) {
         work += list.length;
         this.#flushGroup(g);
-        if (work >= SLICE_ROWS) {
+        if (work >= workLimit) {
           work = 0;
           if (slice.due()) yield;
         }
@@ -3370,8 +3438,9 @@ export class GroupedTopK {
         const prev = oldKeys[idx];
         const dst = nextKeys[idx];
         if (prev === undefined || dst === undefined) continue;
-        for (let at = 0; at < liveCount; at += SLICE_ROWS) {
-          const end = Math.min(liveCount, at + SLICE_ROWS);
+        const keyStep = dst.isDecimal ? 1024 : SLICE_ROWS;
+        for (let at = 0; at < liveCount; at += keyStep) {
+          const end = Math.min(liveCount, at + keyStep);
           if (dst.isDecimal) {
             const pHdr = prev.hdr;
             const dHdr = dst.hdr;
@@ -3417,9 +3486,10 @@ export class GroupedTopK {
       const storeTypes = this.#parts.storeTypes;
       nextStore = new ColumnStore(storeTypes, this.charge);
       const cols = storeTypes.map((_, c) => c);
+      const copyStep = this.#hasDecimalKey ? 1024 : SLICE_ROWS;
       let done = 0;
       while (done < liveCount) {
-        const chunk = Math.min(SLICE_ROWS, liveCount - done);
+        const chunk = Math.min(copyStep, liveCount - done);
         const taken = nextStore.appendFrom(this.store, cols, liveIds, done, chunk);
         if (taken === 0) return false;
         done += taken;
@@ -4639,6 +4709,11 @@ export class GroupedTopK {
         4,
         Math.min(this.#bufCap, Math.floor(65_536 / Math.max(1, this.#parts.groups))),
       );
+      // Bound synchronous flush work per `add()` so many wide-key groups hitting their cap in
+      // one batch flush cooperatively via `flushPendingJob(slice)` instead of stalling > 8 ms.
+      const syncBudget = this.#hasDecimalKey ? 256 : 2_048;
+      const queued = gs.flushQueued;
+      let syncWork = 0;
       for (let t = 0; t < touchedLen; t++) {
         const g = undoTouched[t] ?? 0;
         const list = this.#pRows[g];
@@ -4647,10 +4722,16 @@ export class GroupedTopK {
         if (list.length <= sLen) continue;
         const limit =
           !useDensePeers && isRank && sLen > kLimit * 2
-            ? Math.max(effectiveBufCap, sLen >>> 2)
+            ? Math.min(2_048, Math.max(effectiveBufCap, sLen >>> 2))
             : effectiveBufCap;
         if ((full[g] === 0 && list.length >= kLimit) || list.length - sLen >= limit) {
-          this.#flushGroup(g);
+          if (syncWork + list.length <= syncBudget) {
+            syncWork += list.length;
+            this.#flushGroup(g);
+          } else if (queued[g] === 0) {
+            queued[g] = 1;
+            this.#flushQueue.push(g);
+          }
         }
       }
     }
@@ -4764,7 +4845,20 @@ export class GroupedTopK {
     offsets: Int32Array;
     count: number;
   } {
-    this.#flushAllPending();
+    return runToEnd(this.liveRowIdsByChunkJob(new Slice(Number.POSITIVE_INFINITY)));
+  }
+
+  /**
+   * Cooperative version of `liveRowIdsByChunk()` that slices pending flushes and both counting
+   * and scatter passes in `SLICE_ROWS` steps so fallback / handover never stalls > 8 ms.
+   */
+  *liveRowIdsByChunkJob(slice: Slice): SlicedJob<{
+    ids: Int32Array;
+    gids: Int32Array;
+    offsets: Int32Array;
+    count: number;
+  }> {
+    yield* this.#flushAllPendingJob(slice);
     const groups = this.#parts.groups;
     const chunks = this.store.chunkCount;
     const shift = this.store.chunkShift;
@@ -4784,8 +4878,10 @@ export class GroupedTopK {
             const c = cur >>> shift;
             offsets[c + 1] = (offsets[c + 1] ?? 0) + 1;
             cur = peerNext[cur] ?? -1;
+            if ((total & (SLICE_ROWS - 1)) === 0 && slice.due()) yield;
           }
         }
+        if ((g & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
       }
     } else {
       for (let g = 0; g < groups; g++) {
@@ -4796,12 +4892,14 @@ export class GroupedTopK {
           const c = id >>> shift;
           offsets[c + 1] = (offsets[c + 1] ?? 0) + 1;
         }
+        if ((g & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
       }
     }
     for (let c = 0; c < chunks; c++) offsets[c + 1] = (offsets[c + 1] ?? 0) + (offsets[c] ?? 0);
     const ids = new Int32Array(total);
     const gids = new Int32Array(total);
     const cursor = offsets.slice(0, chunks);
+    let placed = 0;
     if (useDensePeers) {
       for (let g = 0; g < groups; g++) {
         const list = this.#pRows[g];
@@ -4815,8 +4913,10 @@ export class GroupedTopK {
             ids[pos] = cur;
             gids[pos] = g;
             cur = peerNext[cur] ?? -1;
+            if ((++placed & (SLICE_ROWS - 1)) === 0 && slice.due()) yield;
           }
         }
+        if ((g & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
       }
     } else {
       for (let g = 0; g < groups; g++) {
@@ -4828,7 +4928,9 @@ export class GroupedTopK {
           cursor[c] = pos + 1;
           ids[pos] = id;
           gids[pos] = g;
+          if ((++placed & (SLICE_ROWS - 1)) === 0 && slice.due()) yield;
         }
+        if ((g & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
       }
     }
     return { ids, gids, offsets, count: total };
@@ -4847,6 +4949,7 @@ export class GroupedTopK {
     }
     this.#owned.release();
     this.#pRows.length = 0;
+    this.#flushQueue.length = 0;
     if (!this.#parts.skipped) this.#parts.close();
   }
 
@@ -4875,6 +4978,7 @@ export class GroupedTopK {
     }
     this.#owned.release();
     this.#pRows.length = 0;
+    this.#flushQueue.length = 0;
   }
 }
 

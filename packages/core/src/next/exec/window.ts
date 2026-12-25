@@ -47,6 +47,7 @@ import { BATCH_ROWS, scaleAt, smallCoefficient, specialAt } from "../vector/vect
 import { ColumnStore, nullConstant } from "./column-store.js";
 import {
   YIELD_INTERVAL_MS,
+  afterYield,
   isPromise,
   yieldTask,
   type Operator,
@@ -516,6 +517,7 @@ export class WindowOperator implements Operator {
   #nextGroupedRecheck = 65_536;
   /** Next `GroupedTopK.rowsIn` threshold at which to re-check switching / spilling. */
   #nextTopKCostCheck = 4_096;
+  readonly #pushSlice = new Slice(YIELD_INTERVAL_MS);
   #topKRowsIn = 0;
   #topKRejected = 0;
   #topKCompactions = 0;
@@ -773,55 +775,61 @@ export class WindowOperator implements Operator {
     const topK = this.#groupedTopK;
     if (topK === null) return;
     this.#groupedTopK = null;
-    const { ids, gids, offsets, count } = topK.liveRowIdsByChunk();
-    this.#topKRowsIn += topK.rowsIn - count;
-    this.#topKRejected += topK.rejected;
-    this.#topKCompactions += topK.compactions + (topK.rowsIn > count ? 1 : 0);
-    topK.releaseTracking();
     let grouped: GroupedRows | null = null;
-    try {
-      grouped = new GroupedRows(
-        this.spec.types,
-        this.spec.partitionBy,
-        this.spec.orderBy,
-        new Charge(this.#context.grant),
-        partitionRead(this.spec),
-      );
-    } catch {
-      // Allocation failed; grouped stays null and drains straight to `#sort` below.
-    }
-    const cols = this.spec.types.map((_, c) => c);
-    const partCol = this.spec.partitionBy[0] ?? -1;
-    const tmp = new ColumnStore(topK.store.types, this.#evaluator.pool, {
-      chunkRows: BATCH_ROWS,
-      targetBytes: PACKED_BYTES,
-      varlenBytes: 4096,
-    });
+    let tmp: ColumnStore | null = null;
     let switched = false;
     try {
+      const { ids, gids, offsets, count } = await runSliced(
+        topK.liveRowIdsByChunkJob(this.#pushSlice),
+        this.#pushSlice,
+        () => this.#evaluator.checkAborted(),
+      );
+      this.#topKRowsIn += topK.rowsIn - count;
+      this.#topKRejected += topK.rejected;
+      this.#topKCompactions += topK.compactions + (topK.rowsIn > count ? 1 : 0);
+      topK.releaseTracking();
+      try {
+        grouped = new GroupedRows(
+          this.spec.types,
+          this.spec.partitionBy,
+          this.spec.orderBy,
+          new Charge(this.#context.grant),
+          partitionRead(this.spec),
+        );
+      } catch {
+        // Allocation failed; grouped stays null and drains straight to `#sort` below.
+      }
+      const cols = this.spec.types.map((_, c) => c);
+      const partCol = this.spec.partitionBy[0] ?? -1;
+      const gather = new ColumnStore(topK.store.types, this.#evaluator.pool, {
+        chunkRows: BATCH_ROWS,
+        targetBytes: PACKED_BYTES,
+        varlenBytes: 4096,
+      });
+      tmp = gather;
       this.#evaluator.checkAborted();
       let fellBack = grouped === null;
       for (let c = topK.store.chunkCount - 1; c >= 0; c--) {
         let at = offsets[c] ?? 0;
         const end = offsets[c + 1] ?? 0;
         while (at < end) {
-          tmp.reset(this.#evaluator.pool.owes);
+          gather.reset(this.#evaluator.pool.owes);
           const take = Math.min(BATCH_ROWS, end - at);
           let done = 0;
           while (done < take) {
-            const added = tmp.appendFrom(topK.store, cols, ids, at + done, take - done);
+            const added = gather.appendFrom(topK.store, cols, ids, at + done, take - done);
             if (added === 0) {
               if (done > 0) break;
-              tmp.reset(true);
+              gather.reset(true);
               await this.#evaluator.io.need(
-                tmp.appendFromNeed(topK.store, cols, ids[at + done] ?? 0),
+                gather.appendFromNeed(topK.store, cols, ids[at + done] ?? 0),
               );
               this.#evaluator.checkAborted();
               continue;
             }
             done += added;
           }
-          const columns: Vector[] = this.spec.types.map((_, col) => tmp.chunk(col, 0));
+          const columns: Vector[] = this.spec.types.map((_, col) => gather.chunk(col, 0));
           if (topK.skippedPartition && partCol >= 0) {
             let partVec = topK.partitionColumnFor(gids, at, done, this.#evaluator.pool);
             while (partVec !== null && "needed" in partVec) {
@@ -845,6 +853,7 @@ export class WindowOperator implements Operator {
           }
           at += done;
           await yieldTask();
+          afterYield(this.#pushSlice.clock);
           this.#evaluator.checkAborted();
         }
         topK.store.truncate(c * topK.store.chunkRows);
@@ -856,7 +865,7 @@ export class WindowOperator implements Operator {
         switched = true;
       }
     } finally {
-      tmp.close();
+      tmp?.close();
       topK.close();
       if (!switched && grouped !== null) grouped.close();
     }
@@ -952,36 +961,6 @@ export class WindowOperator implements Operator {
     return runSliced(topK.compactJob(slice), slice, () => this.#evaluator.checkAborted());
   }
 
-  /** On grant refusal with dead rows present, compact cooperatively and retry `add` once before falling back. */
-  #compactThenRetryOrFallback(batch: Batch, start: bigint, transfer?: Transfer): PushResult {
-    this.#pending = this.#track(
-      Promise.resolve().then(
-        async () => {
-          try {
-            const compacted = await this.#compactTopK();
-            this.#evaluator.checkAborted();
-            if (compacted && this.#groupedTopK !== null && this.#groupedTopK.add(batch)) {
-              transfer?.release();
-              return;
-            }
-            await this.#fallbackTopK();
-            this.#evaluator.checkAborted();
-            if (this.#sort.push(this.#withOrdinals(batch, start), transfer) === "blocked")
-              return await this.#sort.ready();
-          } catch (error) {
-            transfer?.release();
-            throw error;
-          }
-        },
-        (error: unknown) => {
-          transfer?.release();
-          throw error;
-        },
-      ),
-    );
-    return "blocked";
-  }
-
   /**
    * The grant refused `GroupedTopK` (or a checkpoint was requested): release tracking arrays,
    * then drain reverse chunks of surviving candidates to `GroupTopKOperator`, truncating
@@ -991,29 +970,36 @@ export class WindowOperator implements Operator {
     const topK = this.#groupedTopK;
     if (topK === null) return;
     this.#groupedTopK = null;
-    const { ids, gids, count } = topK.liveRowIdsByChunk();
-    this.#topKRowsIn += topK.rowsIn - count;
-    this.#topKRejected += topK.rejected;
-    this.#topKCompactions += topK.compactions + (topK.rowsIn > count ? 1 : 0);
-    topK.releaseTracking();
-    const cols = this.spec.types.map((_, c) => c);
-    const partCol = this.spec.partitionBy[0] ?? -1;
-    // The sort copies what it is given and may borrow for it, so the rows are pushed from the
-    // store itself (last chunk first, truncating after each chunk so memory passes cleanly).
-    const { store } = topK;
-    const chunks: number[][] = Array.from({ length: store.chunkCount }, () => []);
-    for (let i = 0; i < count; i++) chunks[(ids[i] ?? 0) >>> store.chunkShift]?.push(i);
     try {
+      const { ids, gids, offsets, count } = await runSliced(
+        topK.liveRowIdsByChunkJob(this.#pushSlice),
+        this.#pushSlice,
+        () => this.#evaluator.checkAborted(),
+      );
+      this.#topKRowsIn += topK.rowsIn - count;
+      this.#topKRejected += topK.rejected;
+      this.#topKCompactions += topK.compactions + (topK.rowsIn > count ? 1 : 0);
+      topK.releaseTracking();
+      const cols = this.spec.types.map((_, c) => c);
+      const partCol = this.spec.partitionBy[0] ?? -1;
+      // The sort copies what it is given and may borrow for it, so the rows are pushed from the
+      // store itself (last chunk first, truncating after each chunk so memory passes cleanly).
+      const { store } = topK;
+      const mask = store.chunkMask;
       this.#evaluator.checkAborted();
-      for (let k = chunks.length - 1; k >= 0; k--) {
-        const live = chunks[k] ?? [];
-        if (live.length > 0) {
+      for (let k = store.chunkCount - 1; k >= 0; k--) {
+        const from = offsets[k] ?? 0;
+        const to = offsets[k + 1] ?? 0;
+        const chunkLen = to - from;
+        if (chunkLen > 0) {
           const columns: Vector[] = cols.map((c) => store.chunk(c, k));
           const length = Math.min(store.chunkRows, store.rows - k * store.chunkRows);
-          const rows = Uint16Array.from(live, (i) => (ids[i] ?? 0) & store.chunkMask).sort();
+          const rows = new Uint16Array(chunkLen);
+          for (let i = 0; i < chunkLen; i++) rows[i] = (ids[from + i] ?? 0) & mask;
+          rows.sort();
           if (topK.skippedPartition && partCol >= 0) {
             const groups = new Int32Array(length);
-            for (const i of live) groups[(ids[i] ?? 0) & store.chunkMask] = gids[i] ?? 0;
+            for (let i = from; i < to; i++) groups[(ids[i] ?? 0) & mask] = gids[i] ?? 0;
             let partVec = topK.partitionColumnFor(groups, 0, length, this.#evaluator.pool);
             while (partVec !== null && "needed" in partVec) {
               await this.#evaluator.io.need(partVec.needed);
@@ -1022,10 +1008,11 @@ export class WindowOperator implements Operator {
             }
             if (partVec !== null) columns[partCol] = partVec;
           }
-          const selection = { rows, count: rows.length };
+          const selection = { rows, count: chunkLen };
           if (this.#sort.push({ length, columns, selection }) === "blocked")
             await this.#sort.ready();
           await yieldTask();
+          afterYield(this.#pushSlice.clock);
           this.#evaluator.checkAborted();
         }
         store.truncate(k * store.chunkRows);
@@ -1098,17 +1085,146 @@ export class WindowOperator implements Operator {
     this.#started = true;
   }
 
-  #pushAfterFallback(
-    fallback: () => Promise<void>,
-    batch: Batch,
-    start: bigint,
-    transfer?: Transfer,
-  ): PushResult {
-    this.#pending = this.#track(
-      Promise.resolve()
-        .then(fallback)
+  /** Runs post-`add` maintenance (compaction, cost check, cooperative yield) after flushes complete. */
+  #postTopKAdd(topK: GroupedTopK): MaybePromise<void> {
+    if (this.#groupedTopK !== topK) return;
+    const cap = this.spec.roomBytes ?? this.#grant.held;
+    const grantCap = this.#grant.spillable ? Math.max(cap, this.#grant.held) : this.#grant.held;
+    const otherAllocated = Math.max(0, this.#grant.allocated - topK.chargedBytes);
+    const room = Math.max(0, Math.min(cap, grantCap) - otherAllocated);
+    if (topK.needsCompaction(room)) {
+      const compacting = this.#compactTopK();
+      if (isPromise(compacting)) return compacting.then(() => undefined);
+    }
+    if (!this.#lockedToTopK && topK.rowsIn >= this.#nextTopKCostCheck) {
+      const step =
+        topK.rowsIn < 8_192
+          ? 8_192 - topK.rowsIn
+          : topK.rowsIn >= 32_768 && topK.rejected * 4 >= topK.rowsIn
+            ? 65_536
+            : 8_192;
+      this.#nextTopKCostCheck = topK.rowsIn + step;
+      if (
+        topK.shouldSwitchToGroupedRows(room, this.spec.estimatedRows) &&
+        groupedSortable(this.spec.types, this.spec.partitionBy, this.spec.orderBy)
+      ) {
+        return this.#switchTopKToGrouped();
+      }
+      if (topK.shouldFallbackToSpillSort(room, this.spec.estimatedRows)) {
+        return this.#fallbackTopK();
+      }
+    }
+    return;
+  }
+
+  #pushTopKNow(batch: Batch, start: bigint, transfer?: Transfer): MaybePromise<void> {
+    const topK = this.#groupedTopK;
+    if (topK === null) {
+      if (this.#sort.push(this.#withOrdinals(batch, start), transfer) === "blocked")
+        return this.#sort.ready();
+      return;
+    }
+    if (topK.add(batch)) {
+      transfer?.release();
+      if (topK.hasPendingFlushes) {
+        const flushed = runSliced(topK.flushPendingJob(this.#pushSlice), this.#pushSlice, () =>
+          this.#evaluator.checkAborted(),
+        );
+        if (isPromise(flushed)) return flushed.then(() => this.#postTopKAdd(topK));
+      }
+      return this.#postTopKAdd(topK);
+    }
+    if (topK.canCompact) {
+      return Promise.resolve().then(
+        async () => {
+          try {
+            const compacted = await this.#compactTopK();
+            this.#evaluator.checkAborted();
+            if (compacted && this.#groupedTopK !== null && this.#groupedTopK.add(batch)) {
+              transfer?.release();
+              const tk = this.#groupedTopK;
+              if (tk.hasPendingFlushes) {
+                const flushed = runSliced(
+                  tk.flushPendingJob(this.#pushSlice),
+                  this.#pushSlice,
+                  () => this.#evaluator.checkAborted(),
+                );
+                if (isPromise(flushed)) await flushed;
+              }
+              return;
+            }
+            await this.#fallbackTopK();
+            this.#evaluator.checkAborted();
+            if (this.#sort.push(this.#withOrdinals(batch, start), transfer) === "blocked")
+              return await this.#sort.ready();
+          } catch (error) {
+            transfer?.release();
+            throw error;
+          }
+        },
+        (error: unknown) => {
+          transfer?.release();
+          throw error;
+        },
+      );
+    }
+    return Promise.resolve()
+      .then(() => this.#fallbackTopK())
+      .then(
+        () => {
+          try {
+            this.#evaluator.checkAborted();
+          } catch (error) {
+            transfer?.release();
+            throw error;
+          }
+          if (this.#sort.push(this.#withOrdinals(batch, start), transfer) === "blocked")
+            return this.#sort.ready();
+        },
+        (error: unknown) => {
+          transfer?.release();
+          throw error;
+        },
+      );
+  }
+
+  #pushGroupedNow(batch: Batch, start: bigint, transfer?: Transfer): MaybePromise<void> {
+    const grouped = this.#grouped;
+    if (grouped === null) {
+      if (this.#sort.push(this.#withOrdinals(batch, start), transfer) === "blocked")
+        return this.#sort.ready();
+      return;
+    }
+    if (grouped.add(batch)) {
+      transfer?.release();
+      if (grouped.rows >= this.#nextGroupedRecheck) {
+        this.#nextGroupedRecheck = grouped.rows + 32_768;
+        if (this.#canReturnToTopK(grouped, false)) {
+          return this.#switchGroupedToTopK().then(() => undefined);
+        }
+      }
+      return;
+    }
+    if (this.#canReturnToTopK(grouped, true)) {
+      return Promise.resolve()
+        .then(() => this.#switchGroupedToTopK())
         .then(
-          () => {
+          async (returned) => {
+            try {
+              this.#evaluator.checkAborted();
+            } catch (error) {
+              transfer?.release();
+              throw error;
+            }
+            if (returned && this.#groupedTopK !== null) {
+              if (this.#groupedTopK.add(batch)) {
+                transfer?.release();
+                return;
+              }
+              await this.#fallbackTopK();
+            } else if (this.#grouped !== null) {
+              await this.#fallback();
+            }
             try {
               this.#evaluator.checkAborted();
             } catch (error) {
@@ -1122,9 +1238,26 @@ export class WindowOperator implements Operator {
             transfer?.release();
             throw error;
           },
-        ),
-    );
-    return "blocked";
+        );
+    }
+    return Promise.resolve()
+      .then(() => this.#fallback())
+      .then(
+        () => {
+          try {
+            this.#evaluator.checkAborted();
+          } catch (error) {
+            transfer?.release();
+            throw error;
+          }
+          if (this.#sort.push(this.#withOrdinals(batch, start), transfer) === "blocked")
+            return this.#sort.ready();
+        },
+        (error: unknown) => {
+          transfer?.release();
+          throw error;
+        },
+      );
   }
 
   push(batch: Batch, transfer?: Transfer): PushResult {
@@ -1138,102 +1271,22 @@ export class WindowOperator implements Operator {
       const topK = this.#groupedTopK;
       if (topK !== null) {
         this.#evaluator.checkAborted();
-        if (topK.add(batch)) {
-          transfer?.release();
-          const cap = this.spec.roomBytes ?? this.#grant.held;
-          const grantCap = this.#grant.spillable
-            ? Math.max(cap, this.#grant.held)
-            : this.#grant.held;
-          const otherAllocated = Math.max(0, this.#grant.allocated - topK.chargedBytes);
-          const room = Math.max(0, Math.min(cap, grantCap) - otherAllocated);
-          if (topK.needsCompaction(room)) {
-            const compacting = this.#compactTopK();
-            if (isPromise(compacting)) {
-              this.#pending = this.#track(compacting.then(() => undefined));
-              return "blocked";
-            }
-          }
-          if (!this.#lockedToTopK && topK.rowsIn >= this.#nextTopKCostCheck) {
-            const step =
-              topK.rowsIn < 8_192
-                ? 8_192 - topK.rowsIn
-                : topK.rowsIn >= 32_768 && topK.rejected * 4 >= topK.rowsIn
-                  ? 65_536
-                  : 8_192;
-            this.#nextTopKCostCheck = topK.rowsIn + step;
-            if (
-              topK.shouldSwitchToGroupedRows(room, this.spec.estimatedRows) &&
-              groupedSortable(this.spec.types, this.spec.partitionBy, this.spec.orderBy)
-            ) {
-              this.#pending = this.#track(this.#switchTopKToGrouped());
-              return "blocked";
-            }
-            if (topK.shouldFallbackToSpillSort(room, this.spec.estimatedRows)) {
-              this.#pending = this.#track(this.#fallbackTopK());
-              return "blocked";
-            }
-          }
-          return "ready";
+        const direct = this.#pushTopKNow(batch, start, transfer);
+        if (isPromise(direct)) {
+          this.#pending = this.#track(direct);
+          return "blocked";
         }
-        if (topK.canCompact) {
-          return this.#compactThenRetryOrFallback(batch, start, transfer);
-        }
-        return this.#pushAfterFallback(() => this.#fallbackTopK(), batch, start, transfer);
+        return "ready";
       }
       const grouped = this.#grouped;
       if (grouped !== null) {
         this.#evaluator.checkAborted();
-        if (grouped.add(batch)) {
-          transfer?.release();
-          if (grouped.rows >= this.#nextGroupedRecheck) {
-            this.#nextGroupedRecheck = grouped.rows + 32_768;
-            if (this.#canReturnToTopK(grouped, false)) {
-              this.#pending = this.#track(this.#switchGroupedToTopK().then(() => undefined));
-              return "blocked";
-            }
-          }
-          return "ready";
-        }
-        if (this.#canReturnToTopK(grouped, true)) {
-          this.#pending = this.#track(
-            Promise.resolve()
-              .then(() => this.#switchGroupedToTopK())
-              .then(
-                async (returned) => {
-                  try {
-                    this.#evaluator.checkAborted();
-                  } catch (error) {
-                    transfer?.release();
-                    throw error;
-                  }
-                  if (returned && this.#groupedTopK !== null) {
-                    if (this.#groupedTopK.add(batch)) {
-                      transfer?.release();
-                      return;
-                    }
-                    await this.#fallbackTopK();
-                  } else if (this.#grouped !== null) {
-                    await this.#fallback();
-                  }
-                  try {
-                    this.#evaluator.checkAborted();
-                  } catch (error) {
-                    transfer?.release();
-                    throw error;
-                  }
-                  if (this.#sort.push(this.#withOrdinals(batch, start), transfer) === "blocked")
-                    return this.#sort.ready();
-                },
-                (error: unknown) => {
-                  transfer?.release();
-                  throw error;
-                },
-              ),
-          );
+        const direct = this.#pushGroupedNow(batch, start, transfer);
+        if (isPromise(direct)) {
+          this.#pending = this.#track(direct);
           return "blocked";
         }
-        // The fence is published before the fallback starts: an abort it causes waits for it.
-        return this.#pushAfterFallback(() => this.#fallback(), batch, start, transfer);
+        return "ready";
       }
       // A blocked sort still borrows the batch (and its ordinals) until it is ready.
       this.#pushing = true;
