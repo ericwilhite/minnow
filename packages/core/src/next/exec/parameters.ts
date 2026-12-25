@@ -31,6 +31,7 @@ import { flatOf, OutputArena } from "./kernels/vectors.js";
 import { ensureRowExpressionHost } from "./row-expr-host.js";
 import {
   encodeArrayValue,
+  encodeArrayValuePieces,
   MAX_ARRAY_DIMENSIONS,
   numericFits,
   type ArrayElement,
@@ -131,6 +132,8 @@ interface ParameterSize {
 }
 /** Proven-cheap slots bound between deadline checks while binding (`cheapSlot`). */
 const SLOTS_PER_CHECK = 64;
+/** Array elements only looked at (sized, checked) between deadline checks. A power of two. */
+const ELEMENTS_PER_CHECK = 4096;
 
 /**
  * Whether binding `value` alone costs a small constant: NULL, a boolean, an integer slot given
@@ -206,10 +209,6 @@ function scalarSize(
   if (type.kind === "decimal") return sized(numericBytes(type, value, scratch));
   if (type.kind === "bytes" && value instanceof Uint8Array)
     return sized(SLOT_BYTES + value.byteLength);
-  if (type.kind === "array" && Array.isArray(value)) {
-    const est = estimateArraySizeSync(type.element, value, scratch);
-    return sized(SLOT_BYTES + 64 + est);
-  }
   return sized(SLOT_BYTES + (typeof value === "string" ? 8 * value.length : 0));
 }
 
@@ -234,34 +233,6 @@ function arrayElementBytes(
   )
     return 24;
   return 16;
-}
-
-function estimateArraySizeSync(
-  element: PhysicalType,
-  root: readonly ParameterValue[],
-  scratch?: ByteCharge,
-): number {
-  const stack: Array<{ readonly arr: readonly ParameterValue[]; readonly depth: number }> = [
-    { arr: root, depth: 0 },
-  ];
-  let total = 32;
-  while (stack.length > 0) {
-    const frame = stack.pop();
-    if (frame === undefined) break;
-    if (frame.depth >= MAX_ARRAY_DIMENSIONS)
-      throw new ExecutionError(
-        `number of array dimensions exceeds the maximum allowed (${String(MAX_ARRAY_DIMENSIONS)})`,
-        "MINNOW_ARRAY_DIMENSIONS",
-        "54000",
-      );
-    total += 32;
-    for (const item of frame.arr) {
-      if (Array.isArray(item))
-        stack.push({ arr: item as readonly ParameterValue[], depth: frame.depth + 1 });
-      else total += arrayElementBytes(element, item, scratch);
-    }
-  }
-  return total;
 }
 
 function* arraySize(
@@ -289,7 +260,7 @@ function* arraySize(
       if (Array.isArray(item))
         stack.push({ arr: item as readonly ParameterValue[], depth: frame.depth + 1 });
       else total += arrayElementBytes(element, item, scratch);
-      if ((++seen & 4095) === 0 && slice.due()) yield;
+      if ((++seen & (ELEMENTS_PER_CHECK - 1)) === 0 && slice.due()) yield;
     }
   }
   return sized(SLOT_BYTES + 64 + total);
@@ -423,7 +394,8 @@ export function prepareParameters(
           `$${String(slot + 1)}: undefined is not a parameter value`,
           slot,
         );
-      checkEncoding(value, slot);
+      if (Array.isArray(value)) yield* checkArrayEncoding(value, slot, slice);
+      else checkEncoding(value, slot);
       const length =
         typeof value === "string"
           ? value.length
@@ -432,9 +404,10 @@ export function prepareParameters(
             : 0;
       if (bytes + length > capacity)
         throw new MemoryAdmissionError("parameters", bytes + length, capacity);
-      const size = isText(type, value)
-        ? yield* sizeOf(type, value, slice, scratch)
-        : scalarSize(type, value, scratch);
+      const size =
+        isText(type, value) || Array.isArray(value)
+          ? yield* sizeOf(type, value, slice, scratch)
+          : scalarSize(type, value, scratch);
       sizes.push(size.bytes);
       utf8Sizes.push(size.utf8Bytes);
       largestSlot = Math.max(largestSlot, size.bytes);
@@ -531,6 +504,8 @@ export function prepareParameters(
               slots.push(
                 vector(type, { layout: "varlen", bytes, offsets: Int32Array.of(0, bytes.length) }),
               );
+            } else if (type.kind === "array" && Array.isArray(value)) {
+              slots.push(yield* arrayParameter(type, value, slot, pool, slice));
             } else slots.push(materialize(type, value, slot, pool));
             signal?.throwIfAborted();
             // Only proven-cheap slots share a deadline check; after any other conversion (such as
@@ -570,7 +545,8 @@ export function bindParameter(
   slot: number,
   charge: ByteCharge,
 ): FlatVector {
-  checkEncoding(value, slot);
+  if (Array.isArray(value)) runToEnd(checkArrayEncoding(value, slot, new Slice(Infinity)));
+  else checkEncoding(value, slot);
   const size = runToEnd(sizeOf(type, value, new Slice(Infinity), charge));
   return materialize(type, value, slot, prepaid(charge, size.bytes + size.scratch));
 }
@@ -629,31 +605,23 @@ export function clockParameter(type: PhysicalType, micros: bigint): FlatVector {
  * parameter text is 22021, whatever the parameter's type.
  */
 function checkEncoding(value: ParameterValue, slot: number): void {
-  if (typeof value === "string") {
-    if (value.includes("\0"))
-      throw new ParameterBindError(
-        'invalid byte sequence for encoding "UTF8": 0x00',
-        slot,
-        "22021",
-      );
-    return;
-  }
-  if (!Array.isArray(value)) return;
-  const stack: Array<readonly ParameterValue[]> = [value as readonly ParameterValue[]];
+  if (typeof value === "string" && value.includes("\0"))
+    throw new ParameterBindError('invalid byte sequence for encoding "UTF8": 0x00', slot, "22021");
+}
+function* checkArrayEncoding(
+  value: readonly ParameterValue[],
+  slot: number,
+  slice: Slice,
+): SlicedJob<void> {
+  const stack: Array<readonly ParameterValue[]> = [value];
+  let since = 0;
   while (stack.length > 0) {
     const arr = stack.pop();
     if (arr === undefined) break;
     for (const item of arr) {
-      if (typeof item === "string") {
-        if (item.includes("\0"))
-          throw new ParameterBindError(
-            'invalid byte sequence for encoding "UTF8": 0x00',
-            slot,
-            "22021",
-          );
-      } else if (Array.isArray(item)) {
-        stack.push(item as readonly ParameterValue[]);
-      }
+      if (Array.isArray(item)) stack.push(item as readonly ParameterValue[]);
+      else checkEncoding(item, slot);
+      if ((++since & (ELEMENTS_PER_CHECK - 1)) === 0 && slice.due()) yield;
     }
   }
 }
@@ -928,12 +896,30 @@ export function floatParameter(
 
 const ARRAY_UTF8_ENCODER = new TextEncoder();
 
-function materializeArrayParameter(
+/** An array slot's value, converted and encoded in slices. */
+function* arrayParameter(
+  type: Extract<PhysicalType, { kind: "array" }>,
+  arr: readonly ParameterValue[],
+  slot: number,
+  charge: ByteCharge,
+  slice: Slice,
+): SlicedJob<FlatVector> {
+  checkParameterType(type);
+  try {
+    const bytes = yield* encodeArrayParameter(type.element, arr, slot, charge, slice);
+    return vector(type, { layout: "varlen", bytes, offsets: Int32Array.of(0, bytes.length) });
+  } catch (error) {
+    throw bindError(type, slot, error);
+  }
+}
+
+function* encodeArrayParameter(
   element: PhysicalType,
   arr: readonly ParameterValue[],
   slot: number,
   charge: ByteCharge,
-): Uint8Array {
+  slice: Slice,
+): SlicedJob<Uint8Array> {
   if (arr.length === 0) {
     return encodeArrayValue(element, { dimensions: [], lowerBounds: [], elements: [] });
   }
@@ -976,6 +962,7 @@ function materializeArrayParameter(
         );
       if (Array.isArray(item))
         dimStack.push({ node: item as readonly ParameterValue[], depth: depth + 1 });
+      if ((i & (ELEMENTS_PER_CHECK - 1)) === 0 && slice.due()) yield;
     }
   }
   const elements: Array<ArrayElement | null> = [];
@@ -1007,6 +994,7 @@ function materializeArrayParameter(
   };
   // Iterative left-to-right flattening (reverse-pushed frames preserve row-major order).
   const flatStack: Array<readonly ParameterValue[]> = [arr];
+  let since = 0;
   while (flatStack.length > 0) {
     const node = flatStack.pop();
     if (node === undefined) break;
@@ -1015,14 +1003,28 @@ function materializeArrayParameter(
         flatStack.push(node[i] as readonly ParameterValue[]);
       }
     } else {
-      for (const item of node) elements.push(convertOne(item));
+      for (const item of node) {
+        elements.push(convertOne(item));
+        // As for slots: only proven-cheap elements share a deadline check.
+        if (cheapSlot(element, item)) since++;
+        else since = SLOTS_PER_CHECK;
+        if (since >= SLOTS_PER_CHECK) {
+          since = 0;
+          if (slice.due()) yield;
+        }
+      }
     }
   }
-  return encodeArrayValue(element, {
-    dimensions,
-    lowerBounds: dimensions.map(() => 1),
-    elements,
-  });
+  const pieces = encodeArrayValuePieces(
+    element,
+    { dimensions, lowerBounds: dimensions.map(() => 1), elements },
+    element.kind === "decimal" ? 1 : SLOTS_PER_CHECK,
+  );
+  for (;;) {
+    const piece = pieces.next();
+    if (piece.done === true) return piece.value;
+    if (slice.due()) yield;
+  }
 }
 
 function materialize(
@@ -1117,44 +1119,48 @@ function materialize(
       }
       case "array": {
         if (!Array.isArray(value)) return invalid();
-        const bytes = materializeArrayParameter(type.element, value, slot, charge);
-        return vector(type, { layout: "varlen", bytes, offsets: Int32Array.of(0, bytes.length) });
+        return runToEnd(arrayParameter(type, value, slot, charge, new Slice(Infinity)));
       }
       default:
         return invalid();
     }
   } catch (error) {
-    if (error instanceof ParameterBindError) throw error;
-    if (
-      error instanceof ExecutionError &&
-      (error.sqlState === "54000" ||
-        error.sqlState === "2202E" ||
-        error.sqlState === "22001" ||
-        error.sqlState === "22P02" ||
-        error.sqlState === "22P05" ||
-        error.sqlState === "22007" ||
-        error.sqlState === "22008" ||
-        error.sqlState === "22015")
-    )
-      throw error;
-    if (error instanceof DatetimeSyntaxError)
-      throw new ParameterBindError(error.message, slot, "22007");
-    // A refusal that has PostgreSQL's code keeps it (a typmod cast's 22003 "numeric field
-    // overflow"); the rest are values outside the accepted forms (22023).
-    const state =
-      type.kind === "enum" || error instanceof NumericInputError
-        ? "22P02"
-        : error instanceof NumericRangeError ||
-            (error instanceof ExecutionError && error.sqlState === "22003")
-          ? "22003"
-          : "22023";
-    const message = error instanceof Error ? error.message : String(error);
-    throw new ParameterBindError(
-      state === "22023" || type.kind === "enum" ? `$${String(slot + 1)}: ${message}` : message,
-      slot,
-      state,
-    );
+    throw bindError(type, slot, error);
   }
+}
+
+/** What the client is told when a slot's value is refused. */
+function bindError(type: PhysicalType, slot: number, error: unknown): unknown {
+  if (error instanceof ParameterBindError) return error;
+  if (
+    error instanceof ExecutionError &&
+    (error.sqlState === "54000" ||
+      error.sqlState === "2202E" ||
+      error.sqlState === "22001" ||
+      error.sqlState === "22P02" ||
+      error.sqlState === "22P05" ||
+      error.sqlState === "22007" ||
+      error.sqlState === "22008" ||
+      error.sqlState === "22015")
+  )
+    return error;
+  if (error instanceof DatetimeSyntaxError)
+    return new ParameterBindError(error.message, slot, "22007");
+  // A refusal that has PostgreSQL's code keeps it (a typmod cast's 22003 "numeric field
+  // overflow"); the rest are values outside the accepted forms (22023).
+  const state =
+    type.kind === "enum" || error instanceof NumericInputError
+      ? "22P02"
+      : error instanceof NumericRangeError ||
+          (error instanceof ExecutionError && error.sqlState === "22003")
+        ? "22003"
+        : "22023";
+  const message = error instanceof Error ? error.message : String(error);
+  return new ParameterBindError(
+    state === "22023" || type.kind === "enum" ? `$${String(slot + 1)}: ${message}` : message,
+    slot,
+    state,
+  );
 }
 
 /**
