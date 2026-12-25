@@ -2263,7 +2263,15 @@ class ComposedSession implements EngineSession {
         );
       },
     };
-    const triggers = TriggerBatches.start(options);
+    // Row by row takes milliseconds for each row, so what the writer keeps idle goes first: its
+    // committed rows not flushed yet, and memory set aside for its next steps.
+    const { writePath } = this.#engine;
+    let triggers = TriggerBatches.start(options);
+    if (triggers === null && writePath.hasReclaimableIdleState?.() === true) {
+      await writePath.reclaimIdleForRetry?.(context.signal, tx).catch(() => false);
+      context.signal.throwIfAborted();
+      triggers = TriggerBatches.start(options);
+    }
     if (triggers === null) return null;
     const rowRules = new StatementRules(
       tx.catalog,

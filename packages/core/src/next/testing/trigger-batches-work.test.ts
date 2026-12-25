@@ -187,7 +187,9 @@ it("a batch given up part way is undone, and its rows then fire one at a time", 
 
 it("fires row by row, without a batch tried for nothing, where memory is short", async () => {
   await trigger("INSERT", CASES[0][2]);
-  const { governor } = owner.core.harness;
+  const { governor, path } = owner.core.harness;
+  // The writer would give back what it keeps idle first (trigger-memory-wait.test.ts).
+  vi.spyOn(path, "hasReclaimableIdleState").mockReturnValue(false);
   const holder = await governor.admit({
     label: "competitor",
     minimumBytes: governor.capBytes - governor.reserveBytes - governor.usedBytes - 6 * MiB,

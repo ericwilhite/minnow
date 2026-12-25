@@ -10,9 +10,10 @@
  * and the executing query did not: the governor took it for other work that runs, and the
  * statement's own read waited for it for good, with every later writer behind it.
  */
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { MinnowDatabase } from "../owner/database.js";
+import { TriggerBatches } from "../owner/trigger-batches.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
@@ -119,3 +120,50 @@ for (const rows of [8_000, 11_000, 14_000, 32_000])
     }
     expect(governor.usedBytes).toBe(0);
   }, 60_000);
+
+/**
+ * Law: next/README.md, "Row triggers in batches": what a statement costs is its own, not one plan and
+ * one statement for each row. Only memory that cannot be had is a reason to go row by row, and what
+ * the writer keeps idle can be had (`reclaimIdleForRetry`).
+ *
+ * The rows written before were still in the memtables and the cursor kept most of the rest, so the
+ * batches found no memory and 9,000 parents took 31 s one at a time instead of 0.2 s.
+ */
+it("ON DELETE SET DEFAULT beside an open cursor runs in batches once idle memory is given back", async () => {
+  const db = await MinnowDatabase.open({
+    backend: new MemoryBackend(),
+    memoryLimitBytes: 22 * MiB,
+  });
+  try {
+    for (const sql of [
+      "CREATE TABLE p (id INT PRIMARY KEY)",
+      "CREATE TABLE c (id INT PRIMARY KEY, a INT DEFAULT NULL REFERENCES p(id) ON DELETE SET DEFAULT)",
+      "CREATE INDEX c_a ON c(a)",
+      "CREATE TABLE t (id INT PRIMARY KEY, a INT, c TEXT)",
+      "CREATE INDEX t_a ON t(a)",
+      "INSERT INTO p SELECT i FROM generate_series(1, 2000) s(i)",
+      "INSERT INTO c SELECT i, i FROM generate_series(1, 2000) s(i)",
+      ...[0, 1, 2, 3].map(
+        (part) =>
+          `INSERT INTO t SELECT i, i, md5(i::text) FROM generate_series(${String(part * 3000 + 1)}, ${String(part * 3000 + 3000)}) s(i)`,
+      ),
+    ])
+      await db.execute(sql);
+    const cursor = db.queryCursor("SELECT id, c FROM t ORDER BY id")[Symbol.asyncIterator]();
+    await cursor.next();
+    const start = vi.spyOn(TriggerBatches, "start");
+    const { affectedRows } = await db.execute("DELETE FROM p WHERE id <= 500");
+    const starts = start.mock.results.map((result) => result.value !== null);
+    start.mockRestore();
+    await cursor.return?.();
+    expect(affectedRows).toBe(500);
+    // The first try must find no memory, or this no longer tests what it is for.
+    expect(starts).toEqual([false, true]);
+    expect(
+      (await db.query("SELECT count(*)::int, count(a)::int, min(a) FROM c")).tuples()[0],
+    ).toEqual([2000, 1500, 501]);
+  } finally {
+    vi.restoreAllMocks();
+    await db.close();
+  }
+}, 30_000);
