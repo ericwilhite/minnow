@@ -1076,10 +1076,10 @@ function firstUnionSelect(block: CompiledQuery | undefined): CompiledQuery["sele
 }
 
 /** `*` and `alias.*` select items expanded over the FROM clause's columns. */
-function expandWildcards(
+export function expandWildcards(
   select: CompiledQuery["select"],
   from: FromClause,
-  block: CompiledQuery,
+  block: Pick<CompiledQuery, "base" | "joins">,
 ): CompiledQuery["select"] {
   if (!select.some((item) => item.expression.kind === "wildcard")) return select;
   const sources = [block.base, ...block.joins];

@@ -2213,6 +2213,8 @@ export type CompiledStatement =
        */
       from?: MutationSources;
       returning?: string[] | "*";
+      /** `RETURNING *`, which is the columns of `from` too; `target.*` is not. */
+      returningSources?: true;
       /** RETURNING items that are not plain columns, evaluated over the affected rows. */
       returningItems?: ReturningItem[];
       parameterCount?: number;
@@ -2229,6 +2231,8 @@ export type CompiledStatement =
       /** TRUNCATE … RESTART IDENTITY, marked only under `compileWithDeclaredTypes`. */
       restartIdentity?: true;
       returning?: string[] | "*";
+      /** `RETURNING *`, which is the columns of `from` too; `target.*` is not. */
+      returningSources?: true;
       /** RETURNING items that are not plain columns, evaluated over the affected rows. */
       returningItems?: ReturningItem[];
       parameterCount?: number;
@@ -13299,12 +13303,15 @@ class Parser {
   #returningClause(
     table: string,
     alias?: string,
-  ): { returning?: string[] | "*"; returningItems?: ReturningItem[] } {
+    from?: MutationSources,
+  ): { returning?: string[] | "*"; returningSources?: true; returningItems?: ReturningItem[] } {
     if (!this.#isKeyword("RETURNING")) return {};
     this.#keyword("RETURNING");
     if (this.#symbolAhead("*")) {
       this.#index += 1;
-      return { returning: "*" };
+      return recordDeclaredTypes && from !== undefined
+        ? { returning: "*", returningSources: true }
+        : { returning: "*" };
     }
     const items: ReturningItem[] = [];
     let plain = true;
@@ -13336,11 +13343,11 @@ class Parser {
         else if (parts.length === 2 && (parts[0] === this.#entryName(table) || parts[0] === alias))
           column = parts[1];
         else {
-          // PostgreSQL's RETURNING may also read UPDATE … FROM and DELETE … USING sources;
-          // Minnow returns the target's rows only, so say which qualifier was refused.
+          // PostgreSQL's RETURNING may also qualify a column of an UPDATE … FROM or DELETE … USING
+          // source; here `*` and a name alone reach it, so say which qualifier was refused.
           throw new TypeError(
             `RETURNING qualifier must name the target table: ${alias ?? table} ` +
-              `(RETURNING reads only the target's rows, not ${parts.slice(0, -1).join(".")})`,
+              `(a column of ${parts.slice(0, -1).join(".")} is returned by its name alone, or by *)`,
           );
         }
       }
@@ -13594,7 +13601,7 @@ class Parser {
       assignments,
       predicates,
       ...(from === undefined ? {} : { from }),
-      ...this.#returningClause(table, alias),
+      ...this.#returningClause(table, alias, from),
     };
   }
 
@@ -13647,7 +13654,7 @@ class Parser {
       ...(alias === undefined ? {} : { alias }),
       predicates,
       ...(from === undefined ? {} : { from }),
-      ...this.#returningClause(table, alias),
+      ...this.#returningClause(table, alias, from),
     };
   }
 

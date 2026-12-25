@@ -72,9 +72,11 @@ const inMinnow = (sql: string, parameters: readonly number[]) =>
     const result = await core.execute(sql, parameters);
     const rows = "batches" in result ? result : result.returning;
     if (!rows) return outcome([], []);
+    // By position: two columns may have one name.
+    const columns = rows.columns.map((column, at) => ({ ...column, name: `c${String(at)}` }));
     return outcome(
       rows.columns.map(({ name }) => columnName(name)),
-      oracleRows(rows).map((row) => Object.values(row)),
+      oracleRows({ ...rows, columns }).map((row) => Object.values(row)),
     );
   });
 

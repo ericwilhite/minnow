@@ -440,6 +440,8 @@ for the semver and stored-format compatibility policy.
     `(SELECT count(*) FROM generate_series(1, 3) id)` in a query on a table with an `id`.
   - An inner join followed by a `FULL JOIN`, when a condition of the inner join reads neither of its
     tables, such as `FROM a JOIN b ON false FULL JOIN c ON c.k = a.k`.
+  - `DELETE ... USING` and `UPDATE ... FROM` with a column list, such as `USING q AS z (a, b)`: the
+    list was ignored, so `z.a` could read another column and the wrong rows were written.
   - An alias that is a table's name in other letters, beside that name: in
     `FROM q JOIN "P" AS p ON ... JOIN "P" ON ...`, `"P"` read the first of the two, and in
     `DELETE FROM p AS "P" USING q AS p`, `p` read the target. This applied to every statement.
@@ -452,6 +454,11 @@ for the semver and stored-format compatibility policy.
 - **`FULL JOIN` in a subquery that reads the outer row (`@minnowdb/core`).** When a side of the
   `FULL JOIN` is a subquery that reads a column of the outer query, the statement could return or
   delete wrong rows. It now fails with `0A000`, as most other correlated `FULL JOIN`s already did.
+- **`RETURNING *` with other tables (`@minnowdb/core`).** In `UPDATE ... FROM` and `DELETE ... USING`,
+  `RETURNING *` now returns the columns of the target and then those of the other tables, as in
+  PostgreSQL. Before, it returned only the target's. Use `RETURNING target.*` for the old result. A
+  column of another table can also be returned by its name, when no other table in the statement has
+  that name. `UPDATE ... FROM` and `DELETE ... USING` also accept a view.
 - **More names and subqueries are accepted (`@minnowdb/core`).** `LATERAL` works inside a subquery and
   in a trigger body. `LIMIT $1` works after a `VALUES` list and in a `LATERAL` subquery with a column
   alias (`LATERAL (…) AS x(total)`), unless that subquery groups its rows. A quoted alias can be a

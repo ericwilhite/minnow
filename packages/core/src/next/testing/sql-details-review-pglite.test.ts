@@ -1,7 +1,6 @@
 /**
  * Statements that a review of eric/sql-details found wrong, against PostgreSQL: its rows, and the
- * tables after a write, are the authority. Each is `it.fails` until it is fixed; the fix then takes
- * the statement out of the group, or moves the group to name-pins.ts.
+ * tables after a write, are the authority. What is still `it.fails` is a known limit, said beside it.
  */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -113,9 +112,7 @@ describe("older wrong rows beside the changed code", () => {
     "UPDATE p SET a = (SELECT count(*) FROM generate_series(1, 3) g(k)) RETURNING id, a",
     // An inner join on a constant false below a FULL JOIN.
     "SELECT count(*) FROM p x JOIN q ON false FULL JOIN e ON e.k = x.k",
-  ])("%s", compare, 60_000);
-  it.fails.each([
-    // The column names of a source of a DELETE are not used: z.id reads q.id, not q.k.
+    // The column names of a source of a DELETE were not used: z.id read q.id, not q.k.
     "DELETE FROM p USING q z (a, id) WHERE p.k < z.id RETURNING p.id",
   ])("%s", compare, 60_000);
 });
