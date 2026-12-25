@@ -78,6 +78,15 @@ const BODIES: readonly Body[] = [
     name: "distinct rows",
     sql: (t) => `SELECT DISTINCT k,m v,s w FROM ${t} WHERE id%3=0`,
   },
+  // The columns after a repeated key are kept in other places than the grouping computes them in.
+  {
+    name: "repeated keys",
+    sql: (t) => `SELECT k,sum(m)+max(j) v,min(s) w FROM (SELECT *,k j FROM ${t}) x GROUP BY k,j`,
+  },
+  {
+    name: "repeated distinct keys",
+    sql: (t) => `SELECT DISTINCT k,k v,s w FROM ${t} WHERE id%3=0`,
+  },
   {
     name: "windows",
     sql: (t) =>
@@ -236,7 +245,8 @@ it.each(seedsFor("next-shared-rows", [0x5a01, 0x5a02]))(
             const alone =
               rows.name === "growing values" ||
               (how.spool && rows.joins === true) ||
-              (rows.name === "distinct rows" && statement.name === "compared with its own average");
+              (rows.name.includes("distinct") &&
+                statement.name === "compared with its own average");
             if (statement.once && !alone)
               expect(reads, `${sql}\nreads of shared rows`).toBeGreaterThan(1);
             if (reads > 1) reach.reach(`${rows.name} kept`);

@@ -170,6 +170,8 @@ export function packAggregateInputs(root: Rel): Rel {
     };
     const keys: number[] = [],
       restore: number[] = [],
+      /** The logical position of each physical output column. */
+      kept: number[] = [],
       output = [];
     for (const [position, key] of r.groupBy.entries()) {
       const mapped = present(index[key]);
@@ -177,11 +179,15 @@ export function packAggregateInputs(root: Rel): Rel {
       if (at < 0) {
         at = keys.length;
         keys.push(mapped);
+        kept.push(position);
         output.push(present(r.output[position]));
       }
       restore.push(at);
     }
-    for (const column of r.output.slice(r.groupBy.length)) output.push(column);
+    for (const [k, column] of r.output.slice(r.groupBy.length).entries()) {
+      kept.push(r.groupBy.length + k);
+      output.push(column);
+    }
     const physical: Aggregate = {
       ...r,
       input,
@@ -193,6 +199,12 @@ export function packAggregateInputs(root: Rel): Rel {
         filter: a.filter && remap(a.filter, index),
         orderBy: a.orderBy.map((k) => ({ ...k, expr: remap(k.expr, index) })),
       })),
+      // Rows that several operators share have every logical column.
+      ...(r.shared === undefined
+        ? {}
+        : {
+            shared: { ...r.shared, columns: kept.map((c) => present(r.shared?.columns[c])) },
+          }),
     };
     return {
       op: "project",
