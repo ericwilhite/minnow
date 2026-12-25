@@ -16529,6 +16529,17 @@ export const MARK_TABLE_REACH = [
   "a table of 1,024 slots or more",
 ] as const;
 
+/** next/write/mark-table.test.ts: compact uniform-seq bitmap mode used by GroupDeletes. */
+export const MARK_TABLE_COMPACT_REACH = [
+  "uniform bitmap stored marks",
+  "uniform bitmap grew",
+  "uniform bitmap restamped pending in O(1)",
+  "uniform bitmap promoted on second seq",
+  "uniform bitmap promoted on sparse position",
+  "uniform bitmap promotion refused",
+  "uniform bitmap pruned in O(1)",
+] as const;
+
 /** next/write/ordered-entries.test.ts (#70 round 9 review: leaves in shared slabs). */
 export const ORDERED_SLABS_REACH = [
   "leaves in slabs",
@@ -17858,6 +17869,61 @@ export const STATEMENT_OWN_MEMORY_REACH = [
   "refused beside a flush that waits for it",
 ] as const;
 
+/** IndexedDB scratch writeback cache batching, read-ahead, and I/O floor states (`idb-scratch-cache.test.ts`). */
+export const IDB_SCRATCH_CACHE_REACH = [
+  "clean eviction returned synchronously",
+  "dirty batch flushed multiple entries",
+  "small read-ahead hit backward read",
+  "large forward read-ahead hit sequential read",
+  "left-overlap read filled from cache plus read-ahead",
+  "ioBudget batched dirty writes with zero cache room",
+  "dirty entries flushed to make room for read-ahead",
+  "read-ahead clamped above lower dirty entry",
+  "read across idbEnd after read-ahead flushed dirty tail",
+] as const;
+
+/** Staging writes after CREATE INDEX in the same transaction (`staged-create-index.test.ts`). */
+export const STAGED_CREATE_INDEX_REACH = [
+  "staged after createIndex",
+  "staged index runs readable in-tx",
+  "committed and folded with new index",
+  "replayed after commit crash with new index",
+  "rolled back staged createIndex",
+  "crashed before commit dropped unclaimed new-index staging",
+  "savepoint rollback truncated staged after createIndex",
+  "savepoint rollback across createIndex dropped staging",
+  "pre-index inserts kept before createIndex while post-index staged",
+  "dropped newly created index after staging",
+  "reopened staged createIndex deleted and updated across group and staged boundary",
+  "reopened spilled createIndex build dropped empty live memtable before build carrier",
+  "reopened staged createIndex passed checkIntegrity after immediate writes",
+  "replayed insert past rowless carrier after rolled-back staging",
+] as const;
+
+/** Per-step backpressure wakeup (`idle.test.ts`). */
+export const POST_LOAD_STALL_REACH = [
+  "writer woke after one merge step while next merge ran",
+] as const;
+
+/** Batched multi-table metadata loading on open (`open-batched-load.test.ts`). */
+export const BATCHED_LOAD_REACH = [
+  "multi-table open batched space reads",
+  "batch ReadDeniedError fell back to single-blob reads",
+  "corrupted statistics mid-chunk rolled back metadata charges",
+  "batched open refused table schemaVersion mismatch",
+] as const;
+
+/** Recovery after refused large statements, failed commit relief, and flush-loop exit (`refusal-recovery.test.ts`). */
+export const REFUSAL_RECOVERY_REACH = [
+  "refused delete rolled back created live memtable",
+  "refused cascade delete answered subsequent reads and writes",
+  "idle reclaim dropped empty live memtable",
+  "failed commit relief released writer turn",
+  "flush loop error exit woke begin waiter",
+  "merge loop error in reclaimable cleared mergeLoop and woke waiter",
+  "oversized live memtable froze and avoided expression fallback",
+] as const;
+
 /** next/testing/lateral-range-pglite.test.ts: chained LATERALs (1..6) of mixed kinds and join types. */
 export const LATERAL_CHAIN_REACH = [
   "chain of 1",
@@ -18157,6 +18223,22 @@ export const ICU_TIES_REACH = [
   "ICU-equal texts of different bytes",
   "in memory",
   "spilled",
+] as const;
+
+/** Forced-yield write-path slicing and mutant guards (`write-task-slicing`). */
+export const WRITE_TASK_SLICING_REACH = [
+  "unique violation at exact suspect yield boundary",
+  "unique violation past suspect yield boundary",
+  "non-uniform backfill delta rejected from staging",
+] as const;
+
+/** Forced-yield DML differential suite (`forced-yield-dml`). */
+export const FORCED_YIELD_DML_REACH = [
+  "forced-yield bulk insert with concurrent flush and merge",
+  "forced-yield update and delete across flushed groups and memtables",
+  "forced-yield upsert with 1-row and multi-row conflict paths",
+  "forced-yield mid-statement abort",
+  "forced-yield savepoint and transaction rollback",
 ] as const;
 
 /** `checkIntegrity()` while DDL commits (`integrity-beside-ddl`). */
