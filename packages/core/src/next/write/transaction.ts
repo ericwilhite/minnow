@@ -5456,7 +5456,8 @@ export class TableWriterImpl implements TableWriter {
                         if (nextRowIds !== null) {
                           let at = rowIds.length;
                           // A contiguous append may have extended an undo entry from an earlier chunk.
-                          for (let i = tx.undo.length - 1; i >= 0 && at > 0; i--) {
+                          // The log above that entry can hold one entry for each row updated before.
+                          for (let i = this.#lastRowsUndo; i >= 0 && at > 0; i--) {
                             const entry = tx.undo[i];
                             if (entry?.kind !== "rows" || entry.tableId !== this.tableId) continue;
                             for (let j = entry.count - 1; j >= 0 && at > 0; j--)

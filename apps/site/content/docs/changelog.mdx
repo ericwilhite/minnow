@@ -341,7 +341,8 @@ for the semver and stored-format compatibility policy.
   `DOUBLE PRECISION` is two to six times faster.
 - **Changing many rows (`@minnowdb/core`).** `UPDATE`, `DELETE`, and `MERGE` of many rows are two to
   three times faster, and `DELETE` of every row of a large table no longer visits the rows when
-  nothing needs them.
+  nothing needs them. A large upsert that updates existing rows no longer slows down with the square
+  of its rows while a live query is open.
 - **Long `IN` lists (`@minnowdb/core`).** A list of thousands of values no longer slows a scan down:
   4,000 text values over 100,000 rows took 9 seconds and now take well under 0.1. A list on an indexed
   column uses the index when that is sooner and one scan when it is not, also on `TEXT` keys and with
