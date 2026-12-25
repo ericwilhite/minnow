@@ -111,13 +111,13 @@ describe("older wrong rows beside the changed code", () => {
     "SELECT id, (SELECT count(*) FROM generate_series(1, 3) id) FROM p",
     "DELETE FROM p WHERE id IN (SELECT id FROM generate_series(1, 4) g(id)) RETURNING id",
     "UPDATE p SET a = (SELECT count(*) FROM generate_series(1, 3) g(k)) RETURNING id, a",
+    // An inner join on a constant false below a FULL JOIN.
+    "SELECT count(*) FROM p x JOIN q ON false FULL JOIN e ON e.k = x.k",
   ])("%s", compare, 60_000);
   it.fails.each([
     // A FULL JOIN whose side reads the outer row.
     "DELETE FROM p WHERE id NOT IN (SELECT o FROM (SELECT a AS o FROM q) z FULL JOIN e ON e.v = o) RETURNING id",
     'DELETE FROM p WHERE id >= ALL (SELECT p.o / 2 FROM (SELECT a AS o FROM "x.y") p FULL JOIN e q ON q.v = p.o) RETURNING id',
-    // An inner join on a constant false below a FULL JOIN.
-    "SELECT count(*) FROM p x JOIN q ON false FULL JOIN e ON e.k = x.k",
     // The column names of a source of a DELETE are not used: z.id reads q.id, not q.k.
     "DELETE FROM p USING q z (a, id) WHERE p.k < z.id RETURNING p.id",
   ])("%s", compare, 60_000);

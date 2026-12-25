@@ -438,6 +438,8 @@ for the semver and stored-format compatibility policy.
     left out.
   - `generate_series` in a subquery, when its column has the name of an outer column, such as
     `(SELECT count(*) FROM generate_series(1, 3) id)` in a query on a table with an `id`.
+  - An inner join followed by a `FULL JOIN`, when a condition of the inner join reads neither of its
+    tables, such as `FROM a JOIN b ON false FULL JOIN c ON c.k = a.k`.
   - A subquery tied to the outer row by a column with a dot in its name, such as `e."x.y"`, beside a
     subquery in `FROM` that has a column `e`.
 - **More names and subqueries are accepted (`@minnowdb/core`).** `LATERAL` works inside a subquery and

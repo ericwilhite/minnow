@@ -268,4 +268,21 @@ export const NAME_PINS: Readonly<Record<string, readonly Pin[]>> = {
     'SELECT "k.l", (SELECT sum("k.l") FROM generate_series(1, 3) g("k.l")) FROM "v.w"',
     "DELETE FROM p WHERE id IN (SELECT id FROM generate_series(1, 4) g(id)) RETURNING id",
   ],
+  "conditions of an inner join before a FULL JOIN": [
+    "SELECT count(*) FROM p x JOIN q ON false FULL JOIN e ON e.k = x.k",
+    "SELECT x.id, e.id FROM p x JOIN q ON 1 = 2 AND q.id = x.id FULL JOIN e ON e.k = x.k",
+    "SELECT x.id, e.id FROM p x JOIN q ON q.id = x.id AND (SELECT false) FULL JOIN e ON e.k = x.k",
+    [
+      "SELECT x.id, e.id FROM p x JOIN q ON q.id = x.id AND $1::int = 1 FULL JOIN e ON e.k = x.k",
+      [2],
+    ],
+    [
+      "SELECT x.id, e.id FROM p x JOIN q ON q.id = x.id AND $1::int = 1 FULL JOIN e ON e.k = x.k",
+      [1],
+    ],
+    "SELECT x.id, e.id FROM p x FULL JOIN q ON q.id = x.id JOIN p z ON false FULL JOIN e ON e.k = x.k",
+    "SELECT x.id, e.id FROM p x JOIN q ON false FULL JOIN e ON e.k = x.k JOIN p z ON z.id = e.id",
+    "SELECT x.id, e.id FROM p x JOIN q ON false FULL JOIN e ON e.k = x.k WHERE false",
+    "SELECT x.id, e.id FROM p x JOIN q ON true FULL JOIN e ON e.k = x.k WHERE NULL IS NULL AND e.id > 2",
+  ],
 };

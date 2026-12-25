@@ -201,6 +201,8 @@ interface Conjunct {
   readonly typed: Typed;
   readonly sources: ReadonlySet<number>;
   readonly order: number;
+  /** From the ON of an inner join, so it is no condition on the rows a later FULL JOIN adds. */
+  readonly joined: boolean;
   used: boolean;
 }
 
@@ -1553,12 +1555,13 @@ export function lowerFrom(
       if (fullText.used) where = [];
       const pool: Conjunct[] = [];
       let nextOrder = 0;
-      const add = (typed: Typed) => {
+      const add = (typed: Typed, joined = false) => {
         for (const part of conjunctsOf(typed))
           pool.push({
             typed: part,
             sources: sourcesOf(part.expr),
             order: nextOrder++,
+            joined,
             used: false,
           });
       };
@@ -1810,7 +1813,7 @@ export function lowerFrom(
         if (entry.rows !== undefined && document !== undefined) {
           const conditions = joinConditions.get(entry.source) ?? [];
           const keepEmpty = entry.kind === "left";
-          if (!keepEmpty) for (const typed of conditions) add(typed);
+          if (!keepEmpty) for (const typed of conditions) add(typed, true);
           else if (!conditions.every((typed) => analyzeZeroSourceBool(typed.expr).value === true))
             throw unsupported(
               "lateral",
@@ -1850,7 +1853,7 @@ export function lowerFrom(
         if (entry.kind === "base" || entry.kind === "inner") {
           // An INNER ON belongs to this group. A later one-sided condition must not filter
           // the input of an earlier FULL/LEFT join before that join supplies its NULL rows.
-          for (const typed of joinConditions.get(entry.source) ?? []) add(typed);
+          for (const typed of joinConditions.get(entry.source) ?? []) add(typed, true);
           group.push(unitOf(entry, []));
           continue;
         }
@@ -1863,6 +1866,15 @@ export function lowerFrom(
           !hasLaterFullJoin,
         );
         group = [];
+        if (entry.kind === "full") {
+          const unread = pool.filter((conjunct) => conjunct.joined && !conjunct.used);
+          for (const conjunct of unread) conjunct.used = true;
+          acc = filterUnit(
+            acc,
+            unread.map(({ typed }) => typed),
+            builder,
+          );
+        }
         const conditions = joinConditions.get(entry.source) ?? [];
         const own = conditions.filter((typed) => {
           if (entry.kind === "full") return false;
