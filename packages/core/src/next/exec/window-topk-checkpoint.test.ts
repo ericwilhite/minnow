@@ -207,7 +207,8 @@ for (const seed of retainingTopkSeeds)
           (n, pressure, empty, ordered) =>
             history(seed, fn, n, pressure, empty ? 0 : Math.floor(n / 2), ordered),
         ),
-        seededExamples(seed, retainingTopkSeeds, 2, [
+        // The seed also fills the rows, so each seed runs the examples over data of its own.
+        seededExamples(seed, [seed], 2, [
           [30, true, false, true],
           [40, false, true, true],
           [131074, false, false, true],
