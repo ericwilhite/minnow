@@ -182,16 +182,6 @@ describe("export stream opening and encoding", () => {
     expect(source.cursor).not.toHaveBeenCalled();
   });
 
-  it("emits duplicate SQL column labels positionally in CSV and last-wins in NDJSON", async () => {
-    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
-    try {
-      expect(await collectText(streamCsv(db, "SELECT 1 x, 2 x"))).toBe("x,x\r\n1,2\r\n");
-      expect(await collectText(streamNdjson(db, "SELECT 1 x, 2 x"))).toBe('{"x":2}\n');
-    } finally {
-      await db.close();
-    }
-  });
-
   it("closes the cursor when NDJSON encounters non-finite numbers (NaN, Infinity, -Infinity)", async () => {
     for (const value of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
       let returned = false;

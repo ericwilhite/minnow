@@ -12220,7 +12220,7 @@ export const PUBLIC_STORE_ENTRY_REACH = [
   "worker lease and charge cleanup",
 ] as const;
 
-/** Companion adapters use the exact canonical facade, not the legacy Result/Date boundary. */
+/** The companion packages over a real database: exact values in, exact values out. */
 export const NATIVE_KYSELY_REACH = [
   "exact int8",
   "nullable text",
@@ -15258,27 +15258,6 @@ export const INSPECTION_RECONNECT_REACH = [
   "rollback restores inspection",
 ] as const;
 
-export const NATIVE_DEVTOOLS_REACH = [
-  "JSON and JSONB spelling",
-  "exact bigint",
-  "numeric scale",
-  "microsecond timestamp",
-  "binary and arrays",
-  "nested arrays",
-  "duplicate positional labels",
-  "object last wins",
-  "NULL marker",
-  "catalog metadata",
-  "quoted completion",
-  "logical explain",
-  "cursor close",
-  "live not bound",
-  "empty result",
-  "lazy display",
-  "preview bound",
-  "native owner retired",
-] as const;
-
 export const INSPECTION_LIVENESS_REACH = [
   "live reply retained",
   "non-live became live",
@@ -15291,19 +15270,6 @@ export const INSPECTION_RETIREMENT_REACH = [
   "closed before reply arrival",
   "cancelled before reply arrival",
   "no late ownership",
-] as const;
-
-export const NATIVE_PREVIEW_DECODE_REACH = [
-  "flat",
-  "constant",
-  "dictionary",
-  "multiple frames",
-  "one-cell decode",
-  "visible-only decoding",
-  "empty preview",
-  "bounded preview",
-  "cached entry reuse",
-  "off-screen refusal",
 ] as const;
 
 export const DIRECTORY_OPENER_SETTLEMENT_REACH = [

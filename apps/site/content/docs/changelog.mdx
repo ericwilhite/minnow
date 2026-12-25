@@ -380,6 +380,7 @@ for the semver and stored-format compatibility policy.
 - **Full-text search (`@minnowdb/core`).** One value longer than 16,384 characters no longer turns off
   `MATCH` and `BM25` for its whole column. That value is skipped.
 - **Kysely (`@minnowdb/kysely`).** Raw SQL `SELECT`s with `.stream()` stream instead of loading every row.
+  Introspection reports `IDENTITY` columns as auto-incrementing, like `SERIAL` ones.
 - **React (`@minnowdb/react`).** `useSuspenseLiveQuery` no longer shows an error boundary when its
   parameters change while React is still revealing content, no longer refreshes a query during render,
   and suspends correctly when an error boundary resets during a retry.
