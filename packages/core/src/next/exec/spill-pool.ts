@@ -63,6 +63,10 @@ export class KeptCharge extends Charge {
   keep(bytes: number): boolean {
     return this.#set(bytes, this.#used);
   }
+  /** Holds `bytes` more than it does now, such as a loan just taken, until the next `keep`. */
+  holdMore(bytes: number): boolean {
+    return this.#set(Math.max(this.#kept, this.#used) + bytes, this.#used);
+  }
   override allocate(bytes: number): boolean {
     return this.#set(this.#kept, this.#used + bytes);
   }

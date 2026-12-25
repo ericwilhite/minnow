@@ -49,7 +49,8 @@ export class MemoryOutputs {
     const bytes =
       OBJECT_OVERHEAD_BYTES +
       needs.reduce((sum, need) => sum + need.bytes + 24 * OBJECT_OVERHEAD_BYTES + 8, 0);
-    // A refusal like any other read's: a reader admitted for less than its bound gives up on it.
+    // A refused read, as a refused page is: an upsert's fetch retries with more room, an index
+    // lookup reads the row by the ordinary scan, and any other reader ends with SQLSTATE 53200.
     if (!this.budget.allocate(bytes)) throw new PageBudgetError(bytes);
     try {
       const out = needs.map((need, i): ChunkOutput => {

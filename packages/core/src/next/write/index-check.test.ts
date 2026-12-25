@@ -11,7 +11,7 @@
  * testing/index-build-memory.test.ts checks an index larger than the memory cap.
  */
 import fc from "fast-check";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createReach, INDEX_CHECK_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { WritePathClosedError, type IntegrityReport } from "../access/write-path.js";
@@ -23,7 +23,7 @@ import type { BlobRef } from "../storage/extents.js";
 import { taskClock } from "../task.js";
 import { need } from "./bytes.js";
 import { WritePathImpl } from "./engine.js";
-import { ROOM_ANSWER_MS, ROOM_RETRY_MS, SORT_FAN_IN, WRITE_WAIT_MS } from "./index-check.js";
+import { ROOM_ANSWER_MS, ROOM_RETRY_MS, SORT_FAN_IN } from "./index-check.js";
 import { KeyDelta } from "./key-hash.js";
 import { StreamingRangeCursor } from "./range-cursor.js";
 import {
@@ -41,6 +41,27 @@ import {
   watchGrants,
 } from "./test-support.js";
 import { SnapshotImpl } from "./view.js";
+
+/** The repeating timers that write/index-check.ts starts: how many in a test, and those that run. */
+const timers = { started: 0, running: new Set<unknown>() };
+const { setInterval: startTimer, clearInterval: stopTimer } = globalThis;
+
+beforeEach(() => {
+  timers.started = 0;
+  timers.running.clear();
+  vi.spyOn(globalThis, "setInterval").mockImplementation(((work: () => void, ms?: number) => {
+    const timer = startTimer(work, ms);
+    if (new Error().stack?.includes("index-check.ts:") === true) {
+      timers.started++;
+      timers.running.add(timer);
+    }
+    return timer;
+  }) as typeof setInterval);
+  vi.spyOn(globalThis, "clearInterval").mockImplementation((timer) => {
+    timers.running.delete(timer);
+    stopTimer(timer);
+  });
+});
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -391,6 +412,7 @@ async function agreed(store: Store) {
  * writer has extents, and the audit finds every other extent in a root or free.
  */
 async function expectNothingHeld({ grants, harness }: Store): Promise<void> {
+  expect(timers.running.size, "timers that still run").toBe(0);
   for (const grant of grants.splice(0))
     expect([grant.label, grant.allocated, grant.held]).toEqual([grant.label, 0, 0]);
   await harness.path.quiesce();
@@ -969,8 +991,9 @@ describe("an index check", () => {
       );
       expect(waited, "the write waited").toBe(true);
       await Promise.all(commits);
-      // At most `WRITE_WAIT_MS` and a quarter, at 50 ms a step, and as much again to spare.
-      expect(ended - 3).toBeLessThan((2.5 * WRITE_WAIT_MS) / 50);
+      expect(timers.started).toBeGreaterThan(0);
+      // "About a second" (docs, Storage, "Checking integrity"), at 50 ms a step, with time to spare.
+      expect(ended - 3).toBeLessThan(2_500 / 50);
       if ("report" in end) expectModel(store, end.report);
       else expect(end.error).toMatchObject({ name: "MemoryAdmissionError", sqlState: "53200" });
       // Without the sort it needs little, and may go on beside the write that has its memory.

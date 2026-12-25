@@ -178,6 +178,19 @@ export interface WriteState {
   readonly tables: ReadonlyMap<number, TableView>;
 }
 
+/** A release that waits for every reader from `since` to `before` (not included). */
+interface Hold {
+  readonly since: number;
+  readonly before: number;
+  readonly release: () => void;
+  /** The bytes of memory its release returns, where known. */
+  readonly bytes: (() => number) | undefined;
+  /** Its figure moves only with the resident epoch (memoized), else it is read every time. */
+  readonly resident: boolean;
+  /** Its place among all holds: releases run in this order. */
+  readonly order: number;
+}
+
 /** Live readers, so what a publication replaced is released once no reader that holds it is left. */
 export class ReaderRegistry {
   #next = 1;
@@ -190,16 +203,17 @@ export class ReaderRegistry {
     bytes: new Map(),
   };
   readonly #live = new Set<number>();
-  /** Re-point holds (a pin and retained deltas), each waiting for every reader from `since` to
-   * `before` (not included), with the bytes of memory its release returns (where known). */
-  readonly #pins: Array<{
-    readonly since: number;
-    readonly before: number;
-    readonly release: () => void;
-    readonly bytes: (() => number) | undefined;
-    /** Its figure moves only with the resident epoch (memoized), else it is read every time. */
-    readonly resident: boolean;
-  }> = [];
+  /** Re-point holds (a pin and retained deltas) whose release has not run, in the order they came. */
+  readonly #pins = new Set<Hold>();
+  #holds = 0;
+  /**
+   * The holds that wait, by the oldest live reader that each waits for: a close looks only at those
+   * of the reader that closed. Beside one long read thousands wait, and every statement closes a
+   * reader (0.13 ms each with 20,000 waiting, when a close looked at them all).
+   */
+  readonly #waiting = new Map<number, Hold[]>();
+  /** Holds that wait for no live reader and have not run yet, the first to run last. */
+  #due: Hold[] = [];
 
   /**
    * `changed` on any change (a reader opened or closed, a hold added); `released` when what live
@@ -233,6 +247,9 @@ export class ReaderRegistry {
   close(id: number): void {
     if (!this.#live.delete(id)) return;
     this.#version++;
+    const holds = this.#waiting.get(id);
+    this.#waiting.delete(id);
+    if (holds !== undefined) this.#wait(holds, id + 1);
     const released = this.#drain();
     this.changed?.();
     // Only a close that released a hold changes what live readers keep from release.
@@ -263,12 +280,14 @@ export class ReaderRegistry {
   ): void {
     this.#version++;
     const resident = figure === "resident";
-    this.#pins.push({ since, before: this.#next, release, bytes, resident });
+    const hold = { since, before: this.#next, release, bytes, resident, order: this.#holds++ };
+    this.#pins.add(hold);
+    this.#wait([hold], since);
     if (figure === "live" && bytes !== undefined) this.#liveFigures++;
     this.#drain();
     // Kept: what live readers block grew, so a waiting request's bound changed (it may now be
     // refused, or another request served); wake the owner as any change of holdings does.
-    if (this.#pins.length > 0) {
+    if (this.#pins.size > 0) {
       this.changed?.();
       this.released?.();
     }
@@ -307,7 +326,7 @@ export class ReaderRegistry {
   }
 
   get heldPins(): number {
-    return this.#pins.length;
+    return this.#pins.size;
   }
 
   /** The memory every hold returns (`blockedBytes` of all live readers: each hold waits for one). */
@@ -322,30 +341,43 @@ export class ReaderRegistry {
   }
   #liveFigures = 0;
 
+  /**
+   * Puts `holds`, none of which waits for a live reader before `from`, with the oldest one from
+   * there on that each waits for, or with those that are due.
+   */
+  #wait(holds: readonly Hold[], from: number): void {
+    let oldest: number | undefined;
+    // In the order they opened.
+    for (const id of this.#live)
+      if (id >= from) {
+        oldest = id;
+        break;
+      }
+    const due: Hold[] = [];
+    for (const hold of holds) {
+      if (oldest === undefined || oldest >= hold.before) due.push(hold);
+      else {
+        const waiting = this.#waiting.get(oldest);
+        if (waiting === undefined) this.#waiting.set(oldest, [hold]);
+        else waiting.push(hold);
+      }
+    }
+    if (due.length > 0) this.#due = [...this.#due, ...due].sort((a, b) => b.order - a.order);
+  }
+
   /** Runs every hold that waits for no live reader, in the order they came; returns how many. */
   #drain(): number {
     let ran = 0;
     for (;;) {
-      // Looked for again after each: a release may close readers.
-      const at = this.#pins.findIndex((pin) => !this.#waits(pin));
-      const due = this.#pins[at];
+      // Asked for again after each: a release may close readers.
+      const due = this.#due.pop();
       if (due === undefined) return ran;
-      this.#pins.splice(at, 1);
+      this.#pins.delete(due);
       this.#version++;
       if (!due.resident && due.bytes !== undefined) this.#liveFigures--;
       due.release();
       ran += 1;
     }
-  }
-
-  /** Whether a live reader that `pin` waits for is open. */
-  #waits({ since, before }: { readonly since: number; readonly before: number }): boolean {
-    // In the order they opened.
-    for (const id of this.#live) {
-      if (id >= before) return false;
-      if (id >= since) return true;
-    }
-    return false;
   }
 }
 

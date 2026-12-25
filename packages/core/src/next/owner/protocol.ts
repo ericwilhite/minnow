@@ -100,7 +100,8 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *     inside a transaction (re-running reads the same transaction state), `ROLLBACK`, prepares and
  *     subscriptions are `settle`d: no outcome, and a retry runs again.
  *   - **Failures** of requests that would have committed are recorded by the owner (in memory);
- *     a retry gets the same error.
+ *     a retry gets the same error. One that the end of its connection stopped before the commit
+ *     boundary failed at nothing of its own: it is `settle`d, and a retry runs it.
  * - The ledger identity is derived by the owner (ruling R18.2), never sent: `sessionId` is the
  *   request's session (`String(session)`), `generation` the request's, and `scope` comes from the
  *   routing table (outcomes.ts `ledgerScope`): `transaction` for a statement inside a transaction

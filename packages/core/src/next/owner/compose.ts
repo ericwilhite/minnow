@@ -1672,7 +1672,7 @@ class ComposedSession implements EngineSession {
           },
         );
       case "ddl":
-        return this.#ddl(lowered, context);
+        return this.#ddl(statement, lowered, context);
       case "transactionControl":
         return this.#control(lowered, context);
       case "utility":
@@ -2562,10 +2562,27 @@ class ComposedSession implements EngineSession {
     return run;
   }
 
-  #ddl(lowered: Extract<LoweredStatement, { kind: "ddl" }>, context: RunContext): Run {
+  /**
+   * PostgreSQL looks names up again once it has waited for a lock (`RangeVarGetRelidExtended`), so
+   * DDL runs on what the statement it waited for left. Here it waits for the writer's turn, and is
+   * planned again when the catalog has moved since: a planned change names ids, and an ALTER's
+   * holds the whole table definition, so one planned before another tab's ALTER would undo it.
+   */
+  #ddl(
+    planned: PlannedStatement,
+    first: Extract<LoweredStatement, { kind: "ddl" }>,
+    context: RunContext,
+  ): Run {
     const apply = async (
       tx: WriteTransaction,
     ): Promise<{ readonly tables: readonly number[]; readonly rowCount: number | null }> => {
+      let lowered = first;
+      if (tx.catalog.version !== planned.catalogVersion) {
+        const fresh = this.#relowerStatement(planned.text, tx.catalog).lowered;
+        if (fresh.kind !== "ddl")
+          throw new PlanningError("Statement kind changed after catalog update", "0A000");
+        lowered = fresh;
+      }
       const statement = tx.statement({
         rules: this.#rules(() => statement.catalog),
         signal: context.signal,
@@ -2621,7 +2638,7 @@ class ComposedSession implements EngineSession {
       }
       return { tables: [], rowCount: null };
     };
-    const outcome = { command: lowered.command, rowCount: null, counts: null, lsn: null };
+    const outcome = { command: first.command, rowCount: null, counts: null, lsn: null };
     if (this.#state === "open" && this.#tx !== null) {
       const done = this.#abortOnFailure(
         apply(this.#tx).then(({ rowCount }) => ({ ...outcome, rowCount })),

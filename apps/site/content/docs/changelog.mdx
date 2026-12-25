@@ -423,6 +423,23 @@ for the semver and stored-format compatibility policy.
 
 ### Fixed
 
+- **`NULLIF` with a random value (`@minnowdb/core`).** `NULLIF(a, b)` computed `a` twice, so with a
+  volatile `a` it could return the very value it should turn into `NULL`: `NULLIF(floor(random() * 3), 0)`
+  returned `0` for about one row in five. It now computes `a` once, as PostgreSQL does.
+- **Window functions near the memory limit (`@minnowdb/core`).** A window query over a table that
+  almost filled `memoryLimitBytes`, such as `SELECT id, row_number() OVER (ORDER BY name, id) FROM t`,
+  could fail with `53200`, or with a plain `RangeError`, for a few kilobytes. It now writes its rows to
+  storage and finishes. So do the calls that must keep part of a partition in memory, such as
+  `lag(id, n)` with `n` from a column: they failed as soon as their rows no longer fit. They can
+  still fail with `53200` when that part alone does not fit. See
+  [Automatic spilling](/docs/engine/memory#automatic-spilling-to-storage).
+- **Reads of recent rows near the memory limit (`@minnowdb/core`).** A query or an
+  upsert that read rows not yet written to their table could fail with a plain `RangeError`
+  ("Admitted memory output did not fit") when memory was short. Lookups by key and upserts now make
+  room and go on, and every other read fails with `53200`.
+- **Memory of tables with many stored groups (`@minnowdb/core`).** The small object that a query keeps
+  for each stored group of rows could take more than three times the memory it was counted as. An app
+  could then use more than `memoryLimitBytes`.
 - **Recovery from a frozen database worker in Safari (`@minnowdb/core`).** When the shared database
   worker hangs, the tab that runs it ends it and a new one takes over. Safari can need a few seconds
   to end a busy worker, and by then every tab had sometimes given up with `OwnerUnreachableError` or
@@ -442,6 +459,23 @@ for the semver and stored-format compatibility policy.
   start, after the first `migrate()` had changed the default. Such a value is no longer a backfill,
   whatever happens to the column's default. A `.backfill(...)` that a schema declared still cannot be
   removed or changed.
+- **Schema changes from two tabs at once (`@minnowdb/core`).** When two tabs changed one table at the
+  same time, for example each with its own `ALTER TABLE ... ADD COLUMN`, both statements could report
+  success while only one change was kept, and the other column was lost with its data. Other pairs failed
+  with an error that had no SQLSTATE. A statement that waited for another one now works with what that
+  one left, as in PostgreSQL: both columns are there, and a table or index that is gone by then gives
+  `42P01`, `42703`, or `42704`.
+- **`reindex()` and `compact()` of a missing table (`@minnowdb/core`).** They now fail with SQLSTATE
+  `42P01`, also when the table or index is dropped just before their turn.
+- **`checkIntegrity()` beside `DROP TABLE` (`@minnowdb/core`).** When a table was dropped while the check
+  ran, the check could report damage ("Missing table state for catalog table") in a sound database.
+- **Quotes and comments in definitions (`@minnowdb/core`).** `ALTER TABLE t ADD COLUMN c TEXT DEFAULT '"'`
+  failed with "Invalid quoted identifier", and `SET DEFAULT ''';'` or a default in dollar quotes could be
+  cut off or refused. Text in quotes can now hold quotes, semicolons, comment marks, and dollar signs in
+  every definition. A statement that ends with a comment after its semicolon now works.
+- **`column.array()` on a table made in SQL (`@minnowdb/core`).** `migrate()` refused
+  `column.array("integer")` for an existing `INTEGER[]` column with "Column domains cannot change". The
+  case of the type's name, and which of its names you use (`int`, `int4`), no longer matter.
 - **More default values (`@minnowdb/core`).** `CREATE TABLE` and `ADD COLUMN` refused many plain
   defaults, such as `TIMESTAMPTZ DEFAULT '2020-01-01 00:00:00+00'`, `DATE DEFAULT DATE '2020-01-01'`,
   `BIGINT DEFAULT 9007199254740993`, `INTEGER DEFAULT '7'`, `TEXT DEFAULT 5`, and
@@ -530,6 +564,11 @@ for the semver and stored-format compatibility policy.
   `checkIntegrity()` ran, the database kept the index entries of every row written after it began in
   memory, about 400 bytes for a row with three indexes. In the end, writes waited until the read was
   over. This memory is now freed as usual.
+- **Reads and writes after the owner tab changes (`@minnowdb/core`).** When the connection to the owner
+  was replaced while a cursor was opening, the cursor went on but blocked its session: every other
+  statement failed with "This session's cursor is still open" until the cursor ended. And a write that
+  the old connection's end had stopped, with nothing stored, could fail with
+  `MINNOW_QUERY_CANCELLED` or `MINNOW_SESSION_LOST`. Both now go on, and the write runs again, once.
 - **Fast `checkIntegrity()` under a small memory cap (`@minnowdb/core`).** The check no longer reads the
   same pages again and again when an index does not fit in memory. It finds the same problems as before.
   To check a large index it may write temporary data, but not when the store is nearly full. When other

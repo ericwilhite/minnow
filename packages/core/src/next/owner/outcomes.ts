@@ -6,6 +6,7 @@
  * | ----------------------------------------------------------- | ---------------------------------------- | ------------------- |
  * | Reached the write path's `commit()` and committed           | `committed`, recorded by the write path  | the commit (counts) |
  * | Would have committed, failed before `commit()`              | `failed`, recorded by the owner          | the same error      |
+ * | The same, ended with its connection (`lost`)                | `settle`: it failed at nothing of its own | a fresh run         |
  * | Inside a transaction: changes it, or fails                  | `statement`, session-scoped, by owner    | the same outcome    |
  * | Anything else: reads, standalone queries (`nextval` too), queries in a transaction, ROLLBACK, prepare, subscribe | `settle`: nothing recorded | a fresh run |
  * | Failed at or after `commit()` (the write path failed)       | `settle`; the owner reopens the write path, and its replayed ledger answers the retry | the commit, or a fresh run |
@@ -99,6 +100,8 @@ export interface AnsweredRequest {
   /** The request would commit if it succeeded: an autocommit write or DDL, or a COMMIT of a read-write transaction. */
   readonly commits: boolean;
   readonly failed: boolean;
+  /** The owner stopped it because its connection ended, before `commit()`: nothing took effect. */
+  readonly lost?: boolean;
 }
 
 export type LedgerAction =
@@ -117,7 +120,9 @@ export function ledgerAction(request: AnsweredRequest): LedgerAction {
     if (!request.failed) return "writePath";
     // Failing after the boundary means the write path failed (B3 `WritePathFailedError`): the
     // outcome is unknown until the owner reopens it, whose replayed ledger answers the retry.
-    return request.reachedCommit ? "settle" : "failed";
+    // One that ended with its connection failed at nothing of its own: the client sends it again
+    // for its result, not to learn that it was stopped.
+    return request.reachedCommit || request.lost === true ? "settle" : "failed";
   }
   if (request.kind === "rollback" || request.control === "rollback") return "settle";
   if (request.kind === "commit" || request.control === "commit") return "settle";
