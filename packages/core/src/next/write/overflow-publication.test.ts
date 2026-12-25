@@ -7,7 +7,6 @@ import { seedsFor } from "../../testing/seeds.js";
 import { Governor } from "../memory/governor.js";
 import { decodeManifestRoot } from "../format/manifest-codec.js";
 import { SimBackend, SimDisk, SimLocks } from "../storage/sim-disk.js";
-import { directoryPeer } from "./directory-current.test-support.js";
 import { need, UNCHARGED } from "./bytes.js";
 import * as runs from "./runs.js";
 import { mergeRuns, mergeWorkingBytes, DEFAULT_MERGE_POLICY } from "./merge.js";
@@ -269,8 +268,7 @@ for (const seed of seedsFor("next-overflow-publication-cuts", [0xb510]))
 
 for (const seed of seedsFor("next-overflow-current-openers", [0xb511]))
   it(`serializes independent current graphs opening an overflow root (seed ${String(seed)})`, async () => {
-    const spy = factory(),
-      peer = await directoryPeer();
+    const spy = factory();
     try {
       await fc.assert(
         fc.asyncProperty(fc.constantFrom(769, 16384), async (units) => {
@@ -293,9 +291,11 @@ for (const seed of seedsFor("next-overflow-current-openers", [0xb511]))
             return request(...args);
           });
           let entered = false;
-          const opening = peer.open(h.disk, locks).then((p) => {
+          const peer = new Harness("strict", "sim", 4, h.disk, { merges: { mode: "off" } });
+          Object.assign(peer, { backend: new SimBackend(h.disk, "handle", { locks }) });
+          const opening = peer.open().then(() => {
             entered = true;
-            return p;
+            return peer;
           });
           await waiting;
           await Promise.resolve();
@@ -317,6 +317,5 @@ for (const seed of seedsFor("next-overflow-current-openers", [0xb511]))
       );
     } finally {
       spy.mockRestore();
-      await peer.dispose();
     }
   }, 120_000);

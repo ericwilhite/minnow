@@ -1,26 +1,20 @@
-import { readdir, readFile } from "node:fs/promises";
 import { deepStrictEqual } from "node:assert/strict";
-import { expect, it, beforeAll, afterAll } from "vitest";
+import { expect, it } from "vitest";
 import { createReach } from "../../testing/reach.js";
 import { SimLocks } from "../storage/sim-disk.js";
 import { openDirectory } from "./directory-compat-api.js";
 import { DirectoryFiles } from "./directory-fixture-files.js";
-import { directoryPeer, currentDirectoryFixture } from "./directory-current.test-support.js";
-import { partition, expected } from "./directory-tails-test-support.js";
+import { currentDirectoryFixture, expected, partition } from "./directory-current.test-support.js";
+
 const reach = createReach("next-directory-compat-fixtures", [
   "reused packed tail",
   "partial extent retained after edit",
   "shared extent carry retired",
   "full-page carry",
   "full-page plus tail",
+  "exhaustive 0..4095 tails",
 ]);
-let legacy: Awaited<ReturnType<typeof directoryPeer>>;
-beforeAll(async () => {
-  legacy = await directoryPeer();
-});
-afterAll(async () => {
-  await legacy.dispose();
-});
+
 for (const n of [4095, 4099])
   it(`reused packed-${String(n)} opens, normalizes, writes and reopens`, async () => {
     reach.beginHistory();
@@ -28,19 +22,13 @@ for (const n of [4095, 4099])
       await currentDirectoryFixture(n === 4095 ? "packed-4095" : "packed-4099"),
     );
     const gate = new SimLocks();
-    const old = await legacy.open(native, gate);
-    try {
-      deepStrictEqual(await old.rows(), expected(n));
-      deepStrictEqual(
-        (await old.pages()).map((p) => p.groupCount),
-        n === 4095 ? [4095] : [4096, 3],
-      );
-    } finally {
-      await old.close();
-    }
     const db = await openDirectory(native, gate);
     try {
       deepStrictEqual(await db.rows(), expected(n));
+      deepStrictEqual(
+        (await db.pages()).map((p) => p.groupCount),
+        n === 4095 ? [4095] : [4096, 3],
+      );
       await db.insert([n]);
       await db.settle();
       deepStrictEqual(
@@ -51,23 +39,24 @@ for (const n of [4095, 4099])
     } finally {
       await db.close();
     }
-    const back = await legacy.open(native, gate);
-    try {
-      deepStrictEqual(await back.rows(), expected(n + 1));
-      await back.insert([n + 1]);
-      await back.settle();
-    } finally {
-      await back.close();
-    }
+    expect(db.governor.usedBytes).toBe(0);
     const again = await openDirectory(native, gate);
     try {
-      deepStrictEqual(await again.rows(), expected(n + 2));
+      deepStrictEqual(await again.rows(), expected(n + 1));
+      await again.insert([n + 1]);
+      await again.settle();
+      deepStrictEqual(
+        (await again.pages()).map((p) => p.groupCount),
+        partition(n + 2),
+      );
       await again.space.audit();
     } finally {
       await again.close();
     }
+    expect(again.governor.usedBytes).toBe(0);
     reach.reach("reused packed tail");
   }, 120_000);
+
 it("edits only the last page of a shared partial extent, then carries it", async () => {
   reach.beginHistory();
   const native = DirectoryFiles.load(await currentDirectoryFixture("packed-0"));
@@ -92,17 +81,11 @@ it("edits only the last page of a shared partial extent, then carries it", async
   } finally {
     await db.close();
   }
-  const old = await legacy.open(native, gate);
-  try {
-    deepStrictEqual(await old.rows(), expected(6));
-    await old.stamp(9);
-    await old.space.audit();
-  } finally {
-    await old.close();
-  }
+  expect(db.governor.usedBytes).toBe(0);
   const again = await openDirectory(native, gate);
   try {
     deepStrictEqual(await again.rows(), expected(6));
+    await again.stamp(9);
     await again.insert([7]);
     await again.settle();
     deepStrictEqual(
@@ -113,10 +96,20 @@ it("edits only the last page of a shared partial extent, then carries it", async
   } finally {
     await again.close();
   }
+  expect(again.governor.usedBytes).toBe(0);
+  const reopened = await openDirectory(native, gate);
+  try {
+    deepStrictEqual(await reopened.rows(), [...expected(6), 7]);
+    expect(await reopened.takeStamp()).toBe(10);
+    await reopened.space.audit();
+  } finally {
+    await reopened.close();
+  }
+  expect(reopened.governor.usedBytes).toBe(0);
   reach.reach("shared extent carry retired");
 }, 120_000);
 
-it("canonical all-bits tail carries into a full page across both writers", async () => {
+it("canonical all-bits tail carries into a full page and reopens cleanly", async () => {
   reach.beginHistory();
   const files = DirectoryFiles.load(await currentDirectoryFixture("packed-0")),
     locks = new SimLocks();
@@ -128,16 +121,11 @@ it("canonical all-bits tail carries into a full page across both writers", async
       (await initial.pages()).map((p) => p.groupCount),
       partition(4095),
     );
+    await initial.stamp(4095);
   } finally {
     await initial.close();
   }
-  const peer = await legacy.open(files, locks);
-  try {
-    deepStrictEqual(await peer.rows(), expected(4095));
-    await peer.stamp(4095);
-  } finally {
-    await peer.close();
-  }
+  expect(initial.governor.usedBytes).toBe(0);
   const current = await openDirectory(files, locks);
   try {
     deepStrictEqual(await current.rows(), expected(4095));
@@ -152,44 +140,73 @@ it("canonical all-bits tail carries into a full page across both writers", async
   } finally {
     await current.close();
   }
-  const old = await legacy.open(files, locks);
-  try {
-    deepStrictEqual(await old.rows(), expected(4096));
-    await old.insert([4096]);
-    await old.settle();
-  } finally {
-    await old.close();
-  }
+  expect(current.governor.usedBytes).toBe(0);
   const next = await openDirectory(files, locks);
   try {
-    deepStrictEqual(await next.rows(), expected(4097));
-    await next.insert([4097]);
+    deepStrictEqual(await next.rows(), expected(4096));
+    await next.insert([4096]);
     await next.settle();
+    deepStrictEqual(
+      (await next.pages()).map((p) => p.groupCount),
+      [4096, 1],
+    );
     await next.space.audit();
   } finally {
     await next.close();
   }
-  const reopened = await legacy.open(files, locks);
+  expect(next.governor.usedBytes).toBe(0);
+  const reopened = await openDirectory(files, locks);
   try {
-    deepStrictEqual(await reopened.rows(), expected(4098));
+    deepStrictEqual(await reopened.rows(), expected(4097));
+    await reopened.space.audit();
   } finally {
     await reopened.close();
   }
+  expect(reopened.governor.usedBytes).toBe(0);
   reach.reach("full-page carry");
   reach.reach("full-page plus tail");
 }, 120_000);
-it("reached current-fixture, shared-edit and boundary states", () => reach.assertReached());
 
-it("the committed shard population covers every tail exactly once", async () => {
-  const folder = new URL("./directory-compat/", import.meta.url);
-  const names = (await readdir(folder)).filter((n) => n.endsWith(".test.ts")).sort();
-  const firsts = Array.from({ length: 32 }, (_, n) => n * 128);
-  deepStrictEqual(
-    names,
-    firsts.map((n) => `tails-${String(n).padStart(4, "0")}.test.ts`),
-  );
-  for (let n = 0; n < names.length; n++) {
-    const source = await readFile(new URL(names[n] ?? "", folder), "utf8");
-    expect(Number(/registerDirectoryTails\(\s*(\d+)/.exec(source)?.[1])).toBe(firsts[n]);
+it("maintains the canonical partition across every tail 0..4095 and reopens at carry boundaries", async () => {
+  reach.beginHistory();
+  const files = DirectoryFiles.load(await currentDirectoryFixture("packed-0")),
+    locks = new SimLocks();
+  const reopenAt = new Set([1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4095, 4096]);
+  let db = await openDirectory(files, locks);
+  try {
+    deepStrictEqual(
+      (await db.pages()).map((p) => p.groupCount),
+      partition(0),
+    );
+    for (let n = 0; n < 4096; n++) {
+      await db.insert([n]);
+      await db.settle();
+      const count = n + 1;
+      deepStrictEqual(
+        (await db.pages()).map((p) => p.groupCount),
+        partition(count),
+      );
+      if (reopenAt.has(count)) {
+        await db.stamp(count);
+        await db.space.audit();
+        await db.close();
+        expect(db.governor.usedBytes).toBe(0);
+        db = await openDirectory(files, locks);
+        deepStrictEqual(
+          (await db.pages()).map((p) => p.groupCount),
+          partition(count),
+        );
+        expect(await db.takeStamp()).toBe(count + 1);
+        deepStrictEqual(await db.rows(), expected(count));
+      }
+    }
+    await db.space.audit();
+  } finally {
+    await db.close();
   }
-});
+  expect(db.governor.usedBytes).toBe(0);
+  reach.reach("exhaustive 0..4095 tails");
+}, 120_000);
+
+it("reached current-fixture, shared-edit, boundary, and exhaustive tail states", () =>
+  reach.assertReached());

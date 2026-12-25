@@ -69,10 +69,6 @@ export const DECLARED: ReadonlyMap<string, string> = new Map([
     "packages/core/src/next/write/directory-frozen.ts",
     "reads only ./fixtures/directory/ (named by new URL) and imports the frozen bundle it checks",
   ],
-  [
-    "packages/core/src/next/write/directory-current.test-support.ts",
-    "bundles ./directory-compat-api.ts (named by new URL, so its graph is walked) and imports that bundle",
-  ],
 ]);
 
 /** What selection needs to know about one test file. */
