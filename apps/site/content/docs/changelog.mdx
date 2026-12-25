@@ -440,7 +440,8 @@ for the semver and stored-format compatibility policy.
   - `generate_series` in a subquery, when its column has the name of an outer column, such as
     `(SELECT count(*) FROM generate_series(1, 3) id)` in a query on a table with an `id`.
   - An inner join followed by a `FULL JOIN`, when a condition of the inner join reads neither of its
-    tables, such as `FROM a JOIN b ON false FULL JOIN c ON c.k = a.k`.
+    tables or holds `EXISTS` or `IN` with a subquery, such as
+    `FROM a JOIN b ON false FULL JOIN c ON c.k = a.k`.
   - `DELETE ... USING` and `UPDATE ... FROM` with a column list, such as `USING q AS z (a, b)`: the
     list was ignored, so `z.a` could read another column and the wrong rows were written.
   - An alias that is a table's name in other letters, beside that name: in
@@ -725,9 +726,6 @@ for the semver and stored-format compatibility policy.
   a bad literal until a row reaches it: a condition after a constant `false`, such as
   `WHERE false AND ...`, a `CASE` branch that can never run, and a number in the select list of an
   `INSERT ... SELECT` without rows. `NULL IN (id, 'x')` no longer reads `'x'` as a number.
-- **Quoted defaults of other types (`@minnowdb/core`).** `CREATE TABLE` accepts a default that needs a
-  conversion, such as `count INTEGER DEFAULT '1'`, `active BOOLEAN DEFAULT 't'`, or
-  `label TEXT DEFAULT 5`. Before, it failed with "Default source differs from declared type".
 - **Collation conflicts (`@minnowdb/core`).** `GROUP BY` and `COUNT(DISTINCT ...)` over text of two
   different collations, such as `a || b` where `a` is `COLLATE "C"` and `b` is `COLLATE "POSIX"`, now
   fail with `42P21`, as `ORDER BY` did. A column of a subquery that mixes them can be selected, and

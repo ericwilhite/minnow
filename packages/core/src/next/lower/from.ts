@@ -1413,6 +1413,8 @@ export function lowerFrom(
 
   // Join conditions, typed once every entry exists.
   const joinConditions = new Map<number, Typed[]>();
+  /** For each FULL JOIN, how many attachments the conditions of the joins before it have made. */
+  const attachedBefore = new Map<number, number>();
   const documents = new Map<number, Typed>();
   for (const [position, given] of joins.entries()) {
     const entry = entries[position + 1];
@@ -1432,6 +1434,7 @@ export function lowerFrom(
         jsonRowsDocument(entry.rows, lowerExpression(taken.document, left, builder.state), builder),
       );
     }
+    if (entry.kind === "full") attachedBefore.set(entry.source, attachments.length);
     const conditions: Typed[] = [];
     if (!isCrossJoinPlan(join)) {
       const keyed = !(
@@ -1805,6 +1808,23 @@ export function lowerFrom(
           },
         };
       };
+      let attached = 0;
+      /** `unit` with the columns of the first `count` attachments. */
+      const attach = (unit: Unit, count: number): Unit => {
+        let current = unit;
+        for (; attached < count; attached++) {
+          const attachment = at(attachments, attached);
+          current = {
+            rel: attachment.attach(current, positionIn(current.layout)),
+            layout: [...current.layout, virtual(attachment.source, 0)],
+            columns: [...current.columns, attachment.column],
+            rows: current.rows,
+            sources: new Set([...current.sources, attachment.source]),
+            pointRead: false,
+          };
+        }
+        return current;
+      };
       let acc: Unit | null = null;
       let group: Unit[] = [];
       for (let entryIndex = 0; entryIndex < entries.length; entryIndex++) {
@@ -1870,7 +1890,7 @@ export function lowerFrom(
           const unread = pool.filter((conjunct) => conjunct.fromJoinOn && !conjunct.used);
           for (const conjunct of unread) conjunct.used = true;
           acc = filterUnit(
-            acc,
+            attach(acc, attachedBefore.get(entry.source) ?? 0),
             unread.map(({ typed }) => typed),
             builder,
           );
@@ -1898,18 +1918,7 @@ export function lowerFrom(
         acc = outerJoin(acc, unit, entry.kind, rest, builder);
       }
       acc = orderInner(acc === null ? group : [acc, ...group], pool, builder, entries, true);
-      for (const attachment of attachments) {
-        const current: Unit = acc;
-        const position = positionIn(current.layout);
-        acc = {
-          rel: attachment.attach(current, position),
-          layout: [...current.layout, virtual(attachment.source, 0)],
-          columns: [...current.columns, attachment.column],
-          rows: current.rows,
-          sources: new Set([...current.sources, attachment.source]),
-          pointRead: false,
-        };
-      }
+      acc = attach(acc, attachments.length);
       const remaining = pool.filter((conjunct) => !conjunct.used);
       for (const conjunct of remaining) conjunct.used = true;
       const deferredConstErr: Array<{ readonly typed: Typed; readonly order: number }> = [];

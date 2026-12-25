@@ -269,6 +269,10 @@ export const NAME_PINS: Readonly<Record<string, readonly Pin[]>> = {
     "DELETE FROM p WHERE id IN (SELECT id FROM generate_series(1, 4) g(id)) RETURNING id",
   ],
   "conditions of an inner join before a FULL JOIN": [
+    "SELECT x.id, y.id, e.id FROM p x JOIN q y ON x.k = y.id AND EXISTS (SELECT 1 FROM e) FULL JOIN e ON e.id = y.id",
+    "SELECT x.id, y.id, e.id FROM p x JOIN q y ON x.k = y.id AND EXISTS (SELECT 1 FROM e WHERE e.id = 99) FULL JOIN e ON e.id = y.id",
+    "SELECT x.id, y.id, e.id FROM p x JOIN q y ON x.k = y.id AND x.id IN (SELECT k FROM e WHERE id < 3) FULL JOIN e ON e.id = y.id",
+    "SELECT x.id, y.id, e.id FROM p x JOIN q y ON x.k = y.id AND EXISTS (SELECT 1 FROM e) FULL JOIN e ON e.id = y.id WHERE EXISTS (SELECT 1 FROM q) OR x.id IN (SELECT k FROM q)",
     "SELECT count(*) FROM p x JOIN q ON false FULL JOIN e ON e.k = x.k",
     "SELECT x.id, e.id FROM p x JOIN q ON 1 = 2 AND q.id = x.id FULL JOIN e ON e.k = x.k",
     "SELECT x.id, e.id FROM p x JOIN q ON q.id = x.id AND (SELECT false) FULL JOIN e ON e.k = x.k",
