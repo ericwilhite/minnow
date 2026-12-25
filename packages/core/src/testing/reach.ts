@@ -2421,6 +2421,7 @@ export const COLUMN_STORE_NEED_REACH = [
   "rows refused beside a wide column",
   "wide values given back",
   "two columns widened within their step",
+  "arena over half of its target",
 ] as const;
 
 /** next/exec/large-row-steps.test.ts: operators whose rows are large beside their room. */
