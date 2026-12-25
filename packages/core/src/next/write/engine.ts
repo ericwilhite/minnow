@@ -621,6 +621,24 @@ function sameExtent(a: ExtentRef, b: ExtentRef): boolean {
   return a.offset === b.offset && a.length === b.length;
 }
 
+/**
+ * About what staging `memtable` leaves in memory (`KeyDelta.residualStats` without its walk over
+ * every entry): each index's entries beyond one for each of its rows, which mark older rows gone.
+ */
+function stagedResidualBytes(memtable: Memtable): number {
+  let bytes = 0;
+  for (const delta of memtable.deltas.values()) {
+    const left = delta.entryCount - memtable.rowCount;
+    if (left <= 0) continue;
+    const arena = Math.ceil((left * delta.keyEnd(delta.keyCount - 1)) / delta.keyCount);
+    const size = { keys: left, entries: left, arena };
+    bytes +=
+      keyDeltaInitialBytes(size, memtable.deltaObjects) +
+      residualOrderBytes({ ...size, ascendingLinear: false }).peak;
+  }
+  return bytes;
+}
+
 /** No temporary array: catalog-sized delta maps already own their traversal storage. */
 function hasDeltaEntries(memtable: Memtable): boolean {
   for (const delta of memtable.deltas.values()) if (delta.entryCount > 0) return true;
@@ -6413,9 +6431,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
       }
     }
     // Stage eagerly only when unstaged frozen rows exceed the memory bound (or reduced memtable
-    // tuning is active); otherwise keep them resident while funded and stage lazily on pressure.
-    const eager = this.#frozenPastBound() ? this.#stageCandidates() : null;
-    if (eager !== null && this.#shouldStageEagerly(eager) && this.#canAttemptStage(eager))
+    // tuning is active), or while there is still room to stage them; otherwise keep them resident
+    // while funded and stage lazily on pressure.
+    const last = this.#stageBeforeRoomEnds(bytes, growth);
+    const eager = last || this.#frozenPastBound() ? this.#stageCandidates() : null;
+    if (eager !== null && (last || this.#shouldStageEagerly(eager)) && this.#canAttemptStage(eager))
       return this.#stage(eager, signal).then(finishAfterStage, afterStageRefusal);
     if (this.#funded(bytes, growth, step)) {
       noteRefused();
@@ -10952,6 +10972,31 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return run;
   }
 
+  /** What a staging may take now: free memory, and the writer's own credit nothing uses. */
+  #stageRoom(): number {
+    const { rows, metadata } = this.#credits;
+    return this.governorFree() + rows.held - rows.allocated + metadata.held - metadata.allocated;
+  }
+
+  /**
+   * Whether the transaction's frozen rows have to be staged before a step of `bytes` and `growth`
+   * takes its memory: afterwards there would be no room for the index entries staging one of the
+   * memtables leaves (`stagedResidualBytes`), which are built beside it. Staged only once memory
+   * ran out, a bulk UPDATE of an indexed column was refused at sizes that fit.
+   */
+  #stageBeforeRoomEnds(bytes: number, growth: (() => number) | undefined): boolean {
+    if (this.#holder === null) return false;
+    // No memtable leaves more than it holds.
+    const room = this.#stageRoom() - bytes;
+    if (room >= 2 * this.#grant.allocated) return false;
+    let most = 0;
+    for (const state of this.#tables.values())
+      for (const memtable of state.view.memtables)
+        if (memtable.state === "frozen" && memtable.staged === null)
+          most = Math.max(most, stagedResidualBytes(memtable));
+    return most > 0 && room - most < (growth?.() ?? 0);
+  }
+
   /** Current free row headroom (idle credit + pooled arenas) for stage-refusal change detection. */
   #stageRowFree(): number {
     return Math.max(0, this.#grant.held - this.#grant.allocated) + this.#arenaPool.bytes;
@@ -11013,6 +11058,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
     signal?: AbortSignal,
     holdings?: () => StatementHoldings,
   ): Promise<void> {
+    // The rows of the step this makes room for come after it, and are asked for again: the credit
+    // idle for them would be missing here, and both would be refused.
+    if (this.#stepHold !== null) this.#holdNeed(0);
     // A table this staging adds is dropped by republishing if the transaction rolls back: its
     // pin is reserved first.
     try {
@@ -11062,34 +11110,27 @@ export class WritePathImpl implements WritePath, EngineHooks {
       }
     }
     if (totalCount === 0) return;
-    // When multiple memtables wait to stage under tight headroom, stage one memtable per
-    // publication so each releases its column chunks before the next allocates residual deltas.
-    const splitPieces = totalCount > 1 && this.governorFree() < 2 * 1024 * 1024;
-    if (splitPieces) {
-      for (const [state, list] of pending) {
-        for (const memtable of list) {
-          signal?.throwIfAborted();
-          const unlock = await this.#lock();
-          try {
-            this.#check();
-            signal?.throwIfAborted();
-            await this.#publishStaging(tx, new Map([[state, [memtable]]]), false);
-            this.#check();
-          } finally {
-            unlock();
-          }
-        }
-      }
-      return;
-    }
-    const unlock = await this.#lock();
-    try {
-      this.#check();
+    // Together when there is room for what all of them leave in memory; else one memtable per
+    // publication, so each gives back its rows before the next one's entries are built.
+    let leaves = 0;
+    for (const list of pending.values())
+      for (const memtable of list) leaves += stagedResidualBytes(memtable);
+    const pieces: Array<ReadonlyMap<TableState, readonly Memtable[]>> = [];
+    if (totalCount === 1 || leaves <= this.#stageRoom()) pieces.push(pending);
+    else
+      for (const [state, list] of pending)
+        for (const memtable of list) pieces.push(new Map([[state, [memtable]]]));
+    for (const piece of pieces) {
       signal?.throwIfAborted();
-      await this.#publishStaging(tx, pending, false);
-      this.#check();
-    } finally {
-      unlock();
+      const unlock = await this.#lock();
+      try {
+        this.#check();
+        signal?.throwIfAborted();
+        await this.#publishStaging(tx, piece, false);
+        this.#check();
+      } finally {
+        unlock();
+      }
     }
   }
 

@@ -615,7 +615,8 @@ export class WriteCredits {
    *   (`returningRows`, a flushed memtable it still reads) is taken out: the snapshot's pins count
    *   it, and it becomes that step's credit. Counted twice, a write that fits once a cursor closes
    *   was refused as one that never can. For any other request those bytes stay, under the floor.
-   * - Metadata: the prepaid metadata step and any commit or merge funding beyond allocations,
+   * - Metadata: the prepaid metadata step, a refused attempt's credit until the attempt settles,
+   *   and any commit or merge funding beyond allocations,
    *   and the allocations that stay (`stayingMetadata`, `WritePathImpl.#stayingMetadataBytes`),
    *   as `stayingRows` for the memtable rows. That figure is conservative: every allocation
    *   except the lifetime holding (the current state's) and what returns (an older snapshot's go
@@ -662,6 +663,8 @@ export class WriteCredits {
         this.metadata,
         Math.max(
           this.metadata.allocated + this.#metadataHeadroom,
+          // A refused attempt's, until it settles (`MetadataBudget.fundedBytes`).
+          this.#workingMinimum().metadata ?? 0,
           this.#commitMetadataFunding,
           this.#mergeMetadataFunding,
         ),

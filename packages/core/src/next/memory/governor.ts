@@ -397,7 +397,7 @@ export interface MemoryGovernor {
    * pinned bytes (`EvictableCache.pinnedBytes`), so a wait only their release could serve is
    * refused at once (GOVERNOR-WAIT-POLICY point 5), transient (`overCap` false: it fits once the
    * caller reads or closes the result), never left waiting for the abandoned-stream sweep; and
-   * `quiescentBeside` does not count them as running work. So does what its snapshot keeps from
+   * the quiet watch (`watchQuiet`) does not count them as running work. So does what its snapshot keeps from
    * release (`pins`, by identity, joined to the waiting statements' pins of its space): old row
    * versions a flush or rewrite left for it (Fable High P3: rewrites beside a paused cursor kept
    * 198 MB of retired memtables for it, counted as finite). Returns the unregistration
@@ -2517,7 +2517,7 @@ export class Governor implements MemoryGovernor {
   registerPermanent(
     bytes: () => number,
     label = "owner lifetime holdings",
-    /** The grant that holds it, when one does (`quiescentBeside` leaves it out). */
+    /** The grant that holds it, when one does (the quiet watch leaves it out). */
     grant?: Grant,
     /**
      * Optional breakdown for lifetime bytes held inside shared grants outside `#permanentGrants`
