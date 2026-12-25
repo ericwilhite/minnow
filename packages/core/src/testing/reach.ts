@@ -5535,6 +5535,17 @@ export const COLUMNAR_CHECKPOINT_REACH = [
   "zero resources",
 ] as const;
 
+/** The bounded ranking store under refused allocations (next/exec/window-topk-refusal.test.ts). */
+export const TOPK_REFUSAL_REACH = [
+  "integer batch refused",
+  "exact decimal refused",
+  "buffered batch refused",
+  "refused with rows held",
+  "compacted",
+  "compaction refused",
+  "evicted",
+] as const;
+
 /** Top-k is sufficient state before a cut; generic restore must preserve its peer prefix. */
 export const RETAINED_TOPK_REACH = [
   "rank",
