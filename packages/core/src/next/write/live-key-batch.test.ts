@@ -16,6 +16,7 @@
  *   admission to its end (`stepStored`), within the need its hold keeps (`holdRowsWhileWaiting`).
  */
 import type { Undo } from "./transaction.js";
+import { deleteOrderWork } from "./referential-order.js";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import type { ColumnDef } from "../access/catalog.js";
@@ -493,6 +494,7 @@ function watchSteps(memtables: () => number) {
   };
   const engine = WritePathImpl.prototype as unknown as {
     admit: (...args: unknown[]) => unknown;
+    admitAtOnce: (bytes: number, step: object) => boolean;
     stepStored: (step?: object) => void;
   };
   const writer = KeyWriter.prototype as unknown as { reset: (this: KeyWriter) => void };
@@ -517,6 +519,7 @@ function watchSteps(memtables: () => number) {
     set: marks.set,
     hold: credits.holdRowsWhileWaiting,
     admit: engine.admit,
+    admitAtOnce: engine.admitAtOnce,
     stepStored: engine.stepStored,
     reset: writer.reset,
     reserve: offsets.reserveOffsets,
@@ -557,7 +560,7 @@ function watchSteps(memtables: () => number) {
     }
     return saved.hold.call(this, bytes);
   };
-  engine.admit = function (this: unknown, ...args: unknown[]) {
+  const begin = () => {
     current = {
       start: -1,
       peak: 0,
@@ -575,7 +578,18 @@ function watchSteps(memtables: () => number) {
     copiesPending = -1;
     undoStart = undo?.().length ?? 0;
     steps.push(current);
+  };
+  engine.admit = function (this: unknown, ...args: unknown[]) {
+    begin();
     return saved.admit.apply(this, args);
+  };
+  // A step that never waits (`#takeScratch`): held, and kept to its hold, as any other.
+  engine.admitAtOnce = function (this: unknown, bytes, step) {
+    begin();
+    if (saved.admitAtOnce.call(this, bytes, step)) return true;
+    current = null;
+    steps.pop();
+    return false;
   };
   engine.stepStored = function (this: unknown, step?: object) {
     if (current !== null) {
@@ -620,6 +634,7 @@ function watchSteps(memtables: () => number) {
       marks.set = saved.set;
       credits.holdRowsWhileWaiting = saved.hold;
       engine.admit = saved.admit;
+      engine.admitAtOnce = saved.admitAtOnce;
       engine.stepStored = saved.stepStored;
       writer.reset = saved.reset;
       offsets.reserveOffsets = saved.reserve;
@@ -879,6 +894,9 @@ const changeStores = fc.record({
   referenced: fc.boolean(),
   /** Each row references one of 16 parent rows, ON DELETE CASCADE. */
   cascade: fc.boolean(),
+  /** With `cascade`: a second key of each row to the parent rows, NO ACTION and NULL. What the
+   * cascade deletes no longer refuses, so the actions run in PostgreSQL's order (`#inOrder`). */
+  ordered: fc.boolean(),
   /** An index made after the rows: tombstones then open a memtable of the new schema. */
   lateIndex: fc.boolean(),
   /** The rows flushed to durable groups before the changes. */
@@ -931,6 +949,7 @@ async function changeHistory(s: ChangeStore): Promise<string[]> {
                 ...s.widths.map((_, c) => column(`v${String(c)}`, TEXT)),
                 column("n", INT),
                 ...(s.cascade ? [column("p", TEXT)] : []),
+                ...(s.cascade && s.ordered ? [column("q", TEXT)] : []),
               ],
               s.cascade
                 ? {
@@ -944,6 +963,19 @@ async function changeHistory(s: ChangeStore): Promise<string[]> {
                         onUpdate: "follow",
                         enforced: true,
                       },
+                      ...(s.ordered
+                        ? [
+                            {
+                              name: "t_kept",
+                              columns: [width + 3],
+                              parentTableId: parent,
+                              parentIndexId: path.catalog.table(parent)?.primaryKey ?? 0,
+                              onDelete: "noAction" as const,
+                              onUpdate: "follow" as const,
+                              enforced: true,
+                            },
+                          ]
+                        : []),
                     ],
                   }
                 : {},
@@ -1004,6 +1036,7 @@ async function changeHistory(s: ChangeStore): Promise<string[]> {
               ...s.widths.map((w, c) => values(ids, c, w, "a")),
               ints(ids),
               ...(s.cascade ? [texts(ids.map((r) => `p${String(r % 16)}`))] : []),
+              ...(s.cascade && s.ordered ? [texts(ids.map(() => null))] : []),
             ),
             null,
           ),
@@ -1029,6 +1062,7 @@ async function changeHistory(s: ChangeStore): Promise<string[]> {
         .current()
         .internalTable(table).segments;
       let parentsNow: number[] = [];
+      const chunks = deleteOrderWork.batchedWrites;
       watch.undoOf(() => (tx as unknown as { undo: Undo[] }).undo);
       watch.arm();
       try {
@@ -1065,6 +1099,7 @@ async function changeHistory(s: ChangeStore): Promise<string[]> {
             ...s.widths.map(() => texts(proposed.map(() => null))),
             ints(proposed.map(() => 0)),
             ...(s.cascade ? [texts(proposed.map(() => null))] : []),
+            ...(s.cascade && s.ordered ? [texts(proposed.map(() => null))] : []),
           ];
           await st
             .table(table)
@@ -1141,6 +1176,8 @@ async function changeHistory(s: ChangeStore): Promise<string[]> {
         writerSteps.reach("a delete encodes referenced keys");
       if (c.kind === "cascade" && parentsNow.length > 0 && located.length > 0)
         writerSteps.reach("a cascade delete");
+      if (deleteOrderWork.batchedWrites > chunks)
+        writerSteps.reach("a cascade in PostgreSQL's order, a chunk at a time");
       const mine = watch.steps.slice(first);
       if (c.kind.startsWith("update") && mine.length > 0 && located.length > 0)
         writerSteps.reach("an update's halves share a step");
@@ -1232,12 +1269,88 @@ it("keeps a one-row DELETE's live re-key capture within its step's hold", async 
       memtableRows: undefined,
       referenced: false,
       cascade: false,
+      ordered: false,
       lateIndex: false,
       flushed: false,
       rekeys: true,
       changes: [{ kind: "delete", count: 1, width: 0 }],
     }),
   ).toEqual([]);
+}, 60_000);
+
+/**
+ * A DELETE of more parents than are put in row order in place, whose two keys each refuse nothing:
+ * the lists that merge the two keys' checks are the statement's own working memory, and held too.
+ */
+it("holds what puts a large DELETE's checks of two referenced keys in row order", async () => {
+  const h = new Harness("strict", "sim", undefined, undefined, { merges: { mode: "off" } });
+  const path = await h.open();
+  const watch = watchSteps(() => 0);
+  try {
+    let parent = 0;
+    await autocommit(path, async (st) => {
+      parent =
+        (
+          await st.changeCatalog({
+            kind: "createTable",
+            table: tableInput("p", [column("id", INT, false), column("u", INT)], {
+              unique: [{ name: "p_u", columns: [1] }],
+            }),
+          })
+        ).id ?? 0;
+    });
+    const indexes = need(path.catalog.table(parent)).indexes;
+    await autocommit(path, async (st) => {
+      await st.changeCatalog({
+        kind: "createTable",
+        table: tableInput("c", [column("a", INT), column("b", INT)], {
+          primaryKey: null,
+          foreignKeys: indexes.map((index, k) => ({
+            name: `c_${String(k)}`,
+            columns: [k],
+            parentTableId: parent,
+            parentIndexId: index.id,
+            onDelete: "noAction" as const,
+            onUpdate: "follow" as const,
+            enforced: true,
+          })),
+        }),
+      });
+    });
+    const ids = Array.from({ length: 5_000 }, (_, k) => k);
+    await autocommit(path, (st) => st.table(parent).insert(batch(ints(ids), ints(ids)), null));
+    const tx = await path.begin();
+    const st = tx.statement({ rules });
+    const located = (await locatedRowsOf(st.view, parent)).map((row) => row.locator);
+    const admitted = vi.spyOn(WritePathImpl.prototype, "admitAtOnce");
+    watch.arm();
+    for (let from = 0; from < located.length; from += 2048)
+      await st
+        .table(parent)
+        .delete(batch(locators(located.slice(from, from + 2048), parent)), null);
+    await st.end();
+    watch.outside.armed = false;
+    expect(
+      admitted.mock.calls.map(([bytes]) => bytes),
+      "one reference of each check",
+    ).toEqual([2 * 5_000 * 8]);
+    admitted.mockRestore();
+    expect(watch.outside.bytes, watch.outside.where).toBe(0);
+    for (const step of watch.steps.filter(({ start }) => start >= 0))
+      expect(step.peak).toBeLessThanOrEqual(step.floor);
+    await (
+      await tx.commit(null)
+    ).durable;
+    const view = path.pin();
+    try {
+      expect(await rowsOf(view, parent)).toEqual([]);
+    } finally {
+      view.release();
+    }
+  } finally {
+    watch.stop();
+    await h.close();
+  }
 }, 60_000);
 
 const reservations = fc.record({
