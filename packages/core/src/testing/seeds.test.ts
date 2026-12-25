@@ -1,9 +1,10 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import regressions from "../../regression-seeds.json" with { type: "json" };
-import { committedSeeds, seedsFor } from "./seeds.js";
+import { committedSeeds, seededExamples, seedsFor } from "./seeds.js";
 
 const regressionSeeds = regressions as { suites: Record<string, readonly number[]> };
 
@@ -39,7 +40,7 @@ function testFiles(): Array<{ path: string; text: string }> {
     );
 }
 
-/** The text of each `fc.assert(...)` call, matched by parentheses. */
+/** The text of each `fc.assert(...)` call, matched by parentheses outside strings and comments. */
 function assertCalls(text: string): string[] {
   const calls: string[] = [];
   for (
@@ -48,10 +49,64 @@ function assertCalls(text: string): string[] {
     start = text.indexOf("fc.assert(", start + 1)
   ) {
     let depth = 0;
+    let quote: string | null = null;
+    let lineComment = false;
+    let blockComment = false;
+    let escaped = false;
     for (let index = start + "fc.assert".length; index < text.length; index += 1) {
-      const character = text[index];
-      if (character === "(") depth += 1;
-      else if (character === ")" && --depth === 0) {
+      const ch = text[index] ?? "";
+      const next = text[index + 1] ?? "";
+      if (lineComment) {
+        if (ch === "\n") lineComment = false;
+        continue;
+      }
+      if (blockComment) {
+        if (ch === "*" && next === "/") {
+          blockComment = false;
+          index += 1;
+        }
+        continue;
+      }
+      if (quote !== null) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === "/" && next === "/") {
+        lineComment = true;
+        index += 1;
+        continue;
+      }
+      if (ch === "/" && next === "*") {
+        blockComment = true;
+        index += 1;
+        continue;
+      }
+      if (ch === "/") {
+        let prev = index - 1;
+        while (prev >= start && /\s/u.test(text[prev] ?? "")) prev -= 1;
+        const prevCh = text[prev] ?? "";
+        if ("(,=:[!&|?;{}\n".includes(prevCh)) {
+          let inClass = false;
+          let regexEsc = false;
+          for (index += 1; index < text.length; index += 1) {
+            const rc = text[index] ?? "";
+            if (regexEsc) regexEsc = false;
+            else if (rc === "\\") regexEsc = true;
+            else if (rc === "[") inClass = true;
+            else if (rc === "]") inClass = false;
+            else if (rc === "/" && !inClass) break;
+          }
+          continue;
+        }
+      }
+      if (ch === '"' || ch === "'" || ch === "`") {
+        quote = ch;
+        continue;
+      }
+      if (ch === "(") depth += 1;
+      else if (ch === ")" && --depth === 0) {
         calls.push(text.slice(start, index + 1));
         break;
       }
@@ -101,6 +156,21 @@ describe("regression seeds", () => {
     }
   });
 
+  it("runs pinned examples once on the first seed plus randomRuns on every seed", () => {
+    const seeds = [0x10, 0x20];
+    const ex = [[1], [2], [3]] as const;
+    expect(seededExamples(0x10, seeds, 4, ex)).toEqual({
+      seed: 0x10,
+      numRuns: 7,
+      examples: [[1], [2], [3]],
+    });
+    expect(seededExamples(0x20, seeds, 4, ex)).toEqual({
+      seed: 0x20,
+      numRuns: 4,
+    });
+    expect(() => seededExamples(0x10, seeds, 0, ex)).toThrow(RangeError);
+  });
+
   it("seeds every generated property from the registry", () => {
     // fast-check without a seed draws a fresh one on every run, so a CI failure is a flake
     // nobody can replay and the soak runner never explores the property. Every property takes
@@ -109,9 +179,40 @@ describe("regression seeds", () => {
       if (!text.includes("fc.assert(")) continue;
       expect(text, `${path} draws its seeds from seedsFor`).toMatch(/seedsFor\("/);
       for (const call of assertCalls(text)) {
-        expect(call, `${path}: fc.assert without a seed`).toMatch(/[{,]\s*seed\b/);
+        const hasSeed = /[{,]\s*seed\b/u.test(call) || /\bseededExamples\s*\(\s*seed\b/u.test(call);
+        expect(hasSeed, `${path}: fc.assert without a seed`).toBe(true);
       }
     }
+  });
+
+  it("refuses a property whose pinned examples leave no random run, however they are built", () => {
+    const property = fc.property(fc.nat(), () => undefined);
+    const examples = Array.from({ length: 3 }, (_, i): [number] => [i]);
+    const [seed = 0] = seedsFor("never-recorded", [1]);
+    for (const numRuns of [2, 3]) {
+      expect(() => fc.assert(property, { seed, numRuns, examples })).toThrow(RangeError);
+      expect(() => fc.check(property, { seed, numRuns, examples })).toThrow(RangeError);
+    }
+    expect(fc.check(property, { seed, numRuns: 4, examples }).numRuns).toBe(4);
+    // A replay runs the case its path names.
+    fc.assert(property, { seed, numRuns: 1, path: "0", examples });
+  });
+
+  it("draws the same random cases on a seed with its examples and without them", () => {
+    const seeds = [0x10, 0x20];
+    const examples: Array<[number]> = [[-1], [-2], [-3]];
+    const drawn = (seed: number, campaign: readonly number[]) => {
+      const values: number[] = [];
+      fc.assert(
+        fc.property(fc.integer({ min: 0 }), (value) => {
+          values.push(value);
+        }),
+        seededExamples(seed, campaign, 5, examples),
+      );
+      return values;
+    };
+    // `MINNOW_SEED` makes the second seed the only one, so the replay runs the examples first.
+    expect(drawn(0x20, [0x20])).toEqual([-1, -2, -3, ...drawn(0x20, seeds)]);
   });
 
   it("names every suite the soak runner explores", () => {

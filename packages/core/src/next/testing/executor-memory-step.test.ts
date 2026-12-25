@@ -1,8 +1,8 @@
 /** Production executor memory reads must use B3's admitted, caller-owned prefix API. */
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { afterAll, expect, it } from "vitest";
 import { createReach } from "../../testing/reach.js";
-import { seedsFor } from "../../testing/seeds.js";
+import { seededExamples, seedsFor } from "../../testing/seeds.js";
 import type { MemorySegment, Snapshot, TableSnapshot } from "../access/snapshot.js";
 import { Governor, MemoryAdmissionError } from "../memory/governor.js";
 import { ChunkReader } from "../page/reader.js";
@@ -15,21 +15,27 @@ function executionError(error: unknown): Error {
   return error instanceof Error ? error : new Error("Executor failed", { cause: error });
 }
 
-it.each(seedsFor("next-executor-memory-step", [0xc433, 0xc434]))(
+const memoryStepSeeds = seedsFor("next-executor-memory-step", [0xc433, 0xc434]);
+const memoryStepReach = createReach("executor memory step", [
+  "memory-view",
+  "publication",
+  "multiblob",
+  "oversized-prefix",
+  "concurrent",
+  "bounded-call",
+  "caller-output",
+  "cancelled",
+  "rows",
+  "released",
+]);
+afterAll(() => {
+  memoryStepReach.assertReached();
+});
+
+it.each(memoryStepSeeds)(
   "keeps real memory reads inside each execution's admitted prefix (seed %i)",
   async (seed) => {
-    const reach = createReach("executor memory step", [
-      "memory-view",
-      "publication",
-      "multiblob",
-      "oversized-prefix",
-      "concurrent",
-      "bounded-call",
-      "caller-output",
-      "cancelled",
-      "rows",
-      "released",
-    ]);
+    const reach = memoryStepReach;
     await fc.assert(
       fc.asyncProperty(
         fc.boolean(),
@@ -204,18 +210,13 @@ it.each(seedsFor("next-executor-memory-step", [0xc433, 0xc434]))(
           }
         },
       ),
-      {
-        seed,
-        numRuns: 4,
-        examples: [
-          [false, false, false, 1],
-          [true, true, false, 2],
-          [false, true, true, 2],
-          [true, false, true, 1],
-        ],
-      },
+      seededExamples(seed, memoryStepSeeds, 4, [
+        [false, false, false, 1],
+        [true, true, false, 2],
+        [false, true, true, 2],
+        [true, false, true, 1],
+      ]),
     );
-    reach.assertReached();
   },
   120000,
 );

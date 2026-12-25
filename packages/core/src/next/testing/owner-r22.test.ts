@@ -7,7 +7,7 @@ import { ProtocolClient } from "../owner/client.js";
 import { TRANSFER_MIN_BYTES, transferFor } from "../owner/frame.js";
 import { PROTOCOL_VERSION, RELEASE_DELAY_MS, type OwnerMessage } from "../owner/protocol.js";
 import type { ServerPort } from "../owner/server.js";
-import { harness, seed, sleep } from "./owner-harness.js";
+import { fakeOwner, harness, seed, sleep } from "./owner-harness.js";
 
 /** A server-side port that records each message with the transfer list it was posted with. */
 function recordingPort(server: ReturnType<typeof harness>["server"]) {
@@ -50,45 +50,6 @@ function recordingPort(server: ReturnType<typeof harness>["server"]) {
     ...extra,
   });
   return { posted, deliver, statement };
-}
-
-/** A client-side fake owner: answers hello, records what the client sends. */
-function fakeOwner() {
-  const sent: Array<Record<string, unknown>> = [];
-  const port = {
-    onmessage: null as ((event: { data: unknown }) => void) | null,
-    close: () => undefined,
-    postMessage(message: Record<string, unknown>) {
-      sent.push(message);
-      if (message.t === "hello")
-        queueMicrotask(() =>
-          port.onmessage?.({
-            data: { t: "welcome", databaseId: 1n, ownerId: "o", protocol: PROTOCOL_VERSION },
-          }),
-        );
-    },
-  };
-  const done = (seq: number, frames: unknown[]) => {
-    port.onmessage?.({
-      data: {
-        t: "done",
-        seq,
-        columns: [],
-        frames,
-        summary: {
-          command: "SELECT",
-          rowCount: 1,
-          counts: null,
-          lsn: null,
-          replayed: false,
-          closedEarly: false,
-          transaction: "idle",
-          catalogVersion: 1,
-        },
-      },
-    });
-  };
-  return { port: port as unknown as MessagePort, sent, done };
 }
 
 const frame = (sequence: number, bytes: number) => ({
@@ -139,7 +100,7 @@ describe("R22.2: releases ride on the next request", () => {
     await client.connect(owner.port);
     const first = client.query("SELECT 1");
     const firstSeq = owner.sent.at(-1)?.seq as number;
-    owner.done(firstSeq, [frame(0, 64)]);
+    owner.doneFrames(firstSeq, [frame(0, 64)]);
     await first;
     const second = client.query("SELECT 2").catch(() => undefined);
     const request = owner.sent.at(-1);
@@ -156,7 +117,7 @@ describe("R22.2: releases ride on the next request", () => {
     await client.connect(owner.port);
     const query = client.query("SELECT 1");
     const seq = owner.sent.at(-1)?.seq as number;
-    owner.done(seq, [frame(0, 64)]);
+    owner.doneFrames(seq, [frame(0, 64)]);
     await query;
     expect(owner.sent.filter((message) => message.t === "release")).toEqual([]);
     await sleep(RELEASE_DELAY_MS + 10);
@@ -172,7 +133,7 @@ describe("R22.2: releases ride on the next request", () => {
     await client.connect(owner.port);
     const query = client.query("SELECT 1", [], { windowBytes: 4096 });
     const seq = owner.sent.at(-1)?.seq as number;
-    owner.done(seq, [frame(0, 2048)]);
+    owner.doneFrames(seq, [frame(0, 2048)]);
     await query;
     expect(owner.sent.filter((message) => message.t === "release")).toEqual([
       { t: "release", target: seq, through: 0 },

@@ -1,9 +1,9 @@
 /** Complete aggregation minima wait atomically; admitted state never depends on another query's credit. */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { expect, it, vi } from "vitest";
+import { afterAll, expect, it, vi } from "vitest";
 import { createReach, AGGREGATE_PROGRESS_REACH } from "../../testing/reach.js";
-import { seedsFor } from "../../testing/seeds.js";
+import { seededExamples, seedsFor } from "../../testing/seeds.js";
 import { Governor } from "../memory/governor.js";
 import type { Batch } from "../vector/vector.js";
 import type { Execution, PreparedPlan } from "../exec/executor.js";
@@ -93,10 +93,16 @@ function deferred() {
   return { promise, resolve };
 }
 
-it.each(seedsFor("next-aggregation-native-progress", [0xb49b, 0xb49c]))(
+const aggProgressSeeds = seedsFor("next-aggregation-native-progress", [0xb49b, 0xb49c]);
+const aggProgressReach = createReach("aggregation memory progress", AGGREGATE_PROGRESS_REACH);
+afterAll(() => {
+  aggProgressReach.assertReached();
+});
+
+it.each(aggProgressSeeds)(
   "waits without partial state, then grows and promotes under competing pressure (seed %i)",
   async (seed) => {
-    const reach = createReach("aggregation memory progress", AGGREGATE_PROGRESS_REACH);
+    const reach = aggProgressReach;
     let history = 0;
     const core = await new StorageCore(32768).open(),
       pg = new PGlite();
@@ -312,17 +318,12 @@ it.each(seedsFor("next-aggregation-native-progress", [0xb49b, 0xb49c]))(
             }
           },
         ),
-        {
-          seed,
-          numRuns: 3,
-          examples: [
-            [600, 8, true, false],
-            [600, 8, false, true],
-            [900, 16, false, false],
-          ],
-        },
+        seededExamples(seed, aggProgressSeeds, 3, [
+          [600, 8, true, false],
+          [600, 8, false, true],
+          [900, 16, false, false],
+        ]),
       );
-      reach.assertReached();
     } finally {
       packed.mockRestore();
       await pg.close();

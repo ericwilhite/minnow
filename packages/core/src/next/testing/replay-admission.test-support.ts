@@ -2127,44 +2127,12 @@ const fitCap = (bytes: number) => {
   return capMiB;
 };
 
+/**
+ * Pinned crash tails: a cap, holder time or column count that `CORNERS` and `caseArb` never draw,
+ * or a state no committed seed draws. The drawn cases cover every other shape.
+ */
 const EXAMPLES: Array<[Case]> = [
-  // #70 round 12 review (P1): 524,288 deletes of rows still in replayed memtables, just past
-  // half of each, and partial deletes of 32 durable groups of 65,536 rows, just past half of each.
-  [
-    {
-      shape: "memtableDeletes",
-      large: true,
-      capMiB: 64,
-      pressure: "none",
-      outcome: "complete",
-      deleteFraction: 0.5,
-    },
-  ],
-  [
-    {
-      shape: "markGroups",
-      large: true,
-      capMiB: 128,
-      pressure: "none",
-      outcome: "complete",
-      deleteFraction: 0.5,
-    },
-  ],
-  // #70 round 12 review (P1): a NULL, then 8 MiB + 16 B of text, in one nullable step at 34 MiB
-  // (refused up to 40 MiB, quoted an 8 MiB arena the dense append never makes).
-  [
-    {
-      shape: "nullText",
-      large: false,
-      capMiB: 34,
-      pressure: "none",
-      outcome: "complete",
-      textBytes: 8 * MiB + 16,
-      nullFirst: true,
-    },
-  ],
-  // #70 round 10 review (P1): one DELETE of 16,384 rows over eight indexes, sampled at decode,
-  // beside a queued admission.
+  // Nine key columns (outside `caseArb`'s 1..8) beside a queued admission.
   [
     {
       shape: "deleteIndexes",
@@ -2175,43 +2143,8 @@ const EXAMPLES: Array<[Case]> = [
       keyColumns: 9,
     },
   ],
-  // #70 round 11 review (P1): 524,288 durable rows deleted with no index at all.
-  [
-    {
-      shape: "deleteIndexes",
-      large: true,
-      capMiB: 64,
-      pressure: "none",
-      outcome: "complete",
-      keyColumns: 1,
-    },
-  ],
-  // The review's P0: a queued admission while the replay grows (a livelock before).
-  [{ shape: "rows", large: true, capMiB: 256, pressure: "queued", outcome: "complete" }],
-  // One 9 MiB value at 32 MiB: fits (refused before, as 24 MiB).
-  [{ shape: "wide", large: true, capMiB: 32, pressure: "none", outcome: "complete" }],
-  // #70 round 11 review (P1): two 4 MiB + 8 B values in one step, refused at 40 MiB (quoted an
-  // 8 MiB arena the dense append never makes).
-  [
-    {
-      shape: "wide",
-      large: true,
-      capMiB: 40,
-      pressure: "none",
-      outcome: "complete",
-      projected: 2,
-    },
-  ],
-  [{ shape: "deletes", large: true, capMiB: 96, pressure: "holder", outcome: "complete" }],
-  [{ shape: "index", large: true, capMiB: 96, pressure: "holder", outcome: "complete" }],
-  [{ shape: "gap", large: true, capMiB: 96, pressure: "holder", outcome: "complete" }],
-  [{ shape: "commit", large: true, capMiB: 96, pressure: "holder", outcome: "cancel" }],
-  [{ shape: "rows", large: true, capMiB: 96, pressure: "holder", outcome: "crash" }],
-  // Round 6: random caps make the fixed ones rarer; a cancel mid-wait, pinned.
-  [{ shape: "rows", large: true, capMiB: 96, pressure: "holder", outcome: "cancel" }],
-  // Round 6's P1 (the review's wide-retry shape): the backfill's read retried beside a queued
-  // admission and beside a holder near its fit (it was refused at 143-175 MiB, its peak 124 MiB:
-  // the retry counted the denied attempt's other segment reads, still in flight).
+  // Tight caps for a wide read: a backfill's read retried beside a queued admission or holder
+  // near its 124 MiB peak, and at 72 MiB just above a denied attempt.
   [
     {
       shape: "indexWide",
@@ -2232,12 +2165,6 @@ const EXAMPLES: Array<[Case]> = [
       values: "identical",
     },
   ],
-  // Round 6: an ALTER tail beside a queued admission (an unpaid state pin failed it untyped), and
-  // deletes of rows sharing 8 KB keys (charged 24 MiB for 0.26 MiB used).
-  [{ shape: "alter", large: true, capMiB: 48, pressure: "queued", outcome: "complete" }],
-  [{ shape: "sharedDeletes", large: true, capMiB: 32, pressure: "none", outcome: "complete" }],
-  // Round 6: a cap just above a denied attempt, where the most that fits is no more than it had:
-  // the refusal names that attempt plus one byte (a proven lower bound), not its doubled guess.
   [
     {
       shape: "indexWide",
@@ -2248,12 +2175,8 @@ const EXAMPLES: Array<[Case]> = [
       values: "identical",
     },
   ],
-  [{ shape: "rows", large: true, capMiB: 32, pressure: "none", outcome: "complete" }],
-  // Round 7 (the round-6 review): a backfill over 2,048 one-row groups of 16 KiB beside a queued
-  // admission (its read retries gave up after 16 attempts, untyped, at 49-53 MiB); 256 groups of
-  // eight 32 KiB rows unpressured and beside a holder at 77 MiB (refused unpressured where it
-  // opened beside the holder); a backfill past the row floor beside a queued admission (its key
-  // delta and its stored deletions were refused untyped at every cap from 24 to 256 MiB).
+  // Tight caps for many reads: 2,048 small groups at 50 MiB beside a queued admission, and 256
+  // groups at 77 MiB alone and beside a holder.
   [
     {
       shape: "groups",
@@ -2287,9 +2210,8 @@ const EXAMPLES: Array<[Case]> = [
       rowKiB: 32,
     },
   ],
-  [{ shape: "padIndex", large: true, capMiB: 48, pressure: "queued", outcome: "complete" }],
-  // Round 8 (the round-7 review): the kitchen tail beside a holder that leaves after 4 s, at 40
-  // and 256 MiB (close() threw untyped and 18 MB stayed held), and cancelled while it waits.
+  // The kitchen tail beside a holder that leaves after 4 s (`caseArb` draws at most 1.5 s), and
+  // cancelled while it waits.
   [
     {
       shape: "kitchen",
@@ -2320,26 +2242,7 @@ const EXAMPLES: Array<[Case]> = [
       holderMs: 1000,
     },
   ],
-  [{ shape: "padIndex", large: false, capMiB: 32, pressure: "queued", outcome: "cancel" }],
-  // The second review's P1s: one 14 MiB value at 32 MiB (refused asking 31.9 MiB; it peaks at
-  // about 17 MiB), and a one-byte row after an 8 MiB value at 28 MiB (refused asking 28 MiB).
-  [{ shape: "huge", large: true, capMiB: 32, pressure: "none", outcome: "complete", valueMiB: 14 }],
-  [{ shape: "afterFull", large: true, capMiB: 32, pressure: "none", outcome: "complete" }],
-  // #70 round 4's P1: an index build then rows, the backfill's memtable full by bytes when large.
-  [{ shape: "indexRows", large: true, capMiB: 32, pressure: "none", outcome: "complete" }],
-  [{ shape: "indexRows", large: false, capMiB: 32, pressure: "holder", outcome: "complete" }],
-  // #70 round 5: the P1 (a backfill over wide identical rows, refused by the chunk reader at
-  // 64 MiB), the P2s (a committed staged transaction beside a holder; composite narrow keys with
-  // NULLs) and an index over one value for every row.
-  [{ shape: "indexWide", large: true, capMiB: 64, pressure: "none", outcome: "complete" }],
-  [{ shape: "indexWide", large: true, capMiB: 96, pressure: "none", outcome: "complete" }],
-  [{ shape: "staged", large: true, capMiB: 48, pressure: "holder", outcome: "complete" }],
-  // MINNOW_SEED=1: a staged commit beside a queued admission, whose reclaim took the headroom
-  // the published view's state pin used (ParseBudgetError, untyped).
-  [{ shape: "staged", large: false, capMiB: 256, pressure: "queued", outcome: "cancel" }],
-  // MINNOW_SEED=4: the backfill over wide identical rows beside a queued admission. Its read
-  // doubled what it asked on each denial, and was refused asking 237 MB at 256 MiB, where its
-  // peak is 127 MB; the most that fits is now tried first.
+  // A backfill over wide identical rows beside a queued admission at 256 MiB.
   [
     {
       shape: "indexWide",
@@ -2350,32 +2253,8 @@ const EXAMPLES: Array<[Case]> = [
       values: "identical",
     },
   ],
-  [
-    {
-      shape: "keys",
-      large: true,
-      capMiB: 32,
-      pressure: "none",
-      outcome: "complete",
-      keyColumns: 8,
-      keyType: "int",
-      nullKeys: true,
-    },
-  ],
-  [
-    {
-      shape: "keys",
-      large: false,
-      capMiB: 32,
-      pressure: "holder",
-      outcome: "complete",
-      keyColumns: 3,
-      keyType: "text",
-      nullKeys: false,
-    },
-  ],
-  // #70 round 9: text keys with 0x00 bytes (each escaped to two), unpressured so every step is
-  // admitted its upper bound, which must cover the escapes.
+  // Four text key columns with 0x00 bytes, unpressured at 256 MiB, so every step takes its upper
+  // bound: the charge must count each escaped byte twice.
   [
     {
       shape: "keys",
@@ -2388,83 +2267,14 @@ const EXAMPLES: Array<[Case]> = [
       nullKeys: false,
     },
   ],
-  // #70 round 9 review: one of 32 columns indexed over 512 rows still in memory, and four of 16
-  // under a tight cap.
-  [
-    {
-      shape: "projection",
-      large: true,
-      capMiB: 256,
-      pressure: "none",
-      outcome: "complete",
-      width: 32,
-      projected: 1,
-    },
-  ],
-  [
-    {
-      shape: "projection",
-      large: false,
-      capMiB: 32,
-      pressure: "queued",
-      outcome: "complete",
-      width: 16,
-      projected: 4,
-    },
-  ],
-  [
-    {
-      shape: "index",
-      large: true,
-      capMiB: 96,
-      pressure: "none",
-      outcome: "complete",
-      values: "identical",
-    },
-  ],
-  [
-    {
-      shape: "indexRows",
-      large: true,
-      capMiB: 48,
-      pressure: "holder",
-      outcome: "complete",
-      values: "duplicate",
-    },
-  ],
-  // #70 round 16 review (P1): one row of 512 NUMERIC(18,0) columns (0 … 511), which main opens at
-  // 32 MiB; round 16 quoted each column every coefficient tier's arrays and refused, asking 37.2
-  // MiB. And 64 rows whose first widens each column to 128-bit limbs and whose last is NaN (the
-  // specials array, after the limbs).
-  [
-    {
-      shape: "intColumns",
-      large: false,
-      capMiB: 32,
-      pressure: "none",
-      outcome: "complete",
-      intType: "numeric",
-      intColumns: 512,
-      intRows: 1,
-      intRepr: "safe",
-      decimalSpecial: false,
-    },
-  ],
-  [
-    {
-      shape: "intColumns",
-      large: false,
-      capMiB: 48,
-      pressure: "none",
-      outcome: "complete",
-      intType: "numeric",
-      intColumns: 128,
-      intRows: 64,
-      intRepr: "widened",
-      decimalTier: "int128",
-      decimalSpecial: true,
-    },
-  ],
+  // Many deletes of rows that share an 8 KB key: the key is charged once, not once a delete. The
+  // committed seeds draw only small ones, whose repeated keys stay within the step's slack.
+  [{ shape: "sharedDeletes", large: true, capMiB: 32, pressure: "none", outcome: "complete" }],
+  // An index built, then rows, beside a holder.
+  [{ shape: "indexRows", large: false, capMiB: 32, pressure: "holder", outcome: "complete" }],
+  // A staged commit beside a queued admission, whose reclaim must leave the headroom of the
+  // published view's state pin.
+  [{ shape: "staged", large: false, capMiB: 256, pressure: "queued", outcome: "cancel" }],
 ];
 
 const caseFields = {

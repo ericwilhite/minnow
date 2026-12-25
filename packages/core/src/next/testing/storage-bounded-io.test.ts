@@ -21,7 +21,7 @@ import {
   METADATA_WORKSPACE_BYTES,
 } from "../storage/metadata-journal.js";
 import { METADATA_PAGE_BYTES } from "../storage/contract.js";
-import { ScriptedMetadataPages } from "./metadata-test-support.js";
+import { ScriptedMetadataPages } from "../storage/metadata-test-support.js";
 
 const reach = createReach("storage bounded I/O", STORAGE_BOUNDED_IO_REACH);
 for (const lazy of [false, true])

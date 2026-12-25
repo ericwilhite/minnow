@@ -1,7 +1,7 @@
 /** access/catalog.ts: a catalog and its logged changes retain the same resolved identities. */
 import fc from "fast-check";
-import { expect, it } from "vitest";
-import { seedsFor } from "../../testing/seeds.js";
+import { afterAll, expect, it } from "vitest";
+import { seededExamples, seedsFor } from "../../testing/seeds.js";
 import { createReach, CATALOG_NATIVE_REACH } from "../../testing/reach.js";
 import { Harness, autocommit, tableInput, column, INT, BIG } from "./test-support.js";
 import { Catalog } from "./catalog.js";
@@ -9,10 +9,15 @@ import { decodeManifestRoot } from "../format/manifest-codec.js";
 import { decodeCatalogRoot } from "../format/catalog-pages.js";
 import { CATALOG_NATIVE_GRAMMAR } from "../durable-format.js";
 const FREE = { allocate: () => true, free: () => undefined };
-for (const seed of seedsFor("next-catalog-native", [0xb75c, 0xb75d]))
+const catalogNativeSeeds = seedsFor("next-catalog-native", [0xb75c, 0xb75d]);
+const catalogNativeReach = createReach("native catalog replay", CATALOG_NATIVE_REACH);
+afterAll(() => {
+  catalogNativeReach.assertReached();
+});
+for (const seed of catalogNativeSeeds)
   for (const store of ["sim", "memory"] as const)
     it(`retains logical catalog fields through WAL and native publication ${store} seed ${String(seed)}`, async () => {
-      const reach = createReach("native catalog replay", CATALOG_NATIVE_REACH);
+      const reach = catalogNativeReach;
       await fc.assert(
         fc.asyncProperty(
           fc.integer({ min: 1, max: 3 }),
@@ -108,14 +113,9 @@ for (const seed of seedsFor("next-catalog-native", [0xb75c, 0xb75d]))
             reach.reach("zero resources");
           },
         ),
-        {
-          seed,
-          numRuns: 6,
-          examples: [
-            [1, 0, false],
-            [3, 150000, true],
-          ],
-        },
+        seededExamples(seed, catalogNativeSeeds, 4, [
+          [1, 0, false],
+          [3, 150000, true],
+        ]),
       );
-      reach.assertReached();
     }, 120000);

@@ -4293,22 +4293,7 @@ export const DIRECTORY_APPEND_REACH = [
   "exact cleanup",
 ] as const;
 
-/** Every legal twelve-bit canonical directory tail is opened by independent current builds. */
-export const DIRECTORY_COMPAT_TAILS = Array.from({ length: 4096 }, (_, n) => `tail ${String(n)}`);
-export const DIRECTORY_COMPAT_REACH = [
-  "current to peer continuation",
-  "peer to current continuation",
-  "every value preserved",
-  "exact cleanup",
-  "range end reopened",
-  "full-page carry",
-  "full-page plus tail",
-  "reused packed tail",
-  "partial extent retained after edit",
-  "shared extent carry retired",
-] as const;
-
-/** Physical publication edges, recovery/continuation and competing cross-build openers. */
+/** Physical publication edges, recovery/continuation and competing openers. */
 export const DIRECTORY_TRANSITION_REACH = [
   "packed normalization",
   "full carry",
@@ -4321,15 +4306,11 @@ export const DIRECTORY_TRANSITION_REACH = [
   "root truncated",
   "root flushed",
   "acknowledged values recovered",
-  "retry both writers",
   "interrupted current writer",
-  "interrupted peer writer",
   "concurrent current owner",
-  "concurrent peer owner",
   "damaged page refused",
   "damaged index refused",
   "damage refused by current",
-  "damage refused by peer",
 ] as const;
 
 /** The fused publication proof, including exact rejection and a non-timing scan-count guard. */

@@ -806,7 +806,7 @@ for (const seed of seedsFor("next-operator-sqlstate", [0x6501, 0x6502]))
           if (list && rights.length > 1) reach.reach("multi-item list");
           // Rows where PostgreSQL compares the list in one common type: an ARRAY's, one of
           // constants, one of one item. It compares an item that reads a column on its own
-          // (transformAExprIn), which next/ does not yet (round 10: next-parity-gaps.md); the
+          // (transformAExprIn), which next/ does not yet; the
           // SQLSTATE and message are compared there.
           const rowsOf =
             form === "any array" ||
@@ -815,7 +815,7 @@ for (const seed of seedsFor("next-operator-sqlstate", [0x6501, 0x6502]))
               (rights.length <= 1 ||
                 rights.every((right) => (UNTYPED as readonly string[]).includes(right))));
           const untyped = (UNTYPED as readonly string[]).includes(left);
-          // Divergence `simple-case-untyped-test`: PostgreSQL types an untyped CASE test as
+          // A known difference: PostgreSQL types an untyped CASE test as
           // text; next/'s front end desugars CASE x WHEN v before lowering sees the test.
           if (untyped && form === "case when") return;
           if (untyped) reach.reach("untyped left");
@@ -823,8 +823,7 @@ for (const seed of seedsFor("next-operator-sqlstate", [0x6501, 0x6502]))
           // Round 10: an IN list that holds a column beside an untyped value (an item, or the left
           // side) is the follow-up's: PostgreSQL types the column items apart (transformAExprIn),
           // so even its SQLSTATE can differ (`i IN (n52, '1.2345')` and `'1.2345' IN (i, n)`
-          // refuse '1.2345' as an integer; next/ compares the list as numeric). Divergence
-          // `in-list-over-columns`.
+          // refuse '1.2345' as an integer; next/ compares the list as numeric).
           if (
             (form === "in list" || form === "not in list") &&
             literals.length < rights.length &&

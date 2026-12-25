@@ -11,56 +11,14 @@
 import { describe, expect, it } from "vitest";
 import { MAX_OUTSTANDING_REQUESTS } from "../format/ledger.js";
 import { ProtocolClient } from "../owner/client.js";
-import { PROTOCOL_VERSION, type OwnerMessage } from "../owner/protocol.js";
+import type { OwnerMessage } from "../owner/protocol.js";
 import { classifyStatementText } from "../owner/sequence.js";
-import { harness, raw, seed } from "./owner-harness.js";
+import { fakeOwner, harness, raw, seed } from "./owner-harness.js";
 
 const delay = (ms = 40) =>
   new Promise<void>((resolve) => {
     setTimeout(resolve, ms);
   });
-
-type Sent = Record<string, unknown>;
-
-function fakeOwner() {
-  const sent: Sent[] = [];
-  const port = {
-    onmessage: null as ((event: { data: unknown }) => void) | null,
-    close: () => undefined,
-    postMessage(message: Sent) {
-      sent.push(message);
-      if (message.t === "hello")
-        queueMicrotask(() =>
-          port.onmessage?.({
-            data: { t: "welcome", databaseId: 1n, ownerId: "o", protocol: PROTOCOL_VERSION },
-          }),
-        );
-    },
-  };
-  const reply = (data: unknown) => {
-    port.onmessage?.({ data });
-  };
-  const done = (seq: number, command: string, transaction: string) => {
-    reply({
-      t: "done",
-      seq,
-      columns: [],
-      frames: [],
-      summary: {
-        command,
-        rowCount: null,
-        counts: null,
-        lsn: null,
-        replayed: false,
-        closedEarly: false,
-        transaction,
-        catalogVersion: 1,
-      },
-    });
-  };
-  const lastSeq = () => sent.at(-1)?.seq as number;
-  return { port: port as unknown as MessagePort, sent, reply, done, lastSeq };
-}
 
 const outcome = (promise: Promise<unknown>) =>
   promise.then(

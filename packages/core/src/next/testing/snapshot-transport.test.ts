@@ -8,9 +8,9 @@
  * the copy made of it fit that credit together, and an export that fails never ends as a complete
  * archive. */
 import fc from "fast-check";
-import { expect, it, vi } from "vitest";
+import { afterAll, expect, it, vi } from "vitest";
 import type { Grant } from "../memory/governor.js";
-import { seedsFor } from "../../testing/seeds.js";
+import { seededExamples, seedsFor } from "../../testing/seeds.js";
 import { createReach, SNAPSHOT_TRANSPORT_REACH } from "../../testing/reach.js";
 import { OwnerServer, type ServerPort } from "../owner/server.js";
 import { ProtocolClient } from "../owner/client.js";
@@ -26,9 +26,14 @@ function equalBytes(a: Uint8Array, b: Uint8Array | undefined): void {
   expect(same).toBe(true);
 }
 
-for (const seed of seedsFor("next-snapshot-transport", [0xb2e7, 0xb2e8]))
+const transportSeeds = seedsFor("next-snapshot-transport", [0xb2e7, 0xb2e8]);
+const transportReach = createReach("snapshot transport", SNAPSHOT_TRANSPORT_REACH);
+afterAll(() => {
+  transportReach.assertReached();
+});
+for (const seed of transportSeeds)
   it(`dedicated bounded archive chunks and handle cleanup ${String(seed)}`, async () => {
-    const reach = createReach("snapshot transport", SNAPSHOT_TRANSPORT_REACH);
+    const reach = transportReach;
     await fc.assert(
       fc.asyncProperty(
         fc.integer({ min: 1, max: 3 * SNAPSHOT_TRANSFER_BYTES + 31 }),
@@ -259,20 +264,15 @@ for (const seed of seedsFor("next-snapshot-transport", [0xb2e7, 0xb2e8]))
           }
         },
       ),
-      {
-        seed,
-        numRuns: 8,
-        examples: [
-          [(1 << 20) + 31, "all", [Number.POSITIVE_INFINITY]],
-          [1, "break", [Number.POSITIVE_INFINITY]],
-          [17, "cancel", [Number.POSITIVE_INFINITY]],
-          [33, "reconnect", [Number.POSITIVE_INFINITY]],
-          [64, "owner change", [Number.POSITIVE_INFINITY]],
-          [3 << 20, "all", [40, 9_000, 7]],
-          [SNAPSHOT_TRANSFER_BYTES, "failure", [40, 9_000, 7]],
-          [100, "failure", [40]],
-        ],
-      },
+      seededExamples(seed, transportSeeds, 8, [
+        [(1 << 20) + 31, "all", [Number.POSITIVE_INFINITY]],
+        [1, "break", [Number.POSITIVE_INFINITY]],
+        [17, "cancel", [Number.POSITIVE_INFINITY]],
+        [33, "reconnect", [Number.POSITIVE_INFINITY]],
+        [64, "owner change", [Number.POSITIVE_INFINITY]],
+        [3 << 20, "all", [40, 9_000, 7]],
+        [SNAPSHOT_TRANSFER_BYTES, "failure", [40, 9_000, 7]],
+        [100, "failure", [40]],
+      ]),
     );
-    reach.assertReached();
   }, 180000);
