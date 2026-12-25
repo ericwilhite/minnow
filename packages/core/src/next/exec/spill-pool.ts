@@ -580,17 +580,13 @@ export class SpillIo {
       if (!this.pool.allocate(ref.length)) throw new RangeError("A spill page could not be read");
     }
     let end: (() => void) | undefined;
-    let bytes: Uint8Array | undefined;
     try {
       end = this.files.beginRead(file);
-      bytes = await file.read(ref);
+      const bytes = await file.read(ref);
       // The backend may return after cancellation. Never hand that page to a decoder.
       this.#checkOpen();
       return { bytes, charged: ref.length };
     } catch (error) {
-      // The cancelled result must not remain owned when its charge is released.
-      // eslint-disable-next-line no-useless-assignment
-      bytes = undefined;
       this.pool.free(ref.length);
       this.checkAborted();
       throw error;

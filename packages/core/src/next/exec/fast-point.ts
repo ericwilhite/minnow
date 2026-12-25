@@ -1985,11 +1985,7 @@ function tryFastRows(
 
           // Phase 4: Opportunistically retain a single-chunk resident memtable before reservation
           // (only when sizing covered the full leaf output and fast-point is ready to reserve).
-          const afterRetain = (
-            retained: boolean,
-            retainAsync: boolean,
-          ): MaybePromise<void> | false => {
-            const allAsync = sizedAsync || retainAsync;
+          const afterRetain = (retained: boolean): MaybePromise<void> | false => {
             if (runtime.signal.aborted) runtime.signal.throwIfAborted();
 
             const reserveWithTable = (
@@ -2038,7 +2034,6 @@ function tryFastRows(
                 ? retainedTableMaybe.then((t) => reserveWithTable(t) as MaybePromise<void>)
                 : reserveWithTable(retainedTableMaybe);
             }
-            void allAsync;
             return reserveWithTable(table);
           };
 
@@ -2046,10 +2041,10 @@ function tryFastRows(
             const firstLoc = sizingLocators[0] ?? -1;
             const ret = runtime.retainSourceRow(spec.leaf.tableId, firstLoc);
             return isPromise(ret)
-              ? ret.then((r) => afterRetain(r, true) as MaybePromise<void>)
-              : afterRetain(ret, false);
+              ? ret.then((r) => afterRetain(r) as MaybePromise<void>)
+              : afterRetain(ret);
           }
-          return afterRetain(false, false);
+          return afterRetain(false);
         };
 
         if (table === null || sizingCount === 0) {

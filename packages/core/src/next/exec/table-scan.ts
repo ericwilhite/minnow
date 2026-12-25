@@ -1609,7 +1609,6 @@ export class TableScan implements BatchSource {
         if (chunk === null) throw new RangeError("Chunk vanished");
         const compiled = pushedColumn(
           column.pages,
-          chunk,
           predicate,
           at(this.#fallbacks, p),
           this.#options.encodedPushdown ?? true,

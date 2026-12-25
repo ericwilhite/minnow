@@ -36,7 +36,7 @@ import { compileExpr, selectTrue, type CompileContext } from "./kernels/compile.
 import { int128At } from "../vector/int128.js";
 import type { Compiled } from "./kernels/vectors.js";
 import { isPromise } from "./pipeline.js";
-import type { ChunkPages, ColumnChunkRef } from "./scan.js";
+import type { ChunkPages } from "./scan.js";
 import { decodeInto, ColumnTarget } from "./column-target.js";
 
 /** `xs[i]`, which must exist. */
@@ -444,7 +444,6 @@ export function loadProfiled(
  */
 export function pushedColumn(
   pages: ChunkPages,
-  _chunk: ColumnChunkRef,
   pushed: PushedPredicate,
   fallback: CompiledFallback,
   encoded = true,

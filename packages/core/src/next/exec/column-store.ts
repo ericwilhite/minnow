@@ -1341,7 +1341,6 @@ export class ColumnStore {
     const keep = Math.ceil(rows / this.chunkRows);
     for (const column of this.#columns) {
       while (column.chunks.length > keep) {
-        const k = column.chunks.length - 1;
         const chunk = column.chunks.pop();
         column.bitmaps.pop();
         column.used.pop();
@@ -1350,7 +1349,6 @@ export class ColumnStore {
         let bytes = this.#chunkBytes(column);
         if (column.layout === "varlen")
           bytes += (chunk.data as Varlen).bytes.length - this.#varlenInitial;
-        void k;
         this.#free(bytes);
       }
     }
@@ -1677,7 +1675,6 @@ function writeDecimal(target: Decimal, at: number, source: Decimal, slot: number
 
 /** One value: slot `slot` of `flat` (non-null) into slot `at` of chunk `target`. */
 function writeSlot(
-  column: Column,
   target: FlatVector,
   at: number,
   flat: FlatVector,
@@ -1732,7 +1729,6 @@ function writeSlot(
       return used;
     }
   }
-  void column;
 }
 
 /** Leaves `count` slots from `at` unwritten (a varlen column's values empty). */
@@ -2070,7 +2066,7 @@ function writeFromSource(
       continue;
     }
     if (target.validity !== null) setValidSlot(column, k, at + i);
-    used = writeSlot(column, target, at + i, source.flat, slot, used);
+    used = writeSlot(target, at + i, source.flat, slot, used);
   }
   column.used[k] = used;
 }
@@ -2154,36 +2150,22 @@ function writeFromStore(
     switch (out.layout) {
       case "int64": {
         const dst = out.values;
-        if (dst.repr !== (source.tier === TIER_SAFE ? "safe" : "int64")) break;
+        // `dst.repr === "safe" && source.tier === TIER_SAFE` was already handled by `gatherF64`.
+        if (dst.repr !== "int64" || source.tier === TIER_SAFE) break;
         let nulls = false;
-        if (dst.repr === "safe") {
-          const values = dst.values;
-          for (let i = 0; i < n; i++) {
-            const id = ids[rows.from + i] ?? -1;
-            if (id < 0) {
-              nulls = true;
-              continue;
-            }
-            values[at + i] =
-              ((chunks[id >>> shift]?.data as typeof out).values.values as Float64Array)[
-                id & mask
-              ] ?? 0;
+        const to = wordsOf(dst.values);
+        for (let i = 0; i < n; i++) {
+          const id = ids[rows.from + i] ?? -1;
+          if (id < 0) {
+            nulls = true;
+            continue;
           }
-        } else {
-          const to = wordsOf(dst.values);
-          for (let i = 0; i < n; i++) {
-            const id = ids[rows.from + i] ?? -1;
-            if (id < 0) {
-              nulls = true;
-              continue;
-            }
-            const from = wordsOf(
-              (chunks[id >>> shift]?.data as typeof out).values.values as BigInt64Array,
-            );
-            const slot = id & mask;
-            to[(at + i) * 2] = from[slot * 2] ?? 0;
-            to[(at + i) * 2 + 1] = from[slot * 2 + 1] ?? 0;
-          }
+          const from = wordsOf(
+            (chunks[id >>> shift]?.data as typeof out).values.values as BigInt64Array,
+          );
+          const slot = id & mask;
+          to[(at + i) * 2] = from[slot * 2] ?? 0;
+          to[(at + i) * 2 + 1] = from[slot * 2 + 1] ?? 0;
         }
         if (nulls || target.validity !== null)
           for (let i = 0; i < n; i++) {
@@ -2359,7 +2341,7 @@ function writeFromStore(
       continue;
     }
     if (target.validity !== null) setValidSlot(column, k, at + i);
-    used = writeSlot(column, target, at + i, chunk, slot, used);
+    used = writeSlot(target, at + i, chunk, slot, used);
   }
   column.used[k] = used;
 }

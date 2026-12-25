@@ -5528,7 +5528,6 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         visit(rel.base);
         visit(rel.step);
       }
-      if (rel.op === "limit" && runtime.bounds(rel).limit === 0) return;
       if (rel.op === "join") {
         visit(rel.left);
         visit(rel.right);
@@ -6235,10 +6234,9 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       if (jsonPlanners.size === 0) return;
       const frontier = chooseJsonFrontier(cut);
       jsonFrontier.set(runtime, frontier);
-      if (jsonPlanners.size > 0)
-        runtime.resultProgressEnvelope(
-          frontier !== null && !hasUnionLimit ? 0 : (cut?.phase.progressBytes ?? null),
-        );
+      runtime.resultProgressEnvelope(
+        frontier !== null && !hasUnionLimit ? 0 : (cut?.phase.progressBytes ?? null),
+      );
       for (const entry of list) {
         const base = jsonPlanners.get(entry.rel.id);
         if (base === undefined) continue;
