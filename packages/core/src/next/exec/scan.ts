@@ -220,7 +220,8 @@ export const chunkReads: ChunkReads = {
   loadTogether(loads) {
     return ChunkReader.loadTogether(
       loads.map(({ reader, pages }) => {
-        if (!(reader instanceof ChunkReader)) throw new TypeError("Expected a B2 chunk reader");
+        if (!(reader instanceof ChunkReader))
+          throw new TypeError("Expected a group page reader (ChunkReader)");
         return { reader, pages };
       }),
     );
