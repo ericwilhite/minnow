@@ -6259,6 +6259,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   /** The frozen bytes a transaction may keep resident before its memtables stage eagerly. */
   #eagerStageBytes(): number {
+    return FROZEN_MEMTABLE_CAP_BYTES;
+  }
+
+  /** Minimum live memtable size that `#freezeOversizedLive()` will freeze on real growth pressure. */
+  #oversizedLiveBytes(): number {
     return Math.min(FROZEN_MEMTABLE_CAP_BYTES, Math.floor(this.#governorCap / 8));
   }
 
@@ -6295,7 +6300,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   #freezeOversizedLive(): boolean {
     const tx = this.#holder;
     if (tx === null || tx.undo.length === 0 || this.#recovering || this.#closed) return false;
-    const cap = this.#eagerStageBytes();
+    const cap = this.#oversizedLiveBytes();
     if (this.#grant.allocated < cap) return false;
     let froze = false;
     for (const state of this.#tables.values()) {
@@ -6354,27 +6359,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const noteRefused = () => {
       if (tx !== null) tx.seenRefusedGrowths = this.#governor.refusedGrowths ?? 0;
     };
-    const metadataDeficit =
-      tx === null
-        ? 0
-        : Math.max(
-            0,
-            this.#credits.metadata.allocated +
-              this.#metadataHeadroom(tx.catalog) -
-              this.#credits.metadata.held,
-          );
-    const lowMetadataHeadroom =
-      tx !== null &&
-      this.#grant.allocated >= this.#eagerStageBytes() &&
-      this.governorFree() < metadataDeficit + 1024 * 1024 &&
-      (metadataDeficit > 0 ||
-        [...this.#tables.values()].some(
-          (state) =>
-            (tx.catalog.table(state.tableId)?.indexes.length ?? 0) > 1 ||
-            tx.catalog.table(state.tableId)?.columns.some((c) => layoutOf(c.type) === "varlen") ===
-              true,
-        ));
-    if (tx !== null && (refusedNow !== tx.seenRefusedGrowths || lowMetadataHeadroom)) {
+    if (tx !== null && refusedNow !== tx.seenRefusedGrowths) {
       tx.seenRefusedGrowths = refusedNow;
       if (this.#freezeOversizedLive()) {
         const pressured = this.#stageCandidates();
@@ -6726,8 +6711,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // SELECT/expression phase runs so wide writes do not starve OutputArena.
       const hasVarlenCommittedMemtables = () => {
         if (
-          this.#governorCap > 24 * 1024 * 1024 ||
-          this.#memtableBytes() < this.#eagerStageBytes() ||
+          this.#governorCap > 22 * 1024 * 1024 ||
+          this.#memtableBytes() < this.#oversizedLiveBytes() ||
           this.governorFree() >= 3 * 1024 * 1024
         )
           return false;
