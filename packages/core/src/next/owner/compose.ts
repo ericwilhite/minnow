@@ -119,7 +119,7 @@ import {
   failedStatementTakesSnapshot,
 } from "../lower/snapshot-rule.js";
 import { statisticsDrifted, type PlanningStatistics } from "../lower/statistics.js";
-import type { LentHoldings, MemoryGovernor, StatementHoldings } from "../memory/governor.js";
+import type { Grant, LentHoldings, MemoryGovernor, StatementHoldings } from "../memory/governor.js";
 import { ReturnPool } from "../exec/return-pool.js";
 import type { SpillService } from "../spill/contract.js";
 import { PG_EPOCH_UNIX_MICROS } from "../temporal.js";
@@ -1381,6 +1381,7 @@ class ComposedSession implements EngineSession {
           readonly snapshot: Snapshot;
           readonly statement: null;
           readonly writerHoldings?: () => LentHoldings | null;
+          readonly outerGrants?: () => readonly Grant[];
         }
       | {
           readonly snapshot: null;
@@ -1433,6 +1434,7 @@ class ComposedSession implements EngineSession {
         snapshot: target.snapshot,
         statement: null,
         ...(target.writerHoldings !== undefined ? { writerHoldings: target.writerHoldings } : {}),
+        ...(target.outerGrants !== undefined ? { outerGrants: target.outerGrants } : {}),
       });
       return execution;
     }
@@ -2124,7 +2126,7 @@ class ComposedSession implements EngineSession {
           if (lowered.kind !== "modify") throw new TypeError("A trigger body must write");
           return lowered.plan;
         },
-        execute: (body, values, view) =>
+        execute: (body, values, view, outerGrants) =>
           this.#execute(
             body,
             values,
@@ -2133,6 +2135,7 @@ class ComposedSession implements EngineSession {
               snapshot: view,
               statement: null,
               writerHoldings: () => this.#writePath().writerHoldings(),
+              outerGrants,
             },
             "atExecuted",
           ),

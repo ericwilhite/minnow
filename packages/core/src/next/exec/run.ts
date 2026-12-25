@@ -2326,7 +2326,7 @@ export class QueryRuntime {
     // The same object while the writer's holdings are (#71 r8 perf: each waiter was rebuilt on
     // every drain of an unchanged queue): its grants array and its view's pin are read live.
     const memo = this.#holdingsMemo;
-    if (memo !== null && memo.writer === writer) return memo.value;
+    if (memo !== null && memo.writer === writer) return withOuter(this.request, memo.value);
     // What only this query's snapshot keeps (a flushed memtable's borrowed chunks, a dropped
     // table's rows) stays while it waits: it returns when the snapshot closes.
     const pins = pinsOf(this.view);
@@ -2335,7 +2335,7 @@ export class QueryRuntime {
         ? { grants: this.#grants, ...pins }
         : { grants: this.#grants, lent: writer, ...pins };
     this.#holdingsMemo = { writer, value };
-    return value;
+    return withOuter(this.request, value);
   }
   /**
    * What is kept while a request of this plan waits: `waitingHoldings` and, when plans run inside
@@ -2807,6 +2807,13 @@ function writerOf(request: ExecuteRequest): LentHoldings | null {
     : (request.statement.writerHoldings?.() ?? null);
 }
 
+/** `holdings` with what the statement a trigger body runs for keeps (`ExecuteRequest.outerGrants`). */
+function withOuter(request: ExecuteRequest, holdings: StatementHoldings): StatementHoldings {
+  const outer = request.statement === null ? request.outerGrants?.() : undefined;
+  if (outer === undefined || outer.length === 0) return holdings;
+  return { ...holdings, grants: [...new Set([...holdings.grants, ...outer])] };
+}
+
 function hasStatement(request: ExecuteRequest): boolean {
   return request.statement !== null;
 }
@@ -2932,6 +2939,7 @@ export class QueryExecution implements Execution {
     const statement = request.statement;
     if (statement !== null) {
       this.#rowHooks = rowHooksFor(statement);
+      this.#rowHooks?.within(() => [...this.callerHoldings().grants].flatMap(accountsOf));
       const outer = statement.waitHoldings ?? null;
       const own = (): StatementHoldings => {
         const holdings = this.#runtime?.waitingHoldings() ?? { grants: [], ...pinsOf(view) };
@@ -2939,7 +2947,7 @@ export class QueryExecution implements Execution {
         if (this.#result !== null) beside.push(this.#result);
         return beside.length === 0
           ? holdings
-          : { ...holdings, grants: [...holdings.grants, ...beside] };
+          : { ...holdings, grants: [...new Set([...holdings.grants, ...beside])] };
       };
       const outerSignal = statement.waitSignal ?? null;
       statement.waitHoldings = own;
@@ -3288,7 +3296,10 @@ export class QueryExecution implements Execution {
     const writer = writerOf(this.request);
     const grants = this.#result === null ? [] : [this.#result];
     const pins = pinsOf(view);
-    return writer === null ? { grants, ...pins } : { grants, lent: writer, ...pins };
+    return withOuter(
+      this.request,
+      writer === null ? { grants, ...pins } : { grants, lent: writer, ...pins },
+    );
   }
 
   /** Connects a (fresh) runtime to this execution's result grant and sink. */

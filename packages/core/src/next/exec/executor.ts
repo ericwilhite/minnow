@@ -295,6 +295,11 @@ export type ExecuteRequest =
        * writer turn, so they stay however long the query waits (`Statement.writerHoldings`).
        */
       readonly writerHoldings?: () => LentHoldings | null;
+      /**
+       * What the statement this query runs for keeps until the query ends: a trigger body's rows
+       * are computed while the statement that fired it still holds its own.
+       */
+      readonly outerGrants?: () => readonly Grant[];
     })
   /** A DML plan inside an open statement: it reads `statement.view` and ends the statement. */
   | (ExecuteBase & { readonly snapshot: null; readonly statement: Statement });

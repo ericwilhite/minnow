@@ -263,7 +263,13 @@ export interface RowTriggerOptions {
   /** Plans a stored body. */
   lower(body: TriggerBody): PhysicalPlan;
   /** Runs a body's query over `view`. */
-  readonly execute: (plan: PhysicalPlan, values: readonly WireValue[], view: Snapshot) => Execution;
+  /** Runs a body's query, inside the statement that keeps `outerGrants` until it ends. */
+  readonly execute: (
+    plan: PhysicalPlan,
+    values: readonly WireValue[],
+    view: Snapshot,
+    outerGrants: () => readonly Grant[],
+  ) => Execution;
 }
 
 /** What one noted AFTER body costs beside its values' text. */
@@ -337,6 +343,7 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
   };
 
   let running: Execution | null = null;
+  let outerGrants: () => readonly Grant[] = () => [];
   const runBody = async (
     body: TriggerDef["statements"][number],
     values: readonly WireValue[],
@@ -365,7 +372,7 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
     const dictionaries = new StreamDictionaries();
     const outer = running;
     try {
-      const exec = execute(inputPlan, values, ownView);
+      const exec = execute(inputPlan, values, ownView, () => outerGrants());
       running = exec;
       for (;;) {
         const frame = await exec.results.next();
@@ -487,6 +494,9 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
     },
     get grants() {
       return grant === null ? [] : [grant];
+    },
+    within: (keeps) => {
+      outerGrants = keeps;
     },
     bodyGrants: () => running?.callerHoldings?.().grants ?? [],
     close: () => {

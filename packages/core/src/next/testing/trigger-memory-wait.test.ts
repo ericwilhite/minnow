@@ -15,6 +15,7 @@ import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { TriggerBatches } from "../owner/trigger-batches.js";
 import { MemoryBackend } from "../storage/memory-store.js";
+import { StatementImpl } from "../write/transaction.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
 const MiB = 1024 * 1024;
@@ -172,6 +173,64 @@ for (const cap of [22.5, 23, 23.5])
         ).tuples()[0],
       ).toEqual([20_000, 1]);
     } finally {
+      stop.abort();
+      await db.close();
+      await owner.close();
+    }
+    expect(governor.usedBytes).toBe(0);
+  }, 60_000);
+
+/**
+ * The other way round: the query of a trigger's body waits, and did not say what the statement that
+ * fired the trigger keeps. A request for that memory (a live query's next run) was then let go
+ * first, as if the statement did not have it, and nothing was served again.
+ */
+for (const beyond of [0.5, 1])
+  it(`a trigger's body goes before a request for ${String(beyond)} MiB that its own statement keeps`, async () => {
+    const owner = await publicOwner({ capBytes: 22 * MiB });
+    const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+    const { governor } = owner.core.harness;
+    const stop = new AbortController();
+    try {
+      for (const sql of [
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
+        "CREATE TABLE lg (id INT, o INT, n INT)",
+        "INSERT INTO t SELECT i, i FROM generate_series(1, 3000) s(i)",
+        "CREATE TRIGGER tu AFTER UPDATE ON t FOR EACH ROW BEGIN INSERT INTO lg VALUES (NEW.id, OLD.a, NEW.a); END",
+      ])
+        await db.execute(sql);
+      const bodies = vi.spyOn(StatementImpl.prototype, "readOwn");
+      let other: Promise<unknown> | undefined;
+      const outcome = await endOf(governor, stop, async () => {
+        const merge = db.execute(
+          "MERGE INTO t USING (SELECT i AS k FROM generate_series(1, 3000) s(i)) s ON t.id = s.k WHEN MATCHED THEN UPDATE SET a = a + 1",
+          [],
+          { signal: stop.signal },
+        );
+        while (bodies.mock.calls.length < 10)
+          await Promise.race([merge, new Promise((resolve) => setImmediate(resolve))]);
+        other = governor
+          .admit({
+            label: "another query",
+            minimumBytes: governor.capBytes - governor.usedBytes + beyond * MiB,
+            spillable: false,
+            signal: stop.signal,
+            holdings: () => ({ grants: [] }),
+          })
+          .then((grant) => {
+            grant.close();
+          });
+        await merge;
+        // The statement gave its memory back.
+        await other;
+      });
+      await other?.catch(() => undefined);
+      expect(bodies.mock.calls.length).toBeGreaterThanOrEqual(3_000);
+      bodies.mockRestore();
+      expect(outcome).toBe("done");
+      expect((await db.query("SELECT count(*)::int FROM lg")).tuples()[0]).toEqual([3_000]);
+    } finally {
+      vi.restoreAllMocks();
       stop.abort();
       await db.close();
       await owner.close();

@@ -31,6 +31,8 @@ export interface RowTriggerHooks {
   readonly grants: readonly Grant[];
   /** What the query of the body that runs now keeps, its rows still being written included. */
   bodyGrants(): Iterable<Grant>;
+  /** The execution whose rows fire them says what it keeps while a body runs (`outerGrants`). */
+  within(keeps: () => readonly Grant[]): void;
   /** Idempotent. The writer closes it, or whoever ends a statement that never made one. */
   close(): void;
 }
