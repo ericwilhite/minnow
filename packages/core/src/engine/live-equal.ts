@@ -2,9 +2,7 @@ import { dateMilliseconds } from "../date-value.js";
 
 /**
  * Structural equality over live result values: dates by instant, arrays by element, objects by
- * own keys in insertion order. Shared by the typed live store's exact suppression and the keyed
- * live window's diffing; internal on purpose — live-api re-exports its modules wholesale, and
- * this helper is not part of the live API.
+ * own keys in insertion order.
  */
 export function sameLiveValue(left: unknown, right: unknown): boolean {
   if (Object.is(left, right)) return true;
