@@ -42,7 +42,7 @@ import { FANOUT, HashPartitions } from "./hash-partitions.js";
 import { TapeDirectory, HashTape } from "./hash-tape.js";
 
 type AggregateRel = Extract<Rel, { op: "aggregate" }>;
-export interface HybridContext {
+interface HybridContext {
   readonly grant: Grant;
   readonly extras: readonly Grant[];
   readonly hashMinimum: number;

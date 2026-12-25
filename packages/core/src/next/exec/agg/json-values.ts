@@ -149,7 +149,7 @@ export function takeRows(
   })();
 }
 /** `write` after a refusal: again with an empty fragment, if room was all that it lacked. */
-export async function writeLater(
+async function writeLater(
   out: JsonStream,
   part: JsonPart | null,
   row: number,

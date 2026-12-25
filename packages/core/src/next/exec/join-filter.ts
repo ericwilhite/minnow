@@ -42,7 +42,7 @@ import { Slice, runToEnd, type SlicedJob } from "./slices.js";
 
 export const BLOOM_BITS_PER_KEY = 12;
 export const DROP_AFTER_PROBES = 65_536;
-export const DROP_KEEP_RATIO = 0.9;
+const DROP_KEEP_RATIO = 0.9;
 const EXACT_LIMIT = 1 << 23;
 const SALTS = new Int32Array([
   0x47b6137b,

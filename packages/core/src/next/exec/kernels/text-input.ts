@@ -67,7 +67,7 @@ function outOfRange(text: string): never {
 const BOOL_TRUE = new Set("t tr tru true y ye yes on 1".split(" "));
 const BOOL_FALSE = new Set("f fa fal fals false n no of off 0".split(" "));
 
-export function parseBoolText(text: string): number {
+function parseBoolText(text: string): number {
   const w = text.trim().toLowerCase();
   if (BOOL_TRUE.has(w)) return 1;
   if (BOOL_FALSE.has(w)) return 0;
@@ -222,7 +222,7 @@ function checkedDateDays(
   return days;
 }
 
-export function parseDateText(text: string): number {
+function parseDateText(text: string): number {
   const trimmed = text.trim();
   if (/^epoch$/iu.test(trimmed)) return -PG_EPOCH_UNIX_DAYS;
   try {
@@ -296,7 +296,7 @@ export function parseTimeText(text: string): bigint {
   return total;
 }
 
-export function parseTimestampText(text: string, zoned: boolean): bigint {
+function parseTimestampText(text: string, zoned: boolean): bigint {
   const typeName = zoned ? "timestamp with time zone" : "timestamp";
   const source = text.trim();
   if (/^\+?infinity$/iu.test(source)) return TIMESTAMP_POS_INFINITY;
@@ -409,7 +409,7 @@ export function parseTimestampText(text: string, zoned: boolean): bigint {
   return micros;
 }
 
-export function parseIntervalText(text: string): {
+function parseIntervalText(text: string): {
   readonly months: number;
   readonly days: number;
   readonly micros: bigint;

@@ -1695,8 +1695,8 @@ export class FirstKeyThreshold {
 /** Tuple stride: the prefix words then the row id. */
 export const TUPLE_WORDS = PREFIX_WORDS + 1;
 /** Compact 4-word tuple stride for columnar text sort: 3 prefix words (12 bytes) + row id. */
-export const TEXT_PREFIX_WORDS = 3;
-export const TEXT_TUPLE_WORDS = TEXT_PREFIX_WORDS + 1;
+const TEXT_PREFIX_WORDS = 3;
+const TEXT_TUPLE_WORDS = TEXT_PREFIX_WORDS + 1;
 
 /**
  * An MSD/LSD sort's histogram and bucket starts (65,537 words each), owned and charged by the

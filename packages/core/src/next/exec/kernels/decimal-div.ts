@@ -31,7 +31,7 @@ function abs(value: bigint): bigint {
 }
 
 /** PostgreSQL's (weight, first digit) of c·10^−s in base 10000; zero is (0, 0). */
-export function leadingDigit(c: bigint, s: number): readonly [number, number] {
+function leadingDigit(c: bigint, s: number): readonly [number, number] {
   if (c === 0n) return [0, 0];
   const a = abs(c);
   const exponent = a.toString().length - 1 - s; // |v| in [10^e, 10^(e+1))
@@ -42,7 +42,7 @@ export function leadingDigit(c: bigint, s: number): readonly [number, number] {
 }
 
 /** PostgreSQL's select_div_scale. */
-export function divisionScale(c1: bigint, s1: number, c2: bigint, s2: number): number {
+function divisionScale(c1: bigint, s1: number, c2: bigint, s2: number): number {
   const [w1, d1] = leadingDigit(c1, s1);
   const [w2, d2] = leadingDigit(c2, s2);
   let qweight = w1 - w2;
@@ -52,7 +52,7 @@ export function divisionScale(c1: bigint, s1: number, c2: bigint, s2: number): n
 }
 
 /** (c1·10^−s1) / (c2·10^−s2) rounded half away from zero to `rscale`; c2 ≠ 0. */
-export function divideRounded(
+function divideRounded(
   c1: bigint,
   s1: number,
   c2: bigint,

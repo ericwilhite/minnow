@@ -10,7 +10,7 @@ import { BATCH_ROWS } from "../vector/vector.js";
 const EMPTY_I32 = new Int32Array(0),
   EMPTY_U32 = new Uint32Array(0),
   EMPTY_F64 = new Float64Array(0);
-export const STAR_BUCKET_LIMIT = 1 << 20;
+const STAR_BUCKET_LIMIT = 1 << 20;
 export class StarBuckets {
   static bytes(rows: number, a: number, b: number): number | null {
     const buckets = a * b;

@@ -60,7 +60,7 @@ function sameUpToZeros(bytes: Uint8Array, start: number, at: number, end: number
 }
 
 /** `jsonb_eq`: canonical values differ only in the zeros that end a fraction (`1.50` = `1.5`). */
-export function sameJsonb(a: JsonValueSpan, b: JsonValueSpan): boolean {
+function sameJsonb(a: JsonValueSpan, b: JsonValueSpan): boolean {
   const x = a.bytes,
     y = b.bytes;
   const { start: aStart, end: aEnd } = a;
@@ -300,7 +300,7 @@ function compareValues(a: JsonValueSpan, b: JsonValueSpan): number {
 }
 
 /** `jsonb_cmp`. A scalar on its own counts as an array of one element, below a real one. */
-export function orderJsonb(a: JsonValueSpan, b: JsonValueSpan): number {
+function orderJsonb(a: JsonValueSpan, b: JsonValueSpan): number {
   const isArray = a.bytes[a.start] === OPEN_ARRAY,
     otherIsArray = b.bytes[b.start] === OPEN_ARRAY;
   if (isArray !== otherIsArray) {

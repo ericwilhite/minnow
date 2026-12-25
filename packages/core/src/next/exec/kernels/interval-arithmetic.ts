@@ -19,7 +19,7 @@ import {
   type OutputArena,
 } from "./vectors.js";
 
-export type IntervalOp = "add" | "sub" | "mul" | "div" | "neg";
+type IntervalOp = "add" | "sub" | "mul" | "div" | "neg";
 
 const INT32_MAX = 2_147_483_647;
 const INT32_MIN = -2_147_483_648;

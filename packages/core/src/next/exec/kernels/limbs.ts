@@ -62,7 +62,7 @@ export function copy(t: Uint32Array, to: number, s: Uint32Array, from: number): 
   t[o + 3] = s[f + 3] ?? 0;
 }
 
-export function isNegative(t: Uint32Array, at: number): boolean {
+function isNegative(t: Uint32Array, at: number): boolean {
   return (t[at * 4 + 3] ?? 0) >>> 31 === 1;
 }
 

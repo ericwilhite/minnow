@@ -34,11 +34,11 @@ const DICT_MASK = DICT_SLOTS - 1;
 /** Maximum distinct UTF-8 bytes in a synthesized join text dictionary. */
 export const MAX_JOIN_DICT_BYTES = 32 * 1024;
 /** Safety ceiling on resident build-side rows for build-side text dictionary encoding (budget-gated via ByteCharge). */
-export const MAX_BUILD_DICT_ROWS = 512_000;
+const MAX_BUILD_DICT_ROWS = 512_000;
 /** Build-side row threshold above which `buildStoreDictJob` requires <=50% distinct ratio to pay off. */
 const STORE_DICT_RATIO_GUARD_ROWS = 32_768;
 /** Maximum total UTF-8 bytes in a high-cardinality build-store-backed text dictionary. */
-export const MAX_STORE_DICT_BYTES = 2 * 1024 * 1024;
+const MAX_STORE_DICT_BYTES = 2 * 1024 * 1024;
 
 const EMPTY_I32 = new Int32Array(0);
 const EMPTY_U32 = new Uint32Array(0);

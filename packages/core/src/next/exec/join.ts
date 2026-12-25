@@ -322,7 +322,7 @@ export interface HashJoinProfile {
 const FANOUT_BITS = 4;
 const FANOUT = 1 << FANOUT_BITS;
 /** Levels whose hash bits stay independent before chunking takes over. */
-export const MAX_LEVEL = 6;
+const MAX_LEVEL = 6;
 const DONE = 0;
 const BLOCKED = 1;
 type Step = typeof DONE | typeof BLOCKED | Promise<void>;
@@ -10065,7 +10065,7 @@ function* groupNullCountJob(
 }
 
 /** A mark join's per-tested-key scratch (operator-owned: a comparison spans yields, R23.1). */
-export interface CompatScratch {
+interface CompatScratch {
   readonly probe: KeyScratch;
   readonly build: KeyScratch;
   readonly ids: Int32Array;

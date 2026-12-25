@@ -68,9 +68,9 @@ import {
 } from "./window-frames.js";
 
 /** nth_value's largest n a stream serves from its copy of the partition's first rows. */
-export const NTH_LIMIT = 4096;
+const NTH_LIMIT = 4096;
 
-export interface StreamFunction {
+interface StreamFunction {
   readonly offsetValue?: (batch: Batch) => Vector;
   readonly defaultValue?: (batch: Batch) => Vector;
   readonly fn: string;

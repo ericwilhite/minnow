@@ -39,8 +39,8 @@ import {
 /** Fixed-cost prefix/frame work between task-clock checks. */
 export const WINDOW_STEP_ROWS = 1024;
 
-export type FrameUnit = "rows" | "range" | "groups";
-export type FrameBoundKind =
+type FrameUnit = "rows" | "range" | "groups";
+type FrameBoundKind =
   "unbounded-preceding" | "preceding" | "current-row" | "following" | "unbounded-following";
 
 export interface FrameBound {

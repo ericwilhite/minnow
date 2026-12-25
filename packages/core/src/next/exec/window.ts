@@ -493,7 +493,7 @@ function deferClose(grant: Grant): Grant {
 }
 
 /** Output demand applies to evaluation, never to the blocking input sort. */
-export interface WindowContext extends SortContext {
+interface WindowContext extends SortContext {
   readonly stopped?: () => boolean;
 }
 

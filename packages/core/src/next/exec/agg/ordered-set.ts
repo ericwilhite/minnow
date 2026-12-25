@@ -120,7 +120,7 @@ export function orderedSetMinimumBytes(rel: AggregateRel, types: readonly Physic
  * One group's values: put in order by `GroupSort` for a percentile, counted for MODE. A group with
  * more different values than `ValueCounts` holds goes on in the sort.
  */
-export class OrderedSetAccumulator {
+class OrderedSetAccumulator {
   readonly result: ColumnStore;
   readonly previous: ColumnStore;
   readonly #rows: Uint16Array;

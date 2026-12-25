@@ -42,7 +42,7 @@ export const ANYNUM: PhysicalType = { kind: "decimal", precision: null, scale: n
 
 const encoder = new TextEncoder();
 
-export interface BatchOptions {
+interface BatchOptions {
   /** Rows per batch (default 2,048). */
   readonly batchRows?: number;
   /** Emit int64 columns as BigInt64Array (default safe Float64Array). */
@@ -483,7 +483,7 @@ function sqlEqual(a: Value, b: Value): boolean {
   return a === b;
 }
 
-export interface OracleSpec {
+interface OracleSpec {
   readonly kind: HashJoinKind;
   readonly probeKeys: readonly number[];
   readonly buildKeys: readonly number[];

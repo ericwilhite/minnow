@@ -50,7 +50,7 @@ const inputsOf = (rel: Rel): readonly Rel[] =>
             : [];
 
 /** Whether `rel` reads work table `workTable`. */
-export function readsWorkTable(rel: Rel, workTable: number): boolean {
+function readsWorkTable(rel: Rel, workTable: number): boolean {
   return (
     (rel.op === "workTableScan" && rel.workTable === workTable) ||
     inputsOf(rel).some((input) => readsWorkTable(input, workTable))
@@ -127,7 +127,7 @@ export function relay(): { readonly sink: Operator; readonly to: (next: Operator
   };
 }
 
-export interface RecursionContext {
+interface RecursionContext {
   readonly streaming: boolean;
   readonly queues: readonly [WorkQueue, WorkQueue];
   /** UNION without ALL. */

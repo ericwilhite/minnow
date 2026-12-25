@@ -86,7 +86,7 @@ interface Children {
   tapes: ExceptTape[];
   stores: ColumnStore[];
 }
-export interface ExceptContext {
+interface ExceptContext {
   readonly grant: Grant;
   readonly spill: SpillService;
   readonly queryId: number;
@@ -95,7 +95,7 @@ export interface ExceptContext {
   readonly hashMask?: number;
 }
 /** Which set operation the hash-count operator computes. */
-export type SetOperationKind = "except" | "intersect" | "union";
+type SetOperationKind = "except" | "intersect" | "union";
 
 export function exceptKeyLayout(types: readonly PhysicalType[], label = "EXCEPT"): KeyLayout {
   if (types.length === 0 || types.length > 31)
@@ -132,7 +132,7 @@ function countAt(vector: Vector | undefined, row: number): bigint {
  * left - right, INTERSECT ALL min(left, right); without ALL each keeps one row that qualifies;
  * distinct UNION keeps one of every row on either side.
  */
-export function copiesOf(
+function copiesOf(
   kind: SetOperationKind,
   all: boolean,
   left: bigint,

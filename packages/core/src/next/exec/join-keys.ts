@@ -52,7 +52,7 @@ import { Slice, runToEnd, type SlicedJob } from "./slices.js";
 
 export const HASH_SEED = 0x2f0b_3c4d;
 /** Most words a key keeps inline in its hash-table slot. */
-export const MAX_INLINE_WORDS = 6;
+const MAX_INLINE_WORDS = 6;
 
 export type KeyPart = "w1" | "w2i" | "w2f" | "w4" | "raw" | "enc";
 
@@ -730,7 +730,7 @@ export const KEY_STEP_BYTES = 256 * 1024;
 
 /** Keys longer than this get a second hash (`HASH_SEED2`): 64 bits before any byte compare. */
 export const LONG_KEY_BYTES = 64;
-export const HASH_SEED2 = 0x6a09_e667;
+const HASH_SEED2 = 0x6a09_e667;
 
 /** Both hashes of one key, at once (the synchronous paths; the key fits a step). */
 function hashInto(
@@ -795,7 +795,7 @@ const WORK_CHUNK = 4096;
  * steps of the budget: a key longer than what is left is streamed (XxHash32Stream), so an
  * oversized key spans many steps. Equal to `hashInto` for every key.
  */
-export function* hashKeyJob(
+function* hashKeyJob(
   bytes: Uint8Array,
   start: number,
   end: number,

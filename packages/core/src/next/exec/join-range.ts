@@ -63,7 +63,7 @@ export interface JoinRange {
   readonly nearest: NearestRows | null;
 }
 
-export interface NearestRows {
+interface NearestRows {
   readonly end: "lowest" | "highest";
   readonly rows: number;
 }

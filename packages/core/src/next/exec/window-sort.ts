@@ -123,7 +123,7 @@ const f64Words = new Uint32Array(f64.buffer);
  * Sorted rows: `ids` in order, partition p is `ids[starts[p] … starts[p + 1])`; `breaks[i]` is 1
  * where sorted row i starts a peer group (the first row of a partition, or a key change).
  */
-export interface GroupedOrder {
+interface GroupedOrder {
   readonly ids: Int32Array;
   readonly starts: Int32Array;
   readonly breaks: Uint8Array;
@@ -2058,7 +2058,7 @@ function readDecimalKey(vector: Vector, row: number, nullHeader: number, out: To
 }
 
 /** Result of `GroupedTopK.planEmit()`: surviving row ids, their ranks, and partition boundaries. */
-export interface GroupedTopKPlan {
+interface GroupedTopKPlan {
   readonly ids: Int32Array;
   readonly ranks: Float64Array;
   readonly starts: Int32Array;

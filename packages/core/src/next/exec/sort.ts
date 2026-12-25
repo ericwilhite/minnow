@@ -100,7 +100,7 @@ const BYTES: PhysicalType = { kind: "bytes" };
 const INT: PhysicalType = { kind: "int32", bits: 32 };
 const BIGINT: PhysicalType = { kind: "int64" };
 /** Most spill runs one merge reads at once. */
-export const MAX_FAN_IN = 64;
+const MAX_FAN_IN = 64;
 /** Complete wide merge workspace: two input pages/operands, one output,
  * optional retained row/key, caller-owned row metadata, and fixed codec scratch.
  * Admission may supply conservative page/arena/metadata bounds; runtime supplies
@@ -173,7 +173,7 @@ export interface SortSpec {
   readonly withTies: boolean;
 }
 
-export interface GroupTopKSpec {
+interface GroupTopKSpec {
   readonly types: readonly PhysicalType[];
   /** PARTITION BY columns. */
   readonly partitionBy: readonly number[];
@@ -3971,7 +3971,7 @@ async function emitRange(
 }
 
 /** Host surface needed by `HeldRow` (satisfied by `Sorter`). */
-export interface HeldRowHost {
+interface HeldRowHost {
   readonly spillTypes: readonly PhysicalType[];
   readonly pool: Pool;
   readonly spec: { readonly types: readonly PhysicalType[]; readonly keys: readonly SortColumn[] };

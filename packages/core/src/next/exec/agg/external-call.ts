@@ -54,7 +54,7 @@ export function externalCallArguments(
   };
 }
 
-export interface ExternalCallHost {
+interface ExternalCallHost {
   readonly grants: SortGrants;
   readonly context: CompileContext;
   check(): void;

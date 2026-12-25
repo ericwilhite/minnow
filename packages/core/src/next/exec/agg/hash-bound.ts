@@ -82,7 +82,7 @@ export function scalarHashMinimum(
   return compiler + 65536 + callBytes;
 }
 
-export interface DictionaryHashShape {
+interface DictionaryHashShape {
   readonly scanId: number;
   readonly source: DictionaryProbeSource;
   /** Aggregate input column per bounded byte MIN/MAX payload. */
