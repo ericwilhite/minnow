@@ -31,7 +31,6 @@
  */
 import {
   Governor,
-  MemoryAdmissionError,
   type AdmitOptions,
   type EvictableCache,
   type Grant,
@@ -383,7 +382,8 @@ export class PreparationGovernor implements MemoryGovernor {
         }
       }
       const usable = this.usableCapacity(progress);
-      if (total > usable) throw new MemoryAdmissionError(options.label, total, usable);
+      if (total > usable)
+        throw this.governor.refusalFor(options.label, total, progress, usable);
       // All or nothing: from the credit (grown at once by an immediate whole if it is short).
       if (credit !== null) {
         if (this.#growCredit(credit, options.label, total - this.#room()))
@@ -461,7 +461,8 @@ export class PreparationGovernor implements MemoryGovernor {
     this.#peak = 0;
     const progress = wait.includesProgress || this.#progress;
     const usable = this.usableCapacity(progress);
-    if (wait.needed > usable) throw new MemoryAdmissionError(wait.label, wait.needed, usable);
+    if (wait.needed > usable)
+      throw this.governor.refusalFor(wait.label, wait.needed, progress, usable);
     // Double the credit only when that fits now. Waiting for more than the attempt needs could
     // wait for memory only this statement's own holdings keep: wait for the need itself.
     const doubled = Math.max(wait.needed, Math.min(2 * this.#need, usable));

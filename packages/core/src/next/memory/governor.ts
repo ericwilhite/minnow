@@ -3693,6 +3693,16 @@ export class Governor implements MemoryGovernor {
    * for every refusal, the write path's own lifetime holding counted as another session's (#89 r6
    * review P3-1).
    */
+  /** Classifies a lifetime-capacity refusal using the governor's own `#refusal` rules. */
+  refusalFor(
+    label: string,
+    bytes: number,
+    includesProgress: boolean,
+    capacity: number,
+  ): MemoryAdmissionError {
+    return this.#refusal(label, bytes, includesProgress, capacity);
+  }
+
   #refusal(
     label: string,
     bytes: number,
@@ -5075,9 +5085,10 @@ export class Governor implements MemoryGovernor {
     // Immediate holder growth is checked as queued growth is (#71 r7 P3).
     if (options.holdsCredit !== undefined) this.#checkHolder(options, options.holdsCredit);
     if (options.minimumBytes > this.capBytes - this.reserveBytes)
-      throw new MemoryAdmissionError(
+      throw this.#refusal(
         options.label,
         options.minimumBytes,
+        false,
         this.capBytes - this.reserveBytes,
       );
     if (
