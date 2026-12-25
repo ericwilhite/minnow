@@ -489,28 +489,19 @@ export class ColumnStore {
 
   /** Uncreated chunk bytes (0 once chunk 0 exists) plus exact sequential peak of tier upgrades. */
   stepBytesForTiers(tiers: Uint8Array | undefined, sourceCols: readonly number[]): number {
-    const bytes = this.#chunkCount === 0 ? this.fixedBytes(1) : 0;
-    const totalChunks = Math.max(1, this.#chunkCount);
-    let net = 0;
-    let peak = 0;
-    for (let c = 0; c < this.#columns.length; c++) {
-      const column = this.#columns[c];
-      if (column === undefined || column.skipped) continue;
-      const src = sourceCols[c] ?? -1;
-      if (src < 0) continue;
-      const needTier = tiers?.[src] ?? 0;
-      if (needTier > column.tier) {
-        const before = this.#chunkBytes(column) * totalChunks;
-        const after = this.#chunkBytesAtTier(column, needTier) * totalChunks;
-        if (net + after > peak) peak = net + after;
-        net += after - before;
-      }
-    }
-    return bytes + peak;
+    return this.#stepBytesForTiers(sourceCols, tiers, null);
   }
 
   /** Uncreated chunk bytes (0 once chunk 0 exists) plus exact sequential peak of tier upgrades. */
   stepBytesFromStore(source: ColumnStore, sourceCols: readonly number[]): number {
+    return this.#stepBytesForTiers(sourceCols, undefined, source);
+  }
+
+  #stepBytesForTiers(
+    sourceCols: readonly number[],
+    tiers: Uint8Array | undefined,
+    source: ColumnStore | null,
+  ): number {
     const bytes = this.#chunkCount === 0 ? this.fixedBytes(1) : 0;
     const totalChunks = Math.max(1, this.#chunkCount);
     let net = 0;
@@ -520,7 +511,7 @@ export class ColumnStore {
       if (column === undefined || column.skipped) continue;
       const src = sourceCols[c] ?? -1;
       if (src < 0) continue;
-      const needTier = source.#col(src).tier;
+      const needTier = source !== null ? source.#col(src).tier : (tiers?.[src] ?? 0);
       if (needTier > column.tier) {
         const before = this.#chunkBytes(column) * totalChunks;
         const after = this.#chunkBytesAtTier(column, needTier) * totalChunks;

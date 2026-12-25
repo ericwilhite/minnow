@@ -918,6 +918,40 @@ export class QueryRuntime {
     const table = this.#sourceRecipes?.get(tableId)?.table;
     return table === undefined ? null : (table.segmentCount ?? table.segments.length);
   }
+  /** Binds an admitted source-recipe grant to this runtime, closing it on failure or absence. */
+  #bindSourceRecipe(
+    tableId: number,
+    grant: Grant,
+    open: () => TableReadRecipe | null | undefined,
+  ): boolean {
+    try {
+      this.signal.throwIfAborted();
+      if (this.#closed) throw new QueryCancelledError();
+      const recipe = open();
+      if (!recipe) {
+        grant.close();
+        return false;
+      }
+      this.#meter(grant, undefined);
+      (this.#recipeGrants ??= new Set()).add(grant);
+      (this.#sourceRecipes ??= new Map()).set(tableId, {
+        table: recipe.table,
+        close: () => {
+          this.#recipeGrants?.delete(grant);
+          try {
+            recipe.close();
+          } finally {
+            grant.close();
+          }
+        },
+      });
+      return true;
+    } catch (error) {
+      grant.close();
+      throw error;
+    }
+  }
+
   retryResidentSources(
     sources: ReadonlyArray<{ readonly tableId: number }>,
     wait = true,
@@ -962,31 +996,8 @@ export class QueryRuntime {
         spillable: false,
       };
       const bind = (grant: Grant) => {
-        try {
-          this.signal.throwIfAborted();
-          const recipe = table.prepareRead?.({ budget: grant });
-          if (!recipe) {
-            grant.close();
-            return;
-          }
-          this.#meter(grant, undefined);
-          (this.#recipeGrants ??= new Set()).add(grant);
-          (this.#sourceRecipes ??= new Map()).set(tableId, {
-            table: recipe.table,
-            close: () => {
-              this.#recipeGrants?.delete(grant);
-              try {
-                recipe.close();
-              } finally {
-                grant.close();
-              }
-            },
-          });
+        if (this.#bindSourceRecipe(tableId, grant, () => table.prepareRead?.({ budget: grant })))
           changed = true;
-        } catch (error) {
-          grant.close();
-          throw error;
-        }
       };
       const grant = this.governor.tryAdmit(options);
       if (grant !== null) {
@@ -1056,34 +1067,8 @@ export class QueryRuntime {
         ((this.#sourceRecipes?.size ?? 0) === 0 ? RECIPE_RUNTIME_BYTES : 0),
       spillable: false,
     };
-    const bind = (grant: Grant): boolean => {
-      try {
-        this.signal.throwIfAborted();
-        if (this.#closed) throw new QueryCancelledError();
-        const recipe = table.prepareRead?.();
-        if (!recipe) {
-          grant.close();
-          return false;
-        }
-        this.#meter(grant, undefined);
-        (this.#recipeGrants ??= new Set()).add(grant);
-        (this.#sourceRecipes ??= new Map()).set(tableId, {
-          table: recipe.table,
-          close: () => {
-            this.#recipeGrants?.delete(grant);
-            try {
-              recipe.close();
-            } finally {
-              grant.close();
-            }
-          },
-        });
-        return true;
-      } catch (error) {
-        grant.close();
-        throw error;
-      }
-    };
+    const bind = (grant: Grant): boolean =>
+      this.#bindSourceRecipe(tableId, grant, () => table.prepareRead?.());
     // Up-front retention is opportunistic: its grant is taken only when it is there at once;
     // otherwise the read takes main's path, never waiting for it (#82 round 6 review, P1: a
     // writable transaction waited on its own first recipe grant with 803 B free, where main
@@ -1118,33 +1103,10 @@ export class QueryRuntime {
           minimumBytes: bytes,
           spillable: false,
         };
-        const bind = (grant: Grant): boolean => {
-          try {
-            this.signal.throwIfAborted();
-            const recipe = table.prepareRead?.({ budget: grant, locator });
-            if (!recipe) {
-              grant.close();
-              return false;
-            }
-            this.#meter(grant, undefined);
-            (this.#recipeGrants ??= new Set()).add(grant);
-            (this.#sourceRecipes ??= new Map()).set(tableId, {
-              table: recipe.table,
-              close: () => {
-                this.#recipeGrants?.delete(grant);
-                try {
-                  recipe.close();
-                } finally {
-                  grant.close();
-                }
-              },
-            });
-            return true;
-          } catch (error) {
-            grant.close();
-            throw error;
-          }
-        };
+        const bind = (grant: Grant): boolean =>
+          this.#bindSourceRecipe(tableId, grant, () =>
+            table.prepareRead?.({ budget: grant, locator }),
+          );
         // Opportunistic, as the whole recipe (`#retainWhole`): at once, or main's path.
         const grant = this.governor.tryAdmit(options);
         return grant === null ? false : bind(grant);
@@ -1899,6 +1861,10 @@ export class QueryRuntime {
             return install(grants);
           })
         : install(admitted);
+    return this.#finishAfterReservation(reserved);
+  }
+
+  #finishAfterReservation(reserved: MaybePromise<void>): MaybePromise<void> {
     const after = this.#afterReservationFired ? null : QueryRuntime.afterReservation;
     if (after === null) return reserved;
     const queryId = this.request.queryId;
@@ -1909,9 +1875,40 @@ export class QueryRuntime {
     return reserved instanceof Promise ? reserved.then(invokeAfter) : invokeAfter();
   }
 
+  #admitFastWorkingSet(
+    grantsSpec: ReadonlyArray<{ label: string; minimumBytes: number; spillable: boolean }>,
+    includesProgress: boolean,
+    install: (grants: readonly Grant[]) => void,
+  ): MaybePromise<void> {
+    const prefix = `query#${String(this.request.queryId)}`;
+    const started = performance.now();
+    const admitted = admitWorkingSet(this.governor, {
+      label: `${prefix}/fixed-buffers`,
+      grants: grantsSpec,
+      includesProgress,
+      signal: this.signal,
+      holdings: () => this.heldWhileWaiting(),
+    });
+    const adopt = (grants: readonly Grant[]): void => {
+      if (this.#closed || this.isAborted) {
+        for (const grant of grants) grant.close();
+        this.signal.throwIfAborted();
+        throw new TypeError("admission completed after query disposal");
+      }
+      install(grants);
+    };
+    const reserved =
+      admitted instanceof Promise
+        ? admitted.then((grants) => {
+            this.#wait += performance.now() - started;
+            adopt(grants);
+          })
+        : adopt(admitted);
+    return this.#finishAfterReservation(reserved);
+  }
+
   #reserveFastResult(resultBytes: number): MaybePromise<void> {
     const prefix = `query#${String(this.request.queryId)}`;
-    const after = this.#afterReservationFired ? null : QueryRuntime.afterReservation;
     if (
       !this.isAborted &&
       !this.#closed &&
@@ -1927,50 +1924,24 @@ export class QueryRuntime {
       if (direct !== null) {
         this.#meter(direct);
         this.#fastResultGrant = direct;
-        if (after === null) return;
-        this.#afterReservationFired = true;
-        return after(this.request.queryId);
+        return this.#finishAfterReservation(undefined);
       }
     }
-    const started = performance.now();
-    const admitted = admitWorkingSet(this.governor, {
-      label: `${prefix}/fixed-buffers`,
-      grants: [{ label: `${prefix}/fast-result`, minimumBytes: resultBytes, spillable: true }],
-      includesProgress: true,
-      signal: this.signal,
-      holdings: () => this.heldWhileWaiting(),
-    });
-    const install = (grants: readonly Grant[]): void => {
-      if (this.#closed || this.isAborted) {
-        for (const grant of grants) grant.close();
-        this.signal.throwIfAborted();
-        throw new TypeError("admission completed after query disposal");
-      }
-      const result = grants[0];
-      if (!result) throw new TypeError("missing fast result grant");
-      this.#meter(result);
-      this.#fastResultGrant = result;
-    };
-    const reserved =
-      admitted instanceof Promise
-        ? admitted.then((grants) => {
-            this.#wait += performance.now() - started;
-            install(grants);
-          })
-        : install(admitted);
-    if (after === null) return reserved;
-    const queryId = this.request.queryId;
-    const invokeAfter = () => {
-      this.#afterReservationFired = true;
-      return after(queryId);
-    };
-    return reserved instanceof Promise ? reserved.then(invokeAfter) : invokeAfter();
+    return this.#admitFastWorkingSet(
+      [{ label: `${prefix}/fast-result`, minimumBytes: resultBytes, spillable: true }],
+      true,
+      (grants) => {
+        const result = grants[0];
+        if (!result) throw new TypeError("missing fast result grant");
+        this.#meter(result);
+        this.#fastResultGrant = result;
+      },
+    );
   }
 
   #reserveFast(scratchBytes: number, resultBytes: number): MaybePromise<void> {
     const prefix = `query#${String(this.request.queryId)}`;
     const atomic = this.#atomicResult !== null;
-    const after = this.#afterReservationFired ? null : QueryRuntime.afterReservation;
     if (
       !this.isAborted &&
       !this.#closed &&
@@ -1987,9 +1958,7 @@ export class QueryRuntime {
         if (scratch !== null) {
           this.#meter(scratch);
           this.#fastGrants = { scratch, result: null };
-          if (after === null) return;
-          this.#afterReservationFired = true;
-          return after(this.request.queryId);
+          return this.#finishAfterReservation(undefined);
         }
       } else {
         const total = scratchBytes + resultBytes;
@@ -2036,9 +2005,7 @@ export class QueryRuntime {
               this.#meter(scratch);
               this.#meter(result);
               this.#fastGrants = { scratch, result };
-              if (after === null) return;
-              this.#afterReservationFired = true;
-              return after(this.request.queryId);
+              return this.#finishAfterReservation(undefined);
             }
             scratch?.close();
             result?.close();
@@ -2056,41 +2023,14 @@ export class QueryRuntime {
         spillable: true,
       });
     }
-    const started = performance.now();
-    const admitted = admitWorkingSet(this.governor, {
-      label: `${prefix}/fixed-buffers`,
-      grants: grantsSpec,
-      includesProgress: atomic,
-      signal: this.signal,
-      holdings: () => this.heldWhileWaiting(),
-    });
-    const install = (grants: readonly Grant[]): void => {
-      if (this.#closed || this.isAborted) {
-        for (const grant of grants) grant.close();
-        this.signal.throwIfAborted();
-        throw new TypeError("admission completed after query disposal");
-      }
+    return this.#admitFastWorkingSet(grantsSpec, atomic, (grants) => {
       const scratch = grants[0];
       if (!scratch) throw new TypeError("missing fast scratch grant");
       const result = atomic ? (grants[1] ?? null) : null;
       this.#meter(scratch);
       if (result !== null) this.#meter(result);
       this.#fastGrants = { scratch, result };
-    };
-    const reserved =
-      admitted instanceof Promise
-        ? admitted.then((grants) => {
-            this.#wait += performance.now() - started;
-            install(grants);
-          })
-        : install(admitted);
-    if (after === null) return reserved;
-    const queryId = this.request.queryId;
-    const invokeAfter = () => {
-      this.#afterReservationFired = true;
-      return after(queryId);
-    };
-    return reserved instanceof Promise ? reserved.then(invokeAfter) : invokeAfter();
+    });
   }
 
   /**

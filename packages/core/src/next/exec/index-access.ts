@@ -2102,60 +2102,55 @@ export async function runIndexAccess(
       runtime.keep(fbExtraGrant);
       fbBudget = fbExtraGrant;
     }
+    const openFallback = (plan: IndexRangePlan): IndexCursor | null => {
+      try {
+        return plan.open({ budget: fbBudget, signal: runtime.signal });
+      } catch (error) {
+        if (error instanceof MemoryAdmissionError) return null;
+        throw error;
+      }
+    };
+    const emitSortedBuffer = async (buf: Float64Array, total: number): Promise<void> => {
+      buf.subarray(0, total).sort();
+      if (buf === locators) {
+        gathered = total;
+        fetch.seen = null;
+        await pushGathered(true);
+        return;
+      }
+      for (let off = 0; off < total && !stopped(); off += locators.length) {
+        const len = Math.min(locators.length, total - off);
+        locators.set(buf.subarray(off, off + len));
+        gathered = len;
+        fetch.seen = null;
+        await pushGathered(true);
+      }
+    };
     const streamCursor = async (
       cursor: IndexCursor,
       initialBatch = 0,
       sortBuf: Float64Array | null = null,
     ): Promise<void> => {
-      if (sortBuf !== null) {
-        let filled = initialBatch;
-        while (!stopped()) {
-          runtime.signal.throwIfAborted();
-          while (filled < sortBuf.length) {
-            const n = await cursor.next(sortBuf.subarray(filled));
-            if (n === 0) break;
-            filled += n;
-          }
-          if (filled === 0) break;
-          sortBuf.subarray(0, filled).sort();
-          for (let off = 0; off < filled && !stopped(); off += locators.length) {
-            const len = Math.min(locators.length, filled - off);
-            locators.set(sortBuf.subarray(off, off + len));
-            gathered = len;
-            fetch.seen = null;
-            await pushGathered(true);
-          }
-          filled = 0;
-        }
-        return;
-      }
-      let batch = initialBatch;
+      const target = sortBuf ?? locators;
+      let filled = initialBatch;
       while (!stopped()) {
         runtime.signal.throwIfAborted();
-        while (batch < locators.length) {
-          const n = await cursor.next(locators.subarray(batch));
+        while (filled < target.length) {
+          const n = await cursor.next(target.subarray(filled));
           if (n === 0) break;
-          batch += n;
+          filled += n;
         }
-        if (batch === 0) break;
-        locators.subarray(0, batch).sort();
-        gathered = batch;
-        fetch.seen = null;
-        await pushGathered(true);
-        batch = 0;
+        if (filled === 0) break;
+        await emitSortedBuffer(target, filled);
+        filled = 0;
       }
     };
     try {
       if (!Number.isFinite(limitRows) || tryScan === null) {
         // Unbounded fallback (used when a table scan is absent or refused): stream the original
         // index range directly on the already-admitted budget in one pass.
-        let cursor: IndexCursor;
-        try {
-          cursor = fbPlan.open({ budget: fbBudget, signal: runtime.signal });
-        } catch (error) {
-          if (error instanceof MemoryAdmissionError) return false;
-          throw error;
-        }
+        const cursor = openFallback(fbPlan);
+        if (cursor === null) return false;
         activeCursor = cursor;
         try {
           await streamCursor(cursor);
@@ -2167,13 +2162,8 @@ export async function runIndexAccess(
       }
       const maxRows = Math.max(1, limitRows);
       const firstCap = Math.min(locators.length, maxRows);
-      let cursor: IndexCursor;
-      try {
-        cursor = fbPlan.open({ budget: fbBudget, signal: runtime.signal });
-      } catch (error) {
-        if (error instanceof MemoryAdmissionError) return false;
-        throw error;
-      }
+      const cursor = openFallback(fbPlan);
+      if (cursor === null) return false;
       activeCursor = cursor;
       let count = 0;
       let hasMore = false;
@@ -2202,51 +2192,29 @@ export async function runIndexAccess(
           // read-and-sort the remainder from the already-open `cursor` in one pass.
           const peek = new Float64Array(1);
           let exceeded = false;
-          if (remaining === 0) {
-            runtime.signal.throwIfAborted();
-            if (stopped()) return true;
-            exceeded = (await cursor.next(peek)) > 0;
-            if (exceeded && (await tryScan())) return true;
-            locators.subarray(0, count).sort();
-            gathered = count;
-            fetch.seen = null;
-            await pushGathered(true);
-            if (exceeded && !stopped()) {
-              locators[0] = peek[0] ?? 0;
-              await streamCursor(cursor, 1);
-            }
-            return true;
-          }
-          const buf = new Float64Array(firstCap + remaining);
-          buf.set(locators.subarray(0, count), 0);
+          const buf = remaining === 0 ? locators : new Float64Array(firstCap + remaining);
           let total = count;
-          while (total < buf.length) {
-            runtime.signal.throwIfAborted();
-            if (stopped()) return true;
-            const n = await cursor.next(buf.subarray(total));
-            if (n === 0) break;
-            total += n;
+          if (remaining > 0) {
+            buf.set(locators.subarray(0, count), 0);
+            while (total < buf.length) {
+              runtime.signal.throwIfAborted();
+              if (stopped()) return true;
+              const n = await cursor.next(buf.subarray(total));
+              if (n === 0) break;
+              total += n;
+            }
           }
-          if (total === buf.length) {
+          if (total === buf.length || remaining === 0) {
             runtime.signal.throwIfAborted();
             if (stopped()) return true;
             exceeded = (await cursor.next(peek)) > 0;
           }
-          if (exceeded && (await tryScan())) {
-            return true;
-          }
+          if (exceeded && (await tryScan())) return true;
           // Point of no return: rows are emitted downstream below; only finish or throw from here.
-          buf.subarray(0, total).sort();
-          for (let off = 0; off < total && !stopped(); off += locators.length) {
-            const len = Math.min(locators.length, total - off);
-            locators.set(buf.subarray(off, off + len));
-            gathered = len;
-            fetch.seen = null;
-            await pushGathered(true);
-          }
+          await emitSortedBuffer(buf, total);
           if (exceeded && !stopped()) {
             buf[0] = peek[0] ?? 0;
-            await streamCursor(cursor, 1, buf);
+            await streamCursor(cursor, 1, remaining === 0 ? null : buf);
           }
           return true;
         }
@@ -2271,12 +2239,8 @@ export async function runIndexAccess(
           fbBudget.held - fbBudget.allocated < streamPlan.minimumBytes
         )
           return false;
-        try {
-          stream = streamPlan.open({ budget: fbBudget, signal: runtime.signal });
-        } catch (error) {
-          if (error instanceof MemoryAdmissionError) return false;
-          throw error;
-        }
+        stream = openFallback(streamPlan);
+        if (stream === null) return false;
         activeCursor = stream;
         try {
           await stream.skip(count);
@@ -2288,10 +2252,7 @@ export async function runIndexAccess(
       }
       try {
         // Point of no return: rows are emitted downstream below; only finish or throw from here.
-        locators.subarray(0, count).sort();
-        gathered = count;
-        fetch.seen = null;
-        await pushGathered(true);
+        await emitSortedBuffer(locators, count);
         if (stream === null || stopped()) return true;
         await streamCursor(stream);
         return true;

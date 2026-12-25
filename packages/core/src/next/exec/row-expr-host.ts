@@ -523,26 +523,30 @@ export class RowExpressionHost implements JsonHost {
       } else {
         await this.#computeAsync(suspended);
       }
-      const maxReplays = Math.max(16, this.#nodes.length * 4);
-      for (let replays = 0; ; replays++) {
-        this.check();
-        try {
-          return fn();
-        } catch (error) {
-          if (!(error instanceof RowRequest)) throw error;
-          if (replays >= maxReplays) {
-            throw new Error(
-              "Row expression replay did not converge (non-deterministic selection)",
-              {
-                cause: error,
-              },
-            );
-          }
-          await this.#computeAsync(error);
-        }
-      }
+      return await this.#replayAsync(fn);
     } finally {
       this.#asyncMode = previous;
+    }
+  }
+
+  async #replayAsync<T>(fn: () => T): Promise<T> {
+    const maxReplays = Math.max(16, this.#nodes.length * 4);
+    for (let replays = 0; ; replays++) {
+      this.check();
+      try {
+        return fn();
+      } catch (error) {
+        if (!(error instanceof RowRequest)) throw error;
+        if (replays >= maxReplays) {
+          throw new Error(
+            "Row expression replay did not converge (non-deterministic selection)",
+            {
+              cause: error,
+            },
+          );
+        }
+        await this.#computeAsync(error);
+      }
     }
   }
 
@@ -604,25 +608,8 @@ export class RowExpressionHost implements JsonHost {
     if (this.#nodes.length === 0) return fn();
     const previous = this.#asyncMode;
     this.#asyncMode = true;
-    const maxReplays = Math.max(16, this.#nodes.length * 4);
     try {
-      for (let replays = 0; ; replays++) {
-        this.check();
-        try {
-          return fn();
-        } catch (error) {
-          if (!(error instanceof RowRequest)) throw error;
-          if (replays >= maxReplays) {
-            throw new Error(
-              "Row expression replay did not converge (non-deterministic selection)",
-              {
-                cause: error,
-              },
-            );
-          }
-          await this.#computeAsync(error);
-        }
-      }
+      return await this.#replayAsync(fn);
     } finally {
       this.#asyncMode = previous;
     }
