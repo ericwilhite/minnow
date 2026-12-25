@@ -190,21 +190,6 @@ export async function disposeSnapshot(journal: MetadataJournal, handle: number):
   await journal.workspace.run("spool", () => journal.release(handle));
 }
 
-/** Linear union into an S-slab arena, then one open-time R admission with headroom. There is no
- * previous-only collection, per-extent charge, sorting of E, or retained backing-store overlap.
- */
-export async function reconstructMap(
-  journal: MetadataJournal,
-  cache: PageCache,
-  current: number,
-  previous: number,
-  dataLength: number,
-  budget: ByteBudget,
-  work?: TaskWork,
-): Promise<BoundedFreeSpaceMap> {
-  return (await reconstructState(journal, cache, current, previous, dataLength, budget, work)).map;
-}
-
 export interface ReconstructedState {
   readonly map: BoundedFreeSpaceMap;
   readonly previousOnlyBytes: number;

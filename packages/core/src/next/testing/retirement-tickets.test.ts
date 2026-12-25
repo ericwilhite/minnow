@@ -17,21 +17,26 @@ import {
   saveExtentInput,
   saveNativeList,
   disposeSnapshot,
-  reconstructMap,
   reconstructState,
 } from "../storage/extent-snapshot.js";
 import { PageCache } from "../storage/page-cache.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { MAX_RUN_ARENA_BYTES, MIN_RUN_ARENA_BYTES } from "../storage/bounded-free-space.js";
-import { countingBudget, countingMemory } from "../storage/space-test-support.js";
+import {
+  countingBudget,
+  countingMemory,
+  validateRetirements,
+} from "../storage/space-test-support.js";
 import { ScriptedMetadataPages } from "./metadata-test-support.js";
 import { METADATA_PAGE_BYTES, type DataRange } from "../storage/contract.js";
 import { SpaceFailedError } from "../storage-errors.js";
 import { encodeListPage, type ExtentListPage } from "../storage/extent-list.js";
 import { openPairs } from "../storage/metadata-extents.js";
-import { validateRetirements } from "../storage/publication-validation.js";
 import { xxHash32 } from "../hash/xxhash32.js";
 import { ReadDeniedError, type ExtentRef } from "../storage/extents.js";
+
+const reconstructMap = async (...args: Parameters<typeof reconstructState>) =>
+  (await reconstructState(...args)).map;
 
 const reach = createReach("disk-derived retirement tickets", RETIREMENT_TICKETS_REACH);
 const proofReach = createReach("validated retirement proof reuse", RETIREMENT_PROOF_REUSE_REACH);

@@ -1274,14 +1274,6 @@ export class RunBuilder {
   }
 }
 
-/** Encodes sorted keys (byte order; entries per key in row-id order) as a run, or null. */
-export function encodeRun(keys: readonly SortedKey[]): EncodedRun | null {
-  const builder = new RunBuilder();
-  for (const { key, entries } of keys)
-    for (const entry of entries) builder.add(key, entry.rowId, entry.tombstone);
-  return builder.finish();
-}
-
 /** The `RunRef` of an encoded run once `ExtentWriter.write(run.parts)` returned its blobs. */
 export function runRef(run: RunSummary, blobs: readonly BlobRef[], level = 0): RunRef {
   const count = blobs.length;

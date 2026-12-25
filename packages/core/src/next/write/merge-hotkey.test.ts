@@ -14,7 +14,8 @@ import { compareBytes } from "../vector/varlen.js";
 import { need } from "./bytes.js";
 import { WritePathImpl } from "./engine.js";
 import { DEFAULT_MERGE_POLICY, mergeRuns, sortedRuns } from "./merge.js";
-import { encodeRun, RunReader, runRef, type RunEntry } from "./runs.js";
+import { RunReader, runRef, type RunEntry } from "./runs.js";
+import { encodeRun } from "./test-support.js";
 import {
   autocommit,
   batch,
