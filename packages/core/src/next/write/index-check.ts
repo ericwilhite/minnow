@@ -88,7 +88,7 @@ export const SORT_ROOM_TRIES = 5;
 /** How long a store may take to say what room it has. A browser's estimate may never come. */
 export const ROOM_ANSWER_MS = 1_000;
 /** How long a write may wait for memory before a comparison gives its own back (`besideWrites`). */
-export const WRITE_WAIT_MS = 1_000;
+const WRITE_WAIT_MS = 1_000;
 /** What writing a piece needs beside it: an encoder's block index, fences and buffers. */
 const WRITE_BYTES = 2 * 1024 * 1024;
 

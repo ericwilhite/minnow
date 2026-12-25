@@ -1516,7 +1516,31 @@ function rejectSemicolons(tokens: Token[]): void {
 }
 
 function normalizeSql(sql: string): { text: string; offset: number } {
-  return { text: sql.trim().replace(/;$/, "").trim(), offset: sql.length - sql.trimStart().length };
+  const text = sql.trim().replace(/;$/, "").trim();
+  return { text: withoutEnd(text), offset: sql.length - sql.trimStart().length };
+}
+
+/**
+ * `text` without a semicolon that only comments (or more semicolons) follow: as in PostgreSQL, it
+ * ends the statement. The texts kept from a statement (a view's query) must not hold it. 0.x
+ * refuses it as a second statement.
+ */
+function withoutEnd(text: string): string {
+  // One in a constant or a comment looks the same here: the tokens decide.
+  if (!recordDeclaredTypes || !/;\s*(?:;|--|\/\*)/.test(text)) return text;
+  let tokens: Token[];
+  try {
+    tokens = tokenize(text);
+  } catch {
+    return text; // The caller reads it again, and reports the error at its place.
+  }
+  let end: number | undefined;
+  for (let index = tokens.length - 2; index >= 0; index -= 1) {
+    const token = tokens[index];
+    if (token?.kind !== "punctuation" || token.text !== ";") break;
+    end = token.start;
+  }
+  return end === undefined ? text : text.slice(0, end).trimEnd();
 }
 
 /**

@@ -221,40 +221,56 @@ function groupDeletedCount(view: TableView, groupId: number, bound: number): num
   );
 }
 
+/**
+ * One of these per stored group, so its own fields (private ones, and one for its private methods)
+ * stay at 16 or fewer: V8 sizes a class's in-object room from its first few objects, and a
+ * collection among those can leave none. Past 16 fields every later object is then a hash table,
+ * 856 bytes where `SEGMENT_WRAPPER_BYTES` pays for 256 (view-segment-shape.test.ts).
+ */
 class GroupSegmentImpl implements GroupSegment {
-  readonly kind = "group" as const;
-  readonly staged = false;
   readonly rowCount: number;
-  readonly #groupId: number;
   #group: GroupRef | null = null;
   #root: GroupRoot | null = null;
   #deleted: number | null = null;
-  #portableRoot: Held<GroupRoot> | null = null;
   #closed = false;
 
-  /** Group `position` of `directory`, read from its columns (`group` decodes it on demand). */
+  /**
+   * Group `index` of `directory`, read from its columns (`group` decodes it on demand).
+   * `portable`: the work of the portable export that reads it; null for an ordinary snapshot's.
+   */
   constructor(
     readonly index: number,
     readonly directory: GroupDirectory,
-    readonly position: number,
     readonly view: TableSnapshotImpl,
-    readonly portable = false,
-    readonly portableWork: TaskWork = {},
+    readonly portable: TaskWork | null = null,
   ) {
-    this.rowCount = directory.rowCount(position);
-    this.#groupId = directory.groupId(position);
+    this.rowCount = directory.rowCount(index);
   }
 
+  /* eslint-disable @typescript-eslint/class-literal-property-style -- a field per object (above) */
+  get kind(): "group" {
+    return "group";
+  }
+
+  get staged(): false {
+    return false;
+  }
+  /* eslint-enable @typescript-eslint/class-literal-property-style */
+
   get group(): GroupRef {
-    return (this.#group ??= this.directory.get(this.position));
+    return (this.#group ??= this.directory.get(this.index));
   }
 
   get liveRowCount(): number {
     this.view.snapshot.checkRead();
     if (this.#deleted === null) {
-      const delta = groupDeletedCount(this.view.tableView, this.#groupId, this.view.snapshot.bound);
+      const delta = groupDeletedCount(
+        this.view.tableView,
+        this.directory.groupId(this.index),
+        this.view.snapshot.bound,
+      );
       // The durable bitmap is in the group's live count; delta positions are not in it.
-      this.#deleted = this.rowCount - this.directory.liveRows(this.position) + delta;
+      this.#deleted = this.rowCount - this.directory.liveRows(this.index) + delta;
     }
     return this.rowCount - this.#deleted;
   }
@@ -262,10 +278,14 @@ class GroupSegmentImpl implements GroupSegment {
   /** `budget` pays for a bitmap read (default: this view's budget). */
   deletions(budget: ByteBudget = this.view.budget): MaybePromise<DeletionVector | null> {
     this.view.snapshot.checkRead();
-    const delta = groupDeletions(this.view.tableView, this.#groupId, this.view.snapshot.bound);
-    const ref = this.directory.deletions(this.position);
+    const delta = groupDeletions(
+      this.view.tableView,
+      this.directory.groupId(this.index),
+      this.view.snapshot.bound,
+    );
+    const ref = this.directory.deletions(this.index);
     if (ref === null) return deletionVector(this.rowCount, null, delta);
-    if (this.portable) return this.#portableDeletions(ref, delta);
+    if (this.portable !== null) return this.#portableDeletions(this.portable, ref, delta);
     // A scan passes its own budget, whose read bound includes the bitmap (read-bounds.ts).
     return settle(this.view.snapshot.shared.bitmap(ref, this.rowCount, budget), (bits) =>
       deletionVector(this.rowCount, bits, delta),
@@ -273,14 +293,15 @@ class GroupSegmentImpl implements GroupSegment {
   }
 
   async #portableDeletions(
+    work: TaskWork,
     ref: import("../storage/extents.js").BlobRef,
     delta: number[],
   ): Promise<DeletionVector | null> {
     const lease = await this.view.snapshot.pages.read([ref], {
       budget: this.view.budget,
       retain: false,
-      task: this.portableWork,
-      ...(this.portableWork.signal === undefined ? {} : { signal: this.portableWork.signal }),
+      task: work,
+      ...(work.signal === undefined ? {} : { signal: work.signal }),
     });
     try {
       this.view.snapshot.checkRead();
@@ -307,9 +328,9 @@ class GroupSegmentImpl implements GroupSegment {
     if (this.#root !== null) return this.#root;
     const got =
       this.#pending ??
-      (this.portable
-        ? this.#readPortableRoot()
-        : this.view.snapshot.shared.groupRoot(this.directory.root(this.position), budget));
+      (this.portable !== null
+        ? this.#readPortableRoot(this.portable)
+        : this.view.snapshot.shared.groupRoot(this.directory.root(this.index), budget));
     if (got instanceof Promise && this.#pending !== got) {
       this.#pending = got;
       // A failed read is not kept: concurrent callers share its rejection, a later call retries
@@ -325,20 +346,20 @@ class GroupSegmentImpl implements GroupSegment {
       }
       if (this.#root === null) {
         this.#root = held.value;
-        if (this.portable) this.#portableRoot = held;
         // Another segment's hold of the same root keeps it: this one holds nothing to drop.
-        else if (this.view.snapshot.hold(held, held.value)) this.#heldRoot = held;
+        if (this.portable !== null || this.view.snapshot.hold(held, held.value))
+          this.#heldRoot = held;
       }
       return this.#root;
     });
   }
 
-  async #readPortableRoot(): Promise<Held<GroupRoot>> {
-    const lease = await this.view.snapshot.pages.read([this.directory.root(this.position)], {
+  async #readPortableRoot(work: TaskWork): Promise<Held<GroupRoot>> {
+    const lease = await this.view.snapshot.pages.read([this.directory.root(this.index)], {
       budget: this.view.budget,
       retain: false,
-      task: this.portableWork,
-      ...(this.portableWork.signal === undefined ? {} : { signal: this.portableWork.signal }),
+      task: work,
+      ...(work.signal === undefined ? {} : { signal: work.signal }),
     });
     try {
       this.view.snapshot.checkRead();
@@ -357,7 +378,10 @@ class GroupSegmentImpl implements GroupSegment {
     }
   }
 
-  /** The ordinary root's charge, held by the snapshot until it is released or `dropRoot`. */
+  /**
+   * The root's charge: an ordinary one is held by the snapshot until it is released or `dropRoot`,
+   * a portable one until `releaseRoot`.
+   */
   #heldRoot: Held<GroupRoot> | null = null;
 
   /**
@@ -366,7 +390,7 @@ class GroupSegmentImpl implements GroupSegment {
    * round 8 review: about 2.9 KB a group, 12.6 MB at 4,096 groups). A later `root()` reads again.
    */
   dropRoot(): void {
-    if (this.portable) {
+    if (this.portable !== null) {
       this.releaseRoot();
       return;
     }
@@ -382,9 +406,9 @@ class GroupSegmentImpl implements GroupSegment {
   }
 
   releaseRoot(): void {
-    if (!this.portable) return; // Ordinary callers retain their existing snapshot lifetime.
-    this.#portableRoot?.release();
-    this.#portableRoot = null;
+    if (this.portable === null) return; // Ordinary callers retain their existing snapshot lifetime.
+    this.#heldRoot?.release();
+    this.#heldRoot = null;
     this.#root = null;
     this.#pending = null;
   }
@@ -1009,7 +1033,7 @@ export class TableSnapshotImpl implements TableSnapshot {
   #make(index: number): Segment | undefined {
     const groups = this.tableView.groups;
     if (!Number.isSafeInteger(index) || index < 0) return undefined;
-    if (index < groups.count) return new GroupSegmentImpl(index, groups, index, this);
+    if (index < groups.count) return new GroupSegmentImpl(index, groups, this);
     const memtable = this.tableView.memtables[index - groups.count];
     return memtable === undefined ? undefined : new MemorySegmentImpl(index, memtable, this);
   }
@@ -1257,7 +1281,7 @@ export class TableSnapshotImpl implements TableSnapshot {
       const groups = this.tableView.groups;
       for (let position = 0; position < groups.count; position++) {
         this.snapshot.checkRead();
-        active = new GroupSegmentImpl(position, groups, position, this, true, work);
+        active = new GroupSegmentImpl(position, groups, this, work);
         try {
           yield active;
         } finally {

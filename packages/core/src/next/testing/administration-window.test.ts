@@ -4,10 +4,10 @@
  * Law: docs, Storage, "Checking integrity": `checkIntegrity()` is "non-blocking" and runs "even while
  * other tabs are reading and writing"; `compact()` and `reindex()` likewise. So no number of requests
  * after such a command waits for it to end. protocol.ts "Exactly-once" holds as before: across a
- * reconnect each write takes effect once, or is reported cancelled and never does; a command that
- * only reads is answered from the new connection; one that changes the store is not run again and
- * fails with an unknown outcome (`SessionLostError`). And one client never has more at its owner
- * than a window of requests (`MAX_OUTSTANDING_REQUESTS`) and 64 such commands.
+ * reconnect each write takes effect once; a command that only reads is answered from the new
+ * connection; one that changes the store is not run again and fails with an unknown outcome
+ * (`SessionLostError`). And one client never has more at its owner than a window of requests
+ * (`MAX_OUTSTANDING_REQUESTS`) and 64 such commands.
  *
  * Generated: up to five commands of every kind, started among writes, reads and transactions, held
  * at the owner while the client makes up to 700 requests, one after another or many at once; then
@@ -21,14 +21,20 @@
 import { afterAll, expect, it, vi } from "vitest";
 import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
 import { column, schema, table } from "../../engine/schema.js";
-import { ADMINISTRATION_WINDOW_REACH, createReach } from "../../testing/reach.js";
+import {
+  ADMINISTRATION_WINDOW_REACH,
+  createReach,
+  RECONNECT_ORDER_REACH,
+} from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { MAX_OUTSTANDING_REQUESTS } from "../format/ledger.js";
+import type { OwnerSnapshotOperations } from "../owner/snapshot-connection.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
 vi.setConfig({ testTimeout: heavyTestTimeout(120_000) });
 const reach = createReach("next-administration-window", ADMINISTRATION_WINDOW_REACH);
+const order = createReach("next-reconnect-order", RECONNECT_ORDER_REACH);
 const MAX_COMMANDS_AT_ONCE = 64;
 
 const READS = ["checkIntegrity", "catalog", "memoryStats", "storageStats"] as const;
@@ -72,6 +78,7 @@ async function open() {
     }
   };
   const ports: MessageChannel[] = [];
+  let port = owner.channel.port1;
   return {
     client,
     owner,
@@ -81,9 +88,14 @@ async function open() {
     },
     entered,
     most: () => most,
+    /** From here on nothing reaches the owner, until a reconnect: it died, or its port did. */
+    lose() {
+      port.postMessage = () => undefined;
+    },
     async reconnect() {
       const next = new MessageChannel();
       ports.push(next);
+      port = next.port1;
       owner.server.accept(next.port2);
       await owner.client.reconnect(next.port1);
     },
@@ -231,11 +243,9 @@ for (const seed of seedsFor(
         const before = entered.filter((op) => isRead(op)).length;
         const flight = Array.from({ length: chance(0.4) ? 0 : 1 + int(100) }, async () => {
           const id = ++next;
-          const { error } = await outcomeOf(client.execute("INSERT INTO t VALUES ($1, 3)", [id]));
+          await client.execute("INSERT INTO t VALUES ($1, 3)", [id]);
           done++;
-          if (error === undefined) written.add(id);
-          // The old connection's end cancelled it before it committed: recorded, and never written.
-          else expect(error).toMatchObject({ code: "MINNOW_QUERY_CANCELLED" });
+          written.add(id);
         });
         const cancelled = chance(0.3) ? commands.find((entry) => !entry.cancelled) : undefined;
         await db.reconnect();
@@ -328,4 +338,109 @@ it("sends its owner a bounded number of commands at once", async () => {
   }
 });
 
-afterAll(() => reach.assertReached());
+/**
+ * `describeCatalog()` and `explain()` belong to the default session, and a snapshot transfer to its
+ * connection, so neither is asked for anew behind later requests, as `checkIntegrity()` is.
+ *
+ * Law: a session runs its requests in the order they were issued. So an inspection sees every change
+ * issued before it. One that had to be sent again may see later ones too, if they committed on the
+ * old connection; if nothing reached the old owner, all run on the new one, in order, and it sees
+ * none. A transfer that has not begun begins on the new connection; one that has ends with its own
+ * (`SnapshotHandleError`), and is never joined to another.
+ *
+ * Limits: the exported bytes are a stand-in; the transfer that carries them is the real one.
+ */
+for (const seed of seedsFor("next-reconnect-order", [1, 2, 3, 4, 5, 6, 7, 8]))
+  it(`inspections and exports across reconnects: seed ${String(seed)}`, async () => {
+    order.beginHistory();
+    const random = mulberry32(seed),
+      int = (n: number) => Math.floor(random() * n);
+    const db = await open();
+    db.release();
+    const { client } = db;
+    const exported = 5_000_000;
+    const snapshots: OwnerSnapshotOperations = {
+      governor: db.owner.core.harness.governor,
+      importGrants: [],
+      exportMinimumBytes: 0,
+      async export(sink) {
+        for (let at = 0; at < exported; at += 1_000_000)
+          await sink.write(new Uint8Array(1_000_000));
+      },
+      import: () => Promise.reject(new Error("not used here")),
+    };
+    vi.spyOn(db.owner.engine, "snapshots", "get").mockReturnValue(snapshots);
+    try {
+      const columns = ["id", "v"];
+      for (let round = 0; round < 25; round++) {
+        const work: Array<Promise<unknown>> = [];
+        const unheard = int(2) === 0;
+        let changed = false,
+          inspected = false;
+        if (unheard) {
+          db.lose();
+          order.reach("nothing reached the old owner");
+        }
+        for (let count = 1 + int(6); count > 0; count--) {
+          const kind = int(5),
+            expected = [...columns];
+          if (kind < 2) {
+            const name = `c${String(columns.length)}`;
+            columns.push(name);
+            work.push(client.execute(`ALTER TABLE u ADD COLUMN ${name} INTEGER`));
+            if (inspected) order.reach("a change behind an inspection");
+            changed = true;
+          } else if (kind < 4) {
+            work.push(
+              client.describeCatalog().then(({ tables: all }) => {
+                const seen = all.find(({ name }) => name === "u")?.columns.map(({ name }) => name);
+                expect(
+                  unheard ? seen : seen?.slice(0, expected.length),
+                  "the columns when it was issued",
+                ).toEqual(expected);
+              }),
+            );
+            if (changed) order.reach("an inspection behind a change");
+            inspected = true;
+          } else {
+            // The last change before it, and the column that the next one adds.
+            work.push(client.explain(`SELECT ${expected.at(-1) ?? ""} FROM u`));
+            if (unheard)
+              work.push(
+                expect(
+                  client.explain(`SELECT c${String(columns.length)} FROM u`),
+                ).rejects.toMatchObject({ sqlState: "42703" }),
+              );
+            inspected = true;
+          }
+        }
+        if (int(3) === 0) {
+          const transfer = client.exportSnapshot();
+          work.push(
+            transfer.then(
+              (bytes) => {
+                expect(bytes.length).toBe(exported);
+                if (unheard) order.reach("an export begun again");
+              },
+              (error: unknown) => {
+                expect(unheard, "a transfer that never began").toBe(false);
+                expect(error).toMatchObject({ name: "SnapshotHandleError" });
+                order.reach("an export lost with its connection");
+              },
+            ),
+          );
+        }
+        for (let turns = int(6); turns > 0; turns--) await new Promise((r) => setTimeout(r));
+        await db.reconnect();
+        await Promise.all(work);
+      }
+      await db.close();
+    } finally {
+      db.release();
+    }
+  });
+
+afterAll(() => {
+  reach.assertReached();
+  order.assertReached();
+});

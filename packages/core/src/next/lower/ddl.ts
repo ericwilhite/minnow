@@ -974,16 +974,17 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
       };
     }
     case "create-index": {
-      if (relationExists(catalog, statement.index)) {
-        if (statement.ifNotExists === true) return NO_OP;
-        throw new PlanningError(`relation "${statement.index}" already exists`, "42P07");
-      }
       const table = existingTable(catalog, statement.table);
       const columnIds = positionsOf(
         statement.columns.map((column) => column.name),
         table.columns,
         `index ${statement.index}`,
       ).map((position) => table.columns[position]?.id ?? -1);
+      // PostgreSQL looks at the table and its columns first, with IF NOT EXISTS too.
+      if (relationExists(catalog, statement.index)) {
+        if (statement.ifNotExists === true) return NO_OP;
+        throw new PlanningError(`relation "${statement.index}" already exists`, "42P07");
+      }
       return {
         change: {
           kind: "createIndex",
@@ -1225,6 +1226,29 @@ interface DdlToken {
   readonly end: number;
 }
 
+/**
+ * Where the string constant that starts at `start` ends (`'…'`, with `''` for a quote in it, or
+ * `$tag$…$tag$`): the end of the text when it is not closed, and the next character for a `$` that
+ * starts none.
+ */
+function constantEnd(sql: string, start: number): number {
+  if (sql[start] === "$") {
+    const tag = /\$(?:[A-Za-z_]\w*)?\$/uy;
+    tag.lastIndex = start;
+    const open = tag.exec(sql)?.[0];
+    if (open === undefined) return start + 1;
+    const close = sql.indexOf(open, start + open.length);
+    return close < 0 ? sql.length : close + open.length;
+  }
+  let at = start;
+  do {
+    at = sql.indexOf("'", at + 1);
+    if (at < 0) return sql.length;
+    at += 1;
+  } while (sql[at] === "'");
+  return at;
+}
+
 function tokenizeNativeDdl(sql: string, stopAfterTokens?: number): DdlToken[] {
   const tokens: DdlToken[] = [];
   let i = 0;
@@ -1237,7 +1261,7 @@ function tokenizeNativeDdl(sql: string, stopAfterTokens?: number): DdlToken[] {
     }
     if (ch === "-" && sql[i + 1] === "-") {
       i += 2;
-      while (i < n && sql[i] !== "\n") i += 1;
+      while (i < n && sql[i] !== "\n" && sql[i] !== "\r") i += 1;
       continue;
     }
     if (ch === "/" && sql[i + 1] === "*") {
@@ -1255,6 +1279,13 @@ function tokenizeNativeDdl(sql: string, stopAfterTokens?: number): DdlToken[] {
         }
       }
       if (depth > 0) throw new PlanningError("Unterminated block comment", "42601");
+      continue;
+    }
+    // A constant is one token, whatever it holds: its marks are not the statement's.
+    if (ch === "'" || ch === "$") {
+      const start = i;
+      i = constantEnd(sql, start);
+      tokens.push({ kind: "other", text: sql.slice(start, i), quoted: false, start, end: i });
       continue;
     }
     if (ch === '"') {
@@ -1326,6 +1357,17 @@ function tokenizeNativeDdl(sql: string, stopAfterTokens?: number): DdlToken[] {
 function ddlKw(tokens: readonly DdlToken[], at: number, word: string): boolean {
   const t = tokens[at];
   return t?.kind === "ident" && !t.quoted && t.text.toUpperCase() === word;
+}
+
+/**
+ * The query of `CREATE TABLE [IF NOT EXISTS] name AS query`, as written: the compiled statement
+ * keeps no text of it, and its follow-up INSERT must lower it again at the new catalog version.
+ */
+export function ctasQueryText(text: string): string {
+  const tokens = tokenizeNativeDdl(text);
+  const as = tokens.findIndex((_, at) => ddlKw(tokens, at, "AS"));
+  if (as < 3) throw new PlanningError("Malformed CREATE TABLE AS", "42601");
+  return text.slice(tokens[as]?.end).trim();
 }
 
 function parseDdlInt64(
@@ -1492,12 +1534,10 @@ export function tryLowerNativeDdl(
   text: string,
   catalog: CatalogView,
 ): { readonly command: string; readonly change: CatalogChange | null } | null {
-  if (
-    !/^\s*(?:--[^\n]*\n|\/\*[\s\S]*?\*\/|\s)*(?:CREATE\s+SEQUENCE|DROP\s+TRIGGER|ALTER\s+TABLE)\b/iu.test(
-      text,
-    )
-  )
-    return null;
+  // Most statements end here, at their first word (or after a comment, at their second).
+  if (!/^\s*(?:CREATE|DROP|ALTER|--|\/\*)/iu.test(text)) return null;
+  const head = tokenizeNativeDdl(text, 1);
+  if (!["CREATE", "DROP", "ALTER"].some((word) => ddlKw(head, 0, word))) return null;
   const prefix = tokenizeNativeDdl(text, 10);
   const pkw = (at: number, word: string): boolean => ddlKw(prefix, at, word);
   if (pkw(0, "ALTER") && pkw(1, "TABLE")) {
@@ -1547,9 +1587,9 @@ export function tryLowerNativeDdl(
         );
       let exprSql: string | null = null;
       if (isSet) {
+        // To its last word: a semicolon or a comment behind it is not the expression's.
         exprSql = text
-          .slice(prefix[idx + 1]?.end ?? text.length)
-          .replace(/;\s*$/u, "")
+          .slice(prefix[idx + 1]?.end ?? text.length, tokenizeNativeDdl(text).at(-1)?.end)
           .trim();
         if (exprSql.length === 0)
           throw new PlanningError("DEFAULT requires an expression", "42601");
@@ -1586,6 +1626,8 @@ export function tryLowerNativeDdl(
     }
     throw new PlanningError(`Expected DEFAULT or NOT NULL after ${verb}`, "42601");
   }
+  if (!(pkw(0, "CREATE") && pkw(1, "SEQUENCE")) && !(pkw(0, "DROP") && pkw(1, "TRIGGER")))
+    return null;
   const tokens = tokenizeNativeDdl(text);
   const kw = (at: number, word: string): boolean => ddlKw(tokens, at, word);
   const foldIdent = (t: DdlToken | undefined, message: string): string => {

@@ -1947,8 +1947,9 @@ export function planMigration(
       nativeHooks?.checkDeclaredType(existing, columnDefinition, tableDefinition.name, columnName);
       if (
         (existing.integer === true) !== columnDefinition.integer ||
-        JSON.stringify(existing.sqlDomain ?? null) !==
-          JSON.stringify(columnDefinition.sqlDomain ?? null)
+        (JSON.stringify(existing.sqlDomain ?? null) !==
+          JSON.stringify(columnDefinition.sqlDomain ?? null) &&
+          nativeHooks?.sameArrayType(existing.sqlDomain, columnDefinition.sqlDomain) !== true)
       ) {
         throw new TypeError(`Column domains cannot change: ${tableDefinition.name}.${columnName}`);
       }
