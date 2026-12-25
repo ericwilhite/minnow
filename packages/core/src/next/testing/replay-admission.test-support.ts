@@ -2128,12 +2128,11 @@ const fitCap = (bytes: number) => {
 };
 
 /**
- * Pinned crash tails whose specific cap, holder duration, or column count sits outside `CORNERS`
- * / `caseArb`, or whose defect (`nul` escape counting) was not killed by `CORNERS` alone.
- * Shapes covered directly by `CORNERS` and `REPLAY_ADMISSION_REACH` run there (parts 1–12).
+ * Pinned crash tails: a cap, holder time or column count that `CORNERS` and `caseArb` never draw,
+ * or a state no committed seed draws. The drawn cases cover every other shape.
  */
 const EXAMPLES: Array<[Case]> = [
-  // #70 round 10 review (P1): nine key columns (outside `caseArb`'s 1..8) beside a queued admission.
+  // Nine key columns (outside `caseArb`'s 1..8) beside a queued admission.
   [
     {
       shape: "deleteIndexes",
@@ -2144,7 +2143,7 @@ const EXAMPLES: Array<[Case]> = [
       keyColumns: 9,
     },
   ],
-  // Round 6 P1 (wide-retry tight caps): backfill read retried beside a queued admission or holder
+  // Tight caps for a wide read: a backfill's read retried beside a queued admission or holder
   // near its 124 MiB peak, and at 72 MiB just above a denied attempt.
   [
     {
@@ -2176,7 +2175,8 @@ const EXAMPLES: Array<[Case]> = [
       values: "identical",
     },
   ],
-  // Round 7 (round-6 review): tight-cap retry limits at 50 MiB queued and 77 MiB unpressured/holder.
+  // Tight caps for many reads: 2,048 small groups at 50 MiB beside a queued admission, and 256
+  // groups at 77 MiB alone and beside a holder.
   [
     {
       shape: "groups",
@@ -2210,8 +2210,8 @@ const EXAMPLES: Array<[Case]> = [
       rowKiB: 32,
     },
   ],
-  // Round 8 (round-7 review): kitchen tail beside a 4 s timed holder (outside `caseArb`'s 20..1500 ms)
-  // and cancelled mid-wait.
+  // The kitchen tail beside a holder that leaves after 4 s (`caseArb` draws at most 1.5 s), and
+  // cancelled while it waits.
   [
     {
       shape: "kitchen",
@@ -2242,7 +2242,7 @@ const EXAMPLES: Array<[Case]> = [
       holderMs: 1000,
     },
   ],
-  // MINNOW_SEED=4: backfill over wide identical rows beside a queued admission at 256 MiB.
+  // A backfill over wide identical rows beside a queued admission at 256 MiB.
   [
     {
       shape: "indexWide",
@@ -2253,8 +2253,8 @@ const EXAMPLES: Array<[Case]> = [
       values: "identical",
     },
   ],
-  // #70 round 9: 4-column text keys with 0x00 bytes, unpressured at 256 MiB so every step takes
-  // its upper bound (kept: mutant dropping `zeros` in `keyInputBytes` survived `CORNERS` alone).
+  // Four text key columns with 0x00 bytes, unpressured at 256 MiB, so every step takes its upper
+  // bound: the charge must count each escaped byte twice.
   [
     {
       shape: "keys",
@@ -2267,6 +2267,14 @@ const EXAMPLES: Array<[Case]> = [
       nullKeys: false,
     },
   ],
+  // Many deletes of rows that share an 8 KB key: the key is charged once, not once a delete. The
+  // committed seeds draw only small ones, whose repeated keys stay within the step's slack.
+  [{ shape: "sharedDeletes", large: true, capMiB: 32, pressure: "none", outcome: "complete" }],
+  // An index built, then rows, beside a holder.
+  [{ shape: "indexRows", large: false, capMiB: 32, pressure: "holder", outcome: "complete" }],
+  // A staged commit beside a queued admission, whose reclaim must leave the headroom of the
+  // published view's state pin.
+  [{ shape: "staged", large: false, capMiB: 256, pressure: "queued", outcome: "cancel" }],
 ];
 
 const caseFields = {
