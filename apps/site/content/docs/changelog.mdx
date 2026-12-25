@@ -436,12 +436,18 @@ for the semver and stored-format compatibility policy.
   several indexes still require more memory. Large inserts after `CREATE INDEX` in the same
   transaction now spill to disk instead of staying in memory until `COMMIT`, provided the
   transaction had not already spilled earlier writes on that table before creating the index.
+- **Large updates and upserts under small memory limits no longer wait forever (`@minnowdb/core`).**
+  With a memory limit of roughly 24 to 64 MiB, a large `UPDATE` of an indexed column or a large
+  upsert could stop and never end. It now finishes, or is refused with `53200` when it does not
+  fit, and several sizes that were refused before now finish. A `DELETE` with an `AFTER DELETE`
+  trigger inside a transaction no longer waits forever at 22 to 23 MiB either.
 - **Shorter main-thread pauses during large writes and rollbacks, and faster IndexedDB temporary storage (`@minnowdb/core`).**
   Large inserts, updates, deletes, upserts, rollbacks (including `ROLLBACK TO SAVEPOINT`), and
-  background flushes and merges now yield between small slices of work (measured under 8 ms per
-  write-path slice up to 400,000 rows, excluding JavaScript garbage collection and planning large
-  `VALUES` lists), and committing a large transaction marks its changes committed directly in under
-  3 ms even at 400,000 rows. Writers waiting for background work
+  background flushes and merges now do their work in short steps, so other work gets its turn in
+  between. Most steps stay under 8 ms with 400,000 rows. A large upsert can hold the thread for up
+  to about 30 ms at a time, and undoing a large `UPDATE` that failed or was cancelled for up to about
+  200 ms. Garbage collection and planning a long `VALUES` list come on top. Committing a large
+  transaction marks its changes committed directly in under 3 ms even at 400,000 rows. Writers waiting for background work
   to catch up wake as soon as room opens rather than waiting for the entire backlog to finish. On
   IndexedDB, temporary disk storage used by large sorts and writes now batches writes and reads
   ahead when the memory limit is at least 64 MiB, without holding back memory below 64 MiB.
