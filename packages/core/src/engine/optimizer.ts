@@ -1272,20 +1272,19 @@ function runJoinScopeAndCorrelation(
       predicate.left = rewriteLocal(predicate.left);
       predicate.right = rewriteLocal(predicate.right);
     }
-    block.groupBy = block.groupBy.map(rewriteLocal);
-    const orderOutputAliases = new Set(block.select.map((item) => item.alias));
+    // A name alone in GROUP BY or ORDER BY is an output before it is a column of the outer row.
+    const outputAliases = new Set(block.select.map((item) => item.alias));
+    const namesOutput = (expr: Expression): boolean =>
+      expr.kind === "column" &&
+      (identifierSource(expr)?.parts.length === 1 ||
+        (identifierSource(expr) === undefined && !expr.reference.includes("."))) &&
+      outputAliases.has(expr.reference);
+    block.groupBy = block.groupBy.map((group) =>
+      namesOutput(group) ? group : rewriteLocal(group),
+    );
     for (const order of block.orderBy) {
       const expr = order.expression;
-      if (
-        isResolvedOrderTarget(expr) ||
-        (expr.kind === "column" &&
-          (identifierSource(expr)?.parts.length === 1 ||
-            (identifierSource(expr) === undefined && !expr.reference.includes("."))) &&
-          orderOutputAliases.has(expr.reference))
-      ) {
-        continue;
-      }
-      order.expression = rewriteLocal(expr);
+      if (!isResolvedOrderTarget(expr) && !namesOutput(expr)) order.expression = rewriteLocal(expr);
     }
     let commaWindowStart = -1;
     for (let i = 0; i < block.joins.length; i++) {

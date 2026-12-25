@@ -452,6 +452,8 @@ for the semver and stored-format compatibility policy.
     in the subquery could read the new table. The same went for a name without its table in an `ON`,
     when a table that the `ON` cannot see has a column of that name. Such a subquery reads the outer
     row, and it now fails with `0A000`, as other subqueries of that kind in `MERGE` do.
+  - `GROUP BY n` in a subquery of a `MERGE`, where `n` is an output of that subquery and also a column
+    of the source, no longer fails with `42803`.
 - **`FULL JOIN` in a subquery that reads the outer row (`@minnowdb/core`).** When a side of the
   `FULL JOIN` is a subquery that reads a column of the outer query, the statement could return or
   delete wrong rows. It now fails with `0A000`, as most other correlated `FULL JOIN`s already did.

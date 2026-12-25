@@ -313,6 +313,11 @@ export const NAME_PINS: Readonly<Record<string, readonly Pin[]>> = {
     'MERGE INTO p AS "P" USING q AS p ON "P".id = p.id WHEN MATCHED THEN UPDATE SET a = p.a',
     'MERGE INTO p AS q USING q AS "Q" ON q.id = "Q".id AND q.a > 10 WHEN MATCHED THEN UPDATE SET a = q.a + 1',
   ],
+  "a GROUP BY name of an output and of the outer row": [
+    "MERGE INTO p USING q AS s (n, m) ON p.id = s.n WHEN MATCHED AND s.n < (SELECT count(*) FROM (SELECT k + 1 AS n FROM q GROUP BY n) z) THEN UPDATE SET a = 70 + n",
+    "UPDATE p SET a = 7 FROM q AS s (n, m) WHERE p.id = s.n AND p.id IN (SELECT k AS n FROM q GROUP BY n) RETURNING p.id",
+    "SELECT p.id FROM p CROSS JOIN q t (n, m) WHERE p.id IN (SELECT k AS n FROM q GROUP BY n)",
+  ],
   "RETURNING with other sources": [
     "DELETE FROM p USING q WHERE p.k = q.id RETURNING *",
     "DELETE FROM p USING q WHERE p.k = q.id RETURNING p.*",
