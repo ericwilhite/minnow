@@ -3,7 +3,7 @@
  * A close failure AFTER successful statement.end needs the caller's enclosing transaction /
  * savepoint recovery: Statement.rollback cannot undo an already ended statement. */
 import type { BoundParameters } from "../exec/executor.js";
-import { NativeCommandRoot, type NativeCommandRootScope } from "./command-root.js";
+import { NativeCommandRoot, type NativeCommandRootScope } from "../owner/command-root.js";
 
 export async function runTriggerStatement(
   scope: NativeCommandRootScope,

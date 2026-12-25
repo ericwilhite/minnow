@@ -6290,7 +6290,7 @@ coverage instrumentation's longest test without changing its deadline.
 
 ### Native trigger statement rollback and enclosing savepoints
 
-`owner/trigger-statement.ts` runs one already-funded native command graph. It drains graph
+`testing/trigger-statement.test-support.ts` runs one already-funded native command graph. It drains graph
 callbacks and IO before undoing a failed statement; it neither admits a separate pool nor
 commits the transaction. Caller-owned rule bindings and grants stay live through that drain.
 A close failure after successful statement end needs the caller's enclosing transaction or
