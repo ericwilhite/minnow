@@ -6,7 +6,7 @@ import { createReach, FORCED_YIELD_DML_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MemoryBackend } from "../storage/memory-store.js";
-import { withAlwaysDueClock } from "./always-due-clock.test-support.js";
+import { withAlwaysDueClock } from "../task.test-support.js";
 import { batch, Harness, ints, rowsOf, rules, texts } from "../write/test-support.js";
 import { StorageCore } from "./storage-core.js";
 

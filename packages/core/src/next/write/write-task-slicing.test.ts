@@ -5,7 +5,7 @@ import { ConflictKind, type ConflictOutput } from "../access/modify.js";
 import { TransactionStateError } from "../access/write-path.js";
 import { SimDisk } from "../storage/sim-disk.js";
 import { taskClock } from "../task.js";
-import { withAlwaysDueClock } from "../testing/always-due-clock.test-support.js";
+import { withAlwaysDueClock } from "../task.test-support.js";
 import {
   autocommit,
   batch,

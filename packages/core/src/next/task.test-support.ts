@@ -1,4 +1,4 @@
-import { taskClock } from "../task.js";
+import { taskClock } from "./task.js";
 
 /**
  * Runs `fn` with `taskClock.now` advancing past any yield interval on every read so every slice

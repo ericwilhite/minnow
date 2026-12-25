@@ -8,7 +8,7 @@ import { describe, expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { encodeBloom, RunBuilder } from "./runs.js";
 import { taskClock } from "../task.js";
-import { withAlwaysDueClock } from "../testing/always-due-clock.test-support.js";
+import { withAlwaysDueClock } from "../task.test-support.js";
 import { createReach, RUN_BLOOM_STEP_STATES } from "../../testing/reach.js";
 
 const reach = createReach("stored run Bloom probes", RUN_BLOOM_STEP_STATES);
