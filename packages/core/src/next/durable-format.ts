@@ -46,6 +46,7 @@ import {
   VALUE_CODECS,
   VALUE_FORMATS,
   envelope,
+  freezeDeep,
   inherited,
   magic,
   requireBits,
@@ -940,13 +941,8 @@ export function requireHeader(
 ): void {
   requireFields(format, durableFields(format), bytes, ErrorType);
 }
-function freeze(value: object): void {
-  for (const child of Object.values(value) as unknown[])
-    if (typeof child === "object" && child !== null) freeze(child);
-  Object.freeze(value);
-}
-freeze(DURABLE_FORMATS);
-freeze(DURABLE_CODECS);
+freezeDeep(DURABLE_FORMATS);
+freezeDeep(DURABLE_CODECS);
 Object.freeze(RUN_CODEC);
 Object.freeze(RESERVED_MASKS);
 Object.freeze(CONDITIONAL_FORMAT);

@@ -9,7 +9,6 @@ import { DATA_ALIGN, StoreCorruptionError } from "./contract.js";
 import { ExtentPairs, openPairs, ExtentPairWriter } from "./metadata-extents.js";
 import { MetadataJournal, type ChainWriter } from "./metadata-journal.js";
 import { pairPhase, type MetadataWork } from "./metadata-work.js";
-import { disposeSnapshot } from "./extent-snapshot.js";
 
 const sizeOf = (length: number) => Math.ceil(length / DATA_ALIGN) * DATA_ALIGN;
 async function check(work?: TaskWork) {
@@ -244,22 +243,4 @@ export async function releaseWorklist(
       await pairs.close();
     }
   });
-}
-
-/** Cleanup outside an active workspace phase, preserving a primary native failure. */
-export async function discardPrepared(
-  journal: MetadataJournal,
-  handles: readonly number[],
-  failed: boolean,
-): Promise<void> {
-  let first: Error | undefined;
-  for (const handle of handles)
-    if (handle !== 0) {
-      try {
-        await disposeSnapshot(journal, handle);
-      } catch (error) {
-        first ??= error instanceof Error ? error : new Error(String(error));
-      }
-    }
-  if (!failed && first !== undefined) throw first;
 }

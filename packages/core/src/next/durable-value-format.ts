@@ -201,11 +201,11 @@ export function requireValueHeader(
   requireFields(format, VALUE_FORMATS[format].fields, bytes, ErrorType);
 }
 
-function freeze(value: object): void {
+export function freezeDeep(value: object): void {
   for (const child of Object.values(value) as unknown[])
-    if (typeof child === "object" && child !== null) freeze(child);
+    if (typeof child === "object" && child !== null) freezeDeep(child);
   Object.freeze(value);
 }
-freeze(VALUE_CODECS);
-freeze(VALUE_FORMATS);
+freezeDeep(VALUE_CODECS);
+freezeDeep(VALUE_FORMATS);
 Object.freeze(CATALOG_NATIVE_GRAMMAR);

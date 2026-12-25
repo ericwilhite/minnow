@@ -80,13 +80,14 @@ import {
   saveExtentInput,
   reconstructState,
   reconstructNativeState,
+  disposeAll as discardPrepared,
   disposeSnapshot,
   type ReconstructedState,
 } from "./extent-snapshot.js";
 import { RetirementTickets } from "./retirement-tickets.js";
 import { PAIR_FRAMES_START, pairPhase, type MetadataWork } from "./metadata-work.js";
 import { sortExtents, mergeExtents, openPairs } from "./metadata-extents.js";
-import { validatePublication, releaseWorklist, discardPrepared } from "./publication-validation.js";
+import { validatePublication, releaseWorklist } from "./publication-validation.js";
 const alignDown = (value: number) => value - (value % DATA_ALIGN);
 export const BUILDER_BUFFER_BYTES = 256 * 1024;
 class Mutex {

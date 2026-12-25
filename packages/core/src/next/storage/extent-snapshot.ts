@@ -167,7 +167,12 @@ export async function saveExtentInput(
   }
 }
 
-async function disposeAll(journal: MetadataJournal, handles: readonly number[], failed: boolean) {
+/** Cleanup outside an active workspace phase, preserving a primary native failure. */
+export async function disposeAll(
+  journal: MetadataJournal,
+  handles: readonly number[],
+  failed: boolean,
+): Promise<void> {
   let first: Error | undefined;
   for (const handle of handles)
     if (handle !== 0) {
