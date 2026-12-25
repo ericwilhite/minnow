@@ -1522,6 +1522,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
           engine.#reclaimable();
         }
       },
+      (wanted, funding) => {
+        credits.growAhead(wanted, funding);
+      },
     );
     let commitBuffers: CommitBuffers | null = null;
     try {

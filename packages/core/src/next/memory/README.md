@@ -952,6 +952,14 @@ nothing that runs could free memory (`#stuckWait`), the youngest waiting stateme
   idle timeout (30 s) ends it. While the statement with the turn runs or waits, the request is
   refused like any other, transient (`overCap: false`): what that statement keeps comes back.
 
+The watch acts only when nothing moves, so what the write path repeats must end by itself. An attempt
+refused metadata starts over from nothing (`MetadataBudget.retry`), and a refusal names one
+allocation, not the attempt's whole need: a flush of 422 one-row memtables beside a waiting read
+encoded them all again for every 170 bytes, for minutes. From its second refusal on, an attempt is
+therefore also given ahead, from the writer's unused credit or free memory, as much as it grew by so
+far. It never waits for that part and is never refused for it
+(`write/metadata-steps.test.ts`, `testing/flush-beside-waiting-read.test.ts`).
+
 Three waits of a statement never ask the governor themselves, and could still end up waiting for
 the statement's own memory:
 

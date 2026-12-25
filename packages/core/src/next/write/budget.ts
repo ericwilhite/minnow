@@ -47,7 +47,10 @@ export class MetadataPressure extends ParseBudgetError {
  * the attempt has unwound and uses nothing, so nothing is kept for it. Served, it is kept again.
  */
 export interface MetadataFunding {
-  readonly bytes: number;
+  /** What is kept for it: its target, and what it was given ahead. */
+  bytes: number;
+  /** What it can use beyond its target, from memory that is free or unused (`MetadataBudget.retry`). */
+  readonly ahead: number;
   parked: boolean;
 }
 
@@ -63,6 +66,8 @@ export class MetadataBudget implements ByteBudget {
     readonly capBytes: number,
     readonly grow?: (wanted: number, funding?: MetadataFunding) => Promise<void>,
     readonly changed?: () => void,
+    /** Gives a funded attempt what there is of its `ahead`: never waits, never refuses it. */
+    readonly growAhead?: (wanted: number, funding: MetadataFunding) => void,
   ) {}
 
   readonly #funded = new Set<MetadataFunding>();
@@ -128,6 +133,13 @@ export class MetadataBudget implements ByteBudget {
    * synchronous. A retry waits on real tasks for the refused attempt's high-water headroom;
    * it does not repeatedly encode/abort while a reader still owns that memory. The budget takes
    * no loan. Publication owners place their retry outside their provisional writer and lock.
+   *
+   * A refusal names one allocation, not what the whole attempt needs, and an attempt that needs
+   * thousands (a flush of a transaction's many small memtables) starts over after each. So from its
+   * second refusal on, an attempt is also given ahead, from memory that is there at once, as much
+   * as it grew by so far: the growth doubles, and the attempts are few. One small step for each of them,
+   * a flush of 400 memtables beside a waiting read took minutes, and the read and every write
+   * behind it waited for that.
    */
   retry<T>(
     work: () => MaybePromise<T>,
@@ -137,6 +149,8 @@ export class MetadataBudget implements ByteBudget {
     rounds = 0,
     reached = 0,
     epoch = -1,
+    /** The first refusal's target; 0 before it. */
+    first = 0,
   ): MaybePromise<T> {
     const refused = (error: unknown): MaybePromise<T> => {
       if (!(error instanceof MetadataPressure)) throw error;
@@ -151,7 +165,8 @@ export class MetadataBudget implements ByteBudget {
       // close drains the governor, and a reclaim that drain runs would take it back (and grow and
       // retry would repeat forever: #77 r2 review P3). An attempt also awaits (a lock, a writer)
       // before it allocates.
-      const funding: MetadataFunding = { bytes: target, parked: false };
+      const ahead = first > 0 ? Math.max(0, Math.min(this.capBytes - target, target - first)) : 0;
+      const funding: MetadataFunding = { bytes: target, ahead, parked: false };
       this.#funded.add(funding);
       const settle = () => {
         this.#funded.delete(funding);
@@ -159,6 +174,7 @@ export class MetadataBudget implements ByteBudget {
       return this.#wait(funding, check, grow).then(
         () => {
           check();
+          if (ahead > 0) this.growAhead?.(target + ahead, funding);
           // Progress: the credit this work's funding has reached (a grant above every earlier
           // retry's). Only retries funded no further count toward the retry guard; asking for more
           // is not progress when nothing more arrives.
@@ -169,7 +185,16 @@ export class MetadataBudget implements ByteBudget {
           if (RETRY_GUARD_LIMIT !== null) checkRetries(`metadata ${this.grant.label}`, next);
           let result: MaybePromise<T>;
           try {
-            result = this.retry(work, check, grow, target, next, Math.max(reached, held), now);
+            result = this.retry(
+              work,
+              check,
+              grow,
+              target,
+              next,
+              Math.max(reached, held),
+              now,
+              first > 0 ? first : target,
+            );
           } catch (error) {
             settle();
             throw error;

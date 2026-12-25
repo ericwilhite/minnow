@@ -960,6 +960,23 @@ export class WriteCredits {
     );
   }
 
+  /**
+   * Takes the metadata grant towards `wanted` for an attempt that keeps finding it needs more
+   * (`MetadataBudget.retry`): from the owner's own unused forecasts, then from memory that is
+   * free. As much as there is, at once: it never waits, evicts or refuses. Past a queued request it
+   * takes no free memory; growth that waits there itself asks for both together (`#growTo`).
+   */
+  growAhead(wanted: number, attempt: MetadataFunding): void {
+    const { desired } = this.#desired(this.metadata, wanted, 0, false);
+    for (let pass = 0; pass < 2 && this.metadata.held < wanted; pass++)
+      this.#moveIdle(desired, pass, null);
+    const free = this.governor.capBytes - this.governor.reserveBytes - this.governor.usedBytes;
+    const more = Math.min(wanted - this.metadata.held, free);
+    if (more > 0) this.metadata.tryGrow(more);
+    attempt.bytes = Math.max(attempt.bytes, Math.min(wanted, this.metadata.held));
+    this.#rememberFundedMetadata(this.metadata, attempt.bytes, 0, undefined, attempt);
+  }
+
   async #growTo(
     grant: Grant,
     wantedInput: number | (() => number),
@@ -1101,6 +1118,14 @@ export class WriteCredits {
         if (account) releaseIdle(account, floors[i] ?? 0);
       }
       this.#trimMetadataHeadroom();
+      // What the attempt can use ahead goes along, as much as is free when the growth is asked for: the
+      // growth is served before the reads that wait for this work, and small steps keep them waiting.
+      const deficit = desired.reduce(
+        (sum, bytes, i) => sum + Math.max(0, bytes - (accounts[i]?.held ?? 0)),
+        0,
+      );
+      const ahead = Math.min(attempt?.ahead ?? 0, ordinary - this.governor.usedBytes - deficit);
+      if (ahead > 0) desired[target] = (desired[target] ?? 0) + ahead;
       const parts = accounts.map((account, i) => ({
         label: `write growth ${account.label}`,
         minimumBytes: Math.max(0, (desired[i] ?? 0) - account.held),
@@ -1216,6 +1241,9 @@ export class WriteCredits {
           if (!this.governor.transferCredit(credit, account, Math.min(credit.held, missing)))
             throw new Error("Admitted write credit was not transferred");
         }
+        // Kept for the attempt before the credits close and a reclaim may run.
+        if (attempt !== undefined && ahead > 0)
+          attempt.bytes = Math.max(attempt.bytes, Math.min(wanted + ahead, grant.held));
         this.#rememberFundedMetadata(grant, wanted, metadata, funding, attempt);
       } finally {
         for (const credit of credits) credit.close();

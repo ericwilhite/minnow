@@ -8359,6 +8359,20 @@ export const OPERATOR_MINIMUM_REACH = [
   "a hash aggregate that cannot hand over",
 ] as const;
 
+/** `next/testing/flush-beside-waiting-read.test.ts`: a flush short of memory beside a read. */
+export const FLUSH_BESIDE_READ_REACH = [
+  "the flush started over, and the read waited for it",
+  "hundreds of memtables",
+] as const;
+
+/** `next/write/metadata-steps.test.ts`: work that finds out step by step how much metadata it needs. */
+export const METADATA_STEPS_REACH = [
+  "hundreds of steps from the writer's own unused memory beside a waiting read",
+  "hundreds of steps from free memory",
+  "hundreds of steps that need all the free memory beside a waiting read",
+  "no memory but what another holder gives back",
+] as const;
+
 /** next/write/commit-beside-flush.test.ts: a commit while a flush's metadata growth waits. */
 export const COMMIT_BESIDE_FLUSH_REACH = [
   "together above the cap",
