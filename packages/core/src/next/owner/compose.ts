@@ -2715,12 +2715,13 @@ class ComposedSession implements EngineSession {
             if (entry.savepoint !== null && tx !== null) {
               if (tx.rollbackToAsync !== undefined) await tx.rollbackToAsync(entry.savepoint);
               else tx.rollbackTo(entry.savepoint);
-              if (this.#tx !== tx) return {
-                command: lowered.command,
-                rowCount: null,
-                counts: null,
-                lsn: null,
-              };
+              if (this.#tx !== tx)
+                return {
+                  command: lowered.command,
+                  rowCount: null,
+                  counts: null,
+                  lsn: null,
+                };
             }
             this.#savepoints.length = index + 1;
             this.#txCounts = countMap(entry.counts);

@@ -524,9 +524,7 @@ describe("write-path task slicing on the shared task clock", () => {
       });
       await autocommit(path, async (s) => {
         const ids = Array.from({ length: 200 }, (_, i) => i + 1);
-        await s
-          .table(t)
-          .insert(batch(ints(ids), texts(ids.map((id) => `v_${String(id)}`))), null);
+        await s.table(t).insert(batch(ints(ids), texts(ids.map((id) => `v_${String(id)}`))), null);
       });
 
       await withAlwaysDueClock(async () => {
@@ -598,9 +596,9 @@ describe("write-path task slicing on the shared task clock", () => {
         await expect(pending).rejects.toThrow(TransactionStateError);
         // No leaked rows or undo entries may be appended after stmt.rollback() ended the statement.
         expect(tx.undo.length).toBe(0);
-        expect(
-          (path.state().tables.get(t)?.memtables ?? []).every((m) => m.rowCount === 0),
-        ).toBe(true);
+        expect((path.state().tables.get(t)?.memtables ?? []).every((m) => m.rowCount === 0)).toBe(
+          true,
+        );
         tx.rollback();
       });
 
@@ -700,9 +698,9 @@ describe("write-path task slicing on the shared task clock", () => {
         });
         await path.quiesce();
       }
-      expect(path.state().tables.get(t)?.runs.values().next().value?.length ?? 0).toBeGreaterThanOrEqual(
-        5,
-      );
+      expect(
+        path.state().tables.get(t)?.runs.values().next().value?.length ?? 0,
+      ).toBeGreaterThanOrEqual(5);
       await seed.close();
     }
 

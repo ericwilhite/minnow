@@ -968,7 +968,9 @@ export class TransactionImpl implements WriteTransaction {
   }
 
   /** Sliced version of `discardedByTruncate()` for streaming commit plans (`prepareStreamPlan`). */
-  async discardedByTruncateAsync(check: () => void = () => undefined): Promise<(at: number) => boolean> {
+  async discardedByTruncateAsync(
+    check: () => void = () => undefined,
+  ): Promise<(at: number) => boolean> {
     if (this.#trackedUndoLen === this.undo.length && this.#truncateUndos === 0)
       return NEVER_DISCARDED;
     let lastTruncate: Map<number, number> | null = null;
@@ -3749,7 +3751,13 @@ export class TableWriterImpl implements TableWriter {
       hooks.reserveRollback?.();
       const { memtable, created, frozen } = hooks.addIndexDelta(this.tableId, index.id);
       if (created) {
-        tx.pushUndo({ kind: "freeze", statement, tableId: this.tableId, created: memtable, frozen });
+        tx.pushUndo({
+          kind: "freeze",
+          statement,
+          tableId: this.tableId,
+          created: memtable,
+          frozen,
+        });
         hooks.assignRollback?.();
       }
       const prevMemtableEpoch = tx.markMemtableEpoch(this.tableId, memtable);
@@ -3843,7 +3851,8 @@ export class TableWriterImpl implements TableWriter {
       });
       const keyCols = this.#keyColumns(index, columns);
       let cursor = idx === startIdx ? startCursor : from;
-      const indexFirst = idx === startIdx && startIndexFirst >= 0 ? startIndexFirst : delta.entryCount;
+      const indexFirst =
+        idx === startIdx && startIndexFirst >= 0 ? startIndexFirst : delta.entryCount;
       while (cursor < end) {
         const batchFirst = delta.entryCount;
         try {
@@ -4778,10 +4787,7 @@ export class TableWriterImpl implements TableWriter {
               1,
               step,
             ),
-            () =>
-              this.#stored(step, () =>
-                this.statement.guard(() => run(plan, at)),
-              ),
+            () => this.#stored(step, () => this.statement.guard(() => run(plan, at))),
           );
           if (pending instanceof Promise) return pending.then(next);
           if (k < slices.length && taskClock.due(WRITE_SLICE_MS)) return yieldTask().then(next);

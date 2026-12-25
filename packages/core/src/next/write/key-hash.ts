@@ -1005,7 +1005,8 @@ export class KeyDelta implements OrderHost {
           slot = (slot + 1) & this._mask;
         }
         const newKey = keySlot < 0;
-        if (newKey) keySlot = this.#insertKey(bytes, start, end, hash, bloomHash, false, false, slot);
+        if (newKey)
+          keySlot = this.#insertKey(bytes, start, end, hash, bloomHash, false, false, slot);
         const entry = this.entryCount;
         if (entry >= this._rowIds.length) this.#growEntries();
         this._rowIds[entry] =

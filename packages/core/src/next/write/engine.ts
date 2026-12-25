@@ -11032,7 +11032,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
           for (const [memtable, part] of parts) {
             if (memtable.staged !== null) {
               if (memtable.staged.pin !== part.pin) memtable.staged.pin.release();
-              for (const runs of memtable.staged.runs.values()) replacedRuns.push(...runs);
+              for (const runs of memtable.staged.runs.values())
+                for (const run of runs) replacedRuns.push(run);
             }
             memtable.staged = part;
             memtable.published = {
@@ -11266,7 +11267,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // Use the precomputed exact residual dimensions (or compute if absent) so the frozen
       // residual delta avoids power-of-2 doubling overhead and builds packed 64/64 order leaves.
       const pre =
-        precomputedPlans?.get(indexId) ?? (await old.residualStats(first, end, () => this.#check()));
+        precomputedPlans?.get(indexId) ??
+        (await old.residualStats(first, end, () => this.#check()));
       const { keys: residualKeys, entries: residualEntries, arena: residualArena } = pre;
       // Allocate provisional residual deltas on `#metadataBudget` via `DetachedCharge` so
       // pressure triggers `#metadataRetry` / `growTo` (or clean 53200) instead of failing
@@ -11512,7 +11514,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const stagedRuns: RunRef[] = [];
     for (const memtable of held)
       if (memtable.staged !== null)
-        for (const runs of memtable.staged.runs.values()) stagedRuns.push(...runs);
+        for (const runs of memtable.staged.runs.values())
+          for (const run of runs) stagedRuns.push(run);
     this.#holdRelease(
       () => {
         for (const memtable of held) memtable.releaseAll();

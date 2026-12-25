@@ -13,7 +13,7 @@ import { Governor } from "../memory/governor.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
-import { need, UNCHARGED } from "./bytes.js";
+import { need, UNCHARGED } from "../write/bytes.js";
 import {
   autocommit,
   batch,
@@ -25,8 +25,8 @@ import {
   tableInput,
   TEXT,
   texts,
-} from "./test-support.js";
-import type { StatementImpl } from "./transaction.js";
+} from "../write/test-support.js";
+import type { StatementImpl } from "../write/transaction.js";
 
 vi.setConfig({ testTimeout: 120_000 });
 
