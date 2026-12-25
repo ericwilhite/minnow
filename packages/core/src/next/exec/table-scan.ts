@@ -2901,184 +2901,7 @@ export class TableScan implements BatchSource {
     from: number,
     to: number,
     owned?: OwnedColumn[],
-  ): Step<SourceItem | null> {
-    const span = to - from;
-    const all = this.#all;
-    const positions = this.#pending;
-    // Dense when enough of the range is selected and the whole range fits the byte target.
-    const fresh = group.fresh;
-    group.fresh = false;
-    const wanted = this.#rowsNeeded();
-    let dense =
-      fresh &&
-      span <= (group.oneInterval ? this.#intervalRows : BATCH_ROWS) &&
-      group.pendingCount >= span * DENSE_SELECTION &&
-      group.pendingCount <= wanted;
-    if (
-      dense &&
-      this.#options.pushdown !== false &&
-      this.#residual !== null &&
-      group.deferred.length === 0 &&
-      !group.owned &&
-      this.#residualColList.length > 0 &&
-      this.#nonResidualColList.length > 0
-    ) {
-      const late = yield* this.#tryDenseResidualLate(group, from, to, owned);
-      if (late.done) return late.item;
-      dense = false;
-    }
-    const count = group.pendingCount;
-    yield* this.#ensureColumnsOpen(group, all);
-    if (dense) {
-      // Sizing reads page headers: the range's pages first (no values yet).
-      yield* this.#loadPages(group, { from, to });
-      dense =
-        this.#bytesFor(group, { from, to }) <= this.#target &&
-        (yield* this.#prepay(group, { from, to }));
-    }
-    const columns: Vector[] = new Array<Vector>(this.#defs.length);
-    if (dense) {
-      yield* this.#decode(group, { from, to }, all, columns, owned, true);
-      let selection: Selection | null = null;
-      if (count < span) {
-        const s = this.#selection;
-        for (let k = 0; k < count; k++) s.rows[k] = (positions[k] ?? 0) - from;
-        s.count = count;
-        selection = s;
-      }
-      group.pendingCount = 0;
-      group.pendingAll = false;
-      let batch: Batch = { length: span, columns, selection };
-      if (group.deferred.length > 0) {
-        const kept = this.#applyDeferred(group, columns, span, batch.selection);
-        if (kept !== null) {
-          if (kept.count === 0) return null;
-          batch = { ...batch, selection: kept.count === span ? null : kept };
-        }
-      }
-      if (this.#residual !== null) {
-        const rows = yield* this.#selectResidual(batch);
-        this.stats.residualBatches += 1;
-        if (rows.count === 0) return null;
-        batch = { ...batch, selection: rows.count === span ? null : rows };
-      }
-      this.stats.denseBatches += 1;
-      return { batch: this.#withLocators(batch, group, (k) => from + k) };
-    }
-    const hasFilter =
-      !group.pendingFiltered && (this.#residual !== null || group.deferred.length > 0);
-    if (group.pendingAll && !hasFilter) {
-      const pendingFrom = group.pendingFrom;
-      let take = Math.min(count, wanted);
-      let takeSpec: DecodeSpec = { from: pendingFrom, to: pendingFrom + take };
-      yield* this.#loadPages(group, takeSpec);
-      for (;;) {
-        if (take <= 1) break;
-        const bytes = this.#bytesFor(group, takeSpec);
-        if (bytes <= this.#target) break;
-        take = Math.max(1, Math.min(take - 1, Math.floor((take * this.#target) / bytes)));
-        takeSpec = { from: pendingFrom, to: pendingFrom + take };
-      }
-      while (!(yield* this.#prepay(group, takeSpec))) {
-        take = Math.max(1, Math.floor(take / 2));
-        takeSpec = { from: pendingFrom, to: pendingFrom + take };
-      }
-      if (take < count) this.stats.splits += 1;
-      group.pendingFrom = pendingFrom + take;
-      group.pendingCount = count - take;
-      if (group.pendingCount === 0) {
-        group.pendingAll = false;
-        group.pendingFiltered = false;
-      }
-      yield* this.#decode(group, takeSpec, all, columns, owned, true);
-      this.stats.gatherBatches += 1;
-      return {
-        batch: this.#withLocators(
-          { length: take, columns, selection: null },
-          group,
-          (k) => pendingFrom + k,
-        ),
-      };
-    }
-    this.#ensurePending(group);
-    let take = !hasFilter ? Math.min(count, wanted) : count;
-    if (group.oneInterval) take = this.#inFirstInterval(take);
-    // One contiguity walk per batch: every later prefix reuses the classification.
-    let takeSpec = specForRows(positions, take);
-    yield* this.#loadPages(group, takeSpec);
-    // Gather: a prefix of the positions that fits the byte target (at least one row), then the
-    // grant (halving until it holds the prefix's working set, or one row under a loan).
-    for (;;) {
-      if (take <= 1) break;
-      const bytes = this.#bytesFor(group, takeSpec);
-      if (bytes <= this.#target) break;
-      const fewer = Math.max(1, Math.min(take - 1, Math.floor((take * this.#target) / bytes)));
-      takeSpec = specForPrefix(positions, fewer, takeSpec, take);
-      take = fewer;
-    }
-    while (!(yield* this.#prepay(group, takeSpec))) {
-      const fewer = Math.max(1, Math.floor(take / 2));
-      takeSpec = specForPrefix(positions, fewer, takeSpec, take);
-      take = fewer;
-    }
-    if (take < count) this.stats.splits += 1;
-    // The taken positions move to `#survivors` before `pending` is shifted (below).
-    const survivors = this.#survivors;
-    survivors.set(positions.subarray(0, take));
-    let kept = take;
-    let consumed = take;
-    let keptSpec: DecodeSpec | null = null;
-    if (hasFilter) {
-      // Deferred + residual columns first, for the candidates; the rest only for the survivors.
-      const first = all.filter(
-        (c) =>
-          this.#residualColumns.has(c) ||
-          group.deferred.some((p) => at(this.#pushed, p).column === c),
-      );
-      const probe: Vector[] = all.map(() => this.#placeholder);
-      const survTakeSpec: DecodeSpec =
-        "from" in takeSpec ? takeSpec : { rows: survivors, count: take };
-      yield* this.#decode(group, survTakeSpec, first, probe, undefined, true);
-      let rows: Selection | null =
-        group.deferred.length > 0 ? this.#applyDeferred(group, probe, take, null) : null;
-      if (this.#residual !== null && (rows === null || rows.count > 0)) {
-        rows = yield* this.#selectResidual({ length: take, columns: probe, selection: rows });
-        this.stats.residualBatches += 1;
-      }
-      if (rows !== null) {
-        kept = Math.min(rows.count, wanted);
-        if (rows.count > kept) consumed = (rows.rows[kept - 1] ?? 0) + 1;
-        for (let k = 0; k < kept; k++) survivors[k] = survivors[rows.rows[k] ?? 0] ?? 0;
-      } else {
-        // Every candidate passed: the rows kept are a prefix of the ones classified above.
-        kept = Math.min(take, wanted);
-        consumed = kept;
-        keptSpec = specForPrefix(survivors, kept, survTakeSpec, take);
-      }
-    } else {
-      keptSpec = "from" in takeSpec ? takeSpec : { rows: survivors, count: take };
-    }
-    // Consume the taken positions; keep the rest for the next batch.
-    positions.copyWithin(0, consumed, count);
-    group.pendingCount = count - consumed;
-    if (group.pendingCount === 0) group.pendingFiltered = false;
-    if (kept === 0) return null;
-    yield* this.#decode(group, keptSpec ?? specForRows(survivors, kept), all, columns, owned, true);
-    this.stats.gatherBatches += 1;
-    return {
-      batch: this.#withLocators(
-        { length: kept, columns, selection: null },
-        group,
-        (k) => survivors[k] ?? 0,
-      ),
-    };
-  }
-
-  protected *emitEncodedReserved(
-    group: OpenGroup,
-    from: number,
-    to: number,
-    owned?: OwnedColumn[],
+    tryEncoded = false,
   ): Step<SourceItem | null> {
     const span = to - from;
     const all = this.#all;
@@ -3112,7 +2935,7 @@ export class TableScan implements BatchSource {
       yield* this.#loadPages(group, { from, to });
       dense = this.#bytesFor(group, { from, to }) <= this.#target;
     }
-    if (dense) {
+    if (dense && tryEncoded) {
       const consumeRows =
         group.pendingAll && to <= LOCATOR_POSITIONS
           ? denseRowsView(from, to)
@@ -3124,6 +2947,8 @@ export class TableScan implements BatchSource {
         return null;
       }
       this.#ensurePending(group);
+    }
+    if (dense) {
       dense = yield* this.#prepay(group, { from, to });
     }
     if (dense) {
@@ -3180,7 +3005,7 @@ export class TableScan implements BatchSource {
         group.pendingAll = false;
         group.pendingFiltered = false;
       }
-      if (this.#options.pageConsumer !== undefined) {
+      if (tryEncoded && this.#options.pageConsumer !== undefined) {
         let consumeRows: Uint16Array;
         if (pendingFrom + take <= LOCATOR_POSITIONS) {
           consumeRows = denseRowsView(pendingFrom, pendingFrom + take);
@@ -3267,7 +3092,7 @@ export class TableScan implements BatchSource {
     group.pendingCount = count - consumed;
     if (group.pendingCount === 0) group.pendingFiltered = false;
     if (kept === 0) return null;
-    if (this.#consumePages(group, survivors, kept)) {
+    if (tryEncoded && this.#consumePages(group, survivors, kept)) {
       this.stats.gatherBatches++;
       return null;
     }
@@ -3508,6 +3333,6 @@ export class EncodedTableScan extends TableScan {
     to: number,
     owned?: OwnedColumn[],
   ): Step<SourceItem | null> {
-    return this.emitEncodedReserved(group, from, to, owned);
+    return super.emitReserved(group, from, to, owned, true);
   }
 }
