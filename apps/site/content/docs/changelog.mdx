@@ -458,12 +458,18 @@ for the semver and stored-format compatibility policy.
   first makes sure that what it found is on disk.
 - **Requests that never got an answer (`@minnowdb/core`).** With `MinnowDatabase.open()`, a storage
   error during `importSnapshot()` could leave that call, or every query after it, waiting for ever.
-  They now fail with an error or work: the database opens itself again at once. `compact()` and
-  `close()` could also wait for ever after storage failed in the middle of another `compact()`.
+  They now fail with an error or work: the database opens itself again. If that meets a storage error
+  that may pass, it tries again, as a worker does. Before, that ended the database for good.
+  `compact()` and `close()` could also wait for ever after storage failed in the middle of another
+  `compact()`.
+- **An export beside an import could block the database (`@minnowdb/core`).** With relaxed durability,
+  an export started just after `importSnapshot()` made the import fail, which is right, but every later
+  query failed too, with "Database replacement is in progress". The export and the queries now go on.
 - **One refusal no longer ends a database in the page (`@minnowdb/core`).** If the disk filled at the
   moment where Minnow cannot tell whether its last step was stored, a database opened with
   `MinnowDatabase.open()` failed every later query. It now opens itself again, as a database in a
-  worker does. The error, `SpaceFailedError`, has the new field `storageFull: true` then.
+  worker does. The error, `SpaceFailedError`, has the new field `storageFull: true` then. If it
+  happens again and again, both wait a little longer before each reopen, up to five seconds.
 - **Imports that were stored but reported as not stored (`@minnowdb/core`).** If the imported
   database was stored but could not be opened again, `importSnapshot()` failed with a
   `MemoryAdmissionError`, and `classifyError()` called it safe to retry. It now fails with the new

@@ -17,14 +17,49 @@ export const fullStorageTiming = {
   probeBytesPerMs: 256,
   probeIdleBytesPerMs: 16,
   /**
-   * The least time between two owner starts: an owner that has served this long may be replaced
-   * by one that can write, and a start that storage refused is tried again after this. Without
-   * it a disk that is full again at once would have owners start and stop in a loop.
+   * The least time between two owner starts for a disk that is full: an owner that has served this
+   * long may be replaced by one that can write, and a tab tries a start that storage refused again
+   * after this. Also the longest wait of `RestartPace`, which replaces owners that failed.
    */
   restartMs: 5_000,
   /** Refused starts double the wait to the next, up to this, while only live queries wait. */
   restartMaxMs: 60_000,
 };
+
+/**
+ * How long each owner that one client starts lasts at least, before another replaces it because
+ * storage failed: the first ones make room at once, then each start in a row doubles the time, from
+ * 1 ms up to `restartMs`. So the next query after a failure works, and storage that goes on failing
+ * does not have owners start and stop in a loop. A long enough rest starts over.
+ */
+export class RestartPace {
+  #startedAt = Number.NEGATIVE_INFINITY;
+  #leastMs = 0;
+
+  /** An owner starts now, or a start is tried. */
+  started(): void {
+    const { restartMs } = fullStorageTiming;
+    const now = performance.now();
+    const rested = now - this.#startedAt > 2 * restartMs;
+    this.#leastMs = rested ? 0 : Math.min(restartMs, Math.max(1, 2 * this.#leastMs));
+    this.#startedAt = now;
+  }
+
+  /** How long the owner started last lasts at least (ms). */
+  get leastMs(): number {
+    return this.#leastMs;
+  }
+
+  /** When the next may start (`performance.now()`). */
+  get due(): number {
+    return this.#startedAt + this.#leastMs;
+  }
+
+  /** Whether the wait has grown to its limit: storage failed again and again. */
+  get slowest(): boolean {
+    return this.#leastMs >= fullStorageTiming.restartMs;
+  }
+}
 
 /**
  * Runs `then` once `performance.now()` has reached `due`, never sooner: a timer counts whole

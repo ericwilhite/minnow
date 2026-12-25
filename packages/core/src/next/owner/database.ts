@@ -5,8 +5,10 @@
  * An owner that storage refused space answers reads and refuses writes until it is closed and
  * opened again (`Owner.onReopenDue`). This facade does that itself, on the same client: requests
  * made meanwhile wait and go to the new owner. If the disk is too full even to open, requests fail
- * with `StoreQuotaError` and the open is tried again every `fullStorageTiming.restartMs`; those
- * made during a try wait for it.
+ * with `StoreQuotaError` and the open is tried again, each time later (`RestartPace`); those made
+ * during a try wait for it. After any other error the open is tried again as well, while requests
+ * wait, until the tries come as seldom as they get: then requests fail and the tries go on. What
+ * would fail the same way each time (startup-errors.ts) ends this database.
  */
 import { StoreQuotaError, quotaRefusal } from "../storage-errors.js";
 import { MinnowDatabaseClient } from "./database-client.js";
@@ -14,11 +16,14 @@ import type { ClientStatus } from "./api.js";
 import { ProtocolClient } from "./client.js";
 import { ClientClosedError, DatabaseReplacedError, OwnerUnreachableError } from "./errors.js";
 import { createLocalChannel } from "./local-port.js";
-import { fullStorageTiming } from "./full-storage-timing.js";
+import { notBefore, RestartPace } from "./full-storage-timing.js";
 import { openOwner, type Owner, type OwnerBootOptions } from "./native-boot.js";
+import { isTerminalStartupError } from "./startup-errors.js";
 export class MinnowDatabase extends MinnowDatabaseClient {
   static async open(input: OwnerBootOptions): Promise<MinnowDatabase> {
     const options = { ...input };
+    const pace = new RestartPace();
+    pace.started();
     let owner = await openOwner(options);
     let activeChannel = createLocalChannel();
     const client = new ProtocolClient();
@@ -34,6 +39,9 @@ export class MinnowDatabase extends MinnowDatabaseClient {
     /** The owner a reopen closes: its step-down is expected, however late the channel brings it. */
     let retired: Owner | null = null;
     let reopenTimer: ReturnType<typeof setTimeout> | undefined;
+    /** `close()` was called: a reopen that waits between two tries (`wake` ends that) gives up. */
+    let closing = false;
+    let wake: (() => void) | null = null;
     const stopped = () =>
       storageFull === null
         ? new OwnerUnreachableError(stopMessage)
@@ -95,6 +103,32 @@ export class MinnowDatabase extends MinnowDatabaseClient {
       const ended = () => closed || replaced !== null; // Read again after each await.
       /** Nobody is left to serve: another open may take the store. */
       const leave = () => owner.close().catch(() => undefined); // `close` reports its error.
+      const whenDue = (then: () => void) => {
+        notBefore(pace.due, (timer) => (reopenTimer = timer), then);
+      };
+      /** The next owner; null when nobody is left to serve. */
+      const openAgain = async (): Promise<Owner | null> => {
+        // The caller's signal bounded the first open only.
+        const again = { ...options };
+        delete again.signal;
+        const givesUp = () => closing || pace.slowest; // Read again after each await.
+        while (!ended()) {
+          pace.started();
+          try {
+            return await openOwner(again);
+          } catch (error) {
+            if (isTerminalStartupError(error) || quotaRefusal(error) !== null || givesUp())
+              throw error;
+            console.error("Native owner could not open again; trying again", error);
+            await new Promise<void>((resolve) => {
+              wake = resolve;
+              whenDue(resolve);
+            });
+            if (closing) throw error;
+          }
+        }
+        return null;
+      };
       const reopen = () => {
         if (reopening !== null) return;
         if (ended()) {
@@ -107,13 +141,11 @@ export class MinnowDatabase extends MinnowDatabaseClient {
           await owner.close().catch((error: unknown) => {
             console.error("Native owner close before reopening failed", error);
           });
+          const next = await openAgain();
+          if (next === null) return;
+          owner = next;
           if (ended()) return;
-          // The caller's signal bounded the first open only.
-          const again = { ...options };
-          delete again.signal;
-          owner = await openOwner(again);
-          if (ended()) return;
-          owner.onReopenDue(reopen, performance.now() + fullStorageTiming.restartMs);
+          owner.onReopenDue(reopen, pace.due);
           await serve(createLocalChannel());
           storageFull = null;
           if (!ended() && !client.gaveUp) setStatus("ready");
@@ -124,7 +156,8 @@ export class MinnowDatabase extends MinnowDatabaseClient {
             stopMessage = `The local native owner could not open again (${error instanceof Error ? error.message : String(error)})`;
             client.giveUp(stopMessage, error instanceof Error ? error : undefined);
             setStatus("unresponsive");
-            if (storageFull !== null) reopenTimer = setTimeout(reopen, fullStorageTiming.restartMs);
+            if (!closing && (storageFull !== null || !isTerminalStartupError(error)))
+              whenDue(reopen);
           })
           .then(() => (ended() ? leave() : undefined))
           .finally(() => {
@@ -174,6 +207,10 @@ export class MinnowDatabase extends MinnowDatabaseClient {
           return () => {
             statusListeners.delete(listener);
           };
+        },
+        closing: () => {
+          closing = true;
+          wake?.();
         },
         close: async () => {
           closed = true;

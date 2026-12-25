@@ -212,6 +212,8 @@ export interface ClientLifecycle {
   readonly ready: Promise<void>;
   status?(): ClientStatus;
   subscribeStatus?(listener: (status: ClientStatus) => void): () => void;
+  /** `close()` began: it waits for requests under way, so what they wait for must not take long. */
+  closing?(): void;
   close?(): Promise<void>;
 }
 interface Shared {
@@ -1049,6 +1051,7 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
     this.#checkAbort.abort(new ClientClosedError());
     // Queued startup calls have never reached an owner; draining them needs no connection.
     if (!this.shared.protocol.connected) this.shared.protocol.close();
+    this.#lifecycle.closing?.();
     return (this.#close = (async () => {
       try {
         await Promise.allSettled(

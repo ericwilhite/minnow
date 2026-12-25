@@ -1,6 +1,5 @@
 /**
- * What the review of the "open stores what it trusts" change found. `it.fails`: not fixed yet; make
- * it a plain `it` with the fix.
+ * What the review of the "open stores what it trusts" change found.
  *
  * Law:
  * - Docs, storage, "When storage is full": Minnow keeps answering reads. After a `SpaceFailedError`
@@ -56,13 +55,13 @@ it("answers the next query after each of two refusals in a row (worker)", async 
   expect(await readAfterTwoRefusals("worker")).toEqual([[1], [1, 2]]);
 });
 
-// The page keeps the failed owner until `restartMs` after its start: 5 s without any read.
-it.fails("answers the next query after each of two refusals in a row (page)", async () => {
+it("answers the next query after each of two refusals in a row (page)", async () => {
   expect(await readAfterTwoRefusals("page")).toEqual([[1], [1, 2]]);
 });
 
-it("reopens at once after each of two imports that ended their owner", async () => {
-  // `Owner.onReopenDue`: only a failure for full storage waits for `soonest`.
+it("reopens at once after each of many imports that ended their owner", async () => {
+  // `Owner.onReopenDue`: only a failure for full storage waits for `soonest`, which is a second and
+  // more after a dozen starts in a row (`RestartPace`).
   const world = new FullStorageWorld({ store: "OPFS", durability: "strict" });
   let refuse = false;
   world.wrap = (backend) => ({
@@ -83,13 +82,13 @@ it("reopens at once after each of two imports that ended their owner", async () 
   await db.execute("INSERT INTO t VALUES (1)");
   const bytes = await db.exportSnapshot();
   bytes.fill(255, bytes.length >> 1); // Refused before it replaces anything.
-  for (let time = 0; time < 2; time++) {
+  for (let time = 0; time < 13; time++) {
     refuse = true;
     await expect(db.importSnapshot(bytes)).rejects.toBeInstanceOf(Error);
     expect(refuse, "the reopen was refused").toBe(false);
     const since = performance.now();
     expect((await db.query<{ id: number }>("SELECT id FROM t")).rows()).toEqual([{ id: 1 }]);
-    expect(performance.now() - since, `time ${String(time)}`).toBeLessThan(3_000);
+    expect(performance.now() - since, `time ${String(time)}`).toBeLessThan(700);
   }
   await db.close();
 });

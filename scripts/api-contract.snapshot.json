@@ -159,7 +159,7 @@
               "name": "ClientLifecycle",
               "kind": "type",
               "declarations": [
-                "export interface ClientLifecycle {\n    readonly ready: Promise<void>;\n    status?(): ClientStatus;\n    subscribeStatus?(listener: (status: ClientStatus) => void): () => void;\n    close?(): Promise<void>;\n}"
+                "export interface ClientLifecycle {\n    readonly ready: Promise<void>;\n    status?(): ClientStatus;\n    subscribeStatus?(listener: (status: ClientStatus) => void): () => void;\n    closing?(): void;\n    close?(): Promise<void>;\n}"
               ]
             },
             {
@@ -1495,7 +1495,7 @@
               "name": "ClientLifecycle",
               "kind": "type",
               "declarations": [
-                "export interface ClientLifecycle {\n    readonly ready: Promise<void>;\n    status?(): ClientStatus;\n    subscribeStatus?(listener: (status: ClientStatus) => void): () => void;\n    close?(): Promise<void>;\n}"
+                "export interface ClientLifecycle {\n    readonly ready: Promise<void>;\n    status?(): ClientStatus;\n    subscribeStatus?(listener: (status: ClientStatus) => void): () => void;\n    closing?(): void;\n    close?(): Promise<void>;\n}"
               ]
             },
             {

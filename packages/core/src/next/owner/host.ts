@@ -1,6 +1,6 @@
 import { onProgress } from "../task.js";
 import { followAbort } from "../signals.js";
-import { quotaRefusal, type StoreQuotaError } from "../storage-errors.js";
+import { failedForSpace, quotaRefusal, type StoreQuotaError } from "../storage-errors.js";
 import { validateStoreName } from "../store-name.js";
 /**
  * The owner runtime: what runs inside the owner worker (a dedicated worker a page started, or a
@@ -64,7 +64,6 @@ import {
 } from "./election.js";
 import type { OwnerEngine } from "./engine.js";
 import { OwnerUnreachableError, isFatalWriteFailure, toWireError } from "./errors.js";
-import { fullStorageTiming } from "./full-storage-timing.js";
 import {
   COMMITS_LOST_CONTEXT,
   MIN_PROTOCOL_VERSION,
@@ -86,15 +85,6 @@ export interface OwnerHostInit {
   /** Engine settings (durability, idle timeout; stand-in knobs in tests). Structured-clone data. */
   readonly settings: Readonly<Record<string, unknown>>;
 }
-
-/**
- * An owner that a full origin fails serves at least this long. Its successor meets the same full
- * origin as soon as its first background flush runs: stepping down at once, owners replaced each
- * other about once a second, and requests waited through every one of them without an answer.
- * Meanwhile this owner answers each request with the failure, typed. Storage freed later is found
- * by the successor, at most this long after.
- */
-export const QUOTA_RESTART_MS = fullStorageTiming.restartMs;
 
 /** What an owner tells its host while the origin's storage is full. */
 export interface StorageFullWatch {
@@ -211,8 +201,6 @@ export interface OwnerHostDeps {
   /** Registration retry interval and whole per-instance budget (default 1 s and 15 s). */
   readonly registrationTimeoutMs?: number;
   readonly registrationBoundMs?: number;
-  /** Tests only: `QUOTA_RESTART_MS`. */
-  readonly quotaRestartMs?: number;
 }
 
 export async function startOwnerHost<F>(
@@ -358,18 +346,19 @@ async function startHost<F>(
   const ownerId = randomId();
   const epoch = factory.epochOf?.(fence) ?? 1;
   const idle = init.settings.transactionIdleTimeoutMs;
+  // An owner that full storage fails serves at least this long, so owners that all fail the same
+  // way do not replace each other in a loop. Meanwhile it answers each request with the failure,
+  // typed. The page that starts the owners counts them (full-storage-timing.ts `RestartPace`).
+  const serveForMs = typeof init.settings.serveForMs === "number" ? init.settings.serveForMs : 0;
   const server = new OwnerServer(engine, {
     onFatal: (error) => {
       const stepDown = () => {
         console.error("Owner fatal storage/write-path failure; stepping down", error);
         void stop("closing", true, true);
       };
-      const wait =
-        quotaRefusal(error) !== null
-          ? readyAt + (deps.quotaRestartMs ?? QUOTA_RESTART_MS) - performance.now()
-          : 0;
+      const wait = failedForSpace(error) ? readyAt + serveForMs - performance.now() : 0;
       if (wait <= 0) stepDown();
-      else if (stopped === null) quotaStepDown = setTimeout(stepDown, wait);
+      else if (stopped === null) spaceStepDown = setTimeout(stepDown, wait);
     },
     healthError: () => factory.healthError?.(fence) ?? null,
     ownerId,
@@ -387,7 +376,7 @@ async function startHost<F>(
   server.accept(init.clientPort);
 
   const readyAt = performance.now();
-  let quotaStepDown: ReturnType<typeof setTimeout> | undefined;
+  let spaceStepDown: ReturnType<typeof setTimeout> | undefined;
   let stopped: Promise<void> | null = null;
   let broker: MessagePort | null = init.brokerPort;
   let retiringBroker: MessagePort | null = null;
@@ -576,7 +565,7 @@ async function startHost<F>(
       return stopped;
     }
     cancelRegistration();
-    clearTimeout(quotaStepDown);
+    clearTimeout(spaceStepDown);
     const started = performance.now();
     const quiescence = graceful ? server.quiesce(reason) : null;
     if (!graceful) {
