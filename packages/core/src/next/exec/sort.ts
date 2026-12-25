@@ -1,5 +1,5 @@
 /**
- * Sort, top-N and per-group top-k (track B7, increment 2).
+ * Sort, top-N and per-group top-k.
  *
  * ## Operators (the executor composes them; exec/executor.ts)
  * - `SortOperator`: ORDER BY with optional LIMIT / OFFSET / WITH TIES (IR `sort`). A breaker:
@@ -24,7 +24,7 @@
  *   run of typed, checksummed spill pages (keys included); at the end the runs are merged with
  *   bounded fan-in (each input holds one page from the spill pool), in passes when needed. OFFSET
  *   rows are counted, not materialized.
- * - **ICU collations** (C8): rows are kept, the distinct collated values collected, and at the
+ * - **ICU collations**: rows are kept, the distinct collated values collected, and at the
  *   end ranked with `Intl.Collator` (ties by bytes) and substituted into the keys. If the values
  *   or keys do not fit, or the input spilled, the sort runs in **compare mode**: runs ordered and
  *   merged by a value comparator (also used for JSON and array keys).
@@ -153,7 +153,7 @@ const COMPACT_RESERVE_ROWS = 65_536;
 const BATCH_IDENTITY = Uint16Array.from({ length: BATCH_ROWS }, (_, i) => i);
 
 /**
- * A sorter's own scratch (R23.1), charged at construction: survivor rows, partition key
+ * A sorter's own scratch, charged at construction: survivor rows, partition key
  * lengths, identity rows and group survivors per batch row, and the radix histograms.
  */
 const SORTER_SCRATCH_BYTES =
@@ -658,7 +658,7 @@ class Sorter {
   readonly runs: SpilledRun[] = [];
   readonly profile: SortProfile;
   #reserved = 0;
-  /** Operator-owned scratch (R23.1): it lives across `#makeRoom`'s awaits. */
+  /** Operator-owned scratch: it lives across `#makeRoom`'s awaits. */
   readonly keptRows: Uint16Array;
   readonly partLengths: Int32Array;
   /** Rows 0 … BATCH_ROWS − 1 (never written after construction). */
@@ -677,7 +677,7 @@ class Sorter {
   /** Whether compare mode decodes operands (collated text that needs ICU). */
   readonly decodes: boolean;
   readonly #partKeys: readonly SortColumn[];
-  /** The slice of the current finish or compaction work (R23.2); merges and runs pace by it. */
+  /** The slice of the current finish or compaction work; merges and runs pace by it. */
   readonly slice: Slice;
   /** Compare mode: most operand bytes of one written page (a merge input holds one). */
   #pageOperands = 0;
@@ -1117,7 +1117,7 @@ class Sorter {
   /**
    * A batch with more than `ARRIVAL_BYTES` of varlen values arrives in parts of at most that
    * (one row at least), a task yield and the abort check between them: its encoding, filtering,
-   * decoding and copying are bounded by bytes, not rows (R23.2). The parts are copies.
+   * decoding and copying are bounded by bytes, not rows. The parts are copies.
    */
   async #addParts(
     columns: readonly Vector[],
@@ -1482,7 +1482,7 @@ class Sorter {
 
   /**
    * Runs a job in the current slice: task yields between slices, the abort check at each
-   * resumption. Its deadline is the worker's task clock (R23.5: nothing here starts a slice; a
+   * resumption. Its deadline is the worker's task clock (nothing here starts a slice; a
    * task begins only at a real yield or an owner entry point).
    */
   sliced<T>(job: SlicedJob<T>): MaybePromise<T> {
@@ -2396,7 +2396,7 @@ class Sorter {
   }
 
   /**
-   * Ranks mode (C8): per key, the rank of each row's collated value (null for a key that is
+   * Ranks mode: per key, the rank of each row's collated value (null for a key that is
    * byte-comparable), or null when the ranks or their decoded strings do not fit (compare mode
    * then). Sliced like the sort.
    */

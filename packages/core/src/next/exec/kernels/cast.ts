@@ -994,7 +994,7 @@ export function compileCast(
       case "int32":
         if (from.kind === "int32" && from.bits === type.bits) return input;
         // Widening int2 → int4 keeps every value; the node must still carry the target type,
-        // since calls bind their overload from their arguments' compiled types (R19).
+        // since calls bind their overload from their arguments' compiled types.
         if (from.kind === "int32" && type.bits === 32) return new Retype(type, input);
         return new ToInt32(type, input, arena);
       case "int64":

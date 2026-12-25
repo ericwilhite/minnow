@@ -1,5 +1,5 @@
 /**
- * The window's grouped sort (track B7): what a window needs from a sort — rows grouped by
+ * The window's grouped sort: what a window needs from a sort — rows grouped by
  * partition, ordered within it — without the general sort's key bytes, 24-byte tuples or
  * comparison passes over the whole input.
  *
@@ -115,7 +115,7 @@ export const groupedTopKSortable = (
   orderBy: readonly SortColumn[],
 ): boolean => isGroupedSortable(types, partitionBy, orderBy, true);
 
-// Module scratch, sync-only (R23.1): written and read inside one synchronous normalization.
+// Module scratch, sync-only: written and read inside one synchronous normalization.
 const f64 = new Float64Array(1);
 const f64Words = new Uint32Array(f64.buffer);
 
@@ -5343,8 +5343,8 @@ class RadixBuffers {
  * `header` by id): each run equal on the first key is ordered by `compare` (the other keys, stable;
  * `scratch` is the merge buffer) and `breaks` marks where its peers change. Every row and every
  * comparison counts toward a deadline check (`SLICE_ROWS` rows, `Slice.tick` comparisons): a
- * partition equal on its first key is one run, whose scan and peer comparisons otherwise ran
- * without one, so it could neither yield nor be cancelled (Astra 1.0 review, P3).
+ * partition equal on its first key is one run, whose scan and peer comparisons otherwise run
+ * without yielding or checking cancellation.
  */
 export function* peerBreaksJob(
   ids: Int32Array,

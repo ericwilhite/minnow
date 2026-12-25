@@ -1,6 +1,6 @@
 import { joinKeyPageBytes } from "./join-key-size.js";
 /**
- * The hash join (track B7, increment 1): typed tables, every join kind, residual ON conditions,
+ * The hash join: typed tables, every join kind, residual ON conditions,
  * grace/hybrid spill with recursive repartitioning and chunked heavy hitters, and dynamic join
  * filters for the probe side.
  *
@@ -20,7 +20,7 @@ import { joinKeyPageBytes } from "./join-key-size.js";
  * - mark: probe columns ++ one bool: `probe.T IN (build.T where build.C = probe.C)` with SQL's
  *   three-valued result (below). Lowering emits `NOT mark` for NOT IN.
  *
- * - No keys (ruling R24.2): every kind but mark may have empty `probeKeys` / `buildKeys`, the
+ * - No keys: every kind but mark may have empty `probeKeys` / `buildKeys`, the
  *   ON condition being the residual alone; such a join runs over one constant key (`Keyless`).
  *
  * ## Semantics (law: PostgreSQL; join.pglite.test.ts compares every kind against it)
@@ -28,14 +28,14 @@ import { joinKeyPageBytes } from "./join-key-size.js";
  *   DISTINCT FROM) and the residual is TRUE. FALSE and NULL residuals are both non-matches.
  * - Outer kinds null-extend a row that has no matching pair after the residual; right and full
  *   track matches per build row and emit the unmatched build rows when the probe ends.
- * - Mark (ruling R20.1; `correlated` leading keys C, the rest the tested keys T): the
+ * - Mark (`correlated` leading keys C, the rest the tested keys T): the
  *   three-valued OR, over the build rows whose C equals the probe's C (`=`; a null probe C
  *   matches nothing), of `T = T' AND residual`: TRUE if some row gives TRUE, else NULL if some
  *   row gives NULL, else FALSE (so no matching row gives FALSE). `T = T'` is SQL's row
  *   comparison, exact per column: FALSE when some column is provably different, NULL when none
  *   is but one is null — `(1, 2) IN (SELECT 3, NULL)` is FALSE, never a global "has NULL"
  *   shortcut. Without a residual this is `T IN (SELECT T' … WHERE C' = C)`. The mark's `filter`
- *   (ruling R20.5) is the subquery's WHERE: a build row takes part only where it is TRUE.
+ *   is the subquery's WHERE: a build row takes part only where it is TRUE.
  *
  * ## Execution
  * - **Build.** Rows are copied into a chunked `ColumnStore` under the join's spillable grant. At
@@ -183,7 +183,7 @@ export interface VectorPredicate {
   filter(batch: Batch, out: Selection): Selection;
   /**
    * Like `filter`, for the rows where the condition is NULL. Required for a mark join's residual
-   * (its UNKNOWN counts, ruling R20.1); other kinds never call it.
+   * (its UNKNOWN counts); other kinds never call it.
    */
   unknown?(batch: Batch, out: Selection): Selection;
   /**
@@ -226,7 +226,7 @@ export interface HashJoinSpec {
   /** The residual's OR of equalities, for lookups by each arm (join-either.ts); before `range`. */
   readonly either?: JoinEither | null;
   /**
-   * Mark joins only (ruling R20.5): the subquery's own WHERE, correlated conditions included. A
+   * Mark joins only: the subquery's own WHERE, correlated conditions included. A
    * build row takes part only where it is TRUE (FALSE and NULL exclude it); `residual` is then
    * only the [NOT] IN / quantified comparison, three-valued.
    */
@@ -755,9 +755,9 @@ class Shared {
   };
   downstream: Operator | null = null;
   aborted: unknown = undefined;
-  /** The slice of the current build, probe push or finish work (R23.2). */
+  /** The slice of the current build, probe push or finish work. */
   readonly slice = new Slice(YIELD_INTERVAL_MS);
-  /** The key-byte budget every hash and comparison spends (review B7-p2c-2). */
+  /** The key-byte budget every hash and comparison spends. */
   readonly work = new KeyWork();
   /** Mark joins: scratch for each tested key's compatibility test (index: key position). */
   readonly compat: Array<CompatScratch | undefined> = [];
@@ -993,7 +993,7 @@ class Shared {
 
   /**
    * Runs a job in the current slice: task yields between slices, the abort check at each
-   * resumption. Its deadline is the worker's task clock (R23.5: nothing here starts a slice; a
+   * resumption. Its deadline is the worker's task clock (nothing here starts a slice; a
    * task begins only at a real yield or an owner entry point).
    */
   sliced<T>(job: SlicedJob<T>): MaybePromise<T> {
@@ -1913,7 +1913,7 @@ class Level {
     return runToEnd(this.buildTableJob(charge, new Slice(Infinity)));
   }
 
-  /** `buildTable` as a sliced job (R23.2). */
+  /** `buildTable` as a sliced job. */
   *buildTableJob(
     charge: ByteCharge = this.charge,
     slice: Slice = this.shared.slice,
@@ -2748,7 +2748,7 @@ class Prober {
   }
 
   #yieldStep(): Promise<void> {
-    // The yield begins a task: it stamps the worker's clock (R23.5).
+    // The yield begins a task: it stamps the worker's clock.
     return yieldTask();
   }
 
@@ -3278,7 +3278,7 @@ class Prober {
               if (step.value < 0) return shared.need(shared.scratch.batchBytes);
             }
           } else {
-            // Bytes keys: hashing, then lookups with resumable comparisons (review B7-p2c-2);
+            // Bytes keys: hashing, then lookups with resumable comparisons;
             // this phase resumes here after each yield.
             this.#job ??= this.#lookupJob(keys, probeIds, count, table);
             const step = this.#job.next();
@@ -5676,7 +5676,7 @@ class Prober {
       selection: null,
     };
     const residual = skipResidual ? null : shared.spec.residual;
-    // A mark's filter decides which pairs take part at all (ruling R20.5).
+    // A mark's filter decides which pairs take part at all.
     const filter = kind === "mark" ? (shared.spec.filter ?? null) : null;
     let passing: Selection | null;
     let unknown: Selection | undefined;
@@ -5686,7 +5686,7 @@ class Prober {
       passing = residual === null ? admitted : residual.filter(tested, shared.passing);
       if (kind === "mark" && residual !== null) {
         // A NULL residual makes the pair's condition NULL, whether its keys were equal (`cls`
-        // TRUE) or only not provably different (`cls` NULL): ruling R20.1.
+        // TRUE) or only not provably different (`cls` NULL).
         unknown = residual.unknown?.(tested, shared.out);
         if (unknown === undefined)
           throw new TypeError("A mark join's residual must report NULL rows");
@@ -5741,8 +5741,8 @@ class Prober {
 
   /**
    * Phase 4 (mark): a row without TRUE is NULL when its group holds a row that is not provably
-   * different; with a residual, such candidates are confirmed as pairs. A resumable job (review
-   * B7-p2c-3 #2): the group lookup hashes and compares through the key jobs, every candidate
+   * different; with a residual, such candidates are confirmed as pairs. A resumable job:
+   * the group lookup hashes and compares through the key jobs, every candidate
    * visited spends key work (a deadline checkpoint per candidate, accepted or rejected), and
    * the compatibility test compares tested keys through `equalJob`.
    */
@@ -10064,7 +10064,7 @@ function* groupNullCountJob(
   return count;
 }
 
-/** A mark join's per-tested-key scratch (operator-owned: a comparison spans yields, R23.1). */
+/** A mark join's per-tested-key scratch (operator-owned: a comparison spans yields). */
 interface CompatScratch {
   readonly probe: KeyScratch;
   readonly build: KeyScratch;
@@ -10073,7 +10073,7 @@ interface CompatScratch {
 
 /**
  * Mark NULL test: every tested key is equal, or null on one side. Keys are extracted without
- * hashing and compared through `equalJob` (resumable within a key, review B7-p2c-3 #2).
+ * hashing and compared through `equalJob` (resumable within a key).
  */
 function* compatibleJob(
   shared: Shared,
@@ -10164,7 +10164,7 @@ const KEY_VALUE: FlatVector = {
 };
 
 /**
- * A join with no equality keys, only a residual (ruling R24.2: PostgreSQL refuses a FULL JOIN
+ * A join with no equality keys, only a residual (PostgreSQL refuses a FULL JOIN
  * without a hash- or merge-joinable condition for an implementation reason; the new core keeps
  * the well-defined result). It runs as the keyed join over one constant key: every build row
  * is a candidate for every probe row and the residual decides, so outer rows, matched bits,
@@ -10297,7 +10297,7 @@ export class HashJoin {
   #finishing = false;
   #priorSpilled = 0;
 
-  /** A join without keys (ruling R24.2): its inputs carry one constant key column each. */
+  /** A join without keys: its inputs carry one constant key column each. */
   readonly #keyless: Keyless | null;
 
   constructor(spec: HashJoinSpec, context: HashJoinContext, saved?: JoinCheckpoint) {
@@ -10556,7 +10556,7 @@ export class HashJoin {
 
   /**
    * A build batch with more key bytes than one step: added in parts of at most that (one row at
-   * least), a task yield and the abort check between them (R23.2, review B7-p2c-1 #3).
+   * least), a task yield and the abort check between them.
    */
   async #buildParts(
     columns: readonly Vector[],
@@ -10658,8 +10658,8 @@ export class HashJoin {
     if (this.#checkpointed || this.#phaseWork)
       throw new TypeError("The join's input is checkpointed");
     this.#shared.checkAborted();
-    // No fresh slice per push (R23.5: the task clock's start is the task's, so short pushes
-    // whose output blocks with a resolved ready still come due and yield).
+    // No fresh slice per push: the task clock's start is the task's, so short pushes
+    // whose output blocks with a resolved ready still come due and yield.
     // More key bytes than one step: the batch goes through in parts (raw keys count a
     // dictionary once, since they hash and look up each distinct entry once).
     const selection = batch.selection;

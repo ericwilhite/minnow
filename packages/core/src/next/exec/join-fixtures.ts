@@ -1,5 +1,5 @@
 /**
- * Test support for the heavy operators (track B7): batches from JS rows, a source, a collecting
+ * Test support for the heavy operators: batches from JS rows, a source, a collecting
  * sink with optional backpressure, values back out of vectors, and a nested-loop join oracle.
  * Imported only by tests and benches.
  */
@@ -336,8 +336,8 @@ export function rowsOf(batch: Batch): Row[] {
 }
 
 /**
- * Counts rows; every push returns `blocked` with an already-resolved `ready()` (ruling R23.4:
- * an operator must not start a fresh slice on such a resumption).
+ * Counts rows; every push returns `blocked` with an already-resolved `ready()` (an operator must
+ * not start a fresh slice on such a resumption).
  */
 export class ResolvedBlockSink implements Operator {
   rows = 0;
@@ -490,7 +490,7 @@ interface OracleSpec {
   readonly nullSafe: readonly boolean[];
   readonly correlated?: number;
   readonly residual?: (probe: Row, build: Row) => boolean | null;
-  /** Mark only: a build row takes part only where this is TRUE (ruling R20.5). */
+  /** Mark only: a build row takes part only where this is TRUE. */
   readonly filter?: (probe: Row, build: Row) => boolean | null;
   readonly probeWidth: number;
   readonly buildWidth: number;
@@ -545,8 +545,7 @@ export function oracleJoin(spec: OracleSpec, build: readonly Row[], probe: reado
   const buildMatched = new Array<boolean>(build.length).fill(false);
   for (const p of probe) {
     if (spec.kind === "mark") {
-      // Rulings R20.1/R20.5: three-valued OR, over the C-matching rows whose filter is TRUE, of
-      // (T = T' AND residual).
+      // Three-valued OR, over the C-matching rows whose filter is TRUE, of (T = T' AND residual).
       const c = spec.correlated ?? 0;
       let mark: Value = false;
       for (const b of build) {

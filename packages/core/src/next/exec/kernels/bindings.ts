@@ -1,5 +1,5 @@
 /**
- * Kernel bindings onto ir/functions.ts (ruling R19): that table is the one authority for function
+ * Kernel bindings onto ir/functions.ts: that table is the one authority for function
  * names, overloads and casts; this file says, for each of its entries, which kernel implements it
  * or that the executor refuses it, with a construct key. No second list of functions.
  *

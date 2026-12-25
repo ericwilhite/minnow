@@ -145,7 +145,7 @@ export interface AggregateOptions {
   /** The output batch byte target (default `BATCH_TARGET_BYTES`). */
   readonly targetBytes?: number;
   /**
-   * The execution's cancellation (R23.2): checked at every output slice and after downstream
+   * The execution's cancellation: checked at every output slice and after downstream
    * backpressure; once aborted, `finish` rejects with its reason.
    */
   readonly signal?: AbortSignal;
@@ -232,7 +232,7 @@ export class AggregateOperator implements Operator {
   readonly #charge: ByteCharge;
   readonly #outputCharge: ByteCharge;
   readonly #interval: number;
-  /** The worker's task clock, or a test's (R23.5): no slice start of its own. */
+  /** The worker's task clock, or a test's: no slice start of its own. */
   readonly #clock: TaskClock;
   readonly #target: number;
   /** Bytes the operator took from the arena (gids, selections), returned on a failed build. */
@@ -528,7 +528,7 @@ export class AggregateOperator implements Operator {
     }
     return this.#gids;
   }
-  /** Initial S1 recipe: direct scalar columns, no independent FILTER/DISTINCT or fused exact
+  /** Encoded page-scan recipe: direct scalar columns, no independent FILTER/DISTINCT or fused exact
    * pass. Its ordinary path remains available for every unsupported unconsumed step.
    */
   get pageConsumer(): this | undefined {
@@ -1140,7 +1140,7 @@ export class AggregateOperator implements Operator {
       this.#selected = true;
     }
     const total = top === null ? groupsTotal : top.size;
-    // The task's deadline (R23.5): neither `finish` nor a resolved `ready()` starts a slice.
+    // The task's deadline: neither `finish` nor a resolved `ready()` starts a slice.
     const expired = (): boolean => this.#closed || this.#clock.due(this.#interval);
     const batchWinners =
       top !== null &&

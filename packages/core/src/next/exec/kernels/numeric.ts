@@ -58,8 +58,8 @@ export const NUMERIC_MAX_INTEGER_DIGITS = 131_072;
 /**
  * 10^131072 and its negation, made at the first check: a coefficient strictly between them has at
  * most 131,072 digits, so it is in range at any scale ≥ 0 (scales here are never negative), and a
- * BigInt compare decides it. Only a longer one has its digits counted (#98 review P2-1: counted
- * past 10^38, for every past-128-bit product and quotient, it cost those paths 25–60%).
+ * BigInt compare decides it. Only a longer one has its digits counted (counting past 10^38 for
+ * every past-128-bit product and quotient cost those paths 25–60%).
  */
 let rangeCeiling: bigint | undefined;
 let rangeFloor: bigint | undefined;

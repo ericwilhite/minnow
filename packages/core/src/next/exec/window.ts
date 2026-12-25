@@ -1,6 +1,6 @@
 /**
- * The window operator (B7 increment 3): `window` rels with PostgreSQL's frames (ROWS / RANGE /
- * GROUPS with offsets, EXCLUDE), grant-or-spill like the sort and the join, sliced per R23.
+ * The window operator: `window` rels with PostgreSQL's frames (ROWS / RANGE /
+ * GROUPS with offsets, EXCLUDE), grant-or-spill like the sort and the join, with sliced execution.
  *
  * - **Order.** Rows are ordered by (PARTITION BY, ORDER BY): by the grouped sort where it
  *   applies (window-sort.ts: partition ids, normalized key words, radix passes, one gather), else
@@ -17,7 +17,7 @@
  * - **Memory.** Every array is charged: the per-partition scratch grows to the largest
  *   partition and is reused; an argument store that does not fit borrows one progress loan
  *   (rule 5) for its partition.
- * - **Slices (R23).** Arrival, the per-partition kernels and emission are sliced jobs: a task
+ * - **Slices.** Arrival, the per-partition kernels and emission are sliced jobs: a task
  *   yield when the slice is due, the abort check at every resumption and after backpressure.
  *
  * Supported: row_number, rank, dense_rank, percent_rank, cume_dist, ntile; lag, lead (offset a
@@ -145,7 +145,7 @@ export interface WindowSpec {
   readonly sortPath?: "grouped" | "sort";
 }
 
-/** Module-level sync-only scratch for single-row partition batch averages (R23.1). */
+/** Module-level sync-only scratch for single-row partition batch averages. */
 const ONE_DIVISORS = new Int32Array(BATCH_ROWS).fill(1);
 const SINGLE_AVG_SUMS = new Float64Array(BATCH_ROWS);
 const SINGLE_AVG_VALID = new Uint8Array(BATCH_ROWS);
@@ -2048,7 +2048,7 @@ class Evaluator implements Operator {
     this.context.signal?.throwIfAborted();
   }
 
-  /** Runs a job against the worker's task clock (R23.5: nothing here starts a slice). */
+  /** Runs a job against the worker's task clock (nothing here starts a slice). */
   #sliced<T>(job: SlicedJob<T>): MaybePromise<T> {
     // Even the first step can reenter abort through spill I/O or the downstream.
     this.#running = true;
@@ -3305,7 +3305,7 @@ class Evaluator implements Operator {
 
   /**
    * The partition outgrew `streamRows`: its rows so far go to the run, its per-row stores and
-   * arrays are freed, and from now on rows go straight to the run (ruling on review B7-p2d).
+   * arrays are freed, and from now on rows go straight to the run.
    */
   *#startStream(): SlicedJob<void> {
     for (const call of this.spec.functions) {
@@ -3633,8 +3633,7 @@ class Evaluator implements Operator {
     this.#packed = null;
   }
 
-  /** The partition scratch, grown (charged) to `n` rows: reused across partitions. */
-  /** The partition scratch; null when the grant refuses it and the partition can stream. */
+  /** The partition scratch, grown (charged) to `n` rows and reused across partitions; null when the grant refuses it and the partition can stream. */
   *#scratchFor(n: number): SlicedJob<Scratch | null> {
     const current = this.#scratch;
     const previousCapacity = current?.value?.capacity ?? 0;
@@ -3642,7 +3641,7 @@ class Evaluator implements Operator {
     let capacity = Math.max(n, 2 * (previousCapacity || 1024));
     let bytes = Scratch.bytes(capacity, this.spec.functions.length, this.#argColumns.length);
     // The new scratch is charged in full while the old one is live (governor rule 4), then
-    // the old one's charge goes (review B7-p2d-1 #5).
+    // the old one's charge goes.
     let held = this.charge.allocate(bytes);
     if (!held && (yield* this.#releasePacked())) held = this.charge.allocate(bytes);
     if (!held) {

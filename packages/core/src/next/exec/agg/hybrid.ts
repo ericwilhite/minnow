@@ -962,7 +962,7 @@ export class HybridAggregateOperator implements Operator {
       for await (const batch of this.#output.read(outputTypes)) {
         // A task yield once the slice is due, before and after each push: over an in-memory spill
         // service every read settles in a microtask, so neither the reads nor a downstream ready
-        // at once would ever yield, and a slow consumer's push spends the same slice (#84 review).
+        // at once would ever yield, and a slow consumer's push spends the same slice.
         const before = this.#pace();
         if (before) await before;
         if (this.downstream.push(batch) === "blocked") await this.downstream.ready();

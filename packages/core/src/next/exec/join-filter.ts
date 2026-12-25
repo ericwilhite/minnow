@@ -1,6 +1,5 @@
 /**
- * Dynamic join filters (track B7; PROPOSAL "Dynamic join filters", design-joins-agg-spill.md
- * "Dynamic filters"): when a hash join's build side is complete it publishes, per filtered key
+ * Dynamic join filters: when a hash join's build side is complete it publishes, per filtered key
  * column, a membership filter the probe-side scan applies before it decodes payload columns.
  *
  * ## Soundness (the only law that matters here)
@@ -134,7 +133,7 @@ export class JoinRuntimeFilter {
     );
   }
 
-  /** `build` as a sliced job (R23.2): it yields when `slice` is due, checked per store chunk. */
+  /** `build` as a sliced job: it yields when `slice` is due, checked per store chunk. */
   static *buildJob(
     id: number,
     store: ColumnStore,
@@ -168,7 +167,7 @@ export class JoinRuntimeFilter {
       unsafe: false,
       keys: 0,
     };
-    // Bytes keys hash through the resumable key job, every byte counted (review B7-p2c-3);
+    // Bytes keys hash through the resumable key job, every byte counted;
     // only the Bloom pass hashes at all.
     const work = new KeyWork();
     function* visit(each: (k: number) => void, hash = false): SlicedJob<void> {
@@ -349,7 +348,7 @@ function valueOf(part: string | undefined, scratch: KeyScratch, k: number): numb
   return f64[0] ?? 0;
 }
 
-// Module scratch, sync-only (R23.1): written and read inside one synchronous conversion.
+// Module scratch, sync-only: written and read inside one synchronous conversion.
 const f64 = new Float64Array(1);
 const f64Words = new Int32Array(f64.buffer);
 

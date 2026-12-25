@@ -29,9 +29,9 @@ type AggregateRel = Extract<Rel, { op: "aggregate" }>;
 /**
  * Whether a direct state over `span` keys pays for `rows` input rows. The state is zero-filled
  * and ranked slot by slot, so its cost grows with the span, while the hash aggregate's grows with
- * the rows and their distinct keys. A sparse domain (W50K `agg_highcard_int`: about a million
- * slots for 50,000 rows) zero-fills 16 MB and ranks a million empty slots, twice the hash path's
- * time. Past four slots a row the ordinary aggregate is used.
+ * the rows and their distinct keys. A sparse domain (e.g. a million slots for 50,000 rows)
+ * zero-fills 16 MB and ranks a million empty slots, slower than the hash path. Past four slots
+ * a row the ordinary aggregate is used.
  */
 export function directDomainPays(span: number, rows: number): boolean {
   return span <= 4 * rows;

@@ -1,4 +1,4 @@
-/** timestamp[_tz] DATE_TRUNC, PostgreSQL timestamp.c; the session zone is fixed UTC (C4).
+/** timestamp[_tz] DATE_TRUNC, PostgreSQL timestamp.c; the session zone is fixed UTC.
  * Unit lookup follows datetime.c's DecodeUnits (10-byte tokens). Calendar math stays exact in
  * PostgreSQL epoch days/µs; no JS Date or millisecond round trip, including BC and infinities.
  */

@@ -1,7 +1,7 @@
 /**
- * Sort keys for the sort, top-N and per-group top-k operators (track B7, increment 2).
+ * Sort keys for the sort, top-N and per-group top-k operators.
  *
- * ## Law (PostgreSQL ORDER BY; DECISIONS.md C7/C8)
+ * ## Law (PostgreSQL ORDER BY)
  * - Each key is a column with ASC/DESC and NULLS FIRST/LAST; NaN sorts above every number,
  *   −0 = 0, NUMERIC by value (`1.0` = `1.00`), INTERVAL by its normalized span, an enum by its
  *   declaration rank, text in C collation (byte order) unless the key names an ICU collation.
@@ -9,10 +9,10 @@
  *   order is the order. Rows carry the bytes and their first `PREFIX_WORDS` big-endian 32-bit
  *   words, so the in-memory sort is a radix sort over the words with a full byte comparison only
  *   among rows whose prefixes tie, and a merge compares words first.
- * - **Ranks (C8).** A key with an ICU collation sorts by a query-wide rank: the distinct values,
+ * - **Ranks.** A key with an ICU collation sorts by a query-wide rank: the distinct values,
  *   ordered by `Intl.Collator(locale).compare` with ties broken by bytes, numbered; the rank
  *   (an int32) takes the text's place in the key bytes. Ranks need every distinct value first.
- * - **Compare mode (C8's external fallback, and JSON/array keys, C7).** When the ranks do not
+ * - **Compare mode (ICU external fallback, and JSON/array keys).** When the ranks do not
  *   fit, or a key is JSON or an array, rows are ordered by a comparator over the values
  *   themselves (`compareRows`): kernels/structural-order.ts over the stored bytes of JSONB and
  *   arrays, `Intl.Collator` on decoded strings for ICU text (the one case that decodes, charged by
@@ -230,7 +230,7 @@ function columnAt(columns: readonly Vector[], c: number): Vector {
   return column;
 }
 
-// Module scratch (R23.1), safe across awaits: filled once with identity rows and never written
+// Module scratch, safe across awaits: filled once with identity rows and never written
 // again, so a view handed out stays valid when the array is later replaced by a longer one.
 let identityRows = new Uint16Array(0);
 function identity(from: number, count: number): { rows: Uint16Array; count: number } {
@@ -695,7 +695,7 @@ function resolveRow(vector: Vector, row: number): [FlatVector, number] {
   return [vector.dictionary, bit(vector.dictionary.validity, code) ? code : -1];
 }
 
-// A cache, not scratch (R23.1): collators hold no per-call state.
+// A cache, not scratch: collators hold no per-call state.
 const collators = new Map<string, Intl.Collator>();
 /** The collator of an ICU collation name (one per name). */
 export function collatorFor(collation: string): Intl.Collator {
@@ -1044,7 +1044,7 @@ export function directWidth(
   return width <= 4 * PREFIX_WORDS ? width : null;
 }
 
-// Module scratch, sync-only (R23.1): written and read inside one synchronous `encode` call.
+// Module scratch, sync-only: written and read inside one synchronous `encode` call.
 const f64 = new Float64Array(1);
 const f64Words = new Uint32Array(f64.buffer);
 
@@ -1700,7 +1700,7 @@ const TEXT_TUPLE_WORDS = TEXT_PREFIX_WORDS + 1;
 
 /**
  * An MSD/LSD sort's histogram and bucket starts (65,537 words each), owned and charged by the
- * operator (R23.1: a sort job pauses between slices).
+ * operator (a sort job pauses between slices).
  */
 export class RadixScratch {
   static readonly BYTES = 2 * 65_537 * 4 + 4 * PREFIX_WORDS;

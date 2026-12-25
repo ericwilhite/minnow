@@ -176,8 +176,7 @@ export function dictionaryHashMinimum(
     512 * 1024 +
     rel.groupBy.length * 128 * 1024 +
     5 * bounds.keyBytes.reduce((a, b) => a + b, 0);
-  // The packed record is 256 B/group; capacity <=2G and old/new overlap <=1.5C.
-  // Ordinary promotion arrays coexist until every member restores its prefix.
+  // Per-group state growth headroom (capacity <= 2G, old/new overlap <= 1.5C).
   bytes += 384 * capacity;
   for (const call of rel.aggregates) {
     const arg = call.args[0],
