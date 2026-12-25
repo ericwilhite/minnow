@@ -11,6 +11,8 @@ import {
   type StoreSession,
 } from "../storage/contract.js";
 import { FIXED_CACHE_BYTES } from "../storage/page-cache.js";
+import { ROOT_BANK_BYTES } from "../storage/root-memory.js";
+import { METADATA_WORKSPACE_BYTES } from "../storage/metadata-journal.js";
 import { ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
 import {
   returnIdleOnReclaim,
@@ -600,7 +602,7 @@ async function openResources(
     try {
       startup = await governor.admit({
         label: "owner startup",
-        minimumBytes: 0,
+        minimumBytes: FIXED_CACHE_BYTES + ROOT_BANK_BYTES + METADATA_WORKSPACE_BYTES,
         spillable: true,
         holdsCredit: reopening,
         holdings: () => ({ grants: kept }),
