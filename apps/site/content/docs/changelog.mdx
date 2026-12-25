@@ -415,6 +415,12 @@ for the semver and stored-format compatibility policy.
 
 ### Fixed
 
+- **Wrong totals over a join (`@minnowdb/core`).** In all three betas, an aggregate over a join could
+  return a wrong result when it read exactly two columns of one table, an `INTEGER` and a
+  `DOUBLE PRECISION`. For example,
+  `SELECT sum(o.quantity), sum(o.weight) FROM customers c JOIN orders o ON o.customer_id = c.id`
+  could return `0` for the first sum. `sum`, `avg`, `stddev`, and other aggregates over the `INTEGER`
+  column were affected. No stored value was wrong.
 - **`NULLIF` with a random value (`@minnowdb/core`).** `NULLIF(a, b)` computed `a` twice, so with a
   volatile `a` it could return the very value it should turn into `NULL`: `NULLIF(floor(random() * 3), 0)`
   returned `0` for about one row in five. It now computes `a` once, as PostgreSQL does.

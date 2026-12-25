@@ -4670,6 +4670,24 @@ export const JOIN_OUTPUT_REACH = [
   "recent",
 ] as const;
 
+/** Aggregates over joins of every ordered pair of payload columns: what else the join has. */
+export const JOIN_AGGREGATE_REACH = [
+  "JOIN",
+  "LEFT JOIN",
+  "RIGHT JOIN",
+  "FULL JOIN",
+  "key INTEGER",
+  "key DOUBLE PRECISION",
+  "key TEXT",
+  "two columns",
+  "three columns",
+  "both sides",
+  "with NULLs",
+  "without NULLs",
+  "stored",
+  "recent",
+] as const;
+
 /** UNION ALL includes all seed duplicates and NULL values until the step predicate empties. */
 export const RECURSIVE_SQL_REACH = [
   "limited demand",
