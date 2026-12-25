@@ -301,8 +301,10 @@ for the semver and stored-format compatibility policy.
   the table inside a subquery. A CTE, view, or subquery used several times is computed once. Planning
   nested `EXISTS` no longer doubles with each level.
 - **Large writes (`@minnowdb/core`).** `UPDATE`, `DELETE`, and `MERGE` of many rows are two to three times
-  faster. Row triggers and foreign-key actions run for many rows at once, at about 0.01 ms a row. Long
-  writes and rollbacks run in short steps, so other work gets its turn. See
+  faster. Row triggers and foreign-key actions run for many rows at once, at about 0.01 ms a row.
+  Long writes and rollbacks run in short steps, mostly under 8 ms, so other work gets its turn.
+  A large upsert can still hold the thread for up to about 30 ms at a time, and undoing a large
+  `UPDATE` that failed or was cancelled for up to about 200 ms. See
   [speed of large writes](/docs/sql/triggers#speed-of-large-writes).
 - **Values (`@minnowdb/core`, `@minnowdb/export`, `@minnowdb/kysely`).** Reading and building JSON, text
   functions, regular expressions, `TO_CHAR`, casts, aggregates, window functions, set operations, CSV
