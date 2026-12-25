@@ -7343,8 +7343,10 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           scanLookups = false;
           continue;
         }
-        if (runtime.fullBatches && (overCap || tightHeadroom)) {
-          // The rows were kept before there was a need: now their batches shrink too.
+        if (runtime.fullBatches && 4 * minimum > budgetRoom) {
+          // The rows were kept before there was a need. Whole batches are for when memory is
+          // plenty: the statement may have more plans to run beside this one, or the caller more
+          // cursors to open, and each needs what this one leaves.
           runtime.fullBatches = false;
           continue;
         }
