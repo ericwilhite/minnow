@@ -31,7 +31,7 @@ interface Step {
   /** The columns it writes, with the generated ones, which any assignment may move. */
   readonly assigned: ReadonlySet<number>;
   /** The steps its writes call for. */
-  readonly next: Step[];
+  next: readonly Step[];
 }
 
 /** How statements ran their actions since a test last asked. */
@@ -76,8 +76,8 @@ function planOf(catalog: Catalog, parents: readonly number[]): DeletePlan {
     };
     // Before what follows from it: foreign keys may form a cycle.
     steps.set(name, step);
-    if (does === "deletes") step.next.push(...removed(child.id));
-    else if (does === "assigns") step.next.push(...rekeyed(child, step.assigned));
+    if (does === "deletes") step.next = removed(child.id);
+    else if (does === "assigns") step.next = rekeyed(child, step.assigned);
     return step;
   };
   const removed = (tableId: number): Step[] =>
