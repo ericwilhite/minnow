@@ -2260,6 +2260,14 @@ export class QueryRuntime {
     return this.#repeating ? grant.lease() : grant;
   }
 
+  /**
+   * Whether `admit(label)` now gives the plan's own share, which stays open when the phase or the
+   * recursion level that takes it ends. Any other grant closes with it.
+   */
+  isLastingShare(label: string): boolean {
+    return !this.#repeating && this.#reserved?.has(label) === true;
+  }
+
   admit(
     label: string,
     minimumBytes: number,

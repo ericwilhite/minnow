@@ -312,6 +312,21 @@ export const AGG_GROWTH_REACH = [
   "one group copied many values",
 ] as const;
 
+/** next/testing/recursive-phase-pglite.test.ts: recursive queries beside a step with a phase. */
+export const RECURSIVE_PHASE_REACH = [
+  "JOIN",
+  "LEFT JOIN",
+  "FULL JOIN",
+  "EXCEPT",
+  "UNION",
+  "INTERSECT",
+  "UNION ALL",
+  "with a group",
+  "with a window",
+  "a phase beside a recursion under a join",
+  "a phase beside a recursion under a set",
+] as const;
+
 /** next/exec/agg/frozen-groups.test.ts: keys looked up in a frozen pass's groups. */
 export const FROZEN_GROUPS_REACH = [
   "growth funded",

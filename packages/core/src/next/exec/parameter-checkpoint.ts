@@ -23,7 +23,8 @@ interface Slot {
   readonly tape: HashTape;
 }
 export class ParameterCheckpoint {
-  readonly #slots: Slot[] = [];
+  /** One entry for each slot; null where nothing was bound yet. */
+  readonly #slots: Array<Slot | null> = [];
   #saved = false;
   #bytes = 0;
   #largestSlot = 0;
@@ -33,7 +34,11 @@ export class ParameterCheckpoint {
     this.#files = directory.io.files;
     this.#queryId = directory.io.context.queryId;
   }
-  async save(owned: readonly FlatVector[]): Promise<void> {
+  /**
+   * `owned` may have empty slots: a slot of the plan's own (the key of an index lookup inside a
+   * recursive CTE) is bound when its operator first runs, which can be in a later phase.
+   */
+  async save(owned: ReadonlyArray<FlatVector | undefined>): Promise<void> {
     if (this.#saved) throw new Error("Parameters already checkpointed");
     this.#saved = true;
     const io = this.directory.io;
@@ -42,6 +47,10 @@ export class ParameterCheckpoint {
       const offsets = new Int32Array(2);
       for (const slot of owned) {
         io.checkAborted();
+        if (slot === undefined) {
+          this.#slots.push(null);
+          continue;
+        }
         if (slot.length !== 1) throw new Error("Parameter slot must contain one value");
         const data = slot.data,
           tape = new HashTape(this.directory),
@@ -122,6 +131,10 @@ export class ParameterCheckpoint {
     try {
       for (const slot of this.#slots) {
         this.directory.io.checkAborted();
+        if (slot === null) {
+          slots.length += 1;
+          continue;
+        }
         if (!charge.allocate(slot.retained))
           throw new Error("Owned parameter restore was not admitted");
         bytes += slot.retained;
@@ -178,7 +191,7 @@ export class ParameterCheckpoint {
       bytes: this.#bytes,
       logicalBytes: this.#bytes,
       largestSlot: this.#largestSlot,
-      slotBytes: this.#slots.map((slot) => slot.retained),
+      slotBytes: this.#slots.map((slot) => slot?.retained ?? 0),
       bind: async (charge) => ({ slots: (await this.restore(charge)).slots }),
     };
   }
@@ -228,7 +241,9 @@ export class ParameterCheckpoint {
     };
   }
   async close(): Promise<void> {
-    const results = await Promise.allSettled(this.#slots.map((slot) => slot.tape.release()));
+    const results = await Promise.allSettled(
+      this.#slots.flatMap((slot) => (slot === null ? [] : [slot.tape.release()])),
+    );
     this.#slots.length = 0;
     const errors = results
       .filter((r): r is PromiseRejectedResult => r.status === "rejected")

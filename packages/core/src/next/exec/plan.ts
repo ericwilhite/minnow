@@ -2602,13 +2602,21 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         const keyBudget = (runtime: QueryRuntime): MaybePromise<Grant> => {
           const previous = group.grants.get(runtime);
           if (previous) return previous;
+          const label = `${keyIdentity.op}#${String(keyIdentity.id)}`;
+          const lasting = runtime.isLastingShare(label);
           const grant = runtime.admit(
-            `${keyIdentity.op}#${String(keyIdentity.id)}`,
+            label,
             keyMinimum(runtime.sizingBytes, runtime),
             true,
             keyIdentity,
           );
           group.grants.set(runtime, grant);
+          // One level of a recursion closes what it admitted itself (`QueryRuntime.repeat`), and the
+          // next takes its workspace again. A share of the reservation stays open and is used on.
+          if (!lasting)
+            runtime.dispose(() => {
+              group.grants.delete(runtime);
+            });
           return grant;
         };
         indexFetchOwners.add(rel.id);
