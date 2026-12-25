@@ -4968,10 +4968,13 @@ export const RECURSIVE_LIFECYCLE_REACH = [
   "append failure",
   "read failure",
   "consumer failure",
+  "consumer throw",
+  "abort before push",
   "streaming step",
   "repeated step",
   "borrow fence",
   "fault cleanup",
+  "synchronous throw",
   "returned all bytes",
 ] as const;
 

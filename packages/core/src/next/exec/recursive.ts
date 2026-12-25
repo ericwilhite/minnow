@@ -168,7 +168,13 @@ export class Recursion {
   #sink(queue: () => WorkQueue): Operator {
     return {
       push: (batch, transfer) => {
-        const accepted = this.#accept(batch, queue());
+        let accepted: MaybePromise<void>;
+        try {
+          accepted = this.#accept(batch, queue());
+        } catch (error) {
+          transfer?.release();
+          throw error;
+        }
         if (!isPromise(accepted)) {
           transfer?.release();
           return "ready";
