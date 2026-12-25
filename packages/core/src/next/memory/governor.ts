@@ -1366,7 +1366,7 @@ interface Request {
   readonly reject: (reason: unknown) => void;
   readonly detach: () => void;
   readonly asked: Set<GrantImpl>;
-  /** Whether `#serve` has completed a reclaim pass for this request (`#members` `unasked`). */
+  /** Whether a reclaim pass for this request has completed (`#members`, `unasked`). */
   reclaimTried: boolean;
   readonly readRoom: number | null;
   readonly pending: Set<Promise<void>>;
@@ -4053,6 +4053,7 @@ export class Governor implements MemoryGovernor {
             // fits is served though earlier work waits.
             this.#serve(this.#holders, false, true);
             if (this.#holders.length === 0) this.#serveStatements();
+            else this.#askBehindHolders();
           }
         }
         // After serving: only a group still waiting is checked, so none that fits now is refused.
@@ -4064,6 +4065,57 @@ export class Governor implements MemoryGovernor {
       this.#draining = false;
     }
     if (this.#turnstile.size > 0) this.#openTurnstile();
+  }
+
+  /**
+   * Holder growth that waits after asking every grant may need what a statement queued behind it
+   * keeps. That statement is not served, so it would never ask its own spillable grants, and the
+   * knot check would count them as still coming back (`#members`, `unasked`): the two would wait
+   * for each other without end. So it asks them here, once, as `#serve` would.
+   */
+  #askBehindHolders(): void {
+    if (!this.#holders.some((job) => job.reclaimTried && job.pending.size === 0)) return;
+    for (const queue of [this.#session, this.#admissions])
+      for (const request of [...queue]) {
+        if (request.holdings === null || request.reclaimTried || request.pending.size > 0) continue;
+        const holdings = this.#holdingsOf(request);
+        if (holdings === null || !queue.includes(request)) continue;
+        for (const grant of holdings.grants)
+          if (
+            grant instanceof GrantImpl &&
+            grant.governor === this &&
+            !grant.closed &&
+            grant.spillable &&
+            grant !== request.grant &&
+            !request.asked.has(grant)
+          )
+            this.#askFor(queue, request, grant, request.bytes);
+        request.reclaimTried = true;
+      }
+  }
+
+  /** Asks `grant` to give `bytes` back for `request`. True when `request` now waits for that. */
+  #askFor(queue: Request[], request: Request, grant: GrantImpl, bytes: number): boolean {
+    try {
+      const work = this.#ask(grant, bytes);
+      if (!(work instanceof Promise)) return false;
+      request.asked.add(grant);
+      request.pending.add(work);
+      void work.then(
+        () => {
+          request.pending.delete(work);
+          this.#drain();
+        },
+        (error: unknown) => {
+          request.pending.delete(work);
+          this.#reject(queue, request, error);
+        },
+      );
+      return true;
+    } catch (error) {
+      this.#reject(queue, request, error);
+      return false;
+    }
   }
 
   /**
@@ -4427,27 +4479,9 @@ export class Governor implements MemoryGovernor {
           )
             continue;
           if (request.readRoom !== null) request.asked.add(grant);
-          try {
-            const work = this.#ask(grant, bytes());
-            if (work instanceof Promise) {
-              request.asked.add(grant);
-              request.pending.add(work);
-              void work.then(
-                () => {
-                  request.pending.delete(work);
-                  this.#drain();
-                },
-                (error: unknown) => {
-                  request.pending.delete(work);
-                  this.#reject(queue, request, error);
-                },
-              );
-              // One read asks one holder at a time; a small lease must not spill every query.
-              if (request.readRoom !== null) break;
-            }
-          } catch (error) {
-            this.#reject(queue, request, error);
-          }
+          const waits = this.#askFor(queue, request, grant, bytes());
+          // One read asks one holder at a time; a small lease must not spill every query.
+          if (waits && request.readRoom !== null) break;
           if (request.readRoom !== null && room(wholeMinimum)) break;
         }
         request.reclaimTried = true;

@@ -3891,14 +3891,25 @@ function bitCount(mask: number): number {
 }
 
 const discardedExistsByBlock = new WeakMap<object, CompiledQuery[]>();
+/** Blocks made from an EXISTS subquery that is recorded whole (`markCheckedWhole`). */
+const checkedWhole = new WeakSet<CompiledQuery>();
 
 /** Records an EXISTS subquery whose projection or body was rewritten/shortcut by decorrelation
  * so native lowering still binds and typechecks it without executing it. */
 export function recordDiscardedExists(owner: CompiledQuery, existsBlock: CompiledQuery): void {
-  if (!recordDeclaredTypes) return;
+  if (!recordDeclaredTypes || checkedWhole.has(owner)) return;
   const list = discardedExistsByBlock.get(owner);
   if (list === undefined) discardedExistsByBlock.set(owner, [existsBlock]);
   else list.push(existsBlock);
+}
+
+/**
+ * `block` runs an EXISTS subquery that is recorded whole, with every EXISTS inside it. So those
+ * need no record of their own on `block`: checking them twice at every level would double the
+ * work with each level of nesting.
+ */
+export function markCheckedWhole(block: CompiledQuery): void {
+  checkedWhole.add(block);
 }
 
 export function discardedExistsOf(owner: CompiledQuery): readonly CompiledQuery[] {
@@ -19521,7 +19532,10 @@ function lowerSelectBlock(
     }
   }
   if (having.length > 0) {
+    // HAVING alone makes the block grouped, one group with no GROUP BY (PostgreSQL). The 0.x
+    // executors group by a GROUP BY or an aggregate only, so they refuse it.
     const grouped =
+      declaredTypesActive() ||
       parts.groupBy.length > 0 ||
       select.some((item) => hasAggregate(item.expression)) ||
       having.some((predicate) => hasAggregate(predicate.left) || hasAggregate(predicate.right));
@@ -20107,14 +20121,21 @@ function bindPendingSelectShapesInternal(
     return sequence;
   };
 
+  // One expression can stand in two slots of a block: SELECT DISTINCT groups by the objects of its
+  // select list. It is bound once, for every slot. Bound for each, its subqueries would come out
+  // as two blocks over the same joins, and a rewrite of either would add its joins to both.
+  const boundExpressions = new Map<Expression, Expression>();
   const bindExpressionBlocks = (expression: Expression): Expression => {
-    if (expression.kind === "subquery" || expression.kind === "exists") {
-      return { ...expression, block: bindBlock(expression.block) };
-    }
-    if (expression.kind === "window") {
-      return mapWindowExpression(expression, bindExpressionBlocks);
-    }
-    return mapChildExpressions(expression, bindExpressionBlocks);
+    const known = boundExpressions.get(expression);
+    if (known !== undefined) return known;
+    const result =
+      expression.kind === "subquery" || expression.kind === "exists"
+        ? { ...expression, block: bindBlock(expression.block) }
+        : expression.kind === "window"
+          ? mapWindowExpression(expression, bindExpressionBlocks)
+          : mapChildExpressions(expression, bindExpressionBlocks);
+    if (result !== expression) boundExpressions.set(expression, result);
+    return result;
   };
 
   const bindSource = (source: TableSource): void => {

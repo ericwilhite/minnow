@@ -96,6 +96,7 @@ export const FRONT_END_STATES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^subquery (has too (few|many) columns|must return only one column)$/u, "42601"],
   [/^An? (scalar|IN|ANY\/ALL) subquery must select exactly one column$/u, "42601"],
   [/column names must be unique/u, "42701"],
+  [/^table name ".+" specified more than once$/u, "42712"],
   [/must appear in (?:the )?GROUP BY|uses ungrouped column/u, "42803"],
   [/^HAVING conditions must use aggregates, literals, or GROUP BY expressions$/u, "42803"],
   [/^column \S+ does not exist$/u, "42703"],

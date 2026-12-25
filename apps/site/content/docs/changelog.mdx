@@ -154,6 +154,9 @@ for the semver and stored-format compatibility policy.
     `DOUBLE PRECISION` or `REAL` column no longer repeats a row when two values round to the same
     float, and `GROUP BY` and `DISTINCT` over a `NUMERIC` and another column show `1.00` where the
     group's rows hold `1.00`, not another group's `1.0`.
+  - `HAVING` without `GROUP BY` or an aggregate: `SELECT 1 FROM t HAVING true` returns one row, also
+    when the table is empty. Before, it failed with `42601`. Two sources with one name in a `FROM`
+    (`FROM t, t`) now fail with `42712`, not `42601`.
   - `ORDER BY` in any aggregate (`SUM(x ORDER BY y)`), and `FILTER` on `PERCENTILE_CONT`,
     `PERCENTILE_DISC`, and `MODE`.
   - `LIMIT NULL`, `OFFSET NULL`, `OFFSET` before `LIMIT`, and row counts above 100,000.
@@ -177,6 +180,9 @@ for the semver and stored-format compatibility policy.
   small tables, 24 subqueries that each take the newest earlier row ran under a memory cap of 64 MiB.
   With `=` in place of `<=`, `ORDER BY`, and `LIMIT`, 6 ran under 64 MiB and 24 under 256 MiB. A
   chain that needs more fails with `53200`.
+- **`EXISTS` inside `EXISTS` (`@minnowdb/core`).** The time to plan nested `EXISTS` subqueries no
+  longer doubles with every level. In our tests, a query with 11 levels over a small table took more
+  than 2 seconds and now takes 0.03 seconds.
 - **Cooperative yielding on wide JSON and linear-time array `@>` (`@minnowdb/core`).**
   Wide `text::json`, `json ->>`, and JSONB `@>` expressions (including large arrays and nested
   arrays of objects, whether dynamic or constant on the right-hand side) now yield cooperatively to
@@ -447,10 +453,21 @@ for the semver and stored-format compatibility policy.
   between. Most steps stay under 8 ms with 400,000 rows. A large upsert can hold the thread for up
   to about 30 ms at a time, and undoing a large `UPDATE` that failed or was cancelled for up to about
   200 ms. Garbage collection and planning a long `VALUES` list come on top. Committing a large
-  transaction marks its changes committed directly in under 3 ms even at 400,000 rows. Writers waiting for background work
-  to catch up wake as soon as room opens rather than waiting for the entire backlog to finish. On
-  IndexedDB, temporary disk storage used by large sorts and writes now batches writes and reads
+  transaction marks its changes committed directly in under 3 ms even at 400,000 rows. Writers
+  waiting for background work to catch up wake as soon as room opens rather than waiting for the
+  entire backlog to finish. On IndexedDB, temporary disk storage used by large sorts and writes now batches writes and reads
   ahead when the memory limit is at least 64 MiB, without holding back memory below 64 MiB.
+- **Wrong totals over a join (`@minnowdb/core`).** In all three betas, an aggregate over a join could
+  return a wrong result when it read exactly two columns of one table, an `INTEGER` and a
+  `DOUBLE PRECISION`. For example,
+  `SELECT sum(o.quantity), sum(o.weight) FROM customers c JOIN orders o ON o.customer_id = c.id`
+  could return `0` for the first sum. `sum`, `avg`, `stddev`, and other aggregates over the `INTEGER`
+  column were affected. No stored value was wrong.
+- **`SELECT DISTINCT` of an `EXISTS (SELECT * …)` (`@minnowdb/core`).** `SELECT DISTINCT` of an
+  `EXISTS` whose list was `*` or `t.*`, with more `EXISTS` or `NOT EXISTS` subqueries inside it, could
+  return `false` where PostgreSQL returns `true`, or the reverse. `NOT EXISTS` and an `EXISTS` inside
+  `CASE` were affected too. With five or more levels, such a query could fail with `53200` instead.
+  The list of an `EXISTS` no longer changes its answer. No stored value was wrong.
 - **`NULLIF` with a random value (`@minnowdb/core`).** `NULLIF(a, b)` computed `a` twice, so with a
   volatile `a` it could return the very value it should turn into `NULL`: `NULLIF(floor(random() * 3), 0)`
   returned `0` for about one row in five. It now computes `a` once, as PostgreSQL does.

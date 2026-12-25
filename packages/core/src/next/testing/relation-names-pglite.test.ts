@@ -15,8 +15,8 @@
  * set operation).
  *
  * Left out, refused by next/ whatever the names (filed): a scalar subquery planned as an init plan
- * (0A000), `CREATE TABLE … AS` of a block with no FROM, HAVING without GROUP BY, `GROUP BY ()`, and
- * a grouped column qualified by a relation name holding a dot (QUOTED_DOT_GROUPED_REFERENCE: 42803).
+ * (0A000), `CREATE TABLE … AS` of a block with no FROM, `GROUP BY ()`, and a grouped column
+ * qualified by a relation name holding a dot (QUOTED_DOT_GROUPED_REFERENCE: 42803).
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";

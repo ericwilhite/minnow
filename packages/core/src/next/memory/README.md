@@ -454,7 +454,9 @@ against that value on every drain, wherever it sits in its queue, starting with 
 queues it (before any wait). There the statement's own spillable grants count nothing: their
 reclaim is not asked yet. At the head of its queue, once the reclaim requests that drain made
 have completed, it is checked against all its holdings, so the statement's and the writer's
-idle credit is returned first. A group above its value is refused with 53200; groups within
+idle credit is returned first. Behind holder growth that waits after asking every grant,
+it asks its own spillable grants without being served (`Governor.#askBehindHolders`): they would
+otherwise count as coming back while nobody asks them, and the two would wait for each other. A group above its value is refused with 53200; groups within
 it keep their FIFO order. The writer wakes the queue when its own work ends; its holdings are
 then exact, and a group above them is refused instead of waiting forever. Work queued behind
 the statement's turn (a recycle waiting for the writer slot) frees nothing for it and does not

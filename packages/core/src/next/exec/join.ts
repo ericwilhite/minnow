@@ -5407,7 +5407,7 @@ class Prober {
         if (gatherLen > 0 && buildOut.chunkCount === 0) buildOut.vectors();
         const chunkShift = level.store.chunkShift;
         const chunkMask = level.store.chunkMask;
-        let fusedPair2Done = false;
+        let fusedPair: readonly FlatVector[] | null = null;
         if (
           gatherLen === 2 &&
           level.buildDicts[0] === null &&
@@ -5430,7 +5430,7 @@ class Prober {
               chunkShift,
               chunkMask,
             );
-            fusedPair2Done = true;
+            fusedPair = [dst0, dst1];
           }
         }
         let gIdx = 0;
@@ -5446,8 +5446,9 @@ class Prober {
             outCols[probeWidth + c] = columnOf(pCols, p);
             continue;
           }
-          if (fusedPair2Done) {
-            outCols[probeWidth + c] = buildOut.chunk(gIdx, 0);
+          if (fusedPair !== null) {
+            // Not `buildOut.chunk`: it would set the length back to the previous batch's rows.
+            outCols[probeWidth + c] = columnOf(fusedPair, gIdx);
             gIdx++;
             continue;
           }

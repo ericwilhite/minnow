@@ -2257,6 +2257,14 @@ export class QueryRuntime {
     return profile;
   }
 
+  /**
+   * Whether `admit(label)` now gives the plan's own share, which stays open when the phase or the
+   * recursion level that takes it ends. Any other grant closes with it.
+   */
+  isLastingShare(label: string): boolean {
+    return !this.#repeating && this.#reserved?.has(label) === true;
+  }
+
   /** Independent loan owner installed by the atomic plan reservation. */
   loan(rel: OperatorIdentity, slot: number): Grant {
     const grant = this.#reserved?.get(`${rel.op}#${String(rel.id)}/loan/${String(slot)}`);
@@ -2297,7 +2305,11 @@ export class QueryRuntime {
     const immediate = governor.tryAdmit(options);
     if (immediate !== null) return this.#adopt(immediate, rel);
     const start = performance.now();
-    return governor.admit({ ...options, signal: this.signal }).then((grant) => {
+    // The plan's reservation covers most operators. The rest (an operator inside a recursive CTE
+    // once a later phase runs, `Phases` in exec/plan.ts) are admitted beside what it already
+    // holds, so a request that can never fit beside that is refused here, not left waiting.
+    const waiting = { ...options, signal: this.signal, holdings: () => this.heldWhileWaiting() };
+    return governor.admit(waiting).then((grant) => {
       this.#wait += performance.now() - start;
       return this.#adopt(grant, rel);
     });

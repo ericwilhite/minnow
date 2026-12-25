@@ -370,6 +370,8 @@ export class CollectSink implements Operator {
   push(batch: Batch): PushResult {
     if (this.#pending !== null) throw new Error("push while blocked");
     if (batch.length > 2048) throw new Error("batch longer than BATCH_ROWS");
+    if (batch.columns.some((column) => column.length < batch.length))
+      throw new Error("a column shorter than its batch");
     if (batch.selection !== null)
       for (let i = 1; i < batch.selection.count; i++)
         if ((batch.selection.rows[i] ?? 0) <= (batch.selection.rows[i - 1] ?? 0))

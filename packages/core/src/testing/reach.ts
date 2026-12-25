@@ -355,6 +355,42 @@ export const AGG_GROWTH_REACH = [
   "one group copied many values",
 ] as const;
 
+/** next/testing/recursive-phase-pglite.test.ts: recursive queries beside a step with a phase. */
+export const RECURSIVE_PHASE_REACH = [
+  "JOIN",
+  "LEFT JOIN",
+  "FULL JOIN",
+  "EXCEPT",
+  "UNION",
+  "INTERSECT",
+  "UNION ALL",
+  "with a group",
+  "with a window",
+  "a phase beside a recursion under a join",
+  "a phase beside a recursion under a set",
+] as const;
+
+/** next/testing/nested-exists-pglite.test.ts: EXISTS in EXISTS, its faults and equal expressions. */
+export const NESTED_EXISTS_REACH = [
+  "filter, answered",
+  "value, answered",
+  "distinct, answered",
+  "sort, answered",
+  "group, answered",
+  "six levels answered",
+  "DISTINCT of EXISTS (SELECT *), four levels",
+  "DISTINCT of EXISTS (SELECT t.*), four levels",
+  "42703",
+  "42883",
+  "42P01",
+  "42P10",
+  "a fault five levels in",
+  "sort by an equal expression, four levels",
+  "group by an equal expression, four levels",
+  "sort: a difference four levels in",
+  "group: a difference four levels in",
+] as const;
+
 /** next/exec/agg/frozen-groups.test.ts: keys looked up in a frozen pass's groups. */
 export const FROZEN_GROUPS_REACH = [
   "growth funded",
@@ -4710,6 +4746,24 @@ export const JOIN_OUTPUT_REACH = [
   "right columns",
   "both sides",
   "no columns",
+  "stored",
+  "recent",
+] as const;
+
+/** Aggregates over joins of every ordered pair of payload columns: what else the join has. */
+export const JOIN_AGGREGATE_REACH = [
+  "JOIN",
+  "LEFT JOIN",
+  "RIGHT JOIN",
+  "FULL JOIN",
+  "key INTEGER",
+  "key DOUBLE PRECISION",
+  "key TEXT",
+  "two columns",
+  "three columns",
+  "both sides",
+  "with NULLs",
+  "without NULLs",
   "stored",
   "recent",
 ] as const;
@@ -16568,6 +16622,9 @@ export const KNOT_REACH = [
   // #77 r3 review finding 5: pins by identity over shared regions, the overlap changing after
   // queueing (every pin's own size kept).
   "knot formed by a change in pin overlap",
+  // Spillable grants of the waiting statements, asked by themselves or behind maintenance.
+  "a waiter spills",
+  "a waiter spills behind maintenance",
 ] as const;
 
 /**
@@ -18730,4 +18787,16 @@ export const SHARED_PREFIX_REACH = [
   "CTE around it",
   "correlated subquery around it",
   "UPDATE or DELETE around it",
+] as const;
+
+/** LATERAL steps before and after a FULL JOIN: what the last step reads, and what was removed. */
+export const FULL_JOIN_PREFIX_REACH = [
+  "last step reads b",
+  "last step reads x0",
+  "last step reads z0",
+  "last step reads z1",
+  "last step reads both sides",
+  "two FULL JOINs",
+  "two steps before",
+  "a row added beside a step that removes rows",
 ] as const;
