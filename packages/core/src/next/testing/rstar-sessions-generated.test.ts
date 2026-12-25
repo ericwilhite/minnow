@@ -107,6 +107,8 @@ const STEPS: Record<History["step"], string> = {
   explain: "SELECT id, v FROM big WHERE id = 1",
 };
 
+/** What B and C ask for: 9 MB rows, so that they wait beside a holder at either cap. */
+const WIDE_READ = "SELECT id, v || v || v AS v FROM big";
 const B3M = "b".repeat(3_000_000);
 const S3M = "s".repeat(3_000_000);
 const D3M = "d".repeat(3_000_000);
@@ -330,7 +332,7 @@ async function run(h: History, withB: boolean) {
     let cAnswer: Promise<string> | null = null;
     let cQueued = false;
     if (withB) {
-      bAnswer = b.query("SELECT id, v FROM big", [], { signal: stopB.signal }).then(
+      bAnswer = b.query(WIDE_READ, [], { signal: stopB.signal }).then(
         () => "served",
         // B's own cancellation: the client rejects with the abort's reason (or the owner's 57014).
         (error: unknown) =>
@@ -352,7 +354,7 @@ async function run(h: History, withB: boolean) {
       }
       if (h.third) {
         // A third waiter, queued after B.
-        cAnswer = c.query("SELECT id, v FROM big").then(() => "served", describe);
+        cAnswer = c.query(WIDE_READ).then(() => "served", describe);
         const before = w.governor.queueLengths;
         const deadline = Date.now() + 2_000;
         for (;;) {
