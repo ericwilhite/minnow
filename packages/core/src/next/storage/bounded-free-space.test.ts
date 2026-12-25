@@ -140,6 +140,9 @@ it("keeps larger holes, handles an interior split at capacity, and needs no slot
     expect(map.allocateAt(64, 64)).toBe(false);
     expect(map.largestRun).toBe(16 * 64);
     expect(map.allocateAt(large + 128, 64)).toBe(true);
+    // Past the end nothing is known to be free: only the end itself can be taken.
+    expect(map.allocateAt(total + 64, 64)).toBe(false);
+    expect(map.end).toBe(total);
     expect(map.untrackedFreeBytes).toBe(128);
     expect(map.runCount).toBe(map.capacity);
     const lost = map.untrackedFreeBytes;

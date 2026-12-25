@@ -74,3 +74,23 @@ it("reports the oldest live pin and its age for backpressure", () => {
   second.release();
   expect(pins.oldestPin).toBeNull();
 });
+
+it("releases a pin once, however often it is asked", () => {
+  let charged = 0;
+  let changes = 0;
+  const pins = new RootPins(
+    { charge: (bytes) => ((charged += bytes), true), release: (bytes) => (charged -= bytes) },
+    () => changes++,
+  );
+  const first = pins.pin("first");
+  const second = pins.pin("second");
+  first.release();
+  first.release();
+  expect(changes).toBe(1);
+  expect(pins.pinCount).toBe(1);
+  expect(charged).toBe(second.bytes);
+  expect(pins.oldestPinned).toBe(0);
+  second.release();
+  expect(pins.pinCount).toBe(0);
+  expect(charged).toBe(0);
+});
