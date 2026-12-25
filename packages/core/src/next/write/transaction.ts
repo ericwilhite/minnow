@@ -996,7 +996,7 @@ const leavesNull = ({ child, fk }: ChildKey): boolean =>
 
 /** Maximum child row ids buffered across all keys in one `#inOrder` chunk (charged to budget). */
 const IN_ORDER_CHUNK_CHILDREN = MEMORY_CHUNK_ROWS;
-/** How often `#inOrder` and `#deleted` poll `pauseIfDue` during synchronous lookup loops. */
+/** Lookups (in `#deleted`, with the children they find) between two `pauseIfDue` polls. */
 const PAUSE_CHECK_STRIDE = 128;
 
 /** Sorts `rowIds` ascending only when out of order, for contiguous segment reads and deletes. */
@@ -3207,13 +3207,15 @@ export class StatementImpl implements Statement {
         await write(key, [...rows]);
       }
     };
-    for (let idx = 0; idx < checks.length; idx++) {
-      if ((idx & (PAUSE_CHECK_STRIDE - 1)) === 0) {
+    /** Keys looked up and children found since the statement last offered to yield. */
+    let work = PAUSE_CHECK_STRIDE;
+    for (const check of checks) {
+      if (work >= PAUSE_CHECK_STRIDE) {
+        work = 0;
         const pause = pauseIfDue(signalOpt);
         if (pause !== undefined) await pause;
-        this.#signal?.throwIfAborted();
       }
-      const check = need(checks[idx]);
+      work++;
       // Another index's keys may be held by the same children.
       if (check.indexId !== waitingFor) await writeWaiting(0);
       waitingFor = check.indexId;
@@ -3273,6 +3275,7 @@ export class StatementImpl implements Statement {
         }
         try {
           if (children.length === 0) continue;
+          work += children.length;
           // (Asked before this key's first write, so of the view its own actions found.)
           if (live === null) {
             if (parentIndexUnique && !this.#tableHasStatementInserts(check.parentTableId)) {

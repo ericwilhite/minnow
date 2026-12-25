@@ -2,10 +2,31 @@
  * Chunked `#inOrder` referential actions: memory-cap stability (24 MiB / 64 MiB), yielding,
  * cancellation, covering supporting indexes, and grandchild FIFO queue order.
  */
-import { expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { MinnowDatabase } from "../owner/database.js";
 import { MemoryBackend } from "../storage/memory-store.js";
+import { taskClock } from "../task.js";
 import { deleteOrderWork } from "../write/referential-order.js";
+import { ViewIndex } from "../write/view.js";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+/** Calls `seen` with the children each lookup of a foreign key's index found. */
+function watchLookups(seen: (children: number) => void): void {
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its own `this`
+  const holders = ViewIndex.prototype.holders;
+  vi.spyOn(ViewIndex.prototype, "holders").mockImplementation(function (
+    this: ViewIndex,
+    key,
+    prefix,
+  ) {
+    const found = holders.call(this, key, prefix);
+    if (!(found instanceof Promise)) seen(found.length);
+    return found;
+  });
+}
 
 const MiB = 1024 * 1024;
 
@@ -165,3 +186,29 @@ it("preserves exact grandchild FIFO queue order across batched deletes of two ch
   });
   await db.close();
 });
+
+it("offers to yield after a bounded number of children, however many each parent has", async () => {
+  const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  await db.execute("CREATE TABLE p (id INT PRIMARY KEY)");
+  await db.execute("CREATE TABLE c (id INT PRIMARY KEY, a INT REFERENCES p(id) ON DELETE CASCADE)");
+  await db.execute("INSERT INTO p SELECT n FROM generate_series(1, 100) s(n)");
+  await db.execute("INSERT INTO c SELECT n, 1 + n % 100 FROM generate_series(1, 20000) s(n)");
+  let epoch = -1;
+  let held = 0;
+  let most = 0;
+  watchLookups((children) => {
+    if (taskClock.epoch !== epoch) held = 0;
+    epoch = taskClock.epoch;
+    held += children;
+    most = Math.max(most, held);
+  });
+  // A task that is always due yields wherever the statement offers to.
+  vi.spyOn(taskClock, "due").mockReturnValue(true);
+  expect((await db.execute("DELETE FROM p")).affectedRows).toBe(100);
+  vi.restoreAllMocks();
+  expect((await db.query("SELECT count(*)::int FROM c")).tuples()).toEqual([[0]]);
+  // Each parent has 200 children: those of one or two, never of the 100.
+  expect(most).toBeGreaterThan(0);
+  expect(most).toBeLessThanOrEqual(400);
+  await db.close();
+}, 30_000);
