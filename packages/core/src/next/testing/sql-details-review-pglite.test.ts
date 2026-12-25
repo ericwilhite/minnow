@@ -98,6 +98,8 @@ describe("other statements that worked before the branch", () => {
   it.each([
     // It was 42000: only the select list of the EXISTS reads the outer row.
     "SELECT y.k FROM (SELECT 1) y(k) LEFT JOIN e ON EXISTS (SELECT y.k FROM p n (a, b, c))",
+    // The same in a WHERE, which has a check of its own (`decorrelatePredicate`).
+    "SELECT id FROM p WHERE EXISTS (SELECT p.a FROM generate_series(1, 2) g(x))",
     // It was 0A000: the outer column "x.y" comes before the whole row of the source "x.y".
     'SELECT count(*) FROM "x.y" e WHERE k IN (SELECT "x.y" FROM p "x.y")',
   ])("%s", compare, 60_000);
@@ -184,6 +186,30 @@ describe("a column whose collations conflict, beside an ordinary text", () => {
   ])("%s", compare);
   // A known limit. The filter moves into the subquery, where the column is `a || b` again: 42P22.
   it.fails.each([`SELECT s FROM ${source} t WHERE s = 'aB'`])("%s", compare);
+});
+
+describe("a subquery that groups by a bare name of the outer row", () => {
+  // `a` is a column of `p` alone. A subquery's DISTINCT groups by its select list, so both name `a`.
+  it.each([
+    "SELECT id FROM p WHERE id IN (SELECT DISTINCT p.a FROM q)",
+    "SELECT id FROM p WHERE id IN (SELECT DISTINCT a + 0 FROM q)",
+    "SELECT id FROM p WHERE id IN (SELECT DISTINCT a AS b FROM q)",
+    "SELECT id FROM p WHERE EXISTS (SELECT DISTINCT a FROM q WHERE q.id = p.k)",
+    // An output of that name that is another expression keeps its own meaning.
+    "SELECT id FROM p WHERE id IN (SELECT DISTINCT q.k AS a FROM q)",
+    "SELECT id, (SELECT count(*) FROM (SELECT q.k AS a FROM q GROUP BY q.k) x) FROM p",
+  ])("%s", compare);
+  // A defect, not a limit: 42703, column "a" does not exist. The select list is tied to the outer row
+  // and the group is not (`namesOutput` in engine/optimizer.ts).
+  it.fails.each([
+    "SELECT id FROM p WHERE id IN (SELECT DISTINCT a FROM q)",
+    "SELECT id FROM p WHERE id NOT IN (SELECT DISTINCT a FROM q WHERE a IS NOT NULL)",
+    "SELECT id, (SELECT DISTINCT a FROM q) FROM p",
+    "SELECT id, (SELECT a FROM q GROUP BY a) FROM p",
+    "SELECT id, (SELECT count(*) FROM (SELECT DISTINCT a, k FROM q) x) FROM p",
+    "UPDATE p SET k = 9 WHERE id IN (SELECT DISTINCT a FROM q)",
+    "DELETE FROM p WHERE id = ANY (SELECT DISTINCT a FROM q)",
+  ])("%s", compare);
 });
 
 /** The SQLSTATE of `statement` after `setup`, and what `after` then finds, in a database of its own. */
