@@ -1128,6 +1128,7 @@ describe("1.0 owner/entries barrel layer", () => {
     expect(clientEntry.StatementWithoutResultError).toBe(ownerErrors.StatementWithoutResultError);
     expect(clientEntry.OutcomeUnknownError).toBe(ownerErrors.OutcomeUnknownError);
     expect(clientEntry.ImportNotPublishedError).toBe(ownerErrors.ImportNotPublishedError);
+    expect(clientEntry.ImportPublishedError).toBe(ownerErrors.ImportPublishedError);
     expect(clientEntry.ImportOutcomeUnknownError).toBe(ownerErrors.ImportOutcomeUnknownError);
     expect(clientEntry.CancelledError).toBe(ownerErrors.CancelledError);
     expect(clientEntry.SupersededError).toBe(ownerErrors.SupersededError);
@@ -1181,6 +1182,7 @@ describe("1.0 owner/entries barrel layer", () => {
     );
     expect(snapshotsEntry.SnapshotHandleError).toBe(snapshotErrors.SnapshotHandleError);
     expect(snapshotsEntry.ImportNotPublishedError).toBe(ownerErrors.ImportNotPublishedError);
+    expect(snapshotsEntry.ImportPublishedError).toBe(ownerErrors.ImportPublishedError);
     expect(snapshotsEntry.ImportOutcomeUnknownError).toBe(ownerErrors.ImportOutcomeUnknownError);
     expect(snapshotsEntry.DatabaseReplacedError).toBe(ownerErrors.DatabaseReplacedError);
   });

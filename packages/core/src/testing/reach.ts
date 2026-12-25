@@ -2454,6 +2454,7 @@ export const COLUMN_STORE_NEED_REACH = [
   "rows refused beside a wide column",
   "wide values given back",
   "two columns widened within their step",
+  "arena over half of its target",
 ] as const;
 
 /** next/exec/large-row-steps.test.ts: operators whose rows are large beside their room. */
@@ -5583,6 +5584,17 @@ export const COLUMNAR_CHECKPOINT_REACH = [
   "cancel retains replay credit",
   "sealed full prefix",
   "zero resources",
+] as const;
+
+/** The bounded ranking store under refused allocations (next/exec/window-topk-refusal.test.ts). */
+export const TOPK_REFUSAL_REACH = [
+  "integer batch refused",
+  "exact decimal refused",
+  "buffered batch refused",
+  "refused with rows held",
+  "compacted",
+  "compaction refused",
+  "evicted",
 ] as const;
 
 /** Top-k is sufficient state before a cut; generic restore must preserve its peer prefix. */
@@ -13122,6 +13134,8 @@ export const LIVE_LIFECYCLE_REACH = [
   "new dependency invalidation",
   "unknown proof widens globally",
   "recovered proof excludes unaffected tables",
+  "refusal passed unheard",
+  "refusal told once",
   "scratch oracle after commits",
   "zero charges",
 ] as const;
@@ -18075,6 +18089,93 @@ export const KEYLESS_UNIQUE_REACH = [
   "flushed and compacted",
 ] as const;
 
+/** A flush that meets the full disk beside a large commit (`full-storage-race-generated`). */
+export const FULL_STORAGE_RACE_REACH = [
+  "OPFS",
+  "IndexedDB",
+  "strict",
+  "relaxed",
+  "a flush refused between a commit's log parts",
+  "a flush refused between a commit's last log part and its answer",
+  "a flush refused after a commit's answer",
+  "large commit refused",
+  "large commit stored",
+  "closed before a commit's answer",
+  "power loss",
+  "room again without reopen",
+] as const;
+
+/** A full disk under random writes, reads, maintenance and reopens (`full-storage-generated`). */
+export const FULL_STORAGE_REACH = [
+  "OPFS",
+  "IndexedDB",
+  "strict",
+  "relaxed",
+  "in-page database",
+  "worker client",
+  "full during the log write",
+  "full during a flush",
+  "full during a merge",
+  "full during open",
+  "reads while full",
+  "a cursor while full",
+  "a read transaction while full",
+  "live rows while full",
+  "export while full",
+  "integrity check while full",
+  "schema read while full",
+  "write refused",
+  "schema change refused",
+  "delete refused",
+  "compact refused",
+  "closed while full",
+  "reopened while full",
+  "power loss while full",
+  "power loss during a write",
+  "killed before a root's flush",
+  "killed before the log's flush",
+  "killed before a transaction's flush",
+  "power loss after a kill, a reopen and a write",
+  "power loss after a kill, a reopen and reads",
+  "recovered without reopen",
+  "failed open recovered",
+] as const;
+
+/** Kills, power losses and storage errors at any step, then reopens (`open-safety-generated`). */
+export const OPEN_SAFETY_REACH = [
+  "OPFS",
+  "IndexedDB",
+  "strict",
+  "relaxed",
+  "killed while writing the log",
+  "killed before the log's flush",
+  "killed before a root's flush",
+  "killed in a transaction",
+  "killed during an open",
+  "killed during two opens in a row",
+  "open refused by a storage error",
+  "operation failed by a storage error",
+  "taken over by another tab",
+  "power loss right after a reopen showed its rows",
+  "power loss after a reopen and a write",
+  "import",
+  "compact",
+] as const;
+
+/** Requests of two tabs at once while the disk fills and frees (`full-storage-load-generated`). */
+export const FULL_STORAGE_LOAD_REACH = [
+  "OPFS",
+  "IndexedDB",
+  "strict",
+  "relaxed",
+  "read while full",
+  "export while full",
+  "integrity while full",
+  "write refused",
+  "export refused as retryable",
+  "freed while requests ran",
+] as const;
+
 /** next/testing/json-suspend-pglite.test.ts: forced-yield row-expression suspension parity. */
 export const JSON_SUSPEND_REACH = [
   "forced yield every 1",
@@ -18230,6 +18331,18 @@ export const CORRELATED_KEY_REACH = [
   "rows with different answers",
   "a DELETE of some rows",
   "an UPDATE to the answer",
+] as const;
+
+/** next/testing/planning-fixes-review-pglite.test.ts: entries that hide the LATERAL steps. */
+export const HIDDEN_ALIAS_REACH = [
+  "aggregate step",
+  "first row step",
+  "shared prefix",
+  "alias of a step used again",
+  "count",
+  "first row",
+  "EXISTS",
+  "IN",
 ] as const;
 
 /** `checkIntegrity()` while DDL commits (`integrity-beside-ddl`). */

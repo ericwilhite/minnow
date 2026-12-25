@@ -288,7 +288,9 @@ export class QueryRuntime {
         scope.aborters.length = 0;
         const retired = release();
         const report = () => {
-          if (errors.length) throw new AggregateError(errors, "Producer phase cleanup failed");
+          // The body's own error is the statement's: what cleaning up after it met does not hide it.
+          if (errors.length > 0 && (!failed || this.isHandoff(reason)))
+            throw new AggregateError(errors, "Producer phase cleanup failed");
         };
         return retired instanceof Promise ? retired.then(report) : report();
       };

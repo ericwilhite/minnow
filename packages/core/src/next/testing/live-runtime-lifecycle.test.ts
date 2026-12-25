@@ -2,6 +2,7 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { createReach, LIVE_LIFECYCLE_REACH } from "../../testing/reach.js";
 import type { LiveHandle } from "../live/runtime.js";
+import { LIVE_REFUSAL_GRACE_MS } from "../live/constants.js";
 import { MemoryAdmissionError, type Governor } from "../memory/governor.js";
 import type { composeEngine } from "../owner/compose.js";
 import type { ClientLiveHandle } from "../owner/client.js";
@@ -410,6 +411,70 @@ describe("native live registration and dependency lifetimes", () => {
       reach.reach("zero charges");
     });
 
+    it(`tells of refused memory only when it goes on, and recovers alone seed=${String(seed)}`, async () => {
+      reach.beginHistory();
+      let refuse = false;
+      let refusals = 0;
+      const active = await setup(64 * 1024 * 1024, (engine, governor) => {
+        hookLiveCharge(engine, governor, {
+          before() {
+            if (refuse) refusals++;
+            return !refuse;
+          },
+        });
+      });
+      const now = Date.now.bind(Date);
+      let ahead = 0;
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => now() + ahead);
+      const seen: string[] = [];
+      let handle: ClientLiveHandle | undefined;
+      const rows = 1 + (seed % 5);
+      try {
+        await active.client.query("CREATE TABLE lifecycle_refused (v INTEGER)");
+        handle = active.client.subscribeLive(
+          "SELECT count(*)::int AS n FROM lifecycle_refused",
+          [],
+          {
+            onResult: (result) => void seen.push(`n=${String(result.rows()[0]?.[0])}`),
+            onError: (error) => void seen.push(error.name),
+          },
+        );
+        await until(() => seen.length === 1);
+        const change = () =>
+          active.client.query(
+            `INSERT INTO lifecycle_refused SELECT g FROM generate_series(1, ${String(rows)}) s(g)`,
+          );
+        // Refused for a moment: nothing is heard of it, and no later write is needed.
+        refuse = true;
+        await change();
+        await until(() => refusals > 0);
+        refuse = false;
+        await until(() => seen.length === 2);
+        expect(seen).toEqual(["n=0", `n=${String(rows)}`]);
+        reach.reach("refusal passed unheard");
+        // Refused for longer than the grace: told once, however often it is tried again.
+        refuse = true;
+        refusals = 0;
+        await change();
+        await until(() => refusals > 0);
+        ahead = LIVE_REFUSAL_GRACE_MS;
+        await until(() => seen.length === 3);
+        const told = refusals;
+        await until(() => refusals > told + 1);
+        expect(seen.slice(2)).toEqual(["MemoryAdmissionError"]);
+        refuse = false;
+        await until(() => seen.length === 4);
+        expect(seen[3]).toBe(`n=${String(2 * rows)}`);
+        reach.reach("refusal told once");
+      } finally {
+        clock.mockRestore();
+        handle?.close();
+        await active.close();
+      }
+      expect(active.h.governor.usedBytes).toBe(0);
+      reach.reach("zero charges");
+    });
+
     for (const failure of ["plan", "dependency-admission"] as const) {
       for (const trigger of ["new-table", "unrelated-table"] as const) {
         it(`recovers unknown dependencies after ${failure}/${trigger} seed=${String(seed)}`, async () => {
@@ -417,12 +482,14 @@ describe("native live registration and dependency lifetimes", () => {
           let refusePlan = false;
           let refuseDependencies = false;
           let denyNextCharge = false;
+          let refused = false;
           let plans = 0;
           const active = await setup(128 * 1024 * 1024, (engine, governor) => {
             hookLiveCharge(engine, governor, {
               before() {
                 if (!denyNextCharge) return true;
                 denyNextCharge = false;
+                refused = true;
                 return false;
               },
             });
@@ -444,6 +511,7 @@ describe("native live registration and dependency lifetimes", () => {
                   plans++;
                   if (refusePlan) {
                     refusePlan = false;
+                    refused = true;
                     throw new MemoryAdmissionError("live planning fixture", 64, 0);
                   }
                   return plan(sql);
@@ -489,9 +557,10 @@ describe("native live registration and dependency lifetimes", () => {
               "CREATE OR REPLACE VIEW lifecycle_view AS SELECT v FROM lifecycle_new",
             );
             const changed = (await active.client.query(sql)).rows();
-            await until(() => errors.length === 1 && idle());
-            expect(errors[0]).toMatchObject({ code: "MINNOW_MEMORY_ADMISSION", sqlState: "53200" });
-            expect(rows).toEqual([[first]]);
+            // The refusal is over at once: the subscriber keeps its result and hears of no error.
+            await until(() => refused && idle());
+            expect(errors).toEqual([]);
+            expect([[[first]], [[second]]]).toContainEqual(rows);
             expect(changed).toEqual([[second]]);
             const steps = 1 + Math.floor(random() * 4);
             for (let step = 0; step < steps; step++) {

@@ -21877,6 +21877,23 @@ function mergedWildcardColumns(
 }
 
 /**
+ * The source whose columns `source` shows: a correlated subquery wraps its first table in
+ * `SELECT b.* FROM b SEMI JOIN …` to read only the rows the outer query asks for.
+ */
+function unfilteredSource(source: TableSource): TableSource {
+  const { derived } = source;
+  const [item] = derived?.select ?? [];
+  return derived !== undefined &&
+    source.columnAliases === undefined &&
+    derived.select.length === 1 &&
+    item?.expression.kind === "wildcard" &&
+    item.expression.table === derived.base.alias &&
+    derived.joins.every((join) => join.kind === "semi")
+    ? unfilteredSource(derived.base)
+    : source;
+}
+
+/**
  * USING and NATURAL join columns merge, as in PostgreSQL and SQLite: an unqualified reference to
  * one names the left side's value (`SELECT id … JOIN customers USING (id)`), which for an inner
  * or left join is the column of the earlier source that has it. Each name's left owner needs the
@@ -21889,8 +21906,12 @@ export function mergeJoinColumns(
   columnTypeOf?: MergedJoinColumnTypeLookup,
 ): CompiledQuery {
   if (!planHasMergedJoins(plan)) return plan;
-  const columnsFor = (source: TableSource): readonly string[] | undefined =>
-    source.columnAliases ?? sourceWildcardColumns(source, columnsOf);
+  const columnsFor = (source: TableSource): readonly string[] | undefined => {
+    const columns = unfilteredSource(source);
+    return columns.columnAliases ?? sourceWildcardColumns(columns, columnsOf);
+  };
+  const typeFor = (source: TableSource, name: string): MergedJoinType | undefined =>
+    sourceMergedColumnType(unfilteredSource(source), name, columnsOf, columnTypeOf);
   const mergeBlock = (block: CompiledQuery): void => {
     forEachNestedBlock(block, mergeBlock);
     const nested = (expression: Expression): void => {
@@ -21917,7 +21938,7 @@ export function mergeJoinColumns(
           alias: block.base.alias,
           expr: qualifiedColumnExpr(block.base.alias, col),
           merged: false,
-          type: sourceMergedColumnType(block.base, col, columnsOf, columnTypeOf),
+          type: typeFor(block.base, col),
         },
       ]);
     }
@@ -21934,7 +21955,7 @@ export function mergeJoinColumns(
             alias: join.alias,
             expr: qualifiedColumnExpr(join.alias, col),
             merged: false,
-            type: sourceMergedColumnType(join, col, columnsOf, columnTypeOf),
+            type: typeFor(join, col),
           });
           ownersByCol.set(col, list);
         }
@@ -21984,9 +22005,8 @@ export function mergeJoinColumns(
         const leftOwnerSource =
           sources.find((source) => source.alias === leftEntry.alias) ?? block.base;
         const right: Expression = qualifiedColumnExpr(join.alias, name);
-        const leftType =
-          leftEntry.type ?? sourceMergedColumnType(leftOwnerSource, name, columnsOf, columnTypeOf);
-        const rightType = sourceMergedColumnType(join, name, columnsOf, columnTypeOf);
+        const leftType = leftEntry.type ?? typeFor(leftOwnerSource, name);
+        const rightType = typeFor(join, name);
         const common = commonMergedJoinType(leftType, rightType);
         leftEntry.merged = true;
         if (join.full === true) {
@@ -22033,7 +22053,7 @@ export function mergeJoinColumns(
           alias: join.alias,
           expr: qualifiedColumnExpr(join.alias, col),
           merged: false,
-          type: sourceMergedColumnType(join, col, columnsOf, columnTypeOf),
+          type: typeFor(join, col),
         });
         ownersByCol.set(col, list);
       }

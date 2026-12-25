@@ -30,6 +30,12 @@ export interface OwnerSnapshotOperations {
    * The supplied work grant belongs to SnapshotConnection; export never admits again. */
   readonly exportMinimumBytes: number;
   export(sink: SnapshotSink, signal: AbortSignal, work: Grant): Promise<void>;
+  /**
+   * Throws or rejects when an import cannot start, with this database unchanged and still in use:
+   * asked before other clients are disconnected for it. Null when it can start at once. `import`
+   * itself may still refuse later.
+   */
+  importable?(): Promise<void> | null;
   /** Spool this one-shot producer, then use the replayable core loader with replace:true.
    * Settle/exclude ordinary writers and reopen ordinary recovery before resolving/rejecting.
    */

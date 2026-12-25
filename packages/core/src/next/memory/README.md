@@ -401,13 +401,14 @@ and when the cleanup failed:
 
 - **Unchanged (nothing published):** the import rejects with the caller's own abort reason when it
   cancelled, else with the memory refusal. The old data stays. The owner keeps serving it when
-  the reopen fits at once; otherwise it steps down unopened. The next call on that connection then
+  the reopen fits at once; otherwise it steps down unopened. The next call on a bare connection then
   fails with `OwnerUnreachableError` (`MINNOW_OWNER_UNREACHABLE`), whose message says to reconnect.
-  Reconnecting starts a new owner over the old database (`testing/import-step-down-host.test.ts`).
+  Reconnecting starts a new owner over the old database (`testing/import-step-down-host.test.ts`);
+  the database in the page does that by itself (`testing/page-recovery.test.ts`).
 - **Advanced (published):** the import succeeds when the reopen fits and the cleanup finished.
-  Otherwise it ends at once with SQLSTATE 53200 saying the snapshot was published, and a fresh
-  open sees it; the reopen's or the cleanup's fault is that refusal's `cause` (#71 r10 review P1 1:
-  a cleanup fault was answered bare).
+  Otherwise it ends at once with `ImportPublishedError` (SQLSTATE 40003), and a fresh open sees it;
+  the reopen's or the cleanup's fault is its `cause` (#71 r10 review P1 1: a cleanup fault was
+  answered bare).
 - **Unknown (the deciding read failed):** the import rejects with `ImportOutcomeUnknownError`
   (SQLSTATE 40003, `MINNOW_IMPORT_OUTCOME_UNKNOWN`), whose `cause` is the fault that prevented the
   decision, even when the reopen failed too (#71 r10 review). Its message says that opening the
@@ -919,6 +920,11 @@ unpublished memtables (a 45-row bulk UPDATE of 5 MiB rows knew only its 44 store
 transient refusal whose known need exceeds what an ordinary request may ever be granted beside the
 lifetime holdings (`usableCapacity(false)`) is reported as deterministic, because no retry can fit
 it.
+
+A write path that full browser storage stopped keeps rows, log frames and FTS records until its
+owner reopens. It registers them as lifetime holdings, since nothing running here gives them back,
+and names them in `LifetimeInGrants.passing`. A request that fits only without them is refused at
+once, but as transient (`overCap` false): it fits again once there is room.
 
 ## Legacy isolated grants
 

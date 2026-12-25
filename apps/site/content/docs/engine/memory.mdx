@@ -70,6 +70,8 @@ Open live queries keep memory too: each one's SQL, parameters and bookkeeping st
 
 An open `cursor()` keeps memory while it waits for you to read its next frame: the frames it has ready, its working memory, and the older row versions its snapshot still needs (a cursor reads the table as it was when it opened, so rows rewritten since then stay in memory until it finishes). A statement that cannot fit beside that memory is refused at once with `err.overCap` `false` (`retryable`), and the cursor keeps working. This happens most often to a write issued inside a `for await` loop over a cursor: read further or finish the cursor (or `break` out of the loop), then retry. A statement that could not fit even with every cursor and live query closed is refused with `err.overCap` `true`.
 
+While the browser's storage is full, rows that could not be written stay in memory. A statement that fits only without them is refused with `err.overCap` `false`: run it again once there is room. See [When storage is full](/docs/storage#when-storage-is-full).
+
 If a value is larger than 64 MiB and also larger than the cap allows (a 65 MiB value at a 64 MiB cap), the memory check can refuse it with `53200` before the 64 MiB limit refuses it with `54000`.
 
 ## Deletion-mark accounting

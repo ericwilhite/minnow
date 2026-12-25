@@ -482,8 +482,8 @@ it("keeps bounded top-K memory proportional to groups*k, returns from GroupedRow
 
     // 1. Pin live row counts and bytes on large-group bounded top-K shapes (R3):
     //    4,200 groups x k=1 and 1,000 groups x k=17 must NEVER switch to GroupedRows or buffer
-    //    the 70,000-row input; liveRows stays <= groups * k + one batch (eager k <= 16) or
-    //    <= 1.5 * groups * k + one batch (deferred-flush k > 16 with per-group tail <= k/2).
+    //    the 70,000-row input; liveRows stays <= groups * k + one batch (inline k <= 256) or
+    //    <= 1.5 * groups * k + one batch (buffered k > 256 with per-group tail <= k/2).
     for (const [col, groups, k] of [
       ["p4200", 4200, 1],
       ["p1k", 1000, 17],

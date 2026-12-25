@@ -73,6 +73,8 @@
  * - `hidden` on mobile (where hidden pages are suspended): graceful step-down: stop admitting,
  *   finish or cancel running statements up to the commit boundary, flush, send `stepDown`, close
  *   the handles, release the locks, terminate.
+ *   Not while full storage keeps commits it acknowledged in its memory only (host.ts "Full
+ *   storage"): stepping down would lose them.
  * - `freeze` and `pagehide`: start bounded step-down in the event handler, then terminate the
  *   worker after release (or at STEP_DOWN_BOUND_MS). A page in bfcache would otherwise
  *   keep it (Firefox, verified) or lose only the lock (Safari). An in-place host, on the relayed

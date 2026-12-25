@@ -1725,18 +1725,21 @@ function decorrelateLateralSources(
  * without GROUP BY gives a row for no input too, also where its LEFT JOIN finds no group.
  */
 function keepRowOf(block: CompiledQuery, alias: string): void {
+  // An entry of the same alias hides this one in the query it stands in.
+  const visitNested = (nested: CompiledQuery): void => {
+    if (![nested.base, ...nested.joins].some((source) => source.alias === alias))
+      keepRowOf(nested, alias);
+  };
   const visit = (expression: Expression): void => {
     if (expression.kind === "subquery" || expression.kind === "exists") {
-      keepRowOf(expression.block, alias);
+      visitNested(expression.block);
       return;
     }
     if (rowObjectSource(expression) === alias) rememberJsonCall(expression, "ROW_VALUE");
     forEachChildExpression(expression, visit);
   };
   forEachBlockExpression(block, visit);
-  forEachNestedBlock(block, (nested) => {
-    keepRowOf(nested, alias);
-  });
+  forEachNestedBlock(block, visitNested);
 }
 
 /**

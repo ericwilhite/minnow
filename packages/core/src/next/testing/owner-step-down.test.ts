@@ -10,6 +10,7 @@ import { seedsFor } from "../../testing/seeds.js";
 import { describe, expect, it, vi } from "vitest";
 import { SessionLostError } from "../errors.js";
 import { ProtocolClient } from "../owner/client.js";
+import { rootUnsettled } from "../storage-errors.js";
 import { ReleaseUnsettledError, StoreQuotaError } from "../storage/contract.js";
 import type { ChunkReads } from "../exec/scan.js";
 import { createLowerer } from "../lower/create.js";
@@ -308,7 +309,7 @@ async function controlledHost(
   release: () => ReturnType<OwnerEngineFactory<unknown>["closeFence"]>,
   path = new StandinWritePath(),
   closeSession?: () => Promise<void>,
-  health: { failure: Error | null; quotaRestartMs?: number } = { failure: null },
+  health: { failure: Error | null; serveForMs?: number | undefined } = { failure: null },
 ) {
   const registry = new FakeLockRegistry();
   const channel = new MessageChannel();
@@ -334,7 +335,7 @@ async function controlledHost(
       build: "test",
       clientPort: channel.port2,
       brokerPort: null,
-      settings: {},
+      settings: { serveForMs: health.serveForMs },
     },
     {
       openFence: () => ({}),
@@ -348,7 +349,6 @@ async function controlledHost(
     },
     {
       locks: registry.context(),
-      ...(health.quotaRestartMs === undefined ? {} : { quotaRestartMs: health.quotaRestartMs }),
       post: (status) => {
         statuses.push(status);
       },
@@ -361,19 +361,21 @@ async function controlledHost(
 
 describe("the complete step-down contract", () => {
   /**
-   * Law: docs/storage "Quota self-healing" (the owner steps down cleanly and never wedges) and
+   * Law: docs/storage "When storage is full" (the owner steps down cleanly and never wedges) and
    * errors.ts (a refusal for space is typed). On a full origin every successor failed at its first
    * background flush: owners replaced each other about once a second (62 in 60 s in Chromium), and
-   * a read and a write waited through all of them without an answer.
+   * a read and a write waited through all of them without an answer. So the first is replaced at
+   * once, and each one after it serves longer (full-storage-timing.ts `RestartPace`).
    */
   it.each([
     ["the refusal itself", () => new StoreQuotaError()],
     ["a failure it caused", () => new Error("flush failed", { cause: new StoreQuotaError() })],
+    ["a root it left unsettled", () => rootUnsettled(new StoreQuotaError())],
   ])(
-    "a new owner failed by a full origin answers requests before it steps down (%s)",
+    "an owner that a full origin fails after others answers requests before it steps down (%s)",
     async (_, failure) => {
       const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
-      const health = { failure: null as Error | null, quotaRestartMs: 1_000 };
+      const health = { failure: null as Error | null, serveForMs: 1_000 };
       const readyAt = performance.now();
       const h = await controlledHost(() => undefined, new StandinWritePath(), undefined, health);
       const stopped = () => h.statuses.some((status) => status.t === "minnow:stopped");
@@ -402,14 +404,15 @@ describe("the complete step-down contract", () => {
     },
   );
 
-  it("steps down at once for a full origin once it served long enough, and for any other failure", async () => {
+  it("steps down at once for the first full origin, and once it served long enough, and for any other failure", async () => {
     const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
     try {
-      for (const [failure, quotaRestartMs] of [
+      for (const [failure, serveForMs] of [
+        [new StoreQuotaError(), undefined],
         [new StoreQuotaError(), 0],
         [new Error("disk failed"), 60_000],
       ] as const) {
-        const health = { failure: null as Error | null, quotaRestartMs };
+        const health = { failure: null as Error | null, serveForMs };
         const h = await controlledHost(() => undefined, new StandinWritePath(), undefined, health);
         health.failure = failure;
         // Nothing reconnects this client, so its request settles only when it closes.

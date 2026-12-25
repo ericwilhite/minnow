@@ -43,10 +43,10 @@
  * tail and queued log copies are charged before allocation, until their last session/transaction
  * reference settles. A replaced tail stays charged while a transaction retains it.
  * `truncateLog` and `resetLog` move the logical end when called, in call order with appends, and
- * forget the tail; if their transaction then fails, the session fails (later appends were placed
- * after the new end). The platforms keep one write-ahead log per database and commit in order, so a strict
- * commit makes every earlier commit durable too (idb-like.ts). Read-write transactions all
- * include `meta`, so they run in call order.
+ * forget the tail; if their transaction then fails, the end goes back and the session fails (later
+ * appends were placed after the new end). The platforms keep one write-ahead log per database and
+ * commit in order, so a strict commit makes every earlier commit durable too (idb-like.ts).
+ * Read-write transactions all include `meta`, so they run in call order.
  *
  * ## Epoch record
  * The tight40-byte MNE2 ArrayBuffer at meta["epoch"] contains epoch, monotonic generation
@@ -71,6 +71,7 @@ import {
   OwnershipLostError,
   ReleaseUnsettledError,
   StoreClosedError,
+  StoreQuotaError,
   StoreCorruptionError,
   type AcquireOptions,
   type AuditTurn,
@@ -457,6 +458,12 @@ class IdbLease implements OwnerLease {
   #unwatch: () => void = () => undefined;
 
   readonly #closeConnection: () => Promise<ReleaseReport>;
+  /**
+   * Whether its sessions committed bytes of the log or its headers after their newest strict
+   * commit, which stores every commit before it. Other owners left none: taking the epoch is a
+   * strict commit.
+   */
+  logUnsettled = false;
   #metadataCache: IdbMetadataCache | null = null;
   #metadataUsers = 0;
   registerCache: ((cache: EvictableCacheLike) => CacheMemory) | null = null;
@@ -545,6 +552,16 @@ class IdbLease implements OwnerLease {
     );
   }
 
+  /**
+   * Notes a commit of a session that succeeded; `log` if it wrote the log or its headers. One that
+   * was refused is not noted: it left nothing, and a full disk could refuse the flush too, and the
+   * open with it. Data does not count either: only a root, stored strictly, makes an open read it.
+   */
+  committed(durability: "strict" | "relaxed", log: boolean): void {
+    if (durability === "strict") this.logUnsettled = false;
+    else if (log) this.logUnsettled = true;
+  }
+
   publication(): PublicationGate {
     return this.#lock.publication(
       async (expected, next) => {
@@ -618,6 +635,10 @@ interface Barrier {
   readonly write: QueuedWrite;
   /** Wait only after this barrier has captured its preceding writes and commit-chain place. */
   readonly publication?: PublicationGate;
+  /** It names a root, or empties the log a root replaced: never once space was refused. */
+  readonly roots?: boolean;
+  /** It cuts the log to a known end, so it runs, and the session goes on, after refused space. */
+  readonly revives?: boolean;
 }
 
 /** The log's last record while it is under `LOG_COALESCE_BYTES`, with its bytes. */
@@ -683,6 +704,16 @@ class IdbSession implements StoreSession {
   /** Every commit runs after the previous one (call order). */
   #committing: Promise<void> = Promise.resolve();
   #failure: Error | null = null;
+  /**
+   * Set by the first batch the browser refused for space. The batch was one transaction, so none
+   * of it applied, data writes acknowledged to their writers included: no root may be published
+   * through this session again, and a read of those ranges is refused. The log's outcome is known,
+   * so `truncateLog` makes the log usable again (contract.ts "Refused space").
+   */
+  #refused: StoreQuotaError | null = null;
+  /** The data ranges of the batch being queued, and those of refused batches. */
+  #queuedRanges: DataRange[] = [];
+  readonly #lostRanges: DataRange[] = [];
 
   constructor(
     lease: IdbLease,
@@ -799,19 +830,33 @@ class IdbSession implements StoreSession {
     this.#queuedExtra = new Set();
     this.#queuedBytes = 0;
     this.#batch += 1;
+    const ranges = this.#queuedRanges;
+    this.#queuedRanges = [];
     const pending = { end: this.#queuedDataEnd };
     this.#queuedDataEnd = 0;
     this.#pendingDataEnds.add(pending);
     const all = barrier === null ? writes : [...writes, barrier.write];
     const run = this.#committing.then(async () => {
-      if (this.#failure !== null) throw this.#failure;
+      if (barrier?.revives === true && this.#refused !== null) {
+        // It must need no space (contract.ts "Refused space"), and writes queued before it do.
+        // Like the refused batch they are lost: nothing may count on them any more.
+        this.#lose(ranges);
+        all.splice(0, all.length, barrier.write);
+        if (this.#failure === this.#refused) this.#failure = null;
+      }
+      if (this.#failure !== null) {
+        this.#lose(ranges);
+        throw this.#failure;
+      }
+      if (barrier?.roots === true && this.#refused !== null) throw this.#refused;
       if (all.length === 0) return;
       try {
-        const commit = () =>
-          transact(
+        const durability = barrier?.durability ?? "relaxed";
+        const commit = async () => {
+          await transact(
             this.#lease,
             spaces,
-            barrier?.durability ?? "relaxed",
+            durability,
             (tx) => {
               inOrder(
                 all.length,
@@ -823,11 +868,20 @@ class IdbSession implements StoreSession {
             },
             extra,
           );
+          this.#lease.committed(durability, spaces.includes(this.#log) || extra.includes("meta"));
+        };
         if (barrier?.publication === undefined) await commit();
         else await barrier.publication(commit);
       } catch (error) {
-        this.#failure ??= error instanceof Error ? error : new Error(String(error));
-        throw this.#failure;
+        if (error instanceof StoreQuotaError) this.#refused ??= error;
+        this.#lose(ranges);
+        this.#failure ??=
+          error instanceof StoreQuotaError
+            ? this.#refused
+            : error instanceof Error
+              ? error
+              : new Error(String(error));
+        throw this.#failure ?? error;
       }
     });
     const completed = run.finally(() => {
@@ -845,12 +899,41 @@ class IdbSession implements StoreSession {
 
   /**
    * A read: everything queued, and every mutation called before it, commits first, so it sees
-   * every earlier write; its transaction checks the epoch (`IdbLease.read`).
+   * every earlier write; its transaction checks the epoch (`IdbLease.read`). `data` names the data
+   * ranges it reads: refused once the commit it waited for lost them.
    */
-  async #read(stores: readonly string[], body: (tx: IdbTransactionLike) => void): Promise<void> {
+  async #read(
+    stores: readonly string[],
+    body: (tx: IdbTransactionLike) => void,
+    data: ReadonlyArray<{ readonly offset: number; readonly length: number }> = [],
+  ): Promise<void> {
     this.#live();
-    if (this.#failure === null) await this.#commit();
+    const failed = this.#failure !== null;
+    await this.#commit().catch((error: unknown) => {
+      // Refused space loses only what was still queued; what is stored stays readable.
+      if (!failed && !(error instanceof StoreQuotaError)) throw error;
+    });
+    for (const { offset, length } of data) this.#checkLost(offset, length);
     await this.#lease.read(stores, body);
+  }
+
+  /** Records what a failed batch held, once: a probe for room asks for the same range each time. */
+  #lose(ranges: readonly DataRange[]): void {
+    for (const range of ranges)
+      if (
+        !this.#lostRanges.some(
+          (lost) =>
+            lost.offset <= range.offset && range.offset + range.length <= lost.offset + lost.length,
+        )
+      )
+        this.#lostRanges.push(range);
+  }
+
+  /** Refuses a read of bytes a refused batch held: they were never stored. */
+  #checkLost(offset: number, length: number): void {
+    if (this.#refused === null) return;
+    for (const lost of this.#lostRanges)
+      if (offset < lost.offset + lost.length && lost.offset < offset + length) throw this.#refused;
   }
 
   async #slots(): Promise<ReturnType<typeof chooseRoot>> {
@@ -949,6 +1032,7 @@ class IdbSession implements StoreSession {
         spaces: [],
         extra: ["roots"],
         publication: this.publication,
+        roots: true,
         write: (tx, next) => {
           tx.store("roots").put(`slot-${String(prepared.slot)}`, prepared.frame.slotBytes.buffer);
           next();
@@ -962,6 +1046,7 @@ class IdbSession implements StoreSession {
       spaces: [],
       extra: ["roots"],
       publication: this.publication,
+      roots: true,
       write: (tx, next) => {
         const roots = tx.store("roots");
         roots.get("slot-0", (first) => {
@@ -983,6 +1068,7 @@ class IdbSession implements StoreSession {
     const whole = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength;
     const copy = options?.transfer === true && whole ? bytes : copyOf(bytes);
     this.#queuedDataEnd = Math.max(this.#queuedDataEnd, offset + bytes.length);
+    this.#queuedRanges.push({ offset, length: bytes.length });
     // Keep one ByteStore write per extent allocation so per-extent record keys remain intact for
     // interior crash-orphan reclamation; `#enqueue` still batches contiguous writes into one tx.
     await this.#enqueue([this.#data], [], copy.length, (tx, next) => {
@@ -997,6 +1083,7 @@ class IdbSession implements StoreSession {
   }
 
   #checkData(offset: number, length: number): void {
+    this.#checkLost(offset, length); // First: a lost end no longer counts for the length.
     if (offset < 0 || length < 0 || offset + length > this.#currentDataLength())
       throw new StoreCorruptionError("Read outside the data space");
   }
@@ -1005,28 +1092,40 @@ class IdbSession implements StoreSession {
     this.#live();
     for (const { offset, length } of ranges) this.#checkData(offset, length);
     const results = ranges.map(({ length }) => new Uint8Array(length));
-    await this.#read([this.#data.name, this.#data.indexName], (tx) => {
-      ranges.forEach(({ offset }, index) => {
-        this.#data.read(tx, offset, results[index] ?? new Uint8Array(0), () => undefined);
-      });
-    });
+    await this.#read(
+      [this.#data.name, this.#data.indexName],
+      (tx) => {
+        ranges.forEach(({ offset }, index) => {
+          this.#data.read(tx, offset, results[index] ?? new Uint8Array(0), () => undefined);
+        });
+      },
+      ranges,
+    );
     return results;
   }
 
   async readDataInto(offset: number, target: Uint8Array, options?: ReadDataOptions): Promise<void> {
     this.#live();
     this.#checkData(offset, target.length);
-    await this.#read([this.#data.name, this.#data.indexName], (tx) => {
-      this.#data.read(tx, offset, target, () => undefined, options?.serialRecords === true);
-    });
+    await this.#read(
+      [this.#data.name, this.#data.indexName],
+      (tx) => {
+        this.#data.read(tx, offset, target, () => undefined, options?.serialRecords === true);
+      },
+      [{ offset, length: target.length }],
+    );
   }
 
   async readDataRanges(reads: readonly RangeRead[]): Promise<void> {
     this.#live();
     for (const { offset, target } of reads) this.#checkData(offset, target.length);
-    await this.#read([this.#data.name, this.#data.indexName], (tx) => {
-      this.#data.readMany(tx, reads);
-    });
+    await this.#read(
+      [this.#data.name, this.#data.indexName],
+      (tx) => {
+        this.#data.readMany(tx, reads);
+      },
+      reads.map(({ offset, target }) => ({ offset, length: target.length })),
+    );
   }
 
   /**
@@ -1101,6 +1200,8 @@ class IdbSession implements StoreSession {
   }
 
   async readLogHeaders(): Promise<readonly [Uint8Array | null, Uint8Array | null]> {
+    // Guarantee 8: an earlier session of this lease may have ended before its own flush.
+    if (this.#lease.logUnsettled && this.#durability === "strict") await this.flushLog();
     let headers: [Uint8Array | null, Uint8Array | null] = [null, null];
     await this.#read(["meta"], (tx) => {
       const meta = tx.store("meta");
@@ -1195,7 +1296,7 @@ class IdbSession implements StoreSession {
     if (bytes.length > LOG_HEADER_SLOT_BYTES) throw new RangeError("Log header slot overflow");
     const padded = new Uint8Array(LOG_HEADER_SLOT_BYTES);
     padded.set(bytes);
-    await this.#enqueue([], [], LOG_HEADER_SLOT_BYTES, (tx, next) => {
+    await this.#enqueue([], ["meta"], LOG_HEADER_SLOT_BYTES, (tx, next) => {
       tx.store("meta").put(`header-${String(slot)}`, padded.buffer);
       next();
     });
@@ -1218,28 +1319,42 @@ class IdbSession implements StoreSession {
   }
 
   async truncateLog(length: number): Promise<void> {
-    this.#mutable();
+    this.#live();
+    if (this.#failure !== this.#refused) this.#mutable();
     if (length < 0 || length > this.#logLength) throw new RangeError("Truncate outside the log");
     this.#lease.guard();
-    // The logical end moves now, in call order with appends; a failure below fails the session.
-    this.#logLength = length;
-    this.#setTail(null);
-    await this.#commit({
+    await this.#moveLogEnd(length, {
       durability: this.#durability,
       spaces: [this.#log],
       extra: [],
+      revives: true,
       write: (tx, next) => {
         this.#log.clear(tx, length, Infinity, next);
       },
     });
   }
 
+  /**
+   * Commits a barrier that ends the log at `length`. The logical end moves now, in call order with
+   * appends. If the barrier fails, nothing of it applied, so the end goes back to where it was: the
+   * session has failed, and after refused space `truncateLog` must still accept the stored end.
+   */
+  async #moveLogEnd(length: number, barrier: Barrier): Promise<void> {
+    const before = this.#logLength;
+    this.#logLength = length;
+    this.#setTail(null);
+    try {
+      await this.#commit(barrier);
+    } catch (error) {
+      this.#logLength = before;
+      throw error;
+    }
+  }
+
   async resetLog(): Promise<void> {
     this.#mutable();
     this.#lease.guard();
-    this.#logLength = 0;
-    this.#setTail(null);
-    await this.#commit({
+    await this.#moveLogEnd(0, {
       durability: this.#durability,
       spaces: [this.#log],
       extra: [],

@@ -8,11 +8,12 @@
  * a bare storage error when the outcome is unknown or published:
  * - never attempted: the old database stands; the caller's reason when it cancelled, read from
  *   nothing (no slot read without its funding);
- * - acknowledged: durable; the typed 53200 saying the snapshot was published when the owner cannot
- *   reopen, even if a redundant slot read would fail;
+ * - acknowledged: durable; `ImportPublishedError` (40003) when the owner cannot reopen,
+ *   even if a redundant slot read would fail;
  * - attempted, its acknowledgement lost: the root slots decide; when they cannot be read,
  *   `ImportOutcomeUnknownError` (40003) with the storage error as `cause`; when the reopen fails
- *   with a storage fault and the slots show the publish, the typed 53200 with that fault as `cause`
+ *   with a storage fault and the slots show the publish, `ImportPublishedError` with that fault as
+ *   `cause`
  *   (a bare storage error always means the old database stands).
  * And the import's own funding never blocks it: the publication check is owner work beside what
  * the import keeps (it never queues behind an admission waiting for the import's grants), and the
@@ -71,13 +72,13 @@ for (const store of STORES)
         expect(seen.attempted).toBe(true);
         expect(seen.failedReads).toBeGreaterThan(0);
         if (result === "ok") throw new Error("the import succeeded");
-        expect(result.sqlState).toBe("40003");
+        expect(result).toMatchObject({ name: "ImportOutcomeUnknownError", sqlState: "40003" });
         // What prevented the decision, even when the reopen failed too (#71 r10 review).
         expect((result.cause as Error | undefined)?.message).toContain("slots unavailable");
       });
 
 // P1 1, the other half: the slots can be read, but the reopen fails with a storage fault. Published,
-// the typed 53200 with the reopen's fault as cause; unpublished, `ImportNotPublishedError` with the
+// `ImportPublishedError` with the reopen's fault as cause; unpublished, `ImportNotPublishedError` with the
 // publish's fault as cause and the reopen's beside it (the old database stands).
 for (const store of STORES)
   for (const wrote of [false, true])
@@ -112,7 +113,7 @@ for (const store of STORES)
       expect(seen.faulted, "the reopen read a slot").toBe(true);
       if (result === "ok") throw new Error("the import succeeded");
       if (wrote) {
-        expect(result.sqlState).toBe("53200");
+        expect(result).toMatchObject({ name: "ImportPublishedError", sqlState: "40003" });
         expect(result.message).toMatch(/published/);
         expect((result.cause as Error | undefined)?.message).toContain("root read failed");
       } else {
@@ -252,7 +253,7 @@ for (const store of STORES)
     });
 
 // P2: the publish resolved (durable), then the reopen cannot fit and a redundant slot read would
-// fail: the typed 53200 saying the snapshot was published, cancelled or not.
+// fail: `ImportPublishedError`, cancelled or not.
 for (const store of STORES)
   for (const cap of [22, 64])
     for (const cancel of [false, true])
@@ -331,7 +332,7 @@ for (const store of STORES)
         await owner.close();
         expect(await freshRows(backend, cap)).toEqual([[1]]);
         if (result === "ok") throw new Error("the import succeeded");
-        expect(result.sqlState).toBe("53200");
+        expect(result).toMatchObject({ name: "ImportPublishedError", sqlState: "40003" });
         expect(result.message).toMatch(/published/);
         expect(seen.checkAtReopen, "the reserve, released on the acknowledgement").toBe(0);
         expect(seen.checkAtCleanup, "the reserve, released before the cleanup").toBe(0);

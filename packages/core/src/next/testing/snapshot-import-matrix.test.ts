@@ -11,8 +11,8 @@
  * - Before publication: the caller's own abort reason, the old data, and no wait on memory; a
  *   publish that fails as it is cancelled is the caller's reason too (#71 r8 P2). When the owner
  *   stepped down, the next call on that connection is `OwnerUnreachableError`.
- * - After publication: success when the reopen fits; otherwise a typed 53200 saying the snapshot
- *   was published, at once, never a wait on an independent holder. A fresh open sees the new
+ * - After publication: success when the reopen fits; otherwise `ImportPublishedError`
+ *   (40003), at once, never a wait on an independent holder. A fresh open sees the new
  *   data.
  * - When the store cannot say which (the read deciding it fails): `ImportOutcomeUnknownError`
  *   (40003) with that error as its cause, never the caller's reason (#71 r8 P1). One readable slot
@@ -373,7 +373,8 @@ for (const store of ["OPFS", "IndexedDB"] as const)
         if (stage === "the deciding read fails (slot 0)") {
           // The older slot fails, the newer one shows the new root: published (#71 r10 P2).
           expect(faulted, context).toBe(true);
-          expect(error?.sqlState, context).toBe("53200");
+          expect(error?.sqlState, context).toBe("40003");
+          expect(error?.name, context).toBe("ImportPublishedError");
           expect(error?.message, context).toMatch(/published/);
         } else if (deciding) {
           // Published, and the store could not say so: unknown, with the read's error (#71 r8 P1).
@@ -403,10 +404,11 @@ for (const store of ["OPFS", "IndexedDB"] as const)
             expect(served, `${context}: the old owner still serves`).toEqual([[-1]]);
           expect(waitedForRelease, `${context}: no wait`).toBe(false);
         } else if (ioStage) {
-          // Published (acknowledged), and the reopen failed with a storage fault: the typed 53200
-          // saying so, with the fault as its cause; a bare storage error always means the old
+          // Published (acknowledged), and the reopen failed with a storage fault: typed, saying
+          // so, with the fault as its cause; a bare storage error always means the old
           // database stands (#71 r9 review P1 1, lead ruling: never a bare storage error).
-          expect(error?.sqlState, context).toBe("53200");
+          expect(error?.sqlState, context).toBe("40003");
+          expect(error?.name, context).toBe("ImportPublishedError");
           expect(error?.message, context).toMatch(/published/);
           expect(String((error?.cause as Error | undefined)?.message), context).toMatch(
             /root read I\/O/,
@@ -419,7 +421,8 @@ for (const store of ["OPFS", "IndexedDB"] as const)
         )
           expect(outcome, context).toBe("ok");
         else {
-          expect(error?.sqlState, context).toBe("53200");
+          expect(error?.sqlState, context).toBe("40003");
+          expect(error?.name, context).toBe("ImportPublishedError");
           expect(error?.message, context).toMatch(/published/);
           expect(waitedForRelease, `${context}: no wait`).toBe(false);
         }
