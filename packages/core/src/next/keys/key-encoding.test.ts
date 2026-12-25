@@ -941,7 +941,7 @@ it("writeArrayKey releases the cached ArrayWalk buffer when KeyWriterStop aborts
 
     // 2. KeyWriterStop("full"): targetBytes fills mid-second-row.
     opened.length = 0;
-    const fullBatch = new KeyBatch(unlimited, 64, 2, encoded.length + 16);
+    const fullBatch = new KeyBatch(unlimited, encoded.length + 16, 64);
     const fullResult = encodeKeyBatch("equality", columns, { length: 2, selection: null }, fullBatch);
     expect(fullResult.done).toBe(false);
     expect(!fullResult.done && fullResult.reason).toBe("full");
