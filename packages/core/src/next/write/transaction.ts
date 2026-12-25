@@ -1456,6 +1456,10 @@ export class StatementImpl implements Statement {
     return this.tx.hooks.writerHoldings?.() ?? null;
   }
 
+  triggerGrants(): ReadonlyArray<import("../memory/governor.js").Grant> {
+    return this.triggers?.grants ?? [];
+  }
+
   /**
    * What this statement keeps held while one of its holder waits is pending (a range cursor's
    * growth through its view, an identity migration's scan, a native root's step): the executing
@@ -1467,7 +1471,8 @@ export class StatementImpl implements Statement {
     const writer = this.writerHoldings();
     const query = this.waitHoldings?.();
     const lent = query?.lent ?? writer ?? undefined;
-    const grants = [...(query?.grants ?? []), ...(this.triggers?.grants ?? [])];
+    // The query names the triggers' too, once it has what it runs with.
+    const grants = [...new Set([...(query?.grants ?? []), ...this.triggerGrants()])];
     // Every live view of the statement keeps its pin while it waits: its view, its `current()`
     // view (and one it replaced that a cursor still holds), its `readOwn()` prefix pins, and the
     // executing query's, each held object once (#71 r6 P2: only the statement view counted).

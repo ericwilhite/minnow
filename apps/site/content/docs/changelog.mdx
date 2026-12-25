@@ -446,7 +446,8 @@ for the semver and stored-format compatibility policy.
   With a memory limit of roughly 24 to 64 MiB, a large `UPDATE` of an indexed column or a large
   upsert could stop and never end. It now finishes, or is refused with `53200` when it does not
   fit, and several sizes that were refused before now finish. A `DELETE` with an `AFTER DELETE`
-  trigger inside a transaction no longer waits forever at 22 to 23 MiB either.
+  trigger inside a transaction no longer waits forever at 22 to 23 MiB either, and neither does a
+  write that fires row triggers while a live query is open.
 - **Shorter main-thread pauses during large writes and rollbacks, and faster IndexedDB temporary storage (`@minnowdb/core`).**
   Large inserts, updates, deletes, upserts, rollbacks (including `ROLLBACK TO SAVEPOINT`), and
   background flushes and merges now do their work in short steps, so other work gets its turn in

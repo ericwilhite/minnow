@@ -11,6 +11,7 @@
  * statement's own read waited for it for good, with every later writer behind it.
  */
 import { expect, it, vi } from "vitest";
+import type { Grant } from "../memory/governor.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { TriggerBatches } from "../owner/trigger-batches.js";
@@ -237,6 +238,81 @@ for (const beyond of [0.5, 1])
     }
     expect(governor.usedBytes).toBe(0);
   }, 60_000);
+
+/**
+ * The same for the statement's own query before it has read a row: what its triggers keep beside it
+ * is named by every request that waits, so none is taken for other work that will give memory back.
+ */
+for (const [kind, sql] of [
+  ["an UPDATE (batches)", "UPDATE t SET a = a + 1 WHERE id <= 2000"],
+  [
+    "a MERGE (row by row)",
+    "MERGE INTO t USING (SELECT i AS k FROM generate_series(1, 200) s(i)) s ON t.id = s.k WHEN MATCHED THEN UPDATE SET a = a + 1",
+  ],
+] as const)
+  it(`every wait of ${kind} names what its triggers keep`, async () => {
+    const owner = await publicOwner({ capBytes: 22 * MiB });
+    const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+    const { governor } = owner.core.harness;
+    try {
+      for (const setup of [
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
+        "CREATE TABLE lg (id INT, o INT, n INT)",
+        "INSERT INTO t SELECT i, i FROM generate_series(1, 3000) s(i)",
+        "CREATE TRIGGER tu AFTER UPDATE ON t FOR EACH ROW BEGIN INSERT INTO lg VALUES (NEW.id, OLD.a, NEW.a); END",
+      ])
+        await db.execute(setup);
+      const tryAdmit = governor.tryAdmit.bind(governor);
+      const admitGroup = governor.admitGroup.bind(governor);
+      let kept: Grant | null = null;
+      const filled: Array<Promise<void>> = [];
+      const named: boolean[] = [];
+      // Nothing is free while the statement's query starts, so its requests wait.
+      const fill = (grant: Grant | undefined) => {
+        if (kept !== null || grant === undefined) return;
+        kept = grant;
+        const rest = tryAdmit({
+          label: "another query",
+          minimumBytes: governor.capBytes - governor.reserveBytes - governor.usedBytes,
+          spillable: false,
+        });
+        expect(rest).not.toBeNull();
+        filled.push(
+          new Promise((resolve) => {
+            setTimeout(() => {
+              rest?.close();
+              resolve();
+            }, 100);
+          }),
+        );
+      };
+      const start = TriggerBatches.start.bind(TriggerBatches);
+      vi.spyOn(TriggerBatches, "start").mockImplementation((options, idle) => {
+        const batches = start(options, idle);
+        fill(batches?.grants[0]);
+        return batches;
+      });
+      vi.spyOn(governor, "tryAdmit").mockImplementation((options) => {
+        const grant = tryAdmit(options);
+        if (options.label.startsWith("trigger rows#")) fill(grant ?? undefined);
+        return grant;
+      });
+      vi.spyOn(governor, "admitGroup").mockImplementation((options) => {
+        if (kept !== null && options.holdings !== undefined)
+          named.push([...options.holdings().grants].includes(kept));
+        return admitGroup(options);
+      });
+      await db.execute(sql);
+      await Promise.all(filled);
+      expect(named.length).toBeGreaterThan(0);
+      expect(named.every(Boolean)).toBe(true);
+    } finally {
+      vi.restoreAllMocks();
+      await db.close();
+      await owner.close();
+    }
+    expect(governor.usedBytes).toBe(0);
+  }, 30_000);
 
 /**
  * Law: next/README.md, "Row triggers in batches": what a statement costs is its own, not one plan and

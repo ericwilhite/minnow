@@ -189,6 +189,8 @@ export interface Statement {
    * (`MemoryGovernor.servableNow`). Optional for statements without a native writer.
    */
   writerHoldings?(): LentHoldings | null;
+  /** What it keeps for the triggers it runs in batches, beside its query (`writerHoldings`). */
+  triggerGrants?(): readonly Grant[];
   /**
    * While a query executes this statement, what the statement keeps held if one of its write
    * steps waits for memory: its query's grants, its writer's holdings, what only its snapshot

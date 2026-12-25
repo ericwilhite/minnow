@@ -2326,7 +2326,7 @@ export class QueryRuntime {
     // The same object while the writer's holdings are (#71 r8 perf: each waiter was rebuilt on
     // every drain of an unchanged queue): its grants array and its view's pin are read live.
     const memo = this.#holdingsMemo;
-    if (memo !== null && memo.writer === writer) return withOuter(this.request, memo.value);
+    if (memo !== null && memo.writer === writer) return withTriggers(this.request, memo.value);
     // What only this query's snapshot keeps (a flushed memtable's borrowed chunks, a dropped
     // table's rows) stays while it waits: it returns when the snapshot closes.
     const pins = pinsOf(this.view);
@@ -2335,7 +2335,7 @@ export class QueryRuntime {
         ? { grants: this.#grants, ...pins }
         : { grants: this.#grants, lent: writer, ...pins };
     this.#holdingsMemo = { writer, value };
-    return withOuter(this.request, value);
+    return withTriggers(this.request, value);
   }
   /**
    * What is kept while a request of this plan waits: `waitingHoldings` and, when plans run inside
@@ -2807,11 +2807,18 @@ function writerOf(request: ExecuteRequest): LentHoldings | null {
     : (request.statement.writerHoldings?.() ?? null);
 }
 
-/** `holdings` with what the statement a trigger body runs for keeps (`ExecuteRequest.outerGrants`). */
-function withOuter(request: ExecuteRequest, holdings: StatementHoldings): StatementHoldings {
-  const outer = request.statement === null ? request.outerGrants?.() : undefined;
-  if (outer === undefined || outer.length === 0) return holdings;
-  return { ...holdings, grants: [...new Set([...holdings.grants, ...outer])] };
+/**
+ * `holdings` with what is kept for triggers beside the query: by its statement for the bodies still
+ * to run, or, for the query of a body, by the statement that fired it (`outerGrants`).
+ */
+function withTriggers(request: ExecuteRequest, holdings: StatementHoldings): StatementHoldings {
+  const { statement } = request;
+  const kept =
+    statement === null
+      ? request.outerGrants?.()
+      : (rowHooksFor(statement)?.grants ?? statement.triggerGrants?.());
+  if (kept === undefined || kept.length === 0) return holdings;
+  return { ...holdings, grants: [...new Set([...holdings.grants, ...kept])] };
 }
 
 function hasStatement(request: ExecuteRequest): boolean {
@@ -3215,7 +3222,6 @@ export class QueryExecution implements Execution {
       null,
       this.#preparation ?? this.request.governor,
     );
-    for (const grant of this.#rowHooks?.grants ?? []) runtime.keep(grant);
     return runtime;
   }
 
@@ -3296,7 +3302,7 @@ export class QueryExecution implements Execution {
     const writer = writerOf(this.request);
     const grants = this.#result === null ? [] : [this.#result];
     const pins = pinsOf(view);
-    return withOuter(
+    return withTriggers(
       this.request,
       writer === null ? { grants, ...pins } : { grants, lent: writer, ...pins },
     );
