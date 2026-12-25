@@ -74,28 +74,6 @@ function sameSelection(cached: SelectionSnapshot | undefined, rows: Selection | 
   return true;
 }
 
-let forcedRowYieldEvery = 0;
-let forcedRowYieldTick = 0;
-
-/**
- * Test-only seam: forces `RowExpressionHost` to suspend deterministically every `every`
- * slice/node checkpoints (`0` disables).
- */
-export function setForcedRowYieldForTest(every: number): void {
-  forcedRowYieldEvery = every > 0 ? Math.floor(every) : 0;
-  forcedRowYieldTick = 0;
-}
-
-function shouldForceRowYield(): boolean {
-  return forcedRowYieldEvery > 0 && ++forcedRowYieldTick % forcedRowYieldEvery === 0;
-}
-
-class ForcedYieldSlice extends Slice {
-  override due(): boolean {
-    return shouldForceRowYield() || super.due();
-  }
-}
-
 export function isRowSuspension(error: unknown): error is RowRequest {
   return error instanceof RowRequest;
 }
@@ -281,10 +259,7 @@ export class RowExpressionHost implements JsonHost {
   #progressBudget: ByteCharge | null = null;
 
   constructor(arena: OutputArena, options: RowExpressionHostOptions = {}) {
-    this.slice =
-      forcedRowYieldEvery > 0
-        ? new ForcedYieldSlice(YIELD_INTERVAL_MS)
-        : new Slice(YIELD_INTERVAL_MS);
+    this.slice = new Slice(YIELD_INTERVAL_MS);
     this.#arena = arena;
     this.#options = options;
     this.#variableCharge = arena.charge;
@@ -420,7 +395,7 @@ export class RowExpressionHost implements JsonHost {
       this.#values.delete(node);
       this.#valueRows.delete(node);
     }
-    if (this.#asyncMode || (this.#suspendable && shouldForceRowYield())) {
+    if (this.#asyncMode) {
       const request = this.#requests.get(node);
       if (request === undefined) throw new Error("Unregistered row expression kernel");
       request.batch = batch;
