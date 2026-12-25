@@ -4,7 +4,7 @@
  * during it, never) must not change its rows.
  */
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { createReach, RANGE_JOIN_OPERATOR_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import type { ScalarExpr } from "../ir/ir.js";
@@ -20,7 +20,31 @@ import {
   runJoin,
   type Row,
 } from "./join-fixtures.js";
-import { joinRangeOf, observeRangeJoins } from "./join-range.js";
+import { RangeIndex, joinRangeOf, type JoinRange } from "./join-range.js";
+
+function spyRangeJoins(
+  cb: (event: "built" | "exact" | "narrowed", range: JoinRange) => void,
+): () => void {
+  const origBuild = RangeIndex.buildJob;
+  const origLocate = RangeIndex.prototype.locate;
+  const s1 = vi.spyOn(RangeIndex, "buildJob").mockImplementation(function* (...args) {
+    const index = yield* origBuild.apply(RangeIndex, args);
+    if (index !== null) cb("built", index.range);
+    return index;
+  });
+  const s2 = vi.spyOn(RangeIndex.prototype, "locate").mockImplementation(function (
+    this: RangeIndex,
+    ...args
+  ) {
+    const exact = origLocate.apply(this, args);
+    cb(exact ? "exact" : "narrowed", this.range);
+    return exact;
+  });
+  return () => {
+    s1.mockRestore();
+    s2.mockRestore();
+  };
+}
 import type { HashJoinKind, HashJoinSpec } from "./join.js";
 
 const PROBE = [INT, INT, INT];
@@ -152,16 +176,20 @@ it.each(seedsFor("next-range-join-operator", [0x7a11, 0x7a12]))(
             publishes: [],
           };
           let built = 0;
-          observeRangeJoins((event) => {
+          const stopSpy = spyRangeJoins((event) => {
             if (event === "built") built++;
           });
-          const result = await runJoin(spec, build, probe, {
-            rangeIndex: policy,
-            batchRows: 700,
-            blockEvery: 3,
-            ...(tight ? { cap: "tight", slack: 200 * 1024 } : {}),
-          });
-          observeRangeJoins(null);
+          let result: Awaited<ReturnType<typeof runJoin>>;
+          try {
+            result = await runJoin(spec, build, probe, {
+              rangeIndex: policy,
+              batchRows: 700,
+              blockEvery: 3,
+              ...(tight ? { cap: "tight", slack: 200 * 1024 } : {}),
+            });
+          } finally {
+            stopSpy();
+          }
           const expected = oracleJoin(
             {
               kind,

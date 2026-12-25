@@ -333,14 +333,6 @@ export interface RangeBuild {
   chunkVector(column: number, chunk: number): Vector;
 }
 
-/** Test observation of index builds and searches; null in production. */
-let observer: ((event: "built" | "exact" | "narrowed", range: JoinRange) => void) | null = null;
-
-/** Test-only: reports each index built and each batch searched, until reset with null. */
-export function observeRangeJoins(next: typeof observer): void {
-  observer = next;
-}
-
 /** Bytes of the two run arrays and the operand scratch `locate` writes. */
 const LOCATE_BYTES = BATCH_ROWS * (4 + 4 + 8);
 
@@ -520,7 +512,6 @@ export class RangeIndex {
         }
       }
       held -= kept;
-      observer?.("built", range);
       return new RangeIndex(
         range,
         start,
@@ -603,7 +594,6 @@ export class RangeIndex {
     }
     // Only an exact run's ends are the condition's: the residual may refuse a narrowed run's.
     if (exact && this.range.nearest !== null) this.#keepEnds(this.range.nearest, first, count);
-    observer?.(exact ? "exact" : "narrowed", this.range);
     return exact;
   }
 

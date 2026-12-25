@@ -29,7 +29,31 @@ import {
   resetLateralRewriteFallbackCounts,
 } from "../lower/create.js";
 import { CteRows } from "../exec/cte-rows.js";
-import { observeRangeJoins } from "../exec/join-range.js";
+import { RangeIndex, type JoinRange } from "../exec/join-range.js";
+
+function spyRangeJoins(
+  cb: (event: "built" | "exact" | "narrowed", range: JoinRange) => void,
+): () => void {
+  const origBuild = RangeIndex.buildJob;
+  const origLocate = RangeIndex.prototype.locate;
+  const s1 = vi.spyOn(RangeIndex, "buildJob").mockImplementation(function* (...args) {
+    const index = yield* origBuild.apply(RangeIndex, args);
+    if (index !== null) cb("built", index.range);
+    return index;
+  });
+  const s2 = vi.spyOn(RangeIndex.prototype, "locate").mockImplementation(function (
+    this: RangeIndex,
+    ...args
+  ) {
+    const exact = origLocate.apply(this, args);
+    cb(exact ? "exact" : "narrowed", this.range);
+    return exact;
+  });
+  return () => {
+    s1.mockRestore();
+    s2.mockRestore();
+  };
+}
 import type { Rel } from "../ir/ir.js";
 import type { LoweringContext } from "../lower/lowerer.js";
 import { placeCtes } from "../lower/shared-ctes.js";
@@ -63,7 +87,6 @@ beforeAll(async () => {
 }, 60_000);
 afterEach(async () => {
   vi.restoreAllMocks();
-  observeRangeJoins(null);
   await core.close();
 });
 afterAll(async () => {
@@ -267,11 +290,15 @@ it.each(seedsFor("next-lateral-range", [0x7c01, 0x7c02, 4410093]))(
                 : another(JOINS[join](OUTERS[outer], sub));
           const sql = `SELECT o.id, x.a, x.b${another === null ? "" : ", y.c"} FROM ${from}${filter ? " WHERE o.id % 4 <> 1" : ""}`;
           const ends = { kept: false };
-          observeRangeJoins((event, range) => {
+          const stopSpy = spyRangeJoins((event, range) => {
             if (event === "exact" && range.nearest !== null) ends.kept = true;
           });
-          const rows = await matches(sql);
-          observeRangeJoins(null);
+          let rows: Awaited<ReturnType<typeof matches>>;
+          try {
+            rows = await matches(sql);
+          } finally {
+            stopSpy();
+          }
           reach.reach(body);
           reach.reach(join);
           reach.reach(condition);
@@ -421,11 +448,14 @@ it("reads the nearest rows only", async () => {
     "SELECT max(q.at) AS price FROM q WHERE q.k = o.k AND q.at <= o.at",
   ]) {
     let kept = 0;
-    observeRangeJoins((event, range) => {
+    const stopSpy = spyRangeJoins((event, range) => {
       if (event === "exact" && range.nearest !== null) kept++;
     });
-    await matches(`SELECT o.id, x.price FROM t o LEFT JOIN LATERAL (${sub}) x ON true`);
-    observeRangeJoins(null);
+    try {
+      await matches(`SELECT o.id, x.price FROM t o LEFT JOIN LATERAL (${sub}) x ON true`);
+    } finally {
+      stopSpy();
+    }
     expect(kept, sub).toBeGreaterThan(0);
   }
 }, 60_000);
