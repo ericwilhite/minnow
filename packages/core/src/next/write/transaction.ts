@@ -106,7 +106,8 @@ import { KEY_DELTA_INITIAL_BYTES, type KeyDelta } from "./key-hash.js";
 import { missingVector } from "./missing-value.js";
 import type { IndexBuild, IndexFill } from "./index-build.js";
 import type { Memtable } from "./memtable.js";
-import { MarkTable } from "./mark-table.js";
+import type { Held } from "../format/reachable.js";
+import type { MarkTable } from "./mark-table.js";
 import * as stepCharges from "./step-charge.js";
 import { FTS_ROW_UNDO_BYTES, type RowPlan, type StepTable } from "./step-charge.js";
 import { KnownReadBytes, readRowColumns, readRows, scanProjectedSegments } from "./rows.js";
@@ -117,7 +118,7 @@ import {
   SnapshotImpl,
   ViewIndex,
   otherIndexLayersEndBefore,
-  rowLocator,
+  quoteTableMarks,
   segmentEnd,
   type TableSnapshotImpl,
 } from "./view.js";
@@ -1990,7 +1991,6 @@ export class StatementImpl implements Statement {
     return this.after(this.tx.hooks.prepareCatalog(catalog), () => {
       this.tx.hooks.reserveRollback?.();
       this.tx.recordCatalogUndo(this.ordinal, before, logged);
-      if (logged.some((change) => change.op === "createTable")) this.tx.hooks.assignRollback?.();
       this.tx.catalog = catalog;
       if (this.#commandMode)
         for (const change of logged)
@@ -2542,27 +2542,9 @@ export class StatementImpl implements Statement {
         const check = findRowCheck(left, from, to, key.fk.parentIndexId);
         if (check === undefined) continue;
         const view = this.current();
-        let rows: readonly number[] = [];
-        let release: (() => void) | null = null;
-        if (key.invalid) {
-          const scanned = await scanIndexHolders(
-            view.internalTable(key.child.id),
-            key.fk.columnIds,
-            check.key,
-          ).catch(this.#checkRefusal);
-          rows = scanned.value;
-          release = () => {
-            scanned.release();
-          };
-        } else {
-          const reader = readerOf(key);
-          try {
-            const found = reader.holders(check.key, key.covering);
-            rows = found instanceof Promise ? await found.catch(this.#checkRefusal) : found;
-          } catch (error) {
-            this.#checkRefusal(error);
-          }
-        }
+        const looked = this.#childHolders(key, check.key, view, key.invalid ? null : readerOf(key));
+        const held = looked instanceof Promise ? await looked : looked;
+        const rows = isHeldResult(held) ? held.value : held;
         try {
           if (rows.length === 0) continue;
           if (key.fk.onDelete !== "restrict") {
@@ -2578,7 +2560,7 @@ export class StatementImpl implements Statement {
           await this.#act(key, rows, valuesFor(key, check));
           written();
         } finally {
-          release?.();
+          if (isHeldResult(held)) held.release();
         }
       }
     };
@@ -2762,24 +2744,14 @@ export class StatementImpl implements Statement {
                 }
                 const check = findRowCheck(left, from, to, key.fk.parentIndexId);
                 if (check === undefined) continue;
-                let hasChild = false;
-                if (key.invalid) {
-                  const scanned = await scanIndexHolders(
-                    view.internalTable(key.child.id),
-                    key.fk.columnIds,
-                    check.key,
-                  ).catch(this.#checkRefusal);
-                  hasChild = scanned.value.length > 0;
-                  scanned.release();
+                const looked = this.#childHolders(key, check.key, view, reader);
+                const held = looked instanceof Promise ? await looked : looked;
+                let hasChild: boolean;
+                if (isHeldResult(held)) {
+                  hasChild = held.value.length > 0;
+                  held.release();
                 } else {
-                  try {
-                    const found = need(reader).holders(check.key, key.covering);
-                    const rows =
-                      found instanceof Promise ? await found.catch(this.#checkRefusal) : found;
-                    hasChild = rows.length > 0;
-                  } catch (error) {
-                    this.#checkRefusal(error);
-                  }
+                  hasChild = held.length > 0;
                 }
                 if (!hasChild) continue;
                 if (key.fk.onDelete !== "restrict") {
@@ -2912,27 +2884,9 @@ export class StatementImpl implements Statement {
                   key.fk.parentIndexId,
                 );
                 if (check === undefined) continue;
-                let foundRows: readonly number[] = [];
-                let release: (() => void) | null = null;
-                if (key.invalid) {
-                  const scanned = await scanIndexHolders(
-                    view.internalTable(key.child.id),
-                    key.fk.columnIds,
-                    check.key,
-                  ).catch(this.#checkRefusal);
-                  foundRows = scanned.value;
-                  release = () => {
-                    scanned.release();
-                  };
-                } else {
-                  try {
-                    const found = need(reader).holders(check.key, key.covering);
-                    foundRows =
-                      found instanceof Promise ? await found.catch(this.#checkRefusal) : found;
-                  } catch (error) {
-                    this.#checkRefusal(error);
-                  }
-                }
+                const looked = this.#childHolders(key, check.key, view, reader);
+                const held = looked instanceof Promise ? await looked : looked;
+                const foundRows = isHeldResult(held) ? held.value : held;
                 try {
                   if (foundRows.length === 0) continue;
                   if (key.fk.onDelete !== "restrict") {
@@ -2963,7 +2917,7 @@ export class StatementImpl implements Statement {
                   keyBuffered += foundRows.length;
                   for (const rowId of foundRows) rowsOut.push(rowId);
                 } finally {
-                  release?.();
+                  if (isHeldResult(held)) held.release();
                 }
               }
               offs[activeRows] = rowsOut.length;
@@ -3428,8 +3382,35 @@ export class StatementImpl implements Statement {
   }
 
   /**
+   * Child row ids holding `keyBytes`: probes `reader` synchronously when valid, or scans the child
+   * table when `key.invalid` is true. Valid hits return the array directly (no wrapper allocation).
+   */
+  #childHolders(
+    key: {
+      readonly child: TableDef;
+      readonly fk: ForeignKeyDef;
+      readonly covering: boolean;
+      readonly invalid: boolean;
+    },
+    keyBytes: Uint8Array,
+    view: SnapshotImpl,
+    reader: ViewIndex | null,
+  ): MaybePromise<readonly number[] | Held<readonly number[]>> {
+    if (key.invalid)
+      return scanIndexHolders(view.internalTable(key.child.id), key.fk.columnIds, keyBytes).catch(
+        this.#checkRefusal,
+      );
+    try {
+      const found = need(reader).holders(keyBytes, key.covering);
+      return found instanceof Promise ? found.catch(this.#checkRefusal) : found;
+    } catch (error) {
+      return this.#checkRefusal(error);
+    }
+  }
+
+  /**
    * The rows of `key`'s child table that hold the key that left. A covering supporting index holds
-   * the reference as a key prefix (ruling 4); one still being built is not read.
+   * the reference as a key prefix; one still being built is not read.
    */
   async #children(
     { child, fk, support }: ChildKey,
@@ -3437,26 +3418,17 @@ export class StatementImpl implements Statement {
     view: SnapshotImpl,
     reader: () => ViewIndex,
   ): Promise<{ readonly rows: readonly number[]; readonly release: () => void }> {
-    if (this.tx.catalog.index(support.id)?.invalid === true) {
-      const table = view.internalTable(child.id);
-      const scanned = await scanIndexHolders(table, fk.columnIds, check.key).catch(
-        this.#checkRefusal,
-      );
-      return {
-        rows: scanned.value,
-        release: () => {
-          scanned.release();
-        },
-      };
-    }
-    const covering = support.columnIds.length > fk.columnIds.length;
-    try {
-      const found = reader().holders(check.key, covering);
-      const rows = found instanceof Promise ? await found.catch(this.#checkRefusal) : found;
-      return { rows, release: () => undefined };
-    } catch (error) {
-      return this.#checkRefusal(error);
-    }
+    const invalid = this.tx.catalog.index(support.id)?.invalid === true;
+    const looked = this.#childHolders(
+      { child, fk, covering: support.columnIds.length > fk.columnIds.length, invalid },
+      check.key,
+      view,
+      invalid ? null : reader(),
+    );
+    const held = looked instanceof Promise ? await looked : looked;
+    return isHeldResult(held)
+      ? { rows: held.value, release: () => held.release() }
+      : { rows: held, release: () => undefined };
   }
 
   /** Whether a row of the parent holds the key that left it: another row took it. */
@@ -3557,27 +3529,9 @@ export class StatementImpl implements Statement {
         const { fk } = key;
         const view = this.current();
         // The view is read now: an earlier action may have rewritten these children.
-        let children: readonly number[] = [];
-        let release: (() => void) | null = null;
-        if (key.invalid) {
-          const scanned = await scanIndexHolders(
-            view.internalTable(key.child.id),
-            fk.columnIds,
-            check.key,
-          ).catch(this.#checkRefusal);
-          children = scanned.value;
-          release = () => {
-            scanned.release();
-          };
-        } else {
-          const reader = readerOf(key);
-          try {
-            const found = reader.holders(check.key, key.covering);
-            children = found instanceof Promise ? await found.catch(this.#checkRefusal) : found;
-          } catch (error) {
-            this.#checkRefusal(error);
-          }
-        }
+        const looked = this.#childHolders(key, check.key, view, key.invalid ? null : readerOf(key));
+        const held = looked instanceof Promise ? await looked : looked;
+        const children = isHeldResult(held) ? held.value : held;
         try {
           if (children.length === 0) continue;
           work += children.length;
@@ -3614,7 +3568,7 @@ export class StatementImpl implements Statement {
           if (rows === undefined) waiting.set(key, (rows = new Set()));
           for (const row of children) rows.add(row);
         } finally {
-          release?.();
+          if (isHeldResult(held)) held.release();
         }
       }
       await writeWaiting(MEMORY_CHUNK_ROWS);
@@ -4264,6 +4218,34 @@ export class TableWriterImpl implements TableWriter {
     prefix?: StepPrefix,
     finished?: () => void,
   ): MaybePromise<void> {
+    const runStep = (
+      plan: RowPlan,
+      stepPrefix: StepPrefix | undefined,
+      stepFinished: (() => void) | undefined,
+    ): MaybePromise<void> => {
+      const step = {};
+      return settle(
+        this.#admitStep(columns, plan, step, stepPrefix),
+        // Through the guard: admission may wait (memory relief stages), and a rollback meanwhile
+        // ended the statement. Rows inserted after it would stay pending in the live memtable, and
+        // the next commit there would restamp them as its own.
+        () =>
+          this.#stored(step, () =>
+            this.statement.guard(() => {
+              const prefixed = stepPrefix?.run();
+              const doInsert = () => {
+                const stored = this.#insertRows(columns, plan, false, undefined, 0, sameKeys);
+                return stepFinished === undefined
+                  ? stored
+                  : this.statement.after(stored, stepFinished);
+              };
+              return prefixed instanceof Promise
+                ? prefixed.then(() => this.statement.guard(doInsert))
+                : doInsert();
+            }),
+          ),
+      );
+    };
     if (count <= MEMORY_CHUNK_ROWS) {
       const plan: RowPlan = { rows, from: 0, count },
         bytes = stepCharges.estimate(this.#step, columns, plan);
@@ -4272,27 +4254,7 @@ export class TableWriterImpl implements TableWriter {
         count <= 1 ||
         !stepCharges.wideKeys(this.#step, columns, plan)
       ) {
-        const step = {};
-        return settle(
-          this.#admitStep(columns, plan, step, prefix),
-          // Through the guard, as the wide path: admission may wait (memory relief stages), and a
-          // rollback meanwhile ended the statement. Rows inserted after it would stay pending in
-          // the live memtable, and the next commit there restamps them as its own (#86 r3
-          // review: rolled-back rows became durable with an unrelated commit).
-          () =>
-            this.#stored(step, () =>
-              this.statement.guard(() => {
-                const prefixed = prefix?.run();
-                const doInsert = () => {
-                  const stored = this.#insertRows(columns, plan, false, undefined, 0, sameKeys);
-                  return finished === undefined ? stored : this.statement.after(stored, finished);
-                };
-                return prefixed instanceof Promise
-                  ? prefixed.then(() => this.statement.guard(doInsert))
-                  : doInsert();
-              }),
-            ),
-        );
+        return runStep(plan, prefix, finished);
       }
     }
     // Keep ordinary batches unchanged. Wide borrowed input is admitted and staged in byte
@@ -4316,26 +4278,10 @@ export class TableWriterImpl implements TableWriter {
             bytes = stepCharges.estimate(this.#step, columns, plan);
           }
           offset += plan.count;
-          const step = {};
           // The first slice's step carries the prefix.
           const first = prefix;
           prefix = undefined;
-          const pending = settle(this.#admitStep(columns, plan, step, first), () =>
-            this.#stored(step, () =>
-              this.statement.guard(() => {
-                const prefixed = first?.run();
-                const doInsert = () => {
-                  const stored = this.#insertRows(columns, plan, false, undefined, 0, sameKeys);
-                  return offset !== count || finished === undefined
-                    ? stored
-                    : this.statement.after(stored, finished);
-                };
-                return prefixed instanceof Promise
-                  ? prefixed.then(() => this.statement.guard(doInsert))
-                  : doInsert();
-              }),
-            ),
-          );
+          const pending = runStep(plan, first, offset === count ? finished : undefined);
           if (pending instanceof Promise) return pending.then(next);
           if (offset < count && taskClock.due(WRITE_SLICE_MS)) return yieldTask().then(next);
         }
@@ -5793,88 +5739,9 @@ export class TableWriterImpl implements TableWriter {
   }
 
   #markBytes(rowIds: readonly number[]): number {
-    const n = rowIds.length;
-    if (n === 0) return 0;
+    if (rowIds.length === 0) return 0;
     const table = need(this.statement.tx.hooks.state().tables.get(this.tableId));
-    const seq = this.statement.seq;
-    // Fast path for 1-row updates/deletes (every ON CONFLICT DO UPDATE row): zero Map/array alloc.
-    if (n === 1) {
-      const rowId = rowIds[0] ?? 0;
-      const locator = rowLocator(table, rowId);
-      const segment = Math.floor(locator / 65_536);
-      const pos = locator % 65_536;
-      const markTable =
-        segment < table.groups.count
-          ? table.groupDeletes.byGroup.get(table.groups.groupId(segment))
-          : need(table.memtables[segment - table.groups.count]).deletions;
-      const q = MarkTable.quote(markTable, 1, seq, pos);
-      return q.net + q.copied;
-    }
-    // Single-segment fast path (nearly all batch updates/deletes): avoid Map/object allocation.
-    const firstRowId = rowIds[0] ?? 0;
-    const firstLocator = rowLocator(table, firstRowId);
-    const firstSegment = Math.floor(firstLocator / 65_536);
-    const firstBase = firstRowId - (firstLocator % 65_536);
-    const firstEnd = segmentEnd(table, firstSegment);
-    let k = 0;
-    let firstMaxPos = 0;
-    while (k < n) {
-      const r = rowIds[k] ?? 0;
-      if (r < firstBase || r >= firstEnd) break;
-      const pos = r - firstBase;
-      if (pos > firstMaxPos) firstMaxPos = pos;
-      k++;
-    }
-    if (k === n) {
-      const markTable =
-        firstSegment < table.groups.count
-          ? table.groupDeletes.byGroup.get(table.groups.groupId(firstSegment))
-          : need(table.memtables[firstSegment - table.groups.count]).deletions;
-      const q = MarkTable.quote(markTable, n, seq, firstMaxPos);
-      return q.net + q.copied;
-    }
-    const counts = new Map<MarkTable | number, { added: number; maxPos: number }>();
-    const firstTarget =
-      firstSegment < table.groups.count
-        ? table.groups.groupId(firstSegment)
-        : need(table.memtables[firstSegment - table.groups.count]).deletions;
-    counts.set(firstTarget, { added: k, maxPos: firstMaxPos });
-    for (; k < n;) {
-      const rowId = rowIds[k] ?? 0;
-      const locator = rowLocator(table, rowId);
-      const segment = Math.floor(locator / 65_536);
-      const target =
-        segment < table.groups.count
-          ? table.groups.groupId(segment)
-          : need(table.memtables[segment - table.groups.count]).deletions;
-      // Rows come in runs of one segment, found by its row ids' bounds.
-      const base = rowId - (locator % 65_536);
-      const end = segmentEnd(table, segment);
-      const from = k;
-      let maxPos = 0;
-      while (k < n && (rowIds[k] ?? 0) >= base && (rowIds[k] ?? 0) < end) {
-        const pos = (rowIds[k] ?? 0) - base;
-        if (pos > maxPos) maxPos = pos;
-        k++;
-      }
-      const entry = counts.get(target);
-      if (entry === undefined) counts.set(target, { added: k - from, maxPos });
-      else {
-        entry.added += k - from;
-        if (maxPos > entry.maxPos) entry.maxPos = maxPos;
-      }
-    }
-    const quotes: Array<{ net: number; copied: number }> = [];
-    for (const [target, { added, maxPos }] of counts)
-      quotes.push(
-        MarkTable.quote(
-          typeof target === "number" ? table.groupDeletes.byGroup.get(target) : target,
-          added,
-          seq,
-          maxPos,
-        ),
-      );
-    return stepCharges.markTablesPeak(quotes);
+    return quoteTableMarks(table, rowIds, 0, rowIds.length, this.statement.seq);
   }
 
   /** For rows whose referenced key changed (an UPDATE), the old key must not be left referenced. */
@@ -6299,6 +6166,10 @@ function nullVector(type: import("../types.js").PhysicalType): Vector {
     1,
   );
   return chunk.view();
+}
+
+function isHeldResult<T>(value: readonly T[] | Held<readonly T[]>): value is Held<readonly T[]> {
+  return !Array.isArray(value);
 }
 
 export { hexId };

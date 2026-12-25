@@ -311,7 +311,6 @@ import {
   deltaGrowth,
   keyBytes,
   keyBytesBound,
-  markTablesPeak,
   memtableTakes,
   putKeys,
   replayEntryBytes,
@@ -396,7 +395,6 @@ import { taskClock, yieldTask } from "../task.js";
 import { residentChanged } from "./resident-epoch.js";
 import { VERIFY_CACHED_BYTES } from "../storage/verify-cached.js";
 import { GroupDirectory } from "./groups.js";
-import { MarkTable } from "./mark-table.js";
 import {
   GroupDeletes,
   groupDeletions,
@@ -417,7 +415,12 @@ import {
   type PublishedRows,
   type RowsWait,
 } from "./transaction.js";
-import { SEGMENT_WRAPPER_BYTES, SnapshotImpl, type TableSnapshotImpl } from "./view.js";
+import {
+  quoteTableMarks,
+  SEGMENT_WRAPPER_BYTES,
+  SnapshotImpl,
+  type TableSnapshotImpl,
+} from "./view.js";
 import { charged, need } from "./bytes.js";
 
 /**
@@ -3295,7 +3298,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         // charge grew with the deletes; round 12 review, P1: a memtable's marks were uncharged,
         // and many group maps past a growth point held more than 32 B a mark).
         const activeLive = usable ? live : undefined;
-        const marks = this.#markQuote(state, deletes.rowIds, from, to, lsn);
+        const marks = quoteTableMarks(state.view, deletes.rowIds, from, to, lsn, true);
         const charge = (bound: boolean): number => {
           let bytes = (activeLive !== undefined ? 0 : emptyMemtableBytes(step)) + marks;
           if (bound) {
@@ -3668,65 +3671,6 @@ export class WritePathImpl implements WritePath, EngineHooks {
       directory,
       rootSequence: this.#root.sequence,
     });
-  }
-
-  /**
-   * At most what marking rows `rowIds[from … to)` deleted charges at its peak: each target table's
-   * net growth (`MarkTable.quote`, every row counted new), plus the largest array a resize copies
-   * from, since the tables resize one at a time. The last target's row range is kept, so a run of
-   * rows in one memtable or group costs no search per row.
-   */
-  #markQuote(
-    state: TableState,
-    rowIds: ArrayLike<number>,
-    from: number,
-    to: number,
-    seq?: number,
-  ): number {
-    const view = state.view;
-    const counts = new Map<MarkTable | number, { added: number; maxPos: number }>();
-    let first = 0,
-      end = 0;
-    let target: MarkTable | number | null = null;
-    for (let k = from; k < to; k++) {
-      const rowId = need(rowIds[k]);
-      if (target === null || rowId < first || rowId >= end) {
-        target = null;
-        for (const memtable of view.memtables)
-          if (rowId >= memtable.firstRowId && rowId < memtable.firstRowId + memtable.rowCount) {
-            target = memtable.deletions;
-            first = memtable.firstRowId;
-            end = first + memtable.rowCount;
-            break;
-          }
-        if (target === null) {
-          const at = view.groups.indexOfRow(rowId);
-          // An unknown row fails when it is marked (`#markDeleted`); nothing to quote.
-          if (at < 0) continue;
-          target = view.groups.groupId(at);
-          first = view.groups.firstRowId(at);
-          end = first + view.groups.rowCount(at);
-        }
-      }
-      const pos = rowId - first;
-      const entry = counts.get(target);
-      if (entry === undefined) counts.set(target, { added: 1, maxPos: pos });
-      else {
-        entry.added++;
-        if (pos > entry.maxPos) entry.maxPos = pos;
-      }
-    }
-    const quotes: Array<{ net: number; copied: number }> = [];
-    for (const [table, { added, maxPos }] of counts)
-      quotes.push(
-        MarkTable.quote(
-          typeof table === "number" ? view.groupDeletes.byGroup.get(table) : table,
-          added,
-          seq,
-          maxPos,
-        ),
-      );
-    return markTablesPeak(quotes);
   }
 
   #markDeleted(state: TableState, rowId: number, seq: number): void {

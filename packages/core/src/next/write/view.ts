@@ -11,6 +11,8 @@ import { compareRunBound, runOutsideKeys, runOutsideRange } from "./run-bounds.j
 import { hashKey } from "./key-hashes.js";
 import { xxHash32 } from "../hash/xxhash32.js";
 import { GroupRead } from "../page/group-read.js";
+import { MarkTable } from "./mark-table.js";
+import { markTablesPeak } from "./step-charge.js";
 import { MemoryReads } from "./memory-read.js";
 import { missingScalar, missingVector } from "./missing-value.js";
 import { planIndexRange, prepareResidentIndexRange } from "./range-plan.js";
@@ -966,6 +968,117 @@ export function rowLocator({ memtables, groups }: TableView, rowId: number): num
   const segment = lo - 1;
   if (segment < 0) throw new RangeError(`Row ${String(rowId)} is not in this view`);
   return packLocator(segment, rowId - groups.firstRowId(segment));
+}
+
+/**
+ * Peak mark-table bytes (`markTablesPeak`) to mark `rowIds[from … to)` on `table` at `seq`.
+ * Fast-paths single-row and single-segment spans without allocating a Map. When `allowMissing` is
+ * true (log replay), unknown row ids are skipped (they fail when marked).
+ */
+export function quoteTableMarks(
+  table: TableView,
+  rowIds: ArrayLike<number>,
+  from: number,
+  to: number,
+  seq?: number,
+  allowMissing = false,
+): number {
+  const n = to - from;
+  if (n <= 0) return 0;
+  const locate = (
+    rowId: number,
+  ): { target: MarkTable | number; base: number; end: number } | null => {
+    if (!allowMissing) {
+      const locator = rowLocator(table, rowId);
+      const segment = Math.floor(locator / 65_536);
+      return {
+        target:
+          segment < table.groups.count
+            ? table.groups.groupId(segment)
+            : need(table.memtables[segment - table.groups.count]).deletions,
+        base: rowId - (locator % 65_536),
+        end: segmentEnd(table, segment),
+      };
+    }
+    for (const memtable of table.memtables)
+      if (rowId >= memtable.firstRowId && rowId < memtable.firstRowId + memtable.rowCount) {
+        return {
+          target: memtable.deletions,
+          base: memtable.firstRowId,
+          end: memtable.firstRowId + memtable.rowCount,
+        };
+      }
+    const at = table.groups.indexOfRow(rowId);
+    if (at < 0) return null;
+    const base = table.groups.firstRowId(at);
+    return {
+      target: table.groups.groupId(at),
+      base,
+      end: base + table.groups.rowCount(at),
+    };
+  };
+  const markOf = (target: MarkTable | number): MarkTable | undefined =>
+    typeof target === "number" ? table.groupDeletes.byGroup.get(target) : target;
+
+  if (n === 1) {
+    const rowId = rowIds[from] ?? 0;
+    const hit = locate(rowId);
+    if (hit === null) return 0;
+    const q = MarkTable.quote(markOf(hit.target), 1, seq, rowId - hit.base);
+    return q.net + q.copied;
+  }
+
+  let k = from;
+  let first: { target: MarkTable | number; base: number; end: number } | null = null;
+  while (k < to && first === null) {
+    first = locate(rowIds[k] ?? 0);
+    if (first === null) k++;
+  }
+  if (first === null) return 0;
+  let firstAdded = 0;
+  let firstMaxPos = 0;
+  while (k < to) {
+    const r = rowIds[k] ?? 0;
+    if (r < first.base || r >= first.end) break;
+    const pos = r - first.base;
+    if (pos > firstMaxPos) firstMaxPos = pos;
+    firstAdded++;
+    k++;
+  }
+  if (k === to) {
+    const q = MarkTable.quote(markOf(first.target), firstAdded, seq, firstMaxPos);
+    return q.net + q.copied;
+  }
+  const counts = new Map<MarkTable | number, { added: number; maxPos: number }>();
+  counts.set(first.target, { added: firstAdded, maxPos: firstMaxPos });
+  while (k < to) {
+    const rowId = rowIds[k] ?? 0;
+    const hit = locate(rowId);
+    if (hit === null) {
+      k++;
+      continue;
+    }
+    let added = 0;
+    let maxPos = 0;
+    while (k < to) {
+      const r = rowIds[k] ?? 0;
+      if (r < hit.base || r >= hit.end) break;
+      const pos = r - hit.base;
+      if (pos > maxPos) maxPos = pos;
+      added++;
+      k++;
+    }
+    const entry = counts.get(hit.target);
+    if (entry === undefined) counts.set(hit.target, { added, maxPos });
+    else {
+      entry.added += added;
+      if (maxPos > entry.maxPos) entry.maxPos = maxPos;
+    }
+  }
+  const quotes: Array<{ net: number; copied: number }> = [];
+  for (const [target, { added, maxPos }] of counts)
+    quotes.push(MarkTable.quote(markOf(target), added, seq, maxPos));
+  return markTablesPeak(quotes);
 }
 
 export class TableSnapshotImpl implements TableSnapshot {
