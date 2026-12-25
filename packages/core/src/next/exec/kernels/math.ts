@@ -37,6 +37,7 @@ import {
   bigAt,
   checkNumericRange,
   coefficientAt,
+  rint,
   scaleAt,
   specialAt,
   type DecimalData,
@@ -54,12 +55,6 @@ import {
 const SAFE_BIG = BigInt(MAX_SAFE);
 const SCRATCH_BYTES = 256 * 1024;
 const RADIANS_PER_DEGREE = 0.017453292519943295;
-
-/** Round half to even (C's rint, PostgreSQL's float8 round). */
-function rint(x: number): number {
-  const r = Math.round(x);
-  return r - x === 0.5 && r % 2 !== 0 ? r - 1 : r;
-}
 
 function invalidArg(message: string, state: "2201E" | "2201F" | "2201G" | "22023"): never {
   throw new ExecutionError(message, "MINNOW_INVALID_ARGUMENT", state);

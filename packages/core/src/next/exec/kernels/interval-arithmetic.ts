@@ -3,12 +3,13 @@
  * interval_div (timestamp.c), with its rounding, its infinities and its range checks.
  */
 import type { PhysicalType } from "../../types.js";
-import { INT64_MAX, INT64_MIN } from "../../types.js";
+import { INT32_MAX, INT32_MIN, INT64_MAX, INT64_MIN } from "../../types.js";
 import type { Batch, FlatVector, Selection, Vector } from "../../vector/vector.js";
 import { int64At } from "../../vector/int64.js";
 import { isInfiniteInterval } from "../../temporal-text.js";
 import { DatetimeOverflowError, DivisionByZeroError } from "../errors.js";
 import { intervalTotalMicros } from "./array.js";
+import { rint } from "./numeric.js";
 import {
   countIn,
   flatOf,
@@ -21,21 +22,14 @@ import {
 
 type IntervalOp = "add" | "sub" | "mul" | "div" | "neg";
 
-const INT32_MAX = 2_147_483_647;
-const INT32_MIN = -2_147_483_648;
 const DAYS_PER_MONTH = 30;
 const SECONDS_PER_DAY = 86_400;
 const MICROS_PER_SECOND = 1_000_000;
 
 const outOfRange = (): DatetimeOverflowError => new DatetimeOverflowError("interval out of range");
 
-/** C's rint: the nearest integer, a half to the even one. */
-function roundHalfEven(value: number): number {
-  return Math.abs(value % 1) === 0.5 ? 2 * Math.round(value / 2) : Math.round(value);
-}
 /** TSROUND: to whole microseconds. */
-const toMicros = (value: number): number =>
-  roundHalfEven(value * MICROS_PER_SECOND) / MICROS_PER_SECOND;
+const toMicros = (value: number): number => rint(value * MICROS_PER_SECOND) / MICROS_PER_SECOND;
 
 function int32(value: number): number {
   if (!(value >= INT32_MIN && value < INT32_MAX + 1)) throw outOfRange();
@@ -152,7 +146,7 @@ class IntervalArithmetic implements Compiled {
       seconds -= more * SECONDS_PER_DAY;
     }
     wholeDays = exactInt32(wholeDays + Math.trunc(monthDays));
-    const time = roundHalfEven(scaled(Number(micros)) + seconds * MICROS_PER_SECOND);
+    const time = rint(scaled(Number(micros)) + seconds * MICROS_PER_SECOND);
     if (!(time >= -(2 ** 63) && time < 2 ** 63)) throw outOfRange();
     this.#finite(row, wholeMonths, wholeDays, BigInt(time));
   }

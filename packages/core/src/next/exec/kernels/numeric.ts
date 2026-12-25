@@ -76,6 +76,12 @@ export function checkNumericRange(coefficient: bigint, scale: number): bigint {
   return coefficient;
 }
 
+/** Rounds a half to the even integer: C's rint, which PostgreSQL's float8 rounding uses. */
+export function rint(x: number): number {
+  const r = Math.round(x);
+  return r - x === 0.5 && r % 2 !== 0 ? r - 1 : r;
+}
+
 const SAFE_BIG = BigInt(MAX_SAFE);
 
 /**
