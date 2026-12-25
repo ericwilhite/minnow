@@ -269,3 +269,79 @@ for (const seed of seedsFor("next-window-topk-loan-cancel", [0xb732, 0xb733]))
         reach.reach("zero resources");
       }
     }, 30000);
+
+it("WindowOperator.push releases transfer credits on synchronous throw across topK, grouped, sort, and sealed paths", async () => {
+  const governor = new Governor(64 << 20);
+  const spill = new MemorySpillService();
+  const types = [INT, INT];
+  const [batch] = batchesOf(types, [[1, 10]]);
+  if (!batch) throw new Error("expected batch");
+
+  for (const mode of ["topK", "grouped", "sort", "sealed"] as const) {
+    const grant = await governor.admit({
+      label: `transfer-${mode}`,
+      minimumBytes: windowMinimumBytes(types),
+      spillable: true,
+    });
+    const cancel = new AbortController();
+    if (mode !== "sealed") cancel.abort(new Error(`pre-aborted-${mode}`));
+    const actor = new WindowOperator(
+      {
+        ...(mode === "topK" ? { topK: 3 } : {}),
+        ...(mode === "sort" ? { sortPath: "sort" as const } : {}),
+        types,
+        partitionBy: [0],
+        orderBy: [{ column: 1, direction: "asc", nulls: "last", collation: null }],
+        functions: [{ fn: "row_number", arg: null, frame: null, type: BIG }],
+      },
+      { grant, spill, queryId: 1, signal: cancel.signal },
+      new CollectSink(),
+    );
+    if (mode === "sealed") await actor.finish();
+    let releases = 0;
+    expect(() =>
+      actor.push(batch, {
+        release: () => {
+          releases++;
+        },
+      }),
+    ).toThrow();
+    expect(releases, `transfer release count for ${mode}`).toBe(1);
+    await actor.closed.catch(() => undefined);
+    grant.close();
+  }
+
+  // Also verify Evaluator.push abort-before-finish cleans up without leaking grant bytes.
+  const evalGrant = await governor.admit({
+    label: "transfer-evaluator",
+    minimumBytes: windowMinimumBytes(types),
+    spillable: true,
+  });
+  let evalTransfersReleased = 0;
+  const evalCancel = new AbortController();
+  const evalOp = new WindowOperator(
+    {
+      sortPath: "sort",
+      types,
+      partitionBy: [0],
+      orderBy: [{ column: 1, direction: "asc", nulls: "last", collation: null }],
+      functions: [{ fn: "row_number", arg: null, frame: null, type: BIG }],
+    },
+    { grant: evalGrant, spill, queryId: 2, signal: evalCancel.signal },
+    new CollectSink(),
+  );
+  const res = evalOp.push(batch, {
+    release: () => {
+      evalTransfersReleased++;
+    },
+  });
+  if (res === "blocked") await evalOp.ready();
+  expect(evalTransfersReleased).toBe(1);
+  evalCancel.abort(new Error("abort-before-finish"));
+  await expect(Promise.resolve().then(() => evalOp.finish())).rejects.toThrow(
+    "abort-before-finish",
+  );
+  await evalOp.closed.catch(() => undefined);
+  evalGrant.close();
+  expect(governor.usedBytes).toBe(0);
+});
