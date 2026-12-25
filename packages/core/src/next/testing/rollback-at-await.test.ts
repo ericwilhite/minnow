@@ -579,13 +579,8 @@ for (const rollback of ["at once", "sliced"] as const)
     it(`a rollback ${rollback} at any await of a write step leaves nothing of it (seed ${String(seed)})`, async () => {
       const reach = createReach("rollback at await", ROLLBACK_AT_AWAIT_REACH);
       await fc.assert(
-        fc.asyncProperty(caseArb, async (drawn) => {
+        fc.asyncProperty(caseArb, async (c) => {
           reach.beginHistory();
-          // Left out: the open defect below, a statement's own sliced rollback of a CREATE INDEX.
-          const c: Case =
-            rollback === "sliced" && drawn.step === "create index"
-              ? { ...drawn, mode: "transaction" }
-              : drawn;
           await rollsBackAtAwait(c, rollback, reach);
         }),
         { seed, numRuns: 64 },
@@ -594,13 +589,11 @@ for (const rollback of ["at once", "sliced"] as const)
     });
 
 /**
- * Open defect: `StatementImpl.rollbackAsync` awaits its undo before it marks the statement ended
- * (the synchronous `rollback()` leaves no such gap), so DDL whose wait ends in
- * those few microtasks goes on and is never undone: the table here, or the index of a CREATE INDEX
- * rolled back at its first await.
- * No public path reaches it today: the owner rolls an open statement back at once.
+ * A statement is ended before its undo begins (`StatementImpl.rollbackAsync`): DDL whose wait ends
+ * in the few microtasks after that went on and was never undone, the table here, or the index of a
+ * CREATE INDEX rolled back at its first await.
  */
-it.fails("DDL that goes on once its statement's sliced rollback began adds nothing", async () => {
+it("DDL that goes on once its statement's sliced rollback began adds nothing", async () => {
   const h = new Harness("strict", "sim", 4, undefined, { merges: { mode: "off" } });
   try {
     const path = await h.open();

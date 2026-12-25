@@ -2698,11 +2698,14 @@ export class StatementImpl implements Statement {
   }
 
   rollback(): void {
-    if (this.#state === "ended") return;
-    this.#commands?.checkRollbackReady();
-    this.tx.hooks.checkNativeStepReady?.(this);
+    if (this.#state === "ended" && !this.#undoing) return;
+    if (!this.#undoing) {
+      this.#commands?.checkRollbackReady();
+      this.tx.hooks.checkNativeStepReady?.(this);
+    }
     this.tx.undoTo(this.#start);
     this.#state = "ended";
+    this.#undoing = false;
     this.#releaseViews();
     this.tx.ended(this);
   }
@@ -2711,14 +2714,25 @@ export class StatementImpl implements Statement {
     return this.#state === "ended";
   }
 
+  /** Ended, with `rollbackAsync` still undoing what it wrote. */
+  #undoing = false;
+
+  #isUndoing(): boolean {
+    return this.#undoing;
+  }
+
   /** Cooperative sliced statement rollback; safe alongside a concurrent sync `rollback()`. */
   async rollbackAsync(): Promise<void> {
     if (this.#isEnded()) return;
     this.#commands?.checkRollbackReady();
     this.tx.hooks.checkNativeStepReady?.(this);
-    await this.tx.undoToAsync(this.#start);
-    if (this.#isEnded()) return;
+    // Ended first: a step of this statement that goes on between two slices of the undo is refused,
+    // rather than writing what the undo has passed.
     this.#state = "ended";
+    this.#undoing = true;
+    await this.tx.undoToAsync(this.#start);
+    if (!this.#isUndoing()) return; // `rollback()` finished it meanwhile.
+    this.#undoing = false;
     this.#releaseViews();
     this.tx.ended(this);
   }
