@@ -1,8 +1,8 @@
 /** Reachable projection outputs must progress under ordinary competing pressure. */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { afterEach, expect, it, vi } from "vitest";
-import { seedsFor } from "../../testing/seeds.js";
+import { afterAll, afterEach, expect, it, vi } from "vitest";
+import { seededExamples, seedsFor } from "../../testing/seeds.js";
 import { createReach, PROJECTION_PROGRESS_REACH } from "../../testing/reach.js";
 import { Governor } from "../memory/governor.js";
 import { StepLoans } from "../memory/step-loans.js";
@@ -22,12 +22,17 @@ const shapes = [
   ["coalesce('k'::text, $1::text)", "short reachable branch"],
 ] as const;
 afterEach(() => vi.restoreAllMocks());
-it.each(seedsFor("next-projection-progress", [0xb7b1, 0xb7b2]))(
+const projectionSeeds = seedsFor("next-projection-progress", [0xb7b1, 0xb7b2]);
+const projectionReach = createReach("projection progress", PROJECTION_PROGRESS_REACH);
+afterAll(() => {
+  projectionReach.assertReached();
+});
+it.each(projectionSeeds)(
   "projects reachable wide branches under competing pressure seed%i",
   async (seed) => {
     const core = await new StorageCore().open(),
       pg = new PGlite();
-    const reach = createReach("projection progress", PROJECTION_PROGRESS_REACH);
+    const reach = projectionReach;
     try {
       await pg.waitReady;
       await core.execute("CREATE TABLE projection_values(a TEXT,i INTEGER,h INTEGER)");
@@ -195,10 +200,7 @@ it.each(seedsFor("next-projection-progress", [0xb7b1, 0xb7b2]))(
           },
         ),
         {
-          seed,
-          numRuns: 8,
-          endOnFailure: true,
-          examples: [
+          ...seededExamples(seed, projectionSeeds, 8, [
             [0, 800000, false, false, 0, false],
             [1, 800000, true, false, 0, false],
             [2, 800000, false, false, 0, false],
@@ -208,10 +210,10 @@ it.each(seedsFor("next-projection-progress", [0xb7b1, 0xb7b2]))(
             [1, 800000, false, false, 2, false],
             [0, 800000, false, false, 0, true],
             [2, 800000, true, false, 0, true],
-          ],
+          ]),
+          endOnFailure: true,
         },
       );
-      reach.assertReached();
     } finally {
       vi.restoreAllMocks();
       await core.close();

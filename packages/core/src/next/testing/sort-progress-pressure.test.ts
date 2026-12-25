@@ -3,7 +3,7 @@ import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { createReach, SORT_PROGRESS_PRESSURE_REACH } from "../../testing/reach.js";
-import { seedsFor } from "../../testing/seeds.js";
+import { seededExamples, seedsFor } from "../../testing/seeds.js";
 import type { Execution, PreparedPlan } from "../exec/executor.js";
 import { SortOperator } from "../exec/sort.js";
 import { Governor } from "../memory/governor.js";
@@ -59,7 +59,8 @@ async function consume(execution: Execution, prepared: PreparedPlan) {
   await execution.delivered;
   return oracleRows({ columns: prepared.columns, batches });
 }
-for (const seed of seedsFor("next-sort-progress-pressure", [0xb731, 0xb742]))
+const sortProgressSeeds = seedsFor("next-sort-progress-pressure", [0xb731, 0xb742]);
+for (const seed of sortProgressSeeds)
   for (const cancel of [false, true])
     it(`wide stored sorts release progress before another loan (${String(seed)}, cancel=${String(cancel)})`, async () => {
       await fc.assert(
@@ -276,14 +277,10 @@ for (const seed of seedsFor("next-sort-progress-pressure", [0xb731, 0xb742]))
             }
           },
         ),
-        {
-          seed,
-          numRuns: 3,
-          examples: [
-            [{ rows: 1, chars: 360000, desc: false, nullTail: false, withTies: false }],
-            [{ rows: 2, chars: 352615, desc: false, nullTail: false, withTies: true }],
-            [{ rows: 3, chars: 360000, desc: false, nullTail: true, withTies: true }],
-          ],
-        },
+        seededExamples(seed, sortProgressSeeds, 3, [
+          [{ rows: 1, chars: 360000, desc: false, nullTail: false, withTies: false }],
+          [{ rows: 2, chars: 352615, desc: false, nullTail: false, withTies: true }],
+          [{ rows: 3, chars: 360000, desc: false, nullTail: true, withTies: true }],
+        ]),
       );
     }, 120000);

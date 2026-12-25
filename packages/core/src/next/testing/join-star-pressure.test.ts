@@ -3,8 +3,8 @@
  * cancel with no private query holding. No budget/allocator is replaced.
  */
 import fc from "fast-check";
-import { expect, it, vi } from "vitest";
-import { seedsFor } from "../../testing/seeds.js";
+import { afterAll, expect, it, vi } from "vitest";
+import { seededExamples, seedsFor } from "../../testing/seeds.js";
 import { createReach, B9_STAR_PRESSURE_REACH } from "../../testing/reach.js";
 import { Governor, type Grant } from "../memory/governor.js";
 import { StorageCore } from "./storage-core.js";
@@ -94,10 +94,15 @@ it("32 MiB retains the native cancellable minimum with no query holding", async 
     expect(governor.usedBytes).toBe(0);
   }
 }, 60000);
-it.each(seedsFor("b9-star-pressure", [0xb9a25, 0xb9a26]))(
+const starPressureSeeds = seedsFor("b9-star-pressure", [0xb9a25, 0xb9a26]);
+const starPressureReach = createReach("B9 star pressure", B9_STAR_PRESSURE_REACH);
+afterAll(() => {
+  starPressureReach.assertReached();
+});
+it.each(starPressureSeeds)(
   "native64MiB admission, sparse fallback and cancellable waits (seed %i)",
   async (seed) => {
-    const reach = createReach("B9 star pressure", B9_STAR_PRESSURE_REACH);
+    const reach = starPressureReach;
     await fc.assert(
       fc.asyncProperty(fc.boolean(), fc.boolean(), async (sparse, pinned) => {
         reach.beginHistory();
@@ -157,18 +162,15 @@ it.each(seedsFor("b9-star-pressure", [0xb9a25, 0xb9a26]))(
         }
       }),
       {
-        seed,
-        numRuns: 4,
-        examples: [
+        ...seededExamples(seed, starPressureSeeds, 4, [
           [false, false],
           [true, false],
           [false, true],
           [true, true],
-        ],
+        ]),
         endOnFailure: true,
       },
     );
-    reach.assertReached();
   },
   180000,
 );

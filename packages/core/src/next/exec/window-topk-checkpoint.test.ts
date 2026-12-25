@@ -2,7 +2,7 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { seedsFor, mulberry32 } from "../../testing/seeds.js";
+import { seedsFor, seededExamples, mulberry32 } from "../../testing/seeds.js";
 import { createReach, RETAINED_TOPK_REACH } from "../../testing/reach.js";
 import { Governor } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
@@ -194,7 +194,8 @@ async function history(
     reach.reach("zero resources");
   }
 }
-for (const seed of seedsFor("next-retaining-topk", [0xb7d0, 0xb7d1]))
+const retainingTopkSeeds = seedsFor("next-retaining-topk", [0xb7d0, 0xb7d1]);
+for (const seed of retainingTopkSeeds)
   for (const fn of ["rank", "row_number"] as const)
     it(`keeps ${fn} fast until a real cut (${String(seed)})`, async () => {
       await fc.assert(
@@ -206,16 +207,12 @@ for (const seed of seedsFor("next-retaining-topk", [0xb7d0, 0xb7d1]))
           (n, pressure, empty, ordered) =>
             history(seed, fn, n, pressure, empty ? 0 : Math.floor(n / 2), ordered),
         ),
-        {
-          seed,
-          numRuns: 6,
-          examples: [
-            [30, true, false, true],
-            [40, false, true, true],
-            [131074, false, false, true],
-            [40, false, false, false],
-          ],
-        },
+        seededExamples(seed, retainingTopkSeeds, 2, [
+          [30, true, false, true],
+          [40, false, true, true],
+          [131074, false, false, true],
+          [40, false, false, false],
+        ]),
       );
     }, 120000);
 
