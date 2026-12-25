@@ -29,8 +29,8 @@ const SUITE = "parked cursor memory";
 const reach = createReach(SUITE, PARKED_CURSOR_MEMORY_REACH);
 const MIB = 1024 * 1024;
 /** What one parked cursor over the whole table may hold, on average: its unread frames (twice, as
- * the result's grants report them), one batch, and a window of 1/128 of the cap. */
-const mostHeld = (cap: number) => 8 * MIB + (3 * cap) / 128;
+ * the result's grants report them), one batch, and a window of 1/128 of the cap, at least 1 MiB. */
+const mostHeld = (cap: number) => 8 * MIB + 3 * Math.max(MIB, cap / 128);
 
 interface Row {
   readonly id: number;

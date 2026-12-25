@@ -6830,10 +6830,14 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     const sizeSources = function* (): SlicedJob<void> {
       const fixedAdmissions = entries.map(({ minimum, loanSlots }) => ({ minimum, loanSlots }));
       // A cursor keeps its window for as long as its caller leaves it open, read or not: a small
-      // part of the cap, and none where that part is too small to save reads.
+      // part of the cap, at least the 1 MiB that saves reads, and none below 64 MiB.
       const share = Math.floor(runtime.sizingBytes / 128);
       const mostWindow =
-        runtime.request.endsByItself === true ? Infinity : share < 1024 * 1024 ? 0 : share;
+        runtime.request.endsByItself === true
+          ? Infinity
+          : share < 512 * 1024
+            ? 0
+            : Math.max(1024 * 1024, share);
       let windows = true,
         singleRows = false,
         // The last recipe before refusing: two copies of each out-of-line value, not the
