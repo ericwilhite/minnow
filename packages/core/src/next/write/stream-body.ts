@@ -274,7 +274,7 @@ async function emitDeletes(
   }
   if (effect.ordered) {
     for (let k = effect.start; k < effect.end; k++) {
-      if ((k & 255) === 0 || taskClock.due()) {
+      if ((k & 255) === 0) {
         check();
         if (taskClock.due()) {
           await yieldTask();
@@ -588,7 +588,7 @@ export async function sortDeleteOrder(
     };
     let length = 0;
     for (let k = start; k < effect.end; k++) {
-      if ((k & 255) === 0 || taskClock.due()) {
+      if ((k & 255) === 0) {
         check();
         if (taskClock.due()) {
           await yieldTask();

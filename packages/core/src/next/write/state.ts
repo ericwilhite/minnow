@@ -74,6 +74,30 @@ export class GroupDeletes {
     }
   }
 
+  /** Marks `positions[from … to − 1]` of `groupId` at `seq`, updating `run.to` per mark. */
+  addRun(
+    groupId: number,
+    positions: Uint16Array,
+    from: number,
+    to: number,
+    seq: number,
+    run: { to: number },
+  ): MarkTable | undefined {
+    if (from >= to) return this.byGroup.get(groupId);
+    let marks = this.byGroup.get(groupId);
+    if (marks === undefined) {
+      marks = new MarkTable(this.#charge, true);
+      this.byGroup.set(groupId, marks);
+    }
+    try {
+      marks.setRun(positions, from, to, seq, run);
+      return marks;
+    } catch (error) {
+      if (marks.size === 0) this.byGroup.delete(groupId);
+      throw error;
+    }
+  }
+
   remove(groupId: number, position: number): void {
     const marks = this.byGroup.get(groupId);
     if (marks?.delete(position) === true && marks.size === 0) this.byGroup.delete(groupId);

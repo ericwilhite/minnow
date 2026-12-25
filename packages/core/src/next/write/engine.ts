@@ -10870,32 +10870,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
           { readonly keys: number; readonly entries: number; readonly arena: number }
         >();
         for (const [indexId, old] of memtable.deltas) {
-          let residualKeys = 0;
-          let residualEntries = 0;
-          let residualArena = 0;
-          for (let slot = 0; slot < old.keyCount; slot++) {
-            if ((slot & 255) === 255 && taskClock.due()) {
-              await yieldTask();
-              this.#check();
-            }
-            let kept = 0;
-            for (let at = old.head(slot); at >= 0; at = old.nextEntry(at)) {
-              const rowId = old.rowId(at);
-              if (!old.isTombstone(at) && rowId >= first && rowId < end) continue;
-              kept++;
-            }
-            if (kept > 0) {
-              residualKeys++;
-              residualEntries += kept;
-              residualArena += old.keyEnd(slot) - old.keyStart(slot);
-            }
-          }
-          const plan = { keys: residualKeys, entries: residualEntries, arena: residualArena };
+          const plan = await old.residualStats(first, end, () => this.#check());
           plans.set(indexId, plan);
           totalResidualBytes += keyDeltaInitialBytes(plan, memtable.deltaObjects);
-          if (residualEntries > 0) {
-            totalResidualBytes += residualEntries * 4 + Math.ceil(residualEntries / 64) * 96;
-            const scratch = residualKeys * 12 + 8192;
+          if (plan.entries > 0) {
+            totalResidualBytes += plan.entries * 4 + Math.ceil(plan.entries / 64) * 96;
+            const scratch = plan.keys * 12 + 8192;
             if (scratch > peakOrderScratch) peakOrderScratch = scratch;
           }
         }
@@ -11285,33 +11265,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
       }
       // Use the precomputed exact residual dimensions (or compute if absent) so the frozen
       // residual delta avoids power-of-2 doubling overhead and builds packed 64/64 order leaves.
-      let residualKeys = 0;
-      let residualEntries = 0;
-      let residualArena = 0;
-      const pre = precomputedPlans?.get(indexId);
-      if (pre !== undefined) {
-        residualKeys = pre.keys;
-        residualEntries = pre.entries;
-        residualArena = pre.arena;
-      } else {
-        for (let slot = 0; slot < old.keyCount; slot++) {
-          if ((slot & 255) === 255 && taskClock.due()) {
-            await yieldTask();
-            this.#check();
-          }
-          let kept = 0;
-          for (let at = old.head(slot); at >= 0; at = old.nextEntry(at)) {
-            const rowId = old.rowId(at);
-            if (!old.isTombstone(at) && rowId >= first && rowId < end) continue;
-            kept++;
-          }
-          if (kept > 0) {
-            residualKeys++;
-            residualEntries += kept;
-            residualArena += old.keyEnd(slot) - old.keyStart(slot);
-          }
-        }
-      }
+      const pre =
+        precomputedPlans?.get(indexId) ?? (await old.residualStats(first, end, () => this.#check()));
+      const { keys: residualKeys, entries: residualEntries, arena: residualArena } = pre;
       // Allocate provisional residual deltas on `#metadataBudget` via `DetachedCharge` so
       // pressure triggers `#metadataRetry` / `growTo` (or clean 53200) instead of failing
       // mid-stage on `#grant` after writing disk extents; install() transfers credit atomically.
@@ -11326,24 +11282,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       owned.deltas.push(next);
       const entries = new Int32Array(old.entryCount).fill(-1);
       if (residualEntries > 0) {
-        const arena = old.keyArena();
-        for (let at = 0; at < old.entryCount; at++) {
-          if ((at & 255) === 255 && taskClock.due()) {
-            await yieldTask();
-            this.#check();
-          }
-          const rowId = old.rowId(at);
-          if (!old.isTombstone(at) && rowId >= first && rowId < end) continue;
-          const slot = old.keyOf(at);
-          entries[at] = next.addUnorderedExact(
-            arena,
-            old.keyStart(slot),
-            old.keyEnd(slot),
-            rowId,
-            old.seq(at),
-            old.isTombstone(at),
-          );
-        }
+        await old.copyResidualInto(next, first, end, entries, () => this.#check());
         await next.buildBulkOrderInSlices(() => this.#check());
       }
       residual.set(indexId, { delta: next, charge });

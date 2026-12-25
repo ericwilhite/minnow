@@ -709,10 +709,10 @@ export class TransactionImpl implements WriteTransaction {
       if (this.state !== "open") return;
       const top = this.undo[this.undo.length - 1];
       if (top === undefined) break;
-      if (top.kind === "delta" && top.count > 64) {
+      if (top.kind === "delta" && top.count > 256) {
         let remaining = top.count;
         while (remaining > 0) {
-          const take = Math.min(64, remaining);
+          const take = Math.min(256, remaining);
           const firstPop = top.entry + remaining - 1;
           const stop = firstPop - take;
           for (let added = firstPop; added > stop; added--) top.delta.pop(added);
@@ -3818,6 +3818,9 @@ export class TableWriterImpl implements TableWriter {
     count: number,
     command = false,
     sameKeys?: ReadonlySet<number>,
+    startIdx = 0,
+    startCursor = from,
+    startIndexFirst = -1,
   ): MaybePromise<void> {
     const tx = this.statement.tx;
     const seq = this.statement.seq;
@@ -3828,110 +3831,143 @@ export class TableWriterImpl implements TableWriter {
       typeof rowIds === "number" &&
       rowIds >= memtable.firstRowId &&
       rowIds + count <= memtable.firstRowId + memtable.rowCount;
-    let idx = 0;
-    let cursor = from;
-    let indexFirst = -1;
-    let curDelta: KeyDelta | null = null;
-    let curNoNulls = false;
-    let curKeyCols: KeyColumn[] | null = null;
-    const step = (): MaybePromise<void> => {
-      while (idx < indexes.length) {
-        const index = need(indexes[idx]);
-        if (curDelta === null) {
-          if (this.statement.catalog.index(index.id)?.invalid === true) {
-            idx++;
-            continue;
-          }
-          const delta = memtable.deltas.get(index.id);
-          if (delta === undefined) {
-            idx++;
-            continue;
-          }
-          curDelta = delta;
-          curNoNulls = index.columnIds.every((id) => {
-            const vector = columns[this.#columnIndex(id)];
-            return vector?.form === "flat" && vector.validity === null;
-          });
-          curKeyCols = this.#keyColumns(index, columns);
-          cursor = from;
-          indexFirst = delta.entryCount;
-        }
-        const delta = curDelta;
-        const noNulls = curNoNulls;
-        const keyCols = need(curKeyCols);
-        const keys = this.#keys;
-        while (cursor < end) {
-          const batchFirst = delta.entryCount;
-          try {
-            const result = encodeKeyBatch(
-              "equality",
-              keyCols,
-              { length: rows === null ? end : total, selection },
-              keys,
-              cursor,
+    const keys = this.#keys;
+    for (let idx = startIdx; idx < indexes.length; idx++) {
+      const index = need(indexes[idx]);
+      if (this.statement.catalog.index(index.id)?.invalid === true) continue;
+      const delta = memtable.deltas.get(index.id);
+      if (delta === undefined) continue;
+      const noNulls = index.columnIds.every((id) => {
+        const vector = columns[this.#columnIndex(id)];
+        return vector?.form === "flat" && vector.validity === null;
+      });
+      const keyCols = this.#keyColumns(index, columns);
+      let cursor = idx === startIdx ? startCursor : from;
+      const indexFirst = idx === startIdx && startIndexFirst >= 0 ? startIndexFirst : delta.entryCount;
+      while (cursor < end) {
+        const batchFirst = delta.entryCount;
+        try {
+          const result = encodeKeyBatch(
+            "equality",
+            keyCols,
+            { length: rows === null ? end : total, selection },
+            keys,
+            cursor,
+          );
+          if (!result.done && result.reason === "denied")
+            throw new MemtableMemoryError(result.requiredBytes);
+          if (result.encoded === 0) throw new Error("A nonempty key batch made no progress");
+          const offset = cursor - from;
+          const part = result.encoded;
+          const appended =
+            typeof rowIds === "number" &&
+            noNulls &&
+            delta.addOrderedBatch(keys.writer.bytes, keys.offsets, part, rowIds + offset, seq);
+          if (!appended)
+            delta.addBatch(
+              keys.writer.bytes,
+              keys.offsets,
+              part,
+              rowIds,
+              offset,
+              seq,
+              false,
+              noNulls
+                ? undefined
+                : (k) => {
+                    const at = from + offset + k;
+                    return this.#hasNullKey(index, columns, rows === null ? at : (rows[at] ?? 0));
+                  },
             );
-            if (!result.done && result.reason === "denied")
-              throw new MemtableMemoryError(result.requiredBytes);
-            if (result.encoded === 0) throw new Error("A nonempty key batch made no progress");
-            const offset = cursor - from;
-            const part = result.encoded;
-            const appended =
-              typeof rowIds === "number" &&
-              noNulls &&
-              delta.addOrderedBatch(keys.writer.bytes, keys.offsets, part, rowIds + offset, seq);
-            if (!appended)
-              delta.addBatch(
-                keys.writer.bytes,
-                keys.offsets,
-                part,
-                rowIds,
-                offset,
-                seq,
-                false,
-                noNulls
-                  ? undefined
-                  : (k) => {
-                      const at = from + offset + k;
-                      return this.#hasNullKey(index, columns, rows === null ? at : (rows[at] ?? 0));
-                    },
-              );
-            cursor += part;
-          } finally {
-            keys.writer.reset();
-            // Record completed entries even if a later allocation throws or we yield mid-index.
-            const addedNow = delta.entryCount - batchFirst;
-            if (addedNow > 0) {
-              if (!uniformOwn) tx.nonUniformDeltaUndos++;
-              tx.pushUndo({
-                kind: "delta",
-                statement: this.statement.ordinal,
-                delta,
-                entry: batchFirst,
-                count: addedNow,
-                uniformOwn,
-              });
-            }
+          cursor += part;
+        } finally {
+          keys.writer.reset();
+          // Record completed entries even if a later allocation throws or we yield mid-index.
+          const addedNow = delta.entryCount - batchFirst;
+          if (addedNow > 0) {
+            if (!uniformOwn) tx.nonUniformDeltaUndos++;
+            tx.pushUndo({
+              kind: "delta",
+              statement: this.statement.ordinal,
+              delta,
+              entry: batchFirst,
+              count: addedNow,
+              uniformOwn,
+            });
           }
-          if (cursor < end && taskClock.due(WRITE_SLICE_MS))
-            return yieldTask().then(() => this.statement.guard(step));
         }
-        const added = delta.entryCount - indexFirst;
-        curDelta = null;
-        curKeyCols = null;
-        idx++;
-        if (added > 0 && !command && index.unique && sameKeys?.has(index.id) !== true) {
-          const check =
-            added === 1
-              ? this.#suspectOne(index, delta, indexFirst)
-              : this.#suspect(index, delta, indexFirst, delta.entryCount);
-          if (check !== undefined) return check.then(() => this.statement.guard(step));
+        if (cursor < end && taskClock.due(WRITE_SLICE_MS)) {
+          const nextIdx = idx;
+          const nextCursor = cursor;
+          return yieldTask().then(() =>
+            this.statement.guard(() =>
+              this.#putValidKeys(
+                indexes,
+                columns,
+                rows,
+                rowIds,
+                memtable,
+                from,
+                count,
+                command,
+                sameKeys,
+                nextIdx,
+                nextCursor,
+                indexFirst,
+              ),
+            ),
+          );
         }
-        if (idx < indexes.length && taskClock.due(WRITE_SLICE_MS))
-          return yieldTask().then(() => this.statement.guard(step));
       }
-      return undefined;
-    };
-    return step();
+      const added = delta.entryCount - indexFirst;
+      if (added > 0 && !command && index.unique && sameKeys?.has(index.id) !== true) {
+        const check =
+          added === 1
+            ? this.#suspectOne(index, delta, indexFirst)
+            : this.#suspect(index, delta, indexFirst, delta.entryCount);
+        if (check !== undefined) {
+          const nextIdx = idx + 1;
+          return check.then(() =>
+            nextIdx < indexes.length
+              ? this.statement.guard(() =>
+                  this.#putValidKeys(
+                    indexes,
+                    columns,
+                    rows,
+                    rowIds,
+                    memtable,
+                    from,
+                    count,
+                    command,
+                    sameKeys,
+                    nextIdx,
+                  ),
+                )
+              : undefined,
+          );
+        }
+      }
+      if (idx + 1 < indexes.length && taskClock.due(WRITE_SLICE_MS)) {
+        const nextIdx = idx + 1;
+        return yieldTask().then(() =>
+          this.statement.guard(() =>
+            this.#putValidKeys(
+              indexes,
+              columns,
+              rows,
+              rowIds,
+              memtable,
+              from,
+              count,
+              command,
+              sameKeys,
+              nextIdx,
+            ),
+          ),
+        );
+      }
+    }
+    return undefined;
   }
 
   /**
@@ -3980,12 +4016,15 @@ export class TableWriterImpl implements TableWriter {
     const lowKey = delta.keyBytes(low);
     const highKey = delta.keyBytes(high);
     // No other layer can hold the batch's keys (perf step 3): a key is a suspect only if its own
-    // chain in this delta holds another entry, so most keys need no lookup at all.
+    // chain in this delta holds another entry, so most keys need no lookup at all. When the batch
+    // also lies in the strictly ascending distinct-key prefix, every entry is the sole entry of its
+    // key and no scan is needed at all.
     const alone = !reader.othersOverlap(lowKey, highKey, delta);
+    if (proven && alone) return undefined;
     reader.skipRunsOutside(lowKey, highKey);
     const run = (first: number): Promise<void> | undefined => {
       for (let entry = first; entry < to; entry++) {
-        if (entry > first && ((entry - first) & 63) === 0 && taskClock.due(WRITE_SLICE_MS))
+        if (entry > first && ((entry - first) & 255) === 0 && taskClock.due(WRITE_SLICE_MS))
           return yieldTask().then(() => this.statement.guard(() => run(entry)));
         const slot = delta.keyOf(entry);
         if (alone && delta.head(slot) === entry && delta.nextEntry(entry) < 0) continue;
@@ -4901,7 +4940,6 @@ export class TableWriterImpl implements TableWriter {
     count = rowIds.length,
   ): MaybePromise<void> {
     const tx = this.statement.tx;
-    const seq = this.statement.seq;
     const ids = from === 0 && count === rowIds.length ? rowIds : rowIds.slice(from, from + count);
     // A version deleted later in the statement (an update's old row) needs no foreign-key check.
     if (this.statement.childChecks.length > 0) {
@@ -4924,150 +4962,162 @@ export class TableWriterImpl implements TableWriter {
       });
       tx.hooks.assignRollback?.();
     }
+    return this.#deleteRowsLoop(table, live, ids, old, from, from + count, [], 0, from, false);
+  }
+
+  #deleteRowsLoop(
+    table: TableSnapshotImpl,
+    live: Memtable,
+    ids: readonly number[],
+    old: readonly Vector[],
+    from: number,
+    end: number,
+    keys: PackedKeys[],
+    startIdx: number,
+    startCursor: number,
+    yielded: boolean,
+  ): MaybePromise<void> {
+    const tx = this.statement.tx;
+    const seq = this.statement.seq;
     const indexes = this.def.indexes;
-    const keys: PackedKeys[] = [];
-    const end = from + count;
-    let idx = 0;
-    let cursor = from;
-    let curPacked: PackedKeys | null = null;
-    let curDelta: KeyDelta | undefined = undefined;
-    let curNoNulls = false;
-    let curKeyCols: KeyColumn[] | null = null;
-    let yielded = false;
-    const finishMarks = () => {
-      let ascending = true;
-      for (let k = 1; k < ids.length && ascending; k++) ascending = (ids[k - 1] ?? 0) < (ids[k] ?? 0);
-      const positions = new Uint16Array(ids.length);
-      const runs: DeletedRun[] = [];
-      tx.pushUndo({
-        kind: "deletes",
-        statement: this.statement.ordinal,
-        tableId: this.tableId,
-        schemaVersion: this.def.schemaVersion,
-        indexIds: indexes.map((index) => index.id),
-        rowIds: ids,
-        positions,
-        runs,
-        keys,
-        keyBytes: loggedKeyBytes(keys, ids.length),
-        ascending,
+    const batchKeys = this.#keys;
+    for (let idx = startIdx; idx < indexes.length; idx++) {
+      const index = need(indexes[idx]);
+      let packed: PackedKeys;
+      let cursor: number;
+      if (idx === startIdx && startCursor > from) {
+        packed = need(keys[idx]);
+        cursor = startCursor;
+      } else {
+        packed = new PackedKeys(ids.length);
+        keys.push(packed);
+        if (this.statement.catalog.index(index.id)?.invalid === true) {
+          packed.skip(ids.length);
+          continue;
+        }
+        cursor = from;
+      }
+      const noNulls = index.columnIds.every((id) => {
+        const vector = old[this.#columnIndex(id)];
+        return vector?.form === "flat" && vector.validity === null;
       });
-      const currentTable = yielded ? this.statement.current().internalTable(this.tableId) : table;
-      const view = currentTable.tableView;
-      for (let k = 0; k < ids.length;) {
-        const locator = currentTable.locator(ids[k] ?? 0);
-        const at = Math.floor(locator / 65_536);
-        const segment = currentTable.segments[at];
-        // The segment's row ids: its first, and the next segment's.
-        const base = (ids[k] ?? 0) - (locator % 65_536);
-        const segEnd = segmentEnd(view, at);
-        let to = k;
-        for (; to < ids.length; to++) {
-          const rowId = ids[to] ?? 0;
-          if (rowId < base || rowId >= segEnd) break;
-          positions[to] = rowId - base;
+      const delta = live.deltas.get(index.id);
+      const keyCols = this.#keyColumns(index, old);
+      while (cursor < end) {
+        const batchFirst = delta?.entryCount ?? 0;
+        try {
+          const result = encodeKeyBatch(
+            "equality",
+            keyCols,
+            { length: end, selection: null },
+            batchKeys,
+            cursor,
+          );
+          if (!result.done && result.reason === "denied")
+            throw new MemtableMemoryError(result.requiredBytes);
+          if (result.encoded === 0) throw new Error("A nonempty key batch made no progress");
+          const offset = cursor - from;
+          const part = result.encoded;
+          const bytes = batchKeys.writer.bytes;
+          const offsets = batchKeys.offsets;
+          const isNull = noNulls
+            ? undefined
+            : (k: number) => this.#hasNullKey(index, old, from + offset + k);
+          packed.append(bytes, offsets, part, isNull);
+          delta?.addBatch(bytes, offsets, part, ids, offset, seq, true, isNull);
+          cursor += part;
+        } finally {
+          batchKeys.writer.reset();
+          if (delta !== undefined && delta.entryCount > batchFirst)
+            tx.pushUndo({
+              kind: "delta",
+              statement: this.statement.ordinal,
+              delta,
+              entry: batchFirst,
+              count: delta.entryCount - batchFirst,
+              uniformOwn: true,
+            });
         }
-        if (segment?.kind === "memory") {
-          const memtable = (segment as unknown as { memtable: Memtable }).memtable;
-          const run = { memtable, from: k, to: k };
-          runs.push(run);
-          for (; k < to; k++) {
-            memtable.deletions.set(positions[k] ?? 0, seq);
-            run.to = k + 1;
-          }
-          tx.noteDeletedMarks(memtable.deletions);
-        } else if (segment?.kind === "group") {
-          const deletes = view.groupDeletes;
-          const groupId = segment.group.groupId;
-          const run = { memtable: null, deletes, groupId, from: k, to: k };
-          runs.push(run);
-          for (; k < to; k++) {
-            deletes.add(groupId, positions[k] ?? 0, seq);
-            run.to = k + 1;
-          }
-          const marks = deletes.byGroup.get(groupId);
-          if (marks !== undefined) tx.noteDeletedMarks(marks);
-        } else throw new RangeError("A deleted row names no segment");
-      }
-    };
-    const step = (): MaybePromise<void> => {
-      while (idx < indexes.length) {
-        const index = need(indexes[idx]);
-        if (curPacked === null) {
-          const packed = new PackedKeys(ids.length);
-          keys.push(packed);
-          if (this.statement.catalog.index(index.id)?.invalid === true) {
-            packed.skip(ids.length);
-            idx++;
-            continue;
-          }
-          curPacked = packed;
-          curNoNulls = index.columnIds.every((id) => {
-            const vector = old[this.#columnIndex(id)];
-            return vector?.form === "flat" && vector.validity === null;
-          });
-          curDelta = live.deltas.get(index.id);
-          curKeyCols = this.#keyColumns(index, old);
-          cursor = from;
-        }
-        const packed = curPacked;
-        const delta = curDelta;
-        const noNulls = curNoNulls;
-        const keyCols = need(curKeyCols);
-        const batchKeys = this.#keys;
-        while (cursor < end) {
-          const batchFirst = delta?.entryCount ?? 0;
-          try {
-            const result = encodeKeyBatch(
-              "equality",
-              keyCols,
-              { length: end, selection: null },
-              batchKeys,
-              cursor,
-            );
-            if (!result.done && result.reason === "denied")
-              throw new MemtableMemoryError(result.requiredBytes);
-            if (result.encoded === 0) throw new Error("A nonempty key batch made no progress");
-            const offset = cursor - from;
-            const part = result.encoded;
-            const bytes = batchKeys.writer.bytes;
-            const offsets = batchKeys.offsets;
-            const isNull = noNulls
-              ? undefined
-              : (k: number) => this.#hasNullKey(index, old, from + offset + k);
-            packed.append(bytes, offsets, part, isNull);
-            delta?.addBatch(bytes, offsets, part, ids, offset, seq, true, isNull);
-            cursor += part;
-          } finally {
-            batchKeys.writer.reset();
-            if (delta !== undefined && delta.entryCount > batchFirst)
-              tx.pushUndo({
-                kind: "delta",
-                statement: this.statement.ordinal,
-                delta,
-                entry: batchFirst,
-                count: delta.entryCount - batchFirst,
-                uniformOwn: true,
-              });
-          }
-          if (cursor < end && taskClock.due(WRITE_SLICE_MS)) {
-            yielded = true;
-            return yieldTask().then(() => this.statement.guard(step));
-          }
-        }
-        curPacked = null;
-        curDelta = undefined;
-        curKeyCols = null;
-        idx++;
-        if (idx < indexes.length && taskClock.due(WRITE_SLICE_MS)) {
-          yielded = true;
-          return yieldTask().then(() => this.statement.guard(step));
+        if (cursor < end && taskClock.due(WRITE_SLICE_MS)) {
+          const nextIdx = idx;
+          const nextCursor = cursor;
+          return yieldTask().then(() =>
+            this.statement.guard(() =>
+              this.#deleteRowsLoop(
+                table,
+                live,
+                ids,
+                old,
+                from,
+                end,
+                keys,
+                nextIdx,
+                nextCursor,
+                true,
+              ),
+            ),
+          );
         }
       }
-      finishMarks();
-      return undefined;
-    };
-    return step();
+      if (idx + 1 < indexes.length && taskClock.due(WRITE_SLICE_MS)) {
+        const nextIdx = idx + 1;
+        return yieldTask().then(() =>
+          this.statement.guard(() =>
+            this.#deleteRowsLoop(table, live, ids, old, from, end, keys, nextIdx, from, true),
+          ),
+        );
+      }
+    }
+    let ascending = true;
+    for (let k = 1; k < ids.length && ascending; k++) ascending = (ids[k - 1] ?? 0) < (ids[k] ?? 0);
+    const positions = new Uint16Array(ids.length);
+    const runs: DeletedRun[] = [];
+    tx.pushUndo({
+      kind: "deletes",
+      statement: this.statement.ordinal,
+      tableId: this.tableId,
+      schemaVersion: this.def.schemaVersion,
+      indexIds: indexes.map((index) => index.id),
+      rowIds: ids,
+      positions,
+      runs,
+      keys,
+      keyBytes: loggedKeyBytes(keys, ids.length),
+      ascending,
+    });
+    const currentTable = yielded ? this.statement.current().internalTable(this.tableId) : table;
+    const view = currentTable.tableView;
+    for (let k = 0; k < ids.length;) {
+      const locator = currentTable.locator(ids[k] ?? 0);
+      const at = Math.floor(locator / 65_536);
+      const segment = currentTable.segments[at];
+      // The segment's row ids: its first, and the next segment's.
+      const base = (ids[k] ?? 0) - (locator % 65_536);
+      const segEnd = segmentEnd(view, at);
+      let to = k;
+      for (; to < ids.length; to++) {
+        const rowId = ids[to] ?? 0;
+        if (rowId < base || rowId >= segEnd) break;
+        positions[to] = rowId - base;
+      }
+      if (segment?.kind === "memory") {
+        const memtable = (segment as unknown as { memtable: Memtable }).memtable;
+        const run = { memtable, from: k, to: k };
+        runs.push(run);
+        memtable.deletions.setRun(positions, k, to, seq, run);
+        k = to;
+        tx.noteDeletedMarks(memtable.deletions);
+      } else if (segment?.kind === "group") {
+        const deletes = view.groupDeletes;
+        const groupId = segment.group.groupId;
+        const run = { memtable: null, deletes, groupId, from: k, to: k };
+        runs.push(run);
+        const marks = deletes.addRun(groupId, positions, k, to, seq, run);
+        k = to;
+        if (marks !== undefined) tx.noteDeletedMarks(marks);
+      } else throw new RangeError("A deleted row names no segment");
+    }
+    return undefined;
   }
 
   conflicts(batch: Batch, arbiters: readonly number[], out: ConflictOutput): MaybePromise<void> {
@@ -5222,7 +5272,7 @@ export class TableWriterImpl implements TableWriter {
           }
         }
         from = 0;
-        if ((k & 31) === 31 && k + 1 < rows.length && taskClock.due(WRITE_SLICE_MS))
+        if ((k & 127) === 127 && k + 1 < rows.length && taskClock.due(WRITE_SLICE_MS))
           return yieldTask().then(() => this.statement.guard(() => decide(k + 1, 0, false)));
       }
       return undefined;

@@ -336,6 +336,143 @@ export class MarkTable {
     return this;
   }
 
+  /**
+   * Batch version of `set` for a run of positions `positions[from … to − 1]` sharing one `seq`.
+   * Updates `run.to` after every placed mark so a mid-run `MemtableMemoryError` leaves `run`
+   * naming the exact prefix placed.
+   */
+  setRun(positions: Uint16Array, from: number, to: number, seq: number, run: { to: number }): void {
+    if (from >= to) return;
+    if (this.outlives) residentChanged();
+    const isPending = seq >= PENDING_BASE;
+    let k = from;
+    /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+    while (k < to) {
+      const bits = this.#bits;
+      if (bits !== null) {
+        if (seq === this.#uniformSeq) {
+          const len = bits.length;
+          let added = 0;
+          let maxPos = this.#maxPos;
+          while (k < to) {
+            const pos = positions[k] as number;
+            const word = pos >>> 5;
+            if (word >= len) break;
+            const mask = 1 << (pos & 31);
+            const cur = bits[word] as number;
+            if ((cur & mask) === 0) {
+              bits[word] = cur | mask;
+              added++;
+              if (pos > maxPos) maxPos = pos;
+            }
+            k++;
+            run.to = k;
+          }
+          if (added > 0) {
+            this.#size += added;
+            this.#maxPos = maxPos;
+            if (isPending) this.#pendingCount += added;
+          }
+          if (k < to) {
+            this.set(positions[k] as number, seq);
+            k++;
+            run.to = k;
+          }
+          continue;
+        }
+        this.set(positions[k] as number, seq);
+        k++;
+        run.to = k;
+        continue;
+      }
+      const data = this.#data;
+      if (data === null) {
+        this.set(positions[k] as number, seq);
+        k++;
+        run.to = k;
+        continue;
+      }
+      const mask = (data.length >>> 1) - 1;
+      const shift = this.#shift;
+      const limit = (data.length * 3) >>> 3;
+      let size = this.#size;
+      let gone = this.#gone;
+      let maxPos = this.#maxPos;
+      let pending = this.#pendingCount;
+      let maxCommitted = this.#maxCommittedSeq;
+      let minCommitted = this.#minCommittedSeq;
+      let needResize = false;
+      while (k < to) {
+        const pos = positions[k] as number;
+        let free = -1;
+        let placed = false;
+        for (let slot = Math.imul(pos, 0x9e3779b1) >>> shift; ; slot = (slot + 1) & mask) {
+          const idx = slot << 1;
+          const key = data[idx] as number;
+          if (key === pos) {
+            const prev = data[idx + 1] as number;
+            if (prev >= PENDING_BASE) pending--;
+            data[idx + 1] = seq;
+            if (isPending) pending++;
+            else {
+              if (seq > maxCommitted) maxCommitted = seq;
+              if (seq < minCommitted) minCommitted = seq;
+            }
+            placed = true;
+            break;
+          }
+          if (key === GONE && free < 0) free = idx;
+          if (key === EMPTY) {
+            if (free >= 0) {
+              data[free] = pos;
+              data[free + 1] = seq;
+              gone--;
+              size++;
+              if (pos > maxPos) maxPos = pos;
+              if (isPending) pending++;
+              else {
+                if (seq > maxCommitted) maxCommitted = seq;
+                if (seq < minCommitted) minCommitted = seq;
+              }
+              placed = true;
+              break;
+            }
+            if (size + gone + 1 <= limit) {
+              data[idx] = pos;
+              data[idx + 1] = seq;
+              size++;
+              if (pos > maxPos) maxPos = pos;
+              if (isPending) pending++;
+              else {
+                if (seq > maxCommitted) maxCommitted = seq;
+                if (seq < minCommitted) minCommitted = seq;
+              }
+              placed = true;
+              break;
+            }
+            needResize = true;
+            break;
+          }
+        }
+        if (!placed) break;
+        k++;
+        run.to = k;
+      }
+      this.#size = size;
+      this.#gone = gone;
+      this.#maxPos = maxPos;
+      this.#pendingCount = pending;
+      this.#maxCommittedSeq = maxCommitted;
+      this.#minCommittedSeq = minCommitted;
+      if (needResize && k < to) {
+        this.set(positions[k] as number, seq);
+        k++;
+        run.to = k;
+      }
+    }
+    /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+  }
+
   /** Unmarks `position`; never allocates. An emptied table frees everything it charged. */
   delete(position: number): boolean {
     const bits = this.#bits;

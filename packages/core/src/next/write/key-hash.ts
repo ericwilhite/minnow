@@ -193,6 +193,31 @@ export function freshDeltaAppendBytes(
 
 /** Six big-endian bytes, zero padded, fit exactly in a JS integer. Ties still compare bytes. */
 function orderPrefix(bytes: Uint8Array, start: number, end: number): number {
+  const len = end - start;
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+  if (len === 5) {
+    return (
+      ((((bytes[start] as number) << 24) |
+        ((bytes[start + 1] as number) << 16) |
+        ((bytes[start + 2] as number) << 8) |
+        (bytes[start + 3] as number)) >>>
+        0) *
+        65536 +
+      ((bytes[start + 4] as number) << 8)
+    );
+  }
+  if (len >= 6) {
+    return (
+      ((((bytes[start] as number) << 24) |
+        ((bytes[start + 1] as number) << 16) |
+        ((bytes[start + 2] as number) << 8) |
+        (bytes[start + 3] as number)) >>>
+        0) *
+        65536 +
+      (((bytes[start + 4] as number) << 8) | (bytes[start + 5] as number))
+    );
+  }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
   let prefix = 0;
   for (let at = start; at < start + 6; at++)
     prefix = prefix * 256 + (at < end ? (bytes[at] ?? 0) : 0);
@@ -543,8 +568,9 @@ export class KeyDelta implements OrderHost {
 
   /**
    * Adds an entry into a pre-sized delta without updating `OrderedEntries` per entry or rehashing
-   * below 0.75 load. Caller must finalize with `buildBulkOrder()` or `buildBulkOrderInSlices()`
-   * before exposing the delta to range scans.
+   * below 0.75 load. Optional precomputed `(hash, bloomHash)` avoids rehashing copied keys.
+   * Caller must finalize with `buildBulkOrder()` or `buildBulkOrderInSlices()` before exposing
+   * the delta to range scans.
    */
   addUnorderedExact(
     key: Uint8Array,
@@ -553,12 +579,33 @@ export class KeyDelta implements OrderHost {
     rowId: number,
     seq: number,
     tombstone: boolean,
+    preHash?: number,
+    preBloomHash?: number,
   ): number {
-    hashKey(key, start, end, this._computed);
-    const hash = this._computed.first | 0,
+    let hash: number;
+    let bloomHash: number;
+    if (preHash !== undefined && preBloomHash !== undefined) {
+      hash = preHash | 0;
+      bloomHash = preBloomHash | 0;
+    } else {
+      hashKey(key, start, end, this._computed);
+      hash = this._computed.first | 0;
       bloomHash = this._computed.second | 0;
-    let keySlot = this.find(key, start, end, hash);
-    if (keySlot < 0) keySlot = this.#insertKey(key, start, end, hash, bloomHash, false, true);
+    }
+    let slot = hash & this._mask;
+    let keySlot = -1;
+    const slots = this._slots;
+    for (;;) {
+      const existing = slots[slot] ?? 0;
+      if (existing === 0) break;
+      const idx = existing - 1;
+      if (this._hashes[idx] === hash && this.#sameKey(idx, key, start, end)) {
+        keySlot = idx;
+        break;
+      }
+      slot = (slot + 1) & this._mask;
+    }
+    if (keySlot < 0) keySlot = this.#insertKey(key, start, end, hash, bloomHash, false, true, slot);
     const entry = this.entryCount;
     if (entry >= this._rowIds.length) this.#growEntries();
     this._rowIds[entry] = rowId;
@@ -570,6 +617,90 @@ export class KeyDelta implements OrderHost {
     this.entryCount = entry + 1;
     this.#recordSeq(entry, seq);
     return entry;
+  }
+
+  /** Counts residual (non-own-put) keys, entries, and arena bytes for `[first, end)` directly over backing arrays. */
+  async residualStats(
+    first: number,
+    end: number,
+    check?: () => void,
+  ): Promise<{ readonly keys: number; readonly entries: number; readonly arena: number }> {
+    const heads = this._head;
+    const nexts = this._next;
+    const rowIds = this._rowIds;
+    const tombstones = this._tombstones;
+    const starts = this._keyStart;
+    const ends = this._keyEnd;
+    const keyCount = this.keyCount;
+    let residualKeys = 0;
+    let residualEntries = 0;
+    let residualArena = 0;
+    /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+    for (let slot = 0; slot < keyCount; slot++) {
+      if ((slot & 2047) === 2047 && taskClock.due()) {
+        await yieldTask();
+        check?.();
+      }
+      let kept = 0;
+      for (let at = heads[slot] as number; at >= 0; at = nexts[at] as number) {
+        const rowId = rowIds[at] as number;
+        if ((tombstones[at] as number) === 0 && rowId >= first && rowId < end) continue;
+        kept++;
+      }
+      if (kept > 0) {
+        residualKeys++;
+        residualEntries += kept;
+        residualArena += (ends[slot] as number) - (starts[slot] as number);
+      }
+    }
+    /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+    return { keys: residualKeys, entries: residualEntries, arena: residualArena };
+  }
+
+  /**
+   * Copies every residual (non-own-put) entry of `this` into pre-sized `next`, recording
+   * `oldEntry → newEntry` in `entries`. Accesses backing arrays directly to avoid per-entry
+   * accessor and hash recomputation overhead, slicing on `taskClock.due()`.
+   */
+  async copyResidualInto(
+    next: KeyDelta,
+    first: number,
+    end: number,
+    entries: Int32Array,
+    check?: () => void,
+  ): Promise<void> {
+    const arena = this._arena;
+    const rowIds = this._rowIds;
+    const tombstones = this._tombstones;
+    const keyOf = this._keyOf;
+    const seqs = this._seqs;
+    const starts = this._keyStart;
+    const ends = this._keyEnd;
+    const hashes = this._hashes;
+    const bloomHashes = this._bloomHashes;
+    const count = this.entryCount;
+    /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+    for (let at = 0; at < count; at++) {
+      if ((at & 1023) === 1023 && taskClock.due()) {
+        await yieldTask();
+        check?.();
+      }
+      const tomb = (tombstones[at] as number) === 1;
+      const rowId = rowIds[at] as number;
+      if (!tomb && rowId >= first && rowId < end) continue;
+      const slot = keyOf[at] as number;
+      entries[at] = next.addUnorderedExact(
+        arena,
+        starts[slot] as number,
+        ends[slot] as number,
+        rowId,
+        seqs[at] as number,
+        tomb,
+        hashes[slot] as number,
+        bloomHashes[slot] as number,
+      );
+    }
+    /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
   }
 
   /** Adds an entry for key slot `keySlot`, which `find` returned for its key (replay reuses what
@@ -860,9 +991,21 @@ export class KeyDelta implements OrderHost {
         hashKey(bytes, start, end, computed);
         const hash = computed.first | 0;
         const bloomHash = computed.second | 0;
-        let keySlot = this.find(bytes, start, end, hash);
+        let slot = hash & this._mask;
+        let keySlot = -1;
+        const slots = this._slots;
+        for (;;) {
+          const existing = slots[slot] ?? 0;
+          if (existing === 0) break;
+          const idx = existing - 1;
+          if (this._hashes[idx] === hash && this.#sameKey(idx, bytes, start, end)) {
+            keySlot = idx;
+            break;
+          }
+          slot = (slot + 1) & this._mask;
+        }
         const newKey = keySlot < 0;
-        if (newKey) keySlot = this.#insertKey(bytes, start, end, hash, bloomHash);
+        if (newKey) keySlot = this.#insertKey(bytes, start, end, hash, bloomHash, false, false, slot);
         const entry = this.entryCount;
         if (entry >= this._rowIds.length) this.#growEntries();
         this._rowIds[entry] =
@@ -1351,13 +1494,17 @@ export class KeyDelta implements OrderHost {
     bloomHash: number,
     ordered = false,
     compactLoad = false,
+    emptySlot = -1,
   ): number {
     const index = this.keyCount;
     if (index >= this._hashes.length) this.#growKeys();
+    let rehashed = false;
     if (
       compactLoad ? (index + 1) * 4 > this._slots.length * 3 : (index + 1) * 2 > this._slots.length
-    )
+    ) {
       this.#rehash(this._slots.length * 2);
+      rehashed = true;
+    }
     const length = end - start;
     if (this._arenaUsed + length > this._arena.length) {
       let size = this._arena.length * 2;
@@ -1398,16 +1545,39 @@ export class KeyDelta implements OrderHost {
         this._ascendingKeys = false;
       this._lastPrefix = prefix;
     }
-    copyRange(this._arena, this._arenaUsed, key, start, end);
+    const arena = this._arena;
+    const used = this._arenaUsed;
+    /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+    if (length === 5) {
+      arena[used] = key[start] as number;
+      arena[used + 1] = key[start + 1] as number;
+      arena[used + 2] = key[start + 2] as number;
+      arena[used + 3] = key[start + 3] as number;
+      arena[used + 4] = key[start + 4] as number;
+    } else if (length === 9) {
+      arena[used] = key[start] as number;
+      arena[used + 1] = key[start + 1] as number;
+      arena[used + 2] = key[start + 2] as number;
+      arena[used + 3] = key[start + 3] as number;
+      arena[used + 4] = key[start + 4] as number;
+      arena[used + 5] = key[start + 5] as number;
+      arena[used + 6] = key[start + 6] as number;
+      arena[used + 7] = key[start + 7] as number;
+      arena[used + 8] = key[start + 8] as number;
+    } else {
+      copyRange(arena, used, key, start, end);
+    }
+    /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
     this._hashes[index] = hash;
     this._bloomHashes[index] = bloomHash;
-    this._keyStart[index] = this._arenaUsed;
-    this._keyEnd[index] = this._arenaUsed + length;
+    this._keyStart[index] = used;
+    this._keyEnd[index] = used + length;
     this._head[index] = -1;
-    this._arenaUsed += length;
+    this._arenaUsed = used + length;
     if (length > this._maxKeyBytes) this._maxKeyBytes = length;
     this.keyCount = index + 1;
-    this.#place(index, hash);
+    if (!rehashed && emptySlot >= 0) this._slots[emptySlot] = index + 1;
+    else this.#place(index, hash);
     return index;
   }
 
