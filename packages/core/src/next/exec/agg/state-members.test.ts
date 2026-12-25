@@ -95,9 +95,6 @@ it.each(seedsFor("aggregate-membership-eviction", [0xb4b9, 0xb4ba]))(
             sinkB = new CollectSink(),
             writer = new PageWriter(grant);
           const options = {
-            typedLayout: false,
-            packedAverages: false,
-            packedIntegers: false,
             groupedDistinctBitmap: scenario !== "legacy pairs",
           };
           const a = new AggregateOperator(

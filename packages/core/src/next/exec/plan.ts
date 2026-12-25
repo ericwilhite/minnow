@@ -1360,11 +1360,6 @@ export interface CompileOptions {
   readonly groupedDistinctBitmap?: boolean;
   readonly scalarByteDistinct?: boolean;
   readonly groupedUpdateFusion?: boolean;
-  /** False retains independent AVG states as a benchmark control. */
-  readonly packedAverages?: boolean;
-  /** False retains independent integer states as a benchmark control. */
-  readonly packedIntegers?: boolean;
-  readonly typedLayout?: boolean;
   /** False retains per-row dictionary MIN/MAX updates as a benchmark control. */
   readonly batchDictionaryMinMax?: boolean;
   /** False retains the general hash recipe as a benchmark control. */
@@ -4020,9 +4015,6 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           groupedDistinctBitmap: options.groupedDistinctBitmap !== false,
           scalarByteDistinct: options.scalarByteDistinct !== false,
           groupedUpdateFusion: options.groupedUpdateFusion !== false,
-          packedAverages: options.packedAverages !== false,
-          packedIntegers: options.packedIntegers !== false,
-          typedLayout: options.typedLayout !== false,
           batchDictionaryMinMax: options.batchDictionaryMinMax !== false,
         };
         const domain =

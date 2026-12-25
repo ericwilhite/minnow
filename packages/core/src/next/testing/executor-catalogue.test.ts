@@ -11,9 +11,7 @@ import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
 import { assertCatalogueOrder, catalogueOrderColumns } from "./catalogue-order.js";
 import { createExecutor } from "../exec/create.js";
-import { AggregateOperator } from "../exec/agg/aggregate.js";
 import * as aggregateStates from "../exec/agg/states.js";
-import type { Batch } from "../vector/vector.js";
 import { createReach } from "../../testing/reach.js";
 import {
   CATALOGUE_REFUSALS,
@@ -72,58 +70,25 @@ const canonical = (rows: ReadonlyArray<Record<string, unknown>>) =>
 for (const [dataset, packed] of [
   ["wide", false],
   ["wide", true],
-  ["wide", undefined],
   ["retail", false],
   ["star", false],
 ] as const)
-  it(`executes the ${dataset} catalogue through actual storage and records unsupported planning${packed === undefined ? " (default numeric record)" : packed ? " (packed wide state)" : ""}`, async () => {
+  it(`executes the ${dataset} catalogue through actual storage and records unsupported planning${packed ? " (dictionary MIN/MAX)" : ""}`, async () => {
     const core = await new StorageCore(32).open();
-    const enabled = packed !== false;
-    const executor = createExecutor(
-      packed === undefined
-        ? {}
-        : {
-            typedLayout: false,
-            packedAverages: packed,
-            packedIntegers: packed,
-            batchDictionaryMinMax: packed,
-          },
-    );
+    const enabled = packed;
+    const executor = createExecutor({ batchDictionaryMinMax: packed });
     core.executor.prepare = executor.prepare.bind(executor);
     const reach = enabled
       ? createReach("packed SQL catalogue", [
           "write path",
           "lowered",
-          ...(packed === undefined
-            ? ["typed numeric record"]
-            : ["packed float AVG", "packed integers"]),
           "dictionary MIN/MAX configured",
           "all PG columns",
           "current engine",
-          ...(packed === undefined ? ["default"] : []),
         ])
       : null;
     reach?.beginHistory();
-    if (packed === undefined) reach?.reach("default");
-    let activeQuery = "";
     const accumulatorSpy = enabled ? vi.spyOn(aggregateStates, "accumulatorFor") : null;
-    const packedRows = new Map<string, { average: number; integer: number; layout: number }>();
-    // Explicit receiver below; do not bind this method to the prototype.
-    const originalPush = AggregateOperator.prototype.push; // eslint-disable-line @typescript-eslint/unbound-method
-    const spy = enabled
-      ? vi.spyOn(AggregateOperator.prototype, "push").mockImplementation(function (
-          this: AggregateOperator,
-          batch: Batch,
-        ) {
-          const result = originalPush.call(this, batch);
-          packedRows.set(activeQuery, {
-            average: this.packedAverageRows,
-            integer: this.packedIntegerRows,
-            layout: this.typedLayoutRows,
-          });
-          return result;
-        })
-      : null;
     // PGlite's default timestamp-without-zone parser constructs a host-local Date. The new
     // core's fixed session timezone is UTC; adapt the wire representation without shifting SQL
     // wall-clock fields, and keep DATE as PostgreSQL's text instead of a host-local midnight.
@@ -239,7 +204,6 @@ for (const [dataset, packed] of [
           expect(authority.rows, query.id).toEqual([{ width: "30" }]);
           expect((await current.query(query.sql)).rows, query.id).toEqual(authority.rows);
         }
-        activeQuery = query.id;
         accumulatorSpy?.mockClear();
         const expectedRefusal = CATALOGUE_REFUSALS[query.id];
         let result: Awaited<ReturnType<StorageCore["execute"]>>;
@@ -337,24 +301,6 @@ for (const [dataset, packed] of [
         ).toEqual(canonical(legacyExpected));
         if (enabled && query.id === "agg_3dims_20aggs") {
           reach?.reach("lowered");
-          const rows = packedRows.get(query.id);
-          if (packed === undefined) {
-            expect(
-              rows?.layout ?? 0,
-              "eligible SQL must execute the default numeric record",
-            ).toBeGreaterThan(0);
-            expect(rows?.average ?? 0).toBe(0);
-            expect(rows?.integer ?? 0).toBe(0);
-            reach?.reach("typed numeric record");
-          } else {
-            expect(rows?.average ?? 0, "eligible SQL must execute packed AVG").toBeGreaterThan(0);
-            expect(
-              rows?.integer ?? 0,
-              "eligible SQL must execute packed integer state",
-            ).toBeGreaterThan(0);
-            reach?.reach("packed float AVG");
-            reach?.reach("packed integers");
-          }
           expect(
             accumulatorSpy?.mock.calls.some(
               ([fn, , input, , options]) =>
@@ -400,7 +346,6 @@ for (const [dataset, packed] of [
         }),
       );
     } finally {
-      spy?.mockRestore();
       accumulatorSpy?.mockRestore();
       await current.close();
       await pg.close();

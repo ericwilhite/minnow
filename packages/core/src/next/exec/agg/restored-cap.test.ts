@@ -100,7 +100,6 @@ it.each(seedsFor("aggregate-restored-set-over-cap", [0xb4dd, 0xb4de]))(
           { arena, input, params: { slots: [] } },
           oldGrant,
           control,
-          { typedLayout: false },
         );
         const staging = new ColumnStore(input, pool, { chunkRows: 16, targetBytes: 65536 });
         let retired = false;

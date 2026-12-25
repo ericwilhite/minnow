@@ -95,9 +95,6 @@ const FREEZE_BYTES = 32 << 10;
 /** How a pass hashes: ordinary accumulators, which say what their next batch needs. */
 const HASH_OPTIONS = {
   targetBytes: OUTPUT_TARGET_BYTES,
-  typedLayout: false,
-  packedAverages: false,
-  packedIntegers: false,
 } as const satisfies AggregateOptions;
 
 /**

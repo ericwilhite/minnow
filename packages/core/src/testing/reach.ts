@@ -5029,7 +5029,6 @@ export const AGGREGATE_PROGRESS_REACH = [
   "cancelled credit wait",
   "competing holder releases",
   "no shared growth headroom",
-  "numeric promotion",
   "private resize",
   "codebook translation growth",
   "tuple growth",

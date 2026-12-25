@@ -60,9 +60,6 @@ import {
 } from "./group-top-n.js";
 import { GroupTable } from "./groups.js";
 import type { StateRow, StateReader } from "./state-row.js";
-import { PackedAverages } from "./packed-averages.js";
-import { TypedLayout, typedLayoutCalls } from "./typed-layout.js";
-import { PackedIntegers, packedIntegerCalls } from "./packed-integers.js";
 import type { PageColumnMap, ScanPageColumn } from "../page-consumer.js";
 import {
   accumulatorFor,
@@ -162,13 +159,8 @@ export interface AggregateOptions {
   readonly scalarByteDistinct?: boolean;
   /** False retains separate grouped update loops (benchmark control). */
   readonly groupedUpdateFusion?: boolean;
-  /** Enable five adjacent direct-column AVG(float8)s in packed state. */
-  readonly packedAverages?: boolean;
   /** Reduce dictionary MIN/MAX to one candidate per group/batch. */
   readonly batchDictionaryMinMax?: boolean;
-  readonly packedIntegers?: boolean;
-  /** False retains the former separate numeric banks (benchmark control). */
-  readonly typedLayout?: boolean;
   /** Aggregate indices whose float64 AVG input is certified safe (N <= 2^26, |v| <= 1e120). */
   readonly safeFloatAvgs?: ReadonlySet<number>;
 }
@@ -219,11 +211,6 @@ function isContiguousRows(rows: Uint16Array, count: number, r0: number, rEnd: nu
 }
 
 export class AggregateOperator implements Operator {
-  #layout: TypedLayout | null = null;
-  readonly #layoutMembers = new Set<number>();
-  #packedIntegers: PackedIntegers | null = null;
-  readonly #packedIntegerMembers = new Set<number>();
-  readonly #packed = new Map<number, { bank: PackedAverages; columns: readonly number[] }>();
   readonly #keys: readonly number[];
   readonly #groups: GroupTable | null = null;
   readonly #aggregates: CompiledAggregate[] = [];
@@ -309,57 +296,6 @@ export class AggregateOperator implements Operator {
         ),
       );
       const shared = new Map<string, CompiledAggregate>();
-      const packedMembers = new Map<number, Accumulator>();
-      if (options.typedLayout !== false && rel.groupBy.length > 0) {
-        const calls = typedLayoutCalls(rel.aggregates, context.input);
-        if (calls !== null) {
-          this.#layout = new TypedLayout(calls, context.input, charge);
-          for (const member of this.#layout.members) {
-            packedMembers.set(member.index, member.accumulator);
-            this.#layoutMembers.add(member.index);
-          }
-        }
-      }
-      if (this.#layout === null && options.packedIntegers === true && rel.groupBy.length > 0) {
-        const calls = packedIntegerCalls(rel.aggregates, context.input);
-        if (calls !== null) {
-          this.#packedIntegers = new PackedIntegers(calls, context.input, charge);
-          for (const member of this.#packedIntegers.members) {
-            packedMembers.set(member.index, member.accumulator);
-            this.#packedIntegerMembers.add(member.index);
-          }
-        }
-      }
-      if (this.#layout === null && options.packedAverages === true && rel.groupBy.length > 0) {
-        for (let k = 0; k + 4 < rel.aggregates.length; k++) {
-          const calls = rel.aggregates.slice(k, k + 5);
-          if (
-            !calls.every(
-              (call) =>
-                call.fn === "avg" &&
-                call.type.kind === "float64" &&
-                !call.distinct &&
-                call.orderBy.length === 0 &&
-                call.filter === null &&
-                call.args.length === 1 &&
-                call.args[0]?.op === "column" &&
-                context.input[call.args[0].index]?.kind === "float64",
-            )
-          )
-            continue;
-          const first = calls[0];
-          if (first === undefined) throw new Error("Packed AVG group is empty");
-          const bank = new PackedAverages(first.type, charge);
-          const columns = calls.map((call) => {
-            const arg = call.args[0];
-            if (arg?.op !== "column") throw new Error("Packed AVG requires columns");
-            return arg.index;
-          });
-          this.#packed.set(k, { bank, columns });
-          bank.members.forEach((member, offset) => packedMembers.set(k + offset, member));
-          k += 4;
-        }
-      }
       rel.aggregates.forEach((call, k) => {
         const key = keys[k] ?? null;
         const sharing = key !== null && both.has(key);
@@ -381,7 +317,6 @@ export class AggregateOperator implements Operator {
           sharing,
           rel.groupBy.length > 0 && options.groupedDistinctBitmap !== false,
           rel.groupBy.length === 0 && options.scalarByteDistinct !== false,
-          packedMembers.get(k),
           options.batchDictionaryMinMax === true,
           options.safeFloatAvgs?.has(k) === true,
         );
@@ -450,7 +385,6 @@ export class AggregateOperator implements Operator {
     sharedState: boolean,
     groupedBitmap: boolean,
     scalarBytes: boolean,
-    packed?: Accumulator,
     batchDictionaryMinMax = false,
     safeAverage = false,
   ): CompiledAggregate {
@@ -458,15 +392,13 @@ export class AggregateOperator implements Operator {
     const argument =
       call.fn === "count_star" || arg === undefined ? null : compileExpr(arg, context);
     // A shared state is built as AVG's (it also counts) and read as either.
-    const accumulator =
-      packed ??
-      accumulatorFor(
-        sharedState ? "avg" : call.fn,
-        call.type,
-        argument?.type ?? null,
-        this.#charge,
-        { batchDictionaryMinMax, safeAverage },
-      );
+    const accumulator = accumulatorFor(
+      sharedState ? "avg" : call.fn,
+      call.type,
+      argument?.type ?? null,
+      this.#charge,
+      { batchDictionaryMinMax, safeAverage },
+    );
     let distinct: DistinctSet | ScalarByteDistinct | PrimitiveDistinct | null = null;
     let filter: Predicate | null;
     let selection: Selection;
@@ -818,36 +750,10 @@ export class AggregateOperator implements Operator {
       groups.groupCount > SORT_MIN_GROUPS
         ? this.#sortByGroup(gids, batch.selection, length, groups.groupCount)
         : null;
-    const integerRows = sorted ?? batch.selection;
-    const layoutFused =
-      this.#layout?.tryUpdate(batch, gids, rowsIn(integerRows), countIn(integerRows, length)) ??
-      false;
-    const integerFused =
-      this.#packedIntegers?.tryUpdate(
-        batch,
-        gids,
-        rowsIn(integerRows),
-        countIn(integerRows, length),
-      ) ?? false;
     for (let index = 0; index < this.#aggregates.length; index++) {
       const aggregate = this.#aggregates[index];
       if (aggregate === undefined || !aggregate.updates || (scalar && aggregate.fusable)) continue;
-      if (layoutFused && this.#layoutMembers.has(index)) continue;
-      if (integerFused && this.#packedIntegerMembers.has(index)) continue;
       const next = this.#aggregates[index + 1];
-      const packed = this.#packed.get(index);
-      if (packed !== undefined) {
-        const selection = sorted ?? batch.selection;
-        packed.bank.updateBatch(
-          batch,
-          packed.columns,
-          gids,
-          rowsIn(selection),
-          countIn(selection, length),
-        );
-        index += 4;
-        continue;
-      }
       const third = this.#aggregates[index + 2];
       if (
         !scalar &&
@@ -1052,21 +958,6 @@ export class AggregateOperator implements Operator {
       this.#groups === null,
       a.selection,
     );
-  }
-
-  /** Internal diagnostic proving that a component/differential actually took the packed kernel. */
-  get packedAverageRows(): number {
-    let rows = 0;
-    for (const { bank } of this.#packed.values()) rows += bank.fusedRows;
-    return rows;
-  }
-
-  get typedLayoutRows(): number {
-    return this.#layout?.fusedRows ?? 0;
-  }
-
-  get packedIntegerRows(): number {
-    return this.#packedIntegers?.fusedRows ?? 0;
   }
 
   /**

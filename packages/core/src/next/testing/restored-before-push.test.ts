@@ -82,7 +82,6 @@ it("cancels between restored output batches; retires phase and governor", async 
     { arena, input, params: { slots: [] } },
     oldGrant,
     control,
-    { typedLayout: false },
   );
   const staging = new ColumnStore(input, pool, {
     chunkRows: 16,
