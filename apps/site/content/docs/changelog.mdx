@@ -170,14 +170,13 @@ for the semver and stored-format compatibility policy.
 
 ### Changed
 
-- **Linear-growth plans for chained `LATERAL` queries (`@minnowdb/core`).**
-  Chained `LATERAL` subqueries in plain `SELECT` blocks that read an earlier `LATERAL` source now
-  compute their shared non-volatile, non-recursive prefix once (spilling to temporary storage when
-  large), pushing safe `WHERE` filters into that prefix and dropping unused derived columns, while
-  single `LATERAL` queries keep their direct unshared plan. Plan size and concurrent fixed memory
-  now grow linearly instead of doubling or tripling per step: chains of 10 (`ORDER BY ... LIMIT`,
-  equality, and range aggregates) run inside a 64 MiB memory cap where chains of 4–5 previously hit
-  `53200`.
+- **Long chains of `LATERAL` subqueries (`@minnowdb/core`).** When a `LATERAL` subquery reads an
+  earlier one, the rows of the sources before it are now computed once and shared. Many rows go to
+  temporary storage. So a chain needs about the same amount of memory more for each further subquery,
+  also for the conditions that are new in this release, such as `q.at <= t.at`. In our tests with
+  small tables, 24 subqueries that each take the newest earlier row ran under a memory cap of 64 MiB.
+  With `=` in place of `<=`, `ORDER BY`, and `LIMIT`, 6 ran under 64 MiB and 24 under 256 MiB. A
+  chain that needs more fails with `53200`.
 - **Cooperative yielding on wide JSON and linear-time array `@>` (`@minnowdb/core`).**
   Wide `text::json`, `json ->>`, and JSONB `@>` expressions (including large arrays and nested
   arrays of objects, whether dynamic or constant on the right-hand side) now yield cooperatively to
@@ -190,10 +189,15 @@ for the semver and stored-format compatibility policy.
   fallback so matching index pages are not abandoned prematurely.
 - **Adaptive bounded ranking for `ROW_NUMBER()`, `RANK()`, and `DENSE_RANK()` (`@minnowdb/core`).**
   Top-N per group queries with `<= k` or `= k` (including bound parameters) now keep only the top
-  `k` rows per partition whenever `groups * k` is small compared to the input (or memory is tight),
-  switch to per-partition in-memory sorting only when most rows would be kept anyway and the input
-  fits comfortably in the memory budget, return to bounded per-partition tracking if later rows show
-  most rows can be discarded, trim spilled runs to the top `k`, and emit contiguous runs in batches.
+  `k` rows per partition whenever memory is tight or bounded tracking is cheaper. When the full
+  input and sort buffers fit comfortably in memory, execution switches to per-partition in-memory
+  sorting if a large share of rows (including ties) would be kept anyway, if reverse-ordered input
+  (`k > 16`) keeps replacing rows, if large-`k` inline insertions grow costly, or if wide `NUMERIC`
+  keys retain many rows. If later rows show most rows can be discarded or memory tightens before
+  sorting, it returns to bounded per-partition tracking; when the working set will not fit in
+  memory, it hands off early to external top-K sorting. `DENSE_RANK() <= k` stays linear even with
+  many tied values, spilled runs are trimmed to the top `k`, and contiguous runs are emitted in
+  batches.
 - **Faster `NUMERIC(p, s)::text` casts (`@minnowdb/core`).**
   Declared `NUMERIC(p, s)` casts with `0 <= s <= p <= 38` now run in the direct batch text-cast
   path instead of routing row by row through the general formatter, including values past `2^53`

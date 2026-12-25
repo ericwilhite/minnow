@@ -90,6 +90,9 @@ type NativeKind =
   | "bound view"
   /** A CTE computed once (plan/model.ts `SharedCte`). */
   | "shared cte"
+  /** A FROM entry that shared its alias with an outer one (engine/alias-scopes.ts). */
+  | "written entry"
+  | "bound entry"
   | "view binding"
   | "row presence"
   | "view source"

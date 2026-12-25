@@ -193,6 +193,45 @@ describe("the query of a CTE with a volatile function", () => {
     expect(place(apply(scan(901), root))).toEqual({ root: apply(root, root), initPlans: [] });
   });
 
+  it("counts CTE readers inside sharedPlans (page-first attempts) so shared CTEs are never duplicated (B-1)", () => {
+    const { root } = planOf("SELECT id FROM o"),
+      { output } = root;
+    const scan = (id: number): Rel => ({ op: "cteScan", id, slot: -1, output });
+    const sharedOnce = placeCtes(scan(901), [], new Map([[-1, root]]), () => 7, [
+      { slot: 1, plan: scan(902), leastBytes: 0 },
+    ]);
+    expect(sharedOnce.ctePlans).toEqual([{ slot: 7, plan: root }]);
+    expect(sharedOnce.root).toMatchObject({ op: "cteScan", slot: 7 });
+    expect(sharedOnce.sharedPlans).toHaveLength(1);
+    expect(sharedOnce.sharedPlans?.[0]).toMatchObject({
+      slot: 1,
+      plan: { op: "cteScan", slot: 7 },
+    });
+
+    const sharedTwiceOnly = placeCtes(root, [], new Map([[-1, root]]), () => 9, [
+      {
+        slot: 2,
+        plan: {
+          op: "setOp",
+          id: 903,
+          kind: "union",
+          all: true,
+          inputs: [scan(904), scan(905)],
+          output,
+        },
+        leastBytes: 0,
+      },
+    ]);
+    expect(sharedTwiceOnly.ctePlans).toEqual([{ slot: 9, plan: root }]);
+    expect(sharedTwiceOnly.sharedPlans?.[0]?.plan).toMatchObject({
+      op: "setOp",
+      inputs: [
+        { op: "cteScan", slot: 9 },
+        { op: "cteScan", slot: 9 },
+      ],
+    });
+  });
+
   it("makes the statement volatile, also in a CTE", () => {
     for (const sql of [`${R} SELECT max(x) FROM r`, `${R} SELECT count(*) FROM r a,r b`])
       expect(planOf(sql).volatile, sql).toBe(true);

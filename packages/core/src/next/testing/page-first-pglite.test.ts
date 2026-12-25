@@ -1255,14 +1255,43 @@ describe("the work of a page", () => {
         "SELECT u.id, (SELECT count(*) FROM pfb_o o WHERE o.uk = u.id AND o.st = 'm' AND o.at IS NOT NULL) AS n FROM pfb_u u ORDER BY u.id LIMIT 20";
       const expected = cells((await pg.query<Record<string, unknown>>(sql)).rows);
 
-      // 1. Multi-batch fallbackRange (> 2,048 rows) must skip already-sent rows AND stream past
-      // the first batch (kills fallback-no-skip and fallback-stops-after-first-batch mutants).
-      for (let i = 0; i < 3; i++) {
-        const gov = new Governor(256 << 20);
-        const res = await local.execute(sql, [], undefined, gov);
-        if (!("batches" in res)) throw new Error("Expected rows");
-        expect(cells(oracleRows(res))).toEqual(expected);
-        expect(gov.usedBytes).toBe(0);
+      // 1. Multi-batch fallbackRange (> 2,048 rows) must stream all batches in a single index open
+      // under normal memory (C7) AND skip/stream past batch 1 cleanly.
+      const stIdxId = local.harness.path.catalog
+        .tableByName("pfb_o")
+        ?.indexes.find((ix) => ix.name === "pfb_o_st")?.id;
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- spy preserves receiver
+      const origPlanRange = ViewIndex.prototype.planRange;
+      {
+        let stOpens = 0;
+        const spy = vi.spyOn(ViewIndex.prototype, "planRange").mockImplementation(function (
+          this: ViewIndex,
+          range,
+          direction,
+        ) {
+          const p = origPlanRange.call(this, range, direction);
+          if (this.def.id !== stIdxId) return p;
+          return {
+            minimumBytes: p.minimumBytes,
+            open(options) {
+              stOpens++;
+              return p.open(options);
+            },
+          };
+        });
+        try {
+          for (let i = 0; i < 3; i++) {
+            stOpens = 0;
+            const gov = new Governor(256 << 20);
+            const res = await local.execute(sql, [], undefined, gov);
+            if (!("batches" in res)) throw new Error("Expected rows");
+            expect(cells(oracleRows(res))).toEqual(expected);
+            expect(stOpens).toBe(1);
+            expect(gov.usedBytes).toBe(0);
+          }
+        } finally {
+          spy.mockRestore();
+        }
       }
       const plan = local.lowerer.lower(sql, local.context());
       if (plan.kind !== "query") throw new Error("Expected query");
@@ -1277,11 +1306,6 @@ describe("the work of a page", () => {
 
       // 2. Fallback index with planned minimumBytes larger than keyGrant must admit extra room
       // cleanly (never throw RangeError) and still fall back cleanly to scan when governor refuses.
-      const stIdxId = local.harness.path.catalog
-        .tableByName("pfb_o")
-        ?.indexes.find((ix) => ix.name === "pfb_o_st")?.id;
-      // eslint-disable-next-line @typescript-eslint/unbound-method -- spy preserves receiver
-      const origPlanRange = ViewIndex.prototype.planRange;
       {
         const spy = vi.spyOn(ViewIndex.prototype, "planRange").mockImplementation(function (
           this: ViewIndex,
@@ -1310,8 +1334,18 @@ describe("the work of a page", () => {
         }
       }
 
-      // 3. Refused continuation-cursor open must occur BEFORE the first batch is delivered so
-      // falling back to scan never duplicates already-emitted rows (R1).
+      // 3. When fallback-buffer is refused (tight memory), the 2-open continuation path opens and
+      // skips cleanly (kills fallback-no-skip and fallback-stops-after-first-batch), and a refused
+      // continuation-cursor open occurs BEFORE the first batch is delivered so scan never duplicates rows.
+      {
+        const gov = new Governor(256 << 20);
+        const origTryAdmit = gov.tryAdmit.bind(gov);
+        gov.tryAdmit = (req) => (req.label.includes("fallback-buffer") ? null : origTryAdmit(req));
+        const res = await local.execute(sql, [], undefined, gov);
+        if (!("batches" in res)) throw new Error("Expected rows");
+        expect(cells(oracleRows(res))).toEqual(expected);
+        expect(gov.usedBytes).toBe(0);
+      }
       {
         let stOpens = 0;
         const spy = vi.spyOn(ViewIndex.prototype, "planRange").mockImplementation(function (
@@ -1334,6 +1368,9 @@ describe("the work of a page", () => {
         });
         try {
           const gov = new Governor(256 << 20);
+          const origTryAdmit = gov.tryAdmit.bind(gov);
+          gov.tryAdmit = (req) =>
+            req.label.includes("fallback-buffer") ? null : origTryAdmit(req);
           const res = await local.execute(sql, [], undefined, gov);
           if (!("batches" in res)) throw new Error("Expected rows");
           expect(stOpens).toBe(2);
@@ -1367,6 +1404,61 @@ describe("the work of a page", () => {
         const out2049 =
           local.lastProfile?.operators.find((op) => op.relId === lk2049?.id)?.rowsOut ?? 0;
         expect(out2049).toBe(2049);
+      }
+
+      // 5. C7 + D1: range exceeding fallbackRangeLimit (5,000 > 2,500) AND exceeding BATCH_ROWS
+      // (5,000 > 2,048) when `keyLookup-filter` is refused must stream ALL 5,000 rows in a single
+      // index open (single-pass continuation) and ALSO stream ALL 5,000 rows via the unbounded
+      // fallback when `fallback-buffer` is also refused (kills D1 stop-after-first-batch mutant).
+      await execBoth("UPDATE pfb_o SET st = 'big5k', at = id WHERE id <= 5000");
+      const big5kSql =
+        "SELECT u.id, (SELECT count(*) FROM pfb_o o WHERE o.uk = u.id AND o.st = 'big5k' AND o.at IS NOT NULL) AS n FROM pfb_u u ORDER BY u.id LIMIT 20";
+      const expectedBig5k = cells((await pg.query<Record<string, unknown>>(big5kSql)).rows);
+      for (const refuseBuffer of [false, true]) {
+        let stOpens = 0;
+        const spy = vi.spyOn(ViewIndex.prototype, "planRange").mockImplementation(function (
+          this: ViewIndex,
+          range,
+          direction,
+        ) {
+          const p = origPlanRange.call(this, range, direction);
+          if (this.def.id !== stIdxId) return p;
+          return {
+            minimumBytes: p.minimumBytes,
+            open(options) {
+              stOpens++;
+              return p.open(options);
+            },
+          };
+        });
+        try {
+          const gov = new Governor(256 << 20);
+          const origTryAdmit = gov.tryAdmit.bind(gov);
+          gov.tryAdmit = (req) => {
+            if (req.label.includes("keyLookup-filter")) return null;
+            if (refuseBuffer && req.label.includes("fallback-buffer")) return null;
+            return origTryAdmit(req);
+          };
+          const res = await local.execute(big5kSql, [], undefined, gov);
+          if (!("batches" in res)) throw new Error("Expected rows");
+          expect(cells(oracleRows(res)), `refuseBuffer=${String(refuseBuffer)}`).toEqual(
+            expectedBig5k,
+          );
+          if (!refuseBuffer) expect(stOpens).toBe(1);
+          expect(gov.usedBytes).toBe(0);
+          const planBig = local.lowerer.lower(big5kSql, local.context());
+          if (planBig.kind !== "query") throw new Error("Expected query");
+          const lkBig = rels(planBig.plan.root).find(
+            (r) =>
+              r.op === "keyLookup" && r.nullArrayReadsAll === true && r.fallbackRange !== undefined,
+          );
+          expect(lkBig).toBeDefined();
+          const outBig =
+            local.lastProfile?.operators.find((op) => op.relId === lkBig?.id)?.rowsOut ?? 0;
+          expect(outBig).toBe(5000);
+        } finally {
+          spy.mockRestore();
+        }
       }
     } finally {
       await local.close();
@@ -1413,13 +1505,13 @@ describe("the work of a page", () => {
                g % 7
              FROM generate_series(${String(lo)}, ${String(hi)}) AS s(g)`,
           );
-          // pfr_s exercises single-column skewed uk=1 (75% of rows) with st='m' at 10% (> 1/16
-          // bounded fallbackRangeLimit so scan() is tried, and when scan() is refused, unbounded
-          // fallbackRange reads only the 10% st='m' rows instead of 75% uk=1 rows).
+          // pfr_s exercises single-column skewed uk=1 (75% of rows) with st='m' at 20% (2,400 rows:
+          // > 1/16 bounded fallbackRangeLimit (750) AND > BATCH_ROWS (2,048), so scan() is tried and
+          // when scan() is refused, streaming emits >1 batch instead of re-reading 9,000 uk=1 rows).
           await execBoth(
             `INSERT INTO pfr_s SELECT g,
                CASE WHEN g <= 9000 THEN 1 ELSE 1 + (g % 200) END,
-               CASE WHEN g % 10 = 0 THEN 'm' ELSE 'c' END,
+               CASE WHEN g % 5 = 0 THEN 'm' ELSE 'c' END,
                CASE WHEN g % 29 = 0 THEN NULL ELSE (g * 7919) % 12000 END
              FROM generate_series(${String(lo)}, ${String(hi)}) AS s(g)`,
           );
@@ -1536,11 +1628,12 @@ describe("the work of a page", () => {
                 );
                 const rowsOut =
                   local.lastProfile?.operators.find((op) => op.relId === lk.id)?.rowsOut ?? 0;
-                // P1-3: when skewed st='m' (10% = 1,200 rows) exceeds bounded fallbackRangeLimit
-                // (12,000/16 = 750) AND scan() is refused, unbounded fallbackRange must stream the
-                // 1,200 st='m' rows instead of re-reading all 9,000 skewed uk=1 rows.
+                // P1-3 + D1: when skewed st='m' (20% = 2,400 rows) exceeds bounded fallbackRangeLimit
+                // (12,000/16 = 750) AND scan() is refused, fallbackRange must stream all 2,400 st='m'
+                // rows (> 1 batch of 2,048) instead of re-reading all 9,000 skewed uk=1 rows.
                 if (shape === "skewed" && refusal === "keyLookup-filter" && seen.scan) {
-                  expect(rowsOut).toBeLessThanOrEqual(1_500);
+                  expect(rowsOut).toBeGreaterThan(2_048);
+                  expect(rowsOut).toBeLessThanOrEqual(2_500);
                   reach.reach("unbounded fallback after scan refusal");
                 }
               }

@@ -400,7 +400,7 @@ FROM orders
 WINDOW w AS (PARTITION BY customer_id ORDER BY placed_at)
 ```
 
-Top-N per group (`ROW_NUMBER()`, `RANK()`, or `DENSE_RANK()` filtered by `<= k` or `= k`) keeps only the top `k` rows per partition whenever `groups * k` is much smaller than the input (or memory is tight), and switches to per-partition in-memory sorting only when most rows would be kept anyway and the input fits in the memory budget:
+Top-N per group (`ROW_NUMBER()`, `RANK()`, or `DENSE_RANK()` filtered by `<= k` or `= k`) keeps only the top `k` rows per partition whenever memory is tight or bounded tracking is cheaper. When the full input and sort buffers fit in the memory budget, it switches to per-partition in-memory sorting if a large share of rows (including ties) would be kept anyway, if reverse-ordered input (`k > 16`) keeps replacing rows, or if wide `NUMERIC` keys retain many rows:
 
 ```sql
 SELECT category, name, revenue

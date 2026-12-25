@@ -58,6 +58,11 @@ export function rowObjectSource(value: object): string | undefined {
 export function rememberRowObject(value: object, qualifier: string): void {
   remember(value, { row: qualifier });
 }
+/** `value` was a call and is now the field `ordinal` of `qualifier`, which holds what it gave. */
+export function replaceJsonCallByField(value: object, qualifier: string, ordinal: number): void {
+  present = true;
+  sources.set(value, { field: { qualifier, ordinal } });
+}
 export function rewriteSource(value: object): RewriteForm | undefined {
   return get(value)?.rewrite;
 }
