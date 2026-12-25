@@ -764,8 +764,8 @@ export class KeyDelta implements OrderHost {
         rowId,
         seqs[at] as number,
         tomb,
-        hashes[slot] as number,
-        bloomHashes[slot] as number,
+        hashes[slot],
+        bloomHashes[slot],
       );
     }
     /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */

@@ -169,8 +169,7 @@ describe("KeyDelta short-key collisions and residual delta order", () => {
     }
     await delta.buildBulkOrderInSlices(() => undefined);
     expect(delta.keyCount).toBe(keys.length);
-    for (let i = 0; i < keys.length; i++) {
-      const k = keys[i] ?? new Uint8Array(0);
+    for (const k of keys) {
       const slot = delta.find(k);
       expect(slot).toBeGreaterThanOrEqual(0);
       expect(delta.keyBytes(slot)).toEqual(k);

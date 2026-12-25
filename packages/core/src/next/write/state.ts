@@ -84,7 +84,6 @@ export class GroupDeletes {
     run: { to: number },
   ): MarkTable | undefined {
     if (from >= to) return this.byGroup.get(groupId);
-    // eslint-disable-next-line @typescript-eslint/unbound-method -- preserve hooks on GroupDeletes.prototype.add
     if (this.add !== defaultGroupDeletesAdd) {
       for (let k = from; k < to; k++) {
         this.add(groupId, positions[k] ?? 0, seq);

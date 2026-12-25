@@ -46,7 +46,7 @@ describe("staged RunReaders count as staying metadata and release on rollback", 
           table: tableInput("t", [column("id", INT, false), column("pad", TEXT)]),
         });
         tableId = created.id ?? 0;
-        const padCol = need(stmt.tx.catalog.table(tableId)?.columns[1]);
+        const padCol = need((stmt as StatementImpl).tx.catalog.table(tableId)?.columns[1]);
         await stmt.changeCatalog({
           kind: "createIndex",
           index: {
@@ -64,7 +64,7 @@ describe("staged RunReaders count as staying metadata and release on rollback", 
 
       const tx = await h.path.begin();
       try {
-        const stmt = tx.statement({ rules }) as StatementImpl;
+        const stmt = tx.statement({ rules });
         try {
           const table = stmt.table(tableId);
           // Insert 4 batches of 16 rows so earlier memtables freeze and stage to disk on admission.

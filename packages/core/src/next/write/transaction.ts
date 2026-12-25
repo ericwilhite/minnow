@@ -700,13 +700,17 @@ export class TransactionImpl implements WriteTransaction {
     }
   }
 
+  #isOpen(): boolean {
+    return this.state === "open";
+  }
+
   /** Undoes the log back to `length` entries, yielding on the shared task clock between slices. */
   async undoToAsync(length: number): Promise<void> {
     if (this.undo.length <= length) return;
     this.undoRewrites++;
     this.stageRefused = null;
     while (this.undo.length > length) {
-      if (this.state !== "open") return;
+      if (!this.#isOpen()) return;
       const top = this.undo[this.undo.length - 1];
       if (top === undefined) break;
       if (top.kind === "delta" && top.count > 256) {
@@ -727,7 +731,7 @@ export class TransactionImpl implements WriteTransaction {
             // rollback() (close / expire) pops only the remaining entries.
             this.undo[this.undo.length - 1] = { ...top, count: remaining };
             await yieldTask();
-            if (this.state !== "open" || this.undo.length <= length) return;
+            if (!this.#isOpen() || this.undo.length <= length) return;
             break;
           }
         }
@@ -786,11 +790,11 @@ export class TransactionImpl implements WriteTransaction {
 
   /** Cooperative sliced transaction rollback; safe alongside a concurrent sync `rollback()`. */
   async rollbackAsync(): Promise<void> {
-    if (this.state !== "open") return;
+    if (!this.#isOpen()) return;
     if (this.#open !== null) await this.#open.rollbackAsync();
-    if (this.state !== "open") return;
+    if (!this.#isOpen()) return;
     await this.undoToAsync(0);
-    if (this.state !== "open") return;
+    if (!this.#isOpen()) return;
     this.state = "rolledBack";
     this.hooks.release(this);
   }
@@ -2680,13 +2684,17 @@ export class StatementImpl implements Statement {
     this.tx.ended(this);
   }
 
+  #isEnded(): boolean {
+    return this.#state === "ended";
+  }
+
   /** Cooperative sliced statement rollback; safe alongside a concurrent sync `rollback()`. */
   async rollbackAsync(): Promise<void> {
-    if (this.#state === "ended") return;
+    if (this.#isEnded()) return;
     this.#commands?.checkRollbackReady();
     this.tx.hooks.checkNativeStepReady?.(this);
     await this.tx.undoToAsync(this.#start);
-    if (this.#state === "ended") return;
+    if (this.#isEnded()) return;
     this.#state = "ended";
     this.#releaseViews();
     this.tx.ended(this);

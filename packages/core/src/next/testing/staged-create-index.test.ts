@@ -888,7 +888,7 @@ describe("staging writes after CREATE INDEX in the same transaction", () => {
       expect(path.maintenance.stages).toBeGreaterThan(0);
 
       const sDrop = tx.statement({ rules });
-      await sDrop.changeCatalog({ kind: "dropIndex", tableId: t, indexId: createdIdxId });
+      await sDrop.changeCatalog({ kind: "dropIndex", indexId: createdIdxId });
       await sDrop.end();
 
       const receipt = await tx.commit(null);

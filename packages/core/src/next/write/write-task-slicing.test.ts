@@ -5,7 +5,6 @@ import { ConflictKind, type ConflictOutput } from "../access/modify.js";
 import { TransactionStateError } from "../access/write-path.js";
 import { SimDisk } from "../storage/sim-disk.js";
 import { taskClock, withAlwaysDueClock } from "../task.js";
-import type { TransactionImpl } from "./transaction.js";
 import {
   autocommit,
   batch,
@@ -577,7 +576,7 @@ describe("write-path task slicing on the shared task clock", () => {
       });
 
       await withAlwaysDueClock(async () => {
-        const tx = (await path.begin()) as TransactionImpl;
+        const tx = await path.begin();
         const stmt = tx.statement({ rules });
         const ids = Array.from({ length: 64 }, (_, i) => i + 1);
         const pending = Promise.resolve(
@@ -636,7 +635,7 @@ describe("write-path task slicing on the shared task clock", () => {
       });
       await path.compact();
 
-      const tx = (await path.begin()) as TransactionImpl;
+      const tx = await path.begin();
       try {
         const sp = tx.savepoint();
         const sDdl = tx.statement({ rules });
@@ -768,7 +767,7 @@ describe("write-path task slicing on the shared task clock", () => {
 
       await withAlwaysDueClock(async () => {
         // 1. rollbackToAsync yields and restores exact pre-savepoint state.
-        const tx1 = (await path.begin()) as TransactionImpl;
+        const tx1 = await path.begin();
         const sp = tx1.savepoint();
         const s1 = tx1.statement({ rules });
         const ids1 = Array.from({ length: 400 }, (_, i) => 1000 + i);
@@ -781,7 +780,7 @@ describe("write-path task slicing on the shared task clock", () => {
         await tx1.rollbackAsync();
 
         // 2. rollbackAsync yields AND handles concurrent sync rollback() cleanly without double-undo.
-        const tx2 = (await path.begin()) as TransactionImpl;
+        const tx2 = await path.begin();
         const s2 = tx2.statement({ rules });
         const view = need(path.state().tables.get(t), "view");
         const firstRowId = need(view.memtables[0]?.firstRowId, "firstRowId");

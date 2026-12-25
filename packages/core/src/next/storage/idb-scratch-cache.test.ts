@@ -966,7 +966,7 @@ describe("IdbScratchCache generated batching, read-ahead, and I/O floor laws", (
     // Trigger a read-ahead at offset 384 KiB (past the 256 KiB cached window, so needControl=false)
     // and synchronously evict the clean [0, 256 KiB) entry mid-readInto.
     let readAheadBytes = 0;
-    const prevReadInto = hookedBacking.readInto;
+    const prevReadInto = hookedBacking.readInto.bind(hookedBacking);
     (hookedBacking as { readInto: ScratchCacheBacking["readInto"] }).readInto = async (
       offset,
       target,
