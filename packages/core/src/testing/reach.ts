@@ -17927,6 +17927,18 @@ export const LATERAL_EXISTS_AGG_REACH = [
   "3-step quoted alias window under 128MB",
 ] as const;
 
+/** next/testing/lateral-range-pglite.test.ts: rewrite-on vs rewrite-off parity, positional prefix sharing, and fallback recovery (A, B2). */
+export const LATERAL_REWRITE_FALLBACK_REACH = [
+  "rewrites on vs off lateral chain",
+  "rewrites on vs off exists",
+  "rewrites on vs off scalar subquery",
+  "rewrites on vs off error sqlstate",
+  "duplicate derived columns shared",
+  "ambiguous duplicate column rejected",
+  "fallback recovers from rewrite refusal",
+  "fast chain zero fallbacks",
+] as const;
+
 /** next/exec/join-pglite.test.ts: spilled join paths compared with PostgreSQL across caps and shapes. */
 export const JOIN_SPILL_PRESSURE_REACH = [
   "more than one spill level",
@@ -18180,6 +18192,82 @@ export const ICU_TIES_REACH = [
   "spilled",
 ] as const;
 
+/** next/testing/lateral-range-pglite.test.ts: chained LATERALs across table sizes & page-first attempts (B-1). */
+export const LATERAL_PAGE_FIRST_REACH = [
+  "small inner table",
+  "large inner table",
+  "page-first attempt with placed CTE",
+  "ordered limit",
+  "plain limit",
+  "bound limit parameter",
+  "limit with offset",
+  "extra where filter",
+] as const;
+
+/** next/testing/lateral-range-pglite.test.ts: volatile WHERE call counts on chained LATERALs (B-2). */
+export const LATERAL_VOLATILE_WHERE_REACH = [
+  "equality chain",
+  "range chain",
+  "count second lateral",
+  "max second lateral",
+  "second lateral of many rows",
+  "always-true nextval predicate",
+  "selective nextval predicate",
+  "a check that can fail before nextval over a column",
+  "insert select",
+] as const;
+
+/** next/testing/lateral-range-pglite.test.ts: empty-group LATERAL aggregates under later outer joins (S-2). */
+export const LATERAL_OUTER_NULL_EXT_REACH = [
+  "count star",
+  "count col",
+  "sum",
+  "max",
+  "coalesce sum",
+  "array_agg",
+  "is null filter",
+  "chained lateral after full join",
+  "nested left before full join",
+  "derived right join",
+] as const;
+
+/** next/testing/correlated-key-pglite.test.ts: keys computed from the outer row, and what asks. */
+export const CORRELATED_KEY_REACH = [
+  "column key",
+  "arithmetic key",
+  "parameter key",
+  "COALESCE key",
+  "key over both rows",
+  "function key",
+  "text key",
+  "CASE key",
+  "cast key",
+  "key that can fail",
+  "equals",
+  "IS NOT DISTINCT FROM",
+  "range",
+  "one condition",
+  "inner condition",
+  "outer condition",
+  "condition on the outer row alone",
+  "a second expression key",
+  "count",
+  "other aggregate",
+  "first row",
+  "EXISTS",
+  "NOT EXISTS",
+  "IN",
+  "NOT IN",
+  "ANY or ALL",
+  "derived source",
+  "joined source",
+  "empty source",
+  "a key computed again beside other outer values",
+  "rows with different answers",
+  "a DELETE of some rows",
+  "an UPDATE to the answer",
+] as const;
+
 /** `checkIntegrity()` while DDL commits (`integrity-beside-ddl`). */
 export const INTEGRITY_BESIDE_DDL_REACH = [
   "DROP TABLE during the check",
@@ -18231,4 +18319,39 @@ export const CURSOR_RECONNECT_REACH = [
   "a cursor behind a write sent again",
   "closed before its end",
   "reconnected twice",
+] as const;
+
+/** next/testing/shared-prefix-pglite.test.ts: chains of LATERAL sources and what reads their prefix. */
+export const SHARED_PREFIX_REACH = [
+  "first row step",
+  "count step",
+  "rows step",
+  "step with a join condition over an earlier source",
+  "recursive step with bare names",
+  "step over a derived source",
+  "step that reads an older source",
+  "derived base",
+  "joined base",
+  "guard before a join condition that can fail",
+  "join after the chain",
+  "FULL JOIN after the chain",
+  "no filter",
+  "EXISTS filter",
+  "NOT EXISTS filter",
+  "column filter",
+  "typo in the filter",
+  "typo in a step",
+  "columns",
+  "whole row",
+  "whole row of a step that gave no row",
+  "output name in ORDER BY",
+  "grouped",
+  "alias of a step used again in a subquery",
+  "ambiguous name",
+  "no query around it",
+  "derived table around it",
+  "derived table with a LATERAL after it",
+  "CTE around it",
+  "correlated subquery around it",
+  "UPDATE or DELETE around it",
 ] as const;

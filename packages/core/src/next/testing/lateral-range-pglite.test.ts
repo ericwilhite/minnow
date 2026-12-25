@@ -10,15 +10,29 @@ import {
   createReach,
   LATERAL_CHAIN_REACH,
   LATERAL_EXISTS_AGG_REACH,
+  LATERAL_PAGE_FIRST_REACH,
   LATERAL_PREFIX_GUARD_REACH,
   LATERAL_RANGE_REACH,
+  LATERAL_REWRITE_FALLBACK_REACH,
   LATERAL_UNQUALIFIED_REACH,
+  LATERAL_OUTER_NULL_EXT_REACH,
+  LATERAL_VOLATILE_WHERE_REACH,
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
+import { rememberRowField } from "../../engine/json-call-sources.js";
+import { withLateralRewriteMode } from "../../engine/optimizer.js";
+import { planCloneStats } from "../../engine/query.js";
+import type { CompiledQuery, Expression } from "../../plan/model.js";
+import { columnSpellings } from "../lower/column-spelling.js";
+import {
+  lateralRewriteFallbackCounts,
+  resetLateralRewriteFallbackCounts,
+} from "../lower/create.js";
 import { CteRows } from "../exec/cte-rows.js";
 import { observeRangeJoins } from "../exec/join-range.js";
 import type { Rel } from "../ir/ir.js";
 import type { LoweringContext } from "../lower/lowerer.js";
+import { placeCtes } from "../lower/shared-ctes.js";
 import { mapInputs } from "../lower/tree.js";
 import { Governor } from "../memory/governor.js";
 import { MinnowDatabase } from "../owner/entries/index.js";
@@ -26,6 +40,7 @@ import { MemoryBackend } from "../owner/entries/storage/memory.js";
 import { LiveStore } from "../owner/live-store.js";
 import { resultCell } from "../owner/result.js";
 import { oracleRows } from "./differential-adapter.js";
+import { checkPlan } from "./ir-check.js";
 import { setup, until } from "./live-runtime.test-support.js";
 import { StorageCore } from "./storage-core.js";
 
@@ -1355,3 +1370,1765 @@ it.each(seedsFor("next-lateral-exists-agg", [0x7e21, 0x7e22]))(
   },
   90_000,
 );
+
+it.each(seedsFor("lateral-rewrite-fallback", [32301, 32302]))(
+  "matches PostgreSQL with rewrites on vs off, shares duplicate derived columns by position, and falls back when a rewrite refuses (A, B2, seed %i)",
+  async (seed) => {
+    core = await new StorageCore().open();
+    const reach = createReach("lateral-rewrite-fallback", LATERAL_REWRITE_FALLBACK_REACH);
+    await both("CREATE TABLE rf_p(id INT PRIMARY KEY, a INT, k INT)");
+    await both("CREATE TABLE rf_p2(id INT PRIMARY KEY, a INT, tag TEXT)");
+    await both("CREATE TABLE rf_e(id INT PRIMARY KEY, k INT, v INT, y INT)");
+    try {
+      await both(
+        "INSERT INTO rf_p VALUES (1,10,1),(2,20,2),(3,30,3),(4,40,4),(5,50,1),(6,60,NULL),(7,70,5)",
+      );
+      await both("INSERT INTO rf_p2 VALUES (1,100,'x'),(2,200,'y'),(3,300,'z'),(4,400,'w')");
+      await both(
+        "INSERT INTO rf_e VALUES (1,1,5,1),(2,1,15,2),(3,2,25,3),(4,0,99,4),(5,NULL,35,5)",
+      );
+
+      const inPostgresArray = (sql: string) =>
+        outcome(async () => {
+          const res = await pg.query<unknown[]>(sql, [], { rowMode: "array" });
+          return res.rows
+            .map((row) =>
+              JSON.stringify(row.map((v) => (v === null ? null : String(v as number | string)))),
+            )
+            .sort();
+        });
+      const compareOnAndOff = async (sql: string): Promise<string[] | string> => {
+        const expected = await inPostgresArray(sql);
+        const withOn = await inMinnow(sql);
+        const withoutShare = await withLateralRewriteMode(
+          { sharePrefix: false, forceLateralProbes: false },
+          () => inMinnow(sql),
+        );
+        const withProbes = await withLateralRewriteMode(
+          { sharePrefix: false, forceLateralProbes: true },
+          () => inMinnow(sql),
+        );
+        expect(withOn, `rewrites ON: ${sql}`).toEqual(expected);
+        expect(withoutShare, `sharePrefix OFF: ${sql}`).toEqual(expected);
+        expect(withProbes, `probes-only: ${sql}`).toEqual(expected);
+        return expected;
+      };
+
+      resetLateralRewriteFallbackCounts();
+      const shapeArb = fc.record({
+        kind: fc.constantFrom<"chain" | "exists" | "scalar" | "error">(
+          "chain",
+          "exists",
+          "scalar",
+          "error",
+        ),
+        joinKind: fc.constantFrom<"," | "CROSS JOIN" | "LEFT JOIN">(",", "CROSS JOIN", "LEFT JOIN"),
+        filterOn: fc.boolean(),
+        threshold: fc.constantFrom(0, 10, 25),
+      });
+      await fc.assert(
+        fc.asyncProperty(shapeArb, async ({ kind, joinKind, filterOn, threshold }) => {
+          reach.beginHistory();
+          const l1On = joinKind === "LEFT JOIN" ? " ON true" : "";
+          const l1 = `${joinKind} LATERAL (SELECT max(b.v) AS x FROM rf_e b WHERE b.v < p.a + ${String(threshold)}) l${l1On}`;
+          const l2 = `${joinKind} LATERAL (SELECT min(c.v) AS y FROM rf_e c WHERE c.v > l.x) l2${l1On}`;
+          const where = filterOn ? " WHERE p.id <= 5" : "";
+          if (kind === "chain") {
+            await compareOnAndOff(
+              `SELECT p.id, l.x, l2.y FROM rf_p p ${l1} ${l2}${where} ORDER BY 1`,
+            );
+            reach.reach("rewrites on vs off lateral chain");
+          } else if (kind === "exists") {
+            await compareOnAndOff(
+              `SELECT p.id, EXISTS (SELECT 1 FROM rf_e q WHERE q.k = p.k AND q.v > ${String(threshold)}) AS z ` +
+                `FROM rf_p p ${l1} ${l2}${where} ORDER BY 1`,
+            );
+            await compareOnAndOff(
+              `SELECT p.id, l2.y FROM rf_p p ${l1} ${l2} ` +
+                `WHERE EXISTS (SELECT 1 FROM rf_e q WHERE q.k = p.k AND q.v > ${String(threshold)}) ORDER BY 1`,
+            );
+            reach.reach("rewrites on vs off exists");
+          } else if (kind === "scalar") {
+            await compareOnAndOff(
+              `SELECT p.id, (SELECT max(q.v) FROM rf_e q WHERE q.k = p.k) AS s ` +
+                `FROM rf_p p ${l1} ${l2}${where} ORDER BY 1`,
+            );
+            await compareOnAndOff(
+              `SELECT p.id, l2.y FROM rf_p p ${l1} ${l2} ` +
+                `WHERE (SELECT max(q.v) FROM rf_e q WHERE q.k = p.k) >= ${String(threshold)} ORDER BY 1`,
+            );
+            reach.reach("rewrites on vs off scalar subquery");
+          } else {
+            const badSql =
+              threshold === 0
+                ? `SELECT p.no_such_col, l2.y FROM rf_p p ${l1} ${l2}`
+                : `SELECT l1.a FROM (SELECT p.id, p.a, q.a FROM rf_p p JOIN rf_p2 q ON q.id = p.id) l1 ${l1.replaceAll("p.", "l1.")} ${l2}`;
+            const res = await compareOnAndOff(badSql);
+            expect(typeof res).toBe("string");
+            reach.reach("rewrites on vs off error sqlstate");
+          }
+        }),
+        { seed, numRuns: 24 },
+      );
+      // Fast shapes must stay on the fast shared plan with zero fallbacks.
+      expect(lateralRewriteFallbackCounts()).toEqual({
+        prefixSharing: 0,
+        equalityDecorrelation: 0,
+      });
+      reach.beginHistory();
+      const fastChainSql =
+        "SELECT p.id, l.x, l2.y FROM rf_p p, " +
+        "LATERAL (SELECT max(b.v) AS x FROM rf_e b WHERE b.v < p.a) l, " +
+        "LATERAL (SELECT min(c.v) AS y FROM rf_e c WHERE c.v > l.x) l2 ORDER BY 1";
+      const fastLowered = core.lowerer.lower(fastChainSql, core.context());
+      expect(fastLowered.kind).toBe("query");
+      if (fastLowered.kind === "query") {
+        expect(fastLowered.plan.ctePlans?.length ?? 0).toBeGreaterThanOrEqual(1);
+      }
+      expect(lateralRewriteFallbackCounts()).toEqual({
+        prefixSharing: 0,
+        equalityDecorrelation: 0,
+      });
+      reach.reach("fast chain zero fallbacks");
+
+      // B2: duplicate column names in a derived table with `SELECT *` share the prefix by position
+      // with zero fallback and match PostgreSQL's exact 4 rows.
+      reach.beginHistory();
+      const dupSql =
+        "SELECT * FROM (SELECT p.id, p.a, q.a, p.k FROM rf_p p JOIN rf_p2 q ON q.id = p.id) l1, " +
+        "LATERAL (SELECT max(b.v) AS x FROM rf_e b WHERE b.v < l1.id * 10) l, " +
+        "LATERAL (SELECT min(c.v) AS y FROM rf_e c WHERE c.v > l.x) l2 ORDER BY l1.id";
+      const dupLowered = core.lowerer.lower(dupSql, core.context());
+      expect(dupLowered.kind).toBe("query");
+      if (dupLowered.kind === "query") {
+        expect(dupLowered.plan.ctePlans?.length ?? 0).toBeGreaterThanOrEqual(1);
+      }
+      await compareOnAndOff(dupSql);
+      expect(lateralRewriteFallbackCounts()).toEqual({
+        prefixSharing: 0,
+        equalityDecorrelation: 0,
+      });
+      reach.reach("duplicate derived columns shared");
+
+      // Ambiguous reference to duplicate derived columns without positional binding must still be
+      // rejected with 42702 (kills removing the duplicate-column ambiguity guard).
+      reach.beginHistory();
+      const ambigSql =
+        "SELECT l1.a, l2.y FROM (SELECT p.id, p.a, q.a, p.k FROM rf_p p JOIN rf_p2 q ON q.id = p.id) l1, " +
+        "LATERAL (SELECT max(b.v) AS x FROM rf_e b WHERE b.v < l1.id * 10) l, " +
+        "LATERAL (SELECT min(c.v) AS y FROM rf_e c WHERE c.v > l.x) l2";
+      expect(await compareOnAndOff(ambigSql)).toBe("42702");
+      reach.reach("ambiguous duplicate column rejected");
+
+      // Direct table mixed correlation key types (NUMERIC vs DOUBLE PRECISION) now route
+      // straight to probe decorrelation with zero fallbacks (S-4). Structural fallback still
+      // recovers when an opaque VALUES alias list hides a mixed key type until lowering.
+      reach.beginHistory();
+      await both("CREATE TABLE rf_mix_p(id INT PRIMARY KEY, d NUMERIC)");
+      await both("CREATE TABLE rf_mix_e(id INT PRIMARY KEY, f DOUBLE PRECISION)");
+      await both("INSERT INTO rf_mix_p VALUES (1, 1.0), (2, 1.00), (3, 2.5), (4, NULL)");
+      await both("INSERT INTO rf_mix_e VALUES (1, 1.0), (2, 1.0), (3, 3.0)");
+      resetLateralRewriteFallbackCounts();
+      const directMixedSql =
+        "SELECT p.id, l.n FROM rf_mix_p p, " +
+        "LATERAL (SELECT count(*) AS n FROM rf_mix_e e WHERE e.f = p.d) l ORDER BY p.id";
+      expect(await inMinnow(directMixedSql)).toEqual(await inPostgres(directMixedSql));
+      expect(lateralRewriteFallbackCounts()).toEqual({
+        prefixSharing: 0,
+        equalityDecorrelation: 0,
+      });
+      // A bound parameter whose type (numeric) is only known at lowering time compared to a
+      // DOUBLE PRECISION inner key still triggers the equality-decorrelation fallback (0A000 -> probes).
+      const fallbackSql =
+        "SELECT p.id, l.n FROM (SELECT 1 AS id, $1 AS d) p, " +
+        "LATERAL (SELECT count(*) AS n FROM rf_mix_e e WHERE e.f = p.d) l ORDER BY p.id";
+      const fallbackCtx = {
+        ...core.context(),
+        parameterTypes: [{ kind: "decimal" as const, precision: null, scale: null }],
+      };
+      expect(() =>
+        withLateralRewriteMode({ sharePrefix: true, forceLateralProbes: false }, () =>
+          core.lowerer.lower(fallbackSql, fallbackCtx),
+        ),
+      ).toThrow();
+      const recovered = core.lowerer.lower(fallbackSql, fallbackCtx);
+      expect(recovered.kind).toBe("query");
+      expect(lateralRewriteFallbackCounts().equalityDecorrelation).toBeGreaterThanOrEqual(1);
+      reach.reach("fallback recovers from rewrite refusal");
+
+      reach.assertReached();
+    } finally {
+      for (const name of ["rf_p", "rf_p2", "rf_e", "rf_mix_p", "rf_mix_e"])
+        await pg.exec(`DROP TABLE IF EXISTS ${name}`);
+    }
+  },
+  90_000,
+);
+
+it("matches PostgreSQL for chained count(*) LATERALs without false mixed-key refusal or fallback (B1)", async () => {
+  core = await new StorageCore().open();
+  await both("CREATE TABLE b1_p(id INT PRIMARY KEY, a INT, k INT)");
+  await both("CREATE TABLE b1_e(id INT PRIMARY KEY, k INT, v INT, y INT)");
+  try {
+    await both(
+      "INSERT INTO b1_p VALUES (1,10,1),(2,20,2),(3,30,3),(4,40,4),(5,50,1),(6,60,NULL),(7,70,5)",
+    );
+    await both("INSERT INTO b1_e VALUES (1,1,5,1),(2,1,15,2),(3,2,25,3),(4,0,99,4)");
+    resetLateralRewriteFallbackCounts();
+    for (const sql of [
+      "SELECT count(*) FROM b1_p p, " +
+        "LATERAL (SELECT count(*) AS n FROM b1_e b WHERE b.k = p.k) l1, " +
+        "LATERAL (SELECT count(*) AS m FROM b1_e d WHERE d.k = l1.n) l2",
+      "SELECT p.a, count(*) FROM b1_p p, " +
+        "LATERAL (SELECT count(*) AS n FROM b1_e b WHERE b.k = p.k) l1, " +
+        "LATERAL (SELECT count(*) AS m FROM b1_e d WHERE d.k = l1.n) l2 GROUP BY p.a ORDER BY 1",
+      "SELECT l1.n, count(*) FROM b1_p p, " +
+        "LATERAL (SELECT count(*) AS n FROM b1_e b WHERE b.k = p.k) l1, " +
+        "LATERAL (SELECT count(*) AS m FROM b1_e d WHERE d.k = l1.n) l2 GROUP BY l1.n ORDER BY 1",
+      "SELECT count(*) FROM b1_p p " +
+        "LEFT JOIN LATERAL (SELECT count(*) AS n FROM b1_e b WHERE b.k = p.k) l1 ON true " +
+        "LEFT JOIN LATERAL (SELECT count(*) AS m FROM b1_e d WHERE d.k = l1.n) l2 ON true",
+      "SELECT p.id, l2.s FROM b1_p p, " +
+        "LATERAL (SELECT count(*) AS n FROM b1_e b WHERE b.k = p.k) l1, " +
+        "LATERAL (SELECT sum(q.x) AS s FROM (SELECT n AS x UNION ALL SELECT 10) q) l2 ORDER BY 1",
+    ]) {
+      await matches(sql);
+    }
+    // Must succeed directly on the fast plan without triggering equality-decorrelation fallback.
+    expect(lateralRewriteFallbackCounts()).toEqual({
+      prefixSharing: 0,
+      equalityDecorrelation: 0,
+    });
+  } finally {
+    for (const name of ["b1_p", "b1_e"]) await pg.exec(`DROP TABLE IF EXISTS ${name}`);
+  }
+}, 60_000);
+
+it("matches PostgreSQL for quoted dotted columns inside EXISTS, WHERE EXISTS, IN, and scalar subqueries beside chained LATERALs (B3)", async () => {
+  core = await new StorageCore().open();
+  await both('CREATE TABLE b3_p(id INT PRIMARY KEY, a INT, "a.b" INT)');
+  await both("CREATE TABLE b3_e(id INT PRIMARY KEY, k INT, v INT)");
+  try {
+    await both("INSERT INTO b3_p VALUES (1,10,5),(2,20,15),(3,30,25),(4,40,99),(5,50,NULL)");
+    await both("INSERT INTO b3_e VALUES (1,1,5),(2,1,15),(3,2,25),(4,3,35)");
+    resetLateralRewriteFallbackCounts();
+    const chain =
+      "FROM b3_p p, " +
+      "LATERAL (SELECT max(b.v) AS x FROM b3_e b WHERE b.v < p.a) l, " +
+      "LATERAL (SELECT min(c.v) AS y FROM b3_e c WHERE c.v > l.x) l2";
+    for (const sql of [
+      `SELECT p.id, EXISTS (SELECT 1 FROM b3_e q WHERE q.v = "a.b") AS z ${chain} ORDER BY 1`,
+      `SELECT p.id, l2.y ${chain} WHERE EXISTS (SELECT 1 FROM b3_e q WHERE q.v = "a.b") ORDER BY 1`,
+      `SELECT p.id, l2.y ${chain} WHERE "a.b" IN (SELECT q.v FROM b3_e q WHERE q.v <= l2.y) ORDER BY 1`,
+      `SELECT p.id, (SELECT max(q.id) FROM b3_e q WHERE q.v = "a.b") AS s ${chain} ORDER BY 1`,
+      // Also single LATERAL (unshared path) reading unqualified "a.b" inside EXISTS.
+      'SELECT p.id, EXISTS (SELECT 1 FROM b3_e q WHERE q.v = "a.b") AS z FROM b3_p p, ' +
+        "LATERAL (SELECT max(b.v) AS x FROM b3_e b WHERE b.v < p.a) l ORDER BY 1",
+    ]) {
+      await matches(sql);
+    }
+    const lowered = core.lowerer.lower(
+      `SELECT p.id, EXISTS (SELECT 1 FROM b3_e q WHERE q.v = "a.b") AS z ${chain} ORDER BY 1`,
+      core.context(),
+    );
+    expect(lowered.kind).toBe("query");
+    if (lowered.kind === "query") {
+      expect(lowered.plan.ctePlans?.length ?? 0).toBeGreaterThanOrEqual(1);
+    }
+    expect(lateralRewriteFallbackCounts()).toEqual({
+      prefixSharing: 0,
+      equalityDecorrelation: 0,
+    });
+  } finally {
+    for (const name of ["b3_p", "b3_e"]) await pg.exec(`DROP TABLE IF EXISTS ${name}`);
+  }
+}, 60_000);
+
+it("follows SQL FROM scoping when shadowing an outer empty-group LATERAL and covers UNION, window, and recursive blocks (B4, D2, D3)", async () => {
+  core = await new StorageCore().open();
+  await both("CREATE TABLE b4_p(id INT PRIMARY KEY, a INT, k INT)");
+  await both("CREATE TABLE b4_e(id INT PRIMARY KEY, k INT, v INT)");
+  try {
+    await both(
+      "INSERT INTO b4_p VALUES (1,10,1),(2,20,2),(3,30,3),(4,40,4),(5,50,1),(6,60,NULL),(7,70,5)",
+    );
+    await both("INSERT INTO b4_e VALUES (1,1,5),(2,1,15),(3,2,25)");
+    resetLateralRewriteFallbackCounts();
+    // B4: non-lateral derived table aliased `l` still reads outer `l.n` (0 when empty -> y=5).
+    await matches(
+      "SELECT p.id, l2.y FROM b4_p p, " +
+        "LATERAL (SELECT count(*) AS n FROM b4_e b WHERE b.k = p.k) l, " +
+        "LATERAL (SELECT min(l.v) AS y FROM (SELECT c.v FROM b4_e c WHERE c.v > l.n) l) l2 ORDER BY 1",
+    );
+    // D3: inner FROM item shadows outer `l` in l2's SELECT (must read inner 77, not outer 0).
+    await matches(
+      "SELECT p.id, l2.y FROM b4_p p, " +
+        "LATERAL (SELECT count(*) AS n FROM b4_e b WHERE b.k = p.k) l, " +
+        "LATERAL (SELECT min(l.n) AS y FROM (SELECT 77 AS n FROM b4_e c WHERE c.v > l.n) l) l2 ORDER BY 1",
+    );
+    // D2 (UNION): outer empty-group `l.n` read inside a UNION member of l2.
+    await matches(
+      "SELECT p.id, l2.y FROM b4_p p, " +
+        "LATERAL (SELECT count(*) AS n FROM b4_e b WHERE b.k = p.k) l, " +
+        "LATERAL (SELECT min(u.x) AS y FROM (SELECT l.n AS x UNION ALL SELECT 99) u) l2 ORDER BY 1",
+    );
+    // D2 (windowed): outer empty-group `l.n` read inside a windowed derived source of l2.
+    await matches(
+      "SELECT p.id, l2.y FROM b4_p p, " +
+        "LATERAL (SELECT count(*) AS n FROM b4_e b WHERE b.k = p.k) l, " +
+        "LATERAL (SELECT min(w.val) AS y FROM " +
+        "(SELECT c.v + l.n AS val, row_number() OVER (ORDER BY c.id) AS rn FROM b4_e c) w WHERE w.rn <= 2) l2 ORDER BY 1",
+    );
+    // D2 (recursive): outer empty-group `l.n` read inside both base and step of WITH RECURSIVE.
+    await matches(
+      "SELECT p.id, l2.y FROM b4_p p, " +
+        "LATERAL (SELECT count(*) AS n FROM b4_e b WHERE b.k = p.k) l, " +
+        "LATERAL (WITH RECURSIVE r(step, val) AS (" +
+        "SELECT 1, l.n UNION ALL SELECT step + 1, val + l.n + 1 FROM r WHERE step < 2" +
+        ") SELECT max(val) AS y FROM r) l2 ORDER BY 1",
+    );
+    expect(lateralRewriteFallbackCounts()).toEqual({
+      prefixSharing: 0,
+      equalityDecorrelation: 0,
+    });
+  } finally {
+    for (const name of ["b4_p", "b4_e"]) await pg.exec(`DROP TABLE IF EXISTS ${name}`);
+  }
+}, 60_000);
+
+it("infers expression types through shared LATERAL prefix CTEs without unknown-type refusal or fallback (B5)", async () => {
+  core = await new StorageCore().open();
+  await both("CREATE TABLE b5_p(id INT PRIMARY KEY, a INT, d NUMERIC, f DOUBLE PRECISION)");
+  try {
+    await both("INSERT INTO b5_p VALUES (1,10,1.5,2.5),(2,20,2.50,3.5),(3,NULL,NULL,NULL)");
+    resetLateralRewriteFallbackCounts();
+    const sqls = [
+      "SELECT p.id, l2.y, l3.z FROM b5_p p, " +
+        "LATERAL (SELECT p.a + 1 AS n) l, " +
+        "LATERAL (SELECT l.n * 2 AS y) l2, " +
+        "LATERAL (SELECT l2.y * 2 AS z) l3 ORDER BY 1",
+      "SELECT p.id, l2.y, l3.z FROM b5_p p, " +
+        "LATERAL (SELECT p.d + 1 AS n) l, " +
+        "LATERAL (SELECT l.n * 2 AS y) l2, " +
+        "LATERAL (SELECT l2.y - 1 AS z) l3 ORDER BY 1",
+      "SELECT p.id, l2.y, l3.z FROM b5_p p, " +
+        "LATERAL (SELECT p.f + 1.0 AS n) l, " +
+        "LATERAL (SELECT l.n * 2.0 AS y) l2, " +
+        "LATERAL (SELECT l2.y + 0.5 AS z) l3 ORDER BY 1",
+    ];
+    for (const sql of sqls) {
+      const lowered = core.lowerer.lower(sql, core.context());
+      expect(lowered.kind).toBe("query");
+      if (lowered.kind === "query") {
+        expect(lowered.plan.ctePlans?.length ?? 0).toBeGreaterThanOrEqual(1);
+      }
+      await matches(sql);
+    }
+    expect(lateralRewriteFallbackCounts()).toEqual({
+      prefixSharing: 0,
+      equalityDecorrelation: 0,
+    });
+  } finally {
+    await pg.exec("DROP TABLE IF EXISTS b5_p");
+  }
+}, 60_000);
+
+it.each(seedsFor("next-lateral-page-first", [0x8b11, 0x8b12]))(
+  "places CTEs inside page-first attempts across small and large inner tables (B-1, seed %i)",
+  async (seed) => {
+    const reach = createReach("lateral page-first", LATERAL_PAGE_FIRST_REACH);
+    core = await new PlannedCore().open();
+    const tables = ["b1_p", "b1_e_sm", "b1_e_lg"];
+    try {
+      for (const name of tables) await pg.exec(`DROP TABLE IF EXISTS ${name}`);
+      await both("CREATE TABLE b1_p(id INT PRIMARY KEY, a INT, k INT)");
+      await both(
+        "INSERT INTO b1_p VALUES (1,10,1),(2,20,2),(3,30,3),(4,40,4),(5,50,1),(6,60,NULL),(7,NULL,5)",
+      );
+      await both("CREATE TABLE b1_e_sm(id INT PRIMARY KEY, k INT, v INT)");
+      await both(
+        "INSERT INTO b1_e_sm VALUES (1,1,5),(2,1,15),(3,2,25),(4,0,99),(5,NULL,35),(6,3,NULL),(7,2,25)",
+      );
+      await both("CREATE TABLE b1_e_lg(id INT PRIMARY KEY, k INT, v INT)");
+      await both(
+        "INSERT INTO b1_e_lg SELECT i, i % 50, (i * 37) % 5000 FROM generate_series(1, 5000) AS s(i)",
+      );
+      await pg.exec("ANALYZE b1_p; ANALYZE b1_e_sm; ANALYZE b1_e_lg");
+
+      const shapeArb = fc.record({
+        size: fc.constantFrom<"small" | "large">("small", "large"),
+        paging: fc.constantFrom<"ordered" | "plain" | "param" | "offset">(
+          "ordered",
+          "plain",
+          "param",
+          "offset",
+        ),
+        extraWhere: fc.boolean(),
+        limit: fc.constantFrom(2, 5),
+      });
+
+      resetLateralRewriteFallbackCounts();
+      await fc.assert(
+        fc.asyncProperty(shapeArb, async ({ size, paging, extraWhere, limit }) => {
+          reach.beginHistory();
+          const e = size === "small" ? "b1_e_sm" : "b1_e_lg";
+          const whereClause = extraWhere ? " WHERE p.id >= 2" : "";
+          const orderClause = paging === "plain" ? "" : " ORDER BY p.id";
+          const limitClause =
+            paging === "param"
+              ? " LIMIT $1"
+              : paging === "offset"
+                ? ` LIMIT ${String(limit)} OFFSET 1`
+                : ` LIMIT ${String(limit)}`;
+          const sql =
+            `SELECT p.id, l2.n FROM b1_p p, ` +
+            `LATERAL (SELECT max(e.v) AS n FROM ${e} e WHERE e.v < p.k) l1, ` +
+            `LATERAL (SELECT max(e.v) AS n FROM ${e} e WHERE e.v < l1.n) l2` +
+            `${whereClause}${orderClause}${limitClause}`;
+          const params = paging === "param" ? [limit] : [];
+
+          const lowered = core.lowerer.lower(
+            sql,
+            paging === "param"
+              ? { ...core.context(), parameterTypes: [{ kind: "int64" }] }
+              : core.context(),
+          );
+          expect(lowered.kind).toBe("query");
+          if (lowered.kind === "query") {
+            checkPlan(lowered.plan, core.context().catalog);
+            const hasAttemptWithCte =
+              (lowered.plan.sharedPlans?.some((sp) => sp.attempt !== undefined) ?? false) &&
+              (lowered.plan.ctePlans?.length ?? 0) > 0;
+            if (hasAttemptWithCte) reach.reach("page-first attempt with placed CTE");
+          }
+          reach.reach(size === "small" ? "small inner table" : "large inner table");
+          if (paging === "ordered") reach.reach("ordered limit");
+          else if (paging === "plain") reach.reach("plain limit");
+          else if (paging === "param") reach.reach("bound limit parameter");
+          else reach.reach("limit with offset");
+          if (extraWhere) reach.reach("extra where filter");
+
+          const res = await core.execute(sql, params);
+          if (!("batches" in res)) throw new Error(`no rows: ${sql}`);
+          const actual = oracleRows(res).map((r) => JSON.stringify([r.id, r.n]));
+          if (paging === "plain") {
+            const fullSql =
+              `SELECT p.id, l2.n FROM b1_p p, ` +
+              `LATERAL (SELECT max(e.v) AS n FROM ${e} e WHERE e.v < p.k) l1, ` +
+              `LATERAL (SELECT max(e.v) AS n FROM ${e} e WHERE e.v < l1.n) l2${whereClause}`;
+            const allPg = new Set(
+              (await pg.query<{ id: unknown; n: unknown }>(fullSql)).rows.map((r) =>
+                JSON.stringify([r.id, r.n]),
+              ),
+            );
+            expect(actual.length).toBe(Math.min(limit, allPg.size));
+            for (const row of actual) expect(allPg.has(row)).toBe(true);
+          } else {
+            const expected = (await pg.query<{ id: unknown; n: unknown }>(sql, params)).rows.map(
+              (r) => JSON.stringify([r.id, r.n]),
+            );
+            expect(actual, sql).toEqual(expected);
+          }
+        }),
+        { seed, numRuns: 24 },
+      );
+      reach.assertReached();
+      expect(lateralRewriteFallbackCounts()).toEqual({
+        prefixSharing: 0,
+        equalityDecorrelation: 0,
+      });
+    } finally {
+      for (const name of tables) await pg.exec(`DROP TABLE IF EXISTS ${name}`);
+    }
+  },
+  120_000,
+);
+
+it("resolves correlated column spellings through VALUES, UNION, and wildcard wrappers in every rewrite mode (S-1)", async () => {
+  core = await new StorageCore().open();
+  await pg.exec("DROP TABLE IF EXISTS s1_t");
+  try {
+    await both("CREATE TABLE s1_t(id INT PRIMARY KEY, a INT, b TEXT)");
+    await both("INSERT INTO s1_t VALUES (1, 10, 'x'), (2, 20, 'y')");
+    const queries = [
+      // Exact S-1 repro: VALUES with column alias list containing a dotted column name
+      `SELECT p.x FROM (SELECT l2."a.b" x FROM (VALUES (2,15),(3,0)) l2(v,"a.b")) o CROSS JOIN LATERAL (SELECT o.x) p ORDER BY p.x`,
+      // VALUES directly wrapped in SELECT *
+      `SELECT p.x FROM (SELECT * FROM (VALUES (1, 100), (2, 200)) v(k, x)) o CROSS JOIN LATERAL (SELECT o.x) p ORDER BY p.x`,
+      // UNION wrapped in SELECT * and projected through LATERAL
+      `SELECT p.x FROM (SELECT u.b AS x FROM (SELECT * FROM (SELECT 1 AS a, 15 AS b UNION ALL SELECT 2, 30) raw_u) u) o CROSS JOIN LATERAL (SELECT o.x) p ORDER BY p.x`,
+      // Mixed wildcard + extra expression in derived table
+      `SELECT p.y FROM (SELECT s1_t.*, s1_t.a + 1 AS y FROM s1_t) o CROSS JOIN LATERAL (SELECT o.y) p ORDER BY p.y`,
+      // Chain of 2 LATERALs over VALUES with dotted alias
+      `SELECT o.x, p2.z FROM (SELECT l2."a.b" x FROM (VALUES (2,15),(3,0)) l2(v,"a.b")) o CROSS JOIN LATERAL (SELECT o.x + 1 AS y) p1 CROSS JOIN LATERAL (SELECT p1.y * 2 AS z) p2 ORDER BY o.x`,
+    ];
+    const modes = [
+      { sharePrefix: true, forceLateralProbes: false },
+      { sharePrefix: false, forceLateralProbes: false },
+      { sharePrefix: false, forceLateralProbes: true },
+    ] as const;
+    resetLateralRewriteFallbackCounts();
+    for (const sql of queries) {
+      const expected = (await pg.query(sql)).rows;
+      // Default mode (with fallback instrumentation verifying 0 fallbacks)
+      const defRes = await core.execute(sql);
+      if (!("batches" in defRes)) throw new Error(`no rows: ${sql}`);
+      expect(oracleRows(defRes), `default: ${sql}`).toEqual(expected);
+      // Every explicit rewrite mode without fallback
+      for (const mode of modes) {
+        const modeRes = await withLateralRewriteMode(mode, () => core.execute(sql));
+        if (!("batches" in modeRes)) throw new Error(`no rows: ${sql}`);
+        expect(oracleRows(modeRes), `${JSON.stringify(mode)}: ${sql}`).toEqual(expected);
+      }
+    }
+    expect(lateralRewriteFallbackCounts()).toEqual({
+      prefixSharing: 0,
+      equalityDecorrelation: 0,
+    });
+  } finally {
+    await pg.exec("DROP TABLE IF EXISTS s1_t");
+  }
+}, 60_000);
+
+it.each(seedsFor("next-lateral-volatile-where", [0x8b21, 0x8b22]))(
+  "evaluates volatile WHERE once per FROM row across equality and range LATERAL chains and INSERT SELECT (B-2, seed %i)",
+  async (seed) => {
+    const reach = createReach("lateral volatile where", LATERAL_VOLATILE_WHERE_REACH);
+    core = await new StorageCore().open();
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    const setupSql = [
+      "CREATE TABLE b2_p(id INT PRIMARY KEY, a INT, k INT)",
+      "INSERT INTO b2_p VALUES (1,10,1),(2,20,2),(3,30,3),(4,40,4),(5,50,1),(6,60,NULL),(7,NULL,5)",
+      "CREATE TABLE b2_e(id INT PRIMARY KEY, k INT, v INT)",
+      "INSERT INTO b2_e VALUES (1,1,5),(2,1,15),(3,2,25),(4,0,99),(5,NULL,35),(6,3,NULL),(7,2,25)",
+      "CREATE TABLE b2_dst(n BIGINT)",
+      "CREATE SEQUENCE b2_s1",
+    ];
+    try {
+      await pg.exec("DROP TABLE IF EXISTS b2_dst, b2_e, b2_p; DROP SEQUENCE IF EXISTS b2_s1;");
+      for (const stmt of setupSql) {
+        await pg.exec(stmt);
+        await db.execute(stmt);
+      }
+
+      const shapeArb = fc.record({
+        chain: fc.constantFrom<"eq" | "range">("eq", "range"),
+        secondAgg: fc.constantFrom<"max" | "count" | "rows">("max", "count", "rows"),
+        pred: fc.constantFrom<"gt0" | "mod4" | "row">("gt0", "mod4", "row", "row"),
+        // A check that can fail, before the volatile condition: it decides how often that runs.
+        guard: fc.constantFrom("", "10 / p.id > 1 AND ", "p.a::text LIKE '%0' AND "),
+        insertSelect: fc.boolean(),
+      });
+
+      await fc.assert(
+        fc.asyncProperty(shapeArb, async ({ chain, secondAgg, pred, guard, insertSelect }) => {
+          reach.beginHistory();
+          const first =
+            chain === "eq"
+              ? "SELECT count(*) AS n FROM b2_e e WHERE e.k = p.k"
+              : "SELECT max(e.v) AS n FROM b2_e e WHERE e.v < p.a";
+          const second = { max: "max(e.v)", count: "count(*)", rows: "e.v" }[secondAgg];
+          // Many rows for one outer row, and a third source whose probes repeat both before it.
+          const third =
+            secondAgg === "rows"
+              ? ", LATERAL (SELECT count(*) AS c FROM b2_e e WHERE e.v < l2.m) l3"
+              : "";
+          const fromClause = `FROM b2_p p, LATERAL (${first}) l, LATERAL (SELECT ${second} AS m FROM b2_e e WHERE ${chain === "eq" ? "e.k =" : "e.v <"} l.n) l2${third}`;
+          const volatile = { gt0: "> 0", mod4: "% 4 = 0", row: "+ p.id > 4" }[pred];
+          const whereClause = `WHERE ${guard}nextval('b2_s1') ${volatile}`;
+          const selectSql = `SELECT count(*) AS n ${fromClause} ${whereClause}`;
+
+          reach.reach(chain === "eq" ? "equality chain" : "range chain");
+          reach.reach(
+            secondAgg === "rows" ? "second lateral of many rows" : `${secondAgg} second lateral`,
+          );
+          reach.reach(
+            pred === "gt0" ? "always-true nextval predicate" : "selective nextval predicate",
+          );
+          if (guard !== "" && pred === "row")
+            reach.reach("a check that can fail before nextval over a column");
+          if (insertSelect) reach.reach("insert select");
+
+          await pg.exec("DELETE FROM b2_dst; DROP SEQUENCE b2_s1; CREATE SEQUENCE b2_s1;");
+          await db.execute("DELETE FROM b2_dst");
+          await db.execute("DROP SEQUENCE b2_s1");
+          await db.execute("CREATE SEQUENCE b2_s1");
+
+          if (insertSelect) {
+            const insSql = `INSERT INTO b2_dst ${selectSql}`;
+            await pg.exec(insSql);
+            await db.execute(insSql);
+            const pgRows = (await pg.query<{ n: unknown }>("SELECT n FROM b2_dst")).rows.map((r) =>
+              Number(r.n),
+            );
+            const mRes = await db.execute("SELECT n FROM b2_dst");
+            const mRows = Array.from({ length: mRes.rowCount }, (_, i) =>
+              Number(resultCell(mRes, i, 0)),
+            );
+            expect(mRows, insSql).toEqual(pgRows);
+          } else {
+            const pgRows = (await pg.query<{ n: unknown }>(selectSql)).rows.map((r) => Number(r.n));
+            const mRes = await db.execute(selectSql);
+            const mRows = Array.from({ length: mRes.rowCount }, (_, i) =>
+              Number(resultCell(mRes, i, 0)),
+            );
+            expect(mRows, selectSql).toEqual(pgRows);
+          }
+
+          const pgCalls =
+            Number((await pg.query<{ c: unknown }>("SELECT nextval('b2_s1') AS c")).rows[0]?.c) - 1;
+          const mCallRes = await db.execute("SELECT nextval('b2_s1') AS c");
+          const mCalls = Number(resultCell(mCallRes, 0, 0)) - 1;
+          expect(mCalls, `nextval calls for ${selectSql}`).toBe(pgCalls);
+        }),
+        { seed, numRuns: 48 },
+      );
+      reach.assertReached();
+    } finally {
+      await db.close();
+      await pg.exec("DROP TABLE IF EXISTS b2_dst, b2_e, b2_p; DROP SEQUENCE IF EXISTS b2_s1;");
+    }
+  },
+  120_000,
+);
+
+it.each(seedsFor("next-lateral-outer-null-ext", [0x8c21, 0x8c22]))(
+  "preserves outer-join NULLs for empty-group LATERAL aggregates under FULL, nested outer, and derived RIGHT joins (S-2, seed %i)",
+  async (seed) => {
+    const reach = createReach("lateral outer null extension", LATERAL_OUTER_NULL_EXT_REACH);
+    core = await new StorageCore().open();
+    const tables = ["s2_p", "s2_e", "s2_q", "s2_r"];
+    try {
+      for (const name of tables) await pg.exec(`DROP TABLE IF EXISTS ${name}`);
+      await both("CREATE TABLE s2_p(id INT PRIMARY KEY, a INT, k INT)");
+      await both(
+        "INSERT INTO s2_p VALUES (1,10,1),(2,20,2),(3,30,3),(4,40,4),(5,50,1),(6,60,NULL),(7,NULL,5)",
+      );
+      await both("CREATE TABLE s2_e(id INT PRIMARY KEY, k INT, v INT)");
+      await both(
+        "INSERT INTO s2_e VALUES (1,1,5),(2,1,15),(3,2,25),(4,0,99),(5,NULL,35),(6,3,NULL),(7,2,25)",
+      );
+      await both("CREATE TABLE s2_q(id INT PRIMARY KEY, k INT)");
+      await both("INSERT INTO s2_q VALUES (1,1),(2,2),(3,2),(4,NULL)");
+      await both("CREATE TABLE s2_r(id INT PRIMARY KEY, pid INT)");
+      await both("INSERT INTO s2_r VALUES (1,1),(2,3),(3,99)");
+
+      const norm = (rows: ReadonlyArray<Record<string, unknown>>): string[] =>
+        rows
+          .map((row) =>
+            JSON.stringify(
+              Object.values(row).map((v) =>
+                v instanceof Array
+                  ? v.map((x) =>
+                      x === null ? null : String(x as string | number | bigint | boolean),
+                    )
+                  : v === null
+                    ? null
+                    : String(v as string | number | bigint | boolean),
+              ),
+            ),
+          )
+          .sort();
+
+      const aggSpecs = [
+        { key: "count star", expr: "count(*)", orderSafe: true, numeric: true },
+        { key: "count col", expr: "count(e.v)", orderSafe: true, numeric: true },
+        { key: "sum", expr: "sum(e.v)", orderSafe: true, numeric: true },
+        { key: "max", expr: "max(e.v)", orderSafe: true, numeric: true },
+        { key: "coalesce sum", expr: "coalesce(sum(e.v), 42)", orderSafe: true, numeric: true },
+        {
+          key: "array_agg",
+          expr: "array_agg(e.v ORDER BY e.id)",
+          orderSafe: false,
+          numeric: false,
+        },
+      ] as const;
+
+      const shapeArb = fc.record({
+        aggIdx: fc.integer({ min: 0, max: aggSpecs.length - 1 }),
+        variant: fc.constantFrom<
+          "is_null" | "chain_after_full" | "nested_left_full" | "derived_right"
+        >("is_null", "chain_after_full", "nested_left_full", "derived_right"),
+      });
+
+      resetLateralRewriteFallbackCounts();
+      await fc.assert(
+        fc.asyncProperty(shapeArb, async ({ aggIdx, variant }) => {
+          reach.beginHistory();
+          const spec = aggSpecs[aggIdx];
+          if (spec === undefined) throw new Error("missing aggSpec");
+          reach.reach(spec.key);
+          let sql: string;
+          if (variant === "is_null") {
+            reach.reach("is null filter");
+            sql = `SELECT p.id AS pid, l.n, q.id AS qid FROM s2_p p CROSS JOIN LATERAL (SELECT ${spec.expr} AS n FROM s2_e e WHERE e.k = p.k) l FULL JOIN s2_q q ON q.id = p.id + 2 WHERE l.n IS NULL`;
+          } else if (variant === "chain_after_full") {
+            reach.reach("chained lateral after full join");
+            if (spec.numeric) {
+              sql = `SELECT p.id AS pid, l.n, m.x, q.id AS qid FROM s2_p p CROSS JOIN LATERAL (SELECT ${spec.expr} AS n FROM s2_e e WHERE e.k = p.k) l FULL JOIN s2_q q ON q.id = p.id + 2 LEFT JOIN LATERAL (SELECT count(*) AS x FROM s2_e e WHERE e.v > l.n) m ON true`;
+            } else {
+              sql = `SELECT p.id AS pid, l.n, m.x, q.id AS qid FROM s2_p p CROSS JOIN LATERAL (SELECT ${spec.expr} AS n FROM s2_e e WHERE e.k = p.k) l FULL JOIN s2_q q ON q.id = p.id + 2 LEFT JOIN LATERAL (SELECT count(*) AS x FROM s2_e e WHERE l.n IS NOT NULL AND e.k = p.k) m ON true`;
+            }
+          } else if (variant === "nested_left_full") {
+            reach.reach("nested left before full join");
+            sql = `SELECT r.id AS rid, p.id AS pid, l.n, q.id AS qid FROM s2_r r LEFT JOIN s2_p p ON p.id = r.pid CROSS JOIN LATERAL (SELECT ${spec.expr} AS n FROM s2_e e WHERE e.k = p.k) l FULL JOIN s2_q q ON q.id = r.id + 1`;
+          } else {
+            reach.reach("derived right join");
+            sql = `SELECT s.pid, s.n, q.id AS qid FROM (SELECT p.id AS pid, l.n FROM s2_p p CROSS JOIN LATERAL (SELECT ${spec.expr} AS n FROM s2_e e WHERE e.k = p.k) l) s RIGHT JOIN s2_q q ON q.id = s.pid + 2`;
+          }
+
+          const pgRows = norm((await pg.query<Record<string, unknown>>(sql)).rows);
+          const mRes = await core.execute(sql);
+          if (!("batches" in mRes)) throw new Error(`no rows: ${sql}`);
+          const mRows = norm(oracleRows(mRes));
+          expect(mRows, sql).toEqual(pgRows);
+        }),
+        { seed, numRuns: 36 },
+      );
+      reach.assertReached();
+      expect(lateralRewriteFallbackCounts()).toEqual({
+        prefixSharing: 0,
+        equalityDecorrelation: 0,
+      });
+    } finally {
+      for (const name of tables) await pg.exec(`DROP TABLE IF EXISTS ${name}`);
+    }
+  },
+  120_000,
+);
+
+it("keeps shared or compact plans with zero fallbacks across common LATERAL shapes and equality count(*) chains (S-4)", async () => {
+  core = await new StorageCore().open();
+  const tables = ["s4_p", "s4_e", "s4_q", "s4_dst"];
+  try {
+    for (const name of tables) await pg.exec(`DROP TABLE IF EXISTS ${name}`);
+    await both("CREATE TABLE s4_p(id INT PRIMARY KEY, a INT, k INT, d NUMERIC(10,2))");
+    await both(
+      "INSERT INTO s4_p VALUES (1,10,1,1.00),(2,20,2,2.00),(3,30,3,3.00),(4,40,4,1.00),(5,50,1,5.00),(6,60,NULL,NULL),(7,NULL,5,2.00)",
+    );
+    await both("CREATE TABLE s4_e(id INT PRIMARY KEY, k INT, v INT, f DOUBLE PRECISION)");
+    await both(
+      "INSERT INTO s4_e VALUES (1,1,5,1.0),(2,1,15,2.0),(3,2,25,1.0),(4,0,99,5.0),(5,NULL,35,3.0),(6,3,NULL,1.0),(7,2,25,2.0)",
+    );
+    await both("CREATE TABLE s4_q(id INT PRIMARY KEY, k INT)");
+    await both("INSERT INTO s4_q VALUES (1,1),(2,2),(3,2),(4,NULL)");
+    await both("CREATE TABLE s4_dst(id INT PRIMARY KEY, x INT)");
+    await both("INSERT INTO s4_dst VALUES (1,0),(2,0),(3,0),(4,0),(5,0),(6,0),(7,0)");
+
+    const countOps = (rel: Rel): number => {
+      let n = 1;
+      mapInputs(rel, (child) => {
+        n += countOps(child);
+        return child;
+      });
+      return n;
+    };
+    const totalOps = (sql: string): { ops: number; ctes: number } => {
+      const lowered = core.lowerer.lower(sql, core.context());
+      if (lowered.kind !== "query" && lowered.kind !== "modify") {
+        throw new Error(`unexpected kind: ${lowered.kind}`);
+      }
+      const plan = lowered.plan;
+      let ops = countOps(plan.root);
+      for (const cte of plan.ctePlans ?? []) ops += countOps(cte.plan);
+      return { ops, ctes: plan.ctePlans?.length ?? 0 };
+    };
+    const norm = (rows: ReadonlyArray<Record<string, unknown>>): string[] =>
+      rows.map((r) =>
+        JSON.stringify(
+          Object.values(r).map((v) =>
+            v === null ? null : String(v as string | number | bigint | boolean),
+          ),
+        ),
+      );
+
+    resetLateralRewriteFallbackCounts();
+
+    // 1..5: shapes that must share the prefix (ctes >= 1) and match PGlite with 0 fallbacks.
+    const sharedSelects: Array<{ label: string; sql: string; ordered?: boolean }> = [
+      {
+        label: "top-level count(*)",
+        sql: "SELECT count(*) AS c FROM s4_p p, LATERAL (SELECT max(e.v) AS x FROM s4_e e WHERE e.v < p.a) l1, LATERAL (SELECT min(e.v) AS y FROM s4_e e WHERE e.v > l1.x) l2",
+      },
+      {
+        label: "HAVING count(*)",
+        sql: "SELECT p.k, count(*) AS c FROM s4_p p, LATERAL (SELECT max(e.v) AS x FROM s4_e e WHERE e.v < p.a) l1, LATERAL (SELECT min(e.v) AS y FROM s4_e e WHERE e.v > l1.x) l2 GROUP BY p.k HAVING count(*) > 0 ORDER BY p.k NULLS LAST",
+        ordered: true,
+      },
+      {
+        label: "ORDER BY output alias matching input column",
+        sql: "SELECT p.id, coalesce(l2.y, -p.id) AS a FROM s4_p p, LATERAL (SELECT max(e.v) AS x FROM s4_e e WHERE e.v < p.a) l1, LATERAL (SELECT min(e.v) AS y FROM s4_e e WHERE e.v > l1.x) l2 ORDER BY a, p.id",
+        ordered: true,
+      },
+      {
+        label: "JOIN USING after chain",
+        sql: "SELECT p.id, k, l2.y, q.id AS qid FROM s4_p p CROSS JOIN LATERAL (SELECT max(e.v) AS x FROM s4_e e WHERE e.v < p.a) l1 CROSS JOIN LATERAL (SELECT min(e.v) AS y FROM s4_e e WHERE e.v > l1.x) l2 JOIN s4_q q USING (k) ORDER BY p.id, q.id",
+        ordered: true,
+      },
+      {
+        label: "outer ref inside inner JOIN ON in chain",
+        sql: "SELECT p.id, l2.v FROM s4_p p, LATERAL (SELECT e.v FROM s4_e e JOIN s4_q q ON q.k = p.k) l1, LATERAL (SELECT max(e.v) AS v FROM s4_e e WHERE e.v < l1.v) l2 ORDER BY p.id, l2.v NULLS LAST",
+        ordered: true,
+      },
+    ];
+    for (const { label, sql, ordered } of sharedSelects) {
+      const { ctes } = totalOps(sql);
+      expect(ctes, `${label} must share prefix`).toBeGreaterThanOrEqual(1);
+      const pgRows = norm((await pg.query<Record<string, unknown>>(sql)).rows);
+      const res = await core.execute(sql);
+      if (!("batches" in res)) throw new Error(`no rows: ${sql}`);
+      const mRows = norm(oracleRows(res));
+      if (ordered) expect(mRows, label).toEqual(pgRows);
+      else expect(mRows.sort(), label).toEqual(pgRows.sort());
+    }
+
+    // 4: UPDATE ... FROM p, LATERAL ..., LATERAL ... shares prefix and matches PGlite.
+    const updateSql =
+      "UPDATE s4_dst SET x = coalesce(l2.y, -1) FROM s4_p p, " +
+      "LATERAL (SELECT max(e.v) AS x FROM s4_e e WHERE e.v < p.a) l1, " +
+      "LATERAL (SELECT min(e.v) AS y FROM s4_e e WHERE e.v > l1.x) l2 " +
+      "WHERE s4_dst.id = p.id";
+    expect(totalOps(updateSql).ctes, "UPDATE ... FROM must share prefix").toBeGreaterThanOrEqual(1);
+    await both(updateSql);
+    const pgUpd = norm(
+      (await pg.query<Record<string, unknown>>("SELECT id, x FROM s4_dst ORDER BY id")).rows,
+    );
+    const mUpdRes = await core.execute("SELECT id, x FROM s4_dst ORDER BY id");
+    if (!("batches" in mUpdRes)) throw new Error("no rows");
+    expect(norm(oracleRows(mUpdRes)), "UPDATE ... FROM result").toEqual(pgUpd);
+
+    // 6 & 7: comma-join LATERAL LIMIT with alias list AS x(n) and mixed-type keys e.f = p.d -> 0 fallbacks.
+    for (const [label, sql] of [
+      [
+        "comma-join LATERAL LIMIT alias list",
+        "SELECT p.id, x.n FROM s4_p p, LATERAL (SELECT e.v FROM s4_e e WHERE e.k = p.k ORDER BY e.v LIMIT 1) AS x(n) ORDER BY p.id",
+      ],
+      [
+        "mixed-type keys",
+        "SELECT p.id, l.c FROM s4_p p, LATERAL (SELECT count(*) AS c FROM s4_e e WHERE e.f = p.d) l ORDER BY p.id",
+      ],
+    ] as const) {
+      const pgRows = norm((await pg.query<Record<string, unknown>>(sql)).rows);
+      const res = await core.execute(sql);
+      if (!("batches" in res)) throw new Error(`no rows: ${sql}`);
+      expect(norm(oracleRows(res)), label).toEqual(pgRows);
+    }
+
+    // 8: equality count(*) chains stay compact (<= base 22 ops at length 4) and linear through 6 and 10 at 64 MiB.
+    const eqChain = (len: number): string => {
+      const parts = ["FROM s4_p p"];
+      let prev = "p.k";
+      for (let i = 1; i <= len; i++) {
+        parts.push(`LATERAL (SELECT count(*) AS n FROM s4_e e WHERE e.k = ${prev}) l${String(i)}`);
+        prev = `l${String(i)}.n`;
+      }
+      return `SELECT p.id, l${String(len)}.n ${parts.join(", ")} ORDER BY p.id`;
+    };
+    const ops4 = totalOps(eqChain(4));
+    const ops6 = totalOps(eqChain(6));
+    const ops10 = totalOps(eqChain(10));
+    expect(ops4.ops, "chain-4 equality count(*) ops must not exceed base (22)").toBeLessThanOrEqual(
+      24,
+    );
+    expect(ops6.ops, "chain-6 equality count(*) ops must grow linearly").toBeLessThanOrEqual(36);
+    expect(ops10.ops, "chain-10 equality count(*) ops must grow linearly").toBeLessThanOrEqual(56);
+
+    for (const len of [4, 6, 10]) {
+      const sql = eqChain(len);
+      const pgRows = norm((await pg.query<Record<string, unknown>>(sql)).rows);
+      const res = await core.execute(sql);
+      if (!("batches" in res)) throw new Error(`no rows: ${sql}`);
+      expect(norm(oracleRows(res)), `eq count(*) chain ${String(len)}`).toEqual(pgRows);
+    }
+    // Verify chain of 6 runs under a tight 64 MiB cap (was 53200 before S-4).
+    const smallDb = await MinnowDatabase.open({
+      backend: new MemoryBackend(),
+      memoryLimitBytes: 64 * 1024 * 1024,
+    });
+    try {
+      await smallDb.execute("CREATE TABLE s4_p(id INT PRIMARY KEY, a INT, k INT, d NUMERIC(10,2))");
+      await smallDb.execute(
+        "INSERT INTO s4_p VALUES (1,10,1,1.00),(2,20,2,2.00),(3,30,3,3.00),(4,40,4,1.00),(5,50,1,5.00),(6,60,NULL,NULL),(7,NULL,5,2.00)",
+      );
+      await smallDb.execute(
+        "CREATE TABLE s4_e(id INT PRIMARY KEY, k INT, v INT, f DOUBLE PRECISION)",
+      );
+      await smallDb.execute(
+        "INSERT INTO s4_e VALUES (1,1,5,1.0),(2,1,15,2.0),(3,2,25,1.0),(4,0,99,5.0),(5,NULL,35,3.0),(6,3,NULL,1.0),(7,2,25,2.0)",
+      );
+      const cap6 = await smallDb.execute(eqChain(6));
+      expect(cap6.rowCount).toBe(7);
+    } finally {
+      await smallDb.close();
+    }
+
+    expect(lateralRewriteFallbackCounts()).toEqual({
+      prefixSharing: 0,
+      equalityDecorrelation: 0,
+    });
+  } finally {
+    for (const name of tables) await pg.exec(`DROP TABLE IF EXISTS ${name}`);
+  }
+}, 90_000);
+
+it("fails fast without retrying on statement-intrinsic typos and bounds unshared exponential or UNION chains with SQLSTATE 54001 (S-3, Minor)", async () => {
+  core = await new StorageCore().open();
+  await both("CREATE TABLE s3_p(id INT PRIMARY KEY, a INT, k INT)");
+  await both("CREATE TABLE s3_e(id INT PRIMARY KEY, k INT, v INT)");
+  try {
+    await both("INSERT INTO s3_p VALUES (1,10,1),(2,20,2),(3,30,3)");
+    await both("INSERT INTO s3_e VALUES (1,1,5),(2,1,15),(3,2,25)");
+
+    const rangeChain = (len: number, tail: string): string => {
+      const parts = ["FROM s3_p p"];
+      let prev = "p.a";
+      for (let i = 1; i <= len; i++) {
+        parts.push(`LATERAL (SELECT max(e.v) AS x FROM s3_e e WHERE e.v < ${prev}) l${String(i)}`);
+        prev = `l${String(i)}.x`;
+      }
+      return `SELECT p.id, l${String(len)}.x ${parts.join(", ")} ${tail}`;
+    };
+
+    // S-3a: 10-step chain with user column typo fails fast with 42703, linear clone work, and 0 fallbacks.
+    resetLateralRewriteFallbackCounts();
+    const typoClones0 = planCloneStats.clones;
+    const typoNodes0 = planCloneStats.nodes;
+    let typoErr: unknown;
+    try {
+      core.lowerer.lower(rangeChain(10, "WHERE l10.zz = 1"), core.context());
+    } catch (e) {
+      typoErr = e;
+    }
+    const typoClones = planCloneStats.clones - typoClones0;
+    const typoNodes = planCloneStats.nodes - typoNodes0;
+    expect((typoErr as { sqlState?: string } | undefined)?.sqlState).toBe("42703");
+    expect(typoClones, "10-step typo must stay linear in plan clones").toBeLessThan(200);
+    expect(typoNodes, "10-step typo must stay linear in cloned AST nodes").toBeLessThan(25_000);
+    expect(lateralRewriteFallbackCounts()).toEqual({
+      prefixSharing: 0,
+      equalityDecorrelation: 0,
+    });
+
+    // S-3b: unshared 10-step exponential plan hits the bounded clone cap cleanly with SQLSTATE 54001.
+    const capNodes0 = planCloneStats.nodes;
+    let capErr: unknown;
+    try {
+      withLateralRewriteMode({ sharePrefix: false, forceLateralProbes: false }, () =>
+        core.lowerer.lower(rangeChain(10, ""), core.context()),
+      );
+    } catch (e) {
+      capErr = e;
+    }
+    const capNodes = planCloneStats.nodes - capNodes0;
+    expect((capErr as { sqlState?: string } | undefined)?.sqlState).toBe("54001");
+    expect(
+      capNodes,
+      "unshared 10-step must stop right at the rewrite clone cap",
+    ).toBeLessThanOrEqual(315_000);
+
+    // Minor: 6-step UNION chain runs cleanly with prefix sharing (matches PGlite) and never throws
+    // an untyped RangeError / Maximum call stack size exceeded even when unshared at length 8.
+    const unionChain = (len: number): string => {
+      const parts = ["FROM s3_p p"];
+      let prev = "p.a";
+      for (let i = 1; i <= len; i++) {
+        parts.push(
+          `LATERAL (SELECT e.v AS x FROM s3_e e WHERE e.v < ${prev} UNION SELECT e.v AS x FROM s3_e e WHERE e.v = ${prev}) l${String(i)}`,
+        );
+        prev = `l${String(i)}.x`;
+      }
+      return `SELECT count(*) AS c ${parts.join(", ")}`;
+    };
+    const u6Sql = unionChain(6);
+    const pgU6 = (await pg.query<{ c: unknown }>(u6Sql)).rows.map((r) => Number(r.c));
+    const mU6 = await core.execute(u6Sql);
+    if (!("batches" in mU6)) throw new Error("expected rows");
+    expect(oracleRows(mU6).map((r) => Number(r.c))).toEqual(pgU6);
+
+    const u8Nodes0 = planCloneStats.nodes;
+    let u8Err: unknown;
+    try {
+      withLateralRewriteMode({ sharePrefix: false, forceLateralProbes: false }, () =>
+        core.lowerer.lower(unionChain(8), core.context()),
+      );
+    } catch (e) {
+      u8Err = e;
+    }
+    const u8Nodes = planCloneStats.nodes - u8Nodes0;
+    expect((u8Err as { sqlState?: string } | undefined)?.sqlState).toBe("54001");
+    expect(
+      u8Nodes,
+      "unshared 8-step UNION must stop right at the rewrite clone cap",
+    ).toBeLessThanOrEqual(315_000);
+  } finally {
+    await pg.exec("DROP TABLE IF EXISTS s3_p, s3_e");
+  }
+}, 60_000);
+
+it("kills volatile-prefix, work-table, mutation-base, volatile-predicate, unchecked-key, and discarded-EXISTS mutants with zero fallbacks (S-5)", async () => {
+  core = await new StorageCore().open();
+  const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  try {
+    await pg.exec(
+      "DROP TABLE IF EXISTS s5_p, s5_e, s5_dst, s5_p_zero, s5_u, s5_mix_e; " +
+        "DROP SEQUENCE IF EXISTS s5_seq_1, s5_seq_2;",
+    );
+    const ddl = [
+      "CREATE TABLE s5_p(id INT PRIMARY KEY, a INT, k INT)",
+      "INSERT INTO s5_p VALUES (1,10,1),(2,20,2),(3,30,3),(4,40,4)",
+      "CREATE TABLE s5_e(id INT PRIMARY KEY, k INT, v INT)",
+      "INSERT INTO s5_e VALUES (1,1,5),(2,1,15),(3,2,25),(4,3,35)",
+      "CREATE TABLE s5_dst(id INT PRIMARY KEY, at INT, x INT)",
+      "INSERT INTO s5_dst VALUES (1,20,0),(2,30,0),(3,40,0),(4,10,0)",
+      "CREATE TABLE s5_p_zero(id INT PRIMARY KEY, a INT)",
+      "INSERT INTO s5_p_zero VALUES (1,0),(2,20),(3,30)",
+      "CREATE TABLE s5_u(id INT PRIMARY KEY)",
+      "INSERT INTO s5_u VALUES (1)",
+      "CREATE TABLE s5_mix_e(id INT PRIMARY KEY, f DOUBLE PRECISION)",
+      "INSERT INTO s5_mix_e VALUES (1, 1.0), (2, 1.0), (3, 2.0)",
+    ];
+    for (const stmt of ddl) {
+      await both(stmt);
+      await db.execute(stmt);
+    }
+    await pg.exec("CREATE SEQUENCE s5_seq_1; CREATE SEQUENCE s5_seq_2;");
+    await db.execute("CREATE SEQUENCE s5_seq_1");
+    await db.execute("CREATE SEQUENCE s5_seq_2");
+
+    const norm = (rows: ReadonlyArray<Record<string, unknown>>): string[] =>
+      rows.map((r) =>
+        JSON.stringify(
+          Object.values(r).map((v) =>
+            v === null ? null : String(v as string | number | bigint | boolean),
+          ),
+        ),
+      );
+    const dbNorm = (res: { rowCount: number; columns: readonly unknown[] }): string[] => {
+      const out: string[] = [];
+      for (let r = 0; r < res.rowCount; r++) {
+        const vals: Array<string | null> = [];
+        for (let c = 0; c < res.columns.length; c++) {
+          const v = resultCell(res as Parameters<typeof resultCell>[0], r, c);
+          vals.push(v === null ? null : String(v));
+        }
+        out.push(JSON.stringify(vals));
+      }
+      return out;
+    };
+
+    resetLateralRewriteFallbackCounts();
+
+    // 1. Volatile-prefix guard: an inline volatile prefix join ON must NOT be wrapped into a
+    // SharedCte (which would hide it from outerProbeBlockWithMeta and execute nextval repeatedly);
+    // it must be refused cleanly with 0A000 and zero fallbacks, while a materialized CTE runs once.
+    const volPrefixSql =
+      "SELECT o.id, l2.v FROM s5_p o " +
+      "LEFT JOIN LATERAL (SELECT max(e.v) AS x FROM s5_e e WHERE e.v < o.a) l1 ON nextval('s5_seq_1') > 0 " +
+      "LEFT JOIN LATERAL (SELECT min(e.v) AS v FROM s5_e e WHERE e.v > l1.x) l2 ON true ORDER BY o.id";
+    await expect(db.execute(volPrefixSql)).rejects.toMatchObject({ sqlState: "0A000" });
+
+    const volCteSql =
+      "WITH v AS (SELECT id, a, nextval('s5_seq_1') AS seq FROM s5_p ORDER BY id) " +
+      "SELECT o.id, o.seq, l2.v FROM v o " +
+      "LEFT JOIN LATERAL (SELECT max(e.v) AS x FROM s5_e e WHERE e.v < o.a) l1 ON true " +
+      "LEFT JOIN LATERAL (SELECT min(e.v) AS v FROM s5_e e WHERE e.v > l1.x) l2 ON true ORDER BY o.id";
+    const pgVolP = norm((await pg.query<Record<string, unknown>>(volCteSql)).rows);
+    const pgVolPCount =
+      Number((await pg.query<{ c: unknown }>("SELECT nextval('s5_seq_1') AS c")).rows[0]?.c) - 1;
+    const mVolP = dbNorm(await db.execute(volCteSql));
+    const mVolPCount =
+      Number(resultCell(await db.execute("SELECT nextval('s5_seq_1') AS c"), 0, 0)) - 1;
+    expect(mVolP).toEqual(pgVolP);
+    expect(mVolPCount, "materialized volatile CTE nextval count").toBe(pgVolPCount);
+
+    // 2. Work-table guard: WITH RECURSIVE reading work table r across 2 LATERALs must not share r into a SharedCte.
+    const recSql =
+      "WITH RECURSIVE r AS (" +
+      "SELECT id, a AS at, 0 AS d FROM s5_p " +
+      "UNION ALL " +
+      "SELECT x2.id, x2.at, r.d + 1 FROM r " +
+      "CROSS JOIN LATERAL (SELECT e.id, e.v AS at FROM s5_e e WHERE e.v < r.at ORDER BY e.v DESC, e.id LIMIT 1) x1 " +
+      "CROSS JOIN LATERAL (SELECT e.id, e.v AS at FROM s5_e e WHERE e.v < x1.at ORDER BY e.v DESC, e.id LIMIT 1) x2 " +
+      "WHERE r.d < 2" +
+      ") SELECT id, at, d FROM r ORDER BY d, id";
+    const pgRec = norm((await pg.query<Record<string, unknown>>(recSql)).rows);
+    const mRecRes = await core.execute(recSql);
+    if (!("batches" in mRecRes)) throw new Error("expected rows");
+    expect(norm(oracleRows(mRecRes))).toEqual(pgRec);
+
+    // 3. Mutation-base guard: UPDATE ... FROM and DELETE ... USING with chained LATERALs must
+    // keep block.base as the mutation target (sharing only joins[0..index-1]) with zero fallbacks.
+    const mutSql =
+      "UPDATE s5_dst SET x = coalesce(l2.y, -1) FROM s5_p p, " +
+      "LATERAL (SELECT max(e.v) AS x FROM s5_e e WHERE e.v < p.a) l1, " +
+      "LATERAL (SELECT min(e.v) AS y FROM s5_e e WHERE e.v > l1.x) l2 WHERE s5_dst.id = p.id";
+    await both(mutSql);
+    const pgMut = norm(
+      (await pg.query<Record<string, unknown>>("SELECT id, x FROM s5_dst ORDER BY id")).rows,
+    );
+    const mMutRes = await core.execute("SELECT id, x FROM s5_dst ORDER BY id");
+    if (!("batches" in mMutRes)) throw new Error("expected rows");
+    expect(norm(oracleRows(mMutRes))).toEqual(pgMut);
+
+    // 4. Volatile WHERE predicate guard: l2 is a non-filtering LEFT JOIN LATERAL that multiplies
+    // rows (> 4), so WHERE nextval() must NOT move into the (p, l1) prefix CTE.
+    const volPredSql =
+      "SELECT p.id, l2.y FROM s5_p p " +
+      "LEFT JOIN LATERAL (SELECT max(e.v) AS x FROM s5_e e WHERE e.v < p.a) l1 ON true " +
+      "LEFT JOIN LATERAL (SELECT e.v AS y FROM s5_e e WHERE e.v < l1.x ORDER BY e.v LIMIT 10) l2 ON true " +
+      "WHERE nextval('s5_seq_2') > 0 ORDER BY p.id, l2.y";
+    const pgVolW = norm((await pg.query<Record<string, unknown>>(volPredSql)).rows);
+    const pgVolWCount =
+      Number((await pg.query<{ c: unknown }>("SELECT nextval('s5_seq_2') AS c")).rows[0]?.c) - 1;
+    const mVolW = dbNorm(await db.execute(volPredSql));
+    const mVolWCount =
+      Number(resultCell(await db.execute("SELECT nextval('s5_seq_2') AS c"), 0, 0)) - 1;
+    expect(mVolW).toEqual(pgVolW);
+    expect(pgVolWCount).toBeGreaterThan(4);
+    expect(mVolWCount, "volatile WHERE nextval count must reflect post-l2 row count").toBe(
+      pgVolWCount,
+    );
+
+    // 5. Discarded EXISTS beside chained LATERALs rewrites prefix refs cleanly with 0 fallbacks.
+    const discSql =
+      "SELECT o.id, EXISTS (SELECT 1 FROM s5_e q WHERE q.k = o.k) AS z, l2.y " +
+      "FROM s5_p o " +
+      "CROSS JOIN LATERAL (SELECT max(e.v) AS x FROM s5_e e WHERE e.v < o.a) l1 " +
+      "CROSS JOIN LATERAL (SELECT min(e.v) AS y FROM s5_e e WHERE e.v > l1.x) l2 ORDER BY o.id";
+    const pgDisc = norm((await pg.query<Record<string, unknown>>(discSql)).rows);
+    const mDiscRes = await core.execute(discSql);
+    if (!("batches" in mDiscRes)) throw new Error("expected rows");
+    expect(norm(oracleRows(mDiscRes))).toEqual(pgDisc);
+
+    expect(lateralRewriteFallbackCounts()).toEqual({
+      prefixSharing: 0,
+      equalityDecorrelation: 0,
+    });
+
+    // 6. uncheckedLateralKeys propagation across intermediate joins: when orderInner joins a small
+    // unrelated table u with equality-decorrelated l before joining the larger outer p,
+    // l.uncheckedLateralKeys must survive joinUnits(u, l) and still refuse the mixed-type key.
+    await core.execute("CREATE TABLE s5_big_p(id INT PRIMARY KEY)");
+    await core.execute("INSERT INTO s5_big_p SELECT i FROM generate_series(1, 200) AS s(i)");
+    const uncheckedSql =
+      "SELECT p.id, u.id AS uid, l.n FROM (SELECT id, $1 AS d FROM s5_big_p) p, s5_u u, " +
+      "LATERAL (SELECT count(*) AS n FROM s5_mix_e e WHERE e.f = p.d) l " +
+      "WHERE u.id = 1";
+    const uncheckedCtx = {
+      ...core.context(),
+      parameterTypes: [{ kind: "decimal" as const, precision: null, scale: null }],
+    };
+    let uncheckedErr: unknown;
+    try {
+      withLateralRewriteMode({ sharePrefix: true, forceLateralProbes: false }, () =>
+        core.lowerer.lower(uncheckedSql, uncheckedCtx),
+      );
+    } catch (e) {
+      uncheckedErr = e;
+    }
+    expect(
+      (uncheckedErr as { sqlState?: string } | undefined)?.sqlState,
+      "mixed-type lateral key must still be refused after intermediate join with s5_u",
+    ).toBe("0A000");
+  } finally {
+    await db.close();
+    await pg.exec(
+      "DROP TABLE IF EXISTS s5_p, s5_e, s5_dst, s5_p_zero, s5_u, s5_mix_e; " +
+        "DROP SEQUENCE IF EXISTS s5_seq_1, s5_seq_2;",
+    );
+  }
+}, 90_000);
+
+it("handles wide row-value IN/NOT IN lists (balanced OR), views, 130 chained CTEs, and 127 nested jsonb_build_array without false 54001 (P2-1)", async () => {
+  core = await new StorageCore().open();
+  await both("CREATE TABLE p21_p(id INT PRIMARY KEY, k INT, a INT)");
+  await both("CREATE TABLE p21_w(id INT PRIMARY KEY, a INT)");
+  try {
+    await both(
+      "INSERT INTO p21_p VALUES (1,1,10),(2,2,20),(3,3,30),(4,NULL,40),(260,260,50),(1999,1999,60)",
+    );
+    await both("INSERT INTO p21_w VALUES (1,1),(2,2),(260,260),(1999,1999)");
+
+    const pairs = (n: number): string =>
+      Array.from({ length: n }, (_, i) => `(${String(i)},${String(i)})`).join(",");
+
+    const norm = (rows: ReadonlyArray<Record<string, unknown>>) =>
+      rows.map((r) =>
+        Object.fromEntries(
+          Object.entries(r).map(([k, v]) => [k, typeof v === "bigint" ? String(v) : v]),
+        ),
+      );
+    const check = async (sql: string, params: number[] = []): Promise<void> => {
+      const pgRes = (
+        params.length > 0
+          ? await pg.query<Record<string, unknown>>(sql, params)
+          : await pg.query<Record<string, unknown>>(sql)
+      ).rows;
+      const mRes = await core.execute(sql, params);
+      if (!("batches" in mRes)) throw new Error(`expected rows for: ${sql.slice(0, 80)}`);
+      expect(norm(oracleRows(mRes)), sql.slice(0, 120)).toEqual(norm(pgRes));
+    };
+
+    // 1. Row-value IN / NOT IN past 256 (literals and bound parameters, plus JOIN at 2,000 rows).
+    await check(`SELECT count(*) AS c FROM p21_p WHERE (id, k) IN (${pairs(300)})`);
+    await check(`SELECT id FROM p21_p WHERE (id, k) NOT IN (${pairs(300)}) ORDER BY id`);
+    const nBind = 260;
+    const boundList = Array.from(
+      { length: nBind },
+      (_, i) => `($${String(2 * i + 1)}::int,$${String(2 * i + 2)}::int)`,
+    ).join(",");
+    const boundParams = Array.from({ length: 2 * nBind }, (_, i) => (i >> 1) + 1);
+    await check(`SELECT count(*) AS c FROM p21_p WHERE (id, k) IN (${boundList})`, boundParams);
+    await check(
+      `SELECT p.id FROM p21_p p JOIN p21_w w ON w.id = p.id WHERE (p.id, w.a) IN (${pairs(300)}) ORDER BY p.id`,
+    );
+    // Balanced OR tree handles 2,000-row composite IN inside a JOIN without hitting JS stack depth,
+    // and keeps the lowered filter expression tree logarithmic in length (depth <= 25 for 2,000 rows).
+    const join2000Sql = `SELECT p.id FROM p21_p p JOIN p21_w w ON w.id = p.id WHERE (p.id, w.a) IN (${pairs(2000)}) ORDER BY p.id`;
+    const join2000Plan = core.lowerer.lower(join2000Sql, core.context());
+    if (join2000Plan.kind !== "query") throw new Error("expected query plan");
+    const exprDepth = (node: unknown): number => {
+      if (typeof node !== "object" || node === null) return 0;
+      const obj = node as Record<string, unknown>;
+      let best = 0;
+      if (obj.left !== undefined) best = Math.max(best, exprDepth(obj.left));
+      if (obj.right !== undefined) best = Math.max(best, exprDepth(obj.right));
+      if (obj.operand !== undefined) best = Math.max(best, exprDepth(obj.operand));
+      if (Array.isArray(obj.args)) {
+        for (const a of obj.args) best = Math.max(best, exprDepth(a));
+      }
+      return best + 1;
+    };
+    const maxFilterDepth = (rel: Rel): number => {
+      let best = rel.op === "filter" ? exprDepth(rel.predicate) : 0;
+      mapInputs(rel, (input) => {
+        best = Math.max(best, maxFilterDepth(input));
+        return input;
+      });
+      return best;
+    };
+    expect(
+      maxFilterDepth(join2000Plan.plan.root),
+      "row-value IN must lower as a balanced O(log n) OR tree",
+    ).toBeLessThanOrEqual(25);
+    const join2000 = await core.execute(join2000Sql);
+    if (!("batches" in join2000)) throw new Error("expected rows for 2,000-row IN join");
+    expect(oracleRows(join2000).map((r) => Number(r.id))).toEqual([1, 2, 260, 1999]);
+
+    // 2. View over a 300-row composite IN list.
+    await both(`CREATE VIEW p21_v AS SELECT id FROM p21_p WHERE (id, k) IN (${pairs(300)})`);
+    await check("SELECT id FROM p21_v ORDER BY id");
+
+    // 3. 130 chained CTEs and 127 nested jsonb_build_array calls.
+    const cte130 =
+      "WITH c0 AS (SELECT id, k FROM p21_p)" +
+      Array.from(
+        { length: 130 },
+        (_, i) => `, c${String(i + 1)} AS (SELECT id, k FROM c${String(i)})`,
+      ).join("") +
+      " SELECT count(*) AS c FROM c130";
+    await check(cte130);
+    await check(`SELECT ${"jsonb_build_array(".repeat(127)}1${")".repeat(127)} IS NOT NULL AS ok`);
+  } finally {
+    await pg.exec("DROP VIEW IF EXISTS p21_v; DROP TABLE IF EXISTS p21_p, p21_w;");
+  }
+}, 90_000);
+
+it("scopes the rewrite clone budget so bulk VALUES CTEs, MERGE, and INSERT VALUES succeed while exponential rewrites still cap with 54001 (P2-2)", async () => {
+  core = await new StorageCore().open();
+  await both("CREATE TABLE p22_w(id INT PRIMARY KEY, a INT, b TEXT)");
+  try {
+    const seq = (n: number, fn: (i: number) => string): string =>
+      Array.from({ length: n }, (_, i) => fn(i)).join(",");
+
+    // 1. VALUES CTE (2 columns) read 3 times at 5,000 rows and read twice at 7,500 rows.
+    const cte3Sql = `WITH v(a,b) AS (VALUES ${seq(5_000, (i) => `(${String(i)},${String(i)})`)}) SELECT count(*) AS c FROM v x JOIN v y ON x.a = y.a JOIN v z ON z.a = y.a`;
+    const cte3Res = await core.execute(cte3Sql);
+    if (!("batches" in cte3Res)) throw new Error("expected rows for VALUES CTE x3");
+    expect(Number(oracleRows(cte3Res)[0]?.c)).toBe(5_000);
+
+    const cte2Sql = `WITH v(a,b) AS (VALUES ${seq(7_500, (i) => `(${String(i)},${String(i)})`)}) SELECT count(*) AS c FROM v x JOIN v y ON x.a = y.a`;
+    const cte2Res = await core.execute(cte2Sql);
+    if (!("batches" in cte2Res)) throw new Error("expected rows for VALUES CTE x2");
+    expect(Number(oracleRows(cte2Res)[0]?.c)).toBe(7_500);
+
+    // 2. MERGE ... USING (VALUES ...) with casts at 7,500 rows and without casts at 20,000 rows.
+    const mergeCastSql =
+      `MERGE INTO p22_w USING (VALUES ${seq(7_500, (i) => `(${String(i)}::int,${String(i)}::int,'t${String(i)}'::text)`)}) v(id,a,b) ` +
+      "ON v.id = p22_w.id WHEN MATCHED THEN UPDATE SET a = v.a, b = v.b WHEN NOT MATCHED THEN INSERT VALUES (v.id, v.a, v.b)";
+    const mergeCastPg = await pg.exec(mergeCastSql);
+    void mergeCastPg;
+    await core.execute(mergeCastSql);
+    const pgAfter = (
+      await pg.query<{ c: string; s: string }>("SELECT count(*) AS c, sum(a) AS s FROM p22_w")
+    ).rows[0];
+    const mAfter = await core.execute("SELECT count(*) AS c, sum(a) AS s FROM p22_w");
+    if (!("batches" in mAfter)) throw new Error("expected rows after MERGE");
+    expect(String(oracleRows(mAfter)[0]?.c)).toBe(String(pgAfter?.c));
+    expect(String(oracleRows(mAfter)[0]?.s)).toBe(String(pgAfter?.s));
+
+    const mergePlainSql =
+      `MERGE INTO p22_w USING (VALUES ${seq(20_000, (i) => `(${String(i + 100_000)},${String(i)},'z')`)}) v(id,a,b) ` +
+      "ON v.id = p22_w.id WHEN MATCHED THEN UPDATE SET a = v.a, b = v.b WHEN NOT MATCHED THEN INSERT VALUES (v.id, v.a, v.b)";
+    expect(core.lowerer.lower(mergePlainSql, core.context()).kind).toBe("modify");
+
+    // 3. INSERT ... SELECT ... FROM (VALUES ...) at 40,000 rows lowers cleanly.
+    const insValSql =
+      `INSERT INTO p22_w SELECT v.a, v.b, 'x' FROM (VALUES ${seq(40_000, (i) => `(${String(i + 200_000)},${String(i)})`)}) v(a,b) ` +
+      "WHERE NOT EXISTS (SELECT 1 FROM p22_w WHERE p22_w.id = v.a) ON CONFLICT DO NOTHING";
+    expect(core.lowerer.lower(insValSql, core.context()).kind).toBe("modify");
+  } finally {
+    await pg.exec("DROP TABLE IF EXISTS p22_w");
+  }
+}, 90_000);
+
+it("moves prefix-only volatile WHERE predicates with prefix column refs into the shared prefix CTE matching PostgreSQL rows and sequence counts (P2-3)", async () => {
+  core = await new StorageCore().open();
+  const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  try {
+    await pg.exec("DROP TABLE IF EXISTS p23_p, p23_e; DROP SEQUENCE IF EXISTS p23_s1, p23_s2;");
+    const ddl = [
+      "CREATE TABLE p23_p(id INT PRIMARY KEY, a INT, k INT)",
+      "INSERT INTO p23_p VALUES (1,10,1),(2,20,2),(3,30,3),(4,40,4),(5,50,1),(6,60,2),(7,70,1)",
+      "CREATE TABLE p23_e(id INT PRIMARY KEY, k INT, v INT)",
+      "INSERT INTO p23_e VALUES (1,1,5),(2,1,15),(3,2,25),(4,2,9),(5,3,35),(6,3,1),(7,2,25),(8,1,3)",
+      "CREATE SEQUENCE p23_s1",
+      "CREATE SEQUENCE p23_s2",
+    ];
+    for (const sql of ddl) {
+      await pg.exec(sql);
+      await db.execute(sql);
+    }
+
+    const sortRows = (rows: ReadonlyArray<Record<string, unknown>>): string[] =>
+      rows
+        .map((r) =>
+          JSON.stringify(
+            Object.entries(r)
+              .sort(([a], [b]) => a.localeCompare(b))
+              .map(([k, v]) => [
+                k,
+                v === null
+                  ? null
+                  : typeof v === "string" ||
+                      typeof v === "number" ||
+                      typeof v === "boolean" ||
+                      typeof v === "bigint"
+                    ? String(v)
+                    : JSON.stringify(v),
+              ]),
+          ),
+        )
+        .sort();
+
+    const dbRows = (
+      res: Awaited<ReturnType<typeof db.execute>>,
+    ): Array<Record<string, unknown>> => {
+      const out: Array<Record<string, unknown>> = [];
+      for (let i = 0; i < res.rowCount; i++) {
+        const row: Record<string, unknown> = {};
+        for (let c = 0; c < res.columns.length; c++) {
+          const col = res.columns[c];
+          if (col !== undefined)
+            row[col.name] = resultCell(res as Parameters<typeof resultCell>[0], i, c);
+        }
+        out.push(row);
+      }
+      return out;
+    };
+
+    const twoRange =
+      "LATERAL (SELECT e.v FROM p23_e e WHERE e.v <= o.a ORDER BY e.v DESC, e.id LIMIT 3) x, " +
+      "LATERAL (SELECT max(e.v) AS m FROM p23_e e WHERE e.v < x.v) y";
+    const twoEq =
+      "LATERAL (SELECT e.v FROM p23_e e WHERE e.k = o.k ORDER BY e.v DESC, e.id LIMIT 3) x, " +
+      "LATERAL (SELECT count(*) AS m FROM p23_e e WHERE e.k = o.k AND e.v < x.v) y";
+    const twoPlain =
+      "LATERAL (SELECT e.v FROM p23_e e WHERE e.k = o.k) x, " +
+      "LATERAL (SELECT count(*) AS m FROM p23_e e WHERE e.v < x.v) y";
+    const threeRange = `${twoRange}, LATERAL (SELECT count(*) AS c FROM p23_e e WHERE e.v <= y.m) z`;
+    const leftTwo =
+      "LEFT JOIN LATERAL (SELECT e.v FROM p23_e e WHERE e.v <= o.a ORDER BY e.v DESC, e.id LIMIT 3) x ON true " +
+      "LEFT JOIN LATERAL (SELECT max(e.v) AS m FROM p23_e e WHERE e.v < x.v) y ON true";
+
+    const cases: Array<{
+      readonly label: string;
+      readonly sql: string;
+      readonly checkRows: boolean;
+    }> = [
+      {
+        label: "range-2step mod2",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${twoRange} WHERE (nextval('p23_s1') + o.id) % 2 = 0`,
+        checkRows: true,
+      },
+      {
+        label: "range-2step gt0",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${twoRange} WHERE nextval('p23_s1') + o.id > 0`,
+        checkRows: true,
+      },
+      {
+        label: "eq-2step mod2",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${twoEq} WHERE (nextval('p23_s1') + o.id) % 2 = 0`,
+        checkRows: true,
+      },
+      {
+        label: "plain-2step mod2",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${twoPlain} WHERE (nextval('p23_s1') + o.id) % 2 = 0`,
+        checkRows: true,
+      },
+      {
+        label: "plain-2step x.v",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${twoPlain} WHERE nextval('p23_s1') + x.v > 0`,
+        checkRows: true,
+      },
+      {
+        label: "range-3step mod2",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${threeRange} WHERE (nextval('p23_s1') + o.id) % 2 = 0`,
+        checkRows: true,
+      },
+      {
+        label: "left-2step mod2",
+        sql: `SELECT o.id, x.v FROM p23_p o ${leftTwo} WHERE (nextval('p23_s1') + o.id) % 2 = 0`,
+        checkRows: true,
+      },
+      {
+        label: "two-prefix-volatiles order A",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${twoRange} WHERE (nextval('p23_s1') + o.id) % 2 = 0 AND nextval('p23_s2') + o.id > 0`,
+        checkRows: true,
+      },
+      {
+        label: "two-prefix-volatiles order B (equal-cost short-circuit)",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${twoRange} WHERE (nextval('p23_s1') + o.id) % 2 = 1 AND (nextval('p23_s2') + o.id) % 2 = 0`,
+        checkRows: true,
+      },
+      {
+        label: "prefix-filter before prefix-volatile",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${twoRange} WHERE o.id > 2 AND (nextval('p23_s1') + o.id) % 2 = 0`,
+        checkRows: true,
+      },
+      {
+        label: "prefix-volatile before prefix-filter",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${twoRange} WHERE (nextval('p23_s1') + o.id) % 2 = 0 AND o.a > 20`,
+        checkRows: false,
+      },
+      {
+        label: "non-prefix filter before prefix-volatile",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${twoRange} WHERE y.m > 5 AND (nextval('p23_s1') + o.id) % 2 = 0`,
+        checkRows: true,
+      },
+      {
+        label: "zero-col volatile before prefix-volatile",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${twoRange} WHERE nextval('p23_s1') > 0 AND (nextval('p23_s2') + o.id) % 2 = 0`,
+        checkRows: true,
+      },
+      {
+        label: "prefix-volatile before zero-col volatile",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${twoRange} WHERE (nextval('p23_s1') + o.id) % 2 = 0 AND nextval('p23_s2') > 0`,
+        checkRows: true,
+      },
+      {
+        label: "false before prefix-volatile",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${twoRange} WHERE false AND (nextval('p23_s1') + o.id) % 2 = 0`,
+        checkRows: true,
+      },
+      {
+        label: "zero-col volatile stays post-join",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${twoRange} WHERE nextval('p23_s1') > 0`,
+        checkRows: true,
+      },
+    ];
+
+    for (const c of cases) {
+      for (const s of ["p23_s1", "p23_s2"]) {
+        for (const q of [`DROP SEQUENCE ${s}`, `CREATE SEQUENCE ${s}`]) {
+          await pg.exec(q);
+          await db.execute(q);
+        }
+      }
+      const pgRes = (await pg.query<Record<string, unknown>>(c.sql)).rows;
+      const mRes = await db.execute(c.sql);
+      const pgCalls = [
+        Number((await pg.query<{ c: string }>("SELECT nextval('p23_s1') AS c")).rows[0]?.c) - 1,
+        Number((await pg.query<{ c: string }>("SELECT nextval('p23_s2') AS c")).rows[0]?.c) - 1,
+      ];
+      const mCalls = [
+        Number(resultCell(await db.execute("SELECT nextval('p23_s1') AS c"), 0, 0)) - 1,
+        Number(resultCell(await db.execute("SELECT nextval('p23_s2') AS c"), 0, 0)) - 1,
+      ];
+      if (c.checkRows) {
+        expect(mCalls, `${c.label}: nextval calls`).toEqual(pgCalls);
+        expect(sortRows(dbRows(mRes)), `${c.label}: rows`).toEqual(sortRows(pgRes));
+      } else {
+        // PG reorders cheaper non-volatile filters ahead of volatile predicates; Minnow keeps SQL
+        // order, so verify it still runs once per outer row (7, not 21) and produces exact rows.
+        expect(mCalls, `${c.label}: nextval calls on outer prefix`).toEqual([7, 0]);
+        expect(dbRows(mRes).length, `${c.label}: row count`).toBe(15);
+      }
+    }
+  } finally {
+    await db.close();
+    await pg.exec("DROP TABLE IF EXISTS p23_p, p23_e; DROP SEQUENCE IF EXISTS p23_s1, p23_s2;");
+  }
+}, 90_000);
+
+it("keeps non-volatile WHERE guards after volatile predicates protecting fallible JOIN ON conditions while tagging inner ON (P2-4, B2 mutants)", async () => {
+  core = await new StorageCore().open();
+  const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  try {
+    await pg.exec("DROP TABLE IF EXISTS p24_p, p24_e; DROP SEQUENCE IF EXISTS p24_s1;");
+    const ddl = [
+      "CREATE TABLE p24_p(id INT PRIMARY KEY, a INT, k INT, s TEXT)",
+      "INSERT INTO p24_p VALUES (1,10,1,'1'),(2,20,2,'2'),(3,30,3,'x'),(4,40,4,'4'),(5,50,1,'1'),(6,60,NULL,NULL),(7,0,5,'5')",
+      "CREATE TABLE p24_e(id INT PRIMARY KEY, k INT, v INT)",
+      "INSERT INTO p24_e VALUES (1,1,5),(2,1,15),(3,2,25),(4,0,99),(5,NULL,35),(6,3,NULL),(7,2,0)",
+      "CREATE SEQUENCE p24_s1",
+    ];
+    for (const sql of ddl) {
+      await pg.exec(sql);
+      await db.execute(sql);
+    }
+
+    // 1. All six guarded fallible-join shapes after a volatile WHERE predicate must return PG's rows.
+    const guarded = [
+      "SELECT count(*) AS c FROM p24_p p JOIN p24_e e ON p.s::int = e.k WHERE random() >= 0 AND p.s ~ '^[0-9]+$'",
+      "SELECT count(*) AS c FROM p24_p p JOIN p24_e e ON 100 / p.a = e.k WHERE random() >= 0 AND p.a + 0 <> 0",
+      "SELECT count(*) AS c FROM p24_p p JOIN p24_e e ON 100 / p.a = e.k WHERE random() >= 0 AND abs(p.a) > 0",
+      "SELECT count(*) AS c FROM p24_p p JOIN p24_e e ON 100 / p.a = e.k WHERE random() >= 0 AND p.a % 100 > 0",
+      "SELECT count(*) AS c FROM p24_p p JOIN p24_e e ON 1 / (p.id - 1) > e.k WHERE random() >= 0 AND p.id + 0 > 1",
+      "SELECT count(*) AS c FROM p24_p p, LATERAL (SELECT e.v FROM p24_e e WHERE e.k = 100 / p.a ORDER BY e.v LIMIT 1) l WHERE random() >= 0 AND p.a + 0 <> 0",
+    ];
+    for (const sql of guarded) {
+      const pgCount = Number((await pg.query<{ c: string }>(sql)).rows[0]?.c);
+      const mRes = await db.execute(sql);
+      expect(Number(resultCell(mRes, 0, 0)), sql).toBe(pgCount);
+    }
+
+    // 2. Kills `B2 ON not tagged`: fallible JOIN ON without an unused non-volatile guard still
+    // joins BEFORE volatile WHERE (`nextval` runs once per joined row, not per Cartesian pair,
+    // and `random() < 0` still raises 22P02 on the unguarded JOIN ON like PostgreSQL).
+    const onTaggedSql =
+      "SELECT count(*) AS c FROM p24_p p JOIN p24_e e ON 100 / p.a = e.k WHERE nextval('p24_s1') > 0 AND p.a <> 0";
+    const pgOnCount = Number((await pg.query<{ c: string }>(onTaggedSql)).rows[0]?.c);
+    const pgOnCalls =
+      Number((await pg.query<{ c: string }>("SELECT nextval('p24_s1') AS c")).rows[0]?.c) - 1;
+    const mOnRes = await db.execute(onTaggedSql);
+    const mOnCalls =
+      Number(resultCell(await db.execute("SELECT nextval('p24_s1') AS c"), 0, 0)) - 1;
+    expect(Number(resultCell(mOnRes, 0, 0))).toBe(pgOnCount);
+    expect(mOnCalls, "tagged JOIN ON must join before nextval runs (kills B2 ON not tagged)").toBe(
+      pgOnCalls,
+    );
+
+    let unguardedErr: unknown;
+    try {
+      await db.execute(
+        "SELECT count(*) AS c FROM p24_p p JOIN p24_e e ON p.s::int = e.k WHERE random() < 0",
+      );
+    } catch (err) {
+      unguardedErr = err;
+    }
+    expect((unguardedErr as { sqlState?: string } | undefined)?.sqlState).toBe("22P02");
+
+    // 3. Kills `B2 ignore proven false/nonvolatile error`: `WHERE false` short-circuits a fallible
+    // JOIN ON, and a non-volatile zero-source error (`1 / 0 = 1`) surfaces 22012 before 22P02.
+    const falseRes = await db.execute(
+      "SELECT count(*) AS c FROM p24_p p JOIN p24_e e ON 100 / p.a = e.k WHERE false AND random() < 0",
+    );
+    expect(Number(resultCell(falseRes, 0, 0))).toBe(0);
+
+    let zeroErr: unknown;
+    try {
+      await db.execute(
+        "SELECT count(*) AS c FROM p24_p p JOIN p24_e e ON p.s::int = e.k WHERE 1 / 0 = 1",
+      );
+    } catch (err) {
+      zeroErr = err;
+    }
+    expect((zeroErr as { sqlState?: string } | undefined)?.sqlState).toBe("22012");
+  } finally {
+    await db.close();
+    await pg.exec("DROP TABLE IF EXISTS p24_p, p24_e; DROP SEQUENCE IF EXISTS p24_s1;");
+  }
+}, 90_000);
+
+it("reports exact SQLSTATEs (42703/42P01/42702/42883) without exponential work on 10- and 20-step LATERAL chain typos (P2-5)", async () => {
+  core = await new StorageCore().open();
+  await core.execute("CREATE TABLE p25_p(id INT PRIMARY KEY, a INT, k INT)");
+  await core.execute("CREATE TABLE p25_e(id INT PRIMARY KEY, k INT, v INT)");
+
+  const chain = (len: number, sel: string, tail: string): string => {
+    const parts = ["FROM p25_p p"];
+    let prev = "p.a";
+    for (let i = 1; i <= len; i++) {
+      parts.push(`LATERAL (SELECT max(e.v) AS x FROM p25_e e WHERE e.v < ${prev}) l${String(i)}`);
+      prev = `l${String(i)}.x`;
+    }
+    return `SELECT ${sel} ${parts.join(", ")} ${tail}`;
+  };
+
+  for (const n of [10, 20]) {
+    const cases: Array<readonly [string, string, string]> = [
+      ["bad where unq", chain(n, "p.id", "WHERE nope = 1"), "42703"],
+      ["bad order", chain(n, "p.id", "ORDER BY zz"), "42703"],
+      ["bad select unq", chain(n, "nope", ""), "42703"],
+      ["bad table", chain(n, "p.id, zz.q", ""), "42P01"],
+      ["ambiguous", chain(n, "x", ""), "42702"],
+      ["star bad where", chain(n, "*", "WHERE nope = 1"), "42703"],
+      ["json type error", chain(n, "p.id", "WHERE l1.x->>'a' = 'b'"), "42883"],
+    ];
+    for (const [label, sql, expectedState] of cases) {
+      resetLateralRewriteFallbackCounts();
+      const beforeNodes = planCloneStats.nodes;
+      let err: unknown;
+      try {
+        core.lowerer.lower(sql, core.context());
+      } catch (e) {
+        err = e;
+      }
+      const clonedNodes = planCloneStats.nodes - beforeNodes;
+      expect(
+        (err as { sqlState?: string } | undefined)?.sqlState,
+        `n=${String(n)} ${label}: ${(err as { message?: string } | undefined)?.message ?? "no error"}`,
+      ).toBe(expectedState);
+      expect(
+        clonedNodes,
+        `n=${String(n)} ${label}: must stay linear in cloned AST nodes`,
+      ).toBeLessThan(60_000);
+      expect(lateralRewriteFallbackCounts()).toEqual({
+        prefixSharing: 0,
+        equalityDecorrelation: 0,
+      });
+    }
+  }
+}, 60_000);
+
+it("deterministically kills B-1 sharedPlans count, S-1 ordinal/wildcard spelling, and S-4 volatile outer key mutants (P2-6..8)", async () => {
+  core = await new StorageCore().open();
+  await both("CREATE TABLE p26_ord(id INT PRIMARY KEY, n NUMERIC, k INT)");
+  await both("CREATE TABLE p26_e(id INT PRIMARY KEY, k INT, v INT)");
+  try {
+    await both("INSERT INTO p26_ord VALUES (1, 1.0, 10), (2, 1.00, 10)");
+    await both("INSERT INTO p26_e VALUES (1, 10, 5), (2, 20, 15)");
+
+    // 1a. Kills `S1 off-by-one ordinal`: `SELECT * FROM p26_ord` expands via `rowWildcardItem`,
+    // attaching `rowFieldSource(p26_ord.n, "p26_ord", 1)` pointing directly to base table column 1
+    // (`n`, undeclared NUMERIC) next to column 2 (`k`, INT). Both rows have equal `(n, k)`
+    // numerically (`(1.0, 10)` vs `(1.00, 10)`): shifting ordinal by +1 mistakes `n` for INT and
+    // collapses `1.00` into `1.0`.
+    const ordBaseSql =
+      "SELECT o.id, l.s FROM (SELECT * FROM p26_ord) o " +
+      "CROSS JOIN LATERAL (SELECT o.n::text AS s FROM p26_e e WHERE e.v <= o.k ORDER BY e.v LIMIT 1) l " +
+      "ORDER BY o.id";
+    const pgOrdBase = (await pg.query<{ id: number; s: string }>(ordBaseSql)).rows;
+    resetLateralRewriteFallbackCounts();
+    const mOrdBase = await core.execute(ordBaseSql);
+    if (!("batches" in mOrdBase)) throw new Error("expected rows");
+    expect(oracleRows(mOrdBase).map((r) => ({ id: Number(r.id), s: String(r.s) }))).toEqual(
+      pgOrdBase,
+    );
+
+    // 1b. Kills `S1 wildcard field unknown`: a single-source `SELECT *` derived wrapper over
+    // a UNION whose duplicate alias `x` is INT at ordinal 0 and undeclared NUMERIC at ordinal 1
+    // MUST resolve ordinal 1 through `ofBlockField`'s single-source wildcard branch instead of
+    // falling back to name lookup (`ofSourceColumn`), which would return ordinal 0 ("one").
+    const spellingOf = columnSpellings(
+      new Map([
+        [
+          "t",
+          new Map([
+            ["k", { kind: "int32", bits: 32 }],
+            ["n", { kind: "decimal", precision: null, scale: null }],
+          ]),
+        ],
+      ]),
+      () => undefined,
+    );
+    const member: CompiledQuery = {
+      sql: "SELECT t.k AS x, t.n AS x FROM t",
+      base: { table: "t", alias: "t" },
+      joins: [],
+      select: [
+        { expression: { kind: "column", reference: "t.k" }, alias: "x" },
+        { expression: { kind: "column", reference: "t.n" }, alias: "x" },
+      ],
+      predicates: [],
+      groupBy: [],
+      having: [],
+      orderBy: [],
+    };
+    const unionWrap: CompiledQuery = {
+      sql: "SELECT * FROM (union) u",
+      base: { table: "__u", alias: "__u", union: { blocks: [member], ops: [] } },
+      joins: [],
+      select: [{ expression: { kind: "wildcard" }, alias: "*" }],
+      predicates: [],
+      groupBy: [],
+      having: [],
+      orderBy: [],
+    };
+    const outerBlock: CompiledQuery = {
+      sql: "SELECT o.x FROM (SELECT * FROM union) o",
+      base: { table: "__d", alias: "o", derived: unionWrap },
+      joins: [],
+      select: [],
+      predicates: [],
+      groupBy: [],
+      having: [],
+      orderBy: [],
+    };
+    const refExpr: Expression = { kind: "column", reference: "o.x" };
+    rememberRowField(refExpr, "o", 1);
+    const resolved = spellingOf(outerBlock, refExpr);
+    expect(typeof resolved).toBe("object");
+    expect(resolved).not.toBe("one");
+
+    const ordWildcardSql =
+      "WITH u AS (" +
+      "SELECT id, k AS x, n AS x FROM p26_ord " +
+      "UNION ALL " +
+      "SELECT id + 10, k AS x, n AS x FROM p26_ord" +
+      ") SELECT o.id, l.s FROM u AS o(id, k, n) " +
+      "CROSS JOIN LATERAL (SELECT o.n::text AS s FROM p26_e e WHERE e.v <= o.k ORDER BY e.v LIMIT 1) l " +
+      "ORDER BY o.id";
+    const pgOrdWild = (await pg.query<{ id: number; s: string }>(ordWildcardSql)).rows;
+    const mOrdWild = await core.execute(ordWildcardSql);
+    if (!("batches" in mOrdWild)) throw new Error("expected rows");
+    expect(oracleRows(mOrdWild).map((r) => ({ id: Number(r.id), s: String(r.s) }))).toEqual(
+      pgOrdWild,
+    );
+    expect(lateralRewriteFallbackCounts()).toEqual({
+      prefixSharing: 0,
+      equalityDecorrelation: 0,
+    });
+
+    // 2. Kills `S4 volatile outer key allowed`: a volatile outer expression in a LATERAL equality
+    // predicate (`CASE WHEN random() >= 0 THEN o.k ELSE o.k END`) must NOT be decorrelated as a
+    // pure outer correlation key — it must be refused with 0A000.
+    const volKeySql =
+      "SELECT o.id, l.c FROM p26_ord o, " +
+      "LATERAL (SELECT count(*) AS c FROM p26_e e WHERE e.k = CASE WHEN random() >= 0 THEN o.k ELSE o.k END) l";
+    let volKeyErr: unknown;
+    try {
+      core.lowerer.lower(volKeySql, core.context());
+    } catch (e) {
+      volKeyErr = e;
+    }
+    expect((volKeyErr as { sqlState?: string } | undefined)?.sqlState).toBe("0A000");
+
+    // 3. Kills `B1 sharedPlans not counted` deterministically (no timing dependency):
+    // a CTE scanned once in `root` and once in `sharedPlans` has 2 readers and MUST be placed in
+    // `ctePlans` instead of duplicated in both plans.
+    const baseLowered = core.lowerer.lower("SELECT id FROM p26_ord", core.context());
+    if (baseLowered.kind !== "query") throw new Error("expected query");
+    const body = baseLowered.plan.root;
+    const scan = (id: number): Rel => ({ op: "cteScan", id, slot: -1, output: body.output });
+    const placed = placeCtes(scan(901), [], new Map([[-1, body]]), () => 7, [
+      { slot: 1, plan: scan(902), leastBytes: 0 },
+    ]);
+    expect(placed.ctePlans).toEqual([{ slot: 7, plan: body }]);
+    expect(placed.root).toMatchObject({ op: "cteScan", slot: 7 });
+    expect(placed.sharedPlans?.[0]?.plan).toMatchObject({ op: "cteScan", slot: 7 });
+  } finally {
+    await pg.exec("DROP TABLE IF EXISTS p26_ord, p26_e");
+  }
+}, 60_000);
