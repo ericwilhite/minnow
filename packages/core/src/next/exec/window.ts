@@ -777,13 +777,15 @@ export class WindowOperator implements Operator {
     this.#groupedTopK = null;
     let grouped: GroupedRows | null = null;
     let tmp: ColumnStore | null = null;
+    let releaseLists: (() => void) | null = null;
     let switched = false;
     try {
-      const { ids, gids, offsets, count } = await runSliced(
-        topK.liveRowIdsByChunkJob(this.#pushSlice),
+      const { ids, gids, offsets, count, release } = await runSliced(
+        topK.liveRowIdsByChunkJob(this.#pushSlice, true),
         this.#pushSlice,
         () => this.#evaluator.checkAborted(),
       );
+      releaseLists = release;
       this.#topKRowsIn += topK.rowsIn - count;
       this.#topKRejected += topK.rejected;
       this.#topKCompactions += topK.compactions + (topK.rowsIn > count ? 1 : 0);
@@ -865,6 +867,7 @@ export class WindowOperator implements Operator {
         switched = true;
       }
     } finally {
+      releaseLists?.();
       tmp?.close();
       topK.close();
       if (!switched && grouped !== null) grouped.close();
@@ -970,12 +973,14 @@ export class WindowOperator implements Operator {
     const topK = this.#groupedTopK;
     if (topK === null) return;
     this.#groupedTopK = null;
+    let releaseLists: (() => void) | null = null;
     try {
-      const { ids, gids, offsets, count } = await runSliced(
-        topK.liveRowIdsByChunkJob(this.#pushSlice),
+      const { ids, gids, offsets, count, release } = await runSliced(
+        topK.liveRowIdsByChunkJob(this.#pushSlice, true),
         this.#pushSlice,
         () => this.#evaluator.checkAborted(),
       );
+      releaseLists = release;
       this.#topKRowsIn += topK.rowsIn - count;
       this.#topKRejected += topK.rejected;
       this.#topKCompactions += topK.compactions + (topK.rowsIn > count ? 1 : 0);
@@ -1018,6 +1023,7 @@ export class WindowOperator implements Operator {
         store.truncate(k * store.chunkRows);
       }
     } finally {
+      releaseLists?.();
       topK.close();
     }
   }
@@ -1363,7 +1369,40 @@ export class WindowOperator implements Operator {
               this.#grouped = null;
               return this.#sort instanceof GroupTopKOperator ? this.#sort.closed : undefined;
             }
-            // The grant refused the sort's arrays: the sort operator sorts instead.
+            // The grant refused the sort's arrays: return to bounded GroupedTopK first when
+            // `groups * k` discards enough rows, avoiding an unnecessary spill/full sort.
+            if (this.#canReturnToTopK(grouped, true)) {
+              return this.#track(
+                Promise.resolve().then(async () => {
+                  const returned = await this.#switchGroupedToTopK();
+                  if (returned && this.#groupedTopK !== null) {
+                    const tk = this.#groupedTopK;
+                    const emitted = await this.#evaluator.finishGroupedTopK(tk, () => {
+                      if (this.#sort instanceof GroupTopKOperator)
+                        this.#sort.abort(new Error("Window ranking route retired"));
+                      else this.#sort.discard();
+                    });
+                    if (emitted) {
+                      this.#topKRowsIn += tk.rowsIn;
+                      this.#topKRejected += tk.rejected;
+                      this.#topKCompactions += tk.compactions;
+                      this.#topKFinished = true;
+                      this.#groupedTopK = null;
+                      return this.#sort.closed;
+                    }
+                    await this.#fallbackTopK();
+                  } else if (this.#grouped !== null) {
+                    await this.#fallback();
+                  }
+                  this.#dropOrdinals();
+                  const inner = this.#sort.finish();
+                  if (!(this.#sort instanceof GroupTopKOperator)) return inner;
+                  await inner;
+                  this.#evaluator.close();
+                  await this.closed;
+                }),
+              );
+            }
             return this.#track(Promise.resolve().then(() => this.#fallback())).then(() => {
               this.#dropOrdinals();
               const inner = this.#sort.finish();

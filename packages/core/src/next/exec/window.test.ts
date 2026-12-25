@@ -4921,4 +4921,266 @@ describe("window: a streamed partition across ring slides", () => {
       expect(gov.usedBytes).toBe(0);
     }
   });
+
+  it("accounts for GroupedRows sort arrays, returns to GroupedTopK on finish sort refusal, and charges liveRowIds lists (Item 3)", async () => {
+    const types: PhysicalType[] = [INT, INT, TEXT];
+    const ascOrder: SortColumn[] = [
+      { column: 1, direction: "asc", nulls: "last", collation: null },
+    ];
+    const mkTextBatch = (
+      offset: number,
+      len: number,
+      gFn: (i: number) => number,
+      vFn: (i: number) => number,
+    ): Batch => {
+      const g = new Int32Array(len);
+      const v = new Int32Array(len);
+      const enc = new TextEncoder();
+      const parts: Uint8Array[] = [];
+      let totalBytes = 0;
+      for (let i = 0; i < len; i++) {
+        const idx = offset + i;
+        g[i] = gFn(idx);
+        v[i] = vFn(idx);
+        const b = enc.encode(`w${String(idx)}`);
+        parts.push(b);
+        totalBytes += b.length;
+      }
+      const bytes = new Uint8Array(totalBytes);
+      const offsets = new Int32Array(len + 1);
+      let pos = 0;
+      for (let i = 0; i < len; i++) {
+        offsets[i] = pos;
+        const p = parts[i];
+        if (p) {
+          bytes.set(p, pos);
+          pos += p.length;
+        }
+      }
+      offsets[len] = pos;
+      return {
+        length: len,
+        selection: null,
+        columns: [
+          {
+            form: "flat",
+            type: INT,
+            length: len,
+            validity: null,
+            data: { layout: "i32", values: g },
+          },
+          {
+            form: "flat",
+            type: INT,
+            length: len,
+            validity: null,
+            data: { layout: "i32", values: v },
+          },
+          {
+            form: "flat",
+            type: TEXT,
+            length: len,
+            validity: null,
+            data: { layout: "varlen", offsets, bytes },
+          },
+        ],
+      };
+    };
+
+    // 1. `shouldSwitchToGroupedRows` includes `GroupedRows.sortBytes()` + `#heldArrays`:
+    //    for 200k reversed rows with text payload at an 18 MiB room budget, `GroupedRows` peak
+    //    (~14.4 MiB) exceeds 72% of 18 MiB (~13.0 MiB), so it must NOT switch into a sort that
+    //    would fail at finish(). With 64 MiB room it switches cleanly.
+    {
+      const gov = new Governor(64 << 20);
+      const grant = await gov.admit({
+        label: "item3-cost",
+        minimumBytes: 32 << 20,
+        spillable: false,
+      });
+      const topK = new GroupedTopK(types, [0], ascOrder, 100, "row_number", grant);
+      try {
+        for (let off = 0; off < 8_192; off += 2048) {
+          expect(
+            topK.add(
+              mkTextBatch(
+                off,
+                2048,
+                (i) => i % 500,
+                (i) => 1_000_000 - i,
+              ),
+            ),
+          ).toBe(true);
+        }
+        expect(topK.shouldSwitchToGroupedRows(15 << 20, 200_000)).toBe(false);
+        expect(topK.shouldSwitchToGroupedRows(64 << 20, 200_000)).toBe(true);
+      } finally {
+        topK.close();
+        grant.close();
+      }
+      expect(gov.usedBytes).toBe(0);
+    }
+
+    // 2. When `GroupedRows.sortJob()` is refused at `finish()` and `groups * k * 4 <= rows * 3`,
+    //    `WindowOperator.finish()` returns to `GroupedTopK` and emits exact rows with zero spill
+    //    and zero full-sort fallback rows.
+    {
+      const intTypes: PhysicalType[] = [INT, INT, INT];
+      const gov = new Governor(64 << 20);
+      const grant = await gov.admit({
+        label: "item3-finish-return",
+        minimumBytes: windowMinimumBytes(intTypes),
+        spillable: true,
+      });
+      const out: Array<[number, number, number]> = [];
+      const sink: Operator = {
+        push: (batch) => {
+          const gv = (batch.columns[0]?.data as { layout: "i32"; values: Int32Array }).values;
+          const kv = (batch.columns[1]?.data as { layout: "i32"; values: Int32Array }).values;
+          const rv = (
+            batch.columns[3]?.data as {
+              layout: "int64";
+              values:
+                { repr: "safe"; values: Float64Array } | { repr: "int64"; values: BigInt64Array };
+            }
+          ).values;
+          const n = batch.selection?.count ?? batch.length;
+          for (let i = 0; i < n; i++) {
+            const row = batch.selection ? (batch.selection.rows[i] ?? 0) : i;
+            const r = rv.repr === "safe" ? (rv.values[row] ?? 0) : Number(rv.values[row] ?? 0n);
+            out.push([gv[row] ?? 0, kv[row] ?? 0, r]);
+          }
+          return "ready";
+        },
+        ready: () => Promise.resolve(),
+        finish: () => undefined,
+        abort: () => undefined,
+      };
+      // Force GroupedRows to switch on reversed k=20, then refuse GroupedRows.sortJob() at finish().
+      const sortSpy = vi
+        .spyOn(GroupedRows.prototype, "sortJob")
+        // eslint-disable-next-line require-yield -- simulates grant refusal of sort arrays at finish()
+        .mockImplementation(function* () {
+          return null;
+        });
+      try {
+        const op = new WindowOperator(
+          {
+            topK: 20,
+            types: intTypes,
+            partitionBy: [0],
+            orderBy: ascOrder,
+            functions: [{ fn: "row_number", arg: null, frame: null, type: BIG }],
+            roomBytes: 64 << 20,
+            estimatedRows: 40_000,
+          },
+          {
+            grant,
+            spill: new MemorySpillService(),
+            queryId: 1,
+            signal: new AbortController().signal,
+          },
+          sink,
+        );
+        for (let off = 0; off < 40_000; off += 2048) {
+          const len = Math.min(2048, 40_000 - off);
+          const g = new Int32Array(len);
+          const k = new Int32Array(len);
+          const id = new Int32Array(len);
+          for (let i = 0; i < len; i++) {
+            const idx = off + i;
+            g[i] = idx % 100;
+            k[i] = 100_000 - idx;
+            id[i] = idx;
+          }
+          const b: Batch = {
+            length: len,
+            selection: null,
+            columns: [
+              {
+                form: "flat",
+                type: INT,
+                length: len,
+                validity: null,
+                data: { layout: "i32", values: g },
+              },
+              {
+                form: "flat",
+                type: INT,
+                length: len,
+                validity: null,
+                data: { layout: "i32", values: k },
+              },
+              {
+                form: "flat",
+                type: INT,
+                length: len,
+                validity: null,
+                data: { layout: "i32", values: id },
+              },
+            ],
+          };
+          if (op.push(b) === "blocked") await op.ready();
+        }
+        await op.finish();
+        await op.closed;
+        expect(sortSpy).toHaveBeenCalledTimes(1);
+        expect(out.length).toBe(100 * 20);
+        expect(op.profile.spilledBytes).toBe(0);
+        expect(op.profile.groupedFallbacks).toBe(0);
+      } finally {
+        sortSpy.mockRestore();
+        grant.close();
+      }
+      expect(gov.usedBytes).toBe(0);
+    }
+
+    // 3. `liveRowIdsByChunkJob(slice, true)` charges its temporary `ids`/`gids`/`offsets` arrays
+    //    on `topK.chargedBytes` and releases them cleanly via `release()` and on abort.
+    {
+      const gov = new Governor(64 << 20);
+      const grant = await gov.admit({
+        label: "item3-charge-ids",
+        minimumBytes: 32 << 20,
+        spillable: false,
+      });
+      const topK = new GroupedTopK(types, [0], ascOrder, 20, "row_number", grant);
+      try {
+        for (let off = 0; off < 25_000; off += 2048) {
+          expect(
+            topK.add(
+              mkTextBatch(
+                off,
+                Math.min(2048, 25_000 - off),
+                (i) => i % 1_000,
+                (i) => (i * 48271) % 1_000_003,
+              ),
+            ),
+          ).toBe(true);
+        }
+        const before = topK.chargedBytes;
+        const lists = await runSliced(
+          topK.liveRowIdsByChunkJob(new Slice(0), true),
+          new Slice(0),
+          () => undefined,
+        );
+        expect(topK.chargedBytes).toBeGreaterThan(before);
+        lists.release();
+        expect(topK.chargedBytes).toBe(before);
+
+        // Aborting mid-scatter releases the list charge in `finally`.
+        let ticks = 0;
+        await expect(
+          runSliced(topK.liveRowIdsByChunkJob(new Slice(0), true), new Slice(0), () => {
+            if (++ticks === 2) throw new Error("abort liveRowIds");
+          }),
+        ).rejects.toThrow("abort liveRowIds");
+        expect(topK.chargedBytes).toBe(before);
+      } finally {
+        topK.close();
+        grant.close();
+      }
+      expect(gov.usedBytes).toBe(0);
+    }
+  });
 });

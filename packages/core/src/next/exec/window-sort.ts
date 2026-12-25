@@ -2481,13 +2481,10 @@ export class GroupedTopK {
     const obsKeep = live / rowsIn;
     const hasEst = estimatedRows !== undefined && estimatedRows > this.rowsIn;
     const projTotal = hasEst ? estimatedRows : this.rowsIn * 4;
-    // When groups are still arriving rapidly (> 50% new groups per row), project group count
-    // gently so small-sample high-group shapes (e.g. 40k groups of 10) estimate `groups * k` accurately.
-    const estGroups =
-      hasEst && groups * 2 > this.rowsIn
-        ? Math.min(estimatedRows, Math.ceil(groups * Math.min(4, estimatedRows / rowsIn)))
-        : groups;
-    const maxKept = estGroups * this.k;
+    // Use observed group count directly: multiplying groups early misclassifies large-key-count
+    // k=1..2 queries (e.g. 20k-50k groups with 4-5 rows/group) as high-retention and triggers
+    // unnecessary switches to full GroupedRows sorting.
+    const maxKept = groups * this.k;
     const projKeep = hasEst ? Math.min(obsKeep, Math.min(1, maxKept / estimatedRows)) : obsKeep;
     const finalLive = Math.min(
       projTotal,
@@ -2495,7 +2492,7 @@ export class GroupedTopK {
     );
     const groupBytes = this.#groupCap * GROUP_STATE_BYTES + this.#partBytes;
     const perGroupMap = this.#parts.kind === "bytes" ? 80 : 64;
-    const projGroupBytes = Math.max(groupBytes, estGroups * (GROUP_STATE_BYTES + perGroupMap));
+    const projGroupBytes = Math.max(groupBytes, groups * (GROUP_STATE_BYTES + perGroupMap));
     const fixedPerRow = this.#fixedPerRow;
     const fixedChunksBytes = this.store.chunkCount * this.store.chunkRows * fixedPerRow;
     const varlenPerRow =
@@ -2509,11 +2506,20 @@ export class GroupedTopK {
       TOP_K_SCRATCH_BYTES +
       projGroupBytes +
       finalLive * (storePeakPerLive + keysPeakPerLive + exactPerLive + 12) +
-      estGroups * 8;
-    // Varlen byte arenas in ColumnStore grow by doubling (~1.5x average over raw payload length);
-    // GroupedRows holds 28 B/row of flat partition/order/sort scratch plus 8 B per sort key.
-    const groupedRowBytes = fixedPerRow + varlenPerRow * 1.5 + 28 + 8 * this.orderBy.length;
-    const projGroupedBytes = projTotal * groupedRowBytes + estGroups * perGroupMap;
+      groups * 8;
+    // Exact `GroupedRows` peak including `sortJob()` arrays so we never switch into a sort that
+    // will be refused at `finish()` and spill where staying in `GroupedTopK` fits resident:
+    // - `store`: chunk-rounded fixed columns + varlen arenas (~1.6x doubling overhead)
+    // - `#heldArrays`: power-of-2 grown `gids` (4 B) + `(lo, hi, header)` (9 B per key)
+    // - `sortBytes()`: `ids` (4 B) + `breaks` (1 B) + `RadixBuffers` (28 B) + stack (~1 B) = 34 B/row
+    let heldCap = 1024;
+    while (heldCap < projTotal) heldCap *= 2;
+    const storeChunks = Math.ceil(projTotal / this.store.chunkRows);
+    const projStoreBytes =
+      storeChunks * this.store.chunkRows * fixedPerRow + projTotal * varlenPerRow * 2;
+    const projHeldBytes = heldCap * (4 + 8 * this.orderBy.length);
+    const projSortBytes = projTotal * 33 + groups * 16 + 65_536;
+    const projGroupedBytes = projStoreBytes + projHeldBytes + projSortBytes + groups * perGroupMap;
     return {
       hasEst,
       obsKeep,
@@ -2590,7 +2596,7 @@ export class GroupedTopK {
     const minSample = hasEst ? 4_096 : 32_768;
     if (this.rowsIn < minSample) return false;
     const est = this.#costEstimate(estimatedRows);
-    if (est.projGroupedBytes > roomBytes * 0.78) return false;
+    if (est.projGroupedBytes > roomBytes * 0.92) return false;
     // Memory avoidance: GroupedTopK would overflow/spill, while GroupedRows fits resident.
     if (est.hasEst && est.obsKeep >= 0.7 && est.projTopKBytes > roomBytes * 0.9) {
       this.lockGroupedSwitch = true;
@@ -4851,12 +4857,18 @@ export class GroupedTopK {
   /**
    * Cooperative version of `liveRowIdsByChunk()` that slices pending flushes and both counting
    * and scatter passes in `SLICE_ROWS` steps so fallback / handover never stalls > 8 ms.
+   * When `chargeLists` is true, charges the temporary `ids`, `gids`, and `offsets` arrays on
+   * `this.charge` if room is available and returns a `release()` callback for `finally`.
    */
-  *liveRowIdsByChunkJob(slice: Slice): SlicedJob<{
+  *liveRowIdsByChunkJob(
+    slice: Slice,
+    chargeLists = false,
+  ): SlicedJob<{
     ids: Int32Array;
     gids: Int32Array;
     offsets: Int32Array;
     count: number;
+    release: () => void;
   }> {
     yield* this.#flushAllPendingJob(slice);
     const groups = this.#parts.groups;
@@ -4896,44 +4908,64 @@ export class GroupedTopK {
       }
     }
     for (let c = 0; c < chunks; c++) offsets[c + 1] = (offsets[c + 1] ?? 0) + (offsets[c] ?? 0);
+    const listBytes = total * 8 + (chunks + 1) * 4;
+    const charged = chargeLists && listBytes > 0 && this.charge.allocate(listBytes);
     const ids = new Int32Array(total);
     const gids = new Int32Array(total);
-    const cursor = offsets.slice(0, chunks);
-    let placed = 0;
-    if (useDensePeers) {
-      for (let g = 0; g < groups; g++) {
-        const list = this.#pRows[g];
-        if (list === undefined) continue;
-        for (const rep of list) {
-          let cur = rep;
-          while (cur !== -1) {
-            const c = cur >>> shift;
+    const listOwner = charged
+      ? new WindowOwner<object>([ids, gids, offsets], this.charge, listBytes)
+      : null;
+    if (listOwner !== null) listOwner.ownAll([ids, gids, offsets]);
+    let committed = false;
+    try {
+      const cursor = offsets.slice(0, chunks);
+      let placed = 0;
+      if (useDensePeers) {
+        for (let g = 0; g < groups; g++) {
+          const list = this.#pRows[g];
+          if (list === undefined) continue;
+          for (const rep of list) {
+            let cur = rep;
+            while (cur !== -1) {
+              const c = cur >>> shift;
+              const pos = cursor[c] ?? 0;
+              cursor[c] = pos + 1;
+              ids[pos] = cur;
+              gids[pos] = g;
+              cur = peerNext[cur] ?? -1;
+              if ((++placed & (SLICE_ROWS - 1)) === 0 && slice.due()) yield;
+            }
+          }
+          if ((g & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+        }
+      } else {
+        for (let g = 0; g < groups; g++) {
+          const list = this.#pRows[g];
+          if (list === undefined) continue;
+          for (const id of list) {
+            const c = id >>> shift;
             const pos = cursor[c] ?? 0;
             cursor[c] = pos + 1;
-            ids[pos] = cur;
+            ids[pos] = id;
             gids[pos] = g;
-            cur = peerNext[cur] ?? -1;
             if ((++placed & (SLICE_ROWS - 1)) === 0 && slice.due()) yield;
           }
+          if ((g & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
         }
-        if ((g & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
       }
-    } else {
-      for (let g = 0; g < groups; g++) {
-        const list = this.#pRows[g];
-        if (list === undefined) continue;
-        for (const id of list) {
-          const c = id >>> shift;
-          const pos = cursor[c] ?? 0;
-          cursor[c] = pos + 1;
-          ids[pos] = id;
-          gids[pos] = g;
-          if ((++placed & (SLICE_ROWS - 1)) === 0 && slice.due()) yield;
-        }
-        if ((g & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
-      }
+      committed = true;
+      return {
+        ids,
+        gids,
+        offsets,
+        count: total,
+        release: () => {
+          listOwner?.release();
+        },
+      };
+    } finally {
+      if (!committed) listOwner?.release();
     }
-    return { ids, gids, offsets, count: total };
   }
 
   /**
