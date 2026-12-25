@@ -298,6 +298,12 @@ function hasNonByteCollation(expr: Expression): boolean {
   return false;
 }
 
+/** The value under its casts: lowering compares the types of a key below them too. */
+function withoutCast(expr: Expression): Expression {
+  const input = expr.kind === "call" && expr.name === "CAST" ? expr.arguments[0] : undefined;
+  return input === undefined ? expr : withoutCast(input);
+}
+
 /**
  * Checks whether an outer and inner LATERAL equality correlation pair has compatible partition key
  * types for equality decorrelation (matching `lower/from.ts:sameLateralPartitionKeyType`). Returns
@@ -408,8 +414,8 @@ export function compatiblePartitionKeys(
   };
   return (outerBlock, outer, innerBlock, inner) => {
     if (hasNonByteCollation(outer) || hasNonByteCollation(inner)) return false;
-    const outerType = ofExpr(outerBlock, outer);
-    const innerType = ofExpr(innerBlock, inner);
+    const outerType = ofExpr(outerBlock, withoutCast(outer));
+    const innerType = ofExpr(innerBlock, withoutCast(inner));
     if (outerType === undefined || innerType === undefined) return true;
     return samePartitionKeyPhysicalType(outerType, innerType);
   };
