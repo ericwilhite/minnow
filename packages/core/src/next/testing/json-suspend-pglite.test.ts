@@ -11,11 +11,7 @@ import { MemoryBackend } from "../storage/memory-store.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { compileExpr } from "../exec/kernels/compile.js";
 import { OutputArena } from "../exec/kernels/vectors.js";
-import {
-  ensureRowExpressionHost,
-  RowExpressionHost,
-  RowRequest,
-} from "../exec/row-expr-host.js";
+import { ensureRowExpressionHost, RowExpressionHost, RowRequest } from "../exec/row-expr-host.js";
 import { Slice } from "../exec/slices.js";
 import type { SlicedEvalNode } from "../exec/kernels/json.js";
 import type { Batch, FlatVector, Selection } from "../vector/vector.js";

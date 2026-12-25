@@ -385,8 +385,7 @@ export class PreparationGovernor implements MemoryGovernor {
         }
       }
       const usable = this.usableCapacity(progress);
-      if (total > usable)
-        throw this.governor.refusalFor(options.label, total, progress, usable);
+      if (total > usable) throw this.governor.refusalFor(options.label, total, progress, usable);
       // All or nothing: from the credit (grown at once by an immediate whole if it is short).
       if (credit !== null) {
         if (this.#growCredit(credit, options.label, total - this.#room()))

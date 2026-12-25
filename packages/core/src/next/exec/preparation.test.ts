@@ -598,6 +598,10 @@ it("classifies overCap consistently with Governor when usable capacity is zero o
     } catch (error) {
       caught = error;
     }
-    expect(caught).toMatchObject({ name: "MemoryAdmissionError", sqlState: "53200", overCap: true });
+    expect(caught).toMatchObject({
+      name: "MemoryAdmissionError",
+      sqlState: "53200",
+      overCap: true,
+    });
   }
 });

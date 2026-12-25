@@ -513,12 +513,9 @@ export class RowExpressionHost implements JsonHost {
       } catch (error) {
         if (!(error instanceof RowRequest)) throw error;
         if (replays >= maxReplays) {
-          throw new Error(
-            "Row expression replay did not converge (non-deterministic selection)",
-            {
-              cause: error,
-            },
-          );
+          throw new Error("Row expression replay did not converge (non-deterministic selection)", {
+            cause: error,
+          });
         }
         await this.#computeAsync(error);
       }

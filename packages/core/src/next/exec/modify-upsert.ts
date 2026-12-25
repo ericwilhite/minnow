@@ -143,8 +143,7 @@ function indexColumnKeyCost(
       return { kind: "fixed", cost: 355 };
     case "enum": {
       let maxLabel = 0;
-      for (const label of column.type.labels)
-        if (label.length > maxLabel) maxLabel = label.length;
+      for (const label of column.type.labels) if (label.length > maxLabel) maxLabel = label.length;
       // Worst-case JSON-escaped domain + name + label + rank upper bound.
       const units = 38 + 6 * column.type.name.length + 6 * maxLabel;
       return { kind: "fixed", cost: 5 * units + 5, alwaysExceeds: units > 16_384 };

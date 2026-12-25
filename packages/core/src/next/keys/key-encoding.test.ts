@@ -909,6 +909,7 @@ it("writeArrayKey releases the cached ArrayWalk buffer when KeyWriterStop aborts
   };
   const columns = [{ vector, direction: "asc" as const, nulls: "last" as const }];
   const opened: ArrayWalk[] = [];
+  // eslint-disable-next-line @typescript-eslint/unbound-method
   const origOpen = ArrayWalk.prototype.open;
   const spyOpen = vi.spyOn(ArrayWalk.prototype, "open").mockImplementation(function (
     this: ArrayWalk,
@@ -942,7 +943,12 @@ it("writeArrayKey releases the cached ArrayWalk buffer when KeyWriterStop aborts
     // 2. KeyWriterStop("full"): targetBytes fills mid-second-row.
     opened.length = 0;
     const fullBatch = new KeyBatch(unlimited, encoded.length + 16, 64);
-    const fullResult = encodeKeyBatch("equality", columns, { length: 2, selection: null }, fullBatch);
+    const fullResult = encodeKeyBatch(
+      "equality",
+      columns,
+      { length: 2, selection: null },
+      fullBatch,
+    );
     expect(fullResult.done).toBe(false);
     expect(!fullResult.done && fullResult.reason).toBe("full");
     expect(opened.length).toBeGreaterThan(0);
