@@ -80,24 +80,27 @@ export function writeArrayKey(
   let walk = walks.get(element);
   if (walk === undefined) walks.set(element, (walk = new ArrayWalk(element)));
   walk.open(bytes, start);
-  writer.fixed(bytes, start, walk.elements - start);
-  while (walk.next()) {
-    if (walk.isNull) continue;
-    const { view } = walk;
-    if (element.kind === "float32") writer.float(view.getFloat32(walk.start, true));
-    else if (element.kind === "float64") writer.float(view.getFloat64(walk.start, true));
-    else if (element.kind === "interval")
-      writer.interval(
-        view.getInt32(walk.start, true),
-        view.getInt32(walk.start + 4, true),
-        view.getBigInt64(walk.start + 8, true),
-      );
-    else {
-      const value = walk.decimal();
-      if (value.special !== undefined) writer.decimalSpecial(value.special);
-      else writer.decimal(value.coefficient, value.scale);
+  try {
+    writer.fixed(bytes, start, walk.elements - start);
+    while (walk.next()) {
+      if (walk.isNull) continue;
+      const { view } = walk;
+      if (element.kind === "float32") writer.float(view.getFloat32(walk.start, true));
+      else if (element.kind === "float64") writer.float(view.getFloat64(walk.start, true));
+      else if (element.kind === "interval")
+        writer.interval(
+          view.getInt32(walk.start, true),
+          view.getInt32(walk.start + 4, true),
+          view.getBigInt64(walk.start + 8, true),
+        );
+      else {
+        const value = walk.decimal();
+        if (value.special !== undefined) writer.decimalSpecial(value.special);
+        else writer.decimal(value.coefficient, value.scale);
+      }
     }
+  } finally {
+    // The walk is kept for the next value: it must not keep this one's buffer.
+    walk.release();
   }
-  // The walk is kept for the next value: it must not keep this one's buffer.
-  walk.release();
 }

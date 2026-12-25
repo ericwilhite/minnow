@@ -10,6 +10,7 @@ import { setInt128 } from "../vector/int128.js";
 import { VarlenBuilder } from "../vector/varlen.js";
 import { encodeArrayValue, type ArrayElement } from "../vector/array-value.js";
 import { newDictionaryId, type FlatVector, type Vector } from "../vector/vector.js";
+import { ArrayWalk } from "./array-walk.js";
 import {
   KeyBatch,
   KeyWriter,
@@ -886,4 +887,68 @@ it("KeyWriter.escaped matches byte-for-byte across short, long, zero-containing 
   expect(maxScanned).toBeLessThanOrEqual(32);
   expect(hex(writer.view())).toBe(hex(reference(padded.subarray(4, 36))));
   writer.close();
+});
+
+it("writeArrayKey releases the cached ArrayWalk buffer when KeyWriterStop aborts encoding mid-array", () => {
+  const element: PhysicalType = { kind: "float64" };
+  const encoded = encodeArrayValue(element, {
+    dimensions: [32],
+    lowerBounds: [1],
+    elements: Array.from({ length: 32 }, (_, i) => i + 0.5),
+  });
+  const vector: FlatVector = {
+    form: "flat",
+    type: { kind: "array", element },
+    length: 2,
+    validity: null,
+    data: {
+      layout: "varlen",
+      bytes: new Uint8Array([...encoded, ...encoded]),
+      offsets: new Int32Array([0, encoded.length, encoded.length * 2]),
+    },
+  };
+  const columns = [{ vector, direction: "asc" as const, nulls: "last" as const }];
+  const opened: ArrayWalk[] = [];
+  const origOpen = ArrayWalk.prototype.open;
+  const spyOpen = vi.spyOn(ArrayWalk.prototype, "open").mockImplementation(function (
+    this: ArrayWalk,
+    bytes: Uint8Array,
+    start: number,
+  ) {
+    opened.push(this);
+    return origOpen.call(this, bytes, start);
+  });
+  try {
+    // 1. KeyWriterStop("denied"): charge denies growth mid-array.
+    let allow = true;
+    const deniedCharge = {
+      allocate: () => allow,
+      free: () => undefined,
+    };
+    const deniedBatch = new KeyBatch(deniedCharge, 64, 2);
+    allow = false;
+    const deniedResult = encodeKeyBatch(
+      "equality",
+      columns,
+      { length: 2, selection: null },
+      deniedBatch,
+    );
+    expect(deniedResult.done).toBe(false);
+    expect(!deniedResult.done && deniedResult.reason).toBe("denied");
+    expect(opened.length).toBeGreaterThan(0);
+    for (const walk of opened) expect(walk.bytes.length).toBe(0);
+    deniedBatch.close();
+
+    // 2. KeyWriterStop("full"): targetBytes fills mid-second-row.
+    opened.length = 0;
+    const fullBatch = new KeyBatch(unlimited, 64, 2, encoded.length + 16);
+    const fullResult = encodeKeyBatch("equality", columns, { length: 2, selection: null }, fullBatch);
+    expect(fullResult.done).toBe(false);
+    expect(!fullResult.done && fullResult.reason).toBe("full");
+    expect(opened.length).toBeGreaterThan(0);
+    for (const walk of opened) expect(walk.bytes.length).toBe(0);
+    fullBatch.close();
+  } finally {
+    spyOpen.mockRestore();
+  }
 });
