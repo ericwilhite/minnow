@@ -131,6 +131,7 @@ export function TypeScriptConsole({
   useEffect(() => {
     let cancelled = false;
     const stopped = (): boolean => cancelled;
+    let contentSubscription: { dispose(): void } | undefined;
 
     async function start(): Promise<void> {
       const monaco = await loadMonaco(playgroundDeclarations(retailSchema));
@@ -200,7 +201,7 @@ export function TypeScriptConsole({
         void instance.getAction("editor.action.triggerSuggest")?.run();
       });
 
-      model.onDidChangeContent(() => {
+      contentSubscription = model.onDidChangeContent(() => {
         window.localStorage.setItem(STORAGE_KEY, model.getValue());
       });
 
@@ -219,6 +220,8 @@ export function TypeScriptConsole({
 
     return () => {
       cancelled = true;
+      contentSubscription?.dispose();
+      contentSubscription = undefined;
       editorRef.current?.dispose();
       editorRef.current = undefined;
     };
