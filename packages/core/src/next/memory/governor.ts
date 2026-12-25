@@ -1713,6 +1713,10 @@ export const QUIET_TICK_MS = 100;
  * under way (a live result's acknowledgement crossing the port) time to land. */
 export const QUIET_TICKS = 3;
 
+/** The way out of a shortage that lasts while the browser's storage is full. */
+const STORAGE_FULL_HOLDS =
+  "needs memory that holds rows full browser storage cannot take: retry once there is room";
+
 export class Governor implements MemoryGovernor {
   /**
    * Test builds only; null in production. When set, a queued request that sees no governor
@@ -2790,17 +2794,21 @@ export class Governor implements MemoryGovernor {
   }
 
   /** Transient (`overCap: false`) when closing the open cursors and live queries would make room,
-   * deterministic (`overCap`) otherwise. */
+   * or room in a full browser storage would (`#passingBytes`), deterministic (`overCap`)
+   * otherwise. */
   #quietRefusal(label: string, bytes: number, holdings: WaitingHoldings): MemoryAdmissionError {
     const free = Math.max(0, this.capBytes - this.reserveBytes - this.usedBytes);
     const otherWork = this.otherWorkHeldBytes(holdings);
-    return otherWork > 0 && free + otherWork >= bytes
-      ? new MemoryAdmissionError(
-          label,
-          bytes,
-          free,
-          "needs memory other active queries, live queries, or open cursors currently hold: retry once they finish or close",
-        )
+    if (otherWork > 0 && free + otherWork >= bytes)
+      return new MemoryAdmissionError(
+        label,
+        bytes,
+        free,
+        "needs memory other active queries, live queries, or open cursors currently hold: retry once they finish or close",
+      );
+    const passing = this.#passingBytes;
+    return passing > 0 && free + otherWork + passing >= bytes
+      ? new MemoryAdmissionError(label, bytes, free, STORAGE_FULL_HOLDS)
       : deterministicAdmissionError(
           label,
           bytes,
@@ -3714,12 +3722,7 @@ export class Governor implements MemoryGovernor {
       );
     }
     if (cause === "lifetime" && bytes <= capacity + this.#passingBytes)
-      return new MemoryAdmissionError(
-        label,
-        bytes,
-        capacity,
-        "needs memory that holds rows full browser storage cannot take: retry once there is room",
-      );
+      return new MemoryAdmissionError(label, bytes, capacity, STORAGE_FULL_HOLDS);
     return deterministicAdmissionError(
       label,
       bytes,

@@ -117,6 +117,20 @@ it("refuses a statement's wait that only its own writer could serve", async () =
   expect(await after(wait)).toMatchObject({ ...refused, overCap: true });
 });
 
+it.each([
+  ["held rows would make room for it", MiB, { ...refused, overCap: false }],
+  ["they would not", MiB / 2, { ...refused, overCap: true }],
+])("says a shortage passes with the full storage: %s", async (_, passing, outcome) => {
+  const { governor, ask, statement, hold, writer } = await setup();
+  // Rows a full browser storage cannot take: held for good here, given back once there is room.
+  const figure = () => passing;
+  const kept = { grants: [writer], bytes: figure, passing: figure };
+  governor.registerPermanent(figure, "rows", undefined, kept);
+  // Its own MiB short, beside the MiB it holds: `SHORT` is the first request that does not fit.
+  const own = await hold("query", MiB);
+  expect(await after(ask("query#1/buffers", SHORT - 1, statement([own])))).toMatchObject(outcome);
+});
+
 it("refuses growth a statement awaits, and leaves the writer's own work queued", async () => {
   const { ask, statement } = await setup();
   statement([]);
