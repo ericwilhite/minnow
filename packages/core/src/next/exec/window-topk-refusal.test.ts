@@ -151,7 +151,7 @@ describe("bounded ranking after a refused step", () => {
                   if (added) break;
                   reach.reach(wide ? "exact decimal refused" : "integer batch refused");
                   if (live > 0) reach.reach("refused with rows held");
-                  if (k > 64) reach.reach("buffered batch refused");
+                  if (k > 256) reach.reach("buffered batch refused");
                   expect([topK.liveRows, topK.evicted], label).toEqual([live, evicted]);
                 }
                 if (topK.hasPendingFlushes) {

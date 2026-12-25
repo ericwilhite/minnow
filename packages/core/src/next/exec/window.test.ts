@@ -4413,8 +4413,9 @@ describe("window: a streamed partition across ring slides", () => {
       }
     }
 
-    // 5. Extended E-4 refusal fuzzer across row_number, rank, dense_rank (both k <= 16 inline
-    //    and k > 16 buffered), FLOAT64 / BIGINT / undeclared NUMERIC with NaN & NULL.
+    // 5. Extended E-4 refusal fuzzer across row_number, rank, dense_rank, FLOAT64 / BIGINT /
+    //    undeclared NUMERIC with NaN & NULL. Small k only, all inline: `window-topk-refusal.test.ts`
+    //    refuses allocations in the buffered path (k > 256).
     for (const seed of seedsFor("next-window-topk-refusal-extended", [0xe401, 0xe402])) {
       const rng = mulberry32(seed);
       const pick = <T>(arr: readonly T[]): T => {
