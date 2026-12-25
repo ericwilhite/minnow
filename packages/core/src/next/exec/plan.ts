@@ -1940,11 +1940,14 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           (rel.op === "filter" && expandingJsonExpression(rel.predicate)))) ||
       (rel.op === "aggregate" && rel.aggregates.some(isJsonAggregate));
     let hybrid = potentialHybridIds.has(rel.id);
-    for (const input of childrenOf(rel)) {
-      const child = findPhases(input);
-      json = child.json || json;
-      hybrid = child.hybrid || hybrid;
-    }
+    // The arms of a recursion run again for each level, so no phase can be cut inside them
+    // (`phaseRetainingParents` stops there too).
+    if (rel.op !== "recursive")
+      for (const input of childrenOf(rel)) {
+        const child = findPhases(input);
+        json = child.json || json;
+        hybrid = child.hybrid || hybrid;
+      }
     if (json) jsonDescendants.add(rel.id);
     if (hybrid) hybridDescendants.add(rel.id);
     return { json, hybrid };
