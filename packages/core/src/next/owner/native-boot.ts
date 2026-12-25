@@ -620,6 +620,10 @@ async function openResources(
       reopening.close();
     }
     returnIdleOnReclaim(startup);
+    // The space charges its page cache and root bank to their own cache accounts, in its first
+    // synchronous step: their share of the minimum is given back for them just before, or the
+    // reopen would need it twice.
+    startup.release(FIXED_CACHE_BYTES + ROOT_BANK_BYTES);
     space = await openExtentSpace(session, {
       reachable: listedRootExtents(),
       walk: reachableExtents(),
@@ -890,6 +894,8 @@ async function openResources(
           }
         } finally {
           importing = false;
+          // The checks a rejected write of the reopened store asked for meanwhile were skipped.
+          scheduleHealthCheck();
         }
         const answer = importAnswer({
           publication,
