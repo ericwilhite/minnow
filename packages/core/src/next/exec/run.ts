@@ -3367,6 +3367,14 @@ export class QueryExecution implements Execution {
       // discards delivery, but must not report rollback of an already ended statement.
       if (!runtime.modification?.returned && (this.request.statement === null || !this.#aborted))
         this.#sink.complete();
+      // A write that returns no rows keeps nothing past its end: the commit that follows at once
+      // would count this as kept while it waits, and be refused beside it.
+      if (
+        this.request.statement !== null &&
+        !runtime.modification?.returned &&
+        this.#result?.allocated === 0
+      )
+        this.#result.close();
       this.#summary = {
         rowCount:
           this.request.statement === null
