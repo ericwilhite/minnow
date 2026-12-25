@@ -427,8 +427,8 @@ for the semver and stored-format compatibility policy.
   Large inserts, updates, deletes, upserts, rollbacks (including `ROLLBACK TO SAVEPOINT`), and
   background flushes and merges now yield between small slices of work (measured under 8 ms per
   write-path slice up to 400,000 rows, excluding JavaScript garbage collection and planning large
-  `VALUES` lists), and committing a large transaction restamps touched structures directly rather
-  than scanning every undo entry (under 3 ms at 400,000 rows). Writers waiting for background work
+  `VALUES` lists), and committing a large transaction marks its changes committed directly in under
+  3 ms even at 400,000 rows. Writers waiting for background work
   to catch up wake as soon as room opens rather than waiting for the entire backlog to finish. On
   IndexedDB, temporary disk storage used by large sorts and writes now batches writes and reads
   ahead when the memory limit is at least 64 MiB, without holding back memory below 64 MiB.
