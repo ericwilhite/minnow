@@ -463,3 +463,85 @@ it("compact uniform-seq bitmap covers growth, O(1) pending restamp, promotion, r
   table.clear();
   expect(held).toBe(0);
 });
+
+it("MarkTable.quote covers bitmap growth, sparse promotion, and second-seq promotion deterministically", () => {
+  let held = 0;
+  let peak = 0;
+  const charge = {
+    allocate: (bytes: number) => {
+      held += bytes;
+      if (held > peak) peak = held;
+      return true;
+    },
+    free: (bytes: number) => {
+      held -= bytes;
+    },
+  };
+  const table = new MarkTable(charge, true);
+
+  // Seed 64 contiguous positions at seq 10 so table compacts into a 16-word uniform bitmap.
+  for (let p = 0; p < 64; p++) table.set(p, 10);
+  expect(table.bytes).toBeLessThanOrEqual(512);
+
+  // 1. In-place within existing 16-word (512-position) bitmap costs 0.
+  peak = held;
+  const startInPlace = held;
+  const qInPlace = MarkTable.quote(table, 10, 10, 100);
+  for (let p = 91; p <= 100; p++) table.set(p, 10);
+  expect(peak - startInPlace).toBeLessThanOrEqual(qInPlace.net + qInPlace.copied);
+
+  // 2. Bitmap growth (position 1024 needs 64 words > 16 words, still <= hash size): quote must
+  //    cover the transient overlap of old + new Uint32Array (kills too-small / zero bitmap quote).
+  peak = held;
+  const startGrow = held;
+  const qGrow = MarkTable.quote(table, 1, 10, 1024);
+  table.set(1024, 10);
+  expect(peak - startGrow).toBeGreaterThan(0);
+  expect(peak - startGrow).toBeLessThanOrEqual(qGrow.net + qGrow.copied);
+
+  // 3. Promotion on a second seq (must cover full hash table allocation while old bitmap is live).
+  peak = held;
+  const startPromoteSeq = held;
+  const qPromoteSeq = MarkTable.quote(table, 20, 11, 200);
+  for (let p = 180; p < 200; p++) table.set(p, 11);
+  expect(peak - startPromoteSeq).toBeGreaterThan(0);
+  expect(peak - startPromoteSeq).toBeLessThanOrEqual(qPromoteSeq.net + qPromoteSeq.copied);
+  table.clear();
+
+  // 4. Promotion on sparse position past hash-equivalent bitmap size.
+  for (let p = 0; p < 32; p++) table.set(p, 10);
+  peak = held;
+  const startSparse = held;
+  const qSparse = MarkTable.quote(table, 1, 10, 60_000);
+  table.set(60_000, 10);
+  expect(peak - startSparse).toBeGreaterThan(0);
+  expect(peak - startSparse).toBeLessThanOrEqual(qSparse.net + qSparse.copied);
+  table.clear();
+  expect(held).toBe(0);
+});
+
+it("compact uniform bitmap rejects marks from a second statement's pending seq (kills cross-statement bitmap reuse)", () => {
+  let held = 0;
+  const charge = {
+    allocate: (bytes: number) => {
+      held += bytes;
+      return true;
+    },
+    free: (bytes: number) => {
+      held -= bytes;
+    },
+  };
+  const table = new MarkTable(charge, true);
+  const stmt1 = PENDING_BASE + 1;
+  const stmt2 = PENDING_BASE + 2;
+  for (let p = 0; p < 64; p++) table.set(p, stmt1);
+  // A second statement in the same transaction marks position 64 at PENDING_BASE + 2.
+  table.set(64, stmt2);
+  expect(table.get(0)).toBe(stmt1);
+  expect(table.get(63)).toBe(stmt1);
+  expect(table.get(64)).toBe(stmt2);
+  expect(table.countUnder(stmt1, 100)).toBe(64);
+  expect(table.countUnder(stmt2, 100)).toBe(65);
+  table.clear();
+  expect(held).toBe(0);
+});

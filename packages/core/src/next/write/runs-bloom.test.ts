@@ -114,4 +114,28 @@ describe("encodeBloom", () => {
     aborted.close();
     expect(allocated).toBe(0);
   });
+
+  it("flushes a pending deferred Bloom before emitting the next partition's block even when drainBloom is not called", () => {
+    const encoder = new TextEncoder();
+    const keys = Array.from({ length: 10_000 }, (_, i) =>
+      encoder.encode(`key_${String(i).padStart(8, "0")}_${"x".repeat(187)}`),
+    );
+    const sync = new RunBuilder(false, false, undefined, 1, null, false);
+    const deferredNoDrain = new RunBuilder(false, false, undefined, 1, null, true);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i] ?? new Uint8Array(0);
+      sync.add(k, i + 1, false);
+      deferredNoDrain.add(k, i + 1, false);
+    }
+    const syncRun = sync.finish();
+    const deferredRun = deferredNoDrain.finish();
+    expect(syncRun).not.toBeNull();
+    expect(deferredRun).not.toBeNull();
+    expect(deferredRun?.parts.length).toBe(syncRun?.parts.length);
+    for (let p = 0; p < (syncRun?.parts.length ?? 0); p++) {
+      expect(deferredRun?.parts[p]).toEqual(syncRun?.parts[p]);
+    }
+    syncRun?.release();
+    deferredRun?.release();
+  });
 });

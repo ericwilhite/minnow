@@ -835,4 +835,79 @@ describe("staging writes after CREATE INDEX in the same transaction", () => {
       spy.mockRestore();
     }
   }, 60_000);
+
+  it("staged root retains runs for an index created and then dropped in the same transaction so fold retires its extents", async () => {
+    const harness = new Harness("strict", "sim", 16);
+    const path = await harness.open();
+    try {
+      let t = 0;
+      await autocommit(path, async (s) => {
+        t = need(
+          (
+            await s.changeCatalog({
+              kind: "createTable",
+              table: tableInput("t", [column("id", INT, false), column("v", INT, false)]),
+            })
+          ).id,
+        );
+      });
+      const vCol = need(path.catalog.table(t)?.columns[1]?.id);
+      await autocommit(path, async (s) => {
+        const ids = Array.from({ length: 16 }, (_, k) => k + 1);
+        await s.table(t).insert(batch(ints(ids), ints(ids)), null);
+      });
+      await path.compact();
+
+      // In one transaction: CREATE INDEX -> insert enough rows to stage runs for BOTH pk and the
+      // new index -> DROP INDEX -> COMMIT. Final staging publication must still list the dropped
+      // index's staged runs in TableRoot.staged.indexRuns so fold retires their extents cleanly.
+      const tx = await path.begin();
+      const sCreate = tx.statement({ rules });
+      const createdIdxId = need(
+        (
+          await sCreate.changeCatalog({
+            kind: "createIndex",
+            index: {
+              tableId: t,
+              name: "t_v_ephemeral",
+              columnIds: [vCol],
+              unique: false,
+              role: "secondary",
+            },
+          })
+        ).id,
+      );
+      await sCreate.end();
+
+      const sIns = tx.statement({ rules });
+      for (let b = 0; b < 4; b++) {
+        const ids = Array.from({ length: 16 }, (_, k) => 100 + b * 16 + k);
+        await sIns.table(t).insert(batch(ints(ids), ints(ids.map((id) => id % 13))), null);
+      }
+      await sIns.end();
+      expect(path.maintenance.stages).toBeGreaterThan(0);
+
+      const sDrop = tx.statement({ rules });
+      await sDrop.changeCatalog({ kind: "dropIndex", tableId: t, indexId: createdIdxId });
+      await sDrop.end();
+
+      const receipt = await tx.commit(null);
+      await receipt.durable;
+
+      // Before flush folds the staging, the staged root must still name the dropped index's runs.
+      const stagedAfterCommit = path.state().root.tables.find((tb) => tb.tableId === t)?.staged;
+      if (stagedAfterCommit !== undefined && stagedAfterCommit.length > 0) {
+        const ids = stagedAfterCommit[0]?.indexRuns.map((r) => r.indexId) ?? [];
+        expect(ids).toContain(createdIdxId);
+      }
+
+      await path.quiesce();
+      await path.recycleLog();
+      await harness.space.audit();
+      const integrity = await path.checkIntegrity();
+      expect(integrity.ok, integrity.issues.join("; ")).toBe(true);
+    } finally {
+      await harness.close();
+    }
+  }, 60_000);
 });

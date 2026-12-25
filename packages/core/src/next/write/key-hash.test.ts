@@ -142,3 +142,77 @@ describe("KeyDelta seq bounds (_committed* / minSeq / maxSeq)", () => {
       );
     });
 });
+
+describe("KeyDelta short-key collisions and residual delta order", () => {
+  it("distinguishes short keys with identical zero-padded 6-byte orderPrefix across add, find, and buildBulkOrder", async () => {
+    const keys = [
+      new Uint8Array([1]),
+      new Uint8Array([1, 0]),
+      new Uint8Array([1, 0, 0]),
+      new Uint8Array([1, 0, 0, 0]),
+      new Uint8Array([1, 0, 0, 0, 0]),
+      new Uint8Array([1, 0, 0, 0, 0, 0]),
+      new Uint8Array([1, 0, 0, 0, 0, 0, 0]),
+      new Uint8Array([1, 0, 0, 0, 0, 0, 0, 0, 0]), // 9-byte fast path
+      new Uint8Array([1, 0, 0, 0, 0, 0, 0, 0, 1]), // 9-byte fast path differing in last byte
+    ];
+    const delta = new KeyDelta();
+    // Insert in reverse order to force out-of-order comparison on equal prefixes.
+    for (let i = keys.length - 1; i >= 0; i--) {
+      const k = keys[i] ?? new Uint8Array(0);
+      delta.addUnorderedExact(k, 0, k.length, i + 1, 1, false);
+    }
+    await delta.buildBulkOrderInSlices(() => undefined);
+    expect(delta.keyCount).toBe(keys.length);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i] ?? new Uint8Array(0);
+      const slot = delta.find(k);
+      expect(slot).toBeGreaterThanOrEqual(0);
+      expect(delta.keyBytes(slot)).toEqual(k);
+    }
+    const ordered: number[] = [];
+    await delta.forEachSorted(10, (_a, _s, _e, rowId) => {
+      ordered.push(rowId);
+    });
+    expect(ordered).toEqual(keys.map((_, i) => i + 1));
+  });
+
+  it("copyResidualInto preserves newest-first chains and exact sorted order for multi-entry keys", async () => {
+    const old = new KeyDelta();
+    const kA = new Uint8Array([1, 0, 0, 0, 1]);
+    const kB = new Uint8Array([1, 0, 0, 0, 2]);
+    // Own range [100, 200): own puts are dropped, tombstones and foreign-rowId entries stay.
+    old.add(kB, 0, kB.length, 10, 1, false); // kept (foreign put)
+    old.add(kB, 0, kB.length, 10, PENDING_BASE + 1, true); // kept (tombstone)
+    old.add(kB, 0, kB.length, 105, PENDING_BASE + 1, false); // dropped (own put)
+    old.add(kA, 0, kA.length, 101, PENDING_BASE + 1, false); // dropped (own put)
+    old.add(kA, 0, kA.length, 5, PENDING_BASE + 1, true); // kept (tombstone)
+    old.add(kA, 0, kA.length, 5, PENDING_BASE + 2, true); // kept (newer tombstone on same key)
+
+    const stats = await old.residualStats(100, 200);
+    expect(stats).toEqual({ keys: 2, entries: 4, arena: 10 });
+    const next = new KeyDelta(undefined, 0, stats);
+    const remap = new Int32Array(old.entryCount).fill(-1);
+    await old.copyResidualInto(next, 100, 200, remap);
+    await next.buildBulkOrderInSlices(() => undefined);
+
+    expect(Array.from(remap)).toEqual([0, 1, -1, -1, 2, 3]);
+    // Chain for kB must remain newest-first: tombstone (entry 1) -> foreign put (entry 0).
+    const slotB = next.find(kB);
+    expect(next.head(slotB)).toBe(1);
+    expect(next.nextEntry(1)).toBe(0);
+    expect(next.nextEntry(0)).toBe(-1);
+
+    // Sorted stream must match old filtered to residual entries.
+    const streamed: string[] = [];
+    await next.forEachSorted(PENDING_BASE + 10, (arena, start, end, rowId, tomb) => {
+      streamed.push(`${arena.subarray(start, end).join(".")}:${String(rowId)}:${String(tomb)}`);
+    });
+    expect(streamed).toEqual([
+      "1.0.0.0.1:5:true",
+      "1.0.0.0.1:5:true",
+      "1.0.0.0.2:10:false",
+      "1.0.0.0.2:10:true",
+    ]);
+  });
+});

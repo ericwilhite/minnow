@@ -922,4 +922,114 @@ describe("IdbScratchCache generated batching, read-ahead, and I/O floor laws", (
       );
     },
   );
+
+  it("reconciles IDB_SCRATCH_CONTROL_BYTES when synchronous evict() empties the cache during read-ahead", async () => {
+    const tracked = makeTrackedBacking();
+    const gov = makeGovernor(1024 * 1024);
+    const ac = new AbortController();
+    let triggerEvictOnRead = false;
+    let cacheRef: IdbScratchCache | null = null;
+    const origReadInto = tracked.backing.readInto.bind(tracked.backing);
+    const hookedBacking: ScratchCacheBacking = {
+      ...tracked.backing,
+      readInto: async (offset, target) => {
+        if (triggerEvictOnRead) {
+          triggerEvictOnRead = false;
+          // Synchronously evict the clean entry while read-ahead is awaiting backing.readInto,
+          // dropping cache.#bytes to 0 so needControl (false) must be reconciled.
+          cacheRef?.evict(1024 * 1024);
+          expect(gov.used).toBe(
+            // Only the in-flight read-ahead's buffer+entry charge remains held.
+            target.byteLength + IDB_SCRATCH_ENTRY_BYTES,
+          );
+        }
+        return origReadInto(offset, target);
+      },
+    };
+    const cache = new IdbScratchCache(
+      hookedBacking,
+      (c) => gov.register(c),
+      () => {
+        if (ac.signal.aborted) throw new OwnershipLostError(1);
+      },
+      ac.signal,
+    );
+    cacheRef = cache;
+    await cache.truncate(0);
+    // Write 512 KiB and flush/evict so all bytes live on backing.
+    const full = pattern(512 * 1024, 11);
+    await cache.write(0, full);
+    cache.evict(1024 * 1024);
+    await cache.readInto(0, new Uint8Array(4096)); // caches [0, 256 KiB) as clean (needControl was charged)
+    expect(cache.residentBytes).toBeGreaterThan(0);
+
+    // Trigger a read-ahead at offset 384 KiB (past the 256 KiB cached window, so needControl=false)
+    // and synchronously evict the clean [0, 256 KiB) entry mid-readInto.
+    let readAheadBytes = 0;
+    const prevReadInto = hookedBacking.readInto;
+    (hookedBacking as { readInto: ScratchCacheBacking["readInto"] }).readInto = async (
+      offset,
+      target,
+    ) => {
+      readAheadBytes = target.byteLength;
+      return prevReadInto(offset, target);
+    };
+    triggerEvictOnRead = true;
+    const out = new Uint8Array(4096);
+    await cache.readInto(384 * 1024, out);
+    expect(out).toEqual(full.subarray(384 * 1024, 388 * 1024));
+    expect(readAheadBytes).toBeGreaterThan(4096);
+    expect(cache.residentBytes).toBe(gov.used);
+    // The retained entry must include the reconciled IDB_SCRATCH_CONTROL_BYTES charge!
+    expect(gov.used).toBe(readAheadBytes + IDB_SCRATCH_ENTRY_BYTES + IDB_SCRATCH_CONTROL_BYTES);
+
+    // Evicting everything now must return gov.used to EXACTLY 0 (never negative!).
+    cache.evict(1024 * 1024);
+    expect(cache.residentBytes).toBe(0);
+    expect(gov.used).toBe(0);
+    await cache.dispose();
+    ac.abort();
+  });
+
+  it("drops clean read-ahead entries extending past idbEnd on release() and truncate()", async () => {
+    const tracked = makeTrackedBacking();
+    const gov = makeGovernor(1024 * 1024);
+    const ac = new AbortController();
+    const cache = new IdbScratchCache(
+      tracked.backing,
+      (c) => gov.register(c),
+      () => {
+        if (ac.signal.aborted) throw new OwnershipLostError(1);
+      },
+      ac.signal,
+    );
+    await cache.truncate(0);
+    // Write page 0 (0..4 KiB) and page 16 (64 KiB..68 KiB) with an unwritten gap in between.
+    await cache.write(0, pattern(4096, 1));
+    await cache.write(64 * 1024, pattern(4096, 2));
+    // Flush & evict both to backing so read-ahead populates a clean window covering [0..32 KiB)
+    // and [32 KiB..68 KiB) spanning past page 0.
+    cache.evict(1024 * 1024);
+    await cache.readInto(0, new Uint8Array(4096));
+    await cache.readInto(64 * 1024, new Uint8Array(4096));
+    const beforeRelease = gov.used;
+    expect(beforeRelease).toBeGreaterThan(0);
+
+    // Release page 16 (drops idbEnd from 68 KiB back to 4 KiB). Clean entries past 4 KiB must go!
+    await cache.release([{ offset: 64 * 1024, length: 4096 }]);
+    expect(gov.used).toBeLessThan(beforeRelease);
+    expect(cache.residentBytes).toBe(gov.used);
+    await expect(cache.readInto(64 * 1024, new Uint8Array(4096))).rejects.toThrow(
+      StoreCorruptionError,
+    );
+    // Page 0 still reads accurately.
+    const p0 = new Uint8Array(4096);
+    await cache.readInto(0, p0);
+    expect(p0).toEqual(pattern(4096, 1));
+
+    await cache.truncate(0);
+    expect(gov.used).toBe(0);
+    await cache.dispose();
+    ac.abort();
+  });
 });

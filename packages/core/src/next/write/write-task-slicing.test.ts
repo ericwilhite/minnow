@@ -2,7 +2,10 @@
 import { afterAll, describe, expect, it } from "vitest";
 import { createReach, WRITE_TASK_SLICING_REACH } from "../../testing/reach.js";
 import { ConflictKind, type ConflictOutput } from "../access/modify.js";
+import { TransactionStateError } from "../access/write-path.js";
+import { SimDisk } from "../storage/sim-disk.js";
 import { taskClock, withAlwaysDueClock } from "../task.js";
+import type { TransactionImpl } from "./transaction.js";
 import {
   autocommit,
   batch,
@@ -158,7 +161,7 @@ describe("write-path task slicing on the shared task clock", () => {
       });
 
       await withAlwaysDueClock(async () => {
-        for (const dupAt of [256, 270] as const) {
+        for (const dupAt of [64, 256, 270] as const) {
           reach.beginHistory();
           const ids = Array.from({ length: 300 }, (_, i) => 1000 + dupAt * 1000 + i);
           const us = Array.from({ length: 300 }, (_, i) =>
@@ -172,7 +175,7 @@ describe("write-path task slicing on the shared task clock", () => {
           ).rejects.toMatchObject({ sqlState: "23505" });
           expect(taskClock.epoch).toBeGreaterThan(beforeEpoch);
           if (dupAt === 256) reach.reach("unique violation at exact suspect yield boundary");
-          else reach.reach("unique violation past suspect yield boundary");
+          else if (dupAt === 270) reach.reach("unique violation past suspect yield boundary");
         }
       });
 
@@ -498,6 +501,317 @@ describe("write-path task slicing on the shared task clock", () => {
       } finally {
         pin.release();
       }
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("aborts conflicts() after a yield when the statement is rolled back (kills missing upsert yield guard)", async () => {
+    const harness = new Harness("relaxed", "memory", 64);
+    const path = await harness.open();
+    try {
+      let t = 0;
+      await autocommit(path, async (s) => {
+        t = need(
+          (
+            await s.changeCatalog({
+              kind: "createTable",
+              table: tableInput("t", [column("id", INT, false), column("v", TEXT, false)]),
+            })
+          ).id,
+          "table id",
+        );
+      });
+      await autocommit(path, async (s) => {
+        const ids = Array.from({ length: 200 }, (_, i) => i + 1);
+        await s
+          .table(t)
+          .insert(batch(ints(ids), texts(ids.map((id) => `v_${String(id)}`))), null);
+      });
+
+      await withAlwaysDueClock(async () => {
+        const tx = await path.begin();
+        const stmt = tx.statement({ rules });
+        const ids = Array.from({ length: 300 }, (_, i) => i + 1);
+        const vals = ids.map((id) => `u_${String(id)}`);
+        const out: ConflictOutput = {
+          kinds: new Uint8Array(300),
+          locators: new Float64Array(300),
+          earlier: new Int32Array(300),
+          indexIds: new Int32Array(300),
+        };
+        const pending = Promise.resolve(
+          stmt.table(t).conflicts(batch(ints(ids), texts(vals)), [], out),
+        );
+        // Wait until #decideConflicts has processed row 0..127 and yielded at k=127, then roll
+        // back the statement so the guard on decide's resume is exercised directly.
+        const triggerRollback = () => {
+          if (out.kinds[0] !== 0) {
+            stmt.rollback();
+            return;
+          }
+          setImmediate(triggerRollback);
+        };
+        setImmediate(triggerRollback);
+        await expect(pending).rejects.toThrow(TransactionStateError);
+        tx.rollback();
+      });
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("aborts insert() after a yield when the statement is rolled back (kills missing insert yield guard)", async () => {
+    const harness = new Harness("relaxed", "memory", 16);
+    const path = await harness.open();
+    try {
+      let t = 0;
+      await autocommit(path, async (s) => {
+        t = need(
+          (
+            await s.changeCatalog({
+              kind: "createTable",
+              table: tableInput("t", [column("id", INT, false), column("v", INT, false)]),
+            })
+          ).id,
+          "table id",
+        );
+      });
+
+      await withAlwaysDueClock(async () => {
+        const tx = (await path.begin()) as TransactionImpl;
+        const stmt = tx.statement({ rules });
+        const ids = Array.from({ length: 64 }, (_, i) => i + 1);
+        const pending = Promise.resolve(
+          stmt.table(t).insert(batch(ints(ids), ints(ids.map((id) => id * 3))), null),
+        );
+        // Wait until the first memtable has accepted rows and #insertRows has yielded, then roll
+        // back the statement so the guard on #insertRows's resume is exercised directly.
+        const triggerRollback = () => {
+          if ((path.state().tables.get(t)?.memtables[0]?.rowCount ?? 0) > 0) {
+            stmt.rollback();
+            return;
+          }
+          setImmediate(triggerRollback);
+        };
+        setImmediate(triggerRollback);
+        await expect(pending).rejects.toThrow(TransactionStateError);
+        // No leaked rows or undo entries may be appended after stmt.rollback() ended the statement.
+        expect(tx.undo.length).toBe(0);
+        expect(
+          (path.state().tables.get(t)?.memtables ?? []).every((m) => m.rowCount === 0),
+        ).toBe(true);
+        tx.rollback();
+      });
+
+      const pin = path.pin();
+      try {
+        expect(await rowsOf(pin, t)).toEqual([]);
+      } finally {
+        pin.release();
+      }
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("restores tableCatalogEpoch on savepoint rollback of CREATE INDEX so later writes still stage", async () => {
+    const harness = new Harness("strict", "memory", 16);
+    const path = await harness.open();
+    try {
+      let t = 0;
+      await autocommit(path, async (s) => {
+        t = need(
+          (
+            await s.changeCatalog({
+              kind: "createTable",
+              table: tableInput("t", [column("id", INT, false), column("v", INT, false)]),
+            })
+          ).id,
+          "table id",
+        );
+      });
+      const vCol = need(path.catalog.table(t)?.columns[1]?.id, "v column");
+      await autocommit(path, async (s) => {
+        const ids = Array.from({ length: 16 }, (_, i) => i + 1);
+        await s.table(t).insert(batch(ints(ids), ints(ids)), null);
+      });
+      await path.compact();
+
+      const tx = (await path.begin()) as TransactionImpl;
+      try {
+        const sp = tx.savepoint();
+        const sDdl = tx.statement({ rules });
+        await sDdl.changeCatalog({
+          kind: "createIndex",
+          index: {
+            tableId: t,
+            name: "t_v_temp",
+            columnIds: [vCol],
+            unique: false,
+            role: "secondary",
+          },
+        });
+        await sDdl.end();
+        expect(tx.tableCatalogEpoch.get(t)).toBe(1);
+
+        // Rolling back to the savepoint must decrement tableCatalogEpoch back to 0 (deleted).
+        await tx.rollbackToAsync(sp);
+        expect(tx.tableCatalogEpoch.get(t)).toBeUndefined();
+
+        // Subsequent writes at epoch 0 must be eligible to stage immediately.
+        const sIns = tx.statement({ rules });
+        for (let b = 0; b < 4; b++) {
+          const ids = Array.from({ length: 16 }, (_, i) => 100 + b * 16 + i);
+          await sIns.table(t).insert(batch(ints(ids), ints(ids)), null);
+        }
+        await sIns.end();
+        expect(path.maintenance.stages).toBeGreaterThan(0);
+      } finally {
+        await tx.rollbackAsync();
+      }
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("wakes a writer blocked on level-zero debt as soon as a merge step finishes (kills missing #notifyMergeStep)", async () => {
+    const disk = new SimDisk();
+    const seed = new Harness("relaxed", "sim", 4, disk, { merges: { mode: "off" } });
+    let t = 0;
+    {
+      const path = await seed.open();
+      await autocommit(path, async (s) => {
+        t = need(
+          (
+            await s.changeCatalog({
+              kind: "createTable",
+              table: tableInput("t", [column("id", INT, false), column("v", INT, false)]),
+            })
+          ).id,
+          "table id",
+        );
+      });
+      // Build 6 L0 runs by committing 6 separate full memtables with merges off.
+      for (let b = 0; b < 6; b++) {
+        const ids = Array.from({ length: 4 }, (_, i) => b * 10 + i + 1);
+        await autocommit(path, async (s) => {
+          await s.table(t).insert(batch(ints(ids), ints(ids)), null);
+        });
+        await path.quiesce();
+      }
+      expect(path.state().tables.get(t)?.runs.values().next().value?.length ?? 0).toBeGreaterThanOrEqual(
+        5,
+      );
+      await seed.close();
+    }
+
+    let pauseOnce = true;
+    let mergePaused!: () => void;
+    const paused = new Promise<void>((resolve) => {
+      mergePaused = resolve;
+    });
+    let releaseMerge!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseMerge = resolve;
+    });
+
+    const harness = new Harness("relaxed", "sim", 4, disk, {
+      merges: { mode: "auto", fanIn: 2, stallRuns: 4 },
+      rootSelectionBoundary: async (phase, kind) => {
+        if (phase === "before" && kind === "merge" && pauseOnce) {
+          pauseOnce = false;
+          mergePaused();
+          await gate;
+        }
+      },
+    });
+    const path = await harness.open();
+    try {
+      await paused;
+      // Now #mergeLoop is active and L0 runs >= stallRuns (4): begin() awaits #waitMergeStep().
+      const beginPromise = path.begin();
+      await new Promise((r) => setTimeout(r, 20));
+      releaseMerge();
+      const tx = await Promise.race([
+        beginPromise,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("merge waiter was not woken after merge step")), 2000),
+        ),
+      ]);
+      tx.rollback();
+    } finally {
+      releaseMerge();
+      await harness.close();
+    }
+  });
+
+  it("rollbackAsync and rollbackToAsync yield on taskClock and cooperate safely with concurrent sync rollback", async () => {
+    const harness = new Harness("strict", "memory", 128);
+    const path = await harness.open();
+    try {
+      let t = 0;
+      await autocommit(path, async (s) => {
+        t = need(
+          (
+            await s.changeCatalog({
+              kind: "createTable",
+              table: tableInput("t", [column("id", INT, false), column("v", INT, false)]),
+            })
+          ).id,
+          "table id",
+        );
+      });
+      const vCol = need(path.catalog.table(t)?.columns[1]?.id, "v column");
+      await autocommit(path, async (s) => {
+        const ids = Array.from({ length: 400 }, (_, i) => i + 1);
+        await s.table(t).insert(batch(ints(ids), ints(ids)), null);
+      });
+
+      await withAlwaysDueClock(async () => {
+        // 1. rollbackToAsync yields and restores exact pre-savepoint state.
+        const tx1 = (await path.begin()) as TransactionImpl;
+        const sp = tx1.savepoint();
+        const s1 = tx1.statement({ rules });
+        const ids1 = Array.from({ length: 400 }, (_, i) => 1000 + i);
+        await s1.table(t).insert(batch(ints(ids1), ints(ids1)), null);
+        await s1.end();
+        const beforeSp = taskClock.epoch;
+        await tx1.rollbackToAsync(sp);
+        expect(taskClock.epoch).toBeGreaterThan(beforeSp);
+        expect(tx1.undo.length).toBe(0);
+        await tx1.rollbackAsync();
+
+        // 2. rollbackAsync yields AND handles concurrent sync rollback() cleanly without double-undo.
+        const tx2 = (await path.begin()) as TransactionImpl;
+        const s2 = tx2.statement({ rules });
+        const view = need(path.state().tables.get(t), "view");
+        const firstRowId = need(view.memtables[0]?.firstRowId, "firstRowId");
+        const locs = Array.from({ length: 128 }, (_, i) => rowLocator(view, firstRowId + i));
+        await s2
+          .table(t, { assigned: [vCol] })
+          .update(batch(locators(locs, t), ints(Array.from({ length: 128 }, () => 999))), null);
+        await s2.end();
+        const beforeRb = taskClock.epoch;
+        const rbPromise = tx2.rollbackAsync();
+        setImmediate(() => {
+          tx2.rollback();
+        });
+        await rbPromise;
+        expect(taskClock.epoch).toBeGreaterThanOrEqual(beforeRb);
+        expect(tx2.state).toBe("rolledBack");
+      });
+
+      const pin = path.pin();
+      try {
+        const rows = await rowsOf(pin, t);
+        expect(rows).toHaveLength(400);
+        expect(rows[0]).toEqual([1, 1]);
+      } finally {
+        pin.release();
+      }
+      const integrity = await path.checkIntegrity();
+      expect(integrity.ok, integrity.issues.join("; ")).toBe(true);
     } finally {
       await harness.close();
     }

@@ -24,6 +24,7 @@ import {
   ints,
   rowsOf,
   tableInput,
+  watchGrants,
 } from "./test-support.js";
 
 const reach = createReach("batched table load", BATCHED_LOAD_REACH);
@@ -36,7 +37,12 @@ describe("batched multi-table metadata load on open", () => {
   it("loads 80 flushed tables in a handful of batched space.read calls and preserves every table", async () => {
     reach.beginHistory();
     const harness = new Harness("relaxed", "sim", 8);
+    const rowGrants: Array<{ allocated: number }> = [];
+    watchGrants(harness.governor, (grant) => {
+      if (grant.label === "write path") rowGrants.push(grant);
+    });
     let path = await harness.open();
+    const emptyOpenRowAllocated = need(rowGrants.at(-1)).allocated;
     const tableIds: number[] = [];
     await autocommit(path, async (s) => {
       for (let i = 0; i < 80; i++) {
@@ -57,6 +63,7 @@ describe("batched multi-table metadata load on open", () => {
 
     let spaceReadCalls = 0;
     let maxBatchRefs = 0;
+    const grantsBeforeReopen = rowGrants.length;
     harness.onSpace = (space) => {
       const origRead = space.read.bind(space);
       space.read = (refs, options) => {
@@ -75,6 +82,10 @@ describe("batched multi-table metadata load on open", () => {
     // + statistics per table). Batched loading completes in <= 12 space.read calls with wide batches.
     expect(spaceReadCalls).toBeLessThanOrEqual(12);
     expect(maxBatchRefs).toBeGreaterThanOrEqual(80);
+    // Every temporary group-index decode charge on the row grant must be freed before open returns
+    // (kills leaking `parsed.charge` on open).
+    expect(rowGrants.length).toBeGreaterThan(grantsBeforeReopen);
+    expect(rowGrants.at(-1)?.allocated).toBe(emptyOpenRowAllocated);
     reach.reach("multi-table open batched space reads");
 
     // Verify every table's rows loaded accurately.
@@ -189,8 +200,21 @@ describe("batched multi-table metadata load on open", () => {
         return lease;
       };
     };
+    const allocatedAtClose: Array<{ label: string; allocated: number }> = [];
+    watchGrants(harness.governor, (grant) => {
+      const origClose = grant.close.bind(grant);
+      grant.close = () => {
+        allocatedAtClose.push({ label: grant.label, allocated: grant.allocated });
+        origClose();
+      };
+    });
     try {
       await expect(harness.reopen()).rejects.toThrow(ManifestCorruptionError);
+      expect(harness.governor.usedBytes).toBe(0);
+      for (const entry of allocatedAtClose) {
+        if (entry.label === "write path" || entry.label === "write path metadata")
+          expect(entry.allocated, `${entry.label} leaked before grant close`).toBe(0);
+      }
       reach.reach("corrupted statistics mid-chunk rolled back metadata charges");
     } finally {
       harness.onSpace = null;
