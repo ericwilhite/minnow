@@ -16391,6 +16391,17 @@ export const ROLLBACK_AT_AWAIT_REACH = [
   "the transaction committed after a statement rollback",
 ] as const;
 
+/** next/testing/staged-cancel-generated.test.ts: what a spilled transaction's statements met. */
+export const STAGED_CANCEL_REACH = [
+  "a statement was cancelled",
+  "cancelled while a stage was being written",
+  "a statement ran through refused growths",
+  "ROLLBACK TO after a stage",
+  "a staged transaction committed",
+  "a staged transaction rolled back",
+  "reopened",
+] as const;
+
 /** next/'s prefix minus, casts and trailing-point constants against PostgreSQL, per statement
  * context (next/testing/minus-and-point-pglite.test.ts). */
 export const NEXT_MINUS_POINT_REACH = [
