@@ -2935,9 +2935,11 @@ export class QueryExecution implements Execution {
       const outer = statement.waitHoldings ?? null;
       const own = (): StatementHoldings => {
         const holdings = this.#runtime?.waitingHoldings() ?? { grants: [], ...pinsOf(view) };
-        return this.#result === null
+        const beside = [...(this.#rowHooks?.bodyGrants() ?? [])];
+        if (this.#result !== null) beside.push(this.#result);
+        return beside.length === 0
           ? holdings
-          : { ...holdings, grants: [...holdings.grants, this.#result] };
+          : { ...holdings, grants: [...holdings.grants, ...beside] };
       };
       const outerSignal = statement.waitSignal ?? null;
       statement.waitHoldings = own;

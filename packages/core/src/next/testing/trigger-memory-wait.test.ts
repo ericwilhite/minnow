@@ -19,6 +19,28 @@ import { publicOwner } from "./public-owner.test.fixture.js";
 
 const MiB = 1024 * 1024;
 
+/** "done", its SQLSTATE, or "waits for good" when nothing in the governor moves for 3 s. */
+async function endOf(
+  governor: { readonly progressStamp: number },
+  stop: AbortController,
+  run: () => Promise<unknown>,
+): Promise<string> {
+  let outcome: string | undefined;
+  const work = run().then(
+    () => (outcome ??= "done"),
+    (error: unknown) => (outcome ??= String((error as { sqlState?: string }).sqlState)),
+  );
+  for (let quiet = 0, stamp = -1; outcome === undefined;) {
+    await Promise.race([work, new Promise((resolve) => setTimeout(resolve, 100))]);
+    quiet = governor.progressStamp === stamp ? quiet + 1 : 0;
+    stamp = governor.progressStamp;
+    if (quiet >= 30) outcome = "waits for good";
+  }
+  stop.abort();
+  await work;
+  return outcome;
+}
+
 for (const cap of [22, 23])
   it(`a DELETE with a row trigger in a transaction ends at ${String(cap)} MiB`, async () => {
     const db = await MinnowDatabase.open({
@@ -88,31 +110,67 @@ for (const rows of [8_000, 11_000, 14_000, 32_000])
         await db.execute(
           `INSERT INTO t SELECT i, i, md5(i::text) FROM generate_series(${String(from)}, ${String(Math.min(rows, from + 2_999))}) s(i)`,
         );
-      // Done, or refused with 53200; still waiting when nothing in the governor moves for 3 s.
-      let outcome: string | undefined;
-      const work = db
-        .execute(
+      const outcome = await endOf(governor, stop, () =>
+        db.execute(
           `MERGE INTO t USING (SELECT i AS k FROM generate_series(1, ${String(rows)}) s(i)) s ON t.id = s.k WHEN MATCHED THEN UPDATE SET a = a + 1`,
           [],
           { signal: stop.signal },
-        )
-        .then(
-          () => (outcome ??= "done"),
-          (error: unknown) => (outcome ??= String((error as { sqlState?: string }).sqlState)),
-        );
-      for (let quiet = 0, stamp = -1; outcome === undefined;) {
-        await Promise.race([work, new Promise((resolve) => setTimeout(resolve, 100))]);
-        quiet = governor.progressStamp === stamp ? quiet + 1 : 0;
-        stamp = governor.progressStamp;
-        if (quiet >= 30) outcome = "waits for good";
-      }
-      stop.abort();
-      await work;
+        ),
+      );
       expect(outcome).toBe(rows === 32_000 ? "53200" : "done");
       const written = rows === 32_000 ? 0 : rows;
       expect((await db.query("SELECT count(*)::int, sum(n - o)::int FROM lg")).tuples()[0]).toEqual(
         [written, written === 0 ? null : written],
       );
+    } finally {
+      stop.abort();
+      await db.close();
+      await owner.close();
+    }
+    expect(governor.usedBytes).toBe(0);
+  }, 60_000);
+
+/**
+ * The same wait one level down. The query of a trigger's body writes to the same transaction, and
+ * the rows it is writing are its own: they were in no list, so when the write had to grow while a
+ * body ran, the governor waited for the body and the body for the write.
+ */
+for (const cap of [22.5, 23, 23.5])
+  it(`a MERGE that must grow while a trigger's body runs ends at ${String(cap)} MiB beside a cursor`, async () => {
+    const owner = await publicOwner({ capBytes: cap * MiB });
+    const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+    const { governor } = owner.core.harness;
+    const stop = new AbortController();
+    try {
+      for (const sql of [
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT, c TEXT)",
+        "CREATE INDEX t_a ON t(a)",
+        "CREATE TABLE lg (id INT, o INT, n INT)",
+        ...[0, 1, 2, 3].map(
+          (part) =>
+            `INSERT INTO t SELECT i, i, 'x' || (i % 1000) FROM generate_series(${String(part * 5000 + 1)}, ${String(part * 5000 + 5000)}) s(i)`,
+        ),
+        "CREATE TRIGGER tu AFTER UPDATE ON t FOR EACH ROW BEGIN INSERT INTO lg VALUES (NEW.id, OLD.a, NEW.a); END",
+      ])
+        await db.execute(sql);
+      const cursor = db.queryCursor("SELECT id, c FROM t ORDER BY id")[Symbol.asyncIterator]();
+      await cursor.next();
+      const outcome = await endOf(governor, stop, () =>
+        db.execute(
+          "MERGE INTO t USING (SELECT i AS k FROM generate_series(1, 40001) s(i)) s ON t.id = s.k WHEN MATCHED AND t.id % 5 = 0 THEN DELETE WHEN MATCHED THEN UPDATE SET a = a + 1 WHEN NOT MATCHED THEN INSERT VALUES (s.k, 1, 'x')",
+          [],
+          { signal: stop.signal },
+        ),
+      );
+      // The cursor keeps what it would need, so nothing else can serve it.
+      expect(outcome).toBe("53200");
+      await cursor.return?.();
+      await db.execute("INSERT INTO lg VALUES (1, 1, 1)");
+      expect(
+        (
+          await db.query("SELECT (SELECT count(*)::int FROM t), (SELECT count(*)::int FROM lg)")
+        ).tuples()[0],
+      ).toEqual([20_000, 1]);
     } finally {
       stop.abort();
       await db.close();

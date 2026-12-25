@@ -336,6 +336,7 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
     return plan;
   };
 
+  let running: Execution | null = null;
   const runBody = async (
     body: TriggerDef["statements"][number],
     values: readonly WireValue[],
@@ -362,8 +363,10 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
     const ownView = statement.readOwn();
     const frames: ResultFrame[] = [];
     const dictionaries = new StreamDictionaries();
+    const outer = running;
     try {
       const exec = execute(inputPlan, values, ownView);
+      running = exec;
       for (;;) {
         const frame = await exec.results.next();
         if (frame === null) break;
@@ -420,6 +423,7 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
     } finally {
       for (const frame of frames) frame.release();
       ownView.release();
+      running = outer;
     }
   };
   const noted: Array<{ readonly body: TriggerBody; readonly values: readonly WireValue[] }> = [];
@@ -484,6 +488,7 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
     get grants() {
       return grant === null ? [] : [grant];
     },
+    bodyGrants: () => running?.callerHoldings?.().grants ?? [],
     close: () => {
       noted.length = 0;
       if (grant === null) return;
