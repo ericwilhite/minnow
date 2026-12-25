@@ -593,13 +593,19 @@ async function openResources(
   const reopen = async (kept: readonly Grant[] = [], signal?: AbortSignal) => {
     await closeSessionStorage();
     session = await openSession();
-    startup = await governor.admit({
-      label: "owner startup",
-      minimumBytes: 0,
-      spillable: true,
-      ...(kept.length === 0 ? {} : { holdings: () => ({ grants: kept }) }),
-      ...waitOnly(signal),
-    });
+    const reopening = holderChain(governor, "owner startup");
+    try {
+      startup = await governor.admit({
+        label: "owner startup",
+        minimumBytes: 0,
+        spillable: true,
+        holdsCredit: reopening,
+        holdings: () => ({ grants: kept }),
+        ...waitOnly(signal),
+      });
+    } finally {
+      reopening.close();
+    }
     returnIdleOnReclaim(startup);
     space = await openExtentSpace(session, {
       reachable: listedRootExtents(),
@@ -761,15 +767,21 @@ async function openResources(
           retainedInput: () => (space?.stats.retainedBytes ?? 0) + FIXED_CACHE_BYTES,
         });
         const reserveCheck = async (bytes: number, kept: readonly Grant[]) => {
-          check.push(
-            await governor.admit({
-              label: "snapshot publication check",
-              minimumBytes: bytes,
-              spillable: false,
-              signal,
-              holdings: () => keeps(kept),
-            }),
-          );
+          const checking = holderChain(governor, "snapshot publication check");
+          try {
+            check.push(
+              await governor.admit({
+                label: "snapshot publication check",
+                minimumBytes: bytes,
+                spillable: false,
+                signal,
+                holdsCredit: checking,
+                holdings: () => keeps(kept),
+              }),
+            );
+          } finally {
+            checking.close();
+          }
         };
         importing = true;
         memoryScratch?.beginImport(signal, () => keeps(check));
