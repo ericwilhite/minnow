@@ -1,0 +1,280 @@
+/**
+ * Statements that a review of eric/sql-details found wrong, against PostgreSQL: its rows, and the
+ * tables after a write, are the authority. Each is `it.fails` until it is fixed; the fix then takes
+ * the statement out of the group, or moves the group to name-pins.ts.
+ */
+import { PGlite } from "@electric-sql/pglite";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { Governor } from "../memory/governor.js";
+import { MinnowDatabaseClient } from "../owner/database-client.js";
+import { oracleRows } from "./differential-adapter.js";
+import { publicOwner } from "./public-owner.test.fixture.js";
+import { StorageCore } from "./storage-core.js";
+
+const TABLES = [
+  "CREATE TABLE p (id INT PRIMARY KEY, a INT, k INT)",
+  "CREATE TABLE e (id INT PRIMARY KEY, k INT, v INT)",
+  "CREATE TABLE q (id INT PRIMARY KEY, k INT)",
+  'CREATE TABLE "x.y" (id INT PRIMARY KEY, "x.y" INT, k INT)',
+  "CREATE TABLE d (id INT PRIMARY KEY, n NUMERIC(5, 2), j JSONB)",
+];
+const ROWS = [
+  "DELETE FROM p",
+  "DELETE FROM e",
+  "DELETE FROM q",
+  'DELETE FROM "x.y"',
+  "INSERT INTO p VALUES (1,1,1),(2,2,2),(3,3,3),(4,2,4),(5,5,1),(6,0,NULL),(7,NULL,5)",
+  "INSERT INTO e VALUES (1,1,5),(2,1,1),(3,2,2),(4,0,4),(5,NULL,3),(6,3,NULL),(7,2,2)",
+  "INSERT INTO q VALUES (1,1),(2,2),(3,2),(4,NULL)",
+  'INSERT INTO "x.y" VALUES (1,2,3),(2,2,1),(3,NULL,2),(4,1,1)',
+];
+
+let pg: PGlite;
+let core: StorageCore;
+beforeAll(async () => {
+  pg = new PGlite();
+  await pg.waitReady;
+  core = await new StorageCore().open();
+  Object.defineProperty(core.harness, "governor", { value: new Governor(2 ** 32) });
+  for (const sql of [...TABLES, ...ROWS]) {
+    await pg.exec(sql);
+    await core.execute(sql);
+  }
+}, 60_000);
+afterAll(async () => {
+  await core.close();
+  await pg.close();
+});
+
+const sorted = (rows: ReadonlyArray<readonly unknown[]>): string[] =>
+  rows
+    .map((row) =>
+      JSON.stringify(row.map((value) => (value === null ? null : String(value as number)))),
+    )
+    .sort();
+const inPostgres = async (sql: string): Promise<string[]> =>
+  sorted((await pg.query<unknown[]>(sql, [], { rowMode: "array" })).rows);
+const inMinnow = async (sql: string): Promise<string[]> => {
+  const result = await core.execute(sql);
+  const rows = "batches" in result ? result : result.returning;
+  return rows ? sorted(oracleRows(rows).map((row) => Object.values(row))) : [];
+};
+
+/** The statement's rows, and those of `written` after it. PostgreSQL must accept it. */
+async function compare(sql: string): Promise<void> {
+  const written = /^(?:UPDATE|DELETE FROM) (\w+)/u.exec(sql)?.[1];
+  try {
+    const expected = await inPostgres(sql);
+    expect(await inMinnow(sql)).toEqual(expected);
+    if (written !== undefined) {
+      const after = `SELECT * FROM ${written}`;
+      expect(await inMinnow(after)).toEqual(await inPostgres(after));
+    }
+  } finally {
+    if (written !== undefined)
+      for (const undo of ROWS) {
+        await pg.exec(undo);
+        await core.execute(undo);
+      }
+  }
+}
+
+describe("an ON reads the outer entry when a later entry repeats its alias", () => {
+  // Refused with 42P01 since `separateAliases`: every ON is read as if it saw the whole FROM.
+  it.fails.each([
+    "SELECT e.id FROM e WHERE EXISTS (SELECT 1 FROM q JOIN (SELECT e.id AS o) n ON e.k = 2 JOIN p e ON e.a = 5)",
+    "SELECT e.id FROM e WHERE EXISTS (SELECT 1 FROM q JOIN (SELECT e.id AS o) n ON e.k = 2, p e WHERE e.a = 5)",
+    "SELECT n FROM (VALUES (1),(2)) AS e(n) WHERE NOT EXISTS (SELECT 1 FROM e, p JOIN q ON q.k = p.id AND q.id = n WHERE n IS NULL)",
+    "DELETE FROM e WHERE EXISTS (SELECT 1 FROM q JOIN (SELECT e.id AS o) n ON e.k = 2 JOIN p e ON e.a = 5) RETURNING id",
+    "UPDATE e SET v = 0 WHERE EXISTS (SELECT 1 FROM q LEFT JOIN (SELECT e.id AS o) n ON e.k = 2 JOIN p e ON n.o = e.a) RETURNING id",
+  ])("%s", compare, 60_000);
+});
+
+it("a LATERAL reads the outer entry when a later entry repeats its alias", async () => {
+  // A planted defect that no other test caught: the LATERAL sees the entries after it.
+  await compare("SELECT e.id, (SELECT max(x.c) FROM q, LATERAL (SELECT e.k AS c) x, p e) FROM e");
+});
+
+describe("other statements that worked before the branch", () => {
+  it.fails.each([
+    // 42000, "Correlated EXISTS subquery has no usable outer reference".
+    "SELECT y.k FROM (SELECT 1) y(k) LEFT JOIN e ON EXISTS (SELECT y.k FROM p n (a, b, c))",
+    // 0A000: the alias "x.y" is taken for a whole row before the column "x.y" is looked for.
+    'SELECT count(*) FROM "x.y" e WHERE k IN (SELECT "x.y" FROM p "x.y")',
+  ])("%s", compare, 60_000);
+});
+
+describe("older wrong rows beside the changed code", () => {
+  it.fails.each([
+    // The series' own step reads its column without a qualifier, and finds the outer one.
+    "SELECT id FROM e WHERE k IN (SELECT k FROM generate_series(1, 2) AS n(k))",
+    "SELECT id, (SELECT count(*) FROM generate_series(1, 3) id) FROM p",
+    "DELETE FROM p WHERE id IN (SELECT id FROM generate_series(1, 4) g(id)) RETURNING id",
+    "UPDATE p SET a = (SELECT count(*) FROM generate_series(1, 3) g(k)) RETURNING id, a",
+    // A FULL JOIN whose side reads the outer row.
+    "DELETE FROM p WHERE id NOT IN (SELECT o FROM (SELECT a AS o FROM q) z FULL JOIN e ON e.v = o) RETURNING id",
+    'DELETE FROM p WHERE id >= ALL (SELECT p.o / 2 FROM (SELECT a AS o FROM "x.y") p FULL JOIN e q ON q.v = p.o) RETURNING id',
+    // An inner join on a constant false below a FULL JOIN.
+    "SELECT count(*) FROM p x JOIN q ON false FULL JOIN e ON e.k = x.k",
+    // The column names of a source of a DELETE are not used: z.id reads q.id, not q.k.
+    "DELETE FROM p USING q z (a, id) WHERE p.k < z.id RETURNING p.id",
+  ])("%s", compare, 60_000);
+});
+
+/** The SQLSTATE each engine refuses a statement with, or null. */
+async function states(sql: string): Promise<{ postgres: string | null; minnow: string | null }> {
+  const stateOf = (error: unknown): string => {
+    const { code, sqlState } = error as { code?: string; sqlState?: string };
+    return sqlState ?? code ?? String(error);
+  };
+  const postgres = await inPostgres(sql).then(() => null, stateOf);
+  return { postgres, minnow: await inMinnow(sql).then(() => null, stateOf) };
+}
+
+describe("constants that no row reaches", () => {
+  const long = `[${'{"a": 1}, '.repeat(600)}`;
+  // Two planted defects that no other test caught: a long malformed jsonb constant that waits for a
+  // row, and a number that is too large for the column and does.
+  it.each([
+    ["22P02", `INSERT INTO d (id, j) SELECT 1, '${long}' WHERE false`],
+    ["22P02", `SELECT 1 FROM d WHERE id = 99 AND j = '${long}'`],
+    ["22003", "UPDATE d SET n = 99999.5 WHERE false"],
+    ["22003", "UPDATE d SET id = 99999999999 WHERE false"],
+  ])("fail with %s", async (state, sql) => {
+    expect(await states(sql)).toEqual({ postgres: state, minnow: state });
+  });
+
+  // The changelog says "every type and place", and that a number too large for its column fails.
+  it.fails.each([
+    ["22007", "SELECT id FROM p WHERE false AND date 'bad' IS NULL"],
+    ["22007", "SELECT CASE WHEN false THEN date 'bad' END"],
+    ["22003", "INSERT INTO d (id, n) SELECT 1, 123456.7 WHERE false"],
+  ])("fail with %s: %s", async (state, sql) => {
+    expect(await states(sql)).toEqual({ postgres: state, minnow: state });
+  });
+});
+
+describe("a column whose collations conflict, beside an ordinary text", () => {
+  const source =
+    "(SELECT a || b AS s FROM (SELECT 'a' COLLATE \"C\" AS a, 'B' COLLATE \"POSIX\" AS b) z)";
+  // It counts for nothing there, so the text's own collation is used.
+  it.each([
+    `SELECT s = 'aB' FROM ${source} t`,
+    `SELECT s > c FROM ${source} t, (SELECT 'x'::text AS c) u`,
+  ])("%s", compare);
+  // The filter moves into the subquery, where the column is `a || b` again: 42P22.
+  it.fails.each([`SELECT s FROM ${source} t WHERE s = 'aB'`])("%s", compare);
+});
+
+/** The SQLSTATE of `statement` after `setup`, and what `after` then finds, in a database of its own. */
+async function history(setup: readonly string[], statement: string, after: string) {
+  const owner = await publicOwner({});
+  const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+  const own = new PGlite();
+  const run = async (execute: (sql: string) => Promise<readonly object[]>) => {
+    for (const sql of setup) await execute(sql);
+    const state = await execute(statement).then(
+      () => null,
+      (error: unknown) => {
+        const { code, sqlState, message } = error as Error & { code?: string; sqlState?: string };
+        return sqlState ?? code ?? message;
+      },
+    );
+    return {
+      state,
+      after: sorted((await execute(after)).map((row) => Object.values(row) as unknown[])),
+    };
+  };
+  try {
+    return {
+      postgres: await run(async (sql) => (await own.query<object>(sql)).rows),
+      minnow: await run(async (sql) => (await db.execute(sql, [])).rows()),
+    };
+  } finally {
+    await db.close();
+    await owner.close();
+    await own.close();
+  }
+}
+
+describe("a DELETE that breaks two rules", () => {
+  const parent = [
+    "CREATE TABLE a (id INT PRIMARY KEY, u INT UNIQUE)",
+    "INSERT INTO a VALUES (1,101),(2,102)",
+  ];
+  const child = (columns: string, row: string, name = "c"): string[] => [
+    `CREATE TABLE ${name} (id INT PRIMARY KEY, ${columns})`,
+    `INSERT INTO ${name} VALUES ${row}`,
+  ];
+  it.fails.each<[string, string[]]>([
+    // New: the first SET NULL that fails leaves the statement failed, and #firstRefusal then writes
+    // again: "The statement is failed", without a SQLSTATE.
+    [
+      "two SET NULL keys of different parent indexes on NOT NULL columns",
+      child(
+        "x INT NOT NULL REFERENCES a(id) ON DELETE SET NULL, y INT NOT NULL REFERENCES a(u) ON DELETE SET NULL",
+        "(1,2,101)",
+      ),
+    ],
+    // New: 23502, where PostgreSQL and the parent of the branch say 23514.
+    [
+      "a CHECK that a SET NULL breaks at the first row, and a NOT NULL at the second",
+      [
+        ...child("x INT REFERENCES a(id) ON DELETE SET NULL, CHECK (x IS NOT NULL)", "(1,1)"),
+        ...child("y INT NOT NULL REFERENCES a(id) ON DELETE SET NULL", "(1,2)", "d"),
+      ],
+    ],
+    // Older: the actions run by parent index, not in the order the keys were made. PostgreSQL
+    // deletes the child first; 23502 here.
+    [
+      "a CASCADE that comes before a SET NULL of another parent index",
+      child(
+        "x INT REFERENCES a(u) ON DELETE CASCADE, y INT NOT NULL REFERENCES a(id) ON DELETE SET NULL",
+        "(1,101,1)",
+      ),
+    ],
+    // Older: PostgreSQL refuses it (23001); here the child is deleted.
+    [
+      "a RESTRICT that comes before a CASCADE of another parent index",
+      child(
+        "x INT REFERENCES a(u) ON DELETE RESTRICT, y INT REFERENCES a(id) ON DELETE CASCADE",
+        "(1,101,1)",
+      ),
+    ],
+  ])(
+    "%s",
+    async (_, children) => {
+      const { postgres, minnow } = await history(
+        [...parent, ...children],
+        "DELETE FROM a",
+        "SELECT * FROM c",
+      );
+      expect(minnow).toEqual(postgres);
+    },
+    60_000,
+  );
+});
+
+it("a trigger body names its table with a dot", async () => {
+  // A planted defect that no other test caught: the body's own qualifier was not found (42703).
+  const owner = await publicOwner({});
+  const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+  try {
+    for (const sql of [
+      TABLES[3] ?? "",
+      ROWS[7] ?? "",
+      "CREATE TABLE f (id INT PRIMARY KEY)",
+      `CREATE TRIGGER g AFTER INSERT ON f FOR EACH ROW BEGIN
+        UPDATE "x.y" SET k = "x.y".k + 10 WHERE "x.y".id = NEW.id;
+        DELETE FROM "x.y" WHERE "x.y".id = NEW.id + 1;
+      END`,
+      "INSERT INTO f VALUES (1)",
+    ])
+      await db.execute(sql, []);
+    const rows = (await db.execute('SELECT id, k FROM "x.y" WHERE id < 3', [])).rows();
+    expect(rows).toEqual([{ id: 1, k: 13 }]);
+  } finally {
+    await db.close();
+    await owner.close();
+  }
+}, 60_000);
