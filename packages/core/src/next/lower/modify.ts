@@ -10,6 +10,7 @@
  * matched twice is updated once, `onRepeat: "first"`); MERGE is `lowerMerge`.
  */
 import { entryName } from "../../engine/identifier-sources.js";
+import { separateAliases } from "../../engine/alias-scopes.js";
 import { mint } from "../../engine/minted-names.js";
 import { quoteSqlIdentifier } from "../../engine/sql-quote.js";
 import { chargeExactBytes, copyMeterActive, subtreeBytes } from "../../engine/copy-meter.js";
@@ -17,6 +18,7 @@ import type { ColumnDef, IndexDef, TableDef } from "../access/catalog.js";
 import type { OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
 import {
   blockHasSubqueries,
+  containsSubquery,
   discardedExistsOf,
   isDefaultInsertValue,
   isDeferredInsertExpression,
@@ -990,15 +992,67 @@ export function lowerDelete(statement: Delete, builder: PlanBuilder): LoweredWri
 }
 
 /**
+ * `statement` with an alias of its own for each entry of a subquery that a name of the target or the
+ * source passes over (engine/alias-scopes.ts), as `prepareQuery` does for the other statements.
+ */
+function separateMergeAliases(
+  statement: Merge,
+  source: TableSource,
+  target: TableSource,
+  builder: PlanBuilder,
+): Merge {
+  const written: Expression[] = [];
+  const read = (each: (expression: Expression) => Expression): Merge => ({
+    ...statement,
+    on: each(statement.on),
+    branches: statement.branches.map((branch) => {
+      const { action, condition } = branch;
+      const when = condition === undefined ? {} : { condition: each(condition) };
+      if (action.kind === "insert")
+        return { ...branch, ...when, action: { ...action, values: action.values.map(each) } };
+      if (action.kind !== "update") return { ...branch, ...when };
+      const assignments = action.assignments.map(({ column: name, expression }) => ({
+        column: name,
+        expression: each(expression),
+      }));
+      return { ...branch, ...when, action: { ...action, assignments } };
+    }) as Merge["branches"],
+  });
+  read((expression) => {
+    written.push(expression);
+    return expression;
+  });
+  if (!written.some(containsSubquery)) return statement;
+  const plan: CompiledQuery = {
+    sql: "(merge)",
+    base: source,
+    joins: [crossJoinPlan(target)],
+    select: written.map((expression, at) => ({ expression, alias: `m${String(at)}` })),
+    predicates: [],
+    groupBy: [],
+    having: [],
+    orderBy: [],
+  };
+  const { columns } = statementCatalog(builder.catalog, builder.ctes);
+  // The names alone in an ON mean what it can see, or the outer row.
+  const separated = qualifyCorrelatedReferences(
+    separateAliases(plan, (name) => columns.get(name)),
+    columns,
+  );
+  let at = 0;
+  return read((expression) => separated.select[at++]?.expression ?? expression);
+}
+
+/**
  * MERGE (ir.ts `MergeSpec`): the source LEFT JOIN the target on the match condition, laid out as
  * [source columns…, target locator, target row in catalog order]. Each WHEN clause is a
  * `MergeAction` in order; values are assignment-cast to their columns, and values of earlier
  * columns are read as input columns (`width + i`, ir.ts), so generated columns never evaluate an
  * assigned value twice. A target row matched by two source rows is 21000 (`onRepeat: "error"`).
  */
-export function lowerMerge(statement: Merge, builder: PlanBuilder): LoweredWrite {
-  const table = targetTable(statement.table, builder);
-  const { alias, table: name, sql, columnAliases } = statement.source;
+export function lowerMerge(written: Merge, builder: PlanBuilder): LoweredWrite {
+  const table = targetTable(written.table, builder);
+  const { alias, table: name, sql, columnAliases } = written.source;
   const plain = columnAliases === undefined;
   const named = quoteSqlIdentifier(name ?? "");
   const source: TableSource =
@@ -1019,6 +1073,12 @@ export function lowerMerge(statement: Merge, builder: PlanBuilder): LoweredWrite
           ),
         };
   markExplicitSourceAlias(source);
+  const statement = separateMergeAliases(
+    written,
+    source,
+    targetEntry(table, written.alias),
+    builder,
+  );
   const targetJoin: JoinPlan = {
     ...targetEntry(table, statement.alias),
     kind: "left",

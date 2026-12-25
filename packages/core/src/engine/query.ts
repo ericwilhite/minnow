@@ -3378,7 +3378,7 @@ export function subqueryResolutionSteps(plan: CompiledQuery): {
   return { plan: clone, steps };
 }
 
-function containsSubquery(expression: Expression): boolean {
+export function containsSubquery(expression: Expression): boolean {
   if (expression.kind === "subquery" || expression.kind === "exists") return true;
   return childExpressions(expression).some(containsSubquery);
 }

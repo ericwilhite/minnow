@@ -445,6 +445,10 @@ for the semver and stored-format compatibility policy.
     `DELETE FROM p AS "P" USING q AS p`, `p` read the target. This applied to every statement.
   - A subquery tied to the outer row by a column with a dot in its name, such as `e."x.y"`, beside a
     subquery in `FROM` that has a column `e`.
+  - A subquery in a `MERGE` action that uses an alias of the statement again: a name before that alias
+    in the subquery could read the new table. The same went for a name without its table in an `ON`,
+    when a table that the `ON` cannot see has a column of that name. Such a subquery reads the outer
+    row, and it now fails with `0A000`, as other subqueries of that kind in `MERGE` do.
 - **`FULL JOIN` in a subquery that reads the outer row (`@minnowdb/core`).** When a side of the
   `FULL JOIN` is a subquery that reads a column of the outer query, the statement could return or
   delete wrong rows. It now fails with `0A000`, as most other correlated `FULL JOIN`s already did.

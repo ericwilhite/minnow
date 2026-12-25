@@ -140,6 +140,19 @@ it.each([
   expect(await inMinnow("SELECT count(*) FROM p")).toEqual(['["7"]']);
 });
 
+// PostgreSQL accepts these, so they run in Minnow only.
+it.each([
+  // It was XX000, "column … is not in this relation".
+  "SELECT sum(z.id) FROM q LEFT JOIN q z ON q.id = v, e x WHERE x.id < z.k",
+  // It read z.v, which the ON cannot see: wrong values.
+  "SELECT count(*) FROM e z, q JOIN q y ON q.id = v",
+  // Its first ON read the p of the second join: wrong values.
+  "SELECT count(*) FROM q JOIN e n ON p.k = 2 JOIN e p ON p.id = q.id",
+])("a join in a MERGE action whose ON reads an outer row is refused: %s", async (query) => {
+  const sql = `MERGE INTO p USING e AS s ON p.id = s.id WHEN MATCHED THEN UPDATE SET a = (${query})`;
+  await expect(inMinnow(sql)).rejects.toMatchObject({ sqlState: "0A000" });
+});
+
 describe("constants that no row reaches", () => {
   const long = `[${'{"a": 1}, '.repeat(600)}`;
   // Two planted defects that no other test caught: a long malformed jsonb constant that waits for a
