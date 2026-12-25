@@ -7,9 +7,12 @@
 import { describe, expect, it } from "vitest";
 import { UniqueViolationError } from "../access/modify.js";
 import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
+import type { GroupRoot } from "../access/metadata.js";
 import type { Snapshot } from "../access/snapshot.js";
+import { ReadDeniedError } from "../storage/extents.js";
 import { need } from "./bytes.js";
 import type { WritePathImpl } from "./engine.js";
+import { LazyGroupRoot } from "./memtable.js";
 import {
   autocommit,
   batch,
@@ -364,6 +367,64 @@ function watchOpen(harness: Harness): {
     },
   };
 }
+
+describe("a fold's group roots are read with the writer's own memory", () => {
+  it("a fold after a crash goes on while the row memory is taken", async () => {
+    let folds = false;
+    const harness = new Harness("strict", "sim", 8, undefined, {
+      merges: { mode: "off" },
+      beforeFlushPublish: async () => {
+        if (!folds) await new Promise<never>(() => undefined);
+      },
+    });
+    const path = await harness.open();
+    const t = await createTable(path);
+    const tx = await path.begin();
+    const s = tx.statement({ rules });
+    await insertIn(s.table(t), range(0, 40));
+    await s.end();
+    await (
+      await tx.commit(null)
+    ).durable;
+    folds = true;
+    // Beside a replayed commit that fills the row memory, nothing is read on its account, and the
+    // cache has let go of what the open read.
+    let rows: unknown = null;
+    harness.onSpace = (space) => {
+      const read = space.read.bind(space);
+      const peek = space.peek.bind(space);
+      space.peek = (ref, options) => (rows === null ? peek(ref, options) : null);
+      space.read = (refs, options) =>
+        rows !== null && options.budget === rows
+          ? Promise.reject(new ReadDeniedError(refs.reduce((sum, ref) => sum + ref.length, 0)))
+          : read(refs, options);
+    };
+    const crashed = await harness.crash();
+    rows = crashed.writerHoldings().grants[0];
+    await crashed.quiesce();
+    expect(crashed.failure).toBeNull();
+    expect(crashed.maintenance.stagedFolds).toBeGreaterThan(0);
+    rows = null;
+    expect(tableRoot(crashed, t)?.staged).toEqual([]);
+    expect(await seen(crashed, t)).toEqual(range(0, 40));
+    await harness.space.audit();
+    await harness.close();
+  });
+
+  it("a read that joins another's refused one reads with its own memory", async () => {
+    const value = { rowCount: 1 } as unknown as GroupRoot;
+    const poor = { allocate: () => false, free: () => undefined };
+    const root = new LazyGroupRoot(async (budget) => {
+      await Promise.resolve();
+      if (budget?.allocate(1) !== true) throw new ReadDeniedError(1);
+      return value;
+    });
+    const refused = Promise.resolve(root.get(poor));
+    const joined = Promise.resolve(root.get(FREE));
+    await expect(refused).rejects.toBeInstanceOf(ReadDeniedError);
+    expect(await joined).toBe(value);
+  });
+});
 
 describe("an open with staging reads no group root (R25; review B3-p2c-1 #2)", () => {
   it("a committed large transaction not yet folded: replay names its groups, reads none", async () => {

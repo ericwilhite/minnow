@@ -10319,7 +10319,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
             for (const [indexId, list] of part.runs)
               if (!indexIds.has(indexId)) for (const run of list) retired.push(runExtent(run));
             newGroups.push(group);
-            published.set(memtable, { group, root: await groupRootOf(part.groupRoot), runs });
+            // Through the metadata budget too: a refusal by the rows' would fail the write path.
+            const root = await groupRootOf(part.groupRoot, this.#metadataBudget);
+            published.set(memtable, { group, root, runs });
             this.maintenance.stagedFolds += 1;
             continue;
           }

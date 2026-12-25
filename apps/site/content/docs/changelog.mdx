@@ -639,6 +639,10 @@ for the semver and stored-format compatibility policy.
   not fit in memory, one group could come back as two or more, each with a part of its rows. Values
   below zero and values past 2,147,483,647 were affected, so times in milliseconds were too. Each
   value now has one group.
+- **Reopening after a crash during a large write (`@minnowdb/core`).** When a tab crashed just after a
+  large statement had committed, the next open could close itself during its first queries, with
+  `OwnerUnreachableError`, under a small memory limit. No data was lost, but the app had to open the
+  database again. It now stays open.
 - **First query after a reopen (`@minnowdb/core`).** When a large insert was still in the log, the first
   sorted query after opening the database could take many seconds, because it measured each row on
   its own. It now measures each block of rows once. `ORDER BY ... LIMIT 20` over 200,000 such rows with

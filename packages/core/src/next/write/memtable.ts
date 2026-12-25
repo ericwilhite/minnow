@@ -209,7 +209,9 @@ export class LazyGroupRoot {
 
   get(budget?: ByteBudget): GroupRoot | Promise<GroupRoot> {
     if (this.#value !== null) return this.#value;
-    this.#loading ??= this.read(budget).then(
+    // Another reader's memory pays for the read under way: refused there, this one reads itself.
+    if (this.#loading !== null) return this.#loading.catch(() => this.get(budget));
+    this.#loading = this.read(budget).then(
       (root) => (this.#value = root),
       (error: unknown) => {
         this.#loading = null; // a failed read is tried again by the next reader
