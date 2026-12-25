@@ -88,7 +88,7 @@ it.each(Object.entries(NAME_PINS))(
       const actual = await inMinnow(sql, parameters);
       if (JSON.stringify(actual) !== JSON.stringify(expected))
         wrong.push({ sql, expected, actual });
-      if (/^(?:INSERT|UPDATE|DELETE)/u.test(sql))
+      if (/^(?:INSERT|UPDATE|DELETE|MERGE)/u.test(sql))
         for (const undo of ["DELETE FROM p", "DELETE FROM e", "DELETE FROM q", ...PIN_ROWS])
           await both(undo);
     }

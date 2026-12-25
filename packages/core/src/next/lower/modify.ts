@@ -21,6 +21,7 @@ import {
   isDefaultInsertValue,
   isDeferredInsertExpression,
   isUpdateDefaultAssignment,
+  markExplicitSourceAlias,
   markMutationBaseExcludedFromJoins,
   recordedJoinScopesOf,
   recordJoinScopes,
@@ -518,6 +519,13 @@ interface TargetRows {
   build(): { readonly rel: Rel; readonly place: (expr: ScalarExpr) => ScalarExpr };
 }
 
+/** The target as an entry of FROM. Its alias alone names it, also where that differs by case only. */
+function targetEntry(table: TableDef, alias: string | undefined): TableSource {
+  const entry = { table: table.name, alias: alias ?? entryName(table.name) };
+  if (alias !== undefined) markExplicitSourceAlias(entry);
+  return entry;
+}
+
 function targetRows(
   table: TableDef,
   alias: string | undefined,
@@ -526,7 +534,7 @@ function targetRows(
   builder: PlanBuilder,
   extraJoins: readonly JoinPlan[] = [],
 ): TargetRows {
-  const base: TableSource = { table: table.name, alias: alias ?? entryName(table.name) };
+  const base = targetEntry(table, alias);
   const joins: JoinPlan[] = [
     ...(sources === undefined ? [] : [crossJoinPlan(sources.base), ...sources.joins]),
     ...extraJoins,
@@ -662,7 +670,7 @@ function prepareMutationSubqueries(
     sources === undefined ? [] : [crossJoinPlan(sources.base), ...sources.joins];
   const synthetic: CompiledQuery = {
     sql: "(modify)",
-    base: { table: table.name, alias: alias ?? entryName(table.name) },
+    base: targetEntry(table, alias),
     joins: baseJoins,
     select:
       assignments.length === 0
@@ -1010,9 +1018,9 @@ export function lowerMerge(statement: Merge, builder: PlanBuilder): LoweredWrite
             { nested: true, ctes: builder.ctes },
           ),
         };
+  markExplicitSourceAlias(source);
   const targetJoin: JoinPlan = {
-    table: table.name,
-    alias: statement.alias,
+    ...targetEntry(table, statement.alias),
     kind: "left",
     left: { kind: "literal", value: null },
     right: { kind: "literal", value: null },

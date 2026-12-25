@@ -3856,19 +3856,25 @@ function copyDecorrelatedOrigin(
   }
 }
 
-const explicitSourceAliases = new WeakSet();
+/** On the source itself, so that a join made of one (`{ ...source, kind }`) keeps it. */
+const EXPLICIT_ALIAS = Symbol("explicit alias");
 
 /** Marks a FROM/JOIN source whose SQL carried an explicit table alias (PG `rte->alias != NULL`). */
 export function markExplicitSourceAlias(source: object): void {
-  if (recordDeclaredTypes) explicitSourceAliases.add(source);
+  (source as { [EXPLICIT_ALIAS]?: true })[EXPLICIT_ALIAS] = true;
+}
+
+/** The mark for a source as it is parsed. Only next/ reads it. */
+function markWrittenAlias(source: object, alias: string | undefined): void {
+  if (recordDeclaredTypes && alias !== undefined) markExplicitSourceAlias(source);
 }
 
 export function hasExplicitSourceAlias(source: object): boolean {
-  return explicitSourceAliases.has(source);
+  return EXPLICIT_ALIAS in source;
 }
 
 function copyExplicitSourceAlias(source: object, target: object): void {
-  if (explicitSourceAliases.has(source)) explicitSourceAliases.add(target);
+  if (hasExplicitSourceAlias(source)) markExplicitSourceAlias(target);
 }
 
 const mutationBaseExcludedJoinsByBlock = new WeakMap<object, number>();
@@ -4181,11 +4187,11 @@ function cloneTreeValue(
   }
   copyJsonCall(value, copy);
   copyIdentifierSource(value, copy);
+  copyExplicitSourceAlias(value, copy);
   if (recordDeclaredTypes) {
     copyCatalogDeclarations(value, copy);
     copyDiscardedExists(value, copy);
     copyDecorrelatedOrigin(value, copy, memo, budget);
-    copyExplicitSourceAlias(value, copy);
     copyNamedPlaceholders(value, copy);
     if (deferredDistinctOrderErrors.has(value)) deferredDistinctOrderErrors.add(copy);
   }
@@ -15283,7 +15289,7 @@ class Parser {
       };
       if (recordDeclaredTypes && this.#punctuation("("))
         recSource.workColumns = this.#columnAliases();
-      if (parsedAlias !== undefined) markExplicitSourceAlias(recSource);
+      markWrittenAlias(recSource, parsedAlias);
       return recSource;
     }
     const parsedAlias = this.#sourceAlias();
@@ -15306,7 +15312,7 @@ class Parser {
         this.#applyColumnAliases(source);
       }
       const derived = this.#derivedSource(source, alias);
-      if (parsedAlias !== undefined) markExplicitSourceAlias(derived);
+      markWrittenAlias(derived, parsedAlias);
       return derived;
     }
     const recursive = this.#recursiveCtes.get(table);
@@ -15329,7 +15335,7 @@ class Parser {
           Math.max(1, tableToken.end - tableToken.start),
         ),
       };
-      if (parsedAlias !== undefined) markExplicitSourceAlias(recSource);
+      markWrittenAlias(recSource, parsedAlias);
       return recSource;
     }
     if (this.#symbolAhead("(")) {
@@ -15341,14 +15347,14 @@ class Parser {
       const aliasedSource: TableSource = { table, alias, columnAliases };
       if (recordDeclaredTypes && tableToken.quoted === true)
         rememberIdentifierSource(aliasedSource, [table], [true]);
-      if (parsedAlias !== undefined) markExplicitSourceAlias(aliasedSource);
+      markWrittenAlias(aliasedSource, parsedAlias);
       return aliasedSource;
     }
     if (volatileRelations?.has(table) === true) this.#volatileCte = true;
     const plainSource: TableSource = { table, alias };
     if (recordDeclaredTypes && tableToken.quoted === true)
       rememberIdentifierSource(plainSource, [table], [true]);
-    if (parsedAlias !== undefined) markExplicitSourceAlias(plainSource);
+    markWrittenAlias(plainSource, parsedAlias);
     return plainSource;
   }
 
@@ -15360,7 +15366,7 @@ class Parser {
       cte,
     };
     if (this.#punctuation("(")) source.columnAliases = this.#columnAliases();
-    if (parsedAlias !== undefined) markExplicitSourceAlias(source);
+    markWrittenAlias(source, parsedAlias);
     return source;
   }
 
