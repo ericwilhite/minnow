@@ -132,6 +132,7 @@ import type {
 } from "../memory/governor.js";
 import { NativePrimaryAdapter, type NativePrimaryScope } from "./primary-command.js";
 import { isBudgetRefusal } from "./memory-read.js";
+import { VERIFY_CACHED_BYTES } from "../storage/verify-cached.js";
 import { canBatchSetNull, deleteOrderWork, deletePlan, keysOfParent } from "./referential-order.js";
 import { MemoryAdmissionError } from "../memory-values.js";
 import type { HolderChain } from "../memory/governor.js";
@@ -2412,10 +2413,10 @@ export class StatementImpl implements Statement {
     }
     // Rules that only ask are asked in PostgreSQL's order at no extra cost.
     if (plan.ordered || !plan.writes) {
-      deleteOrderWork.ordered++;
+      if (VERIFY_CACHED_BYTES) deleteOrderWork.ordered++;
       return this.#inOrder(null);
     }
-    deleteOrderWork.together++;
+    if (VERIFY_CACHED_BYTES) deleteOrderWork.together++;
     const checks = this.parentChecks.slice();
     if (plan.asksFirst) {
       // No action changes what these find: they are weighed before the first write.
@@ -2435,9 +2436,10 @@ export class StatementImpl implements Statement {
       this.tx.undoTo(undo);
       this.#state = "open";
       this.parentChecks = checks;
-      deleteOrderWork.again++;
+      if (VERIFY_CACHED_BYTES) deleteOrderWork.again++;
       await this.#inOrder(plan.refusing).catch((first: unknown) => {
-        if ((first as Error).message !== refusal.message) deleteOrderWork.other++;
+        if (VERIFY_CACHED_BYTES && (first as Error).message !== refusal.message)
+          deleteOrderWork.other++;
         throw first;
       });
       throw refusal;
@@ -2770,7 +2772,7 @@ export class StatementImpl implements Statement {
             }
           }
           if (bestCheck !== null) {
-            deleteOrderWork.askOnlyBatched++;
+            if (VERIFY_CACHED_BYTES) deleteOrderWork.askOnlyBatched++;
             const bestKey = need(keys[bestKeyIndex]);
             if (bestKey.asks) throw this.#refusal(bestKey, bestCheck);
             await runRowDirect(left, bestFrom, bestTo, keys, bestKeyIndex);
@@ -2911,7 +2913,7 @@ export class StatementImpl implements Statement {
                   // (The first row runs by itself where its own children are too many.)
                   if (keyBuffered + foundRows.length > keyCap) {
                     activeRows = i;
-                    if (i > 0) deleteOrderWork.chunkShrunk++;
+                    if (VERIFY_CACHED_BYTES && i > 0) deleteOrderWork.chunkShrunk++;
                     break;
                   }
                   keyBuffered += foundRows.length;
@@ -2972,7 +2974,8 @@ export class StatementImpl implements Statement {
                   const rowId = need(rowsOut[k]);
                   if (!delSet.has(rowId)) liveBuf.push(rowId);
                 }
-                if (liveBuf.length < end - start) deleteOrderWork.inChunkFiltered++;
+                if (VERIFY_CACHED_BYTES && liveBuf.length < end - start)
+                  deleteOrderWork.inChunkFiltered++;
               }
               if (liveBuf.length === 0) continue;
 
@@ -3075,7 +3078,7 @@ export class StatementImpl implements Statement {
             for (const [tableId, rowIds] of pendingDeletes) {
               const p = pauseIfDue(signalOpt);
               if (p !== undefined) await p;
-              deleteOrderWork.batchedWrites++;
+              if (VERIFY_CACHED_BYTES) deleteOrderWork.batchedWrites++;
               sortAscendingIfNeeded(rowIds);
               this.#acted++;
               const def = need(this.tx.catalog.table(tableId));
@@ -3085,7 +3088,7 @@ export class StatementImpl implements Statement {
             for (const [key, rowIds] of pendingUpdates) {
               const p = pauseIfDue(signalOpt);
               if (p !== undefined) await p;
-              deleteOrderWork.batchedWrites++;
+              if (VERIFY_CACHED_BYTES) deleteOrderWork.batchedWrites++;
               sortAscendingIfNeeded(rowIds);
               await this.#act(key, rowIds, valuesFor(key, first));
               for (const emitted of this.parentChecks.splice(0)) chunkEmitted.push(emitted);
@@ -3130,7 +3133,7 @@ export class StatementImpl implements Statement {
           }
 
           if (barrier !== null) {
-            deleteOrderWork.barriers++;
+            if (VERIFY_CACHED_BYTES) deleteOrderWork.barriers++;
             await runRowDirect(left, barrierFrom, barrierTo, keys, barrier.j);
           }
           // A chunk that was cut short, by its children or by a barrier, looked up rows in vain:

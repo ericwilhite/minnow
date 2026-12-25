@@ -769,8 +769,6 @@ export const REPLAY_ACTIVITY = {
   considered: false,
   /** Steps that took that exact charge, counted as the decision is made. */
   fallbacks: 0,
-  /** Steps whose cheap bound was checked against their exact charge (test builds). */
-  boundChecks: 0,
   /** Set by the allocation oracle: a bound step also computes its exact charge (`exact`). */
   observing: false,
   exact: 0,
@@ -1702,14 +1700,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
       await engine.#load();
       // The open's signal reaches every wait recovery makes, the metadata minimum's included.
       await engine.#prepareMinimum(undefined, engine.#recoverySignal);
-      REPLAY_ACTIVITY.replaying++;
+      if (VERIFY_CACHED_BYTES) REPLAY_ACTIVITY.replaying++;
       try {
         await engine.#recover();
       } catch (error) {
         throw ReplayMemoryError.fromEscaped(error, engine.#grant) ?? error;
       } finally {
         engine.#releaseLookup();
-        REPLAY_ACTIVITY.replaying--;
+        if (VERIFY_CACHED_BYTES) REPLAY_ACTIVITY.replaying--;
         // Replay steps keep their state pin prepaid from one to the next (`#replayStep`): the
         // last one's goes now. An open that replayed no step keeps the headroom it prepared
         // (`#prepareMinimum`), as before.
@@ -2147,7 +2145,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
               this.#grant.free(held.bytes);
               held.bytes = length;
             }
-            REPLAY_ACTIVITY.decoded?.();
+            if (VERIFY_CACHED_BYTES) REPLAY_ACTIVITY.decoded?.();
             try {
               await this.#replay(replayer, lastLsn, body);
             } finally {
@@ -2871,11 +2869,15 @@ export class WritePathImpl implements WritePath, EngineHooks {
     // grow the account is a step, admitted as every growth is.
     const grant = this.#grant;
     if (grant.held - grant.allocated - grant.loaned >= bytes) {
-      REPLAY_ACTIVITY.holding++;
-      try {
+      if (!VERIFY_CACHED_BYTES) {
         if (grant.allocate(bytes)) return;
-      } finally {
-        REPLAY_ACTIVITY.holding--;
+      } else {
+        REPLAY_ACTIVITY.holding++;
+        try {
+          if (grant.allocate(bytes)) return;
+        } finally {
+          REPLAY_ACTIVITY.holding--;
+        }
       }
     }
     return this.#replayStep(bytes, () => {
@@ -2911,29 +2913,32 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const grant = this.#grant;
     const free = grant.held - grant.allocated - grant.loaned;
     const fits = free >= bound || grant.tryGrow(bound - free);
+    if (!VERIFY_CACHED_BYTES) {
+      if (fits && this.#replayPinKept && free >= bound) {
+        this.#recoverySignal?.throwIfAborted();
+        const result = work();
+        return result instanceof Promise
+          ? result.finally(this.#credits.holdRowsWhileWaiting(bound))
+          : result;
+      }
+      return this.#replayStep(fits ? bound : exact(), work);
+    }
     // Test observation: the allocation oracle reads these as the step begins (synchronously),
     // with the exact charge a refusal would name (computed only when it observes).
     REPLAY_ACTIVITY.bounded = fits;
     REPLAY_ACTIVITY.considered = true;
     if (!fits) REPLAY_ACTIVITY.fallbacks++;
     try {
-      if (fits && (REPLAY_ACTIVITY.observing || VERIFY_CACHED_BYTES)) {
+      if (fits) {
         const charge = exact();
         REPLAY_ACTIVITY.exact = charge;
-        if (VERIFY_CACHED_BYTES) {
-          REPLAY_ACTIVITY.boundChecks++;
-          if (bound < charge || bound > CHEAP_BOUND_FACTOR * charge + CHEAP_BOUND_BYTES)
-            throw new ReplayBoundError(bound, charge);
-        }
+        if (bound < charge || bound > CHEAP_BOUND_FACTOR * charge + CHEAP_BOUND_BYTES)
+          throw new ReplayBoundError(bound, charge);
       }
       // The fast path: the bound fits the row account's free credit and the state pin is still
-      // prepaid, so the step cannot wait. It holds its bytes as any step does and runs at once,
-      // with no headroom check, pin preparation or extra turn (#70 round 11: a wide-row replay's
-      // per-step admission was about 6 µs a commit).
-      // Run synchronously, no reclaim can come between the admission and the work's end, so a
-      // step that returns at once holds no floor and makes no promise (#70 round 12 review, P2:
-      // the floor and the wrapper cost a wide-row replay 6.4% CPU). One that goes on
-      // asynchronously keeps its bound from then (at least what the floor before it kept).
+      // prepaid, so the step cannot wait. Run synchronously, no reclaim can come between the
+      // admission and the work's end, so a step that returns at once holds no floor and makes no
+      // promise. One that goes on asynchronously keeps its bound from then.
       if (fits && this.#replayPinKept && free >= bound) {
         this.#recoverySignal?.throwIfAborted();
         // Observed (the allocation oracle, testing/replay-allocations.ts), it holds its bound as a
@@ -3091,60 +3096,57 @@ export class WritePathImpl implements WritePath, EngineHooks {
         let done = 0;
         while (done < inserts.rowCount) {
           const count = Math.min(MEMORY_CHUNK_ROWS, inserts.rowCount - done);
-          REPLAY_ACTIVITY.step?.();
+          if (VERIFY_CACHED_BYTES) REPLAY_ACTIVITY.step?.();
           // A step past a gap in row ids (a rolled-back staging's) opens a new memtable there
           // (`#liveAt`) instead of growing the live one: admit whichever it may do.
           const live = state.view.memtables.at(-1);
           const continues =
             live?.state === "live" && live.firstRowId + live.rowCount === inserts.firstRowId + done;
-          // The coarse fast path (#70 round 16): a step into the live memtable's last chunks whose
-          // coarse bound (`coarseLiveBound`: no scan of its input rows, no allocation) fits the row
-          // account's free credit, with the state pin still prepaid, runs at once. The precise
-          // bound is at most the coarse one, so the precise path would run it at once too, from
-          // the same free credit and with no growth or wait, whatever waits in the governor
-          // (`#replayStepBounded`'s fast path asks no queue): admission order and waits are the
-          // precise engine's. It allocates exactly what that path does; only the bound differs.
-          // It must not yield while it runs on the coarse amount: no other work may see it. It
-          // cannot today: `#replayInsertStep` returns its count synchronously (its type), as do
-          // `liveMemtable`, `#liveAt` and `#putEntries`. A step that may yield takes the precise
-          // path instead.
-          // The `#replayPinKept` test is a guard, not a reachable branch today: a step the coarse
-          // bound prices lands in live chunks that hold rows, which only an earlier replayed step
-          // stored, and every step leaves the pin prepaid (`#replayStep` gives it back only while
-          // its own step waits, and prepares it again before that step's work). Removing the test
-          // changes no generated schedule (#70 round 16 review); it stays so that a later path
-          // that ends the pin cannot run a step on a pin it does not hold.
-          if (continues && this.#replayPinKept && !REPLAY_ACTIVITY.precise) {
+          // Coarse fast path: a step into the live memtable's last chunks whose coarse bound
+          // (`coarseLiveBound`: no scan of its input rows, no allocation) fits the row account's
+          // free credit with the state pin still prepaid runs synchronously at once.
+          if (
+            continues &&
+            this.#replayPinKept &&
+            !(VERIFY_CACHED_BYTES && REPLAY_ACTIVITY.precise)
+          ) {
             const grant = this.#grant;
             const bound = coarseLiveBound(coarse, live, columns, indexed, done, count);
             if (bound <= grant.held - grant.allocated - grant.loaned) {
               this.#recoverySignal?.throwIfAborted();
+              if (!VERIFY_CACHED_BYTES) {
+                done += this.#replayInsertStep(
+                  state,
+                  effect,
+                  physicalDef,
+                  def,
+                  columns,
+                  indexed,
+                  done,
+                  count,
+                  lsn,
+                );
+                continue;
+              }
               REPLAY_ACTIVITY.coarse++;
               let observed: (() => void) | null = null;
-              if (REPLAY_ACTIVITY.observing || VERIFY_CACHED_BYTES) {
-                const plan = { rows: null, from: done, count };
-                const precise = liveStepBound(boundStep, columns, plan);
-                const exact =
-                  stepCharge(step, columns, plan) + replayEntryBytes(step, columns, plan);
-                if (VERIFY_CACHED_BYTES) {
-                  REPLAY_ACTIVITY.boundChecks++;
-                  if (precise === null || bound < precise || precise < exact)
-                    throw new ReplayBoundError(bound, exact, precise);
-                }
-                REPLAY_ACTIVITY.bounded = true;
-                REPLAY_ACTIVITY.considered = true;
-                REPLAY_ACTIVITY.exact = exact;
-                // The allocation oracle sees what the precise engine admits the step for (its live
-                // bound, or its exact charge where keys make them differ): the coarse amount is
-                // never held or charged, only compared with the free credit.
-                if (REPLAY_ACTIVITY.observing)
-                  observed = this.#credits.holdRowsWhileWaiting(
-                    precise === null ||
-                      this.#keyedStep(precise, boundStep, columns, plan, live, continues)
-                      ? exact
-                      : precise,
-                  );
-              }
+              const plan = { rows: null, from: done, count };
+              const precise = liveStepBound(boundStep, columns, plan);
+              const exact = stepCharge(step, columns, plan) + replayEntryBytes(step, columns, plan);
+              if (precise === null || bound < precise || precise < exact)
+                throw new ReplayBoundError(bound, exact, precise);
+              REPLAY_ACTIVITY.bounded = true;
+              REPLAY_ACTIVITY.considered = true;
+              REPLAY_ACTIVITY.exact = exact;
+              // The allocation oracle sees what the precise engine admits the step for (its live
+              // bound, or its exact charge where keys make them differ): the coarse amount is
+              // never held or charged, only compared with the free credit.
+              if (REPLAY_ACTIVITY.observing)
+                observed = this.#credits.holdRowsWhileWaiting(
+                  this.#keyedStep(precise, boundStep, columns, plan, live, continues)
+                    ? exact
+                    : precise,
+                );
               REPLAY_ACTIVITY.coarseHeld = true;
               try {
                 done += this.#replayInsertStep(
