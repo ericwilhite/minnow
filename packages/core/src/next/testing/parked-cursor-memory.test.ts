@@ -19,6 +19,8 @@
 import { afterAll, expect, it, vi } from "vitest";
 import { createReach, PARKED_CURSOR_MEMORY_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
+import { MemorySegmentScan } from "../exec/memory-scan.js";
+import type { SourceItem } from "../exec/pipeline.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
@@ -114,6 +116,56 @@ it.each(seedsFor(SUITE, [1, 2, 3, 4, 5, 6, 7, 8]))(
       expect(path.failure, label).toBeNull();
       expect(await db.checkIntegrity(), label).toMatchObject({ ok: true });
     } finally {
+      await owner.close();
+    }
+  },
+);
+
+/**
+ * Law (memory/README.md, "Waiting for the caller"): keeping its recent rows costs a cursor no reads.
+ * It reads the batches a query reads that keeps none, whatever its rows' widths.
+ *
+ * Before, a cursor's batches were sized for 64 bytes a text. Rows a little wider were read in two
+ * steps a batch: 9 to 30% slower than the same query.
+ */
+it.each(seedsFor("parked cursor batches", [1, 2, 3, 4, 5, 6]))(
+  "a cursor reads as many batches as a query (seed %i)",
+  async (seed) => {
+    const random = mulberry32(seed * 104_729);
+    const rows = 100 + Math.floor(random() * 6_000);
+    const width = 60 + Math.floor(random() * 100);
+    const owner = await publicOwner({ capBytes: 256 * MIB });
+    const next = Reflect.get(MemorySegmentScan.prototype, "next");
+    let batches = 0;
+    const spy = vi.spyOn(MemorySegmentScan.prototype, "next").mockImplementation(function (
+      this: MemorySegmentScan,
+      most?: number,
+    ) {
+      const count = (item: SourceItem | null) => {
+        if (item !== null) batches++;
+        return item;
+      };
+      const item = next.call(this, most);
+      return item instanceof Promise ? item.then(count) : count(item);
+    });
+    try {
+      const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+      await db.execute("CREATE TABLE t (id INT PRIMARY KEY, pad TEXT)");
+      await db.execute(
+        "INSERT INTO t SELECT i, repeat('p', $2::int) FROM generate_series(1, $1::int) s(i)",
+        [rows, width],
+      );
+      batches = 0;
+      await db.query("SELECT * FROM t");
+      const query = batches;
+      batches = 0;
+      let seen = 0;
+      for await (const frame of db.cursor("SELECT * FROM t")) seen += frame.rows().length;
+      expect(seen).toBe(rows);
+      expect(query).toBeGreaterThan(0);
+      expect(batches, `${String(rows)} rows of ${String(width)} bytes`).toBe(query);
+    } finally {
+      spy.mockRestore();
       await owner.close();
     }
   },

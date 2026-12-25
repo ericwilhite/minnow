@@ -885,7 +885,9 @@ So a cursor is sized to hold little (`exec/plan.ts`, `endsByItself` false). It k
 of its snapshot (`retryResidentSources`; cursors over one table share them) instead of room to read
 their pages should they be flushed: about 25 MB for each cursor. Its read-ahead window is 1/128 of
 the cap, and none below 1 MiB. It needs nothing back later: it goes on with what it holds
-(`testing/parked-cursor-memory.test.ts`).
+(`testing/parked-cursor-memory.test.ts`). It keeps the rows before it is sized, and still reads
+ordinary batches (`QueryRuntime.fullBatches`): the smaller batches of kept rows are for a statement
+that is short of memory.
 
 While a write step waits for rows, the rows that a snapshot keeps in the writer's row account are
 counted once, as the snapshot's (`WritePathImpl.#returningRowBytes`). When it closes, they are the

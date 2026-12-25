@@ -888,6 +888,8 @@ export class QueryRuntime {
       table: (id, options) => recipes.get(id)?.table ?? view.table(id, options),
     };
   }
+  /** The retained sources read ordinary batches: they were kept before memory was short. */
+  fullBatches = false;
   /** Exact row count of an explicitly retained source, never a pruning certificate. */
   residentSourceRows(tableId: number): number | null {
     return this.#sourceRecipes?.get(tableId)?.table.liveRowCount ?? null;

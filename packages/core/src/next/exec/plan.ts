@@ -387,7 +387,9 @@ function throwExpressionAdmissionError(
   );
 }
 
-/** Retained rows choose a real byte target, not an asserted value-width bound. */
+/** Retained rows choose a real byte target, not an asserted value-width bound. That target is an
+ * estimate and may split a batch in two, so a source kept without need (`fullBatches`) reads its
+ * ordinary batches. */
 function sourceTarget(
   runtime: QueryRuntime,
   tableId: number,
@@ -395,7 +397,9 @@ function sourceTarget(
 ): number {
   const rows = runtime.residentSourceRows(tableId),
     cap = runtime.sizingBytes;
-  return rows === null ? batchTargetFor(cap, 4) : indexReadTarget(input, cap, rows);
+  return rows === null || runtime.fullBatches
+    ? batchTargetFor(cap, 4)
+    : indexReadTarget(input, cap, rows);
 }
 type Stop = () => boolean;
 /** `context` for a stage whose rows go to a consumer that is done once any of `stops` is. */
@@ -6875,6 +6879,14 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         else if ("input" in rel) collect(rel.input);
       };
       collect(plan.root);
+      // A cursor would hold the envelope for reading flushed recent rows for as long as its caller
+      // leaves it open, although it never used it. It keeps the rows instead, before it is sized,
+      // so it is sized once. A lookup keeps only the chunks its keys select (below).
+      if (runtime.request.endsByItself !== true && plan.root.op !== "modify") {
+        const whole = sources.filter((source) => !lookupSizing.has(source.id));
+        if (whole.length > 0)
+          runtime.fullBatches = yield* readValue(runtime.retryResidentSources(whole, false));
+      }
       for (;;) {
         let io = 0,
           progress = 0;
@@ -7331,6 +7343,11 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           scanLookups = false;
           continue;
         }
+        if (runtime.fullBatches && (overCap || tightHeadroom)) {
+          // The rows were kept before there was a need: now their batches shrink too.
+          runtime.fullBatches = false;
+          continue;
+        }
         if (
           windows &&
           (overCap || tightHeadroom) &&
@@ -7398,8 +7415,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         // Opportunistically retain unretained memory segments even when the initial minimum
         // fits under the cap: avoiding a ~25 MiB publication envelope per scan leaves real
         // growth headroom for joins and aggregates immediately after bulk loads, without
-        // waiting on credit (`wait = false`, `tryAdmit` only). A cursor would hold the envelope
-        // for as long as its caller leaves it open, although it never used it.
+        // waiting on credit (`wait = false`, `tryAdmit` only). A cursor's sources were kept before
+        // the first round, but for a lookup that became a scan.
         if (
           !overCap &&
           plan.root.op !== "modify" &&
