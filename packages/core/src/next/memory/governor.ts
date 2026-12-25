@@ -2881,7 +2881,6 @@ export class Governor implements MemoryGovernor {
     return total;
   }
 
-  /** Of `permanentBytes`, what an event outside this page returns (`LifetimeInGrants.passing`). */
   /** Subset of `permanentBytes` held only while browser storage is full (`LifetimeInGrants.passing`). */
   get passingBytes(): number {
     return this.#passingBytes;
@@ -2937,19 +2936,6 @@ export class Governor implements MemoryGovernor {
     );
   }
 
-  /**
-   * GOVERNOR-WAIT-POLICY point 5 over every waiting statement at once (`#bank`): when a knot
-   * remains that no finite holder's release can untie, its youngest member (the request queued
-   * last) is refused with 53200, never left waiting, and the order is run again without it. One
-   * statement alone in its knot is the single-request bound. A refused request may have blocked
-   * others: the drain serves again then.
-   *
-   * Only a member of the knot is refused, never a bystander that waits behind it:
-   * a request of a lower tier, or one that needs only the credit of a member whose transaction
-   * ends (a finite holder once that member is refused). A blocked member is in the knot when it
-   * cannot be served even with every other blocked member gone (it alone can never fit), or when
-   * its going lets another blocked member or queued maintenance proceed.
-   */
   /** The inputs of the last knot check that found no knot (`#knotInputs`); null: none kept. */
   #noKnotAt: readonly number[] | null = null;
   /** Numbers standing for objects in `#knotInputs` (identity, never reused while held). */
@@ -3321,6 +3307,19 @@ export class Governor implements MemoryGovernor {
     return { used: this.usedBytes - ownSpillable, loaned: this.#loaned, idle: 0 };
   }
 
+  /**
+   * GOVERNOR-WAIT-POLICY point 5 over every waiting statement at once (`#bank`): when a knot
+   * remains that no finite holder's release can untie, its youngest member (the request queued
+   * last) is refused with 53200, never left waiting, and the order is run again without it. One
+   * statement alone in its knot is the single-request bound. A refused request may have blocked
+   * others: the drain serves again then.
+   *
+   * Only a member of the knot is refused, never a bystander that waits behind it:
+   * a request of a lower tier, or one that needs only the credit of a member whose transaction
+   * ends (a finite holder once that member is refused). A blocked member is in the knot when it
+   * cannot be served even with every other blocked member gone (it alone can never fit), or when
+   * its going lets another blocked member or queued maintenance proceed.
+   */
   #breakKnots(): boolean {
     // No knot without a waiting statement; clear the ledger so no member is retained.
     if (this.#session.length === 0 && this.#admissions.length === 0 && this.#holders.length === 0) {

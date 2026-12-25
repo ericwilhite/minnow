@@ -6,7 +6,7 @@
  * must read (an uncached page, a spill read, a helper result), an operator that says it is
  * blocked (spilling, waiting for memory, consumer backpressure), or a breaker's `finish`.
  *
- * ## Synchronous progress, task-level yields (ruling R16.4)
+ * ## Synchronous progress, task-level yields
  * - `BatchSource.next()` and `Operator.finish()` return a value when they can (a cached page, a
  *   memory chunk) and a Promise only when they must wait. The driver never awaits a value, so a
  *   pipeline whose sources and sinks are ready runs synchronously, and `drive` itself returns
@@ -17,7 +17,7 @@
  *   `MessageChannel` message with a `setTimeout` timer turn at least every
  *   `TIMER_TURN_MS`; never a resolved Promise, which would only run microtasks) at a batch
  *   boundary once `YIELD_INTERVAL_MS` has passed since the task began: one clock per worker
- *   (`TaskClock`, ruling R23.5), stamped when a yield resolves and at the owner's task entries.
+ *   (`TaskClock`), stamped when a yield resolves and at the owner's task entries.
  *   So an owner message (a point read, a commit, a cancel) waits at most about that long behind an
  *   analytical query, even one served entirely from cache.
  *
@@ -160,7 +160,7 @@ export function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise
   });
 }
 
-// The shared worker task clock (R23.5) lives in next/task.ts so storage can use it; re-exported here.
+// The shared worker task clock lives in next/task.ts so storage can use it; re-exported here.
 export {
   YIELD_INTERVAL_MS,
   TaskClock,
@@ -183,7 +183,7 @@ export function isPromise<T>(value: MaybePromise<T>): value is Promise<T> {
 export interface DriveOptions {
   /** Synchronous work between task yields (default `YIELD_INTERVAL_MS`). */
   readonly yieldIntervalMs?: number;
-  /** Tests: a clock in ms, read through a private task clock (default the worker's, R23.5). */
+  /** Tests: a clock in ms, read through a private task clock (defaults to the worker's). */
   readonly now?: () => number;
 }
 
@@ -203,7 +203,7 @@ export function drive(
 
 class Driver {
   readonly #interval: number;
-  /** The task clock (R23.5): the driver never stamps it, it only asks it. */
+  /** The shared task clock: the driver never stamps it, it only asks it. */
   readonly #clock: TaskClock;
   /** A pulled item not pushed yet (`undefined`: nothing pulled). */
   #item: SourceItem | null | undefined = undefined;

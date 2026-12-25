@@ -1,5 +1,5 @@
 /**
- * Governed, R23-cooperative batch source for the IR `input` relation (`BatchInput`).
+ * Governed, cooperative batch source for the IR `input` relation (`BatchInput`).
  *
  * Streams client-provided columnar batch-write inputs in `BATCH_ROWS`- and byte-target-bounded
  * batches, charging every allocated fixed, validity, varlen, and conversion scratch buffer to

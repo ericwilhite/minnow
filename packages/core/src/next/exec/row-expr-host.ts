@@ -7,7 +7,7 @@
  * - Every variable output and transient scratch buffer is charged through `arena.charge`
  *   before allocation and freed on `retire()` / `arena.close()` or immediately on error/abort.
  * - Supports both synchronous evaluation (for `TableRules.check`/`generate` and direct
- *   synchronous callers) and cooperative R23 async evaluation (`evalAsync`) that yields to
+ *   synchronous callers) and cooperative async evaluation (`evalAsync`) that yields to
  *   the event loop on slice expiry and honours cancellation.
  */
 import { deterministicAdmissionError, MemoryAdmissionError } from "../memory-values.js";
@@ -565,7 +565,7 @@ export class RowExpressionHost implements JsonHost {
     }
   }
 
-  /** Evaluates `fn` with cooperative R23 slicing for every variable expression it triggers. */
+  /** Evaluates `fn` with cooperative slicing for every variable expression it triggers. */
   async evalAsync<T>(fn: () => T): Promise<T> {
     this.check();
     if (this.#nodes.length === 0) return fn();

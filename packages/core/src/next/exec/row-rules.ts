@@ -28,7 +28,7 @@ import { tableRuleProgram, ruleRetentionBytes, type RuleProgram } from "./rule-p
 export interface BoundTableRules extends TableRules {
   /** True when any compiled CHECK or GENERATED expression requires `RowExpressionHost`. */
   readonly hasVariableExpressions?: boolean;
-  /** Cooperative async path used by StatementRules.prepare for R23 slicing on variable expressions. */
+  /** Cooperative async path used by StatementRules.prepare for slicing on variable expressions. */
   prepareAsync?(batch: Batch, generated: boolean, changed: readonly number[]): Promise<void>;
   /** Caller fences all output borrows first; keep kernels/program alive for later FK actions. */
   retireGenerated(): void;

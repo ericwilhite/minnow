@@ -177,8 +177,8 @@ export function scopedGrant(grant: Grant, minimum: number): Grant {
     wait: (signal: AbortSignal) => Promise<T>,
     dispose?: (value: T) => void,
   ) =>
-    // `withLinkedSignal`: released on every exit, a synchronous refusal included (#84 review: 64
-    // listeners left by 64 refusals), and the outcome checked against the sources themselves.
+    // `withLinkedSignal`: released on every exit (including a synchronous refusal so listeners
+    // do not leak), and the outcome checked against the sources themselves.
     withLinkedSignal(signal === undefined ? [abort.signal] : [signal, abort.signal], wait, dispose);
   return {
     get label() {

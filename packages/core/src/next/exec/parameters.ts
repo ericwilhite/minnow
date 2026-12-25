@@ -533,9 +533,8 @@ export function prepareParameters(
               );
             } else slots.push(materialize(type, value, slot, pool));
             signal?.throwIfAborted();
-            // Only proven-cheap slots share a deadline check; after any other conversion (a
-            // NUMERIC parsed or rounded alone, a long text) the deadline is checked at once
-            // (#151 re-review, P1: 48 NUMERICs of '1e131071' counted as 48 cheap slots).
+            // Only proven-cheap slots share a deadline check; after any other conversion (such as
+            // a NUMERIC parsed or rounded alone, or a long text) check the deadline immediately.
             if (batched !== undefined || cheapSlot(type, value)) since++;
             else since = SLOTS_PER_CHECK;
             if (since >= SLOTS_PER_CHECK) {
@@ -543,7 +542,7 @@ export function prepareParameters(
               if (slice.due()) yield;
             }
           }
-          // A short bind still observes a deadline that is already due (#151 review, P2).
+          // A short bind still observes a deadline that is already due.
           if (since > 0 && slice.due()) yield;
           return { slots };
         }
@@ -811,8 +810,7 @@ function compareDecimal(text: string, d: number): number {
     /^([+-]?)(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/iu.exec(text) ?? [];
   // text = digits × 10^power, without the trailing zeros, which only lengthen the BigInts.
   const written = `${whole}${fraction}`;
-  // A loop, not /0+$/u, whose backtracking is quadratic in a run of zeros not at the end (#94 r2
-  // review P2-1: 100,000 zeros took 9 s).
+  // A loop, not /0+$/u, whose backtracking is quadratic in a run of zeros not at the end.
   let end = written.length;
   while (end > 0 && written.charCodeAt(end - 1) === 48) end--;
   const digits = written.slice(0, end);

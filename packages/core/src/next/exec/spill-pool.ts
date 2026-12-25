@@ -1,5 +1,5 @@
 /**
- * The memory a heavy operator (hash join, sort) uses for spill progress (track B7):
+ * The memory a heavy operator (hash join, sort) uses for spill progress:
  *
  * - `Charge`: the operator's charge on its grant, tracking the peak it held.
  * - `Pool`: a sub-budget for transient buffers (staging, page reads, the page encoder, output

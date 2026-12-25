@@ -322,13 +322,6 @@ import { intervalSign, temporalKey } from "./window-interval.js";
 
 import { windowSuppliesOrder } from "./window-order.js";
 
-/**
- * Classifies a required single-row expression memory refusal (projection or pushed scan filter)
- * as deterministic (`overCap: true`) when retry on an unchanged idle database is guaranteed to
- * fail the same way, or transient (`overCap: false`) when active queries, live queries, parked
- * cursors, evictable cache, or an unpublished memory segment hold memory whose release/flush
- * can serve the step.
- */
 /** Whether `expr` can allocate variable-width intermediate/output buffers at runtime. */
 function variableWidthExpr(expr: ScalarExpr): boolean {
   if (jsonExpression(expr)) return true;
@@ -1192,8 +1185,9 @@ function setupWindow(
             construct: "window",
           });
         const range = call.frame?.unit === "range";
-        // B7 represents RANGE offsets as doubles. A parameter might require more than 53 bits;
-        // refuse that capability at prepare rather than discovering it after reading input.
+        // Window RANGE execution represents RANGE offsets as doubles. A parameter might require
+        // more than 53 bits; refuse that capability at prepare rather than discovering it after
+        // reading input.
         if (range && expr.type.kind === "int64" && expr.op !== "literal")
           throw new UnsupportedPlanError("an int64 RANGE offset parameter", {
             construct: "window",
@@ -1259,7 +1253,6 @@ function setupWindow(
   return { ...keys, functions, orderBy: order(rel.orderBy, keys.indexes) };
 }
 
-/** Compile capability checks and recipes, never retaining a mutable kernel instance. */
 /** Follow only row-preserving direct key projections; filters/joins/computed keys keep hashing. */
 function domainSource(rel: Extract<Rel, { op: "aggregate" }>) {
   const group = rel.groupBy[0];
@@ -1550,6 +1543,7 @@ function compileFastConstant(plan: PhysicalPlan): FastConstantPlan | null {
   return { batch: { length: 1, columns: vectors, selection: null }, resultBytes };
 }
 
+/** Compile capability checks and recipes, never retaining a mutable kernel instance. */
 function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: boolean): Program {
   // Volatile plans always run the ordinary batch operators.
   const allDirect = plan.volatile || options.expansion === "direct";
@@ -5913,7 +5907,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     );
     if (hasAggregateProgress || hasCompoundProgress) {
       // Inline values are <=64KiB by the stored format. This compound envelope is
-      // for heavy operators only: B2's plain export minimum is unchanged. Larger source steps
+      // for heavy operators only: plain page-export minimums are unchanged. Larger source steps
       // and owned parameter copies are added by the runtime's admitted progress rule.
       // Plan-owned literals can exceed the stored inline threshold. Their already-built
       // vectors give an exact byte bound without re-encoding or copying their payloads.
@@ -6458,10 +6452,9 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                   visitRemaining(node.left);
                   if (!state.savedJoins.get(node.id)?.buildComplete) visitRemaining(node.right);
                 } else if (node.op === "recursive") {
-                  // Its tables are read in the later phase too, so their recipes stay (#82 round
-                  // 7 review, P3: left unwalked, a table only a recursive CTE read lost its recipe
-                  // at the phase change). Only `tablesRead`: walked into `remaining`, its inputs'
-                  // entries joined the next phase's reservation and refused reads main served.
+                  // Its tables are read in the later phase too, so keep their recipes across the
+                  // phase change. Only `tablesRead`: walked into `remaining`, its inputs'
+                  // entries would join the next phase's reservation unnecessarily.
                   // An operator that borrows (an aggregate) is the exception: it takes its loans
                   // from that reservation alone.
                   readsIn(node.base, borrowers);
@@ -6859,8 +6852,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               // `retainSourceRow`). Modifications keep the writer's own memtables unborrowed.
               // Only a table's one source: a second source of it (UNION ALL, a self-join) may read
               // another memtable, which the one chunk does not cover, and it keeps the
-              // whole-table retry (`retryResidentSources`; #82 review: two keys in two memtables
-              // of one table were refused at 24 and 32 MiB, asking 32,857,456 bytes).
+              // whole-table retry (`retryResidentSources`).
               const first = found.locators?.[0];
               if (
                 plan.root.op !== "modify" &&
@@ -7210,9 +7202,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           continue;
         }
         if (
-          // A retained chunk's read is sized below the envelope that made it over the cap: it
-          // keeps the cheaper emitted-row sizing it took then (#82 review: a 3 MiB value at
-          // 64 MiB held 23.5 MB, not 12.0 MB, without it).
+          // A retained chunk's read is sized below the envelope that made it over the cap: keep
+          // the cheaper emitted-row sizing it took then.
           (overCap || rowRetained) &&
           knownResult &&
           !resultSizing &&

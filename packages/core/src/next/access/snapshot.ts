@@ -1,14 +1,14 @@
 /**
- * Snapshots: what a reader sees, and for how long (owner: write path + key index, track B3).
+ * Snapshots: what a reader sees, and for how long.
  *
- * This is the executor's only read contract (ruling R1): it builds its scan operators and its
+ * This is the executor's only read contract: it builds its scan operators and its
  * `RowFetcher` (exec/fetch.ts) over these segments and the format track's chunk readers. The
  * write path implements it; lowering reads the catalog; the owner manages pin lifetime. Nothing
  * here is durable.
  *
  * ## What a snapshot is
  * A `Snapshot` is a pinned, immutable view: one manifest root (held by an extent-space pin, so
- * nothing it reaches is reclaimed: B1's two-generation reclaim) plus the in-memory tail of every
+ * nothing it reaches is reclaimed under two-generation reclaim) plus the in-memory tail of every
  * table (memtables, deletions and key-index deltas) bounded by a **visibility bound** (below). It
  * is O(1) to pin: nothing is copied. Everything reachable from it reads the same until
  * `release()`.
@@ -57,10 +57,10 @@
  *   and bytes bounds may be truncated (min a prefix, max rounded up), still sound. Unknown is null,
  *   never a guess. So they can prune and prove the int64 f64 fast path (vector/int64.ts
  *   `provenSafe`). Approximate values (distinct sketches) are never here.
- * - **Groups.** Pages are read through `Snapshot.pages` (B1's verified cache) with the format
- *   track's chunk readers over `GroupSegment.chunk(columnId)`: dictionary pages decode to
+ * - **Groups.** Pages are read through `Snapshot.pages` (the extent space's verified cache) with
+ *   chunk readers over `GroupSegment.chunk(columnId)`: dictionary pages decode to
  *   dictionary vectors (codes kept), and decoded dictionaries are charged to the query that
- *   decoded them (R5), never to the cache.
+ *   decoded them, never to the cache.
  * - **Memory.** Legacy `MemorySegment.chunk` borrows one `MEMORY_CHUNK_ROWS`-row chunk.
  *   Bounded calls first use `readHint` to size a publication-stable logical prefix, then fill
  *   caller-owned, precharged outputs, without replacing output buffers. Ordinary hints do not
@@ -69,7 +69,7 @@
  * - **Live rows.** `Segment.deletions()` gives the view's deletion vector; `liveRows` turns a
  *   position range into a selection. Deletion bitmaps of groups are blobs read through the cache.
  *
- * ## Memory segments: borrowing, retention, re-pointing (ruling R16.3)
+ * ## Memory segments: borrowing, retention, re-pointing
  * - **Borrow.** A table snapshot borrows at most one chunk index per memory segment: the vectors
  *   `chunk()` returned for that chunk index (every column) stay valid until `chunk()` is called on
  *   the same segment with another chunk index, or the snapshot is released. The write path keeps
@@ -246,11 +246,9 @@ export interface TableSnapshot {
    * recipe (`RECIPE_INSTALL_BYTES`).
    */
   wholeRecipeBytes?(): number;
-  /** How many segments `segments` lists, without building them (#82 round 3 review: deciding
-   * on the one-segment strategy built every wrapper). */
+  /** How many segments `segments` lists, without building segment wrappers. */
   readonly segmentCount?: number;
-  /** The segment at `index` alone, without building the others (#82 round 5 review, P2: sizing
-   * and a stored point read built every wrapper through `segments`). */
+  /** The segment at `index` alone, without building the others. */
   segmentAt?(index: number): Segment | undefined;
   /** How many of those segments are in memory with rows, without building them. */
   readonly residentSegmentCount?: number;
@@ -461,7 +459,7 @@ export interface MemorySegment extends SegmentBase {
      * Bounded path: fills ONLY caller-owned, precharged buffers over the hinted prefix. Never
      * replaces output buffers. A first null, unsafe int64, wide decimal or full varlen arena
      * stops before the row with reason "need" and its required layout and exact byte capacity.
-     * The caller re-prepares/resumes; a whole-cap refusal belongs to its admission, not B3.
+     * The caller re-prepares/resumes; a whole-cap refusal belongs to its admission, not the write path.
      * Calls without step retain the legacy borrowing/decoding behavior described above.
      */
     step?: MemoryChunkStep,
@@ -540,10 +538,10 @@ export class SnapshotReleasedError extends Error {
 /**
  * What a whole-table recipe of a one-segment resident table keeps while it lives (`prepareRead()`
  * without options): its retained-column references, close callbacks, the recipe and its snapshot
- * borrow entry. Measured with V8 over 4,096 live recipes (#82 round 5 review): about 804 B for two
- * physical columns, 1,044 B for 32 and 1,812 B for 128, 788 B plus 8 B a column. The columns are
- * the memtable's physical ones, which a catalog-only ALTER leaves as they were (#82 round 6
- * review, P2: 126 columns dropped left 128 retained and a price of two).
+ * borrow entry. Measured with V8 over 4,096 live recipes: about 804 B for two
+ * physical columns, 1,044 B for 32 and 1,812 B for 128 (788 B plus 8 B a column). The columns are
+ * the memtable's physical ones, which a catalog-only ALTER leaves intact even after dropping
+ * logical columns.
  */
 export function wholeRecipeBytes(columns: number): number {
   return 660 + 8 * columns;
@@ -551,19 +549,16 @@ export function wholeRecipeBytes(columns: number): number {
 
 /**
  * What a whole recipe over a published memtable keeps: the replacement group, its `GroupRead`,
- * the replacement map, closures and the segment facade (#82 round 6 review, P2: about 3,107 B at
- * any column count, charged 804 B). Measured with V8 over 1,024 installed recipes:
- * `whole-recipe-bytes.test.ts`.
+ * the replacement map, closures and the segment facade (about 3,107 B at any column count).
+ * Measured with V8 over 1,024 installed recipes: `whole-recipe-bytes.test.ts`.
  */
 export const PUBLISHED_RECIPE_BYTES = 3120;
 
 /**
  * What a query's runtime keeps for each installed source recipe beside the recipe itself: its
- * grant, the grant's meter, the close wrapper and the runtime's map and set entries (#82 round 6
- * review, P2: 1,988 B installed for a two-column recipe charged 804 B). Measured with V8 over
- * 1,024 installed recipes: about 1,310 B at any column count, but a round may keep more. Over
- * eight rounds each on Node 22 and 24 a whole two-column recipe kept 1,958-2,127 B, and is charged
- * 2,148 B, above both; its lowest highest round was 1,988 B, which `whole-recipe-bytes.test.ts`
+ * grant, the grant's meter, the close wrapper and the runtime's map and set entries. Measured
+ * with V8 over 1,024 installed recipes: about 1,310 B at any column count, and up to 2,127 B
+ * total for a two-column recipe (charged 2,148 B); `whole-recipe-bytes.test.ts`
  * holds within 10%. It grows with the grant (memory/governor.ts): the fields for idle memory and
  * the reclaim wrapper every grant has took it past the 1,376 B charged before.
  */

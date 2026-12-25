@@ -1,7 +1,7 @@
 /**
- * Spill pages and partition files: one codec for every operator that spills (ruling R20.2, owned
- * by track B7): hash-join partitions now, aggregation partitions and sort runs next. The page layout is the one spill/contract.ts fixes; the service checksums each
- * page (xxHash32) and refuses a corrupt one on read.
+ * Spill pages and partition files: one codec for every operator that spills (hash-join partitions,
+ * aggregation partitions and sort runs). The page layout is the one spill/contract.ts fixes; the
+ * service checksums each page (xxHash32) and refuses a corrupt one on read.
  *
  * ## Page layout (little-endian, every buffer 8-byte aligned)
  * ```text

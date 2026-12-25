@@ -58,8 +58,8 @@ export function returningShape(rel: ModifyRel): {
 export const returningMetadata = (rel: ModifyRel): number =>
   2048 + 64 * rel.input.output.length + 4 * MODIFY_ROWS;
 
-/** Projects accepted RETURNING rows, using row-by-row R23 slicing and pool growth when variable
- * expressions are present, and the vectorized ProjectOperator fast path otherwise. */
+/** Projects accepted RETURNING rows, using row-by-row cooperative slicing and pool growth when
+ * variable expressions are present, and the vectorized ProjectOperator fast path otherwise. */
 export class ReturningProjector {
   readonly #project: ProjectOperator | null;
   readonly #exprs: readonly Compiled[] | null;

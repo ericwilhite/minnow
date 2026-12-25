@@ -260,11 +260,10 @@ export function readsEveryColumn(
 // No registry entry or wrapper is allocated for a synchronous sizing result.
 const sizingJobs = new WeakMap<AbortSignal, Set<Promise<unknown>>>();
 
-/** Resource fence for the native execution's signal, separate from outcome completion. */
-/** Registers an asynchronous sizing job so `sizingSettled` waits for its readers to unwind; also
- * an aborted table scan's read still in flight (exec/table-scan.ts `retire`). Only an
- * Execution's own signal is awaited for it (exec/run.ts), and a native input's
- * (owner/native-input.ts). */
+/** Registers an asynchronous sizing job so `sizingSettled` waits for its readers to unwind (as a
+ * resource fence separate from outcome completion), and also tracks an aborted table scan's
+ * in-flight read (`exec/table-scan.ts` `retire`). Only an Execution's own signal (`exec/run.ts`)
+ * and a native input's (`owner/native-input.ts`) are awaited for it. */
 export function trackSizing<T>(signal: AbortSignal, result: MaybePromise<T>): MaybePromise<T> {
   if (result instanceof Promise) {
     let jobs = sizingJobs.get(signal);
@@ -547,11 +546,10 @@ export function boundSource(
       remaining = source.rows;
     // Only the segments the source lists, when it lists them (a key read's, in ascending order):
     // the others are never touched, so a view that builds its segment wrappers on demand (a point
-    // read's recipe, write/view.ts `prepareRead`) builds none for them (#82 round 3: every key read
-    // built a wrapper per stored group, 2,049 beside 2,048 groups, kept by a transaction's view).
+    // read's recipe, write/view.ts `prepareRead`) builds none for them.
     const listed = source.segments;
     // One segment at a time when the view builds them so (`segmentAt`): a listed source reads
-    // only its own (#82 round 5 review, P2: a stored point read's sizing built every wrapper).
+    // only its own instead of building every wrapper in `table.segments`.
     const lazy = table as {
       readonly segmentAt?: (index: number) => (typeof table.segments)[number] | undefined;
       readonly segmentCount?: number;
@@ -722,7 +720,7 @@ export function boundSource(
             }
             if (!retry) {
               if (source.locators === undefined && resident > 0) unretainedMemory = true;
-              // B5's union of all measured prefixes bounds a short complete source,
+              // The union of all measured prefixes bounds a short complete source,
               // including shifted starts. A LIMIT covering only part of the physical
               // source cannot certify that union: retain the byte-target floor there.
               const covered = Math.max(totalOutput, largestOutput);

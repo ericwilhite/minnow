@@ -3,7 +3,7 @@
  * statement, over the write path's access contracts (access/).
  *
  * ```text
- *  owner (B5)                              executor (B4)                    write path (B3)
+ *  owner                                   executor                         write path
  *  prepared = executor.prepare(plan)       (cached with the plan)
  *  // execute admits the inputs and binds them using its own grant.
  *  SELECT: view = writePath.pin()   ───────────────────────────────────▶  Snapshot
@@ -40,12 +40,12 @@
  *   Non-spillable inputs are admitted with the fixed buffers; inputs exceeding normal capacity
  *   raise MemoryAdmissionError. Other non-spillable grants hold bounded batch/I/O buffers. The
  *   progress-loan size error is a single value larger than the reserve (`ValueTooLargeError`). Dictionaries
- *   a scan decodes are charged to the query, not the cache (ruling R5).
+ *   a scan decodes are charged to the query, not the cache.
  * - **Result grant.** One per execution, spillable, admitted at start with the credit window as
  *   its minimum. Frames are charged to it until released (exec/result.ts). It outlives `executed`
  *   and closes when every frame is released after the end, or at once when the stream is cancelled.
  * - **Sequences.** `SequenceAccess` (access/write-path.ts) serves `nextval`/`setval`; values come
- *   from blocks reserved by standalone log frames (ruling R4). Session state for `currval` and
+ *   from blocks reserved by standalone log frames. Session state for `currval` and
  *   `lastval` is the owner's `SequenceSession`, passed per session.
  * - **Clock.** `statementTime` fills `plan.clockSlot`: int64 µs on the 2000 epoch (temporal.ts),
  *   the transaction's start time, as in PostgreSQL.
@@ -63,8 +63,8 @@
  *   cascades); `executed` resolves after it. On any error or cancellation before that it calls
  *   `statement.rollback()`. It never commits: the owner commits the transaction.
  *
- * ## The three completions (ruling R2)
- * Names (ruling R16.8): **executed** is `Execution.executed`, **committed** is the owner's
+ * ## The three completions
+ * Names: **executed** is `Execution.executed`, **committed** is the owner's
  * `acknowledgeCommit()` call, **delivered** is `Execution.delivered`.
  * 1. **`executed`** resolves with the summary when the plan has run: for a query, when its last
  *    frame has been offered; for DML, after `statement.end()`. By then every pipeline grant and
@@ -75,13 +75,13 @@
  *    RETURNING rows go into the result spool, a charged, spillable store; no frame is offered
  *    until the owner calls `acknowledgeCommit()`, once the commit is acknowledged under the
  *    durability mode. A failed commit or a cancel discards the spool. Inside an explicit
- *    transaction (`"atExecuted"`, ruling R11) the spool flows when `executed` resolves, as
+ *    transaction (`"atExecuted"`) the spool flows when `executed` resolves, as
  *    PostgreSQL returns the rows before COMMIT; the delivery rule still applies (`requiresLsn`).
  *    A query (always `"atExecuted"`: it streams at once) or DML without RETURNING ignores it.
  * 3. **`delivered`** resolves when the stream has ended and every frame was released: the result
  *    grant and spool are closed. It rejects when the stream is cancelled or failed.
  *
- * ## Running, latency and the synchronous fast path (ruling R6)
+ * ## Running, latency and the synchronous fast path
  * - `execute` starts the work inside the call and runs synchronously until it meets a Promise
  *   (an uncached page, index block, deletion bitmap or group root, a memory wait, a spill) or
  *   `YIELD_INTERVAL_MS` of work. Every access call is `MaybePromise` (access/, exec/scan.ts): the
@@ -211,7 +211,7 @@ export interface BoundParameters {
 
 /**
  * Per-session sequence state (`currval`, `lastval`), owned by the owner's `EngineSession` and
- * passed with each execution (ruling R4). The executor records every value `nextval` returns.
+ * passed with each execution. The executor records every value `nextval` returns.
  */
 export interface SequenceSession {
   /** The last value `nextval(sequenceId)` returned in this session; 55000 error if none. */
@@ -388,7 +388,7 @@ export interface ExecutionProfile {
  */
 export type { ExecutorCosts } from "../ir/costs.js";
 
-/** Placeholder values until the Phase 2 benches measure them. */
+/** Default relative operator cost weights used by the planner. */
 export const EXECUTOR_COSTS: ExecutorCosts = {
   decodePerValue: 1,
   filterPerRow: 1,

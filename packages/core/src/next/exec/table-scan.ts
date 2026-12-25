@@ -36,7 +36,7 @@ import type { ChunkReadOptions } from "../page/reader.js";
  * - **Reserved working set.** Before decoding, the scan prepays the batch's working set: the
  *   out-of-line values it leases and every target buffer it grows (`ScanMemory`, which both the
  *   targets and the chunk readers charge, draws on that reserve first). A refusal halves the
- *   batch; for one row the scan borrows a progress loan (ruling R18.3, memory/governor.ts rule 5)
+ *   batch; for one row the scan borrows a progress loan (memory/governor.ts rule 5)
  *   for it, and repays it once its buffers and values are back: when that batch's borrow ends,
  *   or at once when the residual rejected the row (before the scan moves on or borrows again).
  * - A column the group predates reads `ColumnDef.missing` (a constant).
@@ -52,9 +52,9 @@ import type { ChunkReadOptions } from "../page/reader.js";
  * Read through `MemorySegmentScan` (exec/memory-scan.ts: one borrowed chunk at a time, zero copy
  * while resident); the whole filter is the residual there.
  *
- * ## Pacing and ending (ruling R23)
+ * ## Pacing and ending
  * - Work that emits nothing (ranges, chunks and groups filtered or pruned away) yields with a task
- *   once `yieldIntervalMs` has passed since the worker's task began (R23.5: the one task clock,
+ *   once `yieldIntervalMs` has passed since the worker's task began (using the shared task clock,
  *   stamped by that yield; nothing here starts a slice, not construction nor a `next()`), so a
  *   long run of rejected rows does not hold the owner.
  * - At the end of the table the scan releases everything it holds (readers, values, buffers,
@@ -228,7 +228,7 @@ function specForPrefix(
   return specForRows(rows, count);
 }
 
-/** At or above this share of a range's positions selected, decode the range densely (B2's 40 %). */
+/** At or above this share of a range's positions selected, decode the range densely (40 %). */
 export const DENSE_SELECTION = 0.4;
 
 /** What the scan counts (diagnostics, tests, benches). */
@@ -247,7 +247,7 @@ export interface ScanStats {
   /** Batches cut short by the byte target. */
   splits: number;
   loans: number;
-  /** Pushed conjuncts per chunk evaluated on encoded pages (B2), and on decoded values. */
+  /** Pushed conjuncts per chunk evaluated on encoded pages, and on decoded values. */
   encodedPredicates: number;
   decodedPredicates: number;
   /** Yields requested directly by this scan; reader-window task yields are not counted here. */
@@ -310,7 +310,7 @@ export interface TableScanOptions {
   readonly emitLocator: boolean;
   /** Kernels compile from here (its arena, parameter slots); `input` is ignored. */
   readonly context: CompileContext;
-  /** The pipeline grant's progress loans (R18.3); without them a refused single row fails. */
+  /** The pipeline grant's progress loans; without them a refused single row fails. */
   readonly loans?: { borrow(bytes: number): Promise<Loan> };
   /** Acquires temporary memory for a required single-row filter expression step, or throws a
    * properly classified `MemoryAdmissionError` (deterministic vs transient). */
@@ -323,7 +323,7 @@ export interface TableScanOptions {
   /** False: no pushdown, dense decode, the whole filter on decoded values (decode-then-filter). */
   readonly pushdown?: boolean;
   readonly targetBytes?: number;
-  /** Executor admission includes B3's complete publication-stable memory step. */
+  /** Executor admission includes the write path's complete publication-stable memory step. */
   readonly boundedMemory?: boolean;
   /**
    * Given the step in flight when the scan is aborted, which still holds what it reads (a read of
@@ -675,7 +675,7 @@ export class TableScan implements BatchSource {
   readonly #target: number;
   readonly #interval: number;
   readonly #intervalRows: number;
-  /** The worker's task clock, or a test's (R23.5): no slice start of its own. */
+  /** The worker's task clock, or a test's: no slice start of its own. */
   readonly #clock: TaskClock;
   readonly #readTask: TaskWork | undefined;
   #segment = 0;
@@ -696,12 +696,10 @@ export class TableScan implements BatchSource {
   /**
    * An injected `ChunkReads` is code outside the engine: each open gets an I/O target of its own
    * (`ioLink`), for its signal and its task's, so one reader's listener cannot keep another's
-   * cancellation from running (#84 round 6 review, P2: a group-wide target let one column's
-   * stopping listener hide the next column's cancel). They are released when their stored group
-   * closes (#84 round 5 review: kept until teardown, 128 links in a 16,384-row scan), and they
-   * share one identity (`signalIdentity`), so a factory's `loadTogether` still coalesces a
-   * group's readers across columns. The engine's own readers take the owned signal: they link
-   * each storage read themselves (exec/read-step.ts).
+   * cancellation from running. They are released when their stored group closes so links do not
+   * accumulate across a long scan, and they share one identity (`signalIdentity`), so a factory's
+   * `loadTogether` still coalesces a group's readers across columns. The engine's own readers take
+   * the owned signal: they link each storage read themselves (exec/read-step.ts).
    */
   readonly #injected: boolean;
   readonly #groupLinks = new Map<GroupSegment, IoLink[]>();
@@ -856,7 +854,7 @@ export class TableScan implements BatchSource {
   }
 
   next(): MaybePromise<SourceItem | null> {
-    // No slice starts here (R23.4, R23.5): a caller resuming at once (a resolved Promise, a
+    // No slice starts here: a caller resuming at once (a resolved Promise, a
     // microtask) is no task yield; only a yield begins the worker's task.
     const fast = this.#trySyncDense();
     if (fast !== undefined) return fast;
@@ -1042,7 +1040,7 @@ export class TableScan implements BatchSource {
 
   /**
    * Scan progress that emits nothing (ranges, chunks and groups filtered or pruned away) yields
-   * with a task once `yieldIntervalMs` has passed since the task began (rulings R23, R23.5: the
+   * with a task once `yieldIntervalMs` has passed since the task began (using the
    * worker's task clock, stamped by the yield itself), so a long run of rejected rows does not
    * hold the owner for the whole table. Nothing here starts a slice: not construction, not a
    * `next()`, which a caller may make again at once, in a microtask.
@@ -2354,7 +2352,7 @@ export class TableScan implements BatchSource {
   /**
    * Reserves the working set of decoding `spec` (`#workingSet`), so the decode cannot be refused
    * halfway. False when the grant refuses a batch of several rows (the caller decodes fewer); for
-   * one row, borrows a progress loan for it (R18.3), repaid when the batch's borrow ends.
+   * one row, borrows a progress loan for it, repaid when the batch's borrow ends.
    */
   *#reserveOutput(bytes: number, spec: DecodeSpec): Step<boolean> {
     if (this.#ownedMemory === this.#memory) return true;

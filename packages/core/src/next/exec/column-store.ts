@@ -1,8 +1,7 @@
 /**
  * A chunked columnar store of rows an operator keeps past a batch's borrow: the build side of a
  * hash join, a spill partition read back, a spill page being filled, and the dense output batches
- * a join assembles. A shared exec/ file (ruling R20.2), owned by track B7: aggregation spill and
- * sort runs use it too.
+ * a join assembles. Shared across operators: aggregation spill and sort runs use it too.
  *
  * ## Shape
  * - One `FlatVector` per column per chunk. Chunk k holds rows `[k × chunkRows, (k + 1) ×
@@ -65,7 +64,7 @@ export const TIER_WIDE = 3;
 /** An omitted column's slot in the wide tier: it reads as a valid zero, and is released as one. */
 const WIDE_ZERO_BYTES = bigintBytes(0n);
 
-// A cache, not scratch (R23.1): each view is fixed by its array, so sharing it is safe.
+// A cache, not scratch: each view is fixed by its array, so sharing it is safe.
 const wordViews = new WeakMap<BigInt64Array, Int32Array>();
 
 /** The (lo, hi) Int32 words of a BigInt64Array, cached per array: no BigInt per read. */

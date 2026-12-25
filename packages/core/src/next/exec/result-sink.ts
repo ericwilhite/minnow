@@ -1,8 +1,8 @@
+/** Owned, compact result frames. Borrowed input is copied; authorized dedicated input stays charged through frame credit. */
 import { ownedController } from "../signals.js";
 import { MemoryAdmissionError } from "../memory-values.js";
 import { DeferredGrant } from "./deferred-grant.js";
 import { allocatableFree } from "./row-expr-host.js";
-/** Owned, compact result frames. Borrowed input is copied; authorized dedicated input stays charged through frame credit. */
 import type { MaybePromise } from "../access/key-index.js";
 import {
   OBJECT_OVERHEAD_BYTES,
@@ -53,7 +53,7 @@ interface FrameStore extends DictionaryFrame {
 export interface ResultSinkOptions {
   readonly deferEnd?: boolean;
   readonly maxRows?: number | null;
-  /** Test clock only; production uses the worker's R23.5 clock, without starting a slice. */
+  /** Test clock only; production uses the worker's task clock, without starting a slice. */
   readonly now?: () => number;
   /** Classifies a single-row result frame refusal when neither grant growth nor step loan fits. */
   readonly onRefuse?: (needed: number, available: number) => never;

@@ -8,7 +8,7 @@
  * decoded values; that path does not prune by statistics.
  *
  * ## What is pushed down
- * A conjunct comparing one scan column with non-null constants, the shapes B2 compiles:
+ * A conjunct comparing one scan column with non-null constants, the shapes page pushdown compiles:
  * `col <op> literal` (either side), `col IN (literals)` and `col IS [NOT] NULL`, over types whose
  * constants have a stored form (integers, dates, times, timestamps, floats, NUMERIC, bool, text,
  * bytes, uuid) and, for text, under the C (byte-order) collation. Everything else is the
@@ -46,13 +46,13 @@ function at<T>(xs: readonly T[], i: number): T {
   return x;
 }
 
-// ── B2's predicate shapes (page/predicate.ts) ─────────────────────────────────────────────────
+// ── Page predicate shapes (page/predicate.ts) ────────────────────────────────────────────────
 
 export type { ColumnPredicate, DecimalConstant, PredicateConstant } from "../page/predicate.js";
 
 // ── Extraction ──────────────────────────────────────────────────────────────────────────────
 
-/** A conjunct pushed to one scan column: B2's form and the IR form (for the fallback). */
+/** A conjunct pushed to one scan column: the encoded-page form and the IR form (for the fallback). */
 export interface PushedPredicate {
   /** Scan output column it tests. */
   readonly column: number;
@@ -403,7 +403,7 @@ function flatten(expr: ScalarExpr): ScalarExpr[] {
 
 /** One pushed predicate over one column chunk. */
 export interface PushedColumn {
-  /** Evaluated on encoded pages (B2), or on decoded values (the fallback). */
+  /** Evaluated on encoded pages, or on decoded values (the fallback). */
   readonly encoded: boolean;
   /** True when evaluating this predicate over an out-of-line varlen row needs `loadValues`. */
   readonly needsLargeValues?: boolean;
@@ -437,7 +437,7 @@ export function loadProfiled(
 }
 
 /**
- * The pushed predicate over a chunk: B2's encoded-page evaluation (`ChunkPages.compilePredicate`
+ * The pushed predicate over a chunk: encoded-page evaluation (`ChunkPages.compilePredicate`
  * and the calls after it, `chunkMayMatch` for the group), or, when it does not push the predicate
  * down for this chunk (it returns null: interval, json, arrays, mixed-scale decimals, enum order)
  * or `encoded` is false (tests), the decoded fallback.
@@ -487,7 +487,7 @@ function needsLargeValues(compiled: CompiledPredicate): boolean {
   return !notEqual;
 }
 
-/** B2's pushdown on encoded pages. */
+/** Pushdown on encoded pages. */
 class EncodedColumn implements PushedColumn {
   readonly encoded = true;
   readonly needsLargeValues: boolean;

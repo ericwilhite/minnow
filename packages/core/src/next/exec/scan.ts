@@ -1,7 +1,7 @@
 /**
  * How the executor's `scan` and `fetch` operators read a table: over an access/ snapshot
- * (track B3: segments, statistics, deletions, memory chunks, the pin's verified page reads) and
- * the page track's chunk readers (track B2, `page/reader.ts` `ChunkReader`) for group pages. The
+ * (segments, statistics, deletions, memory chunks, the pin's verified page reads) and
+ * chunk readers (`page/reader.ts` `ChunkReader`) for group pages. The
  * executor implements the operators and the production `RowFetcher` (exec/fetch.ts); this file
  * fixes what it calls beyond access/.
  *
@@ -9,13 +9,13 @@
  * - `snapshot.table(tableId, { columns, budget })` (sync when the group directory is cached):
  *   `columns` are every column id the query reads from it (scan, filter and fetch columns);
  *   `budget` is the scan's spillable grant, which pays for the write path's copy-on-pressure of
- *   retained memtables (ruling R5).
+ *   retained memtables.
  * - **Pruning first.** `segment.statistics(columnId)` and `segment.pages(columnId)` are sound
  *   bounds (types.ts `ColumnStatistics`): segments and pages that cannot match are skipped before
  *   any page is read, and exact int64-family bounds prove the f64 `safe` representation.
  * - **Live rows.** `segment.deletions()` and `liveRows` turn each batch range into the live
  *   selection before any column is decoded.
- * - **Memory segments** (exec/memory-scan.ts, ruling R16.3). Production scans first size a
+ * - **Memory segments** (exec/memory-scan.ts). Production scans first size a
  *   publication-stable common prefix with readHint, then fill caller-owned native buffers via
  *   the bounded chunk step, charging all output and decoder memory inside admission.
  *   Direct legacy operator fixtures may instead borrow at most one chunk
@@ -32,7 +32,7 @@
  *   (`decodeRange`, or `decodeCodes` when `isDictionaryRange`), evaluate the filter, then
  *   `pagesForRows` + `load` + `gather` / `gatherCodes` only the survivors of the other columns.
  *   Dictionary pages stay codes, as a `DictionaryVector` over `ChunkPages.dictionary`, whose bytes
- *   are charged to the query that decoded it (R5), never to the cache.
+ *   are charged to the query that decoded it, never to the cache.
  *
  * ## Memory and I/O
  * - Every target buffer is the scan's, from its grant. Page bytes leased from the space are
@@ -41,18 +41,10 @@
  * - `load` names every page a batch range needs at once, ascending, so the space can coalesce
  *   neighbours into large reads.
  *
- * ## Synchronous when cached (ruling R6)
+ * ## Synchronous when cached
  * Every call returns a value, not a Promise, when what it needs is resident: `open` when the
  * chunk's directory is cached (`SpaceReader.peek`), `load` when every named page is. A point read
  * whose index blocks and pages are cached thus runs with no await (exec/executor.ts "Running").
- *
- * ## Assumed from the other tracks (to reconcile when they land)
- * - B2: `ChunkReader` satisfies `ChunkPages`, opened over access/space.ts `SpaceReader` (lease +
- *   peek) instead of `PageSource`, with `load` and `loadDictionary` returning `MaybePromise`
- *   (today they are `async`).
- * - B3: access/ as of rebuild/write 1562cd9, with ruling R16.3's borrow rule read as "one row
- *   chunk across the declared columns": the vectors of chunk k of several columns stay valid
- *   together until a call for another chunk index.
  */
 import type { TaskWork } from "../task.js";
 import type { MaybePromise } from "../access/key-index.js";
@@ -69,7 +61,7 @@ export type ColumnChunkRef = NonNullable<ReturnType<GroupSegment["chunk"]>>;
 /** Row positions inside a group, ascending. */
 export type GroupRows = Uint16Array | Uint32Array | Int32Array;
 
-/** What a scan or fetch calls on one column chunk (B2's `ChunkReader`). */
+/** What a scan or fetch calls on one column chunk (`page/reader.ts` `ChunkReader`). */
 export interface ChunkPages {
   readonly rowCount: number;
   /** Whether any page in the chunk has an out-of-line large-value region (optional O(1) hint). */
@@ -191,7 +183,7 @@ export interface ChunkPages {
   ): void;
 }
 
-/** Opens B2's chunk readers over a pin's page reads (the owner supplies one per database). */
+/** Opens chunk readers over a pin's page reads (the owner supplies one per database). */
 export interface ChunkReads {
   /** Verifies the chunk's directory on first read; sync when it is cached. */
   open(
@@ -211,7 +203,7 @@ export interface ChunkReads {
   ): MaybePromise<void>;
 }
 
-/** B2 readers alone, without the shared one-pass slabs (the owners' readers). */
+/** Direct chunk readers alone, without shared one-pass slabs (the owner's readers). */
 export const directChunkReads: ChunkReads = {
   open: (pages, chunk, options) => ChunkReader.open(pages, chunk, options),
 };
@@ -222,7 +214,7 @@ export function engineChunkReads(reads: ChunkReads): boolean {
   return reads === chunkReads || reads === directChunkReads;
 }
 
-/** Ordinary B2 readers, including shared one-pass slabs for full-scan row windows. */
+/** Ordinary chunk readers, including shared one-pass slabs for full-scan row windows. */
 export const chunkReads: ChunkReads = {
   open: (pages, chunk, options) => ChunkReader.open(pages, chunk, options),
   loadTogether(loads) {
