@@ -7,51 +7,10 @@ import type { AstConstEvaluator, AstConstResult } from "../../engine/optimizer.j
 import { withConstEvaluator } from "../../engine/optimizer.js";
 import type { Expression } from "../../plan/model.js";
 import type { CatalogView } from "../access/catalog.js";
-import type { ScalarExpr } from "../ir/ir.js";
+import type { ScalarConstEvaluator } from "./active-const-eval.js";
 import { ParameterTypes, settle } from "./coerce.js";
 import { PlanningError } from "./errors.js";
 import { lowerExpression, type ExpressionState, type Scope } from "./expressions.js";
-
-export type ScalarConstResult =
-  | {
-      readonly ok: true;
-      readonly isNull: boolean;
-      readonly bool?: boolean;
-      readonly text?: string;
-      readonly key: string;
-    }
-  | { readonly ok: false; readonly mayError: boolean };
-
-export type ScalarConstEvaluator = (expr: ScalarExpr) => ScalarConstResult;
-
-const ATTACHED = new WeakMap<object, ScalarConstEvaluator>();
-
-export function attachConstEval(lowerer: object, evaluator: ScalarConstEvaluator): void {
-  if (!ATTACHED.has(lowerer)) ATTACHED.set(lowerer, evaluator);
-}
-
-export function getConstEval(lowerer: object): ScalarConstEvaluator | undefined {
-  return ATTACHED.get(lowerer);
-}
-
-let activeScalarEvaluator: ScalarConstEvaluator | undefined;
-
-export function withScalarConstEvaluator<T>(
-  evaluator: ScalarConstEvaluator | undefined,
-  run: () => T,
-): T {
-  const prev = activeScalarEvaluator;
-  activeScalarEvaluator = evaluator;
-  try {
-    return run();
-  } finally {
-    activeScalarEvaluator = prev;
-  }
-}
-
-export function evalActiveScalarConst(expr: ScalarExpr): ScalarConstResult | undefined {
-  return activeScalarEvaluator?.(expr);
-}
 
 const EMPTY_SCOPE: Scope = {
   column: () => undefined,

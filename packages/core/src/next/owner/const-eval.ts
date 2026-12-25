@@ -6,8 +6,13 @@
 import { ExecutionError } from "../exec/errors.js";
 import { compileExpr, type ParameterSlots } from "../exec/kernels/compile.js";
 import { ExpressionMemoryError, OutputArena, validAt } from "../exec/kernels/vectors.js";
+import { RowExpressionHost } from "../exec/row-expr-host.js";
 import type { ScalarExpr } from "../ir/ir.js";
-import type { ScalarConstResult } from "../lower/const-eval.js";
+import {
+  CHECKED_JSON_LENGTH,
+  readsJsonNow,
+  type ScalarConstResult,
+} from "../lower/active-const-eval.js";
 import type { PhysicalType } from "../types.js";
 import { decodeUtf8, type ByteCharge } from "../vector/varlen.js";
 import {
@@ -249,8 +254,20 @@ function encodeValueKey(
   }
 }
 
-export function evalConstScalar(expr: ScalarExpr): ScalarConstResult {
-  const cacheKey = scalarExprCacheKey(expr);
+/** Whether `expr` is a constant's jsonb input, `'{"a": 1}'::jsonb`, that is read here. */
+function readsJsonb(expr: ScalarExpr, checksInput: boolean): boolean {
+  if (expr.op !== "cast" || expr.type.kind !== "json" || !expr.type.binary) return false;
+  if (expr.input.op !== "literal") return false;
+  const { data } = expr.input.value;
+  if (checksInput) return true;
+  if (data.layout !== "varlen" || data.bytes.length > CHECKED_JSON_LENGTH) return false;
+  return readsJsonNow(decodeUtf8(data, 0));
+}
+
+export function evalConstScalar(expr: ScalarExpr, checksInput = false): ScalarConstResult {
+  // A jsonb input is read once, so its key, as long as itself, would be made for nothing.
+  const jsonb = checksInput && readsJsonb(expr, true);
+  const cacheKey = jsonb ? null : scalarExprCacheKey(expr);
   if (cacheKey !== null) {
     const cached = constScalarCache.get(cacheKey);
     if (cached !== undefined) {
@@ -282,12 +299,16 @@ export function evalConstScalar(expr: ScalarExpr): ScalarConstResult {
   };
   const arena = new OutputArena(charge, 1);
   try {
+    // The JSON kernels run on a host; outside a suspendable epoch it runs them to the end.
+    if (readsJsonb(expr, checksInput)) new RowExpressionHost(arena);
     const compiled = compileExpr(expr, { arena, params: EMPTY_PARAMS, input: [] });
     const vec = compiled.evaluate(ONE_ROW_BATCH, null);
     if (isNullAt0(vec)) {
       return storeCache({ ok: true, isNull: true, key: `const:null:${typeKey(vec.type)}` });
     }
     const { flat, slot } = flatSlot(vec);
+    if (jsonb && flat.data.layout === "varlen")
+      return { ok: true, isNull: false, key: "", json: decodeUtf8(flat.data, slot) };
     const encoded = encodeValueKey(flat, slot);
     return storeCache({
       ok: true,
@@ -296,7 +317,12 @@ export function evalConstScalar(expr: ScalarExpr): ScalarConstResult {
     });
   } catch (error) {
     if (error instanceof ExpressionMemoryError) return { ok: false, mayError: false };
-    if (error instanceof ExecutionError) return storeCache({ ok: false, mayError: true });
+    if (error instanceof ExecutionError)
+      return storeCache({
+        ok: false,
+        mayError: true,
+        error: { message: error.message, sqlState: error.sqlState },
+      });
     return { ok: false, mayError: false };
   } finally {
     arena.close();

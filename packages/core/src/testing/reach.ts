@@ -528,6 +528,8 @@ export const REFERENTIAL_BATCH_REACH = [
   "refused: a key still referenced",
   "refused: a default without its parent",
   "refused by a RESTRICT or a NO ACTION key of two parent indexes",
+  "refused by NOT NULL before a key still referenced",
+  "refused by a key still referenced before NOT NULL",
   "refused by NOT NULL",
   "refused by a CHECK",
   "refused by a unique key",
@@ -545,6 +547,22 @@ export const REFERENTIAL_BATCH_REACH = [
   "transaction rolled back",
   "live query",
   "reopened",
+] as const;
+
+/** next/testing/referential-order-pglite.test.ts: how the actions of a DELETE ran and ended. */
+export const REFERENTIAL_ORDER_REACH = [
+  "deleted",
+  "refused by RESTRICT",
+  "refused by NO ACTION",
+  "refused by NOT NULL",
+  "refused by a CHECK",
+  "run together",
+  "run in PostgreSQL's order",
+  "refused, and asked again in order",
+  "the first rule was another one",
+  "a table of its own rows",
+  "triggers of the children",
+  "a shared column",
 ] as const;
 
 /** next/write/key-delta-batch.test.ts: what a batch of delta entries met. */
@@ -2963,7 +2981,6 @@ export const OPERATOR_SQLSTATE_REACH = [
   "untyped left",
   "untyped right",
   "executed",
-  "refused at execution",
   "untyped input refused",
   // #63 round 5: NOT around a predicate (the 0.x negation pass rewrites it; errors name the
   // operator as written).
@@ -4365,6 +4382,17 @@ export const EXCEPT_SQL_REACH = [
 ] as const;
 
 /** Grant-or-spill may change grouping layout, never SQL equality-class multiplicity. */
+export const FAST_SIM_DISK_REACH = [
+  "seeded file",
+  "append",
+  "overwrite",
+  "write past the end",
+  "cut",
+  "grown",
+  "flush",
+  "power loss",
+] as const;
+
 export const EXCEPT_SPILL_REACH = [
   "oversized page",
   "scratch backend",
@@ -6830,6 +6858,9 @@ export const JOINED_TEXT_REACH = [
 export const TO_CHAR_REACH = [
   "field without padding",
   "ordinal suffix",
+  "suffix after a prefix",
+  "SP",
+  "quote after a backslash",
   "quoted text",
   "week or day of the year",
   "number",
@@ -8190,6 +8221,8 @@ export const ORDERED_WIDE_REACH = [
 ] as const;
 
 export const SEQUENCE_SQL_REACH = [
+  "array in any order",
+  "string in any order",
   "element modifiers",
   "string",
   "typed array",
@@ -8411,6 +8444,7 @@ export const SINGLE_ROW_REACH = [
 export const CONCAT_SLICE_REACH = ["complete", "cancel", "bitmap yield", "zero"] as const;
 
 export const TEXT_OUTPUT_REACH = [
+  "numeric past the stored limit",
   "int2",
   "int4",
   "int8",
@@ -17327,6 +17361,7 @@ export const PAGE_JOINS_REACH = [
   "a lateral limit that drops",
   "an inner join",
   "two inner joins",
+  "a filter between two joins",
   "a filter over both sides",
   "a joined table's filter",
   "a residual condition",
@@ -17622,6 +17657,7 @@ export const WINDOW_INTERVAL_REACH = [
 /** next/testing/collation-pglite.test.ts: where a derived collation is used, and its refusals. */
 export const COLLATION_REACH = [
   ...["value", "filter", "group", "aggregate", "mode", "string", "window", "order", "union"],
+  ...["key", "distinct"],
   ...["upper", "lower", "initcap", "stored", "inlined"],
   ...["42P21", "42P22"],
 ] as const;
@@ -17662,7 +17698,7 @@ export const ORDERED_SET_FILTER_REACH = [
   ...["percentile_cont", "percentile_disc", "mode", "grouped"],
   ...["id % 2 = 0", "i > 0", "i <> 0", "n IS NOT NULL", "f = 1", "id < 0", "true", "NULL"],
   "EXISTS (SELECT 1)",
-  ...["22012", "42883", "42804", "42803", "42P20", "0A000"],
+  ...["22012", "42883", "42804", "42803", "42P20", "0A000", "42804 before OVER"],
 ] as const;
 
 /** next/testing/interval-arithmetic-pglite.test.ts: each operator, its refusals and its operands. */
@@ -17809,6 +17845,7 @@ export const SUBQUERY_FORMS_REACH = [
   ...[
     ...["where", "select list", "case", "having", "order by", "join on", "lateral"],
     ...["left join lateral", "aggregate argument", "update", "delete", "insert", "view"],
+    "two levels",
   ].map((place) => `place: ${place}`),
   "two in one condition",
   "correlated",
@@ -17821,6 +17858,46 @@ export const SUBQUERY_FORMS_REACH = [
 
 /** next/testing/subquery-forms-pglite.test.ts: live queries whose rows a write to a table changed. */
 export const SUBQUERY_FORMS_LIVE_REACH = [
+  "changed by INSERT",
+  "changed by UPDATE",
+  "changed by DELETE",
+] as const;
+
+/** next/testing/plain-input.test.ts: constants accepted by their text, and others. */
+export const PLAIN_INPUT_REACH = [
+  ...["date", "time", "timestamp", "timestamptz", "float8", "real", "varchar"].map(
+    (name) => `${name}: accepted`,
+  ),
+  ...["malformed", "numeric: accepted", "numeric: too large"],
+] as const;
+
+/** next/testing/name-scopes-pglite.test.ts: the names of statements that gave rows. */
+export const NAME_SCOPES_REACH = [
+  ...["query", "view", "create table as", "insert", "update", "delete"].map(
+    (place) => `place: ${place}`,
+  ),
+  ...["exists", "in", "scalar subquery", "lateral", "join", "with", "read a CTE"],
+  ...["set operation", "window", "aggregate", "group by", "group by an output name"],
+  ...["distinct", "distinct on", "limited", "order by an output name", "parameters"],
+  ...["an alias in upper case", "an alias with a dot", "an alias list"],
+  ...["outputs that differ by case", "an outer column", "an outer column without its source"],
+] as const;
+
+/** next/testing/name-scopes-pglite.test.ts: longer FROM lists, and writes with other sources. */
+export const NAME_SCOPES_WIDE_REACH = [
+  ...["query", "update", "delete", "update from", "delete using", "merge"].map(
+    (place) => `place: ${place}`,
+  ),
+  "an alias that an earlier ON reads of an outer query",
+  "full join",
+  "a series named like an outer column",
+  "a column list beside the target",
+  "RETURNING * with sources",
+  "RETURNING a column of a source",
+] as const;
+
+/** next/testing/name-scopes-pglite.test.ts: live queries whose rows a write to a table changed. */
+export const NAME_SCOPES_LIVE_REACH = [
   "changed by INSERT",
   "changed by UPDATE",
   "changed by DELETE",

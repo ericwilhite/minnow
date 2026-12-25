@@ -180,9 +180,14 @@ it.each(seedsFor("next-subquery-forms", [0x5b01, 0x5b02, 0x5b03, 0x5b04]))(
     const both = bothOf((sql) => core.execute(sql));
     try {
       const statements = new SubqueryStatements(seed);
+      // Their own stream, so that the statements of the committed seeds stay what they were.
+      const levels = new SubqueryStatements(seed);
       const restore = await load(statements, both);
-      for (let at = 0; at < 260; at += 1) {
-        const statement = statements.next(SUBQUERY_PLACES[at % SUBQUERY_PLACES.length] ?? "where");
+      for (let at = 0; at < 320; at += 1) {
+        const statement =
+          at < 260
+            ? statements.next(SUBQUERY_PLACES[at % SUBQUERY_PLACES.length] ?? "where")
+            : levels.next("two levels");
         reach.beginHistory();
         const { rows, state } = await check(statement, core, both);
         if (statement.writes !== null) for (const sql of restore[statement.writes]) await both(sql);

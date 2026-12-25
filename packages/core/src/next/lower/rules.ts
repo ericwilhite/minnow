@@ -4,7 +4,7 @@
  * expressions inlined into insert and update plans.
  */
 import type { CatalogView, ColumnDef, TableDef } from "../access/catalog.js";
-import { identifierSource } from "../../engine/identifier-sources.js";
+import { entryName, identifierSource } from "../../engine/identifier-sources.js";
 import { expressionObjects } from "./expression-objects.js";
 import type { ScalarExpr } from "../ir/ir.js";
 import type { TableRuleExpressions } from "../ir/rules.js";
@@ -15,7 +15,8 @@ import {
   compileWithDeclaredTypes,
 } from "../../engine/query.js";
 import type { Expression } from "../../plan/model.js";
-import { coerce, ParameterTypes, type Typed } from "./coerce.js";
+import { withScalarConstEvaluator } from "./active-const-eval.js";
+import { coerce, ParameterTypes, withoutModifier, type Typed } from "./coerce.js";
 import { PlanningError } from "./errors.js";
 import { asBool, lowerExpression, type ExpressionState, type Scope } from "./expressions.js";
 import { integerLiteral, nullLiteral } from "./literals.js";
@@ -23,9 +24,10 @@ import { integerLiteral, nullLiteral } from "./literals.js";
 /** A scope over one row of `table` whose column `i` (catalog order) is `values(i)`. */
 export function rowScope(
   table: TableDef,
-  qualifiers: readonly string[],
+  names: readonly string[],
   values: (position: number, def: ColumnDef) => Typed,
 ): Scope {
+  const qualifiers = names.map(entryName);
   return {
     columnParts: (parts) => {
       if (parts.length > 1 && !qualifiers.includes(parts[0] ?? "")) return undefined;
@@ -100,10 +102,16 @@ export function ruleReferences(
   return childExpressions(expression).flatMap(ruleReferences);
 }
 
-/** The default of `def` (assignment-cast to its type), or NULL. Reads no column. */
+/**
+ * The default of `def` (assignment-cast to its type), or NULL. Reads no column. A `stored` default
+ * is a definition no statement uses yet: PostgreSQL reads its constants then (`date DEFAULT 'bad'`
+ * is 22007), and applies the column's length and range when a row takes it (`varchar(3) DEFAULT
+ * 'abcdef'` is accepted, its use 22001).
+ */
 export function defaultValue(
   def: Pick<ColumnDef, "type" | "defaultSql" | "identitySequence">,
   state: ExpressionState,
+  stored = false,
 ): Typed {
   if (def.identitySequence !== null) {
     const id = integerLiteral(BigInt(def.identitySequence), { kind: "int64" });
@@ -124,7 +132,14 @@ export function defaultValue(
     },
   };
   const typed = lowerExpression(parseRule(def.defaultSql, null), noColumns, state);
-  return coerce(typed, def.type, "assignment", state.parameters);
+  if (!stored) return coerce(typed, def.type, "assignment", state.parameters);
+  const read =
+    typed.pending?.kind === "text"
+      ? coerce(typed, withoutModifier(def.type), "assignment", state.parameters)
+      : typed;
+  return withScalarConstEvaluator(undefined, () =>
+    coerce(read, def.type, "assignment", state.parameters),
+  );
 }
 
 /** A stored generated column's value over `scope` (the row it belongs to), cast to its type. */
@@ -176,7 +191,7 @@ export function lowerTableRules(table: TableDef, catalog: CatalogView): TableRul
     if (def.generatedSql !== null)
       generated.push({ columnId: def.id, expr: generatedValue(def, scope, state).expr });
     else if (def.defaultSql !== null || def.identitySequence !== null)
-      defaults.push({ columnId: def.id, expr: defaultValue(def, state).expr });
+      defaults.push({ columnId: def.id, expr: defaultValue(def, state, true).expr });
   }
   return { checks, generated, defaults };
 }

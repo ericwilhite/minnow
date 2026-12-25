@@ -3,22 +3,13 @@
  * (EXISTS, NOT EXISTS, IN, NOT IN, correlated scalar subqueries, UPDATE ... FROM, DELETE ... USING,
  * RETURNING, NULL join keys, empty inner tables, and multiple matching inner rows).
  */
-import { PGlite } from "@electric-sql/pglite";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { describe, expect } from "vitest";
 import { MinnowDatabase } from "../owner/entries/index.js";
 import { MemoryBackend } from "../owner/entries/storage/memory.js";
 import { resultCell } from "../owner/result.js";
+import { ownPglite } from "./own-pglite.test-support.js";
 
-let pg: PGlite;
-
-beforeAll(async () => {
-  pg = new PGlite();
-  await pg.waitReady;
-}, 60_000);
-
-afterAll(async () => {
-  await pg.close();
-});
+const { pg, it } = ownPglite();
 
 async function executeObjects(
   db: MinnowDatabase,

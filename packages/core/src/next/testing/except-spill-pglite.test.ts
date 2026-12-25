@@ -8,7 +8,8 @@ import { Governor } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import { ScratchSpillService } from "../spill/scratch-spill.js";
 import { SCRATCH_CONTROL_BYTES } from "../spill/scratch-ranges.js";
-import { SimBackend, SimDisk } from "../storage/sim-disk.js";
+import { FastSimDisk } from "../storage/fast-sim-disk.test-support.js";
+import { SimBackend } from "../storage/sim-disk.js";
 import { ExceptOperator, exceptMinimumBytes } from "../exec/except.js";
 import { INT, TEXT, ArraySource, CollectSink, batchesOf, type Row } from "../exec/join-fixtures.js";
 import { drive } from "../exec/pipeline.js";
@@ -128,7 +129,7 @@ it.each(seedsFor("next-except-spill", [0xb62f, 0xb630]))(
                 spillable: false,
               })
             : null;
-          const backend = shape.scratch ? new SimBackend(new SimDisk()) : null;
+          const backend = shape.scratch ? new SimBackend(new FastSimDisk()) : null;
           const lease = await backend?.acquire();
           const scratch = lease === undefined ? null : backend?.scratch(lease);
           const spill =

@@ -1356,7 +1356,8 @@ function parseTemplateDatetime(
       if (cursor < input.length && !/\d/.test(input[cursor] ?? "")) cursor += item.literal.length;
       continue;
     }
-    switch (item.token) {
+    // An ordinal's ending is not read back yet.
+    switch (item.suffix === "TH" || item.suffix === "th" ? "TH" : item.token) {
       case "YYYY":
         year = digits(4, "year");
         break;
@@ -1424,7 +1425,7 @@ function parseTemplateDatetime(
       case "FF4":
       case "FF5":
       case "FF6": {
-        const width = Number(item.token[2]);
+        const width = Number(item.token?.[2]);
         const m = /^\d+/.exec(input.slice(cursor));
         if (m === null)
           throw new ExecutionError(
@@ -1553,7 +1554,7 @@ function parseTemplateDatetime(
       }
       default:
         throw new ExecutionError(
-          `${fn} does not support template field ${item.token ?? ""}`,
+          `${fn} does not support template field ${item.suffix ?? item.token ?? ""}`,
           "MINNOW_DATETIME_SYNTAX",
           "22007",
         );

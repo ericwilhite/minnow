@@ -70,6 +70,7 @@ import {
   collatingOf,
   collationFields,
   joinCollations,
+  keyCollation,
   NO_COLLATION,
   sortCollation,
   type Collated,
@@ -605,7 +606,7 @@ class Grouping {
       const identity = encodeQueryIdentity(expression);
       if (this.#keyIdentities.has(identity)) continue;
       const typed = settle(lowerExpression(expression, source, builder.state), builder.parameters);
-      if (!added.has(identity)) requireKeyType(typed.expr.type, "equality");
+      if (!added.has(identity)) keyCollation(typed.expr.type, collatingOf(typed), "equality");
       const existingPosition = this.keys.findIndex((prev) =>
         sameOrderExpression(prev.expr, typed.expr),
       );
@@ -651,6 +652,8 @@ class Grouping {
   #add(identity: string, draft: AggregateDraft): void {
     rejectOuterOnlyAggregate(draft, this.builder);
     for (const { typed } of draft.orderBy) requireKeyType(typed.expr.type, "ordering");
+    if (draft.distinct)
+      for (const arg of draft.args) keyCollation(arg.expr.type, collatingOf(arg), "equality");
     this.#aggregateIdentities.set(identity, this.aggregates.length);
     this.aggregates.push(draft);
   }
@@ -1043,7 +1046,7 @@ export function installSubqueries(builder: PlanBuilder): void {
       throw unsupported("correlatedSubquery", "a row IN / ANY / ALL over a subquery here");
     const block = isPreparedQuery(request.block)
       ? request.block
-      : prepareNestedQuery(request.block, builder.catalog, builder.ctes);
+      : prepareNestedQuery(request.block, builder.catalog, builder.ctes, scope);
     const inner = lowerBlock(block, builder, uncorrelated);
     if (request.kind === "quantified") return arrayTest(request, inner, builder);
     const init =
@@ -1073,10 +1076,10 @@ function firstUnionSelect(block: CompiledQuery | undefined): CompiledQuery["sele
 }
 
 /** `*` and `alias.*` select items expanded over the FROM clause's columns. */
-function expandWildcards(
+export function expandWildcards(
   select: CompiledQuery["select"],
   from: FromClause,
-  block: CompiledQuery,
+  block: Pick<CompiledQuery, "base" | "joins">,
 ): CompiledQuery["select"] {
   if (!select.some((item) => item.expression.kind === "wildcard")) return select;
   const sources = [block.base, ...block.joins];

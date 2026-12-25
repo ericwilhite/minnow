@@ -17,7 +17,7 @@ import { isMinted } from "../../engine/minted-names.js";
 import type { PhysicalPlan, Rel } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
 import { unsupported } from "./errors.js";
-import type { BlockLowerer, OuterResolver } from "./from.js";
+import { outerNames, type BlockLowerer, type OuterResolver } from "./from.js";
 import { prepareNestedQuery, prepareQuery } from "./frontend.js";
 import { outputColumns, type LoweredRel, type PlanBuilder } from "./plan.js";
 import { mapInputs } from "./tree.js";
@@ -147,7 +147,7 @@ export class SharedCtes {
     );
     this.#apart(() =>
       this.lowerBlock(
-        prepareNestedQuery(copyOf(cte), this.builder.catalog, this),
+        prepareNestedQuery(copyOf(cte), this.builder.catalog, this, outerNames(outer)),
         this.builder,
         resolver,
       ),

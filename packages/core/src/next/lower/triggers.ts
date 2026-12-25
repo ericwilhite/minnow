@@ -8,6 +8,7 @@ import {
   type TriggerBody,
   type TriggerColumn,
 } from "../access/trigger-def.js";
+import { entryName } from "../../engine/identifier-sources.js";
 import type { CompiledStatement } from "../../engine/query.js";
 import { isDefaultInsertValue, isDeferredInsertExpression } from "../../engine/query.js";
 import type { PhysicalType } from "../types.js";
@@ -126,7 +127,7 @@ export function createTriggerChange(
               "428C9",
             );
           for (const r of ruleReferences(a.expression)) {
-            if (r.qualifier !== undefined && r.qualifier !== target.name)
+            if (r.qualifier !== undefined && r.qualifier !== entryName(target.name))
               throw new PlanningError(`column "${r.qualifier}.${r.name}" does not exist`, "42703");
             use(r.name);
           }
@@ -134,7 +135,7 @@ export function createTriggerChange(
       for (const p of parsed.predicates)
         for (const e of [p.left, p.right])
           for (const r of ruleReferences(e)) {
-            if (r.qualifier !== undefined && r.qualifier !== target.name)
+            if (r.qualifier !== undefined && r.qualifier !== entryName(target.name))
               throw new PlanningError(`column "${r.qualifier}.${r.name}" does not exist`, "42703");
             use(r.name);
           }

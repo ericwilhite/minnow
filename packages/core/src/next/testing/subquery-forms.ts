@@ -55,7 +55,7 @@ export const SUBQUERY_PLACES = [
   "insert",
   "view",
 ] as const;
-type Place = (typeof SUBQUERY_PLACES)[number];
+type Place = (typeof SUBQUERY_PLACES)[number] | "two levels";
 
 export class SubqueryStatements {
   readonly #random: () => number;
@@ -151,7 +151,22 @@ export class SubqueryStatements {
       }
       case "view":
         return `SELECT o.id, ${this.#test(row)} AS v FROM t o WHERE ${this.#test(row)}`;
+      case "two levels":
+        return `SELECT o.id FROM t o WHERE ${this.#pick(["", "NOT "])}EXISTS (SELECT 1 FROM u m WHERE ${this.#chance(0.6) ? `m.id = ${this.#number()} AND ` : ""}${this.#levels()})`;
     }
+  }
+
+  /** A test on `m` whose subquery reads the rows of both levels around it, in a join's ON too. */
+  #levels(): string {
+    const names = ["o", "m", "x", "y"];
+    const value = (from: readonly string[]) =>
+      `${this.#pick(from)}.${this.#pick(["id", "a", "k"])}`;
+    const condition = () =>
+      `${value(names)} ${this.#pick(["=", "=", "<=", "<>"])} ${this.#chance(0.3) ? this.#number() : value(names)}`;
+    const on = this.#chance(0.4) ? `${condition()} AND ${condition()}` : condition();
+    const where = this.#chance(0.4) ? ` WHERE ${condition()}` : "";
+    const test = `${value(["m", "m", "o"])} ${this.#pick(["IN", "NOT IN"])}`;
+    return `${test} (SELECT ${value(["o", "x", "y"])} FROM w x ${this.#pick(["JOIN", "JOIN", "LEFT JOIN"])} t y ON ${on}${where})`;
   }
 
   #condition(outer: Outer): string {

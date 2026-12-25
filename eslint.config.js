@@ -148,6 +148,9 @@ export default tseslint.config(
       // Attributes governor waits to the step that made them through node:async_hooks
       // (STEP_HOLD_REACH_TIMING). Node-only; no production module imports it.
       "packages/core/src/next/write/step-hold.test.ts",
+      // Ties a PGlite handle to the test body that uses it through node:async_hooks, so a body
+      // left running after its time limit cannot use the next test's. Test support only.
+      "packages/core/src/next/testing/own-pglite.test-support.ts",
       // Node-only generated-test watchdog; owns/reaps its child and temporary config.
       // No browser entry point imports this fixture.
       "packages/core/src/next/testing/inactive-envelope-deadline.test.fixture.ts",

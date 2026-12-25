@@ -346,14 +346,16 @@ describe("1.0 temporal & calendar kernels vs PGlite", () => {
       "SELECT TO_TIMESTAMP('2024-03-05 14:07:09.1234567', 'YYYY-MM-DD HH24:MI:SS.FF1')",
       "22008",
     );
-    // Unsupported PG datetime template tokens refuse cleanly with 0A000 instead of echoing
-    let tzdState: string | null = null;
-    try {
-      await db.query("SELECT TO_CHAR(TIMESTAMP '2024-03-05 00:00:00', 'TZD')");
-    } catch (e) {
-      tzdState = sqlStateOf(e);
-    }
-    expect(tzdState).toBe("0A000");
+    // Of a timestamp without time zone there is no zone to name: PostgreSQL gives an empty text.
+    await expectSameText("SELECT TO_CHAR(TIMESTAMP '2024-03-05 00:00:00', 'TZD')");
+    // A template that Minnow does not support is refused, not echoed.
+    await expect(
+      db
+        .query("SELECT TO_CHAR(TIMESTAMP '2024-03-05 00:00:00', 'TMMonth')")
+        .catch((error: unknown) => {
+          throw new Error(sqlStateOf(error) ?? "none");
+        }),
+    ).rejects.toThrow("0A000");
   });
 
   it.each(seedsFor("temporal-functions-pglite", [74129]))(

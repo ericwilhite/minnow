@@ -28,6 +28,51 @@ interface Suite {
 /** Every suite whose corpus is generated from a seed. A suite with a fixed corpus gains nothing here. */
 const SUITES: Suite[] = [
   {
+    name: "next-aggregate-order",
+    file: "packages/core/src/next/testing/aggregate-order-pglite.test.ts",
+  },
+  { name: "next-collation", file: "packages/core/src/next/testing/collation-pglite.test.ts" },
+  {
+    name: "next-escape-strings",
+    file: "packages/core/src/next/testing/escape-strings-pglite.test.ts",
+  },
+  { name: "next-except-spill", file: "packages/core/src/next/testing/except-spill-pglite.test.ts" },
+  { name: "next-index-build", file: "packages/core/src/next/testing/index-build-pglite.test.ts" },
+  { name: "next-name-scopes", file: "packages/core/src/next/testing/name-scopes-pglite.test.ts" },
+  {
+    name: "next-name-scopes-wide",
+    file: "packages/core/src/next/testing/name-scopes-pglite.test.ts",
+  },
+  {
+    name: "next-operator-sqlstate",
+    file: "packages/core/src/next/testing/operator-sqlstate-pglite.test.ts",
+  },
+  { name: "next-plain-input", file: "packages/core/src/next/testing/plain-input.test.ts" },
+  {
+    name: "next-referential-batches",
+    file: "packages/core/src/next/testing/referential-batches-pglite.test.ts",
+  },
+  {
+    name: "next-referential-order",
+    file: "packages/core/src/next/testing/referential-order-pglite.test.ts",
+  },
+  { name: "next-shared-rows", file: "packages/core/src/next/testing/shared-rows-pglite.test.ts" },
+  { name: "next-to-char", file: "packages/core/src/next/testing/to-char-pglite.test.ts" },
+  { name: "next-volatile-cte", file: "packages/core/src/next/testing/volatile-cte-pglite.test.ts" },
+  {
+    name: "next-window-numeric",
+    file: "packages/core/src/next/testing/window-numeric-pglite.test.ts",
+  },
+  {
+    name: "next-write-differential",
+    file: "packages/core/src/next/testing/write-differential.test.ts",
+  },
+  {
+    name: "sequence-sql",
+    file: "packages/core/src/next/testing/sequence-aggregate-pglite.test.ts",
+  },
+  { name: "text-output", file: "packages/core/src/next/testing/text-output-pglite.test.ts" },
+  {
     name: "next-live-store-canonical",
     file: "packages/core/src/next/testing/live-store-canonical.test.ts",
   },

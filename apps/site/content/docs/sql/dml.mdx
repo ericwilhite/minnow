@@ -97,6 +97,22 @@ WHERE o.customer_id = c.customer_id
   AND c.active = FALSE
 ```
 
+### `RETURNING` with other tables
+
+After `UPDATE ... FROM` and `DELETE ... USING`, `RETURNING *` returns the columns of the target, then
+those of the other tables. Write `RETURNING o.*` for the target's columns only.
+
+A column of another table is returned by its name alone, without the table's name before it. If two
+tables have a column of that name, give it a new one:
+
+```sql
+DELETE FROM orders o
+USING (SELECT customer_id AS id, name AS customer_name FROM customers) c
+WHERE o.customer_id = c.id
+  AND o.status = 'cancelled'
+RETURNING o.order_id, customer_name
+```
+
 ## Merge & truncate
 
 Synchronize a target table from a source query in one statement with `MERGE INTO`, or clear a table with `TRUNCATE TABLE`:

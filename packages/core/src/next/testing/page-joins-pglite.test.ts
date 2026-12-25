@@ -185,17 +185,39 @@ const shapes = (table: string): readonly Shape[] => [
     columns: "c.title, u.name, m.body",
     outer: "m",
   },
+  {
+    // The filter keeps the page above the first join: a chat is several of the second's outer rows.
+    state: "a filter between two joins",
+    from: `(SELECT c.*, l.id AS mid FROM c LEFT JOIN ${table} AS l ON l.chat = c.id WHERE coalesce(l.n, 1) > 0) AS c LEFT JOIN ${table} AS m ON m.id = c.mid`,
+    ids: "c.id, m.id",
+    columns: "c.title, m.body",
+    outer: "c",
+  },
 ];
 
 const ORDERS = {
-  c: ["c.id", "c.id DESC", "c.updated DESC", "c.updated DESC, m.at DESC", "c.grp, c.title"],
-  m: ["m.id", "m.id DESC", "m.at DESC", "m.at, c.title DESC", "m.n DESC NULLS LAST, m.id"],
+  c: [
+    "c.id",
+    "c.id DESC",
+    "c.updated DESC",
+    "c.updated DESC, m.at DESC",
+    "c.grp, c.title",
+    "c.id, m.at DESC",
+  ],
+  m: [
+    "m.id",
+    "m.id DESC",
+    "m.at DESC",
+    "m.at, c.title DESC",
+    "m.n DESC NULLS LAST, m.id",
+    "m.id, c.title",
+  ],
 } as const;
 
 const drawn = fc.record({
   shape: fc.nat({ max: shapes("m").length - 1 }),
   indexed: fc.boolean(),
-  order: fc.nat({ max: 4 }),
+  order: fc.nat({ max: ORDERS.c.length - 1 }),
   /** Sort by the table that is not the outer one. */
   other: fc.constantFrom(false, false, false, false, true),
   ordered: fc.constantFrom(true, true, true, true, true, false),
@@ -331,6 +353,16 @@ describe("pages over joins", () => {
       text(await postgres("SELECT c.id, m.id AS mid FROM c LEFT JOIN m ON m.chat = c.id")),
     );
     expect(seen.filter((row) => !all.has(row))).toEqual([]);
+  });
+
+  // The sort key is a computed column of the first join's joined side: no column of a table.
+  it("sort by a joined side below a filter", async () => {
+    const sql = `SELECT i.k, (SELECT max(u.id) FROM u WHERE i.k = 21 AND u.kind = o.g) AS most
+      FROM (SELECT grp % 4 AS g FROM c) AS o LEFT JOIN (SELECT id AS n, id + 1 AS k FROM u) AS i ON true
+      WHERE i.n = 20 ORDER BY 1, 2 LIMIT 200`;
+    const result = await stored.execute(sql);
+    if (!("batches" in result)) throw new Error("no rows");
+    expect(text(oracleRows(result))).toEqual(text(await postgres(sql)));
   });
 
   it("are tried one by one in a statement of several", async () => {

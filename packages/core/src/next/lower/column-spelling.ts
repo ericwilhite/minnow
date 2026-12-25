@@ -15,7 +15,7 @@ import {
 import { identifierSource } from "../../engine/identifier-sources.js";
 import { rowFieldSource } from "../../engine/json-call-sources.js";
 import { NUL } from "../../engine/minted-names.js";
-import type { CompiledQuery, Expression } from "../../plan/model.js";
+import type { CompiledQuery, Expression, WindowSpec } from "../../plan/model.js";
 import type { PhysicalType } from "../types.js";
 
 /** Column types by table or view name, then by column. */
@@ -34,6 +34,15 @@ const FLOAT4 = float("real");
 const FLOAT8 = float("double precision");
 
 const INTEGER_WINDOWS = new Set(["ROW_NUMBER", "RANK", "DENSE_RANK", "NTILE", "COUNT"]);
+const VALUE_WINDOWS = new Set([
+  "LAG",
+  "LEAD",
+  "FIRST_VALUE",
+  "LAST_VALUE",
+  "NTH_VALUE",
+  "MIN",
+  "MAX",
+]);
 
 function ofType(type: PhysicalType): Spelling | undefined {
   switch (type.kind) {
@@ -83,11 +92,48 @@ function common(members: ReadonlyArray<Spelling | undefined>): Spelling | undefi
   return found;
 }
 
+/**
+ * Whether `expression` is made of constants without a number in them: TRUE and FALSE are boolean,
+ * and an untyped string or NULL is text or takes the type of the members beside it (`common`).
+ */
+function untyped(expression: Expression): boolean {
+  switch (expression.kind) {
+    case "literal":
+      return (
+        expression.sqlDomain === undefined &&
+        expression.internalSqlValue !== true &&
+        expression.timestamp !== true &&
+        expression.declaredTypeName === undefined &&
+        (expression.value === null ||
+          typeof expression.value === "boolean" ||
+          typeof expression.value === "string")
+      );
+    case "case":
+      return (
+        expression.branches.every(({ then }) => untyped(then)) &&
+        (expression.otherwise === undefined || untyped(expression.otherwise))
+      );
+    case "binary":
+      return expression.operator === "||" && untyped(expression.left) && untyped(expression.right);
+    case "call":
+      return (
+        (expression.name === "COALESCE" || expression.name === "NULLIF") &&
+        expression.arguments.every(untyped)
+      );
+    default:
+      return false;
+  }
+}
+
 /** `OptimizeOptions.spelling` over the tables and views of `types`. */
 export function columnSpellings(
   types: ColumnTypes,
   mergedTypeOf: MergedJoinColumnTypeLookup,
 ): (block: CompiledQuery, column: Expression) => Spelling | undefined {
+  const columnsOf = (table: string): string[] | undefined => {
+    const columns = types.get(table);
+    return columns === undefined ? undefined : [...columns.keys()];
+  };
   const ofExpression = (block: CompiledQuery, expression: Expression): Spelling | undefined => {
     switch (expression.kind) {
       case "column": {
@@ -104,6 +150,7 @@ export function columnSpellings(
       }
       case "condition":
       case "logical":
+      case "not":
       case "exists":
         return "one";
       case "call":
@@ -120,16 +167,28 @@ export function columnSpellings(
               return "one";
           }
     }
-    return ofTag(inferMergedExpressionType(expression, block, () => undefined, mergedTypeOf));
+    if (untyped(expression)) return "one";
+    return ofTag(inferMergedExpressionType(expression, block, columnsOf, mergedTypeOf));
   };
   const ofOutput = (block: CompiledQuery, name: string): Spelling | "missing" | undefined => {
     const item = block.select.find(({ alias }) => alias === name);
     if (item !== undefined) return ofExpression(block, item.expression);
     if (!block.select.some(({ expression }) => expression.kind === "wildcard")) return "missing";
-    // `SELECT *` over a single set operation or subquery.
-    return block.select[0]?.expression.kind === "wildcard" && block.joins.length === 0
-      ? ofSourceColumn(block, `${block.base.alias}.${name}`)
+    // `SELECT *` over one source, or `SELECT p.*`.
+    const wildcard = block.select[0]?.expression;
+    if (wildcard?.kind !== "wildcard") return undefined;
+    if (block.joins.length === 0) return ofSourceColumn(block, `${block.base.alias}.${name}`);
+    return block.select.length === 1 && wildcard.table !== undefined
+      ? ofSourceColumn(block, `${wildcard.table}.${name}`)
       : undefined;
+  };
+  const ofWindow = (block: CompiledQuery, window: WindowSpec): Spelling | undefined => {
+    if (INTEGER_WINDOWS.has(window.name)) return "one";
+    // These show a value of their argument.
+    if (!VALUE_WINDOWS.has(window.name) || window.fallback !== undefined) return undefined;
+    if (window.argumentAlias === undefined) return undefined;
+    const spelling = ofOutput(block, window.argumentAlias);
+    return spelling === "missing" ? undefined : spelling;
   };
   const ofColumn = (
     block: CompiledQuery,
@@ -190,7 +249,7 @@ export function columnSpellings(
           : ofExpression(source.windowed.block, item.expression);
       }
       const win = source.windowed.windows[ordinal - baseLen];
-      if (win !== undefined) return INTEGER_WINDOWS.has(win.name) ? "one" : undefined;
+      if (win !== undefined) return ofWindow(source.windowed.block, win);
       return "missing";
     }
     if (source.recursive !== undefined) return ofBlockField(source.recursive.base, ordinal);
@@ -206,12 +265,15 @@ export function columnSpellings(
     const dot = reference.indexOf(".");
     const name = reference.slice(dot + 1);
     const sources = [block.base, ...block.joins];
+    if (dot < 0 && sources.length > 1) {
+      // Only one source can have an unqualified column. A source whose columns are not known may.
+      const found = sources
+        .map(({ alias }) => ofSourceColumn(block, `${alias}.${name}`))
+        .filter((spelling) => spelling !== "missing");
+      return found.length === 1 ? found[0] : undefined;
+    }
     const source =
-      dot < 0
-        ? sources.length === 1
-          ? block.base
-          : undefined
-        : sources.find(({ alias }) => alias === reference.slice(0, dot));
+      dot < 0 ? block.base : sources.find(({ alias }) => alias === reference.slice(0, dot));
     if (source === undefined || source.columnAliases !== undefined) return undefined;
     if (source.derived !== undefined) return ofOutput(source.derived, name);
     if (source.cte !== undefined) return ofOutput(source.cte.body, name);
@@ -231,7 +293,7 @@ export function columnSpellings(
     }
     if (source.windowed !== undefined) {
       const window = source.windowed.windows.find(({ alias }) => alias === name);
-      if (window !== undefined) return INTEGER_WINDOWS.has(window.name) ? "one" : undefined;
+      if (window !== undefined) return ofWindow(source.windowed.block, window);
       return ofOutput(source.windowed.block, name);
     }
     if (source.recursive !== undefined) return ofOutput(source.recursive.base, name);

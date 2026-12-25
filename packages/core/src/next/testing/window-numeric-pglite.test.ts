@@ -10,7 +10,7 @@ import { Slice } from "../exec/slices.js";
 import { DecimalFrame } from "../exec/window-decimal.js";
 import { createReach, WINDOW_NUMERIC_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
-import { ExpressionOracle, pick, run } from "./expression-oracle.test.fixture.js";
+import { ExpressionOracle, PLAIN, pick, run, type Run } from "./expression-oracle.test.fixture.js";
 import { StorageCore } from "./storage-core.js";
 
 const oracle = new ExpressionOracle();
@@ -58,6 +58,21 @@ const KINDS = [
   "FOLLOWING",
   "UNBOUNDED FOLLOWING",
 ];
+type Bound = readonly [distance: number, kind: string];
+const frameOf = (unit: string, from: Bound, to: Bound, exclude: string) => {
+  const words = ([n, kind]: Bound): string =>
+    kind === "PRECEDING" || kind === "FOLLOWING" ? `${String(n)} ${kind}` : kind;
+  const place = ([n, kind]: Bound): number =>
+    kind === "PRECEDING" ? -n : kind === "FOLLOWING" ? n : 0;
+  return {
+    unit,
+    exclude,
+    sql: ` ${unit} BETWEEN ${words(from)} AND ${words(to)}${exclude}`,
+    long: Math.abs(place(from)) >= 300 || Math.abs(place(to)) >= 300,
+    empty:
+      !to[1].startsWith("UNBOUNDED") && !from[1].startsWith("UNBOUNDED") && place(to) < place(from),
+  };
+};
 const frame = fc
   .tuple(
     fc.constantFrom("ROWS", "ROWS", "ROWS", "GROUPS", "RANGE"),
@@ -67,22 +82,18 @@ const frame = fc
   )
   // PostgreSQL refuses a frame whose bounds are in the wrong order by their kinds alone.
   .filter(([, from, to]) => KINDS.indexOf(from[1]) <= KINDS.indexOf(to[1]))
-  .map(([unit, from, to, exclude]) => {
-    const words = ([n, kind]: readonly [number, string]): string =>
-      kind === "PRECEDING" || kind === "FOLLOWING" ? `${String(n)} ${kind}` : kind;
-    const place = ([n, kind]: readonly [number, string]): number =>
-      kind === "PRECEDING" ? -n : kind === "FOLLOWING" ? n : 0;
-    return {
-      unit,
-      exclude,
-      sql: ` ${unit} BETWEEN ${words(from)} AND ${words(to)}${exclude}`,
-      long: Math.abs(place(from)) >= 300 || Math.abs(place(to)) >= 300,
-      empty:
-        !to[1].startsWith("UNBOUNDED") &&
-        !from[1].startsWith("UNBOUNDED") &&
-        place(to) < place(from),
-    };
-  });
+  .map(([unit, from, to, exclude]) => frameOf(unit, from, to, exclude));
+
+/** Frames that hold no row, which 150 random statements may not meet. */
+const EMPTY = [
+  frameOf("ROWS", [1, "PRECEDING"], [5, "PRECEDING"], ""),
+  frameOf("ROWS", [17, "FOLLOWING"], [2, "FOLLOWING"], " EXCLUDE CURRENT ROW"),
+  frameOf("GROUPS", [2, "FOLLOWING"], [1, "FOLLOWING"], ""),
+  frameOf("RANGE", [0, "PRECEDING"], [5, "PRECEDING"], ""),
+];
+type Call = [fn: (typeof FUNCTIONS)[number], column: (typeof NUMERIC | typeof OTHER)[number]];
+/** One statement of the property. */
+type Case = [Call[], ReturnType<typeof frameOf>, "PARTITION BY k ", "", Run];
 
 it.each(seedsFor("next-window-numeric", [0x71f1, 0x71f2]))(
   "computes sliding frames as PostgreSQL does (seed %i)",
@@ -118,9 +129,13 @@ it.each(seedsFor("next-window-numeric", [0x71f1, 0x71f2]))(
           // GROUPS and RANGE need the peers of one key, ROWS a total order.
           const order = slide === null || slide.unit === "ROWS" ? "o,id" : "o";
           const over = `OVER (${partition}ORDER BY ${order}${slide?.sql ?? ""})`;
+          // Of a 0 and a -0 that `o` alone does not order, either is the extreme (PostgreSQL
+          // documentation, 4.2.8: peers come in no particular order). Adding 0 makes them one.
+          const zero = (fn: string, x: string): string =>
+            order === "o" && x === "f" && (fn === "min" || fn === "max") ? "+0" : "";
           const result = await oracle.compare(
             `SELECT id,${calls
-              .map(([fn, x], k) => `(${fn}(${x}) ${over})::text a${String(k)}`)
+              .map(([fn, x], k) => `(${fn}(${x}) ${over}${zero(fn, x)})::text a${String(k)}`)
               .join(",")} FROM ${name}${where} ORDER BY id`,
             how,
           );
@@ -133,7 +148,8 @@ it.each(seedsFor("next-window-numeric", [0x71f1, 0x71f2]))(
             if (x === "w" && fn === "sum") reach.reach("sum past a safe integer");
           }
           if (calls.some(([fn, x]) => x === "f" && (fn === "min" || fn === "max")))
-            reach.reach(slide === null ? "zeros as extremes, running" : "zeros as extremes");
+            if (order !== "o")
+              reach.reach(slide === null ? "zeros as extremes, running" : "zeros as extremes");
           if (slide === null) reach.reach("running frame");
           else {
             reach.reach(slide.unit);
@@ -145,7 +161,19 @@ it.each(seedsFor("next-window-numeric", [0x71f1, 0x71f2]))(
           if (how.hurried) reach.reach("stops and resumes");
         },
       ),
-      { seed, numRuns: 150 },
+      {
+        seed,
+        // (They come first, and leave what the seed makes as it is.)
+        numRuns: 150 + EMPTY.length,
+        examples: EMPTY.map((slide): Case => {
+          const calls: Call[] = [
+            ["sum", "m"],
+            ["max", "x"],
+            ["count", "i"],
+          ];
+          return [calls, slide, "PARTITION BY k ", "", PLAIN];
+        }),
+      },
     );
     reach.assertReached();
   },

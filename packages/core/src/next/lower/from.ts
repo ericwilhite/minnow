@@ -1,6 +1,6 @@
 import { rememberRowOutputName } from "../../engine/json-call-sources.js";
 import { hasExplicitSourceAlias, syntheticProbeBlockKind } from "../../engine/query.js";
-import { isPreparedQuery, prepareNestedQuery } from "./frontend.js";
+import { isPreparedQuery, prepareNestedQuery, type OuterNames } from "./frontend.js";
 import { rememberIdentifierSource } from "../../engine/identifier-sources.js";
 import { isMinted, mint, NUL } from "../../engine/minted-names.js";
 import { chargeExactBytes } from "../../engine/copy-meter.js";
@@ -66,7 +66,7 @@ import {
   unfoldedScalarExpr,
   type Typed,
 } from "./coerce.js";
-import { evalActiveScalarConst } from "./const-eval.js";
+import { evalActiveScalarConst } from "./active-const-eval.js";
 import { PlanningError, unsupported } from "./errors.js";
 import { outerRowsRefusal } from "./shared-ctes.js";
 import {
@@ -128,6 +128,15 @@ export type OuterResolver = ((reference: string) => Typed | undefined) & {
   /** Read-only structured identifier resolution without mutating `apply` bindings. */
   peekParts?: (parts: readonly string[]) => Typed | undefined;
 };
+
+/** The names `outer` resolves, for a block that is prepared inside its query. */
+export const outerNames = (outer: OuterResolver | undefined): OuterNames | undefined =>
+  outer === undefined
+    ? undefined
+    : {
+        column: outer.peek ?? outer,
+        ...(outer.knowsQualifier === undefined ? {} : { knowsQualifier: outer.knowsQualifier }),
+      };
 
 /** Lowers a whole block (query.ts), passed in so this module needs no import of it. */
 export type BlockLowerer = (
@@ -192,6 +201,7 @@ interface Conjunct {
   readonly typed: Typed;
   readonly sources: ReadonlySet<number>;
   readonly order: number;
+  /** From the ON of an inner join, so it is no condition on the rows a later FULL JOIN adds. */
   readonly fromJoinOn: boolean;
   used: boolean;
 }
@@ -405,6 +415,11 @@ export interface FromClause {
   columnsOf(
     position: number,
   ): Array<{ readonly index: number; readonly name: string; readonly typed: Typed }>;
+  /**
+   * Takes the ON conditions of inner joins that read a source outside this clause: they are
+   * conditions on its rows, as in WHERE. Null when one is under an outer join, and so is not.
+   */
+  takeOuterConditions(): Typed[] | null;
   /** Builds the tree under the WHERE conjuncts (typed in `scope`). */
   build(where: readonly Typed[]): Unit;
 }
@@ -477,7 +492,9 @@ export function lowerFrom(
       const width = jsonRowsColumns(rows, false).length;
       const block = { ...rows.base, select: rows.base.select.slice(width) };
       const input = lowerInner(
-        isPreparedQuery(block) ? block : prepareNestedQuery(block, builder.catalog),
+        isPreparedQuery(block)
+          ? block
+          : prepareNestedQuery(block, builder.catalog, undefined, outerNames(options.outer)),
         builder,
         options.outer,
       );
@@ -768,7 +785,7 @@ export function lowerFrom(
     state.volatile = false;
     const block = isPreparedQuery(request.block)
       ? request.block
-      : prepareNestedQuery(request.block, builder.catalog, builder.ctes);
+      : prepareNestedQuery(request.block, builder.catalog, builder.ctes, activeScope);
     const inner = lowerInner(block, builder, resolver);
     const innerVolatile = state.volatile;
     state.volatile ||= wasVolatile;
@@ -1150,7 +1167,7 @@ export function lowerFrom(
   function rowMark(request: Extract<SubqueryRequest, { kind: "rows" }>): Typed {
     const block = isPreparedQuery(request.block)
       ? request.block
-      : prepareNestedQuery(request.block, builder.catalog);
+      : prepareNestedQuery(request.block, builder.catalog, undefined, scope);
     const test = rowTest(request, lowerInner(block, builder), builder);
     const id = builder.source();
     const mark: RelColumn = {
@@ -1197,9 +1214,14 @@ export function lowerFrom(
       lowerBlock: lowerInner,
     });
     const state = builder.state;
-    const where = block.predicates.map((predicate) =>
-      asBool(lowerPredicate(predicate, inner.scope, state), state),
-    );
+    const conditions = inner.takeOuterConditions();
+    if (conditions === null) return null;
+    const where = [
+      ...conditions,
+      ...block.predicates.map((predicate) =>
+        asBool(lowerPredicate(predicate, inner.scope, state), state),
+      ),
+    ];
     const selected = block.select[0];
     if (selected === undefined) return null;
     const tested = settle(
@@ -1391,6 +1413,8 @@ export function lowerFrom(
 
   // Join conditions, typed once every entry exists.
   const joinConditions = new Map<number, Typed[]>();
+  /** For each FULL JOIN, how many attachments the conditions of the joins before it have made. */
+  const attachedBefore = new Map<number, number>();
   const documents = new Map<number, Typed>();
   for (const [position, given] of joins.entries()) {
     const entry = entries[position + 1];
@@ -1410,6 +1434,7 @@ export function lowerFrom(
         jsonRowsDocument(entry.rows, lowerExpression(taken.document, left, builder.state), builder),
       );
     }
+    if (entry.kind === "full") attachedBefore.set(entry.source, attachments.length);
     const conditions: Typed[] = [];
     if (!isCrossJoinPlan(join)) {
       const keyed = !(
@@ -1515,6 +1540,19 @@ export function lowerFrom(
             return expression;
           }),
         ),
+    takeOuterConditions: () => {
+      const own = new Set(sources);
+      const taken: Typed[] = [];
+      for (const [source, conditions] of joinConditions) {
+        const kept = conditions.filter(({ expr }) => subset(sourcesOf(expr), own));
+        if (kept.length === conditions.length) continue;
+        const entry = entries.find((candidate) => candidate.source === source);
+        if (entry?.kind !== "inner" || fullAt !== -1) return null;
+        for (const condition of conditions) if (!kept.includes(condition)) taken.push(condition);
+        joinConditions.set(source, kept);
+      }
+      return taken;
+    },
     build: (where) => {
       const fullTextWhere = fullText.used ? where : [];
       if (fullText.used) where = [];
@@ -1770,6 +1808,23 @@ export function lowerFrom(
           },
         };
       };
+      let attached = 0;
+      /** `unit` with the columns of the first `count` attachments. */
+      const attach = (unit: Unit, count: number): Unit => {
+        let current = unit;
+        for (; attached < count; attached++) {
+          const attachment = at(attachments, attached);
+          current = {
+            rel: attachment.attach(current, positionIn(current.layout)),
+            layout: [...current.layout, virtual(attachment.source, 0)],
+            columns: [...current.columns, attachment.column],
+            rows: current.rows,
+            sources: new Set([...current.sources, attachment.source]),
+            pointRead: false,
+          };
+        }
+        return current;
+      };
       let acc: Unit | null = null;
       let group: Unit[] = [];
       for (let entryIndex = 0; entryIndex < entries.length; entryIndex++) {
@@ -1831,6 +1886,15 @@ export function lowerFrom(
           !hasLaterFullJoin,
         );
         group = [];
+        if (entry.kind === "full") {
+          const unread = pool.filter((conjunct) => conjunct.fromJoinOn && !conjunct.used);
+          for (const conjunct of unread) conjunct.used = true;
+          acc = filterUnit(
+            attach(acc, attachedBefore.get(entry.source) ?? 0),
+            unread.map(({ typed }) => typed),
+            builder,
+          );
+        }
         const conditions = joinConditions.get(entry.source) ?? [];
         const own = conditions.filter((typed) => {
           if (entry.kind === "full") return false;
@@ -1854,18 +1918,7 @@ export function lowerFrom(
         acc = outerJoin(acc, unit, entry.kind, rest, builder);
       }
       acc = orderInner(acc === null ? group : [acc, ...group], pool, builder, entries, true);
-      for (const attachment of attachments) {
-        const current: Unit = acc;
-        const position = positionIn(current.layout);
-        acc = {
-          rel: attachment.attach(current, position),
-          layout: [...current.layout, virtual(attachment.source, 0)],
-          columns: [...current.columns, attachment.column],
-          rows: current.rows,
-          sources: new Set([...current.sources, attachment.source]),
-          pointRead: false,
-        };
-      }
+      acc = attach(acc, attachments.length);
       const remaining = pool.filter((conjunct) => !conjunct.used);
       for (const conjunct of remaining) conjunct.used = true;
       const deferredConstErr: Array<{ readonly typed: Typed; readonly order: number }> = [];

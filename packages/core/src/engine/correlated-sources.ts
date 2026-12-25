@@ -231,9 +231,13 @@ export function separateCorrelatedSources(
   const correlated = allSources(block).filter(
     (source) => sourceReferences(source, block).length > 0,
   );
+  // A FULL JOIN adds rows without a value of the sources up to it, which WHERE would remove.
+  const joined = allSources(block);
+  const lastFull = block.joins.reduce((last, join, at) => (join.full === true ? at + 1 : last), 0);
   const beside = correlated.some(
     (source) =>
       source.lateral === true ||
+      joined.indexOf(source) < lastFull ||
       block.joins.some((join) => join === source && join.kind === "left"),
   );
   if (beside) return throughProbes(block, correlated, subquery, scope);
@@ -256,7 +260,7 @@ export function readBesideOuterValues(rows: CompiledQuery, scope: OuterScope): C
 }
 
 /**
- * A correlated source on the inner side of an outer join, or a LATERAL one, cannot be tied to the
+ * A correlated source that an outer join adds NULLs for, or a LATERAL one, cannot be tied to the
  * outer row in WHERE. The distinct outer values become the first source instead, and everything
  * in the subquery reads those.
  */

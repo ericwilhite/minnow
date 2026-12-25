@@ -8,15 +8,15 @@
  * rows, or fails with 53200 at once and leaves no grant and no scratch page behind. (The engine's
  * own steps: write/statement-own-memory.test.ts.)
  */
-import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { expect, vi } from "vitest";
 import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
 import { createReach, SEQUENCE_MEMORY_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import type { Grant } from "../memory/governor.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { watchGrants } from "../write/test-support.js";
+import { ownPglite } from "./own-pglite.test-support.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
 vi.setConfig({ testTimeout: heavyTestTimeout(180_000) });
@@ -31,13 +31,10 @@ const load = (table: string, width: number) => [
   `CREATE TABLE ${table}(id INTEGER PRIMARY KEY,g INTEGER NOT NULL,w TEXT NOT NULL)`,
   `INSERT INTO ${table} SELECT g,g%40,repeat(chr(97+g%26),g%19*${String(width)})||g::text FROM generate_series(1,1900) x(g)`,
 ];
-const pg = new PGlite();
-beforeAll(async () => {
-  await pg.waitReady;
+const { pg, it } = ownPglite(async (fresh) => {
   for (const width of WIDTHS)
-    for (const sql of load(`t${String(width)}`, width)) await pg.exec(sql);
+    for (const sql of load(`t${String(width)}`, width)) await fresh.exec(sql);
 }, heavyTestTimeout(60_000));
-afterAll(() => pg.close());
 
 /** A statement over `t`, whose sequence `s` starts anew; `made` holds what a write leaves. */
 interface Shape {

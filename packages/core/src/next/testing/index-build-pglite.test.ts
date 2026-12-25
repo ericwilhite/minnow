@@ -16,20 +16,19 @@
  * is write/crash-sweep-index-build.test.ts's; memory left behind, cancellation and storage
  * failures are write/index-build.test.ts's.
  */
-import { PGlite } from "@electric-sql/pglite";
-import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, expect, vi } from "vitest";
 import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
 import { createReach, INDEX_BUILD_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabase } from "../owner/database.js";
-import { SimBackend, SimDisk } from "../storage/sim-disk.js";
+import { FastSimDisk } from "../storage/fast-sim-disk.test-support.js";
+import { SimBackend } from "../storage/sim-disk.js";
 import { WritePathImpl } from "../write/engine.js";
 import { IndexBuild } from "../write/index-build.js";
-import { powerLossImage } from "../write/test-support.js";
+import { ownPglite } from "./own-pglite.test-support.js";
 
-// Builds are cut into some 900 pieces on a simulated disk, whose work is much of the time: a seed
-// takes 40 to 130 s on a loaded machine.
-vi.setConfig({ testTimeout: heavyTestTimeout(420_000) });
+// Builds are cut into some 900 pieces: the longest history takes about 45 s on a loaded machine.
+vi.setConfig({ testTimeout: heavyTestTimeout(180_000) });
 
 const MB = 1024 * 1024;
 const reach = createReach("index builds", INDEX_BUILD_REACH);
@@ -37,11 +36,7 @@ afterAll(() => {
   reach.assertReached();
 });
 
-let pg: PGlite;
-beforeAll(async () => {
-  pg = await PGlite.create();
-}, 60_000);
-afterAll(() => pg.close());
+const { pg, it } = ownPglite();
 
 /** What the builds of the last statement (or open) did. */
 const took = { pieces: 0, largest: 0, passes: 0, published: 0 };
@@ -99,12 +94,18 @@ const outcome = (work: Promise<unknown>): Promise<string | null> =>
 
 class Undone extends Error {}
 
+/** The histories of a seed, each with a random stream of its own. */
+const histories = (seed: number) => {
+  const random = mulberry32(seed);
+  return Array.from({ length: 9 }, () => Math.floor(random() * 0x1_0000_0000));
+};
+
 for (const seed of seedsFor("next-index-build", [0x1db0, 0x1db1, 0x1db2, 0x1db3]))
-  it(`builds indexes as PostgreSQL does (seed ${String(seed)})`, async () => {
-    const random = mulberry32(seed);
-    const pick = (n: number): number => Math.floor(random() * n);
-    const chance = (p: number): boolean => random() < p;
-    for (let history = 0; history < 9; history++) {
+  for (const [history, start] of histories(seed).entries())
+    it(`builds indexes as PostgreSQL does (seed ${String(seed)}, history ${String(history)})`, async () => {
+      const random = mulberry32(start);
+      const pick = (n: number): number => Math.floor(random() * n);
+      const chance = (p: number): boolean => random() < p;
       reach.beginHistory();
       const part = (history + seed) % 9;
       // One history a seed fills pieces of the cap's own bound with wide keys, 20 MB of them (one
@@ -117,8 +118,8 @@ for (const seed of seedsFor("next-index-build", [0x1db0, 0x1db1, 0x1db2, 0x1db3]
       const least = wide ? 64 : 32;
       const cap = Math.max(least, [32, 64, 256][pick(3)] ?? 64);
       const label = `seed ${String(seed)} history ${String(history)} (${String(cap)} MB, ${String(rows)} rows, bound ${String(bound)})`;
-      const disk = new SimDisk({ seed: seed + history });
-      const open = (on: SimDisk, mb: number) =>
+      const disk = new FastSimDisk({ seed: seed + history });
+      const open = (on: FastSimDisk, mb: number) =>
         MinnowDatabase.open({ backend: new SimBackend(on), memoryLimitBytes: mb * MB });
       let db = await open(disk, real ? least : cap);
       const ran: string[] = [];
@@ -334,7 +335,7 @@ for (const seed of seedsFor("next-index-build", [0x1db0, 0x1db1, 0x1db2, 0x1db3]
           await writes(db);
         }
         // Power is lost here: the catalog change is in the log, the runs perhaps in no root yet.
-        const image = powerLossImage(disk);
+        const image = FastSimDisk.crashedFrom(disk.snapshotPreCrash(), 0x86);
         const pending = took.pieces > 0 && took.published === 0;
         await compare(db, why);
         const smaller = chance(0.5) ? least : cap;
@@ -364,5 +365,4 @@ for (const seed of seedsFor("next-index-build", [0x1db0, 0x1db1, 0x1db2, 0x1db3]
         expect((await db.checkIntegrity()).ok, label).toBe(true);
       }
       await db.close();
-    }
-  });
+    });

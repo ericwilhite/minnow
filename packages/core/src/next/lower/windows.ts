@@ -3,6 +3,8 @@ import {
   expressionSignatureWithIdentifiers,
   hasAggregate,
   hasExplicitOrderDirection,
+  isOrderedSet,
+  orderedSetOverError,
 } from "../../engine/query.js";
 import { mint, NUL } from "../../engine/minted-names.js";
 import { identifierSource } from "../../engine/identifier-sources.js";
@@ -100,6 +102,8 @@ function signature(
   spec: WindowSpec,
   argument: RelColumn | null,
 ): { fn: string; type: PhysicalType; nullable: boolean; big: boolean; varchar?: true } {
+  // PostgreSQL refuses these too, once their arguments and filter have types.
+  if (isOrderedSet(spec.name)) throw orderedSetOverError(spec.name);
   const name = RANKING[spec.name];
   if (name === undefined) throw unsupported("window", `window function ${spec.name.toLowerCase()}`);
   const arg = argument?.type ?? null;

@@ -53,6 +53,8 @@ const shape = fc.constantFrom(
     "window",
   ] as const),
   ...(["order", "union"] as const),
+  // The key itself, or the distinct value, with no function that asks for its collation too.
+  ...(["key", "distinct"] as const),
 );
 
 const seeds = seedsFor("next-collation", [0x8c01, 0x8c02, 0x8c03]);
@@ -79,22 +81,12 @@ it.each(seeds)(
             // Not this law: an untyped constant has no polymorphic type, and a grouped subquery is
             // not found again in the select list.
             if (/^\(*'/u.test(a) && (kind === "window" || kind === "mode")) return;
-            if (a.includes("SELECT") && kind === "group") return;
-            if (/COLLATE|varchar|ARRAY/u.test(a) && kind === "group") return;
-            // One refusal at a time.
-            if (kind === "filter" && b.includes("COLLATE")) return;
+            const grouped = kind === "group" || kind === "key";
+            if (a.includes("SELECT") && grouped) return;
+            if (/COLLATE|varchar|ARRAY/u.test(a) && grouped) return;
             // Nor this: a constant sort or GROUP BY key is refused whatever its collation.
-            const key = kind === "group" || kind === "order";
+            const key = grouped || kind === "order";
             if (key && !/\b[tcpv]\b|\bid\b|SELECT/u.test(a)) return;
-            // PostgreSQL refuses a sort by disagreeing columns before it evaluates what is inside.
-            const sorted = kind === "group" || kind === "mode" || kind === "order";
-            if (sorted && /lower\(| > /u.test(a)) return;
-            // A set operation's own columns may disagree, but not one side's.
-            if (
-              kind === "union" &&
-              [a, b].some((side) => /\bp\b/u.test(side) && /\bc\b/u.test(side))
-            )
-              return;
             // A VARCHAR side is converted to TEXT, and PostgreSQL forgets the disagreement with it.
             if (kind === "union" && a.includes("varchar") && /\b[cp]\b|"C"/u.test(b)) return;
             // With OFFSET 0 the derived table's columns are read, not its expressions.
@@ -108,6 +100,8 @@ it.each(seeds)(
               mode: `SELECT ${fn}(percentile_disc(0.5) WITHIN GROUP (ORDER BY ${a})) FROM ${from}`,
               string: `SELECT ${fn}(string_agg(${a}, ${b} ORDER BY id)) FROM ${from}`,
               window: `SELECT id, ${fn}(lag(${a}) OVER (ORDER BY id)) FROM ${from} ORDER BY id`,
+              key: `SELECT ${a} AS u, count(*) FROM ${from} GROUP BY ${a} ORDER BY 2, max(id)`,
+              distinct: `SELECT count(DISTINCT ${a}) FROM ${from}`,
               order: `SELECT id FROM ${from} ORDER BY ${a}, id`,
               union: `SELECT ${fn}(x) AS u FROM (SELECT ${a} AS x FROM ${from} ${stored ? "UNION" : "UNION ALL"} SELECT ${b} FROM ${from}) AS u ORDER BY 1`,
             }[kind];

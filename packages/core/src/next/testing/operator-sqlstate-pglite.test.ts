@@ -324,33 +324,17 @@ async function compare(
   operator = true,
 ): Promise<void> {
   const expected = await authority(sql);
-  let actual = lowered(sql, rows);
+  const actual = lowered(sql, rows);
   if (messages && expected.state !== "00000")
     expect(`${actual.state} ${actual.message}`, sql).toBe(`${expected.state} ${expected.message}`);
-  // A value PostgreSQL refuses while it analyses (an untyped '1' as a timestamptz, 22007),
-  // next/ refuses when it runs the statement: the outcome is compared, not its stage.
-  if (actual.state === "00000" && expected.state !== "00000" && /^(SELECT|WITH) /u.test(sql)) {
-    const run = await executed(sql);
-    if (run.state !== "00000") {
-      actual = run;
-      reach?.reach("refused at execution");
-    }
-  }
-  // Stated exception (not an operator question): where PostgreSQL refuses the untyped literal
-  // '1' as input of another operand's type (22007, "invalid input syntax"), it does so while it
-  // analyses; next/ checks such a literal only when it runs it as a cast from text, which its
-  // executor does not run yet (0A000, "casts from text come with the text kernels", #58's
-  // scope), and may meet another operand's error first. Which refusal is not compared; that
-  // next/ refuses is (lowering or execution that accepts it would be wrong).
+  // An untyped literal that is no value of the other operand's type ('1' as a timestamptz) is
+  // refused while the statement is analysed, whether or not a row reaches it.
   if (
     expected.state.startsWith("22") &&
     expected.message.startsWith("invalid input syntax") &&
     UNTYPED.some((literal) => literal !== "NULL" && sql.includes(literal))
-  ) {
-    expect(actual.state, `${sql}: refused (PostgreSQL: ${expected.message})`).not.toBe("00000");
+  )
     reach?.reach("untyped input refused");
-    return;
-  }
   expect(actual.state, `${sql}: ${actual.message} (PostgreSQL: ${expected.message})`).toBe(
     expected.state,
   );

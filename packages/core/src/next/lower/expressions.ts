@@ -35,6 +35,8 @@ import {
   FLOAT_KEY,
   OPERATOR_CHAIN,
   isUnboundedVarcharNode,
+  isOrderedSet,
+  orderedSetOverError,
 } from "../../engine/query.js";
 import { intervalArithmeticSource } from "../../engine/interval-arithmetic-sources.js";
 import { timestampLiteralSources } from "../../date-value.js";
@@ -1172,18 +1174,38 @@ export function lowerCondition(
           big: false,
         };
       }
-      if (!array && !hasCommonType([arg, ...items])) {
-        const each = items.map((item) => {
+      // An untyped NULL beside a column: each comparison types its own operands, so
+      // `NULL IN (id, 'x')` never reads 'x' as an integer. The constants, when there are more
+      // than one, are still one array of their common type (`NULL IN (id, 1, 'x')` is 22P02).
+      const alone = !array && arg.pending?.kind === "null" && items.length > 1;
+      if (alone || (!array && !hasCommonType([arg, ...items]))) {
+        const constants = alone ? items.filter((item) => !readsColumn(item.expr)) : [];
+        const shared = constants.length > 1 ? listCommonType([arg, ...constants]) : null;
+        const each = items.map((listed) => {
+          const item =
+            shared !== null && constants.includes(listed)
+              ? coerce(listed, shared, "implicit", state.parameters)
+              : listed;
           const [a, b] = unify([arg, item], state, cmp, true) as [Typed, Typed];
+          const collation = compared([arg, item]);
           return {
-            expr: {
-              op: "compare",
-              cmp,
-              left: a.expr,
-              right: b.expr,
-              collation: compared([arg, item]),
-              type: BOOL,
-            } satisfies ScalarExpr,
+            expr: (alone
+              ? {
+                  op: "inList",
+                  negated: operator === "NOT IN",
+                  arg: a.expr,
+                  list: [b.expr],
+                  collation,
+                  type: BOOL,
+                }
+              : {
+                  op: "compare",
+                  cmp,
+                  left: a.expr,
+                  right: b.expr,
+                  collation,
+                  type: BOOL,
+                }) satisfies ScalarExpr,
             nullable: a.nullable || b.nullable,
           };
         });
@@ -2046,6 +2068,7 @@ function lowerExpressionBody(
     case "window":
       // The front end moves every allowed window into a windowed source; one left here sits where
       // PostgreSQL forbids it (WHERE, GROUP BY, an aggregate's argument).
+      if (isOrderedSet(expression.name)) throw orderedSetOverError(expression.name);
       throw new PlanningError("window functions are not allowed here", "42P20");
     case "fts":
       if (scope.fts) return scope.fts(expression, scope);

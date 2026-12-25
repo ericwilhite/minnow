@@ -34,7 +34,13 @@ import {
   MAX_ARRAY_DIMENSIONS,
   type ArrayElement,
 } from "../vector/array-value.js";
+import {
+  evalActiveScalarConst,
+  readsJsonNow,
+  type ScalarConstResult,
+} from "./active-const-eval.js";
 import { PlanningError, unsupported } from "./errors.js";
+import { plainDecimal, plainInput, plainNumeric } from "./plain-input.js";
 import { sqlTypeName } from "./result.js";
 
 const UTF8_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
@@ -738,6 +744,15 @@ function parsePgArrayLiteral(
   };
 }
 
+function isJsonText(text: string): boolean {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * A pending constant as a constant of `type`: folded when lowering knows the value exactly, else
  * cast by the executor in `context` (an assignment never truncates: 22001, review finding 4).
@@ -754,16 +769,16 @@ function constantOf(text: string, type: PhysicalType, context: CoercionContext):
     case "json":
       if (!type.binary) {
         // Syntax validation only; retain duplicates, number spellings and whitespace.
-        try {
-          JSON.parse(text);
-        } catch {
+        if (!isJsonText(text))
           throw new PlanningError("invalid input syntax for type json", "22P02");
-        }
         return textLiteral(text, type);
       }
       // jsonb input reports its first defect in text order with its own codes (22P05 for
-      // \u0000): its cast checks it (exec/kernels/jsonb-canonical.ts), not lowering.
-      return castTo(textLiteral(text), type, assignment);
+      // \u0000): its cast checks it (exec/kernels/jsonb-canonical.ts), now unless that takes
+      // long and the runtime's own parser accepts it.
+      return !readsJsonNow(text) && isJsonText(text)
+        ? castTo(textLiteral(text), type, assignment)
+        : jsonbConstant(text, type, assignment);
     case "uuid":
       // PostgreSQL's uuid input: 32 hex digits, a hyphen allowed after any group of four, the
       // whole optionally in braces.
@@ -775,7 +790,7 @@ function constantOf(text: string, type: PhysicalType, context: CoercionContext):
     case "text":
       return type.maxLength === undefined
         ? textLiteral(text, type)
-        : castTo(textLiteral(text), type, assignment);
+        : textInput(text, type, assignment);
     case "bool": {
       const word = trimAsciiBoolSpace(text).toLowerCase();
       if (COERCE_BOOL_TRUE.has(word)) return boolLiteral(true);
@@ -809,11 +824,51 @@ function constantOf(text: string, type: PhysicalType, context: CoercionContext):
         typeof input === "string"
           ? numericSpecialLiteral(input, of)
           : decimalLiteral(input.coefficient, input.scale, of);
-      return type.scale === null ? value(type) : castTo(value(), type, assignment);
+      if (type.scale === null) return value(type);
+      const fits = typeof input !== "string" && plainNumeric(input.coefficient, input.scale, type);
+      return assignment && !fits
+        ? inputCast(value(), type, true)
+        : castTo(value(), type, assignment);
     }
     default:
-      return castTo(textLiteral(text), type, assignment);
+      return textInput(text, type, assignment);
   }
+}
+
+/**
+ * The cast of a constant to `type`, checked now with the executor's own kernel. PostgreSQL calls
+ * the type's input function while it analyses the statement (`coerce_type`), so a malformed
+ * constant fails even where no row reaches it: `WHERE false AND ts = 'bad'` is 22007.
+ */
+function inputCast(constant: ScalarExpr, type: PhysicalType, assignment: boolean): ScalarExpr {
+  const cast = castTo(constant, type, assignment);
+  readInput(cast);
+  return cast;
+}
+
+/** What the executor's kernel reads now; its refusal of a malformed constant is the statement's. */
+function readInput(cast: ScalarExpr): ScalarConstResult | undefined {
+  const input = evalActiveScalarConst(cast, true);
+  if (input?.ok === false && input.error?.sqlState.startsWith("22") === true)
+    throw new PlanningError(input.error.message, input.error.sqlState);
+  return input;
+}
+
+/** The cast of a quoted constant, checked now where its text does not say that it is well formed. */
+const textInput = (text: string, type: PhysicalType, assignment: boolean): ScalarExpr =>
+  plainInput(text, type)
+    ? castTo(textLiteral(text), type, assignment)
+    : inputCast(textLiteral(text), type, assignment);
+
+/**
+ * A quoted jsonb constant: the value that is read now, so that no row reads it again. One that is
+ * much longer than its text (`1e10000`) stays a cast, whose rows release it.
+ */
+function jsonbConstant(text: string, type: PhysicalType, assignment: boolean): ScalarExpr {
+  const cast = castTo(textLiteral(text), type, assignment);
+  const input = readInput(cast);
+  if (input?.ok !== true || input.json === undefined) return cast;
+  return input.json.length <= 2 * text.length ? textLiteral(input.json, type) : cast;
 }
 
 function castTo(
@@ -958,10 +1013,24 @@ export function coerce(
     }
   }
   return {
-    expr: castTo(typed.expr, type, context === "assignment", context === "implicit"),
+    // A constant that does not fit the column it is assigned to fails without a row too:
+    // PostgreSQL folds the length and range conversions of a target list while it plans.
+    expr:
+      context === "assignment" && typed.expr.op === "literal" && !fitsColumn(typed.expr, type)
+        ? inputCast(typed.expr, type, true)
+        : castTo(typed.expr, type, context === "assignment", context === "implicit"),
     nullable: typed.nullable,
     big,
   };
+}
+
+/** Whether a NUMERIC constant surely fits the NUMERIC column it is assigned to. */
+function fitsColumn(expr: ScalarExpr, type: PhysicalType): boolean {
+  if (expr.op !== "literal" || type.kind !== "decimal" || expr.value.validity !== null)
+    return false;
+  if (expr.value.data.layout === "decimal") return plainDecimal(expr.value.data, type);
+  const value = integerLiteralValue(expr);
+  return value !== null && plainNumeric(value, 0, type);
 }
 
 /** A pending value with no context left: text, or the placeholder's fixed type. */
@@ -1079,7 +1148,7 @@ function withoutNumericModifier(type: PhysicalType): PhysicalType {
 }
 
 /** The type with typmod -1: numeric without its scale, text and CHAR without their length. */
-function withoutModifier(type: PhysicalType): PhysicalType {
+export function withoutModifier(type: PhysicalType): PhysicalType {
   if (type.kind === "text" && type.maxLength !== undefined)
     return type.fixed === true ? { kind: "text", fixed: true } : { kind: "text" };
   return withoutNumericModifier(type);

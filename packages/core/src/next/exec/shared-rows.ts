@@ -152,8 +152,12 @@ export class SharedRows {
       open = false;
     };
     const next = (): SourceItem | null => {
+      const ends = stopped();
+      // Nobody gives back rows that are read. If it happened, the rows are not all there.
+      if (!ends && this.#store !== store)
+        throw new TypeError("Shared rows were given back while they were read");
       const from = chunk++ * store.chunkRows;
-      if (from >= store.rows || stopped()) {
+      if (ends || from >= store.rows) {
         close();
         return null;
       }

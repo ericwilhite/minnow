@@ -123,7 +123,7 @@ const documentedSqlCases: DocumentedSqlCase[] = [
     block: 11,
     setup: ["CREATE TABLE customers (customer_id INTEGER PRIMARY KEY, country TEXT)"],
   },
-  // sql/dml.mdx (11 blocks)
+  // sql/dml.mdx (12 blocks)
   {
     file: "sql/dml.mdx",
     block: 1,
@@ -196,6 +196,16 @@ const documentedSqlCases: DocumentedSqlCase[] = [
     file: "sql/dml.mdx",
     block: 9,
     setup: [
+      "CREATE TABLE customers (customer_id INTEGER PRIMARY KEY, name TEXT)",
+      "CREATE TABLE orders (order_id INTEGER PRIMARY KEY, customer_id INTEGER, status TEXT)",
+      "INSERT INTO customers VALUES (1, 'Ada')",
+      "INSERT INTO orders VALUES (10, 1, 'cancelled')",
+    ],
+  },
+  {
+    file: "sql/dml.mdx",
+    block: 10,
+    setup: [
       "CREATE TABLE products (product_id INTEGER PRIMARY KEY, sku TEXT NOT NULL UNIQUE, name TEXT, category TEXT, unit_price NUMERIC(12, 2))",
       "CREATE TABLE staged_products (product_id INTEGER PRIMARY KEY, sku TEXT NOT NULL, name TEXT, category TEXT, unit_price NUMERIC(12, 2), discontinued BOOLEAN NOT NULL)",
       "INSERT INTO products VALUES (1001, 'MUG-01', 'Travel Mug', 'Kitchen', 24.00)",
@@ -204,7 +214,7 @@ const documentedSqlCases: DocumentedSqlCase[] = [
   },
   {
     file: "sql/dml.mdx",
-    block: 10,
+    block: 11,
     setup: [
       "CREATE TABLE staged_products (product_id INTEGER PRIMARY KEY)",
       "INSERT INTO staged_products VALUES (1)",
@@ -212,7 +222,7 @@ const documentedSqlCases: DocumentedSqlCase[] = [
   },
   {
     file: "sql/dml.mdx",
-    block: 11,
+    block: 12,
     setup: [
       "CREATE TABLE orders (order_id TEXT PRIMARY KEY)",
       "INSERT INTO orders VALUES ('tmp:42')",
@@ -268,10 +278,10 @@ describe("the other SQL guides' examples", () => {
     const blocksByFile = new Map(
       files.map((file) => [file, sqlBlocks(`${docsRoot}/${file}`)] as const),
     );
-    expect([...blocksByFile.values()].reduce((count, blocks) => count + blocks.length, 0)).toBe(30);
+    expect([...blocksByFile.values()].reduce((count, blocks) => count + blocks.length, 0)).toBe(31);
     expect(
       new Set(documentedSqlCases.map(({ file, block }) => `${file}#${String(block)}`)).size,
-    ).toBe(30);
+    ).toBe(31);
 
     const failures: string[] = [];
     for (const testCase of documentedSqlCases) {

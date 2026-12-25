@@ -325,7 +325,7 @@ export interface TableRules {
   generateAsync?(batch: Batch, columnIds: readonly number[]): Promise<void>;
 }
 
-abstract class ConstraintError extends MinnowError {
+export abstract class ConstraintError extends MinnowError {
   abstract override readonly sqlState: string;
   readonly tableName?: string;
   constructor(

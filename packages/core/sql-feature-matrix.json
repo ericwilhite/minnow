@@ -2265,7 +2265,7 @@
       "status": "unsupported",
       "example": "UPDATE keyed SET score = r.amount FROM (SELECT 'x' AS name, 5 AS amount) r WHERE r.name = keyed.name RETURNING keyed.name, r.amount",
       "error": "RETURNING qualifier must name the target table",
-      "notes": "PostgreSQL's RETURNING may also read the sources UPDATE … FROM and DELETE … USING join; Minnow's RETURNING reads the target's rows only. Select the source values in a separate query."
+      "notes": "RETURNING * returns the columns of the target and then those of the sources that UPDATE … FROM and DELETE … USING join, as in PostgreSQL, and a column of a source is returned by its name alone. A name with its source, r.amount, is refused as a whole item; an expression such as r.amount + 0 may hold it."
     },
     {
       "id": "mutation.text-assignment",
