@@ -73,7 +73,6 @@ it.each(seeds)(
           },
         ),
         {
-          seed,
           ...seededExamples(seed, seeds, 3, [
             [0, 800000, false, false],
             [1, 800000, true, false],

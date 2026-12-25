@@ -112,7 +112,6 @@ for (const family of ["literal", "computed", "jsonb", "array"] as const)
                   },
                 ),
                 {
-                  seed,
                   ...config,
                   endOnFailure: true,
                 },

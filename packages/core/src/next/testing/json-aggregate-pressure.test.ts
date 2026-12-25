@@ -54,15 +54,12 @@ it.each(seeds)(
           });
         },
       ),
-      {
-        seed,
-        ...seededExamples(seed, seeds, 4, [
-          [4096, false, false],
-          [4096, true, false],
-          [4096, false, true],
-          [4096, true, true],
-        ]),
-      },
+      seededExamples(seed, seeds, 4, [
+        [4096, false, false],
+        [4096, true, false],
+        [4096, false, true],
+        [4096, true, true],
+      ]),
     );
   },
   120000,
