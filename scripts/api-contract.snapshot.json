@@ -159,7 +159,7 @@
               "name": "ClientLifecycle",
               "kind": "type",
               "declarations": [
-                "export interface ClientLifecycle {\n    readonly ready: Promise<void>;\n    status?(): ClientStatus;\n    subscribeStatus?(listener: (status: ClientStatus) => void): () => void;\n    close?(): Promise<void>;\n}"
+                "export interface ClientLifecycle {\n    readonly ready: Promise<void>;\n    status?(): ClientStatus;\n    subscribeStatus?(listener: (status: ClientStatus) => void): () => void;\n    closing?(): void;\n    close?(): Promise<void>;\n}"
               ]
             },
             {
@@ -397,7 +397,7 @@
               "name": "ImportPublishedError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class ImportPublishedError extends MinnowError {\n    readonly code = \"MINNOW_IMPORT_PUBLISHED\";\n    readonly sqlState = \"53200\";\n    readonly name = \"ImportPublishedError\";\n    constructor(why: string, options?: ErrorOptions);\n}"
+                "export declare class ImportPublishedError extends MinnowError {\n    readonly code = \"MINNOW_IMPORT_PUBLISHED\";\n    readonly sqlState = \"40003\";\n    readonly name = \"ImportPublishedError\";\n    constructor(why: string, options?: ErrorOptions);\n}"
               ]
             },
             {
@@ -1495,7 +1495,7 @@
               "name": "ClientLifecycle",
               "kind": "type",
               "declarations": [
-                "export interface ClientLifecycle {\n    readonly ready: Promise<void>;\n    status?(): ClientStatus;\n    subscribeStatus?(listener: (status: ClientStatus) => void): () => void;\n    close?(): Promise<void>;\n}"
+                "export interface ClientLifecycle {\n    readonly ready: Promise<void>;\n    status?(): ClientStatus;\n    subscribeStatus?(listener: (status: ClientStatus) => void): () => void;\n    closing?(): void;\n    close?(): Promise<void>;\n}"
               ]
             },
             {
@@ -1705,7 +1705,7 @@
               "name": "ImportPublishedError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class ImportPublishedError extends MinnowError {\n    readonly code = \"MINNOW_IMPORT_PUBLISHED\";\n    readonly sqlState = \"53200\";\n    readonly name = \"ImportPublishedError\";\n    constructor(why: string, options?: ErrorOptions);\n}"
+                "export declare class ImportPublishedError extends MinnowError {\n    readonly code = \"MINNOW_IMPORT_PUBLISHED\";\n    readonly sqlState = \"40003\";\n    readonly name = \"ImportPublishedError\";\n    constructor(why: string, options?: ErrorOptions);\n}"
               ]
             },
             {
@@ -3002,7 +3002,7 @@
               "name": "ImportPublishedError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class ImportPublishedError extends MinnowError {\n    readonly code = \"MINNOW_IMPORT_PUBLISHED\";\n    readonly sqlState = \"53200\";\n    readonly name = \"ImportPublishedError\";\n    constructor(why: string, options?: ErrorOptions);\n}"
+                "export declare class ImportPublishedError extends MinnowError {\n    readonly code = \"MINNOW_IMPORT_PUBLISHED\";\n    readonly sqlState = \"40003\";\n    readonly name = \"ImportPublishedError\";\n    constructor(why: string, options?: ErrorOptions);\n}"
               ]
             },
             {

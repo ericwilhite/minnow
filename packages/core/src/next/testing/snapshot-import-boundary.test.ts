@@ -7,7 +7,7 @@
  * never fit beside what its caller keeps is refused with 53200 at once, never left waiting. So at
  * an ordinary capacity just below the reopen's need it is refused (the owner steps down, and a
  * fresh open sees the published snapshot), with or without a cancellation as the minimum is
- * decided, and the 53200 says the snapshot was published; at its need it reopens. Nothing stalls,
+ * decided, and `ImportPublishedError` (40003) says so; at its need it reopens. Nothing stalls,
  * and the governor drains to zero. Cancelled before publication at a cap the old database fits by
  * 512 bytes, the same synchronous refusal answers with the caller's own reason, and the old data
  * stays (#71 r8 review P1, the reviewer's unpublished hard-cap case).
@@ -170,9 +170,9 @@ it("refuses a reopen just short of the import's funding at once, and reopens at 
   // byte transport): refused at once, with or without a cancellation, never a stall.
   for (const cancel of [false, true]) {
     const short = await importAt(capFor(need - 512), cancel);
-    expect(short.outcome, `cancel ${String(cancel)}`).toBe("53200");
+    expect(short.outcome, `cancel ${String(cancel)}`).toBe("40003");
     // Refused at once by the precheck after publication: classified by what the store holds,
-    // so the 53200 says the snapshot was published (#71 r8 review P1, native.ts:255).
+    // so the error says the snapshot was published (#71 r8 review P1, native.ts:255).
     expect(short.message, `cancel ${String(cancel)}`).toMatch(/published/);
     expect(short.fatal, `cancel ${String(cancel)}`).not.toBe("GovernorStallError");
     expect(short.used).toBe(0);

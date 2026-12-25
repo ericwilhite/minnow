@@ -7,11 +7,15 @@
  *   once there is room, without opening the database again.
  * - Docs, snapshots: `importSnapshot()` replaces the database or leaves it as it was, and says which.
  * - owner/api.ts: a request resolves or rejects; `ready` settles.
+ * - owner/full-storage-timing.ts `RestartPace`, the lead's ruling: owners that storage fails are
+ *   replaced at once at first, then each time later, in the page as in a worker.
  */
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { classifyError } from "../owner/classify-error.js";
 import type { MinnowDatabaseClient } from "../owner/database-client.js";
+import { fullStorageTiming } from "../owner/full-storage-timing.js";
 import { OwnerServer } from "../owner/server.js";
+import { rootUnsettled, StoreCorruptionError } from "../storage-errors.js";
 import { StoreQuotaError, type StorageBackend, type StoreSession } from "../storage/contract.js";
 import { FullStorageWorld } from "./full-storage.test-support.js";
 
@@ -19,8 +23,10 @@ vi.setConfig({ testTimeout: 240_000 });
 beforeEach(() => {
   vi.spyOn(console, "error").mockImplementation(() => undefined);
 });
+const TIMING = { ...fullStorageTiming };
 afterEach(() => {
   vi.restoreAllMocks();
+  Object.assign(fullStorageTiming, TIMING);
 });
 
 type Outcome = { readonly value: unknown } | { readonly error: unknown };
@@ -97,6 +103,8 @@ const faults = (["OPFS", "IndexedDB"] as const).flatMap((store) =>
 it.each(faults)(
   "answers every request when storage fails at any call of an import ($store, $lasts)",
   async ({ store, lasts }) => {
+    // Requests wait while the open is tried again and again, until the tries are this far apart.
+    Object.assign(fullStorageTiming, { restartMs: 40 });
     const bytes = await snapshotOf(NEW);
     const seen = { imported: 0, kept: 0, replaced: 0, unusable: 0 };
     for (let at = 0; seen.imported === 0; at++) {
@@ -194,16 +202,24 @@ it.each([1, 2, 3])(
   },
 );
 
-it.each([1, 2, 3])(
-  "does not reopen in a loop while root %d of every compaction is refused, nor lose a commit",
-  async (at) => {
+const loops = (["page", "worker"] as const).flatMap((kind) =>
+  [1, 2, 3].map((at) => ({ kind, at })),
+);
+it.each(loops)(
+  "reopens less and less often while root $at of every compaction is refused, and loses no commit ($kind)",
+  async ({ kind, at }) => {
     for (const powerLoss of [false, true]) {
       const world = new FullStorageWorld({ store: "OPFS", durability: "strict", seed: at });
-      let opens = 0;
-      world.wrap = (backend) => tapped(backend, (call) => void (call === "open" && opens++));
-      const db = await world.page();
-      await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+      const opens: number[] = [];
       let roots = -1;
+      world.wrap = (backend) =>
+        tapped(backend, (call) => {
+          if (call !== "open") return;
+          opens.push(performance.now());
+          roots = -1; // An open flushes the roots too: that one may succeed.
+        });
+      const db: MinnowDatabaseClient = kind === "page" ? await world.page() : world.tab().db;
+      await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
       let refused = 0;
       world.disk.onFlush = (file) => {
         if (roots < 0 || !file.startsWith("root-") || ++roots !== at) return false;
@@ -216,14 +232,20 @@ it.each([1, 2, 3])(
       for (let id = 1; performance.now() < until; id++) {
         roots = 0;
         expect(await answered(db.compact())).not.toBe("no answer");
-        roots = -1; // An open flushes the roots too: that one may succeed.
+        roots = -1;
         const inserted = await answered(db.execute(`INSERT INTO t VALUES (${String(id)})`));
         expect(inserted).not.toBe("no answer");
         if (inserted !== "no answer" && "value" in inserted) acknowledged.push(id);
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
-      expect(refused).toBeGreaterThanOrEqual(2);
-      expect(opens).toBe(2);
+      expect(refused).toBeGreaterThanOrEqual(4);
+      expect(opens.length).toBeGreaterThanOrEqual(5);
+      // 0, 1, 2, 4, ... 512 ms: the twelfth start lasts longer than this test loops.
+      expect(opens.length).toBeLessThanOrEqual(12);
+      for (let k = 2; k < opens.length; k++)
+        expect((opens[k] ?? 0) - (opens[k - 1] ?? 0), `the wait before open ${String(k + 1)}`)
+          // The worker counts from a moment before its owner's open to one after it.
+          .toBeGreaterThanOrEqual(2 ** (k - 2));
       if (powerLoss) world.powerLoss();
       expect(await answered(db.close())).not.toBe("no answer");
       const again = await world.page();
@@ -233,6 +255,113 @@ it.each([1, 2, 3])(
     }
   },
 );
+
+/** A database in the page whose owner was just failed, and whose opens then meet `fault`. */
+async function failedOwner(fault: (open: number) => void) {
+  const world = new FullStorageWorld({ store: "OPFS", durability: "strict" });
+  const seen = { opens: -1, refused: false };
+  world.wrap = (backend) =>
+    tapped(backend, (call) => {
+      if (call === "open" && seen.opens >= 0) fault(++seen.opens);
+    });
+  const db = await world.page();
+  await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+  for (const id of OLD) await db.execute(`INSERT INTO t VALUES (${String(id)})`);
+  world.disk.onFlush = (file) => {
+    if (seen.refused || !file.startsWith("root-")) return false;
+    seen.refused = true;
+    throw quota();
+  };
+  seen.opens = 0;
+  expect(await answered(db.compact())).toHaveProperty("error");
+  expect(seen.refused, "the refusal was met").toBe(true);
+  return { world, db, seen };
+}
+const passing = () => new DOMException("The disk failed", "UnknownError");
+
+it.each([1, 4])("tries a reopen again after a passing error (%d in a row)", async (times) => {
+  const { db, seen } = await failedOwner((open) => {
+    if (open <= times) throw passing();
+  });
+  // The next query waits for the try that succeeds.
+  expect(await answered(ids(db))).toEqual({ value: OLD });
+  expect(seen.opens).toBe(times + 1);
+  expect(db.status).toBe("ready");
+  await db.close();
+});
+
+it("fails requests while reopens go on failing, and goes on by itself once one succeeds", async () => {
+  Object.assign(fullStorageTiming, { restartMs: 60 });
+  let failing = true;
+  const { db, seen } = await failedOwner(() => {
+    if (failing) throw passing();
+  });
+  expect(await answered(ids(db))).toMatchObject({ error: { code: "MINNOW_OWNER_UNREACHABLE" } });
+  expect(db.status).toBe("unresponsive");
+  const since = performance.now();
+  const before = seen.opens;
+  await expect.poll(() => seen.opens, { timeout: 5_000 }).toBeGreaterThanOrEqual(before + 3);
+  expect(performance.now() - since, "at most one try per restartMs").toBeGreaterThanOrEqual(110);
+  failing = false;
+  await expect.poll(() => db.status, { timeout: 5_000 }).toBe("ready");
+  expect(await answered(ids(db))).toEqual({ value: OLD });
+  await db.close();
+});
+
+it("does not try again after an error that every open would meet", async () => {
+  const { db, seen } = await failedOwner(() => {
+    throw new StoreCorruptionError("damaged");
+  });
+  expect(await answered(ids(db))).toMatchObject({ error: { code: "MINNOW_OWNER_UNREACHABLE" } });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  expect(seen.opens).toBe(1);
+  expect(await answered(db.close())).not.toBe("no answer");
+});
+
+it("closes at once while it waits to try a reopen again", async () => {
+  const { world, db, seen } = await failedOwner((open) => {
+    if (open <= 12) throw passing(); // The twelfth try waits for the thirteenth: 1 s and more.
+  });
+  await expect.poll(() => seen.opens, { timeout: 10_000, interval: 5 }).toBeGreaterThanOrEqual(10);
+  const waiting = answered(ids(db));
+  const since = performance.now();
+  await db.close();
+  expect(performance.now() - since).toBeLessThan(200);
+  expect(await waiting).toHaveProperty("error");
+  const opens = seen.opens;
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(seen.opens, "no try after the close").toBe(opens);
+  seen.opens = 100;
+  const again = await world.page();
+  expect(await ids(again)).toEqual(OLD);
+  await again.close();
+});
+
+it("lets go of the store when the owner of a replaced database fails", async () => {
+  const bytes = await snapshotOf(NEW);
+  const world = new FullStorageWorld({ store: "OPFS", durability: "strict" });
+  const servers = new Set<OwnerServer>();
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its own `this` below
+  const accept = OwnerServer.prototype.accept;
+  vi.spyOn(OwnerServer.prototype, "accept").mockImplementation(function (this: OwnerServer, port) {
+    servers.add(this);
+    accept.call(this, port);
+  });
+  const db = await world.page();
+  await db.importSnapshot(bytes);
+  await expect.poll(() => db.status).toBe("closed");
+  // No client is left. A background step of the imported database then meets the full disk.
+  const [server] = servers;
+  server?.reportFatal(rootUnsettled(new StoreQuotaError()), "background step");
+  // Nobody called close(), and the next open need not wait for that.
+  const again = await answered(world.page());
+  expect(again).toHaveProperty("value");
+  if (again === "no answer" || !("value" in again)) return;
+  const fresh = again.value as MinnowDatabaseClient;
+  expect(await ids(fresh)).toEqual(NEW);
+  await fresh.close();
+  await db.close();
+});
 
 it.each(["OPFS", "IndexedDB"] as const)(
   "goes on at once after an import and its reopen were both refused (%s)",

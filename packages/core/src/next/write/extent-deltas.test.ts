@@ -319,13 +319,20 @@ describe("extent deltas (ruling R25)", () => {
       };
       let path: WritePathImpl = await harness.open();
       const check = async (label: string) => {
-        await path.quiesce();
-        // Let an armed idle publish land, then compare with a full walk of the current root.
-        await new Promise((resolve) => setTimeout(resolve, 150));
-        await path.quiesce();
-        expect(need(harness.space.root).length).toBeGreaterThan(0);
-        await harness.space.audit();
-        const walked = await walk(harness.space);
+        // The list and the walk are of one root only if nothing is published in between: an idle
+        // publish can arm the next one, so a walk that a publication crossed is done again.
+        let walked = new Map<number, number>();
+        for (let walks = 0, from = -1; from !== sequence || pending !== null; walks++) {
+          expect(walks, "the path comes to rest").toBeLessThan(20);
+          await path.quiesce();
+          // Let an armed idle publish land, then compare with a full walk of the current root.
+          await new Promise((resolve) => setTimeout(resolve, 150));
+          await path.quiesce();
+          from = sequence;
+          expect(need(harness.space.root).length).toBeGreaterThan(0);
+          await harness.space.audit();
+          walked = await walk(harness.space);
+        }
         const extra = [...set].filter(([offset]) => !walked.has(offset));
         const missing = [...walked].filter(([offset]) => !set.has(offset));
         expect({ extra, missing }, `seed ${String(seed)} ${label}`).toEqual({

@@ -741,15 +741,21 @@ class Connection {
     let reserved = false;
     try {
       if (request.op === "snapshotImportOpen") {
-        if (this.#snapshots?.active === true)
-          throw new SnapshotHandleError("Close this connection's active snapshot first");
+        const refuseBesideSnapshot = () => {
+          if (this.#snapshots?.active === true)
+            throw new SnapshotHandleError("Close this connection's active snapshot first");
+        };
+        refuseBesideSnapshot();
         const asked = (
           this.#server.options.snapshots ?? this.#server.engine.snapshots
         )?.importable?.();
         if (asked != null) {
           await asked;
           abort.signal.throwIfAborted();
+          // One may have opened during the wait: its reads could not go on once this reserves.
+          refuseBesideSnapshot();
         }
+        // Another import of this connection that waited too was aborted when the first reserved.
         reserved = true;
         await this.#server.reserveReplacement(this, request.seq, abort.signal);
       }

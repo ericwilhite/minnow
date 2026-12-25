@@ -18316,6 +18316,27 @@ export const FULL_STORAGE_REACH = [
   "failed open recovered",
 ] as const;
 
+/** Kills, power losses and storage errors at any step, then reopens (`open-safety-generated`). */
+export const OPEN_SAFETY_REACH = [
+  "OPFS",
+  "IndexedDB",
+  "strict",
+  "relaxed",
+  "killed while writing the log",
+  "killed before the log's flush",
+  "killed before a root's flush",
+  "killed in a transaction",
+  "killed during an open",
+  "killed during two opens in a row",
+  "open refused by a storage error",
+  "operation failed by a storage error",
+  "taken over by another tab",
+  "power loss right after a reopen showed its rows",
+  "power loss after a reopen and a write",
+  "import",
+  "compact",
+] as const;
+
 /** Requests of two tabs at once while the disk fills and frees (`full-storage-load-generated`). */
 export const FULL_STORAGE_LOAD_REACH = [
   "OPFS",
