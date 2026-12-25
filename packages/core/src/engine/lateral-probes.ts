@@ -43,6 +43,7 @@ import {
   correlationProbeAlias,
   expressionHasVolatileOrSequenceCall,
   isFallibleFreeExpression,
+  isFallibleFreePredicate,
   isLateralPrefixSharingEnabled,
   knownSourceColumns,
   optimizeDerivedAfterBinding,
@@ -350,7 +351,7 @@ function placeConditions(
       joined.push(asExpression(predicate));
       continue;
     }
-    const safe = isFallibleFreeExpression(left) && isFallibleFreeExpression(right);
+    const safe = isFallibleFreePredicate(predicate);
     const nested = hasSubquery(left) || hasSubquery(right);
     if (safe || nested) kept.push(predicate);
     if (nested || (safe && !aliases.has(probe.alias))) continue;
@@ -599,6 +600,7 @@ function mayFail(block: CompiledQuery): boolean {
       if (parts.some((part) => part.kind !== "wildcard" && !isFallibleFreeExpression(part)))
         found = true;
     });
+    if (![...nested.predicates, ...nested.having].every(isFallibleFreePredicate)) found = true;
     if (!found) forEachNestedBlock(nested, visit);
   };
   visit(block);
@@ -1501,8 +1503,7 @@ export function shareLateralPrefix(
         (isVolatile
           ? hasPrefixRef && !skippedEarlierPrefixError
           : (!hasFilteringRemainingJoin && !skippedEarlierPredicate) ||
-            (isFallibleFreeExpression(predicate.left) &&
-              isFallibleFreeExpression(predicate.right)));
+            isFallibleFreePredicate(predicate));
       if (canMove) {
         movedPredicates.push(predicate);
       } else {

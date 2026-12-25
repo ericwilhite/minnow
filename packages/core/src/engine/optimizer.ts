@@ -5958,12 +5958,12 @@ function decorrelateGeneralScalar(
       shape.expression = replaceExpressionReferences(shape.expression, shapeReplacements);
     }
     const source = { table: probesAlias, alias: probesAlias, derived: probes };
-    const missingProbe: Expression = { kind: "literal", value: null };
-    const keyProbes = keys.map((key) => {
-      const refKey = key.outer.kind === "column" ? structuredRefKey(key.outer) : "";
-      const idx = references.findIndex((ref) => ref.key === refKey);
-      return (idx >= 0 ? probeReferences[idx] : undefined) ?? missingProbe;
-    });
+    // A key reads the probe source as the rest of `rows` does: an expression over the outer row is
+    // computed again from its columns there. A reference without a probe column stays an outer
+    // reference, which is refused, and never a value that matches nothing.
+    const keyProbes = keys.map((key) =>
+      replaceExpressionReferences(clonePlanTree(key.outer), replacements),
+    );
     const keysReadBase = keys.every((key) => {
       const parts = key.inner.kind === "column" ? key.inner.reference.split(".") : [];
       return parts.length === 1 || parts[0] === rows.base.alias;
@@ -5974,11 +5974,13 @@ function decorrelateGeneralScalar(
       (!keysReadBase || keys.some((key) => key.operator !== "="))
     ) {
       probeKeyGuard = keys.reduce<Expression | undefined>((acc, key, index) => {
+        const probe = keyProbes[index];
+        if (probe === undefined) throw new Error("Correlation key is missing its probe");
         const cond: Expression = {
           kind: "condition",
           operator: key.operator,
           left: clonePlanTree(key.inner),
-          right: clonePlanTree(keyProbes[index] ?? missingProbe),
+          right: clonePlanTree(probe),
         };
         return acc === undefined
           ? cond
@@ -5999,11 +6001,10 @@ function decorrelateGeneralScalar(
       // A probe introduced before the original joins is visible to every JOIN ON expression.
       // Keys that read one of those later joins remain WHERE predicates over the complete row.
       rows.joins.unshift(crossJoinPlan(source));
-      crossJoinKeyPredicates = keys.map((key, index) => ({
-        left: key.inner,
-        operator: key.operator,
-        right: keyProbes[index] ?? missingProbe,
-      }));
+      crossJoinKeyPredicates = keyProbes.flatMap((right, index) => {
+        const key = keys[index];
+        return key === undefined ? [] : [{ left: key.inner, operator: key.operator, right }];
+      });
     }
   }
 
@@ -9165,6 +9166,31 @@ function sortPredicatesByEvalCost(predicates: readonly Predicate[]): Predicate[]
     .map((entry) => entry.pred);
 }
 
+/** Whether a pattern can be refused: a LIKE pattern that ends in its escape, a SIMILAR TO regex. */
+function patternMayBeRefused({
+  operator,
+  right,
+  escape,
+}: Predicate | Extract<Expression, { kind: "condition" }>): boolean {
+  switch (operator) {
+    case "LIKE":
+    case "NOT LIKE":
+    case "ILIKE":
+    case "NOT ILIKE":
+      return (
+        escape !== undefined ||
+        right.kind !== "literal" ||
+        (typeof right.value === "string" && right.value.includes("\\"))
+      );
+    case "SIMILAR TO":
+    case "NOT SIMILAR TO":
+      return true;
+    default:
+      return false;
+  }
+}
+
+/** Whether computing `expression` can raise no error for any row. */
 export function isFallibleFreeExpression(expression: Expression): boolean {
   switch (expression.kind) {
     case "literal":
@@ -9176,6 +9202,8 @@ export function isFallibleFreeExpression(expression: Expression): boolean {
     case "not":
       return isFallibleFreeExpression(expression.operand);
     case "condition":
+      if (patternMayBeRefused(expression)) return false;
+    // falls through
     case "logical":
       return (
         isFallibleFreeExpression(expression.left) && isFallibleFreeExpression(expression.right)
@@ -9191,6 +9219,15 @@ export function isFallibleFreeExpression(expression: Expression): boolean {
     default:
       return false;
   }
+}
+
+/** {@link isFallibleFreeExpression} for a condition of a WHERE, HAVING or ON. */
+export function isFallibleFreePredicate(predicate: Predicate): boolean {
+  return (
+    !patternMayBeRefused(predicate) &&
+    isFallibleFreeExpression(predicate.left) &&
+    isFallibleFreeExpression(predicate.right)
+  );
 }
 
 export function outerProbeBlockWithMeta(
@@ -9241,14 +9278,10 @@ export function outerProbeBlockWithMeta(
           prefix.retainsAll,
           activeSubqueries,
         ) &&
-        (allOuterKept ||
-          (isFallibleFreeExpression(predicate.left) && isFallibleFreeExpression(predicate.right))),
+        (allOuterKept || isFallibleFreePredicate(predicate)),
     )
     .map((predicate) => clonePlanTree(predicate));
-  const hasFallibleExtra = safeExtras.some(
-    (predicate) =>
-      !isFallibleFreeExpression(predicate.left) || !isFallibleFreeExpression(predicate.right),
-  );
+  const hasFallibleExtra = !safeExtras.every(isFallibleFreePredicate);
   const expressions = outerExpressions.map((expression) => clonePlanTree(expression));
   if (hasFallibleExtra && (retainedJoins.length > 0 || baseProbes.length > 0)) {
     // Isolate fallible CASE guards above every filtering outer join and outer WHERE conjunct
@@ -10759,25 +10792,14 @@ function correlationComparison(
 ): CorrelationKey | undefined {
   const { left, right } = predicate;
   if (declaredTypesActive() && comparisons && predicate.operator === "IS NOT DISTINCT FROM") {
-    // The outer side may be the outer value's text, which stands for its spelling.
-    const outer = right.kind === "call" ? right.arguments[0] : right;
-    const key =
-      outer === undefined
-        ? undefined
-        : correlationComparison(
-            { left, operator: "=", right: outer },
-            innerScope,
-            outerScope,
-            comparisons,
-            getInnerCols,
-          );
-    return key === undefined || (right.kind === "call" && key.outer !== outer)
-      ? undefined
-      : {
-          inner: key.inner,
-          outer: right.kind === "call" ? right : key.outer,
-          operator: predicate.operator,
-        };
+    const key = correlationComparison(
+      { left, operator: "=", right },
+      innerScope,
+      outerScope,
+      comparisons,
+      getInnerCols,
+    );
+    return key && { ...key, operator: predicate.operator };
   }
   if (
     predicate.operator !== "=" &&
@@ -10812,8 +10834,20 @@ function correlationComparison(
     if (outerScope.has(alias)) return "outer";
     return undefined;
   };
-  const isPureOuterExpression = (expr: Expression): boolean => {
-    if (expressionHasVolatileOrSequenceCall(expr)) return false;
+  // An outer expression that is a key moves out of its subquery and is computed once for every
+  // outer row, also where the subquery is not reached (`CASE WHEN k <> 0 THEN (SELECT ... = 10 /
+  // k) END`) or finds no inner row. So a key must not be able to fail. The text of an outer value,
+  // which correlated-sources.ts compares where equal values are spelled in two ways, cannot.
+  const cannotFail = (expr: Expression): boolean =>
+    isFallibleFreeExpression(expr) ||
+    (expr.kind === "call" &&
+      expr.name === "CAST" &&
+      expr.arguments[1]?.kind === "literal" &&
+      expr.arguments[1].value === "string" &&
+      expr.arguments[0] !== undefined &&
+      isFallibleFreeExpression(expr.arguments[0]));
+  const isOuterKey = (expr: Expression): boolean => {
+    if (!cannotFail(expr)) return false;
     let sawOuter = false;
     const visit = (node: Expression): boolean => {
       if (node.kind === "column") {
@@ -10823,13 +10857,7 @@ function correlationComparison(
         }
         return false;
       }
-      if (node.kind === "subquery" || node.kind === "exists" || node.kind === "window") {
-        return false;
-      }
-      for (const child of childExpressions(node)) {
-        if (!visit(child)) return false;
-      }
-      return true;
+      return childExpressions(node).every(visit);
     };
     return visit(expr) && sawOuter;
   };
@@ -10843,13 +10871,13 @@ function correlationComparison(
     }
     return undefined;
   }
-  // Allow non-volatile outer-only expressions (e.g. empty-group CASE from a prior equality
-  // LATERAL) to stay in equality decorrelation instead of escalating to probe subqueries.
+  // An expression over the outer row alone that cannot fail (e.g. the CASE that gives an empty
+  // group its count, from a LATERAL before this one) is a key as a column is.
   if (comparisons && operator === "=") {
-    if (left.kind === "column" && sideOf(left) === "inner" && isPureOuterExpression(right)) {
+    if (left.kind === "column" && sideOf(left) === "inner" && isOuterKey(right)) {
       return { inner: left, outer: right, operator };
     }
-    if (right.kind === "column" && sideOf(right) === "inner" && isPureOuterExpression(left)) {
+    if (right.kind === "column" && sideOf(right) === "inner" && isOuterKey(left)) {
       return { inner: right, outer: left, operator };
     }
   }

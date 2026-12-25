@@ -18139,6 +18139,43 @@ export const LATERAL_OUTER_NULL_EXT_REACH = [
   "derived right join",
 ] as const;
 
+/** next/testing/correlated-key-pglite.test.ts: keys computed from the outer row, and what asks. */
+export const CORRELATED_KEY_REACH = [
+  "column key",
+  "arithmetic key",
+  "parameter key",
+  "COALESCE key",
+  "key over both rows",
+  "function key",
+  "text key",
+  "CASE key",
+  "cast key",
+  "key that can fail",
+  "equals",
+  "IS NOT DISTINCT FROM",
+  "range",
+  "one condition",
+  "inner condition",
+  "outer condition",
+  "condition on the outer row alone",
+  "a second expression key",
+  "count",
+  "other aggregate",
+  "first row",
+  "EXISTS",
+  "NOT EXISTS",
+  "IN",
+  "NOT IN",
+  "ANY or ALL",
+  "derived source",
+  "joined source",
+  "empty source",
+  "a key computed again beside other outer values",
+  "rows with different answers",
+  "a DELETE of some rows",
+  "an UPDATE to the answer",
+] as const;
+
 /** `checkIntegrity()` while DDL commits (`integrity-beside-ddl`). */
 export const INTEGRITY_BESIDE_DDL_REACH = [
   "DROP TABLE during the check",
