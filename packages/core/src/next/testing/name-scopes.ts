@@ -60,6 +60,8 @@ export interface NamedStatement {
   /** Statements before and after it that make and drop what it reads. */
   readonly before: readonly string[];
   readonly after: readonly string[];
+  /** What the statement wrote, read before `after`. */
+  readonly written?: string;
   readonly parameters: readonly number[];
   readonly reached: ReadonlySet<string>;
 }
@@ -74,15 +76,35 @@ export const NAME_PLACES = [
   "update",
   "delete",
 ] as const;
-type Place = (typeof NAME_PLACES)[number];
+/** The places of `wide` statements: writes with sources beside the target too. */
+export const WIDE_NAME_PLACES = [
+  "query",
+  "query",
+  "update",
+  "delete",
+  "update from",
+  "delete using",
+  "delete using",
+  "merge",
+] as const;
+type Place = (typeof NAME_PLACES)[number] | (typeof WIDE_NAME_PLACES)[number];
 
 export class NameStatements {
   readonly #random: () => number;
   #reached = new Set<string>();
   #parameters: number[] | null = null;
   #ctes: Source[] = [];
+  /** The aliases of outer queries that the ON conditions of one FROM have read. */
+  #outerRead = new Set<string>();
 
-  constructor(seed: number) {
+  /**
+   * `wide`: up to three entries in a FROM, which often repeat an alias of an outer query, FULL JOIN,
+   * `generate_series`, and the places of `WIDE_NAME_PLACES`.
+   */
+  constructor(
+    seed: number,
+    readonly wide = false,
+  ) {
     this.#random = mulberry32(seed);
   }
 
@@ -101,7 +123,7 @@ export class NameStatements {
     return { ...statement, sql, parameters, reached: this.#reached };
   }
 
-  #statement(place: Place): Pick<NamedStatement, "sql" | "before" | "after"> {
+  #statement(place: Place): Omit<NamedStatement, "parameters" | "reached"> {
     switch (place) {
       case "query":
         return { sql: this.#ordered(this.#query(null, 2)), before: [], after: [] };
@@ -144,7 +166,84 @@ export class NameStatements {
           after: ["DELETE FROM p", ROWS.p],
         };
       }
+      case "update from":
+      case "delete using":
+      case "merge":
+        return {
+          before: [],
+          sql: this.#withSources(place),
+          written: "SELECT id, a, k FROM p",
+          after: ["DELETE FROM p", ROWS.p],
+        };
     }
+  }
+
+  /** A write that joins its target, `p`, with other sources. */
+  #withSources(place: "update from" | "delete using" | "merge"): string {
+    const target: Source = {
+      alias: this.#pick(["p", "P", "t", "x.y"]),
+      columns: RELATIONS.p ?? [],
+    };
+    const alone: Level = { sources: [target], outer: null };
+    const into = `p AS ${this.#written(target.alias)}`;
+    // One source with one row at most for each of the target: its values may be written.
+    const single = place === "merge" || this.#chance(0.6);
+    const joined = single ? this.#keyed(target.alias) : this.#from(null, 1, [target.alias]);
+    const { from, sources } = joined;
+    const all: Level = { sources: [target, ...sources], outer: null };
+    const key = `${this.#of(all, target, "id")} = ${this.#of(all, sources[0] ?? target, sources[0]?.columns[0] ?? "id")}`;
+    const readable = single ? all : alone;
+    if (place === "merge") {
+      const source: Level = { sources, outer: null };
+      const also = (level: Level): string =>
+        this.#chance(0.4) ? ` AND ${this.#condition(level, this.#chance(0.3) ? 1 : 0)}` : "";
+      const matched = this.#chance(0.5)
+        ? "DELETE"
+        : `UPDATE SET a = ${this.#chance(0.3) ? this.#subquery(all, 1) : this.#value(all, 0)}`;
+      const inserted = `(${this.#of(source, sources[0] ?? target, sources[0]?.columns[0] ?? "id")} + 100, ${this.#value(source, 0)}, ${this.#number()})`;
+      return `MERGE INTO ${into} USING ${from} ON ${key}${also(all)} WHEN MATCHED${also(all)} THEN ${matched} WHEN NOT MATCHED${also(source)} THEN INSERT VALUES ${inserted}`;
+    }
+    const where = single
+      ? `${key}${this.#chance(0.6) ? ` AND ${this.#condition(all, 1)}` : ""}`
+      : `${this.#column(all)} = ${this.#column(all)} AND ${this.#condition(all, 1)}`;
+    const names = [...target.columns, ...sources.flatMap(({ columns }) => columns)];
+    let returning: string;
+    if (single && new Set(names).size === names.length && this.#chance(0.7)) {
+      returning = "*";
+      this.#reached.add("RETURNING * with sources");
+    } else {
+      // A column of a source is returned by its name alone.
+      const own = sources
+        .flatMap(({ columns }) => columns)
+        .filter((name) => sources.includes(finds(all, name) ?? target));
+      const reads = this.#names(2).map((name) => {
+        const read = single && own.length > 0 && this.#chance(0.6) ? this.#pick(own) : null;
+        if (read !== null) this.#reached.add("RETURNING a column of a source");
+        return `${read === null ? this.#of(all, target, this.#pick(target.columns)) : this.#written(read)} AS ${this.#written(name)}`;
+      });
+      returning = reads.join(", ");
+    }
+    if (place === "delete using")
+      return `DELETE FROM ${into} USING ${from} WHERE ${where} RETURNING ${returning}`;
+    const value = this.#chance(0.7) ? this.#value(readable, 0) : this.#subquery(readable, 1);
+    return `UPDATE ${into} SET a = ${value} FROM ${from} WHERE ${where} RETURNING ${returning}`;
+  }
+
+  /** A table under an alias and, mostly, other column names; the first column is its key. */
+  #keyed(taken: string): { from: string; sources: Source[] } {
+    const [name, columns] = this.#pick(Object.entries(RELATIONS));
+    const alias = this.#name([taken]);
+    if (this.#chance(0.3))
+      return {
+        from: `${this.#written(name)} AS ${this.#written(alias)}`,
+        sources: [{ alias, columns }],
+      };
+    const renamed = this.#names(columns.length);
+    this.#reached.add("a column list beside the target");
+    return {
+      from: `${this.#written(name)} AS ${this.#written(alias)} (${renamed.map((column) => this.#written(column)).join(", ")})`,
+      sources: [{ alias, columns: renamed }],
+    };
   }
 
   /** RETURNING over `target`, under other names than its own. */
@@ -263,7 +362,12 @@ export class NameStatements {
     }
   }
 
-  #from(outer: Level | null, depth: number): { from: string; sources: Source[] } {
+  #from(
+    outer: Level | null,
+    depth: number,
+    also: readonly string[] = [],
+  ): { from: string; sources: Source[] } {
+    if (this.wide) return this.#wideFrom(outer, depth, also);
     const sources: Source[] = [];
     let from = "";
     const count = this.#chance(0.4) ? 2 : 1;
@@ -285,8 +389,66 @@ export class NameStatements {
     return { from, sources };
   }
 
+  /** Up to three entries. An ON reads those it joins, from the last comma on, and the outer ones. */
+  #wideFrom(
+    outer: Level | null,
+    depth: number,
+    also: readonly string[],
+  ): { from: string; sources: Source[] } {
+    const sources: Source[] = [];
+    const read = new Set<string>();
+    let from = "";
+    let first = 0;
+    const count = 1 + this.#below(3);
+    for (let at = 0; at < count; at += 1) {
+      const taken = [...also, ...sources.map(({ alias }) => alias)];
+      const lateral = at > 0 && depth > 0 && this.#chance(0.2);
+      let { sql, source } = lateral
+        ? this.#derived({ sources: [...sources], outer }, depth, taken, "LATERAL ")
+        : this.#source(outer, depth, taken);
+      const hidden = [...read].filter((alias) => !taken.includes(alias));
+      if (!lateral && hidden.length > 0 && this.#chance(0.6)) {
+        // An alias that an ON before it read of an outer query.
+        const [name, columns] = this.#pick(Object.entries(RELATIONS));
+        const alias = this.#pick(hidden);
+        sql = `${this.#written(name)} AS ${this.#written(alias)}`;
+        source = { alias, columns };
+        this.#reached.add("an alias that an earlier ON reads of an outer query");
+      }
+      if (at === 0) from = sql;
+      else {
+        // (Not supported: a FULL JOIN after a comma or beside a target, and most in a correlated query.)
+        const full = !lateral && first === 0 && also.length === 0 && this.#chance(outer ? 0.2 : 1);
+        const kind = this.#below(full ? 6 : 4);
+        if (kind === 0) {
+          from += `, ${sql}`;
+          first = at;
+        } else {
+          const left = sources.slice(first);
+          const joined: Level = { sources: [...left, source], outer };
+          this.#outerRead = new Set();
+          const own = (of: Source): string => this.#of(joined, of, this.#pick(of.columns));
+          const both = (): string => `${own(this.#pick(left))} = ${own(source)}`;
+          if (kind < 3)
+            from += ` JOIN ${sql} ON ${this.#chance(0.1) ? "false" : `${this.#column(joined)} = ${this.#column(joined)}`}`;
+          else if (kind === 3)
+            from += ` LEFT JOIN ${sql} ON ${this.#column(joined)} = ${this.#column(joined)}`;
+          else {
+            from += ` FULL JOIN ${sql} ON ${both()}`;
+            this.#reached.add("full join");
+          }
+          for (const alias of this.#outerRead) read.add(alias);
+        }
+        this.#reached.add(lateral ? "lateral" : "join");
+      }
+      sources.push(source);
+    }
+    return { from, sources };
+  }
+
   #source(outer: Level | null, depth: number, taken: readonly string[]): Named {
     if (depth > 0 && this.#chance(0.3)) return this.#derived(null, depth, taken, "", outer);
+    if (this.wide && this.#chance(0.2)) return this.#series(outer, taken);
     const ctes = this.#ctes.map(({ alias, columns }) => ({ name: alias, columns, cte: true }));
     const relations = [
       ...ctes,
@@ -329,6 +491,26 @@ export class NameStatements {
     return {
       sql: `${word}(${sql}) AS ${this.#written(alias)}${list}`,
       source: { alias, columns: renamed ?? columns },
+    };
+  }
+
+  /** `generate_series`, whose column has its alias or a name of its own: often an outer column's. */
+  #series(outer: Level | null, taken: readonly string[]): Named {
+    const columns = outer?.sources.flatMap((source) => source.columns) ?? [];
+    const name = (): string =>
+      columns.length > 0 && this.#chance(0.6) ? this.#pick(columns) : this.#name(taken);
+    const call = `generate_series(1, ${String(1 + this.#below(3))})`;
+    const column = name();
+    if (columns.includes(column)) this.#reached.add("a series named like an outer column");
+    if (this.#chance(0.5) && !taken.includes(column))
+      return {
+        sql: `${call} ${this.#written(column)}`,
+        source: { alias: column, columns: [column] },
+      };
+    const alias = this.#name(taken);
+    return {
+      sql: `${call} AS ${this.#written(alias)} (${this.#written(column)})`,
+      source: { alias, columns: [column] },
     };
   }
 
@@ -382,17 +564,33 @@ export class NameStatements {
     if (at !== level) this.#reached.add("an outer column");
     const source = this.#pick(at.sources);
     const name = this.#pick(source.columns);
+    const text = this.#meaning(level, source, name);
+    // Hidden by a source of the same name nearer by, and by a column of the same name.
+    if (text === null) return this.#column({ sources: level.sources, outer: null });
+    if (at !== level) this.#outerRead.add(source.alias);
+    return text;
+  }
+
+  /** `name` of `source`, which is one of `level`'s own. */
+  #of(level: Level, source: Source, name: string): string {
+    return (
+      this.#meaning(level, source, name) ?? `${this.#written(source.alias)}.${this.#written(name)}`
+    );
+  }
+
+  /** `name` of `source` in the scope of `level`, or null where nothing written means it. */
+  #meaning(level: Level, source: Source, name: string): string | null {
+    const near = level.sources.includes(source);
     const bare = finds(level, name) === source ? this.#written(name) : null;
     let named: Level | null = level;
     while (named !== null && !named.sources.some(({ alias }) => alias === source.alias))
       named = named.outer;
     const reachable = named?.sources.includes(source) === true;
     if (bare !== null && (!reachable || this.#chance(0.5))) {
-      if (at !== level) this.#reached.add("an outer column without its source");
+      if (!near) this.#reached.add("an outer column without its source");
       return bare;
     }
-    // Hidden by a source of the same name nearer by, and by a column of the same name.
-    if (!reachable) return this.#column({ sources: level.sources, outer: null });
+    if (!reachable) return null;
     return `${this.#written(source.alias)}.${this.#written(name)}`;
   }
 

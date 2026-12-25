@@ -105,6 +105,8 @@
     "next-escape-strings": [770102],
     "next-except-spill": [770102, 770107],
     "next-index-build": [],
+    "next-name-scopes": [],
+    "next-name-scopes-wide": [],
     "next-operator-sqlstate": [770107, 770108],
     "next-plain-input": [],
     "next-referential-batches": [770109],

@@ -17614,6 +17614,19 @@ export const NAME_SCOPES_REACH = [
   ...["outputs that differ by case", "an outer column", "an outer column without its source"],
 ] as const;
 
+/** next/testing/name-scopes-pglite.test.ts: longer FROM lists, and writes with other sources. */
+export const NAME_SCOPES_WIDE_REACH = [
+  ...["query", "update", "delete", "update from", "delete using", "merge"].map(
+    (place) => `place: ${place}`,
+  ),
+  "an alias that an earlier ON reads of an outer query",
+  "full join",
+  "a series named like an outer column",
+  "a column list beside the target",
+  "RETURNING * with sources",
+  "RETURNING a column of a source",
+] as const;
+
 /** next/testing/name-scopes-pglite.test.ts: live queries whose rows a write to a table changed. */
 export const NAME_SCOPES_LIVE_REACH = [
   "changed by INSERT",

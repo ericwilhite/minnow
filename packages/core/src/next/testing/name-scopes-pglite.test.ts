@@ -13,10 +13,15 @@
  */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
-import { createReach, NAME_SCOPES_LIVE_REACH, NAME_SCOPES_REACH } from "../../testing/reach.js";
+import {
+  createReach,
+  NAME_SCOPES_LIVE_REACH,
+  NAME_SCOPES_REACH,
+  NAME_SCOPES_WIDE_REACH,
+} from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
-import { NAME_PLACES, NAME_SCOPE_SETUP, NameStatements } from "./name-scopes.js";
+import { NAME_PLACES, NAME_SCOPE_SETUP, NameStatements, WIDE_NAME_PLACES } from "./name-scopes.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
 type Row = Readonly<Record<string, unknown>>;
@@ -86,22 +91,26 @@ async function minnow() {
   };
 }
 
-it.each(seedsFor("next-name-scopes", [0x6e01, 0x6e02, 0x6e03, 0x6e04]))(
-  "reads the names PostgreSQL reads (seed %i)",
-  async (seed) => {
-    const reach = createReach<string>("name scopes", NAME_SCOPES_REACH);
-    const refused = { unsupported: 0, notFound: 0 };
-    const { run, close } = await minnow();
-    try {
-      const names = new NameStatements(seed);
-      for (let at = 0; at < STATEMENTS; at += 1) {
-        const statement = names.next(NAME_PLACES[at % NAME_PLACES.length] ?? "query");
-        reach.beginHistory();
-        let same = true;
+async function readsTheSameNames(
+  names: NameStatements,
+  places: typeof NAME_PLACES | typeof WIDE_NAME_PLACES,
+  reached: readonly string[],
+): Promise<void> {
+  const reach = createReach<string>("name scopes", reached);
+  const refused = { unsupported: 0, notFound: 0 };
+  const { run, close } = await minnow();
+  try {
+    for (let at = 0; at < STATEMENTS; at += 1) {
+      const statement = names.next(places[at % places.length] ?? "query");
+      const { written } = statement;
+      reach.beginHistory();
+      let same = true;
+      try {
         // A definition may be refused too; what reads it then says nothing.
         for (const { sql, parameters } of [
           ...statement.before.map((text) => ({ sql: text, parameters: [] })),
           statement,
+          ...(written === undefined ? [] : [{ sql: written, parameters: [] }]),
         ]) {
           const expected = await outcome(postgres, sql, parameters);
           const actual = await outcome(run, sql, parameters);
@@ -110,21 +119,39 @@ it.each(seedsFor("next-name-scopes", [0x6e01, 0x6e02, 0x6e03, 0x6e04]))(
           if ("state" in expected) break;
           if ("state" in actual && UNSUPPORTED.has(actual.state)) refused.unsupported += 1;
           else if ("state" in actual && NOT_FOUND.has(actual.state)) refused.notFound += 1;
-          else expect(actual, `${sql} ${JSON.stringify(parameters)}`).toEqual(expected);
+          else
+            expect(actual, `${sql} ${JSON.stringify(parameters)} of ${statement.sql}`).toEqual(
+              expected,
+            );
           if (!same) break;
-          if (sql === statement.sql && "rows" in expected && expected.rows.length > 0)
-            for (const reached of statement.reached) reach.reach(reached);
+          // What a write without RETURNING did shows in the rows after it.
+          if (sql === (written ?? statement.sql) && "rows" in expected && expected.rows.length > 0)
+            for (const state of statement.reached) if (reached.includes(state)) reach.reach(state);
         }
+      } finally {
+        // Also after a failure: the tests share one PostgreSQL.
         for (const sql of statement.after)
           for (const undo of [postgres, run]) await outcome(undo, sql, []);
       }
-      expect(refused.unsupported).toBeLessThanOrEqual(STATEMENTS / 8);
-      expect(refused.notFound).toBeLessThanOrEqual(STATEMENTS / 25);
-      reach.assertReached();
-    } finally {
-      await close();
     }
-  },
+    expect(refused.unsupported).toBeLessThanOrEqual(STATEMENTS / 8);
+    expect(refused.notFound).toBeLessThanOrEqual(STATEMENTS / 25);
+    reach.assertReached();
+  } finally {
+    await close();
+  }
+}
+
+it.each(seedsFor("next-name-scopes", [0x6e01, 0x6e02, 0x6e03, 0x6e04]))(
+  "reads the names PostgreSQL reads (seed %i)",
+  (seed) => readsTheSameNames(new NameStatements(seed), NAME_PLACES, NAME_SCOPES_REACH),
+  120_000,
+);
+
+it.each(seedsFor("next-name-scopes-wide", [0x6e11, 0x6e12, 0x6e13, 0x6e14]))(
+  "reads them in longer FROM lists and in writes with sources (seed %i)",
+  (seed) =>
+    readsTheSameNames(new NameStatements(seed, true), WIDE_NAME_PLACES, NAME_SCOPES_WIDE_REACH),
   120_000,
 );
 

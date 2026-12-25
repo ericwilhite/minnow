@@ -38,6 +38,11 @@ const SUITES: Suite[] = [
   },
   { name: "next-except-spill", file: "packages/core/src/next/testing/except-spill-pglite.test.ts" },
   { name: "next-index-build", file: "packages/core/src/next/testing/index-build-pglite.test.ts" },
+  { name: "next-name-scopes", file: "packages/core/src/next/testing/name-scopes-pglite.test.ts" },
+  {
+    name: "next-name-scopes-wide",
+    file: "packages/core/src/next/testing/name-scopes-pglite.test.ts",
+  },
   {
     name: "next-operator-sqlstate",
     file: "packages/core/src/next/testing/operator-sqlstate-pglite.test.ts",
