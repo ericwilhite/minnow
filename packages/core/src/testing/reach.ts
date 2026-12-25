@@ -18120,8 +18120,10 @@ export const LATERAL_VOLATILE_WHERE_REACH = [
   "range chain",
   "count second lateral",
   "max second lateral",
+  "second lateral of many rows",
   "always-true nextval predicate",
   "selective nextval predicate",
+  "a check that can fail before nextval over a column",
   "insert select",
 ] as const;
 

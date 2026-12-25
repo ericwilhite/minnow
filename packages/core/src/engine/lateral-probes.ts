@@ -1483,38 +1483,41 @@ export function shareLateralPrefix(
   const hasFilteringRemainingJoin = remainingJoins.some(
     (join) => join.kind !== "left" || join.full === true,
   );
-  const movedPredicates: Predicate[] = [];
-  const keptPredicates: Predicate[] = [];
+  const moved = new Set<Predicate>();
+  // Checks over the prefix alone that stay above the later joins unless a volatile condition,
+  // which is evaluated once for each row they keep, takes them into the prefix with it.
+  const checks: Predicate[] = [];
   let skippedEarlierPredicate = false;
-  let skippedEarlierPrefixError = false;
-  if (!hasOuterPaddingRemainingJoin && block.predicates.length > 0) {
+  if (!hasOuterPaddingRemainingJoin) {
     for (const predicate of block.predicates) {
       const touchesNonPrefix = refPlan.predicateTouchesNonPrefix.has(predicate);
-      const refs = refPlan.predicateRefs.get(predicate);
-      const hasPrefixRef = refs !== undefined && refs.length > 0;
+      const hasPrefixRef = (refPlan.predicateRefs.get(predicate)?.length ?? 0) > 0;
       const isVolatile =
         expressionHasVolatileOrSequenceCall(predicate.left) ||
         expressionHasVolatileOrSequenceCall(predicate.right);
       const hasSubquery =
         expressionHasSubquery(predicate.left) || expressionHasSubquery(predicate.right);
-      const canMove =
-        !touchesNonPrefix &&
-        !hasSubquery &&
-        (isVolatile
-          ? hasPrefixRef && !skippedEarlierPrefixError
-          : (!hasFilteringRemainingJoin && !skippedEarlierPredicate) ||
-            isFallibleFreePredicate(predicate));
-      if (canMove) {
-        movedPredicates.push(predicate);
-      } else {
-        keptPredicates.push(predicate);
-        skippedEarlierPredicate = true;
-        if (!touchesNonPrefix && !isVolatile) skippedEarlierPrefixError = true;
+      if (!touchesNonPrefix && !hasSubquery) {
+        if (isVolatile && hasPrefixRef) {
+          for (const check of checks) moved.add(check);
+          moved.add(predicate);
+          continue;
+        }
+        if (
+          !isVolatile &&
+          ((!hasFilteringRemainingJoin && !skippedEarlierPredicate) ||
+            isFallibleFreePredicate(predicate))
+        ) {
+          moved.add(predicate);
+          continue;
+        }
+        if (!isVolatile) checks.push(predicate);
       }
+      skippedEarlierPredicate = true;
     }
-  } else {
-    keptPredicates.push(...block.predicates);
   }
+  const movedPredicates = block.predicates.filter((predicate) => moved.has(predicate));
+  const keptPredicates = block.predicates.filter((predicate) => !moved.has(predicate));
 
   const hasDuplicateDisplayName = (owner: string, name: string): boolean =>
     findColumnOrdinals(refPlan.colsListByAlias.get(owner), displayColumnName(name)).length > 1;

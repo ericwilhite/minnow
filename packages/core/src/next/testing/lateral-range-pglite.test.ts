@@ -1913,31 +1913,40 @@ it.each(seedsFor("next-lateral-volatile-where", [0x8b21, 0x8b22]))(
 
       const shapeArb = fc.record({
         chain: fc.constantFrom<"eq" | "range">("eq", "range"),
-        secondAgg: fc.constantFrom<"max" | "count">("max", "count"),
-        pred: fc.constantFrom<"gt0" | "mod4">("gt0", "mod4"),
+        secondAgg: fc.constantFrom<"max" | "count" | "rows">("max", "count", "rows"),
+        pred: fc.constantFrom<"gt0" | "mod4" | "row">("gt0", "mod4", "row", "row"),
+        // A check that can fail, before the volatile condition: it decides how often that runs.
+        guard: fc.constantFrom("", "10 / p.id > 1 AND ", "p.a::text LIKE '%0' AND "),
         insertSelect: fc.boolean(),
       });
 
       await fc.assert(
-        fc.asyncProperty(shapeArb, async ({ chain, secondAgg, pred, insertSelect }) => {
+        fc.asyncProperty(shapeArb, async ({ chain, secondAgg, pred, guard, insertSelect }) => {
           reach.beginHistory();
-          const fromClause =
+          const first =
             chain === "eq"
-              ? secondAgg === "max"
-                ? "FROM b2_p p, LATERAL (SELECT count(*) AS n FROM b2_e e WHERE e.k = p.k) l, LATERAL (SELECT max(e.v) AS m FROM b2_e e WHERE e.k = l.n) l2"
-                : "FROM b2_p p, LATERAL (SELECT count(*) AS n FROM b2_e e WHERE e.k = p.k) l, LATERAL (SELECT count(*) AS m FROM b2_e e WHERE e.k = l.n) l2"
-              : secondAgg === "max"
-                ? "FROM b2_p p, LATERAL (SELECT max(e.v) AS n FROM b2_e e WHERE e.v < p.a) l, LATERAL (SELECT max(e.v) AS m FROM b2_e e WHERE e.v < l.n) l2"
-                : "FROM b2_p p, LATERAL (SELECT max(e.v) AS n FROM b2_e e WHERE e.v < p.a) l, LATERAL (SELECT count(*) AS m FROM b2_e e WHERE e.v < l.n) l2";
-          const whereClause =
-            pred === "gt0" ? "WHERE nextval('b2_s1') > 0" : "WHERE nextval('b2_s1') % 4 = 0";
+              ? "SELECT count(*) AS n FROM b2_e e WHERE e.k = p.k"
+              : "SELECT max(e.v) AS n FROM b2_e e WHERE e.v < p.a";
+          const second = { max: "max(e.v)", count: "count(*)", rows: "e.v" }[secondAgg];
+          // Many rows for one outer row, and a third source whose probes repeat both before it.
+          const third =
+            secondAgg === "rows"
+              ? ", LATERAL (SELECT count(*) AS c FROM b2_e e WHERE e.v < l2.m) l3"
+              : "";
+          const fromClause = `FROM b2_p p, LATERAL (${first}) l, LATERAL (SELECT ${second} AS m FROM b2_e e WHERE ${chain === "eq" ? "e.k =" : "e.v <"} l.n) l2${third}`;
+          const volatile = { gt0: "> 0", mod4: "% 4 = 0", row: "+ p.id > 4" }[pred];
+          const whereClause = `WHERE ${guard}nextval('b2_s1') ${volatile}`;
           const selectSql = `SELECT count(*) AS n ${fromClause} ${whereClause}`;
 
           reach.reach(chain === "eq" ? "equality chain" : "range chain");
-          reach.reach(secondAgg === "count" ? "count second lateral" : "max second lateral");
+          reach.reach(
+            secondAgg === "rows" ? "second lateral of many rows" : `${secondAgg} second lateral`,
+          );
           reach.reach(
             pred === "gt0" ? "always-true nextval predicate" : "selective nextval predicate",
           );
+          if (guard !== "" && pred === "row")
+            reach.reach("a check that can fail before nextval over a column");
           if (insertSelect) reach.reach("insert select");
 
           await pg.exec("DELETE FROM b2_dst; DROP SEQUENCE b2_s1; CREATE SEQUENCE b2_s1;");
@@ -1972,7 +1981,7 @@ it.each(seedsFor("next-lateral-volatile-where", [0x8b21, 0x8b22]))(
           const mCalls = Number(resultCell(mCallRes, 0, 0)) - 1;
           expect(mCalls, `nextval calls for ${selectSql}`).toBe(pgCalls);
         }),
-        { seed, numRuns: 24 },
+        { seed, numRuns: 48 },
       );
       reach.assertReached();
     } finally {
