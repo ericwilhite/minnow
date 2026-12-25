@@ -185,12 +185,14 @@ export function aggregateSetOperations(root: Rel): Rel {
 
 function childrenOf(rel: Rel): readonly Rel[] {
   if (rel.op === "setOp") return rel.inputs;
+  if (rel.op === "apply") return [rel.outer, rel.inner];
   if ("left" in rel && "right" in rel) return [rel.left, rel.right];
   if (rel.op === "recursive") return [rel.base, rel.step];
   return "input" in rel ? [rel.input] : [];
 }
 
 function withChildren(rel: Rel, change: (rel: Rel) => Rel): Rel {
+  if (rel.op === "apply") return { ...rel, outer: change(rel.outer), inner: change(rel.inner) };
   if ("left" in rel && "right" in rel)
     return { ...rel, left: change(rel.left), right: change(rel.right) };
   if (rel.op === "recursive") return { ...rel, base: change(rel.base), step: change(rel.step) };

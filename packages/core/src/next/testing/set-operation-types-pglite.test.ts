@@ -58,8 +58,26 @@ const OPERATORS = [
 function hasRel(rel: Rel, test: (rel: Rel) => boolean): boolean {
   if (test(rel)) return true;
   if (rel.op === "setOp") return rel.inputs.some((input) => hasRel(input, test));
+  if (rel.op === "apply") return hasRel(rel.outer, test) || hasRel(rel.inner, test);
+  if (rel.op === "recursive") return hasRel(rel.base, test) || hasRel(rel.step, test);
   if (rel.op === "join") return hasRel(rel.left, test) || hasRel(rel.right, test);
   return "input" in rel && hasRel(rel.input, test);
+}
+
+function collectRelIds(rel: Rel, ids: number[] = []): number[] {
+  ids.push(rel.id);
+  if (rel.op === "setOp") for (const input of rel.inputs) collectRelIds(input, ids);
+  else if (rel.op === "apply") {
+    collectRelIds(rel.outer, ids);
+    collectRelIds(rel.inner, ids);
+  } else if (rel.op === "recursive") {
+    collectRelIds(rel.base, ids);
+    collectRelIds(rel.step, ids);
+  } else if ("left" in rel && "right" in rel) {
+    collectRelIds(rel.left, ids);
+    collectRelIds(rel.right, ids);
+  } else if ("input" in rel) collectRelIds(rel.input, ids);
+  return ids;
 }
 const counted = (rel: Rel): boolean => rel.op === "setOp" && !(rel.kind === "union" && rel.all);
 
@@ -120,7 +138,8 @@ it.each(seedsFor("next-set-operation-types", [0x5e71, 0x5e72]))(
         fc.array(arm, { minLength: 2, maxLength: 3 }),
         fc.array(fc.constantFrom(...OPERATORS), { minLength: 2, maxLength: 2 }),
         fc.boolean(),
-        async (name, arms, ops, two) => {
+        fc.boolean(),
+        async (name, arms, ops, two, nestedLateral) => {
           reach.beginHistory();
           const used = ops.slice(0, arms.length - 1);
           const parts = arms.map(
@@ -135,6 +154,23 @@ it.each(seedsFor("next-set-operation-types", [0x5e71, 0x5e72]))(
           reach.reach(two ? "two keys" : "one key");
           if (used.every((op) => op === "UNION") && used.length === 2)
             reach.reach("a chain of UNION in one aggregation");
+          if (nestedLateral && !two && used[0] !== undefined && !used[0].endsWith("ALL")) {
+            const innerOp = used[0];
+            const outerOp = used[1] ?? "UNION";
+            const sql = `SELECT ${PRESENTATIONAL[name] ?? "u.k::text"} AS k FROM (
+              SELECT l.k FROM (SELECT g, m FROM t_${name} WHERE g < 8) AS o
+              JOIN LATERAL (
+                SELECT k FROM t_${name} WHERE g <= o.g AND m = o.m
+                ${innerOp}
+                SELECT k FROM t_${name} WHERE g >= o.g AND g < o.g + 4
+              ) AS l ON true
+              ${outerOp}
+              SELECT k FROM t_${name} WHERE g < 6
+            ) AS u`;
+            reach.reach("correlated lateral below set operation");
+            await compare(sql);
+            return;
+          }
           await compare(
             `SELECT ${PRESENTATIONAL[name] ?? "k::text"} AS k${two ? ", m" : ""} FROM (${union}) AS u`,
           );
@@ -163,6 +199,72 @@ it("remove duplicates in one aggregation, or count copies to return the left arm
     hasRel(chain, (rel) => rel.op === "setOp" && rel.inputs.length === 3),
     "one UNION ALL of three arms",
   ).toBe(true);
+
+  // Plans containing apply nodes (uncorrelated quantified over INTERVAL keeps apply in lowering):
+  // aggregateSetOperations must rewrite distinct setOps inside apply.outer and apply.inner
+  // without ever synthesizing duplicate rel.ids.
+  const applyOuter = plan(
+    `SELECT u.k FROM (SELECT k FROM t_int4 UNION SELECT m FROM t_int4) AS u
+     WHERE INTERVAL '1 hour' < ANY (SELECT k FROM t_interval)`,
+  );
+  expect(hasRel(applyOuter, (rel) => rel.op === "apply")).toBe(true);
+  expect(hasRel(applyOuter, counted), "apply.outer UNION rewritten").toBe(false);
+  const outerIds = collectRelIds(applyOuter);
+  expect(new Set(outerIds).size).toBe(outerIds.length);
+
+  const applyInner = plan(
+    `SELECT g FROM t_int4
+     WHERE INTERVAL '1 hour' < ANY (SELECT k FROM t_interval UNION SELECT k FROM t_interval)
+     UNION SELECT g FROM t_int4`,
+  );
+  expect(hasRel(applyInner, (rel) => rel.op === "apply")).toBe(true);
+  expect(hasRel(applyInner, counted), "apply.inner UNION rewritten").toBe(false);
+  const innerIds = collectRelIds(applyInner);
+  expect(new Set(innerIds).size).toBe(innerIds.length);
+
+  // Direct IR with higher rel.ids inside apply.inner must not collide when outer setOp synthesizes IDs.
+  const intCol = [
+    { name: "a", type: { kind: "int32" as const, bits: 32 as const }, nullable: false },
+  ];
+  const leaf = (id: number): Rel => ({ op: "values", id, rows: [], output: intCol });
+  const syntheticRoot: Rel = {
+    op: "setOp",
+    id: 7,
+    kind: "union",
+    all: false,
+    inputs: [
+      {
+        op: "project",
+        id: 6,
+        input: {
+          op: "apply",
+          id: 5,
+          mode: "exists",
+          outer: leaf(4),
+          inner: {
+            op: "setOp",
+            id: 9,
+            kind: "union",
+            all: false,
+            inputs: [leaf(8), leaf(10)],
+            output: intCol,
+          },
+          bindings: [],
+          quantified: null,
+          memoize: false,
+          output: [...intCol, { name: "ok", type: { kind: "bool" }, nullable: false }],
+        },
+        exprs: [{ op: "column", index: 0, type: intCol[0].type }],
+        output: intCol,
+      },
+      leaf(3),
+    ],
+    output: intCol,
+  };
+  const rewritten = aggregateSetOperations(syntheticRoot);
+  expect(hasRel(rewritten, counted), "synthetic apply.inner UNION rewritten").toBe(false);
+  const rewrittenIds = collectRelIds(rewritten);
+  expect(new Set(rewrittenIds).size, "no duplicate rel.ids across apply").toBe(rewrittenIds.length);
 });
 
 it.each(["UNION", "INTERSECT", "EXCEPT"])(

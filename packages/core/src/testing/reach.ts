@@ -13185,6 +13185,7 @@ export const SET_OPERATION_TYPES_REACH = [
   "one key",
   "two keys",
   "a chain of UNION in one aggregation",
+  "correlated lateral below set operation",
 ] as const;
 
 /** Set operations against PostgreSQL (set-operation-differential). */
