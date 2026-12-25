@@ -61,6 +61,7 @@
     "soak:memory": "NODE_OPTIONS=--expose-gc vite-node scripts/memory-soak.mts",
     "fixture:format": "vite-node scripts/write-format-fixture.mts",
     "fixture:opfs-format": "vite-node scripts/write-opfs-format-fixture.mts",
+    "fixture:next-format": "vite-node scripts/write-next-format-fixture.mts",
     "devtools:matrix": "vite-node scripts/devtools-unsupported-features.mts",
     "benchmark:sizes": "vite-node scripts/measure-library-sizes.mts",
     "test:browser:conformance": "tsc -b packages/core --force && MINNOW_BROWSER_CONFORMANCE=1 playwright test --config playwright.library.config.ts",
