@@ -96,9 +96,11 @@ it("a LATERAL reads the outer entry when a later entry repeats its alias", async
 });
 
 describe("other statements that worked before the branch", () => {
-  it.fails.each([
-    // 42000, "Correlated EXISTS subquery has no usable outer reference".
+  it.each([
+    // It was 42000: only the select list of the EXISTS reads the outer row.
     "SELECT y.k FROM (SELECT 1) y(k) LEFT JOIN e ON EXISTS (SELECT y.k FROM p n (a, b, c))",
+  ])("%s", compare, 60_000);
+  it.fails.each([
     // 0A000: the alias "x.y" is taken for a whole row before the column "x.y" is looked for.
     'SELECT count(*) FROM "x.y" e WHERE k IN (SELECT "x.y" FROM p "x.y")',
   ])("%s", compare, 60_000);

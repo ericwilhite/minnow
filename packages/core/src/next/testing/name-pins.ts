@@ -224,6 +224,8 @@ export const NAME_PINS: Readonly<Record<string, readonly Pin[]>> = {
     'SELECT d.v FROM (SELECT id AS v, k AS "O" FROM q) d WHERE v IN (SELECT "O" FROM (SELECT id AS "O" FROM p) d WHERE v > 1)',
   ],
   "an outer column in the select list of EXISTS": [
+    "SELECT y.k FROM (SELECT 1) y(k) LEFT JOIN e ON EXISTS (SELECT y.k FROM p n (a, b, c))",
+    "SELECT count(*) FROM e LEFT JOIN q ON NOT EXISTS (SELECT e.k FROM p n (a, b, c)) OR e.k = 1",
     "DELETE FROM q WHERE EXISTS (SELECT q.k FROM (SELECT min(id) AS m FROM e) c) RETURNING id",
     "DELETE FROM q WHERE NOT EXISTS (SELECT v.id, q.k FROM v) RETURNING id",
     "SELECT p.id FROM p JOIN e ON EXISTS (SELECT e.v FROM (SELECT min(id) AS m FROM q) c)",

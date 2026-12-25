@@ -7661,6 +7661,8 @@ function existsAmongRows(
   nextAlias: NextAlias,
 ): Expression {
   const inner = exists.block;
+  // Only the select list read the outer row, and an EXISTS does not use it.
+  if (!blockReferencesOutside(inner)) return exists;
   const answered = decorrelateAggregateExists(block, inner, exists.negated, scope, nextAlias, true);
   if (answered !== undefined) return answered;
   rejectGroupedInner(inner, "EXISTS");
