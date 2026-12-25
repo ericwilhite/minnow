@@ -746,9 +746,8 @@ export class ColumnChunk {
   }
 
   /**
-   * Appends non-null values `from … to` of a flat byte vector in one copy (
-   * wide rows copied value by value). The arena grows, charged, before anything changes, so a
-   * refusal appends nothing.
+   * Appends non-null values `from … to` of a flat byte vector in one copy. The arena grows,
+   * charged, before anything changes, so a refusal appends nothing.
    */
   #appendDenseBytes(bytes: Uint8Array, source: Int32Array, from: number, to: number): void {
     if ((source[to] ?? 0) - (source[from] ?? 0) > MAX_VALUE_BYTES)

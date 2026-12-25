@@ -265,7 +265,7 @@ export class Memtable {
   readonly deltas: Map<number, KeyDelta>;
   /**
    * Deleted positions of this memtable's rows → seq of the delete, charged to the write path's
-   * grant as they grow (not to `bytes`: marks do not make a memtable full). a `Map` of them was never charged, 29.6 MB beside 1,048,576 replayed deletes.
+   * grant as they grow (not to `bytes`: marks do not make a memtable full).
    */
   readonly deletions: MarkTable;
   /**

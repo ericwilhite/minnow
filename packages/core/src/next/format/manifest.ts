@@ -17,8 +17,9 @@
  * - **Addresses.** Everything lives in the store's data space (storage/contract.ts), allocated in
  *   **extents** (`ExtentRef`: a `DATA_ALIGN`-aligned offset and the bytes written), the unit of
  *   allocation and reclaim. Every reference names the extent it lives in: a `BlobRef` is
- *   `{extent, offset, length, checksum}` with `offset` relative to `extent.offset` (storage's shape). So a reachability walk yields each reference's `extent` as it meets it and
- *   never infers an extent from an address.
+ *   `{extent, offset, length, checksum}` with `offset` relative to `extent.offset` (storage's
+ *   shape). So a reachability walk yields each reference's `extent` as it meets it and never infers
+ *   an extent from an address.
  * - **Packing.** Small blobs (metadata blobs, page directories, sketches, the data of small column
  *   chunks) may share one 4 KiB-aligned extent; a large chunk's data has an extent of its own. An
  *   extent is reclaimed as a unit: it is free only when no blob in it is reachable from the current
@@ -41,10 +42,11 @@
  *   old chunk extents unchanged; several roots and groups may reference one extent.
  * - **Reclaim (two generations).** An extent is reusable only when neither the current durable root,
  *   nor the previous durable root (the other root slot), nor any pinned snapshot's root reaches
- *   it (storage/extents.ts, storage/space.ts). Keeping the previous generation means a lost flush that rolls back to the previous root
- *   slot finds its extents intact instead of overwritten. At startup the owner reads both roots'
- *   extent lists (`extentList`; crash orphans are simply unlisted: no job records)
- *   and maintains free space in memory after. Freed space is reused in place; only a free tail is ever released to the platform.
+ *   it (storage/extents.ts, storage/space.ts). Keeping the previous generation means a lost flush
+ *   that rolls back to the previous root slot finds its extents intact instead of overwritten. At
+ *   startup the owner reads both roots' extent lists (`extentList`; crash orphans are simply
+ *   unlisted: no job records) and maintains free space in memory after. Freed space is reused in
+ *   place; only a free tail is ever released to the platform.
  * - **Startup order** (one log scan): acquire the fence → open the store session → open the extent
  *   space (read the current and previous roots' extent lists from the store's root slots) → open the write path
  *   (a single log scan and replay, `publishedRows` staging included) → spill sweep → ready.

@@ -2,9 +2,9 @@
  * The budget one replay read attempt charges (write/engine.ts `#replayRead`): the write path's row
  * account, capped at what the attempt was admitted. A read past its admission is refused here, as
  * the account itself refuses one past its credit, so an attempt never allocates more than its
- * replay step was charged, and a denied attempt is known to need more than it had (
- * an attempt drew on all of the account's free credit, so what it was admitted said nothing of
- * what it needed).
+ * replay step was charged, and a denied attempt is known to need more than it had
+ * (drawing on all of the account's free credit, what it was admitted would say nothing of what it
+ * needed).
  */
 import type { Grant } from "../memory/governor.js";
 import type { ByteBudget } from "../storage/extents.js";

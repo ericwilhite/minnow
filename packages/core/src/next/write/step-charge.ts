@@ -388,8 +388,8 @@ function openingParts(
       filled += settled * opened;
     }
     // Rows that fill the live memtable's partial last chunk may allocate its lazy arrays there
-    // (a first NULL's bitmap, a widening), as `stepCharge` prices a step that stays in it (32 columns' first bitmaps were left out when the step crossed into a
-    // new chunk).
+    // (a first NULL's bitmap, a widening), as `stepCharge` prices a step that stays in it,
+    // also when the step crosses into a new chunk.
     if (first < existing)
       for (let c = 0; c < columns.length; c++) {
         const chunk = live.chunks[c]?.[first];
@@ -1159,8 +1159,8 @@ function storedKeys(
     direction: "asc" as const,
     nulls: "first" as const,
   }));
-  // The keys it finds, for the step's put to add without encoding them again (
-  // a key was encoded, hashed and compared twice, once to price it and once to store it).
+  // The keys it finds, for the step's put to add without encoding, hashing and
+  // comparing them again.
   const held = plan.rows === null ? new Map<number, number>() : undefined;
   if (held !== undefined) found.begin(stored, vectors, plan.from, plan.from + plan.count);
   // One key a call: the batch's writer is as wide as any key its indexes accept, so it is never
@@ -1218,9 +1218,9 @@ function storedKeys(
  * key encoded in `keys` and added to `delta` at `seq`, row `at` as row id `rowIds[at]`, or
  * `firstId + at` when `rowIds` is null. Returns how many it added.
  *
- * A row with a NULL in a key column has no entry, and its key is never encoded (
- * such a tuple was encoded whole and then skipped, so a 2 MiB text beside a NULL grew the key batch
- * past the catalog key limit that prices it, `replayEntryBytes`). The writer stores that tuple at
+ * A row with a NULL in a key column has no entry, and its key is never encoded:
+ * encoded whole and then skipped, a 2 MiB text beside a NULL would grow the key batch past the
+ * catalog key limit that prices it (`replayEntryBytes`). The writer stores that tuple at
  * any size, since it has no entry; only tuples without a NULL are held to the limit. Rows are
  * encoded one run of NULL-free rows at a time, so each keeps its position.
  */

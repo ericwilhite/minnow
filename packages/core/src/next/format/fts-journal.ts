@@ -358,7 +358,8 @@ export async function* ftsPreparedEntries(
   }
 }
 
-/** Full extent-list audit/retirement walk. The caller can deduplicate shared extents, never references. */
+/** Full extent-list audit/retirement walk. The caller can deduplicate shared extents, never
+ * references. */
 export async function* walkFtsJournal(
   initial: BlobRef,
   checkpoint: boolean,

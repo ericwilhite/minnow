@@ -1,7 +1,7 @@
 import { writerViewSource } from "./writer-view.js";
 import { WriterInventoryRequiredError } from "./writer-inventory.js";
 /**
- * each published root references a paged, offset-sorted list of the exact extents it
+ * Each published root references a paged, offset-sorted list of the exact extents it
  * reaches, so startup rebuilds free space from the current and previous roots' lists (two reads
  * of O(extents / LIST_PAGE_EXTENTS) pages) instead of walking every group root.
  *

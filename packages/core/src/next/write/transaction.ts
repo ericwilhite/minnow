@@ -1379,12 +1379,11 @@ function checkRefusal(error: unknown, available: number): never {
     throw new MemoryAdmissionError(
       "statement constraint check",
       error.bytes,
-      // What the governor had free at the refusal (`EngineHooks.governorFree`); a constant 0, it
-      // claimed a figure it never measured (13,255,492 B were free).
+      // What the governor had free at the refusal (`EngineHooks.governorFree`), measured, not a
+      // constant.
       available,
-      // Not a batch too large, and not a claim about who holds the memory:
-      // the check cannot know, and alone nothing else may ("other sessions
-      // hold" with no other session).
+      // Not a batch too large, and not a claim about who holds the memory: the check cannot know,
+      // and there may be no other session.
       "was refused memory for its read: retry once memory is free",
     );
   throw error;
@@ -2376,9 +2375,9 @@ export class StatementImpl implements Statement {
 
   /**
    * Foreign-key actions, run to a fixpoint before the checks (PostgreSQL runs them as the
-   * statement's AFTER triggers), in rounds where each round takes every check queued so far
-   * (an action may queue more, e.g. a cascade into a further table). Rows these actions write go
-   * through the same writers, so their own constraints and actions apply.
+   * statement's AFTER triggers), in rounds: each round takes every check queued so far (an action
+   * may queue more: a cascade into a further table). Rows these actions write go through the same
+   * writers, so their own constraints and actions apply.
    * - **Follow (a parent's key changed, ON UPDATE CASCADE).** Children follow their parent row's
    *   identity: for each child foreign key, the children of every key that changed in the round
    *   are found in one view before any of them is updated, so a key another parent took meanwhile

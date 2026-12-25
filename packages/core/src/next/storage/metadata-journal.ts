@@ -1,8 +1,9 @@
 /**
- * Owner-private page chains for two-generation reclaim descriptors, saved roots and reclaim worklists. Nothing here
- * is a recovery authority: a new owner resets MetadataStore and reconstructs from durable roots.
- * Callers serialize workspace use BEFORE acquiring the ownership-transition barrier. Every
- * operation then uses prepaid frames; it never asks the governor for memory or awaits a loan.
+ * Owner-private page chains for two-generation reclaim descriptors, saved roots and reclaim
+ * worklists. Nothing here is a recovery authority: a new owner resets MetadataStore and
+ * reconstructs from durable roots. Callers serialize workspace use BEFORE acquiring the
+ * ownership-transition barrier. Every operation then uses prepaid frames; it never asks the
+ * governor for memory or awaits a loan.
  */
 import { xxHash32 } from "../hash/xxhash32.js";
 import { quotaRefusal } from "../storage-errors.js";

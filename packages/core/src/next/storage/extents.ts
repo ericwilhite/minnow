@@ -38,10 +38,11 @@
  *   pages, or a chunk and its page directory); they are reclaimed together. Extents have no size
  *   cap.
  * - A **blob** (`BlobRef`) is a checksummed byte range inside one extent: what a reader asks for
- *   (a page, a group root, a directory). It carries its extent and its offset within it, so reclaim and the open walk take a blob's extent from the ref, never infer it from
- *   an address. Small blobs (metadata, small chunks) share packed extents by the format's packing
- *   rule (format/manifest.ts); they are reclaimed with their extent. The space computes every
- *   checksum it hands out.
+ *   (a page, a group root, a directory). It carries its extent and its offset within it, so reclaim
+ *   and the open walk take a blob's extent from the ref, never infer it from an address. Small
+ *   blobs (metadata, small chunks) share packed extents by the format's packing rule
+ *   (format/manifest.ts); they are reclaimed with their extent. The space computes every checksum
+ *   it hands out.
  * - **Blobs are at most `MAX_BLOB_BYTES` (1 MiB).** A larger structure (a catalog, a
  *   long group list, an index run's entries) is split across several blobs by its format. So every
  *   blob fits one read slab, and no single read pins an unbounded buffer.
@@ -71,7 +72,7 @@
  *   accepted). Validation reads only immutable current/new lists. New root extents must come
  *   from current or supplied sealed writers, never the lossy map's complement. Invalid
  *   retirements fail before native root publication (private preparation may already write).
- * - **Two-generation reclaim (reclaim.ts).** Space retired by the publish of generation
+ * - **Two-generation reclaim (retirement-tickets.ts).** Space retired by the publish of generation
  *   g is reused only when the *next* publish (g+1) is durable **and** no pin below g remains.
  *   Until g+1 overwrites the other root slot, that slot holds g−1, the root a reopen falls back to
  *   if g's slot is lost; so the current and previous roots always read intact. The cost is that
@@ -336,12 +337,13 @@ export type ReachableExtents = ((
 
 export interface OpenSpaceOptions extends TaskWork {
   /**
-   * What each root reaches, as startup reads it: the root's extent list (extent-list.ts `listedExtents`), or a full walk where a root has no list.
+   * What each root reaches, as startup reads it: the root's extent list (extent-list.ts
+   * `listedExtents`), or a full walk where a root has no list.
    */
   readonly reachable: ReachableExtents;
   /**
-   * The full reachability walk (from format/reachable.ts), when `reachable` is a list: `audit` checks
-   * that both name exactly the same extents for both roots, and so does the open when
+   * The full reachability walk (from format/reachable.ts), when `reachable` is a list: `audit`
+   * checks that both name exactly the same extents for both roots, and so does the open when
    * `verifyAtOpen` is set (test builds). A difference is `StoreCorruptionError`.
    */
   readonly walk?: ReachableExtents;
@@ -570,8 +572,9 @@ export interface WriteOptions {
 }
 
 export interface PublishChange extends TaskWork {
-  /** Immutable, caller-admitted extent-list descriptors, kept until publish settles. Avoids decoding
-   * another root model under the ownership barrier. The write path supplies its prepared list. */
+  /** Immutable, caller-admitted extent-list descriptors, kept until publish settles. Avoids
+   * decoding another root model under the ownership barrier. The write path supplies its prepared
+   * list. */
   readonly list?: ExtentList;
   /** Preparation-only callback/codec leases; no admission or loan is awaited under the barrier. */
   readonly budget?: ByteBudget;

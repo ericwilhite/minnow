@@ -423,7 +423,7 @@ export class ByteStore {
     }
   }
 
-  /** no whole-store enumeration. Reads and mutations select persisted records lazily. */
+  /** No whole-store enumeration. Reads and mutations select persisted records lazily. */
   static async openLazy(
     db: IdbDatabaseLike,
     name: string,

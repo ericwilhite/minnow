@@ -215,8 +215,9 @@ class PublishedReaders implements ReaderMemoEntry {
       },
       read: async (refs, options) => {
         check();
-        // The reader gets a target of its own, never the entry's owned signal (a reader stopped that signal's event and borrowed through a scoped grant
-        // with it, which then never woke, 2,623,240 B charged).
+        // The reader gets a target of its own, never the entry's owned signal: a reader that
+        // stops that signal's event would leave a borrow through a scoped grant never woken, its
+        // bytes still charged.
         const io = ioLink(this.signal);
         let lease: ReadLease;
         try {

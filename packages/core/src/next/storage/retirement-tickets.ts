@@ -1,6 +1,7 @@
-/** two-generation reclaim tickets live on disk. The queue retains immutable A/B snapshots and, when publication
- * already proved it, their disk difference; never a resident retired-offset index. Caller holds the workspace lock before the mutation barrier;
- * all methods use prepaid frames and perform no governor admission or caller wait.
+/** Two-generation reclaim tickets live on disk. The queue retains immutable A/B snapshots and, when
+ * publication already proved it, their disk difference; never a resident retired-offset index.
+ * Caller holds the workspace lock before the mutation barrier; all methods use prepaid frames and
+ * perform no governor admission or caller wait.
  */
 import { pauseIfDue, type TaskWork } from "../task.js";
 import { DATA_ALIGN, StoreCorruptionError, type DataRange } from "./contract.js";

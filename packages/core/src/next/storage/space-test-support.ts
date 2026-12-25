@@ -179,7 +179,8 @@ export async function openOver(
   return { space, session, budget };
 }
 
-/** Test oracle: verifies `claims` (when non-null) matches `before - after` and returns retired bytes. */
+/** Test oracle: verifies `claims` (when non-null) matches `before - after` and returns retired
+ * bytes. */
 export function validateRetirements(
   journal: MetadataJournal,
   before: number,

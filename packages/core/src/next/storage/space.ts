@@ -6,9 +6,9 @@ import {
   WRITER_INVENTORY_WINDOW,
   writerInventoryBytes,
 } from "./writer-inventory.js";
-/** Extent allocation and ownership over StoreSession. two-generation reclaim state is a disk queue of immutable
- * before/after snapshots; the capped free-run arena never treats its unknown complement as
- * ownership. Every ownership removal/transition is serialized through one mutation barrier.
+/** Extent allocation and ownership over StoreSession. Two-generation reclaim keeps a disk queue of
+ * immutable before/after snapshots; the capped free-run arena never treats its unknown complement
+ * as ownership. Every ownership removal/transition is serialized through one mutation barrier.
  */
 import { pauseIfDue, type TaskWork } from "../task.js";
 import { countOperations } from "./operations.js";
@@ -1769,7 +1769,7 @@ class Space implements ExtentSpace {
   }
 
   #scheduleReclaim(): void {
-    // Two-generation reclaim's generation-zero ticket cannot become eligible before the first publication.
+    // The generation-zero ticket cannot become eligible before the first publication.
     // Startup pin churn must not start pointless private I/O during the host-ready interval.
     if (this.generation === 0 || this.#tickets.waitingBytes === 0) return;
     if (this.#closing || this.#closed || this.#failed !== null) return;

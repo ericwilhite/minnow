@@ -80,7 +80,7 @@ export const ORDERED_SOLO_BYTES = (1 + STRIDE) * 4 + 256;
  */
 const DIRECTORY_BYTES = 384;
 
-/** An order's slab directory: made with its first slab, dropped with its last (an order that never needed a leaf held three empty lists). */
+/** An order's slab directory: made with its first slab, dropped with its last. */
 interface Slabs {
   /** The slabs (a freed one leaves a hole, reused first). */
   readonly slabs: Array<Int32Array | undefined>;

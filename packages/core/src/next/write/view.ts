@@ -388,7 +388,8 @@ class GroupSegmentImpl implements GroupSegment {
 
   /**
    * Gives up this segment's root and decoded group entry before the snapshot ends: a reader that
-   * visits each segment once (replay's index build) keeps one group's, not every group's (about 2.9 KB a group, 12.6 MB at 4,096 groups). A later `root()` reads again.
+   * visits each segment once (replay's index build) keeps one group's, not every group's (about
+   * 2.9 KB a group, 12.6 MB at 4,096 groups). A later `root()` reads again.
    */
   dropRoot(): void {
     if (this.portable !== null) {
@@ -1162,8 +1163,8 @@ export class TableSnapshotImpl implements TableSnapshot {
     // No memtable there (a stored group), or one already published to a stored group.
     if (memtable?.published !== null) return null;
     // The retention's control, as main charged it, by the memtable's physical columns (one chunk
-    // reference each), which a catalog-only ALTER leaves as they were (
-    // 1,278 of 1,280 columns dropped, a point recipe charged 9,248 B kept 13,432 B). The wrapper
+    // reference each), which a catalog-only ALTER leaves as they were: by the
+    // catalog's columns, a recipe would keep more than it charges after a DROP COLUMN. The wrapper
     // it reads through is the view's.
     return 8192 + 1024 + memtable.columns.length * 16;
   }
@@ -1226,8 +1227,8 @@ export class TableSnapshotImpl implements TableSnapshot {
     const groups = this.tableView.groups.count;
     const selected = locator === undefined ? null : Math.floor(locator / 65536);
     // A recipe reads through the view's wrappers, built one at a time as they are used
-    // (`segmentAt`): no list of its own, nothing built for segments the read never reaches (the whole-table recipe funded a wrapper for every stored group, 16,640 B
-    // more than main beside 64 of them).
+    // (`segmentAt`): no list of its own, nothing built for segments the read never
+    // reaches.
     const at = (index: number): Segment | undefined => this.segmentAt(index);
     const total = groups + this.tableView.memtables.length;
     const target = selected === null ? null : at(selected);

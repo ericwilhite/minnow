@@ -626,7 +626,7 @@ export class PageCache implements EvictableCacheLike {
   }
 
   /**
-   * A one-pass read's misses (increment 9): never admitted, never findable, and
+   * A one-pass read's misses: never admitted, never findable, and
    * never copied. Each slab is read into a buffer of its own, which this lease alone holds, and
    * every blob is a verified view of it (the writer starts pages at 8-byte offsets, so the views
    * are aligned for typed arrays). The lease is charged for the blobs (by `read`) and for the gap

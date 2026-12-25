@@ -464,9 +464,10 @@ export class ViewPinSpace implements PinSpace {
   /**
    * `PinSpace.version`: changes whenever any union of this space may change: the reader
    * registry's holds and readers, which states are pinned or current, and the resident epoch,
-   * which every resident figure a hold or a state reports moves (write/resident-epoch.ts; left out, the knot ledger kept a union a grown hold had changed, and a knot went
-   * unrefused). NaN (never equal, so nothing keyed on it is reused) while a hold's figure is read
-   * live (`ReaderRegistry.liveFigures`), or without a state version while states are counted.
+   * which every resident figure a hold or a state reports moves (write/resident-epoch.ts; without
+   * it the knot ledger would keep a union a grown hold had changed, and a knot would go unrefused).
+   * NaN (never equal, so nothing keyed on it is reused) while a hold's figure is read live
+   * (`ReaderRegistry.liveFigures`), or without a state version while states are counted.
    */
   version(): number {
     if (this.readers.liveFigures > 0) return NaN;
