@@ -1611,6 +1611,24 @@ export class RunReader {
     if (compare(key, this.ref.minKey) < 0 || compare(key, this.ref.maxKey) > 0) return;
     const [first, end] = this.#blocksFor(key);
     if (!this.#bloomHas(key, first, end, hash, bloomHash)) return;
+    if (end === first + 1) {
+      const ref = need(this.#blocks[first]);
+      const bytes = space.peek(ref);
+      if (bytes !== null) {
+        validateCached(space, ref, bytes);
+        searchBlock(bytes, key, out, true);
+        return;
+      }
+      return space.read([ref], { budget }).then((lease) => {
+        try {
+          const loaded = need(lease.bytes[0]);
+          validateCached(space, ref, loaded);
+          searchBlock(loaded, key, out, true);
+        } finally {
+          lease.release();
+        }
+      });
+    }
     let missing = false;
     const blocks: Array<Uint8Array | null> = [];
     for (let block = first; block < end; block++) {
@@ -1782,7 +1800,7 @@ export class RunReader {
       }
       try {
         validateCached(space, ref, bytes);
-        if (forEachEntry(bytes, visit, true)) return;
+        if (forEachEntry(bytes, visit, true, block === start ? from : null)) return;
       } finally {
         release?.();
       }
@@ -1796,12 +1814,18 @@ export class RunReader {
     budget: ByteBudget,
     accept: (key: Uint8Array) => -1 | 0 | 1,
     visit: (key: Uint8Array, entry: RunEntry) => void,
+    from: Uint8Array | null = null,
   ): Promise<void> {
-    await this.cursor(space, budget, (key, rowId, tombstone) => {
-      const position = accept(key);
-      if (position === 0) visit(key.slice(), { rowId, tombstone });
-      return position > 0;
-    });
+    await this.cursor(
+      space,
+      budget,
+      (key, rowId, tombstone) => {
+        const position = accept(key);
+        if (position === 0) visit(key.slice(), { rowId, tombstone });
+        return position > 0;
+      },
+      from,
+    );
   }
 
   /** Every block's bytes, copied, in order (merges read whole runs a block at a time). */
@@ -1917,17 +1941,30 @@ export function blockEntries(
   });
 }
 
-/** Visits a block's entries in order until `visit` returns true; returns whether it stopped. */
+/** Visits a block's entries in order (from the first >= `from`) until `visit` returns true. */
 function forEachEntry(
   block: Uint8Array,
   visit: (key: Uint8Array, rowId: number, tombstone: boolean) => boolean,
   validated = false,
+  from: Uint8Array | null = null,
 ): boolean {
   if (block.length < 2) throw new StoreCorruptionError("Run block is truncated");
   const view = new DataView(block.buffer, block.byteOffset, block.byteLength);
   const count = view.getUint16(0, true);
   if (!validated) validateBlock(block, view, count);
-  for (let k = 0; k < count; k++) {
+  let start = 0;
+  if (from !== null) {
+    let lo = 0;
+    let hi = count;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      const { keyStart, keyEnd } = locate(block, view, mid);
+      if (compareBytes(block, keyStart, keyEnd, from, 0, from.length) < 0) lo = mid + 1;
+      else hi = mid;
+    }
+    start = lo;
+  }
+  for (let k = start; k < count; k++) {
     const { keyStart, keyEnd } = locate(block, view, k);
     const tombstone = ((block[keyEnd + 6] ?? 0) & 1) === 1;
     if (visit(block.subarray(keyStart, keyEnd), rowIdAt(view, keyEnd), tombstone)) return true;

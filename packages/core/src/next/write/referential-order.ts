@@ -35,7 +35,17 @@ interface Step {
 }
 
 /** How statements ran their actions since a test last asked. */
-export const deleteOrderWork = { together: 0, ordered: 0, again: 0, other: 0 };
+export const deleteOrderWork = {
+  together: 0,
+  ordered: 0,
+  again: 0,
+  other: 0,
+  askOnlyBatched: 0,
+  batchedWrites: 0,
+  inChunkFiltered: 0,
+  barriers: 0,
+  chunkShrunk: 0,
+};
 
 const plans = new WeakMap<Catalog, Map<string, DeletePlan>>();
 
@@ -128,6 +138,37 @@ const NOTHING: ReadonlySet<number> = new Set();
 function assignedBy(child: TableDef, key: ForeignKeyDef): ReadonlySet<number> {
   const generated = child.columns.filter(({ generatedSql }) => generatedSql !== null);
   return new Set([...key.columnIds, ...generated.map(({ id }) => id)]);
+}
+
+/**
+ * Whether an ON DELETE SET NULL action on `child` may be batched across a chunk of parent rows
+ * without risking a mid-chunk refusal or changing what another foreign key on `child` finds:
+ * - none of its assigned columns (nor any generated column) is NOT NULL or checked by a CHECK;
+ * - no UNIQUE index of `child` holds a generated column (which could map NULL to a constant);
+ * - no other foreign key in `siblingKeys` on `child` reads any assigned column.
+ */
+export function canBatchSetNull(
+  child: TableDef,
+  fk: ForeignKeyDef,
+  siblingKeys: readonly ForeignKeyDef[],
+): boolean {
+  if (fk.onDelete !== "setNull") return false;
+  const assigned = assignedBy(child, fk);
+  if (child.columns.some(({ id, nullable }) => !nullable && assigned.has(id))) return false;
+  if (child.checks.some(({ columnIds }) => columnIds.some((id) => assigned.has(id)))) return false;
+  const generated = new Set(
+    child.columns.filter(({ generatedSql }) => generatedSql !== null).map(({ id }) => id),
+  );
+  if (
+    generated.size > 0 &&
+    child.indexes.some((index) => index.unique && index.columnIds.some((id) => generated.has(id)))
+  )
+    return false;
+  for (const other of siblingKeys) {
+    if (other.id === fk.id) continue;
+    if (other.columnIds.some((id) => assigned.has(id))) return false;
+  }
+  return true;
 }
 
 /** The rules of its own table that a step can break, or the one it is. */

@@ -1,0 +1,167 @@
+/**
+ * Chunked `#inOrder` referential actions: memory-cap stability (24 MiB / 64 MiB), yielding,
+ * cancellation, covering supporting indexes, and grandchild FIFO queue order.
+ */
+import { expect, it } from "vitest";
+import { MinnowDatabase } from "../owner/database.js";
+import { MemoryBackend } from "../storage/memory-store.js";
+import { deleteOrderWork } from "../write/referential-order.js";
+
+const MiB = 1024 * 1024;
+
+it("completes large CASCADE + NO ACTION and late-refused DELETEs under 24 MiB and 64 MiB caps", async () => {
+  for (const capMiB of [24, 64]) {
+    // 1. CASCADE + NO ACTION meeting on one child table (20,000 parent rows).
+    {
+      const db = await MinnowDatabase.open({
+        backend: new MemoryBackend(),
+        memoryLimitBytes: capMiB * MiB,
+      });
+      await db.execute("CREATE TABLE p (id INT PRIMARY KEY, u INT UNIQUE)");
+      await db.execute(
+        "CREATE TABLE c (id INT PRIMARY KEY, a INT REFERENCES p(id) ON DELETE CASCADE, b INT REFERENCES p(u) ON DELETE NO ACTION)",
+      );
+      await db.execute("INSERT INTO p SELECT n, n + 100000 FROM generate_series(1, 20000) s(n)");
+      await db.execute("INSERT INTO c SELECT n, n, n + 100000 FROM generate_series(1, 20000) s(n)");
+      const before = { ...deleteOrderWork };
+      const res = await db.execute("DELETE FROM p");
+      expect(res.affectedRows).toBe(20000);
+      expect((await db.query("SELECT count(*)::int FROM p")).tuples()).toEqual([[0]]);
+      expect((await db.query("SELECT count(*)::int FROM c")).tuples()).toEqual([[0]]);
+      expect(deleteOrderWork.batchedWrites).toBeGreaterThan(before.batchedWrites);
+      expect(deleteOrderWork.inChunkFiltered).toBeGreaterThan(before.inChunkFiltered);
+      expect((await db.checkIntegrity()).ok).toBe(true);
+      await db.close();
+    }
+
+    // 2. Late NO ACTION refusal over 20,000 parent rows with a covering supporting PK.
+    {
+      const backend = new MemoryBackend();
+      let db = await MinnowDatabase.open({ backend, memoryLimitBytes: capMiB * MiB });
+      await db.execute("CREATE TABLE p (id INT PRIMARY KEY)");
+      await db.execute(
+        "CREATE TABLE c (p_id INT REFERENCES p(id) ON DELETE NO ACTION, seq INT, PRIMARY KEY (p_id, seq))",
+      );
+      await db.execute("INSERT INTO p SELECT n FROM generate_series(1, 40000) s(n)");
+      await db.execute("INSERT INTO c SELECT n * 2 - 1, 1 FROM generate_series(1, 20000) s(n)");
+      await db.close();
+      db = await MinnowDatabase.open({ backend, memoryLimitBytes: capMiB * MiB });
+      const before = { ...deleteOrderWork };
+      await expect(
+        db.execute("DELETE FROM p WHERE id % 2 = 0 OR id = 39999"),
+      ).rejects.toMatchObject({ sqlState: "23503" });
+      expect(deleteOrderWork.askOnlyBatched).toBeGreaterThan(before.askOnlyBatched);
+      expect((await db.query("SELECT count(*)::int FROM p")).tuples()).toEqual([[40000]]);
+      expect((await db.checkIntegrity()).ok).toBe(true);
+      await db.close();
+    }
+  }
+}, 60_000);
+
+it("cancels cleanly mid-DELETE in both ask-only and chunked-write `#inOrder` paths", async () => {
+  for (const mode of ["cascade+noAction", "ask-only"] as const) {
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await db.execute("CREATE TABLE p (id INT PRIMARY KEY, u INT UNIQUE)");
+    if (mode === "cascade+noAction") {
+      await db.execute(
+        "CREATE TABLE c (id INT PRIMARY KEY, a INT REFERENCES p(id) ON DELETE CASCADE, b INT REFERENCES p(u) ON DELETE NO ACTION)",
+      );
+      await db.execute("INSERT INTO p SELECT n, n + 100000 FROM generate_series(1, 30000) s(n)");
+      await db.execute("INSERT INTO c SELECT n, n, n + 100000 FROM generate_series(1, 30000) s(n)");
+    } else {
+      await db.execute(
+        "CREATE TABLE c (id INT PRIMARY KEY, p_id INT REFERENCES p(id) ON DELETE RESTRICT)",
+      );
+      await db.execute("INSERT INTO p SELECT n, n + 100000 FROM generate_series(1, 30000) s(n)");
+      await db.execute("INSERT INTO c VALUES (1, 30000)");
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5);
+    let aborted = false;
+    try {
+      await db.execute("DELETE FROM p", [], { signal: controller.signal });
+    } catch (error: unknown) {
+      if ((error as { name?: string }).name === "AbortError" || controller.signal.aborted) {
+        aborted = true;
+      } else {
+        throw error;
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+    expect(aborted, mode).toBe(true);
+    expect((await db.query("SELECT count(*)::int FROM p")).tuples()).toEqual([[30000]]);
+    expect((await db.checkIntegrity()).ok).toBe(true);
+    await db.close();
+  }
+}, 30_000);
+
+it("yields to the event loop during large chunked `#inOrder` DELETEs", async () => {
+  const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  await db.execute("CREATE TABLE p (id INT PRIMARY KEY, u INT UNIQUE)");
+  await db.execute(
+    "CREATE TABLE c (id INT PRIMARY KEY, a INT REFERENCES p(id) ON DELETE CASCADE, b INT REFERENCES p(u) ON DELETE NO ACTION)",
+  );
+  await db.execute("INSERT INTO p SELECT n, n + 100000 FROM generate_series(1, 20000) s(n)");
+  await db.execute("INSERT INTO c SELECT n, n, n + 100000 FROM generate_series(1, 20000) s(n)");
+
+  let ticks = 0;
+  const start = performance.now();
+  const timer = setInterval(() => {
+    ticks++;
+  }, 1);
+  try {
+    await db.execute("DELETE FROM p");
+  } finally {
+    clearInterval(timer);
+  }
+  const elapsed = performance.now() - start;
+  // A 20k-row ordered DELETE yields repeatedly rather than starving timers.
+  if (elapsed > 20) expect(ticks).toBeGreaterThan(2);
+  await db.close();
+}, 30_000);
+
+it("preserves exact grandchild FIFO queue order across batched deletes of two child tables", async () => {
+  // Parent rows 1 and 2 cascade into child tables `c` (fk1) and `d` (fk2) in out-of-order rowIds:
+  //   parent 1 deletes c(id=20) then d(id=10)
+  //   parent 2 deletes c(id=10) then d(id=20)
+  // Grandchild `g` has:
+  //   - k_g1: c_id REFERENCES c(id) ON DELETE NO ACTION  (violated by c(id=10)!)
+  //   - k_g2: d_id REFERENCES d(id) ON DELETE RESTRICT   (violated by d(id=10)!)
+  // PostgreSQL's FIFO queue runs: c(20), d(10) [REFUSES k_g2 (23001)!], c(10), d(20).
+  // If `c`'s batch ran before `d`'s batch, c(10) would refuse k_g1 (23503) instead!
+  const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  await db.execute("CREATE TABLE p (id INT PRIMARY KEY)");
+  await db.execute(
+    "CREATE TABLE c (id INT PRIMARY KEY, p_id INT REFERENCES p(id) ON DELETE CASCADE)",
+  );
+  await db.execute(
+    "CREATE TABLE d (id INT PRIMARY KEY, p_id INT REFERENCES p(id) ON DELETE CASCADE)",
+  );
+  await db.execute(
+    "CREATE TABLE g (id INT PRIMARY KEY, c_id INT CONSTRAINT k_g1 REFERENCES c(id) ON DELETE NO ACTION, d_id INT CONSTRAINT k_g2 REFERENCES d(id) ON DELETE RESTRICT)",
+  );
+  await db.execute("INSERT INTO p VALUES (1), (2)");
+  // Insert c(10) before c(20) so c(10) has a smaller rowId than c(20)!
+  await db.execute("INSERT INTO c VALUES (10, 2), (20, 1)");
+  await db.execute("INSERT INTO d VALUES (10, 1), (20, 2)");
+  await db.execute("INSERT INTO g VALUES (1, 10, NULL), (2, NULL, 10)");
+
+  await expect(db.execute("DELETE FROM p")).rejects.toMatchObject({
+    sqlState: "23001",
+    constraintName: "k_g2",
+  });
+  // Reverse: if parent 1 deletes c(10) and parent 2 deletes d(10), c(10) comes first -> k_g1 (23503).
+  await db.execute("DELETE FROM g");
+  await db.execute("DELETE FROM c");
+  await db.execute("DELETE FROM d");
+  await db.execute("INSERT INTO c VALUES (10, 1), (20, 2)");
+  await db.execute("INSERT INTO d VALUES (10, 2), (20, 1)");
+  await db.execute("INSERT INTO g VALUES (1, 10, NULL), (2, NULL, 10)");
+
+  await expect(db.execute("DELETE FROM p")).rejects.toMatchObject({
+    sqlState: "23503",
+    constraintName: "k_g1",
+  });
+  await db.close();
+});

@@ -226,6 +226,13 @@ for (const seed of seedsFor("next-referential-order", [0xfb01, 0xfb02, 0xfb03, 0
         if (deleteOrderWork.together > before.together) reach.reach("run together");
         if (deleteOrderWork.again > before.again) reach.reach("refused, and asked again in order");
         if (deleteOrderWork.other > before.other) reach.reach("the first rule was another one");
+        if (deleteOrderWork.askOnlyBatched > before.askOnlyBatched)
+          reach.reach("ask-only chunked refusal");
+        if (deleteOrderWork.batchedWrites > before.batchedWrites) reach.reach("chunked writes");
+        if (deleteOrderWork.inChunkFiltered > before.inChunkFiltered)
+          reach.reach("filtered in chunk");
+        if (deleteOrderWork.barriers > before.barriers) reach.reach("mid-chunk barrier");
+        if (deleteOrderWork.chunkShrunk > before.chunkShrunk) reach.reach("chunk shrunk");
         for (const name of [...tables, "log"]) {
           const sql = `SELECT * FROM ${name} ORDER BY 1, 2`;
           const minnow = (await db.query(sql)).tuples();
@@ -240,6 +247,55 @@ for (const seed of seedsFor("next-referential-order", [0xfb01, 0xfb02, 0xfb03, 0
         reach.reach("a table of its own rows");
       if (logged) reach.reach("triggers of the children");
       if (keys.some(({ columns }) => columns.length === 2)) reach.reach("a shared column");
+      await db.close();
+    }
+
+    // Multi-chunk ordered DELETE: enough children (> IN_ORDER_CHUNK_CHILDREN / 2 per key) to
+    // cross chunk boundaries and trigger `chunkShrunk` against PostgreSQL.
+    {
+      reach.beginHistory();
+      const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+      const ran: string[] = [];
+      const both = async (sql: string): Promise<Outcome> => {
+        ran.push(sql);
+        const context = `seed ${String(seed)} multi-chunk\n${ran.join(";\n")}`;
+        const postgres = await outcome(
+          pg.query(sql).then((r) => ({ affectedRows: r.affectedRows ?? 0 })),
+        );
+        const minnow = await outcome(
+          db.execute(sql).then((r) => ({ affectedRows: r.affectedRows ?? 0 })),
+        );
+        expect(minnow, context).toEqual(postgres);
+        return postgres;
+      };
+      await pg.exec("DROP TABLE IF EXISTS a, c, d, g, log CASCADE");
+      await both("CREATE TABLE a (id INT PRIMARY KEY, u INT UNIQUE)");
+      const lateRefusal = chance(0.5);
+      await both(
+        "CREATE TABLE c (id INT PRIMARY KEY, x INT REFERENCES a (id) ON DELETE CASCADE, y INT REFERENCES a (u) ON DELETE NO ACTION)",
+      );
+      await both("INSERT INTO a SELECT n, 10000 + n FROM generate_series(1, 120) s(n)");
+      // 15 children per parent (1,800 rows) so a 2-key chunk shrinks past its per-key child cap.
+      await both(
+        "INSERT INTO c SELECT n, 1 + ((n - 1) % 120), 10001 + ((n - 1) % 120) FROM generate_series(1, 1800) s(n)",
+      );
+      if (lateRefusal) {
+        // One child of the last deleted parent points `x` at a surviving parent and `y` at 119.
+        await both("INSERT INTO a VALUES (121, 10121)");
+        await both("INSERT INTO c VALUES (9999, 121, 10119)");
+      }
+      const before = { ...deleteOrderWork };
+      await both("DELETE FROM a WHERE id <= 120");
+      if (deleteOrderWork.batchedWrites > before.batchedWrites) reach.reach("chunked writes");
+      if (deleteOrderWork.inChunkFiltered > before.inChunkFiltered)
+        reach.reach("filtered in chunk");
+      if (deleteOrderWork.chunkShrunk > before.chunkShrunk) reach.reach("chunk shrunk");
+      for (const name of ["a", "c"]) {
+        const sql = `SELECT * FROM ${name} ORDER BY 1`;
+        const minnow = (await db.query(sql)).tuples();
+        const { rows } = await pg.query<unknown[]>(sql, [], { rowMode: "array" });
+        expect(minnow, `seed ${String(seed)} multi-chunk: ${sql}`).toEqual(rows);
+      }
       await db.close();
     }
   });
