@@ -1,12 +1,12 @@
 /**
- * How one table is read: `keyLookup` when a unique key is fixed by constants (a point read,
- * ruling R6), `indexRange` when an ordered index bounds the rows selectively, else `scan` with
+ * How one table is read: `keyLookup` when a unique key is fixed by constants (a point read),
+ * `indexRange` when an ordered index bounds the rows selectively, else `scan` with
  * the conjuncts as its filter.
  *
  * Works on typed conjuncts over the table read's own positions (plan.ts `TableRead`), so it sees
  * exactly what the executor will evaluate: a comparison PostgreSQL resolves by widening the
  * column (`int4_col = 5000000000` compares `int8`) is never a key, and a key or bound is the
- * constant itself at the column's base type (review B6-p2a finding 1). Only lossless access is
+ * constant itself at the column's base type. Only lossless access is
  * chosen; every conjunct an access path does not answer stays a filter.
  *
  * ## Ranges (ir.ts `indexRange`)

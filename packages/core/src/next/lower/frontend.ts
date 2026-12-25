@@ -263,7 +263,7 @@ export function frontEndCatalog(catalog: CatalogView): FrontEndCatalog {
   return cached;
 }
 
-/** Parses one statement with declared widths (C5, R17.4). */
+/** Parses one statement with declared widths. */
 export function parseStatement(text: string): NativeStatement {
   installWindowInputs();
   const parsed = compileWithDeclaredTypes(() => compileNativeStatement(text));

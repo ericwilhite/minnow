@@ -322,7 +322,8 @@ export function sameStructure(
   return (
     x.length === y.length &&
     x.every(
-      ([key, value]) => Object.hasOwn(b, key) && recurse(value, (b as Record<string, unknown>)[key]),
+      ([key, value]) =>
+        Object.hasOwn(b, key) && recurse(value, (b as Record<string, unknown>)[key]),
     )
   );
 }
@@ -339,7 +340,7 @@ export interface Typed {
   readonly varchar?: true;
   readonly expr: ScalarExpr;
   readonly nullable: boolean;
-  /** Renders as a JS bigint (ruling R17.1; lower/result.ts). */
+  /** Renders as a JS bigint (lower/result.ts). */
   readonly big: boolean;
   readonly pending?:
     | { readonly kind: "text"; readonly text: string }
@@ -762,7 +763,7 @@ function isJsonText(text: string): boolean {
 
 /**
  * A pending constant as a constant of `type`: folded when lowering knows the value exactly, else
- * cast by the executor in `context` (an assignment never truncates: 22001, review finding 4).
+ * cast by the executor in `context` (an assignment never truncates: SQLSTATE 22001).
  */
 function constantOf(text: string, type: PhysicalType, context: CoercionContext): ScalarExpr {
   const assignment = context === "assignment";
@@ -918,7 +919,7 @@ export function coerce(
     );
     return { expr: constantOf(text, type, context), nullable: typed.nullable, big: false };
   }
-  // R17.1: a bigint parameter or an explicit CAST AS BIGINT renders bigint; an implicit
+  // A bigint parameter or an explicit CAST AS BIGINT renders bigint; an implicit
   // widening keeps the operand's rendering; nothing else does.
   if (pending?.kind === "null") return { expr: nullLiteral(type), nullable: true, big: false };
   if (pending?.kind === "text")
@@ -947,7 +948,7 @@ export function coerce(
   }
   const from = typed.expr.type;
   if (samePhysicalType(from, type))
-    // R17.1: CAST AS BIGINT renders bigint even over an int8 (`count(*)::bigint`, finding 8).
+    // CAST AS BIGINT renders bigint even over an int8 (e.g. `count(*)::bigint`).
     return int64 && context === "explicit" && !typed.big ? { ...typed, big: true } : typed;
   // Dropping a modifier for a comparison is no cast: a VARCHAR(40) value is a text value.
   if (context === "implicit" && sameBase(from, type) && samePhysicalType(type, baseType(type)))
@@ -1550,7 +1551,7 @@ export function resolveFunction(
     };
   }
   // A type-variable overload (coalesce, greatest…) takes the arguments' common type. A
-  // zero-argument overload is an ordinary exact match (review finding 5).
+  // zero-argument overload is an ordinary exact match.
   const generic = expanded.find(
     ({ params }) => params.length > 0 && params.every((param) => param === "T"),
   );

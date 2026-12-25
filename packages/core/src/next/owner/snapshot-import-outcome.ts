@@ -29,8 +29,8 @@ export async function rootSequence(
 /**
  * Whether the import published, from the store's root slots against the highest sequence read
  * before it: `true` when either slot holds a newer root (each publish writes the next sequence,
- * so one readable newer slot proves it, whatever the other does; #71 r10 review P2), `false` when
- * both read and neither is newer, else `{ unknown }` with what prevented the read.
+ * so one readable newer slot proves it regardless of the other), `false` when both read and
+ * neither is newer, else `{ unknown }` with what prevented the read.
  */
 export async function published(
   session: StoreSession | null | undefined,
@@ -77,10 +77,10 @@ export interface ImportAnswer {
 
 /**
  * The snapshot was published, but the owner could not reopen: its caller cancelled while the
- * reopen waited for memory, the reopen could not fit, or it failed (a storage fault, its `cause`);
- * or cleaning up after it failed (#71 r10 review P1 1, the fault its `cause`).
- * SQLSTATE 40003 either way, so a published import is never answered with a bare storage error
- * (#71 r9 review P1 1). The owner steps down unopened, and a fresh open sees the imported database.
+ * reopen waited for memory, the reopen could not fit, it failed (a storage fault as its `cause`),
+ * or cleaning up after it failed (the fault as its `cause`). Uses SQLSTATE 40003 either way so a
+ * published import is never answered with a bare storage error. The owner steps down unopened, and
+ * a fresh open sees the imported database.
  */
 export function publishedUnopened(
   cause: unknown,
@@ -99,8 +99,8 @@ export function publishedUnopened(
 }
 
 /**
- * The one answer of an import that has run (#71 r10 review P1 1): every fault after the root
- * write was called comes here, the cleanup's among them. Whether it published is decided first:
+ * The single outcome decision for an import that has run: every fault after the root write was
+ * called comes here, including cleanup faults. Whether it published is decided first:
  * - never attempted: it did not; acknowledged: it did (durable);
  * - attempted without an acknowledgement: the reopened store's identity says, else the root slots
  *   (`slots`), else nobody can.
@@ -108,10 +108,10 @@ export function publishedUnopened(
  * Then:
  * - published: success when the owner reopened and cleaned up; else `ImportPublishedError` (40003,
  *   `publishedUnopened`), the fault as its cause;
- * - not published: the caller's own reason when it cancelled, whatever else failed (#71 r8 P2,
- *   r10 review P2); after an attempt, `ImportNotPublishedError`, its cause the fault that stopped
- *   the publish and a failed reopen beside it (`reopenError`); else (no attempt) the fault itself,
- *   so a bare storage error means no publish was attempted;
+ * - not published: the caller's own reason when it cancelled, whatever else failed; after an
+ *   attempt, `ImportNotPublishedError`, its cause the fault that stopped the publish and a failed
+ *   reopen beside it (`reopenError`); else (no attempt) the fault itself, so a bare storage error
+ *   means no publish was attempted;
  * - unknown: `ImportOutcomeUnknownError` (40003), its cause what prevented the decision (the
  *   slots' read fault), even when the reopen failed too.
  *
@@ -152,10 +152,9 @@ export function importAnswer(input: {
     const fault = faults.reopen ?? faults.load ?? faults.cleanup;
     if (fault === undefined) return { fatal };
     if (signal.aborted) return { cancelled: true, fatal };
-    // After an attempt, typed: the store failed as it published, and nothing was published (lead
-    // ruling 2026-12-01, #71 r11 review P2). A bare error means no publish was attempted. Its
-    // cause is the fault that stopped the publish; a reopen that failed too is beside it (#71
-    // r12 review P3).
+    // After a publish attempt, wrap in ImportNotPublishedError so a bare error means no publish
+    // was attempted. Preserve the publish-stopping fault as `cause`, with any reopen failure in
+    // `reopenError`.
     if (publication !== "none") {
       const stopped = faults.load ?? fault;
       return {
@@ -176,7 +175,7 @@ export function importAnswer(input: {
       fatal,
     };
   }
-  // Neither the acknowledgement, the reopened store nor the slots can say: what prevented the
-  // decision (#71 r10 review: the reopen's own fault, when it failed too, used to take its place).
+  // Neither the acknowledgement, the reopened store, nor the slots can decide: report the
+  // underlying read/verification error rather than any secondary reopen fault.
   return { error: new ImportOutcomeUnknownError({ cause: decided.unknown }), fatal };
 }

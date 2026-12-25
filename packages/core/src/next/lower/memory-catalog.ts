@@ -150,7 +150,7 @@ export class MemoryCatalog {
     const liveIds = new Set(columns.map((column) => column.id));
     for (const index of keep)
       if (index.columnIds.every((columnId) => liveIds.has(columnId))) indexes.push(index);
-    // R17.7: "self" names the table being defined; "primary" and { unique } name a key of the
+    // "self" names the table being defined; "primary" and { unique } name a key of the
     // parent (this table, or the one `parentTableId` names), as the write path's catalog does.
     const foreignKeys: ForeignKeyDef[] = input.foreignKeys.map((key) => {
       const self = key.parentTableId === "self";

@@ -609,7 +609,7 @@ const FLOAT_FAMILY = new Set(["float4", "float8"]);
 /**
  * NULLIF(a, b) as PostgreSQL types it (ir/functions.ts `NON_STRICT_FUNCTIONS`): compared in the
  * arguments' common type; the result is the first argument's type when both are integers or both
- * floats (PostgreSQL has cross-type `=` there), else the common type (review finding 9).
+ * floats (PostgreSQL has cross-type `=` there), else the common type.
  */
 function nullIf(args: readonly Typed[], state: ExpressionState): Typed {
   const [first, second] = args;
@@ -655,7 +655,7 @@ function nullIf(args: readonly Typed[], state: ExpressionState): Typed {
 
 /**
  * Folds integer `add`, `sub`, `mul`, `neg` over integer literals of the call's type when the
- * result fits it (constant folding after overload resolution, review finding 2). Anything that
+ * result fits it (constant folding after overload resolution). Anything that
  * would overflow, divide, or is not an integer literal stays a call, so the executor raises the
  * error PostgreSQL raises (22003).
  */
@@ -688,7 +688,7 @@ function compared(values: readonly Collated[]): Collation {
 
 /**
  * Coerces `values` to their common type. Comparison operands (`compared`) use its base type, so a
- * constant compared with a VARCHAR(n) column stays text and is never truncated to n (finding 1).
+ * constant compared with a VARCHAR(n) column stays text and is never truncated to n.
  */
 function unify(
   values: readonly Typed[],

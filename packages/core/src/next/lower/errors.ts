@@ -52,7 +52,7 @@ export type UnsupportedConstruct =
   /** A batch write that finds rows by key (update / delete batches need a lookup join, M3). */
   | "batchWrite";
 
-/** Lowering refuses `detail`: the shared `UnsupportedPlanError` (next/errors.ts, R17.6). */
+/** Lowering refuses `detail`: the shared `UnsupportedPlanError` (next/errors.ts). */
 export function unsupported(construct: UnsupportedConstruct, detail: string): UnsupportedPlanError {
   return new UnsupportedPlanError(detail, { stage: "lower", construct });
 }

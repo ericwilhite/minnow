@@ -9,13 +9,13 @@ import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
  * The composition root (owner/, Phase 2) implements `OwnerEngine` from:
  * - the front end + `Lowerer` (lower/lowerer.ts), with a plan cache keyed by (text, catalog
  *   version);
- * - the executor (B4, exec/executor.ts): `Executor.prepare(plan)` → `PreparedPlan.bind/execute`
+ * - the executor (exec/executor.ts): `Executor.prepare(plan)` → `PreparedPlan.bind/execute`
  *   → `Execution`, whose `results` (exec/result.ts `ResultStream`) the server pulls as is;
- * - the write path (B3, access/write-path.ts): `WritePath.pin`, `begin` → `WriteTransaction`,
+ * - the write path (access/write-path.ts): `WritePath.pin`, `begin` → `WriteTransaction`,
  *   `statement`, `commit(request)` → `CommitReceipt`, `durable(lsn)`, and its `RequestLedger`;
- * - the store (B1) behind `acquireFenced`.
+ * - the store behind `acquireFenced`.
  *
- * ## Startup (rulings R13, R16.6)
+ * ## Startup
  * acquire the fence → open the store session → open the extent space (it walks the current and
  * previous roots from the store's root slots) → open the write path (`openWritePath`: the single
  * log scan, truncation and replay, including staged rows) → sweep the spill store → ready. Only
@@ -24,17 +24,17 @@ import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
  * ## Threading and ordering
  * - Everything runs on the owner worker's one thread. Planning is synchronous; an execution runs
  *   synchronously until it meets a real Promise and yields at least every `YIELD_INTERVAL_MS` of
- *   work (0.5 ms, ruling R16.4).
+ *   work (0.5 ms).
  * - Requests of one session run one at a time, in arrival order. Sessions run concurrently;
- *   writers are serialized by B3's single writer slot: a read-write transaction takes it at
- *   `begin` and holds it to COMMIT/ROLLBACK (ruling R11), an autocommit write for its statement.
+ *   writers are serialized by the write path's single writer slot: a read-write transaction takes it
+ *   at `begin` and holds it to COMMIT/ROLLBACK, an autocommit write for its statement.
  *
- * ## Completions (rulings R2, R16.8)
+ * ## Completions
  * The executor's three completions belong to the `Execution` (exec/executor.ts):
  * 1. `executed`: the statement ran (a query's last frame offered; DML's `statement.end()`);
  * 2. committed: the owner's acknowledgement of an autocommit commit, signalled to the executor by
  *    `acknowledgeCommit()` (`returning: "atCommit"`) so the RETURNING spool may flow. Inside an
- *    explicit transaction RETURNING flows at `executed` (`"atExecuted"`, ruling R11);
+ *    explicit transaction RETURNING flows at `executed` (`"atExecuted"`);
  * 3. `delivered`: every frame released, the result grant closed.
  * `Run.done` is **owner-facing**, not a fourth completion: it settles when the server may send the
  * request's terminal `done`: for a query, at `executed`; for an autocommit write, once committed
@@ -43,7 +43,7 @@ import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
  * `done` once `Run.done` has settled and the stream has ended (the last frames ride in it).
  * `delivered` only closes the grant; nothing waits on it.
  *
- * ## Results (rulings R3, R16.5)
+ * ## Results
  * - The server drains `results.poll()` until it returns `undefined`, posts the frames it got in
  *   one message (`postMessage(payload, transfer)` per exec/result.ts), and awaits `next()` only
  *   then. Under strict durability it first awaits `writePath.durable(frame.requiresLsn)` when that
@@ -93,7 +93,7 @@ export interface PlannedStatement {
   readonly catalogVersion: number;
   /** The planner's output (planner.ts), for the composition that runs it. */
   readonly lowered: LoweredStatement;
-  /** A point read the owner tries on the synchronous path first (ruling R6). */
+  /** A point read the owner tries on the synchronous path first. */
   readonly pointRead: boolean;
   /** This text's literal values for the cached family template; never shared between texts. */
   readonly parameterization?: {
@@ -109,7 +109,7 @@ export interface RunContext {
   /**
    * The request identity for the commit frame, or null if this run commits nothing itself. The
    * composition adds the affected-row counts it learns at execution, whether the statement
-   * returned rows and its command tag, and passes the whole B3 `CommitRequest` to `commit()`.
+   * returned rows and its command tag, and passes the whole `CommitRequest` to `commit()`.
    */
   readonly request: Omit<CommitRequest, "counts" | "returning" | "command"> | null;
   /** Unreleased frame bytes allowed: the executor's `resultWindowBytes`. */
@@ -138,7 +138,7 @@ export interface RunContext {
 export type RunOutcome = Pick<StatementSummary, "command" | "rowCount" | "counts" | "lsn">;
 
 export interface Run {
-  /** The executor's stream (B4), pulled by the server. Empty for statements without rows. */
+  /** The executor's stream, pulled by the server. Empty for statements without rows. */
   readonly results: ResultStream;
   /** Output column metadata when the request was not pre-planned or was re-lowered for a newer catalog. */
   readonly columns?: readonly WireColumnMeta[] | undefined;
@@ -158,7 +158,7 @@ export interface Run {
   readonly commits: boolean;
 }
 
-/** The synchronous fast path's whole answer (ruling R6). */
+/** The synchronous fast path's whole answer. */
 export interface SyncRun {
   /** Every frame of the result (a point read has one or none). */
   readonly frames: readonly ResultFrame[];
@@ -175,8 +175,8 @@ export interface EngineSession {
   readonly transaction: TransactionState;
   readonly readOnly: boolean;
   /**
-   * `currval`/`lastval` state (ruling R4), passed to every execution of the session as the
-   * executor's `sequenceSession`. Survives rollback, as in PostgreSQL.
+   * `currval`/`lastval` state, passed to every execution of the session as the executor's
+   * `sequenceSession`. Survives rollback, as in PostgreSQL.
    */
   readonly sequences: SequenceSession;
   /**
@@ -210,14 +210,14 @@ export interface EngineSession {
    * transaction's snapshot where PostgreSQL's extended-protocol Parse does, for what it analyses.
    */
   prepared(text: string, planned: PlannedStatement | null): void;
-  /** This session's last commit LSN: relaxed read-your-writes pins at least this (B3 `atLeastLsn`). */
+  /** This session's last commit LSN: relaxed read-your-writes pins at least this (`atLeastLsn`). */
   readonly lastCommitLsn: number | null;
   /**
    * Runs `statement` to completion synchronously when the executor finishes inside `execute`
-   * (B4: `state === "executed"` on return, frames ready in `poll()`), or returns null without
+   * (`state === "executed"` on return, frames ready in `poll()`), or returns null without
    * side effects when it cannot know that up front (not a point-read plan, a writer-slot wait).
    * A run that turns out to need an await continues as a `Run` (`continued`). No promise,
-   * microtask or timer on the hit path (ruling R6).
+   * microtask or timer on the hit path.
    */
   runNow(
     statement: PlannedStatement,
@@ -241,7 +241,7 @@ export interface EngineSession {
     context: RunContext,
   ): Run;
   /**
-   * Read-write: waits for B3's writer slot (FIFO). Read-only: opens the transaction
+   * Read-write: waits for the write path's writer slot (FIFO). Read-only: opens the transaction
    * synchronously, without a snapshot: its first statement that needs one takes it
    * (`pinSnapshot` takes it now).
    */
@@ -293,7 +293,7 @@ export interface OwnerEngine {
   createReturnPool(capBytes: number): ReturnPool;
   readonly durability: Durability;
   readonly catalogVersion: number;
-  /** The write path's ledger (B3 `WritePath.ledger`), as the owner uses it. */
+  /** The write path's ledger (`WritePath.ledger`), as the owner uses it. */
   readonly ledger: OwnerLedger;
   /** Parses, rewrites and lowers `text`, or returns the cached plan. Throws SQL errors. */
   plan(text: string): PlannedStatement;
@@ -318,7 +318,7 @@ export interface OwnerEngine {
   ): Promise<unknown>;
   /**
    * Starts a log flush now if relaxed commits are pending; resolves when they are durable, at
-   * once if none are (ruling R9: called when the host reports `hidden`).
+   * once if none are (called when the host reports `hidden`).
    */
   flushPending(): Promise<void>;
   /** Flushes, then closes the write path and the store (graceful step-down). */
@@ -326,9 +326,9 @@ export interface OwnerEngine {
 }
 
 /**
- * The idle-transaction timer of one session (ruling R16.7). The server calls `start()` when a
- * request on the session starts, `end()` when it ends, `touch()` when one of the session's streams
- * is released, and `setOpen` as its transaction opens and ends. It fires `onExpire` (which calls
+ * The idle-transaction timer of one session. The server calls `start()` when a request on the
+ * session starts, `end()` when it ends, `touch()` when one of the session's streams is released,
+ * and `setOpen` as its transaction opens and ends. It fires `onExpire` (which calls
  * `EngineSession.expire()` and sends `sessionAborted`) after `timeoutMs` with a transaction open
  * and no request running. A session without an open transaction arms no timer, so autocommit
  * requests pay nothing.

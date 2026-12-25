@@ -31,7 +31,7 @@ import { viewSources } from "./view-sources.js";
  *
  * ## Subqueries (lower/expressions.ts `SubqueryRequest`)
  * - `x [NOT] IN (SELECT e FROM … WHERE …)` over a simple block (one select item, no grouping,
- *   ordering, limits or nested subqueries) is a **mark join** (ir.ts, R20.1 and R20.5): inner-only
+ *   ordering, limits or nested subqueries) is a **mark join** (ir.ts): inner-only
  *   WHERE conjuncts filter the build side, correlated equalities become correlation keys, other
  *   correlated conditions go in `filter`; the tested key is `x = e`. NOT IN is NOT over the mark.
  * - Any other subquery is an **apply** over the clause's rows, its correlated references bound to
@@ -1189,7 +1189,7 @@ export function lowerFrom(
     };
   }
 
-  /** `x [NOT] IN (simple subquery)` as a mark join (R20.5), or null when the block is not simple. */
+  /** `x [NOT] IN (simple subquery)` as a mark join, or null when the block is not simple. */
   function markJoin(request: Extract<SubqueryRequest, { kind: "quantified" }>): Typed | null {
     const block = request.block;
     const simple =

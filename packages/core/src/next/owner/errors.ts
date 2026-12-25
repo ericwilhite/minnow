@@ -291,19 +291,18 @@ export class OutcomeUnknownError extends MinnowError {
 /**
  * A snapshot import tried to publish the new database, the store failed, and the store shows that
  * nothing was published: the old database stands, unchanged. `cause` is the storage (or memory)
- * error. Only an import that attempted to publish answers this way (lead ruling 2026-12-01, #71
- * r11 review: a bare storage error after an attempt could not say which database is live); one
- * that failed before attempting answers with the failure itself, and one the caller cancelled
- * with the caller's reason. SQLSTATE 58030 (io_error), or the cause's own when it has one.
+ * error. Only an import that attempted to publish answers this way (so callers can tell which
+ * database is live); one that failed before attempting answers with the failure itself, and one
+ * the caller cancelled with the caller's reason. SQLSTATE 58030 (io_error), or the cause's own
+ * when it has one.
  */
 export class ImportNotPublishedError extends MinnowError {
   readonly code = "MINNOW_IMPORT_NOT_PUBLISHED";
   override readonly sqlState: string;
   override readonly name = "ImportNotPublishedError";
   /**
-   * When reopening the old database failed too (a memory refusal, say): that error. `cause` stays
-   * the storage error that stopped the publish (#71 r12 review P3: the reopen's refusal took its
-   * place, and with it the SQLSTATE).
+   * When reopening the old database failed too (for example, a memory refusal): that error.
+   * `cause` stays the storage error that stopped the publish so its SQLSTATE is preserved.
    */
   readonly reopenError?: unknown;
   constructor(options?: ErrorOptions & { readonly reopenError?: unknown }) {
@@ -321,10 +320,9 @@ export class ImportNotPublishedError extends MinnowError {
 /**
  * A snapshot import replaced the database, and then its owner could not open the store again, or
  * could not clean up: `cause` says why, `message` in which way. The imported data is stored. Do
- * not import again: open the database again to see it. SQLSTATE 40003 as for the other import whose
- * caller must look before it acts, whatever the cause (#71 r9 review P1 1: a published import is
- * never answered with a bare storage error): code that knows only the SQLSTATE repeats a statement
- * after 53200, never after 40003.
+ * not import again: open the database again to see it. Uses SQLSTATE 40003 regardless of cause so
+ * a published import is never answered with a bare storage error: code that knows only the
+ * SQLSTATE repeats a statement after 53200, never after 40003.
  */
 export class ImportPublishedError extends MinnowError {
   readonly code = "MINNOW_IMPORT_PUBLISHED";
@@ -445,10 +443,10 @@ export class ClientClosedError extends MinnowError {
 }
 
 /**
- * The session's transaction sat idle past `transactionIdleTimeoutMs` and was rolled back (ruling
- * R16.7; SQLSTATE 25P03, PostgreSQL's idle-in-transaction timeout). Every request on the session
- * fails with this until the client ends the transaction with ROLLBACK (or COMMIT, which commits
- * nothing). Nothing of the transaction took effect.
+ * The session's transaction sat idle past `transactionIdleTimeoutMs` and was rolled back (SQLSTATE
+ * 25P03, PostgreSQL's idle-in-transaction timeout). Every request on the session fails with this
+ * until the client ends the transaction with ROLLBACK (or COMMIT, which commits nothing). Nothing
+ * of the transaction took effect.
  */
 export class TransactionIdleTimeoutError extends MinnowError {
   readonly code = "MINNOW_TRANSACTION_IDLE_TIMEOUT";

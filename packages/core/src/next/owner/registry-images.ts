@@ -550,10 +550,9 @@ export class RegistryImages {
     projection: RowBindingProjection | null,
     signal: AbortSignal,
   ): Promise<RowBindingLease> {
-    // Linked for this read only (next/signals.ts): one per row binding on the scope's signal.
-    // Released on every exit, a synchronous refusal of `#readWork` included (#84 review: 64
-    // listeners left by 64 overlapping reads), and a lease that arrives after a source aborted
-    // is released (`withLinkedSignal`).
+    // Linked for this read only (next/signals.ts), released on every exit including a synchronous
+    // throw from `#readWork`; any lease that arrives after a source aborted is released
+    // (`withLinkedSignal`).
     return withLinkedSignal(
       [signal, this.scope.signal, this.#stop.signal],
       (linked) => {

@@ -32,8 +32,8 @@ import type { PhysicalType } from "../types.js";
 import type { TriggerBody } from "../access/trigger-def.js";
 /**
  * The composition root's engine: `OwnerEngine` and `EngineSession` (engine.ts) over the planner
- * port (planner.ts, B6), the executor (exec/executor.ts, B4) and the write path
- * (access/write-path.ts, B3). The protocol server (server.ts) drives it; nothing here knows about
+ * port (planner.ts), the executor (exec/executor.ts) and the write path
+ * (access/write-path.ts). The protocol server (server.ts) drives it; nothing here knows about
  * ports, frames on the wire or the ledger's routing.
  *
  * ## What a statement does, by kind and session state
@@ -46,9 +46,9 @@ import type { TriggerBody } from "../access/trigger-def.js";
  * | SHOW / SET        | a one-row result / nothing                                  | same                                         |
  *
  * ## Session transaction state (PostgreSQL's)
- * - `idle` → BEGIN → `open`. A read-write BEGIN takes the writer slot at once (ruling R11.2);
- *   BEGIN READ ONLY takes no snapshot: its first statement that needs one pins it for the whole
- *   transaction, as PostgreSQL does (`#takeSnapshot`; `pinSnapshot` pins it at once).
+ * - `idle` → BEGIN → `open`. A read-write BEGIN takes the writer slot at once; BEGIN READ ONLY
+ *   takes no snapshot: its first statement that needs one pins it for the whole transaction, as
+ *   PostgreSQL does (`#takeSnapshot`; `pinSnapshot` pins it at once).
  * - A failing statement inside `open` → `failed` (25P02 for every later statement) until ROLLBACK,
  *   or ROLLBACK TO a savepoint, which reopens it. COMMIT of a failed transaction rolls back and
  *   reports `ROLLBACK`, as PostgreSQL does.
@@ -56,18 +56,18 @@ import type { TriggerBody } from "../access/trigger-def.js";
  *   `TransactionIdleTimeoutError` until ROLLBACK (succeeds) or COMMIT (fails, commits nothing);
  *   either ends it.
  *
- * ## The commit boundary (ruling R9)
+ * ## The commit boundary
  * `Run.reachedCommit` turns true just before `WriteTransaction.commit()` is called. Before it, the
  * run's signal aborts it (the execution cancels, the transaction rolls back); from it on the
  * signal is ignored. If an autocommit commit is refused cleanly with `MemoryAdmissionError` before
  * any WAL append or sequence side-effect and retries once after idle-writer reclaim, `reachedCommit`
  * resets to false until the retry reaches commit.
  *
- * ## The synchronous point read (ruling R6)
+ * ## The synchronous point read
  * `runNow` serves a `pointRead` query in an idle session (or a read-only transaction) inside the
- * call: pin, bind, `execute`; when B4 reports `state === "executed"` on return and the delivery
- * rule needs no wait, it polls the frames, releases the pin and returns them. Otherwise the
- * started execution continues as an ordinary `Run`: nothing is executed twice.
+ * call: pin, bind, `execute`; when the executor reports `state === "executed"` on return and the
+ * delivery rule needs no wait, it polls the frames, releases the pin and returns them. Otherwise
+ * the started execution continues as an ordinary `Run`: nothing is executed twice.
  */
 import { ftsValue, FTS_WORKSPACE_BYTES } from "../exec/fts-value.js";
 import { ftsSemantics } from "../fts-config.js";
@@ -171,7 +171,7 @@ export interface ComposeOptions {
   readonly planner: StatementPlanner;
   /**
    * The planning statistics lowering costs plans with (lower/statistics.ts), read synchronously
-   * per table; the write path provides them (ruling R17.7). Default: reads `writePath.statistics`.
+   * per table from the write path. Default: reads `writePath.statistics`.
    */
   readonly statistics?: PlanningStatistics;
   /** The executor's per-row costs the cost model reads; default the executor's own. */
@@ -1263,8 +1263,8 @@ class ComposedSession implements EngineSession {
     if (this.#tx !== null) return { grants: [], lent: this.#writePath().writerHoldings() };
     const pin = this.#readPin;
     if (pin === null) return null;
-    // By identity, as every engine statement reports its snapshots (#77 r3 review finding 2: as a
-    // figure, two sessions keeping one hold counted it twice, a false 53200).
+    // Track by identity, as every engine statement reports its snapshots, so two sessions sharing
+    // one hold do not double-count it.
     const pinSet = pin.pinSet?.bind(pin);
     return pinSet === undefined ? { grants: [] } : { grants: [], pins: pinSet };
   }

@@ -4,8 +4,8 @@
  * Node links every `AbortSignal.any` result to its sources as a dependant and drops it through a
  * FinalizationRegistry whose callback walks all of a source's dependants each time one is
  * collected: on one long-lived source (a statement's signal) that is quadratic in the number of
- * composites, and it runs as a task of its own. One composite per read made a 24 MiB GROUP BY run
- * tasks of 2-6 s (401,034 composites on one signal; PR #81's review, A-1). Two forms replace it:
+ * composites, and it runs as a task of its own (one composite per read stalls large queries
+ * with multi-second GC tasks). Two forms replace it:
  *
  * - `sharedSignal(sources)`: the native composite's follower (`Follower`), made once per distinct
  *   tuple of sources and reused while they live. It aborts with the reason of the source that
@@ -16,14 +16,12 @@
  *   with one listener per source, removed by `release()` when the work ends. A listener can be
  *   kept from running (an earlier listener of the source stops the event's propagation), so the
  *   work does not depend on it: `check()` reads the sources themselves, and the work calls it at
- *   each await boundary and before it returns (#84 review, P1).
+ *   each await boundary and before it returns.
  *
- * Neither ever listens on a signal that code outside the engine also listens on (#84 round 2
- * review, P1: a caller's listener, or an I/O's, that stops the event's propagation kept an engine
- * listener on the same signal from running, so a read or an admission stayed queued and a
- * cancelled preparation reported success). Main never did: it listened on its own
- * `AbortSignal.any` composites, separate event targets, which the native abort marks aborted
- * before any listener of their source runs. So:
+ * Neither ever listens on a signal that code outside the engine also listens on: a caller's or
+ * I/O listener that stops event propagation could prevent an engine listener on the same signal
+ * from running, leaving a read or admission queued. Separate native `AbortSignal.any` composites
+ * are distinct event targets marked aborted before any listener on their source runs. So:
  *
  * - A source the engine did not make (a caller's) is followed by one engine-owned signal,
  *   `ownedSignal`, made once per such signal (so once per statement), and every engine listener
@@ -32,11 +30,9 @@
  * - I/O and other foreign code get `ioLink`: a target of its own for each consumer (an ordinary
  *   controller, not a native composite), which the engine never listens on. An owned signal is
  *   never handed out itself: owned marks who may listen, so a reader handed one could stop a
- *   later engine listener on it (#84 round 3 review, P1: a page reader stopped its read's own
- *   signal and borrowed through a scoped grant with it, which then never woke). An engine wait
- *   given such a target back follows the owned signal it came from (`ownedSignal`), with no
- *   composite. One target per consumer, not one per signal: two readers handed the same target,
- *   one stopping the event, kept the other's cancellation from running (#84 round 3 review, P2).
+ *   later engine listener on it. An engine wait given such a target back follows the owned signal
+ *   it came from (`ownedSignal`), with no composite. One target per consumer, not one per signal:
+ *   two readers sharing one target could block each other's cancellation by stopping propagation.
  */
 
 const NONE = (): void => undefined;
@@ -63,22 +59,20 @@ export function ownedController(): AbortController {
  * module-level set (`gcPersistentSignals`) while its sources may still abort, so a listener there
  * whose closure reaches a source (a lease holds its lock, whose loss signal is the source; a
  * client holds its request, which holds the caller's signal) keeps itself, the source and all it
- * reaches alive for good once its holder is abandoned (#84 round 8 review, P1: abandoned
- * simulated leases kept 3.16 GB in `crash-sweep-native`, 24/24 abandoned protocol clients were
- * kept). The composite's one listener reaches the follower's controller only weakly, so engine
- * listeners sit on the follower, a plain signal nothing global keeps: an abandoned graph is
- * collected, its source with it, and Node then drops the composite. The follower is aborted with
- * the composite's reason when the composite's abort event runs, after the sources' listeners: a
- * source's listener that stops the event's propagation cannot keep it from running, as the
- * composite is a separate event target. Its controller lives as long as it does (`controllers`),
- * and once it is collected its listener leaves the composite (`unfollow`).
+ * reaches alive for good once its holder is abandoned. The composite's one listener reaches the
+ * follower's controller only weakly, so engine listeners sit on the follower, a plain signal
+ * nothing global keeps: an abandoned graph is collected, its source with it, and Node then drops
+ * the composite. The follower is aborted with the composite's reason when the composite's abort
+ * event runs, after the sources' listeners: a source's listener that stops the event's propagation
+ * cannot keep it from running, as the composite is a separate event target. Its controller lives as
+ * long as it does (`controllers`), and once it is collected its listener leaves the composite
+ * (`unfollow`).
  *
  * So a follower lives only while every signal it follows, or the follower itself, is reachable
  * (`ownedOf` and the `sharedSignal` slots are keyed by the sources). Hold one of them for as long
  * as a listener on the follower must run: one that holds neither is never aborted, where Node
  * kept a listened-on composite while its sources could abort. Every engine site keeps the
- * followed signal, or removes its listener through the same signal (#84 round 9 review, P3;
- * `testing/cancel-after-gc.test.ts`).
+ * followed signal, or removes its listener through the same signal (`testing/cancel-after-gc.test.ts`).
  */
 interface Follower {
   readonly signal: AbortSignal;
@@ -91,13 +85,11 @@ const controllers = new WeakMap<AbortSignal, AbortController>();
 
 /**
  * Removes a collected follower's listener from its composite, which Node then lets go: with the
- * listener left, Node kept every composite while its sources lived (#84 round 4 review: 32
- * retired transactions over 32 call signals kept 1,024 pairs). It reaches the composite only
+ * listener left, Node keeps every composite while its sources live. It reaches the composite only
  * weakly: a registry keeps what it holds until its target is collected, and an aborted
  * composite's reason may reach the follower (a write path's `WritePathClosedError` reaches the
- * path, its session, its lease and the cached follower of its own signal), which then was never
- * collected, and every abandoned database with it (`rstar-sessions-generated` grew past 5.9 GB,
- * r8 1.7 GB). Unaborted, the composite stays alive while it has the listener (Node's
+ * path, its session, its lease and the cached follower of its own signal), preventing collection
+ * of abandoned databases. Unaborted, the composite stays alive while it has the listener (Node's
  * `gcPersistentSignals`); aborted, Node has removed the listener already.
  */
 const unfollow = new FinalizationRegistry<{
@@ -147,7 +139,7 @@ export function ownedSignal(signal: AbortSignal): AbortSignal {
  * Runs `listener` once when `signal` aborts, from its owned signal (`ownedSignal`), and returns
  * what removes it. For a loss signal a provider hands the engine: the provider may keep that
  * signal alive after a voluntary release, so the holder removes its listener when it lets go, or
- * the listener keeps the closed holder reachable (#84 round 5 review, P2).
+ * the listener keeps the closed holder reachable.
  */
 export function followAbort(signal: AbortSignal, listener: () => void): () => void {
   const owned = ownedSignal(signal);
@@ -160,7 +152,7 @@ export function followAbort(signal: AbortSignal, listener: () => void): () => vo
  * The work a signal belongs to: for an I/O target (`ioLink`), the owned signal it was linked to;
  * otherwise its owned signal. Targets handed to sibling consumers of one piece of work (the
  * readers of a stored group's columns) have the same identity, so batching that compares signals
- * keeps them together while each keeps a target of its own (#84 round 6 review, P2).
+ * keeps them together while each keeps a target of its own.
  */
 export function signalIdentity(signal: AbortSignal | undefined): AbortSignal | undefined {
   if (signal === undefined) return undefined;
@@ -191,9 +183,7 @@ export function ioLink(signal: AbortSignal): IoLink {
   const controller = new AbortController();
   // The engine's view of this target: an owned signal of its own that aborts exactly when the
   // target does (both by `forward`), so a consumer that keeps the target and hands it back is
-  // followed as the target behaves: with `owned` while linked, never once released (#84 round 6
-  // review, P2: a target bound while linked followed `owned` after its release, and one bound
-  // after its release was looked up again at cleanup, leaving its listener behind).
+  // followed as the target behaves: with `owned` while linked, never once released.
   const follower = ownedController();
   followed.set(controller.signal, follower.signal);
   parents.set(controller.signal, owned);
@@ -201,8 +191,7 @@ export function ioLink(signal: AbortSignal): IoLink {
   // target (`linkSignals`' check of its sources) finds it aborted. The target's own listeners
   // cannot keep the follower's from running: they are separate event targets.
   // Released, it no longer coalesces with its parent's other readers, and keeps no reference to
-  // the parent or a later abort reason (#84 round 7 review, P2: 64 released targets kept their
-  // former parents and those parents' 64 KiB reasons alive).
+  // the parent or a later abort reason.
   const unparent = (): void => {
     parents.delete(controller.signal);
   };
@@ -364,8 +353,7 @@ export function sharedSignal(
   const [first] = signals;
   if (first === undefined) throw new RangeError("sharedSignal needs a source");
   // Already aborted: the first aborted source's reason, in argument order, whatever a cached
-  // composite of the tuple recorded earlier (#84 round 2 review, P2: a pair reused after both its
-  // sources aborted gave the reason of the one that aborted first in time).
+  // composite of the tuple recorded earlier.
   const aborted = firstAborted(signals);
   if (aborted !== undefined) {
     const ended = AbortSignal.abort(aborted.reason);

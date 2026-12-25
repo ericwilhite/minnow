@@ -2,7 +2,7 @@
  * What EXISTS reads of an uncorrelated subquery (`rowsForExists`), and two ways to test a value against the rows of an uncorrelated subquery, beside the mark join over
  * one column that a FROM clause attaches itself (lower/from.ts):
  *
- * - **A row test** (`(a, b) IN (query)`, `(a, b) < ANY (query)`) is a mark join (ir.ts, R20.5).
+ * - **A row test** (`(a, b) IN (query)`, `(a, b) < ANY (query)`) is a mark join (ir.ts).
  *   `= ANY` hashes every field; PostgreSQL compares the others field by field from the left, so
  *   they are the join's residual. `x op ALL (query)` is NOT (`x negated-op ANY (query)`), which
  *   has the same NULL rules.

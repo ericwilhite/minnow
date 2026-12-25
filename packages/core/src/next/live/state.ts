@@ -1,4 +1,4 @@
-/** Snapshot transitions only; B6 owns decoder/facade binding, refresh and subscription lifetime. */
+/** Snapshot transitions only; the live store owns decoder/facade binding, refresh and subscription lifetime. */
 import type { ByteBudget } from "../storage/extents.js";
 import { MemoryAdmissionError } from "../memory-values.js";
 

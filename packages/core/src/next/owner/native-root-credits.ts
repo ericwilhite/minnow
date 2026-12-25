@@ -118,8 +118,7 @@ export class NativeRootCredits {
           })),
         });
         boundary.check();
-        // Cancelled while it was admitted: the grants go back, not to a caller that has left
-        // (#84 round 3 review, P2: 4,096 B handed to an aborted opening).
+        // Return grants immediately if the opening was cancelled while waiting for admission.
         scope.signal.throwIfAborted();
         return new NativeRootCredits(scope, grants);
       } catch (error) {
@@ -292,10 +291,8 @@ export class NativeRootCredits {
         );
         try {
           boundary.check();
-          // The funding's own sources too, read from the sources after the wait: a listener of
-          // the caller's that stopped the abort event keeps the link from aborting, so a cancelled
-          // zero-growth funding returned success and the statement committed (#84 round 2
-          // review, P1: 24 parent updates and 24 audit rows where main rolled back).
+          // Check the funding's own source signals directly after the wait: if an earlier caller
+          // listener stopped the abort event, the linked composite alone may not have observed it.
           linked.check();
           if (missing === 0) {
             boundary.check();

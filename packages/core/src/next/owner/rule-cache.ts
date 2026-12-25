@@ -1,6 +1,6 @@
 /**
  * Compiled table rules (exec/rules.ts `compileTableRules` over lowering's `lowerTableRules`),
- * cached by the identity of the catalog they were compiled against (B5-p2c reviews 1 and 2).
+ * cached by the identity of the catalog they were compiled against.
  *
  * - **Key: the catalog view object and the table id.** A `CatalogView` is immutable
  *   (access/catalog.ts): a DDL produces a new view. Two transactional histories that reach the

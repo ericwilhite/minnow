@@ -198,9 +198,9 @@ const bindTimestamp = (value: unknown): unknown =>
  * A key part the caller can no longer change. A `Date` and a `Uint8Array` are mutable in place,
  * so caller code that runs after the duplicate check (a getter in an update's `changes`, or an
  * index getter on one of its arrays) could turn two checked-distinct keys into one row's two
- * predicates, and one key's update would be silently lost (Astra final audit P2). Brand checks
- * read internal slots so values from another realm are snapshotted and normalized to local
- * instances too. The check and every predicate read this copy instead: a `Date` keeps the exact
+ * predicates, silently losing one key's update. Brand checks read internal slots so values from
+ * another realm are snapshotted and normalized to local instances too. The check and every
+ * predicate read this copy instead: a `Date` keeps the exact
  * SQL timestamp a read gave it, and bytes are copied (shared memory is refused, as the owner
  * protocol refuses it, rather than copied out of sharing).
  */
@@ -635,8 +635,8 @@ export function typedTable<TTable extends AnyTable>(
   /**
    * A key's parts, read once and snapshotted. Every check and every predicate of one call uses
    * these captured parts, never the key object again: a getter on a composite key is read exactly
-   * once, so it cannot pass the duplicate check with one value and bind another (Astra re-audit
-   * #3), and a `Date` or byte part is a private copy that later caller code cannot change.
+   * once so it cannot pass the duplicate check with one value and bind another, and a `Date` or
+   * byte part is a private copy that later caller code cannot change.
    */
   const keyParts = (key: unknown): readonly unknown[] => {
     if (keyColumns.length === 1) return [snapshotKeyPart(key)];

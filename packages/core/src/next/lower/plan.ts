@@ -39,7 +39,7 @@ export interface RelColumn extends Collating {
   readonly label?: string;
   readonly type: PhysicalType;
   readonly nullable: boolean;
-  /** Renders as a JS bigint (R17.1). */
+  /** Renders as a JS bigint. */
   readonly big: boolean;
 }
 

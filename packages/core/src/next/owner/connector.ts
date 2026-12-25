@@ -133,7 +133,7 @@ export interface OwnerHandle {
   /** Stops it now, synchronously as far as the platform allows. */
   terminate(): void;
   /**
-   * Steps it down gracefully, then stops it (DECISIONS.md "Step-down"): the owner stops starting
+   * Steps it down gracefully, then stops it: the owner stops starting
    * storage work, lets what is in flight finish, closes its session and releases its lease; only
    * then is the worker terminated, or after `STEP_DOWN_BOUND_MS` regardless. Without it (an owner
    * that cannot step down), `terminate`. Rejects with the `StoreQuotaError` if commits it had
@@ -663,8 +663,8 @@ export class OwnerConnector {
 
   /**
    * Stops a hosted owner: gracefully and bounded where the handle can (WebKit leaves IndexedDB
-   * wedged for the browser session when a worker dies with transactions in flight: DECISIONS.md
-   * "Step-down"), else at once. The page's own host lock goes after. Resolves with the refusal if
+   * wedged for the browser session when a worker dies with transactions in flight), else at once.
+   * The page's own host lock goes after. Resolves with the refusal if
    * the owner lost relaxed commits to full storage (`OwnerHandle.stepDown`), which it has reported
    * itself: nothing is unsettled then, and a reload would bring nothing back.
    */
@@ -791,7 +791,7 @@ export class OwnerConnector {
           this.#status = "connected";
           this.#disarmUnresponsive();
           // The next deadline counts from now, with the backoff the rounds have reached: a resume
-          // is not an answer (B5-p2d review 2, D2).
+          // is not an answer.
           this.#silence.roundAt = Date.now();
           this.#notifyState();
           this.#activity();
@@ -1530,9 +1530,9 @@ export class OwnerConnector {
   }
 
   /**
-   * An owner announced itself (host.ts). A hint, never proof (B5-p2d review 1, D1): only an epoch
-   * above our owner's counts, and then only once the host lock confirms our owner no longer holds
-   * it. A stale, repeated or forged announcement leaves a live connection, and its transactions,
+   * An owner announced itself (host.ts). A hint, never proof: only an epoch above our owner's
+   * counts, and then only once the host lock confirms our owner no longer holds it. A stale,
+   * repeated or forged announcement leaves a live connection, and its transactions,
    * alone.
    */
   async #announced(signal: SkewSignal): Promise<void> {
