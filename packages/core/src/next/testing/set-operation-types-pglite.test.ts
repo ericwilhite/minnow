@@ -223,9 +223,7 @@ it("remove duplicates in one aggregation, or count copies to return the left arm
   expect(new Set(innerIds).size).toBe(innerIds.length);
 
   // Direct IR with higher rel.ids inside apply.inner must not collide when outer setOp synthesizes IDs.
-  const intCol = [
-    { name: "a", type: { kind: "int32" as const, bits: 32 as const }, nullable: false },
-  ];
+  const intCol = [{ name: "a", type: { kind: "int32", bits: 32 }, nullable: false }] as const;
   const leaf = (id: number): Rel => ({ op: "values", id, rows: [], output: intCol });
   const syntheticRoot: Rel = {
     op: "setOp",
