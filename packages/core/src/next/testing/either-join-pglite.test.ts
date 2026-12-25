@@ -12,38 +12,9 @@ import {
   EITHER_JOIN_SQL_REACH,
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
-import { EitherIndex } from "../exec/join-either.js";
 import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
-
-function spyEitherJoins(cb: (event: "built" | "offered", pairs: number) => void): () => void {
-  // eslint-disable-next-line @typescript-eslint/unbound-method -- Rebound with .apply(EitherIndex, ...) below.
-  const origBuild = EitherIndex.buildJob;
-  // eslint-disable-next-line @typescript-eslint/unbound-method -- Rebound with .call(this, ...) below.
-  const origOffer = EitherIndex.prototype.offer;
-  const s1 = vi.spyOn(EitherIndex, "buildJob").mockImplementation(function* (...args) {
-    const index = yield* origBuild.apply(EitherIndex, args);
-    if (index !== null) cb("built", 0);
-    return index;
-  });
-  const s2 = vi.spyOn(EitherIndex.prototype, "offer").mockImplementation(function (
-    this: EitherIndex,
-    at,
-    head,
-    out,
-    n,
-    limit,
-    budget,
-  ) {
-    const next = origOffer.call(this, at, head, out, n, limit, budget);
-    cb("offered", next - n);
-    return next;
-  });
-  return () => {
-    s1.mockRestore();
-    s2.mockRestore();
-  };
-}
+import { spyEitherJoins } from "../exec/join-index.test-support.js";
 
 let pg: PGlite;
 let core: StorageCore;

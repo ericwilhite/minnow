@@ -4,7 +4,7 @@
  * build rows (before the probe, during it, never) must not change its rows.
  */
 import fc from "fast-check";
-import { expect, it, vi } from "vitest";
+import { expect, it } from "vitest";
 import { createReach, EITHER_JOIN_OPERATOR_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import type { ScalarExpr } from "../ir/ir.js";
@@ -21,37 +21,9 @@ import {
   runJoin,
   type Row,
 } from "./join-fixtures.js";
-import { EitherIndex, joinEitherOf } from "./join-either.js";
+import { joinEitherOf } from "./join-either.js";
 import type { HashJoinKind, HashJoinSpec } from "./join.js";
-
-function spyEitherJoins(cb: (event: "built" | "offered", pairs: number) => void): () => void {
-  // eslint-disable-next-line @typescript-eslint/unbound-method -- Rebound with .apply(EitherIndex, ...) below.
-  const origBuild = EitherIndex.buildJob;
-  // eslint-disable-next-line @typescript-eslint/unbound-method -- Rebound with .call(this, ...) below.
-  const origOffer = EitherIndex.prototype.offer;
-  const s1 = vi.spyOn(EitherIndex, "buildJob").mockImplementation(function* (...args) {
-    const index = yield* origBuild.apply(EitherIndex, args);
-    if (index !== null) cb("built", 0);
-    return index;
-  });
-  const s2 = vi.spyOn(EitherIndex.prototype, "offer").mockImplementation(function (
-    this: EitherIndex,
-    at,
-    head,
-    out,
-    n,
-    limit,
-    budget,
-  ) {
-    const next = origOffer.call(this, at, head, out, n, limit, budget);
-    cb("offered", next - n);
-    return next;
-  });
-  return () => {
-    s1.mockRestore();
-    s2.mockRestore();
-  };
-}
+import { spyEitherJoins } from "./join-index.test-support.js";
 
 const PROBE = [INT, INT, INT, TEXT, INT];
 const BUILD = [INT, INT, INT, TEXT, INT, TEXT];

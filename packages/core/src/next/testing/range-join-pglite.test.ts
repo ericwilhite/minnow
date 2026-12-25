@@ -8,35 +8,9 @@ import fc from "fast-check";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { createReach, NEAREST_ROWS_REACH, RANGE_JOIN_SQL_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
-import { RangeIndex, type JoinRange } from "../exec/join-range.js";
 import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
-
-function spyRangeJoins(
-  cb: (event: "built" | "exact" | "narrowed", range: JoinRange) => void,
-): () => void {
-  // eslint-disable-next-line @typescript-eslint/unbound-method -- Rebound with .apply(RangeIndex, ...) below.
-  const origBuild = RangeIndex.buildJob;
-  // eslint-disable-next-line @typescript-eslint/unbound-method -- Rebound with .apply(this, ...) below.
-  const origLocate = RangeIndex.prototype.locate;
-  const s1 = vi.spyOn(RangeIndex, "buildJob").mockImplementation(function* (...args) {
-    const index = yield* origBuild.apply(RangeIndex, args);
-    if (index !== null) cb("built", index.range);
-    return index;
-  });
-  const s2 = vi.spyOn(RangeIndex.prototype, "locate").mockImplementation(function (
-    this: RangeIndex,
-    ...args
-  ) {
-    const exact = origLocate.apply(this, args);
-    cb(exact ? "exact" : "narrowed", this.range);
-    return exact;
-  });
-  return () => {
-    s1.mockRestore();
-    s2.mockRestore();
-  };
-}
+import { spyRangeJoins } from "../exec/join-index.test-support.js";
 
 let pg: PGlite;
 let core: StorageCore;

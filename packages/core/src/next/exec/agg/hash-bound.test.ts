@@ -138,7 +138,7 @@ it.each(seedsFor("next-agg-hash-bound", [0x4a5b, 0x4a5c, 0x4a5d]))(
           });
           // A nullable key's last class is NULL.
           const isNull = (key: number, code: number) =>
-            nulls && key === 0 && code > 0 && code === (domains[key] ?? 0) - 1;
+            nulls && key === 0 && code > 0 && code === domains[0] - 1;
           const entries = domains.map((size, key) =>
             texts(
               Array.from({ length: size }, (_, code) => word(code, width)).filter(
