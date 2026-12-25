@@ -105,12 +105,14 @@ describe("other statements that worked before the branch", () => {
 });
 
 describe("older wrong rows beside the changed code", () => {
-  it.fails.each([
-    // The series' own step reads its column without a qualifier, and finds the outer one.
+  it.each([
+    // The series' own step read its column without a qualifier, and found the outer one.
     "SELECT id FROM e WHERE k IN (SELECT k FROM generate_series(1, 2) AS n(k))",
     "SELECT id, (SELECT count(*) FROM generate_series(1, 3) id) FROM p",
     "DELETE FROM p WHERE id IN (SELECT id FROM generate_series(1, 4) g(id)) RETURNING id",
     "UPDATE p SET a = (SELECT count(*) FROM generate_series(1, 3) g(k)) RETURNING id, a",
+  ])("%s", compare, 60_000);
+  it.fails.each([
     // A FULL JOIN whose side reads the outer row.
     "DELETE FROM p WHERE id NOT IN (SELECT o FROM (SELECT a AS o FROM q) z FULL JOIN e ON e.v = o) RETURNING id",
     'DELETE FROM p WHERE id >= ALL (SELECT p.o / 2 FROM (SELECT a AS o FROM "x.y") p FULL JOIN e q ON q.v = p.o) RETURNING id',

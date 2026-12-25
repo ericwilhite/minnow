@@ -252,4 +252,14 @@ export const NAME_PINS: Readonly<Record<string, readonly Pin[]>> = {
     "SELECT e.id FROM e WHERE EXISTS (SELECT 1 FROM p e, q JOIN p n ON n.id = e.id AND n.id = q.id WHERE e.a = 50)",
     "INSERT INTO q SELECT e.id + 100, e.k FROM e WHERE EXISTS (SELECT 1 FROM q JOIN (SELECT e.id AS o) n ON e.k = 2 JOIN p e ON e.a = 50) RETURNING id, k",
   ],
+  "generate_series beside an outer column of its name": [
+    "SELECT id FROM e WHERE k IN (SELECT k FROM generate_series(1, 2) AS n(k))",
+    "SELECT id, (SELECT count(*) FROM generate_series(1, 3) id) FROM p",
+    'SELECT id, (SELECT count(*) FROM generate_series(1, 3) "i.d") FROM p',
+    "SELECT id, (SELECT count(d) FROM generate_series(timestamp '2020-01-01', timestamp '2020-01-03', interval '1 day') d) FROM p",
+    "SELECT p.id, g.id FROM p, LATERAL (SELECT id FROM generate_series(1, 2) g(id)) g",
+    "SELECT p.id, (SELECT sum(g.id) FROM generate_series(1, 2) g(id), generate_series(1, 3) id) FROM p",
+    'SELECT "k.l", (SELECT sum("k.l") FROM generate_series(1, 3) g("k.l")) FROM "v.w"',
+    "DELETE FROM p WHERE id IN (SELECT id FROM generate_series(1, 4) g(id)) RETURNING id",
+  ],
 };

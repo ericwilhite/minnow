@@ -9365,10 +9365,13 @@ function generateSeriesSource(
   const last = typed(stop);
   const carriedStop: Expression = { kind: "column", reference: seriesStop() };
   const carriedStep: Expression = { kind: "column", reference: seriesStep() };
+  // With its source: alone, the name could mean a column of a query around the series.
+  const current: Expression = { kind: "column", reference: `${reference}.${column}` };
+  rememberIdentifierSource(current, [reference, column], [true, true]);
   const next: Expression = {
     kind: "binary",
     operator: "+",
-    left: columnNamed(column),
+    left: current,
     right: carriedStep,
   };
   const block = (
