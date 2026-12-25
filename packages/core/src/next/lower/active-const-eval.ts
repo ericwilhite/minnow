@@ -27,6 +27,8 @@ export const CHECKED_JSON_LENGTH = 32_768;
 
 /** The longest one that may hold a number like `1e131000`, which is far longer once it is read. */
 const EXPANDING_JSON_LENGTH = 256;
+/** Rules out nearly every document in half the time. */
+const LONG_EXPONENT = /\d[eE][+-]?\d{3}/;
 const EXPANDING_NUMBER = /(?:^|[[:,\s])-?\d+(?:\.\d+)?e[+-]?\d{3}/iu;
 
 /**
@@ -35,7 +37,8 @@ const EXPANDING_NUMBER = /(?:^|[[:,\s])-?\d+(?:\.\d+)?e[+-]?\d{3}/iu;
  */
 export const readsJsonNow = (text: string): boolean =>
   text.length <= EXPANDING_JSON_LENGTH ||
-  (text.length <= CHECKED_JSON_LENGTH && !EXPANDING_NUMBER.test(text));
+  (text.length <= CHECKED_JSON_LENGTH &&
+    !(LONG_EXPONENT.test(text) && EXPANDING_NUMBER.test(text)));
 
 /** `checksInput`: the caller needs the error of a malformed constant, however long it is. */
 export type ScalarConstEvaluator = (expr: ScalarExpr, checksInput?: boolean) => ScalarConstResult;
