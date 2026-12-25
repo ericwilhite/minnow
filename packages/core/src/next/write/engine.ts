@@ -11712,6 +11712,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
             break;
           } catch (error) {
             if (error instanceof MergeAbortedError) return;
+            // Closing ends a merge that waits; nothing about the merge failed.
+            if (error instanceof WritePathClosedError) return;
             // A retry loop that spun is an invariant failure (test builds): never retried, never
             // left behind as a merge failure; the write path fails with it.
             if (error instanceof RetrySpinError) {
