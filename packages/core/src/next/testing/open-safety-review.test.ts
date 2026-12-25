@@ -111,10 +111,9 @@ const answered = async (work: Promise<unknown>): Promise<string> => {
   }
 };
 
-// The import reserves the database after it waited for relaxed commits (`importable`). An export
-// that opened meanwhile makes it fail, and then `Connection.#snapshotRequest` keeps the reservation
-// because that export is active, whose own steps the reservation refuses.
-it.fails("goes on after an import that met an export opened while it waited", async () => {
+// The import reserves the database only after it waited for relaxed commits (`importable`). It must
+// not reserve it beside an export that opened meanwhile, whose own steps that would refuse.
+it("goes on after an import that met an export opened while it waited", async () => {
   const world = new FullStorageWorld({ store: "OPFS", durability: "relaxed" });
   let held: Promise<void> | null = null;
   world.wrap = (backend) => ({
