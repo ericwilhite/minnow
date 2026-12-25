@@ -101,6 +101,31 @@
   },
   {
     "file": "lateral-probes.ts",
+    "message": "column reference \"X\" is ambiguous",
+    "state": "42702"
+  },
+  {
+    "file": "lateral-probes.ts",
+    "message": "column X does not exist",
+    "state": "42703"
+  },
+  {
+    "file": "lateral-probes.ts",
+    "message": "ORDER BY \"X\" is ambiguous",
+    "state": "42702"
+  },
+  {
+    "file": "lateral-probes.ts",
+    "message": "missing FROM-clause entry for table \"X\"",
+    "state": "42P01"
+  },
+  {
+    "file": "lateral-probes.ts",
+    "message": "column \"X\" does not exist",
+    "state": "42703"
+  },
+  {
+    "file": "lateral-probes.ts",
     "message": "Volatile or sequence expressions are not supported in correlated LATERAL queries",
     "state": "0A000"
   },
