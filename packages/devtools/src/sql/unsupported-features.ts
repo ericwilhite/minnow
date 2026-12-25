@@ -198,7 +198,7 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
     id: "mutation.returning-source-columns",
     error: "RETURNING qualifier must name the target table",
     notes:
-      "PostgreSQL's RETURNING may also read the sources UPDATE … FROM and DELETE … USING join; Minnow's RETURNING reads the target's rows only. Select the source values in a separate query.",
+      "RETURNING * returns the columns of the target and then those of the sources that UPDATE … FROM and DELETE … USING join, as in PostgreSQL, and a column of a source is returned by its name alone. A name with its source, r.amount, is refused as a whole item; an expression such as r.amount + 0 may hold it.",
   },
   {
     id: "mutation.upsert-on-constraint",
