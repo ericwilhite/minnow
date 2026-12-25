@@ -659,16 +659,7 @@ export class WriteCredits {
       Math.max(rowFloor - rowsLifetime - (this.#rowWait > 0 ? returningRows : 0), rows) +
       // Allocated, so never beside the idle term's bytes: the account holds both.
       Math.max(0, Math.min(stayingMetadata, this.metadata.allocated)) +
-      idle(
-        this.metadata,
-        Math.max(
-          this.metadata.allocated + this.#metadataHeadroom,
-          // A refused attempt's, until it settles (`MetadataBudget.fundedBytes`).
-          this.#workingMinimum().metadata ?? 0,
-          this.#commitMetadataFunding,
-          this.#mergeMetadataFunding,
-        ),
-      ) +
+      idle(this.metadata, this.#metadataFloor()) +
       Math.max(0, idle(this.commits, this.commits.held) - this.#sequenceLog) +
       idle(this.merge, this.merge.held)
     );
@@ -739,15 +730,7 @@ export class WriteCredits {
       (includeRows
         ? releaseIdle(this.rows, Math.max(this.#rowMinimum, this.#rowsKept, working.rows ?? 0))
         : 0) +
-      releaseIdle(
-        this.metadata,
-        Math.max(
-          this.metadata.allocated + this.#metadataHeadroom,
-          working.metadata ?? 0,
-          this.#commitMetadataFunding,
-          this.#mergeMetadataFunding,
-        ),
-      ) +
+      releaseIdle(this.metadata, this.#metadataFloor()) +
       releaseIdle(this.commits, Math.max(this.minimum.commits, this.#commitFloor())) +
       releaseIdle(this.merge, Math.max(this.minimum.merge, this.#mergeFloor, working.merge ?? 0));
     if (released) this.#changed?.();
@@ -907,16 +890,19 @@ export class WriteCredits {
     return this.metadata.held >= this.metadata.allocated + this.#metadataHeadroom;
   }
 
-  reclaimMetadata(): number {
-    const released = releaseIdle(
-      this.metadata,
-      Math.max(
-        this.metadata.allocated + this.#metadataHeadroom,
-        this.#workingMinimum().metadata ?? 0,
-        this.#commitMetadataFunding,
-        this.#mergeMetadataFunding,
-      ),
+  /** The metadata credit a reclaim leaves, which therefore stays while a statement waits. */
+  #metadataFloor(): number {
+    return Math.max(
+      this.metadata.allocated + this.#metadataHeadroom,
+      // A refused attempt's, until it settles (`MetadataBudget.fundedBytes`).
+      this.#workingMinimum().metadata ?? 0,
+      this.#commitMetadataFunding,
+      this.#mergeMetadataFunding,
     );
+  }
+
+  reclaimMetadata(): number {
+    const released = releaseIdle(this.metadata, this.#metadataFloor());
     if (released) this.#changed?.();
     return released;
   }

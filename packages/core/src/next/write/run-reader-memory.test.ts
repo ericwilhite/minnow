@@ -9,6 +9,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import type { RunRef } from "../format/manifest.js";
 import { Governor } from "../memory/governor.js";
+import { MemoryAdmissionError } from "../memory-values.js";
 import { need } from "./bytes.js";
 import { RunReader } from "./runs.js";
 import { autocommit, batch, column, Harness, INT, ints, tableInput } from "./test-support.js";
@@ -97,4 +98,55 @@ it.each([
   expect(path.failure).toBeNull();
   await harness.close();
   expect(governor.usedBytes).toBe(0);
+});
+
+it("a merge that joins a read's open of a run goes on when that read is refused", async () => {
+  const harness = new Harness("strict", "memory");
+  const first = await harness.open();
+  let table = 0;
+  await autocommit(first, async (statement) => {
+    const made = await statement.changeCatalog({
+      kind: "createTable",
+      table: tableInput("t", [column("id", INT, false)]),
+    });
+    table = made.id ?? 0;
+  });
+  // Two runs of one index, which compact() merges.
+  for (const from of [0, 1]) {
+    const ids = Array.from({ length: 2_000 }, (_, at) => at * 2 + from);
+    await autocommit(first, (statement) => statement.table(table).insert(batch(ints(ids)), null));
+    await first.recycleLog();
+    await first.quiesce();
+  }
+  const path = await harness.reopen();
+  await path.quiesce();
+  const runs = [...need(path.state().tables.get(table)).runs.values()].flat();
+  expect(runs).toHaveLength(2);
+  const ref = need(runs[0]);
+
+  // The read's open waits until the merge has joined it, and is refused then.
+  const open = RunReader.open.bind(RunReader);
+  const opens: RunRef[] = [];
+  let refuse: (error: Error) => void = () => undefined;
+  vi.spyOn(RunReader, "open").mockImplementation((...args) => {
+    opens.push(args[1]);
+    if (opens.length > 1) return open(...args);
+    return new Promise((_, reject) => {
+      refuse = reject;
+    });
+  });
+  const read = Promise.resolve(path.shared.runReader(ref)).then(
+    () => "opened",
+    (error: unknown) => error,
+  );
+  const merged = path.compact();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(opens).toEqual([ref]);
+  refuse(new MemoryAdmissionError("a run reader", 104, 1, "needs memory held beside it"));
+
+  expect(await read).toMatchObject({ sqlState: "53200" });
+  expect((await merged).indexRunsMerged).toBeGreaterThanOrEqual(runs.length);
+  expect(opens.filter((opened) => opened === ref)).toHaveLength(2);
+  expect(path.failure).toBeNull();
+  await harness.close();
 });

@@ -11119,38 +11119,21 @@ export class WritePathImpl implements WritePath, EngineHooks {
   ): Promise<void> {
     signal?.throwIfAborted();
     const tx = need(this.#holder);
-    // Filter out any memtables already staged on an earlier chunk before a metadata retry.
+    // Without any memtable staged or dropped since they were chosen.
     const pending = new Map<TableState, Memtable[]>();
-    let totalCount = 0;
     for (const [state, list] of candidates) {
       const remaining = list.filter((m) => m.staged === null && state.view.memtables.includes(m));
-      if (remaining.length > 0) {
-        pending.set(state, remaining);
-        totalCount += remaining.length;
-      }
+      if (remaining.length > 0) pending.set(state, remaining);
     }
-    if (totalCount === 0) return;
-    // Together when there is room for what all of them leave in memory; else one memtable per
-    // publication, so each gives back its rows before the next one's entries are built.
-    let leaves = 0;
-    for (const list of pending.values())
-      for (const memtable of list) leaves += stagedResidualBytes(memtable);
-    const pieces: Array<ReadonlyMap<TableState, readonly Memtable[]>> = [];
-    if (totalCount === 1 || leaves <= this.#stageRoom()) pieces.push(pending);
-    else
-      for (const [state, list] of pending)
-        for (const memtable of list) pieces.push(new Map([[state, [memtable]]]));
-    for (const piece of pieces) {
+    if (pending.size === 0) return;
+    const unlock = await this.#lock();
+    try {
+      this.#check();
       signal?.throwIfAborted();
-      const unlock = await this.#lock();
-      try {
-        this.#check();
-        signal?.throwIfAborted();
-        await this.#publishStaging(tx, piece, false);
-        this.#check();
-      } finally {
-        unlock();
-      }
+      await this.#publishStaging(tx, pending, false);
+      this.#check();
+    } finally {
+      unlock();
     }
   }
 

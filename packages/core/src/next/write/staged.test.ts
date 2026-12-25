@@ -12,6 +12,7 @@ import type { Snapshot } from "../access/snapshot.js";
 import { ReadDeniedError } from "../storage/extents.js";
 import { need } from "./bytes.js";
 import type { WritePathImpl } from "./engine.js";
+import { keyDeltaInitialBytes, residualOrderBytes } from "./key-hash.js";
 import { LazyGroupRoot } from "./memtable.js";
 import {
   autocommit,
@@ -20,6 +21,8 @@ import {
   Harness,
   INT,
   ints,
+  locatedRowsOf,
+  locators,
   rowsOf,
   rules,
   tableInput,
@@ -288,7 +291,6 @@ describe("staged large transactions", () => {
       keys.close();
       located.push(need(out.locators[0]));
     }
-    const { locators } = await import("./test-support.js");
     await d.table(t).delete(batch(locators(located, t)), null);
     await d.end();
     const receipt = await tx.commit(null);
@@ -367,6 +369,48 @@ function watchOpen(harness: Harness): {
     },
   };
 }
+
+it("a staged memtable's index entries hold just what they need", async () => {
+  const harness = new Harness("strict", "sim", 256, undefined, { merges: { mode: "off" } });
+  const path = await harness.open();
+  const t = await createTable(path);
+  await autocommit(path, (s) => insertIn(s.table(t), range(0, 100), 100));
+  await path.recycleLog();
+  await path.quiesce();
+  const tx = await path.begin();
+  // Beside its own rows, the memtable marks the old keys of 100 stored ones gone.
+  const moved = tx.statement({ rules });
+  const stored = (await locatedRowsOf(moved.view, t)).map((row) => row.locator);
+  await moved
+    .table(t, { assigned: [need(path.catalog.table(t)?.columns[0]).id] })
+    .update(batch(locators(stored, t), ints(range(5_000, 100))), null);
+  await moved.end();
+  const inserted = tx.statement({ rules });
+  await insertIn(inserted.table(t), range(1_000, 500), 50);
+  await inserted.end();
+  const staged = need(path.state().tables.get(t)).memtables.filter((m) => m.staged !== null);
+  expect(staged.length).toBeGreaterThan(0);
+  const marks = staged.flatMap(({ deltas, deltaObjects }) =>
+    [...deltas.values()]
+      .filter((delta) => delta.entryCount > 0)
+      .map((delta) => ({ delta, deltaObjects })),
+  );
+  expect(marks.map(({ delta }) => delta.entryCount)).toEqual([100]);
+  for (const { delta, deltaObjects } of marks) {
+    const plan = {
+      keys: delta.keyCount,
+      entries: delta.entryCount,
+      arena: delta.keyEnd(delta.keyCount - 1),
+      ascendingLinear: true,
+    };
+    // Grown by doubling, it holds a fifth more, beyond what staging checked there is room for.
+    expect(delta.chargedBytes).toBe(
+      keyDeltaInitialBytes(plan, deltaObjects) + residualOrderBytes(plan).retained,
+    );
+  }
+  tx.rollback();
+  await harness.close();
+});
 
 describe("a fold's group roots are read with the writer's own memory", () => {
   it("a fold after a crash goes on while the row memory is taken", async () => {
