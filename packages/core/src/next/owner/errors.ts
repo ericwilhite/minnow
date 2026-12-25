@@ -393,6 +393,8 @@ export class OwnerUnreachableError extends MinnowError {
       readonly effect?: "none" | "unknown";
       /** It was sent, but as a read outside any transaction: `effect` is `none`. */
       readonly read?: boolean;
+      /** Why the owner could not start, when that is known. */
+      readonly cause?: unknown;
     } = {},
   ) {
     const effect = options.effect ?? "none";
@@ -405,6 +407,7 @@ export class OwnerUnreachableError extends MinnowError {
               ? `; request ${String(options.sequence)} was a read outside any transaction and changed nothing; discard any rows it already returned before running it again`
               : `; request ${String(options.sequence)} was never sent, so nothing took effect`
             : `; request ${String(options.sequence)} was sent and never answered: it may have taken effect, check before retrying`),
+      options.cause === undefined ? undefined : { cause: options.cause },
     );
     this.sequence = options.sequence ?? null;
     this.effect = effect;

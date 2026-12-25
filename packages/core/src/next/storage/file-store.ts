@@ -25,6 +25,7 @@ import {
   LOG_HEADER_SLOT_BYTES,
   StoreClosedError,
   StoreCorruptionError,
+  StoreQuotaError,
   type DataRange,
   type ScratchSpace,
   type ScratchMetadata,
@@ -187,8 +188,16 @@ export class FileStoreSession implements StoreSession {
     const slot = prepared?.frame.slotBytes ?? encodeRootSlot(chosen?.nextSequence ?? 1, root);
     const file = files.roots[nextSlot];
     writeAll(file, slot, 0);
-    file.truncate(slot.length);
-    file.flush();
+    try {
+      file.truncate(slot.length);
+      file.flush();
+    } catch (error) {
+      if (!(error instanceof StoreQuotaError)) throw error;
+      // The slot is whole by now, so a reopen may find this root. A refusal would say it cannot
+      // (contract.ts "Refused space"), also as a cause.
+      // eslint-disable-next-line preserve-caught-error -- the cause would call the root refused
+      throw new Error(`A root was written and may not be stored: ${error.message}`);
+    }
   }
 
   async writeData(offset: number, bytes: Uint8Array): Promise<void> {

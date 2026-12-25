@@ -114,6 +114,8 @@ export class SimDisk {
   steps = 0;
   /** Power losses so far: a simulated IndexedDB reloads its state from disk after each. */
   crashes = 0;
+  /** The running write only frees space: a quota lets it pass (quota-disk.test-support.ts). */
+  frees = false;
   readonly #options: SimDiskOptions;
   readonly #random: () => number;
   #armed = true;

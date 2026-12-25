@@ -167,6 +167,7 @@ import type { Space, SpacePin, ByteBudget } from "../access/space.js";
 import type { TableRules } from "../access/modify.js";
 import {
   WritePathClosedError,
+  WritePathFailedError,
   TransactionStateError,
   type BeginOptions,
   type CheckIntegrityOptions,
@@ -248,7 +249,13 @@ import {
 import { nativeGroupOptions } from "./group-options.js";
 import { claimWriteOwner } from "./owner-claim.js";
 import { GroupWriter } from "../page/writer.js";
-import { StoreCorruptionError, type StoreSession } from "../storage/contract.js";
+import {
+  DATA_ALIGN,
+  OwnershipLostError,
+  StoreCorruptionError,
+  type StoreSession,
+} from "../storage/contract.js";
+import { quotaRefusal, type StoreQuotaError, writesRefused } from "../storage-errors.js";
 import { checkLogHeaderSlots } from "../storage/durable-header.js";
 import { ExtentListKeeper, type ExtentList } from "../storage/extent-list.js";
 import { ReadDeniedError, type ExtentWriter } from "../storage/extents.js";
@@ -308,7 +315,7 @@ import {
   type RowPlan,
   type StepTable,
 } from "./step-charge.js";
-import { IDLE_FLUSH_MS, LogAppender, type LogPosition } from "./log.js";
+import { IDLE_FLUSH_MS, LogAppender, type LogIncarnation, type LogPosition } from "./log.js";
 import { BlobCache, fullBlobKey } from "../format/blob-cache.js";
 import {
   decodeGroupRoot,
@@ -429,6 +436,10 @@ interface TailGroup {
 const COMPACT_MERGE_PIECES = 16;
 /** The write path's working memory admitted at open (scan buffer, key batches, metadata). */
 const MINIMUM_BYTES = RECOVERY_SCAN_BYTES + 4 * 1024 * 1024;
+/** What `probeStorage` asks the browser for: a flush's worth, never less than one small one. */
+const ROOM_PROBE_MIN_BYTES = 1024 * 1024;
+const ROOM_PROBE_MAX_BYTES = 32 * 1024 * 1024;
+const ROOM_PROBE_BLOCK_BYTES = 64 * 1024;
 /** Pending-build record, boxed LSNs and map capacity, including its retained DROP boundary. */
 const PENDING_INDEX_BYTES = 256;
 /**
@@ -630,7 +641,7 @@ class Receipt implements CommitReceipt {
   ) {}
 
   get durable(): Promise<void> {
-    return (this.#durable ??= this.appender.durable(this.lsn) ?? RESOLVED);
+    return (this.#durable ??= this.appender.stored(this.lsn) ?? RESOLVED);
   }
 }
 
@@ -885,6 +896,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
   #state!: WriteState;
   #root: ManifestRoot;
   #failure: Error | null = null;
+  /** Storage is full: what every writer is refused with (`#stopWriting`). */
+  #full: StoreQuotaError | null = null;
+  #refusedWrites = 0;
+  #probedBytes = 0;
+  #onStorageFull: ((refusal: StoreQuotaError) => void) | null = null;
   #closed = false;
   #closing: Promise<void> | null = null;
   #holder: TransactionImpl | null = null;
@@ -980,7 +996,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   #attempts = 1;
   /** A sink's commit or abort threw: the write path fails (a durable publication stays installed). */
   readonly #sinkFailed = (error: ExtentSinkError): void => {
-    this.#failure ??= error;
+    this.#fail(error);
   };
   readonly #nextAttempt = (): number => ++this.#attempts;
   /** The armed idle-publish check (R10), if any. */
@@ -1252,6 +1268,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.sequences.restore(sequenceId, reservedThrough, root.globalLsn);
     this.keys = new KeyBatch(grant);
     const space = input.space;
+    space.onRefused = (refusal) => this.#stopWriting(refusal);
     // A reader closing can release what only older readers kept (a dropped table's memtables,
     // retired run readers): wake reclaim for it, as any transition that frees credit does.
     const readers = new ReaderRegistry(
@@ -1433,12 +1450,15 @@ export class WritePathImpl implements WritePath, EngineHooks {
               ? engine.#commitBuffers.grant.allocated + RECOVERY_COMMIT_BYTES
               : engine.#commitEncoding > 0
                 ? COMMIT_MINIMUM_BYTES
-                : // The window of a commit whose frames are not written yet, or the smaller room
-                  // that logged a sequence reservation (`#logSequence`): what is held stays, and
-                  // no growth asks for a whole window on its account.
-                  engine.#appender.hasPendingWork
-                  ? Math.min(COMMIT_MINIMUM_BYTES, engine.#commitBuffers.grant.held)
-                  : 0,
+                : // Full storage left its frames in memory: they stay, with what storing them takes.
+                  engine.#appender.refused !== null
+                  ? engine.#commitBuffers.grant.allocated + engine.#appender.recoverNeeds
+                  : // The window of a commit whose frames are not written yet, or the smaller room
+                    // that logged a sequence reservation (`#logSequence`): what is held stays, and
+                    // no growth asks for a whole window on its account.
+                    engine.#appender.hasPendingWork
+                    ? Math.min(COMMIT_MINIMUM_BYTES, engine.#commitBuffers.grant.held)
+                    : 0,
           },
     );
     const reclaimWriter = (requestedBytes?: number) => {
@@ -1656,6 +1676,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
       }
       await engine.#validateRunLimits();
       engine.#recovering = false;
+      // Space refused before `onRefused` was set (an IndexedDB write settles later): known now.
+      const refused = quotaRefusal(input.space.failed);
+      if (refused !== null) engine.#stopWriting(refused);
       // The open's own signal ends with the open: the path keeps only its lifetime signal.
       engine.#recoverySignal = engine.#signal;
       // scanLogIncremental has returned its buffer. Its open-only reservation
@@ -1673,7 +1696,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
           () => ready.#lifetimeBytes(),
           "write path lifetime",
           undefined,
-          { grants: credits.grants(), bytes: () => ready.#lifetimeInGrants() },
+          {
+            grants: credits.grants(),
+            bytes: () => ready.#lifetimeInGrants(),
+            passing: () => ready.#fullHeldBytes(),
+          },
         ) ?? null;
       if (input.deferInitialMaintenance !== true) engine.startInitialMaintenance();
       return engine;
@@ -2015,7 +2042,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       position,
       this.durability === "strict",
       (error) => {
-        this.#failure = error;
+        this.#fail(error);
       },
       this.#commitBuffers,
       () => this.#check(),
@@ -3615,6 +3642,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   get catalog(): Catalog {
+    // A refused schema change stays in memory, above what was stored: never planned against.
+    if (this.#full !== null && this.durability === "strict")
+      return this.#catalogAt(this.durableLsn);
     return this.#catalog;
   }
 
@@ -4213,6 +4243,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
     queueMicrotask(() => {
       this.#reclaimWake = false;
       this.#retryDeferred();
+      if (this.#full !== null && !this.#closed && this.#canRetireIdleForecasts()) {
+        // Nothing is written again before a reopen: no forecast of a next write is worth keeping.
+        this.#arenaPool.clear();
+        this.#credits.reclaimIdleForecasts();
+      }
       if (!this.#closed && this.#holder === null && this.#canRetireIdleForecasts()) {
         // Release pooled arenas and dormant post-flush writer credit above the fixed floors once
         // idle row holdings exceed the high-water threshold, returning multi-MiB bulk-load spikes
@@ -4291,10 +4326,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
         // The initial load precedes construction of the appender in recovery. The path is not
         // exposed to close yet; open's abort signal is still checked at every suspension.
         if (this.#recovering) {
-          if (this.#failure !== null) throw this.#failure;
+          this.#checkOpening();
           return;
         }
-        this.#check();
+        // Reads grow metadata too, and go on once storage is full; a writer's next step checks.
+        this.#checkReadable();
       },
       signal !== undefined || statementWaits || holdings !== undefined
         ? (wanted) => {
@@ -4538,9 +4574,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
           signal?.throwIfAborted();
           this.#signal?.throwIfAborted();
           if (this.#closed) throw new WritePathClosedError();
-          if (this.#recovering) {
-            if (this.#failure !== null) throw this.#failure;
-          } else this.#check();
+          if (this.#recovering) this.#checkOpening();
+          else this.#checkReadable();
         },
       );
     } catch (error) {
@@ -4606,8 +4641,31 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#metadataLifetimeBytes() +
       this.#rowsLifetimeBytes() +
       this.#marksLifetimeBytes() +
-      this.#commitsLifetimeBytes()
+      this.#commitsLifetimeBytes() +
+      this.#fullHeldBytes()
     );
+  }
+
+  /**
+   * What full storage (`#stopWriting`) keeps in memory until a reopen: rows
+   * no flush will take, acknowledged frames no log holds, and FTS records no publication will
+   * cover. Nothing running here gives them back, so a request that fits only without them is
+   * refused at once. It fits again once there is room (`grantHoldings.passing`).
+   */
+  #fullHeldBytes(): number {
+    if (this.#full === null || this.#closed) return 0;
+    return (
+      this.#fullHeldRowBytes() + (this.#ftsMutations?.keptBytes ?? 0) + this.#appender.heldBytes
+    );
+  }
+
+  #fullHeldRowBytes(): number {
+    let total = 0;
+    if (this.#full !== null && !this.#closed)
+      for (const state of this.#ownedStates())
+        for (const memtable of state.view.memtables)
+          total += memtable.bytes + memtable.deletions.bytes;
+    return total;
   }
 
   /**
@@ -4975,7 +5033,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           // Closed meanwhile: nothing to keep. Its growth refused (53200): it stays deferred, and
           // a release wake tries it again (`#retryDeferred`). Else the path fails, typed.
           if ((failure as { sqlState?: string }).sqlState === "53200") return;
-          if (!this.#closed && this.#failure === null) this.#failure = typedFailure(failure);
+          if (!this.#closed) this.#fail(failure);
         },
       );
     }
@@ -4992,7 +5050,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     try {
       this.#publishDeferred();
     } catch (error) {
-      if (!this.#closed && this.#failure === null) this.#failure = typedFailure(error);
+      if (!this.#closed) this.#fail(error);
     }
   }
 
@@ -5029,7 +5087,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         try {
           drop();
         } catch (error) {
-          if (!this.#closed && this.#failure === null) this.#failure = typedFailure(error);
+          if (!this.#closed) this.#fail(error);
         }
       },
       // The drop's durability failed: the path has failed already (the appender's failure).
@@ -5080,9 +5138,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
           ? closing
           : sharedSignal([closing, wait.signal]);
     const verify = () => {
-      if (this.#recovering) {
-        if (this.#failure !== null) throw this.#failure;
-      } else this.#check();
+      if (this.#recovering) this.#checkOpening();
+      else this.#check();
       check();
     };
     return new IndexFill(
@@ -6238,10 +6295,158 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return this.#failure ?? this.#appender.failure;
   }
 
+  get storageFull(): StoreQuotaError | null {
+    return this.#full;
+  }
+
+  get unsavedCommits(): StoreQuotaError | null {
+    return this.#appender.unsaved ? this.#full : null;
+  }
+
+  /** Calls refused because storage is full: whether someone waits for room, or nobody does. */
+  get refusedWrites(): number {
+    return this.#refusedWrites;
+  }
+
+  /** Bytes the checks for room (`probeStorage`) have written, at most, successful or not. */
+  get probedBytes(): number {
+    return this.#probedBytes;
+  }
+
+  /** Nothing may be written or published any more: the path failed, or its storage is full. */
+  get #halted(): boolean {
+    return this.failure !== null || this.#full !== null;
+  }
+
+  /** Before every step that writes. */
   #check(): void {
+    this.#checkReadable();
+    if (this.#full !== null) {
+      this.#refusedWrites += 1;
+      throw this.#full;
+    }
+  }
+
+  /** Throws what a write would now fail with; counts as one that was refused (`refusedWrites`). */
+  checkWritable(): void {
+    this.#check();
+  }
+
+  /** Before a read: full storage does not stop it (access/write-path.ts "Full storage"). */
+  #checkReadable(): void {
     if (this.#closed) throw new WritePathClosedError();
     const failure = this.failure;
     if (failure !== null) throw failure;
+  }
+
+  /**
+   * After a commit's frames are in the log. Storage that is full by now, or a close, stops what
+   * comes after them, not them: the log may still store them, so the commit takes effect in memory
+   * like any other and only its receipt says whether it is stored. "Nothing was stored" here could
+   * be untrue at the next open. A failed path's own error already says that nobody knows.
+   */
+  #checkAppended(): void {
+    const failure = this.failure;
+    if (failure !== null) throw failure;
+  }
+
+  /** Recovery, before the appender exists. */
+  #checkOpening(): void {
+    const failure = this.#failure ?? this.#full;
+    if (failure !== null) throw failure;
+  }
+
+  /**
+   * What stops the write path, whichever work met it. Refused space freezes it (`#stopWriting`); any
+   * other failure is sticky and only a reopen ends it. What a frozen path's stopped work still
+   * throws is a consequence, not a second failure, unless the log's outcome became unknown or
+   * ownership was lost.
+   */
+  #fail(error: unknown): void {
+    const unknown = error instanceof WritePathFailedError;
+    const refusal = unknown ? null : quotaRefusal(error);
+    if (refusal !== null) this.#stopWriting(refusal);
+    else if (this.#full === null || unknown || error instanceof OwnershipLostError)
+      this.#failure ??= typedFailure(error);
+  }
+
+  /**
+   * What a call reports when it threw `error`: the refusal, once full storage stopped it. The step
+   * that met it is often not the call's own, and later steps throw what that led to. A failure of
+   * the path (a commit whose outcome is unknown) stays what it is.
+   */
+  #reasonFor(error: unknown): unknown {
+    if (this.failure !== null || error instanceof WritePathFailedError) return error;
+    if (quotaRefusal(error) !== null) this.#fail(error);
+    return this.#full ?? error;
+  }
+
+  /**
+   * The browser refused space (access/write-path.ts "Full storage"). From here on nothing is
+   * written, published or freed through this path, so what is stored stays exactly as a crash at
+   * this moment would leave it, and every state a snapshot can pin stays readable. Writers get
+   * the refusal, those already waiting (for the slot, for memory only a flush frees) included.
+   */
+  #stopWriting(refusal: StoreQuotaError): void {
+    if (this.#full !== null || this.#closed) return;
+    const full = writesRefused(refusal);
+    this.#full = full;
+    this.#space.refuse?.(refusal);
+    if (this.#idleTimer !== null) clearTimeout(this.#idleTimer);
+    this.#idleTimer = null;
+    if (this.#compactionTimer !== null) clearTimeout(this.#compactionTimer);
+    this.#compactionTimer = null;
+    this.#nativeSteps.cancel(full);
+    this.#commitAbort.abort(full);
+    for (const waiter of this.#queue.splice(0)) waiter.reject(full);
+    this.#onStorageFull?.(full);
+  }
+
+  onStorageFull(listener: (refusal: StoreQuotaError) => void): void {
+    this.#onStorageFull = listener;
+    if (this.#full !== null) listener(this.#full);
+  }
+
+  /**
+   * Asks the browser for room again: settles the log, stores what relaxed commits acknowledged
+   * before the refusal, then writes past the end of the stored data as many bytes as the unflushed
+   * rows take (within `ROOM_PROBE_MIN_BYTES` and `ROOM_PROBE_MAX_BYTES`) and gives them back.
+   * Resolves when all of it fitted: a reopen can then go on writing. Rejects with the refusal
+   * otherwise, and nothing changed.
+   */
+  async probeStorage(): Promise<void> {
+    if (this.#full === null) return;
+    this.#checkReadable();
+    this.#probedBytes += this.#appender.unsavedBytes;
+    await this.#appender.recover();
+    const bytes = Math.min(
+      ROOM_PROBE_MAX_BYTES,
+      Math.max(
+        ROOM_PROBE_MIN_BYTES,
+        Math.ceil(this.#memtableBytes() / ROOM_PROBE_BLOCK_BYTES) * ROOM_PROBE_BLOCK_BYTES,
+      ),
+    );
+    const start = Math.ceil((await this.#session.dataLength()) / DATA_ALIGN) * DATA_ALIGN;
+    const block = new Uint8Array(ROOM_PROBE_BLOCK_BYTES);
+    let refused = false;
+    try {
+      // The last block first: where a file is charged by its length, too little room shows at once.
+      for (let at = bytes - block.length; at >= 0; at -= block.length) {
+        this.#checkReadable();
+        await this.#session.writeData(start + at, block);
+        this.#probedBytes += block.length;
+        await yieldTask();
+      }
+      await this.#session.flushLog();
+    } catch (error) {
+      refused = true;
+      throw error;
+    } finally {
+      if (!this.#closed) {
+        if (refused) await this.#appender.recover();
+        await this.#session.releaseData([{ offset: start, length: bytes }]);
+      }
+    }
   }
 
   /** The committed catalog visible at `lsn` (≥ the root's global LSN). */
@@ -6309,10 +6514,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   pin(options: PinOptions = {}): SnapshotImpl {
-    this.#check();
+    this.#checkReadable();
     const applied = this.appliedLsn;
     let bound = this.durability === "strict" ? this.durableLsn : applied;
-    if (options.atLeastLsn !== undefined)
+    // Once storage is full, a strict commit above the durable LSN was refused: never raised to.
+    if (options.atLeastLsn !== undefined && (this.#full === null || this.durability !== "strict"))
       bound = Math.max(bound, Math.min(options.atLeastLsn, applied));
     return new SnapshotImpl({
       state: this.#state,
@@ -6658,7 +6864,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   hasReclaimableIdleState(): boolean {
-    if (this.#closed || this.failure !== null) return false;
+    if (this.#closed || this.#halted) return false;
     if (
       this.#hasFrozen() ||
       this.#unpublishedIdleState() ||
@@ -6691,7 +6897,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         : undefined;
     const canReclaim = () =>
       !this.#closed &&
-      this.failure === null &&
+      !this.#halted &&
       (this.#holder === null ||
         (cleanHolder !== undefined && this.#holder === cleanHolder && cleanHolder.isClean));
     if (!canReclaim()) return false;
@@ -6824,8 +7030,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
           // The marks are lifetime holdings on the row grant too: deducted with its controls (#70
           // round 12 review, P2: counted in the lifetime and again as retained row credit).
           return credits.retainedWhileOpen(
-            this.#rowsLifetimeBytes() + this.#marksLifetimeBytes(),
-            this.#stayingRowBytes(),
+            this.#rowsLifetimeBytes() + this.#marksLifetimeBytes() + this.#fullHeldRowBytes(),
+            Math.max(0, this.#stayingRowBytes() - this.#fullHeldRowBytes()),
             this.#ownWorkIdle(),
             this.#stayingMetadataBytes(),
           );
@@ -6922,7 +7128,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
    */
   #stayingMetadataBytes(): number {
     const mutations = this.#ftsMutations;
-    const kept = mutations?.keptBytes ?? 0;
+    // Full storage counts them in the lifetime holding (`#fullHeldBytes`).
+    const kept = this.#full !== null ? 0 : (mutations?.keptBytes ?? 0);
     if (this.#unknownReleases()) return kept;
     const reclaimable =
       mutations === null ? 0 : Math.max(0, mutations.bytes - FTS_MUTATION_BASE_BYTES - kept);
@@ -7376,7 +7583,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (lsn instanceof Promise)
         return this.#trackCommit(
           lsn.then((value) => {
-            this.#check();
+            this.#checkAppended();
             return this.#finishCommit(tx, request, value);
           }),
           tx,
@@ -7553,7 +7760,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         },
         tx.ftsEffect === null ? undefined : (last) => this.#sealFtsClaim(tx, last),
       );
-      this.#check();
+      this.#checkAppended();
       return this.#finishCommit(tx, request, lsn);
     } finally {
       if (orderBytes !== null) this.#commitBuffers.release(orderBytes);
@@ -7882,20 +8089,28 @@ export class WritePathImpl implements WritePath, EngineHooks {
     signal.throwIfAborted();
     const issues: string[] = [];
     let storageOk = true;
+    const storageChecked = this.#full === null;
     let storageError: string | null = null;
     if (this.#failure !== null) {
       storageOk = false;
       storageError = this.#failure.message;
       issues.push(storageError);
-    } else if (this.#space.failed !== null) {
+    } else if (this.#space.failed !== null && this.#full === null) {
       storageOk = false;
       storageError = this.#space.failed.message;
       issues.push(storageError);
-    } else {
+    } else if (this.#full === null) {
       try {
         await this.#space.audit(signal);
       } catch (error) {
         signal.throwIfAborted();
+        // The audit sorts what every root reaches in the owner's own scratch pages. Refused room
+        // for them says nothing about the data: the rows and indexes are still checked below.
+        const refusal = quotaRefusal(error);
+        if (refusal !== null) {
+          this.#stopWriting(refusal);
+          return this.#checkIntegrity(verifyIndexes, signal);
+        }
         if (!isDamage(error)) throw error;
         storageOk = false;
         storageError = error instanceof Error ? error.message : String(error);
@@ -7931,6 +8146,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       return {
         ok: false,
         storageOk,
+        storageChecked,
         storageError,
         invalidIndexes,
         corruptIndexes,
@@ -7990,6 +8206,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             corruptIndexes.length === 0 &&
             issues.length === 0,
           storageOk,
+          storageChecked,
           storageError,
           invalidIndexes,
           corruptIndexes,
@@ -8046,6 +8263,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return {
       ok: invalidIndexes.length === 0 && corruptIndexes.length === 0 && issues.length === 0,
       storageOk,
+      storageChecked,
       storageError,
       invalidIndexes,
       corruptIndexes,
@@ -8249,7 +8467,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       governor: this.#governor,
       pieceBytes: this.indexBuildBytes,
       check: () => {
-        this.#check();
+        this.#checkReadable();
       },
       startSort: (grant) => this.#checkSort(input, grant),
       endSort: (sort) => this.#discardBuild(sort),
@@ -8286,12 +8504,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   /**
    * Whether `bytes` of temporary data leave `DISK_HEADROOM_BYTES` for other writes, as far as the
-   * platform says: a write of the database itself that finds the store full fails for good.
+   * platform says: a write of the database itself that finds the store full stops all writes.
    */
   async #hasTemporaryRoom(
     bytes: number,
     { sorts, signal }: Pick<IndexCheckInput, "sorts" | "signal">,
   ): Promise<boolean> {
+    if (this.#full !== null) return false;
     if (!sorts.asksRoom) return true;
     const room = await roomOf(this.#session, signal);
     // One that did not answer in time may never do: a check waits for it once, not for each piece.
@@ -8311,7 +8530,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       policy: { ...this.#mergePolicy, fanIn: SORT_FAN_IN },
       signal,
       check: () => {
-        this.#check();
+        this.#checkReadable();
       },
       step: (work) => this.#trackStaging(work()),
       preflight: (bytes) => {
@@ -8324,6 +8543,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   async reindex(options: ReindexOptions = {}): Promise<ReindexReport> {
+    try {
+      return await this.#reindex(options);
+    } catch (error) {
+      throw this.#reasonFor(error);
+    }
+  }
+
+  async #reindex(options: ReindexOptions): Promise<ReindexReport> {
     this.#check();
     const signal = options.signal;
     signal?.throwIfAborted();
@@ -8482,7 +8709,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     // finish before marking closed so reopen avoids replaying an oversized WAL and restarting
     // the same multi-table recycle on top of queries. Read-only opens skip this so opening and
     // closing over a crash tail neither stalls close nor mutates the unrecycled log.
-    const isHealthy = (): boolean => this.failure === null;
+    const isHealthy = (): boolean => !this.#halted;
     if (
       this.#wroteInSession &&
       this.#holder === null &&
@@ -8544,6 +8771,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
     await this.#flushes;
     try {
       if (this.#appender.failure === null) await this.#appender.close();
+      // Relaxed commits a failed log never stored: their callers were told they had committed.
+      else if (this.durability === "relaxed" && this.durableLsn < this.appliedLsn)
+        throw this.#appender.failure;
     } finally {
       this.keys.close();
       this.#currentPin?.release();
@@ -8780,7 +9010,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#flushLoop = true;
       try {
         for (;;) {
-          if (this.failure !== null || this.#closed) return;
+          if (this.#halted || this.#closed) return;
           // Choosing the next flush may publish a state (#freezeBuilds), whose pin is metadata:
           // a refusal there waits for the metadata and chooses again (#70 round 8: outside this
           // try it rejected the chain without a failure, so the loop never flushed again and
@@ -8790,8 +9020,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             const chosen = this.#metadataRetry(() => ({ work: this.#nextFlush() }), this.#signal);
             work = (chosen instanceof Promise ? await chosen : chosen).work;
           } catch (error) {
-            if (!this.closed)
-              this.#failure ??= error instanceof Error ? error : new Error(String(error));
+            if (!this.closed) this.#fail(error);
             return;
           }
           if (work === null) {
@@ -8805,7 +9034,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             // A cut that no longer fits is declined, not thrown (`#nextRootIf`). What still
             // fails a flush fails the write path (the store, the extent-list sink), typed: an
             // invariant's bare TypeError or RangeError arrives as WritePathInvariantError.
-            if (!this.closed) this.#failure ??= typedFailure(error);
+            if (!this.closed) this.#fail(error);
             return;
           }
           // Invariant: every flush the loop runs makes progress (a publication, an abandoned
@@ -8862,7 +9091,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const canHold = () =>
       this.#holder === null ||
       (cleanHolder !== undefined && this.#holder === cleanHolder && cleanHolder.isClean);
-    if (this.#closed || this.failure !== null || !canHold()) return false;
+    if (this.#closed || this.#halted || !canHold()) return false;
     if (
       ![...this.#tables.values()].some((state) => this.#liveContent(state) !== null) &&
       !this.#unpublishedIdleState()
@@ -8895,7 +9124,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         // State only a publication releases (uncovered FTS mutation entries, unsettled index
         // records): one root with no table changes, once per logged change, so repeated reclaim
         // requests never publish in a loop.
-        if (!this.#closed && this.failure === null && canHold() && this.#unpublishedIdleState()) {
+        if (!this.#closed && !this.#halted && canHold() && this.#unpublishedIdleState()) {
           const at = this.#appender.lastLsn;
           // Marked only once published: a skipped publication (a transaction took the slot)
           // leaves the state eligible for the next idle reclaim.
@@ -8908,7 +9137,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         }
       })
       .catch((error: unknown) => {
-        if (!this.closed) this.#failure ??= typedFailure(error);
+        if (!this.closed) this.#fail(error);
       })
       .finally(() => {
         this.#spilling = false;
@@ -9192,7 +9421,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         publishState.switched ||
         !isFlushBatchFundingRefusal(error) ||
         this.#closed ||
-        this.failure !== null
+        this.#halted
       )
         throw error;
     }
@@ -10801,7 +11030,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   /** Whether the write path has failed (a call, so a check after an await is not narrowed away). */
   #hasFailed(): boolean {
-    return this.failure !== null;
+    return this.#halted;
   }
 
   /** True once `close` began. */
@@ -10828,8 +11057,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * armed otherwise, so an idle database has no timer at all.
    */
   #armIdlePublish(): void {
-    if (this.#idleTimer !== null || this.#closed || this.failure !== null || this.#recovering)
-      return;
+    if (this.#idleTimer !== null || this.#closed || this.#halted || this.#recovering) return;
     if (!this.#needsIdlePublish() && !this.#hasBlockedFrozenTail()) return;
     this.#idleTimer = setTimeout(() => {
       this.#idleTimer = null;
@@ -10838,13 +11066,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
       try {
         if (!this.#idleDue()) return;
       } catch (error) {
-        this.#failure ??= typedFailure(error);
+        this.#fail(error);
         return;
       }
       // Kept, so close() waits for a publication the timer already started (review B3-p2b-2 B3).
       const run = this.#metadataAsync(() => this.#idlePublish())
         .catch((error: unknown) => {
-          this.#failure ??= typedFailure(error);
+          this.#fail(error);
         })
         .finally(() => {
           if (this.#idleRun === run) this.#idleRun = null;
@@ -10877,7 +11105,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * stays armed until new work arrives.
    */
   #idleDue(): boolean {
-    if (this.#closed || this.failure !== null) return false;
+    if (this.#closed || this.#halted) return false;
     if (!this.#needsIdlePublish() && !this.#hasBlockedFrozenTail()) return false;
     if (
       this.#idle() &&
@@ -10989,14 +11217,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   /** Starts a log recycle unless one is running (or the write path cannot run one). */
   #maybeRecycle(): void {
-    if (this.#recycling !== null || this.#closed || this.#recovering || this.failure !== null)
-      return;
+    if (this.#recycling !== null || this.#closed || this.#recovering || this.#halted) return;
     this.#recycling = this.#metadataAsync(() => this.#recycleLog())
       .catch((error: unknown) => {
         if (this.#closed) return; // a close refused its wait for the slot
         // Its flushes run here directly, not through the flush loop: classified the same way
         // (#86 r3 review: a recycle's flush failure reached callers as a bare TypeError).
-        this.#failure ??= typedFailure(error);
+        this.#fail(error);
       })
       .finally(() => {
         this.#recycling = null;
@@ -11053,7 +11280,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#endTurn();
       return;
     }
-    let switched = false;
+    let failure: unknown = null;
+    let incarnation: LogIncarnation | null = null;
     let unlock: (() => void) | null = null;
     let madeRoot: ManifestRoot | null = null;
     const delta = new DeltaPublication(
@@ -11235,7 +11463,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#metadataWriters++;
       const salt = (crypto.getRandomValues(new Uint32Array(1))[0] ?? 1) >>> 0 || 1;
       const sequence = this.#root.sequence + 1;
-      const incarnation = { salt, firstLsn: cut + 1, rootSequence: sequence };
+      incarnation = { salt, firstLsn: cut + 1, rootSequence: sequence };
       const retired: ExtentRef[] = [];
       const selected = await this.#nextRootIf(writer, retired, quiet, delta, incarnation, null);
       if (typeof selected === "string") {
@@ -11265,7 +11493,6 @@ export class WritePathImpl implements WritePath, EngineHooks {
       madeRoot = root;
       funding = this.#fundPins("recycle", [STATE_PIN]);
       await delta.publish(this.#space, rootBytes, writer, retired);
-      switched = true;
       this.#publicationSwitch?.("switched", "recycle");
       this.#root = root;
       this.#pruneCatalogs(root.globalLsn);
@@ -11278,17 +11505,21 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.maintenance.recycles += 1;
       this.maintenance.recycledBytes += bytes;
     } catch (error) {
+      failure = error;
       if (writer?.state === "open") await writer.abort().catch(() => undefined);
       throw error;
     } finally {
       try {
-        // Before the switch the deferred frames go to the old log; a failure after it (the reset,
-        // the new incarnation) fails the appender, so nothing waits on the deferred frames forever.
         unsubscribe();
         this.#recycleSwitching = false;
-        if (!switched) this.#appender.abandonRecycle();
-        else if (this.#appender.recycling)
-          this.#appender.failRecycle(new Error("The log reset after a recycle's publish failed"));
+        // Which log a reopen reads is the root's to say (log.ts "Recycling"), not this work's: its
+        // publish can fail after the root was written, and the deferred frames, sequence values
+        // already handed out among them, must never go to a log no reopen reads.
+        const refusal = quotaRefusal(failure);
+        if (delta.rootWritten === "no") this.#appender.abandonRecycle();
+        else if (delta.rootWritten === "yes" && incarnation !== null && refusal !== null)
+          this.#appender.refuseRecycle(incarnation, refusal);
+        else this.#appender.failRecycle(failure);
         funding?.release();
         await delta.settle();
         if (madeRoot !== null) this.#releaseRoot(madeRoot);
@@ -11303,7 +11534,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           this.#credits.retireMetadataHeadroom(0);
         }
         // The post-switch section ends with the whole cleanup (tests: nothing in it is refused).
-        if (switched) this.#publicationSwitch?.("settled", "recycle");
+        if (delta.rootWritten === "yes") this.#publicationSwitch?.("settled", "recycle");
       }
     }
   }
@@ -11338,7 +11569,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#mergeScheduled = false;
       this.#reclaimable();
       for (;;) {
-        if (this.failure !== null || this.#closed) return;
+        if (this.#halted || this.#closed) return;
         const job = this.#nextMerge();
         if (job === null) {
           this.#armIdlePublish();
@@ -11365,17 +11596,17 @@ export class WritePathImpl implements WritePath, EngineHooks {
             // A retry loop that spun is an invariant failure (test builds): never retried, never
             // left behind as a merge failure; the write path fails with it.
             if (error instanceof RetrySpinError) {
-              this.#failure ??= error;
+              this.#fail(error);
               return;
             }
             // The extent-list sink failed: never published around (access/write-path.ts).
             if (error instanceof ExtentSinkError) {
-              this.#failure ??= error;
+              this.#fail(error);
               return;
             }
             // The publish failed (the space refuses everything after) or something else failed.
             if (this.#space.failed !== null || this.#hasFailed()) {
-              this.#failure ??= typedFailure(error);
+              this.#fail(error);
               return;
             }
             this.maintenance.mergeFailures += 1;
@@ -11552,7 +11783,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
                 ...this.#mergePolicy,
                 splitBytes: Math.floor(this.#mergePolicy.splitBytes / divisor),
               },
-        stopped: () => this.#closed || this.failure !== null,
+        stopped: () => this.#closed || this.#halted,
         signal: this.#commitAbort.signal,
       });
       unlock = await this.#lock();
@@ -11711,6 +11942,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * high-offset tail extents into lower free space so OPFS/disk data files physically shrink.
    */
   async compact(options: CompactOptions = {}): Promise<CompactReport> {
+    try {
+      return await this.#compact(options);
+    } catch (error) {
+      throw this.#reasonFor(error);
+    }
+  }
+
+  async #compact(options: CompactOptions): Promise<CompactReport> {
     this.#check();
     const signal = options.signal;
     signal?.throwIfAborted();
@@ -12030,7 +12269,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         this.#appender.end > 0 &&
         this.#pendingIndexes.size === 0 &&
         !this.#closed &&
-        this.failure === null &&
+        !this.#halted &&
         signal?.aborted !== true;
       const report = {
         tablesCompacted: touchedTables.size,
@@ -12152,7 +12391,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * caller of `compact()` awaits it, so memory a reader waiting for its caller keeps refuses it.
    */
   async #reclaimWaitingOnce(signal?: AbortSignal): Promise<void> {
-    if (this.#space.stats.waitingBytes > 0 && !this.#closed && this.failure === null) {
+    if (this.#space.stats.waitingBytes > 0 && !this.#closed && !this.#halted) {
       await this.#metadataAsync(
         () =>
           this.#publishUnchanged(
@@ -12163,7 +12402,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         true,
       );
     }
-    if (this.#space.settled !== undefined && !this.#closed && this.failure === null) {
+    if (this.#space.settled !== undefined && !this.#closed && !this.#halted) {
       await this.#space.settled();
     }
   }
@@ -12183,7 +12422,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#compacting ||
       this.#closed ||
       this.#recovering ||
-      this.failure !== null ||
+      this.#halted ||
       this.#compactionRunning !== null ||
       this.#compactionConsecutiveFailures >= 5
     )
@@ -12198,11 +12437,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
       } catch (error) {
         if (this.#closed || error instanceof MergeAbortedError) return;
         if (error instanceof RetrySpinError || error instanceof ExtentSinkError) {
-          this.#failure ??= error;
+          this.#fail(error);
           return;
         }
         if (this.#space.failed !== null || this.#hasFailed()) {
-          this.#failure ??= typedFailure(error);
+          this.#fail(error);
           return;
         }
         this.maintenance.compactionFailures += 1;
@@ -12221,7 +12460,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (
         (progressed || failed) &&
         !this.#closed &&
-        this.failure === null &&
+        !this.#halted &&
         !this.#compacting &&
         !this.#slotBusy &&
         this.#compactionPolicy.mode === "auto" &&
@@ -12279,7 +12518,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   /** Whether background compaction should stop (a method call so TS never narrows across awaits). */
   #compactionStopped(): boolean {
-    return this.#closed || this.failure !== null;
+    return this.#closed || this.#halted;
   }
 
   async #runBackgroundCompaction(): Promise<boolean> {
@@ -12731,7 +12970,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             level: targetLevel,
             bottom,
             policy: this.#mergePolicy,
-            stopped: () => this.#closed || this.failure !== null || signal?.aborted === true,
+            stopped: () => this.#closed || this.#halted || signal?.aborted === true,
             signal: mergeSignal,
           });
           if (mustLandBelow !== undefined) {
@@ -14718,6 +14957,8 @@ interface PinFunding {
 }
 
 class DeltaPublication {
+  /** Whether a reopen would find this publication's root, however `publish` ended. */
+  rootWritten: "no" | "yes" | "unknown" = "no";
   #stagedSources: StagedExtents[] = [];
   #stagedCommitted: (() => void) | undefined;
   #retirementSpace: Space | undefined;
@@ -14991,6 +15232,17 @@ class DeltaPublication {
   ): Promise<void> {
     if (this.#preparedList === null) throw new TypeError("Publish has no prepared extent list");
     await space.publish(root, {
+      durableWrite: {
+        attempting: () => {
+          this.rootWritten = "unknown";
+        },
+        refused: () => {
+          this.rootWritten = "no";
+        },
+        durable: () => {
+          this.rootWritten = "yes";
+        },
+      },
       writers: [writer, ...this.#adopted],
       retired,
       ...(this.#retirementInventory === undefined

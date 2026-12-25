@@ -613,13 +613,20 @@ describe("every deterministic startup refusal through OwnerConnector", () => {
       await Promise.resolve();
       expect(registry.held(hostLockName(database))).toBe(false);
       // No automatic retry: a new request fails at once with the refusal's detail, and nothing
-      // is spawned again, however long the page waits.
+      // is spawned again, however long the page waits. Full storage keeps its own name (docs,
+      // storage, "When storage is full"): its start is tried again, but only for a request and
+      // not this soon after the refusal.
       const request = await client.query("SELECT 1").then(
         () => null,
         (error: unknown) => error,
       );
-      expect(request).toBeInstanceOf(OwnerUnreachableError);
-      expect((request as OwnerUnreachableError).detail).toBe((caught as Error).message);
+      if (ctor === StoreQuotaError) {
+        expect(request).toBeInstanceOf(StoreQuotaError);
+        expect((request as Error).message).toBe((caught as Error).message);
+      } else {
+        expect(request).toBeInstanceOf(OwnerUnreachableError);
+        expect((request as OwnerUnreachableError).detail).toBe((caught as Error).message);
+      }
       await new Promise((resolve) => setTimeout(resolve, 30));
       expect(spawns).toBe(1);
 

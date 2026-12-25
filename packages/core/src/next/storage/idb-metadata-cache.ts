@@ -4,7 +4,10 @@
  * Cache buffers are standalone exact-length copies; reserve buffer + entry credit before copying.
  * Refused credit writes/reads through the caller's prepaid frame. Dirty eviction retains its
  * charge until the native write settles, then wakes the governor by returning that credit.
+ * A page the browser refuses space for stays here, dirty and not evictable, until a write is
+ * accepted again; at the last close it is dropped: no crash needs it.
  */
+import { quotaRefusal } from "../storage-errors.js";
 import { ownedSignal } from "../signals.js";
 import { StoreClosedError, type MetadataStore } from "./contract.js";
 import type { CacheMemory, EvictableCacheLike } from "./extents.js";
@@ -40,6 +43,8 @@ export class IdbMetadataCache implements MetadataStore, EvictableCacheLike {
   #queue: Promise<unknown> = Promise.resolve();
   #failure: Error | null = null;
   #evicting = false;
+  /** The last write of a dirty page was refused for space: only clean pages can go. */
+  #refused = false;
   #closing: Promise<void> | null = null;
   #closed = false;
   readonly #onLost: () => void;
@@ -64,7 +69,12 @@ export class IdbMetadataCache implements MetadataStore, EvictableCacheLike {
     return (this.#entries?.size ?? 0) + this.#detached;
   }
   get evictableBytes(): number {
-    return this.#closed || this.#evicting ? 0 : this.#bytes;
+    if (this.#closed || this.#evicting) return 0;
+    if (!this.#refused) return this.#bytes;
+    let clean = 0;
+    for (const entry of this.#entries?.values() ?? [])
+      if (!entry.dirty) clean += entry.bytes.byteLength + IDB_METADATA_ENTRY_BYTES;
+    return clean;
   }
   get oldestUnusedAt(): number | undefined {
     return this.#entries?.values().next().value?.touched;
@@ -135,21 +145,29 @@ export class IdbMetadataCache implements MetadataStore, EvictableCacheLike {
     if (!entry.dirty) return;
     entry.pins++;
     let held = true;
-    await this.backing.writeRetained(entry.page, entry.bytes, () => {
-      if (!held) return;
-      held = false;
-      entry.pins--;
-      if (entry.retired && entry.pins === 0) {
-        this.#detached--;
-        this.#releaseEntry(entry);
-      }
-    });
+    try {
+      await this.backing.writeRetained(entry.page, entry.bytes, () => {
+        if (!held) return;
+        held = false;
+        entry.pins--;
+        if (entry.retired && entry.pins === 0) {
+          this.#detached--;
+          this.#releaseEntry(entry);
+        }
+      });
+    } catch (error) {
+      if (quotaRefusal(error) !== null) this.#refused = true;
+      throw error;
+    }
+    this.#refused = false;
     entry.dirty = false;
   }
   /** Returns synchronously freed bytes. A dirty victim starts bounded asynchronous progress. */
   evict(bytes: number): number {
     if (this.#closed || this.#evicting || bytes <= 0) return 0;
-    const entry = this.#oldest();
+    const entry = this.#refused
+      ? [...(this.#entries?.values() ?? [])].find((candidate) => !candidate.dirty)
+      : this.#oldest();
     if (entry === undefined) return 0;
     if (!entry.dirty) {
       const before = this.#bytes;
@@ -160,10 +178,14 @@ export class IdbMetadataCache implements MetadataStore, EvictableCacheLike {
     void this.#serial(
       async () => {
         const victim = this.#oldest();
-        if (victim !== undefined) {
+        if (victim === undefined) return;
+        try {
           await this.#flush(victim);
-          this.#remove(victim);
+        } catch (error) {
+          if (quotaRefusal(error) === null) throw error;
+          return;
         }
+        this.#remove(victim);
       },
       false,
       true,
@@ -289,7 +311,10 @@ export class IdbMetadataCache implements MetadataStore, EvictableCacheLike {
       },
       false,
       true,
-    );
+    ).catch((error: unknown) => {
+      // The dropped pages stay a failure for a session that would read them without a reset.
+      if (quotaRefusal(error) === null) throw error;
+    });
   }
 
   close(): Promise<void> {
@@ -304,7 +329,7 @@ export class IdbMetadataCache implements MetadataStore, EvictableCacheLike {
             for (const entry of this.#entries.values()) await this.#flush(entry);
         }
       } catch (error) {
-        if (!this.signal.aborted) throw error;
+        if (!this.signal.aborted && quotaRefusal(error) === null) throw error;
       } finally {
         this.#retiring = true;
         this.#discard();

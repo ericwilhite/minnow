@@ -21,6 +21,7 @@ import {
   locators,
   rowsOf,
   rules,
+  stored,
   tableInput,
 } from "./test-support.js";
 
@@ -246,7 +247,7 @@ export async function stagedScenario(harness: Harness, outcome: Outcome): Promis
   for (const id of committed) outcome.uncertain.set(id, ["absent", id * 10]);
   outcome.atomic?.push(committed);
   const receipt = await tx.commit(null);
-  await receipt.durable;
+  await stored(path, receipt);
   for (const id of committed) {
     outcome.uncertain.delete(id);
     outcome.acked.set(id, id * 10);
@@ -326,9 +327,7 @@ export async function indexBuildScenario(harness: Harness, outcome: Outcome): Pr
   for (const id of added) outcome.uncertain.set(id, ["absent", id * 10]);
   outcome.uncertain.set(7, [70, "deleted"]);
   outcome.replacements?.push({ before: [7], after: added });
-  await (
-    await tx.commit(null)
-  ).durable;
+  await stored(path, await tx.commit(null));
   outcome.indexes?.push("v_idx");
   for (const id of added) {
     outcome.uncertain.delete(id);

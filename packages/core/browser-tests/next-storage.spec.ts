@@ -320,8 +320,8 @@ test.describe("rebuild core storage at scale (heavy, opt-in)", () => {
     expect(reclaim.after).toBeLessThanOrEqual(reclaim.filled);
 
     // Quota pressure: 32 MiB of headroom by `estimate()`. Chromium refuses even the first 1 MiB
-    // of growth under it (`writtenMib` records where the refusal came), so the space must survive
-    // a refusal at once. Writers fail with StoreQuotaError; the space stays up.
+    // of growth under it (`writtenMib` records where the refusal came), so the refusal may
+    // come at once. Writers fail with StoreQuotaError; the space goes on reading, not writing.
     const cdp = await page.context().newCDPSession(page);
     const origin = new URL(page.url()).origin;
     const lowerQuota = async () => {
@@ -334,15 +334,17 @@ test.describe("rebuild core storage at scale (heavy, opt-in)", () => {
     let lastRoot: { round: number; identity: string };
     await lowerQuota();
     try {
-      // The writer fails; the same space then reads retained blobs and audits exactly.
+      // The writer fails; the same space then reads retained blobs.
       report.quotaWrite = await step({ op: "heavy-quota-write", mib: 256 });
       expect(report.quotaWrite).toMatchObject({
         error: "StoreQuotaError",
-        spaceFailed: null,
-        afterAudit: null,
+        spaceFailed: "StoreQuotaError",
       });
-      // With room again, the same space writes and publishes 4 MiB.
+      // With room again, the store opens exactly, then writes and publishes 4 MiB.
       await cdp.send("Storage.overrideQuotaForOrigin", { origin });
+      await step({ op: "heavy-close" });
+      await restart();
+      await step({ op: "heavy-open", dir });
       report.continued = await step({ op: "heavy-continue", mib: 4 });
       expect(report.continued).toMatchObject({ published: 1, spaceFailed: null });
       // A root too large for what is left fails inside publish: the space fails (indeterminate).

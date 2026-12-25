@@ -31,6 +31,7 @@ import {
   DURABLE_READER_VERSION,
   DURABLE_WRITER_VERSION,
 } from "../durable-format.js";
+import { quotaRefusal } from "../storage-errors.js";
 import { xxHash32 } from "../hash/xxhash32.js";
 import {
   EMPTY_IDENTITY,
@@ -95,6 +96,55 @@ describe("OPFS backend over simulated handles", () => {
     expect(third.epoch).toBe(second.epoch + 1);
     await expect(scratch.write(0, new Uint8Array([3]))).rejects.toThrow(OwnershipLostError);
     await third.release();
+  });
+
+  it("maps space refused as late as a flush, and calls a root it may have stored unknown", async () => {
+    const disk = new SimDisk();
+    let late: string | null = null;
+    const backend = createOpfsBackend({
+      name: "db",
+      locks: new SimLocks(),
+      directory: simDirectory(disk, (name, file) => ({
+        read: (buffer, options) => file.read(buffer, options),
+        write: (buffer, options) => file.write(buffer, options),
+        truncate: (size) => {
+          file.truncate(size);
+        },
+        getSize: () => file.getSize(),
+        flush: () => {
+          if (late !== null && name.startsWith(late))
+            throw Object.assign(new Error("no room"), { name: "QuotaExceededError" });
+          file.flush();
+        },
+        close: () => {
+          file.close();
+        },
+      })),
+    });
+    const lease = await backend.acquire();
+    const session = await backend.open(lease);
+    await session.resetLog();
+    await session.publish(new Uint8Array([1]));
+    await session.appendLog(new Uint8Array(10));
+    late = "log";
+    await expect(session.flushLog()).rejects.toThrow(StoreQuotaError);
+    // Before the root's own slot is written: refused, the old root stays.
+    late = "data";
+    await expect(session.publish(new Uint8Array([2]))).rejects.toThrow(StoreQuotaError);
+    late = null;
+    expect(await session.readRoot()).toEqual(new Uint8Array([1]));
+    // After it: a reopen may find the new root, so no error may say that it was not stored.
+    late = "root";
+    const error = await session.publish(new Uint8Array([3])).then(
+      () => null,
+      (thrown: unknown) => thrown,
+    );
+    expect(error).toBeInstanceOf(Error);
+    expect(quotaRefusal(error)).toBeNull();
+    late = null;
+    expect(await session.readRoot()).toEqual(new Uint8Array([3]));
+    await session.close();
+    await lease.release();
   });
 
   it("maps quota signals to StoreQuotaError by name, and a closed handle's error after loss", async () => {
