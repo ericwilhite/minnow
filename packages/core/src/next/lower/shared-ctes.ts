@@ -26,6 +26,8 @@ interface Entry {
   readonly cte: SharedCte;
   /** Lowered on first use. `slot` stands for the CTE until `placeCtes` gives it one of the plan. */
   lowered: { readonly slot: number; readonly rel: LoweredRel } | null;
+  /** Cached lowering failure so repeated scans/column lookups do not re-lower exponentially. */
+  failed?: { readonly error: unknown };
 }
 
 /** The front end binds a query in place. */
@@ -88,14 +90,20 @@ export class SharedCtes {
 
   #lower(entry: Entry): { readonly slot: number; readonly rel: LoweredRel } {
     if (entry.lowered !== null) return entry.lowered;
+    if (entry.failed !== undefined) throw entry.failed.error;
     const { builder } = this;
-    const rel = this.#apart(() =>
-      this.lowerBlock(
-        prepareQuery(copyOf(entry.cte), builder.catalog, { nested: true, ctes: this }),
-        builder,
-      ),
-    );
-    return (entry.lowered = { slot: --this.#lastSlot, rel });
+    try {
+      const rel = this.#apart(() =>
+        this.lowerBlock(
+          prepareQuery(copyOf(entry.cte), builder.catalog, { nested: true, ctes: this }),
+          builder,
+        ),
+      );
+      return (entry.lowered = { slot: --this.#lastSlot, rel });
+    } catch (error) {
+      entry.failed = { error };
+      throw error;
+    }
   }
 
   /** Runs `work` as if its query were a statement of its own. */
@@ -161,15 +169,19 @@ export const outerRowsRefusal = () =>
 /**
  * Puts the CTE queries of a statement in its plan: in the place of the leaf, where one operator
  * reads the CTE once, else in `ctePlans`, with a slot from `newSlot`. `plans` are the queries,
- * rewritten; one that nothing reads is left out.
+ * rewritten; one that nothing reads is left out. Processes every root of the plan (`root`,
+ * `initPlans`, and any alternative/shared plans such as page-first attempts) so no subplan can
+ * retain an unplaced temporary CTE slot.
  */
 export function placeCtes(
   root: Rel,
   initPlans: PhysicalPlan["initPlans"],
   plans: ReadonlyMap<number, Rel>,
   newSlot: () => number,
-): Pick<PhysicalPlan, "root" | "initPlans" | "ctePlans"> {
-  if (plans.size === 0) return { root, initPlans };
+  sharedPlans: NonNullable<PhysicalPlan["sharedPlans"]> = [],
+): Pick<PhysicalPlan, "root" | "initPlans" | "ctePlans" | "sharedPlans"> {
+  if (plans.size === 0)
+    return sharedPlans.length === 0 ? { root, initPlans } : { root, initPlans, sharedPlans };
   /** Leaves per slot; one that an operator may read again counts twice. */
   const readers = new Map<number, number>();
   const count = (rel: Rel, again: boolean): void => {
@@ -197,6 +209,7 @@ export function placeCtes(
   // A query that no operator of the statement reads may still name an init plan, and is then read
   // from there. Counting it when it never runs only keeps rows that could have been streamed.
   for (const init of initPlans) count(init.plan, false);
+  for (const shared of sharedPlans) count(shared.plan, false);
   const slots = new Map<number, number>();
   for (const [slot, uses] of readers) if (uses > 1) slots.set(slot, newSlot());
   const planOf = (slot: number): Rel => {
@@ -213,6 +226,9 @@ export function placeCtes(
   return {
     root: place(root),
     initPlans: initPlans.map((init) => ({ slot: init.slot, plan: place(init.plan) })),
+    ...(sharedPlans.length === 0
+      ? {}
+      : { sharedPlans: sharedPlans.map((shared) => ({ ...shared, plan: place(shared.plan) })) }),
     ...(ctePlans.length === 0 ? {} : { ctePlans }),
   };
 }

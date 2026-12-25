@@ -60,17 +60,21 @@ export function runSliced<T>(job: SlicedJob<T>, slice: Slice, between: () => voi
   let step = job.next();
   if (step.done === true) return step.value;
   return (async () => {
-    for (;;) {
-      const blocked = step.value;
-      if (blocked !== undefined) await blocked;
-      if (blocked === undefined || slice.due()) {
-        // The yield begins a task (it stamps the worker's clock; a test clock begins here).
-        await yieldTask();
-        afterYield(slice.clock);
+    try {
+      for (;;) {
+        const blocked = step.value;
+        if (blocked !== undefined) await blocked;
+        if (blocked === undefined || slice.due()) {
+          // The yield begins a task (it stamps the worker's clock; a test clock begins here).
+          await yieldTask();
+          afterYield(slice.clock);
+        }
+        between();
+        step = job.next();
+        if (step.done === true) return step.value;
       }
-      between();
-      step = job.next();
-      if (step.done === true) return step.value;
+    } finally {
+      if (step.done !== true) job.return(undefined as T);
     }
   })();
 }
