@@ -29,6 +29,7 @@ it.each(seedsFor("aggregate-membership-eviction", [0xb4b9, 0xb4ba]))(
       "group bitmaps and pairs",
       "legacy pairs",
       "initially wide pairs",
+      "bitmap or pairs restored",
       "PG exact",
       "all charges returned",
     ]);
@@ -186,6 +187,7 @@ it.each(seedsFor("aggregate-membership-eviction", [0xb4b9, 0xb4ba]))(
               const modeA = readMode(a);
               const modeB = readMode(b);
               expect(modeB).toBe(modeA);
+              reach.reach("bitmap or pairs restored");
               if (scenario === "initially wide pairs") expect(modeB).toBe(0);
             }
             for (const value of a.distinctValues()) {

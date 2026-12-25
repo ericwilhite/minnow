@@ -93,7 +93,7 @@ function deferred() {
 }
 
 it.each(seedsFor("next-aggregation-native-progress", [0xb49b, 0xb49c]))(
-  "waits without partial state, then grows and promotes under competing pressure (seed %i)",
+  "waits without partial state, then grows under competing pressure (seed %i)",
   async (seed) => {
     const reach = createReach("aggregation memory progress", AGGREGATE_PROGRESS_REACH);
     let history = 0;
