@@ -134,6 +134,7 @@ import { deterministicAdmissionError } from "../memory-values.js";
 import {
   batchTargetFor,
   MemoryAdmissionError,
+  STORAGE_FULL_HOLDS,
   type Grant,
   type MemoryGovernor,
 } from "../memory/governor.js";
@@ -160,7 +161,7 @@ import {
   slicedJsonInspect,
 } from "../ir/json-expression.js";
 import type { ByteCharge } from "../vector/varlen.js";
-import { samePhysicalType, type PhysicalType } from "../types.js";
+import { layoutOf, samePhysicalType, type PhysicalType } from "../types.js";
 import {
   BATCH_ROWS,
   type Batch,
@@ -327,6 +328,32 @@ import { windowSuppliesOrder } from "./window-order.js";
  * cursors, evictable cache, or an unpublished memory segment hold memory whose release/flush
  * can serve the step.
  */
+/** Whether `expr` can allocate variable-width intermediate/output buffers at runtime. */
+function variableWidthExpr(expr: ScalarExpr): boolean {
+  if (jsonExpression(expr)) return true;
+  if (
+    expr.op !== "column" &&
+    expr.op !== "literal" &&
+    expr.op !== "param" &&
+    layoutOf(expr.type) === "varlen"
+  )
+    return true;
+  for (const value of Object.values(expr)) {
+    if (value === null || typeof value !== "object" || ArrayBuffer.isView(value)) continue;
+    for (const item of Array.isArray(value) ? value : [value]) {
+      if (item === null || typeof item !== "object") continue;
+      if ("op" in item && variableWidthExpr(item as ScalarExpr)) return true;
+      if (
+        "then" in item &&
+        (variableWidthExpr((item as { then: ScalarExpr }).then) ||
+          variableWidthExpr((item as { when: ScalarExpr }).when))
+      )
+        return true;
+    }
+  }
+  return false;
+}
+
 function throwExpressionAdmissionError(
   runtime: QueryRuntime,
   grant: Grant,
@@ -339,6 +366,7 @@ function throwExpressionAdmissionError(
   allowProgress = true,
 ): never {
   const permanent = runtime.governor.permanentBytes ?? 0;
+  const passing = runtime.governor.passingBytes ?? 0;
   const ordinaryUsable = Math.max(
     0,
     runtime.governor.capBytes - runtime.governor.reserveBytes - permanent,
@@ -371,14 +399,35 @@ function throwExpressionAdmissionError(
       (runtime.governor.usedBytes - (runtime.governor.loanedBytes ?? 0)),
   );
   const available = Math.min(physicalFree, ordinaryFree + effectiveProgress);
+  const boundedBlocked = !allowBoundedExtra && grant instanceof ReservedGrant && grant.bounded;
   if (
-    (!allowBoundedExtra && grant instanceof ReservedGrant && grant.bounded) ||
+    boundedBlocked ||
     ownNeed > grantCap ||
     statementFloor > grantCap ||
     (otherWork === 0 && evictableCache === 0) ||
     (!runtime.hasMemorySegmentScan &&
       (ownStatementNeed > grantCap || available + evictableCache + otherWork < borrowBytes))
   ) {
+    if (!boundedBlocked && passing > 0) {
+      const permanentWithoutPassing = Math.max(0, permanent - passing);
+      const ordinaryWithoutPassing = Math.max(
+        0,
+        runtime.governor.capBytes - runtime.governor.reserveBytes - permanentWithoutPassing,
+      );
+      const grantCapWithoutPassing = Math.min(
+        Math.max(0, runtime.governor.capBytes - permanentWithoutPassing),
+        ordinaryWithoutPassing + effectiveProgress,
+      );
+      if (
+        ownNeed <= grantCapWithoutPassing &&
+        statementFloor <= grantCapWithoutPassing &&
+        (runtime.hasMemorySegmentScan ||
+          (ownStatementNeed <= grantCapWithoutPassing &&
+            available + evictableCache + otherWork + passing >= borrowBytes))
+      ) {
+        throw new MemoryAdmissionError(label, bytes, available, STORAGE_FULL_HOLDS);
+      }
+    }
     throw deterministicAdmissionError(
       label,
       Math.max(ownNeed, ownStatementNeed),
@@ -946,14 +995,17 @@ function condition(
     readonly host?: RowExpressionHost | null | undefined;
     readonly signal?: AbortSignal | undefined;
     readonly capBytes?: number | undefined;
+    readonly onRefuse?: ((bytes: number) => never) | undefined;
     readonly threeValued?: boolean;
   },
 ): VectorPredicate | null {
   if (expr === null) return null;
   const host =
-    jsonExpression(expr) || slicedJsonInspect(expr)
-      ? (options?.host ?? ensureRowExpressionHost(context.arena, { signal: options?.signal }))
-      : null;
+    options?.host !== undefined
+      ? options.host
+      : jsonExpression(expr) || slicedJsonInspect(expr)
+        ? ensureRowExpressionHost(context.arena, { signal: options?.signal })
+        : null;
   const parts = options?.threeValued === true ? [expr] : conjuncts(expr);
   const terms = parts.map((part) => compileExpr(part, context));
   const cols: Vector[] = [];
@@ -1081,6 +1133,7 @@ function condition(
         } catch (rowError) {
           if (rowError instanceof ExpressionMemoryError) {
             const need = Math.max(rowError.bytes, host.consumeDenied());
+            if (options?.onRefuse !== undefined) options.onRefuse(need);
             throw new MemoryAdmissionError("join predicate", need, options?.capBytes ?? 0);
           }
           throw rowError;
@@ -4779,12 +4832,12 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             lk = keyProjection(lt, actual.leftKeys),
             rk = keyProjection(rt, actual.rightKeys),
             predicateTypes = [...lt, ...rt];
-          const hasVariableLeftKey = lk.exprs.some(jsonExpression);
-          const hasVariableRightKey = rk.exprs.some(jsonExpression);
+          const hasVariableLeftKey = lk.exprs.some(variableWidthExpr);
+          const hasVariableRightKey = rk.exprs.some(variableWidthExpr);
           const hasVariableKey = hasVariableLeftKey || hasVariableRightKey;
           const hasVariablePredicate =
-            (rel.residual !== null && jsonExpression(rel.residual)) ||
-            (rel.filter !== undefined && rel.filter !== null && jsonExpression(rel.filter));
+            (rel.residual !== null && variableWidthExpr(rel.residual)) ||
+            (rel.filter !== undefined && rel.filter !== null && variableWidthExpr(rel.filter));
           const predicateRowHost = hasVariablePredicate
             ? ensureRowExpressionHost(context.arena, {
                 signal: runtime?.signal,
@@ -4798,6 +4851,21 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             host: predicateRowHost,
             signal: runtime?.signal,
             capBytes: runtime?.governor.capBytes,
+            onRefuse:
+              runtime !== undefined && grant !== null
+                ? (need: number): never =>
+                    throwExpressionAdmissionError(
+                      runtime,
+                      grant,
+                      "join predicate",
+                      need,
+                      grant.allocated + need,
+                      Math.max(0, need - allocatableFree(grant)),
+                      false,
+                      0,
+                      false,
+                    )
+                : undefined,
           };
           const spec: HashJoinSpec = {
             oldestFirst: plan.root.op === "modify" && plan.root.onRepeat === "first",
@@ -4908,19 +4976,20 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                   },
                   grow: async (bytes: number) => {
                     const active = keyGrant ?? grant;
-                    const free = allocatableFree(active);
-                    const shortfall = Math.max(0, bytes - free);
-                    const totalNeed = Math.max(
-                      active.allocated + bytes,
-                      runtime.governor.usedBytes + shortfall,
-                    );
+                    const ownNeed = active.allocated + bytes;
                     const ok = await runtime.reclaimForRequiredStep(active, bytes, runtime.signal);
                     if (ok && allocatableFree(active) >= bytes) return null;
                     const afterFree = allocatableFree(active);
+                    if (afterFree >= bytes) return null;
                     const borrowBytes = Math.max(0, bytes - afterFree);
+                    const borrowCap =
+                      active instanceof ReservedGrant
+                        ? (active.progress?.capacity ?? 0)
+                        : (active.lendable ?? runtime.governor.reserveBytes);
                     if (
                       !(active instanceof ReservedGrant && active.bounded) &&
                       borrowBytes > 0 &&
+                      borrowBytes <= borrowCap &&
                       active.loaned === 0 &&
                       runtime.governor.usedBytes + borrowBytes <= runtime.governor.capBytes
                     ) {
@@ -4928,10 +4997,14 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     }
                     const loan = await runtime.borrowForRequiredStep(active, bytes, runtime.signal);
                     if (loan !== null) return loan;
-                    throw new MemoryAdmissionError(
+                    throwExpressionAdmissionError(
+                      runtime,
+                      active,
                       "join key expression",
-                      totalNeed,
-                      runtime.governor.capBytes,
+                      bytes,
+                      ownNeed,
+                      borrowBytes,
+                      false,
                     );
                   },
                 }

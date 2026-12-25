@@ -351,6 +351,8 @@ export interface MemoryGovernor {
    * request (`Governor.usableCapacity`). Without it, a caller counts none.
    */
   readonly permanentBytes?: number;
+  /** Subset of `permanentBytes` held only while browser storage is full (`LifetimeInGrants.passing`). */
+  readonly passingBytes?: number;
   readonly loanedBytes?: number;
   readonly evictableCacheBytes?: number;
   /** Bytes held by other active grants, parked cursors, and pinned caches outside `holdings`. */
@@ -1719,7 +1721,7 @@ export const QUIET_TICK_MS = 100;
 export const QUIET_TICKS = 3;
 
 /** The way out of a shortage that lasts while the browser's storage is full. */
-const STORAGE_FULL_HOLDS =
+export const STORAGE_FULL_HOLDS =
   "needs memory that holds rows full browser storage cannot take: retry once there is room";
 
 export class Governor implements MemoryGovernor {
@@ -2912,6 +2914,11 @@ export class Governor implements MemoryGovernor {
   }
 
   /** Of `permanentBytes`, what an event outside this page returns (`LifetimeInGrants.passing`). */
+  /** Subset of `permanentBytes` held only while browser storage is full (`LifetimeInGrants.passing`). */
+  get passingBytes(): number {
+    return this.#passingBytes;
+  }
+
   get #passingBytes(): number {
     let total = 0;
     for (const { passing } of this.#permanentGrantHoldings.values()) total += passing?.() ?? 0;

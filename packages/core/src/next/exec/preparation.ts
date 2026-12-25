@@ -121,6 +121,9 @@ export class PreparationGovernor implements MemoryGovernor {
   get permanentBytes(): number {
     return this.governor.permanentBytes;
   }
+  get passingBytes(): number {
+    return this.governor.passingBytes;
+  }
   get loanedBytes(): number {
     return this.governor.loanedBytes;
   }
