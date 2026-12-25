@@ -272,3 +272,25 @@ it("asks again from where the actions began when two rules could refuse", async 
   expect((await db.checkIntegrity()).ok).toBe(true);
   await db.close();
 });
+
+it("runs a parent with more children than a chunk holds by itself", async () => {
+  // Two keys share the 2,048 children of a chunk; every parent has 1,100 of the first key.
+  const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  await db.execute("CREATE TABLE p (id INT PRIMARY KEY, u INT UNIQUE)");
+  await db.execute(
+    "CREATE TABLE c (id INT PRIMARY KEY, b INT REFERENCES p(u) ON DELETE NO ACTION, a INT REFERENCES p(id) ON DELETE CASCADE)",
+  );
+  await db.execute("INSERT INTO p SELECT n, n + 100000 FROM generate_series(1, 20) s(n)");
+  await db.execute("INSERT INTO c SELECT n, NULL, 1 + n % 20 FROM generate_series(1, 22000) s(n)");
+  let lookups = 0;
+  watchLookups(() => lookups++);
+  const before = { ...deleteOrderWork };
+  expect((await db.execute("DELETE FROM p")).affectedRows).toBe(20);
+  expect(deleteOrderWork.ordered - before.ordered).toBe(1);
+  expect(deleteOrderWork.batchedWrites - before.batchedWrites).toBe(0);
+  // The first key's lookups are not repeated for all the parents that follow.
+  expect(lookups).toBeLessThan(2 * 20 * 4);
+  expect((await db.query("SELECT count(*)::int FROM c")).tuples()).toEqual([[0]]);
+  expect((await db.checkIntegrity()).ok).toBe(true);
+  await db.close();
+}, 30_000);

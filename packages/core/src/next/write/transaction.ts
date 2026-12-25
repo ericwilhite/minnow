@@ -2620,9 +2620,10 @@ export class StatementImpl implements Statement {
                     }
                     if (live) continue;
                   }
-                  if (i > 0 && keyBuffered + foundRows.length > keyCap) {
+                  // (The first row runs by itself where its own children are too many.)
+                  if (keyBuffered + foundRows.length > keyCap) {
                     activeRows = i;
-                    deleteOrderWork.chunkShrunk++;
+                    if (i > 0) deleteOrderWork.chunkShrunk++;
                     break;
                   }
                   keyBuffered += foundRows.length;
@@ -2635,6 +2636,17 @@ export class StatementImpl implements Statement {
             } finally {
               if (pruneRuns) reader.skipRunsOutside(null, null);
             }
+          }
+
+          if (activeRows === 0) {
+            const firstEnd = rowStarts[1] ?? pos;
+            budget.free(chargedBytes);
+            chargedBytes = 0;
+            await runRowDirect(left, pos, firstEnd, keys, 0);
+            pos = firstEnd;
+            // (What the keys before it found was found in vain: as for a chunk cut short, below.)
+            adaptiveCap = Math.min(maxChunkParents, 2);
+            continue;
           }
 
           // Phase 2: Simulate PostgreSQL's exact row-by-row order across `0 .. activeRows - 1`.
