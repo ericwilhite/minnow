@@ -3,6 +3,17 @@ import { ReservedGrant } from "./admission.js";
 import { GrantClosedError, type Grant, type Loan } from "../memory/governor.js";
 import { ResultBuffers, type ResultAllocator } from "./result-buffer.js";
 
+/**
+ * The governor's own grants behind `grant`. A statement that waits names what it keeps
+ * (`WaitingHoldings.grants`), and the governor compares those with its grants: it does not know a
+ * wrapper, and takes the bytes behind one for those of work that still runs and will end.
+ */
+export function accountsOf(grant: Grant): readonly Grant[] {
+  if (grant instanceof DeferredGrant) return grant.inner === null ? [] : accountsOf(grant.inner);
+  if (grant instanceof ReservedGrant) return grant.accounts.flatMap(accountsOf);
+  return [grant];
+}
+
 export class DeferredGrant implements Grant {
   readonly spillable = true;
   #target: Grant | null = null;

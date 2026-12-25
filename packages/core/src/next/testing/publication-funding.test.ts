@@ -8,8 +8,8 @@
  *
  * The tests refuse every metadata charge a publication makes after its switch, the worst
  * metadata pressure it can meet there, while workloads drive each publication path: flushes,
- * index merges, log recycles, FTS staging and the idle unchanged publish. Nothing may fail, and
- * the path must stay usable.
+ * index merges, log recycles, FTS staging, a large transaction's staging and the idle unchanged
+ * publish. Nothing may fail, and the path must stay usable.
  */
 import fc from "fast-check";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -28,6 +28,7 @@ import {
   INT,
   ints,
   tableInput,
+  texts,
 } from "../write/test-support.js";
 import type { PublicationKind, WritePathImpl } from "../write/engine.js";
 import { IDLE_FLUSH_MS } from "../write/log.js";
@@ -42,6 +43,9 @@ const allocate = Object.getOwnPropertyDescriptor(MetadataBudget.prototype, "allo
 afterEach(() => {
   MetadataBudget.prototype.allocate = allocate;
 });
+/** Thrown inside a statement to roll it back. */
+class RolledBack extends Error {}
+
 /**
  * Refuses every metadata charge a publication makes between its durable switch and the end of
  * its post-switch section. The engine names both ends and the publication (tuning
@@ -145,25 +149,45 @@ it("funds every post-switch pin before the switch: no publication fails after it
       if (i % 3 === 0)
         await sql(`INSERT INTO docs VALUES (${String(i)}, 'word${String(i % 11)} other')`);
     }
+    // Statements of several memtables each, staged as they fill; the second ends in a rollback.
+    const table = core.harness.path.catalog.tableByName("t")?.id ?? 0;
+    const many = (from: number, fail: boolean) =>
+      step(
+        core.write(async (statement) => {
+          for (let part = 0; part < 4; part++) {
+            const ids = Array.from({ length: 10 }, (_, k) => from + part * 10 + k);
+            await statement
+              .table(table)
+              .insert(
+                batch(ints(ids), texts(ids.map(String)), ints(ids.map((id) => id % 17))),
+                null,
+              );
+          }
+          if (fail) throw new RolledBack();
+        }),
+      );
+    await many(2000, false);
+    await expect(many(3000, true)).rejects.toThrow(RolledBack);
     await step(core.harness.path.runMaintenance());
     const maintenance = core.harness.path.maintenance;
     // Every publication path ran, under refusal after its switch.
     expect(maintenance.flushes).toBeGreaterThan(0);
     expect(maintenance.merges).toBeGreaterThan(0);
     expect(maintenance.recycles).toBeGreaterThan(0);
+    expect(maintenance.stages).toBeGreaterThan(0);
     expect(counts.switches).toBeGreaterThan(maintenance.flushes);
     // Nothing a publication did after its switch was ever refused.
     expect(refused).toEqual([]);
     // Each refused funding unwound completely: at rest the metadata grant holds exactly the
     // resident metadata plus the current state's pin, as before any publication.
-    expect([...fundingRefused].sort()).toEqual(["flush", "fts", "merge", "recycle"]);
+    expect([...fundingRefused].sort()).toEqual(["flush", "fts", "merge", "recycle", "stage"]);
     await step(core.harness.path.quiesce());
     expect(metadata.measure(core.harness.path)).toBe(pinBytes("current state"));
     // The path is healthy and every acknowledged write is there.
     const rows = await sql("SELECT count(*) AS n FROM t");
     if (!("batches" in rows)) throw new Error("rows");
     const deleted = Array.from({ length: 300 }, (_, i) => i).filter((i) => i % 7 === 0 && i >= 6);
-    expect(oracleRows(rows).map((row) => Number(row.n))).toEqual([300 - deleted.length]);
+    expect(oracleRows(rows).map((row) => Number(row.n))).toEqual([340 - deleted.length]);
     await sql("INSERT INTO t VALUES (1000, 'after', 1)");
   } finally {
     MetadataBudget.prototype.allocate = allocate;

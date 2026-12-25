@@ -290,7 +290,7 @@ describe.each(seedsFor("next-expansion-choice", [0xc210, 0xc211, 0xc212]))("seed
       ),
       {
         seed,
-        numRuns: 60,
+        numRuns: 61,
         examples: [
           [
             300_000,
@@ -301,6 +301,23 @@ describe.each(seedsFor("next-expansion-choice", [0xc210, 0xc211, 0xc212]))("seed
             [["SELECT", text("(j->'k')::text||a", "JSON text"), text("(j->>'k')", "JSON text")]],
             true,
             2,
+          ],
+          // Read in one-row batches also where the recent rows are kept: a read's NULL follows a value.
+          [
+            70_000,
+            33,
+            64,
+            false,
+            null,
+            [
+              [
+                "SELECT",
+                text("'~é'||(j->>'none')||json_build_object('id',id,'v',v)::text", "JSON text"),
+                text("upper(v||(j->'k')::text||a)", "JSON text"),
+              ],
+            ],
+            true,
+            0,
           ],
         ],
       },

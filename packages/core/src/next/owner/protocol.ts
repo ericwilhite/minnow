@@ -82,10 +82,10 @@ import type { SnapshotOp } from "./snapshot-api.js";
  * ## Exactly-once (format/ledger.ts)
  * - The owner admits every request through `RequestLedger.admit` before running it; `sentAtMs`
  *   and `resolvedThrough` feed it, and the receiver enforces the retry window. The client keeps
- *   `seq − resolvedThrough ≤ MAX_OUTSTANDING_REQUESTS` (sequence.ts), and at most that many
- *   requests unanswered; a read-only cursor that has started streaming counts toward the second
- *   bound, not the first, and up to 64 administration commands that still run count toward
- *   neither (sequence.ts "Rules").
+ *   at most `MAX_OUTSTANDING_REQUESTS` seqs unresolved, and one for each open transaction besides
+ *   (sequence.ts "Rules"). While they lie further apart than that, each request lists them
+ *   (`unresolved`). A read-only cursor that has started streaming and up to 64 administration
+ *   commands that still run are not among them.
  * - What a retry gets depends on the request (outcomes.ts `ledgerAction` decides; rulings R9,
  *   R12, R16.1, R16.2):
  *   - **Commits are exactly-once** (an autocommit write or DDL, `COMMIT`): the write path records
@@ -255,6 +255,9 @@ export const DEFAULT_TRANSACTION_IDLE_TIMEOUT_MS = 30_000;
  * outside any transaction (client.ts `changesNothing`); inside one it stays `unknown`, because its
  * error fails the transaction. An owner of 11 does not, and a client of 12 must not reach it.
  *
+ * 12 also lets a request list its client's unresolved seqs (`RequestHeader.unresolved`), and then be
+ * further past `resolvedThrough` than the window: an owner without it refuses such a request.
+ *
  * Until 1.0 ships, 1.0 takes one bump, 11 → 12, shared by PR #141 (above) and #84b (owner-enforced
  * request sequence), whichever lands second adding its meaning here without a further bump. A main
  * build between the two merges is unsupported against either neighbour; no build of it is deployed.
@@ -365,6 +368,12 @@ export interface RequestHeader {
   readonly sentAtMs: number;
   /** Highest S such that the client holds the terminal reply of every request ≤ S. */
   readonly resolvedThrough: number;
+  /**
+   * Every seq without its terminal reply when this was sent, in order, this one included; there
+   * once the newest is more than `MAX_OUTSTANDING_REQUESTS` past `resolvedThrough`. The client
+   * holds the reply of every other seq up to the last (format/ledger.ts "Identity").
+   */
+  readonly unresolved?: readonly number[];
   /** The sender holds its liveness lock until this request's terminal reply. */
   readonly live: boolean;
   /** Means the same on any connection (see "Exactly-once"). */
@@ -1021,6 +1030,15 @@ export function parseClientMessage(value: unknown): ClientMessage {
       header.resolvedThrough >= header.seq
     )
       throw new ProtocolError("Request resolvedThrough must be in [0, seq)");
+    const unresolved: unknown = header.unresolved;
+    if (
+      unresolved !== undefined &&
+      (!Array.isArray(unresolved) ||
+        !unresolved.every(isSeq) ||
+        unresolved.some((seq, at) => at > 0 && seq <= Number(unresolved[at - 1])) ||
+        !unresolved.includes(header.seq))
+    )
+      throw new ProtocolError("Request unresolved must list seqs in order, its own among them");
     if (
       typeof header.generation !== "number" ||
       !Number.isSafeInteger(header.generation) ||

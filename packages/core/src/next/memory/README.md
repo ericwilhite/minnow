@@ -48,6 +48,23 @@ Native cache takeovers check every post-transfer allocation and close balance.
 `MINNOW_NATIVE_CREDIT_CACHE=1` additionally requires that capability: a governor
 without native takeovers cannot pass this integration mode.
 
+## Optional work
+
+Work a statement can do without (a probe that may prove a faster plan) asks for little: what it
+usually uses, never more than the progress reserve, and less than the statement's own next step.
+Ordinary admissions leave the reserve free, so the request is served soon after it reaches the head
+of the queue, and it waits for nothing the statement would not wait for itself. That holds in a
+trigger's body too, where the native root funds both the probe and that next step. Past its request
+the work grows only when memory is free at once. When it is not, the work gives up: the statement
+takes its other plan and returns the same rows, and the refusal is never an error.
+
+A request for the whole read bound breaks this. It can be most of a small cap, and while it waits at
+the head of the queue every other statement waits behind it, for something its own statement does not
+need. Skipping such a request when it would have to wait is no better: at the default cap the bound
+is just over the reserve, so queries that start together lose their faster plan.
+`testing/optional-probe.test.ts` checks these rules on the dictionary probe
+(`exec/agg/dictionary-probe.ts`).
+
 ## Write-owner minimum
 
 The write path admits its row/I/O, metadata, commit and merge accounts together.
@@ -785,8 +802,11 @@ holdings count as staying, and the request is refused at once rather than left t
 (`testing/rstar-running-work.test.ts` holds both cases).
 
 **Bounded fairness.** Two bounds, each for a request that does not need the session tier's credit
-(it fits beside everything waiting session requests keep, counted as the safety order counts it:
-each grant once, pins by identity as one union per space, each lent owner once):
+(it fits beside everything waiting session requests keep: each grant once and pins by identity as
+one union per space, as the safety order counts them, and each lent owner once by all it holds
+beyond its lifetime holdings and the pins in it). The owner's own figure (`LentHoldings.retained`)
+is not enough here. It is never more than stays, so it may be far less: with it, a query that
+waited for a transaction's end went before that transaction's next step, and both waited for good:
 
 - The admissions head goes first, alone, once the session tier has been served past it
   `SESSION_BYPASS_LIMIT` times (#77 r3 review findings 3 and 9: a pin every session waiter kept
@@ -796,7 +816,8 @@ each grant once, pins by identity as one union per space, each lent owner once):
   small steps were served). Until it is served, nothing younger of the session tier is.
 
 One drain pass serves at most one step of each session, so each is served once at most the limit
-plus one step per session was served past it (`memory/rstar-fairness-generated.test.ts`). A request
+plus one step per session was served past it. An open transaction's steps are never held back for
+a request that waits for its end (`memory/rstar-fairness-generated.test.ts`). A request
 that does need the session tier's credit waits for those sessions to end; never the reverse,
 which would be the hang again.
 
@@ -857,11 +878,24 @@ and progress-loan waits) or it has ended with frames not yet returned, the execu
 The governor counts those holdings as staying, like `pinnedCacheBytes`: no engine progress frees
 them. `#bank`, `#allFit`, `#needsSession` and `#knotInputs` see the grants and the pin sets (pin
 sets join the per-space unions as pseudo-members, so older row versions a cursor's snapshot still
-pins are counted once). `quiescentBeside` ignores parked grants, so a write that waits beside a
+pins are counted once). The quiet watch ignores parked grants, so a write that waits beside a
 cursor is not kept alive by the cursor's quiet. A request that cannot fit beside them is refused
 at once (`overCap: false`, retryable: "open cursors keep until they are read") instead
 of waiting for the 30 s abandoned-stream sweep, or forever while the client holds liveness; the
 cursor itself is untouched. `callerHeldBytes` reports the parked total.
+
+So a cursor is sized to hold little (`exec/plan.ts`, `endsByItself` false). It keeps the recent rows
+of its snapshot (`retryResidentSources`; cursors over one table share them) instead of room to read
+their pages should they be flushed: about 25 MB for each cursor. Its read-ahead window is 1/128 of
+the cap, and none below 1 MiB. It needs nothing back later: it goes on with what it holds
+(`testing/parked-cursor-memory.test.ts`). It keeps the rows before it is sized, and still reads
+ordinary batches (`QueryRuntime.fullBatches`): the smaller batches of kept rows are for a statement
+that is short of memory.
+
+While a write step waits for rows, the rows that a snapshot keeps in the writer's row account are
+counted once, as the snapshot's (`WritePathImpl.#returningRowBytes`). When it closes, they are the
+row account's free credit, and the step asks again for what it still lacks
+(`testing/refusal-label-beside-cursor.test.ts`, `write/row-wait.test.ts`).
 
 A read whose `nextval` waits for the writing transaction to end (it restarted the sequence:
 `SequenceAccess.waitsForTransaction`) reports itself the same way for that wait
@@ -883,6 +917,51 @@ job the safety order never serves when it would fit without the outside bytes (p
 pinned cache bytes): transient, like a member. Only the owner's background work (a flush, a merge,
 recovery) leaves `statementWaits` unset, and waits for those events.
 
+**The backstop.** The safety order is only as exact as every holder's figure: a byte kept for good
+that a figure leaves out counts as finite, and the wait for it would never end. So the governor also
+watches itself while anything waits (`watchQuiet`), whatever asked: a row read, the growth of a
+commit, or the buffers of a statement's own query. When nothing moves for three 100 ms ticks, and
+nothing that runs could free memory (`#stuckWait`), the youngest waiting statement is refused
+(53200); the rest go on, or are judged again.
+
+- **What runs.** Running work holds a grant while it runs, so a grant that nobody waiting keeps means
+  "not stuck". The write path's own work (a flush, a merge, a commit's encoding, maintenance, a log
+  append) holds none, so the write path registers itself (`QuietOwner`), and one rule covers all of
+  it: work runs while one of its storage operations is in flight (`still`,
+  `storage/operations.ts`), and it moves whenever an operation starts or settles, or long work
+  resumes after a yield (`moved`). Everything else such work can wait for is in this worker: memory,
+  a lock, or other such work. Nothing says that it runs because it has begun: a flush whose growth is
+  queued frees nothing. Resumed yields count for the whole worker, so a second database that computes
+  in the same worker puts a refusal off while it computes.
+- **What the writer's turn keeps.** `keeps` names what the statement with the turn holds, `taken`
+  says whether anyone has the turn. All a statement keeps must be named there
+  (`StatementImpl.keptWhileWaiting`): its query's grants (`QueryRuntime.keep` for one made beside the
+  plan) and its native root's (`rootGrants`). One left out looks like running work, and the wait is
+  never refused. The governor compares its own grants: a wrapper (`ReservedGrant`, `DeferredGrant`)
+  is named by the grants behind it (`accountsOf`). `testing/statement-names-memory.test.ts` checks
+  every wait of generated queries.
+- **Waits that ask for nothing.** A statement can wait for the writer's own flush, for a merge, or
+  for older readers to leave, and those may wait for memory. It registers that wait (`waitForWork`,
+  `#besideOwnWork`), which keeps the watch going with every queue empty. It is refused only when no
+  request can be: refusing a request may be all it waits for. A statement must never wait for what
+  its own query holds: nothing here can see that wait's end (a native write step waited for rows its
+  own source read had borrowed). Nor may a subquery that has to wait for memory first wait for reads
+  of the statement around it (`sizingSettled`): one of them may be waiting for the subquery's value.
+  It settles its own (`runInnerPlan`).
+- **What is left waiting.** A request without the turn waits for a parked cursor, a live query, or an
+  open transaction that runs no writing statement (`idleTransaction`): those are their callers' to
+  end. An app that awaits such a request inside its own transaction waits until the transaction's
+  idle timeout (30 s) ends it. While the statement with the turn runs or waits, the request is
+  refused like any other, transient (`overCap: false`): what that statement keeps comes back.
+
+The watch acts only when nothing moves, so what the write path repeats must end by itself. An attempt
+refused metadata starts over from nothing (`MetadataBudget.retry`), and a refusal names one
+allocation, not the attempt's whole need: a flush of 422 one-row memtables beside a waiting read
+encoded them all again for every 170 bytes, for minutes. From its second refusal on, an attempt is
+therefore also given ahead, from the writer's unused credit or free memory, as much as it grew by so
+far. It never waits for that part and is never refused for it
+(`write/metadata-steps.test.ts`, `testing/flush-beside-waiting-read.test.ts`).
+
 Three waits of a statement never ask the governor themselves, and could still end up waiting for
 the statement's own memory:
 
@@ -896,12 +975,24 @@ the statement's own memory:
 - **A flush.** A write step under backpressure waits for the running flushes, whose growth is the
   owner's and is never refused. The step asks `ownerWorkBlocked(chain, holdings)`: when the safety
   order can never serve that growth beside what the statement keeps, the statement is refused
-  (53200) after three quiet 100 ms ticks, and the flush runs once it has unwound (`#awaitFlushes`).
+  (53200) after three quiet 100 ms ticks, and the flush runs once it has unwound (`#besideOwnWork`).
+  While a transaction is open the flush waits even when its minimum is above the cap beside what the
+  transaction keeps, because the transaction's end frees that; counted as held for good, it failed
+  the write path, and with it every later statement. It is decided again when the transaction ends
+  (`OwnWait.besideTransaction`, `write/growth-beside-transaction.test.ts`).
+- **A COMMIT beside a waiting flush.** A flush refused metadata has unwound, so what it is to get is
+  no part of what a COMMIT needs: the COMMIT goes first (`WriteCredits.#parkWaiting`), and the flush
+  asks again for what it took. The exception is a flush that does not fit beside the transaction's
+  rows at all: a COMMIT keeps those rows until a flush has written them, so that flush might never
+  run again and would end the write path. There the COMMIT is refused (53200, transient) and rolled
+  back, the flush runs, and the same transaction then fits (`write/commit-beside-flush.test.ts`).
 
 `write/statement-own-memory.test.ts` holds these for each step beside each state of the writer;
 `testing/sequence-memory-pglite.test.ts` compares whole statements with PostgreSQL.
-`memory/caller-wait.test.ts` holds the governor laws; `testing/cursor-caller-wait-memory.test.ts`
-the production repros.
+`memory/caller-wait.test.ts` and `memory/quiet-watch.test.ts` hold the governor laws;
+`testing/cursor-caller-wait-memory.test.ts` the production repros;
+`testing/write-form-pressure-*.test.ts` run every write form at small caps, alone and beside other
+connections.
 
 Whether a refusal fits once the outside bytes leave is read from the safety order's own state
 without them (`#bank`'s `without`): the pinned cache bytes, the parked grants and the parked pins,

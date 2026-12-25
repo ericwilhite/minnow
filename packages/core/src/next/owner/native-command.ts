@@ -297,6 +297,7 @@ async function executeNativeCommandAttempt(
   try {
     credits = await openRootCredits({ governor, statement, signal });
     const paid = credits;
+    statement.rootGrants = () => paid.grants;
     // Metered preparation with a growing reservation. The meter charges each base share (linear
     // in stored text, native-preparation-bound.ts) and every copy the parser, optimizer and
     // lowering make of one source subtree (engine/copy-meter.ts) to the root's metadata before

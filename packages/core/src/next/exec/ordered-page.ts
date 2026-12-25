@@ -357,6 +357,8 @@ class PageWalk {
       spillable: false,
     });
     if (this.#grant === null) return false;
+    // A subquery of the page's conditions may wait for memory beside it.
+    runtime.keep(this.#grant);
     this.#held = await runtime.heldTable(table.tableId, this.#grant);
     return this.#grant.allocate(this.#entries.byteLength);
   }

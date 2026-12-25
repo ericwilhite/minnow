@@ -45,4 +45,15 @@ export const REACH_UNIONS = {
     ],
     union: "packages/core/src/next/testing/replay-admission-seed-2.reach.test.ts",
   },
+  "next-write-form-pressure": {
+    files: [
+      "packages/core/src/next/testing/write-form-pressure-1.test.ts",
+      "packages/core/src/next/testing/write-form-pressure-2.test.ts",
+      "packages/core/src/next/testing/write-form-pressure-3.test.ts",
+      "packages/core/src/next/testing/write-form-pressure-4.test.ts",
+      "packages/core/src/next/testing/write-form-pressure-5.test.ts",
+      "packages/core/src/next/testing/write-form-pressure-6.test.ts",
+    ],
+    union: "packages/core/src/next/testing/write-form-pressure.reach.test.ts",
+  },
 } as const satisfies Record<string, { files: readonly string[]; union: string }>;

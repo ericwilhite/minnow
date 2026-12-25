@@ -44,6 +44,7 @@ import { pauseIfDue, sortInSlices, type TaskWork } from "../task.js";
 import type { ChunkData, ColumnChunk, PageEntry } from "../format/manifest.js";
 import { PageEncoding } from "../format/manifest.js";
 import {
+  allocateOr,
   blobAddress,
   MAX_BLOB_BYTES,
   MAX_READ_BYTES,
@@ -677,10 +678,8 @@ export class ChunkReader {
       const inflated = this.#options.inflated;
       const bytes = inflated?.pin(ref, this.#pinning) ?? null;
       if (bytes === null) return false;
-      if (!this.#options.budget.allocate(bytes.length)) {
-        inflated?.unpin(ref, this.#pinning);
-        return false;
-      }
+      const unpin = () => inflated?.unpin(ref, this.#pinning);
+      if (!allocateOr(this.#options.budget, bytes.length, unpin)) return false;
       this.#install(
         entry,
         page,
@@ -1051,10 +1050,7 @@ export class ChunkReader {
     }
     const total = found.reduce((sum, { bytes }) => sum + bytes.length, 0);
     // Peeked and cached-inflated bytes are uncharged by their caches: the reader charges them.
-    if (!this.#options.budget.allocate(total)) {
-      unpin();
-      return false;
-    }
+    if (!allocateOr(this.#options.budget, total, unpin)) return false;
     let installed = 0;
     try {
       for (const [k, { entry, page }] of jobs.entries()) {
@@ -1098,10 +1094,9 @@ export class ChunkReader {
         jobs.push(job);
         continue;
       }
-      if (!this.#options.budget.allocate(bytes.length)) {
-        inflated?.unpin(ref, this.#pinning);
+      const unpin = () => inflated?.unpin(ref, this.#pinning);
+      if (!allocateOr(this.#options.budget, bytes.length, unpin))
         throw new PageBudgetError(bytes.length);
-      }
       this.#install(job.entry, job.page, bytes, {
         charged: bytes.length,
         lease: null,
@@ -1181,10 +1176,8 @@ export class ChunkReader {
       lease.drop();
       throw error;
     }
-    if (!this.#options.budget.allocate(length)) {
-      lease.drop();
+    if (!allocateOr(this.#options.budget, length, () => lease.drop()))
       throw new PageBudgetError(length);
-    }
     let raw: Uint8Array;
     try {
       raw = new Uint8Array(length); // inside: a failed allocation gives the charge back too

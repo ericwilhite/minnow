@@ -268,6 +268,8 @@ export interface WritePath {
   /** True when the write path holds idle forecasts or committed unflushed memtables that can be
    * reclaimed once the writer slot is free. */
   hasReclaimableIdleState?(): boolean;
+  /** True while a flush or a merge runs: it returns the memory it holds without anyone's help. */
+  maintenanceRunning?(): boolean;
   /** Retires idle forecasts and flushes committed memtables while the writer slot is free (or held
    * by a clean transaction with zero uncommitted writes) so a rolled-back statement can retry once
    * on a clean cap. */
@@ -361,6 +363,8 @@ export interface WriteTransaction {
   savepoint(): Savepoint;
   /** Undoes statements after `savepoint` (it stays usable); later savepoints are discarded. */
   rollbackTo(savepoint: Savepoint): void;
+  /** Cooperative sliced savepoint rollback so large undos do not stall the event loop. */
+  rollbackToAsync?(savepoint: Savepoint): Promise<void>;
   /** Forgets `savepoint` and every later one. */
   release(savepoint: Savepoint): void;
   /**
@@ -370,6 +374,8 @@ export interface WriteTransaction {
   commit(request: CommitRequest | null, holdings?: () => StatementHoldings): Promise<CommitReceipt>;
   /** Undoes everything and frees the writer slot. Idempotent; a no-op after commit. */
   rollback(): void;
+  /** Cooperative sliced transaction rollback; safe alongside a concurrent sync `rollback()`. */
+  rollbackAsync?(): Promise<void>;
 }
 
 export interface Savepoint {

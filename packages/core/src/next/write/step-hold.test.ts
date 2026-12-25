@@ -1911,7 +1911,7 @@ it("funds an R-first UPDATE's delete half in its step, and writes it beside R (3
 // either half's effect, and nothing stored; the write path stays usable.
 it("refuses an UPDATE whose step can never be funded, typed, before either half", async () => {
   const outcome = await history(
-    { kind: "update", rows: 4, width: MiB, memtableRows: 2, share: 0.95, otherHolds: true },
+    { kind: "update", rows: 4, width: 2 * MiB, memtableRows: 2, share: 0.95, otherHolds: true },
     false,
   );
   expect({
@@ -1920,6 +1920,22 @@ it("refuses an UPDATE whose step can never be funded, typed, before either half"
     failure: outcome.failure,
     stored: outcome.stored,
   }).toEqual({ admitted: true, step: "typed", failure: "null", stored: 0 });
+}, 60_000);
+
+// Half that width fits in what the writer gets back while the step waits: it asks again for the rest
+// (`#waitForRows`) and is written. It was refused as one that can never fit.
+it("writes an UPDATE whose step the writer's returned rows fund", async () => {
+  const outcome = await history(
+    { kind: "update", rows: 4, width: MiB, memtableRows: 2, share: 0.95, otherHolds: true },
+    false,
+  );
+  expect({
+    admitted: outcome.admitted,
+    step: outcome.step,
+    ended: outcome.ended,
+    failure: outcome.failure,
+    stored: outcome.stored,
+  }).toEqual({ admitted: true, step: "written", ended: "committed", failure: "null", stored: 4 });
 }, 60_000);
 
 // A freeze publishes a new state over the root already published, and every state over one root

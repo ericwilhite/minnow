@@ -271,10 +271,19 @@ for the semver and stored-format compatibility policy.
   from them. Aborting one stops it at once, without delivering rows that were already buffered.
 - **Request bursts (`@minnowdb/core`).** More than 256 requests at once now wait in a queue (up to
   4,096) instead of failing with `RangeError`. While a cursor is open, the limit of 256 unfinished
-  requests still applies. Live queries wait in the same queue: opening 300 at once used to leave 44
+  requests still applies, except to the statements of an open transaction. Live queries wait in the same queue: opening 300 at once used to leave 44
   of them in the `error` state for good, and so did reconnecting with that many open. Waiting live
   queries never hold up an open transaction. See
   [many live queries at once](/docs/extensions/live-queries#bounds-refresh-and-failover).
+- **Long transactions beside other requests (`@minnowdb/core`).** A transaction can now run any number
+  of statements while other requests of the same client wait for it. Before, one write that waited for
+  the transaction could stop it at its 256th statement, until the idle timeout rolled it back.
+- **Open cursors hold less memory (`@minnowdb/core`).** A cursor that reads a whole table and waits
+  for your code now holds a few megabytes, or more when single values are large. Before, it could hold
+  about 35 MB, and writes beside a few open cursors failed with `MemoryAdmissionError`.
+- **`close()` among many requests (`@minnowdb/core`).** `db.close()` no longer hangs when more
+  than 256 requests are unfinished and some of them are transactions. A transaction that had not
+  started yet is dropped, and its promise rejects.
 - **Queries that do not fit in memory (`@minnowdb/core`).** `ORDER BY`, `GROUP BY`, `DISTINCT`, joins,
   and window functions over more data than the memory limit now write to storage in large blocks.
   Before, wide rows could cost one or more storage operations each, so a sort or a join of a few
@@ -424,6 +433,30 @@ for the semver and stored-format compatibility policy.
 
 ### Fixed
 
+- **Faster multi-table opens (`@minnowdb/core`).** Opening a database with many tables now reads
+  table metadata and statistics in batches instead of issuing one storage read per table.
+- **Large updates and inserts after `CREATE INDEX` under small memory limits (`@minnowdb/core`).**
+  Large `UPDATE` statements use much less memory for tracking deleted rows and spilled index
+  entries, so a full-table `UPDATE` over 200,000 rows on a narrow table (integer key and value
+  columns) fits and reopens within a 32 MiB memory limit; wider tables with text columns and
+  several indexes still require more memory. Large inserts after `CREATE INDEX` in the same
+  transaction now spill to disk instead of staying in memory until `COMMIT`, provided the
+  transaction had not already spilled earlier writes on that table before creating the index.
+- **Large updates and upserts under small memory limits no longer wait forever (`@minnowdb/core`).**
+  With a memory limit of roughly 24 to 64 MiB, a large `UPDATE` of an indexed column or a large
+  upsert could stop and never end. It now finishes, or is refused with `53200` when it does not
+  fit, and several sizes that were refused before now finish. A `DELETE` with an `AFTER DELETE`
+  trigger inside a transaction no longer waits forever at 22 to 23 MiB either.
+- **Shorter main-thread pauses during large writes and rollbacks, and faster IndexedDB temporary storage (`@minnowdb/core`).**
+  Large inserts, updates, deletes, upserts, rollbacks (including `ROLLBACK TO SAVEPOINT`), and
+  background flushes and merges now do their work in short steps, so other work gets its turn in
+  between. Most steps stay under 8 ms with 400,000 rows. A large upsert can hold the thread for up
+  to about 30 ms at a time, and undoing a large `UPDATE` that failed or was cancelled for up to about
+  200 ms. Garbage collection and planning a long `VALUES` list come on top. Committing a large
+  transaction marks its changes committed directly in under 3 ms even at 400,000 rows. Writers
+  waiting for background work to catch up wake as soon as room opens rather than waiting for the
+  entire backlog to finish. On IndexedDB, temporary disk storage used by large sorts and writes now batches writes and reads
+  ahead when the memory limit is at least 64 MiB, without holding back memory below 64 MiB.
 - **Wrong totals over a join (`@minnowdb/core`).** In all three betas, an aggregate over a join could
   return a wrong result when it read exactly two columns of one table, an `INTEGER` and a
   `DOUBLE PRECISION`. For example,
@@ -610,6 +643,47 @@ for the semver and stored-format compatibility policy.
   sorted query after opening the database could take many seconds, because it measured each row on
   its own. It now measures each block of rows once. `ORDER BY ... LIMIT 20` over 200,000 such rows with
   a 64 MB cap on OPFS went from about 10 s to about 0.1 s.
+- **Statements that never finished under a small memory cap (`@minnowdb/core`).** With a cap such as
+  32 MB, changing rows while other queries, `checkIntegrity()`, or `db.reindex()` ran could stop every
+  statement until the database was opened again. These causes are fixed: a background
+  write that ran out of memory kept a lock, or kept up to 9 MB for good; a query that waited for a
+  transaction to end could hold back that transaction's own next statement; and rows could no longer
+  be written to storage after an index of their table was replaced while they were being written,
+  alone or together with other tables' indexes.
+- **Large `UPDATE` and `DELETE` statements under a small memory cap (`@minnowdb/core`).** At 32 MB, one
+  statement that changed most rows of a large table could wait forever, even with nothing else
+  running, and every other connection waited with it. One that fired a row trigger could first run
+  for a minute. Such statements now need less memory and finish: at 32 MB, up to about 50,000 rows
+  of a table with three indexes. A larger one is refused with `53200`, and the database stays
+  usable. The same holds for other statements that wait for memory, or for a background write that
+  waits for memory: when nothing that still runs can free it, a statement is refused instead of
+  waiting for good. Run it again when `err.overCap` is `false`; otherwise use smaller batches or a
+  higher `memoryLimitBytes`. One wait remains: a query can wait for the memory of another
+  connection's open transaction until that transaction ends, so do not wait for a large query on a
+  second connection inside a transaction (see [Memory](/docs/engine/memory)). A few statements that
+  moved every key also ended with a database that refused all later statements until it was opened
+  again.
+- **Queries with subqueries near the memory limit (`@minnowdb/core`).** A query with subqueries such
+  as `SELECT (SELECT count(*) FROM t), (SELECT max(v) FROM t)` could wait forever beside a write when
+  memory was short, and the write waited with it. So could an `ORDER BY ... LIMIT` over an index with
+  a subquery in its `WHERE`, even on its own. They now finish, or fail with `53200`. Beside an upsert
+  at 24 MB, statements over a table with many small index runs are also much faster: the slowest of a
+  test took 4 s where it took 22 s.
+- **`COMMIT` while a flush waits for memory (`@minnowdb/core`).** At a small `memoryLimitBytes`, a
+  `COMMIT` could be refused with `53200` although it fit, because the memory a waiting background
+  flush was to get was counted as the transaction's own. Such a `COMMIT` now goes first. It is still
+  refused, and rolled back, when the flush could not run beside the transaction's rows. That refusal,
+  and the one of a statement that only has to let such a flush go first, now have `err.overCap`
+  `false`: run the transaction or the statement again.
+- **`GROUP BY` and `DISTINCT` beside a recursive subquery when memory is short (`@minnowdb/core`).**
+  Several copies of such a query at once could fail with "Variable hash state requires a phase
+  handoff" and no SQLSTATE, even over very small tables. They now return their rows.
+- **Grouped medians when memory is short (`@minnowdb/core`).** `percentile_cont()` with `GROUP BY`
+  could fail with `TypeError: Missing reserved operator loan slot` when other queries used the memory.
+  It now returns its rows.
+- **The reason for a failed write (`@minnowdb/core`).** When storage failed while rows were written to
+  pages, the error could say `The builder is sealed`. It now gives the storage's own error, such as a
+  full disk.
 - **A column selected twice (`@minnowdb/core`).** A query that sorts by the primary key with a `LIMIT`
   and names a number, date, or other fixed-size column twice, such as
   `SELECT id, id AS key FROM t ORDER BY id LIMIT 3`, failed with "Invalid memory read columns" while
@@ -888,6 +962,12 @@ for the semver and stored-format compatibility policy.
   small `memoryLimitBytes`, such as 32 MB, a filtered query could sometimes fail with
   `ReadStepBoundaryError`, and `ORDER BY` with "A join step needed a second progress loan". Both now
   read or write less at a time and finish.
+- **Queries beside a large write when memory is tight (`@minnowdb/core`).** After a large write at a
+  small `memoryLimitBytes`, saving its rows could repeat the same work thousands of times. Queries and
+  writes that needed the memory waited for minutes. It now takes a few attempts.
+- **Large statements when memory is tight (`@minnowdb/core`).** A statement or transaction that saves
+  part of its rows before it commits could, in rare cases, fail with `RangeError`, such as "A memtable
+  chunk is missing", when memory ran out at that moment. It now finishes.
 - **Untyped errors when memory is tight (`@minnowdb/core`).** Joins, `GROUP BY`, `ORDER BY`, set
   operations, and window functions over very wide values, or beside statements that held most of the
   memory, could fail with a plain `RangeError` such as "Join keys could not be encoded". Most of these

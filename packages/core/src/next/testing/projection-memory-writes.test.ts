@@ -378,11 +378,15 @@ describe("projection expression memory classification and warm-cache eviction", 
       const cur2 = db.cursor("SELECT id, body FROM pad", [], { frameRows: 18 });
       const c1 = cur1[Symbol.asyncIterator]();
       const c2 = cur2[Symbol.asyncIterator]();
-      const bigintLit = `{${"1234567890123456789,".repeat(950_000)}0}`;
+      // A parked cursor holds only its own next step, so three make the pressure two once made.
+      const cur3 = db.cursor("SELECT id, body FROM pad", [], { frameRows: 18 });
+      const c3 = cur3[Symbol.asyncIterator]();
+      const bigintLit = `{${"1234567890123456789,".repeat(1_300_000)}0}`;
       const wsTextLit = `{${"   ".repeat(2_000_000)}a}`;
       try {
         await c1.next();
         await c2.next();
+        await c3.next();
         await new Promise((r) => setTimeout(r, 100));
 
         const cases: Array<{ readonly name: string; readonly run: () => Promise<unknown> }> = [
@@ -391,10 +395,10 @@ describe("projection expression memory classification and warm-cache eviction", 
             run: () => db.insert("u", [{ id: 10, txt: null, arr: bigintLit, tarr: null }]),
           },
           {
-            name: "Neon P1 UPDATE..RETURNING 2+3+4",
+            name: "Neon P1 UPDATE..RETURNING 4+6+8",
             run: () =>
               db.execute(
-                "UPDATE t SET n = n + 1 WHERE id = 1 RETURNING id, length(repeat(body, 2)) + length(repeat(body, 3)) + length(repeat(body, 4)) AS big",
+                "UPDATE t SET n = n + 1 WHERE id = 1 RETURNING id, length(repeat(body, 4)) + length(repeat(body, 6)) + length(repeat(body, 8)) AS big",
               ),
           },
           {
@@ -442,12 +446,13 @@ describe("projection expression memory classification and warm-cache eviction", 
       } finally {
         await c1.return?.();
         await c2.return?.();
+        await c3.return?.();
       }
 
       // Every refused operation succeeds once cursors close.
       await db.insert("u", [{ id: 10, txt: null, arr: bigintLit, tarr: null }]);
       await db.execute(
-        "UPDATE t SET n = n + 1 WHERE id = 1 RETURNING id, length(repeat(body, 2)) + length(repeat(body, 3)) + length(repeat(body, 4)) AS big",
+        "UPDATE t SET n = n + 1 WHERE id = 1 RETURNING id, length(repeat(body, 4)) + length(repeat(body, 6)) + length(repeat(body, 8)) AS big",
       );
       await db.execute(
         "UPDATE t SET n = n + 1 WHERE id = 1 RETURNING id, length(repeat(body, 1)) + length(repeat(body, 18)) AS big",
@@ -531,9 +536,13 @@ describe("projection expression memory classification and warm-cache eviction", 
       const cur2 = db.cursor("SELECT id, body FROM pad", [], { frameRows: 18 });
       const c1 = cur1[Symbol.asyncIterator]();
       const c2 = cur2[Symbol.asyncIterator]();
+      // A parked cursor holds only its own next step, so three make the pressure two once made.
+      const cur3 = db.cursor("SELECT id, body FROM pad", [], { frameRows: 18 });
+      const c3 = cur3[Symbol.asyncIterator]();
       try {
         await c1.next();
         await c2.next();
+        await c3.next();
         await new Promise((r) => setTimeout(r, 100));
 
         // Cases that MUST refuse transient (never overCap: true) while parked and succeed once idle.
@@ -578,6 +587,7 @@ describe("projection expression memory classification and warm-cache eviction", 
       } finally {
         await c1.return?.();
         await c2.return?.();
+        await c3.return?.();
       }
 
       // Every parked-refused statement succeeds once cursors close (run RETURNING checks before the
@@ -598,16 +608,16 @@ describe("projection expression memory classification and warm-cache eviction", 
 
       // Astra P2-3 + Neon P1-2 (1M x 5 cols): succeed or refuse transient (NEVER overCap: true)
       // while parked.
-      const cur3 = db.cursor("SELECT id, body FROM pad", [], { frameRows: 18 });
       const cur4 = db.cursor("SELECT id, body FROM pad", [], { frameRows: 18 });
-      const c3 = cur3[Symbol.asyncIterator]();
+      const cur5 = db.cursor("SELECT id, body FROM pad", [], { frameRows: 18 });
       const c4 = cur4[Symbol.asyncIterator]();
+      const c5 = cur5[Symbol.asyncIterator]();
       const nullBigintLit = `{${"NULL,".repeat(2_400_000)}NULL}`;
       const nullTextLit = `{${"NULL,".repeat(2_400_000)}NULL}`;
       const nbspTextLit = `{${"\u00A0".repeat(2_000_000)}a}`;
       try {
-        await c3.next();
         await c4.next();
+        await c5.next();
         await new Promise((r) => setTimeout(r, 100));
         const okOrTransient: Array<{
           readonly name: string;
@@ -641,8 +651,8 @@ describe("projection expression memory classification and warm-cache eviction", 
           }
         }
       } finally {
-        await c3.return?.();
         await c4.return?.();
+        await c5.return?.();
       }
     } finally {
       proto.close();

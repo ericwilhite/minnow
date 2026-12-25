@@ -53,6 +53,30 @@ export const INDEX_CHECK_REACH = [
   "damage of both kinds, sorted in pieces",
 ] as const;
 
+/** next/testing/index-change-flush.test.ts: index changes that commit while a flush is writing. */
+export const INDEX_CHANGE_FLUSH_REACH = [
+  "stored index replaced in one commit behind a flush of older rows",
+  "two tables' indexes replaced in one commit behind a flush",
+  "index replaced several times behind one flush",
+  "index dropped behind a flush",
+  "index created behind a flush",
+  "rows written after the change, behind the same flush",
+  "a flush abandoned for the change",
+  "reopened",
+] as const;
+
+/** next/testing/index-change-tables.test.ts: tables whose index builds hold one another back. */
+export const INDEX_CHANGE_TABLES_REACH = [
+  "several tables indexed in two or more commits behind one flush",
+  "more than two builds a table waiting",
+  "a table emptied by TRUNCATE between index changes",
+  "a table dropped and made again between index changes",
+  "builds replayed after power loss",
+  "flushed beside an open transaction",
+  "power lost beside an open transaction",
+  "commits not durable yet",
+] as const;
+
 /** next/testing/compaction-types-pglite.test.ts: what a compaction did to a table of every type. */
 export const COMPACTION_TYPES_REACH = [
   "rows rewritten",
@@ -113,6 +137,25 @@ export const ADMINISTRATION_WINDOW_REACH = [
   "a read asked for again",
   "a read asked for again, few requests",
   "a change not run again",
+] as const;
+
+/** next/testing/transaction-window.test.ts: a transaction among other requests of its client. */
+export const TRANSACTION_WINDOW_REACH = [
+  "a callback transaction",
+  "a transaction on the default session",
+  "more statements than the window",
+  "statements awaited one by one",
+  "statements sent in groups",
+  "more waiting requests than the window",
+  "other transactions wait",
+  "beside an open cursor",
+  "groups of statements beside a cursor that holds the window",
+  "groups of statements beside a cursor that only reads",
+  "a lost connection among more than a window",
+  "nothing but waiting requests",
+  "closed among more than a window",
+  "closed while the default session holds the turn",
+  "closed among a few",
 ] as const;
 
 /** next/testing/administration-window.test.ts: what was on its way at a reconnect. */
@@ -8406,6 +8449,61 @@ export const SPILL_REFUSAL_REACH = [
   "ended with 53200",
 ] as const;
 
+/** A fixed-width hash pass with nothing but its minimum (next/exec/agg/hybrid-fixed-minimum.test.ts). */
+export const HYBRID_FIXED_MINIMUM_REACH = [
+  "groups set aside",
+  "a large dictionary",
+  "refused below its minimum",
+  "a bool key",
+  "an int32 key",
+  "an int64 key",
+  "a float32 key",
+  "a float64 key",
+  "a date key",
+  "a time key",
+  "a timestamp key",
+  "a uuid key",
+] as const;
+
+/** next/testing/operator-minimum-pglite.test.ts: each operator with no more than its minimum. */
+export const OPERATOR_MINIMUM_REACH = [
+  "GROUP BY",
+  "one group",
+  "DISTINCT",
+  "DISTINCT ON",
+  "join",
+  "semi join",
+  "window",
+  "ORDER BY",
+  "set operation",
+  "alone",
+  "once per row",
+  "beside another nested plan",
+  "a hash aggregate that cannot hand over",
+] as const;
+
+/** `next/testing/flush-beside-waiting-read.test.ts`: a flush short of memory beside a read. */
+export const FLUSH_BESIDE_READ_REACH = [
+  "the flush started over, and the read waited for it",
+  "hundreds of memtables",
+] as const;
+
+/** `next/write/metadata-steps.test.ts`: work that finds out step by step how much metadata it needs. */
+export const METADATA_STEPS_REACH = [
+  "hundreds of steps from the writer's own unused memory beside a waiting read",
+  "hundreds of steps from free memory",
+  "hundreds of steps that need all the free memory beside a waiting read",
+  "no memory but what another holder gives back",
+] as const;
+
+/** next/write/commit-beside-flush.test.ts: a commit while a flush's metadata growth waits. */
+export const COMMIT_BESIDE_FLUSH_REACH = [
+  "together above the cap",
+  "together within the cap",
+  "the flush above the cap beside the transaction",
+  "the flush had been funded in part",
+] as const;
+
 /** next/testing/spill-cost.test.ts: every operator that spills, on stored and on recent rows. */
 export const SPILL_COST_REACH = [
   "GROUP BY",
@@ -12863,6 +12961,131 @@ export const FOLLOW_NESTED_AFTER_REACH = [
   "body expression reads immediate RI",
 ] as const;
 
+/** Every kind of work together at a 32 MB cap (next/testing/mixed-load-pressure.test.ts). */
+export const MIXED_LOAD_PRESSURE_REACH = [
+  "check finished beside the load",
+  "reindex finished beside the load",
+  "compact finished beside the load",
+  "group finished beside the load",
+  "cursor finished beside the load",
+] as const;
+
+/** Up to twenty statements at once at 22 and 32 MB (next/testing/mixed-crowd-pressure.test.ts). */
+export const MIXED_CROWD_REACH = [
+  "indexes replaced twice in one transaction",
+  "indexes replaced in two transactions",
+  "an index of the large table replaced",
+  "a large transaction committed",
+  "a large transaction rolled back",
+  "a cursor held its memory while others waited",
+  "a reindex finished",
+  "a compaction finished",
+  "a statement refused for memory",
+] as const;
+
+/** Statements under memory pressure while storage is slow (next/testing/slow-storage-pressure.test.ts). */
+export const SLOW_STORAGE_REACH = [
+  "a sort finished",
+  "a grouping finished",
+  "a join finished",
+  "a window finished",
+  "an update finished",
+  "an insert finished",
+  "a delete finished",
+  "waited out a slow publish",
+  "waited out a slow writeData",
+] as const;
+
+/** Statements that could wait for each other or themselves (next/testing/wait-cycles.test.ts). */
+export const WAIT_CYCLES_REACH = [
+  "finished beside nobody",
+  "finished beside a reader",
+  "finished beside a reader of subqueries",
+  "finished beside a parked cursor",
+  "a reader finished beside the statement",
+  "a reader refused beside the statement",
+  "refused with 53200",
+] as const;
+
+/** What a query names while it waits (next/testing/statement-names-memory.test.ts). */
+export const STATEMENT_NAMES_MEMORY_REACH = [
+  "answered while short of memory",
+  "a request refused as if others used the memory",
+  "a wait beside memory the query keeps",
+] as const;
+
+/** Writes beside cursors nobody reads on (next/testing/parked-cursor-memory.test.ts). */
+export const PARKED_CURSOR_MEMORY_REACH = [
+  "recent rows",
+  "stored rows",
+  "compacted beside a cursor",
+  "read to its end after the writes",
+  "closed before its end",
+] as const;
+
+/** A new index, then writes that visit it, in one transaction (next/testing/index-then-write.test.ts). */
+export const INDEX_THEN_WRITE_REACH = [
+  "a statement that matches no row",
+  "keys moved",
+  "a second statement after the first",
+  "child rows follow",
+  "rolled back",
+  "another client reads beside it",
+  "at the smallest cap",
+] as const;
+
+/** Each write statement form alone at 22 to 64 MB (next/testing/write-form-pressure.test.fixture.ts). */
+export const WRITE_FORM_PRESSURE_REACH = [
+  "finished: update",
+  "finished: update from group by",
+  "finished: update from join",
+  "finished: update returning",
+  "finished: insert select",
+  "finished: upsert of every row",
+  "finished: upsert of half",
+  "finished: delete",
+  "finished: delete using",
+  "finished: delete cascade",
+  "finished: key update cascade",
+  "finished: update trigger",
+  "finished: insert trigger",
+  "finished: delete trigger",
+  "finished: after changes in its transaction",
+  "finished: twice in a transaction",
+  "finished: keys moved by one",
+  "finished: unique key broken by the last row",
+  "finished: after an index in its transaction",
+  "finished: create table as",
+  "finished on a table larger than the cap",
+  "finished beside a parked cursor",
+  "finished below 32 MB",
+  "finished on memory",
+  "finished on IndexedDB",
+  "finished beside another connection",
+  "finished beside two other connections",
+  "another connection's statement finished",
+  "refused with 53200",
+] as const;
+
+/** Probes for faster plans under memory pressure (next/testing/optional-probe.test.ts). */
+export const OPTIONAL_PROBE_REACH = [
+  "aggregate probe made",
+  "percentile probe made",
+  "grew past what it asked for",
+  "refused more, and gave up",
+] as const;
+
+/** Every charge of a publication refused once (next/testing/publication-refusal.test.ts). */
+export const PUBLICATION_REFUSAL_REACH = [
+  "flush refused and retried",
+  "merge refused and retried",
+  "recycle refused and retried",
+  "idle refused and retried",
+  "fts refused and retried",
+  "compact refused and retried",
+  "stage refused and retried",
+] as const;
+
 /** Publications under metadata pressure (next/write/publication-funding.test.ts). */
 export const PUBLICATION_PRESSURE_REACH = [
   "refused after switch",
@@ -13110,6 +13333,8 @@ export const SCAN_ABORT_POINT_REACH = [
   "stored",
   "caller signal",
   "execution cancel",
+  "paced by its caller",
+  "ends by itself",
 ] as const;
 
 /** next/testing/owner-close-generated: close and replacement histories (#93). */
@@ -16468,8 +16693,19 @@ export const KNOT_REACH = [
  */
 export const RSTAR_FAIRNESS_REACH = [
   "a pin every session keeps",
+  "pins that lie in the writer",
+  "a writer with lifetime holdings",
+  "a writer with a progress loan",
+  "a grant both the writer and its session name",
   "the admissions head goes first",
   "a large session request goes first",
+] as const;
+
+/** The same order beside an open write transaction. */
+export const RSTAR_WRITER_FAIRNESS_REACH = [
+  "passed often while the transaction was open",
+  "a figure that names all the writer holds",
+  "a figure that names little of what the writer holds",
 ] as const;
 
 /**
@@ -16516,6 +16752,17 @@ export const ROLLBACK_AT_AWAIT_REACH = [
   "update statement rolled back at its row read",
   "delete statement rolled back at its row read",
   "the transaction committed after a statement rollback",
+] as const;
+
+/** next/testing/staged-cancel-generated.test.ts: what a spilled transaction's statements met. */
+export const STAGED_CANCEL_REACH = [
+  "a statement was cancelled",
+  "cancelled while a stage was being written",
+  "a statement ran through refused growths",
+  "ROLLBACK TO after a stage",
+  "a staged transaction committed",
+  "a staged transaction rolled back",
+  "reopened",
 ] as const;
 
 /** next/'s prefix minus, casts and trailing-point constants against PostgreSQL, per statement
@@ -16654,6 +16901,17 @@ export const MARK_TABLE_REACH = [
   "a prune",
   "emptied",
   "a table of 1,024 slots or more",
+] as const;
+
+/** next/write/mark-table.test.ts: compact uniform-seq bitmap mode used by GroupDeletes. */
+export const MARK_TABLE_COMPACT_REACH = [
+  "uniform bitmap stored marks",
+  "uniform bitmap grew",
+  "uniform bitmap restamped pending in O(1)",
+  "uniform bitmap promoted on second seq",
+  "uniform bitmap promoted on sparse position",
+  "uniform bitmap promotion refused",
+  "uniform bitmap pruned in O(1)",
 ] as const;
 
 /** next/write/ordered-entries.test.ts (#70 round 9 review: leaves in shared slabs). */
@@ -18010,6 +18268,14 @@ export const SEQUENCE_MEMORY_REACH = [
   "completes",
 ] as const;
 
+/** `write/parked-cursor-turn.test.ts`. */
+export const PARKED_CURSOR_TURN_REACH = [
+  "a writer's turn went on",
+  "a writer's turn refused",
+  "a statement's retry went on",
+  "a statement's retry refused",
+] as const;
+
 /** What the writer does for a statement that keeps nearly all memory (`statement-own-memory`). */
 export const STATEMENT_OWN_MEMORY_REACH = [
   "insert",
@@ -18034,6 +18300,70 @@ export const STATEMENT_OWN_MEMORY_REACH = [
   "a recycle gave its frames back",
   "rows staged",
   "refused beside a flush that waits for it",
+] as const;
+
+/** The same statements when the writer's figure leaves out what stays. */
+export const BLIND_FIGURE_REACH = [
+  "refused",
+  "completes",
+  "beside a running flush",
+  "beside a recycle",
+  "refused beside a flush that waits for it",
+] as const;
+
+/** IndexedDB scratch writeback cache batching, read-ahead, and I/O floor states (`idb-scratch-cache.test.ts`). */
+export const IDB_SCRATCH_CACHE_REACH = [
+  "clean eviction returned synchronously",
+  "dirty batch flushed multiple entries",
+  "small read-ahead hit backward read",
+  "large forward read-ahead hit sequential read",
+  "left-overlap read filled from cache plus read-ahead",
+  "ioBudget batched dirty writes with zero cache room",
+  "dirty entries flushed to make room for read-ahead",
+  "read-ahead clamped above lower dirty entry",
+  "read across idbEnd after read-ahead flushed dirty tail",
+] as const;
+
+/** Staging writes after CREATE INDEX in the same transaction (`staged-create-index.test.ts`). */
+export const STAGED_CREATE_INDEX_REACH = [
+  "staged after createIndex",
+  "staged index runs readable in-tx",
+  "committed and folded with new index",
+  "replayed after commit crash with new index",
+  "rolled back staged createIndex",
+  "crashed before commit dropped unclaimed new-index staging",
+  "savepoint rollback truncated staged after createIndex",
+  "savepoint rollback across createIndex dropped staging",
+  "pre-index inserts kept before createIndex while post-index staged",
+  "dropped newly created index after staging",
+  "reopened staged createIndex deleted and updated across group and staged boundary",
+  "reopened spilled createIndex build dropped empty live memtable before build carrier",
+  "reopened staged createIndex passed checkIntegrity after immediate writes",
+  "replayed insert past rowless carrier after rolled-back staging",
+] as const;
+
+/** Per-step backpressure wakeup (`idle.test.ts`). */
+export const POST_LOAD_STALL_REACH = [
+  "writer woke after one merge step while next merge ran",
+] as const;
+
+/** Batched multi-table metadata loading on open (`open-batched-load.test.ts`). */
+export const BATCHED_LOAD_REACH = [
+  "multi-table open batched space reads",
+  "batch ReadDeniedError fell back to single-blob reads",
+  "corrupted statistics mid-chunk rolled back metadata charges",
+  "batched open refused table schemaVersion mismatch",
+] as const;
+
+/** Recovery after refused large statements, failed commit relief, and flush-loop exit (`refusal-recovery.test.ts`). */
+export const REFUSAL_RECOVERY_REACH = [
+  "refused delete rolled back created live memtable",
+  "refused cascade delete answered subsequent reads and writes",
+  "idle reclaim dropped empty live memtable",
+  "failed commit relief released writer turn",
+  "flush loop error exit woke begin waiter",
+  "merge loop error in reclaimable cleared mergeLoop and woke waiter",
+  "oversized live memtable froze and avoided expression fallback",
 ] as const;
 
 /** next/testing/lateral-range-pglite.test.ts: chained LATERALs (1..6) of mixed kinds and join types. */
@@ -18370,6 +18700,14 @@ export const ICU_TIES_REACH = [
   "spilled",
 ] as const;
 
+/** Refusals beside an open cursor and what they promise (next/testing/refusal-label-beside-cursor). */
+export const REFUSAL_LABEL_REACH = [
+  "answered beside the cursor",
+  "never fits",
+  "retried after a reopen",
+  "retried on the first owner",
+] as const;
+
 /** next/testing/lateral-range-pglite.test.ts: chained LATERALs across table sizes & page-first attempts (B-1). */
 export const LATERAL_PAGE_FIRST_REACH = [
   "small inner table",
@@ -18456,6 +18794,22 @@ export const HIDDEN_ALIAS_REACH = [
   "first row",
   "EXISTS",
   "IN",
+] as const;
+
+/** Forced-yield write-path slicing and mutant guards (`write-task-slicing`). */
+export const WRITE_TASK_SLICING_REACH = [
+  "unique violation at exact suspect yield boundary",
+  "unique violation past suspect yield boundary",
+  "non-uniform backfill delta rejected from staging",
+] as const;
+
+/** Forced-yield DML differential suite (`forced-yield-dml`). */
+export const FORCED_YIELD_DML_REACH = [
+  "forced-yield bulk insert with concurrent flush and merge",
+  "forced-yield update and delete across flushed groups and memtables",
+  "forced-yield upsert with 1-row and multi-row conflict paths",
+  "forced-yield mid-statement abort",
+  "forced-yield savepoint and transaction rollback",
 ] as const;
 
 /** `checkIntegrity()` while DDL commits (`integrity-beside-ddl`). */

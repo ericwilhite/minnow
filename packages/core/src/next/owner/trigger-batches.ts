@@ -50,15 +50,28 @@ export const triggerBatchTuning = { enabled: true, rows: BATCH_ROWS };
 /** Work done in batches since a test last reset it: none of it may grow with the rows. */
 export const triggerBatchWork = { statements: 0, batches: 0, events: 0, writes: 0, fallbacks: 0 };
 
-/** Captured bytes past which bodies run before the batch is full. */
+/** Captured bytes past which bodies run before the batch is full, at most a 64th of the cap. */
 const CAPTURE_BYTES = 4 << 20;
 const GROWTH_BYTES = 256 << 10;
 /**
- * What a statement takes before its first write, or an eighth of a small cap: most need no more. A
- * batch that runs out later was tried for nothing, and its rows stay in the memtable until the
- * next flush, so batches are not started where memory is short.
+ * What must be free before a statement's first write, or an eighth of a small cap: most need no
+ * more. A batch that runs out later was tried for nothing, and its rows stay in the memtable until
+ * the next flush, so batches are not started where other work leaves less. What the writer itself
+ * holds moves as the statement writes, and what a flush or a merge holds comes back: then what the
+ * statement keeps is enough.
  */
 const START_BYTES = 8 << 20;
+/**
+ * What it keeps of that from the start, or a 32nd of a small cap. The rest is for the statement's
+ * own rows: held here and mostly unused, it made them run out.
+ */
+const KEPT_BYTES = 2 << 20;
+/**
+ * Rows changed past which a statement the memory cap refused is not run again row by row. One row
+ * takes about a millisecond that way, and what fills the cap is mostly what every changed row keeps
+ * until the transaction ends, batched or not: 60,000 rows took a minute to reach the same refusal.
+ */
+const ROW_BY_ROW_ROWS = 4 * BATCH_ROWS;
 /** Matches one batch may hold: row positions are 16-bit. */
 const MATCH_ROWS = 32_768;
 
@@ -142,6 +155,9 @@ export interface TriggerBatchOptions {
   readonly sequences: SequenceAccess | null;
   readonly sequenceSession: SequenceSession | null;
   readonly signal: AbortSignal;
+  /** Whether what little is free will do: no other work holds memory, so the rest is the writer's
+   * own and moves as the statement writes, or a flush or a merge will return it. */
+  readonly memoryComing: () => boolean;
 }
 
 export class TriggerBatches implements TableRowTriggers {
@@ -161,11 +177,16 @@ export class TriggerBatches implements TableRowTriggers {
   /** Null when its memory is not free at once. */
   static start(options: TriggerBatchOptions): TriggerBatches | null {
     const { governor, label } = options;
-    const grant = governor.tryAdmit({
-      label,
-      minimumBytes: Math.min(START_BYTES, Math.floor(governor.capBytes / 8)),
-      spillable: true,
-    });
+    const admit = (bytes: number, share: number): Grant | null =>
+      governor.tryAdmit({
+        label,
+        minimumBytes: Math.min(bytes, Math.floor(governor.capBytes / share)),
+        spillable: true,
+      });
+    const probe = admit(START_BYTES, 8);
+    probe?.close();
+    if (probe === null && !options.memoryComing()) return null;
+    const grant = admit(KEPT_BYTES, 32);
     return grant === null ? null : new TriggerBatches(options, grant);
   }
 
@@ -178,6 +199,11 @@ export class TriggerBatches implements TableRowTriggers {
       this.#old.set(key, new Set(batch.old));
     }
     triggerBatchWork.statements++;
+  }
+
+  /** Whether its statement, refused memory now, stays refused (`ROW_BY_ROW_ROWS`). */
+  get refusalStands(): boolean {
+    return (this.#statement?.changedRows ?? 0) > ROW_BY_ROW_ROWS;
   }
 
   attach(statement: StatementImpl): void {
@@ -203,8 +229,9 @@ export class TriggerBatches implements TableRowTriggers {
 
   get due(): boolean {
     if (this.#running !== null) return false;
+    const most = Math.min(CAPTURE_BYTES, this.#options.governor.capBytes / 64);
     for (const { store } of this.#captures.values())
-      if (store.rows >= triggerBatchTuning.rows || store.retainedBytes > CAPTURE_BYTES) return true;
+      if (store.rows >= triggerBatchTuning.rows || store.retainedBytes > most) return true;
     return false;
   }
 

@@ -297,8 +297,11 @@ runs on the ordinary write path, and its bodies run for up to 2,048 rows at a ti
 - **Errors.** A batch reports none. Whatever goes wrong, short of a cancellation, the statement is
   rolled back and run again row by row in the same transaction, and that run decides the result or
   the error. So a statement that fails costs both.
-- **Memory.** A statement takes 8 MiB (an eighth of a smaller cap) before its first write, only when
-  it is free at once, and grows only without waiting. Where memory is short no batch is tried.
+- **Memory.** Batches start only where 8 MiB (an eighth of a smaller cap) is free at once, or
+  where only the writer itself holds the rest, or a flush or a merge that will return it. The statement keeps 2 MiB of it (a 32nd of a
+  smaller cap) and grows only without waiting. Where memory is short no batch is tried. A statement
+  the cap refused after it changed more than 8,192 rows stays refused: row by row it would take
+  about a millisecond a row to meet the same limit.
 
 `testing/trigger-batches-pglite.test.ts` compares generated triggers and statements with PostgreSQL
 and with the row by row path; `testing/trigger-batches-work.test.ts` bounds plans, admissions and

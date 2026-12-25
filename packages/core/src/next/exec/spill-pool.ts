@@ -241,8 +241,10 @@ export class Pool implements ByteCharge {
     this.loans++;
     this.largestLoan = Math.max(this.largestLoan, shortfall);
     if (!this.#loans.allocate(shortfall)) {
-      loan.repay();
-      throw new RangeError("A progress loan could not be held");
+      // Another holder of the grant took the room before this step ran again. The loan goes back if
+      // its bytes are still free, and with the grant otherwise.
+      if (grant.held - grant.allocated >= loan.bytes) loan.repay();
+      throw noRoom(grant.label, shortfall, "a progress loan that another step used first");
     }
     this.#loan = loan;
     this.#size += shortfall;

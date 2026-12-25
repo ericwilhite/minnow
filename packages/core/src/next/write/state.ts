@@ -63,11 +63,42 @@ export class GroupDeletes {
   add(groupId: number, position: number, seq: number): void {
     let marks = this.byGroup.get(groupId);
     if (marks === undefined) {
-      marks = new MarkTable(this.#charge);
+      marks = new MarkTable(this.#charge, true);
       this.byGroup.set(groupId, marks);
     }
     try {
       marks.set(position, seq);
+    } catch (error) {
+      if (marks.size === 0) this.byGroup.delete(groupId);
+      throw error;
+    }
+  }
+
+  /** Marks `positions[from … to − 1]` of `groupId` at `seq`, updating `run.to` per mark. */
+  addRun(
+    groupId: number,
+    positions: Uint16Array,
+    from: number,
+    to: number,
+    seq: number,
+    run: { to: number },
+  ): MarkTable | undefined {
+    if (from >= to) return this.byGroup.get(groupId);
+    if (this.add !== defaultGroupDeletesAdd) {
+      for (let k = from; k < to; k++) {
+        this.add(groupId, positions[k] ?? 0, seq);
+        run.to = k + 1;
+      }
+      return this.byGroup.get(groupId);
+    }
+    let marks = this.byGroup.get(groupId);
+    if (marks === undefined) {
+      marks = new MarkTable(this.#charge, true);
+      this.byGroup.set(groupId, marks);
+    }
+    try {
+      marks.setRun(positions, from, to, seq, run);
+      return marks;
     } catch (error) {
       if (marks.size === 0) this.byGroup.delete(groupId);
       throw error;
@@ -91,6 +122,17 @@ export class GroupDeletes {
     if (marks?.has(position) === true) marks.set(position, seq);
   }
 
+  /** Restamps a run of pending marks of one committing transaction (O(1) for uniform bitmaps; never allocates). */
+  restampRun(groupId: number, positions: Uint16Array, from: number, to: number, seq: number): void {
+    const marks = this.byGroup.get(groupId);
+    if (marks === undefined) return;
+    if (marks.restampAllPending(seq)) return;
+    for (let k = from; k < to; k++) {
+      const position = positions[k] ?? 0;
+      if (marks.has(position)) marks.set(position, seq);
+    }
+  }
+
   /** Positions of `groupId` deleted with `after < seq ≤ bound`. */
   between(groupId: number, after: number, bound: number): number[] {
     const marks = this.byGroup.get(groupId);
@@ -111,6 +153,9 @@ export class GroupDeletes {
     return size;
   }
 }
+
+// eslint-disable-next-line @typescript-eslint/unbound-method -- identity reference for addRun fast path
+const defaultGroupDeletesAdd = GroupDeletes.prototype.add;
 
 export interface TableView {
   readonly tableId: number;
@@ -327,6 +372,11 @@ export class ReaderRegistry {
 
   get heldPins(): number {
     return this.#pins.size;
+  }
+
+  /** The memory every hold returns (`blockedBytes` of all live readers: each hold waits for one). */
+  heldBytes(): number {
+    return this.blockedBytes(this.#live);
   }
 
   /** Holds whose figure is read live (`holdUntilOlderClose`'s `"live"`): while any is registered,

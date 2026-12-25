@@ -1077,6 +1077,8 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
             scope.active = false;
             if (!scope.rolledBack) {
               scope.rolledBack = true;
+              // One that never began ends here. The others follow it out one by one.
+              if (this.shared.protocol.withdrawBegin(scope.session)) continue;
               rollbacks.push(
                 this.shared.protocol
                   .send({ t: "rollback", session: scope.session, retire: true })

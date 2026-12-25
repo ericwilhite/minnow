@@ -589,13 +589,19 @@ it.each(seedsFor("next-executor-late-sort-small-cap", [0xd105, 0xd106]))(
             } finally {
               fixture.close();
             }
-            execution = control.execute(request(core, snapshot, governor));
+            // A cursor keeps its recent rows and needs no publication envelope, so the late fetch
+            // fits it; a statement that ends by itself still sizes for the envelope.
+            const asked = (view: Snapshot) => ({
+              ...request(core, view, governor),
+              endsByItself: true as const,
+            });
+            execution = control.execute(asked(snapshot));
             expect(await rows(execution, control)).toEqual(expected);
             expect(governor.usedBytes).toBe(0);
             snapshot.release();
             reach.reach("control-admissible");
             snapshot = pin();
-            execution = prepared.execute(request(core, snapshot, governor));
+            execution = prepared.execute(asked(snapshot));
             expect(await rows(execution, prepared)).toEqual(expected);
             expect(
               execution.summary?.profile.operators.filter((op) => op.op === "sort"),
