@@ -395,7 +395,7 @@ interface RekeyCredit {
 interface StepPrefix {
   readonly bytes: number;
   growth(insert: RowPlan): number;
-  run(): void;
+  run(): MaybePromise<void>;
 }
 
 function activeRows(batch: Batch): Uint16Array {
@@ -438,11 +438,60 @@ export class TransactionImpl implements WriteTransaction {
     readonly governorFree: number;
     readonly rowFree: number;
   } | null = null;
+  /** Length of `undo` accounted for by `pushUndo`/`undoTo` (detects direct test mutation). */
+  #trackedUndoLen = 0;
+  #truncateUndos = 0;
+  #deleteUndos = 0;
+  #catalogUndos = 0;
+  readonly #touchedMemtables = new Set<Memtable>();
+  readonly #touchedDeltas = new Set<KeyDelta>();
+  readonly #touchedMarks = new Set<MarkTable>();
+  readonly #touchedBuilds = new Set<IndexBuild>();
+  readonly #deltaUndoRange = new WeakMap<KeyDelta, { first: number; last: number }>();
+
+  /** Appends an undo entry and updates O(1) commit/restamp/remap/preflight trackers. */
+  pushUndo(entry: Undo): void {
+    const index = this.undo.length;
+    this.undo.push(entry);
+    if (this.#trackedUndoLen === index) this.#trackedUndoLen = index + 1;
+    switch (entry.kind) {
+      case "rows":
+        this.#touchedMemtables.add(entry.memtable);
+        break;
+      case "delta": {
+        this.#touchedDeltas.add(entry.delta);
+        const range = this.#deltaUndoRange.get(entry.delta);
+        if (range === undefined)
+          this.#deltaUndoRange.set(entry.delta, { first: index, last: index });
+        else range.last = index;
+        break;
+      }
+      case "deletes":
+        this.#deleteUndos++;
+        break;
+      case "freeze":
+        if (entry.created.built !== null) this.#touchedBuilds.add(entry.created.built);
+        break;
+      case "truncate":
+        this.#truncateUndos++;
+        break;
+      case "catalog":
+        this.#catalogUndos++;
+        break;
+      default:
+        break;
+    }
+  }
+
+  /** Records a mark table that received pending deletion marks from this transaction. */
+  noteDeletedMarks(marks: MarkTable): void {
+    this.#touchedMarks.add(marks);
+  }
 
   /** Records a catalog undo entry and advances affected tables' catalog epochs in O(1). */
   recordCatalogUndo(statement: number, before: Catalog, logged: readonly LoggedChange[]): void {
     advanceTableCatalogEpochs(this.tableCatalogEpoch, logged, 1);
-    this.undo.push({ kind: "catalog", statement, before, logged });
+    this.pushUndo({ kind: "catalog", statement, before, logged });
   }
 
   /** Associates `memtable` with `tableId`'s current catalog epoch (or -1 if mixed), returning the prior value. */
@@ -557,17 +606,39 @@ export class TransactionImpl implements WriteTransaction {
    */
   remapDeltas(replaced: ReadonlyMap<KeyDelta, { delta: KeyDelta; entries: Int32Array }>): void {
     this.undoRewrites++;
-    for (let k = 0; k < this.undo.length; k++) {
+    let minFirst = 0;
+    let maxLast = this.undo.length - 1;
+    if (this.#trackedUndoLen === this.undo.length) {
+      minFirst = this.undo.length;
+      maxLast = -1;
+      for (const old of replaced.keys()) {
+        const range = this.#deltaUndoRange.get(old);
+        if (range === undefined) continue;
+        if (range.first < minFirst) minFirst = range.first;
+        if (range.last > maxLast) maxLast = range.last;
+      }
+      if (maxLast < minFirst) return;
+      if (maxLast >= this.undo.length) maxLast = this.undo.length - 1;
+    }
+    for (let k = minFirst; k <= maxLast; k++) {
       const entry = need(this.undo[k]);
       if (entry.kind !== "delta") continue;
       const map = replaced.get(entry.delta);
       if (map === undefined) continue;
       const first = map.entries[entry.entry] ?? -1;
       if (first < 0 && entry.uniformOwn !== true) this.nonUniformDeltaUndos--;
-      this.undo[k] =
-        first < 0
-          ? { kind: "staged", statement: entry.statement }
-          : { ...entry, delta: map.delta, entry: first };
+      if (first < 0) {
+        this.undo[k] = { kind: "staged", statement: entry.statement };
+      } else {
+        this.undo[k] = { ...entry, delta: map.delta, entry: first };
+        this.#touchedDeltas.add(map.delta);
+        const range = this.#deltaUndoRange.get(map.delta);
+        if (range === undefined) this.#deltaUndoRange.set(map.delta, { first: k, last: k });
+        else {
+          if (k < range.first) range.first = k;
+          if (k > range.last) range.last = k;
+        }
+      }
     }
   }
 
@@ -581,9 +652,39 @@ export class TransactionImpl implements WriteTransaction {
       if (statement > savepoint.statement) this.#savepoints.delete(statement);
   }
 
+  /** Cooperative sliced savepoint rollback so rolling back large work never stalls the event loop. */
+  async rollbackToAsync(savepoint: Savepoint): Promise<void> {
+    this.#requireOpen();
+    if (this.#open !== null) throw new TransactionStateError("A statement is open");
+    const length = this.#savepoints.get(savepoint.statement);
+    if (length === undefined) throw new TransactionStateError("Unknown savepoint");
+    await this.undoToAsync(length);
+    if (this.state !== "open") return;
+    for (const statement of this.#savepoints.keys())
+      if (statement > savepoint.statement) this.#savepoints.delete(statement);
+  }
+
   release(savepoint: Savepoint): void {
     for (const statement of [...this.#savepoints.keys()])
       if (statement >= savepoint.statement) this.#savepoints.delete(statement);
+  }
+
+  #undoPopped(entry: Undo): void {
+    if (this.#trackedUndoLen === this.undo.length + 1) this.#trackedUndoLen = this.undo.length;
+    if (entry.kind === "truncate") this.#truncateUndos--;
+    else if (entry.kind === "deletes") this.#deleteUndos--;
+    else if (entry.kind === "catalog") this.#catalogUndos--;
+    else if (entry.kind === "freeze" && entry.created.built !== null)
+      this.#touchedBuilds.delete(entry.created.built);
+    if (entry.kind === "deletes" && Array.isArray(entry.liveRekeys))
+      for (const effect of entry.liveRekeys as ReadonlyArray<RekeyEffect | "reset" | null>) {
+        if (effect === null || effect === "reset") continue;
+        this.hooks.shared.budget.free(effect.bytes);
+        this.liveRekeyBytes -= effect.bytes;
+      }
+    if (entry.kind === "delta" && entry.uniformOwn !== true) this.nonUniformDeltaUndos--;
+    undoEntry(this, entry);
+    if (entry.kind === "rows" && entry.ftsKeyed !== undefined) this.releaseFtsRowUndo();
   }
 
   /** Undoes the log back to `length` entries. */
@@ -595,15 +696,49 @@ export class TransactionImpl implements WriteTransaction {
     while (this.undo.length > length) {
       const entry = this.undo.pop();
       if (entry === undefined) break;
-      if (entry.kind === "deletes" && Array.isArray(entry.liveRekeys))
-        for (const effect of entry.liveRekeys as ReadonlyArray<RekeyEffect | "reset" | null>) {
-          if (effect === null || effect === "reset") continue;
-          this.hooks.shared.budget.free(effect.bytes);
-          this.liveRekeyBytes -= effect.bytes;
+      this.#undoPopped(entry);
+    }
+  }
+
+  /** Undoes the log back to `length` entries, yielding on the shared task clock between slices. */
+  async undoToAsync(length: number): Promise<void> {
+    if (this.undo.length <= length) return;
+    this.undoRewrites++;
+    this.stageRefused = null;
+    while (this.undo.length > length) {
+      if (this.state !== "open") return;
+      const top = this.undo[this.undo.length - 1];
+      if (top === undefined) break;
+      if (top.kind === "delta" && top.count > 64) {
+        let remaining = top.count;
+        while (remaining > 0) {
+          const take = Math.min(64, remaining);
+          const firstPop = top.entry + remaining - 1;
+          const stop = firstPop - take;
+          for (let added = firstPop; added > stop; added--) top.delta.pop(added);
+          remaining -= take;
+          if (remaining === 0) {
+            this.undo.pop();
+            if (this.#trackedUndoLen === this.undo.length + 1)
+              this.#trackedUndoLen = this.undo.length;
+            if (top.uniformOwn !== true) this.nonUniformDeltaUndos--;
+          } else if (taskClock.due(WRITE_SLICE_MS)) {
+            // Keep partial progress on the undo stack across the yield so a concurrent sync
+            // rollback() (close / expire) pops only the remaining entries.
+            this.undo[this.undo.length - 1] = { ...top, count: remaining };
+            await yieldTask();
+            if (this.state !== "open" || this.undo.length <= length) return;
+            break;
+          }
         }
-      if (entry.kind === "delta" && entry.uniformOwn !== true) this.nonUniformDeltaUndos--;
-      undoEntry(this, entry);
-      if (entry.kind === "rows" && entry.ftsKeyed !== undefined) this.releaseFtsRowUndo();
+      } else {
+        const entry = this.undo.pop();
+        if (entry === undefined) break;
+        this.#undoPopped(entry);
+      }
+      if (this.undo.length > length && taskClock.due(WRITE_SLICE_MS)) {
+        await yieldTask();
+      }
     }
   }
 
@@ -619,6 +754,14 @@ export class TransactionImpl implements WriteTransaction {
       // The engine consumed codecs, restamping and DDL iteration before releasing the slot.
       // Drop undo objects before refunding their embedded notification slots.
       this.undo.length = 0;
+      this.#trackedUndoLen = 0;
+      this.#truncateUndos = 0;
+      this.#deleteUndos = 0;
+      this.#catalogUndos = 0;
+      this.#touchedMemtables.clear();
+      this.#touchedDeltas.clear();
+      this.#touchedMarks.clear();
+      this.#touchedBuilds.clear();
       this.nonUniformDeltaUndos = 0;
       this.stageRefused = null;
       this.hooks.shared.budget.free(this.liveRekeyBytes);
@@ -637,6 +780,17 @@ export class TransactionImpl implements WriteTransaction {
     if (this.state !== "open") return;
     this.#open?.rollback();
     this.undoTo(0);
+    this.state = "rolledBack";
+    this.hooks.release(this);
+  }
+
+  /** Cooperative sliced transaction rollback; safe alongside a concurrent sync `rollback()`. */
+  async rollbackAsync(): Promise<void> {
+    if (this.state !== "open") return;
+    if (this.#open !== null) await this.#open.rollbackAsync();
+    if (this.state !== "open") return;
+    await this.undoToAsync(0);
+    if (this.state !== "open") return;
     this.state = "rolledBack";
     this.hooks.release(this);
   }
@@ -796,10 +950,40 @@ export class TransactionImpl implements WriteTransaction {
    * stream-body.ts) and their sizing and delete-order passes use this one rule.
    */
   discardedByTruncate(): (at: number) => boolean {
+    if (this.#trackedUndoLen === this.undo.length && this.#truncateUndos === 0)
+      return NEVER_DISCARDED;
     let lastTruncate: Map<number, number> | null = null;
-    for (const [at, entry] of this.undo.entries())
+    for (let at = 0; at < this.undo.length; at++) {
+      const entry = need(this.undo[at]);
       if (entry.kind === "truncate") (lastTruncate ??= new Map()).set(entry.tableId, at);
-    if (lastTruncate === null) return () => false;
+    }
+    if (lastTruncate === null) return NEVER_DISCARDED;
+    const last = lastTruncate;
+    return (at) => {
+      const entry = this.undo[at];
+      if (entry === undefined) return false;
+      if (entry.kind !== "rows" && entry.kind !== "deletes") return false;
+      return (last.get(entry.tableId) ?? -1) > at;
+    };
+  }
+
+  /** Sliced version of `discardedByTruncate()` for streaming commit plans (`prepareStreamPlan`). */
+  async discardedByTruncateAsync(check: () => void = () => undefined): Promise<(at: number) => boolean> {
+    if (this.#trackedUndoLen === this.undo.length && this.#truncateUndos === 0)
+      return NEVER_DISCARDED;
+    let lastTruncate: Map<number, number> | null = null;
+    for (let at = 0; at < this.undo.length; at++) {
+      if ((at & 511) === 0) {
+        check();
+        if (taskClock.due()) {
+          await yieldTask();
+          check();
+        }
+      }
+      const entry = need(this.undo[at]);
+      if (entry.kind === "truncate") (lastTruncate ??= new Map()).set(entry.tableId, at);
+    }
+    if (lastTruncate === null) return NEVER_DISCARDED;
     const last = lastTruncate;
     return (at) => {
       const entry = this.undo[at];
@@ -829,6 +1013,12 @@ export class TransactionImpl implements WriteTransaction {
 
   /** Large metadata must be counted before the fast codec allocates definitions or row IDs. */
   needsCommitPreflight(): boolean {
+    if (
+      this.#trackedUndoLen === this.undo.length &&
+      this.#deleteUndos === 0 &&
+      this.#catalogUndos === 0
+    )
+      return false;
     let bytes = 0;
     for (const entry of this.undo) {
       if (entry.kind === "deletes") bytes += 8 * entry.rowIds.length + entry.keyBytes;
@@ -841,12 +1031,24 @@ export class TransactionImpl implements WriteTransaction {
   }
 
   *loggedChanges(): Generator<LoggedChange> {
+    if (this.#trackedUndoLen === this.undo.length && this.#catalogUndos === 0) return;
     for (const entry of this.undo) if (entry.kind === "catalog") yield* entry.logged;
   }
 
-  /** Restamps every pending change with `lsn` (after the frame is appended). */
+  /**
+   * Restamps every pending change with `lsn` (after the frame is appended). Walks only the
+   * bounded set of touched structures (memtables, key deltas, mark tables, index builds) instead
+   * of scanning `tx.undo`, staying atomic and sub-millisecond even at 400k rows.
+   */
   restamp(lsn: number): void {
-    // Restamping a memtable is idempotent: consecutive entries of one memtable restamp it once.
+    if (this.#trackedUndoLen === this.undo.length) {
+      for (const memtable of this.#touchedMemtables) memtable.restamp(PENDING_BASE, lsn);
+      for (const delta of this.#touchedDeltas) delta.restampPending(lsn);
+      for (const marks of this.#touchedMarks) marks.restampAllPending(lsn);
+      for (const built of this.#touchedBuilds) built.seq = lsn;
+      return;
+    }
+    // Fallback when a test mutated `tx.undo` directly.
     let last: Memtable | null = null;
     for (const entry of this.undo) {
       switch (entry.kind) {
@@ -989,6 +1191,7 @@ function undoEntry(tx: TransactionImpl, entry: Undo): void {
 }
 
 const RESOLVED: Promise<void> = Promise.resolve();
+const NEVER_DISCARDED = (): boolean => false;
 
 const NONE: ReadonlySet<number> = new Set();
 /** Per catalog (immutable): table id → its indexes other tables' enforced foreign keys name. */
@@ -1726,7 +1929,7 @@ export class StatementImpl implements Statement {
                     seq.start,
                     false,
                   );
-                  this.tx.undo.push({
+                  this.tx.pushUndo({
                     kind: "sequenceReset",
                     statement: this.ordinal,
                     sequenceId: seq.id,
@@ -1741,7 +1944,7 @@ export class StatementImpl implements Statement {
                   entry.sequence.start,
                   false,
                 );
-                this.tx.undo.push({
+                this.tx.pushUndo({
                   kind: "sequenceReset",
                   statement: this.ordinal,
                   sequenceId: entry.sequence.id,
@@ -1755,7 +1958,7 @@ export class StatementImpl implements Statement {
                 );
                 // Pushed after the catalog entry: undone first, so the storage is restored
                 // before the catalog is.
-                this.tx.undo.push({
+                this.tx.pushUndo({
                   kind: "truncate",
                   statement: this.ordinal,
                   tableId: entry.tableId,
@@ -1765,7 +1968,7 @@ export class StatementImpl implements Statement {
                   for (const seq of catalog.sequences) {
                     if (seq.ownedBy?.tableId !== entry.tableId) continue;
                     const previous = this.tx.hooks.beginSequenceReset(this.tx, seq.id, seq.start);
-                    this.tx.undo.push({
+                    this.tx.pushUndo({
                       kind: "sequenceReset",
                       statement: this.ordinal,
                       sequenceId: seq.id,
@@ -2474,6 +2677,18 @@ export class StatementImpl implements Statement {
     this.#releaseViews();
     this.tx.ended(this);
   }
+
+  /** Cooperative sliced statement rollback; safe alongside a concurrent sync `rollback()`. */
+  async rollbackAsync(): Promise<void> {
+    if (this.#state === "ended") return;
+    this.#commands?.checkRollbackReady();
+    this.tx.hooks.checkNativeStepReady?.(this);
+    await this.tx.undoToAsync(this.#start);
+    if (this.#state === "ended") return;
+    this.#state = "ended";
+    this.#releaseViews();
+    this.tx.ended(this);
+  }
 }
 
 // ── Table writers ──────────────────────────────────────────────────────────────────────────────
@@ -2692,7 +2907,7 @@ export class TableWriterImpl implements TableWriter {
           throw new TransactionStateError("Native primary target changed before continuation");
         signal.throwIfAborted();
         checkCommand();
-        this.#deleteRows(table, [oldRowId], need(old).columns);
+        await this.#deleteRows(table, [oldRowId], need(old).columns);
       } finally {
         pin.release();
       }
@@ -3082,9 +3297,14 @@ export class TableWriterImpl implements TableWriter {
           () =>
             this.#stored(step, () =>
               this.statement.guard(() => {
-                prefix?.run();
-                const stored = this.#insertRows(columns, plan, false, undefined, 0, sameKeys);
-                return finished === undefined ? stored : this.statement.after(stored, finished);
+                const prefixed = prefix?.run();
+                const doInsert = () => {
+                  const stored = this.#insertRows(columns, plan, false, undefined, 0, sameKeys);
+                  return finished === undefined ? stored : this.statement.after(stored, finished);
+                };
+                return prefixed instanceof Promise
+                  ? prefixed.then(() => this.statement.guard(doInsert))
+                  : doInsert();
               }),
             ),
         );
@@ -3118,11 +3338,16 @@ export class TableWriterImpl implements TableWriter {
           const pending = settle(this.#admitStep(columns, plan, step, first), () =>
             this.#stored(step, () =>
               this.statement.guard(() => {
-                first?.run();
-                const stored = this.#insertRows(columns, plan, false, undefined, 0, sameKeys);
-                return offset !== count || finished === undefined
-                  ? stored
-                  : this.statement.after(stored, finished);
+                const prefixed = first?.run();
+                const doInsert = () => {
+                  const stored = this.#insertRows(columns, plan, false, undefined, 0, sameKeys);
+                  return offset !== count || finished === undefined
+                    ? stored
+                    : this.statement.after(stored, finished);
+                };
+                return prefixed instanceof Promise
+                  ? prefixed.then(() => this.statement.guard(doInsert))
+                  : doInsert();
               }),
             ),
           );
@@ -3198,7 +3423,7 @@ export class TableWriterImpl implements TableWriter {
           plan.count - done,
         );
         if (created) {
-          tx.undo.push({
+          tx.pushUndo({
             kind: "freeze",
             statement: this.statement.ordinal,
             tableId: this.tableId,
@@ -3235,7 +3460,7 @@ export class TableWriterImpl implements TableWriter {
           this.#lastRowsCatalog = this.statement.catalog.version;
           this.#lastRowsCommand = commandId;
           const prevMemtableEpoch = tx.markMemtableEpoch(this.tableId, memtable);
-          tx.undo.push({
+          tx.pushUndo({
             kind: "rows",
             ftsKeyed: false,
             statement: this.statement.ordinal,
@@ -3519,16 +3744,16 @@ export class TableWriterImpl implements TableWriter {
       return stepCharges.emptyMemtableBytes({ def: this.def, memtableRows: hooks.memtableRows });
     };
     await this.#fillStep(openBytes, () => {
-      const { undo } = this.statement.tx;
+      const tx = this.statement.tx;
       const statement = this.statement.ordinal;
       hooks.reserveRollback?.();
       const { memtable, created, frozen } = hooks.addIndexDelta(this.tableId, index.id);
       if (created) {
-        undo.push({ kind: "freeze", statement, tableId: this.tableId, created: memtable, frozen });
+        tx.pushUndo({ kind: "freeze", statement, tableId: this.tableId, created: memtable, frozen });
         hooks.assignRollback?.();
       }
-      const prevMemtableEpoch = this.statement.tx.markMemtableEpoch(this.tableId, memtable);
-      undo.push({
+      const prevMemtableEpoch = tx.markMemtableEpoch(this.tableId, memtable);
+      tx.pushUndo({
         kind: "indexDelta",
         statement,
         memtable,
@@ -3537,8 +3762,8 @@ export class TableWriterImpl implements TableWriter {
       });
       if (delta === null || delta.entryCount === 0) return undefined;
       fill.adopt(memtable, index.id);
-      this.statement.tx.nonUniformDeltaUndos++;
-      undo.push({ kind: "delta", statement, delta, entry: 0, count: delta.entryCount });
+      tx.nonUniformDeltaUndos++;
+      tx.pushUndo({ kind: "delta", statement, delta, entry: 0, count: delta.entryCount });
       // Brand-new unique index has no prior runs/memtables: duplicates exist iff entryCount > keyCount.
       return index.unique && delta.entryCount > delta.keyCount
         ? this.#suspect(index, delta, 0, delta.entryCount)
@@ -3557,7 +3782,7 @@ export class TableWriterImpl implements TableWriter {
         tx.hooks.reserveRollback?.();
         const { created, frozen } = tx.hooks.installBuild(build);
         fill.installed();
-        tx.undo.push({ kind: "freeze", statement, tableId: this.tableId, created, frozen });
+        tx.pushUndo({ kind: "freeze", statement, tableId: this.tableId, created, frozen });
         tx.hooks.assignRollback?.();
       },
       1,
@@ -3596,79 +3821,117 @@ export class TableWriterImpl implements TableWriter {
   ): MaybePromise<void> {
     const tx = this.statement.tx;
     const seq = this.statement.seq;
-    let checks: Array<Promise<void>> | null = null;
-    for (const index of indexes) {
-      if (this.statement.catalog.index(index.id)?.invalid === true) continue;
-      const delta = memtable.deltas.get(index.id);
-      if (delta === undefined) continue;
-      const noNulls = index.columnIds.every((id) => {
-        const vector = columns[this.#columnIndex(id)];
-        return vector?.form === "flat" && vector.validity === null;
-      });
-      const first = delta.entryCount;
-      try {
-        for (const { keys, offset, count: part } of this.#encode(
-          index,
-          columns,
-          rows,
-          columns[0]?.length ?? count,
-          from,
-          count,
-        )) {
-          const appended =
-            typeof rowIds === "number" &&
-            noNulls &&
-            delta.addOrderedBatch(keys.writer.bytes, keys.offsets, part, rowIds + offset, seq);
-          if (!appended)
-            delta.addBatch(
-              keys.writer.bytes,
-              keys.offsets,
-              part,
-              rowIds,
-              offset,
-              seq,
-              false,
-              noNulls
-                ? undefined
-                : (k) => {
-                    const at = from + offset + k;
-                    return this.#hasNullKey(index, columns, rows === null ? at : (rows[at] ?? 0));
-                  },
-            );
-        }
-      } finally {
-        // Record completed entries even if a later allocation throws.
-        const added = delta.entryCount - first;
-        if (added > 0) {
-          const uniformOwn =
-            typeof rowIds === "number" &&
-            rowIds >= memtable.firstRowId &&
-            rowIds + count <= memtable.firstRowId + memtable.rowCount;
-          if (!uniformOwn) tx.nonUniformDeltaUndos++;
-          tx.undo.push({
-            kind: "delta",
-            statement: this.statement.ordinal,
-            delta,
-            entry: first,
-            count: added,
-            uniformOwn,
+    const total = columns[0]?.length ?? count;
+    const end = from + count;
+    const selection = rows === null ? null : { rows, count: end };
+    const uniformOwn =
+      typeof rowIds === "number" &&
+      rowIds >= memtable.firstRowId &&
+      rowIds + count <= memtable.firstRowId + memtable.rowCount;
+    let idx = 0;
+    let cursor = from;
+    let indexFirst = -1;
+    let curDelta: KeyDelta | null = null;
+    let curNoNulls = false;
+    let curKeyCols: KeyColumn[] | null = null;
+    const step = (): MaybePromise<void> => {
+      while (idx < indexes.length) {
+        const index = need(indexes[idx]);
+        if (curDelta === null) {
+          if (this.statement.catalog.index(index.id)?.invalid === true) {
+            idx++;
+            continue;
+          }
+          const delta = memtable.deltas.get(index.id);
+          if (delta === undefined) {
+            idx++;
+            continue;
+          }
+          curDelta = delta;
+          curNoNulls = index.columnIds.every((id) => {
+            const vector = columns[this.#columnIndex(id)];
+            return vector?.form === "flat" && vector.validity === null;
           });
+          curKeyCols = this.#keyColumns(index, columns);
+          cursor = from;
+          indexFirst = delta.entryCount;
         }
+        const delta = curDelta;
+        const noNulls = curNoNulls;
+        const keyCols = need(curKeyCols);
+        const keys = this.#keys;
+        while (cursor < end) {
+          const batchFirst = delta.entryCount;
+          try {
+            const result = encodeKeyBatch(
+              "equality",
+              keyCols,
+              { length: rows === null ? end : total, selection },
+              keys,
+              cursor,
+            );
+            if (!result.done && result.reason === "denied")
+              throw new MemtableMemoryError(result.requiredBytes);
+            if (result.encoded === 0) throw new Error("A nonempty key batch made no progress");
+            const offset = cursor - from;
+            const part = result.encoded;
+            const appended =
+              typeof rowIds === "number" &&
+              noNulls &&
+              delta.addOrderedBatch(keys.writer.bytes, keys.offsets, part, rowIds + offset, seq);
+            if (!appended)
+              delta.addBatch(
+                keys.writer.bytes,
+                keys.offsets,
+                part,
+                rowIds,
+                offset,
+                seq,
+                false,
+                noNulls
+                  ? undefined
+                  : (k) => {
+                      const at = from + offset + k;
+                      return this.#hasNullKey(index, columns, rows === null ? at : (rows[at] ?? 0));
+                    },
+              );
+            cursor += part;
+          } finally {
+            keys.writer.reset();
+            // Record completed entries even if a later allocation throws or we yield mid-index.
+            const addedNow = delta.entryCount - batchFirst;
+            if (addedNow > 0) {
+              if (!uniformOwn) tx.nonUniformDeltaUndos++;
+              tx.pushUndo({
+                kind: "delta",
+                statement: this.statement.ordinal,
+                delta,
+                entry: batchFirst,
+                count: addedNow,
+                uniformOwn,
+              });
+            }
+          }
+          if (cursor < end && taskClock.due(WRITE_SLICE_MS))
+            return yieldTask().then(() => this.statement.guard(step));
+        }
+        const added = delta.entryCount - indexFirst;
+        curDelta = null;
+        curKeyCols = null;
+        idx++;
+        if (added > 0 && !command && index.unique && sameKeys?.has(index.id) !== true) {
+          const check =
+            added === 1
+              ? this.#suspectOne(index, delta, indexFirst)
+              : this.#suspect(index, delta, indexFirst, delta.entryCount);
+          if (check !== undefined) return check.then(() => this.statement.guard(step));
+        }
+        if (idx < indexes.length && taskClock.due(WRITE_SLICE_MS))
+          return yieldTask().then(() => this.statement.guard(step));
       }
-      const added = delta.entryCount - first;
-      if (added === 0) continue;
-      if (command) continue; // Accepted image registry owns deferred command uniqueness.
-      if (!index.unique) continue;
-      // An update's new version keeps this key, and its old version was tombstoned in the same
-      // step: the key has the live holders it had before (`#update`), so the probe is skipped.
-      if (sameKeys?.has(index.id) === true) continue;
-      const check =
-        added === 1
-          ? this.#suspectOne(index, delta, first)
-          : this.#suspect(index, delta, first, delta.entryCount);
-      if (check !== undefined) (checks ??= []).push(check);
-    }
-    return checks === null ? undefined : Promise.all(checks).then(() => undefined);
+      return undefined;
+    };
+    return step();
   }
 
   /**
@@ -4115,16 +4378,19 @@ export class TableWriterImpl implements TableWriter {
             // never refused between its halves. A wider one runs as its own steps (`#deleteSlices`),
             // all before the first insert slice.
             const slices = this.#deleteSlices(removal);
-            const remove = (plan: RowPlan) => {
-              this.#deleteRows(
-                this.statement.current().internalTable(this.tableId),
-                rowIds,
-                old,
-                plan.from,
-                plan.count,
+            const remove = (plan: RowPlan): MaybePromise<void> =>
+              this.statement.after(
+                this.#deleteRows(
+                  this.statement.current().internalTable(this.tableId),
+                  rowIds,
+                  old,
+                  plan.from,
+                  plan.count,
+                ),
+                () => {
+                  this.#parentChecksForChange(old, columns, rowIds, plan.from, plan.count);
+                },
               );
-              this.#parentChecksForChange(old, columns, rowIds, plan.from, plan.count);
-            };
             const combined: stepCharges.DeleteStep = { ...removal, combined: true };
             const deleted =
               slices.length === 1 ? undefined : this.#deleteSteps(removal, rowIds, slices, remove);
@@ -4368,44 +4634,48 @@ export class TableWriterImpl implements TableWriter {
         };
         const liveStart = this.statement.tx.undo.length;
         const slices = this.#deleteSlices(removal);
-        const removed = this.#deleteSteps(removal, rowIds, slices, (plan, k) => {
-          this.#deleteRows(
-            this.statement.current().internalTable(this.tableId),
-            rowIds,
-            old,
-            plan.from,
-            plan.count,
-          );
-          for (const index of this.def.indexes)
-            if (this.#referenced.has(index.id)) {
-              for (const { keys, offset, count } of this.#encode(
-                index,
-                old,
-                null,
-                rowIds.length,
-                plan.from,
-                plan.count,
-              ))
-                for (let r = 0; r < count; r++)
-                  if (!this.#hasNullKey(index, old, plan.from + offset + r))
-                    this.statement.parentChecks.push({
-                      parentTableId: this.tableId,
-                      indexId: index.id,
-                      key: keys.key(r).slice(),
-                      rowId: need(rowIds[plan.from + offset + r]),
-                      next: null,
-                    });
-            }
-          if (k < slices.length - 1) return;
-          // Every row's re-key, in the last step, once all its tombstones are in.
-          const credit = this.#reserveRekeys(rowIds.length, 0);
-          try {
-            this.#captureLiveRekeys(old, old, rowIds, liveStart, rowIds, "delete", credit);
-          } finally {
-            this.#retireRekeys(credit);
-          }
-          if (rowIds.length > 0) this.statement.noteFtsMutation(this.tableId, "delete");
-        });
+        const removed = this.#deleteSteps(removal, rowIds, slices, (plan, k) =>
+          this.statement.after(
+            this.#deleteRows(
+              this.statement.current().internalTable(this.tableId),
+              rowIds,
+              old,
+              plan.from,
+              plan.count,
+            ),
+            () => {
+              for (const index of this.def.indexes)
+                if (this.#referenced.has(index.id)) {
+                  for (const { keys, offset, count } of this.#encode(
+                    index,
+                    old,
+                    null,
+                    rowIds.length,
+                    plan.from,
+                    plan.count,
+                  ))
+                    for (let r = 0; r < count; r++)
+                      if (!this.#hasNullKey(index, old, plan.from + offset + r))
+                        this.statement.parentChecks.push({
+                          parentTableId: this.tableId,
+                          indexId: index.id,
+                          key: keys.key(r).slice(),
+                          rowId: need(rowIds[plan.from + offset + r]),
+                          next: null,
+                        });
+                }
+              if (k < slices.length - 1) return;
+              // Every row's re-key, in the last step, once all its tombstones are in.
+              const credit = this.#reserveRekeys(rowIds.length, 0);
+              try {
+                this.#captureLiveRekeys(old, old, rowIds, liveStart, rowIds, "delete", credit);
+              } finally {
+                this.#retireRekeys(credit);
+              }
+              if (rowIds.length > 0) this.statement.noteFtsMutation(this.tableId, "delete");
+            },
+          ),
+        );
         const { triggers } = this.statement;
         return triggers === undefined
           ? removed
@@ -4448,7 +4718,7 @@ export class TableWriterImpl implements TableWriter {
     removal: stepCharges.DeleteStep,
     rowIds: readonly number[],
     slices: readonly RowPlan[],
-    run: (plan: RowPlan, k: number) => void,
+    run: (plan: RowPlan, k: number) => MaybePromise<void>,
   ): MaybePromise<void> {
     let k = 0;
     const next = (): MaybePromise<void> =>
@@ -4471,9 +4741,7 @@ export class TableWriterImpl implements TableWriter {
             ),
             () =>
               this.#stored(step, () =>
-                this.statement.guard(() => {
-                  run(plan, at);
-                }),
+                this.statement.guard(() => run(plan, at)),
               ),
           );
           if (pending instanceof Promise) return pending.then(next);
@@ -4624,14 +4892,14 @@ export class TableWriterImpl implements TableWriter {
   }
 
   /** Tombstones every index entry of the rows `from … from + count` of `rowIds` (and of `old`) and
-   * marks them deleted, pending. */
+   * marks them deleted, pending. Yields on the shared task clock between indexes/batches. */
   #deleteRows(
     table: TableSnapshotImpl,
     rowIds: readonly number[],
     old: readonly Vector[],
     from = 0,
     count = rowIds.length,
-  ): void {
+  ): MaybePromise<void> {
     const tx = this.statement.tx;
     const seq = this.statement.seq;
     const ids = from === 0 && count === rowIds.length ? rowIds : rowIds.slice(from, from + count);
@@ -4647,7 +4915,7 @@ export class TableWriterImpl implements TableWriter {
     tx.hooks.reserveRollback?.();
     const { memtable: live, created, frozen } = tx.hooks.liveMemtable(this.tableId, 0);
     if (created) {
-      tx.undo.push({
+      tx.pushUndo({
         kind: "freeze",
         statement: this.statement.ordinal,
         tableId: this.tableId,
@@ -4656,99 +4924,150 @@ export class TableWriterImpl implements TableWriter {
       });
       tx.hooks.assignRollback?.();
     }
+    const indexes = this.def.indexes;
     const keys: PackedKeys[] = [];
-    for (const index of this.def.indexes) {
-      const packed = new PackedKeys(ids.length);
-      keys.push(packed);
-      if (this.statement.catalog.index(index.id)?.invalid === true) {
-        packed.skip(ids.length);
-        continue;
-      }
-      const noNulls = index.columnIds.every((id) => {
-        const vector = old[this.#columnIndex(id)];
-        return vector?.form === "flat" && vector.validity === null;
+    const end = from + count;
+    let idx = 0;
+    let cursor = from;
+    let curPacked: PackedKeys | null = null;
+    let curDelta: KeyDelta | undefined = undefined;
+    let curNoNulls = false;
+    let curKeyCols: KeyColumn[] | null = null;
+    let yielded = false;
+    const finishMarks = () => {
+      let ascending = true;
+      for (let k = 1; k < ids.length && ascending; k++) ascending = (ids[k - 1] ?? 0) < (ids[k] ?? 0);
+      const positions = new Uint16Array(ids.length);
+      const runs: DeletedRun[] = [];
+      tx.pushUndo({
+        kind: "deletes",
+        statement: this.statement.ordinal,
+        tableId: this.tableId,
+        schemaVersion: this.def.schemaVersion,
+        indexIds: indexes.map((index) => index.id),
+        rowIds: ids,
+        positions,
+        runs,
+        keys,
+        keyBytes: loggedKeyBytes(keys, ids.length),
+        ascending,
       });
-      const delta = live.deltas.get(index.id);
-      const first = delta?.entryCount ?? 0;
-      try {
-        for (const { keys: batch, offset, count: part } of this.#encode(
-          index,
-          old,
-          null,
-          rowIds.length,
-          from,
-          count,
-        )) {
-          const bytes = batch.writer.bytes;
-          const offsets = batch.offsets;
-          const isNull = noNulls
-            ? undefined
-            : (k: number) => this.#hasNullKey(index, old, from + offset + k);
-          packed.append(bytes, offsets, part, isNull);
-          delta?.addBatch(bytes, offsets, part, ids, offset, seq, true, isNull);
+      const currentTable = yielded ? this.statement.current().internalTable(this.tableId) : table;
+      const view = currentTable.tableView;
+      for (let k = 0; k < ids.length;) {
+        const locator = currentTable.locator(ids[k] ?? 0);
+        const at = Math.floor(locator / 65_536);
+        const segment = currentTable.segments[at];
+        // The segment's row ids: its first, and the next segment's.
+        const base = (ids[k] ?? 0) - (locator % 65_536);
+        const segEnd = segmentEnd(view, at);
+        let to = k;
+        for (; to < ids.length; to++) {
+          const rowId = ids[to] ?? 0;
+          if (rowId < base || rowId >= segEnd) break;
+          positions[to] = rowId - base;
         }
-      } finally {
-        if (delta !== undefined && delta.entryCount > first)
-          tx.undo.push({
-            kind: "delta",
-            statement: this.statement.ordinal,
-            delta,
-            entry: first,
-            count: delta.entryCount - first,
-            uniformOwn: true,
+        if (segment?.kind === "memory") {
+          const memtable = (segment as unknown as { memtable: Memtable }).memtable;
+          const run = { memtable, from: k, to: k };
+          runs.push(run);
+          for (; k < to; k++) {
+            memtable.deletions.set(positions[k] ?? 0, seq);
+            run.to = k + 1;
+          }
+          tx.noteDeletedMarks(memtable.deletions);
+        } else if (segment?.kind === "group") {
+          const deletes = view.groupDeletes;
+          const groupId = segment.group.groupId;
+          const run = { memtable: null, deletes, groupId, from: k, to: k };
+          runs.push(run);
+          for (; k < to; k++) {
+            deletes.add(groupId, positions[k] ?? 0, seq);
+            run.to = k + 1;
+          }
+          const marks = deletes.byGroup.get(groupId);
+          if (marks !== undefined) tx.noteDeletedMarks(marks);
+        } else throw new RangeError("A deleted row names no segment");
+      }
+    };
+    const step = (): MaybePromise<void> => {
+      while (idx < indexes.length) {
+        const index = need(indexes[idx]);
+        if (curPacked === null) {
+          const packed = new PackedKeys(ids.length);
+          keys.push(packed);
+          if (this.statement.catalog.index(index.id)?.invalid === true) {
+            packed.skip(ids.length);
+            idx++;
+            continue;
+          }
+          curPacked = packed;
+          curNoNulls = index.columnIds.every((id) => {
+            const vector = old[this.#columnIndex(id)];
+            return vector?.form === "flat" && vector.validity === null;
           });
-      }
-    }
-    let ascending = true;
-    for (let k = 1; k < ids.length && ascending; k++) ascending = (ids[k - 1] ?? 0) < (ids[k] ?? 0);
-    const positions = new Uint16Array(ids.length);
-    const runs: DeletedRun[] = [];
-    tx.undo.push({
-      kind: "deletes",
-      statement: this.statement.ordinal,
-      tableId: this.tableId,
-      schemaVersion: this.def.schemaVersion,
-      indexIds: this.def.indexes.map((index) => index.id),
-      rowIds: ids,
-      positions,
-      runs,
-      keys,
-      keyBytes: loggedKeyBytes(keys, ids.length),
-      ascending,
-    });
-    const view = table.tableView;
-    for (let k = 0; k < ids.length;) {
-      const locator = table.locator(ids[k] ?? 0);
-      const at = Math.floor(locator / 65_536);
-      const segment = table.segments[at];
-      // The segment's row ids: its first, and the next segment's.
-      const base = (ids[k] ?? 0) - (locator % 65_536);
-      const end = segmentEnd(view, at);
-      let to = k;
-      for (; to < ids.length; to++) {
-        const rowId = ids[to] ?? 0;
-        if (rowId < base || rowId >= end) break;
-        positions[to] = rowId - base;
-      }
-      if (segment?.kind === "memory") {
-        const memtable = (segment as unknown as { memtable: Memtable }).memtable;
-        const run = { memtable, from: k, to: k };
-        runs.push(run);
-        for (; k < to; k++) {
-          memtable.deletions.set(positions[k] ?? 0, seq);
-          run.to = k + 1;
+          curDelta = live.deltas.get(index.id);
+          curKeyCols = this.#keyColumns(index, old);
+          cursor = from;
         }
-      } else if (segment?.kind === "group") {
-        const deletes = view.groupDeletes;
-        const groupId = segment.group.groupId;
-        const run = { memtable: null, deletes, groupId, from: k, to: k };
-        runs.push(run);
-        for (; k < to; k++) {
-          deletes.add(groupId, positions[k] ?? 0, seq);
-          run.to = k + 1;
+        const packed = curPacked;
+        const delta = curDelta;
+        const noNulls = curNoNulls;
+        const keyCols = need(curKeyCols);
+        const batchKeys = this.#keys;
+        while (cursor < end) {
+          const batchFirst = delta?.entryCount ?? 0;
+          try {
+            const result = encodeKeyBatch(
+              "equality",
+              keyCols,
+              { length: end, selection: null },
+              batchKeys,
+              cursor,
+            );
+            if (!result.done && result.reason === "denied")
+              throw new MemtableMemoryError(result.requiredBytes);
+            if (result.encoded === 0) throw new Error("A nonempty key batch made no progress");
+            const offset = cursor - from;
+            const part = result.encoded;
+            const bytes = batchKeys.writer.bytes;
+            const offsets = batchKeys.offsets;
+            const isNull = noNulls
+              ? undefined
+              : (k: number) => this.#hasNullKey(index, old, from + offset + k);
+            packed.append(bytes, offsets, part, isNull);
+            delta?.addBatch(bytes, offsets, part, ids, offset, seq, true, isNull);
+            cursor += part;
+          } finally {
+            batchKeys.writer.reset();
+            if (delta !== undefined && delta.entryCount > batchFirst)
+              tx.pushUndo({
+                kind: "delta",
+                statement: this.statement.ordinal,
+                delta,
+                entry: batchFirst,
+                count: delta.entryCount - batchFirst,
+                uniformOwn: true,
+              });
+          }
+          if (cursor < end && taskClock.due(WRITE_SLICE_MS)) {
+            yielded = true;
+            return yieldTask().then(() => this.statement.guard(step));
+          }
         }
-      } else throw new RangeError("A deleted row names no segment");
-    }
+        curPacked = null;
+        curDelta = undefined;
+        curKeyCols = null;
+        idx++;
+        if (idx < indexes.length && taskClock.due(WRITE_SLICE_MS)) {
+          yielded = true;
+          return yieldTask().then(() => this.statement.guard(step));
+        }
+      }
+      finishMarks();
+      return undefined;
+    };
+    return step();
   }
 
   conflicts(batch: Batch, arbiters: readonly number[], out: ConflictOutput): MaybePromise<void> {

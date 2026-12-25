@@ -36,6 +36,8 @@ export class PackedKeys {
   /** Each buffer's first byte in that count. */
   readonly #starts: number[] = [];
   #rows = 0;
+  /** Accumulated varuint length bytes of every appended/skipped key length (`loggedBytes()`). */
+  #varuintBytes = 0;
   /** The buffer the last key was in: keys are read in order, nearly always. */
   #at = 0;
 
@@ -55,14 +57,24 @@ export class PackedKeys {
     const base = this.#end(this.#rows);
     const first = at[0] ?? 0;
     if (isNull === undefined) {
-      for (let k = 0; k < count; k++) this.#ends[this.#rows++] = base + (at[k + 1] ?? 0) - first;
+      for (let k = 0; k < count; k++) {
+        const len = (at[k + 1] ?? 0) - (at[k] ?? 0);
+        this.#varuintBytes += uintLength(len);
+        this.#ends[this.#rows++] = base + (at[k + 1] ?? 0) - first;
+      }
       if (count > 0) this.#add(source.slice(first, at[count] ?? 0), base);
       return;
     }
     const from = this.#rows;
     let end = base;
     for (let k = 0; k < count; k++) {
-      if (!isNull(k)) end += (at[k + 1] ?? 0) - (at[k] ?? 0);
+      if (!isNull(k)) {
+        const len = (at[k + 1] ?? 0) - (at[k] ?? 0);
+        end += len;
+        this.#varuintBytes += uintLength(len);
+      } else {
+        this.#varuintBytes += 1;
+      }
       this.#ends[this.#rows++] = end;
     }
     const piece = new Uint8Array(end - base);
@@ -79,6 +91,7 @@ export class PackedKeys {
   skip(rows: number): void {
     const base = this.#end(this.#rows);
     for (let k = 0; k < rows; k++) this.#ends[this.#rows++] = base;
+    this.#varuintBytes += rows;
   }
 
   length(row: number): number {
@@ -106,11 +119,9 @@ export class PackedKeys {
     writer.rawRange(this.#pieces[at] ?? EMPTY, from, from + length);
   }
 
-  /** What the log takes for them: each key's length and bytes. */
+  /** What the log takes for them: each key's length and bytes. O(1). */
   loggedBytes(): number {
-    let bytes = this.#end(this.#rows);
-    for (let k = 0; k < this.#rows; k++) bytes += uintLength(this.length(k));
-    return bytes;
+    return this.#end(this.#rows) + this.#varuintBytes;
   }
 
   #end(rows: number): number {

@@ -397,10 +397,16 @@ export class KeyDelta implements OrderHost {
   }
 
   #recordSeq(entryBase: number, seq: number): void {
-    if (seq < PENDING_BASE && entryBase === this._committedCount) {
-      if (seq < this._committedMin) this._committedMin = seq;
-      if (seq > this._committedMax) this._committedMax = seq;
-      this._committedCount = this.entryCount;
+    if (seq < PENDING_BASE) {
+      if (entryBase === this._committedCount) {
+        if (seq < this._committedMin) this._committedMin = seq;
+        if (seq > this._committedMax) this._committedMax = seq;
+        this._committedCount = this.entryCount;
+      } else {
+        this._committedCount = -1;
+        this._committedMin = Infinity;
+        this._committedMax = 0;
+      }
     }
     if (this._seqBoundsValid) {
       if (seq < this._minSeq) this._minSeq = seq;
@@ -409,10 +415,11 @@ export class KeyDelta implements OrderHost {
   }
 
   #recomputeSeqBounds(): void {
-    let min = this._committedCount > 0 ? this._committedMin : Infinity;
-    let max = this._committedCount > 0 ? this._committedMax : 0;
+    const start = this._committedCount > 0 ? this._committedCount : 0;
+    let min = start > 0 ? this._committedMin : Infinity;
+    let max = start > 0 ? this._committedMax : 0;
     const seqs = this._seqs;
-    for (let i = this._committedCount; i < this.entryCount; i++) {
+    for (let i = start; i < this.entryCount; i++) {
       const s = seqs[i] ?? 0;
       if (s < min) min = s;
       if (s > max) max = s;
@@ -1204,7 +1211,7 @@ export class KeyDelta implements OrderHost {
       this._maxSeq = 0;
       this._seqBoundsValid = true;
     } else if (entry < this._committedCount) {
-      this._committedCount = 0;
+      this._committedCount = -1;
       this._committedMin = Infinity;
       this._committedMax = 0;
       this._seqBoundsValid = false;
@@ -1250,13 +1257,50 @@ export class KeyDelta implements OrderHost {
         this._seqBoundsValid = false;
       }
     } else {
-      if (from < this._committedCount) {
-        this._committedCount = 0;
+      if (from < this._committedCount || seq < PENDING_BASE) {
+        this._committedCount = -1;
         this._committedMin = Infinity;
         this._committedMax = 0;
       }
       this._seqBoundsValid = false;
     }
+  }
+
+  /**
+   * Restamps every pending entry (`seq >= PENDING_BASE`) to `lsn`. Uses one contiguous
+   * `Float64Array.fill` when committed entries precede pending ones (the normal single-writer
+   * invariant), falling back to a single linear pass otherwise.
+   */
+  restampPending(lsn: number): void {
+    const end = this.entryCount;
+    const from = this._committedCount;
+    if (from >= end) return;
+    const seqs = this._seqs;
+    if (from >= 0) {
+      seqs.fill(lsn, from, end);
+      if (lsn < this._committedMin) this._committedMin = lsn;
+      if (lsn > this._committedMax) this._committedMax = lsn;
+      this._committedCount = end;
+      this._minSeq = this._committedMin;
+      this._maxSeq = this._committedMax;
+      this._seqBoundsValid = true;
+      return;
+    }
+    let min = Infinity;
+    let max = 0;
+    for (let i = 0; i < end; i++) {
+      const cur = seqs[i] ?? 0;
+      const next = cur >= PENDING_BASE ? lsn : cur;
+      if (next !== cur) seqs[i] = next;
+      if (next < min) min = next;
+      if (next > max) max = next;
+    }
+    this._committedCount = end;
+    this._committedMin = min;
+    this._committedMax = max;
+    this._minSeq = min;
+    this._maxSeq = max;
+    this._seqBoundsValid = true;
   }
 
   /** The key slot an entry belongs to. */

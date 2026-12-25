@@ -423,12 +423,15 @@ for the semver and stored-format compatibility policy.
   several indexes still require more memory. Large inserts after `CREATE INDEX` in the same
   transaction now spill to disk instead of staying in memory until `COMMIT`, provided the
   transaction had not already spilled earlier writes on that table before creating the index.
-- **Smoother writes, shorter main-thread pauses, and faster IndexedDB temporary storage (`@minnowdb/core`).**
-  Large inserts, updates, deletes, upserts, and background flushes and merges now yield regularly
-  so they do not freeze other queries or the page, and writers waiting for background work to catch
-  up wake as soon as room opens rather than waiting for the entire backlog to finish. On IndexedDB,
-  temporary disk storage used by large sorts and writes now batches writes and reads ahead when the
-  memory limit is at least 64 MiB, without holding back memory below 64 MiB.
+- **Shorter main-thread pauses during large writes and rollbacks, and faster IndexedDB temporary storage (`@minnowdb/core`).**
+  Large inserts, updates, deletes, upserts, rollbacks (including `ROLLBACK TO SAVEPOINT`), and
+  background flushes and merges now yield between small slices of work (measured under 8 ms per
+  write-path slice up to 400,000 rows, excluding JavaScript garbage collection and planning large
+  `VALUES` lists), and committing a large transaction restamps touched structures directly rather
+  than scanning every undo entry (under 3 ms at 400,000 rows). Writers waiting for background work
+  to catch up wake as soon as room opens rather than waiting for the entire backlog to finish. On
+  IndexedDB, temporary disk storage used by large sorts and writes now batches writes and reads
+  ahead when the memory limit is at least 64 MiB, without holding back memory below 64 MiB.
 - **`NULLIF` with a random value (`@minnowdb/core`).** `NULLIF(a, b)` computed `a` twice, so with a
   volatile `a` it could return the very value it should turn into `NULL`: `NULLIF(floor(random() * 3), 0)`
   returned `0` for about one row in five. It now computes `a` once, as PostgreSQL does.

@@ -93,7 +93,7 @@ export async function prepareStreamPlan(
   check: () => void = () => undefined,
 ): Promise<StreamBodyPlan> {
   const undo = tx.undo;
-  const discarded = tx.discardedByTruncate();
+  const discarded = await tx.discardedByTruncateAsync(check);
   const effects: Effect[] = [];
   const ftsTouched = new Set<number>();
   const seenStaged = new Set<number>();
@@ -116,7 +116,7 @@ export async function prepareStreamPlan(
     >();
     let end = start;
     for (; end < undo.length; end++) {
-      if ((end & 1023) === 0) {
+      if ((end & 255) === 0) {
         check();
         if (taskClock.due()) {
           await yieldTask();
@@ -174,11 +174,19 @@ export async function prepareStreamPlan(
         }
       }
     }
+    let emitted = 0;
     for (const [memtable, item] of rowItems) {
       if (item.staged) {
         effects.push({ kind: "published", memtable, names: need(staged(memtable.tableId)) });
       } else {
         for (let from = item.from; from < item.to;) {
+          if ((++emitted & 255) === 0) {
+            check();
+            if (taskClock.due()) {
+              await yieldTask();
+              check();
+            }
+          }
           const count = Math.min(item.to - from, MEMORY_CHUNK_ROWS - (from % MEMORY_CHUNK_ROWS));
           effects.push({ kind: "inserts", memtable, from, count });
           from += count;

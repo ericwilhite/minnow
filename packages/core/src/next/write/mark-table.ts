@@ -174,17 +174,32 @@ export class MarkTable {
   }
 
   /**
-   * Restamps every pending mark in a uniform-seq bitmap to `lsn` in O(1) without allocating.
-   * Returns true when handled (all marks in the table were pending at one uniform seq); false
-   * when the caller must restamp individual positions.
+   * Restamps every pending mark (`seq >= PENDING_BASE`) in this table to `lsn` without allocating.
+   * O(1) when the table has no pending marks or is in uniform-seq bitmap mode; one linear pass
+   * over `#data` otherwise.
    */
   restampAllPending(lsn: number): boolean {
-    if (this.#bits === null || this.#uniformSeq < PENDING_BASE) return false;
+    if (this.#pendingCount === 0) return true;
+    if (this.#bits !== null) {
+      if (this.#uniformSeq < PENDING_BASE) return true;
+      if (this.outlives) residentChanged();
+      this.#uniformSeq = lsn;
+      this.#pendingCount = 0;
+      this.#maxCommittedSeq = lsn;
+      this.#minCommittedSeq = lsn;
+      return true;
+    }
+    const data = this.#data;
+    if (data === null) return true;
     if (this.outlives) residentChanged();
-    this.#uniformSeq = lsn;
+    for (let slot = 0; slot < data.length; slot += 2) {
+      if ((data[slot] ?? EMPTY) >= 0 && (data[slot + 1] ?? 0) >= PENDING_BASE) {
+        data[slot + 1] = lsn;
+      }
+    }
     this.#pendingCount = 0;
-    this.#maxCommittedSeq = lsn;
-    this.#minCommittedSeq = lsn;
+    if (lsn > this.#maxCommittedSeq) this.#maxCommittedSeq = lsn;
+    if (lsn < this.#minCommittedSeq) this.#minCommittedSeq = lsn;
     return true;
   }
 
