@@ -37,12 +37,13 @@ import { GroupWriter, MAX_GROUP_ROWS, type WriterColumn } from "../page/writer.j
 import { ReadDeniedError, type ExtentWriter } from "../storage/extents.js";
 import { layoutOf, type PhysicalType } from "../types.js";
 import { taskClock, yieldTask } from "../task.js";
-import { allocateData, type FlatVector, type Vector, type VectorData } from "../vector/vector.js";
+import type { Vector } from "../vector/vector.js";
 import { need } from "./bytes.js";
 import { isNullAt } from "./columns.js";
 import type { GroupDirectory } from "./groups.js";
 import { KeyDelta } from "./key-hash.js";
 import { missingVector } from "./missing-value.js";
+import { gatherGroupColumn } from "./rows.js";
 import type { RunSummary } from "./runs.js";
 
 /** Rows read and rewritten per bounded slice during compaction/relocation. */
@@ -920,48 +921,6 @@ function requireStoredKind(
     throw new ManifestCorruptionError(
       `Column ${column.name} is ${column.type.kind}, but its stored rows are ${stored.type.kind}`,
     );
-}
-
-async function gatherGroupColumn(
-  reader: ChunkReader,
-  type: PhysicalType,
-  nullCount: number,
-  positions: Int32Array,
-): Promise<FlatVector> {
-  const count = positions.length;
-  const pageLoad = reader.load(reader.pagesForRows(positions));
-  if (pageLoad instanceof Promise) await pageLoad;
-  const valueLoad = reader.loadValuesOf(positions);
-  if (valueLoad instanceof Promise) await valueLoad;
-  try {
-    const bytes = reader.gatherBytes(positions);
-    const decimalInt128 = type.kind === "decimal" && reader.needsInt128;
-    const decimalSpecials = type.kind === "decimal" && reader.hasDecimalSpecials;
-    const targetData: VectorData =
-      type.kind === "decimal" && (decimalInt128 || decimalSpecials)
-        ? {
-            layout: "decimal",
-            scale: type.scale === null ? null : Math.max(0, type.scale),
-            scales: type.scale === null ? new Uint16Array(count) : null,
-            coefficients: decimalInt128
-              ? { repr: "int128", limbs: new Uint32Array(count * 4) }
-              : { repr: "int64", values: new BigInt64Array(count) },
-            specials: decimalSpecials ? new Uint8Array(count) : null,
-          }
-        : allocateData(type, count, bytes, "int64");
-    const target: FlatVector = {
-      form: "flat",
-      type,
-      length: 0,
-      validity: nullCount === 0 ? null : new Uint32Array(Math.ceil(count / 32)),
-      data: targetData,
-    };
-    reader.gather(positions, target, 0);
-    target.length = count;
-    return target;
-  } finally {
-    reader.release();
-  }
 }
 
 class DidNotLandLower extends Error {}
