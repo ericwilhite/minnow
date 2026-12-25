@@ -355,6 +355,22 @@ export const REFERENTIAL_BATCH_REACH = [
   "reopened",
 ] as const;
 
+/** next/testing/referential-order-pglite.test.ts: how the actions of a DELETE ran and ended. */
+export const REFERENTIAL_ORDER_REACH = [
+  "deleted",
+  "refused by RESTRICT",
+  "refused by NO ACTION",
+  "refused by NOT NULL",
+  "refused by a CHECK",
+  "run together",
+  "run in PostgreSQL's order",
+  "refused, and asked again in order",
+  "the first rule was another one",
+  "a table of its own rows",
+  "triggers of the children",
+  "a shared column",
+] as const;
+
 /** next/write/key-delta-batch.test.ts: what a batch of delta entries met. */
 export const KEY_DELTA_BATCH_REACH = [
   "key already there",

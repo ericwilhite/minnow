@@ -553,8 +553,11 @@ for the semver and stored-format compatibility policy.
   different collations, such as `a || b` where `a` is `COLLATE "C"` and `b` is `COLLATE "POSIX"`, now
   fail with `42P21`, as `ORDER BY` did. A column of a subquery that mixes them can be selected, and
   only sorting or comparing it fails, with `42P22`.
-- **Which rule a `DELETE` broke (`@minnowdb/core`).** When a `DELETE` breaks both a `SET NULL` key on a
-  `NOT NULL` column and a `NO ACTION` or `RESTRICT` key, the error is now the one PostgreSQL reports.
+- **Order of foreign-key actions (`@minnowdb/core`).** When a `DELETE` reaches the same table through two
+  foreign keys with different actions, the actions now run row by row, in the order the keys were
+  made, as in PostgreSQL. Before, a `CASCADE` could delete rows that an earlier `RESTRICT` key
+  protects. A `DELETE` that breaks two rules, such as a `NOT NULL` or `CHECK` in one table and a
+  `NO ACTION` key in another, now reports the same one as PostgreSQL.
 - **Error codes (`@minnowdb/core`).** A stray backslash or brace is a syntax error (`42601`), not an
   unsupported feature. A window function where none is allowed, such as in `WHERE`, fails with `42P20`.
   An ordered-set aggregate with `OVER` reports a mistake in its `FILTER` or arguments first.

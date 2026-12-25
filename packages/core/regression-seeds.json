@@ -107,6 +107,7 @@
     "next-index-build": [],
     "next-operator-sqlstate": [770107, 770108],
     "next-referential-batches": [770109],
+    "next-referential-order": [],
     "next-shared-rows": [770109, 770110],
     "next-to-char": [6, 770106],
     "next-volatile-cte": [770106, 770108],

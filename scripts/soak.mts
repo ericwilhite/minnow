@@ -46,6 +46,10 @@ const SUITES: Suite[] = [
     name: "next-referential-batches",
     file: "packages/core/src/next/testing/referential-batches-pglite.test.ts",
   },
+  {
+    name: "next-referential-order",
+    file: "packages/core/src/next/testing/referential-order-pglite.test.ts",
+  },
   { name: "next-shared-rows", file: "packages/core/src/next/testing/shared-rows-pglite.test.ts" },
   { name: "next-to-char", file: "packages/core/src/next/testing/to-char-pglite.test.ts" },
   { name: "next-volatile-cte", file: "packages/core/src/next/testing/volatile-cte-pglite.test.ts" },

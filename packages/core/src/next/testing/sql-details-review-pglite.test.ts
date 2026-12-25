@@ -206,9 +206,8 @@ describe("a DELETE that breaks two rules", () => {
     `CREATE TABLE ${name} (id INT PRIMARY KEY, ${columns})`,
     `INSERT INTO ${name} VALUES ${row}`,
   ];
-  it.fails.each<[string, string[]]>([
-    // New: the first SET NULL that fails leaves the statement failed, and #firstRefusal then writes
-    // again: "The statement is failed", without a SQLSTATE.
+  it.each<[string, string[]]>([
+    // The second refusal was looked for in a statement that had failed: no SQLSTATE.
     [
       "two SET NULL keys of different parent indexes on NOT NULL columns",
       child(
@@ -216,7 +215,7 @@ describe("a DELETE that breaks two rules", () => {
         "(1,2,101)",
       ),
     ],
-    // New: 23502, where PostgreSQL and the parent of the branch say 23514.
+    // 23502, where PostgreSQL says 23514.
     [
       "a CHECK that a SET NULL breaks at the first row, and a NOT NULL at the second",
       [
@@ -224,8 +223,8 @@ describe("a DELETE that breaks two rules", () => {
         ...child("y INT NOT NULL REFERENCES a(id) ON DELETE SET NULL", "(1,2)", "d"),
       ],
     ],
-    // Older: the actions run by parent index, not in the order the keys were made. PostgreSQL
-    // deletes the child first; 23502 here.
+    // The actions ran by parent index, not in the order the keys were made: PostgreSQL deletes the
+    // child first (it was 23502), and refuses the second one (23001; the child was deleted).
     [
       "a CASCADE that comes before a SET NULL of another parent index",
       child(
@@ -233,7 +232,6 @@ describe("a DELETE that breaks two rules", () => {
         "(1,101,1)",
       ),
     ],
-    // Older: PostgreSQL refuses it (23001); here the child is deleted.
     [
       "a RESTRICT that comes before a CASCADE of another parent index",
       child(

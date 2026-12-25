@@ -2530,17 +2530,17 @@ for (const [holder, shape] of RELIEF)
   }, 60_000);
 
 // A statement that deletes a parent's row runs the parent-side check at its end (`#actions`:
-// `#deleted` reads the children's index for the key); its refused read escaped as the untyped
+// `#deleted` or `#inOrder` reads the children's index for the key); its refused read escaped as the untyped
 // ReadDeniedError (32 bytes; #89 r4 review P2-2, 2 of 2 runs), outside the check's mapping. Now
 // 53200, typed, before the statement's effect is kept. Forced: the children's index read refuses only
-// under `#deleted`, alone and beside R. The read's funding is R* PR 4's.
+// under those two, alone and beside R. The read's funding is R* PR 4's.
 it("refuses a parent-side foreign-key check's read at the statement's end, typed", async () => {
   const index = ViewIndex.prototype;
   // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (call)
   const { holders } = index;
   let refused = 0;
   index.holders = function (this: ViewIndex, ...args: Parameters<ViewIndex["holders"]>) {
-    if ((new Error().stack ?? "").includes("#deleted")) {
+    if (/#deleted|#inOrder/u.test(new Error().stack ?? "")) {
       refused++;
       return Promise.reject(new ReadDeniedError(32));
     }
