@@ -7317,9 +7317,22 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const older: WriteState[] = [];
     for (const state of this.#statePins.keys()) if (state !== this.#state) older.push(state);
     let readers = 0;
-    const lifetime = this.#lifetimeReaders();
+    const stayingReaders = this.#lifetimeReaders();
+    const addStagedReaders = (memtable: Memtable) => {
+      if (memtable.staged === null) return;
+      for (const runs of memtable.staged.runs.values())
+        for (const run of runs) {
+          const reader = this.#runReaders.get(blobKey(run.entries));
+          if (reader !== undefined && !(reader instanceof Promise)) stayingReaders.add(reader);
+        }
+    };
+    for (const state of this.#ownedStates()) {
+      for (const memtable of state.view.memtables) addStagedReaders(memtable);
+      for (const staging of state.stagings.values())
+        for (const memtable of staging.memtables) addStagedReaders(memtable);
+    }
     for (const reader of this.#runReaders.values())
-      if (!(reader instanceof Promise) && !lifetime.has(reader)) readers += reader.bytes;
+      if (!(reader instanceof Promise) && !stayingReaders.has(reader)) readers += reader.bytes;
     const finite =
       reclaimable +
       (older.length === 0 ? 0 : this.#blockedStateBytes(older)) +
@@ -10893,9 +10906,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
           for (const source of staging.sources) source.release();
           // #adoptTableRoots installed the reconciled durable entry, not this draft.
           state.nextRowId = Math.max(state.nextRowId, end);
+          const replacedRuns: RunRef[] = [];
           for (const [memtable, part] of parts) {
-            if (memtable.staged !== null && memtable.staged.pin !== part.pin)
-              memtable.staged.pin.release();
+            if (memtable.staged !== null) {
+              if (memtable.staged.pin !== part.pin) memtable.staged.pin.release();
+              for (const runs of memtable.staged.runs.values()) replacedRuns.push(...runs);
+            }
             memtable.staged = part;
             memtable.published = {
               group: part.group,
@@ -10926,6 +10942,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
               rootSequence: 0, // set below
             });
           this.#discardStagedRows(state, dropped);
+          if (replacedRuns.length > 0)
+            this.#holdRelease(
+              () => {
+                this.#dropRunReaders(replacedRuns);
+              },
+              () => this.#runReaderBytes(replacedRuns),
+              "resident",
+            );
         });
       }
       if (changed.size === 0) {
@@ -11364,6 +11388,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * remain hidden by the empty visible prefix, and its pin stays held until older readers close.
    */
   #discardStagedRows(state: TableState, memtables: readonly Memtable[]): void {
+    if (memtables.length === 0) return;
     const gone = new Set(memtables);
     for (const memtable of memtables)
       if (
@@ -11379,11 +11404,17 @@ export class WritePathImpl implements WritePath, EngineHooks {
       memtables: state.view.memtables.filter((memtable) => !gone.has(memtable)),
     });
     const held = this.#claimRelease(gone);
+    if (held.length === 0) return;
+    const stagedRuns: RunRef[] = [];
+    for (const memtable of held)
+      if (memtable.staged !== null)
+        for (const runs of memtable.staged.runs.values()) stagedRuns.push(...runs);
     this.#holdRelease(
       () => {
         for (const memtable of held) memtable.releaseAll();
+        if (stagedRuns.length > 0) this.#dropRunReaders(stagedRuns);
       },
-      () => this.#memtableReleaseBytes(held),
+      () => this.#memtableReleaseBytes(held) + this.#runReaderBytes(stagedRuns),
       "resident",
     );
   }
