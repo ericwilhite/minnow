@@ -52,6 +52,7 @@ import {
   transparentProjectionSource,
 } from "../../engine/query.js";
 import { groupFloatKeysAsFloats } from "../../engine/float-keys.js";
+import { separateAliases } from "../../engine/alias-scopes.js";
 import { rejectRepeatedColumnReferences } from "../../engine/repeated-columns.js";
 import {
   blockReferencesOutside,
@@ -694,6 +695,7 @@ function prepareTypedQuery(
   const spelling = columnSpellings(front.physicalTypes, typeOf);
   const compatiblePartitionKey = compatiblePartitionKeys(front.physicalTypes, typeOf);
   if (blockHasSubqueries(plan)) {
+    plan = separateAliases(plan, columnsOf);
     plan = optimizeNativePlan(qualifyCorrelatedReferences(plan, front.columns), {
       resolvedNames: true,
       tableColumns: front.columns,

@@ -128,6 +128,25 @@ describe("a correlated subquery whose key is an expression over the outer row", 
     }, 60_000);
 });
 
+describe("a name read past a FROM entry that has the alias of the entry it reads", () => {
+  it("reads the outer column", async () => {
+    // A quoted name with a dot is one column, and no field of the inner entry.
+    for (const from of ["(SELECT 2 AS id) o", "q o"])
+      for (const value of [2, 7])
+        await matches(
+          `SELECT EXISTS (SELECT 1 FROM ${from} WHERE "o.id" = ${String(value)})
+           FROM (SELECT 7 AS id, 2 AS "o.id") o`,
+        );
+    await matches(
+      "SELECT n.id FROM p AS n WHERE z >= (SELECT max(n.id) - 38 FROM q AS n WHERE z < n.id)",
+    );
+    await matches(
+      `SELECT n.id FROM t n, p o WHERE EXISTS
+         (SELECT 1 FROM t AS n JOIN (SELECT n.a AS i FROM p AS z) u ON o.id = 2 AND u.i > 5)`,
+    );
+  });
+});
+
 describe("a shared LATERAL prefix", () => {
   it("calls nextval once per row its guard keeps, before the joins", async () => {
     const chain = `FROM t

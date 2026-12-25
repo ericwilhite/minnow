@@ -208,6 +208,7 @@ import {
   rewriteBoundCalendarEqualities,
   type OptimizeOptions,
 } from "./optimizer.js";
+import { separateAliases } from "./alias-scopes.js";
 import { rejectRepeatedColumnReferences } from "./repeated-columns.js";
 import {
   compareSqlValues as compareValues,
@@ -2034,6 +2035,7 @@ function compileQueryInternal(
       legacy.annotatePlanIntegerDivision(plan);
       legacy.resolvePlanExactNumericConstants(plan);
     }
+    if (recordDeclaredTypes) plan = separateAliases(plan);
     if (options.optimize === false && planHasPendingSelectShapes(plan)) {
       plan.preserveUnoptimizedShape = true;
     }

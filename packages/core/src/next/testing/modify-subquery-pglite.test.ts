@@ -4090,7 +4090,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   });
 
-  it("closes R13 gaps: refuses direct mutation FULL JOIN, FULL JOIN after parenthesized ON and a shadowed outer alias (0A000), and reads the outer row in a derived FROM of EXISTS", async () => {
+  it("closes R13 gaps: refuses direct mutation FULL JOIN, FULL JOIN after parenthesized ON and a shadowed USING column in ON (0A000), and reads the outer row past a shadowing alias and in a derived FROM of EXISTS", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -4115,8 +4115,10 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       true,
     );
 
+    // P1 Repro A: a name the inner source with the alias does not have is the outer source's.
     // P1 Repro B: a derived FROM source of EXISTS reads the outer row.
     for (const sql of [
+      "DELETE FROM t WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS z) t WHERE v = 10) RETURNING id",
       "DELETE FROM t USING (SELECT c.id FROM (SELECT 9 AS id) e CROSS JOIN (u LEFT JOIN u2 c USING (id) JOIN (SELECT 1 AS z) b ON EXISTS (SELECT 1 FROM (SELECT id AS x) d WHERE d.x = 1))) s WHERE t.id = s.id RETURNING t.id, t.v",
       "UPDATE t SET v = t.v + 1 FROM (SELECT c.id FROM (SELECT 9 AS id) e CROSS JOIN (u LEFT JOIN u2 c USING (id) JOIN (SELECT 1 AS z) b ON EXISTS (SELECT 1 FROM (SELECT id AS x) d WHERE d.x = 1))) s WHERE t.id = s.id RETURNING t.id, t.v",
     ])
@@ -4139,10 +4141,10 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "DELETE FROM t USING (SELECT e.id FROM u JOIN (u2 c CROSS JOIN u2 b) ON u.id = c.id FULL JOIN u2 e ON u.id = e.id WHERE u.id IS NULL) s WHERE t.id = s.id RETURNING t.id, t.v",
         "UPDATE t SET v = t.v + 1 FROM (SELECT e.id FROM u JOIN (u2 c CROSS JOIN u2 b) ON u.id = c.id FULL JOIN u2 e ON u.id = e.id WHERE u.id IS NULL) s WHERE t.id = s.id RETURNING t.id, t.v",
         "DELETE FROM t USING (SELECT e.id FROM (u JOIN (u2 c CROSS JOIN u2 b) ON u.id = c.id) FULL JOIN u2 e ON u.id = e.id WHERE u.id IS NULL) s WHERE t.id = s.id RETURNING t.id, t.v",
-        // P1 Repro A: inner alias shadowing an outer correlated owner alias refuses cleanly (0A000, never 42703).
+        // P1 Repro A: an ON in a parenthesized join reads a USING column past an inner source that
+        // has the alias of its table.
         "DELETE FROM t USING (SELECT c.id FROM (SELECT 9 AS id) e CROSS JOIN (u LEFT JOIN u2 c USING (id) JOIN (SELECT 1 AS z) b ON EXISTS (SELECT 1 FROM (SELECT 1 AS z) u WHERE id = 1))) s WHERE t.id = s.id RETURNING t.id, t.v",
         "UPDATE t SET v = t.v + 1 FROM (SELECT c.id FROM (SELECT 9 AS id) e CROSS JOIN (u LEFT JOIN u2 c USING (id) JOIN (SELECT 1 AS z) b ON EXISTS (SELECT 1 FROM (SELECT 1 AS z) u WHERE id = 1))) s WHERE t.id = s.id RETURNING t.id, t.v",
-        "DELETE FROM t WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS z) t WHERE v = 10) RETURNING id",
       ]) {
         await expect(db.execute(sql), `minnow should refuse 0A000: ${sql}`).rejects.toMatchObject({
           sqlState: "0A000",
