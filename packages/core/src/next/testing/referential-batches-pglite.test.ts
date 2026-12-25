@@ -11,7 +11,8 @@
  * Generated: the modes of up to three foreign keys (two children, a grandchild), the kind of key,
  * the default, the children's rules, the statement, and which rows it takes. Statements PostgreSQL
  * refuses only because it checks a unique key at each row (Minnow checks at the end,
- * access/modify.ts) are compared with the row-by-row run alone.
+ * access/modify.ts) are compared with the row-by-row run alone; key-shift-pglite.test.ts has
+ * PostgreSQL's rows for them.
  *
  * Limits: one row reached by two keys, a table that references itself and defaults that are not
  * constants run row by row (referential-batches-work.test.ts); memory refusals are
@@ -366,7 +367,8 @@ for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03,
         if (!own) expect(native, `PostgreSQL: ${context}`).toEqual(await outcome(pg.query(sql)));
         const done = "count" in native;
         if (own) {
-          if (work.fallbacks > 0 && done) reach.reach("a key taken before it leaves");
+          if (done && native.count > 0 && work.fallbacks === 0)
+            reach.reach("a key taken before it leaves");
           return { done, own };
         }
 
