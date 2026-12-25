@@ -191,12 +191,13 @@ for the semver and stored-format compatibility policy.
   fallback so matching index pages are not abandoned prematurely.
 - **Adaptive bounded ranking for `ROW_NUMBER()`, `RANK()`, and `DENSE_RANK()` (`@minnowdb/core`).**
   Top-N per group queries with `<= k` or `= k` (including bound parameters) now keep only the top
-  `k` rows per partition whenever `groups * k` is small compared to the input (or memory is tight),
-  switch to per-partition in-memory sorting only when most rows would be kept anyway and the input
-  fits comfortably in the memory budget, return to bounded per-partition tracking if later rows show
-  most rows can be discarded, hand off early to external top-K sorting when the working set will not
-  fit in memory, keep `DENSE_RANK() <= k` linear even with many tied values, trim spilled runs to
-  the top `k`, and emit contiguous runs in batches.
+  `k` rows per partition whenever memory is tight or bounded tracking is cheaper, switch to
+  per-partition in-memory sorting when the full input and sort buffers fit comfortably in memory and
+  either a large share of rows would be kept anyway or reverse-ordered input (`k > 16`) would keep
+  replacing rows, return to bounded per-partition tracking if later rows show most rows can be
+  discarded or memory gets tight before sorting, hand off early to external top-K sorting when the
+  working set will not fit in memory, keep `DENSE_RANK() <= k` linear even with many tied values,
+  trim spilled runs to the top `k`, and emit contiguous runs in batches.
 - **Faster `NUMERIC(p, s)::text` casts (`@minnowdb/core`).**
   Declared `NUMERIC(p, s)` casts with `0 <= s <= p <= 38` now run in the direct batch text-cast
   path instead of routing row by row through the general formatter, including values past `2^53`
