@@ -2421,6 +2421,7 @@ export const COLUMN_STORE_NEED_REACH = [
   "rows refused beside a wide column",
   "wide values given back",
   "two columns widened within their step",
+  "arena over half of its target",
 ] as const;
 
 /** next/exec/large-row-steps.test.ts: operators whose rows are large beside their room. */
@@ -6230,6 +6231,22 @@ export const WINDOW_PACKING_REACH = [
   "a column default",
   "small limit stops early",
   "a large partition short of memory after small ones",
+] as const;
+
+/** Peer flags refused room while a partition is gathered (exec/window-flags-memory.test.ts). */
+export const WINDOW_FLAGS_REACH = [
+  "refused, then streamed",
+  "refused, then spilled",
+  "kept, sort path",
+  "kept, grouped path",
+] as const;
+
+/** Window queries at table sizes around the memory limit (testing/window-memory-sweep.test.ts). */
+export const WINDOW_MEMORY_REACH = [
+  "in memory",
+  "spilled",
+  "spilled without a streamed form",
+  "cannot fit",
 ] as const;
 
 /** Complete owner validation and private selective materialization are independently observed. */

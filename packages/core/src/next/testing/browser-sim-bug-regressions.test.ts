@@ -315,7 +315,9 @@ describe("real-browser simulation bug and optimization regressions", () => {
         { id: 2, tag: "v1" },
       ]);
 
-      // Mismatched or removed default must still fail (cannot silently change historical backfill).
+      // Law (the schema guide, "Backfilling a new non-null column"): the value that ADD COLUMN
+      // gave the existing rows is not a backfill, so any `.default(...)` or none is accepted. It
+      // changes later rows only: the rows that were there keep 'v1'.
       const mismatched = schema([
         table(
           "orders",
@@ -327,7 +329,8 @@ describe("real-browser simulation bug and optimization regressions", () => {
           { primaryKey: ["id"] },
         ),
       ]);
-      await expect(db.migrate(mismatched)).rejects.toThrow(/backfill/i);
+      await db.migrate(mismatched);
+      await db.execute("INSERT INTO orders (id, amount) VALUES (3, 30)");
 
       const stripped = schema([
         table(
@@ -340,7 +343,14 @@ describe("real-browser simulation bug and optimization regressions", () => {
           { primaryKey: ["id"] },
         ),
       ]);
-      await expect(db.migrate(stripped)).rejects.toThrow(/backfill/i);
+      await db.migrate(stripped);
+      await db.execute("INSERT INTO orders (id, amount) VALUES (4, 40)");
+      expect((await db.query("SELECT id, tag FROM orders ORDER BY id")).rows()).toEqual([
+        { id: 1, tag: "v1" },
+        { id: 2, tag: "v1" },
+        { id: 3, tag: "v2" },
+        { id: 4, tag: null },
+      ]);
     } finally {
       await owner.close();
     }
