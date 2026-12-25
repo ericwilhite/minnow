@@ -449,6 +449,9 @@ for the semver and stored-format compatibility policy.
   fit, and several sizes that were refused before now finish. A `DELETE` with an `AFTER DELETE`
   trigger inside a transaction no longer waits forever at 22 to 23 MiB either, and neither does a
   write that fires row triggers while a live query is open.
+- **A refused large write no longer keeps a database from opening (`@minnowdb/core`).** At 22 to
+  23 MiB, a large `INSERT` refused with `53200`, or cut off by a crash, could leave a database that
+  opened only with a higher `memoryLimitBytes`. No data was lost. It now opens at the same limit.
 - **Shorter main-thread pauses during large writes and rollbacks, and faster IndexedDB temporary storage (`@minnowdb/core`).**
   Large inserts, updates, deletes, upserts, rollbacks (including `ROLLBACK TO SAVEPOINT`), and
   background flushes and merges now do their work in short steps, so other work gets its turn in

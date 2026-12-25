@@ -80,6 +80,11 @@ import {
 } from "./key-hash.js";
 import { ReplayColumnMappings, type ReplayColumnMapping } from "./replay-columns.js";
 
+/** The metadata an open with a root of `rootLength` bytes is admitted with. */
+function openMetadataBytes(rootLength: number): number {
+  return RUN_ENCODER_MINIMUM + 4096 + 2 * parseCharge(rootLength) + 5 * (rootLength + 512);
+}
+
 /**
  * `openWritePath`'s input plus internal tuning for tests (never a public dial): smaller memtables
  * make crash sweeps cross many flushes and publishes in a short scenario.
@@ -1439,7 +1444,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       input.governor,
       {
         rows: MINIMUM_BYTES,
-        metadata: RUN_ENCODER_MINIMUM + 4096 + 2 * parseCharge(raw) + 5 * (raw + 512),
+        metadata: openMetadataBytes(raw),
         commits: COMMIT_MINIMUM_BYTES,
         merge:
           input.tuning?.merges?.mode === "off"
@@ -11481,6 +11486,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       );
       this.#check();
       const bytes = encodeManifestRoot(root);
+      if (!final) this.#requireReopen(bytes.length);
       const charge = parseCharge(bytes.length);
       this.#chargeMetadata(charge);
       this.#roots.set(root, { refs: 1, bytes: charge });
@@ -11533,6 +11539,25 @@ export class WritePathImpl implements WritePath, EngineHooks {
         if (switchedRoot) this.#publicationSwitch?.("settled", "stage");
       }
     }
+  }
+
+  /**
+   * Refuses a staging whose root of `length` bytes this cap could not open again. Each staged
+   * memtable adds a run for each index to the root, and a rollback, a crash or a close leaves them
+   * there until a later publication: an open that has no room for them would need a larger cap.
+   */
+  #requireReopen(length: number): void {
+    const { rows, commits, merge } = this.#credits.minimum;
+    let needed =
+      rows +
+      commits +
+      merge +
+      openMetadataBytes(length) +
+      FIXED_CACHE_BYTES +
+      this.#space.permanentBytesAtOpen(length, parseCharge(length));
+    for (const holdings of this.#ownerHoldings) needed += holdings();
+    const capacity = this.#governor.capBytes - this.#governor.reserveBytes;
+    if (needed > capacity) throw new MemoryAdmissionError("write staging root", needed, capacity);
   }
 
   #trackStagedExtentCleanup(pending: Promise<void>): void {

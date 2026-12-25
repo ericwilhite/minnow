@@ -28,6 +28,11 @@ const ROOT_HEADER = ROOT_SLOT_OVERHEAD;
  * its full five-small-frame worst case and the original owner/control allowance. */
 export const ROOT_DESCRIPTOR_BANK_BYTES =
   ROOT_BANK_BYTES - 8192 - 5 * (SMALL_ROOT_BYTES + ROOT_HEADER + FRAME_OVERHEAD);
+/** What opening a store keeps for its two roots of `length` bytes until its next publications: the
+ * bank, and each root's copy (`RootMemory.copy`) and extent list of `listBytes` (`openList`). */
+export function rootBytesAtOpen(length: number, listBytes: number): number {
+  return ROOT_BANK_BYTES + 2 * (length + ROOT_HEADER + FRAME_OVERHEAD + listBytes);
+}
 interface PreparedRoot {
   readonly token: object;
   readonly frame: RootFrame;

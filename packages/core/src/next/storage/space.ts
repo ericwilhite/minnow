@@ -53,7 +53,7 @@ import { RootPins } from "./root-pins.js";
 import { ExtentReservation, type SealPlan } from "./reservation.js";
 import { MAX_SLAB } from "./slabs.js";
 import { ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
-import { RootMemory, type RootFrame } from "./root-memory.js";
+import { RootMemory, rootBytesAtOpen, type RootFrame } from "./root-memory.js";
 import { decodeRootSlot } from "./root-slot.js";
 import { quotaRefusal, StoreQuotaError } from "../storage-errors.js";
 import { logHeaderRootSequence } from "./durable-header.js";
@@ -768,6 +768,10 @@ class Space implements ExtentSpace {
       oldestPin: this.#ledger.oldestPin,
       cache: this.#cache.stats,
     };
+  }
+
+  permanentBytesAtOpen(rootLength: number, listBytes: number): number {
+    return this.workspace.bytes + this.#map.bytes + rootBytesAtOpen(rootLength, listBytes);
   }
 
   // ── Reading ──────────────────────────────────────────────────────────────────────────────────

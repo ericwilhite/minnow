@@ -672,6 +672,9 @@ export interface ExtentSpace extends ExtentReader {
   /** Stops this space as refused space of its own does: the log's was refused. */
   refuse?(refusal: StoreQuotaError): void;
   readonly stats: SpaceStats;
+  /** `stats.permanentBytes` right after an open that finds two roots of `rootLength` bytes, whose
+   * extent lists take `listBytes` each. */
+  permanentBytesAtOpen(rootLength: number, listBytes: number): number;
 
   /**
    * A new open writer. `SpaceFailedError` if the space failed. With `options.budget`, each of its
