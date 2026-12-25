@@ -22,5 +22,6 @@ export {
 export {
   DatabaseReplacedError,
   ImportNotPublishedError,
+  ImportPublishedError,
   ImportOutcomeUnknownError,
 } from "../errors.js";

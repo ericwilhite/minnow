@@ -27,6 +27,7 @@
  *   makes (`memory/governor.ts` rule 7). Every list or map change is complete before a call out,
  *   and pinned entries are never in a list, so a nested eviction sees a consistent cache.
  */
+import { quotaRefusal } from "../storage-errors.js";
 import { pauseIfDue, type TaskWork } from "../task.js";
 import { xxHash32 } from "../hash/xxhash32.js";
 import { VERIFY_CACHED_BYTES, verifyCached } from "./verify-cached.js";
@@ -548,7 +549,7 @@ export class PageCache implements EvictableCacheLike {
           batch.push({ slab, target: buffer.subarray(used, used + slab.length) });
           used += slab.length;
         }
-        await this.#readSlabs(batch);
+        await this.#readSlabs(batch, misses);
         for (const { slab, target } of batch)
           for (const member of slab.members) {
             const miss = misses[member];
@@ -583,8 +584,34 @@ export class PageCache implements EvictableCacheLike {
     return this.#session.readDataRanges !== undefined;
   }
 
-  /** Fills each slab's target: one store request for all of them when the session has one. */
-  async #readSlabs(batch: readonly SlabRead[]): Promise<void> {
+  /**
+   * Fills each slab's target. A slab also covers the gaps between its blobs, and on a full disk a
+   * gap can be bytes a refused write never stored, which the session refuses to read (contract.ts
+   * "Refused space"): then each blob is read alone, and only one that was lost itself is refused.
+   */
+  async #readSlabs(
+    batch: readonly SlabRead[],
+    misses: ReadonlyArray<{ readonly ref: BlobRef }>,
+  ): Promise<void> {
+    try {
+      await this.#readWhole(batch);
+    } catch (error) {
+      if (quotaRefusal(error) === null) throw error;
+      for (const { slab, target } of batch)
+        for (const member of slab.members) {
+          const ref = misses[member]?.ref;
+          if (ref === undefined) continue;
+          const offset = ref.extent.offset + ref.offset;
+          const start = offset - slab.offset;
+          await this.#session.readDataInto(offset, target.subarray(start, start + ref.length));
+          this.#platformReads += 1;
+          this.#bytesRead += ref.length;
+        }
+    }
+  }
+
+  /** One store request for all the slabs when the session has one. */
+  async #readWhole(batch: readonly SlabRead[]): Promise<void> {
     if (batch.length > 1 && this.#session.readDataRanges !== undefined) {
       await this.#session.readDataRanges(
         batch.map(({ slab, target }) => ({ offset: slab.offset, target })),
@@ -655,7 +682,7 @@ export class PageCache implements EvictableCacheLike {
           cursor += align8(slab.length);
         }
       }
-      await this.#readSlabs(batch);
+      await this.#readSlabs(batch, misses);
       for (const { slab, target: buffer } of batch)
         for (const member of slab.members) {
           const miss = misses[member];

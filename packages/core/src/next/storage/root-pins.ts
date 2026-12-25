@@ -47,6 +47,7 @@ export class RootPins {
   #generation = 0;
   #closed = false;
   #cacheBytes = 0;
+  #held: number | null = null;
   constructor(
     readonly memory: CacheMemory,
     changed: () => void,
@@ -64,8 +65,11 @@ export class RootPins {
   get pinCount(): number {
     return this.#count;
   }
+  /** The oldest generation that a pin or `hold` keeps. */
   get oldestPinned(): number | null {
-    return this.#head?.generation ?? null;
+    const pinned = this.#head?.generation ?? null;
+    if (this.#held === null) return pinned;
+    return pinned === null ? this.#held : Math.min(pinned, this.#held);
   }
   get oldestPin(): { label: string; ageMs: number } | null {
     const head = this.#head;
@@ -103,6 +107,18 @@ export class RootPins {
     this.#tail = pin;
     this.#count++;
     return pin;
+  }
+  /**
+   * Keeps `generation` until the returned call, for the space's audit: one at a time, so it takes
+   * no memory and cannot be refused. Unlike a pin's, its generation may be before the current one.
+   */
+  hold(generation: number): () => void {
+    if (this.#held !== null) throw new TypeError("A generation is held already");
+    this.#held = generation;
+    return () => {
+      this.#held = null;
+      this.changed();
+    };
   }
   remove(pin: Pin): void {
     if (pin.previous === null) this.#head = pin.next;

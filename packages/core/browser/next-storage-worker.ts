@@ -864,9 +864,9 @@ async function handle(request: NextStorageRequest): Promise<unknown> {
       return { filled, before, after: space.stats.dataBytes, freeAfter: space.stats.freeBytes };
     }
     case "heavy-quota-write": {
-      // Write until the platform refuses: the writer fails, the space does not. The same space
-      // then reads retained blobs and audits exactly, still under the lowered quota (review
-      // B1-p2d finding 5); `heavy-continue` writes and publishes on it.
+      // Write until the platform refuses: the writer fails, and the space takes no more writes
+      // (contract.ts "Refused space"). It still reads retained blobs under the lowered quota;
+      // `heavy-continue` writes and publishes once there is room and it was opened again.
       const space = heavyState().opened.space;
       const writer = space.beginWrite("over quota");
       let error: string | null = null;
@@ -880,13 +880,11 @@ async function handle(request: NextStorageRequest): Promise<unknown> {
         error = failure instanceof Error ? failure.name : String(failure);
       }
       if (writer.state === "open") await writer.abort();
-      const spaceFailed = space.failed?.name ?? null;
       await heavySample(16);
-      await space.audit();
-      return { error, spaceFailed, writtenMib, afterAudit: space.failed?.name ?? null };
+      return { error, spaceFailed: space.failed?.name ?? null, writtenMib };
     }
     case "heavy-continue": {
-      // The space that saw a writer refused writes and publishes again.
+      // The store that refused a writer space writes and publishes again.
       const state = heavyState();
       const before = state.round;
       await heavyFill(request.mib, request.mib);

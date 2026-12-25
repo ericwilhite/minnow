@@ -60,6 +60,8 @@ Minnow preserves exact precision across the wire — numbers never silently lose
 
 A value larger than 64 MiB can also be refused with `MemoryAdmissionError` (SQLSTATE `53200`) instead, when it is larger than the memory cap allows too: at a 64 MiB `memoryLimitBytes`, a 65 MiB value fails the memory check before the 64 MiB check runs. Either way, nothing is stored.
 
+**Definition limit:** the definition of one table can take at most 4 MiB (4,194,304 bytes) to store. That includes its columns with their default values, its indexes, and its constraints. The same limit applies to one view, one type, and one trigger. A statement that would pass the limit fails with SQLSTATE `54000` and changes nothing. A plain text default of `ADD COLUMN` counts twice, once for new rows and once for the rows that are already there. To give rows a very long text, use `UPDATE`.
+
 A value within 64 MiB still needs room under the memory cap. At the default 256 MiB cap, `db.insert` stores values up to 64 MiB, but other ways to write need more working memory, so their largest single value is smaller. See [large values and the cap](/docs/engine/memory#large-values-and-the-cap).
 
 ## Enums & sequences
@@ -69,6 +71,8 @@ Define custom ordered enums and standalone sequences:
 ```sql
 CREATE TYPE order_status AS ENUM ('pending', 'completed', 'returned', 'cancelled')
 ```
+
+`=`, `<`, `>`, `BETWEEN`, `MIN`, `MAX`, and `ORDER BY` follow the order in which the type lists its values. So with the type above, `status < 'returned'` finds pending and completed orders. A constant that is not one of the values fails with `22P02`. To compare with `TEXT`, or to sort by the text, cast the column: `status::text`.
 
 ```sql
 CREATE SEQUENCE invoice_seq
@@ -88,6 +92,7 @@ CREATE INDEX idx_orders_customer_date ON orders (customer_id, placed_at DESC)
 CREATE UNIQUE INDEX idx_customers_email ON customers (email)
 ```
 
+- Unique indexes and primary keys are checked when a statement ends. `UPDATE t SET n = n + 1` works on a unique `n`; PostgreSQL checks after each row and can refuse it.
 - Multi-column indexes support mixed `ASC` / `DESC` and `NULLS FIRST` / `NULLS LAST` directions.
 - You can add an index to a table of any size. Keys that do not fit in memory are [sorted in parts on storage](/docs/engine/memory#automatic-spilling-to-storage), so the index can be larger than the memory cap.
 - An indexed text key can hold about 13,000 characters (16,384 for a single-column primary key). If a value in a non-unique secondary index is longer, Minnow keeps your write succeeding and marks only that index invalid (`checkIntegrity()` reports it; once the oversized value is fixed, `db.reindex()` rebuilds it online). Primary keys and unique indexes refuse a key that is too long with `IndexKeyLimitError` (SQLSTATE `54000`).
@@ -125,7 +130,10 @@ ALTER TABLE customers ALTER COLUMN country SET DEFAULT 'US'
 ```
 
 - `ALTER COLUMN` accepts `SET DEFAULT`, `DROP DEFAULT`, `SET NOT NULL`, and `DROP NOT NULL`. `SET NOT NULL` fails with SQLSTATE `23502` when the column holds a `NULL`. A new default applies to later inserts only. Changing a column's type is not supported. Each `ALTER TABLE` makes one change.
+- `ALTER TABLE … ADD COLUMN … DEFAULT` gives the rows that are already there the default's value, as PostgreSQL does, so the new column can be `NOT NULL`. Minnow computes the default once, when the statement runs, and does not rewrite the rows. With `DEFAULT now()`, every existing row reads the time of the `ALTER TABLE`. Without a `DEFAULT`, existing rows read `NULL`.
+- A volatile default (`random()`, `gen_random_uuid()`, `clock_timestamp()`, or `nextval()`) needs a different value for each row. `ADD COLUMN` accepts it on a table with no live rows and refuses it with SQLSTATE `0A000` on a table that has rows. Add the column without the default, fill it with `UPDATE`, and then use `ALTER COLUMN … SET DEFAULT`.
 - `ALTER TABLE … ADD COLUMN` accepts `SERIAL`, `BIGSERIAL`, `SMALLSERIAL`, and `GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY` on tables with no live rows (creating the owned sequence and a `NOT NULL` column). Adding a serial or identity column to a table that already contains rows is refused with SQLSTATE `0A000` because Minnow does not rewrite existing rows in place.
+- Schema changes take turns, also from several tabs. One that waited for another works with the table that the other left. If the table is gone by then, it fails with SQLSTATE `42P01`, and a missing column gives `42703`.
 - Unquoted SQL identifiers fold to lowercase across DDL and DML (`CREATE TABLE`, `ALTER TABLE`, `DROP`, `TRUNCATE`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`), matching PostgreSQL. Double-quote mixed-case identifiers (such as camelCase columns declared through the [Schema DSL](/docs/schema)) when writing raw SQL DML or DDL. In `SELECT`, a name that would otherwise be an error may also match a table or column in another case: `SELECT customerid` finds a column `"customerId"` when nothing in the query is named `customerid`. A name in double quotes, and an alias in double quotes, only ever match exactly.
 
 Drop objects cleanly with `DROP TABLE [IF EXISTS]`, `DROP INDEX [IF EXISTS]`, `DROP VIEW [IF EXISTS]`, `DROP SEQUENCE [IF EXISTS]`, `DROP TYPE [IF EXISTS]`, or `DROP TRIGGER name`. (Minnow refuses `DROP TABLE ... CASCADE` and `ALTER TABLE ... DROP COLUMN ... CASCADE` so dependent views, triggers, and constraints are never dropped silently.)

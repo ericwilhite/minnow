@@ -159,7 +159,7 @@
               "name": "ClientLifecycle",
               "kind": "type",
               "declarations": [
-                "export interface ClientLifecycle {\n    readonly ready: Promise<void>;\n    status?(): ClientStatus;\n    subscribeStatus?(listener: (status: ClientStatus) => void): () => void;\n    close?(): Promise<void>;\n}"
+                "export interface ClientLifecycle {\n    readonly ready: Promise<void>;\n    status?(): ClientStatus;\n    subscribeStatus?(listener: (status: ClientStatus) => void): () => void;\n    closing?(): void;\n    close?(): Promise<void>;\n}"
               ]
             },
             {
@@ -394,6 +394,13 @@
               ]
             },
             {
+              "name": "ImportPublishedError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class ImportPublishedError extends MinnowError {\n    readonly code = \"MINNOW_IMPORT_PUBLISHED\";\n    readonly sqlState = \"40003\";\n    readonly name = \"ImportPublishedError\";\n    constructor(why: string, options?: ErrorOptions);\n}"
+              ]
+            },
+            {
               "name": "IndexKeyLimitError",
               "kind": "type-and-value",
               "declarations": [
@@ -446,7 +453,7 @@
               "name": "IntegrityReport",
               "kind": "type",
               "declarations": [
-                "export interface IntegrityReport {\n    readonly ok: boolean;\n    readonly storageOk: boolean;\n    readonly storageError: string | null;\n    readonly invalidIndexes: readonly InvalidIndexReport[];\n    readonly corruptIndexes: readonly CorruptIndexReport[];\n    readonly issues: readonly string[];\n    readonly checkedTables: number;\n    readonly checkedIndexes: number;\n}"
+                "export interface IntegrityReport {\n    readonly ok: boolean;\n    readonly storageOk: boolean;\n    readonly storageChecked: boolean;\n    readonly storageError: string | null;\n    readonly invalidIndexes: readonly InvalidIndexReport[];\n    readonly corruptIndexes: readonly CorruptIndexReport[];\n    readonly issues: readonly string[];\n    readonly checkedTables: number;\n    readonly checkedIndexes: number;\n}"
               ]
             },
             {
@@ -642,7 +649,7 @@
               "name": "Owner",
               "kind": "type",
               "declarations": [
-                "export interface Owner {\n    readonly server: OwnerServer;\n    readonly engine: OwnerEngine;\n    readonly governor: Governor;\n    readonly spill: SpillService;\n    accept(port: ServerPort): void;\n    close(): Promise<void>;\n}"
+                "export interface Owner {\n    readonly server: OwnerServer;\n    readonly engine: OwnerEngine;\n    readonly governor: Governor;\n    readonly spill: SpillService;\n    accept(port: ServerPort): void;\n    onReopenDue(listener: () => void, soonest?: number): void;\n    close(): Promise<void>;\n}"
               ]
             },
             {
@@ -656,7 +663,7 @@
               "name": "OwnerUnreachableError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class OwnerUnreachableError extends MinnowError {\n    readonly code = \"MINNOW_OWNER_UNREACHABLE\";\n    readonly name = \"OwnerUnreachableError\";\n    readonly sequence: number | null;\n    readonly effect: \"none\" | \"unknown\";\n    readonly detail: string;\n    constructor(detail: string, options?: {\n        readonly sequence?: number;\n        readonly effect?: \"none\" | \"unknown\";\n        readonly read?: boolean;\n    });\n}"
+                "export declare class OwnerUnreachableError extends MinnowError {\n    readonly code = \"MINNOW_OWNER_UNREACHABLE\";\n    readonly name = \"OwnerUnreachableError\";\n    readonly sequence: number | null;\n    readonly effect: \"none\" | \"unknown\";\n    readonly detail: string;\n    constructor(detail: string, options?: {\n        readonly sequence?: number;\n        readonly effect?: \"none\" | \"unknown\";\n        readonly read?: boolean;\n        readonly cause?: unknown;\n    });\n}"
               ]
             },
             {
@@ -971,7 +978,7 @@
               "name": "SpaceFailedError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class SpaceFailedError extends MinnowError {\n    readonly code = \"MINNOW_SPACE_FAILED\";\n    readonly name = \"SpaceFailedError\";\n    constructor(cause?: unknown);\n}"
+                "export declare class SpaceFailedError extends MinnowError {\n    readonly code = \"MINNOW_SPACE_FAILED\";\n    readonly name = \"SpaceFailedError\";\n    readonly storageFull?: true;\n    constructor(cause?: unknown);\n}"
               ]
             },
             {
@@ -1488,7 +1495,7 @@
               "name": "ClientLifecycle",
               "kind": "type",
               "declarations": [
-                "export interface ClientLifecycle {\n    readonly ready: Promise<void>;\n    status?(): ClientStatus;\n    subscribeStatus?(listener: (status: ClientStatus) => void): () => void;\n    close?(): Promise<void>;\n}"
+                "export interface ClientLifecycle {\n    readonly ready: Promise<void>;\n    status?(): ClientStatus;\n    subscribeStatus?(listener: (status: ClientStatus) => void): () => void;\n    closing?(): void;\n    close?(): Promise<void>;\n}"
               ]
             },
             {
@@ -1695,6 +1702,13 @@
               ]
             },
             {
+              "name": "ImportPublishedError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class ImportPublishedError extends MinnowError {\n    readonly code = \"MINNOW_IMPORT_PUBLISHED\";\n    readonly sqlState = \"40003\";\n    readonly name = \"ImportPublishedError\";\n    constructor(why: string, options?: ErrorOptions);\n}"
+              ]
+            },
+            {
               "name": "IndexKeyLimitError",
               "kind": "type-and-value",
               "declarations": [
@@ -1719,7 +1733,7 @@
               "name": "IntegrityReport",
               "kind": "type",
               "declarations": [
-                "export interface IntegrityReport {\n    readonly ok: boolean;\n    readonly storageOk: boolean;\n    readonly storageError: string | null;\n    readonly invalidIndexes: readonly InvalidIndexReport[];\n    readonly corruptIndexes: readonly CorruptIndexReport[];\n    readonly issues: readonly string[];\n    readonly checkedTables: number;\n    readonly checkedIndexes: number;\n}"
+                "export interface IntegrityReport {\n    readonly ok: boolean;\n    readonly storageOk: boolean;\n    readonly storageChecked: boolean;\n    readonly storageError: string | null;\n    readonly invalidIndexes: readonly InvalidIndexReport[];\n    readonly corruptIndexes: readonly CorruptIndexReport[];\n    readonly issues: readonly string[];\n    readonly checkedTables: number;\n    readonly checkedIndexes: number;\n}"
               ]
             },
             {
@@ -1894,7 +1908,7 @@
               "name": "OwnerUnreachableError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class OwnerUnreachableError extends MinnowError {\n    readonly code = \"MINNOW_OWNER_UNREACHABLE\";\n    readonly name = \"OwnerUnreachableError\";\n    readonly sequence: number | null;\n    readonly effect: \"none\" | \"unknown\";\n    readonly detail: string;\n    constructor(detail: string, options?: {\n        readonly sequence?: number;\n        readonly effect?: \"none\" | \"unknown\";\n        readonly read?: boolean;\n    });\n}"
+                "export declare class OwnerUnreachableError extends MinnowError {\n    readonly code = \"MINNOW_OWNER_UNREACHABLE\";\n    readonly name = \"OwnerUnreachableError\";\n    readonly sequence: number | null;\n    readonly effect: \"none\" | \"unknown\";\n    readonly detail: string;\n    constructor(detail: string, options?: {\n        readonly sequence?: number;\n        readonly effect?: \"none\" | \"unknown\";\n        readonly read?: boolean;\n        readonly cause?: unknown;\n    });\n}"
               ]
             },
             {
@@ -2139,7 +2153,7 @@
               "name": "SpaceFailedError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class SpaceFailedError extends MinnowError {\n    readonly code = \"MINNOW_SPACE_FAILED\";\n    readonly name = \"SpaceFailedError\";\n    constructor(cause?: unknown);\n}"
+                "export declare class SpaceFailedError extends MinnowError {\n    readonly code = \"MINNOW_SPACE_FAILED\";\n    readonly name = \"SpaceFailedError\";\n    readonly storageFull?: true;\n    constructor(cause?: unknown);\n}"
               ]
             },
             {
@@ -2985,6 +2999,13 @@
               ]
             },
             {
+              "name": "ImportPublishedError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class ImportPublishedError extends MinnowError {\n    readonly code = \"MINNOW_IMPORT_PUBLISHED\";\n    readonly sqlState = \"40003\";\n    readonly name = \"ImportPublishedError\";\n    constructor(why: string, options?: ErrorOptions);\n}"
+              ]
+            },
+            {
               "name": "LegacySnapshotError",
               "kind": "type-and-value",
               "declarations": [
@@ -3315,7 +3336,7 @@
               "name": "StoreSession",
               "kind": "type",
               "declarations": [
-                "export interface StoreSession {\n    readonly epoch: number;\n    readonly rootWriterToken?: object;\n    readRootSlot?(slot: 0 | 1): Promise<Uint8Array | null>;\n    metadata?(): MetadataStore | null;\n    readonly keepsWrites?: boolean;\n    readonly reclaimsInterior?: boolean;\n    readRoot(): Promise<Uint8Array | null>;\n    readPreviousRoot(): Promise<Uint8Array | null>;\n    publish(root: Uint8Array): Promise<void>;\n    writeData(offset: number, bytes: Uint8Array, options?: WriteDataOptions): Promise<void>;\n    readData(ranges: readonly DataRange[]): Promise<Uint8Array[]>;\n    readDataInto(offset: number, target: Uint8Array, options?: ReadDataOptions): Promise<void>;\n    readDataRanges?(reads: readonly RangeRead[]): Promise<void>;\n    releaseData(ranges: readonly DataRange[]): Promise<void>;\n    dataLength(): Promise<number>;\n    estimateRoom?(): Promise<number | null>;\n    audit?(signal?: AbortSignal): Promise<void>;\n    logLength(): number;\n    readLog(offset: number, length: number): Promise<Uint8Array>;\n    readLogHeaders(): Promise<readonly [\n        Uint8Array | null,\n        Uint8Array | null\n    ]>;\n    appendLog(bytes: Uint8Array): Promise<number>;\n    writeLogHeader(slot: 0 | 1, bytes: Uint8Array): Promise<void>;\n    flushLog(): Promise<void>;\n    truncateLog(length: number): Promise<void>;\n    resetLog(): Promise<void>;\n    close(): Promise<void>;\n}"
+                "export interface StoreSession {\n    readonly epoch: number;\n    readonly rootWriterToken?: object;\n    readRootSlot?(slot: 0 | 1): Promise<Uint8Array | null>;\n    metadata?(): MetadataStore | null;\n    readonly keepsWrites?: boolean;\n    readonly reclaimsInterior?: boolean;\n    readRoot(): Promise<Uint8Array | null>;\n    readPreviousRoot(): Promise<Uint8Array | null>;\n    publish(root: Uint8Array): Promise<void>;\n    writeData(offset: number, bytes: Uint8Array, options?: WriteDataOptions): Promise<void>;\n    readData(ranges: readonly DataRange[]): Promise<Uint8Array[]>;\n    readDataInto(offset: number, target: Uint8Array, options?: ReadDataOptions): Promise<void>;\n    readDataRanges?(reads: readonly RangeRead[]): Promise<void>;\n    releaseData(ranges: readonly DataRange[]): Promise<void>;\n    dataLength(): Promise<number>;\n    estimateRoom?(): Promise<number | null>;\n    audit?(signal?: AbortSignal, turn?: AuditTurn): Promise<void>;\n    logLength(): number;\n    readLog(offset: number, length: number): Promise<Uint8Array>;\n    readLogHeaders(): Promise<readonly [\n        Uint8Array | null,\n        Uint8Array | null\n    ]>;\n    appendLog(bytes: Uint8Array): Promise<number>;\n    writeLogHeader(slot: 0 | 1, bytes: Uint8Array): Promise<void>;\n    flushLog(): Promise<void>;\n    truncateLog(length: number): Promise<void>;\n    resetLog(): Promise<void>;\n    close(): Promise<void>;\n}"
               ]
             }
           ]
@@ -3836,7 +3857,7 @@
               "name": "DevtoolsIntegrityReport",
               "kind": "type",
               "declarations": [
-                "export interface DevtoolsIntegrityReport {\n    readonly ok: boolean;\n    readonly storageOk: boolean;\n    readonly storageError: string | null;\n    readonly invalidIndexes: readonly DevtoolsInvalidIndexReport[];\n    readonly corruptIndexes: readonly DevtoolsCorruptIndexReport[];\n    readonly issues: readonly string[];\n    readonly checkedTables: number;\n    readonly checkedIndexes: number;\n}"
+                "export interface DevtoolsIntegrityReport {\n    readonly ok: boolean;\n    readonly storageOk: boolean;\n    readonly storageChecked?: boolean;\n    readonly storageError: string | null;\n    readonly invalidIndexes: readonly DevtoolsInvalidIndexReport[];\n    readonly corruptIndexes: readonly DevtoolsCorruptIndexReport[];\n    readonly issues: readonly string[];\n    readonly checkedTables: number;\n    readonly checkedIndexes: number;\n}"
               ]
             },
             {

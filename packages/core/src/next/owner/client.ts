@@ -58,6 +58,7 @@ import {
  * the liveness lock (`liveness { held: true }`) before anything else is sent on it.
  */
 import { SessionLostError, DatabaseReplacedError } from "../errors.js";
+import { StoreQuotaError, quotaRefusal } from "../storage-errors.js";
 import type { PhysicalType } from "../types.js";
 import { decodeUtf8 } from "../vector/varlen.js";
 import {
@@ -321,9 +322,12 @@ interface Pending {
   handedOut: boolean;
   /**
    * Counted resolved in the sequencer's watermark before its terminal reply: a read-only cursor
-   * whose frames reached its caller (#releaseWatermark).
+   * whose frames reached its caller (#releaseWatermark), or an administration command that
+   * others would have waited for (#releaseAdministration).
    */
   watermarkReleased: boolean;
+  /** A reconnect asked for it again as this request (#reissue). */
+  reissued: ProtocolTask | null;
   /** Posted on a connection at least once (else it provably never reached an owner). */
   sent: boolean;
   /** The generation of the connection it was last posted on (0: never posted). */
@@ -467,6 +471,17 @@ const WINDOW_PRIORITY_HEADROOM = 64;
  */
 const MAX_NON_CURSOR_WINDOW_WAITERS = 4_096;
 
+/**
+ * Administration commands that may be counted resolved while they still run
+ * (#releaseAdministration), at a time. It bounds what one client has at its owner: a window of
+ * requests and these.
+ */
+const MAX_RELEASED_ADMINISTRATION = 64;
+
+/** A session-free administration command, other than the steps of a snapshot transfer. */
+const isAdministration = (body: Body): boolean =>
+  body.t === "admin" && body.session === undefined && !body.op.startsWith("snapshot");
+
 const windowFull = () => new RangeError("Outstanding request window is full");
 
 /** A request's outcome, and its retirement (`ProtocolTask.retired`), with their settlers. */
@@ -565,6 +580,8 @@ export class ProtocolClient {
    */
   readonly #heldBy = new Map<number, Set<CursorQueue>>();
   readonly #pending = new Map<number, Pending>();
+  /** Administration commands in `#pending` counted resolved already (#releaseAdministration). */
+  #releasedAdministration = 0;
   readonly #priorityWaiters: WaiterQueue = new Set();
   readonly #normalWaiters: WaiterQueue = new Set();
   readonly #live = new Set<ClientLiveState>();
@@ -587,6 +604,8 @@ export class ProtocolClient {
   #lastMessageAt = 0;
   /** Why the client gave up on reaching an owner (`giveUp`), until the next connection. */
   #unreachable: string | null = null;
+  /** Full storage, when that is why (the owner could not start): what requests then fail with. */
+  #storageFull: StoreQuotaError | null = null;
   #welcome: { resolve: (welcome: Welcome) => void; reject: (error: Error) => void } | null = null;
   /**
    * Whether requests may go on the current connection: its welcome came and the requests made
@@ -848,6 +867,7 @@ export class ProtocolClient {
    */
   #resendPending(): void {
     const outbox: Array<{ readonly pending: Pending; readonly retry: boolean }> = [];
+    const again: Pending[] = [];
     // In send order. Nothing is decided here: every request that was sent goes back to the new
     // owner unchanged, whose ledger answers it (a recorded outcome, or a refusal saying what its
     // absence proves). A request that depended on the old connection is not resendable, so the
@@ -877,6 +897,18 @@ export class ProtocolClient {
         );
         continue;
       }
+      if (pending.sent && isAdministration(pending.body)) {
+        // Never sent again under its sequence, which may count as resolved already
+        // (#releaseAdministration). A read is asked for anew. One that changes the store may have
+        // done so and is never run twice: this is what the owner would answer its resend
+        // (owner/server.ts `#serveOne`).
+        if (!pending.resendable)
+          this.#fail(pending, new SessionLostError("result", pending.seq, "unknown"));
+        else if (pending.cancelRequested || pending.signal?.aborted === true)
+          this.#fail(pending, new CancelledError());
+        else again.push(pending);
+        continue;
+      }
       pending.frames.length = 0;
       pending.dictionaries = new StreamDictionaries();
       if (pending.cursor !== null) pending.cursor.dictionaries = pending.dictionaries;
@@ -889,6 +921,8 @@ export class ProtocolClient {
     this.#outbox = outbox;
     this.#drained = true;
     this.#pump();
+    for (const pending of again) this.#reissue(pending);
+    this.#drainWindowWaiters();
   }
 
   /**
@@ -905,6 +939,7 @@ export class ProtocolClient {
   giveUp(detail: string, cause: Error = new OwnerUnreachableError(detail)): void {
     if (this.#closed || this.#superseded !== null) return;
     this.#unreachable = detail;
+    this.#storageFull = quotaRefusal(cause);
     const awaitingRead = new Set(
       [...this.#live].filter((live) => live.waiter !== null || this.#pending.has(live.seq)),
     );
@@ -955,11 +990,14 @@ export class ProtocolClient {
       } else
         this.#fail(
           pending,
-          new OwnerUnreachableError(detail, {
-            sequence: pending.seq,
-            effect,
-            read: pending.sent && changesNothing(pending),
-          }),
+          effect === "none" && this.#storageFull !== null
+            ? this.#unreachableError(detail)
+            : new OwnerUnreachableError(detail, {
+                sequence: pending.seq,
+                effect,
+                read: pending.sent && changesNothing(pending),
+                ...(this.#storageFull === null ? {} : { cause: this.#storageFull }),
+              }),
         );
     }
     // Notify active live subscriptions that were not awaiting an initial subscribe request
@@ -967,10 +1005,23 @@ export class ProtocolClient {
     // `.catch`).
     for (const live of [...this.#live]) {
       if (live.closed || awaitingRead.has(live)) continue;
-      this.#liveError(live, formatted(new OwnerUnreachableError(detail, { effect: "none" })));
+      this.#liveError(live, formatted(this.#unreachableError(detail)));
     }
-    this.#rejectWindowWaiters(formatted(new OwnerUnreachableError(detail, { effect: "none" })));
+    this.#rejectWindowWaiters(formatted(this.#unreachableError(detail)));
   }
+
+  /** What a request without effect fails with once the client gave up: its true cause. */
+  #unreachableError(detail: string): Error {
+    return this.#storageFull === null
+      ? new OwnerUnreachableError(detail, { effect: "none" })
+      : new StoreQuotaError(this.#storageFull.message);
+  }
+
+  /**
+   * After a give-up over full storage: whether the owner is being started again, or is now because
+   * of this request, which then waits for the outcome (another give-up, or the connection).
+   */
+  onRequestWhileFull: (() => boolean) | null = null;
 
   /** Whether the client gave up (`giveUp`) and has not connected since. */
   get gaveUp(): boolean {
@@ -1938,13 +1989,14 @@ export class ProtocolClient {
     if (this.#replaced !== null) return this.#refuse(this.#replaced, cursor);
     if (this.#superseded !== null) return this.#refuse(this.#superseded, cursor);
     if (this.#closed) return this.#refuse(new ClientClosedError(), cursor);
+    if (this.#storageFull !== null && this.onRequestWhileFull?.() === true) {
+      this.#unreachable = null;
+      this.#storageFull = null;
+    }
     if (this.#unreachable !== null) {
       // Gave up on reaching an owner: never sent, so nothing takes effect. Still activity: the
       // connector tries to connect again.
-      const refused = this.#refuse(
-        new OwnerUnreachableError(this.#unreachable, { effect: "none" }),
-        cursor,
-      );
+      const refused = this.#refuse(this.#unreachableError(this.#unreachable), cursor);
       this.onActivity?.();
       return refused;
     }
@@ -1979,6 +2031,7 @@ export class ProtocolClient {
         return this.#refuse(error instanceof Error ? error : new TypeError(String(error)), cursor);
       }
     }
+    this.#releaseAdministration();
     const maxOutstanding = this.#sequencer.maxOutstanding;
     const blocking = this.#pending.get(this.#sequencer.resolvedThrough + 1);
     const cursorBlocked = blocking !== undefined && blocking.cursor !== null;
@@ -2042,6 +2095,7 @@ export class ProtocolClient {
       dictionaries: new StreamDictionaries(),
       handedOut: false,
       watermarkReleased: false,
+      reissued: null,
       sent: false,
       sentOn: 0,
       cursor,
@@ -2088,7 +2142,63 @@ export class ProtocolClient {
     if (signal) this.#bindSignal(pending, signal);
     if (this.#pending.has(seq)) this.#send(pending, false);
     this.onActivity?.();
-    return { seq, promise, retired, sent: () => pending.sent };
+    if (body.t !== "admin") return { seq, promise, retired, sent: () => pending.sent };
+    return {
+      get seq() {
+        return pending.reissued?.seq ?? seq;
+      },
+      promise,
+      retired,
+      sent: () => pending.sent,
+    };
+  }
+
+  /**
+   * Makes room in the window while an administration command heads it (`checkIntegrity()`,
+   * `compact()`, `reindex()`, `migrate()`, the catalog and the statistics): each is counted
+   * resolved although it still runs, as a cursor is (#releaseWatermark). Such a command can run
+   * for as long as the store is large, and every other request, a commit too, waited for it once
+   * the window behind it was full. Two facts make it safe:
+   * - The owner keeps no outcome for it (owner/outcomes.ts), so nothing is lost with its place.
+   * - The owner admits it as it arrives (owner/server.ts `#request`), before any later request can
+   *   carry a watermark past it: it is session-free, and never sent again (#resendPending). A
+   *   request that waits there, for its session's turn or as a resend for its first run, would be
+   *   dropped as `stale` instead, so no statement is released here.
+   */
+  #releaseAdministration(): void {
+    while (this.#sequencer.remainingWindow <= WINDOW_PRIORITY_HEADROOM) {
+      const head = this.#pending.get(this.#sequencer.resolvedThrough + 1);
+      if (
+        head?.sentOn !== this.#generation ||
+        !isAdministration(head.body) ||
+        this.#releasedAdministration >= MAX_RELEASED_ADMINISTRATION
+      )
+        return;
+      head.watermarkReleased = true;
+      this.#releasedAdministration++;
+      this.#sequencer.resolve(head.seq);
+    }
+  }
+
+  /**
+   * Asks for an administration read again on a new connection, under a new sequence. It changed
+   * nothing, so it means the same there (sequence.ts "Resendable"). Its caller keeps its promise.
+   */
+  #reissue(pending: Pending): void {
+    this.#forget(pending);
+    this.#sequencer.resolve(pending.seq);
+    const task = this.#enqueueWindowWaiter(pending.body, {}, pending.signal, null, false);
+    pending.reissued = task;
+    task.promise.then(pending.resolve, pending.reject);
+    void task.retired.then(pending.retire);
+  }
+
+  /** Takes `pending` off the requests that wait for a reply, and its listener off its signal. */
+  #forget(pending: Pending): void {
+    this.#pending.delete(pending.seq);
+    if (pending.watermarkReleased && pending.body.t === "admin") this.#releasedAdministration--;
+    pending.cancelCleanup?.();
+    pending.cancelCleanup = null;
   }
 
   /** Queues `pending` behind every request issued before it (`#outbox`), and sends what it can. */
@@ -2289,7 +2399,7 @@ export class ProtocolClient {
   #settle(seq: number): void {
     const pending = this.#pending.get(seq);
     if (pending === undefined) return;
-    this.#pending.delete(seq);
+    this.#forget(pending);
     if (pending.session !== null && this.#retiredSessions.has(pending.session)) {
       let remaining = false;
       for (const other of this.#pending.values())
@@ -2308,8 +2418,6 @@ export class ProtocolClient {
     }
     const unblocked = this.#livenessWaiter === pending;
     if (unblocked) this.#livenessWaiter = null;
-    pending.cancelCleanup?.();
-    pending.cancelCleanup = null;
     pending.transfer = null;
     for (const [id, uses] of this.#heldReleases)
       if (uses.delete(seq) && uses.size === 0) {
@@ -2433,6 +2541,7 @@ export class ProtocolClient {
 
   #drainWindowWaiters(): void {
     while (this.#priorityWaiters.size + this.#normalWaiters.size > 0) {
+      this.#releaseAdministration();
       const blocking = this.#pending.get(this.#sequencer.resolvedThrough + 1);
       const cursorBlocked = blocking !== undefined && blocking.cursor !== null;
       let waiter: WindowWaiter | undefined;

@@ -97,6 +97,8 @@ export interface DevtoolsCorruptIndexReport extends DevtoolsInvalidIndexReport {
 export interface DevtoolsIntegrityReport {
   readonly ok: boolean;
   readonly storageOk: boolean;
+  /** False when full storage left no room for the storage audit; absent in earlier builds. */
+  readonly storageChecked?: boolean;
   readonly storageError: string | null;
   readonly invalidIndexes: readonly DevtoolsInvalidIndexReport[];
   readonly corruptIndexes: readonly DevtoolsCorruptIndexReport[];

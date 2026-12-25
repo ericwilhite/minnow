@@ -71,6 +71,7 @@ export const MAINTENANCE_GENERATED_REACH = [
   "store indexeddb",
   "row groups rewritten",
   "row groups moved lower",
+  "row group with deleted rows moved",
   "empty row groups dropped",
   "index runs merged",
   "power loss",
@@ -83,9 +84,166 @@ export const MAINTENANCE_GENERATED_REACH = [
   "exported and imported",
   "transaction undone",
   "column added with a default",
+  "column added with a computed default",
   "column dropped",
   "full-text index",
   "filter on an indexed column",
+] as const;
+
+/** next/exec/kernels/retyped-dictionaries.test.ts: what happened to a dictionary between casts. */
+export const RETYPED_REACH = [
+  "entries added in place",
+  "entries added in a new object",
+  "entries replaced",
+  "an object used again for other entries",
+  "a cast that changes nothing",
+  "the same dictionary again",
+] as const;
+
+/** next/testing/administration-window.test.ts: what happened beside a command that still ran. */
+export const ADMINISTRATION_WINDOW_REACH = [
+  "one after another",
+  "many at once",
+  "a command among many at once",
+  "a transaction beside a command",
+  "more requests than the window",
+  "cancelled behind the window",
+  "cancelled after a reconnect",
+  "writes in flight at a reconnect",
+  "a read asked for again",
+  "a read asked for again, few requests",
+  "a change not run again",
+] as const;
+
+/** next/testing/administration-window.test.ts: what was on its way at a reconnect. */
+export const RECONNECT_ORDER_REACH = [
+  "an inspection behind a change",
+  "a change behind an inspection",
+  "nothing reached the old owner",
+  "an export begun again",
+  "an export lost with its connection",
+] as const;
+
+/** next/testing/older-reader-memory.test.ts: what readers of several ages read and kept. */
+export const OLDER_READER_REACH = [
+  "a reader older than a memtable that was flushed",
+  "a reader of a memtable that was flushed",
+  "two readers of different ages",
+  "a newer reader closed first",
+  "read by the index after the flush",
+  "rows deleted after the reader opened",
+  "TRUNCATE behind a reader",
+  "a rolled back write behind a reader",
+  "indexes merged behind a reader",
+  "a crash after a large commit",
+  "a reader of a replayed memtable that was flushed",
+] as const;
+
+/** next/testing/integrity-memory-refusal.test.ts: how a check refused memory ended, and on what. */
+export const INTEGRITY_REFUSAL_REACH = [
+  "refused some in a row",
+  "refused from a request on",
+  "went on without the memory",
+  "deleted rows",
+  "rows still in memory",
+] as const;
+
+/** next/testing/catalog-size-limit.test.ts: what passed the limit of a definition, and what did not. */
+export const CATALOG_SIZE_REACH = [
+  "large default accepted",
+  "computed default refused",
+  "literal default refused",
+  "refused with the columns before it",
+  "CREATE TABLE refused",
+  "CREATE VIEW refused",
+  "SET DEFAULT refused",
+  "an index or a check of an almost full table refused",
+  "refused in a transaction",
+  "reopened",
+] as const;
+
+/** `next-cast-order`: values cast between an enum, TEXT and JSON, sorted against PostgreSQL. */
+export const CAST_ORDER_REACH = [
+  "m::text",
+  "s::mood",
+  "j::text",
+  "LIMIT",
+  "window",
+  "GROUP BY",
+  "DISTINCT ON",
+  "ordered aggregate",
+  "MIN and MAX",
+  "stored",
+  "one column as two types",
+  "unlabelled text beside a comparison",
+  "unlabelled text beside MIN and MAX",
+  "unlabelled text beside a join",
+  "a row that is read is no label",
+] as const;
+
+/** `next-integrity-under-writes`: checkIntegrity() beside a writer that never pauses. */
+export const INTEGRITY_UNDER_WRITES_REACH = [
+  "transactions committed during the check",
+  "roots published during the check",
+  "damage reported",
+] as const;
+
+/** `next-enum-comparison`: enum comparisons against PostgreSQL. */
+export const ENUM_COMPARISON_REACH = [
+  "parameter",
+  "two columns",
+  "equality",
+  "order",
+  "BETWEEN",
+  "IN",
+  "IS DISTINCT FROM",
+  "CASE and NULLIF",
+  "join",
+  "aggregates",
+  "subquery",
+  "rows found",
+  "no such label",
+  "another type",
+  "indexed",
+  "UPDATE and DELETE",
+  "compacted and reopened",
+] as const;
+
+/** next/testing/added-column-defaults-pglite.test.ts: the defaults, and the rows they met. */
+export const ADDED_DEFAULT_REACH = [
+  "literal default",
+  "computed default",
+  "default of the statement's time",
+  "volatile default on rows",
+  "volatile default without rows",
+  "NULL default refused by NOT NULL",
+  "refused as PostgreSQL refuses it",
+  "NOT NULL filled",
+  "an array with NULL",
+  "no rows",
+  "rows in memory",
+  "rows stored",
+  "rows of the same transaction",
+  "ADD COLUMN undone",
+  "reopened",
+  "compacted",
+  "the default of CREATE TABLE",
+] as const;
+
+/** next/testing/added-column-migrate.test.ts: what happened to a column SQL added, then migrate(). */
+export const ADDED_MIGRATE_REACH = [
+  "a table of a schema",
+  "literal default",
+  "computed default",
+  "SET DEFAULT",
+  "DROP DEFAULT",
+  "RENAME",
+  "renamed by the schema",
+  "reopened",
+  "exported and imported",
+  "a migration that changed a default",
+  "a schema that names SQL's value",
+  "a declared backfill stays",
 ] as const;
 
 /** next/testing/bulk-write-pglite.test.ts: the bulk paths, what each met, and what it must not. */
@@ -1372,6 +1530,16 @@ export const REFUSED_BATCH_REACH = [
  * balanced merges, 1-row window partition batching, and ValueStore bulk growth
  * (next/testing/sort-runs-pglite.test.ts).
  */
+export const DECIMAL_COMPARE_SCALE_REACH = [
+  "equal scale",
+  "near scale boundary (diff 64)",
+  "far scale exponent bound",
+  "far scale negative sign",
+  "far scale prefix digits",
+  "far scale trailing zeros equal",
+  "huge scale zero",
+] as const;
+
 export const SORT_RUNS_SWEEP_REACH = [
   "unconstrained numeric batched under tight grant",
   "window fallback batched across cap sweep",
@@ -1383,6 +1551,14 @@ export const SORT_RUNS_SWEEP_REACH = [
   "wide numeric multi-column merge without second loan",
   "wide numeric with nulls across 0..100%",
   "narrow 32-column post-reclaim step shrink",
+  "unified page budget across types, column counts, and value sizes",
+  "spilled output batches stay full-sized across types and widths",
+  "multi-column text sort finishes under tight memory",
+  "HeldRow.hold pins its step across multi-column varlen growth",
+  "compare-mode operand loan repays before spill-page staging",
+  "mergeNarrowBatch recounts pageHeld after mid-stage flush",
+  "with-ties wide text sort omits spill key and finishes",
+  "one-row wide decimal page observed and merged",
   "final merge output reserve prevents second loan",
   "intermediate stage reserve prevents merge loans",
   "two-way merge pin handles oversized wide-decimal runs",
@@ -1392,6 +1568,12 @@ export const SORT_RUNS_SWEEP_REACH = [
   "single-row window null text partition reconstructed",
   "window fallback releases grouped metadata early",
   "window text partition order sliced",
+  "text partition radix fallback on extending prefix chains",
+  "text partition long shared prefix yields by bytes",
+  "text partition small group skips shared prefix before insertion sort",
+  "text partition radix peels outliers before skipping long shared prefix",
+  "mergeSortJob fast paths preserve stability and slice yields",
+  "mergeSortJob detects natural descending and ascending runs stably",
   "value store bulk growth under minor dead bytes",
   "group values arena compacts when over half dead",
   "slice yield bound on multi-key and equal-prefix sort",
@@ -2257,6 +2439,7 @@ export const COLUMN_STORE_NEED_REACH = [
   "rows refused beside a wide column",
   "wide values given back",
   "two columns widened within their step",
+  "arena over half of its target",
 ] as const;
 
 /** next/exec/large-row-steps.test.ts: operators whose rows are large beside their room. */
@@ -5380,6 +5563,17 @@ export const COLUMNAR_CHECKPOINT_REACH = [
   "zero resources",
 ] as const;
 
+/** The bounded ranking store under refused allocations (next/exec/window-topk-refusal.test.ts). */
+export const TOPK_REFUSAL_REACH = [
+  "integer batch refused",
+  "exact decimal refused",
+  "buffered batch refused",
+  "refused with rows held",
+  "compacted",
+  "compaction refused",
+  "evicted",
+] as const;
+
 /** Top-k is sufficient state before a cut; generic restore must preserve its peer prefix. */
 export const RETAINED_TOPK_REACH = [
   "rank",
@@ -6076,6 +6270,22 @@ export const WINDOW_PACKING_REACH = [
   "a column default",
   "small limit stops early",
   "a large partition short of memory after small ones",
+] as const;
+
+/** Peer flags refused room while a partition is gathered (exec/window-flags-memory.test.ts). */
+export const WINDOW_FLAGS_REACH = [
+  "refused, then streamed",
+  "refused, then spilled",
+  "kept, sort path",
+  "kept, grouped path",
+] as const;
+
+/** Window queries at table sizes around the memory limit (testing/window-memory-sweep.test.ts). */
+export const WINDOW_MEMORY_REACH = [
+  "in memory",
+  "spilled",
+  "spilled without a streamed form",
+  "cannot fit",
 ] as const;
 
 /** Complete owner validation and private selective materialization are independently observed. */
@@ -12907,6 +13117,8 @@ export const LIVE_LIFECYCLE_REACH = [
   "new dependency invalidation",
   "unknown proof widens globally",
   "recovered proof excludes unaffected tables",
+  "refusal passed unheard",
+  "refusal told once",
   "scratch oracle after commits",
   "zero charges",
 ] as const;
@@ -17900,6 +18112,93 @@ export const KEYLESS_UNIQUE_REACH = [
   "flushed and compacted",
 ] as const;
 
+/** A flush that meets the full disk beside a large commit (`full-storage-race-generated`). */
+export const FULL_STORAGE_RACE_REACH = [
+  "OPFS",
+  "IndexedDB",
+  "strict",
+  "relaxed",
+  "a flush refused between a commit's log parts",
+  "a flush refused between a commit's last log part and its answer",
+  "a flush refused after a commit's answer",
+  "large commit refused",
+  "large commit stored",
+  "closed before a commit's answer",
+  "power loss",
+  "room again without reopen",
+] as const;
+
+/** A full disk under random writes, reads, maintenance and reopens (`full-storage-generated`). */
+export const FULL_STORAGE_REACH = [
+  "OPFS",
+  "IndexedDB",
+  "strict",
+  "relaxed",
+  "in-page database",
+  "worker client",
+  "full during the log write",
+  "full during a flush",
+  "full during a merge",
+  "full during open",
+  "reads while full",
+  "a cursor while full",
+  "a read transaction while full",
+  "live rows while full",
+  "export while full",
+  "integrity check while full",
+  "schema read while full",
+  "write refused",
+  "schema change refused",
+  "delete refused",
+  "compact refused",
+  "closed while full",
+  "reopened while full",
+  "power loss while full",
+  "power loss during a write",
+  "killed before a root's flush",
+  "killed before the log's flush",
+  "killed before a transaction's flush",
+  "power loss after a kill, a reopen and a write",
+  "power loss after a kill, a reopen and reads",
+  "recovered without reopen",
+  "failed open recovered",
+] as const;
+
+/** Kills, power losses and storage errors at any step, then reopens (`open-safety-generated`). */
+export const OPEN_SAFETY_REACH = [
+  "OPFS",
+  "IndexedDB",
+  "strict",
+  "relaxed",
+  "killed while writing the log",
+  "killed before the log's flush",
+  "killed before a root's flush",
+  "killed in a transaction",
+  "killed during an open",
+  "killed during two opens in a row",
+  "open refused by a storage error",
+  "operation failed by a storage error",
+  "taken over by another tab",
+  "power loss right after a reopen showed its rows",
+  "power loss after a reopen and a write",
+  "import",
+  "compact",
+] as const;
+
+/** Requests of two tabs at once while the disk fills and frees (`full-storage-load-generated`). */
+export const FULL_STORAGE_LOAD_REACH = [
+  "OPFS",
+  "IndexedDB",
+  "strict",
+  "relaxed",
+  "read while full",
+  "export while full",
+  "integrity while full",
+  "write refused",
+  "export refused as retryable",
+  "freed while requests ran",
+] as const;
+
 /** next/testing/json-suspend-pglite.test.ts: forced-yield row-expression suspension parity. */
 export const JSON_SUSPEND_REACH = [
   "forced yield every 1",
@@ -17979,4 +18278,180 @@ export const ICU_TIES_REACH = [
   "ICU-equal texts of different bytes",
   "in memory",
   "spilled",
+] as const;
+
+/** next/testing/lateral-range-pglite.test.ts: chained LATERALs across table sizes & page-first attempts (B-1). */
+export const LATERAL_PAGE_FIRST_REACH = [
+  "small inner table",
+  "large inner table",
+  "page-first attempt with placed CTE",
+  "ordered limit",
+  "plain limit",
+  "bound limit parameter",
+  "limit with offset",
+  "extra where filter",
+] as const;
+
+/** next/testing/lateral-range-pglite.test.ts: volatile WHERE call counts on chained LATERALs (B-2). */
+export const LATERAL_VOLATILE_WHERE_REACH = [
+  "equality chain",
+  "range chain",
+  "count second lateral",
+  "max second lateral",
+  "second lateral of many rows",
+  "always-true nextval predicate",
+  "selective nextval predicate",
+  "a check that can fail before nextval over a column",
+  "insert select",
+] as const;
+
+/** next/testing/lateral-range-pglite.test.ts: empty-group LATERAL aggregates under later outer joins (S-2). */
+export const LATERAL_OUTER_NULL_EXT_REACH = [
+  "count star",
+  "count col",
+  "sum",
+  "max",
+  "coalesce sum",
+  "array_agg",
+  "is null filter",
+  "chained lateral after full join",
+  "nested left before full join",
+  "derived right join",
+] as const;
+
+/** next/testing/correlated-key-pglite.test.ts: keys computed from the outer row, and what asks. */
+export const CORRELATED_KEY_REACH = [
+  "column key",
+  "arithmetic key",
+  "parameter key",
+  "COALESCE key",
+  "key over both rows",
+  "function key",
+  "text key",
+  "CASE key",
+  "cast key",
+  "key that can fail",
+  "equals",
+  "IS NOT DISTINCT FROM",
+  "range",
+  "one condition",
+  "inner condition",
+  "outer condition",
+  "condition on the outer row alone",
+  "a second expression key",
+  "count",
+  "other aggregate",
+  "first row",
+  "EXISTS",
+  "NOT EXISTS",
+  "IN",
+  "NOT IN",
+  "ANY or ALL",
+  "derived source",
+  "joined source",
+  "empty source",
+  "a key computed again beside other outer values",
+  "rows with different answers",
+  "a DELETE of some rows",
+  "an UPDATE to the answer",
+] as const;
+
+/** next/testing/planning-fixes-review-pglite.test.ts: entries that hide the LATERAL steps. */
+export const HIDDEN_ALIAS_REACH = [
+  "aggregate step",
+  "first row step",
+  "shared prefix",
+  "alias of a step used again",
+  "count",
+  "first row",
+  "EXISTS",
+  "IN",
+] as const;
+
+/** `checkIntegrity()` while DDL commits (`integrity-beside-ddl`). */
+export const INTEGRITY_BESIDE_DDL_REACH = [
+  "DROP TABLE during the check",
+  "with the indexes",
+  "without the indexes",
+] as const;
+
+/** Statements of other tabs that wait for a transaction (`ddl-turns-pglite`). */
+export const DDL_TURNS_REACH = [
+  "DDL after another tab's DDL",
+  "an ALTER after another ALTER of its table",
+  "a write after another tab's DDL",
+  "refused by what it waited for",
+  "allowed by what it waited for",
+  "refused before its turn",
+  "DROP INDEX after reindex()",
+  "reindex() after DROP INDEX",
+  "DROP after compact()",
+  "compact() after DROP",
+  "checkIntegrity() beside DDL",
+  "after a rolled back transaction",
+] as const;
+
+/** DDL with texts and names that hold SQL's own marks (`ddl-text-pglite`). */
+export const DDL_TEXT_REACH = [
+  "a text of double quotes alone",
+  "a semicolon in a text",
+  "a comment mark in a text",
+  "dollar-quoted",
+  "a comment with marks between words",
+  "a semicolon and a comment at the end",
+  "CHECK",
+  "generated column",
+  "view",
+  "CREATE TABLE AS",
+  "enum labels",
+  "trigger body",
+] as const;
+
+/** Cursors sent again after a reconnect (`cursor-reconnect`). */
+export const CURSOR_RECONNECT_REACH = [
+  "a cursor sent again",
+  "several cursors sent again at once",
+  "a statement beside a cursor sent again",
+  "a transaction beside a cursor sent again",
+  "a cursor lost with frames handed out",
+  "a write sent again",
+  "a query sent again",
+  "a cursor behind a write sent again",
+  "closed before its end",
+  "reconnected twice",
+] as const;
+
+/** next/testing/shared-prefix-pglite.test.ts: chains of LATERAL sources and what reads their prefix. */
+export const SHARED_PREFIX_REACH = [
+  "first row step",
+  "count step",
+  "rows step",
+  "step with a join condition over an earlier source",
+  "recursive step with bare names",
+  "step over a derived source",
+  "step that reads an older source",
+  "derived base",
+  "joined base",
+  "guard before a join condition that can fail",
+  "join after the chain",
+  "FULL JOIN after the chain",
+  "no filter",
+  "EXISTS filter",
+  "NOT EXISTS filter",
+  "column filter",
+  "typo in the filter",
+  "typo in a step",
+  "columns",
+  "whole row",
+  "whole row of a step that gave no row",
+  "output name in ORDER BY",
+  "grouped",
+  "alias of a step used again in a subquery",
+  "ambiguous name",
+  "no query around it",
+  "derived table around it",
+  "derived table with a LATERAL after it",
+  "CTE around it",
+  "correlated subquery around it",
+  "UPDATE or DELETE around it",
 ] as const;

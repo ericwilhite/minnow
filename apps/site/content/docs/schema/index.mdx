@@ -135,6 +135,8 @@ const customersV2 = table("customers", {
 });
 ```
 
+Keep the `.backfill(...)` in the schema afterwards: `migrate()` refuses a schema that removes or changes it. The value that SQL's `ALTER TABLE ... ADD COLUMN ... DEFAULT` gave the existing rows is not a backfill, so a schema can declare such a column without one, and with any `.default(...)` or none.
+
 ## Typed table handles
 
 `typedTable(db, table)` wraps one declared table in a typed handle. Inserts need every non-nullable column without a default, updates and deletes address rows by the table's key, and reads return the full inferred row type. Every call runs ordinary parameterized SQL, so it behaves exactly as the same `INSERT`, `UPDATE`, `DELETE`, or `SELECT` would. It works on a database, a client, or a transaction (`typedTable(tx, table)`).
@@ -167,7 +169,7 @@ await customerTable.delete({ keys: [1] });
 - `get(key)` and `delete({ keys })` take the key value; a composite key is an object such as `{ order_id: 1, line_no: 2 }`. Duplicate SQL-equal keys in `delete()` throw a `TypeError`.
 - `all({ where?, orderBy?, limit? })` filters by column equality (`null` matches `IS NULL`) and sorts by the table's key unless you pass `orderBy`. For `json`, `jsonb`, and `array` columns, `where` accepts only `null` (`IS NULL`); passing a non-null value throws a `TypeError`.
 - `column.datetime()` and `column.timestamp()` values read back as `Date`, as `InferRow` declares, and keys, filters, and writes accept ISO timestamp strings as well as `Date`. A `Date` returned by `typedTable()` preserves exact microsecond precision when passed back to `get()`, `update()`, `delete()`, or `where`; a `Date` constructed in JavaScript addresses its exact millisecond.
-- `column.array()` values are one-dimensional; nested arrays are rejected with a `TypeError` on writes, reads, and schema validation.
+- `column.array()` takes any SQL name of the element type, in any case: `"integer"`, `"int4"`, and `"INTEGER"` are the same column. Its values are one-dimensional; nested arrays are rejected with a `TypeError` on writes, reads, and schema validation.
 
 ## Inspecting the live catalog
 

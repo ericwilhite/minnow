@@ -235,6 +235,9 @@ for (const seed of seedsFor("next-column-store-need", [0x4eed, 0x4eee, 0x4eef]))
           { targetBytes: 65_536, varlenBytes: 4096, chunkRows: 64 },
           { chunkRows: 16 },
           { chunkRows: 256, varlenBytes: 512 },
+          // Arenas that do not reach the target by doubling, as in a merge of many text columns.
+          { targetBytes: 1 << 20, varlenBytes: 2520 },
+          { targetBytes: 65_536, varlenBytes: 1927, chunkRows: 64 },
         ]);
         const ledger = new Ledger();
         const store = new ColumnStore(types, ledger, options);
@@ -264,6 +267,23 @@ for (const seed of seedsFor("next-column-store-need", [0x4eed, 0x4eee, 0x4eef]))
             ? store.appendFrom(other, from, [id], 0, 1)
             : store.append(batch, [id], 0, 1);
           ledger.limit = Infinity;
+          // Law (`#growTo`): an arena the target can hold is never larger than the target, whatever
+          // size it started from. A caller asks for `need` bytes at once, so a larger arena is a
+          // row refused beside a cap that has room for it.
+          if (took === 1 && options.targetBytes !== undefined && store.rows > 0)
+            types.forEach((type, c) => {
+              if (layoutOf(type) !== "varlen") return;
+              const data = store.chunk(c, store.chunkCount - 1).data;
+              if (data.layout !== "varlen") return;
+              const used = data.offsets[((store.rows - 1) & store.chunkMask) + 1] ?? 0;
+              const target = options.targetBytes ?? 0;
+              if (used > target) return;
+              expect(data.bytes.length, `past the target: ${label(step)}`).toBeLessThanOrEqual(
+                target,
+              );
+              if (used * 2 > target && data.bytes.length > used)
+                needReach.reach("arena over half of its target");
+            });
           expect(ledger.peak - before, `more than its need: ${label(step)}`).toBeLessThanOrEqual(
             need,
           );

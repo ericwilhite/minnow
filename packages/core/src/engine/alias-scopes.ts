@@ -24,6 +24,7 @@ import {
   clonePlanRoot,
   columnExprParts,
   forEachBlockExpression,
+  forEachChildExpression,
   joinLeftAliasesOf,
   markJoinLeftAliases,
   markScopedAliases,
@@ -88,23 +89,49 @@ function walk(
   });
 }
 
-/** Whether two entries of `plan`, at any level, have one alias. Without that nothing is captured. */
-function repeatsAlias(plan: CompiledQuery): boolean {
-  const aliases = new Set<string>();
-  let repeated = false;
-  walk(
-    plan,
-    undefined,
-    (block) => {
-      for (const { alias } of fromOf(block)) {
-        if (isMinted(alias)) continue;
-        repeated ||= aliases.has(alias);
-        aliases.add(alias);
-      }
-    },
-    () => undefined,
-  );
-  return repeated;
+/**
+ * Whether an entry of `plan`, at any level, has the alias of an entry of a query around it.
+ * Without that no name passes over an entry of its own alias. Every statement with a subquery is
+ * asked, so this is a walk of its own that allocates little.
+ */
+function hidesAlias(plan: CompiledQuery): boolean {
+  /** The aliases of the queries around the place the walk is at. */
+  const around: string[] = [];
+  let found = false;
+  const enter = ({ alias }: TableSource, outer: number): void => {
+    if (isMinted(alias)) return;
+    const at = around.indexOf(alias);
+    if (at >= 0 && at < outer) found = true;
+    around.push(alias);
+  };
+  const inSource = ({ derived, union, windowed, recursive }: TableSource): void => {
+    if (derived !== undefined) inBlock(derived);
+    if (union !== undefined) union.blocks.forEach(inBlock);
+    if (windowed !== undefined) inBlock(windowed.block);
+    if (recursive !== undefined) {
+      inBlock(recursive.base);
+      inBlock(recursive.step);
+    }
+  };
+  const inExpression = (expression: Expression): void => {
+    if (found) return;
+    if (expression.kind === "subquery" || expression.kind === "exists") inBlock(expression.block);
+    else forEachChildExpression(expression, inExpression);
+  };
+  const inBlock = (block: CompiledQuery): void => {
+    const outer = around.length;
+    enter(block.base, outer);
+    for (const join of block.joins) enter(join, outer);
+    if (found) return;
+    inSource(block.base);
+    for (const join of block.joins) inSource(join);
+    forEachBlockExpression(block, inExpression);
+    for (const { expr } of recordedJoinScopesOf(block)) inExpression(expr);
+    for (const { expr } of recordedJoinScopesOf(block.base)) inExpression(expr);
+    around.length = outer;
+  };
+  inBlock(plan);
+  return found;
 }
 
 /** The entry `alias` names at `level`, and the entries of that alias it passes over. */
@@ -176,7 +203,7 @@ function passedEntries(plan: CompiledQuery, columnsOf: ColumnsOf | undefined): S
  * Without `columnsOf` only qualified names are known to do so.
  */
 export function separateAliases(plan: CompiledQuery, columnsOf?: ColumnsOf): CompiledQuery {
-  if (!repeatsAlias(plan) || passedEntries(plan, columnsOf).size === 0) return plan;
+  if (!hidesAlias(plan) || passedEntries(plan, columnsOf).size === 0) return plan;
   const copy = clonePlanRoot(plan);
   const names = new Map<TableSource, string>();
   for (const source of passedEntries(copy, columnsOf))

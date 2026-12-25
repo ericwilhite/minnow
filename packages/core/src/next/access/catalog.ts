@@ -124,7 +124,7 @@ export interface ColumnDef {
   /**
    * The value of rows stored before the column existed (ALTER TABLE ADD COLUMN with a constant
    * default; PostgreSQL's `attmissingval`): a length-1 flat vector, null via its validity. Null
-   * when such rows read as SQL NULL.
+   * when such rows read as SQL NULL. Whether SQL or a schema's backfill gave it: added-value.ts.
    */
   readonly missing: FlatVector | null;
   /** Preserve the API backfill's -0 spelling; integer missing vectors store SQL zero. */

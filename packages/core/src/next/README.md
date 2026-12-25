@@ -1111,8 +1111,8 @@ checks future roots leave native epoch/log/root/metadata images unchanged with z
 - At scale: an opt-in Chromium run (`MINNOW_NEXT_STORAGE_HEAVY=1`, `MINNOW_NEXT_STORAGE_GIB`,
   default 4) fills OPFS with gigabytes of extents, reopens (the walk, samples, an exact audit),
   reclaims half and refills it in place, then lowers the origin's quota over CDP: a writer fails
-  with `StoreQuotaError` while the space stays up (the same space then reads retained blobs and
-  audits exactly under the lowered quota, and writes and publishes again once there is room), an
+  with `StoreQuotaError` and the space takes no more writes (it still reads retained blobs under the
+  lowered quota; opened again once there is room, it audits exactly, writes and publishes), an
   oversized publish fails and fails the space, and a new owner recovers exactly the last
   successful root (its round and every blob's coordinates and checksum; finding no root is
   refused) and keeps writing. Chromium refuses even the first megabyte of growth under 32 MiB of
@@ -3877,7 +3877,10 @@ not require a home cache directory.
   to pending calls as `SessionLostError` with effect `unknown`, with a reload suggestion.
   A stolen fence still forces immediate shutdown. Similarly, if this page hosts an owner worker
   that fails `SILENT_PROBES_LIMIT` consecutive silence probes, the connector terminates the worker
-  immediately without step-down and releases its host lock so another owner can be elected at once.
+  immediately without step-down and releases its host lock so another owner can be elected. The
+  browser may take seconds to end a busy worker and free its locks (WebKit took over 3 s), so the
+  page also announces the termination (`terminated` on the BroadcastChannel), and every tab's
+  give-up (`unresponsiveAfterMs`) counts from it instead of from the start of the silence.
   Abrupt page destruction may prevent graceful shutdown; the storage backend's serialized chain
   remains the defense against that kill.
 - Every request has a per-client `seq` (the ledger sequence) and exactly one terminal reply.
@@ -4030,7 +4033,7 @@ not require a home cache directory.
   At the production deadline: a ping at 2.5 s, unanswered at 3.5 s; a ping at 6.0 s, unanswered at
   7.0 s; a ping at 9.5 s, and the connection is replaced at 10.5 s.
   That is about 10.5 s plus scheduling, lock-query and broker delays (about 13–14 s total with
-  the 3 s dead-owner handshake probe), while the client gets
+  the 3 s dead-owner handshake probe; longer when the owner's page terminated it, see above), while the client gets
   execution time. The connection is dead whatever the lock or the broker says: a live owner is
   not a live connection, so the client opens a new generation and resolves through the ledger.
   Before this (B5-p2d review 2, D2), a resume left the deadline expired and rediscovery ran with
@@ -6097,8 +6100,9 @@ one slot holding a newer root proves it, whatever the other slot does. Then:
   before any attempt, with the fault itself. A bare storage error from an import therefore means no
   publish was attempted, and the old database stands.
 - **Published:** it succeeds when the owner reopened and cleaned up. Otherwise it rejects with
-  SQLSTATE 53200 saying the snapshot was published (the fault, the reopen's or the cleanup's, is
-  its `cause`), and a fresh open sees it.
+  `ImportPublishedError` (SQLSTATE 40003, code `MINNOW_IMPORT_PUBLISHED`; the fault, the reopen's
+  or the cleanup's, is its `cause`), and a fresh open sees it. `classifyError` never calls it
+  retryable.
 - **Unknown** (the publish was attempted, its acknowledgement was lost, and neither the reopened
   store nor the slots can say): it rejects with `ImportOutcomeUnknownError` (SQLSTATE 40003, code
   `MINNOW_IMPORT_OUTCOME_UNKNOWN`). Its `cause` is the fault that prevented the decision, even when
@@ -6116,7 +6120,8 @@ inventory"). Failed unpublished imports preserve the old data.
 
 When a cancelled reopen cannot fit at once, or native recovery cannot finish, the owner steps down
 unopened and releases its lease. The client reconnects by itself: the next call on that connection
-starts a new owner over whichever database is live, the old one when nothing was published.
+starts a new owner over whichever database is live, the old one when nothing was published. In the
+page (`owner/database.ts`) the same object opens the store again at once, whatever ended the import.
 
 Successful replacement ends every old connection with `MINNOW_DATABASE_REPLACED`; open a
 new client, including after the importing client succeeds. Failed imports reset connections

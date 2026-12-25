@@ -202,7 +202,7 @@ interface Conjunct {
   readonly sources: ReadonlySet<number>;
   readonly order: number;
   /** From the ON of an inner join, so it is no condition on the rows a later FULL JOIN adds. */
-  readonly joined: boolean;
+  readonly fromJoinOn: boolean;
   used: boolean;
 }
 
@@ -1555,13 +1555,13 @@ export function lowerFrom(
       if (fullText.used) where = [];
       const pool: Conjunct[] = [];
       let nextOrder = 0;
-      const add = (typed: Typed, joined = false) => {
+      const add = (typed: Typed, fromJoinOn = false) => {
         for (const part of conjunctsOf(typed))
           pool.push({
             typed: part,
             sources: sourcesOf(part.expr),
             order: nextOrder++,
-            joined,
+            fromJoinOn,
             used: false,
           });
       };
@@ -1867,7 +1867,7 @@ export function lowerFrom(
         );
         group = [];
         if (entry.kind === "full") {
-          const unread = pool.filter((conjunct) => conjunct.joined && !conjunct.used);
+          const unread = pool.filter((conjunct) => conjunct.fromJoinOn && !conjunct.used);
           for (const conjunct of unread) conjunct.used = true;
           acc = filterUnit(
             acc,
@@ -3655,7 +3655,6 @@ function assertSafeLateralCorrelationKeys(
   left: Unit,
   right: Unit,
   conditions: readonly Typed[],
-  dropRightKeys: boolean,
 ): ReadonlySet<number> | undefined {
   const unchecked = new Set<number>();
   if (left.uncheckedLateralKeys !== undefined) {
@@ -3691,13 +3690,8 @@ function assertSafeLateralCorrelationKeys(
       );
     }
   }
-  const remaining = new Set<number>();
-  for (const v of unchecked) {
-    if (satisfied.has(v)) continue;
-    if (dropRightKeys && right.uncheckedLateralKeys?.has(v) === true) continue;
-    remaining.add(v);
-  }
-  return remaining.size === 0 ? undefined : remaining;
+  for (const v of satisfied) unchecked.delete(v);
+  return unchecked.size === 0 ? undefined : unchecked;
 }
 
 function joinUnits(
@@ -3709,7 +3703,7 @@ function joinUnits(
   builder: PlanBuilder,
 ): Unit {
   const keep = kind === "semi" || kind === "anti";
-  const uncheckedLateralKeys = assertSafeLateralCorrelationKeys(left, right, conditions, keep);
+  const uncheckedLateralKeys = assertSafeLateralCorrelationKeys(left, right, conditions);
   // Every join node lists every column of its inputs (layouts, position maps, output schema),
   // so a left-deep chain's plan grows with joins x columns. Under a preparation meter
   // (engine/copy-meter.ts) charge this join's per-column share before building it.
@@ -4013,6 +4007,15 @@ function orderInner(
   const open: Array<{ readonly conjunct: Conjunct; readonly position: number; units: number[] }> =
     [];
   const openAt: number[][] = Array.from({ length: n }, () => []);
+  let unusedGuard: boolean | undefined;
+  const hasUnusedNonVolatileGuard = (): boolean =>
+    (unusedGuard ??= pool.some(
+      (c) =>
+        !c.used &&
+        !c.fromJoinOn &&
+        !exprMayBeVolatile(c.typed.expr) &&
+        (c.sources.size === 0 || unitsOf(c.sources) !== null),
+    ));
   let priorZeroBarrierOpen = false;
   for (const [position, conjunct] of pool.entries()) {
     if (conjunct.used) continue;
@@ -4029,12 +4032,14 @@ function orderInner(
     }
     if (priorZeroBarrierOpen) {
       const expr = conjunct.typed.expr;
-      const isSimpleColEq =
-        expr.op === "compare" &&
-        expr.cmp === "=" &&
-        expr.left.op === "column" &&
-        expr.right.op === "column";
-      if (!isSimpleColEq) continue;
+      const analysis = analyzeZeroSourceBool(expr);
+      // Correlation and JOIN ON predicates belong to FROM and must join before a volatile WHERE
+      // filter runs; non-fallible, non-volatile join predicates also never change error semantics.
+      // A fallible JOIN ON must not jump ahead of an unused non-volatile WHERE guard.
+      const safeToJoin =
+        (!analysis.mayError && !exprMayBeVolatile(expr)) ||
+        (conjunct.fromJoinOn && !exprMayBeVolatile(expr) && !hasUnusedNonVolatileGuard());
+      if (!safeToJoin) continue;
     }
     const units = unitsOf(conjunct.sources);
     if (units === null) continue;

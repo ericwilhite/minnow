@@ -34,6 +34,10 @@ describe("ledgerAction", () => {
     expect(
       ledgerAction({ ...base, plan: "modify", commits: true, failed: true, reachedCommit: true }),
     ).toBe("settle");
+    // Stopped by its connection's end: the client's resend asks for its result, not for this.
+    expect(ledgerAction({ ...base, plan: "modify", commits: true, failed: true, lost: true })).toBe(
+      "settle",
+    );
   });
 
   it("records a session-scoped outcome for statements that change or abort a transaction", () => {

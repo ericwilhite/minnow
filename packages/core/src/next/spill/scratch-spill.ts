@@ -286,7 +286,11 @@ export class ScratchSpillService implements SpillService {
     }
   }
   async readInto(offset: number, target: Uint8Array): Promise<void> {
-    await this.#scratch.readInto(offset, target);
+    try {
+      await this.#scratch.readInto(offset, target);
+    } catch (error) {
+      throw spillError(error);
+    }
   }
 
   trim(extent: DataRange, used: number, chain: RangeChain): Promise<number> {
@@ -439,9 +443,12 @@ export class ScratchSpillService implements SpillService {
           try {
             await resetWholeSpace();
           } catch (error) {
-            const mapped = spillError(error);
-            if (mapped instanceof SpillQuotaError) throw mapped;
-            this.#failure = mapped;
+            // Refused: nobody has lost anything, and the next file to close tries it again.
+            if (isQuotaError(error)) {
+              this.#leakedOnQuota = true;
+              return;
+            }
+            this.#failure = spillError(error);
             throw this.#failure;
           }
         }

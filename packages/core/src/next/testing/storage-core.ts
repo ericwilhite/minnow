@@ -3,6 +3,8 @@ import type { CreateTableInput, DatabaseRow } from "../../engine/database.js";
 import type { StoreKind } from "../../testing/differential-harness.js";
 import type { CatalogChange, TableDef } from "../access/catalog.js";
 import type { Statement } from "../access/modify.js";
+import type { WriteTransaction } from "../access/write-path.js";
+import { withAddedDefault } from "../owner/added-default.js";
 import { createExecutor } from "../exec/create.js";
 import type { CompileOptions } from "../exec/plan.js";
 import {
@@ -26,7 +28,7 @@ import type { Governor } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import { BATCH_ROWS, type Batch, type FlatVector } from "../vector/vector.js";
 import { Harness } from "../write/test-support.js";
-import type { NextCore, NextStatementResult } from "./differential-adapter.js";
+import type { NextCore, NextRows, NextStatementResult } from "./differential-adapter.js";
 
 export class StorageCore implements NextCore {
   lastProfile: ExecutionProfile | null = null;
@@ -70,7 +72,7 @@ export class StorageCore implements NextCore {
   async change(change: CatalogChange): Promise<void> {
     await this.write((statement) => statement.changeCatalog(change));
   }
-  async write<T>(work: (statement: Statement) => T | Promise<T>): Promise<T> {
+  async write<T>(work: (statement: Statement, tx: WriteTransaction) => T | Promise<T>): Promise<T> {
     const tx = await this.harness.path.begin();
     const statement = tx.statement({
       rules: (id) => {
@@ -84,7 +86,7 @@ export class StorageCore implements NextCore {
       },
     });
     try {
-      const result = await work(statement);
+      const result = await work(statement, tx);
       await statement.end();
       const receipt = await tx.commit(null);
       await receipt.durable;
@@ -110,9 +112,11 @@ export class StorageCore implements NextCore {
     signal?: AbortSignal,
     /** Another governor than the store's, such as one with a small cap. */
     governor: Governor = this.harness.governor,
+    /** An open snapshot to read, which its owner releases. */
+    held?: ReturnType<Harness["path"]["pin"]>,
   ) {
     signal?.throwIfAborted();
-    const snapshot = this.harness.path.pin();
+    const snapshot = held ?? this.harness.path.pin();
     let execution: Execution;
     try {
       execution = prepared.execute({
@@ -130,10 +134,15 @@ export class StorageCore implements NextCore {
         returning: "atExecuted",
       });
     } catch (error) {
-      snapshot.release();
+      if (held === undefined) snapshot.release();
       throw error;
     }
-    return { execution, release: () => snapshot.release() };
+    return {
+      execution,
+      release: () => {
+        if (held === undefined) snapshot.release();
+      },
+    };
   }
   async execute(
     sql: string,
@@ -148,7 +157,21 @@ export class StorageCore implements NextCore {
     if (lowered.kind === "ddl") {
       if (lowered.followUp !== null)
         throw new UnsupportedPlanError("CREATE TABLE AS in the test adapter", { construct: "ddl" });
-      if (lowered.change !== null) await this.change(lowered.change);
+      const { change, added } = lowered;
+      if (change !== null)
+        await this.write(async (statement, tx) =>
+          statement.changeCatalog(
+            added === undefined
+              ? change
+              : await withAddedDefault(change, added, {
+                  statement,
+                  holderChain: tx.holderChain,
+                  governor: this.harness.governor,
+                  statementTime: 0n,
+                  signal: signal ?? new AbortController().signal,
+                }),
+          ),
+        );
       return { kind: "ddl" };
     }
     if (lowered.kind === "modify") {
@@ -213,12 +236,19 @@ export class StorageCore implements NextCore {
     if (lowered.kind !== "query")
       throw new UnsupportedPlanError(`the adapter's ${lowered.kind}`, { construct: lowered.kind });
     const prepared = this.executor.prepare(lowered.plan);
-    const run = this.start(prepared, params, signal, governor);
+    return { kind: "rows", ...(await this.read(prepared, params, signal, governor)) };
+  }
+  /** Runs a query to its end (`start`). */
+  async read(
+    prepared: PreparedPlan,
+    ...rest: Parameters<StorageCore["start"]> extends [PreparedPlan, ...infer Rest] ? Rest : never
+  ): Promise<NextRows> {
+    const run = this.start(prepared, ...rest);
     try {
       const batches = await this.collect(run.execution, prepared);
       this.lastProfile = (await run.execution.executed).profile;
       await run.execution.delivered;
-      return { kind: "rows", columns: prepared.columns, batches };
+      return { columns: prepared.columns, batches };
     } catch (error) {
       run.execution.cancel(error);
       await Promise.allSettled([run.execution.executed, run.execution.delivered]);

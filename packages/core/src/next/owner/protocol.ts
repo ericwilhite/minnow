@@ -84,7 +84,8 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   and `resolvedThrough` feed it, and the receiver enforces the retry window. The client keeps
  *   `seq − resolvedThrough ≤ MAX_OUTSTANDING_REQUESTS` (sequence.ts), and at most that many
  *   requests unanswered; a read-only cursor that has started streaming counts toward the second
- *   bound, not the first (sequence.ts "Rules").
+ *   bound, not the first, and up to 64 administration commands that still run count toward
+ *   neither (sequence.ts "Rules").
  * - What a retry gets depends on the request (outcomes.ts `ledgerAction` decides; rulings R9,
  *   R12, R16.1, R16.2):
  *   - **Commits are exactly-once** (an autocommit write or DDL, `COMMIT`): the write path records
@@ -99,7 +100,8 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *     inside a transaction (re-running reads the same transaction state), `ROLLBACK`, prepares and
  *     subscriptions are `settle`d: no outcome, and a retry runs again.
  *   - **Failures** of requests that would have committed are recorded by the owner (in memory);
- *     a retry gets the same error.
+ *     a retry gets the same error. One that the end of its connection stopped before the commit
+ *     boundary failed at nothing of its own: it is `settle`d, and a retry runs it.
  * - The ledger identity is derived by the owner (ruling R18.2), never sent: `sessionId` is the
  *   request's session (`String(session)`), `generation` the request's, and `scope` comes from the
  *   routing table (outcomes.ts `ledgerScope`): `transaction` for a statement inside a transaction
@@ -112,7 +114,8 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   late completions are not recorded; a commit already past the boundary still records.
  * - After a reconnect, the client resends every request it has no terminal reply for, unchanged
  *   (same seq, same `sentAtMs`, same cloned input), except those it already saw frames of (it
- *   fails those itself).
+ *   fails those itself) and session-free administration commands: it asks for a read again under a
+ *   new seq, and fails one that changes the store with an unknown outcome.
  * - The owner answers a recorded duplicate from the ledger record, not from its plan (the owner
  *   may still plan the text before admission; whether that succeeds changes nothing): a
  *   committed write gets `done` with `summary.replayed: true`, its original command tag and its
@@ -845,6 +848,18 @@ export interface StepDown {
  */
 export const LEASE_RELEASE_FAILURE_CONTEXT =
   "lease.release: outcome unknown; reload this page before continuing";
+
+/** The context of the diagnostic an owner sends its clients while storage is full. */
+export const STORAGE_FULL_CONTEXT =
+  "storage: the browser refused space; writes are refused until space is freed";
+
+/**
+ * The context of the diagnostic an owner sends when it stops while storage is full and commits it
+ * acknowledged under relaxed durability were never stored: they are gone. Its error is the
+ * `StoreQuotaError`. The release itself was clean, so reconnecting is safe.
+ */
+export const COMMITS_LOST_CONTEXT =
+  "storage: relaxed commits were lost because the browser refused space until the owner stopped";
 
 /** A failure that belongs to no request (maintenance, coordination), for `onOwnerError`. */
 export interface Diagnostic {

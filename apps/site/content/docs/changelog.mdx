@@ -170,15 +170,13 @@ for the semver and stored-format compatibility policy.
 
 ### Changed
 
-- **Linear-growth plans for chained `LATERAL` queries (`@minnowdb/core`).**
-  Chained `LATERAL` subqueries in plain `SELECT` blocks that read an earlier `LATERAL` source now
-  compute their shared non-volatile, non-recursive prefix once (spilling to temporary storage when
-  large), pushing safe `WHERE` filters into that prefix, dropping unused derived columns, preserving
-  quoted and duplicate column names, and falling back to the ordinary plan whenever a rewrite does
-  not apply, while single `LATERAL` queries keep their direct unshared plan. Plan size and
-  concurrent fixed memory now grow linearly instead of doubling or tripling per step: chains of 10
-  (`ORDER BY ... LIMIT`, equality, and range aggregates) run inside a 64 MiB memory cap where
-  chains of 4–5 previously hit `53200`.
+- **Long chains of `LATERAL` subqueries (`@minnowdb/core`).** When a `LATERAL` subquery reads an
+  earlier one, the rows of the sources before it are now computed once and shared. Many rows go to
+  temporary storage. So a chain needs about the same amount of memory more for each further subquery,
+  also for the conditions that are new in this release, such as `q.at <= t.at`. In our tests with
+  small tables, 24 subqueries that each take the newest earlier row ran under a memory cap of 64 MiB.
+  With `=` in place of `<=`, `ORDER BY`, and `LIMIT`, 6 ran under 64 MiB and 24 under 256 MiB. A
+  chain that needs more fails with `53200`.
 - **Cooperative yielding on wide JSON and linear-time array `@>` (`@minnowdb/core`).**
   Wide `text::json`, `json ->>`, and JSONB `@>` expressions (including large arrays and nested
   arrays of objects, whether dynamic or constant on the right-hand side) now yield cooperatively to
@@ -191,12 +189,15 @@ for the semver and stored-format compatibility policy.
   fallback so matching index pages are not abandoned prematurely.
 - **Adaptive bounded ranking for `ROW_NUMBER()`, `RANK()`, and `DENSE_RANK()` (`@minnowdb/core`).**
   Top-N per group queries with `<= k` or `= k` (including bound parameters) now keep only the top
-  `k` rows per partition whenever `groups * k` is small compared to the input (or memory is tight),
-  switch to per-partition in-memory sorting only when most rows would be kept anyway and the input
-  fits comfortably in the memory budget, return to bounded per-partition tracking if later rows show
-  most rows can be discarded, hand off early to external top-K sorting when the working set will not
-  fit in memory, keep `DENSE_RANK() <= k` linear even with many tied values, trim spilled runs to
-  the top `k`, and emit contiguous runs in batches.
+  `k` rows per partition whenever memory is tight or bounded tracking is cheaper. When the full
+  input and sort buffers fit comfortably in memory, execution switches to per-partition in-memory
+  sorting if a large share of rows (including ties) would be kept anyway, if reverse-ordered input
+  (`k > 16`) keeps replacing rows, if large-`k` inline insertions grow costly, or if wide `NUMERIC`
+  keys retain many rows. If later rows show most rows can be discarded or memory tightens before
+  sorting, it returns to bounded per-partition tracking; when the working set will not fit in
+  memory, it hands off early to external top-K sorting. `DENSE_RANK() <= k` stays linear even with
+  many tied values, spilled runs are trimmed to the top `k`, and contiguous runs are emitted in
+  batches.
 - **Faster `NUMERIC(p, s)::text` casts (`@minnowdb/core`).**
   Declared `NUMERIC(p, s)` casts with `0 <= s <= p <= 38` now run in the direct batch text-cast
   path instead of routing row by row through the general formatter, including values past `2^53`
@@ -285,13 +286,13 @@ for the semver and stored-format compatibility policy.
     and again, and no longer read one side of the join once for every row of the other.
   - Joins of tables with many `NUMERIC` columns complete under the same conditions.
   - `UPDATE ... FROM` with several matches takes the first source row in that case too.
-  - Spilled `ORDER BY` queries write batched runs and merge them in balanced passes even near the
-    memory limit or over wide `NUMERIC` columns, instead of writing thousands of tiny runs or
-    failing early, and write fewer bytes per row.
+  - Spilled `ORDER BY` and `FETCH FIRST ... WITH TIES` queries use fewer runs and merge passes
+    under tight memory limits, avoid premature out-of-memory failures on wide `NUMERIC` and
+    multi-column text inputs, and rewrite less temporary data when many runs are merged.
   - `GROUP BY` and `count(DISTINCT ...)` write fewer rows out, stay within the memory limit over
     repeated text, `NUMERIC`, `JSON`, or array values, and run faster when memory is tight.
-  - Window queries with many small partitions run several times faster, and sorting many text
-    partitions yields between short slices so other work is not blocked.
+  - Window queries where most partitions have a single row run several times faster, and sorting
+    many text partitions pauses often enough that other queries keep moving.
   - Reading one row by an integer, `UUID`, date, or timestamp key sets aside much less memory, so
     more of these reads run at once and they no longer queue behind a waiting writer.
 - **Faster (`@minnowdb/core`, `@minnowdb/export`, `@minnowdb/kysely`).** Text casts, `||`, text
@@ -466,6 +467,125 @@ for the semver and stored-format compatibility policy.
   `HAVING`, `RETURNING`, and `ON CONFLICT`. A `LATERAL` subquery can read a text constant, a condition,
   or a window function of the query before it, which failed with "The type of … is not known in this
   correlated query". The `ON` of an inner join can hold `EXISTS` inside `OR`, `NOT`, or `CASE`.
+- **`NULLIF` with a random value (`@minnowdb/core`).** `NULLIF(a, b)` computed `a` twice, so with a
+  volatile `a` it could return the very value it should turn into `NULL`: `NULLIF(floor(random() * 3), 0)`
+  returned `0` for about one row in five. It now computes `a` once, as PostgreSQL does.
+- **Window functions near the memory limit (`@minnowdb/core`).** A window query over a table that
+  almost filled `memoryLimitBytes`, such as `SELECT id, row_number() OVER (ORDER BY name, id) FROM t`,
+  could fail with `53200`, or with a plain `RangeError`, for a few kilobytes. It now writes its rows to
+  storage and finishes. So do the calls that must keep part of a partition in memory, such as
+  `lag(id, n)` with `n` from a column: they failed as soon as their rows no longer fit. They can
+  still fail with `53200` when that part alone does not fit. See
+  [Automatic spilling](/docs/engine/memory#automatic-spilling-to-storage).
+- **Reads of recent rows near the memory limit (`@minnowdb/core`).** A query or an
+  upsert that read rows not yet written to their table could fail with a plain `RangeError`
+  ("Admitted memory output did not fit") when memory was short. Lookups by key and upserts now make
+  room and go on, and every other read fails with `53200`.
+- **Memory of tables with many stored groups (`@minnowdb/core`).** The small object that a query keeps
+  for each stored group of rows could take more than three times the memory it was counted as. An app
+  could then use more than `memoryLimitBytes`.
+- **Full browser storage (`@minnowdb/core`).** When the browser refuses more space, reads now keep
+  working: queries, cursors, live queries, `readOnly` transactions, `exportSnapshot()`, and
+  `checkIntegrity()`. Before, most of them failed until space was freed. The storage audit of
+  `checkIntegrity()` needs temporary space, so on a full disk it does not run, and the report has the
+  new field `storageChecked: false`. Writes fail with
+  `StoreQuotaError`, which now always means that nothing was stored. After space is freed, writes work
+  again on their own, also for a database opened with `MinnowDatabase.open()`, which stayed broken
+  until it was reopened. An existing OPFS database opens on a full disk, and after an open that failed,
+  statements report `StoreQuotaError`, not `OwnerUnreachableError`. Of the requests already sent then,
+  a plain read fails with `StoreQuotaError`, a write with `OutcomeUnknownError`, and one inside a
+  transaction with `OwnerUnreachableError`; the last two have the `StoreQuotaError` as their `cause`.
+  A page with live queries connects again by itself once there is room. `migrate()` with an unchanged
+  schema works on a full disk. A hidden mobile tab keeps relaxed commits that are not stored yet, and
+  `close()` rejects with `StoreQuotaError` if it loses some. With relaxed durability, `migrate()` now
+  resolves as other commits do, without waiting until it is stored. `importSnapshot()` is refused
+  before it starts, so it cannot lose such commits. A read or an export that does not fit in memory
+  beside the rows storage could not take fails at once with `MemoryAdmissionError`. `DELETE` still
+  cannot free space on a full disk.
+  The stored format does not change. See
+  [When storage is full](/docs/storage#when-storage-is-full).
+- **Databases that did not open after a power loss (`@minnowdb/core`).** When a tab was closed or
+  crashed at one exact moment of a write, and the device lost power soon after the next tab had
+  opened the database, an OPFS database could fail to open with `LogCorruptionError`. A row that the
+  next tab had already shown could also be gone, with strict durability too. Opening a database now
+  first makes sure that what it found is on disk.
+- **Requests that never got an answer (`@minnowdb/core`).** With `MinnowDatabase.open()`, a storage
+  error during `importSnapshot()` could leave that call, or every query after it, waiting for ever.
+  They now fail with an error or work: the database opens itself again. If that meets a storage error
+  that may pass, it tries again, as a worker does. Before, that ended the database for good.
+  `compact()` and `close()` could also wait for ever after storage failed in the middle of another
+  `compact()`.
+- **An export beside an import could block the database (`@minnowdb/core`).** With relaxed durability,
+  an export started just after `importSnapshot()` made the import fail, which is right, but every later
+  query failed too, with "Database replacement is in progress". The export and the queries now go on.
+- **One refusal no longer ends a database in the page (`@minnowdb/core`).** If the disk filled at the
+  moment where Minnow cannot tell whether its last step was stored, a database opened with
+  `MinnowDatabase.open()` failed every later query. It now opens itself again, as a database in a
+  worker does. The error, `SpaceFailedError`, has the new field `storageFull: true` then. If it
+  happens again and again, both wait a little longer before each reopen, up to five seconds.
+- **Imports that were stored but reported as not stored (`@minnowdb/core`).** If the imported
+  database was stored but a later step failed, such as opening it again, `importSnapshot()` failed with a
+  `MemoryAdmissionError`, and `classifyError()` called it safe to retry. It now fails with the new
+  `ImportPublishedError` (`MINNOW_IMPORT_PUBLISHED`), with `mayHavePublished: true` and
+  `retryable: false`. Its SQLSTATE is `40003` (it was `53200`), as for `ImportOutcomeUnknownError`, so
+  code that looks only at the SQLSTATE does not import again either.
+- **Repeated sequence values (`@minnowdb/core`).** A storage error at one exact moment, while Minnow
+  replaced its log, could make `nextval` and generated keys give out the same values again after the
+  database was reopened. A value that was given out is now never given out again, on OPFS and on
+  IndexedDB.
+- **Live queries and passing memory refusals (`@minnowdb/core`).** When other work held the memory a
+  live query needed for its next result, the live query failed with `MemoryAdmissionError` and stayed
+  failed until the next commit to its tables. It now keeps its last result and runs again within about
+  a second. It reports the error only if this goes on for five seconds, and still recovers by itself.
+- **Query after a failed import (`@minnowdb/core`).** In a worker client without a broker, a failed
+  `importSnapshot()` left the next query without an answer for about 17 seconds, and then it failed
+  with `OwnerUnreachableError`. The client now connects to its database again at once.
+- **Recovery from a frozen database worker in Safari (`@minnowdb/core`).** When the shared database
+  worker hangs, the tab that runs it ends it and a new one takes over. Safari can need a few seconds
+  to end a busy worker, and by then every tab had sometimes given up with `OwnerUnreachableError` or
+  `OutcomeUnknownError`. All tabs now wait up to `unresponsiveAfterMs` (10 seconds) more from the
+  moment the worker is ended, so their waiting calls finish on the new worker.
+- **`ADD COLUMN` with a computed default (`@minnowdb/core`).** `ALTER TABLE ... ADD COLUMN` left the
+  rows already in the table `NULL`, without an error, when the default was more than a plain value:
+  `INTEGER[] DEFAULT ARRAY[1, 2]`, `TEXT DEFAULT upper('x')`, `INTEGER DEFAULT 1 + 2`, or
+  `TIMESTAMPTZ DEFAULT now()`. With `NOT NULL` it failed. Existing rows now read the default, as in
+  PostgreSQL. A default that differs for each row (`random()`, `gen_random_uuid()`,
+  `clock_timestamp()`, `nextval()`) is now refused with `0A000` when the table has rows. Rows that an
+  earlier version left `NULL` stay `NULL`: fill them with `UPDATE t SET c = DEFAULT WHERE c IS NULL`.
+- **`migrate()` after `ADD COLUMN ... DEFAULT` (`@minnowdb/core`).** When SQL's `ADD COLUMN` gave the
+  existing rows a value, `migrate()` could take that value for a backfill of the schema and fail with
+  "Backfills cannot be removed" or "Backfills cannot change". A plain default such as `DEFAULT 5` did
+  this when the schema had another default or none. The error could also come only on the app's next
+  start, after the first `migrate()` had changed the default. Such a value is no longer a backfill,
+  whatever happens to the column's default. A `.backfill(...)` that a schema declared still cannot be
+  removed or changed.
+- **Schema changes from two tabs at once (`@minnowdb/core`).** When two tabs changed one table at the
+  same time, for example each with its own `ALTER TABLE ... ADD COLUMN`, both statements could report
+  success while only one change was kept, and the other column was lost with its data. Other pairs failed
+  with an error that had no SQLSTATE. A statement that waited for another one now works with what that
+  one left, as in PostgreSQL: both columns are there, and a table or index that is gone by then gives
+  `42P01`, `42703`, or `42704`.
+- **`reindex()` and `compact()` of a missing table (`@minnowdb/core`).** They now fail with SQLSTATE
+  `42P01`, also when the table or index is dropped just before their turn.
+- **`checkIntegrity()` beside `DROP TABLE` (`@minnowdb/core`).** When a table was dropped while the check
+  ran, the check could report damage ("Missing table state for catalog table") in a sound database.
+- **Quotes and comments in definitions (`@minnowdb/core`).** `ALTER TABLE t ADD COLUMN c TEXT DEFAULT '"'`
+  failed with "Invalid quoted identifier", and `SET DEFAULT ''';'` or a default in dollar quotes could be
+  cut off or refused. Text in quotes can now hold quotes, semicolons, comment marks, and dollar signs in
+  every definition. A statement that ends with a comment after its semicolon now works.
+- **`column.array()` on a table made in SQL (`@minnowdb/core`).** `migrate()` refused
+  `column.array("integer")` for an existing `INTEGER[]` column with "Column domains cannot change". The
+  case of the type's name, and which of its names you use (`int`, `int4`), no longer matter.
+- **More default values (`@minnowdb/core`).** `CREATE TABLE` and `ADD COLUMN` refused many plain
+  defaults, such as `TIMESTAMPTZ DEFAULT '2020-01-01 00:00:00+00'`, `DATE DEFAULT DATE '2020-01-01'`,
+  `BIGINT DEFAULT 9007199254740993`, `INTEGER DEFAULT '7'`, `TEXT DEFAULT 5`, and
+  `DOUBLE PRECISION DEFAULT 'NaN'`. `ADD COLUMN` also refused every `DATE`, `TIME`, `REAL`, `UUID`,
+  `INTERVAL`, `JSONB`, and `VARCHAR(n)` default. They now work.
+- **Definitions that are too large (`@minnowdb/core`).** A table definition larger than 4 MiB, for
+  example `ADD COLUMN notes TEXT DEFAULT` with a text of 5 MB, failed with `StoreCorruptionError`,
+  although nothing in the database was damaged. It now fails with SQLSTATE `54000`, and the message
+  names the definition, its size, and the limit. The change is not made, and the database works as
+  before.
 - **Ties of language-sorted text (`@minnowdb/core`).** `FETCH FIRST n ROWS WITH TIES` and a filter on
   `rank()`, `dense_rank()`, or `row_number()` such as `WHERE r <= 3` failed with a `RangeError` when
   the text was ordered or partitioned by an ICU collation such as `"und-x-icu"`. They now return the
@@ -483,13 +603,45 @@ for the semver and stored-format compatibility policy.
   and names a number, date, or other fixed-size column twice, such as
   `SELECT id, id AS key FROM t ORDER BY id LIMIT 3`, failed with "Invalid memory read columns" while
   the table's newest rows were still in memory. It now returns the rows.
+- **Sorting a value cast from an enum or JSON column (`@minnowdb/core`).** For rows already written to
+  storage, `ORDER BY status::text` with a `LIMIT`, in a window, or in an aggregate sorted by the
+  enum's own order, not by the text, and could return the wrong rows. `ORDER BY data::text` on a
+  `JSON` column failed, and `name::status` could report a value as invalid that was in a row the query
+  does not read.
+- **Comparing enum values (`@minnowdb/core`).** `WHERE status = 'shipped'` on a column of a
+  `CREATE TYPE ... AS ENUM` type failed with `0A000`, and so did `<>`, `<`, `>`, `BETWEEN`,
+  `IS DISTINCT FROM`, joins on two enum columns, and `MIN` and `MAX`. They now work and follow the
+  order in which the type lists its values, as in PostgreSQL. `column.sqlEnum()` columns are of such a
+  type too. In `name::status < 'shipped'`, a `name` that is not one of the type's values fails with
+  `22P02`, and only when the query reads that row.
+- **`checkIntegrity()` beside steady writes (`@minnowdb/core`).** The storage part of the check started
+  over each time the database wrote new pages, so in an app that writes all the time it might never
+  end, and never report damage. It now checks the state it began with, once, and writes go on beside it.
+  With a `memoryLimitBytes` of about 32 MB or less, a full check beside steady writes often still fails with
+  `53200`, because both do not fit: check at a quiet time, or pass `{ verifyIndexes: false }`.
+  A custom store's `StoreSession.audit()` now gets a second, optional argument, `turn`: run each step of
+  a long check in it.
+- **Writes beside a long `checkIntegrity()` (`@minnowdb/core`).** After about 190 more requests from the
+  same tab, every write and query waited until the check had ended, which on a large database can take
+  half a minute. The same happened beside `compact()`, `reindex()`, and `migrate()`. They no longer
+  wait. When memory is short, the check gives way to a write that has waited for about a second.
+- **Writes beside a long read (`@minnowdb/core`).** While a long query, an open cursor, or
+  `checkIntegrity()` ran, the database kept the index entries of every row written after it began in
+  memory, about 400 bytes for a row with three indexes. In the end, writes waited until the read was
+  over. This memory is now freed as usual.
+- **Reads and writes after the owner tab changes (`@minnowdb/core`).** When the connection to the owner
+  was replaced while a cursor was opening, the cursor went on but blocked its session: every other
+  statement failed with "This session's cursor is still open" until the cursor ended. And a write that
+  the old connection's end had stopped, with nothing stored, could fail with
+  `MINNOW_QUERY_CANCELLED` or `MINNOW_SESSION_LOST`. Both now go on, and the write runs again, once.
 - **Fast `checkIntegrity()` under a small memory cap (`@minnowdb/core`).** The check no longer reads the
   same pages again and again when an index does not fit in memory. It finds the same problems as before.
   To check a large index it may write temporary data, but not when the store is nearly full. When other
   queries hold the memory it needs, it no longer reports a sound index as corrupt: it waits, checks more
   slowly, or fails with `53200`. A check that cannot go on for another reason, such as a failed read,
   now fails with that error instead of reporting damage. `db.close()` now ends running and queued
-  checks at once, where it used to wait for all of them.
+  checks at once, where it used to wait for all of them. A check that is refused memory always fails
+  with `MemoryAdmissionError`, never with an internal `ParseBudgetError`.
   A custom store may add the optional `StoreSession.estimateRoom()` to say how much it can still hold.
 - **Errors past a `LIMIT` (`@minnowdb/core`).** A query that already has the rows its `LIMIT` asks
   for no longer fails because of a later row, and `nextval()` no longer runs for rows it does not
@@ -699,8 +851,6 @@ for the semver and stored-format compatibility policy.
   Temporary OPFS failures in Safari and Chrome are retried. `listDatabases()` and `deleteDatabase()`
   check that an IndexedDB database belongs to Minnow 1.0 before they list or delete it. An OPFS
   database whose log file is missing or cut short is refused, not opened as if it were complete.
-  When browser storage is full, the database no longer restarts over and over without answering:
-  requests get an answer or an error between restarts.
 - **Live queries and migrations (`@minnowdb/core`).** Live queries no longer miss some updates to
   columns outside the primary key. `db.migrate()` accepts a nullable column that was added with
   `ALTER TABLE ... ADD COLUMN ... DEFAULT`. Refusing to rename or drop a column that a view uses now

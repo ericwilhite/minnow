@@ -36,6 +36,13 @@ Once a query completes and transfers its `Result` to your app, those result buff
 
 When a large `ORDER BY`, `GROUP BY`, `JOIN`, `DISTINCT`, or window function needs more memory than fits in `memoryLimitBytes`, Minnow spills temporary runs to scratch extents on storage and merges them in bounded passes instead of failing.
 
+A few window calls must keep part of each partition in memory, even after its rows went to storage:
+
+- `lag`, `lead`, and `nth_value` with an amount that is not a constant, such as `lag(price, n)`, and `nth_value` past row 4,096.
+- `SUM` and `AVG` of a `REAL` or `DOUBLE PRECISION` column, and `MIN` and `MAX`, over a frame that starts at a moving row and ends at `UNBOUNDED FOLLOWING`.
+
+They need about 100 bytes for each row of the largest partition, and about 25 more for each further window call. `lag`, `lead`, and `nth_value` also keep the column they return. When that does not fit, the query fails with SQLSTATE `53200`: use `PARTITION BY` to make the partitions smaller, or raise `memoryLimitBytes`.
+
 Building an index works the same way: `CREATE INDEX`, `db.reindex()` and migrations sort the keys in parts of at most an eighth of the cap (32 MiB at most) and write each part to storage. So an index can be larger than `memoryLimitBytes`. If the app closes before the new index is saved, the next open builds it again, in the same small parts.
 
 Every operator still requires a fixed minimum working buffer (for example, hash-join partition staging and batch buffers). If a query's fixed minimum exceeds `memoryLimitBytes` — such as a tight cap with very wide rows or an unusually deep multi-way join tree (e.g. 68–101+ simultaneous hash joins under the default 256 MiB cap, or 36–49+ under a 128 MiB cap, depending on projected column widths) — Minnow refuses cleanly with `MemoryAdmissionError` (SQLSTATE `53200`) and frees every byte it allocated. Raising `memoryLimitBytes` lets those deep join pipelines run.
@@ -62,6 +69,8 @@ When a statement cannot fit, Minnow refuses it with `MemoryAdmissionError` (SQLS
 Open live queries keep memory too: each one's SQL, parameters and bookkeeping stay until it is closed. When a statement fails only because of that memory, `err.overCap` is `false` and `classifyError()` reports it as `retryable`: close the live queries you no longer use, and the same statement can run.
 
 An open `cursor()` keeps memory while it waits for you to read its next frame: the frames it has ready, its working memory, and the older row versions its snapshot still needs (a cursor reads the table as it was when it opened, so rows rewritten since then stay in memory until it finishes). A statement that cannot fit beside that memory is refused at once with `err.overCap` `false` (`retryable`), and the cursor keeps working. This happens most often to a write issued inside a `for await` loop over a cursor: read further or finish the cursor (or `break` out of the loop), then retry. A statement that could not fit even with every cursor and live query closed is refused with `err.overCap` `true`.
+
+While the browser's storage is full, rows that could not be written stay in memory. A statement that fits only without them is refused with `err.overCap` `false`: run it again once there is room. See [When storage is full](/docs/storage#when-storage-is-full).
 
 If a value is larger than 64 MiB and also larger than the cap allows (a 65 MiB value at a 64 MiB cap), the memory check can refuse it with `53200` before the 64 MiB limit refuses it with `54000`.
 

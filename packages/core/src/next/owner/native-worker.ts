@@ -137,6 +137,13 @@ export function installOwnerWorker(
         .catch(() => {
           nextBroker.close();
         });
+    } else if (message?.t === "minnow:client" && message.clientPort !== undefined) {
+      const nextClient = message.clientPort;
+      void starting
+        .then((host) => host.server.accept(nextClient))
+        .catch(() => {
+          nextClient.close();
+        });
     } else if (message?.t === "minnow:lifecycle")
       void starting
         .then((host) => {

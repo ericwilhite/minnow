@@ -1518,7 +1518,31 @@ function rejectSemicolons(tokens: Token[]): void {
 }
 
 function normalizeSql(sql: string): { text: string; offset: number } {
-  return { text: sql.trim().replace(/;$/, "").trim(), offset: sql.length - sql.trimStart().length };
+  const text = sql.trim().replace(/;$/, "").trim();
+  return { text: withoutEnd(text), offset: sql.length - sql.trimStart().length };
+}
+
+/**
+ * `text` without a semicolon that only comments (or more semicolons) follow: as in PostgreSQL, it
+ * ends the statement. The texts kept from a statement (a view's query) must not hold it. 0.x
+ * refuses it as a second statement.
+ */
+function withoutEnd(text: string): string {
+  // One in a constant or a comment looks the same here: the tokens decide.
+  if (!recordDeclaredTypes || !/;\s*(?:;|--|\/\*)/.test(text)) return text;
+  let tokens: Token[];
+  try {
+    tokens = tokenize(text);
+  } catch {
+    return text; // The caller reads it again, and reports the error at its place.
+  }
+  let end: number | undefined;
+  for (let index = tokens.length - 2; index >= 0; index -= 1) {
+    const token = tokens[index];
+    if (token?.kind !== "punctuation" || token.text !== ";") break;
+    end = token.start;
+  }
+  return end === undefined ? text : text.slice(0, end).trimEnd();
 }
 
 /**
@@ -2012,7 +2036,8 @@ function compileQueryInternal(
       legacy.annotatePlanIntegerDivision(plan);
       legacy.resolvePlanExactNumericConstants(plan);
     }
-    if (recordDeclaredTypes) plan = separateAliases(plan);
+    // An alias can only hide one of a query around it.
+    if (recordDeclaredTypes && parser.selectBlocks > 1) plan = separateAliases(plan);
     if (options.optimize === false && planHasPendingSelectShapes(plan)) {
       plan.preserveUnoptimizedShape = true;
     }
@@ -3770,22 +3795,85 @@ const MAX_CLONED_AST_NODES = 1_000_000;
 
 interface CloneBudget {
   remaining: number;
+  readonly limit?: number;
   position?: number;
   length?: number;
 }
 
+let activeCloneBudget: CloneBudget | null = null;
+let rewriteCloneBudget: CloneBudget | null = null;
+
+/** Runs `fn` under a cumulative AST-node clone budget across every `clonePlanTree` call. */
+export function withPlanCloneBudget<T>(maxNodes: number, fn: () => T): T {
+  const previous = activeCloneBudget;
+  const remaining = previous === null ? maxNodes : Math.min(previous.remaining, maxNodes);
+  const current = { remaining, limit: maxNodes };
+  activeCloneBudget = current;
+  try {
+    return fn();
+  } finally {
+    if (previous !== null) {
+      const spent = remaining - current.remaining;
+      previous.remaining -= Math.max(0, spent);
+    }
+    activeCloneBudget = previous;
+  }
+}
+
+/**
+ * Installs a statement-scoped AST-node clone budget that is only charged inside
+ * `chargeRewriteClones(...)` (LATERAL and subquery decorrelation rewrites). Ordinary parsing,
+ * CTE/view expansion, and bulk `VALUES`/`MERGE`/`INSERT` statements do not spend this budget.
+ */
+export function withRewriteCloneBudget<T>(maxNodes: number, fn: () => T): T {
+  const previous = rewriteCloneBudget;
+  const remaining = previous === null ? maxNodes : Math.min(previous.remaining, maxNodes);
+  const current = { remaining, limit: maxNodes };
+  rewriteCloneBudget = current;
+  try {
+    return fn();
+  } finally {
+    if (previous !== null) {
+      const spent = remaining - current.remaining;
+      previous.remaining -= Math.max(0, spent);
+    }
+    rewriteCloneBudget = previous;
+  }
+}
+
+/** Activates the enclosing `withRewriteCloneBudget` (if any) for `clonePlanTree` calls inside `fn`. */
+export function chargeRewriteClones<T>(fn: () => T): T {
+  if (rewriteCloneBudget === null || activeCloneBudget !== null) return fn();
+  const previous = activeCloneBudget;
+  activeCloneBudget = rewriteCloneBudget;
+  try {
+    return fn();
+  } finally {
+    activeCloneBudget = previous;
+  }
+}
+
 export function clonePlanTree<T>(value: T): T {
+  return countedClone(
+    value,
+    activeCloneBudget ?? { remaining: MAX_CLONED_AST_NODES, limit: MAX_CLONED_AST_NODES },
+  );
+}
+
+function countedClone<T>(value: T, budget: CloneBudget): T {
+  const memo = new Map<object, unknown>();
   planCloneStats.clones += 1;
-  return cloneTreeValue(value, new Map<object, unknown>(), {
-    remaining: MAX_CLONED_AST_NODES,
-  }) as T;
+  try {
+    return cloneTreeValue(value, memo, budget) as T;
+  } finally {
+    planCloneStats.nodes += memo.size;
+  }
 }
 
 function clonePlanTreeBudgeted<T>(value: T, budget: CloneBudget, position = 0, length = 0): T {
-  planCloneStats.clones += 1;
   budget.position = position;
   budget.length = length;
-  return cloneTreeValue(value, new Map<object, unknown>(), budget) as T;
+  return countedClone(value, budget);
 }
 
 /** A whole-plan pass copy (the pass returns it in place of its input). Metered at its own size. */
@@ -3831,9 +3919,16 @@ export function replaceDiscardedExists(
   else discardedExistsByBlock.set(owner, [...blocks]);
 }
 
-function copyDiscardedExists(source: object, target: object): void {
+/** The copy is rewritten apart from its source, and so is what it still has to bind. */
+function copyDiscardedExists(
+  source: object,
+  target: object,
+  memo: Map<object, unknown>,
+  budget?: CloneBudget,
+): void {
   const list = discardedExistsByBlock.get(source);
-  if (list !== undefined) discardedExistsByBlock.set(target, [...list]);
+  if (list !== undefined)
+    discardedExistsByBlock.set(target, cloneTreeValue(list, memo, budget) as CompiledQuery[]);
 }
 
 const decorrelatedOriginByExpr = new WeakMap<object, Expression>();
@@ -3934,6 +4029,24 @@ export function recordJoinScopes(owner: object, scopes: readonly RecordedJoinSco
 
 export function recordedJoinScopesOf(owner: object): readonly RecordedJoinScope[] {
   return recordedJoinScopesByOwner.get(owner) ?? [];
+}
+
+/**
+ * Drops the recorded ON conditions of `block` and of every query in it. Their names are checked
+ * while the statement is bound. A part of its plan that is prepared again on its own holds
+ * conditions the rewrites have changed since, and the records still have the old ones.
+ */
+export function forgetJoinScopes(block: CompiledQuery): void {
+  recordedJoinScopesByOwner.delete(block);
+  recordedJoinScopesByOwner.delete(block.base);
+  forEachNestedBlock(block, forgetJoinScopes);
+  const visit = (expression: Expression): void => {
+    if (expression.kind === "subquery" || expression.kind === "exists")
+      forgetJoinScopes(expression.block);
+    else forEachChildExpression(expression, visit);
+  };
+  forEachBlockExpression(block, visit);
+  discardedExistsOf(block).forEach(forgetJoinScopes);
 }
 
 function copyRecordedJoinScopes(source: object, target: object, memo: Map<object, unknown>): void {
@@ -4138,8 +4251,8 @@ function copyLoweredStructured<T>(value: T): T {
   });
 }
 
-/** Test-only count of whole-plan copies, which prepared executions are meant never to make. */
-export const planCloneStats = { clones: 0 };
+/** Test-only counts of whole-plan copies and cloned AST nodes. */
+export const planCloneStats = { clones: 0, nodes: 0 };
 
 function cloneTreeValue(
   value: unknown,
@@ -4151,7 +4264,7 @@ function cloneTreeValue(
   if (existing !== undefined) return existing;
   if (budget !== undefined && (budget.remaining -= 1) < 0) {
     throw new SqlCompileError(
-      `SQL plan exceeds maximum AST size (${String(MAX_CLONED_AST_NODES)} nodes)`,
+      `SQL plan exceeds maximum AST size (${String(budget.limit ?? MAX_CLONED_AST_NODES)} nodes)`,
       budget.position ?? 0,
       budget.length ?? 0,
     );
@@ -4194,7 +4307,7 @@ function cloneTreeValue(
   copyExplicitSourceAlias(value, copy);
   if (recordDeclaredTypes) {
     copyCatalogDeclarations(value, copy);
-    copyDiscardedExists(value, copy);
+    copyDiscardedExists(value, copy, memo, budget);
     copyDecorrelatedOrigin(value, copy, memo, budget);
     copyNamedPlaceholders(value, copy);
     if (deferredDistinctOrderErrors.has(value)) deferredDistinctOrderErrors.add(copy);
@@ -11502,6 +11615,8 @@ class Parser {
    */
   #compoundMember = false;
 
+  /** How many SELECTs were parsed, those inside others included. */
+  selectBlocks = 0;
   /** Set when the statement names CURRENT_DATE, CURRENT_TIMESTAMP, or LOCALTIME. */
   usesStatementDatetime = false;
   /** Set when the statement names NEXTVAL or CURRVAL. */
@@ -12028,7 +12143,7 @@ class Parser {
             throw new TypeError(`Conflicting identity declarations for column ${name}`);
           // PostgreSQL-compatible variable-free scalar expression, retained in the catalog.
           this.#keyword("DEFAULT");
-          defaultValue = this.#columnDefault(columnType.sqlDomain);
+          defaultValue = this.#columnDefault(columnType);
           continue;
         }
         if (this.#isKeyword("GENERATED")) {
@@ -12413,12 +12528,28 @@ class Parser {
   }
 
   /** Reads one column DEFAULT while preserving its authored SQL for catalog introspection. */
-  #columnDefault(domain: SqlDomain | undefined): ColumnDefault {
+  #columnDefault(column: { readonly type: string; readonly sqlDomain?: SqlDomain }): ColumnDefault {
     const start = this.#peek().start;
     const expression = this.#expression();
     const sql = this.text.slice(start, this.#peek().start).trim();
     if (sql.length === 0) throw new TypeError("DEFAULT requires an expression");
-    return columnDefaultFor(expression, sql, recordDeclaredTypes && domain?.kind === "numeric");
+    // 1.0 keeps a literal as one only where the column's type holds it as it is written: 7 for an
+    // INTEGER, 'x' for a TEXT. Any other constant ('7' for an INTEGER, 5 for a TEXT, DATE
+    // '2020-01-01', a BIGINT past 2^53) stays the SQL text it is, to be cast as PostgreSQL does.
+    if (recordDeclaredTypes && expression.kind === "literal") {
+      const { value } = expression;
+      const fits =
+        expression.internalSqlValue !== true &&
+        (typeof value === "number"
+          ? column.type === "number" || column.sqlDomain?.kind === "numeric"
+          : typeof value === column.type);
+      if (!fits) return { kind: "expression", sql };
+    }
+    return columnDefaultFor(
+      expression,
+      sql,
+      recordDeclaredTypes && column.sqlDomain?.kind === "numeric",
+    );
   }
 
   /** GENERATED [ALWAYS] AS (expression) STORED. */
@@ -12592,7 +12723,7 @@ class Parser {
         if (recordDeclaredTypes && (identityDeclared || serial))
           throw new TypeError(`Conflicting identity declarations for column ${name}`);
         this.#keyword("DEFAULT");
-        defaultValue = this.#columnDefault(columnType.sqlDomain);
+        defaultValue = this.#columnDefault(columnType);
         continue;
       }
       if (recordDeclaredTypes && this.#isKeyword("GENERATED")) {
@@ -14168,6 +14299,7 @@ class Parser {
     // own tail: only the member's outermost SELECT leaves the compound's clauses alone.
     const compoundMember = this.#compoundMember;
     this.#compoundMember = false;
+    this.selectBlocks += 1;
     this.#keyword("SELECT");
     let distinct = false;
     let distinctOn: Expression[] | undefined;
@@ -15549,17 +15681,23 @@ class Parser {
         };
       const items = this.#expressionList();
       this.#expectPunctuation(")");
-      const membership = items
-        .map((item) => {
-          if (item.kind !== "list") throw new TypeError("A row IN list takes row constructors");
-          return this.#rowComparison("=", fields, item.items);
-        })
-        .reduce((accumulated, condition) => ({
-          kind: "logical" as const,
-          operator: "or" as const,
-          left: accumulated,
-          right: condition,
-        }));
+      const comparisons = items.map((item) => {
+        if (item.kind !== "list") throw new TypeError("A row IN list takes row constructors");
+        return this.#rowComparison("=", fields, item.items);
+      });
+      // Build a balanced OR tree (depth O(log n)) while preserving exact left-to-right order so
+      // long composite-key IN lists from ORMs never hit stack limits during cloning or lowering.
+      const buildBalancedOr = (start: number, end: number): Expression => {
+        if (end - start === 1) return comparisons[start] ?? { kind: "literal", value: false };
+        const mid = (start + end) >> 1;
+        return {
+          kind: "logical",
+          operator: "or",
+          left: buildBalancedOr(start, mid),
+          right: buildBalancedOr(mid, end),
+        };
+      };
+      const membership = buildBalancedOr(0, comparisons.length);
       return negated ? { kind: "not", operand: membership } : membership;
     }
     if (negated) throw new TypeError("Expected IN after NOT");
@@ -16456,6 +16594,7 @@ class Parser {
         kind: "call",
         name: statementDatetimeAliases.get(upper) as ScalarFunctionName,
         arguments: [],
+        ...(upper === "CLOCK_TIMESTAMP" ? { advancingClock: true as const } : {}),
       };
       // LOCALTIMESTAMP is the same instant typed as a timestamp without time zone, which only
       // its text shows: the cast carries that type, as a written TIMESTAMP cast does.
@@ -21954,6 +22093,23 @@ function mergedWildcardColumns(
 }
 
 /**
+ * The source whose columns `source` shows: a correlated subquery wraps its first table in
+ * `SELECT b.* FROM b SEMI JOIN …` to read only the rows the outer query asks for.
+ */
+function unfilteredSource(source: TableSource): TableSource {
+  const { derived } = source;
+  const [item] = derived?.select ?? [];
+  return derived !== undefined &&
+    source.columnAliases === undefined &&
+    derived.select.length === 1 &&
+    item?.expression.kind === "wildcard" &&
+    item.expression.table === derived.base.alias &&
+    derived.joins.every((join) => join.kind === "semi")
+    ? unfilteredSource(derived.base)
+    : source;
+}
+
+/**
  * USING and NATURAL join columns merge, as in PostgreSQL and SQLite: an unqualified reference to
  * one names the left side's value (`SELECT id … JOIN customers USING (id)`), which for an inner
  * or left join is the column of the earlier source that has it. Each name's left owner needs the
@@ -21966,8 +22122,12 @@ export function mergeJoinColumns(
   columnTypeOf?: MergedJoinColumnTypeLookup,
 ): CompiledQuery {
   if (!planHasMergedJoins(plan)) return plan;
-  const columnsFor = (source: TableSource): readonly string[] | undefined =>
-    source.columnAliases ?? sourceWildcardColumns(source, columnsOf);
+  const columnsFor = (source: TableSource): readonly string[] | undefined => {
+    const columns = unfilteredSource(source);
+    return columns.columnAliases ?? sourceWildcardColumns(columns, columnsOf);
+  };
+  const typeFor = (source: TableSource, name: string): MergedJoinType | undefined =>
+    sourceMergedColumnType(unfilteredSource(source), name, columnsOf, columnTypeOf);
   const mergeBlock = (block: CompiledQuery): void => {
     forEachNestedBlock(block, mergeBlock);
     const nested = (expression: Expression): void => {
@@ -21994,7 +22154,7 @@ export function mergeJoinColumns(
           alias: block.base.alias,
           expr: qualifiedColumnExpr(block.base.alias, col),
           merged: false,
-          type: sourceMergedColumnType(block.base, col, columnsOf, columnTypeOf),
+          type: typeFor(block.base, col),
         },
       ]);
     }
@@ -22011,7 +22171,7 @@ export function mergeJoinColumns(
             alias: join.alias,
             expr: qualifiedColumnExpr(join.alias, col),
             merged: false,
-            type: sourceMergedColumnType(join, col, columnsOf, columnTypeOf),
+            type: typeFor(join, col),
           });
           ownersByCol.set(col, list);
         }
@@ -22061,9 +22221,8 @@ export function mergeJoinColumns(
         const leftOwnerSource =
           sources.find((source) => source.alias === leftEntry.alias) ?? block.base;
         const right: Expression = qualifiedColumnExpr(join.alias, name);
-        const leftType =
-          leftEntry.type ?? sourceMergedColumnType(leftOwnerSource, name, columnsOf, columnTypeOf);
-        const rightType = sourceMergedColumnType(join, name, columnsOf, columnTypeOf);
+        const leftType = leftEntry.type ?? typeFor(leftOwnerSource, name);
+        const rightType = typeFor(join, name);
         const common = commonMergedJoinType(leftType, rightType);
         leftEntry.merged = true;
         if (join.full === true) {
@@ -22110,7 +22269,7 @@ export function mergeJoinColumns(
           alias: join.alias,
           expr: qualifiedColumnExpr(join.alias, col),
           merged: false,
-          type: sourceMergedColumnType(join, col, columnsOf, columnTypeOf),
+          type: typeFor(join, col),
         });
         ownersByCol.set(col, list);
       }

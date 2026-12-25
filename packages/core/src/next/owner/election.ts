@@ -73,6 +73,8 @@
  * - `hidden` on mobile (where hidden pages are suspended): graceful step-down: stop admitting,
  *   finish or cancel running statements up to the commit boundary, flush, send `stepDown`, close
  *   the handles, release the locks, terminate.
+ *   Not while full storage keeps commits it acknowledged in its memory only (host.ts "Full
+ *   storage"): stepping down would lose them.
  * - `freeze` and `pagehide`: start bounded step-down in the event handler, then terminate the
  *   worker after release (or at STEP_DOWN_BOUND_MS). A page in bfcache would otherwise
  *   keep it (Firefox, verified) or lose only the lock (Safari). An in-place host, on the relayed
@@ -164,9 +166,10 @@ export const HANDSHAKE_TIMEOUT_MS = 5_000;
 /**
  * Short handshake probe timeout when the broker hands back a port to an owner already proven
  * silent past `SILENT_PROBES_LIMIT`: lets a live owner whose old port dropped welcome at once,
- * and gives Chromium's ~2 s forcible worker termination (`WorkerThread::kForcibleTerminationDelay`)
- * room to release `hostLock` when the hosting tab terminates its own hung worker, without spinning
- * 3 × `HANDSHAKE_TIMEOUT_MS` (15 s) against a remote hung owner.
+ * without spinning 3 × `HANDSHAKE_TIMEOUT_MS` (15 s) against a remote hung owner. It does not
+ * bound how long a terminated worker takes to free `hostLock` (Chromium: ~2 s,
+ * `WorkerThread::kForcibleTerminationDelay`; WebKit: up to 3 s and more): after a `terminated`
+ * signal the probe repeats until the give-up, which then counts from the termination.
  */
 export const DEAD_OWNER_HANDSHAKE_MS = 3_000;
 /** Idle time after which a client releases its liveness lock. */
@@ -342,7 +345,12 @@ export type SkewSignal =
    * (`minProtocol`, absent means `protocol`) step aside. An owner whose range overlaps the
    * client's keeps owning: they can talk.
    */
-  | { readonly t: "supersede"; readonly protocol: number; readonly minProtocol?: number };
+  | { readonly t: "supersede"; readonly protocol: number; readonly minProtocol?: number }
+  /**
+   * From the page hosting a hung owner: it terminated that worker, so a successor can start once
+   * the browser has freed the worker's locks. Older builds ignore it.
+   */
+  | { readonly t: "terminated"; readonly ownerId: string };
 
 export function compareProtocol(
   client: number,

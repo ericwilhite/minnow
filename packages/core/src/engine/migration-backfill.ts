@@ -1,3 +1,4 @@
+import type { SqlDomain } from "../storage/types.js";
 import type { CatalogColumn, CatalogTable } from "./catalog.js";
 import type { AnyTable, MigrationStep } from "./schema.js";
 
@@ -11,6 +12,8 @@ export type ExtendedCatalogColumn = CatalogColumn & {
   readonly declaredTypeName?: string;
   readonly nativeDefault?: bigint | Uint8Array;
   readonly nativeBackfill?: bigint | Uint8Array;
+  /** SQL's ADD COLUMN gave existing rows this value: no schema declared it as a backfill. */
+  readonly backfillFromSql?: true;
 };
 
 export interface NativeMigrationHooks {
@@ -25,6 +28,11 @@ export interface NativeMigrationHooks {
     tableName: string,
     columnName: string,
   ) => void;
+  /** Whether both are arrays of one element type, however its name is written. */
+  readonly sameArrayType: (
+    existing: SqlDomain | undefined,
+    defined: SqlDomain | undefined,
+  ) => boolean;
   readonly nativeValuesEqual: (
     left: bigint | Uint8Array | undefined,
     right: bigint | Uint8Array | undefined,

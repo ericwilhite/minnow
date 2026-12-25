@@ -45,7 +45,9 @@ import { validateStoreName } from "../store-name.js";
  *   2.5, 6.0 and 9.5 s; dead at 10.5 s). After `SILENT_PROBES_LIMIT` unanswered probes the
  *   connection is dead whatever the lock or the broker says (a live owner is not a live
  *   connection): if this page hosts that worker, it terminates the worker and releases its host
- *   lock immediately without step-down; otherwise it starts a new generation, resolved through the
+ *   lock immediately without step-down, and tells the other tabs (`terminated`): every tab's
+ *   give-up then counts from the termination, because the browser may free the worker's locks
+ *   seconds later. Otherwise it starts a new generation, resolved through the
  *   ledger. Any message from the owner resets the count.
  *
  * ## Liveness
@@ -86,25 +88,18 @@ import {
   type LifecycleEvent,
   type SkewSignal,
 } from "./election.js";
-import { DatabaseIdentityExhaustedError, OriginPersistenceRequiredError } from "../errors.js";
-import { MemoryAdmissionError } from "../memory-values.js";
-import { InvalidStoreNameError } from "../store-name.js";
+import { quotaRefusal } from "../storage-errors.js";
 import {
   ClientClosedError,
   ConnectionRefusedError,
-  DurableFormatError,
-  LegacyDataError,
-  LogCorruptionError,
-  ManifestCorruptionError,
   OwnerUnreachableError,
   OwnerUnresponsiveError,
-  StoreConflictError,
-  StoreCorruptionError,
-  StoreLockedError,
   StoreQuotaError,
   fromWireError,
   ownerErrorRegistry,
 } from "./errors.js";
+import { fullStorageTiming, RestartPace } from "./full-storage-timing.js";
+import { isTerminalStartupError } from "./startup-errors.js";
 import type { OwnerHostCommand, OwnerHostInit, OwnerHostStatus } from "./host.js";
 import {
   ALIVE_INTERVAL_MS,
@@ -115,35 +110,6 @@ import {
   type StepDown,
 } from "./protocol.js";
 import { watchLock, webLocks, type WebLockManager } from "./web-locks.js";
-
-/**
- * Deterministic refusals reported during owner startup: starting the same owner again on the same
- * store, settings and origin fails the same way, so the typed refusal surfaces on the first
- * failure (one spawn, its locks released) instead of being retried for the discovery bound and
- * wrapped in `OwnerUnreachableError`. A legacy, corrupt or newer-format store (`DurableFormatError`
- * covers `UnsupportedCatalogError` and `UnsupportedEncodingError`); a store another adapter or
- * process holds; a full origin (`StoreQuotaError`); an exhausted database identity; an invalid
- * store name; a memory minimum above the cap (`overCap`; plain memory pressure is transient and
- * retried); or required origin persistence declined inside a worker backend opener. Automatic
- * retries stop; an explicit `start()` after the condition changed (space freed, a larger cap,
- * persistence granted) tries again.
- */
-function isTerminalStartupError(error: unknown): error is Error {
-  return (
-    error instanceof LegacyDataError ||
-    error instanceof StoreCorruptionError ||
-    error instanceof StoreConflictError ||
-    error instanceof StoreLockedError ||
-    error instanceof LogCorruptionError ||
-    error instanceof ManifestCorruptionError ||
-    error instanceof DurableFormatError ||
-    error instanceof StoreQuotaError ||
-    error instanceof DatabaseIdentityExhaustedError ||
-    error instanceof OriginPersistenceRequiredError ||
-    error instanceof InvalidStoreNameError ||
-    (error instanceof MemoryAdmissionError && error.overCap)
-  );
-}
 
 /** A started owner, as the connector controls it. */
 export interface OwnerHandle {
@@ -158,6 +124,8 @@ export interface OwnerHandle {
    * database opened). Without it, startup reports no progress: it must be ready within one bound.
    */
   progress?(listener: (phase: string) => void): void;
+  /** Connects `port` to the running owner: how its own page reaches it again without a broker. */
+  attachClient?(port: MessagePort): void;
   /** Sends a fresh broker port to the running owner worker (WebKit 26.6 SharedWorker replacement). */
   reattachBroker?(brokerPort: MessagePort): void;
   /** Calls `listener` when the owner worker asks for a fresh broker port for `instance`. */
@@ -168,7 +136,8 @@ export interface OwnerHandle {
    * Steps it down gracefully, then stops it (DECISIONS.md "Step-down"): the owner stops starting
    * storage work, lets what is in flight finish, closes its session and releases its lease; only
    * then is the worker terminated, or after `STEP_DOWN_BOUND_MS` regardless. Without it (an owner
-   * that cannot step down), `terminate`.
+   * that cannot step down), `terminate`. Rejects with the `StoreQuotaError` if commits it had
+   * acknowledged under relaxed durability were lost, because storage refused them to the end.
    */
   stepDown?(reason: StepDown["reason"]): Promise<void>;
 }
@@ -299,8 +268,13 @@ export class OwnerConnector {
   #fresh = false;
   /** Owner id proven silent past `SILENT_PROBES_LIMIT`, cleared once any owner welcomes us. */
   #deadOwnerId: string | null = null;
-  /** When continuous silence began against `#deadOwnerId` (`Date.now()` clock). */
+  /**
+   * When continuous silence began against `#deadOwnerId` (`Date.now()` clock), or, once the page
+   * hosting it terminated it, when that was: from then on the wait is for a successor.
+   */
   #deadOwnerSince: number | null = null;
+  /** The last owner known to be terminated by its page (this one or another), and since when. */
+  #terminatedOwner: { readonly id: string; readonly at: number } | null = null;
   /** Owner announcements on the database's channel (host.ts), or null without BroadcastChannel. */
   readonly #announcements: BroadcastChannel | null;
   /** An owner this context is starting (not yet ready), or the host-lock wait before it. */
@@ -318,6 +292,15 @@ export class OwnerConnector {
   #attachOwnerGone = false;
   /** Non-retryable startup refusal hit on the latest attempt: suppress automatic retries. */
   #terminalStartup = false;
+  /** When full storage last refused the owner's start (`Date.now()`), until another outcome. */
+  #storageFullAt: number | null = null;
+  /** Starts refused in a row by full storage, and the timer to the next one. */
+  #fullStarts = 0;
+  #fullTimer: ReturnType<typeof setTimeout> | null = null;
+  /** How long an owner started here serves, if full storage fails it (host.ts `serveForMs`). */
+  readonly #pace = new RestartPace();
+  /** The owner this page hosts ended this page's connection only (a snapshot import did). */
+  #hostedReset = false;
   /** Page is frozen or hiding (`freeze` / `pagehide`): suppress auto-restart until resumed or new activity. */
   #suspended = false;
   /** Page is hidden (`visibilityState === "hidden"`): suppress auto-restart on idle `hidden` step-down. */
@@ -357,7 +340,13 @@ export class OwnerConnector {
     this.#client.onDatabaseReplaced = () => {
       this.close();
     };
+    this.#client.onRequestWhileFull = () => {
+      if (this.#connecting === null && this.#fullRetryDue())
+        void this.start().catch(() => undefined);
+      return this.#connecting !== null;
+    };
     this.#client.onConnectionReset = () => {
+      this.#hostedReset = this.#hosting !== null;
       this.#ownerLeft("closing");
     };
     this.#client.onStepDown = (reason) => {
@@ -400,6 +389,7 @@ export class OwnerConnector {
   start(): Promise<void> {
     if (this.#connecting !== null) return this.#connecting;
     this.#suspended = false;
+    this.#clearFullTimer();
     const attempt = ownedController();
     this.#attempt = attempt;
     this.#attemptWait = new Promise<never>((_, reject) => {
@@ -433,6 +423,8 @@ export class OwnerConnector {
           this.#hostingBrokerInstance = null;
         }
         if (this.#status === "connecting") {
+          this.#storageFullAt = error instanceof StoreQuotaError ? Date.now() : null;
+          this.#fullStarts = this.#storageFullAt === null ? 0 : this.#fullStarts + 1;
           if (isTerminalStartupError(error)) {
             const detail = new OwnerUnreachableError(error.message);
             this.#status = "unreachable";
@@ -440,6 +432,7 @@ export class OwnerConnector {
             this.#disarmUnresponsive();
             this.#lastFailure = detail;
             this.#client.giveUp(error.message, error);
+            this.#retryWhileFull();
             this.#notifyState();
             this.#options.onUnreachable?.(detail);
             throw error;
@@ -542,7 +535,7 @@ export class OwnerConnector {
   /**
    * The unresponsive deadline: armed once, at the first `unreachable` since the last connection;
    * retries in between do not restart it. When silence probing already proved the sole held owner
-   * hung, elapsed silence is deducted so waiting requests do not stack another full grace period.
+   * hung, elapsed silence (since its termination, if its page terminated it) is deducted so waiting requests do not stack another full grace period.
    * A connection clears it (`#attach`), and so does close.
    */
   #armUnresponsive(): void {
@@ -572,6 +565,42 @@ export class OwnerConnector {
     this.#unresponsiveTimer = null;
   }
 
+  /** Whether full storage refused the last start, long enough ago to try another. */
+  #fullRetryDue(): boolean {
+    return (
+      this.#status === "unreachable" &&
+      this.#storageFullAt !== null &&
+      Date.now() - this.#storageFullAt >= fullStorageTiming.restartMs
+    );
+  }
+
+  /**
+   * Full storage refused the owner's start, and live queries wait for one: nobody sends anything,
+   * so a timer starts it again, each refusal doubling the wait up to `restartMaxMs`.
+   */
+  #retryWhileFull(): void {
+    if (this.#status !== "unreachable" || this.#storageFullAt === null) return;
+    if (this.#client.liveCount === 0) {
+      this.#clearFullTimer();
+      return;
+    }
+    if (this.#fullTimer !== null) return;
+    const { restartMs, restartMaxMs } = fullStorageTiming;
+    const wait = Math.min(restartMs * 2 ** (this.#fullStarts - 1), restartMaxMs);
+    this.#fullTimer = setTimeout(
+      () => {
+        this.#fullTimer = null;
+        if (this.#client.liveCount > 0) this.#retryIfUnreachable();
+      },
+      Math.max(0, this.#storageFullAt + wait - Date.now()),
+    );
+  }
+
+  #clearFullTimer(): void {
+    if (this.#fullTimer !== null) clearTimeout(this.#fullTimer);
+    this.#fullTimer = null;
+  }
+
   /** Connects again if connecting gave up (`unreachable`): something says it may work now. */
   #retryIfUnreachable(): void {
     if (this.#status === "unreachable") void this.start().catch(() => undefined);
@@ -584,6 +613,7 @@ export class OwnerConnector {
       this.#suspendedPending = this.#client.pendingCount;
       this.#suspendedLive = this.#client.liveCount;
       this.#stopWatch();
+      this.#clearFullTimer();
       if (this.#silenceTimer !== null) {
         clearTimeout(this.#silenceTimer);
         this.#silenceTimer = null;
@@ -624,6 +654,7 @@ export class OwnerConnector {
         !this.#terminalStartup
       )
         void this.start().catch(() => undefined);
+      else this.#retryWhileFull();
     }
     const hosting = this.#hosting;
     if (hosting === null) return;
@@ -633,7 +664,9 @@ export class OwnerConnector {
   /**
    * Stops a hosted owner: gracefully and bounded where the handle can (WebKit leaves IndexedDB
    * wedged for the browser session when a worker dies with transactions in flight: DECISIONS.md
-   * "Step-down"), else at once. The page's own host lock goes after.
+   * "Step-down"), else at once. The page's own host lock goes after. Resolves with the refusal if
+   * the owner lost relaxed commits to full storage (`OwnerHandle.stepDown`), which it has reported
+   * itself: nothing is unsettled then, and a reload would bring nothing back.
    */
   #stepDown(
     hosting: { readonly handle: OwnerHandle; readonly lock: HeldLock },
@@ -645,20 +678,36 @@ export class OwnerConnector {
       hosting.lock.release();
       return;
     }
-    void stepping.then(
-      () => hosting.lock.release(),
+    this.#released = stepping.then(
+      () => {
+        hosting.lock.release();
+        return null;
+      },
       (error: unknown) => {
-        console.error("Owner step-down failed; reload this page", error);
+        const lost = quotaRefusal(error);
+        if (lost === null) console.error("Owner step-down failed; reload this page", error);
         hosting.handle.terminate();
         hosting.lock.release();
+        return lost;
       },
     );
   }
 
+  /**
+   * After `close()`: resolves once the owner this context hosted has let go, with the refusal if
+   * relaxed commits were lost because storage was still full, else null.
+   */
+  get released(): Promise<StoreQuotaError | null> {
+    return this.#released;
+  }
+  #released: Promise<StoreQuotaError | null> = Promise.resolve(null);
+
   close(): void {
     if (this.#status === "closed") return;
     this.#status = "closed";
+    this.#released = Promise.resolve(null);
     this.#clearAttemptTimer();
+    this.#clearFullTimer();
     this.#attempt?.abort(new ClientClosedError());
     this.#announcements?.close();
     if (this.#silenceTimer !== null) clearTimeout(this.#silenceTimer);
@@ -716,6 +765,12 @@ export class OwnerConnector {
       if (this.#status !== "connecting") {
         this.#status = "connecting";
         this.#notifyState();
+      }
+      if (this.#hostedReset) {
+        this.#hostedReset = false;
+        // With a broker, asking it finds that owner again.
+        if (this.#options.openBroker === null && (await this.#attachHosted())) return;
+        continue;
       }
       const registeredEpoch = this.#registeredEpoch;
       const answer =
@@ -837,6 +892,8 @@ export class OwnerConnector {
       this.#deadOwnerId = null;
       this.#deadOwnerSince = null;
       this.#disarmUnresponsive();
+      this.#storageFullAt = null;
+      this.#fullStarts = 0;
       this.#silence = {
         rounds: 0,
         messageAt: this.#client.lastMessageAt,
@@ -872,6 +929,27 @@ export class OwnerConnector {
       await this.#untilClosed(this.#nextRegistration(10));
       return false;
     }
+  }
+
+  /**
+   * Connects again to the owner this page hosts, which still holds the host lock: waiting for that
+   * lock would wait for it. False if it cannot be reached: then it is ended, so that `#host`
+   * gets the lock.
+   */
+  async #attachHosted(): Promise<boolean> {
+    const hosting = this.#hosting;
+    if (hosting === null) return false;
+    if (hosting.handle.attachClient !== undefined) {
+      const channel = new MessageChannel();
+      hosting.handle.attachClient(channel.port2);
+      if (await this.#attach(channel.port1)) return true;
+    }
+    if (this.#hosting === hosting) {
+      this.#hosting = null;
+      this.#hostingBrokerInstance = null;
+      this.#stepDown(hosting, "closing");
+    }
+    return false;
   }
 
   /** Queues for the host lock; on the grant starts an owner and connects. False: someone else won. */
@@ -942,6 +1020,7 @@ export class OwnerConnector {
     let brokerPort: MessagePort | null = null;
     try {
       brokerPort = this.#options.openBroker?.() ?? null;
+      this.#pace.started();
       handle = start({
         database,
         build: this.#options.build ?? "",
@@ -955,6 +1034,7 @@ export class OwnerConnector {
           protocol: this.#client.protocol,
           minProtocol: this.#client.minProtocol,
           progressBoundMs: this.#options.brokerBoundMs ?? BROKER_REQUEST_BOUND_MS,
+          serveForMs: this.#pace.leastMs,
         },
       });
     } catch (error) {
@@ -1428,13 +1508,27 @@ export class OwnerConnector {
     }
     // A new request while connecting had given up: try again (bounded, as always), except after a
     // non-retryable terminal startup refusal where respawning on every request would thrash.
+    // Full storage is the exception (`isTerminalStartupError`): a request then asks for itself
+    // (`onRequestWhileFull`), live queries have a timer.
     if (!this.#terminalStartup) this.#retryIfUnreachable();
+    else this.#retryWhileFull();
     this.#updateWatch();
     this.#updateLiveness();
     this.#updateSilence();
   }
 
-  /** An owner announced itself (host.ts). Not ours: ours was replaced; reconnect and resend. */
+  /**
+   * The page hosting owner `id` terminated it as hung. Only the give-up is affected: it counts
+   * from now, once per owner, so a repeated or forged signal cannot keep a client waiting, and no
+   * connection is dropped on its word.
+   */
+  #ownerTerminated(id: string): void {
+    if (this.#terminatedOwner?.id === id) return;
+    const at = Date.now();
+    this.#terminatedOwner = { id, at };
+    if (this.#deadOwnerId === id) this.#deadOwnerSince = at;
+  }
+
   /**
    * An owner announced itself (host.ts). A hint, never proof (B5-p2d review 1, D1): only an epoch
    * above our owner's counts, and then only once the host lock confirms our owner no longer holds
@@ -1442,7 +1536,8 @@ export class OwnerConnector {
    * alone.
    */
   async #announced(signal: SkewSignal): Promise<void> {
-    if (signal.t === "owner") this.#retryIfUnreachable();
+    if (signal.t === "terminated") this.#ownerTerminated(signal.ownerId);
+    if (signal.t === "owner" || signal.t === "terminated") this.#retryIfUnreachable();
     if (signal.t !== "owner" || !this.#isConnected()) return;
     const current = this.#client.ownerId;
     if (current === null || signal.ownerId === current) return;
@@ -1546,7 +1641,16 @@ export class OwnerConnector {
       const hosting = this.#hosting;
       if (hosting !== null) {
         // This page hosts the hung worker: terminate it at once so hostLock + storage handles are
-        // released and this page (or another tab) can elect a fresh owner immediately.
+        // released and this page (or another tab) can elect a fresh owner. The browser may take
+        // seconds to end a busy worker and free its locks (WebKit: 0.2-3 s and more), so every
+        // tab's give-up counts from here, not from when the silence began.
+        if (this.#deadOwnerId !== null) {
+          this.#announcements?.postMessage({
+            t: "terminated",
+            ownerId: this.#deadOwnerId,
+          } satisfies SkewSignal);
+          this.#ownerTerminated(this.#deadOwnerId);
+        }
         this.#hosting = null;
         this.#hostingBrokerInstance = null;
         this.#stopWatch();
@@ -1558,6 +1662,9 @@ export class OwnerConnector {
         }
         return;
       }
+      const terminated = this.#terminatedOwner;
+      if (terminated !== null && terminated.id === this.#deadOwnerId)
+        this.#deadOwnerSince = Math.max(this.#deadOwnerSince, terminated.at);
       this.#ownerLeft("closing");
       return;
     }
@@ -1743,6 +1850,7 @@ export function workerOwner(
     });
     let isReady = false;
     let finished = false;
+    let commitsLost: Error | null = null;
     let stepping: Promise<void> | null = null;
     const progressListeners: Array<(phase: string) => void> = [];
     const reattachListeners: Array<(instance: string) => void> = [];
@@ -1772,6 +1880,8 @@ export function workerOwner(
           finished = true;
           if (status.reloadSuggested)
             console.error("Owner release was unsettled; reload this page");
+          if (status.commitsLost !== undefined)
+            commitsLost = fromWireError(status.commitsLost, ownerErrorRegistry);
           rejectReady(new Error("The owner stopped before it was ready"));
           resolveStopped(status.reason);
           worker.terminate();
@@ -1816,6 +1926,15 @@ export function workerOwner(
       progress: (listener) => {
         progressListeners.push(listener);
       },
+      attachClient: (clientPort) => {
+        if (finished) {
+          clientPort.close();
+          return;
+        }
+        worker.postMessage({ t: "minnow:client", clientPort } satisfies OwnerHostCommand, [
+          clientPort,
+        ]);
+      },
       reattachBroker: (brokerPort) => {
         if (finished) {
           brokerPort.close();
@@ -1852,6 +1971,7 @@ export function workerOwner(
             console.error("Owner step-down did not settle; reload this page");
             terminate();
           }
+          if (commitsLost !== null) throw commitsLost;
         })();
         return stepping;
       },

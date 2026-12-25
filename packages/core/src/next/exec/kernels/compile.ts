@@ -65,7 +65,14 @@ import { compileExtremum, compileText } from "./text.js";
 import { compileCast } from "./cast.js";
 import { compileCompare, compileDistinctFrom } from "./compare.js";
 import { compileInList, compileJunction, compileNot, compileTest } from "./logic.js";
-import { flatOf, isValidSlot, slotOf, type Compiled, type OutputArena } from "./vectors.js";
+import {
+  flatOf,
+  isValidSlot,
+  retyped,
+  slotOf,
+  type Compiled,
+  type OutputArena,
+} from "./vectors.js";
 
 /** Parameter slot values, filled per execution (`BoundParameters.slots` plus init plans and clock). */
 export interface ParameterSlots {
@@ -193,7 +200,7 @@ class RetypeNode implements Compiled {
     readonly input: Compiled,
   ) {}
   evaluate(batch: Batch, rows: Selection | null): Vector {
-    return { ...this.input.evaluate(batch, rows), type: this.type };
+    return retyped(this.input.evaluate(batch, rows), this.type);
   }
 }
 
@@ -208,6 +215,33 @@ class ConstantNode implements Compiled {
   evaluate(batch: Batch): Vector {
     this.#vector.length = batch.length;
     return this.#vector;
+  }
+}
+
+/**
+ * An expression that two places of one evaluation read: computed for the first (`evaluate`), and
+ * given to the second as it is (`again`, asked for some of the same rows). Computed for each, a
+ * volatile expression would give them different values, and one that a slice stops (row-expr-host.ts)
+ * would drop the result for the one's rows whenever the other's were asked for, without end.
+ */
+class OnceNode implements Compiled {
+  #value: Vector | null = null;
+  readonly again: Compiled;
+  constructor(readonly inner: Compiled) {
+    this.again = {
+      type: inner.type,
+      evaluate: () => {
+        const value = this.#value;
+        if (value === null) throw new Error("An expression was read again before it was computed");
+        return value;
+      },
+    };
+  }
+  get type(): PhysicalType {
+    return this.inner.type;
+  }
+  evaluate(batch: Batch, rows: Selection | null): Vector {
+    return (this.#value = this.inner.evaluate(batch, rows));
   }
 }
 
@@ -893,15 +927,16 @@ function bindKernel(
       const nullValue = allocateFlat(expr.type, 1);
       nullValue.length = 1;
       nullValue.validity = new Uint32Array(1);
+      const once = new OnceNode(a);
       return compileCase(
         expr.type,
         [
           {
-            when: compileCompare("=", a, b, null, arena),
+            when: compileCompare("=", once, b, null, arena),
             then: new ConstantNode(expr.type, nullValue),
           },
         ],
-        a,
+        once.again,
         arena,
       );
     }

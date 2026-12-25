@@ -14,6 +14,8 @@ import {
   compileWithVolatileRelations,
   namedPlaceholders,
   parsedNamedPlaceholders,
+  withPlanCloneBudget,
+  withRewriteCloneBudget,
   type CompiledStatement,
   type TransactionMode,
 } from "../../engine/query.js";
@@ -46,7 +48,14 @@ import { markEitherJoins } from "./either-joins.js";
 import { orderedPages } from "./ordered-page.js";
 import { narrowReads } from "./narrow-reads.js";
 import { pageFirst } from "./page-first.js";
-import { descriptorOf, lowerDdl, relationExists, tableInput, tryLowerNativeDdl } from "./ddl.js";
+import {
+  ctasQueryText,
+  descriptorOf,
+  lowerDdl,
+  relationExists,
+  tableInput,
+  tryLowerNativeDdl,
+} from "./ddl.js";
 import { frontEndError, PlanningError, unsupported } from "./errors.js";
 import { UnsupportedPlanError } from "../errors.js";
 import type { ExpressionState } from "./expressions.js";
@@ -62,6 +71,7 @@ import { markKeyEnds } from "./key-ends.js";
 import { markNearestRows } from "./nearest-rows.js";
 import { placeCtes, SharedCtes } from "./shared-ctes.js";
 import { shareRepeatedRows } from "./shared-rows.js";
+import { mapInputs } from "./tree.js";
 import type { OuterResolver } from "./from.js";
 import { expressionObjects } from "./expression-objects.js";
 import type {
@@ -127,18 +137,6 @@ const SETTINGS: Readonly<Record<string, string>> = {
   max_identifier_length: "63",
 };
 
-/**
- * The query of `CREATE TABLE [IF NOT EXISTS] name AS query`, as written: the compiled statement
- * keeps no text of it, and its follow-up INSERT must lower it again at the new catalog version.
- */
-
-function ctasQueryText(text: string): string {
-  const match =
-    /^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"(?:[^"]|"")+"|[^\s(]+)\s+AS\s+/iu.exec(text);
-  if (match === null) throw new PlanningError("Malformed CREATE TABLE AS", "42601");
-  return text.slice(match[0].length).replace(/;\s*$/u, "");
-}
-
 interface Planning {
   readonly builder: PlanBuilder;
   readonly state: ExpressionState;
@@ -187,6 +185,32 @@ function planning(
   return { builder, state, placeholders };
 }
 
+/**
+ * Structural invariant for every finished `PhysicalPlan`: every `cteScan` and `sharedScan` across
+ * `root`, `initPlans`, `sharedPlans`, and `ctePlans` must reference a placed slot (`>= 0`) present
+ * in `ctePlans` / `sharedPlans`. Prevents any alternative or fallback plan (such as page-first
+ * attempts) from skipping `placeCtes` or leaving a dangling scan reference.
+ */
+function assertPlacedSubplans(plan: {
+  readonly root: Rel;
+  readonly initPlans: PhysicalPlan["initPlans"];
+  readonly sharedPlans?: PhysicalPlan["sharedPlans"];
+  readonly ctePlans?: PhysicalPlan["ctePlans"];
+}): void {
+  const validCtes = new Set((plan.ctePlans ?? []).map((entry) => entry.slot));
+  const verify = (rel: Rel): Rel => {
+    if (rel.op === "cteScan" && (rel.slot < 0 || !validCtes.has(rel.slot))) {
+      throw new Error(`Unplaced CTE scan slot ${String(rel.slot)} in physical plan`);
+    }
+    mapInputs(rel, verify);
+    return rel;
+  };
+  verify(plan.root);
+  for (const entry of plan.initPlans) verify(entry.plan);
+  for (const entry of plan.sharedPlans ?? []) verify(entry.plan);
+  for (const entry of plan.ctePlans ?? []) verify(entry.plan);
+}
+
 function physicalPlan(
   root: Rel,
   columns: readonly OutputColumn[],
@@ -227,13 +251,13 @@ function physicalPlan(
     slot: entry.slot,
     plan: placed(simplified(entry.plan), false),
   }));
+  const loweredCtes: ReadonlyMap<number, Rel> = ctes?.plans() ?? new Map();
   const { ctePlans, ...withCtes } = placeCtes(
     optimizedRoot,
     optimizedInitPlans,
-    new Map(
-      [...(ctes?.plans() ?? [])].map(([slot, rel]) => [slot, placed(simplified(rel), false)]),
-    ),
+    new Map([...loweredCtes].map(([slot, rel]) => [slot, placed(simplified(rel), false)])),
     () => plan.builder.slot({ kind: "bool" }),
+    attempted,
   );
   // Slots with one value for the whole statement: placeholders, the clock, init plans and CTEs.
   const constantSlots = new Set(initSlots);
@@ -246,11 +270,10 @@ function physicalPlan(
     constantSlots,
     plan.builder,
   );
-  return {
+  const combinedShared = [...(repeated.sharedPlans ?? []), ...(withCtes.sharedPlans ?? [])];
+  const result: PhysicalPlan = {
     ...repeated,
-    ...(attempted.length === 0
-      ? {}
-      : { sharedPlans: [...(repeated.sharedPlans ?? []), ...attempted] }),
+    ...(combinedShared.length === 0 ? {} : { sharedPlans: combinedShared }),
     ...(ctePlans === undefined ? {} : { ctePlans }),
     ...(plan.builder.ftsQueries.length ? { ftsQueries: [...plan.builder.ftsQueries] } : {}),
     ...(plan.builder.ftsParameters.size
@@ -269,6 +292,9 @@ function physicalPlan(
     volatile: plan.state.volatile,
     hasRowLocking: plan.builder.rowLocking !== undefined,
   };
+  // Only a CTE that was lowered has scans to place.
+  if (loweredCtes.size > 0) assertPlacedSubplans(result);
+  return result;
 }
 
 const ROW_LOCK_INTENT: Readonly<Record<RowLocking, LoweredRowLocking>> = {
@@ -862,6 +888,7 @@ function lowerStatementText(text: string, context: LoweringContext): LoweredStat
         parameters: [],
         change: result.change,
         followUp: result.followUp,
+        ...(result.added === undefined ? {} : { added: result.added }),
       };
     }
   }
@@ -890,28 +917,52 @@ export function resetLateralRewriteFallbackCounts(): void {
   lateralRewriteFallbacks.equalityDecorrelation = 0;
 }
 
-function isRewriteFallbackError(error: unknown): boolean {
+const MAX_STATEMENT_CLONE_NODES = 300_000;
+const MAX_FALLBACK_CLONE_NODES = 60_000;
+
+function mentionsRewriteArtifact(message: string): boolean {
   return (
-    error instanceof PlanningError ||
-    error instanceof UnsupportedPlanError ||
-    error instanceof TypeError
+    message.includes("\0") || message.includes("(correlation alias ") || message.includes("__lp_")
   );
 }
 
 /**
+ * Whether `error` can plausibly be caused by an optional LATERAL rewrite rather than an intrinsic
+ * defect of the SQL statement itself (syntax, unknown/ambiguous user identifier, type/function
+ * mismatch, complexity cap, or data error). Statement-intrinsic errors must fail fast without
+ * re-running an exponential unshared plan.
+ */
+function isRewriteFallbackError(error: unknown): boolean {
+  if (error instanceof UnsupportedPlanError) return true;
+  const translated = frontEndError(error);
+  if (translated instanceof UnsupportedPlanError) return true;
+  if (!(translated instanceof PlanningError)) return false;
+  const state = translated.sqlState;
+  if (state === "0A000") return true;
+  if (state === "42703" || state === "42P01" || state === "42702") {
+    return mentionsRewriteArtifact(translated.message);
+  }
+  return false;
+}
+
+/**
  * Lowers `text` once with optional LATERAL prefix-sharing and equality-decorrelation rewrites
- * enabled. If a rewrite fired and planning/typing/lowering raises a planning or type error,
- * retries without that rewrite so an optimization can never break a query the ordinary plan
- * accepts. When both forms fail, throws the plain form's error.
+ * enabled. If a rewrite fired and raises a rewrite-attributable `0A000` or internal-alias error,
+ * retries without that rewrite under a tight clone-node budget so an optimization never breaks a
+ * valid query and never blocks on an exponential retry.
  */
 function lowerStatementWithFallback(text: string, context: LoweringContext): LoweredStatement {
+  const rewriteBudget = Math.max(MAX_STATEMENT_CLONE_NODES, text.length * 4);
+  const fallbackBudget = Math.max(MAX_FALLBACK_CLONE_NODES, text.length * 4);
   if (isLateralRewriteModeForced()) {
-    return lowerStatement(text, context);
+    return withRewriteCloneBudget(rewriteBudget, () => lowerStatement(text, context));
   }
   const trace: LateralRewriteTrace = { sharedPrefix: false, equalityDecorrelated: false };
   try {
-    return withLateralRewriteContext({ sharePrefix: true, forceLateralProbes: false }, trace, () =>
-      lowerStatement(text, context),
+    return withRewriteCloneBudget(rewriteBudget, () =>
+      withLateralRewriteContext({ sharePrefix: true, forceLateralProbes: false }, trace, () =>
+        lowerStatement(text, context),
+      ),
     );
   } catch (error) {
     if (!isRewriteFallbackError(error) || (!trace.sharedPrefix && !trace.equalityDecorrelated)) {
@@ -922,10 +973,12 @@ function lowerStatementWithFallback(text: string, context: LoweringContext): Low
     if (trace.sharedPrefix) {
       const retryTrace: LateralRewriteTrace = { sharedPrefix: false, equalityDecorrelated: false };
       try {
-        const result = withLateralRewriteContext(
-          { sharePrefix: false, forceLateralProbes: false },
-          retryTrace,
-          () => lowerStatement(text, context),
+        const result = withPlanCloneBudget(fallbackBudget, () =>
+          withLateralRewriteContext(
+            { sharePrefix: false, forceLateralProbes: false },
+            retryTrace,
+            () => lowerStatement(text, context),
+          ),
         );
         lateralRewriteFallbacks.prefixSharing += 1;
         return result;
@@ -938,10 +991,10 @@ function lowerStatementWithFallback(text: string, context: LoweringContext): Low
       }
     }
     if (tryProbeFallback) {
-      const result = withLateralRewriteContext(
-        { sharePrefix: false, forceLateralProbes: true },
-        null,
-        () => lowerStatement(text, context),
+      const result = withPlanCloneBudget(fallbackBudget, () =>
+        withLateralRewriteContext({ sharePrefix: false, forceLateralProbes: true }, null, () =>
+          lowerStatement(text, context),
+        ),
       );
       lateralRewriteFallbacks.equalityDecorrelation += 1;
       return result;

@@ -11,6 +11,8 @@ import { MinnowError } from "../minnow-error.js";
 export class SpaceFailedError extends MinnowError {
   readonly code = "MINNOW_SPACE_FAILED";
   override readonly name = "SpaceFailedError";
+  /** Set when full storage is why: a reopen settles it, and reads go on (`rootUnsettled`). */
+  readonly storageFull?: true;
   constructor(cause?: unknown) {
     super(
       "The extent space failed after a rejected publish; reopen the store",
@@ -30,6 +32,53 @@ export class StoreQuotaError extends MinnowError {
   constructor(message = "Storage quota exceeded") {
     super(message);
   }
+}
+
+/**
+ * The refusal of space behind `error`: `error` itself, or a cause of it, that is a
+ * `StoreQuotaError` (matched by code, so one rebuilt from a message counts too). Null when full
+ * storage is not the reason. A refused *spill* is the statement's own failure and is not one.
+ */
+export function quotaRefusal(error: unknown): StoreQuotaError | null {
+  let current: unknown = error;
+  for (let depth = 0; depth < 8 && typeof current === "object" && current !== null; depth++) {
+    const record = current as { readonly code?: unknown; readonly cause?: unknown };
+    if (record.code === "MINNOW_STORE_QUOTA") return current as StoreQuotaError;
+    current = record.cause;
+  }
+  return null;
+}
+
+/**
+ * A root was written whole, and then storage refused to store it: a reopen may find it or not. It
+ * is no `StoreQuotaError`, also not as a cause, since that promises that nothing changed.
+ */
+export function rootUnsettled(refusal: StoreQuotaError): SpaceFailedError {
+  const error = new SpaceFailedError();
+  error.message = `A root was written and may not be stored: ${refusal.message}`;
+  Object.defineProperty(error, "storageFull", { value: true, enumerable: true });
+  return error;
+}
+
+/** Whether full storage is the reason of `error`: a refusal, or a root that one left unsettled. */
+export function failedForSpace(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 8 && typeof current === "object" && current !== null; depth++) {
+    const record = current as { readonly storageFull?: unknown; readonly cause?: unknown };
+    if (record.storageFull === true) return true;
+    current = record.cause;
+  }
+  return quotaRefusal(error) !== null;
+}
+
+/** What writes fail with once storage is full: `refusal` in the words of an open database. */
+export function writesRefused(refusal: StoreQuotaError): StoreQuotaError {
+  const text =
+    "The browser's storage for this site is full, so nothing was stored. " +
+    "Reads still work; writes work again once space is freed.";
+  return refusal.message.startsWith(text)
+    ? refusal
+    : new StoreQuotaError(`${text} (${refusal.message})`);
 }
 
 /** The platform refused space for spill. The query fails; the database is unaffected. */

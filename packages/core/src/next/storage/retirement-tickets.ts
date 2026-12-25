@@ -290,17 +290,20 @@ export class RetirementTickets {
       }
     }
   }
-  /** Audit only: under the same workspace lock, enumerate immutable protected roots into the
-   * audit's own disk union. No queue or root-reference vector escapes this callback.
+  /**
+   * Audit only, under the workspace lock: each waiting ticket, oldest first. `difference` is what
+   * it retired, or 0 where that is not worked out yet.
    */
-  async forEachRoot(visit: (handle: number) => Promise<void>, work?: TaskWork): Promise<void> {
+  async forEachWaiting(
+    visit: (ticket: Pick<Ticket, "before" | "after" | "difference">) => Promise<void>,
+    work?: TaskWork,
+  ): Promise<void> {
     let head = this.#head;
     while (head !== 0) {
       const pending = pauseIfDue(work);
       if (pending !== undefined) await pending;
       const ticket = await this.#read(head);
-      await visit(ticket.before);
-      await visit(ticket.after);
+      await visit(ticket);
       head = ticket.next;
     }
   }

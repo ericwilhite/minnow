@@ -11,7 +11,7 @@
  * testing/index-build-memory.test.ts checks an index larger than the memory cap.
  */
 import fc from "fast-check";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createReach, INDEX_CHECK_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { WritePathClosedError, type IntegrityReport } from "../access/write-path.js";
@@ -24,6 +24,7 @@ import { taskClock } from "../task.js";
 import { need } from "./bytes.js";
 import { WritePathImpl } from "./engine.js";
 import { ROOM_ANSWER_MS, ROOM_RETRY_MS, SORT_FAN_IN } from "./index-check.js";
+import { KeyDelta } from "./key-hash.js";
 import { StreamingRangeCursor } from "./range-cursor.js";
 import {
   autocommit,
@@ -40,6 +41,27 @@ import {
   watchGrants,
 } from "./test-support.js";
 import { SnapshotImpl } from "./view.js";
+
+/** The repeating timers that write/index-check.ts starts: how many in a test, and those that run. */
+const timers = { started: 0, running: new Set<unknown>() };
+const { setInterval: startTimer, clearInterval: stopTimer } = globalThis;
+
+beforeEach(() => {
+  timers.started = 0;
+  timers.running.clear();
+  vi.spyOn(globalThis, "setInterval").mockImplementation(((work: () => void, ms?: number) => {
+    const timer = startTimer(work, ms);
+    if (new Error().stack?.includes("index-check.ts:") === true) {
+      timers.started++;
+      timers.running.add(timer);
+    }
+    return timer;
+  }) as typeof setInterval);
+  vi.spyOn(globalThis, "clearInterval").mockImplementation((timer) => {
+    timers.running.delete(timer);
+    stopTimer(timer);
+  });
+});
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -390,10 +412,13 @@ async function agreed(store: Store) {
  * writer has extents, and the audit finds every other extent in a root or free.
  */
 async function expectNothingHeld({ grants, harness }: Store): Promise<void> {
+  expect(timers.running.size, "timers that still run").toBe(0);
   for (const grant of grants.splice(0))
     expect([grant.label, grant.allocated, grant.held]).toEqual([grant.label, 0, 0]);
   await harness.path.quiesce();
   await harness.space.audit();
+  // A flush may have begun since: its writer has extents too, until it has published them.
+  await harness.path.quiesce();
   expect(harness.space.stats.writerBytes).toBe(0);
 }
 
@@ -896,6 +921,86 @@ describe("an index check", () => {
           await expectNothingHeld(store);
         }
       expect(reported).toBeGreaterThan(0);
+      await store.harness.close();
+    },
+    60_000,
+  );
+
+  it.each(["sorted", "sorting", "not sorted"])(
+    "gives way to a write that waits for the memory it holds: %s",
+    async (how) => {
+      const store = await setUp({ ...SHAPE, rows: 60_000, group: 8_192 });
+      const { governor } = store.harness;
+      if (how === "not sorted") refuseSort(store);
+      let steps = 0,
+        asks = 0,
+        waited = false,
+        ended = 0;
+      const query = await governor.admit({ label: "test query", minimumBytes: 0, spillable: true });
+      const admitGroup = governor.admitGroup.bind(governor);
+      governor.admitGroup = (options) => {
+        if (!options.label.startsWith("complete grow") || steps < 3) return admitGroup(options);
+        const wanted = options.grants.reduce((sum, { minimumBytes }) => sum + minimumBytes, 0);
+        // The first is 1 MB more than is free, which the check holds; the rest fit.
+        const first = asks++ === 0;
+        if (first) while (free() >= wanted - 2 ** 20 && query.tryGrow(4_096));
+        else query.close();
+        const granted = admitGroup(options);
+        if (first) waited = governor.queueLengths.holders === 1;
+        return granted;
+      };
+      const free = () => governor.capBytes - governor.reserveBytes - governor.usedBytes;
+      const commits: Array<Promise<unknown>> = [];
+      /** One step of a check of a large index on a slow disk: 50 ms, until the write has ended. */
+      const step = async () => {
+        if (++steps === 3) {
+          // More than is free, so the write path gives back what it keeps for its next commit.
+          const minimumBytes = free() + 2 ** 21;
+          (await governor.admit({ label: "test reader", minimumBytes, spillable: false })).close();
+          const commit = autocommit(store.path, (s) =>
+            s.table(store.t).insert(batch(ints([900_000]), texts(["late"]), ints([1])), null),
+          );
+          commits.push(commit.then(() => (ended = steps)));
+        }
+        if (ended === 0) await new Promise((resolve) => setTimeout(resolve, 50));
+      };
+      const nextWithKeys = Reflect.get(StreamingRangeCursor.prototype, "nextWithKeys");
+      vi.spyOn(StreamingRangeCursor.prototype, "nextWithKeys").mockImplementation(async function (
+        this: StreamingRangeCursor,
+        out,
+        keys,
+      ) {
+        await step();
+        return nextWithKeys.call(this, out, keys);
+      });
+      const order = Reflect.get(KeyDelta.prototype, "buildBulkOrderInSlices");
+      if (how === "sorting")
+        vi.spyOn(KeyDelta.prototype, "buildBulkOrderInSlices").mockImplementation(async function (
+          this: KeyDelta,
+          stopped,
+        ) {
+          while (steps < 233 && ended === 0) {
+            await step();
+            stopped();
+          }
+          await order.call(this, stopped);
+        });
+      const end = await store.path.checkIntegrity().then(
+        (report) => ({ report }),
+        (error: unknown) => ({ error }),
+      );
+      expect(waited, "the write waited").toBe(true);
+      await Promise.all(commits);
+      expect(timers.started).toBeGreaterThan(0);
+      // "About a second" (docs, Storage, "Checking integrity"), at 50 ms a step, with time to spare.
+      expect(ended - 3).toBeLessThan(2_500 / 50);
+      if ("report" in end) expectModel(store, end.report);
+      else expect(end.error).toMatchObject({ name: "MemoryAdmissionError", sqlState: "53200" });
+      // Without the sort it needs little, and may go on beside the write that has its memory.
+      if (how === "not sorted") expect(end).toHaveProperty("error");
+      query.close();
+      await expectNothingHeld(store);
+      expectModel(store, await store.path.checkIntegrity());
       await store.harness.close();
     },
     60_000,

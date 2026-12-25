@@ -1494,7 +1494,7 @@
       "id": "ddl.alter-table-add-column",
       "status": "supported",
       "example": "ALTER TABLE rows ADD COLUMN note TEXT",
-      "notes": "Without a DEFAULT the rows already stored read NULL for the new column, so it must be nullable; ddl.alter-table-add-column-default covers a constant DEFAULT that fills them."
+      "notes": "Without a DEFAULT the rows already stored read NULL for the new column, so it must be nullable; ddl.alter-table-add-column-default covers a DEFAULT, which fills them."
     },
     {
       "id": "ddl.create-table-as-select",
@@ -2299,7 +2299,7 @@
         "INSERT INTO filled VALUES (1), (2)"
       ],
       "example": "ALTER TABLE filled ADD COLUMN tier TEXT NOT NULL DEFAULT 'basic'",
-      "notes": "A constant DEFAULT fills the rows already stored, as PostgreSQL does, which is what allows the added column to be NOT NULL; an expression default such as NOW() fills only the rows written afterwards, so a NOT NULL column with one is still refused."
+      "notes": "The rows already stored read the DEFAULT too, as in PostgreSQL, so the added column can be NOT NULL. The default is computed once, when the statement runs: with NOW() every such row reads the time of the ALTER TABLE. A volatile default (RANDOM(), GEN_RANDOM_UUID(), NEXTVAL()) needs a value for each row, so it is refused with 0A000 on a table that has rows."
     },
     {
       "id": "ddl.foreign-key",
