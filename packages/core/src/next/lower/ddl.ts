@@ -84,8 +84,7 @@ export interface TableDefinition {
   }>;
 }
 
-export function defaultSqlOf(value: ColumnDefault | undefined, _column: string): string | null {
-  void _column;
+export function defaultSqlOf(value: ColumnDefault | undefined): string | null {
   if (value === undefined) return null;
   if (value.kind === "autoincrement") return null; // The owned sequence is declared separately.
   return value.kind === "literal" ? defaultLiteralSql(value.value) : value.sql;
@@ -359,7 +358,7 @@ export function tableInput(
       type,
       declared,
       nullable: front.nullable === true,
-      defaultSql: defaultSqlOf(front.defaultValue, front.name),
+      defaultSql: defaultSqlOf(front.defaultValue),
       ...(defaultSource === undefined ? {} : { defaultSource }),
       generatedSql: front.generatedValue?.sql ?? null,
       identitySequence: null,
@@ -884,7 +883,7 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
         type,
         declared,
         nullable: front.nullable === true,
-        defaultSql: defaultSqlOf(front.defaultValue, front.name),
+        defaultSql: defaultSqlOf(front.defaultValue),
         ...(defaultSource === undefined ? {} : { defaultSource }),
         generatedSql: null,
         identitySequence: null,

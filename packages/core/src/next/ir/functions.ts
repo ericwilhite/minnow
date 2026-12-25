@@ -384,6 +384,19 @@ export const VOLATILE_FUNCTIONS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * Calls an optimization must keep as written, once each and in place: the volatile functions, and
+ * those that read or set a sequence or the clock.
+ */
+export const VOLATILE_OR_SEQUENCE_FUNCTIONS: ReadonlySet<string> = new Set([
+  ...VOLATILE_FUNCTIONS,
+  "currval",
+  "lastval",
+  "setval",
+  "clock_timestamp",
+  "timeofday",
+]);
+
+/**
  * PostgreSQL's implicit casts among the table's types (`pg_cast` with castcontext `i`), as
  * from → to. Lowering inserts them to match an overload or a common type; anything else needs an
  * explicit CAST in the SQL.

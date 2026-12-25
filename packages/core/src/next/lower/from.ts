@@ -15,7 +15,7 @@ import { viewSources } from "./view-sources.js";
  * whatever the join order; `build` remaps them to positions when the tree exists. Ids are unique
  * across the statement, so a correlated subquery's conditions can mix outer and inner columns.
  *
- * ## Join order (design-joins-agg-spill.md "Statistics and ordering", lower/statistics.ts)
+ * ## Join order (lower/statistics.ts)
  * - Inner and cross joins between two barriers (LEFT, FULL, semi and anti joins keep their
  *   place, as they do not commute) are ordered by the cost model: every left-deep connected
  *   order (a cross product only when nothing connects) up to `EXHAUSTIVE_JOIN_LIMIT` relations
@@ -103,7 +103,7 @@ import { lowerWindowed } from "./windows.js";
 import { SetChain } from "./set-chains.js";
 import { distinctRows, mixesSpellings } from "./key-spelling.js";
 import { rowsForExists, rowTest } from "./quantified.js";
-import { aggregateResult } from "../ir/functions.js";
+import { aggregateResult, VOLATILE_OR_SEQUENCE_FUNCTIONS } from "../ir/functions.js";
 import { byteCollation } from "../ir/join-either.js";
 import { boolLiteral, integerLiteral, nullLiteral } from "./literals.js";
 import { rowsOf, takeRowsDocument, type RowsRecursion } from "../../engine/json-row-sources.js";
@@ -2031,7 +2031,7 @@ function scanScalarDeps(expr: ScalarExpr): {
       return { hasCol: true, hasVolatile: false };
     case "call": {
       let hasCol = false;
-      let hasVolatile = VOLATILE_LOWER_FNS.has(expr.fn);
+      let hasVolatile = VOLATILE_OR_SEQUENCE_FUNCTIONS.has(expr.fn);
       for (const arg of expr.args) {
         const d = scanScalarDeps(arg);
         hasCol ||= d.hasCol;
@@ -2180,7 +2180,7 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
       }
       let hasCol = false;
       let hasConstError = false;
-      let hasVolatile = VOLATILE_LOWER_FNS.has(expr.fn);
+      let hasVolatile = VOLATILE_OR_SEQUENCE_FUNCTIONS.has(expr.fn);
       for (const arg of expr.args) {
         const a = analyzeZeroSourceBool(arg);
         hasCol ||= a.hasCol;
@@ -2901,17 +2901,6 @@ function promoteZeroSourceErrors(pool: Conjunct[], initSlots: ReadonlySet<number
   for (const c of rest) pool.push(c);
 }
 
-const VOLATILE_LOWER_FNS = new Set([
-  "nextval",
-  "currval",
-  "lastval",
-  "setval",
-  "random",
-  "gen_random_uuid",
-  "clock_timestamp",
-  "timeofday",
-]);
-
 function exprMayBeVolatile(expr: ScalarExpr): boolean {
   switch (expr.op) {
     case "literal":
@@ -2930,7 +2919,7 @@ function exprMayBeVolatile(expr: ScalarExpr): boolean {
     case "or":
       return expr.args.some(exprMayBeVolatile);
     case "call":
-      return VOLATILE_LOWER_FNS.has(expr.fn) || expr.args.some(exprMayBeVolatile);
+      return VOLATILE_OR_SEQUENCE_FUNCTIONS.has(expr.fn) || expr.args.some(exprMayBeVolatile);
     case "case":
       return (
         expr.branches.some((b) => exprMayBeVolatile(b.when) || exprMayBeVolatile(b.then)) ||

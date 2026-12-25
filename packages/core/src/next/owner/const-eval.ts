@@ -7,6 +7,7 @@ import { ExecutionError } from "../exec/errors.js";
 import { compileExpr, type ParameterSlots } from "../exec/kernels/compile.js";
 import { ExpressionMemoryError, OutputArena, validAt } from "../exec/kernels/vectors.js";
 import { RowExpressionHost } from "../exec/row-expr-host.js";
+import { VOLATILE_OR_SEQUENCE_FUNCTIONS } from "../ir/functions.js";
 import type { ScalarExpr } from "../ir/ir.js";
 import {
   CHECKED_JSON_LENGTH,
@@ -29,7 +30,6 @@ const EMPTY_PARAMS: ParameterSlots = { slots: [] };
 const MAX_CONST_EVAL_BYTES = 16 * 1024 * 1024;
 const CONST_SCALAR_CACHE_MAX = 256;
 const MAX_CACHE_KEY_LEN = 16_384;
-const VOLATILE_IR_FNS = new Set(["nextval", "currval", "setval", "random", "gen_random_uuid"]);
 const constScalarCache = new Map<string, ScalarConstResult>();
 
 function typeKey(type: PhysicalType): string {
@@ -80,7 +80,7 @@ function scalarExprCacheKey(expr: ScalarExpr): string | null {
         return push(`L:${enc.key}`);
       }
       case "call": {
-        if (VOLATILE_IR_FNS.has(node.fn)) return false;
+        if (VOLATILE_OR_SEQUENCE_FUNCTIONS.has(node.fn)) return false;
         if (!push(`C:${node.fn}:${typeKey(node.type)}(`)) return false;
         for (let i = 0; i < node.args.length; i++) {
           if (i > 0 && !push(",")) return false;
