@@ -363,6 +363,8 @@ export interface WriteTransaction {
   savepoint(): Savepoint;
   /** Undoes statements after `savepoint` (it stays usable); later savepoints are discarded. */
   rollbackTo(savepoint: Savepoint): void;
+  /** Cooperative sliced savepoint rollback so large undos do not stall the event loop. */
+  rollbackToAsync?(savepoint: Savepoint): Promise<void>;
   /** Forgets `savepoint` and every later one. */
   release(savepoint: Savepoint): void;
   /**
@@ -372,6 +374,8 @@ export interface WriteTransaction {
   commit(request: CommitRequest | null, holdings?: () => StatementHoldings): Promise<CommitReceipt>;
   /** Undoes everything and frees the writer slot. Idempotent; a no-op after commit. */
   rollback(): void;
+  /** Cooperative sliced transaction rollback; safe alongside a concurrent sync `rollback()`. */
+  rollbackAsync?(): Promise<void>;
 }
 
 export interface Savepoint {

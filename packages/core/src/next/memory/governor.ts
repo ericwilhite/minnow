@@ -410,6 +410,8 @@ export interface MemoryGovernor {
    * builds' stall detector watches, `Governor.stallAfterMs`). Optional for wrapping governors.
    */
   readonly progressStamp?: number;
+  /** Monotonic count of non-blocking growths refused for lack of room (observational only). */
+  readonly refusedGrowths?: number;
   /**
    * Registers a holder chain (`HolderChain`): at most one `"writer"` chain is open per governor.
    * Optional for wrapping governors, which forward holder growth to the governor that checks it.
@@ -2646,6 +2648,8 @@ export class Governor implements MemoryGovernor {
     return total;
   }
 
+  #refusedGrowths = 0;
+
   /** `MemoryGovernor.progressStamp`: what the stall detector watches (`#watchStall`). */
   get progressStamp(): number {
     return this.#progress + this.activity;
@@ -2705,6 +2709,11 @@ export class Governor implements MemoryGovernor {
     }, QUIET_TICK_MS);
     this.#quietTimer = timer;
     (timer as { unref?: () => void }).unref?.();
+  }
+
+  /** `MemoryGovernor.refusedGrowths`: observational count of refused non-blocking growths. */
+  get refusedGrowths(): number {
+    return this.#refusedGrowths;
   }
 
   /**
@@ -3838,8 +3847,10 @@ export class Governor implements MemoryGovernor {
         this.#admissions.length > 0)
     )
       return false;
-    if (!this.#room(bytes, false) && !(grant.takesIdle && this.#idleRoom(grant, bytes)))
+    if (!this.#room(bytes, false) && !(grant.takesIdle && this.#idleRoom(grant, bytes))) {
+      this.#refusedGrowths++;
       return false;
+    }
     this.#take(bytes);
     grant.held += bytes;
     this.#observeGrant(grant.label, "grow", bytes);

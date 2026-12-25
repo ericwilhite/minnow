@@ -43,7 +43,7 @@ import type { GroupRef, GroupRoot, RunRef } from "../format/manifest.js";
 import type { Vector } from "../vector/vector.js";
 import { ColumnChunk, MEMORY_CHUNK_ROWS } from "./columns.js";
 import { layoutOf } from "../types.js";
-import { KeyDelta, type KeyDeltaSize } from "./key-hash.js";
+import { KeyDelta } from "./key-hash.js";
 import { charged, UNCHARGED, type Charge } from "./bytes.js";
 import { MarkTable } from "./mark-table.js";
 import { need } from "./bytes.js";
@@ -110,6 +110,18 @@ export class DetachedCharge implements Charge {
     counter.bytes += this.bytes;
     this.#owner = counter;
     residentChanged();
+  }
+  /** Moves these bytes from another grant (e.g. staging metadata budget) onto `counter` via
+   * an atomic credit transfer so `governor.usedBytes` does not change and allocation cannot fail. */
+  transferTo(counter: Counter, transferCredit: (bytes: number) => void): void {
+    const bytes = this.bytes;
+    if (bytes > 0) {
+      this.#owner.free(bytes);
+      transferCredit(bytes);
+      if (!counter.allocate(bytes))
+        throw new Error("Transferred credit did not fund detached charge");
+    }
+    this.#owner = counter;
   }
 }
 
@@ -543,9 +555,27 @@ export class Memtable {
     for (const [indexId, delta] of deltas) this.deltas.set(indexId, delta);
   }
 
+  /** Replaces the key deltas with residuals built on another grant, transferring their credit
+   * atomically onto this memtable's counter after releasing the old deltas. */
+  replaceTransferredDeltas(
+    deltas: ReadonlyMap<number, { readonly delta: KeyDelta; readonly charge: DetachedCharge }>,
+    transferCredit: (bytes: number) => void,
+  ): void {
+    for (const delta of this.deltas.values()) delta.releaseCharge();
+    this.deltas.clear();
+    for (const [indexId, { delta, charge }] of deltas) {
+      charge.transferTo(this.#counter, transferCredit);
+      this.deltas.set(indexId, delta);
+    }
+  }
+
   /** A key delta charged to this memtable (staging's residual deltas). */
-  newDelta(size?: KeyDeltaSize): KeyDelta {
-    return new KeyDelta(this.#counter, this.deltaObjects, size);
+  newDelta(initial?: {
+    readonly keys: number;
+    readonly entries: number;
+    readonly arena: number;
+  }): KeyDelta {
+    return new KeyDelta(this.#counter, this.deltaObjects, initial);
   }
 
   get capacity(): number {
