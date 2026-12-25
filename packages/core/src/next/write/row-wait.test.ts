@@ -345,3 +345,72 @@ for (const kind of ["delete", "update", "arbiters"] as const)
         await h.close();
       }
     }, 60_000);
+
+/**
+ * Rows that a reader's snapshot keeps are the reader's to return, not memory held for good. While
+ * the reader is open the step waits; when it closes, they are the row account's free credit, and
+ * the step needs only the rest. The law compares: the write ends as the same write does with no
+ * reader. Before, those bytes counted twice (the snapshot's and the writer's), and the step was
+ * refused as one that can never fit.
+ */
+it.each([3, 6, 9, 12, 15])(
+  "a write of %i MiB waits for rows a closing reader returns, and ends as it does without one",
+  async (size) => {
+    const KEPT = 8 * MiB;
+    const write = async (reader: boolean): Promise<{ outcome: string; waits: number }> => {
+      const h = new Harness("strict", "memory");
+      const governor = new Governor(40 * MiB);
+      Object.defineProperty(h, "governor", { value: governor });
+      const path: WritePathImpl = await h.open();
+      try {
+        let t = 0;
+        await autocommit(path, async (s) => {
+          const columns = [column("id", INT, false), column("v", TEXT)];
+          const made = await s.changeCatalog({
+            kind: "createTable",
+            table: tableInput("t", columns),
+          });
+          t = made.id ?? 0;
+        });
+        const rows = path.writerHoldings().grants[0];
+        if (rows === undefined) throw new Error("the row account");
+        const { readers } = path.shared;
+        const id = readers.open();
+        if (reader) {
+          expect(rows.tryGrow(KEPT)).toBe(true);
+          expect(rows.allocate(KEPT)).toBe(true);
+          readers.holdUntilOlderClose(
+            () => {
+              rows.free(KEPT);
+            },
+            () => KEPT,
+          );
+        }
+        const before = path.maintenance.rowWaits;
+        const outcome = autocommit(path, (statement) => {
+          statement.waitHoldings = () => ({ grants: [], lent: path.writerHoldings() });
+          return statement.table(t).insert(batch(ints([1]), texts(["w".repeat(size * MiB)])), null);
+        }).then(
+          () => "written",
+          (error: unknown) => {
+            const { sqlState, overCap } = error as { sqlState?: string; overCap?: boolean };
+            return `${String(sqlState)}, overCap ${String(overCap)}`;
+          },
+        );
+        const waiting = await within(outcome, 100);
+        readers.close(id);
+        const ended = await within(outcome, 5_000);
+        expect(ended, "the write ends").not.toBe(PENDING);
+        const waits = path.maintenance.rowWaits - before;
+        return { outcome: String(ended), waits: waiting === PENDING ? waits : 0 };
+      } finally {
+        await path.quiesce();
+        await h.close();
+      }
+    };
+    const alone = await write(false);
+    const beside = await write(true);
+    expect(beside.outcome).toBe(alone.outcome);
+    if (size === 12) expect(beside, "it waited").toEqual({ outcome: "written", waits: 1 });
+  },
+);

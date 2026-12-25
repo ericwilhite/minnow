@@ -14,14 +14,19 @@ import {
   rowHooksRefusal,
 } from "./native-command.js";
 import { triggerBatchPlan, type TriggerBatchPlan } from "./trigger-batch-plan.js";
-import { TriggerBatches, triggerBatchTuning, triggerBatchWork } from "./trigger-batches.js";
+import {
+  TriggerBatches,
+  type TriggerBatchOptions,
+  triggerBatchTuning,
+  triggerBatchWork,
+} from "./trigger-batches.js";
 import { StatementImpl } from "../write/transaction.js";
 import { inspectReply } from "./admin-reply.js";
 import { describeCatalog, catalogDescriptionBytes } from "./catalog-description.js";
 import { describeExplain, explainDescriptionBytes } from "./explain-description.js";
 import { StatementRules } from "../exec/statement-rules.js";
 import { UnsupportedPlanError } from "../exec/errors.js";
-import { registerRowHooks } from "../exec/row-hooks.js";
+import { registerRowHooks, rowHooksFor } from "../exec/row-hooks.js";
 import { rowHookTables, rowTriggerHooks } from "./row-trigger-hooks.js";
 import type { FlatVector } from "../vector/vector.js";
 import type { PhysicalType } from "../types.js";
@@ -114,7 +119,7 @@ import {
   failedStatementTakesSnapshot,
 } from "../lower/snapshot-rule.js";
 import { statisticsDrifted, type PlanningStatistics } from "../lower/statistics.js";
-import type { LentHoldings, MemoryGovernor, StatementHoldings } from "../memory/governor.js";
+import type { Grant, LentHoldings, MemoryGovernor, StatementHoldings } from "../memory/governor.js";
 import { ReturnPool } from "../exec/return-pool.js";
 import type { SpillService } from "../spill/contract.js";
 import { PG_EPOCH_UNIX_MICROS } from "../temporal.js";
@@ -1376,6 +1381,7 @@ class ComposedSession implements EngineSession {
           readonly snapshot: Snapshot;
           readonly statement: null;
           readonly writerHoldings?: () => LentHoldings | null;
+          readonly outerGrants?: () => readonly Grant[];
         }
       | {
           readonly snapshot: null;
@@ -1428,6 +1434,7 @@ class ComposedSession implements EngineSession {
         snapshot: target.snapshot,
         statement: null,
         ...(target.writerHoldings !== undefined ? { writerHoldings: target.writerHoldings } : {}),
+        ...(target.outerGrants !== undefined ? { outerGrants: target.outerGrants } : {}),
       });
       return execution;
     }
@@ -1894,6 +1901,7 @@ class ComposedSession implements EngineSession {
           );
           return { execution, statement };
         } catch (error) {
+          rowHooksFor(statement)?.close();
           statement.rollback();
           throw error;
         }
@@ -2043,6 +2051,7 @@ class ComposedSession implements EngineSession {
             batchInput,
           );
         } catch (error) {
+          rowHooksFor(statement)?.close();
           statement.rollback();
           throw error;
         }
@@ -2117,7 +2126,7 @@ class ComposedSession implements EngineSession {
           if (lowered.kind !== "modify") throw new TypeError("A trigger body must write");
           return lowered.plan;
         },
-        execute: (body, values, view) =>
+        execute: (body, values, view, outerGrants) =>
           this.#execute(
             body,
             values,
@@ -2126,6 +2135,7 @@ class ComposedSession implements EngineSession {
               snapshot: view,
               statement: null,
               writerHoldings: () => this.#writePath().writerHoldings(),
+              outerGrants,
             },
             "atExecuted",
           ),
@@ -2223,7 +2233,8 @@ class ComposedSession implements EngineSession {
    * The statement on the ordinary write path, with its row triggers run for many rows at a time
    * (trigger-batches.ts). Null where that is not proven the same, or where anything went wrong: it
    * left nothing behind, and `#executeNativeOnTx` runs the statement row by row, which is what
-   * decides its result, its error or its refusal.
+   * decides its result, its error or its refusal. Only a large statement the memory cap refused is
+   * refused at once (`TriggerBatches.refusalStands`).
    */
   async #executeTriggerBatches(
     lowered: LoweredModify,
@@ -2236,7 +2247,7 @@ class ComposedSession implements EngineSession {
   ) {
     const { root } = lowered.plan;
     if (root.op !== "modify") return null;
-    const triggers = TriggerBatches.start({
+    const options: TriggerBatchOptions = {
       plan,
       governor: this.#engine.options.governor,
       label: `triggers#${String(this.#engine.nextQueryId())}`,
@@ -2244,7 +2255,28 @@ class ComposedSession implements EngineSession {
       sequences: guardedSequences(this.#sequenceAccess, () => this.#modes.readOnly, context.signal),
       sequenceSession: this.sequences,
       signal: context.signal,
-    });
+      memoryComing: () => {
+        const { writePath, options } = this.#engine;
+        return (
+          writePath.maintenanceRunning?.() === true ||
+          options.governor.otherWorkHeldBytes?.({
+            grants: [],
+            lent: writePath.writerHoldings(),
+          }) === 0
+        );
+      },
+    };
+    // Row by row takes milliseconds for each row, so what the writer keeps idle goes first: its
+    // committed rows not flushed yet, and memory set aside for its next steps.
+    const { writePath } = this.#engine;
+    let triggers = TriggerBatches.start(options);
+    if (triggers === null) {
+      if (writePath.hasReclaimableIdleState?.() === true) {
+        await writePath.reclaimIdleForRetry?.(context.signal, tx).catch(() => false);
+        context.signal.throwIfAborted();
+      }
+      triggers = TriggerBatches.start(options, true);
+    }
     if (triggers === null) return null;
     const rowRules = new StatementRules(
       tx.catalog,
@@ -2285,6 +2317,7 @@ class ComposedSession implements EngineSession {
       statement.rollback();
       await execution?.settled?.().catch(() => undefined);
       context.signal.throwIfAborted();
+      if (error instanceof MemoryAdmissionError && triggers.refusalStands) throw error;
       triggerBatchWork.fallbacks++;
       return null;
     } finally {
@@ -2327,6 +2360,7 @@ class ComposedSession implements EngineSession {
         batchInput,
       );
     } catch (error) {
+      rowHooksFor(statement)?.close();
       statement.rollback();
       throw error;
     }
@@ -2495,7 +2529,10 @@ class ComposedSession implements EngineSession {
           const touchedSequence =
             writePath.appliedLsn !== startLsn || started?.usedSequence?.() === true;
           started?.abort(error);
-          if (!run.reachedCommit) tx.rollback();
+          if (!run.reachedCommit) {
+            if (tx.rollbackAsync !== undefined) await tx.rollbackAsync();
+            else tx.rollback();
+          }
           // If an autocommit statement hit 53200 before touching any non-transactional sequence
           // while idle writer forecasts or committed unflushed memtables remain reclaimable,
           // retire the aborted attempt, flush the idle writer state once, and re-run cleanly.
@@ -2671,8 +2708,17 @@ class ComposedSession implements EngineSession {
       case "commit":
         return this.commit(context);
       case "rollback":
-        this.rollback();
-        return done("ROLLBACK");
+        return {
+          results: emptyStream(),
+          done: this.rollbackAsync().then(() => ({
+            command: "ROLLBACK",
+            rowCount: null,
+            counts: null,
+            lsn: null,
+          })),
+          reachedCommit: false,
+          commits: false,
+        };
       case "savepoint": {
         if (this.#state === "idle") return failedRun(new NoActiveTransactionError(lowered.command));
         this.#savepoints.push({
@@ -2698,19 +2744,33 @@ class ComposedSession implements EngineSession {
           this.#savepoints.length = index;
         } else {
           // Undoes everything after it; it stays, later ones go; counts as they were then.
-          if (entry.savepoint !== null) this.#tx?.rollbackTo(entry.savepoint);
-          this.#savepoints.length = index + 1;
-          this.#txCounts = countMap(entry.counts);
-          this.#hasWrites = entry.hasWrites;
-          this.#privatePlans?.clear();
-          this.#txRules?.clear();
-          if (this.#state === "failed") this.#state = "open";
-          const restored = this.#applyModes(entry.modes, context.signal).then(() => ({
-            command: lowered.command,
-            rowCount: null,
-            counts: null,
-            lsn: null,
-          }));
+          const tx = this.#tx;
+          const restored = (async () => {
+            if (entry.savepoint !== null && tx !== null) {
+              if (tx.rollbackToAsync !== undefined) await tx.rollbackToAsync(entry.savepoint);
+              else tx.rollbackTo(entry.savepoint);
+              if (this.#tx !== tx)
+                return {
+                  command: lowered.command,
+                  rowCount: null,
+                  counts: null,
+                  lsn: null,
+                };
+            }
+            this.#savepoints.length = index + 1;
+            this.#txCounts = countMap(entry.counts);
+            this.#hasWrites = entry.hasWrites;
+            this.#privatePlans?.clear();
+            this.#txRules?.clear();
+            if (this.#state === "failed") this.#state = "open";
+            await this.#applyModes(entry.modes, context.signal);
+            return {
+              command: lowered.command,
+              rowCount: null,
+              counts: null,
+              lsn: null,
+            };
+          })();
           return { results: emptyStream(), done: restored, reachedCommit: false, commits: false };
         }
         return done(lowered.command);
@@ -2949,10 +3009,14 @@ class ComposedSession implements EngineSession {
       );
     }
     if (state === "failed") {
-      this.rollback();
       return {
         results: emptyStream(),
-        done: Promise.resolve({ command: "ROLLBACK", rowCount: null, counts: null, lsn: null }),
+        done: this.rollbackAsync().then(() => ({
+          command: "ROLLBACK",
+          rowCount: null,
+          counts: null,
+          lsn: null,
+        })),
         reachedCommit: false,
         commits: false,
       };
@@ -2998,6 +3062,17 @@ class ComposedSession implements EngineSession {
 
   rollback(): void {
     this.#tx?.rollback();
+    this.#endTransaction();
+    this.#state = "idle";
+  }
+
+  async rollbackAsync(): Promise<void> {
+    const tx = this.#tx;
+    if (tx !== null) {
+      if (tx.rollbackAsync !== undefined) await tx.rollbackAsync();
+      else tx.rollback();
+      if (this.#tx !== tx) return;
+    }
     this.#endTransaction();
     this.#state = "idle";
   }

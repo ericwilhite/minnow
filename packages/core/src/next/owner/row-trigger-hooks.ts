@@ -263,7 +263,13 @@ export interface RowTriggerOptions {
   /** Plans a stored body. */
   lower(body: TriggerBody): PhysicalPlan;
   /** Runs a body's query over `view`. */
-  readonly execute: (plan: PhysicalPlan, values: readonly WireValue[], view: Snapshot) => Execution;
+  /** Runs a body's query, inside the statement that keeps `outerGrants` until it ends. */
+  readonly execute: (
+    plan: PhysicalPlan,
+    values: readonly WireValue[],
+    view: Snapshot,
+    outerGrants: () => readonly Grant[],
+  ) => Execution;
 }
 
 /** What one noted AFTER body costs beside its values' text. */
@@ -336,6 +342,8 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
     return plan;
   };
 
+  let running: Execution | null = null;
+  let outerGrants: () => readonly Grant[] = () => [];
   const runBody = async (
     body: TriggerDef["statements"][number],
     values: readonly WireValue[],
@@ -362,8 +370,10 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
     const ownView = statement.readOwn();
     const frames: ResultFrame[] = [];
     const dictionaries = new StreamDictionaries();
+    const outer = running;
     try {
-      const exec = execute(inputPlan, values, ownView);
+      const exec = execute(inputPlan, values, ownView, () => outerGrants());
+      running = exec;
       for (;;) {
         const frame = await exec.results.next();
         if (frame === null) break;
@@ -420,6 +430,7 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
     } finally {
       for (const frame of frames) frame.release();
       ownView.release();
+      running = outer;
     }
   };
   const noted: Array<{ readonly body: TriggerBody; readonly values: readonly WireValue[] }> = [];
@@ -481,6 +492,13 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
       for (const { body, values } of noted) await runBody(body, values);
       noted.length = 0;
     },
+    get grants() {
+      return grant === null ? [] : [grant];
+    },
+    within: (keeps) => {
+      outerGrants = keeps;
+    },
+    bodyGrants: () => running?.callerHoldings?.().grants ?? [],
     close: () => {
       noted.length = 0;
       if (grant === null) return;

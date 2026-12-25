@@ -236,3 +236,50 @@ for (const seed of seedsFor("next-public-connect-close", [0xb75a, 0xb75b]))
     );
     reach.assertReached();
   }, 60000);
+
+// Law: protocol.ts "Exactly-once" (a transaction ends with its connection; its statements are never
+// run outside it) and errors.ts `SessionLostError`: the caller is told, whichever moment the owner
+// chose, and the client goes on with the next owner.
+it.each(["between two statements", "while statements are under way"] as const)(
+  "tells an open transaction when its owner closes %s, and goes on with the next owner",
+  async (when) => {
+    const backend = new MemoryBackend(),
+      registry = new FakeLockRegistry(),
+      owners = nativeHosts(registry, backend);
+    const db = connectClient({
+      database: "public-connect-transaction",
+      locks: registry.context(),
+      openBroker: null,
+      startOwner: owners.startOwner,
+      context,
+      announcements: false,
+      settings: { memoryLimitBytes: 32 << 20 },
+      lifecycleTarget: null,
+    });
+    try {
+      await db.execute("CREATE TABLE t (id INT PRIMARY KEY)");
+      let seen: Array<PromiseSettledResult<unknown>> = [];
+      const work = db.transaction(async (tx) => {
+        await tx.execute("INSERT INTO t VALUES (1)");
+        const running =
+          when === "while statements are under way"
+            ? Array.from({ length: 300 }, (_, i) =>
+                tx.execute("INSERT INTO t VALUES ($1)", [i + 2]),
+              )
+            : [];
+        running.forEach((statement) => void statement.catch(() => undefined));
+        await owners.handles[0]?.stepDown?.("closing");
+        seen = await Promise.allSettled([...running, tx.execute("INSERT INTO t VALUES (1000)")]);
+      });
+      await expect(work).rejects.toMatchObject({ code: "MINNOW_SESSION_LOST" });
+      expect(seen.at(-1)).toMatchObject({ reason: { code: "MINNOW_SESSION_LOST" } });
+      expect((await db.query("SELECT count(*)::int FROM t")).tuples()).toEqual([[0]]);
+      await db.transaction((tx) => tx.execute("INSERT INTO t VALUES (1)"));
+      expect((await db.query("SELECT id FROM t")).tuples()).toEqual([[1]]);
+      expect(owners.started).toHaveLength(2);
+    } finally {
+      await db.close();
+    }
+  },
+  20_000,
+);

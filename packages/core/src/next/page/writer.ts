@@ -1958,8 +1958,10 @@ export class GroupWriter {
     );
     const builder = sink.builder;
     if (builder === null) throw new Error("A streamed chunk has no builder");
-    const written = await builder.seal();
+    // Let go of first: a failed seal is the extent writer's to clean up, and the abort's second
+    // seal would replace the failure's reason with "The builder is sealed".
     sink.builder = null;
+    const written = await builder.seal();
     if (written === null) throw new Error("A streamed chunk sealed empty");
     this.#sealed.push(written.extent);
     return this.#chunk(
@@ -2068,8 +2070,10 @@ export class GroupWriter {
     const pending: Array<{ index: number; ref: PendingBlob }> = [];
     const seal = async (): Promise<void> => {
       if (builder === null) return;
-      const written = await builder.seal();
+      // Let go of first, as in `#finishStreamed`: the `catch` below seals what is still open.
+      const target = builder;
       builder = null;
+      const written = await target.seal();
       if (written === null) throw new Error("An aggregate pack sealed empty");
       this.#sealed.push(written.extent);
       for (const { index, ref } of pending) {

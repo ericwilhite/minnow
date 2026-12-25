@@ -7,7 +7,7 @@ import { SpillCorruptionError } from "../spill/contract.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { ExpressionMemoryError } from "./kernels/vectors.js";
 import type { MaybePromise } from "../access/key-index.js";
-import type { MemoryGovernor } from "../memory/governor.js";
+import type { Grant, MemoryGovernor } from "../memory/governor.js";
 
 const LEVELS = 25,
   NODE_BYTES = 264,
@@ -31,16 +31,27 @@ interface Room {
   close(): void;
 }
 
+/** The execution a set belongs to (exec/run.ts `QueryRuntime`). */
+interface TargetSetOwner {
+  readonly governor: MemoryGovernor;
+  readonly request: { readonly queryId: number };
+  /** Counts `grant` among what the execution holds while it waits. */
+  keep(grant: Grant): void;
+}
+
 /** Room for a statement's set: up to a sixteenth of the cap, of what is free at that moment. */
-export function targetSetRoom(governor: MemoryGovernor, queryId: number) {
-  return (bytes: number): Room | null =>
-    bytes > governor.capBytes / 32
-      ? null
-      : governor.tryAdmit({
-          label: `query#${String(queryId)}/repeat-tracker`,
-          minimumBytes: bytes,
-          spillable: false,
-        });
+export function targetSetRoom(runtime: TargetSetOwner) {
+  const { governor } = runtime;
+  return (bytes: number): Room | null => {
+    if (bytes > governor.capBytes / 32) return null;
+    const grant = governor.tryAdmit({
+      label: `query#${String(runtime.request.queryId)}/repeat-tracker`,
+      minimumBytes: bytes,
+      spillable: false,
+    });
+    if (grant !== null) runtime.keep(grant);
+    return grant;
+  };
 }
 
 function newLeaf(): Leaf {

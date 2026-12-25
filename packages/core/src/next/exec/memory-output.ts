@@ -1,8 +1,8 @@
 /** Native, caller-owned outputs for the publication-stable MemorySegment contract. */
+import { PageBudgetError } from "../page/reader.js";
 import type { ChunkOutput, MemoryOutputNeed } from "../access/snapshot.js";
 import type { ByteBudget } from "../access/space.js";
 import { OBJECT_OVERHEAD_BYTES } from "../memory/governor.js";
-import { PageBudgetError } from "../page/reader.js";
 import type { PhysicalType } from "../types.js";
 import { allocateData, type VectorData } from "../vector/vector.js";
 

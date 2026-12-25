@@ -8,7 +8,8 @@
  * refused for what the writer keeps then; once the running work ends, the request is decided
  * exactly (served, or 53200), never left waiting for an unrelated event.
  *
- * A merge holds the publish lock (paused at its root selection, inside its running window). A
+ * A merge holds the publish lock (its root's write is
+ * held back, inside its running window). A
  * flush, still writing its groups, waits in the governor for metadata growth
  * (`tuning.flushMetadataBytes`) that cannot fit beside the statement's memory.
  */
@@ -27,6 +28,7 @@ import {
   TEXT,
   texts,
 } from "../write/test-support.js";
+import { gatedBackend } from "./gated-storage.fixture.js";
 
 const MiB = 1 << 20;
 const PENDING = Symbol("pending");
@@ -60,13 +62,16 @@ it("waits beside the writer's running merge while its flush's growth is queued, 
   let flushExtra = 0;
   const h = new Harness("strict", "memory", 2, undefined, {
     merges: { mode: "manual", fanIn: 2 },
-    rootSelectionBoundary: (phase, kind) => {
-      if (!holdMerge || phase !== "before" || kind !== "merge") return Promise.resolve();
+    flushMetadataBytes: () => flushExtra,
+  });
+  // Its root's publication is slow: a merge that waits for storage is work that runs.
+  Object.defineProperty(h, "backend", {
+    value: gatedBackend(h.backend, "publish", () => {
+      if (!holdMerge) return Promise.resolve();
       holdMerge = false;
       paused.resolve();
       return resume.promise;
-    },
-    flushMetadataBytes: () => flushExtra,
+    }),
   });
   const governor = new Governor(32 * MiB);
   Object.defineProperty(h, "governor", { value: governor });

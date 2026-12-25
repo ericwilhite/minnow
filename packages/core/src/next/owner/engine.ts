@@ -256,6 +256,8 @@ export interface EngineSession {
   commit(context: RunContext): Run;
   /** Rolls back the open transaction (releasing the writer slot or the pin). Idempotent. */
   rollback(): void;
+  /** Cooperative sliced rollback so undoing large transactions yields to other tasks. */
+  rollbackAsync?(): Promise<void>;
   /**
    * The idle timeout fired: roll back and enter `timedOut` (protocol.ts "Idle transactions") until
    * the client sends ROLLBACK or COMMIT.

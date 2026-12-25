@@ -760,7 +760,7 @@ for (const seed of SEEDS)
       await both(
         pick([
           `INSERT INTO par SELECT g, 'p' || g FROM generate_series(${String(from)}, ${String(from + 60)}) x(g) ON CONFLICT DO NOTHING`,
-          `INSERT INTO chi(p, q, v) SELECT id, CASE WHEN id % 3 = 0 THEN id END, 'c' || id FROM par WHERE id >= ${String(from)}`,
+          `INSERT INTO chi(p, q, v) SELECT id, CASE WHEN id % 3 = 0 THEN id END, 'c' || id FROM par WHERE id >= ${String(from)} ORDER BY id`,
           `INSERT INTO chi(p, q, v) SELECT g, NULL, 'x' FROM generate_series(${String(from)}, ${String(from + 3)}) x(g)`,
           `DELETE FROM par WHERE id BETWEEN ${String(from)} AND ${String(from + 40)}`,
           `DELETE FROM par WHERE id % 7 = ${String(int(7))}`,

@@ -104,43 +104,6 @@ it("refuses a parked work's wait as deterministic when it cannot fit even once t
   expect(governor.usedBytes).toBe(0);
 });
 
-it("does not count a parked work's grants as running work (`quiescentBeside`)", async () => {
-  const governor = new Governor(CAP);
-  const own = await governor.admit({ label: "own", minimumBytes: 4 * MiB, spillable: false });
-  const cursor = await governor.admit({ label: "cursor", minimumBytes: 8 * MiB, spillable: false });
-  const holdings = (): WaitingHoldings => ({ grants: [own] });
-  // Fits once the cursor goes: kept while the cursor runs.
-  const request = governor
-    .admitGroup({
-      label: "q/step",
-      grants: [{ label: "part", minimumBytes: USABLE - 8 * MiB, spillable: false }],
-      holdings,
-    })
-    .then(
-      (grants) => {
-        for (const grant of grants) grant.close();
-        return "served" as const;
-      },
-      (error: unknown) => error,
-    );
-  expect(await within(request)).toBe(PENDING);
-  expect(governor.quiescentBeside(holdings)).toBe(false);
-  // A parked registration whose list throws names nothing: still running work.
-  const broken = governor.waitForCaller(() => {
-    throw new Error("unreadable");
-  });
-  expect(governor.quiescentBeside(holdings)).toBe(false);
-  expect(await within(request)).toBe(PENDING);
-  broken();
-  const unpark = governor.waitForCaller(() => ({ grants: [cursor] }));
-  // Refused by the order itself now; were it still queued, nothing running would be beside it.
-  expect(await within(request)).toMatchObject({ overCap: false });
-  unpark();
-  cursor.close();
-  own.close();
-  expect(governor.usedBytes).toBe(0);
-});
-
 it("counts a parked work's grant once when a waiting statement keeps it too", async () => {
   const governor = new Governor(CAP);
   const shared = await governor.admit({ label: "shared", minimumBytes: 8 * MiB, spillable: false });

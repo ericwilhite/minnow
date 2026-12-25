@@ -163,7 +163,12 @@ import {
 } from "../vector/vector.js";
 import { locatorPosition, locatorSegment } from "../vector/locator.js";
 import { int64At } from "../vector/int64.js";
-import { HybridAggregateOperator, closeHybridPhase, type HybridPhase } from "./agg/hybrid.js";
+import {
+  HybridAggregateOperator,
+  chargeFixedPass,
+  closeHybridPhase,
+  type HybridPhase,
+} from "./agg/hybrid.js";
 import { RestoredAggregateOperator, restoredMinimum, restoredLoans } from "./agg/restored.js";
 import { LARGE_VALUE_BYTES } from "../page/large-value.js";
 import { acquirePhasePool } from "./phase-pool.js";
@@ -382,7 +387,9 @@ function throwExpressionAdmissionError(
   );
 }
 
-/** Retained rows choose a real byte target, not an asserted value-width bound. */
+/** Retained rows choose a real byte target, not an asserted value-width bound. That target is an
+ * estimate and may split a batch in two, so a source kept without need (`fullBatches`) reads its
+ * ordinary batches. */
 function sourceTarget(
   runtime: QueryRuntime,
   tableId: number,
@@ -390,7 +397,9 @@ function sourceTarget(
 ): number {
   const rows = runtime.residentSourceRows(tableId),
     cap = runtime.sizingBytes;
-  return rows === null ? batchTargetFor(cap, 4) : indexReadTarget(input, cap, rows);
+  return rows === null || runtime.fullBatches
+    ? batchTargetFor(cap, 4)
+    : indexReadTarget(input, cap, rows);
 }
 type Stop = () => boolean;
 /** `context` for a stage whose rows go to a consumer that is done once any of `stops` is. */
@@ -2346,7 +2355,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     runtime.request.spill,
                     runtime.request.queryId,
                     { pool, grant },
-                    targetSetRoom(runtime.governor, runtime.request.queryId),
+                    targetSetRoom(runtime),
                   );
                   writer =
                     rel.kind === "upsert"
@@ -4083,6 +4092,20 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                   (["sum", "avg"].includes(call.fn) &&
                     ["float32", "float64"].includes(call.args[0]?.type.kind ?? ""))),
             );
+          // Without a handoff nothing can fund a larger pass later: what the first row of any keys
+          // needs is part of the minimum.
+          const firstRow =
+            fixedHash && !phaseCapable.has(rel.id)
+              ? measureCompilerBuffers(
+                  compilation,
+                  input,
+                  BATCH_ROWS,
+                  (context, grant) =>
+                    chargeFixedPass(aggregate, context, grant, DISCARD, outputOptions),
+                  (pass) => pass.abort(undefined),
+                )
+              : 0;
+          const hashMinimum = Math.max(minimum + (512 << 10), firstRow);
           const restore: AggregateStrategy = {
             kind: "restore",
             minimum: minimum + restoredMinimum(aggregate, input),
@@ -4095,7 +4118,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             output: outputOptions,
             external,
             fixed: fixedHash,
-            hashMinimum: minimum + (512 << 10),
+            hashMinimum,
             restore,
             hybrid:
               !plan.volatile &&
@@ -4112,7 +4135,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     // Only this producer phase exists now. The sorted restore graph
                     // is atomically admitted after eviction retires these grants; reserving
                     // its dormant sort lanes here would inflate a memory-fitting hash minimum.
-                    minimum: minimum + (512 << 10) + hybridIo,
+                    minimum: hashMinimum + hybridIo,
                     loans: 2,
                   }
                 : null,
@@ -4992,6 +5015,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     });
                     if (allocatedKeyGrant) {
                       dedicatedKeyGrant = allocatedKeyGrant;
+                      runtime.keep(dedicatedKeyGrant);
                       dedicatedKeyGrant.onReclaimRequest(() => {
                         const free =
                           allocatedKeyGrant.held -
@@ -6635,6 +6659,9 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     .get(entry.rel.id)
                     ?.members.some((member) => remaining.has(member.owner)) !== false,
               );
+              // What the next reservation leaves out is admitted as it starts, for what it was sized
+              // to read, not for its buffers alone.
+              runtime.sizedMinimums(entries.filter((entry) => !next.includes(entry)));
               if (cut.kind === "json") {
                 const target = next.find((entry) => entry.rel.id === cut.rel),
                   base = jsonPlanners.get(cut.rel);
@@ -6801,7 +6828,12 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       return execute();
     }
     const sizeSources = function* (): SlicedJob<void> {
-      const fixedMinimums = entries.map((entry) => entry.minimum);
+      const fixedAdmissions = entries.map(({ minimum, loanSlots }) => ({ minimum, loanSlots }));
+      // A cursor keeps its window for as long as its caller leaves it open, read or not: a small
+      // part of the cap, and none where that part is too small to save reads.
+      const share = Math.floor(runtime.sizingBytes / 128);
+      const mostWindow =
+        runtime.request.endsByItself === true ? Infinity : share < 1024 * 1024 ? 0 : share;
       let windows = true,
         singleRows = false,
         // The last recipe before refusing: two copies of each out-of-line value, not the
@@ -6856,6 +6888,14 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         else if ("input" in rel) collect(rel.input);
       };
       collect(plan.root);
+      // A cursor would hold the envelope for reading flushed recent rows for as long as its caller
+      // leaves it open, although it never used it. It keeps the rows instead, before it is sized,
+      // so it is sized once. A lookup keeps only the chunks its keys select (below).
+      if (runtime.request.endsByItself !== true && plan.root.op !== "modify") {
+        const whole = sources.filter((source) => !lookupSizing.has(source.id));
+        if (whole.length > 0)
+          runtime.fullBatches = yield* readValue(runtime.retryResidentSources(whole, false));
+      }
       for (;;) {
         let io = 0,
           progress = 0;
@@ -6892,7 +6932,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 {
                   ...source,
                   ...(selectedRows ? { batchRows: 1 as const, selectedRow: true as const } : {}),
-                  windowBytes: windows ? source.windowBytes : 0,
+                  windowBytes: windows ? Math.min(source.windowBytes, mostWindow) : 0,
                   ...(singleRows && boundedScans.has(source.id) ? { batchRows: 1 as const } : {}),
                   ...(runtime.request.outputBuffers && source.windowBytes > 0
                     ? { retain: false }
@@ -7249,12 +7289,16 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             jsonProgressColumns,
             (boundWidth) => jsonWidths.set(runtime, boundWidth),
           );
-        for (const [index, entry] of entries.entries())
+        for (const [index, entry] of entries.entries()) {
+          // Each round chooses again, and a probe that succeeded in the last one may be refused in
+          // this one: the slots a choice gave up come back with the plan that needs them.
+          entry.loanSlots = fixedAdmissions[index]?.loanSlots ?? 0;
           entry.minimum =
-            (fixedMinimums[index] ?? 0) +
+            (fixedAdmissions[index]?.minimum ?? 0) +
             (bounds.get(entry.rel.id)?.bytes ?? 0) +
             (hasJson ? (jsonWorkspaces.get(entry.rel.id) ?? 0) * jsonWidth : 0) +
             fts.extra(runtime, entry.rel.id);
+        }
         runtime.sourceBounds(bounds);
         runtime.readMinimum(
           io,
@@ -7306,6 +7350,13 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         }
         if ((overCap || tightHeadroom) && scannableLookups.get(runtime) !== undefined) {
           scanLookups = false;
+          continue;
+        }
+        if (runtime.fullBatches && 4 * minimum > budgetRoom) {
+          // The rows were kept before there was a need. Whole batches are for when memory is
+          // plenty: the statement may have more plans to run beside this one, or the caller more
+          // cursors to open, and each needs what this one leaves.
+          runtime.fullBatches = false;
           continue;
         }
         if (
@@ -7375,19 +7426,21 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         // Opportunistically retain unretained memory segments even when the initial minimum
         // fits under the cap: avoiding a ~25 MiB publication envelope per scan leaves real
         // growth headroom for joins and aggregates immediately after bulk loads, without
-        // waiting on credit (`wait = false`, `tryAdmit` only).
+        // waiting on credit (`wait = false`, `tryAdmit` only). A cursor's sources were kept before
+        // the first round, but for a lookup that became a scan.
         if (
           !overCap &&
           plan.root.op !== "modify" &&
-          entries.some(
-            (entry) =>
-              entry.rel.op === "aggregate" ||
-              entry.rel.op === "sort" ||
-              entry.rel.op === "window" ||
-              (entry.rel.op === "join" &&
-                "algorithm" in entry.rel &&
-                entry.rel.algorithm === "hash"),
-          )
+          (runtime.request.endsByItself !== true ||
+            entries.some(
+              (entry) =>
+                entry.rel.op === "aggregate" ||
+                entry.rel.op === "sort" ||
+                entry.rel.op === "window" ||
+                (entry.rel.op === "join" &&
+                  "algorithm" in entry.rel &&
+                  entry.rel.algorithm === "hash"),
+            ))
         ) {
           const unretained = sources.filter(
             (source) => bounds.get(source.id)?.unretainedMemory === true,

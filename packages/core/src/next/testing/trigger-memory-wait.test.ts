@@ -1,0 +1,362 @@
+/**
+ * A statement that runs row triggers never waits for memory it holds itself.
+ *
+ * Law: memory/governor.ts `NativeGrantGroupOptions.holdings` (a request that could never be served
+ * beside what its own statement keeps is refused, 53200, not left waiting) and
+ * apps/site/content/docs/engine/transactions.mdx ("queues briefly until memory frees (or returns
+ * `53200`").
+ *
+ * `TriggerBatches` admits its own grant (`triggers#N`), which `StatementImpl.waitingHoldings` reports
+ * and the executing query did not: the governor took it for other work that runs, and the
+ * statement's own read waited for it for good, with every later writer behind it.
+ */
+import { expect, it, vi } from "vitest";
+import type { Grant } from "../memory/governor.js";
+import { MinnowDatabaseClient } from "../owner/database-client.js";
+import { MinnowDatabase } from "../owner/database.js";
+import { TriggerBatches } from "../owner/trigger-batches.js";
+import { MemoryBackend } from "../storage/memory-store.js";
+import { StatementImpl } from "../write/transaction.js";
+import { publicOwner } from "./public-owner.test.fixture.js";
+
+const MiB = 1024 * 1024;
+
+/** "done", its SQLSTATE, or "waits for good" when nothing in the governor moves for 3 s. */
+async function endOf(
+  governor: { readonly progressStamp: number },
+  stop: AbortController,
+  run: () => Promise<unknown>,
+): Promise<string> {
+  let outcome: string | undefined;
+  const work = run().then(
+    () => (outcome ??= "done"),
+    (error: unknown) => (outcome ??= String((error as { sqlState?: string }).sqlState)),
+  );
+  for (let quiet = 0, stamp = -1; outcome === undefined;) {
+    await Promise.race([work, new Promise((resolve) => setTimeout(resolve, 100))]);
+    quiet = governor.progressStamp === stamp ? quiet + 1 : 0;
+    stamp = governor.progressStamp;
+    if (quiet >= 30) outcome = "waits for good";
+  }
+  stop.abort();
+  await work;
+  return outcome;
+}
+
+for (const cap of [22, 23])
+  it(`a DELETE with a row trigger in a transaction ends at ${String(cap)} MiB`, async () => {
+    const db = await MinnowDatabase.open({
+      backend: new MemoryBackend(),
+      memoryLimitBytes: cap * MiB,
+    });
+    const stop = new AbortController();
+    try {
+      for (const sql of [
+        "CREATE TABLE t (id INT PRIMARY KEY, u INT UNIQUE, g INT, v INT NOT NULL, pad TEXT)",
+        "CREATE INDEX t_g ON t(g, v)",
+        "CREATE TABLE lg (i INT, v INT)",
+        "CREATE TRIGGER td AFTER DELETE ON t FOR EACH ROW BEGIN INSERT INTO lg VALUES (OLD.id, OLD.v); END",
+        "INSERT INTO t SELECT i, i, i % 17, i, 'p' || i FROM generate_series(1, 4000) s(i)",
+      ])
+        await db.execute(sql);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const work = db.transaction((tx) =>
+        tx.execute("DELETE FROM t WHERE id BETWEEN 334 AND 352", [], { signal: stop.signal }),
+      );
+      // Done, or refused with 53200: either ends the wait.
+      const ended = work.then(
+        () => "ended",
+        () => "ended",
+      );
+      const outcome = await Promise.race([
+        ended,
+        new Promise<string>((resolve) => {
+          timer = setTimeout(() => {
+            resolve("still waiting after 5 s");
+          }, 5_000);
+        }),
+      ]);
+      clearTimeout(timer);
+      stop.abort();
+      await ended;
+      expect(outcome).toBe("ended");
+    } finally {
+      stop.abort();
+      await db.close();
+    }
+  }, 30_000);
+
+/**
+ * MERGE, ON CONFLICT and RETURNING fire row triggers as they write each row, and keep what their
+ * AFTER bodies need in a grant of their own (`trigger rows#N`). Nothing reported it, so the
+ * statement's own query waited for it for good. A first try that was refused memory never closed
+ * it either: each such statement kept 10 KB until the page closed, and as "other work" that would
+ * give memory back it left every later wait without an end.
+ *
+ * 11,000 rows waited; 32,000 are refused where the rows of the triggers no longer fit.
+ */
+for (const rows of [8_000, 11_000, 14_000, 32_000])
+  it(`a MERGE of ${String(rows)} rows with a row trigger ends and gives everything back`, async () => {
+    const owner = await publicOwner({ capBytes: 22 * MiB });
+    const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+    const { governor } = owner.core.harness;
+    const stop = new AbortController();
+    try {
+      for (const sql of [
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT, c TEXT)",
+        "CREATE TABLE lg (id INT, o INT, n INT)",
+        "CREATE TRIGGER tu AFTER UPDATE ON t FOR EACH ROW BEGIN INSERT INTO lg VALUES (NEW.id, OLD.a, NEW.a); END",
+      ])
+        await db.execute(sql);
+      for (let from = 1; from <= rows; from += 3_000)
+        await db.execute(
+          `INSERT INTO t SELECT i, i, md5(i::text) FROM generate_series(${String(from)}, ${String(Math.min(rows, from + 2_999))}) s(i)`,
+        );
+      const outcome = await endOf(governor, stop, () =>
+        db.execute(
+          `MERGE INTO t USING (SELECT i AS k FROM generate_series(1, ${String(rows)}) s(i)) s ON t.id = s.k WHEN MATCHED THEN UPDATE SET a = a + 1`,
+          [],
+          { signal: stop.signal },
+        ),
+      );
+      expect(outcome).toBe(rows === 32_000 ? "53200" : "done");
+      const written = rows === 32_000 ? 0 : rows;
+      expect((await db.query("SELECT count(*)::int, sum(n - o)::int FROM lg")).tuples()[0]).toEqual(
+        [written, written === 0 ? null : written],
+      );
+    } finally {
+      stop.abort();
+      await db.close();
+      await owner.close();
+    }
+    expect(governor.usedBytes).toBe(0);
+  }, 60_000);
+
+/**
+ * The same wait one level down. The query of a trigger's body writes to the same transaction, and
+ * the rows it is writing are its own: they were in no list, so when the write had to grow while a
+ * body ran, the governor waited for the body and the body for the write.
+ */
+for (const cap of [22.5, 23, 23.5])
+  it(`a MERGE that must grow while a trigger's body runs ends at ${String(cap)} MiB beside a cursor`, async () => {
+    const owner = await publicOwner({ capBytes: cap * MiB });
+    const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+    const { governor } = owner.core.harness;
+    const stop = new AbortController();
+    try {
+      for (const sql of [
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT, c TEXT)",
+        "CREATE INDEX t_a ON t(a)",
+        "CREATE TABLE lg (id INT, o INT, n INT)",
+        ...[0, 1, 2, 3].map(
+          (part) =>
+            `INSERT INTO t SELECT i, i, 'x' || (i % 1000) FROM generate_series(${String(part * 5000 + 1)}, ${String(part * 5000 + 5000)}) s(i)`,
+        ),
+        "CREATE TRIGGER tu AFTER UPDATE ON t FOR EACH ROW BEGIN INSERT INTO lg VALUES (NEW.id, OLD.a, NEW.a); END",
+      ])
+        await db.execute(sql);
+      const cursor = db.queryCursor("SELECT id, c FROM t ORDER BY id")[Symbol.asyncIterator]();
+      await cursor.next();
+      const outcome = await endOf(governor, stop, () =>
+        db.execute(
+          "MERGE INTO t USING (SELECT i AS k FROM generate_series(1, 40001) s(i)) s ON t.id = s.k WHEN MATCHED AND t.id % 5 = 0 THEN DELETE WHEN MATCHED THEN UPDATE SET a = a + 1 WHEN NOT MATCHED THEN INSERT VALUES (s.k, 1, 'x')",
+          [],
+          { signal: stop.signal },
+        ),
+      );
+      // The cursor keeps what it would need, so nothing else can serve it.
+      expect(outcome).toBe("53200");
+      await cursor.return?.();
+      await db.execute("INSERT INTO lg VALUES (1, 1, 1)");
+      expect(
+        (
+          await db.query("SELECT (SELECT count(*)::int FROM t), (SELECT count(*)::int FROM lg)")
+        ).tuples()[0],
+      ).toEqual([20_000, 1]);
+    } finally {
+      stop.abort();
+      await db.close();
+      await owner.close();
+    }
+    expect(governor.usedBytes).toBe(0);
+  }, 60_000);
+
+/**
+ * The other way round: the query of a trigger's body waits, and did not say what the statement that
+ * fired the trigger keeps. A request for that memory (a live query's next run) was then let go
+ * first, as if the statement did not have it, and nothing was served again.
+ */
+for (const beyond of [0.5, 1])
+  it(`a trigger's body goes before a request for ${String(beyond)} MiB that its own statement keeps`, async () => {
+    const owner = await publicOwner({ capBytes: 22 * MiB });
+    const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+    const { governor } = owner.core.harness;
+    const stop = new AbortController();
+    try {
+      for (const sql of [
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
+        "CREATE TABLE lg (id INT, o INT, n INT)",
+        "INSERT INTO t SELECT i, i FROM generate_series(1, 3000) s(i)",
+        "CREATE TRIGGER tu AFTER UPDATE ON t FOR EACH ROW BEGIN INSERT INTO lg VALUES (NEW.id, OLD.a, NEW.a); END",
+      ])
+        await db.execute(sql);
+      const bodies = vi.spyOn(StatementImpl.prototype, "readOwn");
+      let other: Promise<unknown> | undefined;
+      const outcome = await endOf(governor, stop, async () => {
+        const merge = db.execute(
+          "MERGE INTO t USING (SELECT i AS k FROM generate_series(1, 3000) s(i)) s ON t.id = s.k WHEN MATCHED THEN UPDATE SET a = a + 1",
+          [],
+          { signal: stop.signal },
+        );
+        while (bodies.mock.calls.length < 10)
+          await Promise.race([merge, new Promise((resolve) => setImmediate(resolve))]);
+        other = governor
+          .admit({
+            label: "another query",
+            minimumBytes: governor.capBytes - governor.usedBytes + beyond * MiB,
+            spillable: false,
+            signal: stop.signal,
+            holdings: () => ({ grants: [] }),
+          })
+          .then((grant) => {
+            grant.close();
+          });
+        await merge;
+        // The statement gave its memory back.
+        await other;
+      });
+      await other?.catch(() => undefined);
+      expect(bodies.mock.calls.length).toBeGreaterThanOrEqual(3_000);
+      bodies.mockRestore();
+      expect(outcome).toBe("done");
+      expect((await db.query("SELECT count(*)::int FROM lg")).tuples()[0]).toEqual([3_000]);
+    } finally {
+      vi.restoreAllMocks();
+      stop.abort();
+      await db.close();
+      await owner.close();
+    }
+    expect(governor.usedBytes).toBe(0);
+  }, 60_000);
+
+/**
+ * The same for the statement's own query before it has read a row: what its triggers keep beside it
+ * is named by every request that waits, so none is taken for other work that will give memory back.
+ */
+for (const [kind, sql] of [
+  ["an UPDATE (batches)", "UPDATE t SET a = a + 1 WHERE id <= 2000"],
+  [
+    "a MERGE (row by row)",
+    "MERGE INTO t USING (SELECT i AS k FROM generate_series(1, 200) s(i)) s ON t.id = s.k WHEN MATCHED THEN UPDATE SET a = a + 1",
+  ],
+] as const)
+  it(`every wait of ${kind} names what its triggers keep`, async () => {
+    const owner = await publicOwner({ capBytes: 22 * MiB });
+    const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+    const { governor } = owner.core.harness;
+    try {
+      for (const setup of [
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
+        "CREATE TABLE lg (id INT, o INT, n INT)",
+        "INSERT INTO t SELECT i, i FROM generate_series(1, 3000) s(i)",
+        "CREATE TRIGGER tu AFTER UPDATE ON t FOR EACH ROW BEGIN INSERT INTO lg VALUES (NEW.id, OLD.a, NEW.a); END",
+      ])
+        await db.execute(setup);
+      const tryAdmit = governor.tryAdmit.bind(governor);
+      const admitGroup = governor.admitGroup.bind(governor);
+      let kept: Grant | null = null;
+      const filled: Array<Promise<void>> = [];
+      const named: boolean[] = [];
+      // Nothing is free while the statement's query starts, so its requests wait.
+      const fill = (grant: Grant | undefined) => {
+        if (kept !== null || grant === undefined) return;
+        kept = grant;
+        const rest = tryAdmit({
+          label: "another query",
+          minimumBytes: governor.capBytes - governor.reserveBytes - governor.usedBytes,
+          spillable: false,
+        });
+        expect(rest).not.toBeNull();
+        filled.push(
+          new Promise((resolve) => {
+            setTimeout(() => {
+              rest?.close();
+              resolve();
+            }, 100);
+          }),
+        );
+      };
+      const start = TriggerBatches.start.bind(TriggerBatches);
+      vi.spyOn(TriggerBatches, "start").mockImplementation((options, idle) => {
+        const batches = start(options, idle);
+        fill(batches?.grants[0]);
+        return batches;
+      });
+      vi.spyOn(governor, "tryAdmit").mockImplementation((options) => {
+        const grant = tryAdmit(options);
+        if (options.label.startsWith("trigger rows#")) fill(grant ?? undefined);
+        return grant;
+      });
+      vi.spyOn(governor, "admitGroup").mockImplementation((options) => {
+        if (kept !== null && options.holdings !== undefined)
+          named.push([...options.holdings().grants].includes(kept));
+        return admitGroup(options);
+      });
+      await db.execute(sql);
+      await Promise.all(filled);
+      expect(named.length).toBeGreaterThan(0);
+      expect(named.every(Boolean)).toBe(true);
+    } finally {
+      vi.restoreAllMocks();
+      await db.close();
+      await owner.close();
+    }
+    expect(governor.usedBytes).toBe(0);
+  }, 30_000);
+
+/**
+ * Law: next/README.md, "Row triggers in batches": what a statement costs is its own, not one plan and
+ * one statement for each row. Only memory that cannot be had is a reason to go row by row, and what
+ * the writer keeps idle can be had (`reclaimIdleForRetry`).
+ *
+ * The rows written before were still in the memtables and the cursor kept most of the rest, so the
+ * batches found no memory and 9,000 parents took 31 s one at a time instead of 0.2 s.
+ */
+it("ON DELETE SET DEFAULT beside an open cursor runs in batches once idle memory is given back", async () => {
+  const db = await MinnowDatabase.open({
+    backend: new MemoryBackend(),
+    memoryLimitBytes: 22 * MiB,
+  });
+  try {
+    for (const sql of [
+      "CREATE TABLE p (id INT PRIMARY KEY)",
+      "CREATE TABLE c (id INT PRIMARY KEY, a INT DEFAULT NULL REFERENCES p(id) ON DELETE SET DEFAULT)",
+      "CREATE INDEX c_a ON c(a)",
+      "CREATE TABLE t (id INT PRIMARY KEY, a INT, c TEXT)",
+      "CREATE INDEX t_a ON t(a)",
+      "INSERT INTO p SELECT i FROM generate_series(1, 2000) s(i)",
+      "INSERT INTO c SELECT i, i FROM generate_series(1, 2000) s(i)",
+      ...[0, 1, 2, 3].map(
+        (part) =>
+          `INSERT INTO t SELECT i, i, md5(i::text) FROM generate_series(${String(part * 3000 + 1)}, ${String(part * 3000 + 3000)}) s(i)`,
+      ),
+    ])
+      await db.execute(sql);
+    const cursor = db.queryCursor("SELECT id, c FROM t ORDER BY id")[Symbol.asyncIterator]();
+    await cursor.next();
+    const start = vi.spyOn(TriggerBatches, "start");
+    const { affectedRows } = await db.execute("DELETE FROM p WHERE id <= 500");
+    const starts = start.mock.results.map((result) => result.value !== null);
+    start.mockRestore();
+    await cursor.return?.();
+    expect(affectedRows).toBe(500);
+    // The first try must find no memory, or this no longer tests what it is for.
+    expect(starts).toEqual([false, true]);
+    expect(
+      (await db.query("SELECT count(*)::int, count(a)::int, min(a) FROM c")).tuples()[0],
+    ).toEqual([2000, 1500, 501]);
+  } finally {
+    vi.restoreAllMocks();
+    await db.close();
+  }
+}, 30_000);

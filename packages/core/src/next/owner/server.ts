@@ -1144,6 +1144,7 @@ class Connection {
         sequence: request.seq,
         sentAtMs: request.sentAtMs,
         resolvedThrough: request.resolvedThrough,
+        ...(request.unresolved === undefined ? {} : { unresolved: request.unresolved }),
       },
       this.#server.now(),
     );
@@ -2011,20 +2012,25 @@ class Connection {
           case "commit":
             run = inSession().commit(context);
             break;
-          case "rollback":
-            inSession().rollback();
+          case "rollback": {
+            const target = inSession();
+            const rolled =
+              target.rollbackAsync !== undefined
+                ? target.rollbackAsync()
+                : (target.rollback(), Promise.resolve());
             run = {
               results: emptyStreamLike(),
-              done: Promise.resolve({
+              done: rolled.then(() => ({
                 command: "ROLLBACK",
                 rowCount: null,
                 counts: null,
                 lsn: null,
-              }),
+              })),
               reachedCommit: false,
               commits: false,
             };
             break;
+          }
           case "write":
             run = inSession().write(
               {

@@ -77,6 +77,13 @@ export class ReservedGrant implements Grant {
   get label(): string {
     return this.extra.label;
   }
+  /** The governor's grants that hold its bytes (`accountsOf`). */
+  get accounts(): readonly Grant[] {
+    const lane = this.progress?.budget.owner;
+    return lane !== undefined && "held" in lane
+      ? [this.fixed, this.extra, lane as Grant]
+      : [this.fixed, this.extra];
+  }
   get held(): number {
     return this.#closed ? 0 : this.#credit + this.extra.held + (this.progress?.capacity ?? 0);
   }

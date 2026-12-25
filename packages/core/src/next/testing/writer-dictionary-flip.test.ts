@@ -460,15 +460,23 @@ for (const cap of [12 << 20, 24 << 20, 40 << 20])
       if (!table || !column) throw new Error("Missing fixture table");
       const view = core.harness.path.pin();
       try {
-        const bounds = await probeDictionaryGroups(
-          view,
-          { tableId: table.id, keys: [column.id], types: [column.type], payloads: [] },
-          directChunkReads,
-          core.harness.governor,
-          { bytes: 1 << 20, io: 1 << 20, progress: 1 << 20, windowBytes: 1 << 20 },
-          new AbortController().signal,
-        );
+        const probe = () =>
+          probeDictionaryGroups(
+            view,
+            { tableId: table.id, keys: [column.id], types: [column.type], payloads: [] },
+            directChunkReads,
+            core.harness.governor,
+            { bytes: 1 << 20, io: 1 << 20, progress: 1 << 20, windowBytes: 1 << 20 },
+            new AbortController().signal,
+          );
+        // The probe's reads may grow while memory is free (`dictionary-probe.ts`), so the window is
+        // refused only when that growth is.
+        const grow = vi.spyOn(core.harness.governor, "grow").mockReturnValue(false);
+        const bounds = await probe();
+        expect(grow, "the window asked for more than its bound").toHaveBeenCalled();
+        grow.mockRestore();
         expect(bounds, "a refused optional window keeps the fallback").toBeNull();
+        expect((await probe())?.groups, "with memory free it answers").toBe(2);
         // One-row windows (a read bound sized for one row) still read each page once: a page
         // stays loaded while the next window is on it (review of #145, P2).
         const fresh = new Map<number, number>();

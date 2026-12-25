@@ -1,4 +1,4 @@
-import { ownedController, ownedOrNone } from "../signals.js";
+import { followAbort, ownedController, ownedOrNone } from "../signals.js";
 import type { PhysicalType } from "../types.js";
 import type { NativeInputTargets } from "./native-target-guard.js";
 import type { NativeParameterBinding } from "./native-parameters.js";
@@ -20,7 +20,7 @@ import {
   SnapshotReleasedError,
   wholeRecipeBytes,
 } from "../access/snapshot.js";
-import { sizingSettled } from "../page/read-bounds.js";
+import { sizingSettled, trackSizing } from "../page/read-bounds.js";
 import { checkRetries, macrotaskEpoch } from "../memory/retry-guard.js";
 import { QueryRoots, type RootColumns } from "../page/query-roots.js";
 import { readTable } from "./read-table.js";
@@ -35,6 +35,7 @@ import type {
   MemoryGovernor,
   StatementHoldings,
 } from "../memory/governor.js";
+import { rowHooksFor, type RowTriggerHooks } from "./row-hooks.js";
 import { PreparationGovernor, PreparationWouldWait, preparationGovernor } from "./preparation.js";
 import {
   CardinalityError,
@@ -68,7 +69,7 @@ import type { ParameterSlots, CallResolver } from "./kernels/compile.js";
 import { ReservedGrant } from "./admission.js";
 import type { CteRows } from "./cte-rows.js";
 import type { SharedRows } from "./shared-rows.js";
-import { DeferredGrant, deferredResultAllocator } from "./deferred-grant.js";
+import { accountsOf, DeferredGrant, deferredResultAllocator } from "./deferred-grant.js";
 import { ReadStep } from "./read-step.js";
 import { admitWorkingSet } from "../memory/working-set.js";
 import { MAX_BLOB_BYTES } from "../access/space.js";
@@ -506,7 +507,7 @@ export class QueryRuntime {
     this.#writeParamSlot(slot, value.vector);
     if (grant !== undefined) {
       (this.#initPlanGrants ??= []).push(grant);
-      this.#grants.push(grant);
+      for (const account of accountsOf(grant)) this.#grants.push(account);
     }
     if (cleanup !== undefined) (this.#initPlanCleanups ??= []).push(cleanup);
   }
@@ -890,6 +891,8 @@ export class QueryRuntime {
       table: (id, options) => recipes.get(id)?.table ?? view.table(id, options),
     };
   }
+  /** The retained sources read ordinary batches: they were kept before memory was short. */
+  fullBatches = false;
   /** Exact row count of an explicitly retained source, never a pruning certificate. */
   residentSourceRows(tableId: number): number | null {
     return this.#sourceRecipes?.get(tableId)?.table.liveRowCount ?? null;
@@ -2270,6 +2273,14 @@ export class QueryRuntime {
     return this.#repeating ? grant.lease() : grant;
   }
 
+  #sizedMinimums: Map<string, number> | null = null;
+  /** The sized minimums of operators that no reservation names: `admit` asks for no less. */
+  sizedMinimums(entries: Iterable<{ readonly rel: OperatorIdentity; readonly minimum: number }>) {
+    this.#sizedMinimums = new Map(
+      Array.from(entries, ({ rel, minimum }) => [`${rel.op}#${String(rel.id)}`, minimum]),
+    );
+  }
+
   admit(
     label: string,
     minimumBytes: number,
@@ -2289,7 +2300,7 @@ export class QueryRuntime {
     const governor = this.governor;
     const options = {
       label: `query#${String(this.request.queryId)}/${label}`,
-      minimumBytes,
+      minimumBytes: Math.max(minimumBytes, this.#sizedMinimums?.get(label) ?? 0),
       spillable,
     };
     const immediate = governor.tryAdmit(options);
@@ -2315,7 +2326,7 @@ export class QueryRuntime {
     // The same object while the writer's holdings are (#71 r8 perf: each waiter was rebuilt on
     // every drain of an unchanged queue): its grants array and its view's pin are read live.
     const memo = this.#holdingsMemo;
-    if (memo !== null && memo.writer === writer) return memo.value;
+    if (memo !== null && memo.writer === writer) return withTriggers(this.request, memo.value);
     // What only this query's snapshot keeps (a flushed memtable's borrowed chunks, a dropped
     // table's rows) stays while it waits: it returns when the snapshot closes.
     const pins = pinsOf(this.view);
@@ -2324,7 +2335,7 @@ export class QueryRuntime {
         ? { grants: this.#grants, ...pins }
         : { grants: this.#grants, lent: writer, ...pins };
     this.#holdingsMemo = { writer, value };
-    return value;
+    return withTriggers(this.request, value);
   }
   /**
    * What is kept while a request of this plan waits: `waitingHoldings` and, when plans run inside
@@ -2343,7 +2354,9 @@ export class QueryRuntime {
   }
   #addHeld(grants: Set<Grant>): void {
     for (const grant of this.#grants) grants.add(grant);
-    if (this.#rowGrants !== null) for (const grant of this.#rowGrants()) grants.add(grant);
+    if (this.#rowGrants !== null)
+      for (const grant of this.#rowGrants())
+        for (const account of accountsOf(grant)) grants.add(account);
     if (this.#inside !== null) for (const inner of this.#inside) inner.#addHeld(grants);
   }
   /**
@@ -2505,7 +2518,8 @@ export class QueryRuntime {
         for (const grant of this.#recipeGrants) this.#grants.push(grant);
       }
       if (this.#initPlanGrants !== null) {
-        for (const grant of this.#initPlanGrants) this.#grants.push(grant);
+        for (const grant of this.#initPlanGrants)
+          for (const account of accountsOf(grant)) this.#grants.push(account);
       }
       this.#operatorGrants?.clear();
     } catch (error) {
@@ -2690,6 +2704,14 @@ export class QueryRuntime {
     return grant;
   }
 
+  /**
+   * Counts `grant`, admitted beside the runtime's own, among what this execution holds while it
+   * waits. Left out, it looks like another statement's, which would give it back.
+   */
+  keep(grant: Grant): void {
+    this.#grants.push(grant);
+  }
+
   #meter(grant: Grant, rel?: OperatorIdentity, account = true): void {
     // A reserved share is already included in its fixed/extra real grants. Observe its
     // operator peak without double-counting the execution's holdings or loan wait time.
@@ -2783,6 +2805,20 @@ function writerOf(request: ExecuteRequest): LentHoldings | null {
   return request.statement === null
     ? (request.writerHoldings?.() ?? null)
     : (request.statement.writerHoldings?.() ?? null);
+}
+
+/**
+ * `holdings` with what is kept for triggers beside the query: by its statement for the bodies still
+ * to run, or, for the query of a body, by the statement that fired it (`outerGrants`).
+ */
+function withTriggers(request: ExecuteRequest, holdings: StatementHoldings): StatementHoldings {
+  const { statement } = request;
+  const kept =
+    statement === null
+      ? request.outerGrants?.()
+      : (rowHooksFor(statement)?.grants ?? statement.triggerGrants?.());
+  if (kept === undefined || kept.length === 0) return holdings;
+  return { ...holdings, grants: [...new Set([...holdings.grants, ...kept])] };
 }
 
 function hasStatement(request: ExecuteRequest): boolean {
@@ -2909,12 +2945,16 @@ export class QueryExecution implements Execution {
     // restored to its outer's when it settles.
     const statement = request.statement;
     if (statement !== null) {
+      this.#rowHooks = rowHooksFor(statement);
+      this.#rowHooks?.within(() => [...this.callerHoldings().grants].flatMap(accountsOf));
       const outer = statement.waitHoldings ?? null;
       const own = (): StatementHoldings => {
         const holdings = this.#runtime?.waitingHoldings() ?? { grants: [], ...pinsOf(view) };
-        return this.#result === null
+        const beside = [...(this.#rowHooks?.bodyGrants() ?? [])];
+        if (this.#result !== null) beside.push(this.#result);
+        return beside.length === 0
           ? holdings
-          : { ...holdings, grants: [...holdings.grants, this.#result] };
+          : { ...holdings, grants: [...new Set([...holdings.grants, ...beside])] };
       };
       const outerSignal = statement.waitSignal ?? null;
       statement.waitHoldings = own;
@@ -2924,7 +2964,16 @@ export class QueryExecution implements Execution {
         statement.waitHoldings = outer;
         statement.waitSignal = outerSignal;
       };
-      void this.executed.then(restore, restore);
+      // One refused before its writer was made has nobody else to close them.
+      const failed = () => {
+        restore();
+        const hooks = this.#rowHooks;
+        if (outer !== null || hooks === undefined) return;
+        void this.settled().then(() => {
+          hooks.close();
+        });
+      };
+      void this.executed.then(restore, failed);
     }
     if (watchSignal !== null && onAbort !== null)
       watchSignal.addEventListener("abort", onAbort, { once: true });
@@ -2963,6 +3012,8 @@ export class QueryExecution implements Execution {
     }
   }
 
+  /** What fires the statement's row triggers, where its writer goes one row at a time. */
+  #rowHooks: RowTriggerHooks | undefined;
   /** The unregistration of this execution's grants as held for its caller, while parked. */
   #unpark: (() => void) | null = null;
 
@@ -3163,7 +3214,7 @@ export class QueryExecution implements Execution {
   #newRuntime(): QueryRuntime {
     const view = this.request.statement?.view ?? this.request.snapshot;
     if (view === null) throw new TypeError("execution requires a view");
-    return new QueryRuntime(
+    const runtime = new QueryRuntime(
       this.plan,
       this.request,
       view,
@@ -3171,6 +3222,7 @@ export class QueryExecution implements Execution {
       null,
       this.#preparation ?? this.request.governor,
     );
+    return runtime;
   }
 
   /** One preparation attempt; a would-wait restarts it from scratch (exec/preparation.ts). */
@@ -3250,7 +3302,10 @@ export class QueryExecution implements Execution {
     const writer = writerOf(this.request);
     const grants = this.#result === null ? [] : [this.#result];
     const pins = pinsOf(view);
-    return writer === null ? { grants, ...pins } : { grants, lent: writer, ...pins };
+    return withTriggers(
+      this.request,
+      writer === null ? { grants, ...pins } : { grants, lent: writer, ...pins },
+    );
   }
 
   /** Connects a (fresh) runtime to this execution's result grant and sink. */
@@ -3331,6 +3386,14 @@ export class QueryExecution implements Execution {
       // discards delivery, but must not report rollback of an already ended statement.
       if (!runtime.modification?.returned && (this.request.statement === null || !this.#aborted))
         this.#sink.complete();
+      // A write that returns no rows keeps nothing past its end: the commit that follows at once
+      // would count this as kept while it waits, and be refused beside it.
+      if (
+        this.request.statement !== null &&
+        !runtime.modification?.returned &&
+        this.#result?.allocated === 0
+      )
+        this.#result.close();
       this.#summary = {
         rowCount:
           this.request.statement === null
@@ -3522,7 +3585,9 @@ export async function runInnerPlan(
   const subRequest = initPlanRequest(parent, referencedSlots);
   const holdings = () => {
     const outer = parent.heldWhileWaiting();
-    return { ...outer, grants: [...outer.grants, ...rows.grants()] };
+    const grants = new Set(outer.grants);
+    for (const grant of rows.grants()) for (const account of accountsOf(grant)) grants.add(account);
+    return { ...outer, grants: [...grants] };
   };
   const makePreparation = () => {
     const prep = preparationGovernor(parent.request.governor, label, () =>
@@ -3537,6 +3602,14 @@ export async function runInnerPlan(
   let restartEpoch = macrotaskEpoch();
   let restarts = 0;
   const resolvedNested = new Set<number>();
+  // The plan's own signal, so that before it waits it settles its own reads only (`trackSizing`).
+  // A read of the statement's may be what waits for this plan's value: the search for an ordered
+  // page resolves the subqueries of its conditions, and both waited for good.
+  const own = ownedController(),
+    unfollow = followAbort(parent.signal, () => {
+      own.abort(parent.signal.reason);
+    });
+  const settled = () => sizingSettled(own.signal);
   const stop = async (error: unknown): Promise<void> => {
     runtime?.abort(error);
     await rows.settled().catch(() => undefined);
@@ -3550,7 +3623,7 @@ export async function runInnerPlan(
         plan,
         subRequest,
         parent.view,
-        parent.signal,
+        own.signal,
         null,
         preparation ?? parent.request.governor,
       );
@@ -3581,7 +3654,7 @@ export async function runInnerPlan(
           await stop(error);
           preparation?.close();
           await rows.discard();
-          await sizingSettled(parent.signal);
+          await settled();
           await parent.resolveInitPlan(error.slot);
           preparation = makePreparation();
           await rows.open();
@@ -3605,7 +3678,7 @@ export async function runInnerPlan(
         } else restarts++;
         checkRetries(`${label} preparation`, restarts);
         await stop(error);
-        await sizingSettled(parent.signal);
+        await settled();
         await preparation.regrow(error, parent.signal, holdings);
       }
     }
@@ -3617,6 +3690,11 @@ export async function runInnerPlan(
     preparation?.close();
     await stop(error).catch(() => undefined);
     throw error;
+  } finally {
+    // What it still reads ends with the statement.
+    const left = settled();
+    if (left === undefined) unfollow();
+    else void trackSizing(parent.signal, left.finally(unfollow));
   }
 }
 

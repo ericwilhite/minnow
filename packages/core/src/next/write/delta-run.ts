@@ -27,6 +27,7 @@ export async function encodeDelta(
     workspace,
     delta.maxKeyBytes > 2048 ? 2 : 1,
     RUN_SPLIT_BYTES,
+    true,
   );
   const sink = new RunSink(builder, writer, delta.bytes, outputs);
   const release = delta.retain();
@@ -37,9 +38,10 @@ export async function encodeDelta(
     };
     visit.singles = (data, from, to, maximum, predicate) =>
       builder.addSingleBatch(data, from, to, maximum, predicate);
-    visit.flush = () => sink.drain();
+    visit.needsDrain = () => sink.needsDrain;
+    visit.flush = () => sink.drain(false, check);
     await delta.forEachSorted(bound, visit, keep, check, workspace);
-    return await sink.finish();
+    return await sink.finish(check);
   } finally {
     builder.close();
     release();

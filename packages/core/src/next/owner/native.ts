@@ -60,8 +60,8 @@ export async function openNativeOwnerEngine(
   });
   // Held for the owner's lifetime and never released on a reclaim request: a permanent holding,
   // so an admission that only its release could serve is refused at once (53200).
-  // Its grant is named, as native-boot.ts names its scratch control: `quiescentBeside` leaves a
-  // lifetime grant out of what could still free memory.
+  // Its grant is named, as native-boot.ts names its scratch control: the quiet watch
+  // (`MemoryGovernor.watchQuiet`) leaves a lifetime grant out of what could still free memory.
   const unregisterPermanent =
     governor.registerPermanent?.(() => spillCredit.held, "native spill credit", spillCredit) ??
     (() => undefined);

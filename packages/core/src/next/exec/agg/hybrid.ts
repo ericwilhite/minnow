@@ -12,9 +12,11 @@ import {
   BATCH_ROWS as IMPORTED_BATCH_ROWS,
   type Batch,
   type Selection,
+  type Vector,
+  type VectorData,
 } from "../../vector/vector.js";
 import type { CompileContext } from "../kernels/compile.js";
-import { OutputArena, IDENTITY as IMPORTED_IDENTITY } from "../kernels/vectors.js";
+import { OutputArena, IDENTITY as IMPORTED_IDENTITY, isValidSlot } from "../kernels/vectors.js";
 
 const BATCH_ROWS = IMPORTED_BATCH_ROWS;
 const IDENTITY = IMPORTED_IDENTITY;
@@ -51,7 +53,10 @@ export interface HybridContext {
   /** The recipe retires the producer graph before admitting this continuation. */
   readonly handoff?: (phase: HybridPhase) => MaybePromise<void>;
   readonly resume?: HybridPhase;
-  /** Only COUNT and float transitions over bounded fixed-width keys; no variable state. */
+  /**
+   * Only COUNT and float transitions over bounded fixed-width keys; no variable state. Without a
+   * `handoff`, `hashMinimum` must then cover `chargeFixedPass`: no pass is left without a group.
+   */
   readonly fixed?: boolean;
   /** Generated pressure fixtures force collapse at a smaller directory size. */
   readonly pendingPasses?: number;
@@ -86,6 +91,81 @@ const PASS_SLOTS = 64;
 const PASS_METADATA_BYTES = PASS_SLOTS * 512;
 /** What the lookup and the partitions of a frozen pass take before their first row. */
 const FREEZE_BYTES = 32 << 10;
+
+/** How a pass hashes: ordinary accumulators, which say what their next batch needs. */
+const HASH_OPTIONS = {
+  targetBytes: OUTPUT_TARGET_BYTES,
+  typedLayout: false,
+  packedAverages: false,
+  packedIntegers: false,
+} as const satisfies AggregateOptions;
+
+/**
+ * Builds a pass over `fixed` keys and states on `charge`, and charges what its first row can ask
+ * for besides. A pass that holds one group can set all others' rows aside, so with that much a
+ * plan without a phase handoff always ends.
+ */
+export function chargeFixedPass(
+  rel: AggregateRel,
+  context: CompileContext,
+  charge: ByteCharge,
+  downstream: Operator,
+  options: AggregateOptions,
+): AggregateOperator {
+  const pass = new AggregateOperator(rel, context, charge, downstream, {
+    ...options,
+    ...HASH_OPTIONS,
+  });
+  charge.allocate(pass.firstRowBytes());
+  return pass;
+}
+
+/** `vector` with its one active row's value in place of a dictionary, which has more entries. */
+function atRow(vector: Vector, row: number): Vector {
+  if (vector.form !== "dictionary") return vector;
+  const { type, length, dictionary } = vector,
+    valid = isValidSlot(vector, row),
+    at = valid ? (vector.codes[row] ?? 0) : 0,
+    data = dictionary.data;
+  const one = <T extends { subarray(from: number, to: number): T }>(values: T, width = 1): T =>
+    values.subarray(at * width, (at + 1) * width);
+  let value: VectorData;
+  switch (data.layout) {
+    case "bool":
+      value = { layout: "bool", values: one(data.values) };
+      break;
+    case "i32":
+      value = { layout: "i32", values: one(data.values) };
+      break;
+    case "f32":
+      value = { layout: "f32", values: one(data.values) };
+      break;
+    case "f64":
+      value = { layout: "f64", values: one(data.values) };
+      break;
+    case "int64":
+      value = {
+        layout: "int64",
+        values:
+          data.values.repr === "safe"
+            ? { repr: "safe", values: one(data.values.values) }
+            : { repr: "int64", values: one(data.values.values) },
+      };
+      break;
+    case "fixed16":
+      value = { layout: "fixed16", bytes: one(data.bytes, 16) };
+      break;
+    default:
+      throw new TypeError(`A ${type.kind} key has no fixed width`);
+  }
+  const validity = valid && isValidSlot(dictionary, at) ? null : new Uint32Array(1);
+  return {
+    form: "constant",
+    type,
+    length,
+    value: { form: "flat", type, length: 1, validity, data: value },
+  };
+}
 
 interface Pass {
   readonly run: HashTape;
@@ -243,12 +323,9 @@ export class HybridAggregateOperator implements Operator {
       sink,
       {
         ...this.options,
-        targetBytes: OUTPUT_TARGET_BYTES,
+        ...HASH_OPTIONS,
         signal: this.#controller.signal,
         ...(this.shared.fixed ? { outputCharge: this.#ioPool } : {}),
-        typedLayout: false,
-        packedAverages: false,
-        packedIntegers: false,
       },
     );
   }
@@ -280,7 +357,13 @@ export class HybridAggregateOperator implements Operator {
     this.#staging = null;
   }
   async #evict(batch: Batch | null, minimum: number): Promise<void> {
-    if (!this.shared.handoff) throw new Error("Variable hash state requires a phase handoff");
+    if (!this.shared.handoff)
+      throw new MemoryAdmissionError(
+        "Hash aggregate",
+        minimum,
+        this.#grants.stateCapacity(this.#hashGrant),
+        "has no room for one more group's row",
+      );
     await this.#parts?.drain();
     this.#checkpoint = new GroupCheckpoint(this.#dir(), this.rel.groupBy.length);
     await this.#checkpoint.save(
@@ -578,6 +661,13 @@ export class HybridAggregateOperator implements Operator {
   *#split(batch: Batch): SlicedJob<void> {
     const count = batch.selection?.count ?? batch.length;
     if (count <= 1) {
+      const keys = this.rel.groupBy,
+        row = batch.selection?.rows[0] ?? 0;
+      if (this.shared.fixed && keys.some((c) => batch.columns[c]?.form === "dictionary")) {
+        const columns = batch.columns.map((v, c) => (keys.includes(c) ? atRow(v, row) : v));
+        yield* this.#push({ ...batch, columns });
+        return;
+      }
       yield* readValue(
         this.#evict(
           batch,

@@ -574,6 +574,16 @@ export class AggregateOperator implements Operator {
     }
     return bytes;
   }
+  /**
+   * The most the first row of a pass makes `keyGrowthBytes` and `stateGrowthBytes` ask for, over
+   * fixed-width keys and states that do not grow with their input.
+   */
+  firstRowBytes(): number {
+    let bytes = this.#groups?.firstRowBytes() ?? 0;
+    for (const a of this.#aggregates)
+      if (a.updates) bytes += a.accumulator.growthBytes?.(1, null, 1, null) ?? 0;
+    return bytes;
+  }
   /** Key assignment precedes transitions; its whole allocation demand must be funded. */
   assignGroups(batch: Batch): Int32Array {
     if (this.#groups !== null) {

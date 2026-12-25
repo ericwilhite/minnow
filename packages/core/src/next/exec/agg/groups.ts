@@ -3505,6 +3505,31 @@ function keyColumnFor(type: PhysicalType, memory: Charged): KeyColumn {
   return new EncodedKeys(type, memory);
 }
 
+/** One row of a fixed-width key in every form a key column sizes itself by. */
+function oneRowKeys(type: PhysicalType): Vector[] {
+  const layout = layoutOf(type);
+  const flat = (data: VectorData): FlatVector => ({
+    form: "flat",
+    type,
+    length: 1,
+    validity: null,
+    data,
+  });
+  const values: FlatVector[] = [];
+  if (layout === "bool") values.push(flat({ layout, values: new Uint8Array(1) }));
+  else if (layout === "i32") values.push(flat({ layout, values: new Int32Array(1) }));
+  else if (layout === "f32") values.push(flat({ layout, values: new Float32Array(1) }));
+  else if (layout === "f64") values.push(flat({ layout, values: new Float64Array(1) }));
+  else if (layout === "fixed16") values.push(flat({ layout, bytes: new Uint8Array(16) }));
+  else if (layout === "int64")
+    values.push(
+      flat({ layout, values: { repr: "safe", values: new Float64Array(1) } }),
+      flat({ layout, values: { repr: "int64", values: new BigInt64Array(1) } }),
+    );
+  else throw new TypeError(`A ${type.kind} key has no fixed width`);
+  return values.flatMap((value) => [value, { form: "constant", type, length: 1, value }]);
+}
+
 /** Most slots of the direct-mapped composite table (2^16 group-id slots, 256 KiB). */
 const DIRECT_BITS = 16;
 
@@ -5515,6 +5540,22 @@ export class GroupTable {
       if (!column || !key) throw new RangeError("Missing growth key");
       bytes += column.growthBytes(key, rows, selection, tight);
     }
+    return bytes;
+  }
+
+  /**
+   * The most `growthBytes` asks for the first row of a table over fixed-width keys, whatever that
+   * row holds. A dictionary's entries come on top of it: a row of one is passed as a constant.
+   */
+  firstRowBytes(): number {
+    let bytes = 4096 + (this.#tuple?.growthBytes(1) ?? 0);
+    this.#columns.forEach((column, c) => {
+      const type = this.keyTypes[c];
+      if (!type) throw new RangeError("Missing key type");
+      let most = 0;
+      for (const key of oneRowKeys(type)) most = Math.max(most, column.growthBytes(key, 1));
+      bytes += most;
+    });
     return bytes;
   }
 

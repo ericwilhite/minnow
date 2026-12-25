@@ -5,10 +5,12 @@
  * commit quadratic: 42% of a 20,000-row trigger INSERT's CPU. Law: undo reads per entry stay
  * bounded as the log grows, and the committed rows are exactly the transaction's.
  */
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { createReach, COMMIT_EFFECTS_LINEAR_REACH } from "../../testing/reach.js";
 import type { Undo } from "./transaction.js";
+import { MAX_STATEMENTS, PENDING_BASE } from "../access/snapshot.js";
 import { probe } from "./crash-sweep.test-support.js";
+import { MarkTable } from "./mark-table.js";
 import {
   autocommit,
   batch,
@@ -17,6 +19,7 @@ import {
   INT,
   ints,
   locators,
+  rowsOf,
   rules,
   tableInput,
 } from "./test-support.js";
@@ -122,3 +125,116 @@ it("encodes a commit with undo reads linear in its undo entries", async () => {
   expect(perEntry(large)).toBeLessThan(perEntry(small) * 1.25 + 1);
   reach.assertReached();
 }, 300_000);
+
+/**
+ * Law: this file's: a commit costs what it changed. The marks of a row group's deleted rows are one
+ * hash table, and `restampAllPending` walks all of it: a commit of one deleted row among 1,000
+ * deleted before it must leave that walk nothing to do.
+ */
+it("a commit of one deleted row walks no table of the rows deleted before it", async () => {
+  const h = new Harness("strict", "memory");
+  const path = await h.open();
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- forwarded with its receiver
+  const { restampAllPending } = MarkTable.prototype;
+  const walked: number[] = [];
+  try {
+    let t = -1;
+    await autocommit(path, async (s) => {
+      const created = await s.changeCatalog({
+        kind: "createTable",
+        table: tableInput("t", [column("id", INT, false)]),
+      });
+      t = created.id ?? -1;
+    });
+    const ids = Array.from({ length: 2_000 }, (_, k) => k);
+    await autocommit(path, (s) => s.table(t).insert(batch(ints(ids)), null));
+    await path.compact();
+    const at = await probe(path, t, path.catalog.table(t)?.primaryKey ?? 0, ids);
+    const remove = (rows: readonly number[]) =>
+      autocommit(path, (s) => s.table(t).delete(batch(locators(rows, t)), null));
+    // Two commits: marks of one alone are a bitmap, restamped at once.
+    await remove(at.filter((_, k) => k % 4 === 1));
+    await remove(at.filter((_, k) => k % 4 === 3));
+    vi.spyOn(MarkTable.prototype, "restampAllPending").mockImplementation(function (
+      this: MarkTable,
+      lsn: number,
+    ) {
+      if (this.size > 500)
+        walked.push(this.collectBetween(PENDING_BASE - 1, PENDING_BASE + MAX_STATEMENTS).length);
+      return restampAllPending.call(this, lsn);
+    });
+    await remove(at.slice(0, 1));
+    expect(walked).toEqual([0]);
+    // That row is deleted, and no other one with it.
+    const snapshot = path.pin();
+    const left = (await rowsOf(snapshot, t)).map(([id]) => Number(id)).sort((a, b) => a - b);
+    snapshot.release();
+    expect(left).toEqual(ids.filter((id) => id % 2 === 0 && id > 0));
+  } finally {
+    vi.restoreAllMocks();
+    await h.close();
+  }
+});
+
+/**
+ * Law: this file's, for a statement: an UPDATE of one row costs the same however many rows the
+ * statement updated before it (an upsert updates them one at a time). With a change feed open each
+ * one looked for its new row id from the end of the undo log: the updated rows share one entry near
+ * its start, below an entry for each row deleted, so an upsert of n rows read n * n / 2 entries.
+ */
+it("updates rows one at a time with undo reads linear in the rows, a change feed open", async () => {
+  const reads = async (rows: number) => {
+    const h = new Harness("strict", "memory");
+    try {
+      const path = await h.open();
+      void path.changes;
+      let t = -1;
+      await autocommit(path, async (s) => {
+        const created = await s.changeCatalog({
+          kind: "createTable",
+          table: tableInput("t", [column("id", INT, false), column("v", INT)]),
+        });
+        t = created.id ?? -1;
+      });
+      const def = path.catalog.table(t);
+      const v = def?.columns[1]?.id ?? -1;
+      const ids = Array.from({ length: rows }, (_, k) => k);
+      await autocommit(path, (s) => s.table(t).insert(batch(ints(ids), ints(ids)), null));
+      const at = await probe(path, t, def?.primaryKey ?? 0, ids);
+      const tx = await path.begin();
+      const statement = tx.statement({ rules });
+      const undo = (tx as unknown as { undo: Undo[] }).undo;
+      let count = 0;
+      Object.defineProperty(tx, "undo", {
+        value: new Proxy(undo, {
+          get(target, key, receiver) {
+            if (typeof key === "string" && /^\d+$/.test(key)) count++;
+            return Reflect.get(target, key, receiver) as unknown;
+          },
+        }),
+      });
+      const writer = statement.table(t, { assigned: [v] });
+      for (const from of at) await writer.update(batch(locators([from], t), ints([-1])), null);
+      await statement.end();
+      const updating = count;
+      // One entry holds every new version, and each captured re-key names its own row in it.
+      const added = undo.filter((entry) => entry.kind === "rows");
+      expect(added.map((entry) => entry.count)).toEqual([rows]);
+      const first = (added[0]?.memtable.firstRowId ?? 0) + (added[0]?.before ?? 0);
+      const captured = undo
+        .filter((entry) => entry.kind === "deletes")
+        .flatMap((entry) => entry.liveRekeys ?? [])
+        .filter((effect) => effect !== null && typeof effect === "object");
+      expect(captured.length).toBeGreaterThan(5);
+      expect(captured.map((effect) => effect.toRowId - first)).toEqual(captured.map((_, k) => k));
+      tx.rollback();
+      return updating / rows;
+    } finally {
+      await h.close();
+    }
+  };
+  const small = await reads(200);
+  const large = await reads(2_000);
+  expect(large, JSON.stringify({ small, large })).toBeLessThan(small * 1.25 + 1);
+  expect(large).toBeLessThan(64);
+});

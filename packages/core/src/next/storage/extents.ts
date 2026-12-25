@@ -251,8 +251,25 @@ export interface ByteBudget {
   /** An allocation-policy wrapper may identify the native grant holding its ordinary credit.
    * allocate/free must affect that same grant; retained transfers never use its loan bytes. */
   ordinarySource?(): ByteBudget;
+  /** False refuses. The write path's budget (`write/budget.ts`) refuses by throwing instead, for
+   * the owner of the whole step to wait and retry: a caller that already holds something for the
+   * allocation gives it back either way (`allocateOr`). */
   allocate(bytes: number): boolean;
   free(bytes: number): void;
+}
+
+/**
+ * Allocates `bytes`. When the budget refuses, by returning false or by throwing, runs `giveBack`
+ * first: what the caller took for this allocation (a pin, a share of a lease) has no other owner.
+ */
+export function allocateOr(budget: ByteBudget, bytes: number, giveBack: () => void): boolean {
+  let admitted = false;
+  try {
+    admitted = budget.allocate(bytes);
+  } finally {
+    if (!admitted) giveBack();
+  }
+  return admitted;
 }
 
 /** The cache's side of the governor (`MemoryGovernor.registerCache` returns this). */
@@ -655,6 +672,9 @@ export interface ExtentSpace extends ExtentReader {
   /** Stops this space as refused space of its own does: the log's was refused. */
   refuse?(refusal: StoreQuotaError): void;
   readonly stats: SpaceStats;
+  /** `stats.permanentBytes` right after an open that finds two roots of `rootLength` bytes, whose
+   * extent lists take `listBytes` each. */
+  permanentBytesAtOpen(rootLength: number, listBytes: number): number;
 
   /**
    * A new open writer. `SpaceFailedError` if the space failed. With `options.budget`, each of its

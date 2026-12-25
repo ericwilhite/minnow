@@ -180,6 +180,8 @@ export interface Statement {
   end(signal?: AbortSignal): Promise<void>;
   /** Undoes everything the statement wrote, including its DDL. Idempotent. */
   rollback(): void;
+  /** Cooperative sliced statement rollback; safe alongside a concurrent sync `rollback()`. */
+  rollbackAsync?(): Promise<void>;
   /**
    * The writer's holdings while this statement holds the writer turn (null for a read-only
    * statement): its grants, and the bytes of them it keeps however long the statement waits.
@@ -187,6 +189,8 @@ export interface Statement {
    * (`MemoryGovernor.servableNow`). Optional for statements without a native writer.
    */
   writerHoldings?(): LentHoldings | null;
+  /** What it keeps for the triggers it runs in batches, beside its query (`writerHoldings`). */
+  triggerGrants?(): readonly Grant[];
   /**
    * While a query executes this statement, what the statement keeps held if one of its write
    * steps waits for memory: its query's grants, its writer's holdings, what only its snapshot

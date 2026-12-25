@@ -11,6 +11,7 @@ import {
  * ownership. Every ownership removal/transition is serialized through one mutation barrier.
  */
 import { pauseIfDue, type TaskWork } from "../task.js";
+import { countOperations } from "./operations.js";
 import { xxHash32 } from "../hash/xxhash32.js";
 import {
   DATA_ALIGN,
@@ -52,7 +53,7 @@ import { RootPins } from "./root-pins.js";
 import { ExtentReservation, type SealPlan } from "./reservation.js";
 import { MAX_SLAB } from "./slabs.js";
 import { ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
-import { RootMemory, type RootFrame } from "./root-memory.js";
+import { RootMemory, rootBytesAtOpen, type RootFrame } from "./root-memory.js";
 import { decodeRootSlot } from "./root-slot.js";
 import { quotaRefusal, StoreQuotaError } from "../storage-errors.js";
 import { logHeaderRootSequence } from "./durable-header.js";
@@ -222,8 +223,9 @@ async function refuseLogWithoutRoot(session: StoreSession): Promise<void> {
     );
 }
 
-export const openExtentSpace: OpenExtentSpace = async (session, options) => {
+export const openExtentSpace: OpenExtentSpace = async (source, options) => {
   options.signal?.throwIfAborted();
+  const session = countOperations(source);
   const cache = new PageCache(session);
   cache.attach(options.registerCache(cache), true);
   let roots: RootMemory | null = null,
@@ -766,6 +768,10 @@ class Space implements ExtentSpace {
       oldestPin: this.#ledger.oldestPin,
       cache: this.#cache.stats,
     };
+  }
+
+  permanentBytesAtOpen(rootLength: number, listBytes: number): number {
+    return this.workspace.bytes + this.#map.bytes + rootBytesAtOpen(rootLength, listBytes);
   }
 
   // ── Reading ──────────────────────────────────────────────────────────────────────────────────

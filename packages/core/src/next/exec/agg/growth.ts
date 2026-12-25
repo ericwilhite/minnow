@@ -17,7 +17,7 @@ export function arrayGrowth(length: number, needed: number, bytes: number, doubl
 
 /** Logical source payload, including unused dictionary entries. Used as an upper bound for
  * deduplicated key/distinct storage, never as an NDV estimate. Constants need only one copied key.
- * A selected flat byte vector counts only its active rows.
+ * A flat vector counts only its selected rows.
  */
 export function payloadBytes(vector: Vector, selection?: Selection | null): number {
   const flat =
@@ -26,7 +26,8 @@ export function payloadBytes(vector: Vector, selection?: Selection | null): numb
       : vector.form === "constant"
         ? vector.value
         : vector;
-  const data = flat.data;
+  const data = flat.data,
+    rows = vector.form === "flat" && selection ? selection.count : flat.length;
   switch (data.layout) {
     case "varlen":
       if (vector.form === "flat" && selection && selection.count < flat.length) {
@@ -39,18 +40,18 @@ export function payloadBytes(vector: Vector, selection?: Selection | null): numb
       }
       return (data.offsets[flat.length] ?? 0) - (data.offsets[0] ?? 0);
     case "fixed16":
-      return 16 * flat.length;
+      return 16 * rows;
     case "decimal": {
       const c = data.coefficients;
-      if (c.repr !== "wide") return 16 * flat.length;
+      if (c.repr !== "wide") return 16 * rows;
       let bytes = 0;
       for (let i = 0; i < flat.length; i++) bytes += bigintBytes(c.values[i] ?? 0n);
       return bytes;
     }
     case "interval":
-      return 16 * flat.length;
+      return 16 * rows;
     default:
-      return 8 * flat.length;
+      return 8 * rows;
   }
 }
 

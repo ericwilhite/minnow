@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { CLIENT_RETRY_WINDOW_MS, RequestLedger, type RequestIdentity } from "../format/ledger.js";
+import { mulberry32, seedsFor } from "../../testing/seeds.js";
+import {
+  CLIENT_RETRY_WINDOW_MS,
+  MAX_UNRESOLVED,
+  RequestLedger,
+  type RequestIdentity,
+} from "../format/ledger.js";
 import {
   canHost,
   clientLockName,
@@ -37,6 +43,12 @@ import {
 /** Autocommit requests on the connection's default session, first generation. */
 const SESSION = { sessionId: "0", generation: 1, scope: "standalone" } as const;
 
+/** What a request sent now says of the client's requests, as client.ts `#post` puts it. */
+const acknowledged = ({ resolvedThrough, unresolved }: RequestSequencer) => ({
+  resolvedThrough,
+  ...(unresolved === null ? {} : { unresolved }),
+});
+
 describe("RequestSequencer", () => {
   it("tracks resolvedThrough across out-of-order replies", () => {
     const sequencer = new RequestSequencer(8);
@@ -55,15 +67,115 @@ describe("RequestSequencer", () => {
     }).toThrow(RangeError);
   });
 
-  it("stops issuing at the window and resumes when the oldest resolves", () => {
+  it("stops issuing at a full window and resumes when any request resolves", () => {
     const sequencer = new RequestSequencer(3);
     expect([sequencer.issue(), sequencer.issue(), sequencer.issue()]).toEqual([1, 2, 3]);
     expect(sequencer.issue()).toBeNull();
     sequencer.resolve(3);
+    // The oldest one may be a write that waits for a transaction: it keeps one place, not all.
+    expect(sequencer.issue()).toBe(4);
+    expect(sequencer.unresolved).toEqual([1, 2, 4]);
+    expect(sequencer.resolvedThrough).toBe(0);
     expect(sequencer.issue()).toBeNull();
     sequencer.resolve(1);
-    expect(sequencer.issue()).toBe(4);
+    expect(sequencer.issue()).toBe(5);
+    // Close together again: `resolvedThrough` says it all.
+    sequencer.resolve(2);
+    expect(sequencer.unresolved).toBeNull();
+    expect(sequencer.resolvedThrough).toBe(3);
   });
+
+  it("goes past a full window only for an open transaction's own place, once more at most", () => {
+    const sequencer = new RequestSequencer(2);
+    expect([sequencer.issue(), sequencer.issue(), sequencer.issue()]).toEqual([1, 2, null]);
+    expect([sequencer.issue(true), sequencer.issue(true), sequencer.issue(true)]).toEqual([
+      3,
+      4,
+      null,
+    ]);
+  });
+
+  it.each(seedsFor("next-request-ledger", [1, 2, 3, 4, 5, 6, 7, 8]))(
+    "runs each request once and keeps no outcome too long, behind requests that wait (seed %i)",
+    (seed) => {
+      const random = mulberry32(seed),
+        int = (n: number) => Math.floor(random() * n);
+      const ledger = new RequestLedger(),
+        sequencer = new RequestSequencer(),
+        now = 1_000_000;
+      /** Sent and not delivered: they arrive in any order, some of them twice. */
+      const wire: RequestIdentity[] = [];
+      /** Issued and not resolved; the `waiting` ones resolve only at the end. */
+      const waiting = new Set<number>(),
+        answered: number[] = [],
+        executed = new Set<number>(),
+        resolved = new Set<number>();
+      let again = 0,
+        apart = 0;
+      const send = (seq: number) => {
+        if (sequencer.unresolved !== null) apart++;
+        wire.push({
+          ...SESSION,
+          clientId: "c",
+          sequence: seq,
+          sentAtMs: now,
+          ...acknowledged(sequencer),
+        });
+      };
+      const deliver = () => {
+        const [identity] = wire.splice(int(wire.length), 1);
+        if (identity === undefined) return;
+        const { sequence } = identity;
+        const { kind } = ledger.admit(identity, now);
+        if (executed.has(sequence)) {
+          again++;
+          // Never run again: its outcome, or nothing once the client has said it holds it.
+          expect(["duplicate", "stale"]).toContain(kind);
+          if (!resolved.has(sequence)) expect(kind).toBe("duplicate");
+          return;
+        }
+        expect(kind).toBe("execute");
+        executed.add(sequence);
+        ledger.record("c", sequence, {
+          kind: "committed",
+          lsn: sequence,
+          counts: { t: 1 },
+          returning: false,
+          command: "INSERT",
+          recordedAtMs: now,
+        });
+        if (!waiting.has(sequence)) answered.push(sequence);
+      };
+      const resolve = (seq: number) => {
+        sequencer.resolve(seq);
+        resolved.add(seq);
+      };
+      for (let step = 0; step < 6_000; step++) {
+        const at = random();
+        if (at < 0.35) {
+          const seq = sequencer.issue(random() < 0.2);
+          if (seq === null) continue;
+          if (waiting.size < 200 && random() < 0.05) waiting.add(seq);
+          send(seq);
+          if (random() < 0.15) send(seq);
+        } else if (at < 0.7) deliver();
+        else {
+          const [seq] = answered.splice(int(answered.length), 1);
+          if (seq !== undefined) resolve(seq);
+        }
+        expect(ledger.size).toBeLessThanOrEqual(MAX_UNRESOLVED);
+      }
+      while (wire.length > 0) deliver();
+      for (const seq of [...answered, ...waiting]) resolve(seq);
+      const last = sequencer.issue() ?? 0;
+      send(last);
+      deliver();
+      expect(ledger.size).toBe(1);
+      expect(executed.size).toBe(last);
+      expect(again).toBeGreaterThan(50);
+      expect(apart).toBeGreaterThan(500);
+    },
+  );
 
   it("never trips the ledger's window, duplicate or stale rules when it follows the protocol", () => {
     // A seeded random schedule: issue, deliver (possibly twice, out of order), resolve.
@@ -88,14 +200,14 @@ describe("RequestSequencer", () => {
       if (inFlight.length === 0) continue;
       const index = Math.floor(random() * inFlight.length);
       const seq = inFlight[index] ?? 0;
-      const identity: RequestIdentity = {
+      const identity = (): RequestIdentity => ({
         ...SESSION,
         clientId: "c",
         sequence: seq,
         sentAtMs: now,
-        resolvedThrough: sequencer.resolvedThrough,
-      };
-      const admission = ledger.admit(identity, now);
+        ...acknowledged(sequencer),
+      });
+      const admission = ledger.admit(identity(), now);
       expect(admission.kind).not.toBe("window");
       expect(admission.kind).not.toBe("stale");
       expect(admission.kind).toBe("execute");
@@ -110,10 +222,7 @@ describe("RequestSequencer", () => {
       });
       // The reply was lost once in a while: the retry is answered from the ledger.
       if (random() < 0.2) {
-        const retry = ledger.admit(
-          { ...identity, resolvedThrough: sequencer.resolvedThrough },
-          now,
-        );
+        const retry = ledger.admit(identity(), now);
         expect(retry.kind).toBe("duplicate");
       }
       sequencer.resolve(seq);
@@ -234,6 +343,9 @@ describe("parseClientMessage", () => {
     expect(() => parseClientMessage({ ...statement, seq: 0 })).toThrow(ProtocolError);
     expect(() => parseClientMessage({ ...statement, resolvedThrough: 3 })).toThrow(ProtocolError);
     expect(() => parseClientMessage({ ...statement, retry: undefined })).toThrow(ProtocolError);
+    expect(parseClientMessage({ ...statement, unresolved: [1, 3, 9] }).t).toBe("statement");
+    for (const unresolved of [null, 3, [], [1, 2], [3, 1], [3, 3], [0, 3], [1, "3"]])
+      expect(() => parseClientMessage({ ...statement, unresolved })).toThrow(ProtocolError);
   });
 });
 

@@ -365,14 +365,16 @@ it("falls back to the measured pass wherever a growth is refused", async () => {
     "d::json->>'k'",
     "d::json->'k'",
   ])
-    for (let refused = 1; refused <= 12; refused++) {
-      const result = await compare(
-        `SELECT id,(${value})::text v FROM refused_growth q ORDER BY id`,
-        { ...PLAIN, refused },
-      );
-      expect(result).toHaveProperty("rows");
-      reached += refusals;
-    }
+    for (let refused = 1; refused <= 12; refused++)
+      // In one batch, and in two: the second starts from the buffers the first grew.
+      for (const source of ["refused_growth", "halves"]) {
+        const result = await compare(
+          `WITH halves AS (SELECT * FROM refused_growth WHERE id<=30 UNION ALL SELECT * FROM refused_growth WHERE id>30) SELECT id,(${value})::text v FROM ${source} q ORDER BY id`,
+          { ...PLAIN, refused },
+        );
+        expect(result).toHaveProperty("rows");
+        reached += refusals;
+      }
   expect(reached).toBeGreaterThan(30);
   // Reading a JSON column validates each document, in the fallback too. One batch: a document that
   // nests too deep for its writer, plain ones whose growth is refused, and one with an escape no

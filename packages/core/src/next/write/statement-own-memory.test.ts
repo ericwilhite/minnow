@@ -9,7 +9,11 @@
  * testing/sequence-memory-pglite.test.ts.)
  */
 import { expect, it } from "vitest";
-import { createReach, STATEMENT_OWN_MEMORY_REACH } from "../../testing/reach.js";
+import {
+  createReach,
+  BLIND_FIGURE_REACH,
+  STATEMENT_OWN_MEMORY_REACH,
+} from "../../testing/reach.js";
 import { Governor, type Grant } from "../memory/governor.js";
 import {
   autocommit,
@@ -59,6 +63,9 @@ interface Case {
   /** Who keeps the rest: the statement, or another owner for good (DDL and COMMIT keep nothing
    * of their own, so they name no holdings). */
   readonly keeper: "the statement" | "another owner";
+  /** The writer's figure says that nothing it holds stays, whatever does: no bound refuses a wait
+   * for it then, only the quiet watch (`MemoryGovernor.watchQuiet`). */
+  readonly blind?: true;
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -183,7 +190,16 @@ async function runCase(it: Case, reach: (state: string) => void): Promise<void> 
     : undefined;
   const holdings = forGood
     ? undefined
-    : () => ({ grants: kept === null ? [] : [kept], lent: path.writerHoldings() });
+    : () => {
+        const { grants, pins } = path.writerHoldings();
+        return {
+          grants: kept === null ? [] : [kept],
+          lent:
+            it.blind === true
+              ? { grants, ...(pins === undefined ? {} : { pins }), retained: () => 0 }
+              : path.writerHoldings(),
+        };
+      };
   if (statement !== undefined && holdings !== undefined) statement.waitHoldings = holdings;
   if (!reads && it.beside === "a recycle") recycle = path.recycleLog();
 
@@ -299,5 +315,30 @@ it("is decided for every step beside every flush and recycle", { timeout: 120_00
     }),
   );
   expect(failures).toEqual([]);
+  reach.assertReached();
+});
+
+it("is decided when the writer's figure leaves out what stays", { timeout: 120_000 }, async () => {
+  const reach = createReach<string>("statements beside a blind figure", BLIND_FIGURE_REACH);
+  const states = new Set<string>(BLIND_FIGURE_REACH);
+  reach.beginHistory();
+  // One at a time: work of another database in this worker puts the watch off.
+  for (const operation of ["insert many", "wide insert", "update", "commit"] as const)
+    for (const beside of ["nothing", "a flush", "a recycle"] as const)
+      for (const leaves of [64 * 1024, 2 * MIB])
+        await runCase(
+          {
+            operation,
+            beside,
+            leaves,
+            flushNeeds: 4 * MIB,
+            retired: true,
+            keeper: "the statement",
+            blind: true,
+          },
+          (state) => {
+            if (states.has(state)) reach.reach(state);
+          },
+        );
   reach.assertReached();
 });

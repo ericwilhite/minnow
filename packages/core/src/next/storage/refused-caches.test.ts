@@ -135,6 +135,46 @@ it("spilled bytes: a refused eviction keeps them, readable, and only clean ones 
   expect(memory.used).toBe(0);
 });
 
+// Read-ahead makes room for itself by writing dirty bytes out. It is optional, the read is not.
+it("spilled bytes: a read goes on when storage refuses the write its read-ahead asked for", async () => {
+  const stored = new Uint8Array(64 * PAGE);
+  for (let page = 0; page < 64; page++) stored.fill(page + 1, page * PAGE, (page + 1) * PAGE);
+  let writes = 0;
+  // Room for the dirty extent, not for a read-ahead window beside it.
+  const memory = countingMemory(24 * PAGE);
+  const cache = new IdbScratchCache(
+    {
+      writeBatch: async (_items, settled) => {
+        writes++;
+        settled();
+        throw new StoreQuotaError("no room");
+      },
+      readInto: async (offset, target) => {
+        target.set(stored.subarray(offset, offset + target.length));
+      },
+      idbEnd: async () => stored.length,
+      release: async () => undefined,
+      truncate: async () => undefined,
+      disposeBacking: async () => undefined,
+    },
+    () => memory,
+    () => undefined,
+    signal(),
+  );
+  await cache.write(stored.length, new Uint8Array(20 * PAGE).fill(99));
+  const target = new Uint8Array(PAGE);
+  for (const page of [3, 40]) {
+    await cache.readInto(page * PAGE, target);
+    expect(target.every((byte) => byte === page + 1)).toBe(true);
+  }
+  expect(writes, "asked once, then not again").toBe(1);
+  expect(cache.evictableBytes).toBe(0);
+  await cache.readInto(stored.length, target);
+  expect(target[0], "the dirty bytes are still here").toBe(99);
+  await cache.dispose();
+  expect(memory.used).toBe(0);
+});
+
 it("pages kept in memory at an open are charged, and given back", async () => {
   const store = pageStore();
   const memory = countingMemory(3 * PAGE);

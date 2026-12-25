@@ -42,7 +42,8 @@ import {
 } from "./test-support.js";
 import { SnapshotImpl } from "./view.js";
 
-/** The repeating timers that write/index-check.ts starts: how many in a test, and those that run. */
+/** The repeating timers that write/index-check.ts starts: how many in a test, and those that run.
+ * Not the governor's one watch, which a waiting check may start and which ends itself. */
 const timers = { started: 0, running: new Set<unknown>() };
 const { setInterval: startTimer, clearInterval: stopTimer } = globalThis;
 
@@ -51,7 +52,8 @@ beforeEach(() => {
   timers.running.clear();
   vi.spyOn(globalThis, "setInterval").mockImplementation(((work: () => void, ms?: number) => {
     const timer = startTimer(work, ms);
-    if (new Error().stack?.includes("index-check.ts:") === true) {
+    const stack = new Error().stack ?? "";
+    if (stack.includes("index-check.ts:") && !stack.includes("governor.ts:")) {
       timers.started++;
       timers.running.add(timer);
     }

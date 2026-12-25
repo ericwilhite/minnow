@@ -22,8 +22,12 @@ export const YIELD_INTERVAL_MS = 0.5;
  */
 export class TaskClock {
   #start: number;
+  #alwaysDue = false;
   /** Tasks begun on this clock (a job checks a yield by it: join-keys.ts `KeyWork`). */
   epoch = 0;
+  /** Yields that resumed work: long work moves on (`MemoryGovernor.watchQuiet`). Not a message's
+   * or a timer's task, which `epoch` counts too. */
+  resumed = 0;
   constructor(public now: () => number) {
     this.#start = now();
   }
@@ -38,12 +42,28 @@ export class TaskClock {
   }
   /** Whether `interval` ms have passed since the current task began. */
   due(interval = YIELD_INTERVAL_MS): boolean {
-    return this.now() - this.#start >= interval;
+    return this.#alwaysDue || this.now() - this.#start >= interval;
+  }
+  /** Test-only seam: forces `due()` to return `true` so every slice boundary yields. */
+  setAlwaysDueForTest(value: boolean): boolean {
+    const previous = this.#alwaysDue;
+    this.#alwaysDue = value;
+    return previous;
   }
 }
 
 /** The worker's task clock (see `TaskClock`). */
 export const taskClock = new TaskClock(() => performance.now());
+
+/** Test-only helper: runs `fn` with `taskClock.due()` forced true, always restoring prior state. */
+export async function withAlwaysDueClock<T>(fn: () => Promise<T>): Promise<T> {
+  const previous = taskClock.setAlwaysDueForTest(true);
+  try {
+    return await fn();
+  } finally {
+    taskClock.setAlwaysDueForTest(previous);
+  }
+}
 
 /** The owner's task entry points stamp the worker's clock (R23.5). */
 export function beginTask(): void {
@@ -132,6 +152,7 @@ export function createYieldTask(host: TaskHost): () => Promise<void> {
       // A task begins as the yield resolves (R23.5), before anything awaiting it resumes.
       const resolve = () => {
         taskClock.begin();
+        taskClock.resumed++;
         reportProgress();
         resolved();
       };

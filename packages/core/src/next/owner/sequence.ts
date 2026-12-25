@@ -18,8 +18,14 @@
  *   owner keeps nothing for it either, and its sequence is never sent again (below).
  * - `resolvedThrough` is the highest S with every seq ≤ S resolved. The owner uses it to drop
  *   outcomes the client holds (ledger `#acknowledge`).
- * - Window: a new seq is issued only while `seq ≤ resolvedThrough + maxOutstanding`, the bound the
- *   ledger enforces (`window`). Beyond it, the client queues new requests locally.
+ * - Window: at most `maxOutstanding` issued seqs are unresolved. Beyond it, the client queues new
+ *   requests locally. It is their number that counts, not how far apart they are: a write that
+ *   waits for an open transaction takes one place, however many statements that transaction runs
+ *   meanwhile. Once a seq is more than `maxOutstanding` past `resolvedThrough`, `resolvedThrough`
+ *   alone no longer says which outcomes the owner may drop, so requests carry the unresolved seqs
+ *   themselves (`unresolved`; format/ledger.ts "Identity").
+ * - An open transaction always has a place for one request (`issue(true)`, client.ts
+ *   `#ownPlace`): whatever fills the window may be waiting for that transaction to end.
  * - Expiry: a retry sent more than the retry window after its original is refused by the owner
  *   with `RequestExpiredError` (next/errors.ts), never answered from the ledger; that error says
  *   the original may have committed. The client resolves the seq on that reply. It has no expiry
@@ -49,9 +55,8 @@ import type { PreparedStatementKind, Request, TransactionState } from "./protoco
 export class RequestSequencer {
   readonly #maxOutstanding: number;
   #next = 1;
-  #resolvedThrough = 0;
-  /** Resolved seqs above `#resolvedThrough`. */
-  readonly #resolvedAbove = new Set<number>();
+  /** Issued and not resolved, oldest first (a Set keeps its insertion order). */
+  readonly #unresolved = new Set<number>();
 
   constructor(maxOutstanding: number = MAX_OUTSTANDING_REQUESTS) {
     if (!Number.isSafeInteger(maxOutstanding) || maxOutstanding < 1)
@@ -60,41 +65,57 @@ export class RequestSequencer {
   }
 
   get resolvedThrough(): number {
-    return this.#resolvedThrough;
+    const oldest = this.#unresolved.values().next();
+    return (oldest.done === true ? this.#next : oldest.value) - 1;
+  }
+
+  /**
+   * Every unresolved seq in order, for a request's header, or null while `resolvedThrough` says
+   * enough: no issued seq is more than `maxOutstanding` past it.
+   */
+  get unresolved(): readonly number[] | null {
+    return this.#next - 1 > this.resolvedThrough + this.#maxOutstanding
+      ? [...this.#unresolved]
+      : null;
   }
 
   get maxOutstanding(): number {
     return this.#maxOutstanding;
   }
 
-  /** Remaining sequence slots before `canIssue` turns false (0 when window is full). */
+  /** Remaining places before `canIssue` turns false (0 when the window is full). */
   get remainingWindow(): number {
-    return Math.max(0, this.#resolvedThrough + this.#maxOutstanding - (this.#next - 1));
+    return Math.max(0, this.#maxOutstanding - this.#unresolved.size);
   }
 
   /** Issued seqs not yet resolved. */
   get outstanding(): number {
-    return this.#next - 1 - this.#resolvedThrough - this.#resolvedAbove.size;
+    return this.#unresolved.size;
   }
 
   /** Whether `issue` would succeed now. */
   get canIssue(): boolean {
-    return this.#next <= this.#resolvedThrough + this.#maxOutstanding;
+    return this.#unresolved.size < this.#maxOutstanding;
   }
 
-  /** The next seq, or null when the window is full (queue the request locally). */
-  issue(): number | null {
-    if (!this.canIssue) return null;
-    return this.#next++;
+  /**
+   * The next seq, or null when the window is full (queue the request locally). `ownPlace`: a
+   * request of an open transaction that has none in flight, which goes past a full window. The
+   * ledger takes as many of those again as the window holds (format/ledger.ts `MAX_UNRESOLVED`).
+   */
+  issue(ownPlace = false): number | null {
+    if (!this.canIssue && !(ownPlace && this.#unresolved.size < 2 * this.#maxOutstanding))
+      return null;
+    const seq = this.#next++;
+    this.#unresolved.add(seq);
+    return seq;
   }
 
   /** Marks `seq` resolved. Idempotent; throws for a seq never issued. */
   resolve(seq: number): void {
     if (!Number.isSafeInteger(seq) || seq < 1 || seq >= this.#next)
       throw new RangeError(`Sequence ${String(seq)} was never issued`);
-    if (seq <= this.#resolvedThrough) return;
-    this.#resolvedAbove.add(seq);
-    while (this.#resolvedAbove.delete(this.#resolvedThrough + 1)) this.#resolvedThrough++;
+    this.#unresolved.delete(seq);
   }
 }
 

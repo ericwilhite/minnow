@@ -1,0 +1,252 @@
+/**
+ * A query runs to its end in the minimum it was admitted with. Law: next/memory/README.md, "The
+ * entire minimum is one FIFO admission (`includesProgress: true`)": what a step needs is part of
+ * it, and more memory only makes the query faster. So here every request for more is refused,
+ * from the first one on, and each answer is still PostgreSQL's.
+ *
+ * `spill-differential.test.ts` refuses memory at random points, over wide rows and few key types.
+ * What a minimum must cover depends on the key types, the aggregates and the plan around the
+ * operator (a nested plan cannot hand an aggregate over to a later phase), so those vary here.
+ */
+import { PGlite } from "@electric-sql/pglite";
+import fc from "fast-check";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
+import { createReach, OPERATOR_MINIMUM_REACH } from "../../testing/reach.js";
+import { seedsFor } from "../../testing/seeds.js";
+import { HybridAggregateOperator } from "../exec/agg/hybrid.js";
+import { Governor } from "../memory/governor.js";
+import { oracleRows } from "./differential-adapter.js";
+import { StorageCore } from "./storage-core.js";
+
+vi.setConfig({ testTimeout: heavyTestTimeout(120_000) });
+let pg: PGlite;
+beforeAll(async () => {
+  pg = new PGlite();
+  await pg.waitReady;
+}, 60_000);
+afterAll(async () => {
+  await pg.close();
+});
+
+const reach = createReach<(typeof OPERATOR_MINIMUM_REACH)[number]>(
+  "operator minimums",
+  OPERATOR_MINIMUM_REACH,
+);
+afterAll(() => reach.assertReached());
+
+/** Each column: its type, its value for the key `$k`, and what shows it alike in both engines. */
+const COLUMNS = {
+  b: ["BOOLEAN", "$k%2=0", "$c"],
+  i: ["INTEGER", "$k", "$c"],
+  l: ["BIGINT", "$k::bigint*4611686018427", "$c::text"],
+  r: ["REAL", "($k%1000/4.0)::real", "$c"],
+  d: ["FLOAT8", "($k*0.25)::float8", "$c"],
+  dt: ["DATE", "DATE '2020-01-01'+$k", "$c::text"],
+  tm: ["TIME", "TIME '00:00:00'+$k*INTERVAL '1 second'", "$c::text"],
+  ts: [
+    "TIMESTAMPTZ",
+    "TIMESTAMPTZ '2020-01-01T00:00:00Z'+$k*INTERVAL '1 hour'",
+    "extract(epoch from $c)::text",
+  ],
+  u: ["UUID", "md5($k::text)::uuid", "$c::text"],
+  s: ["TEXT", "'s'||$k::text", "$c"],
+  n: ["NUMERIC(14,3)", "$k::numeric/8", "$c::text"],
+} as const;
+type Column = keyof typeof COLUMNS;
+const ALL = Object.keys(COLUMNS) as Column[];
+const FIXED = ALL.filter((c) => c !== "s" && c !== "n");
+const shown = (c: Column, from = ""): string => COLUMNS[c][2].replace("$c", from + c);
+
+const keysOf = (columns: readonly Column[]) =>
+  fc.oneof(
+    {
+      weight: 3,
+      arbitrary: fc.uniqueArray(fc.constantFrom(...columns), { minLength: 1, maxLength: 3 }),
+    },
+    {
+      weight: 1,
+      arbitrary: fc.uniqueArray(fc.constantFrom(...columns), { minLength: 4, maxLength: 8 }),
+    },
+  );
+const keys = fc.oneof(
+  { weight: 3, arbitrary: keysOf(FIXED) },
+  { weight: 1, arbitrary: keysOf(ALL) },
+);
+/** Sums of `r` stay below 2^24 quarters: exact in any order. COUNT and float SUM and AVG keep a fixed state; the others may not. */
+const FIXED_CALLS = [
+  "count(*)::int",
+  "count(i)::int",
+  "count(s)::int",
+  "sum(d)",
+  "avg(d)",
+  "sum(r)::float8",
+];
+const OTHER_CALLS = [
+  "sum(l)::text",
+  "min(s)",
+  "max(n)::text",
+  "count(DISTINCT i)::int",
+  "bool_or(b)",
+  "md5(string_agg(s,',' ORDER BY id))",
+];
+const calls = fc.oneof(
+  { weight: 3, arbitrary: fc.array(fc.constantFrom(...FIXED_CALLS), { maxLength: 10 }) },
+  {
+    weight: 1,
+    arbitrary: fc.array(fc.constantFrom(...FIXED_CALLS, ...OTHER_CALLS), { maxLength: 6 }),
+  },
+);
+const list = (exprs: readonly string[]): string =>
+  exprs.map((expr, k) => `${expr} o${String(k)}`).join(",");
+const equal = (on: readonly Column[]): string => on.map((c) => `a.${c}=b.${c}`).join(" AND ");
+
+const ordered = (on: readonly Column[]): string =>
+  on.map((c) => (c === "s" ? 's COLLATE "C"' : c)).join(",");
+
+/** `$x` is the row around the statement, or a constant. */
+interface Statement {
+  readonly shape: (typeof OPERATOR_MINIMUM_REACH)[number];
+  readonly sql: string;
+}
+const statement: fc.Arbitrary<Statement> = fc.oneof(
+  fc.tuple(keys, calls).map(([on, aggregates]): Statement => ({
+    shape: "GROUP BY",
+    sql: `SELECT ${list([...on.map((c) => shown(c)), ...aggregates])} FROM t WHERE id%5<>$x GROUP BY ${on.join(",")}`,
+  })),
+  calls.map((aggregates): Statement => ({
+    shape: "one group",
+    sql: `SELECT ${list(["count(*)::int", ...aggregates])} FROM t WHERE id%5<>$x`,
+  })),
+  keys.map((on): Statement => ({
+    shape: "DISTINCT",
+    sql: `SELECT ${list(on.map((c) => shown(c)))} FROM (SELECT DISTINCT ${on.join(",")} FROM t WHERE id%5<>$x) q`,
+  })),
+  keys.map((on): Statement => ({
+    shape: "DISTINCT ON",
+    sql: `SELECT id o0 FROM (SELECT DISTINCT ON (${ordered(on)}) id FROM t WHERE id%5<>$x ORDER BY ${ordered(on)},id) q`,
+  })),
+  fc.tuple(keys, fc.constantFrom("JOIN", "LEFT JOIN")).map(([on, kind]): Statement => ({
+    shape: "join",
+    sql: `SELECT ${list(["a.id", "b.id"])} FROM (SELECT * FROM t WHERE id%5<>$x) a ${kind} t b ON ${equal(on)} AND a.id=b.id+1`,
+  })),
+  fc.tuple(keys, fc.boolean()).map(([on, not]): Statement => ({
+    shape: "semi join",
+    sql: `SELECT a.id o0 FROM t a WHERE ${not ? "NOT " : ""}EXISTS (SELECT 1 FROM t b WHERE ${equal(on)} AND b.id%5=$x)`,
+  })),
+  fc
+    .tuple(keys, fc.constantFrom("row_number()", "sum(d)", "lag(id)", "count(s)"))
+    .map(([on, call]): Statement => ({
+      shape: "window",
+      sql: `SELECT ${list(["id", `(${call} OVER (PARTITION BY ${on.join(",")} ORDER BY id))::float8`])} FROM t WHERE id%5<>$x`,
+    })),
+  fc.tuple(keys, fc.option(fc.integer({ min: 1, max: 300 }))).map(([on, limit]): Statement => ({
+    shape: "ORDER BY",
+    sql: `SELECT id o0 FROM t WHERE id%5<>$x ORDER BY ${on.map((c, k) => (c === "s" ? 's COLLATE "C"' : c) + (k % 2 === 0 ? "" : " DESC")).join(",")},id${limit === null ? "" : ` LIMIT ${String(limit)}`}`,
+  })),
+  fc.tuple(keys, fc.constantFrom("UNION", "EXCEPT", "INTERSECT")).map(([on, op]): Statement => ({
+    shape: "set operation",
+    sql: `SELECT ${list(on.map((c) => shown(c)))} FROM (SELECT ${on.join(",")} FROM t WHERE id%5<>$x ${op} SELECT ${on.join(",")} FROM t WHERE id%3<2) q`,
+  })),
+);
+/** The plan around the statement: on its own, once per row, or beside another nested plan. */
+const AROUND = {
+  alone: (sql: string) => sql.replaceAll("$x", "1"),
+  "once per row": (sql: string) =>
+    `SELECT x.id xid,q.* FROM (SELECT id FROM t WHERE id<=4) x CROSS JOIN LATERAL (${sql.replaceAll("$x", "x.id%5")}) q`,
+  "beside another nested plan": (sql: string) =>
+    `SELECT x.id xid,q.*,p.m FROM (SELECT id FROM t WHERE id<=4) x CROSS JOIN LATERAL (${sql.replaceAll("$x", "x.id%5")}) q CROSS JOIN LATERAL (WITH RECURSIVE r(i) AS (SELECT x.id+1 UNION ALL SELECT i+5 FROM r WHERE i<10) SELECT max(i) m FROM r) p`,
+};
+
+const nested = fc
+  .tuple(statement, fc.constantFrom(...(Object.keys(AROUND) as Array<keyof typeof AROUND>)))
+  // An ordered or collecting aggregate beside a nested plan is refused with 0A000 at every size.
+  .filter(
+    ([{ sql }, around]) => !(around === "beside another nested plan" && sql.includes("string_agg")),
+  );
+
+const bag = (rows: readonly unknown[]): string[] => rows.map((row) => JSON.stringify(row)).sort();
+
+it.each(
+  seedsFor("operator-minimum", [0x3a01, 0x3a02, 0x3a03, 0x3a04, 0x3a05, 0x3a06, 0x3a07, 0x3a08]),
+)("returns PostgreSQL's rows in its minimum alone (seed %i)", async (seed) => {
+  await fc.assert(
+    fc.asyncProperty(
+      fc.record({
+        rows: fc.constantFrom(10, 300, 2_500),
+        // 700: a dictionary of many entries where the rows are stored.
+        distinct: fc.constantFrom(3, 60, 700, 100_000),
+        stored: fc.boolean(),
+        statistics: fc.boolean(),
+      }),
+      fc.array(nested, { minLength: 14, maxLength: 14 }),
+      async ({ rows, distinct, stored, statistics }, statements) => {
+        const core = await new StorageCore().open(),
+          prepare = core.executor.prepare.bind(core.executor);
+        let governor = new Governor(256 << 20);
+        core.executor.prepare = (plan) => {
+          const prepared = prepare(plan);
+          return {
+            ...prepared,
+            execute: (request) => prepared.execute({ ...request, governor }),
+          };
+        };
+        const seen = { refused: 0, held: false };
+        const settled = () => seen;
+        // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver
+        const { finish } = HybridAggregateOperator.prototype;
+        vi.spyOn(HybridAggregateOperator.prototype, "finish").mockImplementation(function (
+          this: HybridAggregateOperator,
+        ) {
+          seen.held ||= this.shared.handoff === undefined;
+          return finish.call(this);
+        });
+        try {
+          if (statistics) core.useStoredStatistics();
+          const k = `((g*7919)%${String(distinct)})`;
+          await pg.exec("DROP TABLE IF EXISTS t");
+          for (const sql of [
+            `CREATE TABLE t(id INTEGER PRIMARY KEY,${ALL.map((c) => `${c} ${COLUMNS[c][0]}`).join(",")})`,
+            `INSERT INTO t SELECT g,${ALL.map((c, at) => `CASE WHEN g%${String(31 + 6 * at)}=3 THEN NULL ELSE ${COLUMNS[c][1].replaceAll("$k", k)} END`).join(",")} FROM generate_series(1,${String(rows)}) s(g)`,
+          ]) {
+            await core.execute(sql);
+            await pg.exec(sql);
+          }
+          if (stored) await core.harness.path.quiesce();
+          for (const [{ shape, sql: inner }, around] of statements) {
+            reach.beginHistory();
+            const sql = AROUND[around](inner);
+            const expected = bag((await pg.query(sql)).rows);
+            governor = new Governor(256 << 20);
+            seen.refused = 0;
+            seen.held = false;
+            vi.spyOn(governor, "grow").mockImplementation(() => {
+              seen.refused++;
+              return false;
+            });
+            const where = `${sql} [${String(rows)} rows, ${String(distinct)} keys${stored ? ", stored" : ""}${statistics ? ", statistics" : ""}]`;
+            let actual: string[];
+            try {
+              const result = await core.execute(sql);
+              if (!("batches" in result)) throw new Error("Expected rows");
+              actual = bag(oracleRows(result));
+            } catch (error) {
+              throw new Error(`${String(error)}: ${where}`, { cause: error });
+            }
+            expect(governor.usedBytes, where).toBe(0);
+            expect(core.spill.bytesInUse, where).toBe(0);
+            expect(actual, where).toEqual(expected);
+            reach.reach(around);
+            const { refused, held } = settled();
+            if (refused > 0) reach.reach(shape);
+            if (held) reach.reach("a hash aggregate that cannot hand over");
+          }
+        } finally {
+          vi.restoreAllMocks();
+          await core.close();
+        }
+      },
+    ),
+    { seed, numRuns: 5, endOnFailure: true },
+  );
+});

@@ -1,0 +1,420 @@
+/**
+ * The quiet watch (`MemoryGovernor.watchQuiet`): the backstop of every wait for memory.
+ *
+ * Law (next/memory/README.md, "The backstop"; the memory guide): a statement finishes, or is
+ * refused with 53200 and gives everything back. Nothing may wait for memory that only it, or
+ * what waits for it, can give back. Each case has a holder whose figure leaves out a byte it
+ * keeps for good, so the safety order counts that byte as finite and never refuses the wait
+ * itself. Seen as an `INSERT ... SELECT` that waited forever for its own query's buffers, 1 KiB
+ * short, on an otherwise idle database.
+ */
+import { afterEach, expect, it } from "vitest";
+import {
+  Governor,
+  type Grant,
+  holderChain,
+  QUIET_TICK_MS,
+  QUIET_TICKS,
+  type QuietOwner,
+  reserveFor,
+  type WaitingHoldings,
+} from "./governor.js";
+
+const MiB = 1 << 20;
+const CAP = 32 * MiB;
+const USABLE = CAP - reserveFor(CAP);
+const WRITER = 12 * MiB;
+/** Many times what the watch takes to refuse a wait. */
+const LONG = 6 * QUIET_TICKS * QUIET_TICK_MS;
+const PENDING = "pending";
+
+type Outcome = "served" | (Error & { sqlState?: string; overCap?: boolean });
+const settled = (work: Promise<unknown>): Promise<Outcome> =>
+  work.then(
+    () => "served" as const,
+    (error: unknown) => error as Error,
+  );
+const after = <T>(work: Promise<T>, ms = LONG): Promise<T | typeof PENDING> =>
+  Promise.race([
+    work,
+    new Promise<typeof PENDING>((resolve) => {
+      setTimeout(() => {
+        resolve(PENDING);
+      }, ms);
+    }),
+  ]);
+const refused = { sqlState: "53200" };
+
+const opened: Array<{ close(): void }> = [];
+afterEach(() => {
+  for (const each of opened.splice(0)) each.close();
+});
+
+/** A governor beside an idle writer that keeps `WRITER` bytes and says all of it can come back. */
+async function setup() {
+  const governor = new Governor(CAP);
+  const hold = async (label: string, bytes: number): Promise<Grant> => {
+    const grant = await governor.admit({ label, minimumBytes: bytes, spillable: false });
+    opened.push(grant);
+    return grant;
+  };
+  const writer = await hold("writer", WRITER);
+  const lent = { grants: [writer], retained: () => 0 };
+  const chain = holderChain(governor, "writer");
+  const state = { still: true, moved: 0, taken: false, idle: false, kept: [] as Grant[] };
+  const owner: QuietOwner = {
+    still: () => state.still,
+    moved: () => state.moved,
+    taken: () => state.taken,
+    idleTransaction: () => state.idle,
+    keeps: () => ({ grants: state.kept, lent }),
+  };
+  const unwatch = governor.watchQuiet(owner);
+  opened.push({ close: unwatch });
+  const stop = new AbortController();
+  opened.push({
+    close: () => {
+      stop.abort(new Error("the case ended"));
+    },
+  });
+  const ask = (
+    label: string,
+    bytes: number,
+    options: { holdings?: () => WaitingHoldings; growth?: "background" | "awaited" } = {},
+  ) =>
+    settled(
+      governor
+        .admitGroup({
+          label,
+          grants: [{ label: "part", minimumBytes: bytes, spillable: false }],
+          signal: stop.signal,
+          ...(options.holdings === undefined ? {} : { holdings: options.holdings }),
+          ...(options.growth === undefined
+            ? {}
+            : { holdsCredit: chain, owner: lent, returns: () => [] }),
+          ...(options.growth === "awaited" ? { statementWaits: true as const } : {}),
+        })
+        .then((grants) => {
+          for (const grant of grants) grant.close();
+        }),
+    );
+  /** The statement that holds the writer's turn. */
+  const statement = (grants: Grant[]) => {
+    state.taken = true;
+    state.kept = grants;
+    return { holdings: (): WaitingHoldings => ({ grants, lent }) };
+  };
+  return { governor, state, hold, ask, statement, unwatch, writer };
+}
+/** More than is free beside the writer, less than fits by the writer's figure. */
+const SHORT = USABLE - WRITER + 1;
+
+it("refuses a statement's wait that only its own writer could serve", async () => {
+  const { ask, statement, hold } = await setup();
+  const own = await hold("query", MiB);
+  const wait = ask("query#1/buffers", SHORT - MiB, statement([own]));
+  // 53200 `overCap`: the same statement on an idle database would meet it again.
+  expect(await after(wait)).toMatchObject({ ...refused, overCap: true });
+});
+
+it.each([
+  ["held rows would make room for it", MiB, { ...refused, overCap: false }],
+  ["they would not", MiB / 2, { ...refused, overCap: true }],
+])("says a shortage passes with the full storage: %s", async (_, passing, outcome) => {
+  const { governor, ask, statement, hold, writer } = await setup();
+  // Rows a full browser storage cannot take: held for good here, given back once there is room.
+  const figure = () => passing;
+  const kept = { grants: [writer], bytes: figure, passing: figure };
+  governor.registerPermanent(figure, "rows", undefined, kept);
+  // Its own MiB short, beside the MiB it holds: `SHORT` is the first request that does not fit.
+  const own = await hold("query", MiB);
+  expect(await after(ask("query#1/buffers", SHORT - 1, statement([own])))).toMatchObject(outcome);
+});
+
+it("refuses growth a statement awaits, and leaves the writer's own work queued", async () => {
+  const { ask, statement } = await setup();
+  statement([]);
+  const flush = ask("flush", SHORT, { growth: "background" });
+  const commit = ask("commit", SHORT, { growth: "awaited" });
+  expect(await after(commit)).toMatchObject(refused);
+  expect(await after(flush)).toBe(PENDING);
+});
+
+it("leaves the writer's own work queued with no statement beside it: refused, it fails the writer", async () => {
+  const { ask } = await setup();
+  expect(await after(ask("flush", SHORT, { growth: "background" }))).toBe(PENDING);
+});
+
+it("lets the others go on once it has refused one", async () => {
+  const { ask, statement, hold } = await setup();
+  const own = await hold("query", 8 * MiB);
+  // A reader ahead of it fits only once the statement has given its memory back.
+  const reader = ask("reader", SHORT - MiB);
+  const wait = ask("query#1/buffers", SHORT - 8 * MiB, statement([own]));
+  expect(await after(wait)).toMatchObject(refused);
+  own.close();
+  expect(await after(reader)).toBe("served");
+});
+
+it("refuses two statements that wait for each other, one at a time", async () => {
+  const { ask, statement, hold } = await setup();
+  const mine = await hold("query", 4 * MiB),
+    theirs = await hold("reader", 4 * MiB);
+  const reader = ask("reader/buffers", SHORT - 8 * MiB, {
+    holdings: () => ({ grants: [theirs] }),
+  });
+  const wait = ask("query#1/buffers", SHORT - 8 * MiB, statement([mine]));
+  // The youngest goes; what it held serves the other.
+  expect(await after(wait)).toMatchObject(refused);
+  mine.close();
+  expect(await after(reader)).toBe("served");
+});
+
+it("refuses a reader beside an idle writer that gives nothing back", async () => {
+  const { ask } = await setup();
+  expect(await after(ask("reader", SHORT))).toMatchObject(refused);
+});
+
+it.each<[string, (test: Awaited<ReturnType<typeof setup>>) => Promise<() => void>]>([
+  [
+    "another query runs",
+    async ({ hold }) => {
+      const other = await hold("other query", 1);
+      return () => {
+        other.close();
+      };
+    },
+  ],
+  [
+    "the writer runs work of its own",
+    ({ state }) => {
+      state.still = false;
+      return Promise.resolve(() => {
+        state.still = true;
+      });
+    },
+  ],
+  [
+    "a cache can still be emptied",
+    ({ governor }) => {
+      const cache = { label: "cache", evictableBytes: 1, evict: () => 0 };
+      governor.registerCache(cache);
+      return Promise.resolve(() => {
+        cache.evictableBytes = 0;
+      });
+    },
+  ],
+  [
+    "memory moves",
+    ({ writer }) => {
+      const timer = setInterval(() => {
+        if (writer.allocate(1)) writer.free(1);
+      }, QUIET_TICK_MS / 4);
+      return Promise.resolve(() => {
+        clearInterval(timer);
+      });
+    },
+  ],
+  [
+    "the writer's work moves on",
+    ({ state }) => {
+      const timer = setInterval(() => {
+        state.moved++;
+      }, QUIET_TICK_MS / 4);
+      return Promise.resolve(() => {
+        clearInterval(timer);
+      });
+    },
+  ],
+])("goes on waiting while %s", async (_, begin) => {
+  const test = await setup();
+  const end = await begin(test);
+  const wait = test.ask("query#1/buffers", SHORT, test.statement([]));
+  expect(await after(wait)).toBe(PENDING);
+  end();
+  expect(await after(wait)).toMatchObject(refused);
+});
+
+it("leaves a reader waiting for an open transaction between statements, or for a parked cursor", async () => {
+  const { governor, state, ask, hold } = await setup();
+  const cursor = await hold("cursor", 1);
+  state.taken = state.idle = true;
+  state.kept = [cursor];
+  const reader = ask("reader", SHORT);
+  expect(await after(reader)).toBe(PENDING);
+  // The transaction ended; now only a cursor's caller could go on.
+  const unpark = governor.waitForCaller(() => ({ grants: [cursor] }));
+  state.taken = state.idle = false;
+  expect(await after(reader)).toBe(PENDING);
+  unpark();
+  cursor.close();
+  // Only the idle writer keeps memory now, for good: the same read would meet it again.
+  expect(await after(reader)).toMatchObject({ ...refused, overCap: true });
+});
+
+it("refuses the statement with the writer's turn beside a parked cursor, to be tried again", async () => {
+  const { governor, ask, statement, hold } = await setup();
+  const cursor = await hold("cursor", 4 * MiB);
+  const unpark = governor.waitForCaller(() => ({ grants: [cursor] }));
+  // It would fit once the cursor is read or closed: `overCap` is false.
+  const wait = ask("query#1/buffers", SHORT - 4 * MiB, statement([]));
+  expect(await after(wait)).toMatchObject({ ...refused, overCap: false });
+  unpark();
+});
+
+it("goes on waiting while a query it asked for memory still spills", async () => {
+  const { governor, ask, statement } = await setup();
+  const own = await governor.admit({ label: "query", minimumBytes: MiB, spillable: true });
+  opened.push(own);
+  let spilled: () => void = () => undefined;
+  own.onReclaimRequest(
+    () =>
+      new Promise<void>((resolve) => {
+        spilled = () => {
+          resolve();
+        };
+      }),
+  );
+  const wait = ask("query#1/buffers", SHORT - MiB, statement([own]));
+  expect(await after(wait)).toBe(PENDING);
+  spilled();
+  expect(await after(wait)).toMatchObject(refused);
+});
+
+it("refuses the read of an open transaction, and leaves the others to its caller", async () => {
+  const { state, ask, statement } = await setup();
+  const own = statement([]);
+  state.idle = true;
+  const read = ask("query of the transaction", SHORT, own),
+    reader = ask("reader", SHORT);
+  expect(await after(read, 2 * QUIET_TICKS * QUIET_TICK_MS)).toMatchObject(refused);
+  expect(await after(reader)).toBe(PENDING);
+});
+
+it("tells a reader that keeps rows of its own that only the writer's memory was in its way", async () => {
+  const { ask, hold } = await setup();
+  const own = await hold("reader's rows", MiB);
+  const wait = ask("query#2/buffers", SHORT - MiB, { holdings: () => ({ grants: [own] }) });
+  expect(await after(wait)).toMatchObject({ ...refused, overCap: true });
+});
+
+it("leaves a reader waiting for a live query's rows: closing it frees them", async () => {
+  const { governor, ask } = await setup();
+  const cache = governor.registerCache({
+    label: "live queries",
+    evictableBytes: 0,
+    pinnedBytes: 1,
+    evict: () => 0,
+  });
+  expect(cache.charge(1)).toBe(true);
+  const reader = ask("reader", SHORT);
+  expect(await after(reader)).toBe(PENDING);
+  cache.release(1);
+  cache.unregister();
+  expect(await after(reader)).toMatchObject(refused);
+});
+
+it("leaves a reader waiting while an open transaction's own rows go to its caller", async () => {
+  const { governor, state, ask, hold } = await setup();
+  const rows = await hold("query of the transaction", 1);
+  state.taken = true;
+  state.kept = [rows];
+  const unpark = governor.waitForCaller(() => ({ grants: [rows] }));
+  const reader = ask("reader", SHORT);
+  expect(await after(reader)).toBe(PENDING);
+  unpark();
+  expect(await after(reader)).toMatchObject(refused);
+});
+
+it("refuses a reader beside a statement with the turn that waits for it, to be tried again", async () => {
+  const { ask, statement, hold } = await setup();
+  const kept = await hold("query of the statement", MiB);
+  // The statement waits for no memory: for a reader to leave, say. What it keeps comes back.
+  statement([kept]);
+  expect(await after(ask("reader", SHORT))).toMatchObject({ ...refused, overCap: false });
+});
+
+/** A statement's wait for the writer's own work (`waitForWork`), and what it ends with. */
+const work = (governor: Governor, options: { bytes?: number; applies?: boolean } = {}) => {
+  const wait = { applies: options.applies ?? true, error: null as Error | null };
+  const end = governor.waitForWork({
+    label: "write path wait",
+    applies: () => wait.applies,
+    bytes: () => options.bytes ?? 0,
+    refuse: (error) => {
+      wait.error = error;
+      end();
+    },
+  });
+  opened.push({ close: end });
+  return wait;
+};
+const pause = (ms = LONG) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+it("refuses a statement's wait for work that waits for the statement", async () => {
+  const { governor, ask, statement, hold } = await setup();
+  const kept = await hold("query of the statement", MiB);
+  statement([kept]);
+  const flush = ask("flush", SHORT, { growth: "background" });
+  const wait = work(governor, { bytes: SHORT });
+  await pause();
+  expect(wait.error).toMatchObject(refused);
+  // The writer's own work is never refused: it is served once the statement has unwound.
+  expect(await after(flush, QUIET_TICK_MS)).toBe(PENDING);
+});
+
+it("refuses a request before a wait for work, which may be all that wait needs", async () => {
+  const { governor, ask, statement } = await setup();
+  statement([]);
+  const wait = work(governor);
+  const reader = ask("reader", SHORT);
+  expect(await after(reader, 2 * QUIET_TICKS * QUIET_TICK_MS)).toMatchObject(refused);
+  expect(wait.error).toBeNull();
+  await pause();
+  expect(wait.error).toMatchObject(refused);
+});
+
+it.each<readonly [string, (test: Awaited<ReturnType<typeof setup>>) => Promise<() => void>]>([
+  [
+    "the writer works",
+    ({ state }) => {
+      state.still = false;
+      return Promise.resolve(() => {
+        state.still = true;
+      });
+    },
+  ],
+  [
+    "a reader it may wait for runs",
+    async ({ hold }) => {
+      const reader = await hold("reader", 1);
+      return () => {
+        reader.close();
+      };
+    },
+  ],
+])("leaves a statement's wait for work alone while %s", async (_, begin) => {
+  const test = await setup();
+  test.statement([]);
+  const end = await begin(test);
+  const wait = work(test.governor);
+  await pause();
+  expect(wait.error).toBeNull();
+  end();
+  await pause();
+  expect(wait.error).toMatchObject(refused);
+});
+
+it("leaves a wait for another client's open transaction alone", async () => {
+  const { governor, state } = await setup();
+  state.taken = state.idle = true;
+  const wait = work(governor, { applies: false });
+  await pause();
+  expect(wait.error).toBeNull();
+});
+
+it("watches nothing once the writer has closed", async () => {
+  const { ask, unwatch } = await setup();
+  unwatch();
+  expect(await after(ask("reader", SHORT))).toBe(PENDING);
+});

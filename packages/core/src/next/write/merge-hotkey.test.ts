@@ -8,10 +8,11 @@
  *   a later merge runs.
  */
 import { expect, it } from "vitest";
+import { WritePathClosedError } from "../access/write-path.js";
 import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
 import { compareBytes } from "../vector/varlen.js";
 import { need } from "./bytes.js";
-import type { WritePathImpl } from "./engine.js";
+import { WritePathImpl } from "./engine.js";
 import { DEFAULT_MERGE_POLICY, mergeRuns, sortedRuns } from "./merge.js";
 import { encodeRun, RunReader, runRef, type RunEntry } from "./runs.js";
 import {
@@ -252,3 +253,46 @@ it("independent merges of one popular key climb levels (review B3-p2b-2 B4, the 
   expect(out.count).toBe(132);
   await harness.close();
 }, 120_000);
+
+it("a merge that closing the path stops is not a failed merge", async () => {
+  const harness = new Harness("strict", "memory", 4, undefined, { merges: { fanIn: 2 } });
+  const path = await harness.open();
+  let t = 0;
+  await autocommit(path, async (s) => {
+    t =
+      (
+        await s.changeCatalog({
+          kind: "createTable",
+          table: tableInput("t", [column("id", INT, false)]),
+        })
+      ).id ?? 0;
+  });
+  const closing: Array<Promise<void>> = [];
+  let stopped: unknown = null;
+  WritePathImpl.nameWork = async (kind, _table, work) => {
+    if (kind !== "merge") return work();
+    if (closing.length === 0) closing.push(path.close());
+    // As a merge meets the close wherever it next asks for memory.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    try {
+      return await work();
+    } catch (error) {
+      stopped = error;
+      throw error;
+    }
+  };
+  try {
+    for (let from = 0; from < 12 && closing.length === 0; from += 4)
+      await autocommit(path, (s) =>
+        s.table(t).insert(batch(ints(Array.from({ length: 4 }, (_, k) => from + k))), null),
+      );
+    await path.quiesce().catch(() => undefined);
+    await need(closing[0]);
+  } finally {
+    WritePathImpl.nameWork = null;
+  }
+  expect(stopped).toBeInstanceOf(WritePathClosedError);
+  expect(path.maintenance.mergeFailures).toBe(0);
+  expect(path.maintenance.lastMergeFailure).toBeNull();
+  await harness.close();
+});

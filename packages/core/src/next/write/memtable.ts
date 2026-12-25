@@ -111,6 +111,18 @@ export class DetachedCharge implements Charge {
     this.#owner = counter;
     residentChanged();
   }
+  /** Moves these bytes from another grant (e.g. staging metadata budget) onto `counter` via
+   * an atomic credit transfer so `governor.usedBytes` does not change and allocation cannot fail. */
+  transferTo(counter: Counter, transferCredit: (bytes: number) => void): void {
+    const bytes = this.bytes;
+    if (bytes > 0) {
+      this.#owner.free(bytes);
+      transferCredit(bytes);
+      if (!counter.allocate(bytes))
+        throw new Error("Transferred credit did not fund detached charge");
+    }
+    this.#owner = counter;
+  }
 }
 
 /** Exact-capacity byte arenas. Active chunks and their source slots keep their normal lifetime. */
@@ -197,7 +209,9 @@ export class LazyGroupRoot {
 
   get(budget?: ByteBudget): GroupRoot | Promise<GroupRoot> {
     if (this.#value !== null) return this.#value;
-    this.#loading ??= this.read(budget).then(
+    // Another reader's memory pays for the read under way: refused there, this one reads itself.
+    if (this.#loading !== null) return this.#loading.catch(() => this.get(budget));
+    this.#loading = this.read(budget).then(
       (root) => (this.#value = root),
       (error: unknown) => {
         this.#loading = null; // a failed read is tried again by the next reader
@@ -541,6 +555,20 @@ export class Memtable {
     for (const delta of this.deltas.values()) delta.releaseCharge();
     this.deltas.clear();
     for (const [indexId, delta] of deltas) this.deltas.set(indexId, delta);
+  }
+
+  /** Replaces the key deltas with residuals built on another grant, transferring their credit
+   * atomically onto this memtable's counter after releasing the old deltas. */
+  replaceTransferredDeltas(
+    deltas: ReadonlyMap<number, { readonly delta: KeyDelta; readonly charge: DetachedCharge }>,
+    transferCredit: (bytes: number) => void,
+  ): void {
+    for (const delta of this.deltas.values()) delta.releaseCharge();
+    this.deltas.clear();
+    for (const [indexId, { delta, charge }] of deltas) {
+      charge.transferTo(this.#counter, transferCredit);
+      this.deltas.set(indexId, delta);
+    }
   }
 
   /** A key delta charged to this memtable (staging's residual deltas). */
