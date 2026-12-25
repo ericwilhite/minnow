@@ -42,6 +42,7 @@ import {
   DurableFormatError,
   ImportNotPublishedError,
   ImportOutcomeUnknownError,
+  ImportPublishedError,
   LegacyDataError,
   LogCorruptionError,
   ManifestCorruptionError,
@@ -67,6 +68,7 @@ import {
   toWireError,
 } from "./errors.js";
 import { ProtocolError } from "./protocol.js";
+import { publishedUnopened } from "./snapshot-import-outcome.js";
 import { MinnowError } from "../../minnow-error.js";
 import { SqlCompileError } from "../../engine/errors.js";
 
@@ -444,6 +446,32 @@ describe("1.0 classifyError()", () => {
         sqlState: null,
       });
     }
+  });
+
+  it("never calls an import that was published safe to repeat, whatever ended it", () => {
+    // Law: `mayHavePublished: false` means nothing took effect, and `retryable` that trying again
+    // is safe (docs, engine, "Errors"). The imported database is stored here.
+    const causes = [new StoreQuotaError(), new MemoryAdmissionError("reopen", 10, 0), "text"];
+    for (const cause of causes)
+      for (const why of ["cancelled", "memory", "failed", "cleanup"] as const) {
+        const error = publishedUnopened(cause, why);
+        for (const each of [error, wireRoundTrip(error)]) {
+          expect(each).toBeInstanceOf(ImportPublishedError);
+          expect(each.message).toMatch(/import was published, but .*open the database again/);
+          expect(classifyError(each)).toEqual({
+            kind: "unknown-outcome",
+            retryable: false,
+            mayHavePublished: true,
+            connectionUsable: false,
+            sqlState: "53200",
+          });
+          // Also below an error that wraps it.
+          expect(classifyError(new Error("import", { cause: each }))).toMatchObject({
+            retryable: false,
+            mayHavePublished: true,
+          });
+        }
+      }
   });
 
   it("classifies cancelled, transient, ImportNotPublishedError, and RecordedFailureError", () => {

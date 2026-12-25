@@ -191,6 +191,16 @@ export class FullStorageWorld {
   /** Power is lost: every process of the profile is gone. */
   powerLoss(): void {
     this.disk.powerLoss();
+    this.#restart();
+  }
+
+  /** Every process of the profile is killed; the machine goes on, and so does what they wrote. */
+  kill(): void {
+    this.disk.kill();
+    this.#restart();
+  }
+
+  #restart(): void {
     this.locks = new SimLocks();
     this.registry = new FakeLockRegistry();
     this.broker = this.#broker();

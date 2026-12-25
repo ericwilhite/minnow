@@ -287,3 +287,32 @@ it("lets the receipt of a relaxed commit wait for room, and reject only once it 
     expect(await second).toBeInstanceOf(StoreQuotaError);
   }
 });
+
+it("starts the new log again when its reset is refused a second time, as the first question for room meets it", async () => {
+  const { log, session } = await open(false);
+  await log.durable(await log.append(new Uint8Array(300)));
+  await log.flush();
+  const cut = log.beginRecycle();
+  await log.flushEncoded();
+  // Acknowledged while the root was published: it has only the new log to go to.
+  await log.append(new Uint8Array(100).fill(7));
+  log.refuseRecycle(
+    { salt: 2, firstLsn: cut + 1, rootSequence: 2 },
+    new StoreQuotaError("no room"),
+  );
+  const reset = session.resetLog.bind(session);
+  let resets = 0;
+  session.resetLog = async () => {
+    if (resets++ === 0) throw new StoreQuotaError("no room");
+    await reset();
+  };
+  expect(await outcome(log.recover())).toBeInstanceOf(StoreQuotaError);
+  expect(log.unsaved, "it is still owed").toBe(true);
+  await log.recover();
+  expect(log.unsaved).toBe(false);
+  // Nothing of the old log is left for a reopen to read: neither its frames nor its headers.
+  const headers = (await session.readLogHeaders()).map((bytes) => decodeLogHeader(bytes));
+  for (const header of headers) if (header !== null) expect(header.salt).toBe(2);
+  expect(resets).toBe(2);
+  await log.close();
+});

@@ -394,6 +394,13 @@
               ]
             },
             {
+              "name": "ImportPublishedError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class ImportPublishedError extends MinnowError {\n    readonly code = \"MINNOW_IMPORT_PUBLISHED\";\n    readonly sqlState = \"53200\";\n    readonly name = \"ImportPublishedError\";\n    constructor(why: string, options?: ErrorOptions);\n}"
+              ]
+            },
+            {
               "name": "IndexKeyLimitError",
               "kind": "type-and-value",
               "declarations": [
@@ -642,7 +649,7 @@
               "name": "Owner",
               "kind": "type",
               "declarations": [
-                "export interface Owner {\n    readonly server: OwnerServer;\n    readonly engine: OwnerEngine;\n    readonly governor: Governor;\n    readonly spill: SpillService;\n    accept(port: ServerPort): void;\n    onReopenDue(listener: () => void): void;\n    close(): Promise<void>;\n}"
+                "export interface Owner {\n    readonly server: OwnerServer;\n    readonly engine: OwnerEngine;\n    readonly governor: Governor;\n    readonly spill: SpillService;\n    accept(port: ServerPort): void;\n    onReopenDue(listener: () => void, soonest?: number): void;\n    close(): Promise<void>;\n}"
               ]
             },
             {
@@ -971,7 +978,7 @@
               "name": "SpaceFailedError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class SpaceFailedError extends MinnowError {\n    readonly code = \"MINNOW_SPACE_FAILED\";\n    readonly name = \"SpaceFailedError\";\n    constructor(cause?: unknown);\n}"
+                "export declare class SpaceFailedError extends MinnowError {\n    readonly code = \"MINNOW_SPACE_FAILED\";\n    readonly name = \"SpaceFailedError\";\n    readonly storageFull?: true;\n    constructor(cause?: unknown);\n}"
               ]
             },
             {
@@ -1695,6 +1702,13 @@
               ]
             },
             {
+              "name": "ImportPublishedError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class ImportPublishedError extends MinnowError {\n    readonly code = \"MINNOW_IMPORT_PUBLISHED\";\n    readonly sqlState = \"53200\";\n    readonly name = \"ImportPublishedError\";\n    constructor(why: string, options?: ErrorOptions);\n}"
+              ]
+            },
+            {
               "name": "IndexKeyLimitError",
               "kind": "type-and-value",
               "declarations": [
@@ -2139,7 +2153,7 @@
               "name": "SpaceFailedError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class SpaceFailedError extends MinnowError {\n    readonly code = \"MINNOW_SPACE_FAILED\";\n    readonly name = \"SpaceFailedError\";\n    constructor(cause?: unknown);\n}"
+                "export declare class SpaceFailedError extends MinnowError {\n    readonly code = \"MINNOW_SPACE_FAILED\";\n    readonly name = \"SpaceFailedError\";\n    readonly storageFull?: true;\n    constructor(cause?: unknown);\n}"
               ]
             },
             {
@@ -2982,6 +2996,13 @@
               "kind": "type-and-value",
               "declarations": [
                 "export declare class ImportOutcomeUnknownError extends MinnowError {\n    readonly code = \"MINNOW_IMPORT_OUTCOME_UNKNOWN\";\n    readonly sqlState = \"40003\";\n    readonly name = \"ImportOutcomeUnknownError\";\n    constructor(options?: ErrorOptions);\n}"
+              ]
+            },
+            {
+              "name": "ImportPublishedError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class ImportPublishedError extends MinnowError {\n    readonly code = \"MINNOW_IMPORT_PUBLISHED\";\n    readonly sqlState = \"53200\";\n    readonly name = \"ImportPublishedError\";\n    constructor(why: string, options?: ErrorOptions);\n}"
               ]
             },
             {

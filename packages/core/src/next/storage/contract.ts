@@ -81,6 +81,13 @@
  *    rejects with `OwnershipLostError` and changes nothing. Its reads may reject the same way
  *    (OPFS closes its handles; IndexedDB checks the epoch in every read transaction), and are never
  *    answered from a store the newer owner has rearranged.
+ * 8. **What an open reads stays.** The roots and the log that a session reads are durable by the
+ *    time it answers, also when the process that wrote them was killed before its own flush. An
+ *    owner clears a log because a root covers it, and shows rows because the log holds them, so a
+ *    later power loss must take neither away. If they cannot be made durable, the read rejects and
+ *    the open fails: nothing is shown that the store may still lose. Flushing takes no new space,
+ *    so a full disk does not stand in the way. The file store flushes each file before its first
+ *    read; on IndexedDB the strict commit that takes the epoch covers every earlier commit.
  *
  * With an honest flush every acknowledged commit survives. With a lying flush (a write-back cache
  * lost on power failure) a cleanly truncated log loses at most the newest group, and that loss is

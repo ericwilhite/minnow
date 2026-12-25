@@ -18078,6 +18078,11 @@ export const FULL_STORAGE_REACH = [
   "reopened while full",
   "power loss while full",
   "power loss during a write",
+  "killed before a root's flush",
+  "killed before the log's flush",
+  "killed before a transaction's flush",
+  "power loss after a kill, a reopen and a write",
+  "power loss after a kill, a reopen and reads",
   "recovered without reopen",
   "failed open recovered",
 ] as const;

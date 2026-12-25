@@ -11155,9 +11155,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#sinkFailed,
       this.#pinBudget,
     );
-    const writer = this.#space.beginWrite(label, {
-      ownershipBudget: this.#metadataBudget,
-    });
+    let writer: ExtentWriter;
+    try {
+      writer = this.#space.beginWrite(label, { ownershipBudget: this.#metadataBudget });
+    } catch (error) {
+      unlock(); // A failed space takes no writer: whoever waits for the lock must learn it too.
+      throw error;
+    }
     this.#metadataWriters++;
     try {
       if (!wanted()) {
