@@ -1,7 +1,7 @@
 /**
  * The 128-bit decimal coefficient tier (vector.ts `Int128Values`): four little-endian Uint32
  * limbs per slot, two's complement. Exact sums and merges run here without a BigInt per value;
- * a result outside 128 bits widens to `bigint[]` (`addInt128` reports the overflow).
+ * a result outside 128 bits widens to `bigint[]`.
  */
 export const INT128_MIN = -(2n ** 127n);
 export const INT128_MAX = 2n ** 127n - 1n;

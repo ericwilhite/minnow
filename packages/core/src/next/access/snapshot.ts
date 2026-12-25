@@ -1,8 +1,9 @@
 /**
  * Snapshots: what a reader sees, and for how long.
  *
- * This is the executor's only read contract: it builds its scan operators and its
- * `RowFetcher` (exec/fetch.ts) over these segments and the format track's chunk readers. The
+ * This is the executor's only read contract: it builds its scans (exec/table-scan.ts) and its
+ * reads by locator (exec/late-fetch.ts, exec/point-fetch.ts) over these segments and the page
+ * layer's chunk readers. The
  * write path implements it; lowering reads the catalog; the owner manages pin lifetime. Nothing
  * here is durable.
  *
@@ -99,8 +100,8 @@
  *   frees nothing a newer snapshot still uses. A `chunk()` or index call in flight at release
  *   rejects with `SnapshotReleasedError` and releases its lease; vectors borrowed from it must not
  *   be used after release (the executor's aborted pipeline never touches them again).
- * - After release every method throws `SnapshotReleasedError` (defined here; exec/fetch.ts uses
- *   it). Locators die with the pin.
+ * - After release every method throws `SnapshotReleasedError` (defined here).
+ *   Locators die with the pin.
  * - Closing the write path stops writers, not caller-owned read pins. Existing pins retain
  *   the native row account and resident storage until their release fence drains. No reader
  *   may keep using vectors after it releases its pin; a query closes its source recipe after
@@ -526,7 +527,7 @@ export class UnknownTableError extends Error {
   }
 }
 
-/** Thrown by every method of a released snapshot, and by fetches through it (exec/fetch.ts). */
+/** Thrown by every method of a released snapshot, and by reads through it. */
 export class SnapshotReleasedError extends Error {
   readonly code = "MINNOW_SNAPSHOT_RELEASED";
   constructor() {

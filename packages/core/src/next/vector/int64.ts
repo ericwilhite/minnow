@@ -4,7 +4,7 @@
  *
  * The rule (vector.ts): `repr: "safe"` is allowed only when every valid slot holds an integer
  * in ±MAX_SAFE. Page statistics prove it for stored data (`provenSafe(min, max)`); a kernel proves
- * it for its output by checking (`safeAdd`, `safeMultiply`), or by a bound computed up front
+ * it for its output by checking each result, or by a bound computed up front
  * (`sumStaysSafe`), and otherwise switches to BigInt64Array. A safe slot never holds −0.
  */
 import { isValid } from "./validity.js";

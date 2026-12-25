@@ -2,8 +2,8 @@
  * How the executor's `scan` and `fetch` operators read a table: over an access/ snapshot
  * (segments, statistics, deletions, memory chunks, the pin's verified page reads) and
  * chunk readers (`page/reader.ts` `ChunkReader`) for group pages. The
- * executor implements the operators and the production `RowFetcher` (exec/fetch.ts); this file
- * fixes what it calls beyond access/.
+ * executor implements the operators (exec/table-scan.ts, exec/late-fetch.ts); this file fixes what
+ * they call beyond access/.
  *
  * ## Reading a table
  * - `snapshot.table(tableId, { columns, budget })` (sync when the group directory is cached):

@@ -3,7 +3,7 @@
  * uses. The push protocol that moves batches between operators is exec/pipeline.ts.
  *
  * ## Shapes
- * - A `Batch` is up to `BATCH_ROWS` rows and about `BATCH_TARGET_BYTES` bytes (`batchRowsFor`):
+ * - A `Batch` is up to `BATCH_ROWS` rows and about `BATCH_TARGET_BYTES` bytes:
  *   an explicit terminal recycling export may target up to twice that byte budget, bounded by
  *   its result grant and credits. There is one `Vector` per column plus an optional `Selection`
  *   naming the active rows. Rows outside the

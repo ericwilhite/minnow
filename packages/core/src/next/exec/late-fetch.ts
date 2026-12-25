@@ -1,5 +1,5 @@
 /** Private late-sort fetch: unique, non-null locators produced by one table scan.
- * This is a pipeline stage, not the general RowFetcher/IR fetch API. Read in physical order,
+ * This is a pipeline stage, not the IR's `fetch` relation. Read in physical order,
  * then restore the narrow sort's order using a charged, spillable ordinal sort of survivors.
  */
 import { trackSizing } from "../page/read-bounds.js";
