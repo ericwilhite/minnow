@@ -3,7 +3,12 @@ import { MinnowDatabase, column, schema, table, type MinnowSqlDriver } from "@mi
 import { MemoryBackend } from "@minnowdb/core/storage/memory";
 import type { LiveDriver, LiveStore } from "@minnowdb/core/live";
 import { Kysely, sql } from "kysely";
-import { MinnowDialect, MinnowKyselyDriver, createKysely, createKyselyLiveQueries } from "./index.js";
+import {
+  MinnowDialect,
+  MinnowKyselyDriver,
+  createKysely,
+  createKyselyLiveQueries,
+} from "./index.js";
 import { decodeResultRows } from "./driver.js";
 
 interface DB {

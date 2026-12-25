@@ -493,7 +493,10 @@ describe("buffered query cancellation", () => {
       columns,
       rowCount: raw.length,
       rows: () => raw,
-      values: (c: number) => raw.map((row) => row[columns[c]!.name as keyof typeof row]),
+      values: (c: number) => {
+        const col = columns[c];
+        return col === undefined ? [] : raw.map((row) => row[col.name]);
+      },
     } as unknown as Parameters<typeof decodeResultRows>[0];
     expect(decodeResultRows(fakeResult, {})).toBe(raw);
     expect(decodeResultRows(fakeResult, { numeric: "number", json: "parse" })).toEqual([

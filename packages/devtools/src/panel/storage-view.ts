@@ -84,10 +84,7 @@ export function describeStat(key: string, value: unknown): string {
  * reports are rendered by their own keys rather than a fixed list, so a field the engine adds
  * shows up here without a change.
  */
-function flattenStats(
-  report: Record<string, unknown>,
-  prefix = "",
-): Array<[string, string]> {
+function flattenStats(report: Record<string, unknown>, prefix = ""): Array<[string, string]> {
   return Object.entries(report).flatMap(([key, value]): Array<[string, string]> => {
     const name = `${prefix}${labelOf(key)}`;
     if (typeof value === "object" && value !== null && !Array.isArray(value)) {

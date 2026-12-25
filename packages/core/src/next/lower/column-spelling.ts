@@ -335,8 +335,8 @@ const MERGED_SQL_TYPES = new Set<SqlType>([
 ]);
 
 function physicalTypeOfMerged(merged: MergedJoinType | undefined): PhysicalType | undefined {
-  if (merged === undefined || !MERGED_SQL_TYPES.has(merged.tag as SqlType)) return undefined;
-  return physicalTypeOfSql(merged.tag as SqlType);
+  if (merged === undefined || !MERGED_SQL_TYPES.has(merged.tag)) return undefined;
+  return physicalTypeOfSql(merged.tag);
 }
 
 function hasNonByteCollation(expr: Expression): boolean {
