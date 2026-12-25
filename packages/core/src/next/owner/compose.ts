@@ -927,18 +927,13 @@ class ComposedEngine implements CatalogOwnerEngine {
         "loanedBytes" in governor && typeof governor.loanedBytes === "number"
           ? governor.loanedBytes
           : 0;
-      const rawQueues =
-        "queueLengths" in governor &&
-        typeof governor.queueLengths === "object" &&
-        governor.queueLengths !== null
-          ? (governor.queueLengths as {
-              readonly loans: number;
-              readonly reads: number;
-              readonly holders: number;
-              readonly session: number;
-              readonly admissions: number;
-            })
-          : { loans: 0, reads: 0, holders: 0, session: 0, admissions: 0 };
+      const rawQueues = governor.queueLengths ?? {
+        loans: 0,
+        reads: 0,
+        holders: 0,
+        session: 0,
+        admissions: 0,
+      };
       const turnstile =
         "turnstileWaiters" in governor && typeof governor.turnstileWaiters === "number"
           ? governor.turnstileWaiters
@@ -2267,61 +2262,100 @@ class ComposedSession implements EngineSession {
       },
     };
     // Row by row takes milliseconds for each row, so what the writer keeps idle goes first: its
-    // committed rows not flushed yet, and memory set aside for its next steps.
+    // committed rows not flushed yet, and memory set aside for its next steps. If the start probe
+    // fits before idle state is flushed, the statement's own query can still hit 53200 beside
+    // unreclaimed memtables; reclaim once and retry batched before falling back row by row.
     const { writePath } = this.#engine;
-    let triggers = TriggerBatches.start(options);
-    if (triggers === null) {
-      if (writePath.hasReclaimableIdleState?.() === true) {
-        await writePath.reclaimIdleForRetry?.(context.signal, tx).catch(() => false);
-        context.signal.throwIfAborted();
-      }
-      triggers = TriggerBatches.start(options, true);
-    }
-    if (triggers === null) return null;
-    const rowRules = new StatementRules(
-      tx.catalog,
-      root.tableId,
-      this.#rules(() => tx.catalog),
-      root,
-    );
-    const statement = tx.statement({
-      rules: (id) => rowRules.table(id),
-      targets: rowRules.targets,
-      signal: context.signal,
-      triggers,
-    });
-    let execution: Execution | null = null;
-    try {
-      if (!(statement instanceof StatementImpl))
-        throw new TypeError("Trigger batches need the native statement");
-      triggers.attach(statement);
-      execution = this.#execute(
-        lowered.plan,
-        params,
-        context,
-        { snapshot: null, statement, rowRules },
-        run.returning,
-        batchInput,
-      );
-      run.execution = execution;
-      const summary = await execution.executed;
-      return {
-        command: lowered.command,
-        rowCount: summary.rowCount,
-        counts: countsOf(summary, lowered, tx.catalog),
-        tables: plan.tables,
-      };
-    } catch (error) {
-      run.execution = null;
-      execution?.cancel(error);
-      statement.rollback();
-      await execution?.settled?.().catch(() => undefined);
+    let reclaimed = false;
+    let priorRefusal: MemoryAdmissionError | null = null;
+    const reclaimIdle = async (): Promise<boolean> => {
+      if (writePath.hasReclaimableIdleState?.() !== true) return false;
+      const freed =
+        (await writePath.reclaimIdleForRetry?.(context.signal, tx).catch(() => false)) ?? false;
       context.signal.throwIfAborted();
-      if (error instanceof MemoryAdmissionError && triggers.refusalStands) throw error;
+      return freed;
+    };
+    for (let attempt = 0; ; attempt++) {
+      let triggers = TriggerBatches.start(options, attempt > 0);
+      if (triggers === null && attempt === 0) {
+        if (!reclaimed) {
+          reclaimed = true;
+          await reclaimIdle();
+        }
+        triggers = TriggerBatches.start(options, true);
+      }
+      if (triggers === null) {
+        if (priorRefusal !== null) throw priorRefusal;
+        return null;
+      }
+      if (attempt > 0) triggerBatchWork.statements--;
+      const startLsn = writePath.appliedLsn;
+      const rowRules = new StatementRules(
+        tx.catalog,
+        root.tableId,
+        this.#rules(() => tx.catalog),
+        root,
+      );
+      const statement = tx.statement({
+        rules: (id) => rowRules.table(id),
+        targets: rowRules.targets,
+        signal: context.signal,
+        triggers,
+      });
+      let execution: Execution | null = null;
+      let retryError: MemoryAdmissionError;
+      let refusalStands: boolean;
+      try {
+        if (!(statement instanceof StatementImpl))
+          throw new TypeError("Trigger batches need the native statement");
+        triggers.attach(statement);
+        execution = this.#execute(
+          lowered.plan,
+          params,
+          context,
+          { snapshot: null, statement, rowRules },
+          run.returning,
+          batchInput,
+        );
+        run.execution = execution;
+        const summary = await execution.executed;
+        return {
+          command: lowered.command,
+          rowCount: summary.rowCount,
+          counts: countsOf(summary, lowered, tx.catalog),
+          tables: plan.tables,
+        };
+      } catch (error) {
+        run.execution = null;
+        const touchedSequence =
+          writePath.appliedLsn !== startLsn || execution?.usedSequence?.() === true;
+        execution?.cancel(error);
+        statement.rollback();
+        await execution?.settled?.().catch(() => undefined);
+        context.signal.throwIfAborted();
+        refusalStands = triggers.refusalStands;
+        if (
+          error instanceof MemoryAdmissionError &&
+          !reclaimed &&
+          !touchedSequence &&
+          tx.isClean === true &&
+          writePath.hasReclaimableIdleState?.() === true
+        ) {
+          retryError = error;
+        } else {
+          if (error instanceof MemoryAdmissionError && refusalStands) throw error;
+          triggerBatchWork.fallbacks++;
+          return null;
+        }
+      } finally {
+        await triggers.close();
+      }
+      reclaimed = true;
+      if (refusalStands) priorRefusal = retryError;
+      if (await reclaimIdle()) continue;
+      if (refusalStands) throw retryError;
       triggerBatchWork.fallbacks++;
       return null;
-    } finally {
-      await triggers.close();
     }
   }
 
