@@ -1,6 +1,6 @@
 /**
  * The log: frame envelope, header slots, and the recovery scan. Frame bodies are
- * `CommitFrameBody` (codec: write-path track); replay rules are replay.ts.
+ * `CommitFrameBody` (encoded by write/body.ts); replay rules are replay.ts.
  *
  * ## Envelope (little-endian; every frame a multiple of 8 bytes)
  *   0  u32 magic "MNLF"        4  u32 salt            8  u32 lsn lo     12  u32 lsn hi
@@ -505,7 +505,7 @@ export async function scanLogIncremental(
 }
 
 /**
- * The contents of a commit transaction (codec: write-path track): an ordered list of effects,
+ * The contents of a commit transaction (encoded by write/body.ts): an ordered list of effects,
  * applied in order on commit and on replay (replay.ts).
  */
 export interface CommitFrameBody {
@@ -592,8 +592,7 @@ export interface TableChange {
     readonly keys: ReadonlyArray<readonly Uint8Array[]>;
     /**
      * A decoded body's keys, unparsed: one copy of the section's bytes, walked in place
-     * (write/body.ts `DeleteKeySection`). `keys` then builds its arrays only when read (#70 round
-     * 10 review: a view and a buffer per key, 31.4 MB for 131,072 keys behind a 934 KB charge).
+     * (write/body.ts `DeleteKeySection`). `keys` then builds its arrays only when read (a view and a buffer per key, 31.4 MB for 131,072 keys behind a 934 KB charge).
      */
     readonly section?: DeleteKeyWalk;
   } | null;

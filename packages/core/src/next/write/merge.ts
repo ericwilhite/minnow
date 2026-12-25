@@ -34,7 +34,7 @@
  *   the old charge is returned. That account grows with piece count; temporary pressure unwinds
  *   the provisional writer/leases/output before the owner's cancellable metadata retry waits.
  * - Yields to the event loop (a task, not a microtask) when the shared worker clock is due
- *   (exec/pipeline.ts, ruling R23.5), and stops at a slice boundary when the write path closes.
+ *   (exec/pipeline.ts), and stops at a slice boundary when the write path closes.
  *   Its scratch is owned by the merge (never module-level), so two merges could interleave.
  * - Publishes by root swap under the write path's publish lock (engine.ts), retiring its inputs'
  *   extents; the extent space's two-generation reclaim and the readers' pins keep older views'
@@ -126,7 +126,7 @@ export const DEFAULT_MERGE_POLICY: MergePolicy = {
 
 /**
  * Sorted runs among `runs[from, to)`, all of one level (see "Levels"): every run but the
- * continuation pieces of a merge output (`RunRef.continues`, review B3-p2b-2 B4). Equal endpoints
+ * continuation pieces of a merge output (`RunRef.continues`). Equal endpoints
  * prove nothing: independent merges of one popular key all have minKey = maxKey.
  */
 export function sortedRuns(runs: readonly RunRef[], from: number, to: number): number {
@@ -476,7 +476,7 @@ export interface MergeOutput {
   readonly entriesOut: number;
   readonly cancelled: number;
   readonly bytesWritten: number;
-  /** Task yields taken (R23 slices). */
+  /** Task yields taken (slices). */
   readonly slices: number;
 }
 

@@ -8,7 +8,7 @@
  *   the capacity, so a reused data space does not reallocate.
  * - The fence is the handle fence, as on OPFS: a file has one open handle at a time, and an owner
  *   whose lock is stolen closes its handles at once (`InvalidStateError` afterwards).
- * - There is no scratch space: spill stays in memory (ruling on B1's open questions).
+ * - There is no scratch space: spill stays in memory.
  */
 import { followAbort } from "../signals.js";
 import {
@@ -104,11 +104,11 @@ class MemoryLease implements OwnerLease {
   readonly files: FileSet;
   readonly #lock: HeldLock;
   /** The lease's loss, handed to the backend's caller (its `signal`): a plain signal, which the
-   * engine follows through its owned signal (#84 round 6 review, P2: an owned one let a
+   * engine follows through its owned signal (an owned one let a
    * forwarding backend's listener and the engine's share a target). */
   readonly #lost = new AbortController();
   /** Removes the loss listener: a provider may keep its loss signal alive after a voluntary
-   * release, and the listener would keep this closed lease reachable (#84 round 5 review, P2). */
+   * release, and the listener would keep this closed lease reachable. */
   readonly #unwatch: () => void;
 
   constructor(lock: HeldLock, files: FileSet, epoch: number) {

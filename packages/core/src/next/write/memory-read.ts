@@ -4,9 +4,9 @@ import { ioLink, ownedController, ownedSignal } from "../signals.js";
 
 /**
  * The reason to end a read with when the snapshot or the memo ends it: the parent's, when it has
- * aborted already (a listener of the caller's that releases the snapshot or closes the memo runs
- * before the read's own follower does: #84 round 3 review, P2, the caller's Error became a
- * default AbortError), else the default.
+ * aborted already (a caller listener that releases the snapshot or closes the memo can run before
+ * the read's own follower, so forwarding `parent.reason` preserves the caller's Error), else the
+ * default.
  */
 function endedReason(parent: AbortSignal): unknown {
   return parent.aborted ? parent.reason : undefined;
@@ -203,7 +203,7 @@ class PublishedReaders implements ReaderMemoEntry {
     const check = (): void => {
       // The memo's signal itself first (next/signals.ts: a listener can be kept from running),
       // and before the snapshot: a caller's cancellation keeps its reason when its listener also
-      // released the snapshot (#84 round 3 review, P2).
+      // released the snapshot.
       memo.signal.throwIfAborted();
       source.check();
       this.signal.throwIfAborted();
@@ -215,8 +215,7 @@ class PublishedReaders implements ReaderMemoEntry {
       },
       read: async (refs, options) => {
         check();
-        // The reader gets a target of its own, never the entry's owned signal (#84 round 3
-        // review, P1: a reader stopped that signal's event and borrowed through a scoped grant
+        // The reader gets a target of its own, never the entry's owned signal (a reader stopped that signal's event and borrowed through a scoped grant
         // with it, which then never woke, 2,623,240 B charged).
         const io = ioLink(this.signal);
         let lease: ReadLease;
@@ -262,7 +261,7 @@ class PublishedReaders implements ReaderMemoEntry {
         else this.close();
       });
     } catch (error) {
-      // An entry that is never made leaves nothing on the memo's signal (#84 review: 32 listeners
+      // An entry that is never made leaves nothing on the memo's signal (32 listeners
       // left by 32 refused watches, past the memo's close).
       ownedSignal(memo.signal).removeEventListener("abort", this.#forward);
       throw error;

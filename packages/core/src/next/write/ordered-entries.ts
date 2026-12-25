@@ -14,10 +14,10 @@ function slabBytes(leaves: number): number {
 }
 /**
  * A full slab: 16 leaves' slots and its mask in one Int32Array. A leaf of its own (its array,
- * its headers and an object: 606 bytes measured, #70 round 8 review) is gone: a slab's leaves
- * share one array (#70 round 9 review: an UPDATE of 8,192 indexed rows held 2,360 leaves,
+ * its headers and an object: 606 bytes measured) is gone: a slab's leaves
+ * share one array (an UPDATE of 8,192 indexed rows held 2,360 leaves,
  * 1.36 MB at 576 bytes each, and was refused at 32 MiB where main committed). An order's slabs
- * grow from one leaf, doubling to 16 (#70 round 10 review: a full slab for an index's first leaf
+ * grow from one leaf, doubling to 16 (a full slab for an index's first leaf
  * charged 4,436 B to a two-row table, and 256 such tables in one transaction were refused at
  * 32 MiB where main committed them at 24).
  */
@@ -37,7 +37,7 @@ export function orderedSlabBytes(leaves: number): number {
   return slabsBytes(leaves);
 }
 /** `slabsBytes` by leaf count, kept as computed (0: not yet): a pure function of a small count,
- * asked for by every replayed step's charge (`leafBytes`; #70 round 13). */
+ * asked for by every replayed step's charge (`leafBytes`). */
 const SLABS_BYTES = new Float64Array(1024);
 function slabsBytes(leaves: number): number {
   const known = leaves < SLABS_BYTES.length ? (SLABS_BYTES[leaves] ?? 0) : 0;
@@ -51,7 +51,7 @@ function slabsBytes(leaves: number): number {
       bytes += slabBytes(size);
       held += size;
     }
-    // Full slabs from there: counted, not looped (#70 round 16 review, P3).
+    // Full slabs from there: counted, not looped.
     if (held < leaves) bytes += Math.ceil((leaves - held) / SLAB_LEAVES) * slabBytes(SLAB_LEAVES);
     most = Math.max(most, bytes);
   }
@@ -67,7 +67,7 @@ const OLD_LEAF = new Int32Array(LEAF);
 const SOLO_ORDER = Int32Array.of(0);
 /**
  * An order's first leaf: a slab of one held alone, with no directory and no leaf list of its own
- * (the shared `SOLO_ORDER`): its slots and the array's headers. #70 round 11 review, P2: the
+ * (the shared `SOLO_ORDER`): its slots and the array's headers. the
  * first slab, its leaf list and the directory cost about 1 KB an out-of-order index (536 + 272 B
  * charged, the directory not), and a transaction of 256 tables of four indexes was refused at
  * 24,064 KiB where main committed it.
@@ -75,13 +75,12 @@ const SOLO_ORDER = Int32Array.of(0);
 export const ORDERED_SOLO_BYTES = (1 + STRIDE) * 4 + 256;
 /**
  * A slab directory (`Slabs`): its object and three arrays, made with an order's second leaf
- * (#70 round 11 review, P2: it was not charged; about 245 B an order measured with one slab, 361 B
+ * (it was not charged; about 245 B an order measured with one slab, 361 B
  * with two, over 8,192 orders).
  */
 const DIRECTORY_BYTES = 384;
 
-/** An order's slab directory: made with its first slab, dropped with its last (#70 round 10
- * review: an order that never needed a leaf held three empty lists). */
+/** An order's slab directory: made with its first slab, dropped with its last (an order that never needed a leaf held three empty lists). */
 interface Slabs {
   /** The slabs (a freed one leaves a hole, reused first). */
   readonly slabs: Array<Int32Array | undefined>;
@@ -116,7 +115,7 @@ export type OrderSite = "slab" | "solo" | "directory" | "list";
 
 export class OrderedEntries {
   /** The site of the latest charge an order asked for, set just before it asks: for tests that
-   * refuse one kind of allocation (#70 round 11 review, P3: a refusal was credited as a slab's
+   * refuse one kind of allocation (a refusal was credited as a slab's
    * whatever it refused). */
   static site: OrderSite = "slab";
   #dir: Slabs | null = null;
@@ -129,7 +128,7 @@ export class OrderedEntries {
   #linear = 0;
   version = 0;
   /** Charges and comparisons go to the order's owner itself (`KeyDelta`): no charge object or
-   * closures per order (#70 round 10 review). */
+   * closures per order. */
   constructor(readonly host: OrderHost) {}
 
   /** For tests and standalone use: an order over `charge` and `compare`. */
@@ -146,7 +145,7 @@ export class OrderedEntries {
   /**
    * The most `leaves` new leaves may allocate from here: the free leaves of its slabs first, then
    * new slabs from the size the next one takes, doubling to 16; and the leaf list's growth, the
-   * new array beside the old. A live insert's step admits it (#70 round 10 review: the slab was
+   * new array beside the old. A live insert's step admits it (the slab was
    * allocated outside any admission, and refused where main's smaller leaf still fitted).
    */
   growthBytes(leaves: number): number {
@@ -772,8 +771,8 @@ export class OrderedEntries {
         at = count;
       } else {
         // The leaf, then its place in the list; a refused list gives the leaf back, so a refusal
-        // keeps nothing and leaves the count as it was (#70 round 10 review, P1: the count rose
-        // before the slab was refused; round 11 review, P3: a list grown before a refused slab
+        // keeps nothing and leaves the count as it was (the count rose
+        // before the slab was refused; a list grown before a refused slab
         // stayed charged).
         const leaf = this.#leaf();
         if (this.#solo !== null) {

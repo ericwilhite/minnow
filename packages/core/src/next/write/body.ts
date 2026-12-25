@@ -1,5 +1,5 @@
 /**
- * The commit-body codec (format/log-frame.ts `CommitFrameBody`, "codec: write-path track").
+ * The commit-body codec (format/log-frame.ts `CommitFrameBody`).
  *
  *   u8 registered commitBody version; catalog effects contain MCHG1
  *   u8 hasRequest; [blob clientId, varuint sequence, f64 sentAtMs, string countsJson]
@@ -82,7 +82,7 @@ type DecodedDeletes = NonNullable<Extract<BodyEffect, { kind: "rows" }>["deletes
 
 /**
  * A decoded delete: its keys stay in `section`, with `keys` building the lists on demand. Made
- * outside `decodeBody` so the getter's scope holds the section alone (#70 round 11: a getter
+ * outside `decodeBody` so the getter's scope holds the section alone (a getter
  * declared there kept the decoder's reader, and through it the whole encoded body, about as
  * large again as the section and charged by no one).
  */
@@ -282,7 +282,7 @@ function decodeEffect(reader: ByteReader): BodyEffect {
         const n = reader.varuint();
         const rowIds = reader.f64Array(n);
         // The keys stay one copy of their section, validated here and walked in place
-        // (`DeleteKeySection`): no list per row nor array per key (#70 round 10 review).
+        // (`DeleteKeySection`): no list per row nor array per key.
         const start = reader.offset;
         for (let k = 0; k < n; k++) {
           const keyCount = reader.varuint();

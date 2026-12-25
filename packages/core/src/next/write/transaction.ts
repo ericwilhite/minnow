@@ -146,9 +146,7 @@ const SMALL_STEP_ROWS = 256;
 
 /** Everything committed and pending (constraint checks see the whole transaction). */
 export const ALL = PENDING_BASE + MAX_STATEMENTS;
-/** Prepaid embedded notification slot; remains owned with row undo, not the statement. */
 
-/** What transactions need from the write path. */
 /** What a write step's memory wait carries: the statement's holdings while it waits (the
  * governor refuses the wait typed when it could never be served beside them) and its signal. */
 export interface RowsWait {
@@ -157,6 +155,7 @@ export interface RowsWait {
   readonly signal?: AbortSignal;
 }
 
+/** What transactions need from the write path. */
 export interface EngineHooks {
   readonly liveRekeys?: boolean;
   prepareNativeStep?(
@@ -248,7 +247,7 @@ export interface EngineHooks {
   ): MaybePromise<void>;
   /** The step `admit` funded has made its last allocation, or failed: its rows' hold ends. Named
    * (`step`), it ends nothing once a later step was admitted: a statement rolled back while its step
-   * was admitted reaches here after the next statement's step began (#89 r6 review P2-2). */
+   * was admitted reaches here after the next statement's step began. */
   stepStored?(step?: object): void;
   /** Holds `bytes` more beside the admitted step, or a native command's prepared row step, when
    * they fit at once; false otherwise (never waits). */
@@ -1372,10 +1371,8 @@ class ActionsTogetherError extends Error {
 /**
  * A statement constraint check's own read refused memory (`#verify`'s lookups; `#deleted`'s and
  * `#follow`'s reads of a parent's key and its children's index): the typed refusal (53200), before
- * the statement's effect is kept. It escaped as an untyped ReadDeniedError once the step beside a
- * queued request completed (#89 r3 review P3-3), and from a parent-side check (#89 r4 review
- * P2-2). Only the check's reads: a cascade's or SET NULL's child write keeps its own answer (#89
- * r6 review P3-3). The read's funding is R* PR 4's.
+ * the statement's effect is kept. Only the check's reads: a cascade's or SET NULL's child write
+ * keeps its own answer.
  */
 function checkRefusal(error: unknown, available: number): never {
   if (isBudgetRefusal(error))
@@ -1383,10 +1380,10 @@ function checkRefusal(error: unknown, available: number): never {
       "statement constraint check",
       error.bytes,
       // What the governor had free at the refusal (`EngineHooks.governorFree`); a constant 0, it
-      // claimed a figure it never measured (#89 r8 review P3-2: 13,255,492 B were free).
+      // claimed a figure it never measured (13,255,492 B were free).
       available,
-      // Not a batch too large (#89 r4 review P3-5), and not a claim about who holds the memory:
-      // the check cannot know, and alone nothing else may (#89 r7 review P3-2: "other sessions
+      // Not a batch too large, and not a claim about who holds the memory:
+      // the check cannot know, and alone nothing else may ("other sessions
       // hold" with no other session).
       "was refused memory for its read: retry once memory is free",
     );
@@ -1477,8 +1474,8 @@ export class StatementImpl implements Statement {
     const grants = [...new Set([...(query?.grants ?? []), ...this.triggerGrants()])];
     // Every live view of the statement keeps its pin while it waits: its view, its `current()`
     // view (and one it replaced that a cursor still holds), its `readOwn()` prefix pins, and the
-    // executing query's, each held object once (#71 r6 P2: only the statement view counted).
-    // By identity only (`StatementHoldings`, #71 r7): a figure could not say two keep one hold.
+    // executing query's, each held object once (only the statement view counted).
+    // By identity only (`StatementHoldings`): a figure could not say two keep one hold.
     const space = this.tx.hooks.shared.pins;
     const pins = () => this.#joined(space, [query?.pins?.(), ...this.#viewPins()]);
     return { grants, ...(lent === undefined ? {} : { lent }), pins };
@@ -1487,7 +1484,7 @@ export class StatementImpl implements Statement {
   /**
    * The join of `sources`, the same object while they are the same sets (each memoized by its
    * view or query): a waiting member keeps its identity from drain to drain, so the knot ledger
-   * reuses its part (#77 r2 review P3: a new set on every call re-read every transaction member).
+   * reuses its part (a new set on every call re-read every transaction member).
    * Its content is its sources', so an equal list joins to an equal set.
    */
   #joined(space: ViewPinSpace, sources: ReadonlyArray<PinSet | undefined>): PinSet {
@@ -1544,7 +1541,7 @@ export class StatementImpl implements Statement {
   /** How a write step of this statement may wait for memory (`EngineHooks.admit`): what an
    * executing query keeps held meanwhile, and the statement's cancellation. */
   memoryWait(): RowsWait | undefined {
-    // The statement's holdings, its every live view's pins with the query's (#71 r7 P2: the
+    // The statement's holdings, its every live view's pins with the query's (the
     // query's alone left out a prefix view opened before it).
     const holdings = this.waitHoldings === null ? undefined : () => this.waitingHoldings();
     const signal = this.#combinedSignal();
@@ -1817,7 +1814,7 @@ export class StatementImpl implements Statement {
   /**
    * A failure marks an open statement failed (only rollback is valid after it). One rolled back
    * meanwhile stays ended: its pending write rejecting later must not make a second `rollback()`
-   * undo again from its start, through statements its transaction ran since (#86 r4 review).
+   * undo again from its start, through statements its transaction ran since.
    */
   #fail(): void {
     if (this.#state === "open") this.#state = "failed";
@@ -1828,7 +1825,7 @@ export class StatementImpl implements Statement {
    * once it resolves. The statement or its transaction may have been rolled back during the await,
    * and nothing may be written for it after that (access/modify.ts `Statement.rollback`: "Undoes
    * everything the statement wrote"; access/write-path.ts `rollback`: "Undoes everything"). Every
-   * continuation of the write path that writes after an await goes through here (#86 r4 review: an
+   * continuation of the write path that writes after an await goes through here (an
    * insert appended rows after its unique-key probe, and they became durable).
    */
   after<T, R>(value: MaybePromise<T>, then: (value: T) => MaybePromise<R>): MaybePromise<R> {
@@ -1839,7 +1836,7 @@ export class StatementImpl implements Statement {
 
   /**
    * An ended statement's views were released (`#releaseViews`): one made after it would be released
-   * by nothing and keep what it pins (#86 r5: a foreign-key action resumed after a rollback made a
+   * by nothing and keep what it pins (a foreign-key action resumed after a rollback made a
    * check view, which held the rolled-back memtables past close).
    */
   #checkNotEnded(): void {
@@ -1925,7 +1922,7 @@ export class StatementImpl implements Statement {
       label: `${this.tx.hooks.label()}/checks`,
       statementView: false,
       // Bound to the statement (above every LSN): a range cursor on it waits as the statement's
-      // holder, with its holdings (#71 r5 X2).
+      // holder, with its holdings.
       holdings: () => this.waitingHoldings(),
       ...(onRelease === undefined ? {} : { onRelease }),
       ...(checkRead === undefined ? {} : { checkRead }),
@@ -2083,7 +2080,7 @@ export class StatementImpl implements Statement {
                 }
                 (this.#truncated ??= new Set()).add(entry.tableId);
                 // The table's rows so far are gone, so their foreign-key checks go too: checks run
-                // against the statement's final rows (access/modify.ts; #88 r2 review P3). Rows
+                // against the statement's final rows (access/modify.ts). Rows
                 // written after the truncate add their own.
                 let kept = 0;
                 for (const check of this.childChecks)
@@ -2379,28 +2376,22 @@ export class StatementImpl implements Statement {
 
   /**
    * Foreign-key actions, run to a fixpoint before the checks (PostgreSQL runs them as the
-   * statement's AFTER triggers): for each key that left a referenced parent and is not live there
-   * again, the children holding it are deleted (ON DELETE CASCADE), have their reference set to
-   * NULL (SET NULL), make the statement fail (RESTRICT), or, when an UPDATE changed the key, have
-   * their reference rewritten to the new key (rekey follow: always, as today's engine does). Rows
-   * these actions write go through the same writers, so their own constraints and actions apply.
-   */
-  /**
-   * Runs the foreign-key actions the statement's parent changes call for, in rounds: each round
-   * takes every check queued so far (an action may queue more: a cascade into a further table).
+   * statement's AFTER triggers), in rounds where each round takes every check queued so far
+   * (an action may queue more, e.g. a cascade into a further table). Rows these actions write go
+   * through the same writers, so their own constraints and actions apply.
    * - **Follow (a parent's key changed, ON UPDATE CASCADE).** Children follow their parent row's
-   *   identity (review B3-p2b-1 #1): for each child foreign key, the children of every key that
-   *   changed in the round are found in one view before any of them is updated, so a key another
-   *   parent took meanwhile (a swap, a shift, a rotation) never captures the wrong children.
-   *   PostgreSQL's row-at-a-time cascade gives the same result for every statement it accepts.
+   *   identity: for each child foreign key, the children of every key that changed in the round
+   *   are found in one view before any of them is updated, so a key another parent took meanwhile
+   *   (a swap, a shift, a rotation) never captures the wrong children. PostgreSQL's row-at-a-time
+   *   cascade gives the same result for every statement it accepts.
    * - **Delete (a parent row left).** Nothing happens when the key is live again; else CASCADE,
    *   SET NULL or RESTRICT per child foreign key.
    * - **Modes named by ON UPDATE, and SET DEFAULT** (`TableRowTriggers.actions`) join these two
    *   where the owner proved that no row is written by two of them.
    * Rounds end as PostgreSQL's row by row does unless one action changes what another finds: then
    * the actions run in its order (`#inOrder`; referential-order.ts says which it is).
-   * Every lookup reads the current view (review B3-p2b-1 #2): an action can freeze a memtable or
-   * replace the state, and a later action must see the rows it wrote.
+   * Every lookup reads the current view: an action can freeze a memtable or replace the state, and
+   * a later action must see the rows it wrote.
    */
   async #actions(): Promise<void> {
     const left = this.parentChecks.filter(({ next }) => next === null);
@@ -3254,7 +3245,7 @@ export class StatementImpl implements Statement {
 
   /**
    * Children of a statement's changed parent keys follow them (see `#actions`). One view serves
-   * every child foreign key of the round (review B3-p2b-2 B1): each child row's new reference
+   * every child foreign key of the round: each child row's new reference
    * values are computed from the parents' original keys before any child is updated, and a row
    * that several foreign keys reach (sharing a column or not) is updated once, with all of them.
    */
@@ -5052,7 +5043,7 @@ export class TableWriterImpl implements TableWriter {
     const view = snapshot.internalTable(this.tableId);
     // Locators of a storage generation this statement's TRUNCATE replaced name rows that are gone
     // (row ids continue past them, so none names a row of the new generation): they target
-    // nothing, as a row already removed is skipped (#88 review: a saved locator deleted the
+    // nothing, as a row already removed is skipped (a saved locator deleted the
     // replacement row).
     const gone =
       view.tableView.generation !==

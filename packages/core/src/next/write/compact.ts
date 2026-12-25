@@ -5,7 +5,7 @@
  *   retired without rewriting any rows.
  * - **Sparse & tiny-group compaction (`compactGroupBatch`):** streams live rows from sparse or
  *   fragmented durable groups through `ChunkReader` (`once: true`) into dense `GroupWriter`
- *   groups (optionally gzip-compressed, R15.5). Each compacted live row receives a brand-new
+ *   groups (optionally gzip-compressed). Each compacted live row receives a brand-new
  *   monotonic `rowId` from `nextRowId` (never reusing old `rowId`s so LSM `RunEncoder` pair
  *   cancellation stays exact), and valid indexes receive level-0 runs pairing
  *   `(key, oldRowId, tombstone)` with `(key, newRowId, put)`.
@@ -77,7 +77,7 @@ export interface CompactionPolicy {
   readonly maxGroupBytes: number;
   /** Maximum approximate live bytes rewritten per explicit compaction pass (bounds peak file growth). */
   readonly maxFullBytesPerPass: number;
-  /** Offer large varlen/uuid pages to gzip during compaction (ruling R15.5). */
+  /** Offer large varlen/uuid pages to gzip during compaction. */
   readonly gzip: boolean;
 }
 

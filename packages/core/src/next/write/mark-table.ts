@@ -1,6 +1,6 @@
 /**
  * Deletion marks (position → seq of the delete) in an explicitly sized table, so what they cost is
- * known exactly and charged before it is allocated (#70 round 12 review: a `Map` of marks grows its
+ * known exactly and charged before it is allocated (a `Map` of marks grows its
  * hidden capacity by doubling, so many maps just past a growth point held 25 MB more than 32 B a
  * mark paid for, and a memtable's marks were not charged at all).
  *

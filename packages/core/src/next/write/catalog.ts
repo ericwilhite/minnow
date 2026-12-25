@@ -978,21 +978,21 @@ export class Catalog implements CatalogView {
             .slice(columnIds.length)
             .every((id) => columns.find((column) => column.id === id)?.nullable === false);
         // Only the primary key's index or one next/ built may support the key, never a UNIQUE
-        // constraint's or a user's (#111 r2 ruling (a)): PostgreSQL lets a user drop their own
+        // constraint's or a user's: PostgreSQL lets a user drop their own
         // index, a unique one included, whatever foreign keys the table has.
         const reusable = (index: IndexDef) =>
           index.role === "primary" || index.role === "foreignKey";
         // The first one: the primary key's, then the built supports in build order. An ALTER
         // that changes no key keeps each key's support. A managed-schema migration that makes a
         // column NOT NULL can complete an earlier built support, which the key then takes, and
-        // its own built support goes; no statement's answer tells the two apart (#111 r3).
+        // its own built support goes; no statement's answer tells the two apart.
         // An invalid one still serves: an exact scan of the key's columns takes over
         // (access/catalog.ts), and a rebuild over the same rows would be invalid too.
         const covering = indexes.find((index) => reusable(index) && complete(index));
         if (covering !== undefined) supportIndexId = covering.id;
         else {
           // PostgreSQL builds no index for a foreign key, so this one takes no name a user can
-          // write or collide with (#109 S3): CREATE INDEX of any name succeeds beside it, and
+          // write or collide with: CREATE INDEX of any name succeeds beside it, and
           // DROP INDEX cannot reach it. Its id is never reused, so neither is its name.
           const id = counters.nextIndexId++;
           const index = this.#indexDef(

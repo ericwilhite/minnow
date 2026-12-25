@@ -5,7 +5,7 @@
  * 256 KiB, and a Firefox cursor over them read each one (bulk writes fell to ~3–10 MB/s); index
  * values are 16 bytes.
  *
- * ## Who trusts what (review B1-p2d findings 1 and 2)
+ * ## Who trusts what
  * - **Writes** select overlaps from the persisted index in lazy mode, or the resident
  *   `IntervalIndex` in eager mode. Only the owning session
  *   mutates it, inside its transactions, which run one at a time in call order (indexeddb.ts); a
@@ -25,7 +25,7 @@
  *   the index's: an orphan record or an entry without its record is `StoreCorruptionError`. It
  *   reads keys and 16-byte entries, never a record.
  *
- * ## Cost (finding 4)
+ * ## Cost
  * The in-memory index is blocks of at most `INDEX_BLOCK` entries under a directory (the block
  * array, searched by each block's last end), used by explicit eager loads: insert and delete are O(log n + block), plus
  * O(n / block) for the directory splice when a block splits, empties or merges (one in about
@@ -37,10 +37,10 @@
  * frees up.
  * Ordinary data/log open reads only the last index boundary. Reads and mutations select needed
  * records from the persisted index, so no per-record index remains resident. Full physical
- * integrity scans run in bounded pages during audit and test-build open (R25.5), without building
+ * integrity scans run in bounded pages during audit and test-build open, without building
  * a resident index. Scratch retains the explicit eager mode.
  *
- * ## Clearing (finding 3)
+ * ## Clearing
  * `clear` deletes every record fully inside its range with one range delete per store, then trims
  * the at most two records straddling its ends (the only record reads on a write path): no step,
  * recursion or callback per record.
@@ -84,7 +84,7 @@ const INDEX_RUN_SPAN = 4 * 1024 * 1024;
 /**
  * Runs `run(0)`, `run(1)`, … `run(count - 1)` in order, each calling `done` when finished (at once
  * or from a request callback), then `next`. Iterative: steps that finish at once loop rather than
- * recurse, so a list of any length uses a bounded stack (review B1-p2d-2 finding 1).
+ * recurse, so a list of any length uses a bounded stack.
  */
 export function inOrder(
   count: number,
@@ -402,7 +402,7 @@ export class ByteStore {
   }
 
   /**
-   * Loads and validates the index of byte space `name` (finding 2): the index store's entries and
+   * Loads and validates the index of byte space `name`: the index store's entries and
    * keys, and the record store's keys (keys only, never a record), a page of `LOAD_PAGE` at a time
    * from each, all three over the same key range, streamed into the in-memory index. Any
    * disagreement is `StoreCorruptionError`: a page of record keys must equal the page of index
@@ -423,7 +423,7 @@ export class ByteStore {
     }
   }
 
-  /** R25.5: no whole-store enumeration. Reads and mutations select persisted records lazily. */
+  /** no whole-store enumeration. Reads and mutations select persisted records lazily. */
   static async openLazy(
     db: IdbDatabaseLike,
     name: string,

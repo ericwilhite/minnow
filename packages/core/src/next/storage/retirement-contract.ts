@@ -11,7 +11,7 @@ export interface RetirementOptions extends TaskWork {
   readonly ownerBudget?: ByteBudget;
   /** Page candidates deduplicate exactly; strict callers may instead reject repeated extents. */
   readonly duplicates?: "exact" | "refuse";
-  /** References in the NEW root, excluding old roots/pins (R8 already protects those).
+  /** References in the NEW root, excluding old roots/pins (two-generation reclaim already protects those).
    * Required for page candidates that can share/pack a live extent. */
   readonly retained?: RetirementInput;
 }

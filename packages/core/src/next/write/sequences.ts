@@ -1,5 +1,5 @@
 /**
- * Sequences (access/write-path.ts `SequenceAccess`, ruling R4): values handed out from in-memory
+ * Sequences (access/write-path.ts `SequenceAccess`): values handed out from in-memory
  * blocks, each block reserved by a standalone sequence frame (a one-effect transaction) appended
  * to the log outside any open transaction. Calls stay synchronous when the bounded log queue
  * fits and otherwise wait for its drain before making values visible. They never wait for memory:

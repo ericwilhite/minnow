@@ -1,5 +1,5 @@
 /**
- * Owner-private page chains for R8 descriptors, saved roots and reclaim worklists. Nothing here
+ * Owner-private page chains for two-generation reclaim descriptors, saved roots and reclaim worklists. Nothing here
  * is a recovery authority: a new owner resets MetadataStore and reconstructs from durable roots.
  * Callers serialize workspace use BEFORE acquiring the ownership-transition barrier. Every
  * operation then uses prepaid frames; it never asks the governor for memory or awaits a loan.

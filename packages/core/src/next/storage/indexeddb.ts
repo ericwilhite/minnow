@@ -1,13 +1,13 @@
 /**
  * The IndexedDB backend: the store contract (contract.ts) for browsers without OPFS (Safari and
- * Firefox private browsing, storage probe 2026-11-05), over an `IdbDatabaseLike` (idb-like.ts):
+ * Firefox private browsing), over an `IdbDatabaseLike` (idb-like.ts):
  * the platform's IndexedDB in browsers, the simulated one (sim-idb.ts) in the storage kit.
  *
  * ## Fence (`epoch`)
  * Acquisition takes the Web Lock, then bumps a durable epoch record in one strict transaction.
  * Every transaction, reads included, reads the epoch first, inside itself, and aborts with
  * `OwnershipLostError` if it moved, so a stale owner that resumes changes nothing, whatever it
- * staged, and reads nothing a newer owner may have rearranged (review B1-p2d finding 1: OPFS
+ * staged, and reads nothing a newer owner may have rearranged (OPFS
  * closes a fenced owner's handles, so its reads fail the same way). A stolen lock also fails the
  * lease at once.
  *
@@ -20,7 +20,7 @@
  *   offset, each with an entry in `data-index`, `log-index` or `spill-index` (offset → length).
  *   Data/log open loads only the last index boundary. Reads select records from the persisted
  *   index; writes select at most two boundary records and delete interior ranges in the same
- *   transaction. Full orphan/missing-record validation runs in audit and test-build open (R25.5).
+ *   transaction. Full orphan/missing-record validation runs in audit and test-build open.
  *   Gaps read as zeros. Freed space
  *   is deleted (`releaseData`), which returns it to the platform: unlike OPFS, IndexedDB does give
  *   quota back.
@@ -169,7 +169,7 @@ export const LOG_COALESCE_BYTES = 64 * 1024;
 
 /**
  * A release of more ranges than this is split into transactions of at most this many, with a task
- * between them (review B1-p2e finding 2: one transaction of 12,000 range deletes held the commit
+ * between them (one transaction of 12,000 range deletes held the commit
  * chain). Safe to split: released space is free (no durable root, previous root or pin reaches it,
  * and the caller reuses it only once the release resolves), so a crash between chunks leaves some
  * of it deleted and some not; what remains only occupies free space until it is reused, and never
@@ -221,7 +221,7 @@ export const IDB_CLOSE_DRAIN_MS = 500;
 
 /**
  * How long a release waits, after aborting, for those transactions to end before giving up with
- * `ReleaseUnsettledError` (review B1-p2h-2 finding 2: a missing terminal event held the lock).
+ * `ReleaseUnsettledError` (a missing terminal event held the lock).
  */
 export const IDB_ABORT_SETTLE_MS = 1_000;
 
@@ -246,7 +246,7 @@ async function within(work: Promise<unknown>, ms: number): Promise<boolean> {
  * What every tracker over one inner connection object shares: how many use it (it closes when the
  * last one closes) and, when serialized, the connection's one chain. An `options.database` that
  * hands several acquisitions, or several backends, the same object (tests do) still gets one chain
- * on it (review B1-p2h-2 finding 1: a tracker's own chain let a stealing acquisition's fence start
+ * on it (a tracker's own chain let a stealing acquisition's fence start
  * beside its predecessor's transaction, two chains on one connection).
  */
 interface SharedConnection {
@@ -269,7 +269,7 @@ interface Issued {
 }
 
 /**
- * One acquisition's connection (review B1-p2h-1 finding 2: a stolen lease's release closed the
+ * One acquisition's connection (a stolen lease's release closed the
  * connection its successor shared), tracking every transaction so a release can settle them
  * before closing it (`drainAndClose`).
  *
@@ -278,7 +278,7 @@ interface Issued {
  * such kills in a plain-IndexedDB repro); closing the connection immediately before the kill does
  * not prevent it, letting the in-flight transactions finish first does (0 of 40). So a release
  * waits for them, aborts any still running when the wait runs out and waits for their abort
- * events, then closes: the lock is released only after (review B1-p2h-1 finding 1). The owner
+ * events, then closes: the lock is released only after. The owner
  * awaits `lease.release()` before it terminates its worker.
  *
  * Admission, cancellation and accounting are per tracker (releasing one acquisition never cancels
@@ -410,8 +410,8 @@ class TrackedConnection implements IdbDatabaseLike {
       for (const issued of this.#inFlight.values())
         if (issued.tx !== null) issued.tx.abort(this.#stopped);
         // Never created (queued behind the chain, possibly behind a transaction that will not
-        // end): its outcome is known, refused now (review B1-p2h-3). If the platform was asked
-        // for it, its body aborts itself when it runs.
+        // end): its outcome is known, so refuse it now. If the platform was asked for it, its body
+        // aborts itself when it runs.
         else issued.giveUp(this.#stopped);
       // The platform fires a terminal event (complete or abort) for every transaction it created;
       // one that was already committing completes and counts as drained.
@@ -451,7 +451,7 @@ class IdbLease implements OwnerLease {
   readonly database: TrackedConnection;
   readonly #lock: NativeAuthority;
   /** The lease's loss, handed to the backend's caller (its `signal`): a plain signal, which the
-   * engine follows through its owned signal (#84 round 6 review, P2: an owned one let a
+   * engine follows through its owned signal (an owned one let a
    * forwarding backend's listener and the engine's share a target). */
   readonly #lost = new AbortController();
   /** Removes the lock's loss listener on a voluntary release (`followAbort`). */
@@ -658,7 +658,7 @@ export const IDB_BATCH_OPERATIONS = 256;
 
 /**
  * The session. Relaxed writes (`writeData`, `appendLog`, `writeLogHeader`) are queued and committed
- * together, in call order, in one transaction (review B1-p2c finding 6): at the next macrotask,
+ * together, in call order, in one transaction: at the next macrotask,
  * when the batch reaches `IDB_BATCH_BYTES` or `IDB_BATCH_OPERATIONS` (then the call waits for it:
  * backpressure), before any read, and inside the same transaction as a barrier (`publish`,
  * `flushLog`), so a barrier commits everything queued before it, atomically and in order. A
@@ -1999,7 +1999,7 @@ export function createIndexedDbBackend(options: IndexedDbBackendOptions): Storag
   ): Promise<StoreSession> {
     const owned = own(lease);
     owned.guard();
-    // R25.5: only each byte space's last-record boundary. Persisted range lookup serves
+    // only each byte space's last-record boundary. Persisted range lookup serves
     // reads/writes; full physical index checks run in audit and test-build open.
     const memory = options.memory ?? accounting?.memory ?? null;
     const registerCache = options.registerCache ?? accounting?.registerCache ?? null;

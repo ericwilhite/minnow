@@ -1,9 +1,9 @@
 import { StoreConflictError } from "../storage-errors.js";
 import { validateStoreName, encodeStoreName } from "../store-name.js";
 /**
- * Which backend a database gets (the ownership track calls this in the owner worker).
+ * Which backend a database gets (called by the owner worker).
  *
- * ## Order (review B1-p2c findings 2 and 3)
+ * ## Order
  * 1. **Probe OPFS.** `navigator.storage.getDirectory()`, even without sync access handles.
  *    Only the refusals the private modes produce mean "no OPFS here" (`REFUSALS`: Firefox private
  *    browsing `SecurityError`, Safari private browsing `UnknownError`, `NotSupportedError`), as does

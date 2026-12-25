@@ -746,7 +746,7 @@ export class ColumnChunk {
   }
 
   /**
-   * Appends non-null values `from … to` of a flat byte vector in one copy (#70 round 10 review:
+   * Appends non-null values `from … to` of a flat byte vector in one copy (
    * wide rows copied value by value). The arena grows, charged, before anything changes, so a
    * refusal appends nothing.
    */

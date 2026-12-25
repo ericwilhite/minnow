@@ -22,7 +22,7 @@ export function valid(condition: boolean, message: string): asserts condition {
 }
 
 const encoder = new TextEncoder();
-// ignoreBOM: a leading U+FEFF is part of the string, not a marker to strip (review B2-p2a #3).
+// ignoreBOM: a leading U+FEFF is part of the string, not a marker to strip.
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export class ByteWriter {

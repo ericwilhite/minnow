@@ -9,7 +9,7 @@
  *   charges them again when the last lease releases it, or drops it if the governor has no room.
  *   Its `ENTRY_OVERHEAD` (the entry object and its map memberships) stays charged to the cache
  *   handle for as long as the entry is in the cache's maps or pinned, from its insertion to its
- *   eviction or last release (#70 round 9 review: a pin took a 32-byte page's accounting from
+ *   eviction or last release (a pin took a 32-byte page's accounting from
  *   800 B to 32 B while the entry lived). A reader's parsed descriptor (`attachParsed`) is
  *   charged to the cache handle from the moment it is attached until its entry is gone, whether
  *   the entry is pinned or not: pinning moves only the blob's bytes. The two fixed slabs (read and write, 1 MiB each) are charged once
@@ -50,7 +50,7 @@ import { MAX_SLAB, MAX_SLAB_GAP, planSlabs, type Slab } from "./slabs.js";
  * Bytes charged per cached entry beyond its data: the entry, its slots in the address and extent
  * maps and the recency list, its view and buffer headers. About 470-780 bytes live, measured over
  * 10,900 entries of an index build's replay, and 650 over 10,000 small extents
- * (testing/page-cache-heap.test.ts) (#70 round 8 review: charged 64, an index build over 4,096
+ * (testing/page-cache-heap.test.ts) (charged 64, an index build over 4,096
  * one-row groups held 5.1 MB more than the governor saw, growing with the entries).
  */
 export const ENTRY_OVERHEAD = 768;
@@ -70,7 +70,7 @@ interface Entry {
   pins: number;
   /**
    * Pins held by one-pass reads (`ReadOptions.once`). While every pin is one, the entry stays
-   * listed where it was, its recency untouched (review B2-p2h #1): `segment` is then its list,
+   * listed where it was, its recency untouched: `segment` is then its list,
    * not "pinned", and eviction skips it.
    */
   oncePins: number;
@@ -170,7 +170,7 @@ function poolClass(bytes: number): number | null {
 const charge = (entry: Entry) => entry.length + ENTRY_OVERHEAD + entry.parsedBytes;
 /**
  * The part of that charge that moves to the leases while an entry is pinned: its blob bytes. Its
- * header (#70 round 9 review) and an attached descriptor (review B2-p2e #1) stay charged to the
+ * header and an attached descriptor stay charged to the
  * cache until the entry is gone, pinned or not: readers' leases pay for blob bytes only.
  */
 const pinned = (entry: Entry) => entry.length;
@@ -219,7 +219,7 @@ export class PageCache implements EvictableCacheLike {
   readonly #pool = new Map<number, ArrayBuffer[]>();
   #poolIdle = 0;
   readonly #poolLimit: number;
-  /** Entries pinned only by one-pass reads, still listed where they were (review B2-p2h #1). */
+  /** Entries pinned only by one-pass reads, still listed where they were. */
   readonly #listedPinned = new Set<Entry>();
   /**
    * Running sums over `#listedPinned`, by the list each entry is in: bytes (`length` plus
@@ -384,7 +384,7 @@ export class PageCache implements EvictableCacheLike {
   attachParsed(ref: BlobRef, parsed: object, bytes: number, of: Uint8Array): boolean {
     const entry = this.#find(ref);
     // Not resident, already carrying one, or a descriptor of other bytes (a one-pass read's
-    // private copy of this blob, review B2-p2g #3): no.
+    // private copy of this blob): no.
     if (entry?.parsed !== null || entry.bytes !== of || this.#closed) return false;
     if (!(Number.isSafeInteger(bytes) && bytes >= 0))
       throw new RangeError("A descriptor's size must be a byte count");
@@ -405,7 +405,7 @@ export class PageCache implements EvictableCacheLike {
     const entry = this.#find(ref);
     if (entry === null) return null;
     this.#hits += 1;
-    // A one-pass scan's hit is not a use: no promotion, no move, no recency (review B2-p2g #2).
+    // A one-pass scan's hit is not a use: no promotion, no move, no recency.
     if (options.once === true) return entry.bytes;
     entry.hot = true;
     entry.usedAt = performance.now();
@@ -415,7 +415,7 @@ export class PageCache implements EvictableCacheLike {
 
   /**
    * Requests are deduplicated by full identity (extent, offset, length, checksum), never by
-   * address alone (review B1-p2a finding 2): two different refs at one address are each resolved
+   * address alone: two different refs at one address are each resolved
    * and verified. A zero-length blob needs no I/O and no charge, but its checksum must still be
    * that of no bytes.
    */
@@ -626,7 +626,7 @@ export class PageCache implements EvictableCacheLike {
   }
 
   /**
-   * A one-pass read's misses (review B2-p2h, increment 9): never admitted, never findable, and
+   * A one-pass read's misses (increment 9): never admitted, never findable, and
    * never copied. Each slab is read into a buffer of its own, which this lease alone holds, and
    * every blob is a verified view of it (the writer starts pages at 8-byte offsets, so the views
    * are aligned for typed arrays). The lease is charged for the blobs (by `read`) and for the gap
@@ -756,7 +756,7 @@ export class PageCache implements EvictableCacheLike {
       if (existing.pins === 0) {
         this.#unlistPinned(existing);
         // Its blob bytes move to the lease; its header and an attached descriptor stay charged
-        // here (B2-p2e, #70 round 9 review).
+        // here.
         this.#memory?.release(pinned(existing));
       } else if (existing.segment !== "pinned") this.#unlistPinned(existing);
       existing.pins += 1;
@@ -768,7 +768,7 @@ export class PageCache implements EvictableCacheLike {
     if (other !== undefined && other.pins > 0) return this.#privateEntry(ref, address, bytes);
     if (other !== undefined) this.#drop(other);
     // Its header is charged to the cache before the entry exists (the lease pays its bytes),
-    // recycling probation to make room as any miss may (#70 round 10 review: a refused header
+    // recycling probation to make room as any miss may (a refused header
     // left every miss private, and a full probation never learned the page now hot). A refusal
     // still leaves the blob private to its lease, never cached.
     const memory = this.#memory;

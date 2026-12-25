@@ -45,8 +45,7 @@ export class SimulatedCrash extends Error {
 }
 
 /**
- * The platform's error for `name`, as the browser's storage throws it: a DOMException (#86 r4
- * review: a plain Error named alike was classified differently from the production error, which
+ * The platform's error for `name`, as the browser's storage throws it: a DOMException (a plain Error named alike was classified differently from the production error, which
  * `typedFailure` keeps). A plain named Error only where the runtime has no DOMException.
  */
 function namedError(name: string, message: string): Error {
@@ -347,14 +346,13 @@ export class SimLocks implements LockManagerLike {
   }
 
   request(name: string, options: { steal?: boolean; signal?: AbortSignal }): Promise<HeldLock> {
-    // As Web Locks: an already aborted request is refused, never granted nor queued (#84 round 4
-    // review: a free lock was granted, a busy one queued behind a listener that never ran).
+    // As Web Locks: an already aborted request is refused, never granted nor queued (a free lock was granted, a busy one queued behind a listener that never ran).
     if (options.signal?.aborted === true)
       return Promise.reject(namedError("AbortError", "Lock request aborted"));
     const state = this.#state(name);
     const make = (): HeldLock => {
       // The holder's loss signal goes to the lock's holder, code outside the engine: a plain
-      // controller, which the engine follows through its owned signal (#84 round 5 review, P2:
+      // controller, which the engine follows through its owned signal (
       // an owned one let a provider wrapper's listener stop the engine's).
       const holder = { controller: new AbortController() };
       state.holder = holder;
@@ -407,7 +405,7 @@ export class SimLease implements OwnerLease {
   readonly scratch: SyncFile;
   readonly #lock: HeldLock;
   /** The lease's loss, handed to the backend's caller (its `signal`): a plain signal, which the
-   * engine follows through its owned signal (#84 round 6 review, P2: an owned one let a
+   * engine follows through its owned signal (an owned one let a
    * forwarding backend's listener and the engine's share a target). */
   readonly #lost = new AbortController();
   /** Removes the lock's loss listener on a voluntary release (`followAbort`). */

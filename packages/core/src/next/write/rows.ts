@@ -35,7 +35,7 @@ function groupWorkspaceBytes(columns: number, wanted: number): number {
 }
 
 /** The column vectors one memtable chunk or durable group supplies: a column the read does not
- * want has no entry (#70 round 9 review: a placeholder vector for every unused column of every
+ * want has no entry (a placeholder vector for every unused column of every
  * row, 9.9 MB for 512 rows of 32 columns). */
 type SourceVectors = ReadonlyArray<Vector | undefined>;
 
@@ -225,7 +225,7 @@ function wholePagesLargeInfo(
 /**
  * Rows `rowIds` of `table` as `readRows` reads them for replay, but only the columns in `read`
  * (an index build's key columns): every other column is its missing value, a constant, so no
- * page of it is read and nothing of it is copied (#70 round 8: an index build read every
+ * page of it is read and nothing of it is copied (an index build read every
  * column). Vectors stay in catalog order.
  */
 export function readIndexedRows(
@@ -234,7 +234,7 @@ export function readIndexedRows(
   budget: ByteBudget,
   read: ReadonlySet<number>,
 ): MaybePromise<{ readonly vectors: Vector[]; readonly charged: number }> {
-  // Replay charges what it gathers (#70 round 8: an index build's vectors were uncharged, 8 MiB
+  // Replay charges what it gathers (an index build's vectors were uncharged, 8 MiB
   // a chunk of 4 KiB keys): each group's gathered vectors while they are assembled, then the
   // assembled chunk, which stays charged to `budget` until the caller frees `charged`.
   const charges = { gathered: 0, assembled: 0 };
@@ -340,7 +340,7 @@ function readColumns(
     }
     return bytes;
   };
-  // Fund the read's workspace before building it (#70 round 9 review: it grew 9.9 MB before the
+  // Fund the read's workspace before building it (it grew 9.9 MB before the
   // read's first charge): first each row's share, then each chunk's or group's.
   let workspace = 0;
   const fund = (bytes: number): void => {
@@ -475,9 +475,8 @@ function readColumns(
         const memtable = (segment as unknown as { memtable: import("./memtable.js").Memtable })
           .memtable;
         if (memtable.published === null) {
-          // One list of views per chunk, shared by its rows: only the wanted columns' (an index
-          // build's keys: #70 round 8 review, 96 unsolicited views over 32 rows of four
-          // columns); the rest are never read and have no entry.
+          // One list of views per chunk, shared by its rows: only the wanted columns' (e.g. an
+          // index build's key columns); the rest are never read and have no entry.
           const views = new Map<number, SourceVectors>();
           let chunk = -1;
           let vectors: SourceVectors | undefined;

@@ -1,6 +1,6 @@
 /**
- * The manifest root and the metadata it reaches, at the type level. Byte codecs belong to the
- * format track; these shapes and invariants are fixed.
+ * The manifest root and the metadata it reaches, at the type level. Byte codecs live in
+ * `manifest-codec.ts`; these shapes and invariants are fixed.
  *
  * ## Shape
  *   ManifestRoot ─┬─ catalog (BlobRef), sequences, request ledger   ← global state at `globalLsn`
@@ -17,8 +17,7 @@
  * - **Addresses.** Everything lives in the store's data space (storage/contract.ts), allocated in
  *   **extents** (`ExtentRef`: a `DATA_ALIGN`-aligned offset and the bytes written), the unit of
  *   allocation and reclaim. Every reference names the extent it lives in: a `BlobRef` is
- *   `{extent, offset, length, checksum}` with `offset` relative to `extent.offset` (ruling R15.1,
- *   storage's shape). So a reachability walk yields each reference's `extent` as it meets it and
+ *   `{extent, offset, length, checksum}` with `offset` relative to `extent.offset` (storage's shape). So a reachability walk yields each reference's `extent` as it meets it and
  *   never infers an extent from an address.
  * - **Packing.** Small blobs (metadata blobs, page directories, sketches, the data of small column
  *   chunks) may share one 4 KiB-aligned extent; a large chunk's data has an extent of its own. An
@@ -42,9 +41,9 @@
  *   old chunk extents unchanged; several roots and groups may reference one extent.
  * - **Reclaim (two generations).** An extent is reusable only when neither the current durable root,
  *   nor the previous durable root (the other root slot), nor any pinned snapshot's root reaches
- *   it (storage/extents.ts, storage/reclaim.ts). Keeping the previous generation means a lost flush that rolls back to the previous root
+ *   it (storage/extents.ts, storage/space.ts). Keeping the previous generation means a lost flush that rolls back to the previous root
  *   slot finds its extents intact instead of overwritten. At startup the owner reads both roots'
- *   extent lists (`extentList`, ruling R25; crash orphans are simply unlisted: no job records)
+ *   extent lists (`extentList`; crash orphans are simply unlisted: no job records)
  *   and maintains free space in memory after. Freed space is reused in place; only a free tail is ever released to the platform.
  * - **Startup order** (one log scan): acquire the fence → open the store session → open the extent
  *   space (read the current and previous roots' extent lists from the store's root slots) → open the write path
@@ -89,13 +88,13 @@ export type { ColumnStatistics, StatValue };
  * 5: reader/WAL gates allocated for the native FTS grammar before the first supported writer.
  * 4: the versioned MCAT catalog tree.
  * 3: explicit run encoding (inline/overflow); all earlier rebuild roots were unpublished.
- * 2: the root names its extent list (ruling R25, `extentList`). Roots of format 1 were written
- * only by development builds (no supported writer: DECISIONS.md "R25") and are refused.
+ * 2: the root names its extent list (`extentList`). Roots of format 1 were written
+ * only by development builds (no supported writer) and are refused.
  */
 export const MANIFEST_FORMAT_VERSION = DURABLE_FORMATS.manifest.version;
 
 /**
- * Data-space addresses are the storage track's (storage/extents.ts, ruling R15.1): an `ExtentRef`
+ * Data-space addresses come from storage/extents.ts: an `ExtentRef`
  * is the unit of allocation and reclaim; a `BlobRef` is a checksummed byte range inside one extent;
  * `blobAddress` is a blob's data-space address.
  */
@@ -134,7 +133,7 @@ export interface ManifestRoot {
   readonly tables: readonly TableRoot[];
   readonly clients: readonly ClientLedgerEntry[];
   /**
-   * Ruling R25: the paged, offset-sorted list of every extent this root reaches except the ones
+   * the paged, offset-sorted list of every extent this root reaches except the ones
    * the list's pages live in (storage/extent-list.ts). Startup reads it, never the group roots;
    * the full walk (reachable.ts) is the audit's cross-check.
    */
@@ -191,8 +190,8 @@ export interface TableRoot {
   readonly secondaryIndexes: readonly IndexRoot[];
   /**
    * → `TableStatistics`: the table's planning statistics aggregated over every group in `groups`,
-   * maintained at each publish, so an open reads one blob per table instead of every group root
-   * (Gate A reopen). Null exactly when the table has no groups.
+   * maintained at each publish, so an open reads one blob per table instead of every group root.
+   * Null exactly when the table has no groups.
    */
   readonly statistics: BlobRef | null;
 }
