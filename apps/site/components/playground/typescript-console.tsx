@@ -18,7 +18,7 @@ import { retailSchema } from "@/lib/dataset/retail";
 import { SETUP_SNIPPET, playgroundDeclarations } from "./declarations";
 import { compile, loadMonaco, type Monaco } from "./monaco";
 import { Output } from "./output";
-import { runSnippet, unsupportedRuntimeImports, type RunResult } from "./run";
+import { runSnippet, runtimeImports, unsupportedRuntimeImports, type RunResult } from "./run";
 import { PLAYGROUND_RUNTIME_MODULES, type PlaygroundRuntimeModule } from "./runtime-modules";
 import { defaultSnippet, snippets } from "./snippets";
 
@@ -74,6 +74,7 @@ export function TypeScriptConsole({
       }
       setStatus({ kind: "ready" });
 
+      const imported = runtimeImports(compiled.javascript);
       const unsupported = unsupportedRuntimeImports(
         compiled.javascript,
         PLAYGROUND_RUNTIME_MODULES,
@@ -89,24 +90,28 @@ export function TypeScriptConsole({
         return;
       }
 
-      const [minnowKysely, kysely, core, coreClient] = await Promise.all([
+      // Only pull the full engine bundle onto the main thread when the snippet imports it;
+      // ordinary Kysely snippets run through the worker client.
+      const needsCore = imported.includes("@minnowdb/core");
+      const [minnowKysely, kysely, coreClient, core] = await Promise.all([
         import("@minnowdb/kysely"),
         import("kysely"),
-        import("@minnowdb/core"),
         import("@minnowdb/core/client"),
+        needsCore ? import("@minnowdb/core") : Promise.resolve(undefined),
       ]);
       const db = minnowKysely.createKysely({
         driver: database.current,
         schema: (await import("@/lib/dataset/retail")).retailDefinition,
       });
+      const modules: Partial<Record<PlaygroundRuntimeModule, unknown>> = {
+        "@minnowdb/kysely": minnowKysely,
+        kysely,
+        "@minnowdb/core/client": coreClient,
+        ...(core !== undefined ? { "@minnowdb/core": core } : {}),
+      };
       setResult(
         await runSnippet(compiled.javascript, {
-          modules: {
-            "@minnowdb/kysely": minnowKysely,
-            kysely,
-            "@minnowdb/core": core,
-            "@minnowdb/core/client": coreClient,
-          } satisfies Record<PlaygroundRuntimeModule, unknown>,
+          modules,
           globals: { db, database: database.current },
         }),
       );
