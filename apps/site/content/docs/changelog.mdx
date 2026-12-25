@@ -180,6 +180,9 @@ for the semver and stored-format compatibility policy.
   small tables, 24 subqueries that each take the newest earlier row ran under a memory cap of 64 MiB.
   With `=` in place of `<=`, `ORDER BY`, and `LIMIT`, 6 ran under 64 MiB and 24 under 256 MiB. A
   chain that needs more fails with `53200`.
+- **`EXISTS` inside `EXISTS` (`@minnowdb/core`).** The time to plan nested `EXISTS` subqueries no
+  longer doubles with every level. In our tests, a query with 11 levels over a small table took more
+  than 2 seconds and now takes 0.03 seconds.
 - **Cooperative yielding on wide JSON and linear-time array `@>` (`@minnowdb/core`).**
   Wide `text::json`, `json ->>`, and JSONB `@>` expressions (including large arrays and nested
   arrays of objects, whether dynamic or constant on the right-hand side) now yield cooperatively to

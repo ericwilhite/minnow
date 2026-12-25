@@ -385,18 +385,39 @@ export function andOf(conjuncts: readonly Typed[]): ScalarExpr | null {
  * enclosing blocks never remap inner 0-based columns.
  */
 export function mapOrderOrigin(value: unknown, f: (index: number) => number): unknown {
+  return mapOrigin(value, f, new Map());
+}
+
+/** `mapOrderOrigin`, each object once: the origins of nested subqueries share what they read. */
+function mapOrigin(
+  value: unknown,
+  f: (index: number) => number,
+  done: Map<object, unknown>,
+): unknown {
   if (value === null || value === undefined || typeof value !== "object") return value;
   if (ArrayBuffer.isView(value)) return value;
+  const known = done.get(value);
+  if (known !== undefined) return known;
+  const mapped = mapOriginObject(value, f, done);
+  done.set(value, mapped);
+  return mapped;
+}
+
+function mapOriginObject(
+  value: object,
+  f: (index: number) => number,
+  done: Map<object, unknown>,
+): object {
   if (Array.isArray(value)) {
     let changed = false;
     const out: unknown[] = new Array(value.length);
     for (let i = 0; i < value.length; i++) {
       const item: unknown = value[i];
-      const next = mapOrderOrigin(item, f);
+      const next = mapOrigin(item, f, done);
       if (next !== item) changed = true;
       out[i] = next;
     }
-    return changed ? out : value;
+    return changed ? out : (value as unknown[]);
   }
   const obj = value as Record<string, unknown>;
   if ("__pendingOuter" in obj) {
@@ -405,7 +426,7 @@ export function mapOrderOrigin(value: unknown, f: (index: number) => number): un
   let changed = false;
   const out: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(obj)) {
-    const next = mapOrderOrigin(entry, f);
+    const next = mapOrigin(entry, f, done);
     if (next !== entry) changed = true;
     out[key] = next;
   }
@@ -415,9 +436,9 @@ export function mapOrderOrigin(value: unknown, f: (index: number) => number): un
     const unf = unfoldedScalarExpr(sOrig);
     const orig = orderOriginOf(sOrig);
     const nextTagInner =
-      tag?.inner === undefined ? undefined : (mapOrderOrigin(tag.inner, f) as ScalarExpr);
-    const nextUnf = unf === sOrig ? sOrig : (mapOrderOrigin(unf, f) as ScalarExpr);
-    const nextOrig = orig === undefined ? undefined : mapOrderOrigin(orig, f);
+      tag?.inner === undefined ? undefined : (mapOrigin(tag.inner, f, done) as ScalarExpr);
+    const nextUnf = unf === sOrig ? sOrig : (mapOrigin(unf, f, done) as ScalarExpr);
+    const nextOrig = orig === undefined ? undefined : mapOrigin(orig, f, done);
     if (!changed && nextTagInner === tag?.inner && nextUnf === unf && nextOrig === orig) {
       return value;
     }

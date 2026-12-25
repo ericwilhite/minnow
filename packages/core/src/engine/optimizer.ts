@@ -57,6 +57,7 @@ import {
   mutationBaseExcludedJoinCount,
   orderVisibleOriginalAlias,
   parseQuantified,
+  markCheckedWhole,
   recordDiscardedExists,
   recordedJoinScopesOf,
   recordJoinScopes,
@@ -4392,7 +4393,10 @@ function existenceOf(
   nestedExpression: boolean,
   scope: ReadonlySet<string>,
   nextAlias: NextAlias,
-): { readonly rows: CompiledQuery } | { readonly condition: Expression } | undefined {
+):
+  | { readonly rows: CompiledQuery; readonly checked: boolean }
+  | { readonly condition: Expression }
+  | undefined {
   const defer = (): undefined => {
     nextAlias.deferred.add(raw);
     return undefined;
@@ -4400,7 +4404,7 @@ function existenceOf(
   let rows = unwrapExistsBlock(raw);
   if (!declaredTypesActive()) {
     recordDiscardedExists(block, clonePlanTree(raw));
-    return { rows };
+    return { rows, checked: false };
   }
   if (rows.base.union !== undefined && !nextAlias.resolvedNames) return defer();
   if (
@@ -4451,8 +4455,9 @@ function existenceOf(
   if (separated === undefined) return defer();
   // Lowering would bind such a name to the source that hides the outer one. Here the whole EXISTS
   // is a source of the rewritten query, which checks it.
-  if (!joinsReadHidden(discarded)) recordDiscardedExists(block, discarded);
-  return { rows: separated };
+  const checked = !joinsReadHidden(discarded);
+  if (checked) recordDiscardedExists(block, discarded);
+  return { rows: separated, checked };
 }
 
 function decorrelatePredicate(
@@ -4547,6 +4552,7 @@ function decorrelatePredicate(
       orderBy: [],
       ...(inner.limit === 0 ? { limit: 0 } : {}),
     };
+    if (existence.checked) markCheckedWhole(derived);
     const general = keys.some((key) => key.operator !== "=");
     pushCorrelationJoin(
       block,

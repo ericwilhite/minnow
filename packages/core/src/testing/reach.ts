@@ -327,6 +327,24 @@ export const RECURSIVE_PHASE_REACH = [
   "a phase beside a recursion under a set",
 ] as const;
 
+/** next/testing/nested-exists-pglite.test.ts: EXISTS in EXISTS, its faults and equal expressions. */
+export const NESTED_EXISTS_REACH = [
+  "filter, answered",
+  "value, answered",
+  "sort, answered",
+  "group, answered",
+  "six levels answered",
+  "42703",
+  "42883",
+  "42P01",
+  "42P10",
+  "a fault five levels in",
+  "sort by an equal expression, four levels",
+  "group by an equal expression, four levels",
+  "sort: a difference four levels in",
+  "group: a difference four levels in",
+] as const;
+
 /** next/exec/agg/frozen-groups.test.ts: keys looked up in a frozen pass's groups. */
 export const FROZEN_GROUPS_REACH = [
   "growth funded",

@@ -105,31 +105,61 @@ export function orderOriginOf(expr: ScalarExpr): unknown {
   return orderOriginByExpr.get(expr);
 }
 
+/** What `canonicalizeRelForOrder` made: only origins read these, so two origins may share one. */
+const canonicalForOrder = new WeakSet();
+
 /**
  * Strips sequential operator IDs / minted output names from a lowered IR relation or scalar
  * expression and substitutes bound correlation parameter slots with their outer expressions so
  * two semantically identical subqueries compare equal in `sameOrderExpression`.
+ *
+ * A nested subquery is reached twice: from its operator, and from the origin of its result
+ * column. So each object is made canonical once (`done`), and a canonical one that has nothing
+ * left to substitute is shared. Copied each time, origins would double with every level.
  */
 export function canonicalizeRelForOrder(
   value: unknown,
   slotToOuter: ReadonlyMap<number, unknown>,
 ): unknown {
+  return canonical(value, slotToOuter, new Map());
+}
+
+function canonical(
+  value: unknown,
+  slotToOuter: ReadonlyMap<number, unknown>,
+  done: Map<object, unknown>,
+): unknown {
   if (value === null || value === undefined || typeof value !== "object") return value;
   if (ArrayBuffer.isView(value)) return value;
+  const known = done.get(value);
+  if (known !== undefined) return known;
+  const made = canonicalObject(value, slotToOuter, done);
+  done.set(value, made);
+  if (made !== null && typeof made === "object") canonicalForOrder.add(made);
+  return made;
+}
+
+function canonicalObject(
+  value: object,
+  slotToOuter: ReadonlyMap<number, unknown>,
+  done: Map<object, unknown>,
+): unknown {
+  const shared = canonicalForOrder.has(value);
   if (Array.isArray(value)) {
-    return value.map((item) => canonicalizeRelForOrder(item, slotToOuter));
+    const items = value.map((item) => canonical(item, slotToOuter, done));
+    return shared && items.every((item, at) => item === value[at]) ? value : items;
   }
   const obj = value as Record<string, unknown>;
   const winWrap = windowWrapperInfoByRel.get(obj);
   if (winWrap !== undefined) {
     return {
       __windowWrapper: true,
-      base: canonicalizeRelForOrder(winWrap.base, slotToOuter),
-      windows: canonicalizeRelForOrder(winWrap.windows, slotToOuter),
+      base: canonical(winWrap.base, slotToOuter, done),
+      windows: canonical(winWrap.windows, slotToOuter, done),
     };
   }
   if ("__decorrelatedThunk" in obj && typeof obj.__decorrelatedThunk === "function") {
-    return canonicalizeRelForOrder((obj.__decorrelatedThunk as () => unknown)(), slotToOuter);
+    return canonical((obj.__decorrelatedThunk as () => unknown)(), slotToOuter, done);
   }
   if (obj.op === "param" && typeof obj.slot === "number") {
     const outerExpr = slotToOuter.get(obj.slot);
@@ -139,63 +169,73 @@ export function canonicalizeRelForOrder(
         : { __pendingOuter: outerExpr };
     }
   }
-  if (obj.op === "apply" && Array.isArray(obj.bindings)) {
-    const innerSlots = new Map<number, unknown>(slotToOuter);
-    const canonicalBindings: unknown[] = [];
-    for (let i = 0; i < obj.bindings.length; i++) {
-      const binding = obj.bindings[i] as { readonly slot?: number; readonly expr?: unknown };
-      if (typeof binding.slot === "number") {
-        innerSlots.set(binding.slot, { __applyBinding: i });
-      }
-      canonicalBindings.push({ expr: canonicalizeRelForOrder(binding.expr, slotToOuter) });
-    }
-    const out: Record<string, unknown> = {};
-    for (const [key, entry] of Object.entries(obj)) {
-      if (key === "id") continue;
-      if (key === "bindings") {
-        out[key] = canonicalBindings;
-      } else if (key === "inner") {
-        out[key] = canonicalizeRelForOrder(entry, innerSlots);
-      } else {
-        out[key] = canonicalizeRelForOrder(entry, slotToOuter);
-      }
-    }
-    return out;
-  }
+  let changed = !shared;
   const out: Record<string, unknown> = {};
+  // The slots an `apply` binds, for its inner relation; a canonical one names none any more.
+  const bound = new Map<number, unknown>();
+  let bindings: unknown[] | null = null;
+  if (obj.op === "apply" && Array.isArray(obj.bindings)) {
+    bindings = obj.bindings.map(
+      (binding: { readonly slot?: number; readonly expr?: unknown }, i) => {
+        if (typeof binding.slot === "number") {
+          bound.set(binding.slot, { __applyBinding: i });
+          changed = true;
+        }
+        const expr = canonical(binding.expr, slotToOuter, done);
+        if (expr !== binding.expr) changed = true;
+        return { expr };
+      },
+    );
+  }
   const isWinOrigin = "__win" in obj;
   for (const [key, entry] of Object.entries(obj)) {
-    if (key === "id" && typeof obj.op === "string") continue;
-    if (key === "name" && typeof entry === "string" && isMinted(entry)) continue;
-    // Inside separate subqueries, PostgreSQL equal() compares analyzed WindowClauses rather than
-    // raw WindowDef syntax (so `ORDER BY id`, `qv.id`, `"id"`, `id::int`, `id ASC`, `NULLS LAST`
-    // match across subqueries while still remaining distinct within the same query block).
-    if (isWinOrigin && (key === "partition" || key === "order")) continue;
-    out[key] = canonicalizeRelForOrder(entry, slotToOuter);
+    if (
+      (key === "id" && typeof obj.op === "string") ||
+      (bindings === null && key === "name" && typeof entry === "string" && isMinted(entry)) ||
+      // Inside separate subqueries, PostgreSQL equal() compares analyzed WindowClauses rather than
+      // raw WindowDef syntax (so `ORDER BY id`, `qv.id`, `"id"`, `id::int`, `id ASC`, `NULLS LAST`
+      // match across subqueries while still remaining distinct within the same query block).
+      (bindings === null && isWinOrigin && (key === "partition" || key === "order"))
+    ) {
+      changed = true;
+      continue;
+    }
+    if (bindings !== null && key === "bindings") {
+      out[key] = bindings;
+      continue;
+    }
+    out[key] =
+      bound.size > 0 && key === "inner"
+        ? canonical(entry, new Map([...slotToOuter, ...bound]), new Map())
+        : canonical(entry, slotToOuter, done);
+    if (out[key] !== entry) changed = true;
   }
-  if (typeof obj.op === "string") {
+  if (typeof obj.op === "string" && bindings === null) {
     const sOrig = obj as unknown as ScalarExpr;
     const sOut = out as unknown as ScalarExpr;
     const tag = orderCastTagOf(sOrig);
     if (tag !== undefined) {
-      rememberOrderCastTag(
-        sOut,
-        tag.tag,
+      const inner =
         tag.inner === undefined
           ? undefined
-          : (canonicalizeRelForOrder(tag.inner, slotToOuter) as ScalarExpr),
-      );
+          : (canonical(tag.inner, slotToOuter, done) as ScalarExpr);
+      if (inner !== tag.inner) changed = true;
+      rememberOrderCastTag(sOut, tag.tag, inner);
     }
     const unf = unfoldedScalarExpr(sOrig);
     if (unf !== sOrig) {
-      rememberUnfoldedExpr(sOut, canonicalizeRelForOrder(unf, slotToOuter) as ScalarExpr);
+      const unfolded = canonical(unf, slotToOuter, done) as ScalarExpr;
+      if (unfolded !== unf) changed = true;
+      rememberUnfoldedExpr(sOut, unfolded);
     }
     const orig = orderOriginOf(sOrig);
     if (orig !== undefined) {
-      rememberOrderOrigin(sOut, canonicalizeRelForOrder(orig, slotToOuter));
+      const origin = canonical(orig, slotToOuter, done);
+      if (origin !== orig) changed = true;
+      rememberOrderOrigin(sOut, origin);
     }
   }
-  return out;
+  return changed ? out : value;
 }
 
 /**

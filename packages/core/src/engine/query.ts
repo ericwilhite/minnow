@@ -3891,14 +3891,25 @@ function bitCount(mask: number): number {
 }
 
 const discardedExistsByBlock = new WeakMap<object, CompiledQuery[]>();
+/** Blocks made from an EXISTS subquery that is recorded whole (`markCheckedWhole`). */
+const checkedWhole = new WeakSet<CompiledQuery>();
 
 /** Records an EXISTS subquery whose projection or body was rewritten/shortcut by decorrelation
  * so native lowering still binds and typechecks it without executing it. */
 export function recordDiscardedExists(owner: CompiledQuery, existsBlock: CompiledQuery): void {
-  if (!recordDeclaredTypes) return;
+  if (!recordDeclaredTypes || checkedWhole.has(owner)) return;
   const list = discardedExistsByBlock.get(owner);
   if (list === undefined) discardedExistsByBlock.set(owner, [existsBlock]);
   else list.push(existsBlock);
+}
+
+/**
+ * `block` runs an EXISTS subquery that is recorded whole, with every EXISTS inside it. So those
+ * need no record of their own on `block`: checking them twice at every level would double the
+ * work with each level of nesting.
+ */
+export function markCheckedWhole(block: CompiledQuery): void {
+  checkedWhole.add(block);
 }
 
 export function discardedExistsOf(owner: CompiledQuery): readonly CompiledQuery[] {
