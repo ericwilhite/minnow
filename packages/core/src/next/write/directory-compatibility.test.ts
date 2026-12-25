@@ -6,13 +6,19 @@ import { openDirectory } from "./directory-compat-api.js";
 import { DirectoryFiles } from "./directory-fixture-files.js";
 import { currentDirectoryFixture, expected, partition } from "./directory-current.test-support.js";
 
+/** Every tail 0 to 4095 and the carry into a full page, in ranges a test each can finish. */
+const TAILS = [0, 1024, 2048, 3072].map((from) => {
+  const to = from + 1024;
+  return { from, to, state: `tails ${String(from)} to ${String(to)}` };
+});
+
 const reach = createReach("next-directory-compat-fixtures", [
   "reused packed tail",
   "partial extent retained after edit",
   "shared extent carry retired",
   "full-page carry",
   "full-page plus tail",
-  "exhaustive 0..4095 tails",
+  ...TAILS.map(({ state }) => state),
 ]);
 
 for (const n of [4095, 4099])
@@ -167,31 +173,36 @@ it("canonical all-bits tail carries into a full page and reopens cleanly", async
   reach.reach("full-page plus tail");
 }, 120_000);
 
-it("maintains the canonical partition across every tail 0..4095 and reopens at carry boundaries", async () => {
-  reach.beginHistory();
-  const files = DirectoryFiles.load(await currentDirectoryFixture("packed-0")),
-    locks = new SimLocks();
-  // Reopened with one page, with two, with nearly every page a tail can have, at every short tail
-  // and at a spread of the rest.
-  const reopens = (count: number) => {
-    const pages = partition(count).length;
-    return count <= 64 || pages <= 2 || pages >= 11 || count % 61 === 0;
-  };
-  let db = await openDirectory(files, locks);
-  try {
-    deepStrictEqual(
-      (await db.pages()).map((p) => p.groupCount),
-      partition(0),
-    );
-    for (let n = 0; n < 4096; n++) {
-      await db.insert([n]);
-      await db.settle();
-      const count = n + 1;
+/** Whether the directory is closed and opened at `count` groups: with one page, with two, with
+ * nearly every page a tail can have, at every short tail and at a spread of the rest. */
+function reopens(count: number): boolean {
+  const pages = partition(count).length;
+  return count <= 64 || pages <= 2 || pages >= 11 || count % 61 === 0;
+}
+
+for (const { from, to, state } of TAILS)
+  it(`publishes one group at a time over ${state}, canonical and reopened`, async () => {
+    reach.beginHistory();
+    const files = DirectoryFiles.load(await currentDirectoryFixture("packed-0")),
+      locks = new SimLocks();
+    let db = await openDirectory(files, locks);
+    try {
+      if (from > 0) {
+        await db.insert(expected(from));
+        await db.settle();
+      }
       deepStrictEqual(
         (await db.pages()).map((p) => p.groupCount),
-        partition(count),
+        partition(from),
       );
-      if (reopens(count)) {
+      for (let count = from + 1; count <= to; count++) {
+        await db.insert([count - 1]);
+        await db.settle();
+        deepStrictEqual(
+          (await db.pages()).map((p) => p.groupCount),
+          partition(count),
+        );
+        if (!reopens(count)) continue;
         await db.stamp(count);
         await db.space.audit();
         await db.close();
@@ -204,14 +215,13 @@ it("maintains the canonical partition across every tail 0..4095 and reopens at c
         expect(await db.takeStamp()).toBe(count + 1);
         deepStrictEqual(await db.rows(), expected(count));
       }
+      await db.space.audit();
+    } finally {
+      await db.close();
     }
-    await db.space.audit();
-  } finally {
-    await db.close();
-  }
-  expect(db.governor.usedBytes).toBe(0);
-  reach.reach("exhaustive 0..4095 tails");
-}, 120_000);
+    expect(db.governor.usedBytes).toBe(0);
+    reach.reach(state);
+  }, 120_000);
 
 it("reached current-fixture, shared-edit, boundary, and exhaustive tail states", () =>
   reach.assertReached());
