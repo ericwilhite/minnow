@@ -84,7 +84,7 @@ async function importCancelled(step: Step) {
     return group(options);
   };
   g.admit = async (options) => {
-    if (options.label === "native owner startup") {
+    if (options.label === "owner startup") {
       check(options.label, options.holdings?.());
       if (step === "the reopen fits") {
         // It must fit at once to be this step: memory a just-closed path still frees (its caches
@@ -147,7 +147,7 @@ it("rejects with the abort's reason before publication, keeping the old data", a
     expect(
       r.seen.map((s) => s.label),
       step,
-    ).toEqual(["native owner startup", "write owner minimum"]);
+    ).toEqual(["owner startup", "write owner minimum"]);
     expect(
       r.seen.every((s) => s.missing === 0),
       step,
@@ -163,7 +163,7 @@ it("names the spool credit through the reopen after a failure before the spool",
   expect(r.fatal).toBe(false);
   expect(r.rows).toEqual([[-1]]);
   // Before: the reopen named only the transport (1,115,136 + 1,024 bytes of spool credit missing).
-  expect(r.seen.map((s) => s.label)).toEqual(["native owner startup", "write owner minimum"]);
+  expect(r.seen.map((s) => s.label)).toEqual(["owner startup", "write owner minimum"]);
   expect(r.seen.filter((s) => s.missing > 0)).toEqual([]);
 });
 
@@ -172,7 +172,7 @@ it("finishes a cancellation after publication when the reopen fits", async () =>
   expect(r.outcome).toBe("imported");
   expect(r.rows).toEqual([[1]]);
   // Both reopen admissions named all of the import's live funding.
-  expect(r.seen.map((s) => s.label)).toEqual(["native owner startup", "write owner minimum"]);
+  expect(r.seen.map((s) => s.label)).toEqual(["owner startup", "write owner minimum"]);
   expect(r.seen.every((s) => s.missing === 0)).toBe(true);
 });
 

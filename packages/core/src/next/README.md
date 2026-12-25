@@ -6065,7 +6065,7 @@ ordinary ownership changes preserve the incarnation and normal retry behaviour.
 existing `signal` and `onProgress` option shapes. This does not change the published
 0.x package entry point. The staged 1.0 snapshot guide is in the cutover register.
 
-`openNativeOwnerEngine()` composes the native backend under the host's existing lease.
+`openOwner()` and `startNativeOwnerHost()` compose the native backend under the host's lease.
 The protocol server uses its snapshot operations automatically. Export pins one committed
 view and captures sequence high-water synchronously. Streaming transfers at most one
 acknowledged 1 MiB dedicated chunk at a time; cached and borrowed page buffers never transfer.
