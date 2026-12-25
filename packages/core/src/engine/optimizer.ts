@@ -6313,6 +6313,8 @@ function decorrelateGeneralScalar(
       for (const pair of keyPairs) {
         if (pair.inner.kind !== "column") continue;
         const parts = pair.inner.reference.split(".");
+        // A name with a dot of its own cannot be taken apart here.
+        if (parts.length > 2) continue;
         if (parts.length === 2 && parts[0] !== source.alias) continue;
         if (parts.length === 1 && !singleSource) continue;
         const colName = parts.length === 2 ? (parts[1] ?? "") : (parts[0] ?? "");
@@ -6336,6 +6338,7 @@ function decorrelateGeneralScalar(
           if (!derived.groupBy.some((g) => encodeQueryIdentity(g) === sig)) continue;
         }
         const innerParts = innerExpr.reference.split(".");
+        if (innerParts.length > 2) continue;
         if (innerParts.length === 2 && innerParts[0] !== derived.base.alias) continue;
         if (innerParts.length === 1 && derived.joins.length > 0) continue;
         matchedPairs.push({
