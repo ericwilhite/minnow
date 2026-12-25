@@ -1,7 +1,7 @@
 /**
  * A table's row rules in IR form: what lowering produces from the catalog's SQL text
  * (`lower/` `Lowerer.lowerTableRules`) and the executor compiles (`exec/rules.ts`
- * `compileTableRules(table, catalogVersion, expressions)`, ruling R14.3). It lives in ir/ because
+ * `compileTableRules(table, catalogVersion, expressions)`). It lives in ir/ because
  * lower/ and exec/ may not import each other.
  *
  * ## Shape

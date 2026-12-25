@@ -1,5 +1,5 @@
 /**
- * DATE, TIMESTAMP and TIMESTAMPTZ representation and text (DECISIONS.md D1, C1, C4).
+ * DATE, TIMESTAMP and TIMESTAMPTZ representation and text.
  *
  * Stored values use PostgreSQL's epoch, 2000-01-01 00:00:00 UTC, so the whole PostgreSQL range
  * is exact in int32 days and int64 microseconds:

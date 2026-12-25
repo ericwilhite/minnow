@@ -206,7 +206,7 @@ for (const store of STORES)
         seen.filler?.close();
       };
       g.admit = async (options: AdmitOptions) => {
-        if (options.label === "native owner startup") release();
+        if (options.label === "owner startup") release();
         const grant = await single(options);
         if (options.label === "snapshot publication check") seen.check = grant;
         return grant;
@@ -308,7 +308,7 @@ for (const store of STORES)
         const stop = new AbortController();
         const admit = g.admit.bind(g);
         g.admit = async (options: AdmitOptions) => {
-          if (seen.acknowledged && options.label === "native owner startup") {
+          if (seen.acknowledged && options.label === "owner startup") {
             seen.checkAtReopen ??= checks.reduce((sum, grant) => sum + grant.held, 0);
             const available = g.capBytes - g.reserveBytes - g.usedBytes;
             const filler = await admit({
@@ -377,7 +377,7 @@ for (const store of STORES)
         g.admit = async (options: AdmitOptions) => {
           if (options.label === "snapshot publication check" && stage === "check admission")
             await abortAndSettle(stop, reason);
-          if (options.label === "native owner startup")
+          if (options.label === "owner startup")
             seen.filler = await admit({
               label: "finite holder",
               minimumBytes: g.capBytes - g.reserveBytes - g.usedBytes - MIB,
@@ -448,7 +448,7 @@ for (const store of STORES)
         seen.capture = true;
         await abortAndSettle(stop, reason);
       }
-      if (options.label === "native owner startup") {
+      if (options.label === "owner startup") {
         const [filler] = await g.admitGroup({
           label: "other",
           includesProgress: true,
@@ -539,9 +539,9 @@ for (const store of STORES)
     const admit = g.admit.bind(g);
     g.admit = async (options: AdmitOptions) => {
       // The reopen finds no room: its outcome is decided from the slots.
-      if (seen.published && options.label === "native owner startup")
+      if (seen.published && options.label === "owner startup")
         lifetime.atReopen ??= checks.reduce((sum, grant) => sum + grant.held, 0);
-      if (seen.published && options.label === "native owner startup" && seen.filler === undefined) {
+      if (seen.published && options.label === "owner startup" && seen.filler === undefined) {
         const filler = await admit({
           label: "independent owner",
           minimumBytes: g.capBytes - g.reserveBytes - g.usedBytes - 1024,

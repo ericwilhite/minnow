@@ -1,4 +1,4 @@
-/** Client-side decoding of native scalar values (DECISIONS D1/D2 and C1–C6).
+/** Client-side decoding of native scalar values.
  * No executor implementation, Date conversion, or lossy NUMERIC/INT8 coercion. */
 import type { PhysicalType } from "../types.js";
 import type { Int64Values, VectorData } from "../vector/vector.js";
@@ -77,7 +77,7 @@ function array(type: PhysicalType, bytes: Uint8Array): readonly Value[] {
       );
     return rows;
   };
-  // JS arrays are zero-based; exact SQL bounds remain in column()'s C9 encoded bytes.
+  // JS arrays are zero-based; exact SQL bounds remain in column()'s encoded bytes.
   return decoded.dimensions.length === 0 ? [] : dimension(0);
 }
 /** The caller has tested validity; invalid payloads are deliberately never interpreted. */

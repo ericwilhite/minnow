@@ -77,7 +77,7 @@ export class RequestExpiredError extends MinnowError {
  *   session refuses work until the client sends ROLLBACK and the owner confirms it.
  * - `cursor`, `subscription`, `result`: the owner changed or dropped the client's pins (liveness
  *   lock released, a page restored from bfcache, an abandoned stream). Open it again.
- * One class for every track (ruling R18.1): the owner re-exports it and rehydrates it on the wire.
+ * One class across all layers: the owner re-exports it and rehydrates it on the wire.
  */
 export class SessionLostError extends MinnowError {
   readonly code = "MINNOW_SESSION_LOST";
@@ -114,7 +114,7 @@ export class SessionLostError extends MinnowError {
 }
 
 /**
- * The new core does not support a construct yet (ruling R17.6: one class for lowering and the
+ * The new core does not support a construct yet (shared class for lowering and the
  * executor). SQLSTATE 0A000, feature_not_supported. The owner reports it as "not supported by the
  * new core"; the differential harness counts refusals per `construct` instead of treating them as
  * wrong answers.

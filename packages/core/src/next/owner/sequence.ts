@@ -305,9 +305,8 @@ export function classifyStatementText(text: string): StatementKind {
     return cached.kind;
   }
   const [kind, tokens] = classify(text);
-  // Kept only when lexing cost more than the copy and lookup a repeat costs instead: a text
-  // with few tokens for its length (a long literal or comment) lexes about as fast as it copies
-  // (#151 re-review, P2: unique 200k-unit dollar-quoted texts paid the copy every time).
+  // Cache only when lexing costs more than the detached copy and lookup on a repeat: texts with
+  // few tokens for their length (such as a long literal or comment) lex about as fast as copying.
   if (text.length <= KIND_CACHE_TEXT && tokens * KIND_CACHE_UNITS_PER_TOKEN >= text.length) {
     const key = detached(text);
     kinds.set(key, { key, kind });
@@ -322,13 +321,12 @@ export function classifyStatementText(text: string): StatementKind {
 }
 
 /**
- * A copy of `text` that holds no reference to another string. An engine may represent a
- * substring as a view of its source (V8's sliced strings), and a cached view would keep the whole
- * source alive: eight 38-unit slices of 4 MiB strings held 32 MiB on Node 24 (#151 review, P1).
- * Built a character at a time, then flattened: a joined-and-sliced copy still kept its source on
- * a warmed JavaScriptCore (#151 third review, P1: 30 MiB in Bun 1.4.4). Lone surrogates iterate
- * as themselves, so the copy is exact for any UTF-16. Only texts dense in tokens are copied
- * (`KIND_CACHE_UNITS_PER_TOKEN`), where lexing costs more than this loop.
+ * A copy of `text` that holds no reference to another string. JS engines may represent a substring
+ * as a view of its source (V8 sliced strings, JSC ropes), so a cached view would retain the entire
+ * source string. Building character by character and flattening breaks that retention in both V8
+ * and JavaScriptCore; lone surrogates iterate as themselves, so the copy is exact for any UTF-16.
+ * Only texts dense in tokens are copied (`KIND_CACHE_UNITS_PER_TOKEN`), where lexing costs more
+ * than this loop.
  */
 function detached(text: string): string {
   let copy = "";

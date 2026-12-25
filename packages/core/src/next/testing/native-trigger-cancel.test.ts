@@ -4,7 +4,7 @@ import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, NATIVE_TRIGGER_CANCEL_REACH } from "../../testing/reach.js";
 import { StatementImpl } from "../write/transaction.js";
-import { runTriggerStatement } from "../owner/trigger-statement.js";
+import { runTriggerStatement } from "./trigger-statement.test-support.js";
 import { commandRootFixture } from "./command-root.test-support.js";
 import { orderingScript } from "./trigger-ordering.test-support.js";
 import { oracleRows } from "./differential-adapter.js";

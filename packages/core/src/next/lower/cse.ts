@@ -25,21 +25,11 @@
  *    by `directExistsPreventsSimplify` is preserved.
  */
 import { NUL } from "../../engine/minted-names.js";
-import { VOLATILE_FUNCTIONS } from "../ir/functions.js";
+import { VOLATILE_OR_SEQUENCE_FUNCTIONS } from "../ir/functions.js";
 import type { AggregateCall, OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
 import { joinRangeShape } from "../ir/join-range.js";
 import type { PhysicalType } from "../types.js";
 import { column, columnsIn, mapColumns } from "./plan.js";
-
-/** Volatile or sequence-sensitive functions that must never be deduplicated or hoisted. */
-const VOLATILE_CSE_FNS: ReadonlySet<string> = new Set([
-  ...VOLATILE_FUNCTIONS,
-  "currval",
-  "lastval",
-  "setval",
-  "clock_timestamp",
-  "timeofday",
-]);
 
 /** Maximum nested CSE hoisting passes per operator (defensive bound; AST size strictly drops). */
 const MAX_CSE_PASSES = 16;
@@ -343,7 +333,7 @@ function analyzeRoots(roots: readonly RootExpr[], initSlots: ReadonlySet<number>
       }
       case "call": {
         const shortCircuitTail = expr.fn === "coalesce" || expr.fn === "nullif";
-        let pure = !VOLATILE_CSE_FNS.has(expr.fn);
+        let pure = !VOLATILE_OR_SEQUENCE_FUNCTIONS.has(expr.fn);
         let hasCol = false;
         let size = 1;
         const argIds: number[] = [];

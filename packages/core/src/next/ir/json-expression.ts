@@ -8,7 +8,7 @@ import type { ScalarExpr } from "./ir.js";
  * resumable frame: at most 11 bytes for an int4, 20 for an int8, 24 for a float8
  * ("-1.7976931348623157e+308"), 36 for a uuid and 15 for a time ("23:59:59.999999").
  */
-export const BOUNDED_TEXT_KINDS: ReadonlySet<string> = new Set([
+const BOUNDED_TEXT_KINDS: ReadonlySet<string> = new Set([
   "bool",
   "int32",
   "int64",
@@ -49,7 +49,7 @@ const TEMPORAL_TEXT_WIDTH: Readonly<Record<string, number>> = {
  * kernel. A batch of 2,048 such rows stays far below the 64 MiB text output limit, so the
  * kernel never refuses a value PostgreSQL would produce.
  */
-export const BOUNDED_TEXTCAT_BYTES = 8192;
+const BOUNDED_TEXTCAT_BYTES = 8192;
 
 /**
  * The most UTF-8 bytes `expr`, a TEXT expression, can produce for any row, when that bound is
@@ -58,7 +58,7 @@ export const BOUNDED_TEXTCAT_BYTES = 8192;
  * kind, a `varchar(n)` cast, a TEXT-to-TEXT cast of a bounded input, and `textcat` of two
  * bounded operands.
  */
-export function boundedTextBytes(expr: ScalarExpr): number | null {
+function boundedTextBytes(expr: ScalarExpr): number | null {
   if (expr.type.kind !== "text") return null;
   switch (expr.op) {
     case "literal": {
@@ -133,23 +133,27 @@ function unboundedTextOutputCast(expr: ScalarExpr): boolean {
   return from.kind === "array" || from.kind === "bytes";
 }
 
-/** Whether `expr` contains a `jsonb_contains` call that yields cooperatively via `RowExpressionHost`. */
-export function slicedJsonInspect(expr: ScalarExpr): boolean {
-  if (expr.op === "call" && expr.fn === "jsonb_contains") return true;
+/** Whether any direct child `ScalarExpr` of `expr` (including CASE branches) satisfies `test`. */
+function someChildExpr(expr: ScalarExpr, test: (child: ScalarExpr) => boolean): boolean {
   for (const value of Object.values(expr)) {
     if (value === null || typeof value !== "object" || ArrayBuffer.isView(value)) continue;
     for (const child of Array.isArray(value) ? value : [value]) {
       if (child === null || typeof child !== "object") continue;
-      if ("op" in child && slicedJsonInspect(child as ScalarExpr)) return true;
+      if ("op" in child && test(child as ScalarExpr)) return true;
       if (
         "then" in child &&
-        (slicedJsonInspect((child as { then: ScalarExpr }).then) ||
-          slicedJsonInspect((child as { when: ScalarExpr }).when))
+        (test((child as { then: ScalarExpr }).then) || test((child as { when: ScalarExpr }).when))
       )
         return true;
     }
   }
   return false;
+}
+
+/** Whether `expr` contains a `jsonb_contains` call that yields cooperatively via `RowExpressionHost`. */
+export function slicedJsonInspect(expr: ScalarExpr): boolean {
+  if (expr.op === "call" && expr.fn === "jsonb_contains") return true;
+  return someChildExpr(expr, slicedJsonInspect);
 }
 
 /** Such expressions need the owner even when a CASE/COALESCE only relays a JSON column. */
@@ -186,29 +190,7 @@ export function jsonExpression(expr: ScalarExpr): boolean {
       expr.fn === "to_jsonb")
   )
     return true;
-  for (const value of Object.values(expr)) {
-    if (value === null || typeof value !== "object") continue;
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        if (
-          item !== null &&
-          typeof item === "object" &&
-          "op" in item &&
-          jsonExpression(item as ScalarExpr)
-        )
-          return true;
-        if (
-          item !== null &&
-          typeof item === "object" &&
-          "then" in item &&
-          (jsonExpression((item as { then: ScalarExpr }).then) ||
-            jsonExpression((item as { when: ScalarExpr }).when))
-        )
-          return true;
-      }
-    } else if ("op" in value && jsonExpression(value as ScalarExpr)) return true;
-  }
-  return false;
+  return someChildExpr(expr, jsonExpression);
 }
 
 /** Binary JSON canonicalization can expand; its frame needs checkpoint/re-admission. */
@@ -259,38 +241,12 @@ export function expandingJsonExpression(expr: ScalarExpr): boolean {
     expr.args[0].type.binary
   )
     return true;
-  for (const value of Object.values(expr)) {
-    if (value === null || typeof value !== "object" || ArrayBuffer.isView(value)) continue;
-    for (const child of Array.isArray(value) ? value : [value]) {
-      if (child === null || typeof child !== "object") continue;
-      if ("op" in child && expandingJsonExpression(child as ScalarExpr)) return true;
-      if (
-        "then" in child &&
-        (expandingJsonExpression((child as { then: ScalarExpr }).then) ||
-          expandingJsonExpression((child as { when: ScalarExpr }).when))
-      )
-        return true;
-    }
-  }
-  return false;
+  return someChildExpr(expr, expandingJsonExpression);
 }
 
 /** New scalar/array output functions serialize native TEXT before a phase is sealed.
  * Completed native rows need their measured delivery copies, not JSON conversion scratch. */
 export function nativeTextExpression(expr: ScalarExpr): boolean {
   if (unboundedTextOutputCast(expr)) return true;
-  for (const value of Object.values(expr)) {
-    if (value === null || typeof value !== "object" || ArrayBuffer.isView(value)) continue;
-    for (const child of Array.isArray(value) ? value : [value]) {
-      if (child === null || typeof child !== "object") continue;
-      if ("op" in child && nativeTextExpression(child as ScalarExpr)) return true;
-      if (
-        "then" in child &&
-        (nativeTextExpression((child as { then: ScalarExpr }).then) ||
-          nativeTextExpression((child as { when: ScalarExpr }).when))
-      )
-        return true;
-    }
-  }
-  return false;
+  return someChildExpr(expr, nativeTextExpression);
 }

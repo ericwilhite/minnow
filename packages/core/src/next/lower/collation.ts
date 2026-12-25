@@ -23,7 +23,7 @@ export interface Collating {
   readonly undeterminedCollation?: true;
 }
 
-/** A typed value with its collation (C8). */
+/** A typed value with its collation. */
 export type Collated = Typed & Collating;
 
 export const NO_COLLATION: Collating = {};

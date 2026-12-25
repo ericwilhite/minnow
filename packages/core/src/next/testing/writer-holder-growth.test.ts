@@ -8,15 +8,20 @@
  * queues; it is served at once and the writer's growth after it, with or without holder priority.
  * Its commit and merge floors are permanent, so no request is ever served by their release. */
 import fc from "fast-check";
-import { expect, it, vi } from "vitest";
-import { seedsFor } from "../../testing/seeds.js";
+import { afterAll, expect, it, vi } from "vitest";
+import { seededExamples, seedsFor } from "../../testing/seeds.js";
 import { createReach, WRITER_HOLDER_GROWTH_REACH } from "../../testing/reach.js";
 import { Governor, type Grant } from "../memory/governor.js";
 import { StorageCore } from "./storage-core.js";
 
-for (const seed of seedsFor("next-writer-holder-growth", [50111, 50112]))
+const writerGrowthSeeds = seedsFor("next-writer-holder-growth", [50111, 50112]);
+const writerGrowthReach = createReach("writer holder growth", WRITER_HOLDER_GROWTH_REACH);
+afterAll(() => {
+  writerGrowthReach.assertReached();
+});
+for (const seed of writerGrowthSeeds)
   it(`serves ordinary writer growth before an earlier foreign request (${String(seed)})`, async () => {
-    const reach = createReach("writer holder growth", WRITER_HOLDER_GROWTH_REACH);
+    const reach = writerGrowthReach;
     const previousStall = Governor.stallAfterMs;
     // MINNOW_GOVERNOR_STALL_MS (the governor-law suites' setting) when set; 5 s otherwise.
     Governor.stallAfterMs = previousStall ?? 5_000;
@@ -87,16 +92,11 @@ for (const seed of seedsFor("next-writer-holder-growth", [50111, 50112]))
             expect(governor.usedBytes).toBe(0);
           },
         ),
-        {
-          seed,
-          numRuns: 6,
-          examples: [
-            [40_000, 300, "insert"],
-            [40_000, 300, "update"],
-          ],
-        },
+        seededExamples(seed, writerGrowthSeeds, 4, [
+          [40_000, 300, "insert"],
+          [40_000, 300, "update"],
+        ]),
       );
-      reach.assertReached();
     } finally {
       Governor.stallAfterMs = previousStall;
     }

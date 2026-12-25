@@ -8,13 +8,7 @@ import type { BlobRef } from "../storage/extents.js";
 import { xxHash32 } from "../hash/xxhash32.js";
 import { MANIFEST_FORMAT_VERSION } from "../durable-format.js";
 /** Current-metadata bootstrap over unchanged value-page payloads, not a next-to-next upgrade.
- * Archived root slots are discarded. Current and independently bundled current writers own
- * the continuing-writer tests; archived writers/roots are used only for explicit refusal. */
-import { build } from "esbuild";
-import { mkdtemp, writeFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+ * Archived root slots are discarded. */
 import { SimBackend, SimLocks, type SimDisk } from "../storage/sim-disk.js";
 import {
   decodeGroupIndex,
@@ -27,10 +21,21 @@ import {
 } from "../format/manifest-codec.js";
 import { readDirectoryFixture } from "./directory-frozen.js";
 import { DirectoryFiles, type DirectoryImage } from "./directory-fixture-files.js";
-import type { openDirectory } from "./directory-compat-api.js";
 /** Current-format test metadata over unchanged packed value-page payloads.
  * Never loaded as a migration; old root slots are discarded before these are freshly encoded. */
 import type { ManifestRoot } from "../format/manifest.js";
+
+export const expected = (n: number): number[] => Array.from({ length: n }, (_, k) => k);
+
+export function partition(n: number): number[] {
+  const counts: number[] = [];
+  while (n >= 4096) {
+    counts.push(4096);
+    n -= 4096;
+  }
+  for (let bit = 2048; bit > 0; bit >>= 1) if ((n & bit) !== 0) counts.push(bit);
+  return counts;
+}
 export const DIRECTORY_RECIPES = {
   "packed-0": {
     formatVersion: MANIFEST_FORMAT_VERSION,
@@ -494,30 +499,4 @@ export function currentDirectoryFixture(
   }));
   ready.set(name, image);
   return image;
-}
-/** Independent current module graph: only native files/locks cross its boundary. */
-export async function directoryPeer() {
-  const scratch = await mkdtemp(join(tmpdir(), "minnow-directory-current-"));
-  try {
-    const result = await build({
-      entryPoints: [fileURLToPath(new URL("./directory-compat-api.ts", import.meta.url))],
-      platform: "node",
-      target: "node22",
-      format: "esm",
-      bundle: true,
-      write: false,
-    });
-    const file = join(scratch, "current.mjs");
-    await writeFile(file, need(result.outputFiles[0]).contents);
-    const current = (await import(/* @vite-ignore */ pathToFileURL(file).href)) as {
-      openDirectory: typeof openDirectory;
-    };
-    return {
-      open: current.openDirectory,
-      dispose: () => rm(scratch, { recursive: true, force: true }),
-    };
-  } catch (error) {
-    await rm(scratch, { recursive: true, force: true });
-    throw error;
-  }
 }

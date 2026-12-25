@@ -324,11 +324,13 @@ test("F12 3+ tab failover storm converges promptly without missed-wakeup stalls"
 }) => {
   const name = dbName("storm");
   const a = await seeded(page, name, true);
-  const [b, c, d] = await Promise.all([
+  const [b, c, d, late] = await Promise.all([
+    context.newPage().then(tab),
     context.newPage().then(tab),
     context.newPage().then(tab),
     context.newPage().then(tab),
   ]);
+  await Promise.all([b, c, d, late].map((page) => call(page, "recordPortMessages")));
   await Promise.all([
     call(b, "open", name, { store, broker: true }),
     call(c, "open", name, { store, broker: true }),
@@ -349,11 +351,25 @@ test("F12 3+ tab failover storm converges promptly without missed-wakeup stalls"
     call(d, "send", "w", "UPDATE t SET n = n + 1 WHERE id = 1"),
   ]);
   await b.waitForTimeout(200);
-  // Close Tab A: one survivor wins hostLock and the other two receive `unreachable` while it
-  // starts up; they must wake immediately on `registered` without sleeping 1.2 s.
+  await Promise.all([b, c, d].map((page) => call(page, "forgetPortMessages")));
+  // Close Tab A: one survivor wins hostLock and starts an owner. The other two queue for the lock,
+  // and a tab that opens meanwhile is told `unreachable`. All three must wake immediately on
+  // `registered`: the late one would otherwise sleep up to 1.2 s before it asks again, and the
+  // queued ones would wait for as long as the new owner lives.
   const closedAt = Date.now();
   await a.close();
-  const [wB, wC, wD] = await Promise.all([
+  const survivors = [b, c, d];
+  await expect
+    .poll(
+      async () => {
+        const states = await Promise.all(survivors.map((page) => call(page, "status")));
+        return states.reduce((sum, s) => sum + s.hosted, 0);
+      },
+      { intervals: [10] },
+    )
+    .toBe(1);
+  const [opened, wB, wC, wD] = await Promise.all([
+    call(late, "open", name, { store, broker: true }),
     call(b, "settle", "w"),
     call(c, "settle", "w"),
     call(d, "settle", "w"),
@@ -364,16 +380,32 @@ test("F12 3+ tab failover storm converges promptly without missed-wakeup stalls"
     call(d, "query", "SELECT n FROM t WHERE id = 1"),
   ]);
   const convergeMs = Date.now() - closedAt;
-  const statuses = await Promise.all([call(b, "status"), call(c, "status"), call(d, "status")]);
-  record("F12-failover-storm", { convergeMs, wB, wC, wD, rB, rC, rD, statuses });
+  const statuses = await Promise.all(survivors.map((page) => call(page, "status")));
+  // Most of the time is the new owner's worker loading its script: here some 700 modules from the
+  // development server, in an application one file. It says nothing about the failover, and it is
+  // long enough to hide a tab that slept meanwhile, so each tab's own wake-up is measured too.
+  const scriptMs = statuses.find((s) => s.hosted === 1)?.scriptMs ?? 0;
+  const lateWake = await call(late, "wakeUp");
+  const wakes = await Promise.all(survivors.map((page) => call(page, "wakeUp")));
+  const waited = [lateWake, ...wakes.filter((_, i) => statuses[i]?.hosted === 0)];
+  record("F12-failover-storm", {
+    ...{ convergeMs, scriptMs, waited, opened, wB, wC, wD, rB, rC, rD, statuses },
+  });
+  expect(opened).toMatchObject({ ok: true, hosting: false });
   expect(wB.ok, JSON.stringify(wB)).toBe(true);
   expect(wC.ok, JSON.stringify(wC)).toBe(true);
   expect(wD.ok, JSON.stringify(wD)).toBe(true);
   expect(rB).toMatchObject({ ok: true, rows: [{ n: 3 }] });
   expect(rC).toMatchObject({ ok: true, rows: [{ n: 3 }] });
   expect(rD).toMatchObject({ ok: true, rows: [{ n: 3 }] });
-  expect(convergeMs).toBeLessThan(3_000);
   expect(statuses.reduce((sum, s) => sum + s.hosted, 0)).toBe(1);
+  expect(waited).toHaveLength(3);
+  expect(lateWake.unreachable).toBe(true);
+  for (const { wakeMs } of waited) {
+    expect(wakeMs, "a tab connected without having been woken").not.toBeNull();
+    expect(wakeMs).toBeLessThan(150);
+  }
+  expect(convergeMs - scriptMs).toBeLessThan(3_000);
 });
 
 test("F13 400 live queries opened at once in each of two tabs survive the owner tab's close", async ({

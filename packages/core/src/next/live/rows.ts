@@ -1,5 +1,5 @@
 import { dateMilliseconds } from "../../date-value.js";
-/** Decoder-neutral result reconciliation. B6 binds this to its external store and lossless
+/** Decoder-neutral result reconciliation. The live store binds this to its external store and lossless
  * result decoder. Explicit resets never invent identity continuity across a missing history.
  */
 import type { ByteBudget } from "../storage/extents.js";

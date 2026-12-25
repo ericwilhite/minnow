@@ -716,11 +716,12 @@ function buildArrayValue(
   return { dimensions, lowerBounds, elements };
 }
 
+/** What a cell takes, at most; closer with its `payload` (`exactCellPayloadBytes`). */
 function estimateCellBytes(
   type: PhysicalType,
   col: BatchInputColumn,
   row: number,
-  exact = false,
+  payload?: number,
 ): number {
   if (!isColumnValidAt(col, row)) return 8;
   switch (type.kind) {
@@ -757,7 +758,7 @@ function estimateCellBytes(
       }
       if (col.kind === "values") {
         const v = col.values[row];
-        if (typeof v === "string") return 12 + (exact ? utf8Length(v) : 3 * v.length);
+        if (typeof v === "string") return 12 + (payload ?? 3 * v.length);
         return 48;
       }
       return 48;
@@ -774,12 +775,12 @@ function estimateCellBytes(
       if (col.kind === "utf8") rawLen = (col.offsets[row + 1] ?? 0) - (col.offsets[row] ?? 0);
       else if (col.kind === "values") {
         const v = col.values[row];
-        if (typeof v === "string") rawLen = exact ? utf8Length(v) : 3 * v.length;
+        if (typeof v === "string") rawLen = payload ?? 3 * v.length;
       }
       return 64 + (type.binary ? 3 * rawLen : 2 * rawLen);
     }
     case "array": {
-      if (exact) return 64 + exactArrayCellPayloadBytes(type.element, col, row);
+      if (payload !== undefined) return 64 + payload;
       if (col.kind === "utf8") {
         const len = (col.offsets[row + 1] ?? 0) - (col.offsets[row] ?? 0);
         return 64 + len;
@@ -787,7 +788,7 @@ function estimateCellBytes(
       if (col.kind === "values") {
         const v = col.values[row];
         if (typeof v === "string") return 64 + 4 * v.length;
-        if (Array.isArray(v)) return 64 + estimateJsArrayBytes(v, false);
+        if (Array.isArray(v)) return 64 + estimateJsArrayBytes(v);
       }
       return 128;
     }
@@ -1009,11 +1010,11 @@ function exactJsArrayPayloadBytes(element: PhysicalType, arr: readonly Parameter
   return bytes + Math.ceil(elements / 8);
 }
 
-function estimateJsArrayBytes(arr: readonly ParameterValue[], exact = false): number {
+function estimateJsArrayBytes(arr: readonly ParameterValue[]): number {
   let bytes = 32 + arr.length * 16;
   for (const item of arr) {
-    if (Array.isArray(item)) bytes += estimateJsArrayBytes(item, exact);
-    else if (typeof item === "string") bytes += exact ? utf8Length(item) : 3 * item.length;
+    if (Array.isArray(item)) bytes += estimateJsArrayBytes(item);
+    else if (typeof item === "string") bytes += 3 * item.length;
     else if (item instanceof Uint8Array) bytes += item.byteLength;
     else if (typeof item === "bigint") bytes += bigintBytes(item) + 16;
   }
@@ -1290,8 +1291,9 @@ export class BatchInputSource implements BatchSource {
         const col = this.#input.columns[c];
         if (type === undefined || col === undefined)
           throw new TypeError("Missing batch input column");
-        estimated += estimateCellBytes(type, col, start, true);
-        singleRowPayload += exactCellPayloadBytes(type, col, start);
+        const payload = exactCellPayloadBytes(type, col, start);
+        estimated += estimateCellBytes(type, col, start, payload);
+        singleRowPayload += payload;
       }
       reserved = await this.#tryCharge(estimated, true);
     } else if (count === 1) {
@@ -1771,7 +1773,12 @@ export class BatchInputSource implements BatchSource {
       offsets[i] = written;
       const str = strings[i];
       if (str !== null && str !== undefined && str.length > 0) {
-        written += encodeUtf8Into(str, bytes.subarray(written));
+        // A wide value is alone in its batch, and measured already: that takes as long as encoding.
+        written += encodeUtf8Into(
+          str,
+          bytes.subarray(written),
+          count === 1 ? totalBytes : undefined,
+        );
       }
       if ((i & 63) === 63) {
         this.#signal.throwIfAborted();
@@ -2094,7 +2101,7 @@ export class BatchInputSource implements BatchSource {
           const len = utf8Length(str);
           await ensureScratch(len);
           rawBytes = new Uint8Array(len);
-          if (len > 0) encodeUtf8Into(str, rawBytes);
+          if (len > 0) encodeUtf8Into(str, rawBytes, len);
         }
 
         const pendingTakes: number[] = [];

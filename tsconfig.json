@@ -18,18 +18,6 @@
     },
     {
       "path": "packages/devtools/demo"
-    },
-    {
-      "path": "packages/kysely/next"
-    },
-    {
-      "path": "packages/react/next"
-    },
-    {
-      "path": "packages/export/next"
-    },
-    {
-      "path": "packages/devtools/next"
     }
   ]
 }

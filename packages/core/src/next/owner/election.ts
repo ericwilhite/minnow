@@ -1,7 +1,6 @@
 /**
  * Who owns a database, how clients reach the owner, when the owner steps down, and how builds of
- * different protocol versions settle who stays. Platform facts are from the storage probe of
- * 2026-11-05 (DECISIONS.md "Ownership protocol facts").
+ * different protocol versions settle who stays.
  *
  * ## Locks (all Web Locks, exclusive)
  * | Name                         | Held by                                     | While                        |
@@ -66,10 +65,10 @@
  * package sends for the app). Without a relay an in-place host never steps down early: it holds
  * the store until its worker ends, documented as the cost of hosting without a relay.
  * - `hidden` on desktop: `flush`: the owner calls `engine.flushPending()` (one flush, ~4 ms), so a
- *   later freeze or pagehide loses at most relaxed commits acknowledged after the page was hidden
- *   (ruling R9). Strict commits are durable before they are acknowledged and lose nothing. No
- *   handover: it costs a close, an open (Firefox ~12 ms each), up to 70 ms of lock-to-handle lag
- *   and a rebuild of in-memory state, so it is not paid per tab switch.
+ *   later freeze or pagehide loses at most relaxed commits acknowledged after the page was hidden.
+ *   Strict commits are durable before they are acknowledged and lose nothing. No handover: it costs
+ *   a close, an open (Firefox ~12 ms each), up to 70 ms of lock-to-handle lag and a rebuild of
+ *   in-memory state, so it is not paid per tab switch.
  * - `hidden` on mobile (where hidden pages are suspended): graceful step-down: stop admitting,
  *   finish or cancel running statements up to the commit boundary, flush, send `stepDown`, close
  *   the handles, release the locks, terminate.
@@ -146,7 +145,7 @@ export function brokerMismatchReason(supportedMin: unknown, supportedMax: unknow
 
 /**
  * How long a page waits for its owner worker to step down gracefully (drain, close its session,
- * release its lease; DECISIONS.md "Step-down") before it terminates the worker anyway. The storage
+ * release its lease) before it terminates the worker anyway. The storage
  * backend drains for up to 500 ms and gives aborted transactions up to 1 s to settle. Allow
  * another 500 ms for owner work/session close and scheduling margin; never cut release short.
  */
@@ -428,8 +427,8 @@ export interface HostContext {
 }
 
 /**
- * Whether a context may request the host lock: pages and dedicated workers (ruling R9), unless
- * superseded, and not while hidden on mobile, where the host would be suspended.
+ * Whether a context may request the host lock: pages and dedicated workers, unless superseded, and
+ * not while hidden on mobile, where the host would be suspended.
  */
 export function canHost(context: HostContext): boolean {
   if (context.superseded) return false;

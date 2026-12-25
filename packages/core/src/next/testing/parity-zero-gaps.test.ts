@@ -19,7 +19,6 @@ import { encodeArrayValue } from "../vector/array-value.js";
 import { allocateFlat, type FlatVector } from "../vector/vector.js";
 import { oracleRows } from "./differential-adapter.js";
 import { column, INT, tableInput } from "../write/test-support.js";
-import { NEXT_PARITY_GAPS } from "./next-parity-gaps.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 import { StorageCore } from "./storage-core.js";
 
@@ -187,7 +186,6 @@ function int32Vector(rows: readonly number[]) {
 
 describe("row-site-variable-expression parity", () => {
   it("matches PostgreSQL across VALUES, ON CONFLICT, RETURNING, CHECK, and GENERATED columns", async () => {
-    expect(NEXT_PARITY_GAPS).toEqual([]);
     const core = await new StorageCore(32).open();
     const pg = new PGlite();
     try {

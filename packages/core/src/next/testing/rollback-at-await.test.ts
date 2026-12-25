@@ -35,7 +35,7 @@ import { seedsFor } from "../../testing/seeds.js";
 import type { Snapshot } from "../access/snapshot.js";
 import type { WriteTransaction } from "../access/write-path.js";
 import { KeyBatch, encodeKeyBatch } from "../keys/key-encoding.js";
-import { withAlwaysDueClock } from "../task.js";
+import { withAlwaysDueClock } from "../task.test-support.js";
 import type { WritePathImpl } from "../write/engine.js";
 import {
   autocommit,

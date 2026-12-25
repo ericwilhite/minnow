@@ -95,7 +95,7 @@ export function sideOf(expr: ScalarExpr, left: number): "probe" | "build" | "non
 }
 
 /** Structural identity of an operand (literals by value). */
-function identity(expr: ScalarExpr): string {
+export function identity(expr: ScalarExpr): string {
   return JSON.stringify(expr, (_key, value: unknown) =>
     typeof value === "bigint"
       ? `${value.toString()}n`

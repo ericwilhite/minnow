@@ -4293,22 +4293,7 @@ export const DIRECTORY_APPEND_REACH = [
   "exact cleanup",
 ] as const;
 
-/** Every legal twelve-bit canonical directory tail is opened by independent current builds. */
-export const DIRECTORY_COMPAT_TAILS = Array.from({ length: 4096 }, (_, n) => `tail ${String(n)}`);
-export const DIRECTORY_COMPAT_REACH = [
-  "current to peer continuation",
-  "peer to current continuation",
-  "every value preserved",
-  "exact cleanup",
-  "range end reopened",
-  "full-page carry",
-  "full-page plus tail",
-  "reused packed tail",
-  "partial extent retained after edit",
-  "shared extent carry retired",
-] as const;
-
-/** Physical publication edges, recovery/continuation and competing cross-build openers. */
+/** Physical publication edges, recovery/continuation and competing openers. */
 export const DIRECTORY_TRANSITION_REACH = [
   "packed normalization",
   "full carry",
@@ -4321,15 +4306,11 @@ export const DIRECTORY_TRANSITION_REACH = [
   "root truncated",
   "root flushed",
   "acknowledged values recovered",
-  "retry both writers",
   "interrupted current writer",
-  "interrupted peer writer",
   "concurrent current owner",
-  "concurrent peer owner",
   "damaged page refused",
   "damaged index refused",
   "damage refused by current",
-  "damage refused by peer",
 ] as const;
 
 /** The fused publication proof, including exact rejection and a non-timing scan-count guard. */
@@ -12220,7 +12201,7 @@ export const PUBLIC_STORE_ENTRY_REACH = [
   "worker lease and charge cleanup",
 ] as const;
 
-/** Companion adapters use the exact canonical facade, not the legacy Result/Date boundary. */
+/** The companion packages over a real database: exact values in, exact values out. */
 export const NATIVE_KYSELY_REACH = [
   "exact int8",
   "nullable text",
@@ -15258,27 +15239,6 @@ export const INSPECTION_RECONNECT_REACH = [
   "rollback restores inspection",
 ] as const;
 
-export const NATIVE_DEVTOOLS_REACH = [
-  "JSON and JSONB spelling",
-  "exact bigint",
-  "numeric scale",
-  "microsecond timestamp",
-  "binary and arrays",
-  "nested arrays",
-  "duplicate positional labels",
-  "object last wins",
-  "NULL marker",
-  "catalog metadata",
-  "quoted completion",
-  "logical explain",
-  "cursor close",
-  "live not bound",
-  "empty result",
-  "lazy display",
-  "preview bound",
-  "native owner retired",
-] as const;
-
 export const INSPECTION_LIVENESS_REACH = [
   "live reply retained",
   "non-live became live",
@@ -15291,19 +15251,6 @@ export const INSPECTION_RETIREMENT_REACH = [
   "closed before reply arrival",
   "cancelled before reply arrival",
   "no late ownership",
-] as const;
-
-export const NATIVE_PREVIEW_DECODE_REACH = [
-  "flat",
-  "constant",
-  "dictionary",
-  "multiple frames",
-  "one-cell decode",
-  "visible-only decoding",
-  "empty preview",
-  "bounded preview",
-  "cached entry reuse",
-  "off-screen refusal",
 ] as const;
 
 export const DIRECTORY_OPENER_SETTLEMENT_REACH = [
@@ -18497,6 +18444,7 @@ export const JOIN_REPLAY_PASS_REACH = [
   "a partition split again",
   "text on the probe side only",
   "rows of one key in chunks",
+  "an output left pairs for the next one",
 ] as const;
 
 /** next/exec/join-source-order.test.ts: the joins whose match order was checked. */

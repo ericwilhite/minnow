@@ -485,9 +485,8 @@ export class LiveStore<R extends object = Row> {
       let rows: readonly R[];
       if (decode === undefined) rows = result.rows();
       else {
-        // The decoder is the application's: it gets a target of its own, never the store's
-        // owned signal (#84 round 4 review: a nested SELECT given it put an engine listener on
-        // the decoder's own target).
+        // Give the application decoder its own AbortSignal target rather than the store's owned
+        // signal so nested queries never attach engine listeners to the decoder's target.
         const io = ioLink(signal);
         try {
           rows = await decode(adapted, io.signal);

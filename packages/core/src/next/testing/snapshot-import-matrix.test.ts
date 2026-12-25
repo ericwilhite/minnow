@@ -31,16 +31,15 @@
  * the read deciding a lost publication failing (either slot).
  */
 import { afterEach, expect, it, vi } from "vitest";
-import { Governor, type Grant } from "../memory/governor.js";
+import type { Grant } from "../memory/governor.js";
 import { ProtocolClient } from "../owner/client.js";
-import { openNativeOwnerEngine } from "../owner/native.js";
-import { OwnerServer } from "../owner/server.js";
-import { createLowerer } from "../lower/create.js";
+import { openOwner } from "../owner/native-boot.js";
 import { ScratchSpillService } from "../spill/scratch-spill.js";
 import { IDBFactory } from "fake-indexeddb";
 import { openIndexedDb } from "../storage/idb-like.js";
 import { createIndexedDbBackend } from "../storage/indexeddb.js";
 import { createOpfsBackend } from "../storage/opfs.js";
+import { openBackendSession, registerAccountingOpener } from "../storage/session-accounting.js";
 import { SimLocks } from "../storage/sim-disk.js";
 import { MemoryOpfs } from "../../testing/opfs-shim.js";
 import { snapshotOwner } from "./snapshot-owner-support.js";
@@ -97,7 +96,7 @@ for (const store of ["OPFS", "IndexedDB"] as const)
           stop = new AbortController(),
           reason = new Error("caller reason");
         const factory = new IDBFactory();
-        const backend =
+        const realBackend =
           store === "OPFS"
             ? createOpfsBackend({
                 name: "target",
@@ -109,7 +108,6 @@ for (const store of ["OPFS", "IndexedDB"] as const)
                 locks: new SimLocks(),
                 database: () => openIndexedDb(factory, "target"),
               });
-        const realOpen = backend.open.bind(backend);
         // Set from the publish proxy (a state object: closures' writes are not narrowed away).
         const seen = { published: false };
         let armed = false,
@@ -128,9 +126,8 @@ for (const store of ["OPFS", "IndexedDB"] as const)
           stage === "the publish's ack is lost" ||
           stage === "the publish's ack is lost, room to reopen" ||
           deciding;
-        backend.open = async (lease) => {
-          const session = await realOpen(lease);
-          return new Proxy(session, {
+        const wrapSession = (session: Awaited<ReturnType<typeof realBackend.open>>) =>
+          new Proxy(session, {
             get(target, key) {
               if (key === "publish")
                 return async (root: Uint8Array) => {
@@ -148,68 +145,84 @@ for (const store of ["OPFS", "IndexedDB"] as const)
                     if (ackLost) throw new Error("publication acknowledgement lost");
                   }
                 };
-              if (key === "writeData" && armed && stage === "a load data write")
+              if (key === "writeData")
                 return async (...args: unknown[]) => {
                   await (target.writeData as (...a: unknown[]) => Promise<unknown>)(...args);
-                  if (!cancelled) await abort();
+                  if (armed && stage === "a load data write" && !cancelled) await abort();
                 };
-              if (
-                key === "readRootSlot" &&
-                armed &&
-                !faulted &&
-                (stage === "the first root read fails" || (seen.published && deciding))
-              )
+              if (key === "readRootSlot" && target.readRootSlot !== undefined) {
+                const read = target.readRootSlot.bind(target);
                 return async (slot: 0 | 1) => {
                   if (
-                    stage === "the first root read fails" ||
-                    stage.endsWith(`(slot ${String(slot)})`)
+                    armed &&
+                    !faulted &&
+                    (stage === "the first root read fails" || (seen.published && deciding))
                   ) {
+                    if (
+                      stage === "the first root read fails" ||
+                      stage.endsWith(`(slot ${String(slot)})`)
+                    ) {
+                      faulted = true;
+                      throw new Error("injected root read I/O failure");
+                    }
+                    return read(slot);
+                  }
+                  if (armed && seen.published && ioStage && !faulted) {
                     faulted = true;
+                    if (stage === "a root read fails") await abort();
                     throw new Error("injected root read I/O failure");
                   }
-                  return target.readRootSlot?.(slot);
+                  return read(slot);
                 };
-              if (key === "readRootSlot" && armed && seen.published && ioStage && !faulted)
-                return async () => {
-                  faulted = true;
-                  if (stage === "a root read fails") await abort();
-                  throw new Error("injected root read I/O failure");
-                };
+              }
               const value: unknown = Reflect.get(target, key, target);
               return typeof value === "function"
                 ? (value as (...args: unknown[]) => unknown).bind(target)
                 : value;
             },
           });
+        const backend: typeof realBackend = {
+          fence: realBackend.fence,
+          acquire: (options) => realBackend.acquire(options),
+          open: async (lease) => wrapSession(await realBackend.open(lease)),
+          scratch: (lease) => {
+            const inner = realBackend.scratch(lease);
+            if (inner === null) return null;
+            return new Proxy(inner, {
+              get(target, key) {
+                if (key === "write")
+                  return async (...args: unknown[]) => {
+                    await (target.write as (...a: unknown[]) => Promise<unknown>)(...args);
+                    if (armed && !cancelled && stage === "the spool's write") await abort();
+                  };
+                const value: unknown = Reflect.get(target, key, target);
+                return typeof value === "function"
+                  ? (value as (...a: unknown[]) => unknown).bind(target)
+                  : value;
+              },
+            });
+          },
         };
+        registerAccountingOpener(backend, async (lease, accounting) =>
+          wrapSession(await openBackendSession(realBackend, lease, accounting)),
+        );
         async function open(capMiB: number) {
-          const governor = new Governor(capMiB * M),
-            lease = await backend.acquire();
-          const engine = await openNativeOwnerEngine({
-            backend,
-            lease,
-            governor,
-            planner: createLowerer(),
-          });
-          const server = new OwnerServer(engine, {
-            ownerId: "matrix",
-            epoch: lease.epoch,
-            build: "matrix",
-          });
+          const owner = await openOwner({ backend, memoryLimitBytes: capMiB * M });
+          owner.onReopenDue(() => undefined);
           const pair = new MessageChannel(),
             client = new ProtocolClient();
-          server.accept(pair.port1);
+          owner.accept(pair.port1);
           await client.connect(pair.port2);
           const extra: Array<{ client: ProtocolClient; pair: MessageChannel }> = [];
           return {
-            governor,
+            governor: owner.governor,
             client,
             /** What a new connection to this owner reads (the unchanged incarnation, if it serves). */
             async read(sql: string): Promise<unknown> {
               const more = new MessageChannel(),
                 reader = new ProtocolClient();
               extra.push({ client: reader, pair: more });
-              server.accept(more.port1);
+              owner.accept(more.port1);
               await reader.connect(more.port2);
               return (await reader.query(sql)).rows();
             },
@@ -220,35 +233,16 @@ for (const store of ["OPFS", "IndexedDB"] as const)
                 more.port2.close();
               }
               client.close();
-              const end = server.quiesce("closing");
-              await end.drained;
-              end.finish();
-              await engine.close();
-              pair.port1.close();
-              pair.port2.close();
-              await lease.release();
-              expect(governor.usedBytes, "the owner drains to zero").toBe(0);
+              try {
+                await owner.close();
+              } finally {
+                pair.port1.close();
+                pair.port2.close();
+              }
+              expect(owner.governor.usedBytes, "the owner drains to zero").toBe(0);
             },
           };
         }
-        const scratch = backend.scratch.bind(backend);
-        backend.scratch = (lease) => {
-          const inner = scratch(lease);
-          if (inner === null) return null;
-          return new Proxy(inner, {
-            get(target, key) {
-              if (key === "write")
-                return async (...args: unknown[]) => {
-                  await (target.write as (...a: unknown[]) => Promise<unknown>)(...args);
-                  if (armed && !cancelled && stage === "the spool's write") await abort();
-                };
-              const value: unknown = Reflect.get(target, key, target);
-              return typeof value === "function"
-                ? (value as (...a: unknown[]) => unknown).bind(target)
-                : value;
-            },
-          });
-        };
         const first = await open(64);
         await first.client.query("CREATE TABLE t (v INTEGER)");
         await first.client.query("INSERT INTO t VALUES (-1)");
@@ -293,7 +287,7 @@ for (const store of ["OPFS", "IndexedDB"] as const)
           stage === "the sweep, then pressure";
         if (startupPressure)
           g.admit = async (options) => {
-            if (options.label === "native owner startup") {
+            if (options.label === "owner startup") {
               await pressure();
               if (stage === "the startup waits") await abort();
             }

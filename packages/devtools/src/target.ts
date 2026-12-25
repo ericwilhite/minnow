@@ -15,6 +15,7 @@ import type {
   UpdateBatchResult,
 } from "./types.js";
 import type { LiveSet } from "./live.js";
+import { sqlTypeToLogical } from "./explorer/catalog.js";
 
 /** Diagnostic lowered plan returned by 1.0 `explain()`. */
 export interface DevtoolsExplainDescription {
@@ -432,22 +433,6 @@ function sqlTypeToDomain(sqlType: string): SqlDomain | null {
   return null;
 }
 
-function sqlTypeToColumnType(sqlType: string): TableDefinition["columns"][number]["type"] {
-  const normalized = sqlType.trim().toLowerCase();
-  if (normalized.endsWith("[]")) return "string";
-  if (normalized === "boolean" || normalized === "bool") return "boolean";
-  // Keep BIGINT, NUMERIC/DECIMAL, and temporal text (TIMESTAMP/TIMESTAMPTZ/DATE/TIME) as exact
-  // strings so editing and keyset paging preserve microseconds and never shift local time zones.
-  if (
-    /^(?:smallint|integer|int|int2|int4|real|float4|double precision|float8|serial)\b/.test(
-      normalized,
-    )
-  ) {
-    return "number";
-  }
-  return "string";
-}
-
 function quoteIdentifier(name: string): string {
   return `"${name.replaceAll('"', '""')}"`;
 }
@@ -647,7 +632,7 @@ function adaptNativeTarget(native: DevtoolsClient): DevtoolsTarget {
           ...(uniqueKey === undefined ? {} : { uniqueKey }),
           columns: table.columns.map((column) => ({
             name: column.name,
-            type: sqlTypeToColumnType(column.sqlType),
+            type: sqlTypeToLogical(column.sqlType),
             nullable: column.nullable,
             ...(column.enumValues === null ? {} : { enumValues: [...column.enumValues] }),
           })),
@@ -663,64 +648,37 @@ function adaptNativeTarget(native: DevtoolsClient): DevtoolsTarget {
     execute: async (sql) => nativeResultToExecuteResult(await native.execute(sql)),
   };
 
+  const full = native as Required<DevtoolsClient>;
   if (typeof native.memoryStats === "function") {
-    target.memoryStats = async (options?: { readonly signal?: AbortSignal }) => {
-      if (typeof native.memoryStats !== "function") {
-        throw new TypeError("memoryStats is unavailable");
-      }
-      return native.memoryStats(options);
-    };
+    target.memoryStats = (options?: { readonly signal?: AbortSignal }) => full.memoryStats(options);
   }
   if (typeof native.storageStats === "function") {
-    target.storageStats = async (options?: { readonly signal?: AbortSignal }) => {
-      if (typeof native.storageStats !== "function") {
-        throw new TypeError("storageStats is unavailable");
-      }
-      return native.storageStats(options);
-    };
+    target.storageStats = (options?: { readonly signal?: AbortSignal }) =>
+      full.storageStats(options);
   }
   if (typeof native.checkIntegrity === "function") {
-    target.checkIntegrityNative = async (options?: DevtoolsCheckIntegrityOptions) => {
-      if (typeof native.checkIntegrity !== "function") {
-        throw new TypeError("checkIntegrity is unavailable");
-      }
-      return native.checkIntegrity(options);
-    };
+    target.checkIntegrityNative = (options?: DevtoolsCheckIntegrityOptions) =>
+      full.checkIntegrity(options);
   }
   if (typeof native.reindex === "function") {
-    target.reindex = async (
+    target.reindex = (
       tableName?: string,
       indexName?: string,
       options?: { readonly signal?: AbortSignal },
-    ) => {
-      if (typeof native.reindex !== "function") {
-        throw new TypeError("reindex is unavailable");
-      }
-      return native.reindex(tableName, indexName, options);
-    };
+    ) => full.reindex(tableName, indexName, options);
   }
   if (typeof native.exportSnapshot === "function" && typeof native.importSnapshot === "function") {
-    target.exportSnapshot = async (options?: {
+    target.exportSnapshot = (options?: {
       onProgress?: (progress: SnapshotExportProgress) => void;
       readonly signal?: AbortSignal;
-    }) => {
-      if (typeof native.exportSnapshot !== "function") {
-        throw new TypeError("exportSnapshot is unavailable");
-      }
-      return native.exportSnapshot(options);
-    };
-    target.importSnapshot = async (
+    }) => full.exportSnapshot(options);
+    target.importSnapshot = (
       bytes: Uint8Array,
       options?: {
         onProgress?: (progress: SnapshotLoadProgress) => void;
         readonly signal?: AbortSignal;
       },
-    ) => {
-      if (typeof native.importSnapshot !== "function") {
-        throw new TypeError("importSnapshot is unavailable");
-      }
-      return native.importSnapshot(bytes, options);
-    };
+    ) => full.importSnapshot(bytes, options);
   }
   if (typeof native.queryCursor === "function" || typeof native.cursor === "function") {
     target.queryCursor = async function* (sql: string): AsyncIterable<QueryResult> {
@@ -741,19 +699,17 @@ function adaptNativeTarget(native: DevtoolsClient): DevtoolsTarget {
     typeof native.delete === "function"
   ) {
     target.insert = async (tableName: string, row: BatchRow): Promise<InsertBatchResult> => {
-      if (typeof native.insert !== "function") throw new TypeError("insert is unavailable");
       const nativeRow: Record<string, NativeParam> = {};
       for (const [column, value] of Object.entries(row)) {
         nativeRow[column] = toNativeParam(value);
       }
-      const result = await native.insert(tableName, [nativeRow]);
+      const result = await full.insert(tableName, [nativeRow]);
       return { rowCount: result.affectedRows ?? 1, version: 0 };
     };
     target.updateBatch = async (
       tableName: string,
       input: UpdateBatchInput,
     ): Promise<UpdateBatchResult> => {
-      if (typeof native.update !== "function") throw new TypeError("update is unavailable");
       let keyName = primaryKeys.get(tableName);
       if (keyName === undefined) {
         await target.listTables();
@@ -815,7 +771,7 @@ function adaptNativeTarget(native: DevtoolsClient): DevtoolsTarget {
         }
         return row;
       });
-      const result = await native.update(tableName, rows);
+      const result = await full.update(tableName, rows);
       return {
         updatedRowCount: result.affectedRows ?? rows.length,
         version: 0,
@@ -825,7 +781,6 @@ function adaptNativeTarget(native: DevtoolsClient): DevtoolsTarget {
       tableName: string,
       input: DeleteBatchInput,
     ): Promise<DeleteBatchResult> => {
-      if (typeof native.delete !== "function") throw new TypeError("delete is unavailable");
       let keyName = primaryKeys.get(tableName);
       // Keys are learned by listing tables: a delete before any listing (or of a table created
       // since) lists them first, as an update does.
@@ -839,7 +794,7 @@ function adaptNativeTarget(native: DevtoolsClient): DevtoolsTarget {
       const keys = input.keys.map((key) => ({
         [keyName]: toNativeParam(key),
       }));
-      const result = await native.delete(tableName, keys);
+      const result = await full.delete(tableName, keys);
       return {
         deletedRowCount: result.affectedRows ?? keys.length,
         version: 0,
@@ -852,10 +807,7 @@ function adaptNativeTarget(native: DevtoolsClient): DevtoolsTarget {
     Boolean((native as unknown as Record<symbol, unknown>)[Symbol.for("minnow.inPageDatabase")]) ||
     (native as { constructor?: { name?: string } }).constructor?.name === "MinnowDatabase";
   if (typeof native.ready === "function" && !isInPageNative) {
-    target.ready = async () => {
-      if (typeof native.ready !== "function") return;
-      return native.ready();
-    };
+    target.ready = () => full.ready();
   }
   return target;
 }

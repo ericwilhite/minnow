@@ -483,39 +483,6 @@ export async function runSpill(): Promise<{ pages: number; inUse: number; after:
   }
 }
 
-export interface BuilderBench {
-  readonly appendMs: number;
-  readonly sealMs: number;
-  readonly publishMs: number;
-  readonly bytes: number;
-}
-
-/** The page format's group-writer pattern: many column builders, page by page (or one by one). */
-export async function runBuilderBench(
-  alternating: boolean,
-  buffered: boolean,
-  columns: number,
-  pagesPerColumn: number,
-  pageBytes: number,
-): Promise<BuilderBench> {
-  const dir = unique("bench");
-  try {
-    return await withWorker((worker) =>
-      worker.call<BuilderBench>({
-        op: "bench-builders",
-        dir,
-        columns,
-        pagesPerColumn,
-        pageBytes,
-        alternating,
-        buffered,
-      }),
-    );
-  } finally {
-    await withWorker((worker) => worker.call({ op: "remove", dir }));
-  }
-}
-
 export interface ChooseResult {
   readonly kind: string | null;
   readonly opfsRefused: string | null;
@@ -550,21 +517,6 @@ export async function runLegacyDetection(kind: "opfs" | "indexeddb"): Promise<Ch
   await client.execute("INSERT INTO notes VALUES (1)");
   await client.close({ terminateWorker: true });
   return runChoose(name);
-}
-
-/** The IndexedDB backend's bulk write and small-commit costs, with and without batching. */
-export async function runIdbBench(
-  batching: boolean,
-  serialize = true,
-): Promise<{ bulkMs: number; commitMs: number }> {
-  const dir = unique("idb-bench");
-  try {
-    return await withWorker((worker) =>
-      worker.call({ op: "bench-idb", dir, batching, store: "indexeddb", serialize }),
-    );
-  } finally {
-    await withWorker((worker) => worker.call({ op: "remove", dir, store: "indexeddb" }));
-  }
 }
 
 /** The multi-GB run's worker: kept across steps, restarted to reopen as a new process would. */

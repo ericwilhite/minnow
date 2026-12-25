@@ -1,7 +1,7 @@
 /** Every owned typed buffer is funded before its constructor, inside the complete minimum. */
 import fc from "fast-check";
-import { expect, it, vi } from "vitest";
-import { seedsFor } from "../../testing/seeds.js";
+import { afterAll, expect, it, vi } from "vitest";
+import { seededExamples, seedsFor } from "../../testing/seeds.js";
 import { createReach } from "../../testing/reach.js";
 import { Governor } from "../memory/governor.js";
 import { StorageCore } from "./storage-core.js";
@@ -161,19 +161,25 @@ it.each(seedsFor("next-percentile-charge", [0xe159, 0xe15a]))(
   30000,
 );
 
-it.each(seedsFor("next-percentile-output-cancel", [0xe15b, 0xe15c]))(
+const percentileCancelSeeds = seedsFor("next-percentile-output-cancel", [0xe15b, 0xe15c]);
+const percentileCancelReach = createReach("percentile output cancellation", [
+  "ready sink",
+  "blocked sink",
+  "abort method",
+  "abort signal",
+  "owned borrow",
+  "no finish",
+  "released",
+]);
+afterAll(() => {
+  percentileCancelReach.assertReached();
+});
+
+it.each(percentileCancelSeeds)(
   "owns output across reentrant cancellation (seed %i)",
   async (seed) => {
     const core = await new StorageCore().open();
-    const reach = createReach("percentile output cancellation", [
-      "ready sink",
-      "blocked sink",
-      "abort method",
-      "abort signal",
-      "owned borrow",
-      "no finish",
-      "released",
-    ]);
+    const reach = percentileCancelReach;
     try {
       await core.execute("CREATE TABLE t(g text,x double precision)");
       let rel: Rel = core.prepare("SELECT percentile_cont(.5) WITHIN GROUP(ORDER BY x) p FROM t")
@@ -250,18 +256,13 @@ it.each(seedsFor("next-percentile-output-cancel", [0xe15b, 0xe15c]))(
           expect(governor.usedBytes).toBe(0);
           reach.reach("released");
         }),
-        {
-          seed,
-          numRuns: 4,
-          examples: [
-            [false, false],
-            [false, true],
-            [true, false],
-            [true, true],
-          ],
-        },
+        seededExamples(seed, percentileCancelSeeds, 4, [
+          [false, false],
+          [false, true],
+          [true, false],
+          [true, true],
+        ]),
       );
-      reach.assertReached();
     } finally {
       await core.close();
     }

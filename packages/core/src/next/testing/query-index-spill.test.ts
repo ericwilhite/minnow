@@ -1,16 +1,21 @@
 /** Indexed sources must continue through a spilling parent at the same small cap. */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { expect, it, vi } from "vitest";
-import { seedsFor } from "../../testing/seeds.js";
+import { afterAll, expect, it, vi } from "vitest";
+import { seededExamples, seedsFor } from "../../testing/seeds.js";
 import { createReach, QUERY_INDEX_SPILL_REACH } from "../../testing/reach.js";
 import { rules } from "../write/test-support.js";
 import { Governor } from "../memory/governor.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
-for (const seed of seedsFor("next-query-index-spill", [47807, 47808]))
+const queryIndexSpillSeeds = seedsFor("next-query-index-spill", [47807, 47808]);
+const queryIndexSpillReach = createReach("query index spill", QUERY_INDEX_SPILL_REACH);
+afterAll(() => {
+  queryIndexSpillReach.assertReached();
+});
+for (const seed of queryIndexSpillSeeds)
   it(`streams indexed ranges into an exact spilling sort at32MiB seed${String(seed)}`, async () => {
-    const reach = createReach("query index spill", QUERY_INDEX_SPILL_REACH);
+    const reach = queryIndexSpillReach;
     const pg = new PGlite();
     await pg.waitReady;
     try {
@@ -135,16 +140,13 @@ for (const seed of seedsFor("next-query-index-spill", [47807, 47808]))
           },
         ),
         {
-          seed,
-          numRuns: 2,
-          endOnFailure: true,
-          examples: [
+          ...seededExamples(seed, queryIndexSpillSeeds, 2, [
             [512, false],
             [640, true],
-          ],
+          ]),
+          endOnFailure: true,
         },
       );
-      reach.assertReached();
     } finally {
       await pg.close();
     }

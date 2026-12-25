@@ -2,7 +2,7 @@ import type { Expression } from "../../plan/model.js";
 import { encodeQueryIdentity } from "../../engine/query-identity.js";
 import type { ScalarExpr, SortKey } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
-import { requireKeyType, settle, type Typed } from "./coerce.js";
+import { requireKeyType, sameStructure, settle, type Typed } from "./coerce.js";
 import { sortCollation } from "./collation.js";
 import { PlanningError, unsupported } from "./errors.js";
 import { lowerExpression, type ExpressionState, type Scope } from "./expressions.js";
@@ -11,30 +11,7 @@ import { lowerExpression, type ExpressionState, type Scope } from "./expressions
  * temporal casts). No evaluation or reassociation: ORDER BY may reuse its
  * argument slot just as PostgreSQL's aggregate target list does. */
 export function sameExpression(a: unknown, b: unknown): boolean {
-  if (a === b) return true;
-  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
-  if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
-    if (
-      !ArrayBuffer.isView(a) ||
-      !ArrayBuffer.isView(b) ||
-      a.constructor !== b.constructor ||
-      a.byteLength !== b.byteLength
-    )
-      return false;
-    const x = new Uint8Array(a.buffer, a.byteOffset, a.byteLength),
-      y = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
-    for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
-    return true;
-  }
-  const x = Object.entries(a),
-    y = Object.entries(b);
-  return (
-    x.length === y.length &&
-    x.every(
-      ([key, value]) =>
-        Object.hasOwn(b, key) && sameExpression(value, (b as Record<string, unknown>)[key]),
-    )
-  );
+  return sameStructure(a, b, sameExpression);
 }
 
 /**

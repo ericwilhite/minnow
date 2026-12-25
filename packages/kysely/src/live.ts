@@ -124,7 +124,6 @@ interface DedupeEntry {
   readonly originalClose: () => Promise<void>;
   subscribers: number;
   inFlightRefreshes: number;
-  refreshSettled: boolean;
   idleTimer: ReturnType<typeof setTimeout> | null;
   keepAlive: (() => void) | null;
   closed: boolean;
@@ -269,7 +268,6 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
       originalClose,
       subscribers: 0,
       inFlightRefreshes: 0,
-      refreshSettled: false,
       idleTimer: null,
       keepAlive: null,
       closed: false,
@@ -295,7 +293,6 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
       }
       return promise.finally(() => {
         entry.inFlightRefreshes -= 1;
-        entry.refreshSettled = true;
         if (entry.inFlightRefreshes === 0 && entry.subscribers === 0 && !entry.closed) {
           scheduleIdle(entry, true);
         }
@@ -316,7 +313,6 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
         entry.idleTimer = null;
       }
       entry.subscribers += 1;
-      entry.refreshSettled = false;
       if (entry.keepAlive === null) {
         try {
           entry.keepAlive = originalSubscribe(noop);

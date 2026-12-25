@@ -15,13 +15,11 @@ import { MemoryOpfs } from "../../testing/opfs-shim.js";
 import { SimLocks } from "../storage/sim-disk.js";
 import { createOpfsBackend } from "../storage/opfs.js";
 import { Governor, type AdmitOptions, type Grant } from "../memory/governor.js";
-import { openNativeOwnerEngine } from "../owner/native.js";
-import { startOwnerHost } from "../owner/host.js";
+import { startNativeOwnerHost } from "../owner/native-boot.js";
 import { ProtocolClient } from "../owner/client.js";
 import { OwnerConnector } from "../owner/connector.js";
 import type { StepDown } from "../owner/protocol.js";
 import { FakeLockRegistry } from "./fake-locks.js";
-import { createLowerer } from "../lower/create.js";
 import { ScratchSpillService } from "../spill/scratch-spill.js";
 import { snapshotOwner } from "./snapshot-owner-support.js";
 
@@ -33,17 +31,48 @@ it("a cancelled unpublished import steps down, and the next call reconnects to t
   const bytes = await from.exportSnapshot();
   await source.close();
 
-  const backend = createOpfsBackend({
+  const rawBackend = createOpfsBackend({
     name: "db",
     locks: new SimLocks(),
     directory: new MemoryOpfs().root,
   });
   const locks = new FakeLockRegistry();
-  const governors: Governor[] = [];
-  const hosts: Array<Promise<Awaited<ReturnType<typeof startOwnerHost>>>> = [];
+  const governors = new Set<Governor>();
+  const hosts: Array<Promise<Awaited<ReturnType<typeof startNativeOwnerHost>>>> = [];
   let released = 0;
   let armed = false;
   let filler: Grant | undefined;
+  const backend: typeof rawBackend = {
+    fence: rawBackend.fence,
+    async acquire(options) {
+      const lease = await rawBackend.acquire(options);
+      const release = lease.release.bind(lease);
+      (lease as { release: typeof lease.release }).release = async () => {
+        const result = await release();
+        released++;
+        return result;
+      };
+      return lease;
+    },
+    open: (lease) => rawBackend.open(lease),
+    scratch: (lease) => rawBackend.scratch(lease),
+  };
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- Called with its receiver below.
+  const baseAdmit = Governor.prototype.admit;
+  vi.spyOn(Governor.prototype, "admit").mockImplementation(async function (
+    this: Governor,
+    options: AdmitOptions,
+  ) {
+    governors.add(this);
+    // Armed: the reopen's first admission finds the governor full of finite work.
+    if (armed && options.label === "owner startup" && filler === undefined)
+      filler = await baseAdmit.call(this, {
+        label: "finite",
+        minimumBytes: this.capBytes - this.reserveBytes - this.usedBytes - 2 ** 20,
+        spillable: false,
+      });
+    return baseAdmit.call(this, options);
+  });
   const control = new AbortController();
   const reason = new Error("the caller cancelled");
   const client = new ProtocolClient();
@@ -61,39 +90,10 @@ it("a cancelled unpublished import steps down, and the next call reconnects to t
     startOwner(init) {
       let stopped!: (why: StepDown["reason"]) => void;
       const stoppedPromise = new Promise<StepDown["reason"]>((resolve) => (stopped = resolve));
-      const opening = startOwnerHost(
+      const opening = startNativeOwnerHost(
         { ...init, t: "minnow:host" },
-        {
-          openFence: () => backend.acquire(),
-          closeFence: async (fence) => {
-            const result = await fence.release();
-            released++;
-            return result;
-          },
-          epochOf: (fence) => fence.epoch,
-          open(fence) {
-            const governor = new Governor(32 << 20);
-            governors.push(governor);
-            const admit = governor.admit.bind(governor);
-            // Armed: the reopen's first admission finds the governor full of finite work.
-            governor.admit = async (options: AdmitOptions) => {
-              if (armed && options.label === "native owner startup" && filler === undefined)
-                filler = await admit({
-                  label: "finite",
-                  minimumBytes:
-                    governor.capBytes - governor.reserveBytes - governor.usedBytes - 2 ** 20,
-                  spillable: false,
-                });
-              return admit(options);
-            };
-            return openNativeOwnerEngine({
-              lease: fence,
-              backend,
-              governor,
-              planner: createLowerer(),
-            });
-          },
-        },
+        () => backend,
+        { memoryLimitBytes: 32 << 20 },
         {
           locks: locks.context(),
           post: (message) => {
@@ -153,6 +153,7 @@ it("a cancelled unpublished import steps down, and the next call reconnects to t
     connector.close();
     client.close();
     for (const host of hosts) await (await host).stop("closing", true);
-    expect(governors.map((governor) => governor.usedBytes)).toEqual(governors.map(() => 0));
+    const list = [...governors];
+    expect(list.map((governor) => governor.usedBytes)).toEqual(list.map(() => 0));
   }
 }, 30_000);

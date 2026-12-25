@@ -24,7 +24,7 @@ import { PageCache } from "../storage/page-cache.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { MAX_RUN_ARENA_BYTES, MIN_RUN_ARENA_BYTES } from "../storage/bounded-free-space.js";
 import { countingBudget, countingMemory } from "../storage/space-test-support.js";
-import { ScriptedMetadataPages } from "./metadata-test-support.js";
+import { ScriptedMetadataPages } from "../storage/metadata-test-support.js";
 import { METADATA_PAGE_BYTES, type DataRange } from "../storage/contract.js";
 import { SpaceFailedError } from "../storage-errors.js";
 import { encodeListPage, type ExtentListPage } from "../storage/extent-list.js";

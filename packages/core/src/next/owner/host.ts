@@ -7,7 +7,7 @@ import { validateStoreName } from "../store-name.js";
  * dedicated worker hosting in place). It takes the fence, opens the engine, serves clients and
  * steps down (election.ts).
  *
- * ## Startup (rulings R13, R16.6)
+ * ## Startup
  * 1. `acquireFenced`: the fence lock `minnow:<db>`, then the engine's sync handles with bounded
  *    retry (the lock frees before a dead owner's handles).
  * 2. `factory.open(fence)`: store session → extent space → write path (one log scan and replay)
@@ -116,7 +116,7 @@ export type OwnerHostStatus =
 /** Messages the page posts to its owner worker after `minnow:host`. */
 export type OwnerHostCommand =
   | { readonly t: "minnow:lifecycle"; readonly event: LifecycleEvent; readonly platform: Platform }
-  /** Step down gracefully (DECISIONS.md "Step-down"): the page terminates the worker on `stopped`. */
+  /** Step down gracefully: the page terminates the worker on `stopped`. */
   | { readonly t: "minnow:stepDown"; readonly reason?: StepDown["reason"] }
   /** A new connection for the page that hosts this owner, where no broker brings one. */
   | { readonly t: "minnow:client"; readonly clientPort: MessagePort }
@@ -557,7 +557,7 @@ async function startHost<F>(
       reportRelease("Forced owner release failed; reload this page", error);
     });
   };
-  /** Removes the locks' loss listeners when the owner lets them go (#84 round 5 review, P2). */
+  /** Removes the locks' loss listeners when the owner lets them go. */
   const lossWatches: Array<() => void> = [];
   const stop = (reason: StepDown["reason"], graceful: boolean, fatal = false): Promise<void> => {
     if (stopped !== null) {

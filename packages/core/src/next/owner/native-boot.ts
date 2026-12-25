@@ -11,6 +11,8 @@ import {
   type StoreSession,
 } from "../storage/contract.js";
 import { FIXED_CACHE_BYTES } from "../storage/page-cache.js";
+import { ROOT_BANK_BYTES } from "../storage/root-memory.js";
+import { METADATA_WORKSPACE_BYTES } from "../storage/metadata-journal.js";
 import { ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
 import {
   returnIdleOnReclaim,
@@ -59,7 +61,7 @@ import {
   type OwnerHostDeps,
   type StorageFullWatch,
 } from "./host.js";
-/** Reviewed public default owner memory cap (256 MiB). Never an unbounded/null fallback. */
+/** The default owner memory cap (256 MiB). Never an unbounded/null fallback. */
 export const DEFAULT_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
 
 /**
@@ -266,13 +268,21 @@ class MemorySnapshotScratch implements ScratchSpace {
     if (bytes === 0) return;
     const signal = this.#signal;
     const holdings = this.#holdings;
-    const admitted = await this.#governor.admit({
-      label: "in-memory snapshot scratch",
-      minimumBytes: bytes,
-      spillable: false,
-      ...(signal === undefined ? {} : { signal }),
-      ...(holdings === undefined ? {} : { holdings }),
-    });
+    const label = "in-memory snapshot scratch";
+    // An import keeps its other grants while it waits for a page.
+    const chain = holdings === undefined ? null : holderChain(this.#governor, label);
+    let admitted: Grant;
+    try {
+      admitted = await this.#governor.admit({
+        label,
+        minimumBytes: bytes,
+        spillable: false,
+        ...(signal === undefined ? {} : { signal }),
+        ...(chain === null || holdings === undefined ? {} : { holdsCredit: chain, holdings }),
+      });
+    } finally {
+      chain?.close();
+    }
     if (!admitted.allocate(bytes)) {
       admitted.close();
       throw new TypeError("Lost in-memory snapshot scratch admission");
@@ -407,10 +417,13 @@ async function openResources(
     importing = false,
     notified = false;
   const failureListeners = new Set<(error: Error) => void>();
-  // Full storage is not a failure: the frozen write path still answers reads.
+  // Full storage is not a failure: the frozen write path still answers reads. While an import is
+  // replacing the store, its own recovery decides publication and reopen outcomes.
   const healthError = (): Error | null =>
-    path?.failure ??
-    (space?.failed && path?.storageFull == null ? new SpaceFailedError(space.failed) : null);
+    importing
+      ? null
+      : (path?.failure ??
+        (space?.failed && path?.storageFull == null ? new SpaceFailedError(space.failed) : null));
   const openedAt = performance.now();
   let fullWatch: StorageFullWatch | null = null,
     probing: Promise<void> | null = null,
@@ -593,14 +606,24 @@ async function openResources(
   const reopen = async (kept: readonly Grant[] = [], signal?: AbortSignal) => {
     await closeSessionStorage();
     session = await openSession();
-    startup = await governor.admit({
-      label: "owner startup",
-      minimumBytes: 0,
-      spillable: true,
-      ...(kept.length === 0 ? {} : { holdings: () => ({ grants: kept }) }),
-      ...waitOnly(signal),
-    });
+    const reopening = holderChain(governor, "owner startup");
+    try {
+      startup = await governor.admit({
+        label: "owner startup",
+        minimumBytes: FIXED_CACHE_BYTES + ROOT_BANK_BYTES + METADATA_WORKSPACE_BYTES,
+        spillable: true,
+        holdsCredit: reopening,
+        holdings: () => ({ grants: kept }),
+        ...waitOnly(signal),
+      });
+    } finally {
+      reopening.close();
+    }
     returnIdleOnReclaim(startup);
+    // The space charges its page cache and root bank to their own cache accounts, in its first
+    // synchronous step: their share of the minimum is given back for them just before, or the
+    // reopen would need it twice.
+    startup.release(FIXED_CACHE_BYTES + ROOT_BANK_BYTES);
     space = await openExtentSpace(session, {
       reachable: listedRootExtents(),
       walk: reachableExtents(),
@@ -761,15 +784,21 @@ async function openResources(
           retainedInput: () => (space?.stats.retainedBytes ?? 0) + FIXED_CACHE_BYTES,
         });
         const reserveCheck = async (bytes: number, kept: readonly Grant[]) => {
-          check.push(
-            await governor.admit({
-              label: "snapshot publication check",
-              minimumBytes: bytes,
-              spillable: false,
-              signal,
-              holdings: () => keeps(kept),
-            }),
-          );
+          const checking = holderChain(governor, "snapshot publication check");
+          try {
+            check.push(
+              await governor.admit({
+                label: "snapshot publication check",
+                minimumBytes: bytes,
+                spillable: false,
+                signal,
+                holdsCredit: checking,
+                holdings: () => keeps(kept),
+              }),
+            );
+          } finally {
+            checking.close();
+          }
         };
         importing = true;
         memoryScratch?.beginImport(signal, () => keeps(check));
@@ -865,6 +894,8 @@ async function openResources(
           }
         } finally {
           importing = false;
+          // The checks a rejected write of the reopened store asked for meanwhile were skipped.
+          scheduleHealthCheck();
         }
         const answer = importAnswer({
           publication,
@@ -1049,8 +1080,8 @@ export async function openOwner(input: OwnerBootOptions): Promise<Owner> {
     close,
   };
 }
-/** The real worker host uses the same boot resources, plus the existing election/lifecycle
- * machinery. Entry-point side effects and exported worker barrels remain a cutover step. */
+/** The real worker host uses the same boot resources, plus the election/lifecycle
+ * machinery. */
 export async function startNativeOwnerHost(
   init: OwnerHostInit,
   backendFor: (

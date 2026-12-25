@@ -349,11 +349,11 @@ function aggregateDraft(
   const ordered = (fn: string) => aggregateOrder(expression, fn, arg, scope, state);
   switch (name) {
     case "SUM": {
-      // ir/functions.ts AGGREGATES (R19) types every aggregate.
+      // ir/functions.ts AGGREGATES types every aggregate.
       const result = aggregateResult("sum", [type]);
       if (result === null)
         throw new PlanningError(`function sum(${type.kind}) does not exist`, "42883");
-      // D2 / R17.2: SUM(int8) is exact and renders bigint; SUM(int2/int4) renders number.
+      // SUM(int8) is exact and renders bigint; SUM(int2/int4) renders number.
       return {
         fn: "sum",
         args: [arg],

@@ -89,8 +89,9 @@ let statements = 0;
 
 /**
  * PGlite 0.5.5 faults after about 1,470 errors in one instance ("function signature mismatch",
- * then 54001 on every statement): a fresh instance every 100 statements (each probe can raise
- * several), and a probe PGlite faulted in runs again once on a fresh instance.
+ * then 54001 on every statement): restart every 200 statements (a statement's probes raise at
+ * most five errors, so 1,000), and any probe PGlite faults in retries once on a fresh
+ * instance.
  */
 async function freshPostgres(): Promise<void> {
   await pg.close().catch(() => undefined);
@@ -320,7 +321,7 @@ for (const seed of seedsFor("next-snapshot-corpus", [0x6701, 0x6702]))
         reach.reach("transaction control, not probed");
         continue;
       }
-      if (++statements % 100 === 0) await freshPostgres();
+      if (++statements % 200 === 0) await freshPostgres();
       probed++;
       let before: boolean | null = null;
       // Rejected before PostgreSQL's snapshot: several statements, or a raw parse that fails.

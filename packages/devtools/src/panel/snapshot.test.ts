@@ -2,7 +2,6 @@
 import { MinnowDatabase } from "@minnowdb/core";
 import { SnapshotFormatError, SnapshotVersionError } from "@minnowdb/core/snapshots";
 import { MemoryBackend } from "@minnowdb/core/storage/memory";
-import type { LegacySnapshotSummary as SnapshotSummary } from "../types.js";
 import { describe, expect, it, vi } from "vitest";
 import {
   confirmRestore,
@@ -12,17 +11,17 @@ import {
   describeSnapshotError,
   snapshotFileName,
   summaryOf,
+  type DevtoolsSnapshotSummary,
 } from "./snapshot.js";
 import { formatBytes } from "../format.js";
 import type { ConfirmLayer, ConfirmRequest } from "../confirm.js";
 
-const summary: SnapshotSummary = {
-  formatVersion: 1,
+const summary: DevtoolsSnapshotSummary = {
+  format: "portable-1.0",
   version: 42,
-  createdAt: "2026-08-16T10:11:12.000Z",
   tableCount: 5,
-  blockCount: 31,
-  payloadBytes: 3_100_000,
+  rowCount: 120,
+  sourceLsn: 9,
   byteLength: 3_145_728,
 };
 
@@ -124,7 +123,8 @@ describe("confirmRestore", () => {
       size: "3.0 MB",
       version: "42",
       tables: "5",
-      taken: "2026-08-16T10:11:12.000Z",
+      rows: "120",
+      LSN: "9",
       call: "importSnapshot(bytes)",
     });
     expect(request.warning).toMatch(/replaces the current database/i);

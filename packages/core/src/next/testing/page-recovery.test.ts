@@ -13,7 +13,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { classifyError } from "../owner/classify-error.js";
 import type { MinnowDatabaseClient } from "../owner/database-client.js";
-import { fullStorageTiming } from "../owner/full-storage-timing.js";
+import { fullStorageTiming, RestartPace } from "../owner/full-storage-timing.js";
 import { OwnerServer } from "../owner/server.js";
 import { rootUnsettled, StoreCorruptionError } from "../storage-errors.js";
 import { StoreQuotaError, type StorageBackend, type StoreSession } from "../storage/contract.js";
@@ -202,20 +202,41 @@ it.each([1, 2, 3])(
   },
 );
 
+/**
+ * When each start that `RestartPace` spaces began. Every other one then takes 4 ms more to reach
+ * the store, as on a slow machine: two opens may be that much closer together than their starts.
+ */
+function spacedStarts(): number[] {
+  const starts: number[] = [];
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its own `this` below
+  const started = RestartPace.prototype.started;
+  vi.spyOn(RestartPace.prototype, "started").mockImplementation(function (this: RestartPace) {
+    starts.push(performance.now());
+    started.call(this);
+    const late = performance.now() + (starts.length % 2 === 0 ? 0 : 4);
+    while (performance.now() < late);
+  });
+  return starts;
+}
+
 const loops = (["page", "worker"] as const).flatMap((kind) =>
   [1, 2, 3].map((at) => ({ kind, at })),
 );
 it.each(loops)(
   "reopens less and less often while root $at of every compaction is refused, and loses no commit ($kind)",
   async ({ kind, at }) => {
+    const starts = spacedStarts();
     for (const powerLoss of [false, true]) {
+      starts.length = 0;
       const world = new FullStorageWorld({ store: "OPFS", durability: "strict", seed: at });
       const opens: number[] = [];
+      const begun: number[] = []; // Where the start of each open began.
       let roots = -1;
       world.wrap = (backend) =>
         tapped(backend, (call) => {
           if (call !== "open") return;
           opens.push(performance.now());
+          begun.push(starts.at(-1) ?? Infinity);
           roots = -1; // An open flushes the roots too: that one may succeed.
         });
       const db: MinnowDatabaseClient = kind === "page" ? await world.page() : world.tab().db;
@@ -242,10 +263,14 @@ it.each(loops)(
       expect(opens.length).toBeGreaterThanOrEqual(5);
       // 0, 1, 2, 4, ... 512 ms: the twelfth start lasts longer than this test loops.
       expect(opens.length).toBeLessThanOrEqual(12);
+      expect(new Set(begun).size, "every open has a spaced start of its own").toBe(opens.length);
+      // The page counts from where a start begins, the worker from after its owner's open.
+      const from = kind === "page" ? begun : opens;
       for (let k = 2; k < opens.length; k++)
-        expect((opens[k] ?? 0) - (opens[k - 1] ?? 0), `the wait before open ${String(k + 1)}`)
-          // The worker counts from a moment before its owner's open to one after it.
-          .toBeGreaterThanOrEqual(2 ** (k - 2));
+        expect(
+          (opens[k] ?? 0) - (from[k - 1] ?? 0),
+          `the wait before open ${String(k + 1)}`,
+        ).toBeGreaterThanOrEqual(2 ** (k - 2));
       if (powerLoss) world.powerLoss();
       expect(await answered(db.close())).not.toBe("no answer");
       const again = await world.page();
