@@ -2267,10 +2267,12 @@ class ComposedSession implements EngineSession {
     // committed rows not flushed yet, and memory set aside for its next steps.
     const { writePath } = this.#engine;
     let triggers = TriggerBatches.start(options);
-    if (triggers === null && writePath.hasReclaimableIdleState?.() === true) {
-      await writePath.reclaimIdleForRetry?.(context.signal, tx).catch(() => false);
-      context.signal.throwIfAborted();
-      triggers = TriggerBatches.start(options);
+    if (triggers === null) {
+      if (writePath.hasReclaimableIdleState?.() === true) {
+        await writePath.reclaimIdleForRetry?.(context.signal, tx).catch(() => false);
+        context.signal.throwIfAborted();
+      }
+      triggers = TriggerBatches.start(options, true);
     }
     if (triggers === null) return null;
     const rowRules = new StatementRules(

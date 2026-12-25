@@ -163,6 +163,8 @@ export interface TriggerBatchOptions {
 export class TriggerBatches implements TableRowTriggers {
   readonly #options: TriggerBatchOptions;
   readonly #memory: FreeMemory;
+  /** Started with less than `START_BYTES` free. */
+  readonly #short: boolean;
   readonly #captures = new Map<string, Capture>();
   readonly #events = new Map<string, EventBatch>();
   readonly #old = new Map<string, ReadonlySet<number>>();
@@ -174,8 +176,13 @@ export class TriggerBatches implements TableRowTriggers {
    * answers what it answered. */
   readonly #sequenceAttempt = { value: 0 };
 
-  /** Null when its memory is not free at once. */
-  static start(options: TriggerBatchOptions): TriggerBatches | null {
+  /**
+   * Null when its memory is not free at once. `anyway` starts with less than `START_BYTES` free:
+   * what the statement needs may still fit, a try that runs out takes well under a second, and row
+   * by row takes milliseconds for each row. A refusal then never stands: nothing proved that row
+   * by row meets it too.
+   */
+  static start(options: TriggerBatchOptions, anyway = false): TriggerBatches | null {
     const { governor, label } = options;
     const admit = (bytes: number, share: number): Grant | null =>
       governor.tryAdmit({
@@ -185,13 +192,15 @@ export class TriggerBatches implements TableRowTriggers {
       });
     const probe = admit(START_BYTES, 8);
     probe?.close();
-    if (probe === null && !options.memoryComing()) return null;
+    const short = probe === null && !options.memoryComing();
+    if (short && !anyway) return null;
     const grant = admit(KEPT_BYTES, 32);
-    return grant === null ? null : new TriggerBatches(options, grant);
+    return grant === null ? null : new TriggerBatches(options, grant, short);
   }
 
-  private constructor(options: TriggerBatchOptions, grant: Grant) {
+  private constructor(options: TriggerBatchOptions, grant: Grant, short: boolean) {
     this.#options = options;
+    this.#short = short;
     this.#memory = new FreeMemory(grant);
     for (const batch of options.plan.events) {
       const key = `${String(batch.tableId)}:${batch.event}`;
@@ -203,7 +212,7 @@ export class TriggerBatches implements TableRowTriggers {
 
   /** Whether its statement, refused memory now, stays refused (`ROW_BY_ROW_ROWS`). */
   get refusalStands(): boolean {
-    return (this.#statement?.changedRows ?? 0) > ROW_BY_ROW_ROWS;
+    return !this.#short && (this.#statement?.changedRows ?? 0) > ROW_BY_ROW_ROWS;
   }
 
   attach(statement: StatementImpl): void {
