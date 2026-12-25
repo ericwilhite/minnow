@@ -278,7 +278,7 @@ export class ByteSet {
   /** Charges its initial arena and slot array (the caller's minimum covers them). */
   constructor(readonly charge: { allocate(n: number): boolean; free(n: number): void }) {
     const initial = 4096 + 64 * 4;
-    if (!charge.allocate(initial)) throw new RangeError("A sort's byte set must be admitted");
+    if (!charge.allocate(initial)) throw noRoom("sort", initial, "byte set");
     this.charged = initial;
   }
 

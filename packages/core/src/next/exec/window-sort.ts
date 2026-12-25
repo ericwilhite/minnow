@@ -36,6 +36,7 @@ import {
   type Vector,
 } from "../vector/vector.js";
 import { ColumnStore, wordsOf } from "./column-store.js";
+import { noRoom } from "./errors.js";
 import { compareDecimals } from "./semantic.js";
 import { runToEnd, SLICE_ROWS, Slice, type SlicedJob } from "./slices.js";
 import { compareRanges, isByteCollation, mergeSortJob, type SortColumn } from "./sort-keys.js";
@@ -2355,7 +2356,10 @@ export class GroupedTopK {
       decExactScale: 0,
     }));
 
-    if (!charge.allocate(TOP_K_SCRATCH_BYTES)) throw new RangeError("GroupedTopK scratch refused");
+    if (!charge.allocate(TOP_K_SCRATCH_BYTES)) {
+      this.#parts.close();
+      throw noRoom("window", TOP_K_SCRATCH_BYTES, "GroupedTopK scratch");
+    }
     this.#batchScratch = {
       gids: new Int32Array(BATCH_ROWS),
       accept: new Uint16Array(BATCH_ROWS),
@@ -2395,7 +2399,7 @@ export class GroupedTopK {
     if (this.#parts.part === null) {
       if (!this.#reserveGroups(1)) {
         this.close();
-        throw new RangeError("GroupedTopK initial group refused");
+        throw noRoom("window", GROUP_STATE_BYTES, "GroupedTopK initial group");
       }
       this.#parts.groups = 1;
       this.#pRows.push([]);

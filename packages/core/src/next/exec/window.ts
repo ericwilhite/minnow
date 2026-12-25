@@ -31,6 +31,7 @@ import { ownedController } from "../signals.js";
 import { WindowCheckpoint, WINDOW_ORDINAL_BYTES } from "./window-checkpoint.js";
 import { slotOf, isValidSlot } from "./kernels/vectors.js";
 import { NumericOutOfRangeError, noRoom } from "./errors.js";
+import { MemoryAdmissionError } from "../memory-values.js";
 import { isFloat8Final, isVariance, WINDOW_FLOAT_STATE_BYTES } from "./window-float.js";
 import { bigintBytes, type Grant, type Loan } from "../memory/governor.js";
 import { decimalAverages, integerAverages, type DecimalResult } from "./kernels/decimal-div.js";
@@ -600,7 +601,8 @@ export class WindowOperator implements Operator {
           new Charge(grant),
           partitionRead(spec),
         );
-      } catch {
+      } catch (error) {
+        if (!(error instanceof MemoryAdmissionError)) throw error;
         this.#groupedTopK = null;
       }
     if (this.#groupedTopK === null && groupedLikelyFits && canGroupedSort)
@@ -612,7 +614,8 @@ export class WindowOperator implements Operator {
           new Charge(grant),
           partitionRead(spec),
         );
-      } catch {
+      } catch (error) {
+        if (!(error instanceof MemoryAdmissionError)) throw error;
         // Its first buffers were refused: the sort operator takes the rows.
         this.#grouped = null;
       }
@@ -803,7 +806,8 @@ export class WindowOperator implements Operator {
             new Charge(this.#context.grant),
             partitionRead(this.spec),
           );
-        } catch {
+        } catch (error) {
+          if (!(error instanceof MemoryAdmissionError)) throw error;
           // Allocation failed; grouped stays null and drains straight to `#sort` below.
         }
         this.#evaluator.checkAborted();
@@ -869,7 +873,8 @@ export class WindowOperator implements Operator {
           new Charge(this.#context.grant),
           partitionRead(this.spec),
         );
-      } catch {
+      } catch (error) {
+        if (!(error instanceof MemoryAdmissionError)) throw error;
         // Allocation failed; grouped stays null and drains straight to `#sort` below.
       }
       const partCol = this.spec.partitionBy[0] ?? -1;
@@ -986,7 +991,8 @@ export class WindowOperator implements Operator {
         new Charge(this.#context.grant),
         partitionRead(this.spec),
       );
-    } catch {
+    } catch (error) {
+      if (!(error instanceof MemoryAdmissionError)) throw error;
       // Allocation failed: drain `grouped` straight to `this.#sort` below.
     }
     const store = grouped.store;
@@ -1863,7 +1869,20 @@ class Evaluator implements Operator {
     groupedFallbacks: 0,
     singleRowPartitions: 0,
     flagRefusals: 0,
-    sort: undefined as unknown as SortProfile,
+    sort: {
+      mode: "keys",
+      rowsIn: 0,
+      rowsOut: 0,
+      rejected: 0,
+      compactions: 0,
+      runs: 0,
+      mergePasses: 0,
+      spilledBytes: 0,
+      peakHeldBytes: 0,
+      loans: 0,
+      operandBytes: 0,
+      thresholdBytes: 0,
+    },
   };
 
   constructor(
