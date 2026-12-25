@@ -5537,6 +5537,25 @@ export const WINDOW_TOPK_LIFECYCLE_REACH = [
   "zero resources",
 ] as const;
 
+/** next/exec/window-transfer.test.ts: the routes and ends whose batches were counted back. */
+export const WINDOW_TRANSFER_REACH = [
+  "top rows",
+  "grouped rows",
+  "sort",
+  "finished",
+  "cancelled before a push",
+  "cancelled in a push",
+  "spill failed",
+  "a row store threw",
+  "top rows refused",
+  "top rows refused, then top rows took",
+  "top rows refused, then top rows refused",
+  "grouped rows refused",
+  "grouped rows refused, then top rows took",
+  "grouped rows refused, then top rows refused",
+  "a push after the end",
+] as const;
+
 export const SQL_ALIAS_ISOLATION_REACH = [
   "text alias mutation",
   "integer alias mutation",

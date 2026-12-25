@@ -1203,19 +1203,12 @@ export class WindowOperator implements Operator {
     return;
   }
 
-  #pushTopKNow(batch: Batch, start: bigint, transfer?: Transfer): MaybePromise<void> {
-    const topK = this.#groupedTopK;
-    if (topK === null) {
-      let input: Batch;
-      try {
-        input = this.#withOrdinals(batch, start);
-      } catch (error) {
-        transfer?.release();
-        throw error;
-      }
-      if (this.#sort.push(input, transfer) === "blocked") return this.#sort.ready();
-      return;
-    }
+  #pushTopKNow(
+    topK: GroupedTopK,
+    batch: Batch,
+    start: bigint,
+    transfer?: Transfer,
+  ): MaybePromise<void> {
     let added: boolean;
     try {
       added = topK.add(batch);
@@ -1234,41 +1227,33 @@ export class WindowOperator implements Operator {
       return this.#postTopKAdd(topK);
     }
     if (topK.canCompact) {
-      return Promise.resolve().then(
-        async () => {
-          let handed = false;
-          try {
-            const compacted = await this.#compactTopK();
-            this.#evaluator.checkAborted();
-            if (compacted && this.#groupedTopK !== null && this.#groupedTopK.add(batch)) {
-              handed = true;
-              transfer?.release();
-              const tk = this.#groupedTopK;
-              if (tk.hasPendingFlushes) {
-                const flushed = runSliced(
-                  tk.flushPendingJob(this.#pushSlice),
-                  this.#pushSlice,
-                  () => this.#evaluator.checkAborted(),
-                );
-                if (isPromise(flushed)) await flushed;
-              }
-              return;
-            }
-            await this.#fallbackTopK();
-            this.#evaluator.checkAborted();
-            const input = this.#withOrdinals(batch, start);
+      return Promise.resolve().then(async () => {
+        let handed = false;
+        try {
+          const compacted = await this.#compactTopK();
+          this.#evaluator.checkAborted();
+          if (compacted && this.#groupedTopK !== null && this.#groupedTopK.add(batch)) {
             handed = true;
-            if (this.#sort.push(input, transfer) === "blocked") return await this.#sort.ready();
-          } catch (error) {
-            if (!handed) transfer?.release();
-            throw error;
+            transfer?.release();
+            const tk = this.#groupedTopK;
+            if (tk.hasPendingFlushes) {
+              const flushed = runSliced(tk.flushPendingJob(this.#pushSlice), this.#pushSlice, () =>
+                this.#evaluator.checkAborted(),
+              );
+              if (isPromise(flushed)) await flushed;
+            }
+            return;
           }
-        },
-        (error: unknown) => {
-          transfer?.release();
+          await this.#fallbackTopK();
+          this.#evaluator.checkAborted();
+          const input = this.#withOrdinals(batch, start);
+          handed = true;
+          if (this.#sort.push(input, transfer) === "blocked") return await this.#sort.ready();
+        } catch (error) {
+          if (!handed) transfer?.release();
           throw error;
-        },
-      );
+        }
+      });
     }
     return Promise.resolve()
       .then(() => this.#fallbackTopK())
@@ -1291,19 +1276,12 @@ export class WindowOperator implements Operator {
       );
   }
 
-  #pushGroupedNow(batch: Batch, start: bigint, transfer?: Transfer): MaybePromise<void> {
-    const grouped = this.#grouped;
-    if (grouped === null) {
-      let input: Batch;
-      try {
-        input = this.#withOrdinals(batch, start);
-      } catch (error) {
-        transfer?.release();
-        throw error;
-      }
-      if (this.#sort.push(input, transfer) === "blocked") return this.#sort.ready();
-      return;
-    }
+  #pushGroupedNow(
+    grouped: GroupedRows,
+    batch: Batch,
+    start: bigint,
+    transfer?: Transfer,
+  ): MaybePromise<void> {
     let added: boolean;
     try {
       added = grouped.add(batch);
@@ -1390,7 +1368,7 @@ export class WindowOperator implements Operator {
       if (topK !== null) {
         this.#evaluator.checkAborted();
         handed = true;
-        const direct = this.#pushTopKNow(batch, start, transfer);
+        const direct = this.#pushTopKNow(topK, batch, start, transfer);
         if (isPromise(direct)) {
           this.#pending = this.#track(direct);
           return "blocked";
@@ -1401,7 +1379,7 @@ export class WindowOperator implements Operator {
       if (grouped !== null) {
         this.#evaluator.checkAborted();
         handed = true;
-        const direct = this.#pushGroupedNow(batch, start, transfer);
+        const direct = this.#pushGroupedNow(grouped, batch, start, transfer);
         if (isPromise(direct)) {
           this.#pending = this.#track(direct);
           return "blocked";
