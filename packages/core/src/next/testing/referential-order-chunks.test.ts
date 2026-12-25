@@ -212,3 +212,25 @@ it("offers to yield after a bounded number of children, however many each parent
   expect(most).toBeLessThanOrEqual(400);
   await db.close();
 }, 30_000);
+
+it("looks up each parent a bounded number of times where an action stops every chunk", async () => {
+  // SET NULL of a column with a CHECK may refuse, so it is not written with the rest of its chunk.
+  const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  await db.execute("CREATE TABLE p (id INT PRIMARY KEY, u INT UNIQUE)");
+  await db.execute(
+    "CREATE TABLE c (id INT PRIMARY KEY, a INT REFERENCES p(id) ON DELETE SET NULL, b INT REFERENCES p(u) ON DELETE CASCADE, CHECK (a IS NULL OR a > 0))",
+  );
+  await db.execute("INSERT INTO p SELECT n, n + 10000 FROM generate_series(1, 1500) s(n)");
+  await db.execute("INSERT INTO c SELECT n, n, NULL FROM generate_series(1, 1500) s(n)");
+  let lookups = 0;
+  watchLookups(() => lookups++);
+  const before = deleteOrderWork.barriers;
+  expect((await db.execute("DELETE FROM p")).affectedRows).toBe(1500);
+  expect(deleteOrderWork.barriers - before).toBeGreaterThan(500);
+  expect((await db.query("SELECT count(*)::int, count(a)::int FROM c")).tuples()).toEqual([
+    [1500, 0],
+  ]);
+  // Two keys of 1,500 parents, each asked a few times.
+  expect(lookups).toBeLessThan(2 * 1500 * 6);
+  await db.close();
+}, 30_000);

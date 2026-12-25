@@ -2878,10 +2878,10 @@ export class StatementImpl implements Statement {
             deleteOrderWork.barriers++;
             await runRowDirect(left, barrierFrom, barrierTo, keys, barrier.j);
           }
-          adaptiveCap =
-            activeRows < chunkRows
-              ? Math.max(1, Math.min(maxChunkParents, activeRows * 2))
-              : Math.min(maxChunkParents, adaptiveCap * 2);
+          // A chunk that was cut short, by its children or by a barrier, looked up rows in vain:
+          // the next one takes twice what this one ran, so all of them look up a few times the rows.
+          const ran = barrier === null ? activeRows : barrier.i + 1;
+          adaptiveCap = Math.min(maxChunkParents, (ran < chunkRows ? ran : adaptiveCap) * 2);
           pos = nextPos;
         } finally {
           if (chargedBytes > 0) budget?.free(chargedBytes);
