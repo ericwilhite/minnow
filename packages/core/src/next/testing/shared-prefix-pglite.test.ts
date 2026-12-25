@@ -16,7 +16,7 @@ import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { planCloneStats } from "../../engine/query.js";
-import { SHARED_PREFIX_REACH, createReach } from "../../testing/reach.js";
+import { FULL_JOIN_PREFIX_REACH, SHARED_PREFIX_REACH, createReach } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabase } from "../owner/entries/index.js";
 import { MemoryBackend } from "../owner/entries/storage/memory.js";
@@ -408,6 +408,44 @@ describe("a chain of LATERAL sources over a shared prefix", () => {
           await matches(`SELECT b.id, x2.a FROM ${from} ${steps} ${later} WHERE ${guard}`);
   });
 
+  it("runs no step for a row that the ON of an earlier step removed", async () => {
+    // `b.k` is 0 in one row of `p`: only the ON of `x0` keeps it from the division.
+    for (const counted of ["e.k = b.k", "e.k <= b.k"])
+      for (const on of ["b.k <> 0", "x0.m > 0"])
+        for (const divides of [
+          "SELECT 6 / b.k AS v FROM q e WHERE e.a < b.a ORDER BY e.id LIMIT 1",
+          "SELECT sum(6 / b.k + e.a) AS v FROM q e WHERE e.a < b.a",
+        ])
+          expect(
+            await matches(
+              `SELECT b.id, y.v FROM p b JOIN LATERAL (SELECT max(e.k) AS m FROM q e WHERE ${counted}) x0 ON ${on}
+               JOIN LATERAL (${divides}) y ON true`,
+            ),
+          ).toHaveLength(2);
+  });
+
+  it("keeps the rows a FULL JOIN adds, whatever removed their match before it", async () => {
+    // The last LATERAL reads nothing of `x0`, but a row of `b` that `x0` removes is no match.
+    const pairs = "SELECT e.id FROM q e WHERE e.a < b.k ORDER BY 1 LIMIT 2";
+    for (const before of [
+      `t b JOIN LATERAL (${pairs}) x0 ON x0.id = b.a`,
+      `t b CROSS JOIN LATERAL (${pairs}) x0`,
+      `t b LEFT JOIN LATERAL (${pairs}) x0 ON x0.id = b.a`,
+      `t b JOIN q x0 ON x0.id = b.a AND x0.a < b.k`,
+    ])
+      for (const after of [
+        "FULL JOIN t z ON z.k = b.a",
+        "FULL JOIN t z ON z.k = b.a LEFT JOIN q g ON g.id = z.id",
+        "FULL JOIN (SELECT * FROM t WHERE id > 2) z ON z.k = b.a FULL JOIN p g ON g.id = z.id",
+      ])
+        for (const last of [
+          "SELECT max(e.id) AS a FROM q e WHERE e.a < z.id AND e.k IS DISTINCT FROM b.id",
+          "SELECT e.id AS a FROM q e WHERE e.a < z.id OR e.k = b.id ORDER BY e.a DESC, e.id LIMIT 1",
+          "SELECT count(*)::int AS a FROM q e WHERE e.k = z.k",
+        ])
+          await matches(`SELECT b.id, z.id AS z, y.a FROM ${before} ${after}, LATERAL (${last}) y`);
+  });
+
   it("changes an UPDATE's rows by what a LATERAL chain over its target gives", async () => {
     // PostgreSQL refuses to read the target there. Where Minnow answers, it is to be what the
     // chain gives over the same rows in a SELECT.
@@ -511,5 +549,58 @@ describe("a chain of LATERAL sources over a shared prefix", () => {
       reach.assertReached();
     },
     120_000,
+  );
+
+  it.each(seedsFor("next-full-join-prefix", [0x5a21, 0x5a22]))(
+    "keeps the rows a FULL JOIN adds for any step before and after it (seed %i)",
+    async (seed) => {
+      const reach = createReach("LATERAL over a FULL JOIN", FULL_JOIN_PREFIX_REACH);
+      const step = fc.record({
+        kind: fc.constantFrom(...kinds),
+        source: fc.constantFrom(...sources),
+        join: fc.constantFrom("LEFT JOIN", "JOIN"),
+      });
+      const shape = fc.record({
+        before: fc.array(step, { minLength: 1, maxLength: 2 }),
+        on: fc.constantFrom("true", "x0.id > b.id", "x0.id = b.id"),
+        full: fc.array(fc.constantFrom("t", "p", "(SELECT * FROM q WHERE id < 9)"), {
+          minLength: 1,
+          maxLength: 2,
+        }),
+        after: step,
+        of: fc.constantFrom("b", "z0", "z1", "x0"),
+        // Another source the last step reads: with `z0` and `b`, both sides of the FULL JOIN.
+        and: fc.constantFrom(null, "b", "z0"),
+      });
+      await fc.assert(
+        fc.asyncProperty(shape, async ({ before, on, full, after, of, and }) => {
+          reach.beginHistory();
+          await renewPostgres();
+          let from = "t b";
+          for (const [at, { kind, source, join }] of before.entries())
+            from += ` ${join} LATERAL (${kind.sql("b", source, `n${String(at)}`)}) x${String(at)} ON ${at === 0 ? on : "true"}`;
+          for (const [at, table] of full.entries())
+            from += ` FULL JOIN ${table} z${String(at)} ON z${String(at)}.id = b.id`;
+          const last = of === "z1" && full.length === 1 ? "z0" : of;
+          const body = after.kind.sql(last, after.source, "n9");
+          from += ` LEFT JOIN LATERAL (${and === null ? body : `SELECT w.id, w.a FROM (${body}) w WHERE w.id IS DISTINCT FROM ${and}.id`}) y ON true`;
+          const rows = await matches(`SELECT b.id, x0.id AS x, z0.id AS z, y.a FROM ${from}`);
+          if (typeof rows === "string") return;
+          reach.reach(`last step reads ${last}`);
+          if (and !== null && (and === "b") !== (last === "b"))
+            reach.reach("last step reads both sides");
+          if (full.length > 1) reach.reach("two FULL JOINs");
+          if (before.length > 1) reach.reach("two steps before");
+          if (
+            before.some(({ join }) => join === "JOIN") &&
+            rows.some((row) => row.startsWith("null|"))
+          )
+            reach.reach("a row added beside a step that removes rows");
+        }),
+        { seed, numRuns: 120 },
+      );
+      reach.assertReached();
+    },
+    60_000,
   );
 });

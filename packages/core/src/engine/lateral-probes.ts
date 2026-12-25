@@ -616,7 +616,7 @@ function mayFail(block: CompiledQuery): boolean {
 
 /** What later sources need to know of a rewritten LATERAL source. */
 export interface RewrittenLateral {
-  /** Whether it may return no row for an outer row, and so remove that row. */
+  /** Whether it may give no row for an outer row, or its ON refuse them all, and so remove it. */
   readonly removes: boolean;
   /** Whether its probes repeat an earlier LATERAL source. */
   readonly repeats: boolean;
@@ -630,6 +630,9 @@ const MOST_FILTERS = 3;
  * unless something here reads it, so a list of such sources stays linear. Where the subquery could
  * fail, the nearest sources that may remove outer rows count too, as PostgreSQL does not run it for
  * a removed row: only a few, and only those that repeat no other, or each would double the plan.
+ *
+ * A source that may remove rows also counts when a FULL JOIN follows it here. That join keeps the
+ * right rows left without a match, with NULLs for the left side, and a removed row was a match.
  */
 function probePrefix(
   block: CompiledQuery,
@@ -642,18 +645,20 @@ function probePrefix(
   const needed = new Set(refs.map(({ reference }) => reference.split(".")[0] ?? ""));
   const joins: JoinPlan[] = [];
   let repeats = false;
+  let keepsUnmatched = false;
   for (let at = index - 1; at >= 0; at--) {
     const join = block.joins[at];
     if (join === undefined) continue;
     const earlier = rewritten.get(join);
     if (earlier !== undefined) {
-      if (!needed.has(join.alias)) {
+      if (!needed.has(join.alias) && !(keepsUnmatched && earlier.removes)) {
         if (!earlier.removes || earlier.repeats || filters === 0) continue;
         filters--;
       }
       repeats = true;
     }
     joins.push(join);
+    if (join.full === true) keepsUnmatched = true;
     for (const side of [join.left, join.right, ...(join.on === undefined ? [] : [join.on])])
       for (const alias of expressionAliases(side)) needed.add(alias);
   }
@@ -1655,13 +1660,14 @@ export function shareLateralPrefix(
 
 /**
  * Rewrites `block`'s join `index`, a correlated LATERAL source, over the distinct outer values it
- * reads. Returns the conditions that join each outer row to its own rows. `rewritten` holds the
- * LATERAL sources before it, and gains this one.
+ * reads. Returns the conditions that join each outer row to its own rows. `cross`: its ON is TRUE.
+ * `rewritten` holds the LATERAL sources before it, and gains this one.
  */
 export function probeLateralSource(
   block: CompiledQuery,
   index: number,
   parameterized: CompiledQuery,
+  cross: boolean,
   available: ReadonlySet<string>,
   rewritten: Map<JoinPlan, RewrittenLateral>,
   nextAlias: () => string,
@@ -1700,7 +1706,10 @@ export function probeLateralSource(
     parameterized,
     sequence: 0,
   };
-  rewritten.set(join, { removes: join.kind === "inner" && !alwaysOneRow(derived), repeats });
+  rewritten.set(join, {
+    removes: join.kind === "inner" && !(cross && alwaysOneRow(derived)),
+    repeats,
+  });
   join.derived = keyedBlock(derived, probes, false);
   const conditions = sameKeys(outer, sourceKeys(join.alias, probes));
   return outer.map((expression, position) => ({

@@ -1555,7 +1555,7 @@ function decorrelateLateralSources(
       const { limitParameter, offsetParameter } = inner;
       assertParameterizedLateralBounds(block, join, derived, inner, cross, isTopLevel);
       index = shareLateralPrefix(block, index, inner, available, rewritten, nextAlias, isTopLevel);
-      const keys = probeLateralSource(block, index, inner, available, rewritten, nextAlias);
+      const keys = probeLateralSource(block, index, inner, cross, available, rewritten, nextAlias);
       available.add(join.alias);
       setLateralConditions(
         block,

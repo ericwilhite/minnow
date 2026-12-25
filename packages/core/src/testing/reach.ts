@@ -18283,3 +18283,15 @@ export const SHARED_PREFIX_REACH = [
   "correlated subquery around it",
   "UPDATE or DELETE around it",
 ] as const;
+
+/** LATERAL steps before and after a FULL JOIN: what the last step reads, and what was removed. */
+export const FULL_JOIN_PREFIX_REACH = [
+  "last step reads b",
+  "last step reads x0",
+  "last step reads z0",
+  "last step reads z1",
+  "last step reads both sides",
+  "two FULL JOINs",
+  "two steps before",
+  "a row added beside a step that removes rows",
+] as const;
