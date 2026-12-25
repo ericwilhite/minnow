@@ -3,7 +3,7 @@ import { captureRekey, LIVE_REKEY_TRANSACTION_BYTES, rekeyBytes } from "./live-r
 import type { RekeyEffect } from "../access/changes.js";
 import { ftsMutationScan } from "./fts-undo.js";
 import type { FtsClaimSeal } from "./fts-renderer.js";
-import { pauseIfDue, taskClock, yieldTask } from "../task.js";
+import { pauseIfDue, sortInSlices, taskClock, yieldTask } from "../task.js";
 /**
  * Write transactions, statements and table writers (access/write-path.ts, access/modify.ts).
  *
@@ -131,7 +131,8 @@ import type {
 } from "../memory/governor.js";
 import { NativePrimaryAdapter, type NativePrimaryScope } from "./primary-command.js";
 import { isBudgetRefusal } from "./memory-read.js";
-import { deleteOrderWork, deletePlan, keysOfParent } from "./referential-order.js";
+import { canBatchSetNull, deleteOrderWork, deletePlan, keysOfParent } from "./referential-order.js";
+import type { ByteBudget } from "../access/space.js";
 import { MemoryAdmissionError } from "../memory-values.js";
 import type { HolderChain } from "../memory/governor.js";
 import type {
@@ -992,6 +993,48 @@ const childKey = ({ child, fk }: Pick<ChildKey, "child" | "fk">): ChildKey => ({
 const leavesNull = ({ child, fk }: ChildKey): boolean =>
   fk.onDelete === "setNull" &&
   child.columns.some(({ id, nullable }) => !nullable && fk.columnIds.includes(id));
+
+/** Maximum child row ids buffered across all keys in one `#inOrder` chunk (charged to budget). */
+const IN_ORDER_CHUNK_CHILDREN = MEMORY_CHUNK_ROWS;
+/** How often `#inOrder` and `#deleted` poll `pauseIfDue` during synchronous lookup loops. */
+const PAUSE_CHECK_STRIDE = 128;
+
+/** Sorts `rowIds` ascending only when out of order, for contiguous segment reads and deletes. */
+function sortAscendingIfNeeded(rowIds: number[]): number[] {
+  for (let k = 1; k < rowIds.length; k++) {
+    if ((rowIds[k - 1] ?? 0) > (rowIds[k] ?? 0)) {
+      rowIds.sort((a, b) => a - b);
+      break;
+    }
+  }
+  return rowIds;
+}
+
+/** Finds the check of `indexId` inside one parent row's slice `left[from … to)`. */
+function findRowCheck(
+  left: readonly ParentCheck[],
+  from: number,
+  to: number,
+  indexId: number,
+): ParentCheck | undefined {
+  for (let k = from; k < to; k++) {
+    const check = left[k];
+    if (check?.indexId === indexId) return check;
+  }
+  return undefined;
+}
+
+/** Precomputed metadata for one child foreign key in `#inOrder`. */
+interface OrderedKey extends ChildKey {
+  readonly covering: boolean;
+  readonly invalid: boolean;
+  readonly asks: boolean;
+  readonly leavesNull: boolean;
+  readonly canBatchSetNull: boolean;
+  readonly parentIndexUnique: boolean;
+  readonly childHasRefs: boolean;
+  readonly isSelfRef: boolean;
+}
 
 /** One row of a vector: a value an action writes. */
 interface Cell {
@@ -2084,56 +2127,785 @@ export class StatementImpl implements Statement {
    * The actions as PostgreSQL runs them: parent row by parent row, of each its foreign keys in the
    * order they were made. What an action's writes call for waits behind all that is asked already.
    * With `only`, the other foreign keys are passed over.
+   *
+   * Runs in memory-bounded chunks: for each chunk of parent rows, looks up matching children once per
+   * key on the current view, simulates PostgreSQL's exact row-by-row order in memory (filtering rows
+   * already deleted earlier in the chunk, stopping on the first violation or on any write that could
+   * fail or alias an earlier write in the chunk), and applies the chunk's proven-independent writes
+   * together while preserving PostgreSQL's exact FIFO queue order for grandchildren.
    */
   async #inOrder(only: ReadonlySet<number> | null): Promise<void> {
     const readerOf = this.#readers();
-    /** What the statement, and then each action, queued. */
-    const queue = [this.parentChecks.splice(0)];
-    const written = (): void => {
-      if (this.parentChecks.length > 0) queue.push(this.parentChecks.splice(0));
+    const parentReaderOf = this.#parentReaders();
+    const signalOpt = this.#signal === undefined ? undefined : { signal: this.#signal };
+    const budget = this.tx.hooks.shared.budget as ByteBudget | undefined;
+    const constants = new Map<ChildKey, readonly Cell[]>();
+    const valuesFor = (key: ChildKey, check: ParentCheck): readonly Cell[] | null => {
+      if (key.fk.onDelete === "cascade") return null;
+      if (key.fk.onDelete === "setNull") {
+        let values = constants.get(key);
+        if (values === undefined) {
+          values = need(this.#sameForEveryChild(key.child, key.fk, "setNull", []));
+          constants.set(key, values);
+        }
+        return values;
+      }
+      return this.#sameForEveryChild(key.child, key.fk, key.fk.onDelete, [check]);
     };
+    /** What the statement, and then each action, queued. */
+    const queue: Array<{ checks: ParentCheck[]; readonly presorted: boolean }> = [
+      { checks: this.parentChecks.splice(0), presorted: false },
+    ];
+    const written = (): void => {
+      if (this.parentChecks.length > 0)
+        queue.push({ checks: this.parentChecks.splice(0), presorted: false });
+    };
+    const isParentKeyLive = (
+      key: OrderedKey,
+      check: ParentCheck,
+      view: SnapshotImpl,
+      parentHasInserts: boolean,
+    ): MaybePromise<boolean> => {
+      if (!parentHasInserts && key.parentIndexUnique) return false;
+      const reader = parentReaderOf(check.parentTableId, check.indexId, view);
+      if (reader === null) return false;
+      try {
+        const count = reader.countRange(check.key, 0, check.key.length);
+        return count instanceof Promise ? count.then((n) => n > 0, this.#checkRefusal) : count > 0;
+      } catch (error) {
+        return this.#checkRefusal(error);
+      }
+    };
+    const computeKeyBounds = (
+      left: readonly ParentCheck[],
+      rowStarts: Int32Array,
+      count: number,
+      indexId: number,
+    ): [Uint8Array | null, Uint8Array | null] => {
+      let low: Uint8Array | null = null;
+      let high: Uint8Array | null = null;
+      for (let i = 0; i < count; i++) {
+        const check = findRowCheck(left, rowStarts[i] ?? 0, rowStarts[i + 1] ?? 0, indexId);
+        if (check === undefined) continue;
+        const k = check.key;
+        if (low === null || compareBytes(k, 0, k.length, low, 0, low.length) < 0) low = k;
+        if (high === null || compareBytes(k, 0, k.length, high, 0, high.length) > 0) high = k;
+      }
+      return [low, high];
+    };
+    // Direct single-row execution from key `fromKey` onwards on `this.current()`.
+    const runRowDirect = async (
+      left: readonly ParentCheck[],
+      from: number,
+      to: number,
+      keys: readonly OrderedKey[],
+      fromKey: number,
+    ): Promise<void> => {
+      for (let j = fromKey; j < keys.length; j++) {
+        const key = need(keys[j]);
+        const check = findRowCheck(left, from, to, key.fk.parentIndexId);
+        if (check === undefined) continue;
+        const view = this.current();
+        let rows: readonly number[] = [];
+        let release: (() => void) | null = null;
+        if (key.invalid) {
+          const scanned = await scanIndexHolders(
+            view.internalTable(key.child.id),
+            key.fk.columnIds,
+            check.key,
+          ).catch(this.#checkRefusal);
+          rows = scanned.value;
+          release = () => {
+            scanned.release();
+          };
+        } else {
+          const reader = readerOf(key);
+          try {
+            const found = reader.holders(check.key, key.covering);
+            rows = found instanceof Promise ? await found.catch(this.#checkRefusal) : found;
+          } catch (error) {
+            this.#checkRefusal(error);
+          }
+        }
+        try {
+          if (rows.length === 0) continue;
+          if (key.fk.onDelete !== "restrict") {
+            const live = isParentKeyLive(
+              key,
+              check,
+              this.current(),
+              this.#tableHasStatementInserts(check.parentTableId),
+            );
+            if (live instanceof Promise ? await live : live) continue;
+          }
+          if (key.asks) throw this.#refusal(key, check);
+          await this.#act(key, rows, valuesFor(key, check));
+          written();
+        } finally {
+          release?.();
+        }
+      }
+    };
+
     // (The walk meets what it adds.)
-    for (const [at, checks] of queue.entries()) {
-      queue[at] = [];
-      const follows = checks.filter((check) => check.next !== null);
+    for (const item of queue) {
+      const checks = item.checks;
+      item.checks = [];
+      const follows: ParentCheck[] = [];
+      const left: ParentCheck[] = [];
+      for (const check of checks) {
+        if (check.next !== null) follows.push(check);
+        else left.push(check);
+      }
       if (follows.length > 0) {
         await this.#follow(follows);
         written();
       }
-      // One write queued these, index by index: of one table, a row's keys now side by side.
-      const left = checks.filter((check) => check.next === null).sort((a, b) => a.rowId - b.rowId);
       const [first] = left;
       if (first === undefined) continue;
-      const keys = keysOfParent(this.tx.catalog, first.parentTableId)
-        .filter(({ fk }) => only?.has(fk.id) !== false)
-        .map(childKey);
-      for (let from = 0, to = 0; from < left.length; from = to) {
-        const pause = pauseIfDue(this.#signal === undefined ? undefined : { signal: this.#signal });
-        if (pause !== undefined) await pause;
-        while (left[to]?.rowId === left[from]?.rowId) to++;
-        for (const key of keys) {
-          const { child, fk } = key;
-          let check = left[from];
-          for (let k = from; k < to && check?.indexId !== fk.parentIndexId; k++) check = left[k];
-          if (check?.indexId !== fk.parentIndexId) continue;
-          const { rows, release } = await this.#children(key, check, this.current(), () =>
-            readerOf(key),
-          );
-          try {
-            if (rows.length === 0) continue;
-            // Another row took the key: only RESTRICT refuses that.
-            if (fk.onDelete !== "restrict" && (await this.#keyIsLive(check, this.current())))
-              continue;
-            if (fk.onDelete === "restrict" || fk.onDelete === "noAction")
-              throw this.#refusal(key, check);
-            await this.#act(key, rows, this.#sameForEveryChild(child, fk, fk.onDelete, [check]));
-            written();
-          } finally {
-            release();
+      if (!item.presorted) {
+        let sorted = true;
+        for (let k = 1; k < left.length; k++) {
+          if ((k & 4095) === 0) {
+            const p = pauseIfDue(signalOpt);
+            if (p !== undefined) await p;
+          }
+          if ((left[k - 1]?.rowId ?? 0) > (left[k]?.rowId ?? 0)) {
+            sorted = false;
+            break;
+          }
+        }
+        if (!sorted) {
+          if (left.length <= 4096) {
+            left.sort((a, b) => a.rowId - b.rowId);
+          } else {
+            // Checks arrive index-by-index in ascending rowId runs: partition by indexId and merge
+            // in O(N) when temporary references fit the budget, else sort in-place in slices.
+            const mergeBytes = left.length * 8;
+            if (budget?.allocate(mergeBytes) !== false) {
+              try {
+                const byIndex = new Map<number, ParentCheck[]>();
+                for (let k = 0; k < left.length; k++) {
+                  if ((k & 4095) === 0) {
+                    const p = pauseIfDue(signalOpt);
+                    if (p !== undefined) await p;
+                  }
+                  const check = need(left[k]);
+                  let bucket = byIndex.get(check.indexId);
+                  if (bucket === undefined) byIndex.set(check.indexId, (bucket = []));
+                  bucket.push(check);
+                }
+                const buckets = [...byIndex.values()];
+                for (const bucket of buckets) {
+                  let bucketSorted = true;
+                  for (let k = 1; k < bucket.length; k++) {
+                    if ((k & 4095) === 0) {
+                      const p = pauseIfDue(signalOpt);
+                      if (p !== undefined) await p;
+                    }
+                    if ((bucket[k - 1]?.rowId ?? 0) > (bucket[k]?.rowId ?? 0)) {
+                      bucketSorted = false;
+                      break;
+                    }
+                  }
+                  if (!bucketSorted)
+                    await sortInSlices(bucket, (a, b) => a.rowId - b.rowId, signalOpt);
+                }
+                if (buckets.length === 1) {
+                  const onlyBucket = need(buckets[0]);
+                  for (let k = 0; k < onlyBucket.length; k++) left[k] = need(onlyBucket[k]);
+                } else {
+                  const cursors = new Int32Array(buckets.length);
+                  for (let out = 0; out < left.length; out++) {
+                    if ((out & 4095) === 0) {
+                      const p = pauseIfDue(signalOpt);
+                      if (p !== undefined) await p;
+                    }
+                    let best = -1;
+                    let bestRowId = Infinity;
+                    for (let b = 0; b < buckets.length; b++) {
+                      const pos = cursors[b] ?? 0;
+                      const bucket = need(buckets[b]);
+                      if (pos < bucket.length) {
+                        const rowId = need(bucket[pos]).rowId;
+                        if (rowId < bestRowId) {
+                          bestRowId = rowId;
+                          best = b;
+                        }
+                      }
+                    }
+                    const chosen = need(buckets[best]);
+                    const pos = cursors[best] ?? 0;
+                    left[out] = need(chosen[pos]);
+                    cursors[best] = pos + 1;
+                  }
+                }
+              } finally {
+                budget?.free(mergeBytes);
+              }
+            } else {
+              await sortInSlices(left, (a, b) => a.rowId - b.rowId, signalOpt);
+            }
           }
         }
       }
+      const parentTableId = first.parentTableId;
+      const parentDef = need(this.tx.catalog.table(parentTableId));
+      const rawKeys = keysOfParent(this.tx.catalog, parentTableId)
+        .filter(({ fk }) => only?.has(fk.id) !== false)
+        .map(childKey);
+      if (rawKeys.length === 0) continue;
+      const byChild = new Map<number, ForeignKeyDef[]>();
+      for (const { child, fk } of rawKeys) {
+        let list = byChild.get(child.id);
+        if (list === undefined) byChild.set(child.id, (list = []));
+        list.push(fk);
+      }
+      const keys: OrderedKey[] = rawKeys.map((ck) => {
+        const parentIndex = parentDef.indexes.find((idx) => idx.id === ck.fk.parentIndexId);
+        const mode = ck.fk.onDelete;
+        const isSelfRef = ck.child.id === parentTableId;
+        return {
+          ...ck,
+          covering: ck.support.columnIds.length > ck.fk.columnIds.length,
+          invalid: this.tx.catalog.index(ck.support.id)?.invalid === true,
+          asks: mode === "restrict" || mode === "noAction",
+          leavesNull: leavesNull(ck),
+          canBatchSetNull:
+            !isSelfRef && canBatchSetNull(ck.child, ck.fk, byChild.get(ck.child.id) ?? []),
+          parentIndexUnique: parentIndex?.unique === true && parentIndex.invalid !== true,
+          childHasRefs: keysOfParent(this.tx.catalog, ck.child.id).length > 0,
+          isSelfRef,
+        };
+      });
+
+      let parentHasInserts = this.#tableHasStatementInserts(parentTableId);
+
+      // ── Fast path: every key only asks (or always refuses NOT NULL). Nothing can write. ──
+      if (keys.every((k) => k.asks || k.leavesNull)) {
+        const view = this.current();
+        let chunkCap = MEMORY_CHUNK_ROWS;
+        let startsBytes = (chunkCap + 1) * 4;
+        while (chunkCap > 1 && budget?.allocate(startsBytes) === false) {
+          chunkCap = Math.max(1, chunkCap >>> 1);
+          startsBytes = chunkCap > 1 ? (chunkCap + 1) * 4 : 0;
+        }
+        const rowStarts = chunkCap > 1 ? new Int32Array(chunkCap + 1) : null;
+        try {
+          for (let pos = 0; pos < left.length;) {
+            const pause = pauseIfDue(signalOpt);
+            if (pause !== undefined) await pause;
+            this.#signal?.throwIfAborted();
+            if (rowStarts === null) {
+              let to = pos;
+              const rowId = left[pos]?.rowId;
+              while (left[to]?.rowId === rowId) to++;
+              await runRowDirect(left, pos, to, keys, 0);
+              pos = to;
+              continue;
+            }
+            let chunkRows = 0;
+            let cur = pos;
+            while (cur < left.length && chunkRows < chunkCap) {
+              rowStarts[chunkRows] = cur;
+              const rowId = left[cur]?.rowId;
+              while (left[cur]?.rowId === rowId) cur++;
+              chunkRows++;
+            }
+            rowStarts[chunkRows] = cur;
+            if (chunkRows === 1) {
+              await runRowDirect(left, pos, cur, keys, 0);
+              pos = cur;
+              continue;
+            }
+            let bestRow = chunkRows;
+            let bestKeyIndex = -1;
+            let bestKey: OrderedKey | null = null;
+            let bestCheck: ParentCheck | null = null;
+            for (let keyIdx = 0; keyIdx < keys.length; keyIdx++) {
+              if (bestRow === 0) break;
+              const key = need(keys[keyIdx]);
+              const reader = key.invalid ? null : readerOf(key);
+              const pruneRuns = reader !== null && !key.covering && bestRow > 1 && reader.hasRuns();
+              if (pruneRuns) {
+                const [low, high] = computeKeyBounds(
+                  left,
+                  rowStarts,
+                  bestRow,
+                  key.fk.parentIndexId,
+                );
+                reader.skipRunsOutside(low, high);
+              }
+              try {
+                for (let i = 0; i < bestRow; i++) {
+                  if ((i & (PAUSE_CHECK_STRIDE - 1)) === PAUSE_CHECK_STRIDE - 1) {
+                    const p = pauseIfDue(signalOpt);
+                    if (p !== undefined) await p;
+                    this.#signal?.throwIfAborted();
+                  }
+                  const check = findRowCheck(
+                    left,
+                    rowStarts[i] ?? 0,
+                    rowStarts[i + 1] ?? 0,
+                    key.fk.parentIndexId,
+                  );
+                  if (check === undefined) continue;
+                  let hasChild = false;
+                  if (key.invalid) {
+                    const scanned = await scanIndexHolders(
+                      view.internalTable(key.child.id),
+                      key.fk.columnIds,
+                      check.key,
+                    ).catch(this.#checkRefusal);
+                    hasChild = scanned.value.length > 0;
+                    scanned.release();
+                  } else {
+                    try {
+                      const found = need(reader).holders(check.key, key.covering);
+                      const rows =
+                        found instanceof Promise ? await found.catch(this.#checkRefusal) : found;
+                      hasChild = rows.length > 0;
+                    } catch (error) {
+                      this.#checkRefusal(error);
+                    }
+                  }
+                  if (!hasChild) continue;
+                  if (key.fk.onDelete !== "restrict") {
+                    const live = isParentKeyLive(key, check, view, parentHasInserts);
+                    if (live instanceof Promise ? await live : live) continue;
+                  }
+                  bestRow = i;
+                  bestKeyIndex = keyIdx;
+                  bestKey = key;
+                  bestCheck = check;
+                  break;
+                }
+              } finally {
+                if (pruneRuns) reader.skipRunsOutside(null, null);
+              }
+            }
+            if (bestKey !== null) {
+              deleteOrderWork.askOnlyBatched++;
+              if (bestKey.asks) throw this.#refusal(bestKey, need(bestCheck));
+              await runRowDirect(
+                left,
+                rowStarts[bestRow] ?? pos,
+                rowStarts[bestRow + 1] ?? cur,
+                keys,
+                bestKeyIndex,
+              );
+            }
+            pos = cur;
+          }
+        } finally {
+          if (startsBytes > 0) budget?.free(startsBytes);
+        }
+        continue;
+      }
+
+      // ── General path: at least one key writes (CASCADE / SET NULL / SET DEFAULT). ──
+      const perKeyCap = Math.max(
+        64,
+        Math.floor(IN_ORDER_CHUNK_CHILDREN / Math.max(1, keys.length)),
+      );
+      const maxChunkParents = Math.min(MEMORY_CHUNK_ROWS >>> 1, perKeyCap);
+      let adaptiveCap = maxChunkParents;
+      for (let pos = 0; pos < left.length;) {
+        const pause = pauseIfDue(signalOpt);
+        if (pause !== undefined) await pause;
+        this.#signal?.throwIfAborted();
+        parentHasInserts = this.#tableHasStatementInserts(parentTableId);
+        // Self-referencing delete when the parent table received inserts in this statement can
+        // change `#isParentKeyLive` for a later parent row in the same chunk: step row by row.
+        if (parentHasInserts && keys.some((k) => k.isSelfRef)) {
+          let to = pos;
+          const rowId = left[pos]?.rowId;
+          while (left[to]?.rowId === rowId) to++;
+          await runRowDirect(left, pos, to, keys, 0);
+          pos = to;
+          continue;
+        }
+        // Count up to `adaptiveCap` parent rows in this chunk.
+        let chunkRows = 0;
+        let scan = pos;
+        while (scan < left.length && chunkRows < adaptiveCap) {
+          const rowId = left[scan]?.rowId;
+          while (left[scan]?.rowId === rowId) scan++;
+          chunkRows++;
+        }
+        if (chunkRows <= 1) {
+          await runRowDirect(left, pos, scan, keys, 0);
+          pos = scan;
+          continue;
+        }
+        // Charge chunk working arrays to the governor; halve on tight cap down to single-row.
+        let fixedBytes = (1 + keys.length) * (chunkRows + 1) * 4 + 512;
+        while (chunkRows > 1 && budget?.allocate(fixedBytes) === false) {
+          chunkRows = Math.max(1, chunkRows >>> 1);
+          fixedBytes = (1 + keys.length) * (chunkRows + 1) * 4 + 512;
+        }
+        if (chunkRows <= 1) {
+          let to = pos;
+          const rowId = left[pos]?.rowId;
+          while (left[to]?.rowId === rowId) to++;
+          await runRowDirect(left, pos, to, keys, 0);
+          pos = to;
+          continue;
+        }
+        let chargedBytes = fixedBytes;
+        try {
+          const rowStarts = new Int32Array(chunkRows + 1);
+          let cur = pos;
+          for (let i = 0; i < chunkRows; i++) {
+            rowStarts[i] = cur;
+            const rowId = left[cur]?.rowId;
+            while (left[cur]?.rowId === rowId) cur++;
+          }
+          rowStarts[chunkRows] = cur;
+
+          // Phase 1: Batch lookup of all keys in this chunk against one snapshot.
+          const view = this.current();
+          const keyRows: number[][] = keys.map(() => []);
+          const keyOffsets: Int32Array[] = keys.map(() => new Int32Array(chunkRows + 1));
+          const liveCache = parentHasInserts ? new Map<number, Uint8Array>() : null;
+          let activeRows = chunkRows;
+          let fallbackRow0 = false;
+
+          for (let j = 0; j < keys.length && activeRows > 0; j++) {
+            const key = need(keys[j]);
+            const rowsOut = need(keyRows[j]);
+            const offs = need(keyOffsets[j]);
+            const reader = key.invalid ? null : readerOf(key);
+            let keyBuffered = 0;
+            const pruneRuns =
+              reader !== null && !key.covering && activeRows > 1 && reader.hasRuns();
+            if (pruneRuns) {
+              const [low, high] = computeKeyBounds(
+                left,
+                rowStarts,
+                activeRows,
+                key.fk.parentIndexId,
+              );
+              reader.skipRunsOutside(low, high);
+            }
+            try {
+              for (let i = 0; i < activeRows; i++) {
+                if ((i & (PAUSE_CHECK_STRIDE - 1)) === PAUSE_CHECK_STRIDE - 1) {
+                  const p = pauseIfDue(signalOpt);
+                  if (p !== undefined) await p;
+                  this.#signal?.throwIfAborted();
+                }
+                offs[i] = rowsOut.length;
+                const check = findRowCheck(
+                  left,
+                  rowStarts[i] ?? 0,
+                  rowStarts[i + 1] ?? 0,
+                  key.fk.parentIndexId,
+                );
+                if (check === undefined) continue;
+                let foundRows: readonly number[] = [];
+                let release: (() => void) | null = null;
+                if (key.invalid) {
+                  const scanned = await scanIndexHolders(
+                    view.internalTable(key.child.id),
+                    key.fk.columnIds,
+                    check.key,
+                  ).catch(this.#checkRefusal);
+                  foundRows = scanned.value;
+                  release = () => {
+                    scanned.release();
+                  };
+                } else {
+                  try {
+                    const found = need(reader).holders(check.key, key.covering);
+                    foundRows =
+                      found instanceof Promise ? await found.catch(this.#checkRefusal) : found;
+                  } catch (error) {
+                    this.#checkRefusal(error);
+                  }
+                }
+                try {
+                  if (foundRows.length === 0) continue;
+                  if (key.fk.onDelete !== "restrict") {
+                    let live = false;
+                    if (liveCache !== null || !key.parentIndexUnique) {
+                      let states = liveCache?.get(key.fk.parentIndexId);
+                      if (states === undefined && liveCache !== null) {
+                        states = new Uint8Array(chunkRows);
+                        liveCache.set(key.fk.parentIndexId, states);
+                      }
+                      const cached = states?.[i] ?? 0;
+                      if (cached === 0) {
+                        const checked = isParentKeyLive(key, check, view, parentHasInserts);
+                        live = checked instanceof Promise ? await checked : checked;
+                        if (states !== undefined) states[i] = live ? 2 : 1;
+                      } else {
+                        live = cached === 2;
+                      }
+                    }
+                    if (live) continue;
+                  }
+                  const extraBytes = foundRows.length * 24;
+                  if (
+                    i > 0 &&
+                    (keyBuffered + foundRows.length > perKeyCap ||
+                      budget?.allocate(extraBytes) === false)
+                  ) {
+                    activeRows = i;
+                    deleteOrderWork.chunkShrunk++;
+                    break;
+                  }
+                  if (i === 0 && budget?.allocate(extraBytes) === false) {
+                    fallbackRow0 = true;
+                    activeRows = 0;
+                    break;
+                  }
+                  chargedBytes += extraBytes;
+                  keyBuffered += foundRows.length;
+                  for (const rowId of foundRows) rowsOut.push(rowId);
+                } finally {
+                  release?.();
+                }
+              }
+              offs[activeRows] = rowsOut.length;
+            } finally {
+              if (pruneRuns) reader.skipRunsOutside(null, null);
+            }
+          }
+
+          if (fallbackRow0 || activeRows === 0) {
+            const firstEnd = rowStarts[1] ?? pos;
+            budget?.free(chargedBytes);
+            chargedBytes = 0;
+            await runRowDirect(left, pos, firstEnd, keys, 0);
+            pos = firstEnd;
+            continue;
+          }
+
+          // Phase 2: Simulate PostgreSQL's exact row-by-row order across `0 .. activeRows - 1`.
+          const deletedInChunk = new Map<number, Set<number>>();
+          const pendingDeletes = new Map<number, number[]>();
+          const updatedInChunk = new Map<number, Set<number>>();
+          const pendingUpdates = new Map<OrderedKey, number[]>();
+          const deleteSeq = new Map<number, Map<number, number>>();
+          const updateSeq = new Map<number, Map<number, number>>();
+          let nextSeq = 0;
+          let totalPending = 0;
+          let barrier: { readonly i: number; readonly j: number } | null = null;
+          const liveBuf: number[] = [];
+
+          sim: for (let i = 0; i < activeRows; i++) {
+            if ((i & 255) === 255) {
+              const p = pauseIfDue(signalOpt);
+              if (p !== undefined) await p;
+              this.#signal?.throwIfAborted();
+            }
+            for (let j = 0; j < keys.length; j++) {
+              const offs = need(keyOffsets[j]);
+              const start = offs[i] ?? 0;
+              const end = offs[i + 1] ?? 0;
+              if (start === end) continue;
+              const key = need(keys[j]);
+              const rowsOut = need(keyRows[j]);
+              const tableId = key.child.id;
+              const delSet = deletedInChunk.get(tableId);
+              liveBuf.length = 0;
+              if (delSet === undefined) {
+                for (let k = start; k < end; k++) liveBuf.push(need(rowsOut[k]));
+              } else {
+                for (let k = start; k < end; k++) {
+                  const rowId = need(rowsOut[k]);
+                  if (!delSet.has(rowId)) liveBuf.push(rowId);
+                }
+                if (liveBuf.length < end - start) deleteOrderWork.inChunkFiltered++;
+              }
+              if (liveBuf.length === 0) continue;
+
+              if (key.asks) {
+                const check = need(
+                  findRowCheck(
+                    left,
+                    rowStarts[i] ?? 0,
+                    rowStarts[i + 1] ?? 0,
+                    key.fk.parentIndexId,
+                  ),
+                );
+                throw this.#refusal(key, check);
+              }
+              if (key.fk.onDelete === "cascade") {
+                const updSet = updatedInChunk.get(tableId);
+                if (updSet !== undefined) {
+                  let hitsUpdated = false;
+                  for (const rowId of liveBuf) {
+                    if (updSet.has(rowId)) {
+                      hitsUpdated = true;
+                      break;
+                    }
+                  }
+                  if (hitsUpdated) {
+                    barrier = { i, j };
+                    break sim;
+                  }
+                }
+                let set = delSet;
+                if (set === undefined) deletedInChunk.set(tableId, (set = new Set()));
+                let list = pendingDeletes.get(tableId);
+                if (list === undefined) pendingDeletes.set(tableId, (list = []));
+                let seqMap = key.childHasRefs ? deleteSeq.get(tableId) : undefined;
+                if (key.childHasRefs && seqMap === undefined)
+                  deleteSeq.set(tableId, (seqMap = new Map<number, number>()));
+                for (const rowId of liveBuf) {
+                  if (set.has(rowId)) continue;
+                  set.add(rowId);
+                  list.push(rowId);
+                  totalPending++;
+                  seqMap?.set(rowId, nextSeq++);
+                }
+                continue;
+              }
+              if (key.canBatchSetNull) {
+                let updSet = updatedInChunk.get(tableId);
+                if (updSet !== undefined) {
+                  let hitsUpdated = false;
+                  for (const rowId of liveBuf) {
+                    if (updSet.has(rowId)) {
+                      hitsUpdated = true;
+                      break;
+                    }
+                  }
+                  if (hitsUpdated) {
+                    barrier = { i, j };
+                    break sim;
+                  }
+                }
+                if (updSet === undefined) updatedInChunk.set(tableId, (updSet = new Set()));
+                let list = pendingUpdates.get(key);
+                if (list === undefined) pendingUpdates.set(key, (list = []));
+                let seqMap = key.childHasRefs ? updateSeq.get(tableId) : undefined;
+                if (key.childHasRefs && seqMap === undefined)
+                  updateSeq.set(tableId, (seqMap = new Map<number, number>()));
+                for (const rowId of liveBuf) {
+                  updSet.add(rowId);
+                  list.push(rowId);
+                  totalPending++;
+                  seqMap?.set(rowId, nextSeq++);
+                }
+                continue;
+              }
+              // SET NULL that can fail / shares a column / self-ref, or SET DEFAULT: flush prefix
+              // and execute this action directly on `this.current()`.
+              barrier = { i, j };
+              break sim;
+            }
+          }
+
+          // Phase 3: Release lookup scratch before write admission; retain only pending row-id charge.
+          const nextPos =
+            barrier === null ? (rowStarts[activeRows] ?? cur) : (rowStarts[barrier.i + 1] ?? cur);
+          const barrierFrom = barrier === null ? 0 : (rowStarts[barrier.i] ?? pos);
+          const barrierTo = barrier === null ? 0 : (rowStarts[barrier.i + 1] ?? pos);
+          const pendingBytes = totalPending * 8;
+          if (chargedBytes > pendingBytes) {
+            budget?.free(chargedBytes - pendingBytes);
+            chargedBytes = pendingBytes;
+          }
+          // Release references to lookup arrays before awaiting writes.
+          keyRows.length = 0;
+          keyOffsets.length = 0;
+          deletedInChunk.clear();
+          updatedInChunk.clear();
+
+          if (pendingDeletes.size > 0 || pendingUpdates.size > 0) {
+            const chunkEmitted: ParentCheck[] = [];
+            for (const [tableId, rowIds] of pendingDeletes) {
+              const p = pauseIfDue(signalOpt);
+              if (p !== undefined) await p;
+              deleteOrderWork.batchedWrites++;
+              sortAscendingIfNeeded(rowIds);
+              this.#acted++;
+              const def = need(this.tx.catalog.table(tableId));
+              await new TableWriterImpl(this, def, { onRepeat: "first" }).applyDelete(rowIds);
+              for (const emitted of this.parentChecks.splice(0)) chunkEmitted.push(emitted);
+            }
+            for (const [key, rowIds] of pendingUpdates) {
+              const p = pauseIfDue(signalOpt);
+              if (p !== undefined) await p;
+              deleteOrderWork.batchedWrites++;
+              sortAscendingIfNeeded(rowIds);
+              await this.#act(key, rowIds, valuesFor(key, first));
+              for (const emitted of this.parentChecks.splice(0)) chunkEmitted.push(emitted);
+            }
+            if (chunkEmitted.length > 0) {
+              const seqOf = (check: ParentCheck): number =>
+                (check.next !== null ? updateSeq : deleteSeq)
+                  .get(check.parentTableId)
+                  ?.get(check.rowId) ?? 0;
+              chunkEmitted.sort((a, b) => seqOf(a) - seqOf(b));
+              // Split into contiguous runs of (parentTableId, isFollow) so each queue item keeps
+              // PostgreSQL's exact FIFO trigger order across tables and delete/update events.
+              let runStart = 0;
+              while (runStart < chunkEmitted.length) {
+                const head = need(chunkEmitted[runStart]);
+                const headFollow = head.next !== null;
+                let runEnd = runStart + 1;
+                while (runEnd < chunkEmitted.length) {
+                  const candidate = need(chunkEmitted[runEnd]);
+                  if (
+                    candidate.parentTableId !== head.parentTableId ||
+                    (candidate.next !== null) !== headFollow
+                  )
+                    break;
+                  runEnd++;
+                }
+                queue.push({
+                  checks:
+                    runStart === 0 && runEnd === chunkEmitted.length
+                      ? chunkEmitted
+                      : chunkEmitted.slice(runStart, runEnd),
+                  presorted: true,
+                });
+                runStart = runEnd;
+              }
+            }
+          }
+
+          if (chargedBytes > 0) {
+            budget?.free(chargedBytes);
+            chargedBytes = 0;
+          }
+
+          if (barrier !== null) {
+            deleteOrderWork.barriers++;
+            await runRowDirect(left, barrierFrom, barrierTo, keys, barrier.j);
+          }
+          adaptiveCap =
+            activeRows < chunkRows
+              ? Math.max(1, Math.min(maxChunkParents, activeRows * 2))
+              : Math.min(maxChunkParents, adaptiveCap * 2);
+          pos = nextPos;
+        } finally {
+          if (chargedBytes > 0) budget?.free(chargedBytes);
+        }
+      }
     }
+  }
+
+  /** One parent-index reader per index while the view stands (`#inOrder`, `#deleted`). */
+  #parentReaders(): (tableId: number, indexId: number, view: SnapshotImpl) => ViewIndex | null {
+    let cachedView: SnapshotImpl | null = null;
+    let mutation = -1;
+    let readers: Map<number, ViewIndex | null> | null = null;
+    return (tableId, indexId, current) => {
+      if (current !== cachedView || mutation !== this.#acted) readers?.clear();
+      cachedView = current;
+      mutation = this.#acted;
+      if (readers?.has(indexId) === true) return readers.get(indexId) ?? null;
+      const parent = current.internalTable(tableId);
+      const def = parent.def.indexes.find((index) => index.id === indexId);
+      const reader = def === undefined ? null : new ViewIndex(nonUnique(def), parent);
+      (readers ??= new Map()).set(indexId, reader);
+      return reader;
+    };
   }
 
   /** One reader per index while the view stands: an action's write replaces it. */
@@ -2157,6 +2929,29 @@ export class StatementImpl implements Statement {
 
   /** Writes of foreign-key actions so far (`#readers`). */
   #acted = 0;
+
+  /** Tables into which this statement has inserted at least one row (incrementally scanned). */
+  #insertedTables: Set<number> | null = null;
+  #insertedUndoSeen = -1;
+  #insertedUndoRewrites = -1;
+
+  #tableHasStatementInserts(tableId: number): boolean {
+    const undo = this.tx.undo;
+    if (
+      this.#insertedUndoSeen < 0 ||
+      this.#insertedUndoRewrites !== this.tx.undoRewrites ||
+      undo.length < this.#insertedUndoSeen
+    ) {
+      this.#insertedTables = null;
+      this.#insertedUndoSeen = this.#start;
+      this.#insertedUndoRewrites = this.tx.undoRewrites;
+    }
+    for (; this.#insertedUndoSeen < undo.length; this.#insertedUndoSeen++) {
+      const entry = undo[this.#insertedUndoSeen];
+      if (entry?.kind === "rows") (this.#insertedTables ??= new Set()).add(entry.tableId);
+    }
+    return this.#insertedTables?.has(tableId) === true;
+  }
 
   /** What `key` does to the children `rows`, whose parents left: `values` where it writes them. */
   async #act(
@@ -2350,8 +3145,13 @@ export class StatementImpl implements Statement {
       };
     }
     const covering = support.columnIds.length > fk.columnIds.length;
-    const rows = await reader().holders(check.key, covering).catch(this.#checkRefusal);
-    return { rows, release: () => undefined };
+    try {
+      const found = reader().holders(check.key, covering);
+      const rows = found instanceof Promise ? await found.catch(this.#checkRefusal) : found;
+      return { rows, release: () => undefined };
+    } catch (error) {
+      return this.#checkRefusal(error);
+    }
   }
 
   /** Whether a row of the parent holds the key that left it: another row took it. */
@@ -2377,13 +3177,21 @@ export class StatementImpl implements Statement {
     /** Per parent index. */
     const references = new Map<
       number,
-      { readonly keys: readonly ChildKey[]; readonly together: boolean }
+      {
+        readonly keys: ReadonlyArray<
+          ChildKey & { readonly covering: boolean; readonly invalid: boolean }
+        >;
+        readonly together: boolean;
+        readonly parentIndexUnique: boolean;
+      }
     >();
     /** Children found and not yet written (no row twice: nothing says a key leaves only once). */
     const waiting = new Map<ChildKey, Set<number>>();
     let waitingFor = -1;
     const constants = new Map<ChildKey, readonly Cell[]>();
     const readerOf = this.#readers();
+    const parentReaderOf = this.#parentReaders();
+    const signalOpt = this.#signal === undefined ? undefined : { signal: this.#signal };
     const write = async (key: ChildKey, rows: readonly number[]): Promise<void> => {
       let values = constants.get(key);
       if (values === undefined && key.fk.onDelete !== "cascade") {
@@ -2399,35 +3207,93 @@ export class StatementImpl implements Statement {
         await write(key, [...rows]);
       }
     };
-    for (const check of checks) {
-      const pause = pauseIfDue(this.#signal === undefined ? undefined : { signal: this.#signal });
-      if (pause !== undefined) await pause;
+    for (let idx = 0; idx < checks.length; idx++) {
+      if ((idx & (PAUSE_CHECK_STRIDE - 1)) === 0) {
+        const pause = pauseIfDue(signalOpt);
+        if (pause !== undefined) await pause;
+        this.#signal?.throwIfAborted();
+      }
+      const check = need(checks[idx]);
       // Another index's keys may be held by the same children.
       if (check.indexId !== waitingFor) await writeWaiting(0);
       waitingFor = check.indexId;
       let reference = references.get(check.indexId);
       if (reference === undefined) {
-        const keys = keysOfParent(this.tx.catalog, check.parentTableId)
+        const raw = keysOfParent(this.tx.catalog, check.parentTableId)
           .filter(({ fk }) => fk.parentIndexId === check.indexId && asked?.has(fk.id) !== true)
           .map(childKey);
-        reference = { keys, together: this.#together(check.parentTableId, keys) };
+        const parentIndex = this.tx.catalog
+          .table(check.parentTableId)
+          ?.indexes.find((index) => index.id === check.indexId);
+        reference = {
+          keys: raw.map((ck) => ({
+            ...ck,
+            covering: ck.support.columnIds.length > ck.fk.columnIds.length,
+            invalid: this.tx.catalog.index(ck.support.id)?.invalid === true,
+          })),
+          together:
+            this.#together(check.parentTableId, raw) ||
+            (this.triggers === undefined &&
+              raw.length === 1 &&
+              raw[0]?.fk.onDelete === "cascade" &&
+              !this.#tableHasStatementInserts(check.parentTableId)),
+          parentIndexUnique: parentIndex?.unique === true && parentIndex.invalid !== true,
+        };
         references.set(check.indexId, reference);
       }
-      const { keys, together } = reference;
+      const { keys, together, parentIndexUnique } = reference;
       // Whether the key is live in the parent again (another row took it): NO ACTION / CASCADE /
       // SET NULL skip when a replacement row holds the key, whereas explicit RESTRICT still refuses
       // any child referencing the deleted parent (PostgreSQL 18: RESTRICT 23001, NO ACTION 23503).
       let live: boolean | null = null;
       for (const key of keys) {
         const { fk } = key;
+        const view = this.current();
         // The view is read now: an earlier action may have rewritten these children.
-        const { rows: children, release } = await this.#children(key, check, this.current(), () =>
-          readerOf(key),
-        );
+        let children: readonly number[] = [];
+        let release: (() => void) | null = null;
+        if (key.invalid) {
+          const scanned = await scanIndexHolders(
+            view.internalTable(key.child.id),
+            fk.columnIds,
+            check.key,
+          ).catch(this.#checkRefusal);
+          children = scanned.value;
+          release = () => {
+            scanned.release();
+          };
+        } else {
+          const reader = readerOf(key);
+          try {
+            const found = reader.holders(check.key, key.covering);
+            children = found instanceof Promise ? await found.catch(this.#checkRefusal) : found;
+          } catch (error) {
+            this.#checkRefusal(error);
+          }
+        }
         try {
           if (children.length === 0) continue;
           // (Asked before this key's first write, so of the view its own actions found.)
-          live ??= await this.#keyIsLive(check, this.current());
+          if (live === null) {
+            if (parentIndexUnique && !this.#tableHasStatementInserts(check.parentTableId)) {
+              live = false;
+            } else {
+              const parentReader = parentReaderOf(check.parentTableId, check.indexId, view);
+              if (parentReader === null) {
+                live = false;
+              } else {
+                try {
+                  const count = parentReader.countRange(check.key, 0, check.key.length);
+                  live =
+                    count instanceof Promise
+                      ? await count.then((n) => n > 0, this.#checkRefusal)
+                      : count > 0;
+                } catch (error) {
+                  this.#checkRefusal(error);
+                }
+              }
+            }
+          }
           if (live && fk.onDelete !== "restrict") continue;
           if (fk.onDelete === "restrict" || fk.onDelete === "noAction")
             throw this.#refusal(key, check);
@@ -2440,7 +3306,7 @@ export class StatementImpl implements Statement {
           if (rows === undefined) waiting.set(key, (rows = new Set()));
           for (const row of children) rows.add(row);
         } finally {
-          release();
+          release?.();
         }
       }
       await writeWaiting(MEMORY_CHUNK_ROWS);

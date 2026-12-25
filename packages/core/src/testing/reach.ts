@@ -563,6 +563,11 @@ export const REFERENTIAL_ORDER_REACH = [
   "a table of its own rows",
   "triggers of the children",
   "a shared column",
+  "ask-only chunked refusal",
+  "chunked writes",
+  "filtered in chunk",
+  "mid-chunk barrier",
+  "chunk shrunk",
 ] as const;
 
 /** next/write/key-delta-batch.test.ts: what a batch of delta entries met. */
