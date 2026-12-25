@@ -355,7 +355,7 @@ const SAFE_HIGH_WORD = 0x20_0000;
  * per row instead of converting a BigInt per row. Returns false when any active valid value leaves
  * the safe range (the caller then keeps the exact BigInt path).
  */
-function widenSafeInt64(
+export function widenSafeInt64(
   values: BigInt64Array,
   out: Float64Array,
   rows: Uint16Array,
