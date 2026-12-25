@@ -3409,7 +3409,7 @@ export function subqueryResolutionSteps(plan: CompiledQuery): {
 
 export function containsSubquery(expression: Expression): boolean {
   if (expression.kind === "subquery" || expression.kind === "exists") return true;
-  return childExpressions(expression).some(containsSubquery);
+  return someChildExpression(expression, containsSubquery);
 }
 
 export function blockHasSubqueries(plan: CompiledQuery): boolean {
@@ -7209,13 +7209,18 @@ export function foldIdentifierCase(
   const rewriteBlock = (block: CompiledQuery, outer?: Level): void => {
     if (pass.probing && pass.needed) return;
     const sources = [block.base, ...block.joins];
-    for (const [index, source] of sources.entries())
-      visitNestedSourceBlocks(source, (nested) => {
-        rewriteBlock(
-          nested,
-          source.lateral === true ? { sources: sources.slice(0, index), outer } : outer,
-        );
-      });
+    const visitNested = (nested: CompiledQuery): void => {
+      rewriteBlock(nested, outer);
+    };
+    sources.forEach((source, index) => {
+      if (source.lateral !== true) visitNestedSourceBlocks(source, visitNested);
+      else {
+        const left: Level = { sources: sources.slice(0, index), outer };
+        visitNestedSourceBlocks(source, (nested) => {
+          rewriteBlock(nested, left);
+        });
+      }
+    });
     const level: Level = { sources, outer };
     const aliasRenames = new Map<string, string>();
     for (const source of sources) {
@@ -7331,7 +7336,7 @@ export function foldIdentifierCase(
         rewriteBlock(expression.block, level);
         return;
       }
-      childExpressions(expression).forEach(rewrite);
+      forEachChildExpression(expression, rewrite);
     };
     forEachBlockExpression(block, rewrite);
     for (const owner of [block, block.base]) {
@@ -7440,12 +7445,12 @@ export function expandRowReferences(
     if (pass.probing && pass.needed) return;
     const sources = [block.base, ...block.joins];
     const outer = enclosing;
-    for (const [index, source] of sources.entries()) {
+    sources.forEach((source, index) => {
       if (recordDeclaredTypes && source.lateral === true)
         enclosing = { sources: sources.slice(0, index), outer };
       visitNestedSourceBlocks(source, rewriteBlock);
       enclosing = outer;
-    }
+    });
     const level: Level = { sources, outer };
     const rewriteSubquery = (inner: CompiledQuery): void => {
       enclosing = level;
@@ -7535,7 +7540,7 @@ export function expandRowReferences(
           rewriteSubquery(expression.block);
           return;
         }
-        childExpressions(expression).forEach(probe);
+        forEachChildExpression(expression, probe);
       };
       forEachBlockExpression(block, probe);
       return;
@@ -20016,7 +20021,7 @@ export function planHasSourceColumnAliases(plan: CompiledQuery): boolean {
 function forEachSubqueryBlock(block: CompiledQuery, visit: (inner: CompiledQuery) => void): void {
   const search = (expression: Expression): void => {
     if (expression.kind === "subquery" || expression.kind === "exists") visit(expression.block);
-    else childExpressions(expression).forEach(search);
+    else forEachChildExpression(expression, search);
   };
   forEachBlockExpression(block, search);
 }

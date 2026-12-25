@@ -1087,6 +1087,12 @@ function separateMergeAliases(
   target: TableSource,
   builder: PlanBuilder,
 ): Merge {
+  const holds = ({ action, condition }: Merge["branches"][number]): boolean =>
+    (condition !== undefined && containsSubquery(condition)) ||
+    (action.kind === "insert" && action.values.some(containsSubquery)) ||
+    (action.kind === "update" &&
+      action.assignments.some(({ expression }) => containsSubquery(expression)));
+  if (!containsSubquery(statement.on) && !statement.branches.some(holds)) return statement;
   const written: Expression[] = [];
   const read = (each: (expression: Expression) => Expression): Merge => ({
     ...statement,
@@ -1108,7 +1114,6 @@ function separateMergeAliases(
     written.push(expression);
     return expression;
   });
-  if (!written.some(containsSubquery)) return statement;
   const plan: CompiledQuery = {
     sql: "(merge)",
     base: source,
