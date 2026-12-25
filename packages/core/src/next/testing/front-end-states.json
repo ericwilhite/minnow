@@ -921,6 +921,11 @@
   },
   {
     "file": "query.ts",
+    "message": "table name \"X\" specified more than once",
+    "state": "42712"
+  },
+  {
+    "file": "query.ts",
     "message": "column reference \"X\" is ambiguous",
     "state": "42702"
   },

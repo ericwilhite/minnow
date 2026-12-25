@@ -199,9 +199,8 @@ describe("a subquery that groups by a bare name of the outer row", () => {
     "SELECT id FROM p WHERE id IN (SELECT DISTINCT q.k AS a FROM q)",
     "SELECT id, (SELECT count(*) FROM (SELECT q.k AS a FROM q GROUP BY q.k) x) FROM p",
   ])("%s", compare);
-  // A defect, not a limit: 42703, column "a" does not exist. The select list is tied to the outer row
-  // and the group is not (`namesOutput` in engine/optimizer.ts).
-  it.fails.each([
+  // The group is the outer row's as the select list is (`namesOutput` in engine/optimizer.ts).
+  it.each([
     "SELECT id FROM p WHERE id IN (SELECT DISTINCT a FROM q)",
     "SELECT id FROM p WHERE id NOT IN (SELECT DISTINCT a FROM q WHERE a IS NOT NULL)",
     "SELECT id, (SELECT DISTINCT a FROM q) FROM p",
@@ -210,6 +209,56 @@ describe("a subquery that groups by a bare name of the outer row", () => {
     "UPDATE p SET k = 9 WHERE id IN (SELECT DISTINCT a FROM q)",
     "DELETE FROM p WHERE id = ANY (SELECT DISTINCT a FROM q)",
   ])("%s", compare);
+});
+
+describe("a column list that names the first columns only", () => {
+  it.each([
+    "UPDATE q SET k = 7 FROM e AS x (o) WHERE q.id = x.v",
+    "UPDATE q SET k = o FROM e AS x (o) WHERE q.id = v",
+    "DELETE FROM q USING e AS x (o, k) WHERE q.id = x.v AND x.k = 1 RETURNING q.id, o",
+    "SELECT o, x.v FROM e x (o) JOIN q AS y (id, r) ON y.r = x.k",
+    'SELECT "O", "x.y", k FROM "x.y" AS z ("O")',
+    "SELECT id FROM p WHERE EXISTS (SELECT 1 FROM e x (o) WHERE o = p.id AND v = p.k)",
+    "SELECT * FROM e x (o) ORDER BY v LIMIT 3",
+  ])("%s", compare);
+});
+
+describe("a grouping read three times or more, one of whose keys is there twice", () => {
+  it.each([
+    "SELECT t.n FROM (SELECT id AS n, id AS v, k AS c FROM p) AS t WHERE EXISTS (SELECT t.n FROM q AS z WHERE z.id NOT IN (SELECT t.v FROM e b WHERE b.id = t.c))",
+    "WITH g AS (SELECT DISTINCT a, b, k FROM (SELECT id AS a, id AS b, k FROM p) x) SELECT a, k FROM g UNION ALL SELECT b, k FROM g UNION ALL SELECT k, a FROM g",
+    "WITH g AS (SELECT a, b, k, count(*) AS c FROM (SELECT id % 3 AS a, id % 3 AS b, k FROM p) x GROUP BY a, b, k) SELECT x.a, y.b, z.k, x.c, y.k FROM g x JOIN g y ON x.a = y.b AND x.k = y.k JOIN g z ON z.a = y.a AND z.k = x.k",
+  ])("%s", compare);
+});
+
+it("a shorter column list in a view, once its table has other columns", async () => {
+  const both = async (sql: string): Promise<void> => {
+    await pg.exec(sql);
+    await core.execute(sql);
+  };
+  const views = [
+    "CREATE VIEW w1 AS SELECT o, x.c, x.d FROM wide x (o)",
+    "CREATE VIEW w2 AS SELECT * FROM w1 y (r)",
+    "CREATE VIEW w3 AS SELECT o FROM w1 z (o) WHERE EXISTS (SELECT 1 FROM w2 i (j) WHERE j = o AND d > 3)",
+  ];
+  await both("CREATE TABLE wide (a INT, b INT, c INT, d INT)");
+  await both("INSERT INTO wide VALUES (1, 2, 3, 4), (5, 6, 7, 8)");
+  for (const view of views) await both(view);
+  for (const change of ["UPDATE wide SET a = 9 WHERE a = 5", "ALTER TABLE wide ADD COLUMN n INT"]) {
+    await both(change);
+    for (const name of ["w1", "w2", "w3"]) await compare(`SELECT * FROM ${name}`);
+    await compare("SELECT o FROM wide x (o)");
+  }
+  for (const name of ["w3", "w2", "w1"]) await both(`DROP VIEW ${name}`);
+  await both("DROP TABLE wide");
+});
+
+it("a 60th second is the first of the next minute", async () => {
+  await compare(
+    `SELECT (TIMESTAMP '2020-01-01 10:20:60')::text, (TIMESTAMP '2020-12-31 23:59:60')::text,
+       (TIMESTAMP '2020-01-01 10:20:60.5')::text, (TIME '10:20:60')::text, (TIME '23:59:60')::text,
+       (DATE '2020-12-31 23:59:60')::text, CAST(CAST(id AS TEXT) || ':00:60' AS TIME)::text FROM p`,
+  );
 });
 
 /** The SQLSTATE of `statement` after `setup`, and what `after` then finds, in a database of its own. */

@@ -17823,6 +17823,8 @@ export const SHARED_ROWS_REACH = [
   "groups kept",
   "grouping sets kept",
   "distinct rows kept",
+  "repeated keys kept",
+  "repeated distinct keys kept",
   "windows kept",
   "growing values",
   "an error",
@@ -17879,7 +17881,9 @@ export const NAME_SCOPES_REACH = [
   ...["exists", "in", "scalar subquery", "lateral", "join", "with", "read a CTE"],
   ...["set operation", "window", "aggregate", "group by", "group by an output name"],
   ...["distinct", "distinct on", "limited", "order by an output name", "parameters"],
+  ...["distinct over an outer column's name", "group by an outer column's name"],
   ...["an alias in upper case", "an alias with a dot", "an alias list"],
+  "a list of the first columns",
   ...["outputs that differ by case", "an outer column", "an outer column without its source"],
 ] as const;
 
@@ -17892,6 +17896,9 @@ export const NAME_SCOPES_WIDE_REACH = [
   "full join",
   "a series named like an outer column",
   "a column list beside the target",
+  "a list of the first columns",
+  "distinct over an outer column's name",
+  "group by an outer column's name",
   "RETURNING * with sources",
   "RETURNING a column of a source",
 ] as const;

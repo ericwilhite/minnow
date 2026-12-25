@@ -311,7 +311,7 @@ function parseTimeValue(text: string, colIndex: number): bigint {
     if (fracRaw.length > 6 && Number(fracRaw[6]) >= 5) frac++;
   }
   if (hours === 24 && minutes === 0 && seconds === 0 && frac === 0) return 86_400_000_000n;
-  if (hours > 23 || minutes > 59 || seconds > 59)
+  if (hours > 23 || minutes > 59 || seconds > 60)
     throw new ExecutionError(
       `date/time field value out of range: "${text}"`,
       "MINNOW_DATETIME_RANGE",

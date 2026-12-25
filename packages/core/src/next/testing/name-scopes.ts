@@ -238,11 +238,11 @@ export class NameStatements {
         from: `${this.#written(name)} AS ${this.#written(alias)}`,
         sources: [{ alias, columns }],
       };
-    const renamed = this.#names(columns.length);
+    const renamed = this.#listed(columns);
     this.#reached.add("a column list beside the target");
     return {
-      from: `${this.#written(name)} AS ${this.#written(alias)} (${renamed.map((column) => this.#written(column)).join(", ")})`,
-      sources: [{ alias, columns: renamed }],
+      from: `${this.#written(name)} AS ${this.#written(alias)} (${renamed.list.map((column) => this.#written(column)).join(", ")})`,
+      sources: [{ alias, columns: renamed.columns }],
     };
   }
 
@@ -328,6 +328,17 @@ export class NameStatements {
       case 2:
       case 3: {
         this.#reached.add("group by");
+        const outside = this.#outside(level, names);
+        if (outside !== null) {
+          const all = outside.columns.map((name, at) =>
+            at === 0 ? outside.sql : `${this.#aggregate(level)} AS ${this.#written(name)}`,
+          );
+          this.#reached.add("group by an outer column's name");
+          return {
+            sql: `SELECT ${all.join(", ")} FROM ${from}${where} GROUP BY ${outside.sql}`,
+            columns: outside.columns,
+          };
+        }
         const key = this.#column(level);
         const all = names.map((_, at) => (at === 0 ? key : this.#aggregate(level)));
         const [first = ""] = names;
@@ -338,11 +349,23 @@ export class NameStatements {
         const having = this.#chance(0.3) ? ` HAVING ${key} > 0` : "";
         return query(`SELECT ${items(all)} FROM ${from}${where} GROUP BY ${group}${having}`);
       }
-      case 4:
+      case 4: {
         this.#reached.add("distinct");
+        const outside = this.#outside(level, names);
+        if (outside !== null) {
+          const all = outside.columns.map((name, at) =>
+            at === 0 ? outside.sql : `${this.#column(level)} AS ${this.#written(name)}`,
+          );
+          this.#reached.add("distinct over an outer column's name");
+          return {
+            sql: `SELECT DISTINCT ${all.join(", ")} FROM ${from}${where}`,
+            columns: outside.columns,
+          };
+        }
         return query(
           `SELECT DISTINCT ${items(names.map(() => this.#column(level)))} FROM ${from}${where}`,
         );
+      }
       case 5: {
         this.#reached.add("distinct on");
         const key = this.#chance(0.5) ? "1" : this.#written(names[0] ?? "");
@@ -468,11 +491,11 @@ export class NameStatements {
         sql: `${this.#written(name)} ${this.#pick(["AS ", ""])}${this.#written(alias)}`,
         source: { alias, columns },
       };
-    const renamed = this.#names(columns.length);
+    const renamed = this.#listed(columns, cte);
     this.#reached.add("an alias list");
     return {
-      sql: `${this.#written(name)} AS ${this.#written(alias)} (${renamed.map((column) => this.#written(column)).join(", ")})`,
-      source: { alias, columns: renamed },
+      sql: `${this.#written(name)} AS ${this.#written(alias)} (${renamed.list.map((column) => this.#written(column)).join(", ")})`,
+      source: { alias, columns: renamed.columns },
     };
   }
 
@@ -492,6 +515,23 @@ export class NameStatements {
       sql: `${word}(${sql}) AS ${this.#written(alias)}${list}`,
       source: { alias, columns: renamed ?? columns },
     };
+  }
+
+  /**
+   * New names for the first of `columns`, mostly for all: the others keep theirs. (`whole`: all. A
+   * shorter list over a CTE or a subquery is not supported.)
+   */
+  #listed(columns: readonly string[], whole = false): { list: string[]; columns: string[] } {
+    if (whole || columns.length < 2 || !this.#chance(0.3)) {
+      const list = this.#names(columns.length);
+      return { list, columns: list };
+    }
+    const rest = columns.slice(1 + this.#below(columns.length - 1));
+    let list: string[];
+    do list = this.#names(columns.length - rest.length);
+    while (list.some((name) => rest.includes(name)));
+    this.#reached.add("a list of the first columns");
+    return { list, columns: [...list, ...rest] };
   }
 
   /** `generate_series`, whose column has its alias or a name of its own: often an outer column's. */
@@ -569,6 +609,18 @@ export class NameStatements {
     if (text === null) return this.#column({ sources: level.sources, outer: null });
     if (at !== level) this.#outerRead.add(source.alias);
     return text;
+  }
+
+  /** A column of an outer query by its name alone, as the first output, which has that name too. */
+  #outside(level: Level, names: readonly string[]): Query | null {
+    if (level.outer === null || !this.#chance(0.4)) return null;
+    const free = [...new Set(allColumns(level.outer))].filter((name) => {
+      const source = finds(level, name);
+      return source !== null && !level.sources.includes(source) && !names.slice(1).includes(name);
+    });
+    if (free.length === 0) return null;
+    const name = this.#pick(free);
+    return { sql: this.#written(name), columns: [name, ...names.slice(1)] };
   }
 
   /** `name` of `source`, which is one of `level`'s own. */
@@ -658,6 +710,11 @@ const KEYWORDS: ReadonlySet<string> = new Set(["select", "order", "union"]);
 
 const positions = (width: number): string =>
   Array.from({ length: width }, (_, at) => String(at + 1)).join(", ");
+
+const allColumns = (level: Level | null): string[] =>
+  level === null
+    ? []
+    : [...level.sources.flatMap(({ columns }) => columns), ...allColumns(level.outer)];
 
 /** The source whose column `name` alone means: the nearest query's that has it, if only one does. */
 function finds(level: Level | null, name: string): Source | null {

@@ -104,6 +104,7 @@ const CASES: ReadonlyArray<readonly [sql: string, message: string, source?: "pub
     "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(to_jsonb(ARRAY[a.id])) AS x)",
     "A JSON function in the FROM clause of a subquery cannot use a column of the outer query",
   ],
+  ["SELECT 1 FROM a JOIN a ON true", 'table name "a" specified more than once'],
   ["SELECT * FROM missing", "SELECT * requires known columns for: "],
   ["SELECT z.* FROM a", "Unknown table for z.*: "],
   [

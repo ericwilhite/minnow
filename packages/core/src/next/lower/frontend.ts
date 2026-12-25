@@ -36,6 +36,7 @@ import {
   discardedExistsOf,
   expandNaturalJoins,
   expandRowReferences,
+  completeColumnLists,
   expandSourceColumnAliases,
   expandViewSources,
   expandRowLockCteViews,
@@ -643,6 +644,7 @@ function createViewBodyResolver(
       declareCtes(parsed, ctes);
       body = foldIdentifierCase(parsed, front.columns);
       if (view) bindViewSources(body, view, catalog);
+      completeColumnLists(body, columnsOf);
       if (projection) {
         // Bind before projecting the historical prefix. Alias lists would make later
         // projection pruning look like a schema-width change to the shared front end.
@@ -680,6 +682,7 @@ function prepareTypedQuery(
   declareCtes(parsed, ctes);
   let front = statementCatalog(catalog, ctes);
   let columnsOf = (name: string): readonly string[] | undefined => front.columns.get(name);
+  completeColumnLists(parsed, columnsOf);
   assertNoUnnamedParameterizedLateral(parsed, columnsOf);
   bindQuotedIdentifiers(parsed, columnsOf);
   let plan = foldIdentifierCase(parsed, front.columns);
@@ -838,6 +841,7 @@ function prepareNestedBlock(
   named: Named,
   onPrepared?: (block: CompiledQuery) => void,
 ): CompiledQuery {
+  completeColumnLists(origBlock, columnsOf);
   bindQuotedIdentifiers(origBlock, columnsOf, [], true);
   let b = foldIdentifierCase(origBlock, front.columns, named);
   b = expandRowReferences(b, columnsOf, named);

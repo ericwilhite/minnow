@@ -1261,6 +1261,12 @@ function runJoinScopeAndCorrelation(
       return rewrite;
     };
     const rewriteLocal = makeRewrite(local, false);
+    // An output that is that very name (`SELECT DISTINCT a`, `SELECT a … GROUP BY a`) moves with it.
+    const samePlainName = new Set(
+      block.select.flatMap(({ expression, alias }) =>
+        expression.kind === "column" && expression.reference === alias ? [alias] : [],
+      ),
+    );
     for (const item of block.select) item.expression = rewriteLocal(item.expression);
     const hasSubqueries = block.predicates.length > 0 && blockHasSubqueries(block);
     for (const predicate of block.predicates) {
@@ -1281,7 +1287,9 @@ function runJoinScopeAndCorrelation(
         (identifierSource(expr) === undefined && !expr.reference.includes("."))) &&
       outputAliases.has(expr.reference);
     block.groupBy = block.groupBy.map((group) =>
-      namesOutput(group) ? group : rewriteLocal(group),
+      namesOutput(group) && !(group.kind === "column" && samePlainName.has(group.reference))
+        ? group
+        : rewriteLocal(group),
     );
     for (const order of block.orderBy) {
       const expr = order.expression;

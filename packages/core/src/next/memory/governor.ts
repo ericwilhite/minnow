@@ -286,7 +286,10 @@ export interface Grant {
   borrow(bytes: number, signal?: AbortSignal): Promise<Loan>;
   /** The most a loan taken now could be: more is refused at once, however long it waited. */
   readonly lendable?: number | undefined;
-  /** Rule 7. */
+  /**
+   * Rule 7. Memory that comes back later is awaited only through the promise `callback` returns.
+   * What it has not released when it returns anything else counts as kept.
+   */
   onReclaimRequest(callback: (bytes: number) => unknown): void;
   /**
    * Memory the holder keeps while it does nothing (the write path between statements): asked for

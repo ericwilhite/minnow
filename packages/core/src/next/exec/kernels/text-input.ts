@@ -255,7 +255,7 @@ export function parseDateText(text: string): number {
         const hour = tsMatch[4] === undefined ? 0 : Number(tsMatch[4]);
         const minute = tsMatch[5] === undefined ? 0 : Number(tsMatch[5]);
         const second = tsMatch[6] === undefined ? 0 : Number(tsMatch[6]);
-        if (hour > 24 || minute > 59 || second > 59 || (hour === 24 && (minute > 0 || second > 0)))
+        if (hour > 24 || minute > 59 || second > 60 || (hour === 24 && (minute > 0 || second > 0)))
           outOfRange(text);
         return checkedDateDays(
           Number(tsMatch[1]),
@@ -271,6 +271,7 @@ export function parseDateText(text: string): number {
   }
 }
 
+/** (A 60th second is the first of the next minute, as in PostgreSQL.) */
 export function parseTimeText(text: string): bigint {
   const source = text.trim();
   const m = /^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:\s*(AM|PM))?$/iu.exec(source);
@@ -287,7 +288,7 @@ export function parseTimeText(text: string): bigint {
     hours = meridiem === "PM" ? (hours % 12) + 12 : hours % 12;
   }
   if (hours === 24 && minutes === 0 && seconds === 0 && frac === 0) return MICROS_PER_DAY_BIG;
-  if (hours > 23 || minutes > 59 || seconds > 59)
+  if (hours > 23 || minutes > 59 || seconds > 60)
     throw new DatetimeOverflowError(`date/time field value out of range: "${text}"`);
   const total = BigInt(hours * 3600 + minutes * 60 + seconds) * 1_000_000n + BigInt(frac);
   if (total > MICROS_PER_DAY_BIG)
@@ -369,7 +370,7 @@ export function parseTimestampText(text: string, zoned: boolean): bigint {
       day < 1 ||
       hour > 24 ||
       minute > 59 ||
-      second > 59 ||
+      second > 60 ||
       (hour === 24 && (minute > 0 || second > 0 || /[1-9]/.test(fracRaw)))
     )
       throw new DatetimeOverflowError(`date/time field value out of range: "${text}"`);

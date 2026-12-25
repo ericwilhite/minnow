@@ -444,23 +444,14 @@ for the semver and stored-format compatibility policy.
   - A condition with a subquery on renamed columns, such as
     `FROM (SELECT k AS a, id AS i FROM p) t WHERE EXISTS (SELECT 1 FROM q WHERE q.id = a)`.
   - `DISTINCT ON (1)` when the first column is a subquery that reads the outer row.
-  - `EXISTS` and `NOT EXISTS` over a subquery with `ORDER BY` and `LIMIT 0`, or an `OFFSET` past its
-    last row.
-  - `COUNT` in a `LATERAL` subquery whose output has the name of a column it reads: it gave `NULL`,
-    not `0`, for a row without matches.
   - A subquery with a further subquery in its `WHERE`, when its `FROM` names an outer column without
     its table, such as `EXISTS (SELECT 1 FROM e JOIN q ON q.id = a WHERE EXISTS (…))`.
-  - `JOIN LATERAL (…) ON` with a condition that holds a subquery, such as `ON EXISTS (…)` or
-    `ON a.id IN (SELECT …)`: it gave no rows when no join followed it.
-  - `LIMIT` over a left join whose filter reads both tables: rows with equal sort values could be
-    left out.
-  - `generate_series` in a subquery, when its column has the name of an outer column, such as
-    `(SELECT count(*) FROM generate_series(1, 3) id)` in a query on a table with an `id`.
   - An inner join followed by a `FULL JOIN`, when a condition of the inner join reads neither of its
     tables or holds `EXISTS` or `IN` with a subquery, such as
     `FROM a JOIN b ON false FULL JOIN c ON c.k = a.k`.
   - `DELETE ... USING` and `UPDATE ... FROM` with a column list, such as `USING q AS z (a, b)`: the
     list was ignored, so `z.a` could read another column and the wrong rows were written.
+    A column list after a table or view may now also name its first columns only.
   - An alias that is a table's name in other letters, beside that name: in
     `FROM q JOIN "P" AS p ON ... JOIN "P" ON ...`, `"P"` read the first of the two, and in
     `DELETE FROM p AS "P" USING q AS p`, `p` read the target. This applied to every statement.
@@ -736,12 +727,13 @@ for the semver and stored-format compatibility policy.
   changes nothing, as in PostgreSQL, and `\"` in a template is a quote.
 - **Bad literals fail without rows (`@minnowdb/core`).** A quoted literal that its type cannot read,
   such as `WHERE created_at = 'bad'`, now fails with PostgreSQL's error (`22007`, `22P02`, `22003`)
-  even when no row reaches it. Before, a query that found no rows accepted it, and the same query
+  even when no row reaches it. A 60th second, such as `'10:20:60'`, is read as the first of the next
+  minute. Before, a query that found no rows accepted it, and the same query
   failed once there was data. This covers `WHERE`, `IN`, `BETWEEN`, `CASE`, assignments, and
   `INSERT ... SELECT`. A quoted string that is too long for a `VARCHAR(n)` column, or a number too large
   for a `NUMERIC(p, s)` column, also fails in an `UPDATE` that finds no rows. Some places still accept
-  a bad literal until a row reaches it: a condition after a constant `false`, such as
-  `WHERE false AND ...`, a `CASE` branch that can never run, and a number in the select list of an
+  a bad literal until a row reaches it: a typed constant such as `date 'bad'` after a constant `false`
+  (`WHERE false AND ...`), a `CASE` branch that can never run, and a number in the select list of an
   `INSERT ... SELECT` without rows. `NULL IN (id, 'x')` no longer reads `'x'` as a number.
 - **Collation conflicts (`@minnowdb/core`).** `GROUP BY` and `COUNT(DISTINCT ...)` over text of two
   different collations, such as `a || b` where `a` is `COLLATE "C"` and `b` is `COLLATE "POSIX"`, now

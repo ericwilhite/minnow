@@ -41,6 +41,7 @@ import {
   withScalarConstEvaluator,
   type ScalarConstEvaluator,
 } from "./active-const-eval.js";
+import { NUL } from "../../engine/minted-names.js";
 import { withUndeterminedCollations } from "./collation.js";
 import { createAstConstEvaluator } from "./const-eval.js";
 import { ParameterTypes } from "./coerce.js";
@@ -922,7 +923,7 @@ const MAX_FALLBACK_CLONE_NODES = 60_000;
 
 function mentionsRewriteArtifact(message: string): boolean {
   return (
-    message.includes("\0") || message.includes("(correlation alias ") || message.includes("__lp_")
+    message.includes(NUL) || message.includes("(correlation alias ") || message.includes("__lp_")
   );
 }
 

@@ -297,11 +297,11 @@ it("F1 a waiting statement's own unasked spillable grant counts nothing beside w
   const load = g.openHolderChain("portable snapshot load", "owner");
   const X = await g.admit({ label: "statement spill", minimumBytes: 4 * M, spillable: true });
   let asked = 0;
-  X.onReclaimRequest(() => {
+  // (Like every spill of the engine, it returns a promise: `Grant.onReclaimRequest`.)
+  X.onReclaimRequest(async () => {
     asked++;
-    setTimeout(() => {
-      X.release(X.held);
-    }, 50);
+    await after(50);
+    X.release(X.held);
   });
   const F = await g.admit({ label: "finite", minimumBytes: 8 * M, spillable: false });
   const holder = outcome(

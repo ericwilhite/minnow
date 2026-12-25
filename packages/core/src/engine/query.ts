@@ -20580,6 +20580,37 @@ export function expandNaturalJoins(
   return expanded;
 }
 
+/** The column list as it was written, by the whole list that `completeColumnLists` made of it. */
+const writtenColumnLists = new WeakMap<readonly string[], readonly string[]>();
+
+/**
+ * A column list may name only the first columns: the others keep their own names. Every pass after
+ * this one reads a list with a name for each column. The table may have other columns by the time
+ * the statement is prepared again, so what was written is remembered.
+ */
+export function completeColumnLists(
+  plan: Pick<CompiledQuery, "base" | "joins"> & Partial<CompiledQuery>,
+  columnsOf: (tableName: string) => readonly string[] | undefined,
+): void {
+  for (const source of [plan.base, ...plan.joins]) {
+    if (source.columnAliases === undefined) continue;
+    const written = writtenColumnLists.get(source.columnAliases) ?? source.columnAliases;
+    const columns = sourceWildcardColumns(source, columnsOf);
+    if (columns === undefined || columns.length <= written.length) {
+      source.columnAliases = [...written];
+      continue;
+    }
+    source.columnAliases = [...written, ...columns.slice(written.length)];
+    writtenColumnLists.set(source.columnAliases, written);
+  }
+  const visit = (inner: CompiledQuery): void => {
+    completeColumnLists(inner, columnsOf);
+  };
+  if (plan.select === undefined) return;
+  forEachNestedBlock(plan as CompiledQuery, visit);
+  forEachSubqueryBlock(plan as CompiledQuery, visit);
+}
+
 export function expandSourceColumnAliases(
   plan: CompiledQuery,
   columnsOf: (tableName: string) => readonly string[] | undefined,

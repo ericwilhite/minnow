@@ -456,7 +456,7 @@ const timeIdentity: KeyIdentity = (value) => {
     if (hours < 1 || hours > 12) return undefined;
     hours = meridiem === "PM" ? (hours % 12) + 12 : hours % 12;
   }
-  if (hours > 24 || minutes > 59 || seconds > 59) return undefined;
+  if (hours > 24 || minutes > 59 || seconds > 60) return undefined;
   const total = BigInt(hours * 3600 + minutes * 60 + seconds) * 1_000_000n + BigInt(micros);
   return total > MICROS_PER_DAY_BIG ? undefined : String(total);
 };

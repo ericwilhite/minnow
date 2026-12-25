@@ -19,6 +19,7 @@ import type { OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
 import {
   blockHasSubqueries,
   containsSubquery,
+  completeColumnLists,
   discardedExistsOf,
   isDefaultInsertValue,
   isDeferredInsertExpression,
@@ -718,6 +719,8 @@ function prepareMutationSubqueries(
       "0A000",
     );
   }
+  const catalogColumns = statementCatalog(builder.catalog, builder.ctes).columns;
+  if (sources !== undefined) completeColumnLists(sources, (name) => catalogColumns.get(name));
   const baseJoins: JoinPlan[] =
     sources === undefined ? [] : [crossJoinPlan(sources.base), ...sources.joins];
   const synthetic: CompiledQuery = {
@@ -762,7 +765,6 @@ function prepareMutationSubqueries(
   const needsPrepare = blockHasSubqueries(synthetic) || hasDerivedOrNatural || returns.length > 0;
   const returnedOf = (prepared: CompiledQuery): readonly SelectItem[] =>
     returns.length > 0 ? prepared.select.slice(Math.max(1, assignments.length)) : [];
-  const catalogColumns = statementCatalog(builder.catalog, builder.ctes).columns;
   if (sources !== undefined) {
     recordJoinScopes(synthetic, recordedJoinScopesOf(sources.base));
   }
