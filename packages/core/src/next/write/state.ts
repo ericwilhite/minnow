@@ -84,6 +84,14 @@ export class GroupDeletes {
     run: { to: number },
   ): MarkTable | undefined {
     if (from >= to) return this.byGroup.get(groupId);
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- preserve hooks on GroupDeletes.prototype.add
+    if (this.add !== defaultGroupDeletesAdd) {
+      for (let k = from; k < to; k++) {
+        this.add(groupId, positions[k] ?? 0, seq);
+        run.to = k + 1;
+      }
+      return this.byGroup.get(groupId);
+    }
     let marks = this.byGroup.get(groupId);
     if (marks === undefined) {
       marks = new MarkTable(this.#charge, true);
@@ -146,6 +154,9 @@ export class GroupDeletes {
     return size;
   }
 }
+
+// eslint-disable-next-line @typescript-eslint/unbound-method -- identity reference for addRun fast path
+const defaultGroupDeletesAdd = GroupDeletes.prototype.add;
 
 export interface TableView {
   readonly tableId: number;
