@@ -16,7 +16,6 @@ const TEST_ONLY = new Set([
   "format/catalog-test-support.ts",
   "storage/conformance.ts",
   "storage/kit.ts",
-  "storage/extents.examples.ts",
   "storage/idb-scenarios.ts",
   "spill/chaos-workload.ts",
   "page/test-support.ts",

@@ -2,7 +2,8 @@ import { execFileSync } from "node:child_process";
 import { constants, existsSync, readdirSync, readFileSync } from "node:fs";
 import { copyFile, cp, mkdir, mkdtemp, readdir, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, posix } from "node:path";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
 const repoRoot = join(import.meta.dirname, "..");
@@ -28,6 +29,46 @@ async function filesUnder(directory: string, prefix = ""): Promise<string[]> {
     else files.push(relative);
   }
   return files;
+}
+
+/**
+ * Returns every local relative import/export/reference inside a packed `.js` or `.d.ts` file whose
+ * resolved target is not present in `packed`. Declaration imports written with `.js` resolve to
+ * their sibling `.d.ts` (NodeNext convention) or `.js` if present.
+ */
+function missingPackedImports(
+  packedPaths: readonly string[],
+  readSource: (path: string) => string,
+): string[] {
+  const packed = new Set(packedPaths);
+  const missing: string[] = [];
+  for (const file of packedPaths) {
+    const isDecl = file.endsWith(".d.ts");
+    const isJs = file.endsWith(".js");
+    if (!isDecl && !isJs) continue;
+    const info = ts.preProcessFile(readSource(file), true, true);
+    const specifiers = [
+      ...info.importedFiles.map((entry) => entry.fileName),
+      ...info.referencedFiles.map((entry) => entry.fileName),
+    ];
+    for (const specifier of specifiers) {
+      if (!specifier.startsWith("./") && !specifier.startsWith("../")) continue;
+      const clean = specifier.split(/[?#]/u)[0] ?? specifier;
+      const resolved = posix.normalize(posix.join(posix.dirname(file), clean));
+      if (isDecl) {
+        const candidates = resolved.endsWith(".js")
+          ? [resolved.replace(/\.js$/u, ".d.ts"), resolved]
+          : resolved.endsWith(".d.ts")
+            ? [resolved]
+            : [`${resolved}.d.ts`, resolved];
+        if (!candidates.some((candidate) => packed.has(candidate)))
+          missing.push(`${file} -> ${specifier} (${candidates[0] ?? resolved})`);
+      } else if (!packed.has(resolved)) {
+        missing.push(`${file} -> ${specifier} (${resolved})`);
+      }
+    }
+  }
+  return missing;
 }
 
 /** Clone every emitted input with bounded I/O, without cp's repeated per-file metadata walk. */
@@ -231,16 +272,41 @@ describe("published core tarball", () => {
         unpackedSize: number;
         files: Array<{ path: string }>;
       }>;
-      expect(report?.files.map(({ path }) => path)).not.toContain("dist/engine/query-cache.d.ts");
-      expect(report?.files.map(({ path }) => path)).not.toContain(
-        "dist/testing/semantic-corpus.js",
-      );
-      expect(report?.files.map(({ path }) => path)).not.toContain(
-        "dist/testing/maintenance-diagnostics.js",
-      );
-      expect(report?.files.map(({ path }) => path)).toContain("dist/next/owner/entries/index.d.ts");
-      expect(report?.files.filter(({ path }) => path.startsWith("dist/next/testing/"))).toEqual([]);
-      expect(report?.files.filter(({ path }) => path.includes(".test-support."))).toEqual([]);
+      const packedPaths = (report?.files ?? []).map(({ path }) => path);
+      expect(packedPaths).not.toContain("dist/engine/query-cache.d.ts");
+      expect(packedPaths).not.toContain("dist/testing/semantic-corpus.js");
+      expect(packedPaths).not.toContain("dist/testing/maintenance-diagnostics.js");
+      expect(packedPaths).toContain("dist/next/owner/entries/index.d.ts");
+      expect(packedPaths.filter((path) => path.startsWith("dist/next/testing/"))).toEqual([]);
+      expect(packedPaths.filter((path) => path.includes(".test-support."))).toEqual([]);
+      for (const testOnly of [
+        "dist/next/storage/conformance.js",
+        "dist/next/storage/conformance.d.ts",
+        "dist/next/storage/idb-scenarios.js",
+        "dist/next/storage/idb-scenarios.d.ts",
+        "dist/next/storage/kit.js",
+        "dist/next/storage/kit.d.ts",
+        "dist/next/write/directory-compat-api.js",
+        "dist/next/write/directory-compat-api.d.ts",
+        "dist/next/write/directory-frozen.js",
+        "dist/next/write/directory-frozen.d.ts",
+      ])
+        expect(packedPaths).not.toContain(testOnly);
+      // Every packed module and declaration must resolve all of its local imports within the tarball.
+      expect(
+        missingPackedImports(packedPaths, (path) => readFileSync(join(isolatedCore, path), "utf8")),
+      ).toEqual([]);
+      // Self-check: a packed file importing an unpacked relative file fails the check.
+      expect(
+        missingPackedImports(["dist/a.js", "dist/a.d.ts"], (path) =>
+          path.endsWith(".js")
+            ? 'import { x } from "./missing.js"; export const y = x;'
+            : 'import type { X } from "./missing.js"; export type Y = X;',
+        ),
+      ).toEqual([
+        "dist/a.js -> ./missing.js (dist/missing.js)",
+        "dist/a.d.ts -> ./missing.js (dist/missing.d.ts)",
+      ]);
       // prepare-package.mjs strips only the JavaScript it expects to ship; every shipped file
       // must come out stripped, so a too-wide skip rule fails here.
       const javaScript = (report?.files ?? []).filter(({ path }) => path.endsWith(".js"));
