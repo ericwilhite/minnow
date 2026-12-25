@@ -48,8 +48,7 @@ import {
 import type { ExtentList } from "./extent-list.js";
 import { BoundedFreeSpaceMap } from "./bounded-free-space.js";
 import { PageCache } from "./page-cache.js";
-import type { RootPin } from "./reclaim.js";
-import { RootPins } from "./root-pins.js";
+import { RootPins, type RootPin } from "./root-pins.js";
 import { ExtentReservation, type SealPlan } from "./reservation.js";
 import { MAX_SLAB } from "./slabs.js";
 import { ROOT_SLOT_MAX_BYTES } from "../durable-format.js";

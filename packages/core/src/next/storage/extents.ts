@@ -189,10 +189,10 @@ import type {
 } from "./retirement-contract.js";
 import type { ExtentList } from "./extent-list.js";
 import type { StoreSession } from "./contract.js";
-import type { RootPin } from "./reclaim.js";
+import type { RootPin } from "./root-pins.js";
 import { MAX_SLAB } from "./slabs.js";
 
-export type { RootPin } from "./reclaim.js";
+export type { RootPin } from "./root-pins.js";
 
 /** The largest blob a writer accepts (one read slab). Larger structures span several blobs. */
 export const MAX_BLOB_BYTES = MAX_SLAB;

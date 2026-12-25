@@ -3,7 +3,18 @@
  * through release, including a release after the space closes.
  */
 import { ReadDeniedError, type ByteBudget, type CacheMemory } from "./extents.js";
-import type { RootPin } from "./reclaim.js";
+
+export interface RootPin {
+  /** The root generation this pin holds (memory only, starts at 0 on each open). */
+  readonly generation: number;
+  /** Diagnostic label (backpressure reports the oldest pin by it). */
+  readonly label: string;
+  readonly released: boolean;
+  /** Bytes the pin charges while held, when its registry charges pins. */
+  readonly bytes?: number;
+  /** Idempotent. */
+  release(): void;
+}
 export const PIN_HEADER_BYTES = 320;
 /** What a pin with this label charges (`RootPins.pin`). */
 export function pinBytes(label: string): number {
