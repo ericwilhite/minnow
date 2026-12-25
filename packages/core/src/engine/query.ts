@@ -3906,9 +3906,16 @@ export function replaceDiscardedExists(
   else discardedExistsByBlock.set(owner, [...blocks]);
 }
 
-function copyDiscardedExists(source: object, target: object): void {
+/** The copy is rewritten apart from its source, and so is what it still has to bind. */
+function copyDiscardedExists(
+  source: object,
+  target: object,
+  memo: Map<object, unknown>,
+  budget?: CloneBudget,
+): void {
   const list = discardedExistsByBlock.get(source);
-  if (list !== undefined) discardedExistsByBlock.set(target, [...list]);
+  if (list !== undefined)
+    discardedExistsByBlock.set(target, cloneTreeValue(list, memo, budget) as CompiledQuery[]);
 }
 
 const decorrelatedOriginByExpr = new WeakMap<object, Expression>();
@@ -4003,6 +4010,24 @@ export function recordJoinScopes(owner: object, scopes: readonly RecordedJoinSco
 
 export function recordedJoinScopesOf(owner: object): readonly RecordedJoinScope[] {
   return recordedJoinScopesByOwner.get(owner) ?? [];
+}
+
+/**
+ * Drops the recorded ON conditions of `block` and of every query in it. Their names are checked
+ * while the statement is bound. A part of its plan that is prepared again on its own holds
+ * conditions the rewrites have changed since, and the records still have the old ones.
+ */
+export function forgetJoinScopes(block: CompiledQuery): void {
+  recordedJoinScopesByOwner.delete(block);
+  recordedJoinScopesByOwner.delete(block.base);
+  forEachNestedBlock(block, forgetJoinScopes);
+  const visit = (expression: Expression): void => {
+    if (expression.kind === "subquery" || expression.kind === "exists")
+      forgetJoinScopes(expression.block);
+    else forEachChildExpression(expression, visit);
+  };
+  forEachBlockExpression(block, visit);
+  discardedExistsOf(block).forEach(forgetJoinScopes);
 }
 
 function copyRecordedJoinScopes(source: object, target: object, memo: Map<object, unknown>): void {
@@ -4269,7 +4294,7 @@ function cloneTreeValue(
   copyIdentifierSource(value, copy);
   if (recordDeclaredTypes) {
     copyCatalogDeclarations(value, copy);
-    copyDiscardedExists(value, copy);
+    copyDiscardedExists(value, copy, memo, budget);
     copyDecorrelatedOrigin(value, copy, memo, budget);
     copyExplicitSourceAlias(value, copy);
     copyNamedPlaceholders(value, copy);

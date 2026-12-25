@@ -3611,7 +3611,6 @@ function assertSafeLateralCorrelationKeys(
   left: Unit,
   right: Unit,
   conditions: readonly Typed[],
-  dropRightKeys: boolean,
 ): ReadonlySet<number> | undefined {
   const unchecked = new Set<number>();
   if (left.uncheckedLateralKeys !== undefined) {
@@ -3647,13 +3646,8 @@ function assertSafeLateralCorrelationKeys(
       );
     }
   }
-  const remaining = new Set<number>();
-  for (const v of unchecked) {
-    if (satisfied.has(v)) continue;
-    if (dropRightKeys && right.uncheckedLateralKeys?.has(v) === true) continue;
-    remaining.add(v);
-  }
-  return remaining.size === 0 ? undefined : remaining;
+  for (const v of satisfied) unchecked.delete(v);
+  return unchecked.size === 0 ? undefined : unchecked;
 }
 
 function joinUnits(
@@ -3665,7 +3659,7 @@ function joinUnits(
   builder: PlanBuilder,
 ): Unit {
   const keep = kind === "semi" || kind === "anti";
-  const uncheckedLateralKeys = assertSafeLateralCorrelationKeys(left, right, conditions, keep);
+  const uncheckedLateralKeys = assertSafeLateralCorrelationKeys(left, right, conditions);
   // Every join node lists every column of its inputs (layouts, position maps, output schema),
   // so a left-deep chain's plan grows with joins x columns. Under a preparation meter
   // (engine/copy-meter.ts) charge this join's per-column share before building it.

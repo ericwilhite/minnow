@@ -6,9 +6,11 @@ import {
 import {
   copyJsonCall,
   jsonCallSource,
+  rememberJsonCall,
   rememberRewrite,
   rewriteSource,
   rowFieldSource,
+  rowObjectSource,
 } from "./json-call-sources.js";
 import {
   invalidNumericTarget,
@@ -1653,6 +1655,7 @@ function decorrelateLateralSources(
         );
       }
       join.kind = "left";
+      keepRowOf(block, join.alias);
       const keyReference: Expression = {
         kind: "column",
         reference: `${join.alias}.${keyAliases[0] ?? ""}`,
@@ -1712,6 +1715,25 @@ function decorrelateLateralSources(
     );
     available.add(join.alias);
   }
+}
+
+/**
+ * Makes the whole row of `alias` one that is always there, wherever `block` reads it. An aggregate
+ * without GROUP BY gives a row for no input too, also where its LEFT JOIN finds no group.
+ */
+function keepRowOf(block: CompiledQuery, alias: string): void {
+  const visit = (expression: Expression): void => {
+    if (expression.kind === "subquery" || expression.kind === "exists") {
+      keepRowOf(expression.block, alias);
+      return;
+    }
+    if (rowObjectSource(expression) === alias) rememberJsonCall(expression, "ROW_VALUE");
+    forEachChildExpression(expression, visit);
+  };
+  forEachBlockExpression(block, visit);
+  forEachNestedBlock(block, (nested) => {
+    keepRowOf(nested, alias);
+  });
 }
 
 /**
@@ -9202,8 +9224,11 @@ export function isFallibleFreeExpression(expression: Expression): boolean {
     case "not":
       return isFallibleFreeExpression(expression.operand);
     case "condition":
-      if (patternMayBeRefused(expression)) return false;
-    // falls through
+      return (
+        !patternMayBeRefused(expression) &&
+        isFallibleFreeExpression(expression.left) &&
+        isFallibleFreeExpression(expression.right)
+      );
     case "logical":
       return (
         isFallibleFreeExpression(expression.left) && isFallibleFreeExpression(expression.right)
@@ -10041,34 +10066,26 @@ function structuredRefOf(expression: Extract<Expression, { kind: "column" }>): S
   };
 }
 
+/** The names `block` returns, or undefined where a wildcard among others is not expanded yet. */
+function knownBlockColumns(block: CompiledQuery | undefined): readonly string[] | undefined {
+  if (block === undefined) return undefined;
+  const { select, joins, base } = block;
+  const only = select.length === 1 ? select[0]?.expression : undefined;
+  if (only?.kind === "wildcard") {
+    const { table } = only;
+    if (table === undefined) return joins.length === 0 ? knownSourceColumns(base) : undefined;
+    const source = [base, ...joins].find(({ alias }) => alias === table);
+    return source && knownSourceColumns(source);
+  }
+  if (select.some((item) => item.expression.kind === "wildcard")) return undefined;
+  return select.map((item) => item.alias);
+}
+
 export function knownSourceColumns(source: TableSource): readonly string[] | undefined {
   if (source.noFrom === true) return [];
   if (source.columnAliases !== undefined) return source.columnAliases;
-  if (source.derived !== undefined) {
-    const derived = source.derived;
-    if (
-      derived.joins.length === 0 &&
-      derived.select.length === 1 &&
-      derived.select[0]?.expression.kind === "wildcard"
-    ) {
-      return knownSourceColumns(derived.base);
-    }
-    if (derived.select.some((item) => item.expression.kind === "wildcard")) return undefined;
-    return derived.select.map((item) => item.alias);
-  }
-  if (source.union !== undefined) {
-    const first = source.union.blocks[0];
-    if (first === undefined) return undefined;
-    if (
-      first.joins.length === 0 &&
-      first.select.length === 1 &&
-      first.select[0]?.expression.kind === "wildcard"
-    ) {
-      return knownSourceColumns(first.base);
-    }
-    if (first.select.some((item) => item.expression.kind === "wildcard")) return undefined;
-    return first.select.map((item) => item.alias);
-  }
+  if (source.derived !== undefined) return knownBlockColumns(source.derived);
+  if (source.union !== undefined) return knownBlockColumns(source.union.blocks[0]);
   if (source.windowed !== undefined) {
     const inner = source.windowed.block;
     if (inner.select.some((item) => item.expression.kind === "wildcard")) return undefined;
@@ -10077,7 +10094,8 @@ export function knownSourceColumns(source: TableSource): readonly string[] | und
       ...source.windowed.windows.map((w) => w.alias),
     ];
   }
-  if (source.recursive !== undefined) return undefined;
+  // The first member names the columns, as in a UNION.
+  if (source.recursive !== undefined) return knownBlockColumns(source.recursive.base);
   if (source.workTable === true) return source.workColumns;
   return activeTableColumns?.get(source.table);
 }

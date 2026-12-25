@@ -31,7 +31,13 @@ import type {
 } from "../plan/model.js";
 import { crossJoinPlan } from "../plan/model.js";
 import { identifierSource, rememberIdentifierSource } from "./identifier-sources.js";
-import { rememberRewrite, rememberRowField, rowFieldSource } from "./json-call-sources.js";
+import {
+  rememberRewrite,
+  rememberRowField,
+  replaceJsonCallByField,
+  rowFieldSource,
+  rowObjectSource,
+} from "./json-call-sources.js";
 import { isMinted, mint, NUL } from "./minted-names.js";
 import {
   blockHasOuterOnlyAggregate,
@@ -64,6 +70,7 @@ import {
   discardedExistsOf,
   expressionAliases,
   forEachBlockExpression,
+  forgetJoinScopes,
   forEachNestedBlock,
   hasAggregate,
   isAggregateCall,
@@ -705,44 +712,40 @@ export function outerColumns(
   });
 }
 
-function sourceHasWorkTable(source: TableSource): boolean {
-  if (source.workTable === true) return true;
-  if (source.derived !== undefined && blockHasWorkTable(source.derived)) return true;
-  if (source.union?.blocks.some(blockHasWorkTable) === true) return true;
-  if (source.windowed !== undefined && blockHasWorkTable(source.windowed.block)) return true;
-  if (
-    source.recursive !== undefined &&
-    (blockHasWorkTable(source.recursive.base) || blockHasWorkTable(source.recursive.step))
-  ) {
-    return true;
-  }
-  return false;
+/**
+ * Whether `source` reads the work table of a recursion around it. `own` holds the names of the
+ * recursions it stands in that began inside the tree asked about: their rows come with it.
+ */
+function sourceReadsOuterWorkTable(source: TableSource, own: ReadonlySet<string>): boolean {
+  if (source.workTable === true) return !own.has(source.table);
+  const { derived, union, windowed, recursive } = source;
+  return (
+    (derived !== undefined && blockReadsOuterWorkTable(derived, own)) ||
+    union?.blocks.some((member) => blockReadsOuterWorkTable(member, own)) === true ||
+    (windowed !== undefined && blockReadsOuterWorkTable(windowed.block, own)) ||
+    (recursive !== undefined &&
+      (blockReadsOuterWorkTable(recursive.base, own) ||
+        blockReadsOuterWorkTable(recursive.step, new Set([...own, recursive.reference]))))
+  );
 }
 
-function blockHasWorkTable(block: CompiledQuery): boolean {
-  if (sourceHasWorkTable(block.base)) return true;
-  for (const join of block.joins) {
-    if (sourceHasWorkTable(join)) return true;
-  }
+function blockReadsOuterWorkTable(
+  block: CompiledQuery,
+  own: ReadonlySet<string> = new Set(),
+): boolean {
+  if ([block.base, ...block.joins].some((source) => sourceReadsOuterWorkTable(source, own)))
+    return true;
   let found = false;
   const visitExpr = (expression: Expression): void => {
     if (found) return;
     if (expression.kind === "subquery" || expression.kind === "exists") {
-      if (blockHasWorkTable(expression.block)) found = true;
+      found = blockReadsOuterWorkTable(expression.block, own);
       return;
     }
     for (const child of childExpressions(expression)) visitExpr(child);
   };
   forEachBlockExpression(block, visitExpr);
   return found;
-}
-
-function expressionHasSubquery(expression: Expression): boolean {
-  if (expression.kind === "subquery" || expression.kind === "exists") return true;
-  for (const child of childExpressions(expression)) {
-    if (expressionHasSubquery(child)) return true;
-  }
-  return false;
 }
 
 /** Output column names exposed by `source`, including synthetic `SharedCte` sources. */
@@ -787,6 +790,27 @@ function findColumnOrdinals(cols: readonly string[] | undefined, target: string)
   return matched;
 }
 
+/** A whole row of a prefix source (`row_to_json(y)`), as the call that builds it. */
+interface ResolvedRowRef {
+  readonly call: Extract<Expression, { kind: "call" }>;
+  readonly owner: string;
+}
+
+/** What one part of a block reads of the sources that may be shared. */
+interface PrefixReads {
+  readonly columns: ResolvedColumnRef[];
+  readonly rows: ResolvedRowRef[];
+}
+
+/** Makes `node` the column `slot` of the shared prefix, in place: its parents hold it. */
+function becomeColumn(node: Expression, cteAlias: string, slot: number): void {
+  const alias = `__lp_${String(slot)}`;
+  for (const key of Object.keys(node)) Reflect.deleteProperty(node, key);
+  Object.assign(node, { kind: "column", reference: `${cteAlias}.${alias}` });
+  rememberIdentifierSource(node, [cteAlias, alias], [true, true]);
+  replaceJsonCallByField(node, cteAlias, slot);
+}
+
 interface ResolvedColumnRef {
   readonly expr: Extract<Expression, { kind: "column" }>;
   readonly owner: string;
@@ -797,9 +821,9 @@ interface ResolvedColumnRef {
 
 interface ShareRefPlan {
   readonly colsListByAlias: ReadonlyMap<string, readonly string[]>;
-  readonly predicateRefs: ReadonlyMap<Predicate, readonly ResolvedColumnRef[]>;
+  readonly predicateReads: ReadonlyMap<Predicate, PrefixReads>;
   readonly predicateTouchesNonPrefix: ReadonlySet<Predicate>;
-  readonly keptRefs: readonly ResolvedColumnRef[];
+  readonly kept: PrefixReads;
 }
 
 /**
@@ -894,7 +918,7 @@ function resolveBlockRefsForSharing(
   };
 
   const makeCollector = (
-    sink: ResolvedColumnRef[],
+    { columns: sink, rows }: PrefixReads,
     onNonPrefix?: () => void,
   ): {
     checkExpr: (
@@ -917,6 +941,37 @@ function resolveBlockRefsForSharing(
         seen.add(ref.expr);
         sink.push(ref);
       }
+    };
+
+    const recordBareName = (
+      expr: Extract<Expression, { kind: "column" }>,
+      name: string,
+      matches: ReturnType<typeof ownersOf>,
+    ): boolean => {
+      const match = matches[0];
+      if (match === undefined) {
+        // Unknown unqualified column (outer correlated ref or typo): leave untouched on `block`
+        // so prefix sharing stays linear and normal lowering binds it or raises 42703 directly.
+        onNonPrefix?.();
+        return true;
+      }
+      if (matches.length > 1) {
+        const isMergedUsing = block.joins.some((j) =>
+          (j.using ?? mergedJoinColumnsOf(j))?.includes(name),
+        );
+        if (!isMergedUsing && !/\s/u.test(name)) {
+          throw new TypeError(`column reference "${name}" is ambiguous`);
+        }
+        return false;
+      }
+      record({
+        expr,
+        owner: match.owner,
+        ordinal: match.ordinal,
+        name: match.name,
+        needsQualify: true,
+      });
+      return true;
     };
 
     const checkNestedSource = (
@@ -1030,6 +1085,11 @@ function resolveBlockRefsForSharing(
         return false;
       }
       if (expr.kind === "wildcard") return nestedScope !== null;
+      const row = expr.kind === "call" ? rowObjectSource(expr) : undefined;
+      if (expr.kind === "call" && row !== undefined && prefixAliases.has(row)) {
+        if (!nestedAliasInScope(nestedScope, row)) rows.push({ call: expr, owner: row });
+        return true;
+      }
       if (
         expr.kind === "call" &&
         expr.name === "COUNT" &&
@@ -1085,14 +1145,11 @@ function resolveBlockRefsForSharing(
         if (qualifier !== null && colName !== null) {
           if (nestedAliasInScope(nestedScope, qualifier)) return true;
           if (!allAliases.has(qualifier)) {
-            if (nestedScope === null) {
-              // Unknown table qualifier (either an outer correlated table or a user typo): leave
-              // it untouched on `block` so prefix sharing still runs linearly and normal lowering
-              // binds it or raises 42P01 directly instead of expanding exponentially into 54001.
-              onNonPrefix?.();
-              return true;
-            }
-            return false;
+            // Unknown table qualifier (either an outer correlated table or a user typo): leave
+            // it untouched on `block` so prefix sharing still runs linearly and normal lowering
+            // binds it or raises 42P01 directly instead of expanding exponentially into 54001.
+            onNonPrefix?.();
+            return true;
           }
           const cols = colsListByAlias.get(qualifier);
           const ordinals = findColumnOrdinals(cols, colName);
@@ -1121,18 +1178,7 @@ function resolveBlockRefsForSharing(
           // Unqualified outer reference inside a nested block: resolve against visible outer
           // sources not shadowed by the nested scope.
           const unshadowed = visible.filter((src) => !nestedAliasInScope(nestedScope, src.alias));
-          const outerMatches = ownersOf(colName, unshadowed);
-          if (outerMatches.length !== 1) return false;
-          const match = outerMatches[0];
-          if (match === undefined) return false;
-          record({
-            expr,
-            owner: match.owner,
-            ordinal: match.ordinal,
-            name: match.name,
-            needsQualify: true,
-          });
-          return true;
+          return recordBareName(expr, colName, ownersOf(colName, unshadowed));
         }
         const matches = ownersOf(colName, visible);
         if (selectAliasMode === "order" && selectAliases.has(colName)) {
@@ -1148,31 +1194,7 @@ function resolveBlockRefsForSharing(
             return matchingItems.length === 1;
           }
         }
-        if (matches.length === 0) {
-          // Unknown unqualified column (outer correlated ref or typo): leave untouched on `block`
-          // so prefix sharing stays linear and normal lowering binds it or raises 42703 directly.
-          onNonPrefix?.();
-          return true;
-        }
-        if (matches.length > 1) {
-          const isMergedUsing = block.joins.some((j) =>
-            (j.using ?? mergedJoinColumnsOf(j))?.includes(colName),
-          );
-          if (!isMergedUsing && !/\s/u.test(colName)) {
-            throw new TypeError(`column reference "${colName}" is ambiguous`);
-          }
-          return false;
-        }
-        const match = matches[0];
-        if (match === undefined) return false;
-        record({
-          expr,
-          owner: match.owner,
-          ordinal: match.ordinal,
-          name: match.name,
-          needsQualify: true,
-        });
-        return true;
+        return recordBareName(expr, colName, matches);
       }
       if (expr.kind === "subquery" || expr.kind === "exists") {
         return checkNestedBlock(expr.block, visible, nestedScope);
@@ -1201,8 +1223,8 @@ function resolveBlockRefsForSharing(
     return { checkExpr, checkNestedBlock };
   };
 
-  const keptRefs: ResolvedColumnRef[] = [];
-  const main = makeCollector(keptRefs);
+  const kept: PrefixReads = { columns: [], rows: [] };
+  const main = makeCollector(kept);
   for (let i = 0; i < remainingJoins.length; i++) {
     const join = remainingJoins[i];
     if (join === undefined) continue;
@@ -1261,7 +1283,7 @@ function resolveBlockRefsForSharing(
     if (!main.checkExpr(order.expression, "order", allSources, null, null)) return null;
   }
 
-  const predicateRefs = new Map<Predicate, ResolvedColumnRef[]>();
+  const predicateReads = new Map<Predicate, PrefixReads>();
   const predicateTouchesNonPrefix = new Set<Predicate>();
   for (const pred of block.predicates) {
     const scoped = scopedAliasesOf(pred);
@@ -1269,15 +1291,15 @@ function resolveBlockRefsForSharing(
       scoped === undefined
         ? allSources
         : allSources.filter((source) => scoped.includes(source.alias));
-    const list: ResolvedColumnRef[] = [];
-    const col = makeCollector(list, () => predicateTouchesNonPrefix.add(pred));
+    const reads: PrefixReads = { columns: [], rows: [] };
+    const col = makeCollector(reads, () => predicateTouchesNonPrefix.add(pred));
     if (
       !col.checkExpr(pred.left, "none", visible, null, null) ||
       !col.checkExpr(pred.right, "none", visible, null, null)
     ) {
       return null;
     }
-    predicateRefs.set(pred, list);
+    predicateReads.set(pred, reads);
   }
 
   for (const discarded of discardedExistsOf(block)) {
@@ -1286,9 +1308,9 @@ function resolveBlockRefsForSharing(
 
   return {
     colsListByAlias,
-    predicateRefs,
+    predicateReads,
     predicateTouchesNonPrefix,
-    keptRefs,
+    kept,
   };
 }
 
@@ -1413,11 +1435,8 @@ export function shareLateralPrefix(
 ): number {
   if (!declaredTypesActive() || !isLateralPrefixSharingEnabled()) return index;
   const isMutationBlock = mutationBaseExcludedJoinCount(block) > 0;
-  // In synthetic UPDATE ... FROM / DELETE ... USING blocks, `block.base` is the mutation target
-  // and lowering keeps only `prepared.joins`. We may share `block.joins[0 .. index - 1]` only
-  // when at least two FROM joins precede `index` and they do not reference `block.base`.
-  if (isMutationBlock && index < 2) return index;
-
+  // In the block of an UPDATE ... FROM or DELETE ... USING, `block.base` is the target and lowering
+  // keeps only the joins, so the prefix is the FROM list alone: `joins[0 .. index - 1]`.
   const found: StructuredOuterRef[] = [];
   collectOutsideReferences(derived, new Set(), [], found);
   const refs = [...new Map(found.map((ref) => [ref.key, ref])).values()];
@@ -1426,8 +1445,12 @@ export function shareLateralPrefix(
   // LATERALs keep the old plan and fixed memory unchanged.
   if (!repeats) return index;
 
-  const prefixBase = isMutationBlock ? block.joins[0] : block.base;
-  if (prefixBase === undefined) return index;
+  const firstJoin = block.joins[0];
+  if (firstJoin === undefined) return index;
+  const prefixBase = isMutationBlock ? firstJoin : block.base;
+  // Minnow lets a LATERAL source there read the target, which PostgreSQL refuses. No target row is
+  // in the prefix, and the condition that joins the first source to one would be lost as its base.
+  if (isMutationBlock && rewritten.has(firstJoin)) return index;
   const prefixJoins = isMutationBlock ? block.joins.slice(1, index) : block.joins.slice(0, index);
   const mutationTargetBase = isMutationBlock ? block.base : null;
   const prefixAliases = new Set([prefixBase.alias, ...prefixJoins.map(({ alias }) => alias)]);
@@ -1459,8 +1482,8 @@ export function shareLateralPrefix(
   };
   if (blockHasVolatileOrSequenceCall(shell)) return index;
   // `lower/shared-ctes.ts` clears `workTables` when lowering a SharedCte, so never share a
-  // prefix that reads a recursive CTE's work table.
-  if (blockHasWorkTable(shell)) return index;
+  // prefix that reads the work table of a recursive CTE around it.
+  if (blockReadsOuterWorkTable(shell)) return index;
   if (blockReferencesOutside(shell)) return index;
 
   // Validate and resolve all column references to `(owner, ordinal)` BEFORE mutating `block`;
@@ -1477,43 +1500,20 @@ export function shareLateralPrefix(
 
   const cteAlias = nextAlias();
 
-  // Move prefix-only WHERE conjuncts into the CTE in PostgreSQL's order so selective filters
-  // limit the prefix and WHERE guards prevent errors in join ON clauses and derived columns.
-  const hasOuterPaddingRemainingJoin = remainingJoins.some((join) => join.full === true);
-  const hasFilteringRemainingJoin = remainingJoins.some(
-    (join) => join.kind !== "left" || join.full === true,
-  );
+  // A WHERE condition over the prefix alone moves into it, in the order it was written, as
+  // PostgreSQL tests a condition at the lowest join that has its columns: it guards the prefix's
+  // own JOIN conditions and derived columns, and a volatile one is evaluated once for each row the
+  // checks before it keep. A FULL JOIN after the prefix still needs the rows the condition drops.
   const moved = new Set<Predicate>();
-  // Checks over the prefix alone that stay above the later joins unless a volatile condition,
-  // which is evaluated once for each row they keep, takes them into the prefix with it.
-  const checks: Predicate[] = [];
-  let skippedEarlierPredicate = false;
-  if (!hasOuterPaddingRemainingJoin) {
+  if (!remainingJoins.some((join) => join.full === true)) {
     for (const predicate of block.predicates) {
-      const touchesNonPrefix = refPlan.predicateTouchesNonPrefix.has(predicate);
-      const hasPrefixRef = (refPlan.predicateRefs.get(predicate)?.length ?? 0) > 0;
+      if (refPlan.predicateTouchesNonPrefix.has(predicate)) continue;
+      const reads = refPlan.predicateReads.get(predicate);
+      const hasPrefixRef = reads !== undefined && reads.columns.length + reads.rows.length > 0;
       const isVolatile =
         expressionHasVolatileOrSequenceCall(predicate.left) ||
         expressionHasVolatileOrSequenceCall(predicate.right);
-      const hasSubquery =
-        expressionHasSubquery(predicate.left) || expressionHasSubquery(predicate.right);
-      if (!touchesNonPrefix && !hasSubquery) {
-        if (isVolatile && hasPrefixRef) {
-          for (const check of checks) moved.add(check);
-          moved.add(predicate);
-          continue;
-        }
-        if (
-          !isVolatile &&
-          ((!hasFilteringRemainingJoin && !skippedEarlierPredicate) ||
-            isFallibleFreePredicate(predicate))
-        ) {
-          moved.add(predicate);
-          continue;
-        }
-        if (!isVolatile) checks.push(predicate);
-      }
-      skippedEarlierPredicate = true;
+      if (hasPrefixRef || !isVolatile) moved.add(predicate);
     }
   }
   const movedPredicates = block.predicates.filter((predicate) => moved.has(predicate));
@@ -1526,7 +1526,7 @@ export function shareLateralPrefix(
   // Attach positional `rowFieldSource` only when the source exposes duplicate display names
   // (attaching it unconditionally blocks `pruneDerivedProjections` on unused derived columns).
   for (const pred of movedPredicates) {
-    for (const ref of refPlan.predicateRefs.get(pred) ?? []) {
+    for (const ref of refPlan.predicateReads.get(pred)?.columns ?? []) {
       if (ref.needsQualify) {
         ref.expr.reference = `${ref.owner}.${ref.name}`;
         rememberIdentifierSource(ref.expr, [ref.owner, ref.name], [true, true]);
@@ -1550,9 +1550,13 @@ export function shareLateralPrefix(
 
   // Collect every reference in the kept part of `block` (select, kept predicates, having,
   // groupBy, orderBy, remainingJoins + their nested blocks, and discarded EXISTS blocks).
-  const allKeptRefs: ResolvedColumnRef[] = [...refPlan.keptRefs];
+  const allKeptRefs: ResolvedColumnRef[] = [...refPlan.kept.columns];
+  const allKeptRows: ResolvedRowRef[] = [...refPlan.kept.rows];
   for (const pred of keptPredicates) {
-    for (const ref of refPlan.predicateRefs.get(pred) ?? []) allKeptRefs.push(ref);
+    const reads = refPlan.predicateReads.get(pred);
+    if (reads === undefined) continue;
+    allKeptRefs.push(...reads.columns);
+    allKeptRows.push(...reads.rows);
   }
 
   // Assign one CTE column `__lp_<pos>` per unique `(owner, ordinal)` read from the prefix,
@@ -1584,8 +1588,22 @@ export function shareLateralPrefix(
     rememberRowField(ref.expr, cteAlias, slot);
   }
 
+  // A whole row is exported as one value, computed where its source is joined: outside, a source
+  // that matched nothing is told apart from a row of NULLs no more.
+  const rowSlots = new Map<string, number>();
+  const exportedRows: Expression[] = [];
+  for (const { call, owner } of allKeptRows) {
+    let slot = rowSlots.get(owner);
+    if (slot === undefined) {
+      slot = exported.length + exportedRows.length;
+      rowSlots.set(owner, slot);
+      exportedRows.push(clonePlanTree(call));
+    }
+    becomeColumn(call, cteAlias, slot);
+  }
+
   const select: SelectItem[] =
-    exported.length === 0
+    exported.length + exportedRows.length === 0
       ? [{ expression: { kind: "literal", value: 1 }, alias: "__lp_0" }]
       : exported.map(({ owner, ordinal, name }, pos) => {
           const expr: Expression = { kind: "column", reference: `${owner}.${name}` };
@@ -1593,6 +1611,9 @@ export function shareLateralPrefix(
           if (hasDuplicateDisplayName(owner, name)) rememberRowField(expr, owner, ordinal);
           return { expression: expr, alias: `__lp_${String(pos)}` };
         });
+  exportedRows.forEach((expression, index) => {
+    select.push({ expression, alias: `__lp_${String(exported.length + index)}` });
+  });
 
   const cteBody: CompiledQuery = markSyntheticProbeBlock(
     {
@@ -1610,6 +1631,7 @@ export function shareLateralPrefix(
   // Push moved WHERE predicates into derived sources and prune unused derived expressions
   // (including fallible ones such as `100/at AS r` that the outer query never reads).
   optimizeDerivedAfterBinding(cteBody, false);
+  forgetJoinScopes(cteBody);
   const cte = registerSharedCte("lateral", cteBody);
   if (isMutationBlock) {
     block.joins.splice(0, index, crossJoinPlan({ table: cte.name, alias: cteAlias, cte }));
