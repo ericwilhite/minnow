@@ -137,7 +137,7 @@ it("refuses a reopen just short of the import's funding at once, and reopens at 
     const short = await importAt(capFor(need - 512), cancel);
     expect(short.outcome, `cancel ${String(cancel)}`).toBe("40003");
     // Refused at once by the precheck after publication: classified by what the store holds,
-    // so the error says the snapshot was published (#71 r8 review P1, native.ts:255).
+    // so the error says the snapshot was published.
     expect(short.message, `cancel ${String(cancel)}`).toMatch(/published/);
     expect(short.fatal, `cancel ${String(cancel)}`).not.toBe("GovernorStallError");
     expect(short.used).toBe(0);

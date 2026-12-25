@@ -680,7 +680,7 @@ export interface WireColumnMeta {
   /** The SQL type name as PostgreSQL prints it (`numeric(10,2)`, `timestamp with time zone`). */
   readonly sqlType: string;
   /**
-   * How row access renders an int64-family column: `bigint` (D2, every BIGINT) or `number`
+   * How row access renders an int64-family column: `bigint` (every BIGINT) or `number`
    * (COUNT, and SUM over int2/int4, which are exact-or-RangeError by construction).
    */
   readonly render: "bigint" | "number" | null;

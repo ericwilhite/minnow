@@ -1,6 +1,5 @@
 /**
- * Shared snapshot-import publication outcome decision used by both `owner/native.ts` and
- * `owner/native-boot.ts`. One function answers every import that fails after publication starts.
+ * The publication outcome of a snapshot import (`owner/native-boot.ts`). One function answers every import that fails after publication starts.
  */
 import type { StoreSession } from "../storage/contract.js";
 import { decodeRootSlot } from "../storage/root-slot.js";

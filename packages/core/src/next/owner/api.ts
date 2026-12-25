@@ -127,7 +127,7 @@ export type ColumnView =
       readonly validity: ValidityBytes | null;
     }
   | {
-      /** UTF-8 text-like values: TEXT, JSON/JSONB (canonical text), enum labels, BYTEA, arrays (C9 binary). */
+      /** UTF-8 text-like values: TEXT, JSON/JSONB (canonical text), enum labels, BYTEA, arrays (binary). */
       readonly kind: "text" | "json" | "enum" | "bytes" | "array";
       readonly encoding: "plain";
       /** Value i is `bytes[offsets[i] … offsets[i + 1])`. */

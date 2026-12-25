@@ -1,6 +1,6 @@
 /**
- * An import cancelled at each step, before and after publication (#71 r6 P1, lead ruling
- * 2026-11-29). Law (next/README.md "Import replaces the target"; owner/native.ts): publication is
+ * An import cancelled at each step, before and after publication. Law
+ * (next/README.md "Import replaces the target"; owner/native-boot.ts): publication is
  * atomic, and a recovered new incarnation proves it, so a late cancellation can finish
  * successfully. A cancellation before publication rejects with the signal's reason and keeps the
  * old data. A cancellation after publication still ends any wait at once: when the owner's reopen
@@ -8,7 +8,7 @@
  * the owner steps down, and a fresh open sees the imported data. No step waits, and the governor
  * drains to zero.
  *
- * The reopen's two admissions (`native owner startup`, `write owner minimum`) keep the import's
+ * The reopen's two admissions (`owner startup`, `write owner minimum`) keep the import's
  * funding (its transport, its spool credit until the spool owns it): their precheck counts it
  * and their bound names it (memory/README.md "Holder inventory").
  */

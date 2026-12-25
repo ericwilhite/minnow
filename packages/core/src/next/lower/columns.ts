@@ -2,9 +2,9 @@ import type { CatalogView } from "../access/catalog.js";
 /**
  * Column types from DDL: the front end's column definition, compiled under
  * `compileWithDeclaredTypes` (engine/query.ts), to the new catalog's physical type and declared
- * descriptor (access/catalog.ts `ColumnDef.type` / `.declared`). The one place lowering applies
- * A numeric column without its declared width is a lowering bug, never int64 or
- * float64 by accident.
+ * descriptor (access/catalog.ts `ColumnDef.type` / `.declared`). The one place lowering reads
+ * declared widths: a numeric column without one is a lowering bug, never int64 or float64 by
+ * accident.
  */
 import { isUnboundedVarcharNode, type CompiledStatement } from "../../engine/query.js";
 import { typeModifierError } from "../../engine/catalog-ddl-sources.js";

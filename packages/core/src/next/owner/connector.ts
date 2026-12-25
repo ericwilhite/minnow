@@ -778,7 +778,7 @@ export class OwnerConnector {
           ? ({ t: "noOwner" } as const)
           : await this.#untilClosed(this.#ask());
       if (answer.t === "port") {
-        // The same live owner we are still connected to (D1 b): resume, never a new generation,
+        // The same live owner we are still connected to: resume, never a new generation,
         // which would end the old one and roll its transactions back.
         if (
           answer.ownerId === this.#client.ownerId &&
@@ -1671,7 +1671,7 @@ export class OwnerConnector {
     const owner = this.#client.ownerLockHolder;
     const generation = this.#client.generation;
     const holder = await this.#hostHolder();
-    // The connection may have changed while the query ran (D1 d): same connection only.
+    // The connection may have changed while the query ran: same connection only.
     if (!this.#isConnected() || this.#client.generation !== generation) return;
     if (owner !== null && owner !== "" && holder === owner) {
       // The owner still holds the host lock: alive; wait, backing off.

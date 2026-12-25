@@ -38,8 +38,7 @@ export type {
   WireMigrationStep,
   WritePathStats,
 };
-/** Internal 1.0 facade. ProtocolClient remains the sole sequence/retry/outcome dispatcher.
- * Live external-store binding is added on B8's runtime; public barrels are held for cutover. */
+/** The client facade. ProtocolClient remains the sole sequence/retry/outcome dispatcher. */
 import type {
   CallOptions,
   Cursor,

@@ -404,7 +404,7 @@ export type Rel =
    * `upper` are key prefixes (constants or params of the key columns' exact types, as for
    * `keyLookup`), `inclusive` per bound; null is unbounded. Equality on a prefix is
    * `lower = upper`, both inclusive. Lowering uses it only for an `ordered` index and comparisons
-   * under the default byte-order collation (C8). A null bound value (a NULL parameter) selects
+   * under the default byte-order collation. A null bound value (a NULL parameter) selects
    * nothing. `descending` returns the rows in reverse key order (for ORDER BY … DESC LIMIT).
    */
   | (RelBase & {

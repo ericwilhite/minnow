@@ -22,9 +22,8 @@
  *    catalog, integer literals int4 → int8 → numeric by magnitude, placeholders from their
  *    position (or `context.parameterTypes`), operator and function overloads resolved against
  *    the executor's kernel signatures, implicit casts made explicit (`cast` nodes).
- * 5. **IR construction** (INVENTORY.md maps each front-end construct to its operator), join
- *    ordering by the cost model (lower/from.ts over lower/statistics.ts), access paths
- *    (lower/access-path.ts), parameter slots, init plans, mark joins, `apply`.
+ * 5. **IR construction**, join ordering by the cost model (lower/from.ts over
+ *    lower/statistics.ts), access paths (lower/access-path.ts), parameter slots, init plans, mark joins, `apply`.
  * 6. **Descriptors**: result columns (lower/result.ts), read and write sets, statistics basis.
  *
  * The front end's semantics are kept, not re-derived: where it rewrote SQL (decorrelation, view
@@ -227,8 +226,8 @@ export interface Lowerer {
   /** Lowers one SQL statement (see the module comment). */
   lower(text: string, context: LoweringContext): LoweredStatement;
   /**
-   * A batch write as a `modify` plan whose input is the client's rows (IR request 3 in
-   * INVENTORY.md, an `input` relation typed as the named columns): insert fills omitted columns
+   * A batch write as a `modify` plan whose input is the client's rows (an `input`
+   * relation typed as the named columns): insert fills omitted columns
    * with their defaults and computes generated columns; upsert conflicts on the primary key and
    * updates the supplied columns; update and delete find rows by primary key, which `names` must
    * include. Cached by the owner per (shape, catalog version).
@@ -242,11 +241,6 @@ export interface Lowerer {
    * types against the table (a catalog bug: DDL validated it).
    */
   lowerTableRules(table: TableDef, catalog: CatalogView): TableRuleExpressions;
-  /**
-   * A table declared through the schema DSL (`CreateTableInput`, engine/catalog-mutations.ts),
-   * as the `createTable` change SQL's CREATE TABLE would give. The DSL names
-   * no SQL types: `column.integer()` is INTEGER and `column.number()` DOUBLE PRECISION.
-   */
   /**
    * Literal auto-parameterization for the plan cache (lower/parameterize.ts): the statement with
    * each integer or plain string literal that is the whole operand of `=` lifted into a trailing
@@ -272,5 +266,10 @@ export interface Lowerer {
     parameterized: ParameterizedText,
     context: LoweringContext,
   ): ParameterizedPlan | NotParameterizable;
+  /**
+   * A table declared through the schema DSL (`CreateTableInput`, engine/catalog-mutations.ts),
+   * as the `createTable` change SQL's CREATE TABLE would give. The DSL names
+   * no SQL types: `column.integer()` is INTEGER and `column.number()` DOUBLE PRECISION.
+   */
   lowerSchemaTable(input: CreateTableInput, catalog: CatalogView): CatalogChange;
 }

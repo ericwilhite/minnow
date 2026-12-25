@@ -7,8 +7,7 @@ import type { OutputColumn } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
 
 /**
- * How row access renders a column's values in JavaScript, for the types where it is a choice
- * Row-access rendering for int64 values:
+ * How row access renders a column's values in JavaScript, for the types where it is a choice:
  * - `"bigint"`: an int8 expression with a bigint-rendered operand (a BIGINT column, SUM over
  *   BIGINT, CAST AS BIGINT, a bigint parameter); and SUM over BIGINT itself, whose physical type
  *   is `decimal(null, 0)` (exact past 2^63, PostgreSQL's NUMERIC) rendered as a JS bigint.

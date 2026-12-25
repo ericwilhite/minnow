@@ -61,7 +61,7 @@ import {
   type OwnerHostDeps,
   type StorageFullWatch,
 } from "./host.js";
-/** Reviewed public default owner memory cap (256 MiB). Never an unbounded/null fallback. */
+/** The default owner memory cap (256 MiB). Never an unbounded/null fallback. */
 export const DEFAULT_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
 
 /**
@@ -1080,8 +1080,8 @@ export async function openOwner(input: OwnerBootOptions): Promise<Owner> {
     close,
   };
 }
-/** The real worker host uses the same boot resources, plus the existing election/lifecycle
- * machinery. Entry-point side effects and exported worker barrels remain a cutover step. */
+/** The real worker host uses the same boot resources, plus the election/lifecycle
+ * machinery. */
 export async function startNativeOwnerHost(
   init: OwnerHostInit,
   backendFor: (

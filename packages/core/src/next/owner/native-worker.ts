@@ -1,4 +1,4 @@
-/** Side-effect-free production worker entry glue. Per-store barrels call this at cutover. */
+/** Side-effect-free production worker entry glue. The per-store worker entries call this. */
 import type { StorageBackend } from "../storage/contract.js";
 import type {
   OwnerHost,

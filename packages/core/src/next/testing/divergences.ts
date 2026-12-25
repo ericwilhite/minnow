@@ -469,7 +469,8 @@ export type CatalogueRefusal =
     };
 export const CATALOGUE_REFUSALS: Readonly<Record<string, CatalogueRefusal>> = {};
 
-/** No frozen catalogue cells remain refused. Refusals outside this catalogue stay in INVENTORY. */
+/** No frozen catalogue cells remain refused. Refusals outside this catalogue are
+ * `UnsupportedConstruct` keys (lower/errors.ts). */
 export const CATALOGUE_REFUSAL_REASONS: Readonly<
   Record<string, { readonly reason: string; readonly pgState: "00000" | "42725" }>
 > = {};

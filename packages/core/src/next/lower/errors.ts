@@ -13,8 +13,8 @@ import { SqlTypeModifierError } from "../../engine/catalog-ddl-sources.js";
 export { PlanningError };
 
 /**
- * A front-end construct lowering does not translate yet: one key per row of the "Unsupported at
- * first" table in INVENTORY.md, so the differential harness can count refusals per construct.
+ * A front-end construct lowering does not translate yet: one key per construct, so the
+ * differential harness can count refusals per construct.
  */
 export type UnsupportedConstruct =
   /** A MERGE form lowering cannot express (a generated column reading a later volatile value). */
@@ -49,7 +49,7 @@ export type UnsupportedConstruct =
   | "selfReference"
   /** Reserved category for view replacement beyond compatible output descriptors. */
   | "replaceView"
-  /** A batch write that finds rows by key (update / delete batches need a lookup join, M3). */
+  /** A batch write that finds rows by key (update / delete batches need a lookup join). */
   | "batchWrite";
 
 /** Lowering refuses `detail`: the shared `UnsupportedPlanError` (next/errors.ts). */

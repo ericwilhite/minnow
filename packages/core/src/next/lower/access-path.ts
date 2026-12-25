@@ -11,7 +11,7 @@
  *
  * ## Ranges (ir.ts `indexRange`)
  * - Only `ordered` indexes (never an enum's `equality` index), and only comparisons under the
- *   default byte-order collation (C8): text bounds with an explicit COLLATE stay filters.
+ *   default byte-order collation: text bounds with an explicit COLLATE stay filters.
  * - The bounds are an equality prefix of the index's columns, then at most one range on the
  *   next column (`<`, `<=`, `>`, `>=`; BETWEEN is two of them).
  * - Chosen when the estimated fraction of rows is at most `INDEX_RANGE_MAX_FRACTION`
@@ -227,7 +227,7 @@ export interface Facts {
 
 /**
  * Whether a comparison under `collation` is byte comparison, the only order and equality the
- * index keys encode (C8). This is exactly the executor's accepted set (exec/kernels/compare.ts
+ * index keys encode. This is exactly the executor's accepted set (exec/kernels/compare.ts
  * `checkComparable`, exec/kernels/compile.ts IN): a predicate under any other collation stays
  * in place, so the index never consumes it and the executor reports its typed refusal.
  */
@@ -586,7 +586,7 @@ function keyComparison(
       : expr.right.op === "column" && isKey(expr.left)
         ? [expr.right, expr.left, FLIPPED[expr.cmp]]
         : [null, null, null];
-  // Byte equality and order are index equality and order only under a byte collation (C8).
+  // Byte equality and order are index equality and order only under a byte collation.
   if (column === null || !sameBaseKind(column, key) || !byteCollation(expr.collation)) return null;
   return { position: column.index, cmp, key };
 }

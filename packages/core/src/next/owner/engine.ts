@@ -6,7 +6,7 @@ import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
  * outcomes, liveness, cancellation, frame delivery, session state and the idle-transaction
  * timeout; the engine owns planning, execution, writes and storage.
  *
- * The composition root (owner/, Phase 2) implements `OwnerEngine` from:
+ * The composition root (owner/compose.ts) implements `OwnerEngine` from:
  * - the front end + `Lowerer` (lower/lowerer.ts), with a plan cache keyed by (text, catalog
  *   version);
  * - the executor (exec/executor.ts): `Executor.prepare(plan)` → `PreparedPlan.bind/execute`
