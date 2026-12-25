@@ -199,6 +199,20 @@ function orderPrefix(bytes: Uint8Array, start: number, end: number): number {
   return prefix;
 }
 
+/** Exact initial allocation bytes of a `KeyDelta` constructed with `initial` and `objects`. */
+export function keyDeltaInitialBytes(
+  initial: { readonly keys: number; readonly entries: number; readonly arena: number },
+  objects = 0,
+): number {
+  const keyCap = Math.max(1, initial.keys);
+  const entryCap = Math.max(1, initial.entries);
+  const arenaCap = Math.max(1, initial.arena);
+  const minSlots = Math.max(8, Math.ceil((keyCap * 4) / 3));
+  let slotCap = 8;
+  while (slotCap < minSlots) slotCap *= 2;
+  return slotCap * 4 + 5 * keyCap * 4 + arenaCap + entryCap * ENTRY_BYTES + objects;
+}
+
 export class KeyDelta implements OrderHost {
   // Fields are TypeScript-private, not `#` (#70 round 14): V8 defines a `#` field as a keyed store,
   // and an object past 12 fields stored outside it becomes a dictionary. Whether a delta's fields

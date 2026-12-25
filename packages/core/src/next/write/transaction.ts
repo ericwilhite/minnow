@@ -431,6 +431,13 @@ export class TransactionImpl implements WriteTransaction {
   ftsMutationPrepared = false;
   /** Last `governor.refusedGrowths` observed by `#admitRows` (detects real upstream growth pressure). */
   seenRefusedGrowths = 0;
+  /** Last staging attempt refused for memory: do not retry the exact same candidates until
+   * either the candidate set changes or free memory strictly increases. */
+  stageRefused: {
+    readonly memtables: readonly Memtable[];
+    readonly governorFree: number;
+    readonly rowFree: number;
+  } | null = null;
 
   /** Records a catalog undo entry and advances affected tables' catalog epochs in O(1). */
   recordCatalogUndo(statement: number, before: Catalog, logged: readonly LoggedChange[]): void {
@@ -581,7 +588,10 @@ export class TransactionImpl implements WriteTransaction {
 
   /** Undoes the log back to `length` entries. */
   undoTo(length: number): void {
-    if (this.undo.length > length) this.undoRewrites++;
+    if (this.undo.length > length) {
+      this.undoRewrites++;
+      this.stageRefused = null;
+    }
     while (this.undo.length > length) {
       const entry = this.undo.pop();
       if (entry === undefined) break;
@@ -610,6 +620,7 @@ export class TransactionImpl implements WriteTransaction {
       // Drop undo objects before refunding their embedded notification slots.
       this.undo.length = 0;
       this.nonUniformDeltaUndos = 0;
+      this.stageRefused = null;
       this.hooks.shared.budget.free(this.liveRekeyBytes);
       this.liveRekeyBytes = 0;
       this.hooks.shared.budget.free(this.#ftsUndoBytes);
