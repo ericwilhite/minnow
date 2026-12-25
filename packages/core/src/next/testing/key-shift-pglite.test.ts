@@ -301,8 +301,11 @@ it.each(seedsFor("key-shift-pglite any keys", [5501, 5502, 5503]))(
       );
       const rows = keys.filter(() => random() < 0.8);
       if (rows.length === 0) continue;
-      const change = (away: string): string =>
-        `UPDATE p SET k = CASE id ${rows.map((id) => `WHEN ${String(id)} THEN ${String(to[id - 1])}`).join(" ")} END${away} WHERE id IN (${rows.join(", ")})`;
+      const update = (of: readonly number[], away: string): string =>
+        `UPDATE p SET k = CASE id ${of.map((id) => `WHEN ${String(id)} THEN ${String(to[id - 1])}`).join(" ")} END${away} WHERE id IN (${of.join(", ")})`;
+      // (A key that stays is no change: the way out and back would run its actions.)
+      const moved = rows.filter((id) => to[id - 1] !== held[id - 1]);
+      const change = (away: string): string => update(away === "" ? rows : moved, away);
       const trigger = pick([
         null,
         null,
