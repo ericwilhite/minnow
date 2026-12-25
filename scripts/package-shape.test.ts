@@ -31,10 +31,30 @@ async function filesUnder(directory: string, prefix = ""): Promise<string[]> {
   return files;
 }
 
+/** Every module specifier of a file: static and dynamic imports, re-exports, `import()` types and
+ * `/// <reference path>`. Parsed, not scanned: `ts.preProcessFile` loses what follows a regular
+ * expression that holds a quote or a backtick. */
+function specifiersOf(path: string, text: string): string[] {
+  const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, false);
+  const found = source.referencedFiles.map((entry) => entry.fileName);
+  const visit = (node: ts.Node): void => {
+    let specifier: ts.Node | undefined;
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node))
+      specifier = node.moduleSpecifier;
+    else if (ts.isImportTypeNode(node))
+      specifier = ts.isLiteralTypeNode(node.argument) ? node.argument.literal : undefined;
+    else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword)
+      specifier = node.arguments[0];
+    if (specifier !== undefined && ts.isStringLiteralLike(specifier)) found.push(specifier.text);
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return found;
+}
+
 /**
- * Returns every local relative import/export/reference inside a packed `.js` or `.d.ts` file whose
- * resolved target is not present in `packed`. Declaration imports written with `.js` resolve to
- * their sibling `.d.ts` (NodeNext convention) or `.js` if present.
+ * Every relative import of a packed `.js` or `.d.ts` file whose target is not packed. A
+ * declaration's `./x.js` needs `x.d.ts`: with only the JavaScript there, its types are lost.
  */
 function missingPackedImports(
   packedPaths: readonly string[],
@@ -43,29 +63,13 @@ function missingPackedImports(
   const packed = new Set(packedPaths);
   const missing: string[] = [];
   for (const file of packedPaths) {
-    const isDecl = file.endsWith(".d.ts");
-    const isJs = file.endsWith(".js");
-    if (!isDecl && !isJs) continue;
-    const info = ts.preProcessFile(readSource(file), true, true);
-    const specifiers = [
-      ...info.importedFiles.map((entry) => entry.fileName),
-      ...info.referencedFiles.map((entry) => entry.fileName),
-    ];
-    for (const specifier of specifiers) {
+    const declaration = file.endsWith(".d.ts");
+    if (!declaration && !file.endsWith(".js")) continue;
+    for (const specifier of specifiersOf(file, readSource(file))) {
       if (!specifier.startsWith("./") && !specifier.startsWith("../")) continue;
-      const clean = specifier.split(/[?#]/u)[0] ?? specifier;
-      const resolved = posix.normalize(posix.join(posix.dirname(file), clean));
-      if (isDecl) {
-        const candidates = resolved.endsWith(".js")
-          ? [resolved.replace(/\.js$/u, ".d.ts"), resolved]
-          : resolved.endsWith(".d.ts")
-            ? [resolved]
-            : [`${resolved}.d.ts`, resolved];
-        if (!candidates.some((candidate) => packed.has(candidate)))
-          missing.push(`${file} -> ${specifier} (${candidates[0] ?? resolved})`);
-      } else if (!packed.has(resolved)) {
-        missing.push(`${file} -> ${specifier} (${resolved})`);
-      }
+      const resolved = posix.join(posix.dirname(file), specifier);
+      const target = declaration ? resolved.replace(/(?<!\.d)\.js$/u, ".d.ts") : resolved;
+      if (!packed.has(target)) missing.push(`${file} -> ${specifier} (${target})`);
     }
   }
   return missing;
@@ -296,16 +300,19 @@ describe("published core tarball", () => {
       expect(
         missingPackedImports(packedPaths, (path) => readFileSync(join(isolatedCore, path), "utf8")),
       ).toEqual([]);
-      // Self-check: a packed file importing an unpacked relative file fails the check.
-      expect(
-        missingPackedImports(["dist/a.js", "dist/a.d.ts"], (path) =>
-          path.endsWith(".js")
-            ? 'import { x } from "./missing.js"; export const y = x;'
-            : 'import type { X } from "./missing.js"; export type Y = X;',
-        ),
-      ).toEqual([
-        "dist/a.js -> ./missing.js (dist/missing.js)",
-        "dist/a.d.ts -> ./missing.js (dist/missing.d.ts)",
+      // Self-check: a packed file importing an unpacked relative file fails the check, by any kind
+      // of import, and a declaration's too when only the JavaScript is packed.
+      const sources: Record<string, string> = {
+        "dist/a.js":
+          'import { x } from "./gone.js"; const r = /`/u; export const y = () => [r, x, import("./late.js")];',
+        "dist/a.d.ts": 'export type Y = import("./only-js.js").X; export * from "./gone.js";',
+        "dist/only-js.js": "export {};",
+      };
+      expect(missingPackedImports(Object.keys(sources), (path) => sources[path] ?? "")).toEqual([
+        "dist/a.js -> ./gone.js (dist/gone.js)",
+        "dist/a.js -> ./late.js (dist/late.js)",
+        "dist/a.d.ts -> ./only-js.js (dist/only-js.d.ts)",
+        "dist/a.d.ts -> ./gone.js (dist/gone.d.ts)",
       ]);
       // prepare-package.mjs strips only the JavaScript it expects to ship; every shipped file
       // must come out stripped, so a too-wide skip rule fails here.
