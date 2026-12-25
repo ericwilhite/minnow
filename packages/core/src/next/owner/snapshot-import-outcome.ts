@@ -4,8 +4,11 @@
  */
 import type { StoreSession } from "../storage/contract.js";
 import { decodeRootSlot } from "../storage/root-slot.js";
-import { MemoryAdmissionError } from "../memory/governor.js";
-import { ImportNotPublishedError, ImportOutcomeUnknownError } from "./errors.js";
+import {
+  ImportNotPublishedError,
+  ImportOutcomeUnknownError,
+  ImportPublishedError,
+} from "./errors.js";
 
 /**
  * The highest sequence of the store's two root slots (each publish writes the next), or null
@@ -82,20 +85,17 @@ export interface ImportAnswer {
 export function publishedUnopened(
   cause: unknown,
   why: "cancelled" | "memory" | "failed" | "cleanup",
-): MemoryAdmissionError {
-  const error = new MemoryAdmissionError("native owner reopen after a published import", 0, 0);
-  error.message =
-    "The snapshot import was published, but " +
-    (why === "cancelled"
+): ImportPublishedError {
+  return new ImportPublishedError(
+    why === "cancelled"
       ? "it was cancelled while the owner's reopen waited for memory"
       : why === "memory"
         ? "the owner could not reopen in the memory available"
         : why === "cleanup"
           ? "cleaning up after it failed"
-          : "the owner's reopen failed") +
-    ": open the database again to see the imported data";
-  Object.defineProperty(error, "cause", { value: cause, configurable: true, writable: true });
-  return error;
+          : "the owner's reopen failed",
+    { cause },
+  );
 }
 
 /**
@@ -106,8 +106,8 @@ export function publishedUnopened(
  *   (`slots`), else nobody can.
  *
  * Then:
- * - published: success when the owner reopened and cleaned up; else the typed 53200 saying it was
- *   published (`publishedUnopened`), the fault as its cause;
+ * - published: success when the owner reopened and cleaned up; else `ImportPublishedError` (53200,
+ *   `publishedUnopened`), the fault as its cause;
  * - not published: the caller's own reason when it cancelled, whatever else failed (#71 r8 P2,
  *   r10 review P2); after an attempt, `ImportNotPublishedError`, its cause the fault that stopped
  *   the publish and a failed reopen beside it (`reopenError`); else (no attempt) the fault itself,

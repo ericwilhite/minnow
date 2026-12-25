@@ -95,6 +95,7 @@ export {
   DatabaseReplacedError,
   DurableFormatError,
   ImportNotPublishedError,
+  ImportPublishedError,
   ImportOutcomeUnknownError,
   InFailedTransactionError,
   LegacyDataError,
