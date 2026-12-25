@@ -277,6 +277,50 @@ describe("refusal recovery and loop wakeup", () => {
     }
   }, 60_000);
 
+  // Each write opens a memtable. One that stayed after its rollback kept about 3.7 MiB of empty
+  // buffers: the third DELETE was refused and, on an older build, so was every write after it.
+  const ROLLED_BACK = {
+    DELETE: (t: string) => `DELETE FROM ${t}`,
+    UPDATE: (t: string) => `UPDATE ${t} SET u = u + 1000000`,
+    INSERT: (t: string) =>
+      `INSERT INTO ${t} SELECT i + 1000000, i + 1000000 FROM generate_series(1, 18000) s(i)`,
+    upsert: (t: string) =>
+      `INSERT INTO ${t} SELECT i, i FROM generate_series(1, 18000) s(i) ON CONFLICT (id) DO UPDATE SET u = excluded.u + 1000000`,
+    MERGE: (t: string) =>
+      `MERGE INTO ${t} USING (SELECT i AS k FROM generate_series(1, 18000) s(i)) s ON ${t}.id = s.k WHEN MATCHED AND s.k % 2 = 0 THEN DELETE WHEN MATCHED THEN UPDATE SET u = u + 1000000`,
+  };
+  for (const [kind, sql] of Object.entries(ROLLED_BACK))
+    it(`a large ${kind} rolled back in table after table leaves no memory in any of them`, async () => {
+      const db = await MinnowDatabase.open({
+        backend: new MemoryBackend(),
+        memoryLimitBytes: 22 << 20,
+      });
+      const tables = ["t0", "t1", "t2", "t3", "t4", "t5"];
+      try {
+        for (const t of tables) {
+          await db.execute(`CREATE TABLE ${t} (id INT PRIMARY KEY, u INT UNIQUE)`);
+          for (const from of [1, 6001, 12_001])
+            await db.execute(
+              `INSERT INTO ${t} SELECT i, i FROM generate_series(${String(from)}, ${String(from + 5999)}) s(i)`,
+            );
+        }
+        for (const t of tables)
+          await db.transaction(async (tx) => {
+            await tx.execute("SAVEPOINT a");
+            expect((await tx.execute(sql(t))).affectedRows).toBe(18_000);
+            await tx.execute("ROLLBACK TO SAVEPOINT a");
+          });
+        for (const t of tables) {
+          await db.execute(`INSERT INTO ${t} VALUES (-1, -1)`);
+          expect(
+            (await db.query(`SELECT count(*)::int, sum(u)::float8 FROM ${t}`)).tuples()[0],
+          ).toEqual([18_001, 162_008_999]);
+        }
+      } finally {
+        await db.close();
+      }
+    }, 60_000);
+
   it("releases the writer turn and rolls back when commit relief fails", async () => {
     reach.beginHistory();
     let failStage = false;
