@@ -30,7 +30,7 @@ Both OPFS and IndexedDB implement the exact same `StorageBackend` contract:
 - **Write-ahead log (WAL):** Every commit appends a checksummed record before resolving under `"strict"` durability. On open after a crash, Minnow replays committed WAL records automatically.
 - **Dual root & log-header slots:** Publications alternate between two checksummed root slots and two log-header slots. A torn or oversized slot on crash falls back cleanly to its intact sibling.
 - **Memtables & columnar column groups:** Fresh writes land in an in-memory memtable for fast point reads and writes, then flush asynchronously into compressed columnar groups and sorted index runs.
-- **MVCC snapshots:** Readers pin a snapshot (`path.pin()`) without locking, so reads never wait behind writers and writers never block readers.
+- **MVCC snapshots:** Readers pin a point-in-time snapshot without locking, so reads never wait behind writers and writers never block readers.
 
 ## Query engine & memory governor
 

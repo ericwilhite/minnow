@@ -199,7 +199,7 @@ export type ConcurrencyBroadcastMessage =
       report: TabRunReport;
     };
 
-export const CONCURRENCY_CHANNEL_PREFIX = "minnow-concurrency-bench:";
+const CONCURRENCY_CHANNEL_PREFIX = "minnow-concurrency-bench:";
 
 export function concurrencyChannelName(sessionId: string): string {
   return `${CONCURRENCY_CHANNEL_PREFIX}${sessionId}`;

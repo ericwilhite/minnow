@@ -2,22 +2,24 @@ import { crc32 } from "./checksum.js";
 import { parseJson } from "./json-parse.js";
 import { decodeValidatedColumn, encodeColumn } from "./column.js";
 import { CompressionOutputLimitError, getCodec, getCompressionMemoryBound } from "./codecs.js";
+import { assertBlockRowCount, validatePhysicalColumn } from "./physical.js";
 import {
-  assertBlockRowCount,
+  BLOCK_HEADER_LENGTH,
+  MAX_BLOCK_METADATA_BYTE_LENGTH,
   MAX_PHYSICAL_COLUMN_BYTE_LENGTH,
-  validatePhysicalColumn,
-} from "./physical.js";
-import type {
-  BlockDescription,
-  BlockMetadata,
-  ColumnInput,
-  Compression,
-  DecodedBlock,
-  DecodedPhysicalBlock,
-  LogicalType,
-  PhysicalColumnPayload,
-  ValidatedPhysicalColumn,
+  MAX_STORED_BLOCK_BYTE_LENGTH,
+  type BlockDescription,
+  type BlockMetadata,
+  type ColumnInput,
+  type Compression,
+  type DecodedBlock,
+  type DecodedPhysicalBlock,
+  type LogicalType,
+  type PhysicalColumnPayload,
+  type ValidatedPhysicalColumn,
 } from "./types.js";
+
+export { BLOCK_HEADER_LENGTH, MAX_BLOCK_METADATA_BYTE_LENGTH, MAX_STORED_BLOCK_BYTE_LENGTH };
 
 const MAGIC = Uint8Array.of(0x42, 0x52, 0x44, 0x42);
 /**
@@ -49,15 +51,10 @@ const MAGIC = Uint8Array.of(0x42, 0x52, 0x44, 0x42);
  */
 export const BLOCK_FORMAT_VERSION = 2;
 const VERSION = BLOCK_FORMAT_VERSION;
-export const BLOCK_HEADER_LENGTH = 44;
 const HEADER_LENGTH = BLOCK_HEADER_LENGTH;
 const ENVELOPE_CHECKSUM_START = 8;
 const MAX_BLOCK_LENGTH = MAX_PHYSICAL_COLUMN_BYTE_LENGTH;
-export const MAX_BLOCK_METADATA_BYTE_LENGTH = 1_024;
 const MAX_METADATA_LENGTH = MAX_BLOCK_METADATA_BYTE_LENGTH;
-/** Absolute persisted value ceiling: envelope + metadata + maximum stored payload. */
-export const MAX_STORED_BLOCK_BYTE_LENGTH =
-  BLOCK_HEADER_LENGTH + MAX_METADATA_LENGTH + MAX_PHYSICAL_COLUMN_BYTE_LENGTH;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
 

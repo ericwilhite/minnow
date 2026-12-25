@@ -1270,7 +1270,7 @@ const createTableTypeNames: ReadonlyMap<string, SqlColumnType> = new Map([
 ]);
 
 // Numeric type words by PostgreSQL's canonical name, recorded with text widths for the new core's
-// lowering only (next/DECISIONS.md C5, R17.4; next/lower/INVENTORY.md). `FLOAT(p ≤ 24)` is real.
+// lowering only (next/DECISIONS.md C5). `FLOAT(p ≤ 24)` is real.
 const declaredNumericNames = new Map<string, DeclaredNumericTypeName>(
   (
     [

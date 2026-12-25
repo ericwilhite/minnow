@@ -22,9 +22,11 @@
  * Runs from `prebuild` and `predev`, after the packages are built, so the file is always in step
  * with `dist`.
  */
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.join(here, "../../..");
@@ -43,12 +45,43 @@ const RUNTIME_IMPORTS = new Set([
 /** Where the editor is told each package lives; matches what a real `node_modules` would hold. */
 const root = (name) => `file:///node_modules/${name}`;
 
-async function* declarations(dir) {
-  for (const entry of await readdir(dir, { withFileTypes: true })) {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) yield* declarations(full);
-    else if (entry.name.endsWith(".d.ts") && !/\.(test|spec)\.d\.ts$/.test(entry.name)) yield full;
+/**
+ * Follows re-exports, imports, and triple-slash references from a package's exported declaration
+ * entries, matching `scripts/prepare-package.mjs` so unreachable 0.x, internal, and test
+ * declarations never ship to the browser console.
+ */
+function reachableDeclarations(packageDir, entryPaths) {
+  const dist = path.resolve(packageDir, "dist");
+  const reachable = new Set();
+  const options = { moduleResolution: ts.ModuleResolutionKind.Bundler, resolveJsonModule: true };
+  const cache = ts.createModuleResolutionCache(packageDir, (file) => file, options);
+
+  function visit(file) {
+    file = path.resolve(file);
+    if (!file.startsWith(dist + path.sep) || reachable.has(file)) return;
+    if (!existsSync(file)) return;
+    reachable.add(file);
+    if (!/\.d\.[cm]?ts$/u.test(file)) return;
+    const source = ts.sys.readFile(file);
+    if (source === undefined) return;
+    const info = ts.preProcessFile(source, true, true);
+    for (const imported of info.importedFiles) {
+      const target = ts.resolveModuleName(
+        imported.fileName,
+        file,
+        options,
+        ts.sys,
+        cache,
+      ).resolvedModule;
+      if (target?.resolvedFileName !== undefined) visit(target.resolvedFileName);
+    }
+    for (const reference of info.referencedFiles) {
+      visit(path.resolve(path.dirname(file), reference.fileName));
+    }
   }
+
+  for (const entry of entryPaths) visit(path.resolve(packageDir, entry));
+  return [...reachable].sort();
 }
 
 /**
@@ -70,11 +103,7 @@ for (const name of PACKAGES) {
     ? path.join(repo, "packages", name.replace("@minnowdb/", ""))
     : path.join(repo, "node_modules", name);
   const manifest = JSON.parse(await readFile(path.join(packageDir, "package.json"), "utf8"));
-
-  for await (const file of declarations(path.join(packageDir, "dist"))) {
-    const relative = path.relative(packageDir, file).split(path.sep).join("/");
-    files[`${root(name)}/${relative}`] = rewrite(await readFile(file, "utf8"));
-  }
+  const entryTypes = [];
 
   // The export map is what a bundler resolves, so it is what the editor is told too — a subpath
   // the package does not publish must not resolve here either.
@@ -92,9 +121,15 @@ for (const name of PACKAGES) {
           ? runtime.replace(/\.js$/, ".d.ts")
           : undefined;
     if (typeof types !== "string") continue;
+    entryTypes.push(types);
     const specifier = subpath === "." ? name : `${name}/${subpath.slice(2)}`;
     // Relative to the compiler's `baseUrl`, which the console sets to `file:///`.
     paths[specifier] = [`node_modules/${name}/${types.replace(/^\.\//, "")}`];
+  }
+
+  for (const file of reachableDeclarations(packageDir, entryTypes)) {
+    const relative = path.relative(packageDir, file).split(path.sep).join("/");
+    files[`${root(name)}/${relative}`] = rewrite(await readFile(file, "utf8"));
   }
 }
 
@@ -108,7 +143,7 @@ const missing = Object.entries(paths).filter(([, [target]]) => !(`file:///${targ
 if (missing.length > 0) {
   throw new Error(
     `No declaration file for ${missing.map(([specifier]) => specifier).join(", ")}. ` +
-      `Build the packages first: pnpm run build:packages`,
+      `Build the packages first: pnpm --filter @minnowdb/site run build:packages`,
   );
 }
 

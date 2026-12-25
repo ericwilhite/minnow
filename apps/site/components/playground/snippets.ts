@@ -10,7 +10,7 @@
  * builds, and typechecked by the repository's own `tsc`. A chip that throws is the worst thing
  * this page can do.
  */
-export interface Snippet {
+interface Snippet {
   id: string;
   label: string;
   /** What the snippet is for, and what it shows about the types. */
