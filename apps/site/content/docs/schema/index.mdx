@@ -56,30 +56,30 @@ export type NewCustomer = InferInsertRow<typeof customers>;
 
 ### Column builders
 
-| Builder                                  | SQL type                   | Notes                                                        |
-| ---------------------------------------- | -------------------------- | ------------------------------------------------------------ |
-| `column.boolean()`                       | `BOOLEAN`                  |                                                              |
-| `column.smallint()`                      | `SMALLINT`                 | 16-bit signed integer (`number`).                            |
-| `column.integer()`                       | `INTEGER`                  | 32-bit signed integer; supports `.unique().autoIncrement()`. |
-| `column.bigint()`                        | `BIGINT`                   | 64-bit signed integer (`bigint`).                            |
-| `column.real()`                          | `REAL`                     | 32-bit floating-point number (`number`).                     |
-| `column.number()`                        | `DOUBLE PRECISION`         | 64-bit floating-point number (`number`).                     |
-| `column.string()`                        | `TEXT`                     | UTF-8 text.                                                  |
-| `column.bytea()`                         | `BYTEA`                    | Raw binary data (`Uint8Array`).                              |
-| `column.numeric({ precision?, scale? })` | `NUMERIC`                  | Exact decimal string; writes accept strings or numbers.      |
-| `column.datetime()`                      | `TIMESTAMPTZ`              | UTC instant.                                                 |
-| `column.timestamp()`                     | `TIMESTAMP`                | Timestamp without time zone.                                 |
-| `column.date()` / `column.time()`        | `DATE` / `TIME`            | ISO calendar date / wall-clock time strings.                 |
-| `column.interval()`                      | `INTERVAL`                 | PostgreSQL interval string.                                  |
-| `column.uuid()`                          | `UUID`                     | Canonical UUID string.                                       |
-| `column.json<T>()` / `column.jsonb<T>()` | `JSON` / `JSONB`           | Validated JSON text; optional `<T>` brands adapters' shape.  |
-| `column.array(elementType)`              | `T[]`                      | Array column with declared SQL element type.                 |
-| `column.enum([...])`                     | `TEXT` (closed set check)  | Restricts writes to a literal string union.                  |
-| `column.sqlEnum(name, [...])`            | `ENUM` (`CREATE TYPE ...`) | Named SQL enum domain.                                       |
+| Builder                                      | SQL type                   | Notes                                                        |
+| -------------------------------------------- | -------------------------- | ------------------------------------------------------------ |
+| `column.boolean()`                           | `BOOLEAN`                  |                                                              |
+| `column.smallint()`                          | `SMALLINT`                 | 16-bit signed integer (`number`).                            |
+| `column.integer()`                           | `INTEGER`                  | 32-bit signed integer; supports `.unique().autoIncrement()`. |
+| `column.bigint()`                            | `BIGINT`                   | 64-bit signed integer (`bigint`).                            |
+| `column.real()`                              | `REAL`                     | 32-bit floating-point number (`number`).                     |
+| `column.number()` / `column.double()`        | `DOUBLE PRECISION`         | 64-bit floating-point number (`number`).                     |
+| `column.string()` / `column.text()`          | `TEXT`                     | UTF-8 text.                                                  |
+| `column.bytea()`                             | `BYTEA`                    | Raw binary data (`Uint8Array`).                              |
+| `column.numeric({ precision?, scale? })`     | `NUMERIC`                  | Exact decimal string; writes accept strings or numbers.      |
+| `column.datetime()` / `column.timestamptz()` | `TIMESTAMPTZ`              | UTC instant.                                                 |
+| `column.timestamp()`                         | `TIMESTAMP`                | Timestamp without time zone.                                 |
+| `column.date()` / `column.time()`            | `DATE` / `TIME`            | ISO calendar date / wall-clock time strings.                 |
+| `column.interval()`                          | `INTERVAL`                 | PostgreSQL interval string.                                  |
+| `column.uuid()`                              | `UUID`                     | Canonical UUID string.                                       |
+| `column.json<T>()` / `column.jsonb<T>()`     | `JSON` / `JSONB`           | Validated JSON text; optional `<T>` brands adapters' shape.  |
+| `column.array(elementType)`                  | `T[]`                      | Array column with declared SQL element type.                 |
+| `column.enum([...])`                         | `TEXT` (closed set check)  | Restricts writes to a literal string union.                  |
+| `column.sqlEnum(name, [...])`                | `ENUM` (`CREATE TYPE ...`) | Named SQL enum domain.                                       |
 
 Every column is `NOT NULL` by default — chain `.nullable()` when `NULL` is allowed. You can also chain `.unique()` (scalar primary key), `.autoIncrement()` (on a `.unique()` integer column), `.default(value)`, `.defaultSql(expr)`, `.generatedSql(expr)`, `.renamedFrom(oldName)`, `.backfill(valueOrFn)`, and `.references("other_table", "col", { onDelete?, enforced? })`.
 
-For composite primary keys, table-level foreign keys, or `CHECK` constraints, pass the third options object to `table(name, columns, { primaryKey, foreignKeys, checks })`:
+For composite primary keys, table-level foreign keys, `CHECK` constraints, or secondary indexes, pass the third options object to `table(name, columns, { primaryKey, foreignKeys, checks, indexes })`:
 
 ```ts
 export const orderItems = table(
@@ -87,7 +87,9 @@ export const orderItems = table(
   {
     order_id: column.integer(),
     line_no: column.integer(),
+    sku: column.text(),
     quantity: column.integer(),
+    added_at: column.timestamptz(),
   },
   {
     primaryKey: ["order_id", "line_no"],
@@ -100,11 +102,20 @@ export const orderItems = table(
       },
     ],
     checks: [{ name: "order_items_qty_pos", sql: "quantity > 0" }],
+    indexes: [
+      { name: "idx_order_items_sku", columns: ["sku"] },
+      {
+        name: "idx_order_items_order_added",
+        columns: ["order_id", { column: "added_at", direction: "desc", nulls: "last" }],
+      },
+    ],
   },
 );
 ```
 
-For secondary indexes, standalone sequences, triggers, or SQL DDL not covered by the DSL, run SQL (`CREATE INDEX`, `CREATE TYPE`, etc.) via `db.execute()`.
+Each entry in `indexes` takes `{ name, columns, unique? }`, where each column entry is a column name or `{ column, direction?: "asc" | "desc", nulls?: "first" | "last" }`. `db.migrate()` creates missing managed indexes, keeps unmanaged SQL indexes untouched, and treats dropping a managed index as destructive (requiring `{ allowDestructive: true }`).
+
+For standalone sequences, triggers, or SQL DDL not covered by the DSL, run SQL (`CREATE SEQUENCE`, `CREATE TRIGGER`, etc.) via `db.execute()`.
 
 ## Running migrations
 
@@ -116,8 +127,8 @@ await db.migrate(appSchema);
 
 ### Safe vs. destructive changes
 
-- **Applied automatically:** creating new tables (including mutually referencing tables with circular foreign keys in a single `migrate()` pass) and views; adding nullable columns or `NOT NULL` columns with `.backfill(...)`; renaming columns via `.renamedFrom(...)`; widening nullability safely. (Note: `.default(...)` supplies a default for newly inserted rows; adding a `NOT NULL` column to an existing table still requires `.backfill(...)` for pre-existing rows.)
-- **Blocked by default:** dropping tables, dropping columns, or changing column types in ways that can lose data. Pass `{ allowDestructive: true }` (and `{ schemaOwnsDatabase: true }` if you want unlisted tables dropped) only when you intend destructive steps:
+- **Applied automatically:** creating new tables (including mutually referencing tables with circular foreign keys in a single `migrate()` pass), managed secondary indexes, and views; adding nullable columns or `NOT NULL` columns with `.backfill(...)`; renaming columns via `.renamedFrom(...)`; widening nullability safely. (Note: `.default(...)` supplies a default for newly inserted rows; adding a `NOT NULL` column to an existing table still requires `.backfill(...)` for pre-existing rows.)
+- **Blocked by default:** dropping tables, columns, or managed indexes, or changing column types in ways that can lose data. Pass `{ allowDestructive: true }` (and `{ schemaOwnsDatabase: true }` if you want unlisted tables dropped) only when you intend destructive steps:
 
 ```ts
 await db.migrate(appSchema, { allowDestructive: true });
