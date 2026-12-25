@@ -2116,7 +2116,7 @@ function allocTopKKeys(
   charge: ByteCharge,
   chargeBytes: number,
   copy?: (idx: number, dst: TopKKeyArrays) => void,
-  reuseExact?: readonly (Map<number, ExactDecimal> | null)[],
+  reuseExact?: ReadonlyArray<Map<number, ExactDecimal> | null>,
 ): TopKKeyArrays[] | null {
   if (!charge.allocate(chargeBytes)) return null;
   return orderBy.map((o, idx) => {
@@ -3426,22 +3426,6 @@ export class GroupedTopK {
       if (q >= queue.length) queue.length = 0;
       else if (q > 0) queue.splice(0, q);
     }
-  }
-
-  /** Flush all pending buffered tails synchronously (O(1) no-op when `#dirtyCount === 0`). */
-  #flushAllPending(): void {
-    if (!this.#useBuffered || (this.#dirtyCount === 0 && this.#flushQueue.length === 0)) return;
-    this.#flushQueue.length = 0;
-    this.#groupState.flushQueued.fill(0);
-    const groups = this.#parts.groups;
-    const sortedLen = this.#groupState.sortedLen;
-    for (let g = 0; g < groups; g++) {
-      const list = this.#pRows[g];
-      if (list !== undefined && list.length > (sortedLen[g] ?? 0)) {
-        this.#flushGroup(g);
-      }
-    }
-    this.#dirtyCount = 0;
   }
 
   /** Cooperatively flush all pending buffered tails in bounded slices. */

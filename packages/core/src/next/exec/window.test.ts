@@ -4916,10 +4916,9 @@ describe("window: a streamed partition across ring slides", () => {
         }
         expect(yields).toBeGreaterThanOrEqual(4);
         const sync = topK.liveRowIdsByChunk();
-        expect(sliced).not.toBeNull();
-        expect(Array.from(sliced?.ids ?? [])).toEqual(Array.from(sync.ids));
-        expect(Array.from(sliced?.gids ?? [])).toEqual(Array.from(sync.gids));
-        expect(Array.from(sliced?.offsets ?? [])).toEqual(Array.from(sync.offsets));
+        expect(Array.from(sliced.ids)).toEqual(Array.from(sync.ids));
+        expect(Array.from(sliced.gids)).toEqual(Array.from(sync.gids));
+        expect(Array.from(sliced.offsets)).toEqual(Array.from(sync.offsets));
       } finally {
         topK.close();
         grant.close();
