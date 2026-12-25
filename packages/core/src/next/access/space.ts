@@ -9,6 +9,7 @@
  * `MAX_READ_BYTES`.
  */
 import type {
+  ByteBudget,
   ExtentReader,
   ExtentSpace,
   ExtentWriter,
@@ -19,11 +20,12 @@ import type {
 export type { BlobRef, ByteBudget, ReadLease } from "../storage/extents.js";
 export { MAX_BLOB_BYTES, MAX_READ_BYTES, ReadDeniedError } from "../storage/extents.js";
 
-/** Shared no-allocation budget for read-only metadata/view lookups that never allocate. */
-export const DENY_ALL: import("../storage/extents.js").ByteBudget = {
-  allocate: () => false,
-  free: () => undefined,
-};
+/**
+ * The budget of a reader or view that allocates nothing. One module-level object: a view that a
+ * transaction keeps also keeps its budget, and two functions made for each call would keep the
+ * finished query's runtime and parameters alive with it.
+ */
+export const DENY_ALL: ByteBudget = { allocate: () => false, free: () => undefined };
 
 /** Verified, cached reads (`ExtentReader`). */
 export type SpaceReader = ExtentReader;
