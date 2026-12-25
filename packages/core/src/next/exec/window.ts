@@ -697,6 +697,10 @@ export class WindowOperator implements Operator {
     this.#sort = this.#makeSort(true);
   }
 
+  #pushFallback(batch: Batch, start: bigint): PushResult {
+    return this.#sort.push(this.#boundedRanking ? batch : this.#withOrdinals(batch, start));
+  }
+
   #withOrdinals(batch: Batch, start: bigint): Batch {
     const values = this.#ordinals?.value;
     if (!values) return batch;
@@ -804,22 +808,25 @@ export class WindowOperator implements Operator {
         }
         this.#evaluator.checkAborted();
         let fellBack = grouped === null;
+        if (fellBack && this.spec.checkpointable && !this.#boundedRanking)
+          await this.#enableOrdinals();
         const { store } = topK;
         for (let c = store.chunkCount - 1; c >= 0; c--) {
           const length = Math.min(store.chunkRows, store.rows - c * store.chunkRows);
           if (length > 0) {
             const columns: Vector[] = cols.map((col) => store.chunk(col, c));
             const batch: Batch = { length, columns, selection: null };
+            const ord = BigInt(c * store.chunkRows);
             if (!fellBack && grouped !== null) {
               if (!grouped.add(batch)) {
                 fellBack = true;
                 this.#grouped = grouped;
                 grouped = null;
                 await this.#fallback();
-                if (this.#sort.push(batch) === "blocked") await this.#sort.ready();
+                if (this.#pushFallback(batch, ord) === "blocked") await this.#sort.ready();
               }
             } else {
-              if (this.#sort.push(batch) === "blocked") await this.#sort.ready();
+              if (this.#pushFallback(batch, ord) === "blocked") await this.#sort.ready();
             }
           }
           store.truncate(c * store.chunkRows);
@@ -868,6 +875,8 @@ export class WindowOperator implements Operator {
       tmp = gather;
       this.#evaluator.checkAborted();
       let fellBack = grouped === null;
+      if (fellBack && this.spec.checkpointable && !this.#boundedRanking)
+        await this.#enableOrdinals();
       for (let c = topK.store.chunkCount - 1; c >= 0; c--) {
         let at = offsets[c] ?? 0;
         const end = offsets[c + 1] ?? 0;
@@ -899,16 +908,17 @@ export class WindowOperator implements Operator {
             if (partVec !== null) columns[partCol] = partVec;
           }
           const batch: Batch = { length: done, columns, selection: null };
+          const ord = BigInt(at);
           if (!fellBack && grouped !== null) {
             if (!grouped.add(batch)) {
               fellBack = true;
               this.#grouped = grouped;
               grouped = null;
               await this.#fallback();
-              if (this.#sort.push(batch) === "blocked") await this.#sort.ready();
+              if (this.#pushFallback(batch, ord) === "blocked") await this.#sort.ready();
             }
           } else {
-            if (this.#sort.push(batch) === "blocked") await this.#sort.ready();
+            if (this.#pushFallback(batch, ord) === "blocked") await this.#sort.ready();
           }
           at += done;
           if (this.#pushSlice.due()) {
@@ -977,6 +987,8 @@ export class WindowOperator implements Operator {
     let fellBack = topK === null;
     try {
       this.#evaluator.checkAborted();
+      if (fellBack && this.spec.checkpointable && !this.#boundedRanking)
+        await this.#enableOrdinals();
       for (let c = store.chunkCount - 1; c >= 0; c--) {
         let columns = grouped.batchColumns(c, this.#evaluator.pool);
         while ("needed" in columns) {
@@ -986,6 +998,7 @@ export class WindowOperator implements Operator {
         }
         const length = Math.min(store.chunkRows, store.rows - c * store.chunkRows);
         const raw: Batch = { length, columns, selection: null };
+        const ord = BigInt(c * store.chunkRows);
         if (length > 0) {
           if (!fellBack && topK !== null) {
             if (!topK.add(raw)) {
@@ -993,10 +1006,10 @@ export class WindowOperator implements Operator {
               this.#groupedTopK = topK;
               topK = null;
               await this.#fallbackTopK();
-              if (this.#sort.push(raw) === "blocked") await this.#sort.ready();
+              if (this.#pushFallback(raw, ord) === "blocked") await this.#sort.ready();
             }
           } else {
-            if (this.#sort.push(raw) === "blocked") await this.#sort.ready();
+            if (this.#pushFallback(raw, ord) === "blocked") await this.#sort.ready();
           }
         }
         store.truncate(c * store.chunkRows);
@@ -1051,6 +1064,7 @@ export class WindowOperator implements Operator {
       const { store } = topK;
       const mask = store.chunkMask;
       this.#evaluator.checkAborted();
+      if (this.spec.checkpointable && !this.#boundedRanking) await this.#enableOrdinals();
       for (let k = store.chunkCount - 1; k >= 0; k--) {
         const from = offsets[k] ?? 0;
         const to = offsets[k + 1] ?? 0;
@@ -1073,7 +1087,7 @@ export class WindowOperator implements Operator {
             if (partVec !== null) columns[partCol] = partVec;
           }
           const selection = { rows, count: chunkLen };
-          if (this.#sort.push({ length, columns, selection }) === "blocked")
+          if (this.#pushFallback({ length, columns, selection }, BigInt(from)) === "blocked")
             await this.#sort.ready();
           await yieldTask();
           afterYield(this.#pushSlice.clock);
@@ -1111,12 +1125,7 @@ export class WindowOperator implements Operator {
         }
         const length = Math.min(store.chunkRows, store.rows - k * store.chunkRows);
         const raw = { length, columns, selection: null };
-        if (
-          length > 0 &&
-          this.#sort.push(
-            this.#boundedRanking ? raw : this.#withOrdinals(raw, BigInt(k * store.chunkRows)),
-          ) === "blocked"
-        )
+        if (length > 0 && this.#pushFallback(raw, BigInt(k * store.chunkRows)) === "blocked")
           await this.#sort.ready();
         store.truncate(k * store.chunkRows);
         await yieldTask();

@@ -377,37 +377,31 @@ describe("switching between bounded ranking and sorted partitions", () => {
 
   for (const checkpointable of [false, true]) {
     for (const ranking of RANKINGS) {
-      // Not fixed yet: the hand-over pushes rows without the ordinals a checkpointable
-      // dense_rank sort expects ("No sort column 3").
-      const run = checkpointable && ranking === "dense_rank" ? it.fails : it;
-      run(
-        `survives a refused hand-over: ${ranking}, checkpointable=${String(checkpointable)}`,
-        async () => {
-          // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver below
-          const add = GroupedRows.prototype.add;
-          for (const failAt of [1, 2, 4]) {
-            let calls = 0;
-            let refused = 0;
-            const spy = vi.spyOn(GroupedRows.prototype, "add").mockImplementation(function (
-              this: GroupedRows,
-              batch,
-            ) {
-              if (++calls === failAt) {
-                refused++;
-                return false;
-              }
-              return add.call(this, batch);
-            });
-            try {
-              const { rows, plain } = await falling(ranking, checkpointable);
-              expect(refused).toBe(1);
-              expect(kept(rows, ranking)).toEqual(expected(plain, ranking, 20));
-            } finally {
-              spy.mockRestore();
+      it(`survives a refused hand-over: ${ranking}, checkpointable=${String(checkpointable)}`, async () => {
+        // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver below
+        const add = GroupedRows.prototype.add;
+        for (const failAt of [1, 2, 4]) {
+          let calls = 0;
+          let refused = 0;
+          const spy = vi.spyOn(GroupedRows.prototype, "add").mockImplementation(function (
+            this: GroupedRows,
+            batch,
+          ) {
+            if (++calls === failAt) {
+              refused++;
+              return false;
             }
+            return add.call(this, batch);
+          });
+          try {
+            const { rows, plain } = await falling(ranking, checkpointable);
+            expect(refused).toBe(1);
+            expect(kept(rows, ranking)).toEqual(expected(plain, ranking, 20));
+          } finally {
+            spy.mockRestore();
           }
-        },
-      );
+        }
+      });
     }
   }
 });
