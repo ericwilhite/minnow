@@ -277,8 +277,7 @@ describe("switching between bounded ranking and sorted partitions", () => {
     }
   });
 
-  // Not fixed yet: the rule sizes the result as groups * k and does not see tied rows it holds.
-  it.fails("counts tied rows it must keep as part of the result", () => {
+  it("counts tied rows it must keep as part of the result", () => {
     const rows = Array.from({ length: 65_536 }, (_, i): Row => [0, i % 100, i]);
     const topK = new GroupedTopK(
       [INT, INT, INT],

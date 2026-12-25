@@ -2082,7 +2082,7 @@ interface TopKGroupState {
   /** 0: not full; 1: full, non-fast threshold (NULL/special/non-safe); 2: full, fast threshold. */
   full: Uint8Array;
   distinct: Uint32Array;
-  /** Length of the already-sorted prefix in `#pRows[g]` (buffered mode, `k > 16`). */
+  /** Length of the already-sorted prefix in `#pRows[g]` (buffered mode, `k > 256`, non-dense). */
   sortedLen: Uint32Array;
   /** Batch-stamp marking whether group `g` was already recorded in `undoTouched` this batch. */
   touchGen: Uint32Array;
@@ -2192,6 +2192,12 @@ export class GroupedTopK {
   #evictedBeforeCompact = 0;
   #prevCheckEvicted = 0;
   #prevCheckRejected = 0;
+  #inlineInserts = 0;
+  #insertShifts = 0;
+  #prevCheckShifts = 0;
+  #prevCheckStored = 0;
+  #prevCheckGroups = 0;
+  #prevCheckRows = 0;
   #compactFailed = false;
   #chargedBytes = 0;
   #partBytes = 0;
@@ -2208,9 +2214,9 @@ export class GroupedTopK {
   /** Per-partition candidate rowIds (for `dense_rank`, sorted distinct representatives `<= k`). */
   readonly #pRows: number[][] = [];
   /**
-   * Buffered-merge mode (`k > 64`): accepted rows append in O(1) to `#pRows[g]` past `sortedLen[g]`
-   * and merge-trim every `#bufCap` rows in O(log k) amortized, avoiding O(k) front-insert shifts on
-   * reversed input.
+   * Buffered-merge mode (`k > 256`, non-dense): accepted rows append in O(1) to `#pRows[g]` past
+   * `sortedLen[g]` and merge-trim every `#bufCap` rows in O(log k) amortized, avoiding O(k) shifts
+   * for large `k`. `dense_rank` stays on the inline peer-link path instead.
    */
   readonly #useBuffered: boolean;
   readonly #bufCap: number;
@@ -2315,7 +2321,7 @@ export class GroupedTopK {
     this.#isRank = ranking === "rank";
     this.#isDenseRank = ranking === "dense_rank";
     this.#useDensePeers = this.#isDenseRank && orderBy.length > 0;
-    this.#useBuffered = k > 64 && orderBy.length > 0;
+    this.#useBuffered = k > 256 && orderBy.length > 0 && !this.#useDensePeers;
     this.#bufCap = Math.max(8, Math.min(64, k >>> 2));
     this.#keepTies = this.#isRank || this.#isDenseRank;
     this.#keyIsDecimal = orderBy.map((o) => types[o.column]?.kind === "decimal");
@@ -2454,6 +2460,9 @@ export class GroupedTopK {
     }
     const live = this.liveRows;
     if (this.#evicted >= 16_384) {
+      if (roomBytes > 0 && this.#chargedBytes * 4 < roomBytes) {
+        return this.#evicted >= live;
+      }
       if (this.#evicted * 2 >= live) return true;
       return (
         roomBytes > 0 && this.#chargedBytes * 2 >= roomBytes * 0.8 && this.#evicted * 10 >= live
@@ -2472,6 +2481,8 @@ export class GroupedTopK {
     hasEst: boolean;
     obsKeep: number;
     projKeep: number;
+    boundKept: number;
+    tieOverflow: boolean;
     maxKept: number;
     finalLive: number;
     projTopKBytes: number;
@@ -2484,9 +2495,12 @@ export class GroupedTopK {
     const hasEst = estimatedRows !== undefined && estimatedRows > this.rowsIn;
     const projTotal = hasEst ? estimatedRows : this.rowsIn * 4;
     // Use observed group count directly: multiplying groups early misclassifies large-key-count
-    // k=1..2 queries (e.g. 20k-50k groups with 4-5 rows/group) as high-retention and triggers
-    // unnecessary switches to full GroupedRows sorting.
-    const maxKept = groups * this.k;
+    // k=1..2 queries (e.g. 20k-50k groups with 4-5 rows/group) as high-retention. When ties are
+    // kept (`rank`/`dense_rank`) and live rows already exceed `groups * k`, size the kept result
+    // from the observed live share instead of capping at `groups * k`.
+    const boundKept = groups * this.k;
+    const tieOverflow = this.#keepTies && live > boundKept;
+    const maxKept = tieOverflow ? Math.max(boundKept, Math.ceil(projTotal * obsKeep)) : boundKept;
     const projKeep = hasEst ? Math.min(obsKeep, Math.min(1, maxKept / estimatedRows)) : obsKeep;
     const finalLive = Math.min(
       projTotal,
@@ -2526,6 +2540,8 @@ export class GroupedTopK {
       hasEst,
       obsKeep,
       projKeep,
+      boundKept,
+      tieOverflow,
       maxKept,
       finalLive,
       projTopKBytes,
@@ -2533,48 +2549,78 @@ export class GroupedTopK {
     };
   }
 
+  /** Compare two stored candidate row IDs, using the fast single-key i32 layout when applicable. */
+  #compareKeyIds(a: number, b: number, fastI32: boolean): number {
+    if (fastI32) {
+      const kd0 = this.#keys[0];
+      if (kd0 !== undefined) {
+        const ah = kd0.hdr[a] ?? 0;
+        const bh = kd0.hdr[b] ?? 0;
+        if (ah !== bh) return ah < bh ? -1 : 1;
+        const alo = kd0.lo[a] ?? 0;
+        const blo = kd0.lo[b] ?? 0;
+        return alo < blo ? -1 : alo > blo ? 1 : 0;
+      }
+    }
+    return this.#compareStored(this.#keys, a, b);
+  }
+
   /**
-   * Sample recent adjacent stored rows in unflushed groups to detect strictly improving
-   * (anti-sorted / reversed) arrival order — both before groups fill to `k` and after a
-   * mid-stream direction flip (e.g. rising then falling). Runs only inside
-   * `shouldSwitchToGroupedRows` (zero per-row cost in `add()`).
+   * Sample recent adjacent rows in arrival order to detect strictly improving (anti-sorted /
+   * reversed) arrival — both buffered (`k > 256`, via key order of unflushed tails) and inline
+   * (`k <= 256` or `dense_rank`, by sorting recent `rowId >= since` per group into arrival order
+   * in `#flushTail` and comparing consecutive keys). Runs only inside `shouldSwitchToGroupedRows`
+   * (zero per-row cost in `add()`).
    */
-  #sampleAntiSorted(): boolean {
+  #sampleAntiSorted(since: number): boolean {
     const groups = this.#parts.groups;
-    const sortedLen = this.#groupState.sortedLen;
-    const keys = this.#keys;
-    const fastI32 = this.orderBy.length === 1 && this.#key0Layout === "i32";
-    const kHdr = keys[0]?.hdr;
-    const kLo = keys[0]?.lo;
     let pairs = 0;
     let improving = 0;
     const maxPairs = 512;
-    for (let g = 0; g < groups && pairs < maxPairs; g++) {
-      const list = this.#pRows[g];
-      if (list === undefined) continue;
-      const start = sortedLen[g] ?? 0;
-      const len = list.length;
-      if (len - start < 2) continue;
-      const from = Math.max(start + 1, len - 16);
-      for (let i = from; i < len && pairs < maxPairs; i++) {
-        const a = list[i] ?? 0;
-        const b = list[i - 1] ?? 0;
-        let cmp: number;
-        if (fastI32 && kHdr !== undefined && kLo !== undefined) {
-          const ah = kHdr[a] ?? 0;
-          const bh = kHdr[b] ?? 0;
-          if (ah !== bh) cmp = ah < bh ? -1 : 1;
-          else {
-            const alo = kLo[a] ?? 0;
-            const blo = kLo[b] ?? 0;
-            cmp = alo < blo ? -1 : alo > blo ? 1 : 0;
-          }
-        } else {
-          cmp = this.#compareStored(keys, a, b);
+    const fastI32 = this.orderBy.length === 1 && this.#key0Layout === "i32";
+    if (this.#useBuffered) {
+      const sortedLen = this.#groupState.sortedLen;
+      for (let g = 0; g < groups && pairs < maxPairs; g++) {
+        const list = this.#pRows[g];
+        if (list === undefined) continue;
+        const start = sortedLen[g] ?? 0;
+        const len = list.length;
+        if (len - start < 2) continue;
+        const from = Math.max(start + 1, len - 16);
+        for (let i = from; i < len && pairs < maxPairs; i++) {
+          pairs++;
+          if (this.#compareKeyIds(list[i] ?? 0, list[i - 1] ?? 0, fastI32) < 0) improving++;
         }
-        pairs++;
-        if (cmp < 0) improving++;
       }
+    } else {
+      const recent = this.#flushTail;
+      for (let g = 0; g < groups && pairs < maxPairs; g++) {
+        const list = this.#pRows[g];
+        if (list === undefined || list.length < 2) continue;
+        let n = 0;
+        for (const id of list) {
+          if (id >= since) recent[n++] = id;
+        }
+        if (n < 2) continue;
+        // Sort recent `rowId`s into arrival order (ascending `rowId`) and check the last <= 16
+        // consecutive arrivals so negative-drift LCG/sawtooth patterns (~83%) never masquerade as
+        // strictly falling (>= 90%).
+        for (let i = 1; i < n; i++) {
+          const v = recent[i] ?? 0;
+          let j = i - 1;
+          while (j >= 0 && (recent[j] ?? 0) > v) {
+            recent[j + 1] = recent[j] ?? 0;
+            j--;
+          }
+          recent[j + 1] = v;
+        }
+        const from = Math.max(1, n - 16);
+        for (let i = from; i < n && pairs < maxPairs; i++) {
+          pairs++;
+          if (this.#compareKeyIds(recent[i] ?? 0, recent[i - 1] ?? 0, fastI32) < 0) improving++;
+        }
+      }
+      recent.length = 0;
     }
     return pairs >= 128 && improving * 10 >= pairs * 9;
   }
@@ -2582,15 +2628,16 @@ export class GroupedTopK {
   /**
    * Unified measured-cost check for switching `GroupedTopK -> GroupedRows` (only when
    * `groupedSortable` holds). Compares measured `GroupedTopK` maintenance cost against a single
-   * flat `GroupedRows` radix sort (~1.0 * N) whenever `GroupedRows` fits comfortably in `roomBytes`:
+   * flat `GroupedRows` radix sort whenever `GroupedRows` fits comfortably in `roomBytes`:
    * - Memory avoidance: `GroupedTopK` is projected to overflow/spill while `GroupedRows` fits.
    * - Large `decExact` Map avoidance: wide/undeclared NUMERIC retaining many rows moves to flat
    *   `GroupedRows` storage when resident.
-   * - Anti-sorted / reversed buffered input (`k > 16` with >= 90% improving recent arrival pairs,
-   *   or lifetime/recent evictions outnumbering rejections 8:1 after >= 2 post-full flushes):
-   *   nearly every row is admitted, merged, and evicted, so one flat sort beats repeated merges.
-   * - High retention (`0.15 + 1.4 * admittedFrac >= 1.0` above `TOP_K_GROUP_BUDGET`):
-   *   bounded tracking keeps too many rows to beat a single flat radix sort.
+   * - Anti-sorted / reversed input (`k > 16`): either >= 90% improving recent pairs (inline or
+   *   buffered) or evictions outnumbering rejections 8:1.
+   * - Heavy unbuffered insertion shifts (`k > 64`): when projected O(k) array shifts exceed a
+   *   flat sort (e.g. multi-group random `dense_rank() <= 1000`).
+   * - High retention (`projKeep >= 0.45` above `TOP_K_GROUP_BUDGET`), including tied rows held
+   *   beyond `groups * k` for `rank` and `dense_rank`.
    */
   shouldSwitchToGroupedRows(roomBytes: number, estimatedRows?: number): boolean {
     this.lockGroupedSwitch = false;
@@ -2598,13 +2645,23 @@ export class GroupedTopK {
     const hasEst = estimatedRows !== undefined && estimatedRows > this.rowsIn;
     const minSample = hasEst ? 4_096 : 32_768;
     if (this.rowsIn < minSample) return false;
+    const est = this.#costEstimate(estimatedRows);
+    if (est.projGroupedBytes > roomBytes * 0.92) return false;
     const totalEvicted = this.#evictedBeforeCompact + this.#evicted;
     const recentEvicted = totalEvicted - this.#prevCheckEvicted;
     const recentRejected = this.rejected - this.#prevCheckRejected;
-    this.#prevCheckEvicted = totalEvicted;
-    this.#prevCheckRejected = this.rejected;
-    const est = this.#costEstimate(estimatedRows);
-    if (est.projGroupedBytes > roomBytes * 0.92) return false;
+    const recentShifts = this.#insertShifts - this.#prevCheckShifts;
+    const recentRows = Math.max(1, this.rowsIn - this.#prevCheckRows);
+    const sinceStored = this.#prevCheckStored;
+    const prevGroups = this.#prevCheckGroups;
+    if (this.rowsIn > this.#prevCheckRows) {
+      this.#prevCheckEvicted = totalEvicted;
+      this.#prevCheckRejected = this.rejected;
+      this.#prevCheckShifts = this.#insertShifts;
+      this.#prevCheckStored = this.#storedRows;
+      this.#prevCheckGroups = this.#parts.groups;
+      this.#prevCheckRows = this.rowsIn;
+    }
     // Memory avoidance: GroupedTopK would overflow/spill, while GroupedRows fits resident.
     if (est.hasEst && est.obsKeep >= 0.7 && est.projTopKBytes > roomBytes * 0.9) {
       this.lockGroupedSwitch = true;
@@ -2615,17 +2672,16 @@ export class GroupedTopK {
       this.lockGroupedSwitch = true;
       return true;
     }
-    // After a group fills to `k`, the first post-full buffered flush uses the initial `max(first k)`
-    // threshold (`CDF = k/(k+1)`), so uniform random input evicts `~bufCap` rows with only
-    // `~bufCap/(k+1)` rejections. Requiring `totalEvicted >= liveRows` (lifetime or recent delta
-    // after a mid-stream direction flip) guarantees uniform random input stays bounded while
-    // reversed or rising-then-falling streams switch promptly.
+    // Anti-sorted / reversed arrival (`k > 16`): works for both inline (`k <= 256` or
+    // `dense_rank`) and buffered (`k > 256`) via `#sampleAntiSorted`, plus lifetime/recent
+    // 8:1 eviction-to-rejection ratio.
     const highEvictRatio =
       (totalEvicted >= Math.max(8_192, this.liveRows) && totalEvicted >= this.rejected * 8) ||
       (totalEvicted >= Math.max(8_192, this.liveRows) &&
         recentEvicted >= Math.max(4_096, this.liveRows >>> 2) &&
         recentEvicted >= recentRejected * 8);
-    const isAntiSorted = highEvictRatio || (this.#useBuffered && this.#sampleAntiSorted());
+    const isAntiSorted =
+      highEvictRatio || (recentRejected * 4 < recentRows && this.#sampleAntiSorted(sinceStored));
     if (this.k > 16 && isAntiSorted) {
       this.lockGroupedSwitch = true;
       return true;
@@ -2633,13 +2689,50 @@ export class GroupedTopK {
     // Never switch purely for speed once half the known input is already processed: draining
     // `liveRows` and sorting the rest in `GroupedRows` would pay both paths' costs.
     if (est.hasEst && this.rowsIn * 2 >= (estimatedRows ?? 0)) return false;
+    const groupsGrowing = prevGroups > 0 && this.#parts.groups > prevGroups;
+    // When groups arrive sequentially (new groups keep appearing while earlier groups are already
+    // at/near `k` rows), `groups * k` only reflects the groups seen so far; `obsKeep` is the true
+    // per-group retention rate across the table.
+    if (
+      groupsGrowing &&
+      this.k > 64 &&
+      this.rowsIn >= this.#parts.groups * this.k * 0.75 &&
+      est.obsKeep >= (this.#useBuffered ? 0.25 : 0.45)
+    ) {
+      this.lockGroupedSwitch = est.hasEst;
+      return true;
+    }
+    // Heavy O(k) array-shift cost on unbuffered large `k` (notably multi-group random `dense_rank`
+    // with `k > 64` or grouped-arrival `k = 150..256`): switch to flat radix sort when projected
+    // shifts exceed flat-sort cost while keeping single-group / sorted / low-shift shapes in
+    // `GroupedTopK`. When new groups keep arriving (`groups > prevGroups`), project remaining
+    // shifts at the measured recent rate; for fixed groups, project via harmonic-number inserts.
+    if (!this.#useBuffered && this.k > 64 && recentShifts >= recentRows * 12) {
+      const projTotal = est.hasEst ? (estimatedRows ?? this.rowsIn) : this.rowsIn * 4;
+      let projShifts: number;
+      if (groupsGrowing) {
+        projShifts =
+          this.#insertShifts + (recentShifts / recentRows) * Math.max(0, projTotal - this.rowsIn);
+      } else {
+        const bound = Math.max(1, est.boundKept);
+        const estTotalIns = Math.min(
+          projTotal,
+          bound * (1 + Math.log(Math.max(1, projTotal / bound))),
+        );
+        const remIns = Math.max(0, estTotalIns - this.#inlineInserts);
+        projShifts = this.#insertShifts + remIns * (this.k * 0.5);
+      }
+      if (projShifts >= projTotal * 28) {
+        this.lockGroupedSwitch = true;
+        return true;
+      }
+    }
     if (est.maxKept <= TOP_K_GROUP_BUDGET) return false;
-    // If bounded tracking is already dropping at least 25% of rows (rejections + evictions),
-    // staying bounded is paying off; otherwise switch early when `groups * k` covers >= 45%
-    // of the table so we avoid paying top-K overhead for a mostly-retained result while keeping
-    // small-k shapes like 5-row partitions with `row_number() <= 2` (40%) in `GroupedTopK`.
+    // If bounded tracking is already dropping at least 25% of rows (rejections + evictions)
+    // without tie overflow, staying bounded is paying off; otherwise switch early when kept rows
+    // (including held ties for `rank`/`dense_rank`) cover >= 45% of the table.
     const dropped = this.rowsIn - this.liveRows;
-    if (dropped * 4 >= this.rowsIn) return false;
+    if (!est.tieOverflow && dropped * 4 >= this.rowsIn) return false;
     if (est.projKeep >= 0.45) {
       this.lockGroupedSwitch = est.hasEst;
       return true;
@@ -3043,100 +3136,15 @@ export class GroupedTopK {
     }
   }
 
-  /**
-   * Inline median-of-3 quicksort with insertion sort for small runs (`<= 24`), zero allocations.
-   * Uses a dedicated closure-free loop for single-key flat `i32` (non-dense) keys.
-   */
+  /** Inline median-of-3 quicksort with insertion sort for small runs (`<= 24`), zero allocations. */
   #sortTailIds(arr: number[], count: number, fastI32: boolean): void {
     if (count <= 1) return;
-    const keys = this.#keys;
-    const kd0 = keys[0];
+    const kd0 = fastI32 ? this.#keys[0] : undefined;
     const kHdr = kd0?.hdr;
     const kLo = kd0?.lo;
-    const isDense = this.#useDensePeers;
-    if (fastI32 && !isDense && kHdr !== undefined && kLo !== undefined) {
-      const less = (a: number, b: number): boolean => {
-        const ah = kHdr[a] ?? 0;
-        const bh = kHdr[b] ?? 0;
-        return ah !== bh ? ah < bh : (kLo[a] ?? 0) < (kLo[b] ?? 0);
-      };
-      const sortFast = (lo0: number, hi0: number): void => {
-        let lo = lo0;
-        let hi = hi0;
-        while (hi - lo > 24) {
-          const mid = (lo + hi) >>> 1;
-          const a = arr[lo] ?? 0;
-          const b = arr[mid] ?? 0;
-          const c = arr[hi] ?? 0;
-          if (less(b, a)) {
-            arr[lo] = b;
-            arr[mid] = a;
-          }
-          const a2 = arr[lo] ?? 0;
-          if (less(c, a2)) {
-            arr[lo] = c;
-            arr[hi] = a2;
-          }
-          const b3 = arr[mid] ?? 0;
-          const c3 = arr[hi] ?? 0;
-          if (less(c3, b3)) {
-            arr[mid] = c3;
-            arr[hi] = b3;
-          }
-          const pivot = arr[mid] ?? 0;
-          const pHdr = kHdr[pivot] ?? 0;
-          const pLo = kLo[pivot] ?? 0;
-          let i = lo;
-          let j = hi;
-          for (;;) {
-            for (;;) {
-              const id = arr[i] ?? 0;
-              const h = kHdr[id] ?? 0;
-              if (h > pHdr || (h === pHdr && (kLo[id] ?? 0) >= pLo)) break;
-              i++;
-            }
-            for (;;) {
-              const id = arr[j] ?? 0;
-              const h = kHdr[id] ?? 0;
-              if (h < pHdr || (h === pHdr && (kLo[id] ?? 0) <= pLo)) break;
-              j--;
-            }
-            if (i >= j) break;
-            const tmp = arr[i] ?? 0;
-            arr[i] = arr[j] ?? 0;
-            arr[j] = tmp;
-            i++;
-            j--;
-          }
-          if (j - lo < hi - j) {
-            sortFast(lo, j);
-            lo = j + 1;
-          } else {
-            sortFast(j + 1, hi);
-            hi = j;
-          }
-        }
-        for (let i = lo + 1; i <= hi; i++) {
-          const v = arr[i] ?? 0;
-          const vHdr = kHdr[v] ?? 0;
-          const vLo = kLo[v] ?? 0;
-          let j = i - 1;
-          while (j >= lo) {
-            const u = arr[j] ?? 0;
-            const uHdr = kHdr[u] ?? 0;
-            if (uHdr < vHdr || (uHdr === vHdr && (kLo[u] ?? 0) <= vLo)) break;
-            arr[j + 1] = u;
-            j--;
-          }
-          arr[j + 1] = v;
-        }
-      };
-      sortFast(0, count - 1);
-      return;
-    }
+    const keys = this.#keys;
     const cmp = (a: number, b: number): number => {
-      if (isDense) this.denseComparisons++;
-      if (fastI32 && kHdr !== undefined && kLo !== undefined) {
+      if (kHdr !== undefined && kLo !== undefined) {
         const ah = kHdr[a] ?? 0;
         const bh = kHdr[b] ?? 0;
         if (ah !== bh) return ah < bh ? -1 : 1;
@@ -3205,8 +3213,8 @@ export class GroupedTopK {
 
   /**
    * Merge pending unsorted tail `list[sortedLen[g] .. list.length - 1]` into the sorted prefix
-   * `list[0 .. sortedLen[g] - 1]`, deduplicating `dense_rank` peers, evicting rows beyond `k`,
-   * and tightening group `g`'s threshold. Uses reusable scratch arrays (zero allocations).
+   * `list[0 .. sortedLen[g] - 1]` for buffered `row_number`/`rank` (`k > 256`), evicting rows
+   * beyond `k` and tightening group `g`'s threshold. Uses reusable scratch arrays (zero allocations).
    */
   #flushGroup(g: number): void {
     const list = this.#pRows[g];
@@ -3224,30 +3232,15 @@ export class GroupedTopK {
     const keys = this.#keys;
     const fastI32 = this.orderBy.length === 1 && this.#key0Layout === "i32";
     const kLimit = this.k;
-    const kd0 = keys[0];
-    const kHdr = kd0?.hdr;
-    const kLo = kd0?.lo;
-    const isDense = this.#useDensePeers;
-    const cmp = (a: number, b: number): number => {
-      if (isDense) this.denseComparisons++;
-      if (fastI32 && kHdr !== undefined && kLo !== undefined) {
-        const ah = kHdr[a] ?? 0;
-        const bh = kHdr[b] ?? 0;
-        if (ah !== bh) return ah < bh ? -1 : 1;
-        const alo = kLo[a] ?? 0;
-        const blo = kLo[b] ?? 0;
-        return alo < blo ? -1 : alo > blo ? 1 : 0;
-      }
-      return this.#compareStored(keys, a, b);
-    };
+    const isRank = this.#isRank;
 
     // Fast O(tLen) path for `rank` before sorting: if every pending tail row ties the current
     // k-th threshold, keep them directly in-place without sorting or copying `list[0..sLen-1]`.
-    if (!isDense && this.#isRank && sLen >= kLimit) {
+    if (isRank && sLen >= kLimit) {
       const kthId = list[kLimit - 1] ?? 0;
       let allTie = true;
       for (let t = 0; t < tLen; t++) {
-        if (cmp(tail[t] ?? 0, kthId) !== 0) {
+        if (this.#compareKeyIds(tail[t] ?? 0, kthId, fastI32) !== 0) {
           allTie = false;
           break;
         }
@@ -3265,54 +3258,9 @@ export class GroupedTopK {
     let outLen = 0;
     let i = 0;
     let j = 0;
-
-    if (isDense) {
-      const peerNext = this.#peerNext;
-      const peerTail = this.#peerTail;
-      const peerCount = this.#peerCount;
-      const emitDense = (id: number): void => {
-        if (outLen > 0) {
-          const prevRep = merge[outLen - 1] ?? 0;
-          if (cmp(id, prevRep) === 0) {
-            const pTail = peerTail[prevRep] ?? prevRep;
-            peerNext[pTail] = id;
-            peerTail[prevRep] = peerTail[id] ?? id;
-            peerCount[prevRep] = (peerCount[prevRep] ?? 1) + (peerCount[id] ?? 1);
-            return;
-          }
-        }
-        if (outLen < kLimit) {
-          merge[outLen++] = id;
-        } else {
-          this.#evicted += peerCount[id] ?? 1;
-        }
-      };
-      while (i < sLen && j < tLen) {
-        const a = list[i] ?? 0;
-        const b = tail[j] ?? 0;
-        if (cmp(a, b) <= 0) {
-          emitDense(a);
-          i++;
-        } else {
-          emitDense(b);
-          j++;
-        }
-      }
-      while (i < sLen) emitDense(list[i++] ?? 0);
-      while (j < tLen) emitDense(tail[j++] ?? 0);
-      list.length = outLen;
-      for (let m = 0; m < outLen; m++) list[m] = merge[m] ?? 0;
-      gs.sortedLen[g] = outLen;
-      gs.distinct[g] = outLen;
-      if (outLen === kLimit) {
-        const tailRep = list[kLimit - 1];
-        if (tailRep !== undefined) this.#updateThreshold(g, tailRep, gs, keys);
-      }
-      return;
-    }
-
-    // row_number / rank merge
-    const isRank = this.#isRank;
+    const kd0 = keys[0];
+    const kHdr = kd0?.hdr;
+    const kLo = kd0?.lo;
     if (fastI32 && !isRank && kHdr !== undefined && kLo !== undefined) {
       // Closure-free fast merge for single-key flat i32 row_number: stops at `outLen === kLimit`.
       while (i < sLen && j < tLen && outLen < kLimit) {
@@ -3340,24 +3288,14 @@ export class GroupedTopK {
       }
       return;
     }
-    // Fast O(1) path for `rank` when all new tail rows tie with the current k-th threshold.
-    if (
-      isRank &&
-      sLen >= kLimit &&
-      cmp(tail[0] ?? 0, list[kLimit - 1] ?? 0) === 0 &&
-      cmp(tail[tLen - 1] ?? 0, list[kLimit - 1] ?? 0) === 0
-    ) {
-      gs.sortedLen[g] = total;
-      return;
-    }
     while (i < sLen && j < tLen) {
       const a = list[i] ?? 0;
       const b = tail[j] ?? 0;
-      const pickA = cmp(a, b) <= 0;
+      const pickA = this.#compareKeyIds(a, b, fastI32) <= 0;
       const pick = pickA ? a : b;
       if (outLen < kLimit) {
         merge[outLen++] = pick;
-      } else if (isRank && cmp(pick, merge[kLimit - 1] ?? 0) === 0) {
+      } else if (isRank && this.#compareKeyIds(pick, merge[kLimit - 1] ?? 0, fastI32) === 0) {
         merge[outLen++] = pick;
       } else {
         // Both `list[i..sLen)` and `tail[j..tLen)` are sorted and >= `pick` > kth boundary:
@@ -3372,7 +3310,10 @@ export class GroupedTopK {
     }
     while (i < sLen) {
       const a = list[i] ?? 0;
-      if (outLen < kLimit || (isRank && cmp(a, merge[kLimit - 1] ?? 0) === 0)) {
+      if (
+        outLen < kLimit ||
+        (isRank && this.#compareKeyIds(a, merge[kLimit - 1] ?? 0, fastI32) === 0)
+      ) {
         merge[outLen++] = a;
         i++;
       } else {
@@ -3382,7 +3323,10 @@ export class GroupedTopK {
     }
     while (j < tLen) {
       const b = tail[j] ?? 0;
-      if (outLen < kLimit || (isRank && cmp(b, merge[kLimit - 1] ?? 0) === 0)) {
+      if (
+        outLen < kLimit ||
+        (isRank && this.#compareKeyIds(b, merge[kLimit - 1] ?? 0, fastI32) === 0)
+      ) {
         merge[outLen++] = b;
         j++;
       } else {
@@ -3640,6 +3584,7 @@ export class GroupedTopK {
         this.#keyCap * this.#keyArrayBytes + Math.max(0, this.#keyCap - cap) * PROWS_SLOT_BYTES;
       this.#replaceKeys(nextKeys, nextPeerNext, nextPeerTail, nextPeerCount, cap, retireBytes);
       this.#storedRows = liveCount;
+      this.#prevCheckStored = liveCount;
       this.#evictedBeforeCompact += this.#evicted;
       this.#evicted = 0;
       this.#compactFailed = false;
@@ -3661,15 +3606,12 @@ export class GroupedTopK {
     const count = batch.selection === null ? batch.length : batch.selection.count;
     if (count === 0) return true;
     if (this.#closed) throw new RangeError("GroupedTopK has been closed");
-    const { gids, accept, keep, keepGids } = this.#batchScratch;
+    const { gids, accept, keepGids } = this.#batchScratch;
     const selIds = batch.selection?.rows ?? null;
     if (!this.#assignPartitionIds(batch.columns, selIds, count, gids)) return false;
 
     const gs = this.#groupState;
     const full = gs.full;
-    const distinct = gs.distinct;
-    const isRank = this.#isRank;
-    const isDenseRank = this.#isDenseRank;
     const keepTies = this.#keepTies;
     const orderBy = this.orderBy;
     const orderLen = orderBy.length;
@@ -3898,8 +3840,23 @@ export class GroupedTopK {
     if (this.#useDensePeers) {
       return this.#addDenseStage2(batch, count, accepted, batchRejected);
     }
+    return this.#addInlineStage2(batch, count, accepted, batchRejected);
+  }
 
-    // Stage 2 (non-dense k <= 16): exact per-row admission against live partition lists.
+  /**
+   * Inline non-dense Stage 2 (`k <= 256` or `orderBy.length === 0`) + store append + rollback.
+   * Split from `add()` so Stage 1 and each Stage 2 path stay small enough for full TurboFan inlining.
+   */
+  #addInlineStage2(batch: Batch, count: number, accepted: number, batchRejected: number): boolean {
+    const { gids, accept, keep, keepGids } = this.#batchScratch;
+    const gs = this.#groupState;
+    const full = gs.full;
+    const distinct = gs.distinct;
+    const isRank = this.#isRank;
+    const keepTies = this.#keepTies;
+    const orderBy = this.orderBy;
+    const orderLen = orderBy.length;
+    const singleKey = orderLen === 1;
     const keys = this.#keys;
     const kLimit = this.k;
     const baseRow = this.#storedRows;
@@ -3919,13 +3876,14 @@ export class GroupedTopK {
     let mutatedGroups: Array<{ g: number; prev: number[]; prevDistinct: number }> | null = null;
     let seenMutated: Set<number> | null = null;
     const savedEvicted = this.#evicted;
+    const savedInserts = this.#inlineInserts;
+    const savedShifts = this.#insertShifts;
 
     // Fast single-key i32 dense flat Stage 2 (`row_number` / `rank`).
     const k0Vec = orderCols[0];
     const kd0 = keys[0];
     const fastI32Stage2 =
       singleKey &&
-      !isDenseRank &&
       kd0 !== undefined &&
       k0Vec?.form === "flat" &&
       k0Vec.validity === null &&
@@ -3957,7 +3915,10 @@ export class GroupedTopK {
         return;
       }
       let pos = fullList ? kLimit - 1 : list.length;
-      if (pos > 16) {
+      const listLenBefore = pos;
+      if (pos > 0 && before(list[pos - 1] ?? 0)) {
+        // Already >= last candidate: append/replace at end without binary search.
+      } else if (pos > 16) {
         let lo = 0;
         let hi = pos;
         while (lo < hi) {
@@ -3966,8 +3927,13 @@ export class GroupedTopK {
           else hi = mid;
         }
         pos = lo;
-      } else {
+      } else if (pos > 0) {
+        pos--;
         while (pos > 0 && !before(list[pos - 1] ?? 0)) pos--;
+      }
+      if (listLenBefore > 0) {
+        this.#inlineInserts++;
+        this.#insertShifts += listLenBefore - pos;
       }
       if (fullList) {
         if (!isRank) {
@@ -3984,7 +3950,7 @@ export class GroupedTopK {
           const kthId = list[kLimit - 1] ?? 0;
           if (tailGreater(displaced, kthId)) {
             this.#evicted += list.length - kLimit + 1;
-            list.length = kLimit;
+            if (list.length !== kLimit) list.length = kLimit;
           } else {
             list.push(displaced);
           }
@@ -4076,24 +4042,36 @@ export class GroupedTopK {
           continue;
         }
         let pos = fullList ? kLimit - 1 : list.length;
-        if (pos > 16) {
-          let lo = 0;
-          let hi = pos;
-          while (lo < hi) {
-            const mid = (lo + hi) >>> 1;
-            const prevId = list[mid] ?? 0;
-            const ph = kHdr[prevId] ?? 0;
-            if (ph < 1 || (ph === 1 && (kLo[prevId] ?? 0) <= loWord)) lo = mid + 1;
-            else hi = mid;
-          }
-          pos = lo;
-        } else {
-          while (pos > 0) {
-            const prevId = list[pos - 1] ?? 0;
-            const ph = kHdr[prevId] ?? 0;
-            if (ph < 1 || (ph === 1 && (kLo[prevId] ?? 0) <= loWord)) break;
+        const listLenBefore = pos;
+        if (pos > 0) {
+          const lastId = list[pos - 1] ?? 0;
+          const lh = kHdr[lastId] ?? 0;
+          if (lh < 1 || (lh === 1 && (kLo[lastId] ?? 0) <= loWord)) {
+            // Already >= last candidate: append/replace at end without binary search.
+          } else if (pos > 16) {
+            let lo = 0;
+            let hi = pos;
+            while (lo < hi) {
+              const mid = (lo + hi) >>> 1;
+              const prevId = list[mid] ?? 0;
+              const ph = kHdr[prevId] ?? 0;
+              if (ph < 1 || (ph === 1 && (kLo[prevId] ?? 0) <= loWord)) lo = mid + 1;
+              else hi = mid;
+            }
+            pos = lo;
+          } else {
             pos--;
+            while (pos > 0) {
+              const prevId = list[pos - 1] ?? 0;
+              const ph = kHdr[prevId] ?? 0;
+              if (ph < 1 || (ph === 1 && (kLo[prevId] ?? 0) <= loWord)) break;
+              pos--;
+            }
           }
+        }
+        if (listLenBefore > 0) {
+          this.#inlineInserts++;
+          this.#insertShifts += listLenBefore - pos;
         }
         if (fullList) {
           if (!isRank) {
@@ -4111,7 +4089,7 @@ export class GroupedTopK {
             const dlo = kLo[displaced] ?? 0;
             if (dh > nkh || (dh === nkh && dlo > nklo)) {
               this.#evicted += list.length - kLimit + 1;
-              list.length = kLimit;
+              if (list.length !== kLimit) list.length = kLimit;
             } else {
               list.push(displaced);
             }
@@ -4261,15 +4239,9 @@ export class GroupedTopK {
         for (const { g, prev, prevDistinct } of mutatedGroups) {
           this.#pRows[g] = prev;
           distinct[g] = prevDistinct;
-          if (isDenseRank) {
-            if (prevDistinct >= kLimit)
-              this.#updateThreshold(g, prev[prev.length - 1] ?? 0, gs, keys);
-            else {
-              gs.full[g] = 0;
-              gs.threshScale[g] = -1;
-            }
-          } else if (prev.length >= kLimit) {
-            this.#updateThreshold(g, prev[kLimit - 1] ?? 0, gs, keys);
+          if (prev.length >= kLimit) {
+            if (orderLen > 0) this.#updateThreshold(g, prev[kLimit - 1] ?? 0, gs, keys);
+            else gs.full[g] = keepTies ? 0 : 1;
           } else {
             gs.full[g] = 0;
             gs.threshScale[g] = -1;
@@ -4277,6 +4249,8 @@ export class GroupedTopK {
         }
       }
       this.#evicted = savedEvicted;
+      this.#inlineInserts = savedInserts;
+      this.#insertShifts = savedShifts;
     };
 
     if (chargeFailed) {
@@ -4302,7 +4276,7 @@ export class GroupedTopK {
   }
 
   /**
-   * Inline `dense_rank` Stage 2 + flat undo rollback for `k <= 64` (`#useDensePeers === true`).
+   * Inline `dense_rank` Stage 2 + flat undo rollback (`#useDensePeers === true`, all `k`).
    * Split from `add()` so both `row_number`/`rank` and `dense_rank` hot paths stay small for TurboFan.
    */
   #addDenseStage2(batch: Batch, count: number, accepted: number, batchRejected: number): boolean {
@@ -4317,6 +4291,8 @@ export class GroupedTopK {
     const baseRow = this.#storedRows;
     const savedBase = baseRow;
     const savedEvicted = this.#evicted;
+    const savedInserts = this.#inlineInserts;
+    const savedShifts = this.#insertShifts;
     const orderCols = orderBy.map((o) => columnOf(batch.columns, o.column));
     const tuple = this.#tmpTuple;
     const usedInChunk = this.store.rows % this.store.chunkRows;
@@ -4449,6 +4425,10 @@ export class GroupedTopK {
               undoLen++;
             }
           } else {
+            if (distNow > 0) {
+              this.#inlineInserts++;
+              this.#insertShifts += distNow - lo;
+            }
             insertAt(list, lo, newId);
             if (trackDenseUndo) {
               undoTouched[touchedLen++] = g;
@@ -4602,6 +4582,10 @@ export class GroupedTopK {
               undoLen++;
             }
           } else {
+            if (distNow > 0) {
+              this.#inlineInserts++;
+              this.#insertShifts += distNow - lo;
+            }
             insertAt(list, lo, newId);
             if (trackDenseUndo) {
               undoTouched[touchedLen++] = g;
@@ -4676,6 +4660,8 @@ export class GroupedTopK {
         }
       }
       this.#evicted = savedEvicted;
+      this.#inlineInserts = savedInserts;
+      this.#insertShifts = savedShifts;
     };
 
     if (chargeFailed) {
@@ -4702,9 +4688,9 @@ export class GroupedTopK {
 
   /**
    * Computes an exact non-mutating k-th threshold across `list[0..sortedLen[g])` and
-   * `list[sortedLen[g]..list.length)` during `#addBufferedStage2` so grouped arrivals (`g = i/N`)
-   * reject worse rows in the same batch before `#storeTuple` / `store.append` while leaving
-   * `list[0..prevLen)` and peer chains untouched for atomic rollback.
+   * `list[sortedLen[g]..list.length)` during `#addBufferedStage2` (`row_number`/`rank`, `k > 256`)
+   * so grouped arrivals (`g = i/N`) reject worse rows in the same batch before `#storeTuple` /
+   * `store.append` while leaving `list[0..prevLen)` untouched for atomic rollback.
    */
   #tightenBatchThreshold(g: number): void {
     const list = this.#pRows[g];
@@ -4718,69 +4704,34 @@ export class GroupedTopK {
     tail.length = tLen;
     for (let i = 0; i < tLen; i++) tail[i] = list[sLen + i] ?? 0;
 
-    const keys = this.#keys;
     const fastI32 = this.orderBy.length === 1 && this.#key0Layout === "i32";
-    const kd0 = keys[0];
-    const kHdr = kd0?.hdr;
-    const kLo = kd0?.lo;
-    const isDense = this.#useDensePeers;
-    const cmp = (a: number, b: number): number => {
-      if (isDense) this.denseComparisons++;
-      if (fastI32 && kHdr !== undefined && kLo !== undefined) {
-        const ah = kHdr[a] ?? 0;
-        const bh = kHdr[b] ?? 0;
-        if (ah !== bh) return ah < bh ? -1 : 1;
-        const alo = kLo[a] ?? 0;
-        const blo = kLo[b] ?? 0;
-        return alo < blo ? -1 : alo > blo ? 1 : 0;
-      }
-      return this.#compareStored(keys, a, b);
-    };
-
     this.#sortTailIds(tail, tLen, fastI32);
     const kLimit = this.k;
     let i = 0;
     let j = 0;
+    let pos = 0;
     let kthId = -1;
-    if (isDense) {
-      let distinct = 0;
-      let prevId = -1;
-      while (i < sLen || j < tLen) {
-        let pick: number;
-        if (i < sLen && (j >= tLen || cmp(list[i] ?? 0, tail[j] ?? 0) <= 0)) {
-          pick = list[i++] ?? 0;
-        } else {
-          pick = tail[j++] ?? 0;
-        }
-        if (prevId === -1 || cmp(pick, prevId) !== 0) {
-          prevId = pick;
-          if (++distinct === kLimit) {
-            kthId = pick;
-            break;
-          }
-        }
+    while (i < sLen || j < tLen) {
+      let pick: number;
+      if (
+        i < sLen &&
+        (j >= tLen || this.#compareKeyIds(list[i] ?? 0, tail[j] ?? 0, fastI32) <= 0)
+      ) {
+        pick = list[i++] ?? 0;
+      } else {
+        pick = tail[j++] ?? 0;
       }
-    } else {
-      let pos = 0;
-      while (i < sLen || j < tLen) {
-        let pick: number;
-        if (i < sLen && (j >= tLen || cmp(list[i] ?? 0, tail[j] ?? 0) <= 0)) {
-          pick = list[i++] ?? 0;
-        } else {
-          pick = tail[j++] ?? 0;
-        }
-        if (++pos === kLimit) {
-          kthId = pick;
-          break;
-        }
+      if (++pos === kLimit) {
+        kthId = pick;
+        break;
       }
     }
-    if (kthId !== -1) this.#updateThreshold(g, kthId, gs, keys);
+    if (kthId !== -1) this.#updateThreshold(g, kthId, gs, this.#keys);
   }
 
   /**
-   * Buffered Stage 2 + store append + post-flush for `k > 64` (`#useBuffered === true`).
-   * Split from `add()` so both the `k <= 64` inline path and the `k > 64` buffered path stay
+   * Buffered Stage 2 + store append + post-flush for non-dense `k > 256` (`#useBuffered === true`).
+   * Split from `add()` so both the inline path (`k <= 256`) and the buffered path (`k > 256`) stay
    * small enough for full TurboFan inlining.
    */
   #addBufferedStage2(
@@ -4800,10 +4751,6 @@ export class GroupedTopK {
     const kLimit = this.k;
     const isRank = this.#isRank;
     const keepTies = this.#keepTies;
-    const useDensePeers = this.#useDensePeers;
-    const peerNext = this.#peerNext;
-    const peerTail = this.#peerTail;
-    const peerCount = this.#peerCount;
     const baseRow = this.#storedRows;
     const savedBase = baseRow;
     const orderCols = orderBy.map((o) => columnOf(batch.columns, o.column));
@@ -4836,6 +4783,17 @@ export class GroupedTopK {
     const tightenBudget = syncBudget >>> 1;
     let chargeFailed = false;
 
+    const shouldTighten = (g: number, newLen: number, sLen: number): boolean => {
+      if (touchedLen > 32 || tightenWork + newLen > tightenBudget) return false;
+      if (full[g] === 0) {
+        if (newLen === kLimit) return true;
+        const over = newLen - kLimit;
+        return over >= effectiveBufCap && (over & (over - 1)) === 0;
+      }
+      const pending = newLen - sLen;
+      return pending >= effectiveBufCap && (pending & (pending - 1)) === 0;
+    };
+
     if (fastI32Single) {
       const vals = (k0Vec.data as { layout: "i32"; values: Int32Array }).values;
       const { hdr: kHdr, hi: kHi, lo: kLo } = kd0;
@@ -4860,49 +4818,21 @@ export class GroupedTopK {
         kHdr[newId] = 1;
         kHi[newId] = hConst;
         kLo[newId] = loWord;
-        if (useDensePeers) {
-          peerNext[newId] = -1;
-          peerTail[newId] = newId;
-          peerCount[newId] = 1;
-        }
         if (touchGen[g] !== batchGen) {
           touchGen[g] = batchGen;
           undoTouched[touchedLen] = g;
           undoA[touchedLen] = list.length;
           touchedLen++;
         }
-        const sLenNow = sortedLen[g] ?? 0;
-        const wasSorted = isRank && full[g] === 2 && sLenNow >= kLimit && list.length === sLenNow;
         list.push(newId);
-        if (wasSorted && rawVal === (threshI32[g] ?? 0)) {
-          sortedLen[g] = list.length;
-        } else {
-          dirtyAdded++;
-          // Mid-batch threshold tightening only pays off on grouped arrival (few distinct groups
-          // per batch) and must stay within `tightenBudget` so scattered wide-key batches never
-          // stall and post-batch `#flushGroup` still keeps half of `syncBudget`.
-          const newLen = list.length;
-          if (
-            touchedLen <= 32 &&
-            tightenWork + newLen <= tightenBudget &&
-            !(full[g] === 2 && keepTies && rawVal === (threshI32[g] ?? 0))
-          ) {
-            if (full[g] === 0) {
-              if (
-                newLen === kLimit ||
-                (newLen > kLimit && (newLen - kLimit) % effectiveBufCap === 0)
-              ) {
-                tightenWork += newLen;
-                this.#tightenBatchThreshold(g);
-              }
-            } else {
-              const pending = newLen - sLenNow;
-              if (pending >= effectiveBufCap && pending % effectiveBufCap === 0) {
-                tightenWork += newLen;
-                this.#tightenBatchThreshold(g);
-              }
-            }
-          }
+        dirtyAdded++;
+        const newLen = list.length;
+        if (
+          !(full[g] === 2 && keepTies && rawVal === (threshI32[g] ?? 0)) &&
+          shouldTighten(g, newLen, sortedLen[g] ?? 0)
+        ) {
+          tightenWork += newLen;
+          this.#tightenBatchThreshold(g);
         }
       }
     } else {
@@ -4985,11 +4915,6 @@ export class GroupedTopK {
           break;
         }
         keep[kept++] = row;
-        if (useDensePeers) {
-          peerNext[newId] = -1;
-          peerTail[newId] = newId;
-          peerCount[newId] = 1;
-        }
         if (touchGen[g] !== batchGen) {
           touchGen[g] = batchGen;
           undoTouched[touchedLen] = g;
@@ -4999,22 +4924,9 @@ export class GroupedTopK {
         list.push(newId);
         dirtyAdded++;
         const newLen = list.length;
-        if (touchedLen <= 32 && tightenWork + newLen <= tightenBudget) {
-          if (full[g] === 0) {
-            if (
-              newLen === kLimit ||
-              (newLen > kLimit && (newLen - kLimit) % effectiveBufCap === 0)
-            ) {
-              tightenWork += newLen;
-              this.#tightenBatchThreshold(g);
-            }
-          } else {
-            const pending = newLen - sLen;
-            if (pending >= effectiveBufCap && pending % effectiveBufCap === 0) {
-              tightenWork += newLen;
-              this.#tightenBatchThreshold(g);
-            }
-          }
+        if (shouldTighten(g, newLen, sLen)) {
+          tightenWork += newLen;
+          this.#tightenBatchThreshold(g);
         }
       }
     }
@@ -5036,8 +4948,7 @@ export class GroupedTopK {
         const prevLen = undoA[t] ?? 0;
         const list = this.#pRows[g];
         if (list !== undefined) list.length = prevLen;
-        const prevSorted = Math.min(sortedLen[g] ?? 0, prevLen);
-        sortedLen[g] = prevSorted;
+        const prevSorted = sortedLen[g] ?? 0;
         if (prevSorted >= kLimit && list !== undefined) {
           const kthId = list[kLimit - 1];
           if (kthId !== undefined) this.#updateThreshold(g, kthId, gs, keys);
@@ -5076,7 +4987,7 @@ export class GroupedTopK {
         const sLen = sortedLen[g] ?? 0;
         if (list.length <= sLen) continue;
         const limit =
-          !useDensePeers && isRank && sLen > kLimit * 2
+          isRank && sLen > kLimit * 2
             ? Math.min(2_048, Math.max(effectiveBufCap, sLen >>> 2))
             : effectiveBufCap;
         // Never flush a group before it reaches `kLimit` rows: a partial group cannot evict

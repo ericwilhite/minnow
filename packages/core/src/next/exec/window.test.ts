@@ -4737,9 +4737,9 @@ describe("window: a streamed partition across ring slides", () => {
         minimumBytes: 64 << 20,
         spillable: false,
       });
-      const topK = new GroupedTopK(decTypes, [0], ascOrder, 80, "row_number", grant);
+      const topK = new GroupedTopK(decTypes, [0], ascOrder, 300, "row_number", grant);
       try {
-        const groups = 20;
+        const groups = 6;
         const rows = 2048;
         const g = new Int32Array(rows);
         const id = new Int32Array(rows);
@@ -4815,7 +4815,7 @@ describe("window: a streamed partition across ring slides", () => {
         expect(topK.hasPendingFlushes).toBe(true);
         const plan = topK.planEmit();
         if (plan === null) throw new Error("planEmit null");
-        expect(plan.totalOut).toBe(groups * 80);
+        expect(plan.totalOut).toBe(groups * 300);
       } finally {
         topK.close();
         grant.close();
@@ -4823,7 +4823,7 @@ describe("window: a streamed partition across ring slides", () => {
       expect(gov.usedBytes).toBe(0);
     }
 
-    // 2. Falling rank() <= 80 tie plateaus (buffered) and rank() <= 20 (inline O(k) plateau):
+    // 2. Falling rank() <= 300 tie plateaus (buffered) and rank() <= 20 (inline O(k) plateau):
     //    40,000 tied rows of 2 evicted cleanly when 2,048 rows of 1 arrive.
     {
       const gov = new Governor(64 << 20);
@@ -4832,7 +4832,7 @@ describe("window: a streamed partition across ring slides", () => {
         minimumBytes: 32 << 20,
         spillable: false,
       });
-      const topK = new GroupedTopK(intTypes, [], ascOrder, 80, "rank", grant);
+      const topK = new GroupedTopK(intTypes, [], ascOrder, 300, "rank", grant);
       const inlineTopK = new GroupedTopK(intTypes, [], ascOrder, 20, "rank", grant);
       try {
         for (let off = 0; off < 40_000; off += 2048) {
@@ -5244,7 +5244,7 @@ describe("window: a streamed partition across ring slides", () => {
       };
     };
 
-    // 1. Item 4: single-group buffered batch (k=100) tightens threshold mid-batch and rejects
+    // 1. Item 4: single-group buffered batch (k=300) tightens threshold mid-batch and rejects
     //    most of the 2,048 rows before storing them, with exact atomic rollback on refusal.
     {
       const gov = new Governor(64 << 20);
@@ -5253,7 +5253,7 @@ describe("window: a streamed partition across ring slides", () => {
         minimumBytes: 32 << 20,
         spillable: false,
       });
-      const topK = new GroupedTopK(intTypes, [0], ascOrder, 100, "row_number", grant);
+      const topK = new GroupedTopK(intTypes, [0], ascOrder, 300, "row_number", grant);
       try {
         expect(
           topK.add(
@@ -5266,8 +5266,8 @@ describe("window: a streamed partition across ring slides", () => {
           ),
         ).toBe(true);
         // Without mid-batch `#tightenBatchThreshold`, all 2,048 rows would be stored (rejected === 0).
-        expect(topK.rejected).toBeGreaterThanOrEqual(1_400);
-        expect(topK.liveRows).toBe(100);
+        expect(topK.rejected).toBeGreaterThanOrEqual(800);
+        expect(topK.liveRows).toBe(300);
       } finally {
         topK.close();
         grant.close();
@@ -5288,9 +5288,9 @@ describe("window: a streamed partition across ring slides", () => {
           held -= b;
         },
       };
-      const tk = new GroupedTopK(intTypes, [0], ascOrder, 80, "row_number", charge);
+      const tk = new GroupedTopK(intTypes, [0], ascOrder, 300, "row_number", charge);
       try {
-        // Seed 40 rows (group not yet full); next 2,048-row batch tightens threshold at row 80,
+        // Seed 40 rows (group not yet full); next 2,048-row batch tightens threshold at row 300,
         // then fails store.append when the next chunk allocation is refused.
         expect(
           tk.add(
@@ -5436,8 +5436,8 @@ describe("window: a streamed partition across ring slides", () => {
     }
 
     // 4. Item 8 mutant 2 (per-group buffer cap `65_536 / groups` removed):
-    //    with 8,192 groups and k=100, `effectiveBufCap` drops from 25 to 8, so adding 10 better
-    //    rows to a full group flushes and evicts immediately (whereas uncapped 25 evicts 0).
+    //    with 8,192 groups and k=300, `effectiveBufCap` drops from 64 to 8, so adding 10 better
+    //    rows to a full group flushes and evicts immediately (whereas uncapped 64 evicts 0).
     {
       const gov = new Governor(64 << 20);
       const grant = await gov.admit({
@@ -5445,7 +5445,7 @@ describe("window: a streamed partition across ring slides", () => {
         minimumBytes: 32 << 20,
         spillable: false,
       });
-      const tk = new GroupedTopK(intTypes, [0], ascOrder, 100, "row_number", grant);
+      const tk = new GroupedTopK(intTypes, [0], ascOrder, 300, "row_number", grant);
       try {
         for (let off = 0; off < 8_192; off += 2048) {
           expect(
@@ -5463,7 +5463,7 @@ describe("window: a streamed partition across ring slides", () => {
           tk.add(
             mkIntBatch(
               10_000,
-              99,
+              299,
               () => 0,
               (i) => 10_000 + i,
             ),
@@ -5490,9 +5490,9 @@ describe("window: a streamed partition across ring slides", () => {
     }
 
     // 5. Item 8 mutant 3 (rank flush limit `sLen >>> 2` removed):
-    //    with 1,000 tied rows in rank() <= 100 (`sLen = 1,000 > 2*100`, `limit = 250`),
-    //    100 better rows (`>= k = 100`, so a premature flush would evict all 1,000 tied rows)
-    //    must stay deferred (`100 < 250`), then 150 more trigger flush and evict all 1,000 rows.
+    //    with 2,000 tied rows in rank() <= 300 (`sLen = 2,000 > 2*300`, `limit = 500`),
+    //    300 better rows (`>= k = 300`, so a premature flush would evict all 2,000 tied rows)
+    //    must stay deferred (`300 < 500`), then 250 more trigger flush and evict all 2,000 rows.
     {
       const gov = new Governor(64 << 20);
       const grant = await gov.admit({
@@ -5500,24 +5500,24 @@ describe("window: a streamed partition across ring slides", () => {
         minimumBytes: 32 << 20,
         spillable: false,
       });
-      const tk = new GroupedTopK(intTypes, [], ascOrder, 100, "rank", grant);
+      const tk = new GroupedTopK(intTypes, [], ascOrder, 300, "rank", grant);
       try {
         expect(
           tk.add(
             mkIntBatch(
               0,
-              1_000,
+              2_000,
               () => 0,
               () => 5,
             ),
           ),
         ).toBe(true);
-        expect(tk.liveRows).toBe(1_000);
+        expect(tk.liveRows).toBe(2_000);
         expect(
           tk.add(
             mkIntBatch(
-              1_000,
-              100,
+              2_000,
+              300,
               () => 0,
               () => 4,
             ),
@@ -5528,8 +5528,8 @@ describe("window: a streamed partition across ring slides", () => {
         expect(
           tk.add(
             mkIntBatch(
-              2_000,
-              150,
+              3_000,
+              250,
               () => 0,
               () => 4,
             ),
@@ -5541,8 +5541,8 @@ describe("window: a streamed partition across ring slides", () => {
             // drain deferred flush
           }
         }
-        expect(tk.evicted).toBe(1_000);
-        expect(tk.liveRows).toBe(250);
+        expect(tk.evicted).toBe(2_000);
+        expect(tk.liveRows).toBe(550);
       } finally {
         tk.close();
         grant.close();
@@ -5551,7 +5551,7 @@ describe("window: a streamed partition across ring slides", () => {
     }
 
     // 6. Item 8 mutant 4 (`#flushAllPendingJob(slice)` yield removed):
-    //    30 wide-NUMERIC groups with 90 partial rows each (< k=100, so unflushed during `add`)
+    //    30 wide-NUMERIC groups with 90 partial rows each (< k=300, so unflushed during `add`)
     //    must yield >= 15 times inside `planEmitJob(new Slice(0))` via `#flushAllPendingJob`.
     {
       const decTypes: PhysicalType[] = [
@@ -5565,7 +5565,7 @@ describe("window: a streamed partition across ring slides", () => {
         minimumBytes: 32 << 20,
         spillable: false,
       });
-      const tk = new GroupedTopK(decTypes, [0], ascOrder, 100, "row_number", grant);
+      const tk = new GroupedTopK(decTypes, [0], ascOrder, 300, "row_number", grant);
       try {
         const groups = 30;
         const rows = 90 * groups;
@@ -5634,6 +5634,187 @@ describe("window: a streamed partition across ring slides", () => {
         expect(plan?.totalOut).toBe(rows);
       } finally {
         tk.close();
+        grant.close();
+      }
+      expect(gov.usedBytes).toBe(0);
+    }
+
+    // 7. Fix B: `dense_rank` stays on the inline peer-link path even for `k > 256` (no buffered
+    //    flushes), switches early on multi-group random large `k` when inline shifts project above
+    //    a flat radix sort, and stays bounded on rising input where shifts are zero.
+    {
+      const gov = new Governor(64 << 20);
+      const grant = await gov.admit({
+        label: "fix-b-dense-inline-shifts",
+        minimumBytes: 32 << 20,
+        spillable: false,
+      });
+      const randDense = new GroupedTopK(intTypes, [0], ascOrder, 1_000, "dense_rank", grant);
+      const riseDense = new GroupedTopK(intTypes, [0], ascOrder, 1_000, "dense_rank", grant);
+      try {
+        let randSwitched = false;
+        let riseSwitched = false;
+        for (let off = 0; off < 16_384; off += 2048) {
+          expect(
+            randDense.add(
+              mkIntBatch(
+                off,
+                2048,
+                (i) => i % 10,
+                (i) => (i * 48271) % 1_000_003,
+              ),
+            ),
+          ).toBe(true);
+          expect(
+            riseDense.add(
+              mkIntBatch(
+                off,
+                2048,
+                (i) => i % 10,
+                (i) => i,
+              ),
+            ),
+          ).toBe(true);
+          expect(randDense.hasPendingFlushes).toBe(false);
+          if (randDense.shouldSwitchToGroupedRows(64 << 20, 200_000)) randSwitched = true;
+          if (riseDense.shouldSwitchToGroupedRows(64 << 20, 200_000)) riseSwitched = true;
+        }
+        expect(randSwitched).toBe(true);
+        expect(riseSwitched).toBe(false);
+      } finally {
+        randDense.close();
+        riseDense.close();
+        grant.close();
+      }
+      expect(gov.usedBytes).toBe(0);
+    }
+
+    // 8. Fix C: sequential grouped arrival (`g = i / 1000`) with high retention (`k = 500`)
+    //    switches early once groups grow past `k`, while selective `k = 100` stays bounded.
+    {
+      const gov = new Governor(64 << 20);
+      const grant = await gov.admit({
+        label: "fix-c-grouped-retention",
+        minimumBytes: 32 << 20,
+        spillable: false,
+      });
+      const highKeep = new GroupedTopK(intTypes, [0], ascOrder, 500, "row_number", grant);
+      const lowKeep = new GroupedTopK(intTypes, [0], ascOrder, 100, "row_number", grant);
+      try {
+        let highSwitchedAt = -1;
+        let lowSwitched = false;
+        for (let off = 0; off < 16_384; off += 2048) {
+          const batch = mkIntBatch(
+            off,
+            2048,
+            (i) => Math.floor(i / 1_000),
+            (i) => (i * 48271) % 1_000_003,
+          );
+          expect(highKeep.add(batch)).toBe(true);
+          expect(lowKeep.add(batch)).toBe(true);
+          if (highSwitchedAt < 0 && highKeep.shouldSwitchToGroupedRows(64 << 20, 200_000)) {
+            highSwitchedAt = highKeep.rowsIn;
+          }
+          if (lowKeep.shouldSwitchToGroupedRows(64 << 20, 200_000)) lowSwitched = true;
+        }
+        expect(highSwitchedAt).toBeGreaterThan(0);
+        expect(highSwitchedAt).toBeLessThanOrEqual(8_192);
+        expect(lowSwitched).toBe(false);
+      } finally {
+        highKeep.close();
+        lowKeep.close();
+        grant.close();
+      }
+      expect(gov.usedBytes).toBe(0);
+    }
+
+    // 9. Arrival-order anti-sorted sampling: a negative-drift LCG (`i % 100`, `(i*48271)%1000003`)
+    //    wraps every ~6 rows (~83% downward) and must NOT false-trigger the falling switch at k=17
+    //    or k=100, while strictly falling input at k=100 still switches early.
+    {
+      const gov = new Governor(64 << 20);
+      const grant = await gov.admit({
+        label: "fix-c-sawtooth-vs-falling",
+        minimumBytes: 32 << 20,
+        spillable: false,
+      });
+      const lcg17 = new GroupedTopK(intTypes, [0], ascOrder, 17, "row_number", grant);
+      const lcg100 = new GroupedTopK(intTypes, [0], ascOrder, 100, "row_number", grant);
+      const falling100 = new GroupedTopK(intTypes, [0], ascOrder, 100, "row_number", grant);
+      try {
+        let lcg17Switched = false;
+        let lcg100Switched = false;
+        let fallingSwitched = false;
+        for (let off = 0; off < 16_384; off += 2048) {
+          const lcgBatch = mkIntBatch(
+            off,
+            2048,
+            (i) => i % 100,
+            (i) => (i * 48271) % 1_000_003,
+          );
+          const fallBatch = mkIntBatch(
+            off,
+            2048,
+            (i) => i % 100,
+            (i) => 1_000_000 - i,
+          );
+          expect(lcg17.add(lcgBatch)).toBe(true);
+          expect(lcg100.add(lcgBatch)).toBe(true);
+          expect(falling100.add(fallBatch)).toBe(true);
+          if (lcg17.shouldSwitchToGroupedRows(64 << 20, 200_000)) lcg17Switched = true;
+          if (lcg100.shouldSwitchToGroupedRows(64 << 20, 200_000)) lcg100Switched = true;
+          if (falling100.shouldSwitchToGroupedRows(64 << 20, 200_000)) fallingSwitched = true;
+        }
+        expect(lcg17Switched).toBe(false);
+        expect(lcg100Switched).toBe(false);
+        expect(fallingSwitched).toBe(true);
+      } finally {
+        lcg17.close();
+        lcg100.close();
+        falling100.close();
+        grant.close();
+      }
+      expect(gov.usedBytes).toBe(0);
+    }
+
+    // 10. Mostly-rejected stream whose rare accepted rows strictly improve must stay in
+    //     GroupedTopK (kills `recentRejected * 4 < recentRows` guard removal).
+    {
+      const gov = new Governor(64 << 20);
+      const grant = await gov.admit({
+        label: "fix-c-reject-guard",
+        minimumBytes: 32 << 20,
+        spillable: false,
+      });
+      const sparseImprove = new GroupedTopK(intTypes, [0], ascOrder, 32, "row_number", grant);
+      try {
+        // Fill 32 groups with keys 50_000..50_031, then send 80% worse keys (> 50_031, rejected)
+        // interleaved with 20% strictly improving keys (49_999 down to 0).
+        expect(
+          sparseImprove.add(
+            mkIntBatch(
+              0,
+              1_024,
+              (i) => i % 32,
+              (i) => 50_000 + Math.floor(i / 32),
+            ),
+          ),
+        ).toBe(true);
+        for (let off = 1_024; off < 8_192; off += 2048) {
+          expect(
+            sparseImprove.add(
+              mkIntBatch(
+                off,
+                Math.min(2048, 8_192 - off),
+                (i) => i % 32,
+                (i) => (Math.floor(i / 32) % 5 === 0 ? 49_999 - i : 100_000 + i),
+              ),
+            ),
+          ).toBe(true);
+        }
+        expect(sparseImprove.shouldSwitchToGroupedRows(64 << 20, 200_000)).toBe(false);
+      } finally {
+        sparseImprove.close();
         grant.close();
       }
       expect(gov.usedBytes).toBe(0);

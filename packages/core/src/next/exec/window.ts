@@ -811,7 +811,13 @@ export class WindowOperator implements Operator {
         if (fellBack && this.spec.checkpointable && !this.#boundedRanking)
           await this.#enableOrdinals();
         const { store } = topK;
-        for (let c = store.chunkCount - 1; c >= 0; c--) {
+        // A tiny early-switch prefix (<= 4 chunks) drains forward so already-sorted streams keep
+        // their sortedness in `GroupedRows`; larger prefixes drain in reverse and truncate as they
+        // go so peak memory never doubles.
+        const forward = store.chunkCount <= 4;
+        const startC = forward ? 0 : store.chunkCount - 1;
+        const stepC = forward ? 1 : -1;
+        for (let c = startC; forward ? c < store.chunkCount : c >= 0; c += stepC) {
           const length = Math.min(store.chunkRows, store.rows - c * store.chunkRows);
           if (length > 0) {
             const columns: Vector[] = cols.map((col) => store.chunk(col, c));
@@ -829,7 +835,7 @@ export class WindowOperator implements Operator {
               if (this.#pushFallback(batch, ord) === "blocked") await this.#sort.ready();
             }
           }
-          store.truncate(c * store.chunkRows);
+          if (!forward) store.truncate(c * store.chunkRows);
           if (this.#pushSlice.due()) {
             await yieldTask();
             afterYield(this.#pushSlice.clock);
@@ -1387,6 +1393,22 @@ export class WindowOperator implements Operator {
     });
   }
 
+  #retireSort(): void {
+    if (this.#sort instanceof GroupTopKOperator)
+      this.#sort.abort(new Error("Window ranking route retired"));
+    else this.#sort.discard();
+  }
+
+  #finishSort(): MaybePromise<void> {
+    const inner = this.#sort.finish();
+    if (!(this.#sort instanceof GroupTopKOperator)) return inner;
+    const close = async () => {
+      this.#evaluator.close();
+      await this.closed;
+    };
+    return isPromise(inner) ? inner.then(close) : close();
+  }
+
   finish(): MaybePromise<void> {
     if (this.#checkpointed || this.#phaseWork) throw new TypeError("Window input is checkpointed");
     this.#finishing = true;
@@ -1398,11 +1420,7 @@ export class WindowOperator implements Operator {
       this.#start();
       const topK = this.#groupedTopK;
       if (topK !== null) {
-        const emitted = this.#evaluator.finishGroupedTopK(topK, () => {
-          if (this.#sort instanceof GroupTopKOperator)
-            this.#sort.abort(new Error("Window ranking route retired"));
-          else this.#sort.discard();
-        });
+        const emitted = this.#evaluator.finishGroupedTopK(topK, () => this.#retireSort());
         const after = (done: boolean): MaybePromise<void> => {
           if (done) {
             this.#topKRowsIn += topK.rowsIn;
@@ -1412,26 +1430,16 @@ export class WindowOperator implements Operator {
             this.#groupedTopK = null;
             return this.#sort.closed;
           }
-          return this.#track(Promise.resolve().then(() => this.#fallbackTopK())).then(() => {
-            const inner = this.#sort.finish();
-            if (!(this.#sort instanceof GroupTopKOperator)) return inner;
-            const close = async () => {
-              this.#evaluator.close();
-              await this.closed;
-            };
-            return isPromise(inner) ? inner.then(close) : close();
-          });
+          return this.#track(Promise.resolve().then(() => this.#fallbackTopK())).then(() =>
+            this.#finishSort(),
+          );
         };
         result = isPromise(emitted) ? emitted.then(after) : after(emitted);
       } else {
         const grouped = this.#grouped;
         if (grouped !== null) {
           // Once sorted, the sort operator is not needed: released before the evaluator ends.
-          const sorted = this.#evaluator.finishGrouped(grouped, () => {
-            if (this.#sort instanceof GroupTopKOperator)
-              this.#sort.abort(new Error("Window ranking route retired"));
-            else this.#sort.discard();
-          });
+          const sorted = this.#evaluator.finishGrouped(grouped, () => this.#retireSort());
           const after = (done: boolean): MaybePromise<void> => {
             if (done) {
               this.#grouped = null;
@@ -1445,11 +1453,9 @@ export class WindowOperator implements Operator {
                   const returned = await this.#switchGroupedToTopK();
                   if (returned && this.#groupedTopK !== null) {
                     const tk = this.#groupedTopK;
-                    const emitted = await this.#evaluator.finishGroupedTopK(tk, () => {
-                      if (this.#sort instanceof GroupTopKOperator)
-                        this.#sort.abort(new Error("Window ranking route retired"));
-                      else this.#sort.discard();
-                    });
+                    const emitted = await this.#evaluator.finishGroupedTopK(tk, () =>
+                      this.#retireSort(),
+                    );
                     if (emitted) {
                       this.#topKRowsIn += tk.rowsIn;
                       this.#topKRejected += tk.rejected;
@@ -1463,35 +1469,18 @@ export class WindowOperator implements Operator {
                     await this.#fallback();
                   }
                   this.#dropOrdinals();
-                  const inner = this.#sort.finish();
-                  if (!(this.#sort instanceof GroupTopKOperator)) return inner;
-                  await inner;
-                  this.#evaluator.close();
-                  await this.closed;
+                  await this.#finishSort();
                 }),
               );
             }
             return this.#track(Promise.resolve().then(() => this.#fallback())).then(() => {
               this.#dropOrdinals();
-              const inner = this.#sort.finish();
-              if (!(this.#sort instanceof GroupTopKOperator)) return inner;
-              const close = async () => {
-                this.#evaluator.close();
-                await this.closed;
-              };
-              return isPromise(inner) ? inner.then(close) : close();
+              return this.#finishSort();
             });
           };
           result = isPromise(sorted) ? sorted.then(after) : after(sorted);
         } else {
-          result = this.#sort.finish();
-          if (this.#boundedRanking) {
-            const close = async () => {
-              this.#evaluator.close();
-              await this.closed;
-            };
-            result = isPromise(result) ? result.then(close) : close();
-          }
+          result = this.#finishSort();
         }
       }
     } catch (error) {
