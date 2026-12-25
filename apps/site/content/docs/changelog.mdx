@@ -309,7 +309,7 @@ for the semver and stored-format compatibility policy.
   [speed of large writes](/docs/sql/triggers#speed-of-large-writes).
 - **Values (`@minnowdb/core`, `@minnowdb/export`, `@minnowdb/kysely`).** Reading and building JSON, text
   functions, regular expressions, `TO_CHAR`, casts, aggregates, window functions, set operations, CSV
-  export, and Kysely result decoding all do less work.
+  export, Kysely result decoding, and inserts of long texts all do less work.
 - **IndexedDB (`@minnowdb/core`).** The first query on a table, and opening a database with many tables,
   read their data in a few large transactions instead of one for each page or table.
 
