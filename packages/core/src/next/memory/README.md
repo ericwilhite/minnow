@@ -934,13 +934,17 @@ nothing that runs could free memory (`#stuckWait`), the youngest waiting stateme
   says whether anyone has the turn. All a statement keeps must be named there
   (`StatementImpl.keptWhileWaiting`): its query's grants (`QueryRuntime.keep` for one made beside the
   plan) and its native root's (`rootGrants`). One left out looks like running work, and the wait is
-  never refused.
+  never refused. The governor compares its own grants: a wrapper (`ReservedGrant`, `DeferredGrant`)
+  is named by the grants behind it (`accountsOf`). `testing/statement-names-memory.test.ts` checks
+  every wait of generated queries.
 - **Waits that ask for nothing.** A statement can wait for the writer's own flush, for a merge, or
   for older readers to leave, and those may wait for memory. It registers that wait (`waitForWork`,
   `#besideOwnWork`), which keeps the watch going with every queue empty. It is refused only when no
   request can be: refusing a request may be all it waits for. A statement must never wait for what
   its own query holds: nothing here can see that wait's end (a native write step waited for rows its
-  own source read had borrowed).
+  own source read had borrowed). Nor may a subquery that has to wait for memory first wait for reads
+  of the statement around it (`sizingSettled`): one of them may be waiting for the subquery's value.
+  It settles its own (`runInnerPlan`).
 - **What is left waiting.** A request without the turn waits for a parked cursor, a live query, or an
   open transaction that runs no writing statement (`idleTransaction`): those are their callers' to
   end. An app that awaits such a request inside its own transaction waits until the transaction's

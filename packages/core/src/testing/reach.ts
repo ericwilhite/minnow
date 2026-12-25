@@ -12867,6 +12867,13 @@ export const WAIT_CYCLES_REACH = [
   "refused with 53200",
 ] as const;
 
+/** What a query names while it waits (next/testing/statement-names-memory.test.ts). */
+export const STATEMENT_NAMES_MEMORY_REACH = [
+  "answered while short of memory",
+  "a request refused as if others used the memory",
+  "a wait beside memory the query keeps",
+] as const;
+
 /** Writes beside cursors nobody reads on (next/testing/parked-cursor-memory.test.ts). */
 export const PARKED_CURSOR_MEMORY_REACH = [
   "recent rows",

@@ -264,6 +264,8 @@ export function cursorMinimum(runtime: QueryRuntime, rel: IndexRel): number {
   if (
     rel.op === "keyLookup" &&
     endsOf(rel) === undefined &&
+    // Its list of keys may not have fitted: then it reads the whole index, not one key at a time.
+    rel.nullArrayReadsAll !== true &&
     index.def.unique &&
     (rel.arrayKeys === undefined
       ? rel.keys.every((tuple) => tuple.length === index.def.columnIds.length)
@@ -955,6 +957,7 @@ function admitExtra(
     spillable: false,
   });
   if (extra === null) return null;
+  runtime.keep(extra);
   let primaryCharged = 0;
   return {
     budget: {
@@ -1682,6 +1685,7 @@ export async function runIndexAccess(
       spillable: false,
     });
     if (scanGrant === null) return false;
+    runtime.keep(scanGrant);
     // Keep `indexFetchTarget` as the query's fixed admission floor; request wider batch-target
     // headroom opportunistically via non-blocking `tryAdmit` so tight-cap DML never fails
     // admission while normal-cap scans avoid 64 KiB batch splitting.
@@ -2087,6 +2091,7 @@ export async function runIndexAccess(
         spillable: false,
       });
       if (fbExtraGrant === null) return false;
+      runtime.keep(fbExtraGrant);
       fbBudget = fbExtraGrant;
     }
     try {

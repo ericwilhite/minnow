@@ -5007,6 +5007,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     });
                     if (allocatedKeyGrant) {
                       dedicatedKeyGrant = allocatedKeyGrant;
+                      runtime.keep(dedicatedKeyGrant);
                       dedicatedKeyGrant.onReclaimRequest(() => {
                         const free =
                           allocatedKeyGrant.held -

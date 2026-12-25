@@ -519,6 +519,12 @@ for the semver and stored-format compatibility policy.
   second connection inside a transaction (see [Memory](/docs/engine/memory)). A few statements that
   moved every key also ended with a database that refused all later statements until it was opened
   again.
+- **Queries with subqueries near the memory limit (`@minnowdb/core`).** A query with subqueries such
+  as `SELECT (SELECT count(*) FROM t), (SELECT max(v) FROM t)` could wait forever beside a write when
+  memory was short, and the write waited with it. So could an `ORDER BY ... LIMIT` over an index with
+  a subquery in its `WHERE`, even on its own. They now finish, or fail with `53200`. Beside an upsert
+  at 24 MB, statements over a table with many small index runs are also much faster: the slowest of a
+  test took 4 s where it took 22 s.
 - **`COMMIT` while a flush waits for memory (`@minnowdb/core`).** At a small `memoryLimitBytes`, a
   `COMMIT` could be refused with `53200` although it fit, because the memory a waiting background
   flush was to get was counted as the transaction's own. Such a `COMMIT` now goes first. It is still
