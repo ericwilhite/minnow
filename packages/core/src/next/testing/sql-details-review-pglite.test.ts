@@ -163,7 +163,8 @@ describe("constants that no row reaches", () => {
     expect(await states(sql)).toEqual({ postgres: state, minnow: state });
   });
 
-  // The changelog says "every type and place", and that a number too large for its column fails.
+  // Known limits: a constant in a condition that is folded away first, and a NUMERIC that a SELECT
+  // without a row gives a column.
   it.fails.each([
     ["22007", "SELECT id FROM p WHERE false AND date 'bad' IS NULL"],
     ["22007", "SELECT CASE WHEN false THEN date 'bad' END"],
@@ -181,7 +182,7 @@ describe("a column whose collations conflict, beside an ordinary text", () => {
     `SELECT s = 'aB' FROM ${source} t`,
     `SELECT s > c FROM ${source} t, (SELECT 'x'::text AS c) u`,
   ])("%s", compare);
-  // The filter moves into the subquery, where the column is `a || b` again: 42P22.
+  // A known limit. The filter moves into the subquery, where the column is `a || b` again: 42P22.
   it.fails.each([`SELECT s FROM ${source} t WHERE s = 'aB'`])("%s", compare);
 });
 

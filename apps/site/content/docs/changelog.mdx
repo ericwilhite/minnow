@@ -565,17 +565,21 @@ for the semver and stored-format compatibility policy.
 - **Bad literals fail without rows (`@minnowdb/core`).** A quoted literal that its type cannot read,
   such as `WHERE created_at = 'bad'`, now fails with PostgreSQL's error (`22007`, `22P02`, `22003`)
   even when no row reaches it. Before, a query that found no rows accepted it, and the same query
-  failed once there was data. This covers every type and place: `WHERE`, `IN`, `BETWEEN`, `CASE`,
-  assignments, and `INSERT ... SELECT`. A string that is too long for a `VARCHAR(n)` column, or a number
-  too large for a `NUMERIC(p, s)` column, also fails when no row is written. `NULL IN (id, 'x')` no
-  longer reads `'x'` as a number.
+  failed once there was data. This covers `WHERE`, `IN`, `BETWEEN`, `CASE`, assignments, and
+  `INSERT ... SELECT`. A quoted string that is too long for a `VARCHAR(n)` column, or a number too large
+  for a `NUMERIC(p, s)` column, also fails in an `UPDATE` that finds no rows. Some places still accept
+  a bad literal until a row reaches it: a condition after a constant `false`, such as
+  `WHERE false AND ...`, a `CASE` branch that can never run, and a number in the select list of an
+  `INSERT ... SELECT` without rows. `NULL IN (id, 'x')` no longer reads `'x'` as a number.
 - **Quoted defaults of other types (`@minnowdb/core`).** `CREATE TABLE` accepts a default that needs a
   conversion, such as `count INTEGER DEFAULT '1'`, `active BOOLEAN DEFAULT 't'`, or
   `label TEXT DEFAULT 5`. Before, it failed with "Default source differs from declared type".
 - **Collation conflicts (`@minnowdb/core`).** `GROUP BY` and `COUNT(DISTINCT ...)` over text of two
   different collations, such as `a || b` where `a` is `COLLATE "C"` and `b` is `COLLATE "POSIX"`, now
   fail with `42P21`, as `ORDER BY` did. A column of a subquery that mixes them can be selected, and
-  only sorting or comparing it fails, with `42P22`.
+  sorting by it or comparing it with another such text fails, with `42P22`. A `WHERE` outside the
+  subquery that compares it with ordinary text also fails with `42P22`, where PostgreSQL uses the
+  ordinary text's collation.
 - **Order of foreign-key actions (`@minnowdb/core`).** When a `DELETE` reaches the same table through two
   foreign keys with different actions, the actions now run row by row, in the order the keys were
   made, as in PostgreSQL. Before, a `CASCADE` could delete rows that an earlier `RESTRICT` key
