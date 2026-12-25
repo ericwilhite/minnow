@@ -1400,16 +1400,11 @@ export interface CompileOptions {
   readonly windowTopK?: boolean;
   /** Parent control for the resident full numeric columnar sort. */
   readonly columnarSort?: boolean;
-  readonly sortOwnership?: boolean;
-  readonly sortDictionaries?: boolean;
-  readonly sortCompression?: boolean;
   /** Keep the external ordered-set recipe for diagnostics. */
   readonly groupedPercentiles?: boolean;
   readonly lateSort?: boolean;
   /** True keeps the legacy unbounded diagnostic cursor recipe as a benchmark control. */
   readonly keyOrder?: boolean;
-  readonly lateFetchOnce?: boolean;
-  readonly groupTopN?: boolean;
   readonly groupedDistinctBitmap?: boolean;
   readonly scalarByteDistinct?: boolean;
   readonly groupedUpdateFusion?: boolean;
@@ -1422,12 +1417,6 @@ export interface CompileOptions {
   readonly batchDictionaryMinMax?: boolean;
   /** False retains the general hash recipe as a benchmark control. */
   readonly domainCountSum?: boolean;
-  /** Parent control for the aggregation memory-progress benchmark only. */
-  readonly aggregationProgress?: boolean;
-  /** False retains the original window inputs for component/query benchmark controls. */
-  readonly windowInputDeduplication?: boolean;
-  /** Parent control for literal-amount gather benchmarks. */
-  readonly windowScalarArguments?: boolean;
   /**
    * How expanding expressions run (exec/expansion.ts). Unset: chosen for each execution.
    * `direct` and `spooled` compile only that plan.
@@ -1916,11 +1905,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
   const potentialHybridIds = new Set<number>();
   const fts = new FtsPlan(plan);
   const findIds = (rel: Rel): void => {
-    if (
-      !plan.volatile &&
-      options.aggregationProgress !== false &&
-      (rel.op === "aggregate" || rel.op === "distinct")
-    )
+    if (!plan.volatile && (rel.op === "aggregate" || rel.op === "distinct"))
       potentialHybridIds.add(rel.id);
     fts.inspect(rel);
     nextPhysicalId = Math.max(nextPhysicalId, rel.id + 1);
@@ -4105,412 +4090,364 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               : new DomainCountSumOperator(aggregate, context, grant, DISCARD, outputOptions),
           (operator) => operator.abort(undefined),
         );
-        if (options.aggregationProgress !== false) {
-          const star =
-            options.starDictionary === false ||
-            rel.op !== "aggregate" ||
-            !terminalStar(plan, rel.id)
-              ? null
-              : starDictionaryShape(aggregate, plan.volatile);
-          // Bound TEXT is new only for the exact three-lookup family. Existing
-          // literal dictionary recipes keep their broader, unchanged eligibility.
-          if (
-            star &&
-            (plan.parameters.length === 0 ||
-              (options.starLookups !== false && starLookupShape(star) !== null))
-          ) {
-            const identity: OperatorIdentity = {
-              id: nextPhysicalId++,
-              op: "project",
-              profileAs: rel,
-            };
-            starPlanners.set(rel.id, { shape: star, identity });
-            starCompilers.set(rel.id, minimum);
-            fixed(identity, 0, rel.id);
-          }
-          const externalCompiler = measureCompilerBuffers(
-            compilation,
-            input,
-            BATCH_ROWS,
-            (context) => aggregate.aggregates.map((call) => externalCallArguments(call, context)),
-            () => undefined,
-          );
-          const external: AggregateStrategy = {
-            kind: "external",
-            minimum:
-              externalCompiler +
-              externalAggregateMinimum(aggregate, input, outputOptions.outputTopN),
-            loans: externalAggregateLoans(aggregate, input, outputOptions.outputTopN),
+        const star =
+          options.starDictionary === false || rel.op !== "aggregate" || !terminalStar(plan, rel.id)
+            ? null
+            : starDictionaryShape(aggregate, plan.volatile);
+        // Bound TEXT is new only for the exact three-lookup family. Existing
+        // literal dictionary recipes keep their broader, unchanged eligibility.
+        if (
+          star &&
+          (plan.parameters.length === 0 ||
+            (options.starLookups !== false && starLookupShape(star) !== null))
+        ) {
+          const identity: OperatorIdentity = {
+            id: nextPhysicalId++,
+            op: "project",
+            profileAs: rel,
           };
-          const fixedHash =
-            aggregate.groupBy.length <= 8 &&
-            aggregate.groupBy.every((c) =>
-              [
-                "bool",
-                "int32",
-                "int64",
-                "float32",
-                "float64",
-                "date",
-                "time",
-                "timestamp",
-                "uuid",
-              ].includes(input[c]?.kind ?? ""),
-            ) &&
+          starPlanners.set(rel.id, { shape: star, identity });
+          starCompilers.set(rel.id, minimum);
+          fixed(identity, 0, rel.id);
+        }
+        const externalCompiler = measureCompilerBuffers(
+          compilation,
+          input,
+          BATCH_ROWS,
+          (context) => aggregate.aggregates.map((call) => externalCallArguments(call, context)),
+          () => undefined,
+        );
+        const external: AggregateStrategy = {
+          kind: "external",
+          minimum:
+            externalCompiler + externalAggregateMinimum(aggregate, input, outputOptions.outputTopN),
+          loans: externalAggregateLoans(aggregate, input, outputOptions.outputTopN),
+        };
+        const fixedHash =
+          aggregate.groupBy.length <= 8 &&
+          aggregate.groupBy.every((c) =>
+            [
+              "bool",
+              "int32",
+              "int64",
+              "float32",
+              "float64",
+              "date",
+              "time",
+              "timestamp",
+              "uuid",
+            ].includes(input[c]?.kind ?? ""),
+          ) &&
+          aggregate.aggregates.every(
+            (call) =>
+              !call.distinct &&
+              call.filter === null &&
+              call.orderBy.length === 0 &&
+              (call.fn === "count" ||
+                call.fn === "count_star" ||
+                (["sum", "avg"].includes(call.fn) &&
+                  ["float32", "float64"].includes(call.args[0]?.type.kind ?? ""))),
+          );
+        // Without a handoff nothing can fund a larger pass later: what the first row of any keys
+        // needs is part of the minimum.
+        const firstRow =
+          fixedHash && !phaseCapable.has(rel.id)
+            ? measureCompilerBuffers(
+                compilation,
+                input,
+                BATCH_ROWS,
+                (context, grant) =>
+                  chargeFixedPass(aggregate, context, grant, DISCARD, outputOptions),
+                (pass) => pass.abort(undefined),
+              )
+            : 0;
+        const hashMinimum = Math.max(minimum + (512 << 10), firstRow);
+        const restore: AggregateStrategy = {
+          kind: "restore",
+          minimum: minimum + restoredMinimum(aggregate, input),
+          loans: restoredLoans(aggregate),
+        };
+        aggregatePlanners.set(rel.id, {
+          rel: aggregate,
+          input,
+          compiler: minimum,
+          output: outputOptions,
+          external,
+          fixed: fixedHash,
+          hashMinimum,
+          restore,
+          hybrid:
+            !plan.volatile &&
+            (phaseCapable.has(rel.id) || fixedHash) &&
+            aggregate.groupingSets === null &&
             aggregate.aggregates.every(
               (call) =>
-                !call.distinct &&
-                call.filter === null &&
                 call.orderBy.length === 0 &&
-                (call.fn === "count" ||
-                  call.fn === "count_star" ||
-                  (["sum", "avg"].includes(call.fn) &&
-                    ["float32", "float64"].includes(call.args[0]?.type.kind ?? ""))),
-            );
-          // Without a handoff nothing can fund a larger pass later: what the first row of any keys
-          // needs is part of the minimum.
-          const firstRow =
-            fixedHash && !phaseCapable.has(rel.id)
-              ? measureCompilerBuffers(
-                  compilation,
-                  input,
-                  BATCH_ROWS,
-                  (context, grant) =>
-                    chargeFixedPass(aggregate, context, grant, DISCARD, outputOptions),
-                  (pass) => pass.abort(undefined),
-                )
-              : 0;
-          const hashMinimum = Math.max(minimum + (512 << 10), firstRow);
-          const restore: AggregateStrategy = {
-            kind: "restore",
-            minimum: minimum + restoredMinimum(aggregate, input),
-            loans: restoredLoans(aggregate),
-          };
-          aggregatePlanners.set(rel.id, {
-            rel: aggregate,
-            input,
-            compiler: minimum,
-            output: outputOptions,
-            external,
-            fixed: fixedHash,
-            hashMinimum,
-            restore,
-            hybrid:
-              !plan.volatile &&
-              (phaseCapable.has(rel.id) || fixedHash) &&
-              aggregate.groupingSets === null &&
-              aggregate.aggregates.every(
-                (call) =>
-                  call.orderBy.length === 0 &&
-                  (!call.distinct || call.fn === "count") &&
-                  call.args.every((arg) => arg.op === "column"),
-              )
-                ? {
-                    kind: "hybrid",
-                    // Only this producer phase exists now. The sorted restore graph
-                    // is atomically admitted after eviction retires these grants; reserving
-                    // its dormant sort lanes here would inflate a memory-fitting hash minimum.
-                    minimum: hashMinimum + hybridIo,
-                    loans: 2,
-                  }
-                : null,
-            scalar: plan.volatile ? null : scalarHashMinimum(aggregate, input, minimum),
-            dictionary: plan.volatile ? null : dictionaryHashShape(aggregate, input),
-            domain,
-          });
-          if (aggregatePlanners.get(rel.id)?.hybrid != null) registerPhaseProducer(rel.id);
-          fixed(rel, external.minimum, rel.id, external.loans);
-          const executeAggregate: Recipe = (runtime, downstream) => {
-            const strategy = aggregateChoices.get(runtime)?.get(rel.id);
-            if (strategy === undefined) throw new Error("Aggregation strategy was not admitted");
-            return instantiate(
-              runtime,
-              rel,
-              input,
-              strategy.minimum,
-              BATCH_ROWS,
-              (context, grant) => {
-                const target = counted(runtime, rel, downstream);
-                const safeFloatAvgs = resolveSafeFloatAvgs(safeFloatAvgRefs, runtime);
-                const config = {
-                  signal: runtime.signal,
-                  ...outputOptions,
-                  ...(safeFloatAvgs === undefined ? {} : { safeFloatAvgs }),
-                };
-                const selected = starChoices.get(runtime);
-                if (selected?.shape.aggregate.id === rel.id) {
-                  // Equality IDs have no lexical order. The original parent sort/top-N sees
-                  // restored TEXT; never select groups by the encoded key values here.
-                  delete config.outputTopN;
-                  const actual = selected.shape.aggregate;
-                  return new AggregateOperator(
-                    actual,
-                    { ...context, input: types(actual.input) },
-                    grant,
-                    target,
-                    config,
-                  );
+                (!call.distinct || call.fn === "count") &&
+                call.args.every((arg) => arg.op === "column"),
+            )
+              ? {
+                  kind: "hybrid",
+                  // Only this producer phase exists now. The sorted restore graph
+                  // is atomically admitted after eviction retires these grants; reserving
+                  // its dormant sort lanes here would inflate a memory-fitting hash minimum.
+                  minimum: hashMinimum + hybridIo,
+                  loans: 2,
                 }
-                if (strategy.kind === "restore") {
-                  const resume = phases.get(runtime)?.resume;
-                  if (resume?.kind !== "aggregate" || resume.rel !== rel.id)
-                    throw new Error("Missing saved restoration phase");
-                  return new RestoredAggregateOperator(
-                    aggregate,
-                    context,
-                    {
-                      grant,
-                      sharedStep: runtime.aggregateSharedStep(rel),
-                      loans: Array.from({ length: strategy.loans }, (_, slot) =>
-                        runtime.loan(rel, slot),
-                      ),
-                      spill: runtime.request.spill,
-                      queryId: runtime.request.queryId,
-                      signal: runtime.signal,
-                    },
-                    resume.phase,
-                    target,
-                  );
-                }
-                if (strategy.kind === "hybrid") {
-                  const state = phases.get(runtime);
-                  if (!state) throw new Error("Missing aggregate phase execution");
-                  const resume =
-                    state.resume?.kind === "aggregate" && state.resume.rel === rel.id
-                      ? state.resume.phase
-                      : undefined;
-                  return new HybridAggregateOperator(
-                    aggregate,
-                    context,
-                    {
-                      grant,
-                      extras: Array.from({ length: strategy.loans }, (_, slot) =>
-                        runtime.loan(rel, slot),
-                      ),
-                      hashMinimum: aggregatePlanners.get(rel.id)?.hashMinimum ?? 0,
-                      progressBytes: runtime.operatorStep(rel),
-                      ioMinimum: hybridIo,
-                      spill: runtime.request.spill,
-                      queryId: runtime.request.queryId,
-                      signal: runtime.signal,
-                      fixed: aggregatePlanners.get(rel.id)?.fixed ?? false,
-                      ...(resume === undefined ? {} : { resume }),
-                      ...(phaseCapable.has(rel.id)
-                        ? {
-                            handoff: async (phase: HybridPhase) => {
-                              if (state.pending) throw new Error("Concurrent aggregate handoffs");
-                              state.pending = { kind: "aggregate", rel: rel.id, phase };
-                              await checkpointRetainingParents(state, rel.id);
-                              runtime.beginHandoff();
-                            },
-                          }
-                        : {}),
-                    },
-                    target,
-                    safeFloatAvgs === undefined
-                      ? outputOptions
-                      : { ...outputOptions, safeFloatAvgs },
-                  );
-                }
-                if (strategy.kind === "external")
-                  return new ExternalAggregateOperator(
-                    aggregate,
-                    context,
-                    {
-                      grant,
-                      loans: Array.from({ length: strategy.loans }, (_, slot) =>
-                        runtime.loan(rel, slot),
-                      ),
-                      spill: runtime.request.spill,
-                      queryId: runtime.request.queryId,
-                      signal: runtime.signal,
-                    },
-                    target,
-                    outputOptions.outputTopN,
-                  );
-                if (strategy.kind === "domain" && domain !== null) {
-                  const certificate = runtime.sourceDomain(domain.scan.id);
-                  if (certificate === undefined) throw new Error("Missing admitted exact domain");
-                  const operator = new DomainCountSumOperator(
-                    aggregate,
-                    context,
-                    grant,
-                    target,
-                    config,
-                  );
-                  operator.bounds(certificate.low, certificate.high, certificate.rows);
-                  // Admitted direct, possibly for a sparse domain the general plan did not fit.
-                  operator.seal(true);
-                  return operator;
-                }
-                return new AggregateOperator(aggregate, context, grant, target, config);
-              },
-              (operator) => {
-                runtime.onAbort((reason) => operator.abort(reason));
-                if (
-                  !(operator instanceof ExternalAggregateOperator) &&
-                  !(operator instanceof HybridAggregateOperator) &&
-                  !(operator instanceof RestoredAggregateOperator)
-                ) {
-                  const lookup = starChoices.get(runtime)?.lookup;
-                  if (lookup === undefined) return child(runtime, operator, []);
-                  return instantiate(
-                    runtime,
-                    lookup.bound.owner,
-                    [],
-                    lookup.bound.minimum,
-                    1,
-                    (context, grant) => {
-                      const lookups = new StarLookups(
-                        lookup.shape,
-                        lookup.bound,
-                        grant,
-                        runtime.signal,
-                      );
-                      context.ownOperator?.(lookups);
-                      return lookups;
-                    },
-                    (lookups) =>
-                      (async () => {
-                        try {
-                          const c = scanRecipes.get(lookup.shape.c.scan.id),
-                            facts = scanRecipes.get(lookup.shape.fact.id),
-                            a = scanRecipes.get(lookup.shape.a.scan.id),
-                            b = scanRecipes.get(lookup.shape.b.scan.id);
-                          if (!c || !facts || !a || !b) throw new Error("Missing star scan");
-                          if (lookup.shape.order === "left-deep") {
-                            await b(runtime, lookups.dimension(1), []);
-                            let runFacts = lookups.hasDimensionRows(1);
-                            if (runFacts) {
-                              await a(runtime, lookups.dimension(0), []);
-                              runFacts = lookups.hasDimensionRows(0);
-                            }
-                            if (runFacts) {
-                              await c(runtime, lookups.dimension(2), []);
-                              runFacts = lookups.hasDimensionRows(2);
-                            }
-                            const probeOp = lookups.probe(operator);
-                            if (runFacts) {
-                              await facts(runtime, probeOp, []);
-                            } else {
-                              await probeOp.finish();
-                            }
-                          } else {
-                            // Keep the native source barriers and drain every B prefix before next().
-                            await c(runtime, lookups.dimension(2), []);
-                            await facts(runtime, lookups.fact(), []);
-                            await a(runtime, lookups.dimension(0), []);
-                            await lookups.linkFacts();
-                            await b(runtime, lookups.probe(operator), []);
-                          }
-                        } finally {
-                          lookups.close();
-                        }
-                      })(),
-                    true,
-                  );
-                }
-                runtime.dispose(() => operator.closed);
-                return (async () => {
-                  try {
-                    const state = phases.get(runtime);
-                    if (
-                      (operator instanceof HybridAggregateOperator ||
-                        operator instanceof RestoredAggregateOperator) &&
-                      state?.resume?.rel === rel.id
-                    )
-                      await operator.finish();
-                    else await child(runtime, operator, []);
-                    if (operator instanceof RestoredAggregateOperator) {
-                      runtime.profile(rel).spilledBytes = operator.profile.spilledBytes;
-                      runtime.profile(rel).spillPasses = operator.profile.spillPasses;
-                    }
-                    if (operator instanceof HybridAggregateOperator) {
-                      runtime.profile(rel).spilledBytes = operator.profile.spilledBytes;
-                      runtime.profile(rel).spillPasses =
-                        operator.profile.passes + operator.profile.evictions;
-                    }
-                  } catch (error) {
-                    operator.abort(error);
-                    await operator.closed.catch(() => undefined);
-                    throw error;
-                  }
-                })();
-              },
-              strategy.kind === "hash" || strategy.kind === "domain",
-            );
-          };
-          return (runtime, downstream, stops) => {
-            const selected = starChoices.get(runtime);
-            if (selected?.shape.aggregate.id !== rel.id)
-              return executeAggregate(runtime, downstream, stops);
-            return instantiate(
-              runtime,
-              selected.identity,
-              [],
-              selected.bound.books,
-              1,
-              (_context, grant) => new StarDictionaryBooks(selected.shape, grant),
-              (books) => {
-                starBooks.set(runtime, books);
-                return (async () => {
-                  try {
-                    await executeAggregate(
-                      runtime,
-                      starColumns((batch) => books.decode(batch), downstream),
-                      stops,
-                    );
-                  } finally {
-                    starBooks.delete(runtime);
-                    books.close();
-                  }
-                })();
-              },
-              true,
-            );
-          };
-        }
-        fixed(rel, Math.max(4096, minimum));
-        return (runtime, downstream) =>
-          instantiate(
+              : null,
+          scalar: plan.volatile ? null : scalarHashMinimum(aggregate, input, minimum),
+          dictionary: plan.volatile ? null : dictionaryHashShape(aggregate, input),
+          domain,
+        });
+        if (aggregatePlanners.get(rel.id)?.hybrid != null) registerPhaseProducer(rel.id);
+        fixed(rel, external.minimum, rel.id, external.loans);
+        const executeAggregate: Recipe = (runtime, downstream) => {
+          const strategy = aggregateChoices.get(runtime)?.get(rel.id);
+          if (strategy === undefined) throw new Error("Aggregation strategy was not admitted");
+          return instantiate(
             runtime,
             rel,
             input,
-            minimum,
+            strategy.minimum,
             BATCH_ROWS,
             (context, grant) => {
+              const target = counted(runtime, rel, downstream);
               const safeFloatAvgs = resolveSafeFloatAvgs(safeFloatAvgRefs, runtime);
               const config = {
                 signal: runtime.signal,
                 ...outputOptions,
                 ...(safeFloatAvgs === undefined ? {} : { safeFloatAvgs }),
               };
-              const certificate =
-                domain === null ? undefined : runtime.sourceDomain(domain.scan.id);
-              if (certificate === undefined || certificate.column !== domain?.column)
+              const selected = starChoices.get(runtime);
+              if (selected?.shape.aggregate.id === rel.id) {
+                // Equality IDs have no lexical order. The original parent sort/top-N sees
+                // restored TEXT; never select groups by the encoded key values here.
+                delete config.outputTopN;
+                const actual = selected.shape.aggregate;
                 return new AggregateOperator(
+                  actual,
+                  { ...context, input: types(actual.input) },
+                  grant,
+                  target,
+                  config,
+                );
+              }
+              if (strategy.kind === "restore") {
+                const resume = phases.get(runtime)?.resume;
+                if (resume?.kind !== "aggregate" || resume.rel !== rel.id)
+                  throw new Error("Missing saved restoration phase");
+                return new RestoredAggregateOperator(
+                  aggregate,
+                  context,
+                  {
+                    grant,
+                    sharedStep: runtime.aggregateSharedStep(rel),
+                    loans: Array.from({ length: strategy.loans }, (_, slot) =>
+                      runtime.loan(rel, slot),
+                    ),
+                    spill: runtime.request.spill,
+                    queryId: runtime.request.queryId,
+                    signal: runtime.signal,
+                  },
+                  resume.phase,
+                  target,
+                );
+              }
+              if (strategy.kind === "hybrid") {
+                const state = phases.get(runtime);
+                if (!state) throw new Error("Missing aggregate phase execution");
+                const resume =
+                  state.resume?.kind === "aggregate" && state.resume.rel === rel.id
+                    ? state.resume.phase
+                    : undefined;
+                return new HybridAggregateOperator(
+                  aggregate,
+                  context,
+                  {
+                    grant,
+                    extras: Array.from({ length: strategy.loans }, (_, slot) =>
+                      runtime.loan(rel, slot),
+                    ),
+                    hashMinimum: aggregatePlanners.get(rel.id)?.hashMinimum ?? 0,
+                    progressBytes: runtime.operatorStep(rel),
+                    ioMinimum: hybridIo,
+                    spill: runtime.request.spill,
+                    queryId: runtime.request.queryId,
+                    signal: runtime.signal,
+                    fixed: aggregatePlanners.get(rel.id)?.fixed ?? false,
+                    ...(resume === undefined ? {} : { resume }),
+                    ...(phaseCapable.has(rel.id)
+                      ? {
+                          handoff: async (phase: HybridPhase) => {
+                            if (state.pending) throw new Error("Concurrent aggregate handoffs");
+                            state.pending = { kind: "aggregate", rel: rel.id, phase };
+                            await checkpointRetainingParents(state, rel.id);
+                            runtime.beginHandoff();
+                          },
+                        }
+                      : {}),
+                  },
+                  target,
+                  safeFloatAvgs === undefined ? outputOptions : { ...outputOptions, safeFloatAvgs },
+                );
+              }
+              if (strategy.kind === "external")
+                return new ExternalAggregateOperator(
+                  aggregate,
+                  context,
+                  {
+                    grant,
+                    loans: Array.from({ length: strategy.loans }, (_, slot) =>
+                      runtime.loan(rel, slot),
+                    ),
+                    spill: runtime.request.spill,
+                    queryId: runtime.request.queryId,
+                    signal: runtime.signal,
+                  },
+                  target,
+                  outputOptions.outputTopN,
+                );
+              if (strategy.kind === "domain" && domain !== null) {
+                const certificate = runtime.sourceDomain(domain.scan.id);
+                if (certificate === undefined) throw new Error("Missing admitted exact domain");
+                const operator = new DomainCountSumOperator(
                   aggregate,
                   context,
                   grant,
-                  counted(runtime, rel, downstream),
+                  target,
                   config,
                 );
-              const operator = new DomainCountSumOperator(
-                aggregate,
-                context,
-                grant,
-                counted(runtime, rel, downstream),
-                config,
-              );
-              operator.bounds(certificate.low, certificate.high, certificate.rows);
-              operator.seal();
-              return operator;
+                operator.bounds(certificate.low, certificate.high, certificate.rows);
+                // Admitted direct, possibly for a sparse domain the general plan did not fit.
+                operator.seal(true);
+                return operator;
+              }
+              return new AggregateOperator(aggregate, context, grant, target, config);
             },
             (operator) => {
               runtime.onAbort((reason) => operator.abort(reason));
-              return child(runtime, operator, []);
+              if (
+                !(operator instanceof ExternalAggregateOperator) &&
+                !(operator instanceof HybridAggregateOperator) &&
+                !(operator instanceof RestoredAggregateOperator)
+              ) {
+                const lookup = starChoices.get(runtime)?.lookup;
+                if (lookup === undefined) return child(runtime, operator, []);
+                return instantiate(
+                  runtime,
+                  lookup.bound.owner,
+                  [],
+                  lookup.bound.minimum,
+                  1,
+                  (context, grant) => {
+                    const lookups = new StarLookups(
+                      lookup.shape,
+                      lookup.bound,
+                      grant,
+                      runtime.signal,
+                    );
+                    context.ownOperator?.(lookups);
+                    return lookups;
+                  },
+                  (lookups) =>
+                    (async () => {
+                      try {
+                        const c = scanRecipes.get(lookup.shape.c.scan.id),
+                          facts = scanRecipes.get(lookup.shape.fact.id),
+                          a = scanRecipes.get(lookup.shape.a.scan.id),
+                          b = scanRecipes.get(lookup.shape.b.scan.id);
+                        if (!c || !facts || !a || !b) throw new Error("Missing star scan");
+                        if (lookup.shape.order === "left-deep") {
+                          await b(runtime, lookups.dimension(1), []);
+                          let runFacts = lookups.hasDimensionRows(1);
+                          if (runFacts) {
+                            await a(runtime, lookups.dimension(0), []);
+                            runFacts = lookups.hasDimensionRows(0);
+                          }
+                          if (runFacts) {
+                            await c(runtime, lookups.dimension(2), []);
+                            runFacts = lookups.hasDimensionRows(2);
+                          }
+                          const probeOp = lookups.probe(operator);
+                          if (runFacts) {
+                            await facts(runtime, probeOp, []);
+                          } else {
+                            await probeOp.finish();
+                          }
+                        } else {
+                          // Keep the native source barriers and drain every B prefix before next().
+                          await c(runtime, lookups.dimension(2), []);
+                          await facts(runtime, lookups.fact(), []);
+                          await a(runtime, lookups.dimension(0), []);
+                          await lookups.linkFacts();
+                          await b(runtime, lookups.probe(operator), []);
+                        }
+                      } finally {
+                        lookups.close();
+                      }
+                    })(),
+                  true,
+                );
+              }
+              runtime.dispose(() => operator.closed);
+              return (async () => {
+                try {
+                  const state = phases.get(runtime);
+                  if (
+                    (operator instanceof HybridAggregateOperator ||
+                      operator instanceof RestoredAggregateOperator) &&
+                    state?.resume?.rel === rel.id
+                  )
+                    await operator.finish();
+                  else await child(runtime, operator, []);
+                  if (operator instanceof RestoredAggregateOperator) {
+                    runtime.profile(rel).spilledBytes = operator.profile.spilledBytes;
+                    runtime.profile(rel).spillPasses = operator.profile.spillPasses;
+                  }
+                  if (operator instanceof HybridAggregateOperator) {
+                    runtime.profile(rel).spilledBytes = operator.profile.spilledBytes;
+                    runtime.profile(rel).spillPasses =
+                      operator.profile.passes + operator.profile.evictions;
+                  }
+                } catch (error) {
+                  operator.abort(error);
+                  await operator.closed.catch(() => undefined);
+                  throw error;
+                }
+              })();
             },
+            strategy.kind === "hash" || strategy.kind === "domain",
           );
+        };
+        return (runtime, downstream, stops) => {
+          const selected = starChoices.get(runtime);
+          if (selected?.shape.aggregate.id !== rel.id)
+            return executeAggregate(runtime, downstream, stops);
+          return instantiate(
+            runtime,
+            selected.identity,
+            [],
+            selected.bound.books,
+            1,
+            (_context, grant) => new StarDictionaryBooks(selected.shape, grant),
+            (books) => {
+              starBooks.set(runtime, books);
+              return (async () => {
+                try {
+                  await executeAggregate(
+                    runtime,
+                    starColumns((batch) => books.decode(batch), downstream),
+                    stops,
+                  );
+                } finally {
+                  starBooks.delete(runtime);
+                  books.close();
+                }
+              })();
+            },
+            true,
+          );
+        };
       }
       case "sort":
       case "window": {
@@ -4555,7 +4492,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             );
         }
         if (rel.op === "window") nativeParentIds.add(rel.id);
-        if (rel.op === "sort" && options.groupTopN !== false) {
+        if (rel.op === "sort") {
           const shape = groupTopNShape(rel);
           if (shape) groupTops.set(shape.aggregate.id, shape.spec);
         }
@@ -4572,12 +4509,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 input,
                 rel.keys.map((key) => key.expr),
               )
-            : setupWindow(rel, input, options.windowScalarArguments !== false);
-        const physical = windowInputLayout(
-          keys.exprs,
-          inputBindings(rel.input),
-          rel.op === "sort" || options.windowInputDeduplication !== false,
-        );
+            : setupWindow(rel, input, true);
+        const physical = windowInputLayout(keys.exprs, inputBindings(rel.input), true);
         const sortKeys = rel.op === "sort" ? order(rel.keys, keys.indexes.map(physical.index)) : [];
         if (
           rel.op === "sort" &&
@@ -4688,9 +4621,9 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               {
                 ...shared,
                 columnar: options.columnarSort !== false,
-                columnarOwnership: options.sortOwnership !== false,
-                columnarDictionaries: options.sortDictionaries !== false,
-                columnarCompression: options.sortCompression !== false,
+                columnarOwnership: true,
+                columnarDictionaries: true,
+                columnarCompression: true,
               },
               output,
             );
@@ -5457,7 +5390,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                   const directories = directoryCacheFor(runtime.view.pages);
                   return new LateFetchOperator(
                     {
-                      onePass: options.lateFetchOnce !== false,
+                      onePass: true,
                       snapshot: runtime.view,
                       readTable: () => runtime.table(scan.tableId, grant),
                       boundedMemory: true,
