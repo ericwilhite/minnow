@@ -44,10 +44,7 @@ import {
   StoreCorruptionError as StorageContractStoreCorruptionError,
   StoreQuotaError as StorageContractStoreQuotaError,
 } from "../storage/contract.js";
-import {
-  ReadDeniedError,
-  SpaceFailedError as ExtentsSpaceFailedError,
-} from "../storage/extents.js";
+import { SpaceFailedError as ExtentsSpaceFailedError } from "../storage/extents.js";
 import { LegacyDataError as StorageLegacyDataError } from "../storage/legacy-data.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { allocateData, dataBytes } from "../vector/vector.js";
@@ -593,7 +590,7 @@ describe("logical index integrity verification and online reindex() self-healing
       const error = await owner.core.harness.path
         .checkIntegrity({ signal })
         .catch((reason: unknown) => reason);
-      expect(error).toMatchObject({ name: "ParseBudgetError", sqlState: "53200" });
+      expect(error).toBeInstanceOf(MemoryAdmissionError);
       expect(classifyError(error)).toMatchObject({ kind: "transient", retryable: true });
       query.close();
       expect((await client.checkIntegrity()).ok).toBe(true);
@@ -676,7 +673,7 @@ describe("logical index integrity verification and online reindex() self-healing
       }
 
       // Case 2: KeyBatch 4096-byte allocation stays refused and makeRoom returns false ->
-      // rethrows ReadDeniedError (not corrupt) and closes cursorGrant so usedBytes returns to 0.
+      // fails with the usual refusal (not corrupt) and closes cursorGrant so usedBytes returns to 0.
       const spyExhausted = vi.spyOn(gov, "admitGroup").mockImplementation(async (req) => {
         const grants = await origAdmitGroup(req);
         for (const grant of grants.filter(({ label }) => label === "checkIntegrity rows")) {
@@ -689,7 +686,9 @@ describe("logical index integrity verification and online reindex() self-healing
         return grants;
       });
       try {
-        await expect(owner.core.harness.path.checkIntegrity()).rejects.toThrow(ReadDeniedError);
+        await expect(owner.core.harness.path.checkIntegrity()).rejects.toThrow(
+          MemoryAdmissionError,
+        );
       } finally {
         spyExhausted.mockRestore();
       }

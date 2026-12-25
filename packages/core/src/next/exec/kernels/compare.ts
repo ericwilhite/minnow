@@ -11,10 +11,12 @@
  *   operand against a constant is compared once per dictionary entry and then mapped by code; two
  *   operands over the same dictionary compare codes for (in)equality.
  * - Bool: false < true.
+ * - Enum: equality by the label's bytes, order by its declaration rank (enum-ranks.ts).
  * Intervals use a separate exact 30-day-month comparator, and JSONB and arrays their own
- * (structural-compare.ts). Explicit ICU collations and enums ordered by rank are not compiled here
- * yet (`compileCompare` throws `TypeError`, which the compiler reports as unsupported).
+ * (structural-compare.ts). Explicit ICU collations are not compiled here yet (`compileCompare`
+ * throws `UnsupportedPlanError`).
  */
+import { EnumRanks } from "./enum-ranks.js";
 import { IntervalCompare } from "./interval-compare.js";
 import { compileStructuralCompare } from "./structural-compare.js";
 import type { PhysicalType } from "../../types.js";
@@ -966,7 +968,7 @@ const COMPARABLE = new Set(["bool", "i32", "f64", "f32", "int64", "decimal", "va
 function checkComparable(type: PhysicalType, collation: string | null): void {
   if (collation !== null && collation !== "C" && collation !== "default")
     throw new UnsupportedPlanError(`comparison under collation ${collation}`);
-  if (type.kind === "enum" || type.kind === "json" || type.kind === "array")
+  if (type.kind === "json" || type.kind === "array")
     throw new UnsupportedPlanError(`${type.kind} comparison`);
   if (!COMPARABLE.has(layoutOf(type))) throw new UnsupportedPlanError(`${type.kind} comparison`);
 }
@@ -988,6 +990,13 @@ export function compileCompare(
   checkComparable(left.type, collation);
   if (layoutOf(left.type) !== layoutOf(right.type))
     throw new TypeError(`cannot compare ${left.type.kind} with ${right.type.kind}`);
+  if (left.type.kind === "enum" && right.type.kind === "enum" && op !== "=" && op !== "<>")
+    return new CompareNode(
+      op,
+      new EnumRanks(left, left.type, arena),
+      new EnumRanks(right, right.type, arena),
+      arena,
+    );
   return new CompareNode(op, left, right, arena);
 }
 

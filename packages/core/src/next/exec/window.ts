@@ -121,6 +121,10 @@ export interface WindowFunctionSpec {
 export interface WindowSpec {
   /** Proven sole ranking-function upper bound; the outer predicate remains in place. */
   readonly topK?: number;
+  /** Optional resident row count of an unfiltered source scan (for adaptive top-K routing). */
+  readonly estimatedRows?: number;
+  /** Optional query memory sizing budget in bytes (for adaptive top-K routing). */
+  readonly roomBytes?: number;
   /** Phase planner opt-in: preserve peer-stable input on an actual nonempty cut. */
   readonly checkpointable?: boolean;
   readonly types: readonly PhysicalType[];
@@ -137,6 +141,152 @@ export interface WindowSpec {
    * (window-sort.ts). Default: the grouped sort when it applies.
    */
   readonly sortPath?: "grouped" | "sort";
+}
+
+/** Module-level sync-only scratch for single-row partition batch averages (R23.1). */
+const ONE_DIVISORS = new Int32Array(BATCH_ROWS).fill(1);
+const SINGLE_AVG_SUMS = new Float64Array(BATCH_ROWS);
+const SINGLE_AVG_VALID = new Uint8Array(BATCH_ROWS);
+const CONST_I64_ONE: FlatVector = {
+  form: "flat",
+  type: { kind: "int64" },
+  length: 1,
+  validity: null,
+  data: { layout: "int64", values: { repr: "safe", values: Float64Array.of(1) } },
+};
+const CONST_I32_ONE: FlatVector = {
+  form: "flat",
+  type: { kind: "int32", bits: 32 },
+  length: 1,
+  validity: null,
+  data: { layout: "i32", values: Int32Array.of(1) },
+};
+const CONST_F64_ZERO: FlatVector = {
+  form: "flat",
+  type: { kind: "float64" },
+  length: 1,
+  validity: null,
+  data: { layout: "f64", values: Float64Array.of(0) },
+};
+const CONST_F64_ONE: FlatVector = {
+  form: "flat",
+  type: { kind: "float64" },
+  length: 1,
+  validity: null,
+  data: { layout: "f64", values: Float64Array.of(1) },
+};
+
+function frameIncludesSingleRow(frame: Frame | null): boolean {
+  if (frame === null) return true;
+  if (frame.exclude !== "no-others" && frame.exclude !== "ties") return false;
+  if (
+    frame.unit === "range" &&
+    (frame.start.kind === "preceding" || frame.end.kind === "following")
+  )
+    return false;
+  const startOk =
+    frame.start.kind === "unbounded-preceding" ||
+    frame.start.kind === "current-row" ||
+    (frame.start.kind === "preceding" &&
+      typeof frame.start.offset === "number" &&
+      Number.isInteger(frame.start.offset) &&
+      frame.start.offset >= 0);
+  const endOk =
+    frame.end.kind === "current-row" ||
+    frame.end.kind === "unbounded-following" ||
+    (frame.end.kind === "following" &&
+      typeof frame.end.offset === "number" &&
+      Number.isInteger(frame.end.offset) &&
+      frame.end.offset >= 0);
+  return startOk && endOk;
+}
+
+function canFastSingleRowCall(types: readonly PhysicalType[], call: WindowFunctionSpec): boolean {
+  switch (call.fn) {
+    case "row_number":
+    case "rank":
+    case "dense_rank":
+      return call.type.kind === "int64" || call.type.kind === "int32";
+    case "percent_rank":
+    case "cume_dist":
+      return call.type.kind === "float64";
+    case "ntile":
+      return (
+        typeof call.amount === "number" &&
+        Number.isInteger(call.amount) &&
+        call.amount >= 1 &&
+        call.type.kind === "int32"
+      );
+    case "lag":
+    case "lead": {
+      if (call.offsetValue !== undefined || call.defaultValue !== undefined) return false;
+      const offset = call.amount ?? 1;
+      if (typeof offset !== "number" || offset < 0) return false;
+      if (offset >= 1) {
+        return (
+          call.fallback == null ||
+          ((call.fallback.form === "flat" || call.fallback.form === "constant") &&
+            call.fallback.type.kind === call.type.kind)
+        );
+      }
+      return call.arg !== null && types[call.arg]?.kind === call.type.kind;
+    }
+    case "count_star":
+    case "count":
+      return frameIncludesSingleRow(call.frame) && call.type.kind === "int64";
+    case "min":
+    case "max":
+    case "first_value":
+    case "last_value": {
+      if (!frameIncludesSingleRow(call.frame) || call.arg === null) return false;
+      const argType = types[call.arg];
+      if (argType?.kind !== call.type.kind) return false;
+      return (
+        call.type.kind !== "decimal" ||
+        (argType.kind === "decimal" && call.type.scale === argType.scale)
+      );
+    }
+    case "nth_value": {
+      if (!frameIncludesSingleRow(call.frame) || call.arg === null) return false;
+      if (typeof call.amount !== "number" || !Number.isInteger(call.amount) || call.amount < 1)
+        return false;
+      if (call.amount > 1) return true;
+      const argType = types[call.arg];
+      if (argType?.kind !== call.type.kind) return false;
+      return (
+        call.type.kind !== "decimal" ||
+        (argType.kind === "decimal" && call.type.scale === argType.scale)
+      );
+    }
+    case "sum": {
+      if (!frameIncludesSingleRow(call.frame) || call.arg === null) return false;
+      const argType = types[call.arg];
+      if (argType === undefined) return false;
+      if (argType.kind === "int32" && call.type.kind === "int64") return true;
+      if (
+        (argType.kind === "int32" || argType.kind === "int64") &&
+        call.type.kind === "decimal" &&
+        (call.type.scale === null || call.type.scale === 0)
+      )
+        return true;
+      if (argType.kind === "float64" && call.type.kind === "float64") return true;
+      if (argType.kind === "float32" && call.type.kind === "float32") return true;
+      return (
+        argType.kind === "decimal" &&
+        call.type.kind === "decimal" &&
+        argType.scale === call.type.scale
+      );
+    }
+    case "avg": {
+      if (!frameIncludesSingleRow(call.frame) || call.arg === null) return false;
+      const argType = types[call.arg];
+      if (argType === undefined) return false;
+      if (argType.kind === "float64" && call.type.kind === "float64") return true;
+      return (argType.kind === "int32" || argType.kind === "int64") && call.type.kind === "decimal";
+    }
+    default:
+      return false;
+  }
 }
 
 /**
@@ -167,6 +317,10 @@ export interface WindowProfile {
   /** Rows ordered by the grouped sort (window-sort.ts), and its refusals (rows moved to the sort). */
   groupedRows: number;
   groupedFallbacks: number;
+  /** Consecutive 1-row partitions emitted by the vectorized single-row batch path. */
+  singleRowPartitions: number;
+  /** Times the peer flags of a partition being gathered were refused the room to grow. */
+  flagRefusals: number;
   sort: SortProfile;
 }
 
@@ -352,6 +506,13 @@ export class WindowOperator implements Operator {
   #grouped: GroupedRows | null = null;
   /** Streaming per-partition top-K while it applies (null: GroupTopKOperator has the rows). */
   #groupedTopK: GroupedTopK | null = null;
+  readonly #topKEligible: boolean;
+  readonly #groupedLikelyFits: boolean;
+  readonly #topKRanking: "row_number" | "rank" | "dense_rank";
+  /** True after returning from `GroupedRows` to `GroupedTopK`, preventing oscillation. */
+  #lockedToTopK = false;
+  /** Next `GroupedRows.rows` threshold at which to re-check returning to `GroupedTopK`. */
+  #nextGroupedRecheck = 65_536;
   #topKRowsIn = 0;
   #topKRejected = 0;
   #topKCompactions = 0;
@@ -394,29 +555,51 @@ export class WindowOperator implements Operator {
       call?.frame === null;
     this.#boundedRanking = hasTopK && (call.fn === "rank" || call.fn === "row_number");
     const isDenseRankTopK = hasTopK && call.fn === "dense_rank";
-    if (
+    this.#topKRanking =
+      call?.fn === "dense_rank" ? "dense_rank" : call?.fn === "rank" ? "rank" : "row_number";
+    this.#topKEligible =
       (this.#boundedRanking || isDenseRankTopK) &&
       spec.types.length > 0 &&
       spec.sortPath !== "sort" &&
       (spec.topK ?? 0) <= TOP_K_FAST_MAX &&
-      groupedTopKSortable(spec.types, spec.partitionBy, spec.orderBy)
-    )
+      groupedTopKSortable(spec.types, spec.partitionBy, spec.orderBy);
+    if (this.#topKEligible)
       try {
         this.#groupedTopK = new GroupedTopK(
           spec.types,
           spec.partitionBy,
           spec.orderBy,
           spec.topK ?? 1,
-          call?.fn === "dense_rank" ? "dense_rank" : call?.fn === "rank" ? "rank" : "row_number",
+          this.#topKRanking,
           new Charge(grant),
           partitionRead(spec),
         );
       } catch {
         this.#groupedTopK = null;
       }
+    const groupedRowBytes =
+      spec.types.reduce(
+        (sum, type) =>
+          sum +
+          (type.kind === "bool"
+            ? 1
+            : type.kind === "int32" || type.kind === "float32" || type.kind === "date"
+              ? 4
+              : type.kind === "int64" || type.kind === "float64" || type.kind === "timestamp"
+                ? 8
+                : 16),
+        0,
+      ) +
+      44 +
+      16 * spec.orderBy.length;
+    const groupedLikelyFits =
+      !this.#boundedRanking ||
+      spec.estimatedRows === undefined ||
+      spec.estimatedRows * groupedRowBytes <= (spec.roomBytes ?? grant.held);
+    this.#groupedLikelyFits = groupedLikelyFits;
     if (
-      !this.#boundedRanking &&
       this.#groupedTopK === null &&
+      groupedLikelyFits &&
       spec.sortPath !== "sort" &&
       groupedSortable(spec.types, spec.partitionBy, spec.orderBy)
     )
@@ -541,9 +724,9 @@ export class WindowOperator implements Operator {
     const sortProfile = this.#sort.profile;
     if (this.#boundedRanking || this.#groupedTopK !== null || this.#topKFinished) {
       const tk = this.#groupedTopK;
-      const extraIn = tk !== null ? tk.rowsIn : this.#topKRowsIn;
-      const extraRej = tk !== null ? tk.rejected : this.#topKRejected;
-      const extraComp = tk !== null ? tk.compactions : this.#topKCompactions;
+      const extraIn = this.#topKRowsIn + (tk !== null ? tk.rowsIn : 0);
+      const extraRej = this.#topKRejected + (tk !== null ? tk.rejected : 0);
+      const extraComp = this.#topKCompactions + (tk !== null ? tk.compactions : 0);
       profile.sort =
         extraIn > 0 || extraRej > 0 || extraComp > 0
           ? {
@@ -561,17 +744,19 @@ export class WindowOperator implements Operator {
           : sortProfile;
       profile.boundedRanking = true;
       // A checkpoint may replay fewer candidates than original arrivals.
-      profile.rowsIn = this.spec.checkpointable
-        ? Number(this.#nextOrdinal)
-        : tk !== null
-          ? tk.rowsIn
-          : this.#topKRowsIn > 0
-            ? this.#topKRowsIn + sortProfile.rowsIn
-            : sortProfile.rowsIn;
-      profile.rowsOut =
-        tk !== null || (this.#topKRowsIn > 0 && profile.rowsOut > 0)
-          ? profile.rowsOut + sortProfile.rowsOut
-          : sortProfile.rowsOut;
+      if (profile.groupedRows === 0) {
+        profile.rowsIn = this.spec.checkpointable
+          ? Number(this.#nextOrdinal)
+          : tk !== null
+            ? this.#topKRowsIn + tk.rowsIn
+            : this.#topKRowsIn > 0
+              ? this.#topKRowsIn + sortProfile.rowsIn
+              : sortProfile.rowsIn;
+        profile.rowsOut =
+          tk !== null || (this.#topKRowsIn > 0 && profile.rowsOut > 0)
+            ? profile.rowsOut + sortProfile.rowsOut
+            : sortProfile.rowsOut;
+      }
     } else {
       profile.sort = sortProfile;
       profile.boundedRanking = false;
@@ -581,42 +766,228 @@ export class WindowOperator implements Operator {
   }
 
   /**
-   * The grant refused `GroupedTopK` (or a checkpoint was requested): move its surviving
-   * candidates to `GroupTopKOperator`, then release `GroupedTopK`.
+   * Hands off from `GroupedTopK` to `GroupedRows` when `groups * k` is large relative to the
+   * input and buffering fits inside the room budget; drains reverse chunks so `topK` frees
+   * memory as `grouped` fills, falling back to `this.#sort` if `GroupedRows` runs out of room.
+   */
+  async #switchTopKToGrouped(): Promise<void> {
+    const topK = this.#groupedTopK;
+    if (topK === null) return;
+    this.#groupedTopK = null;
+    const { ids, gids, offsets, count } = topK.liveRowIdsByChunk();
+    this.#topKRowsIn += topK.rowsIn - count;
+    this.#topKRejected += topK.rejected;
+    this.#topKCompactions += topK.compactions + (topK.rowsIn > count ? 1 : 0);
+    topK.releaseTracking();
+    let grouped: GroupedRows | null = null;
+    try {
+      grouped = new GroupedRows(
+        this.spec.types,
+        this.spec.partitionBy,
+        this.spec.orderBy,
+        new Charge(this.#context.grant),
+        partitionRead(this.spec),
+      );
+    } catch {
+      // Allocation failed; grouped stays null and drains straight to `#sort` below.
+    }
+    const cols = this.spec.types.map((_, c) => c);
+    const partCol = this.spec.partitionBy[0] ?? -1;
+    const tmp = new ColumnStore(topK.store.types, this.#evaluator.pool, {
+      chunkRows: BATCH_ROWS,
+      targetBytes: Infinity,
+      varlenBytes: 4096,
+    });
+    let switched = false;
+    try {
+      this.#evaluator.checkAborted();
+      let fellBack = grouped === null;
+      for (let c = topK.store.chunkCount - 1; c >= 0; c--) {
+        let at = offsets[c] ?? 0;
+        const end = offsets[c + 1] ?? 0;
+        while (at < end) {
+          tmp.reset(true);
+          const take = Math.min(BATCH_ROWS, end - at);
+          let done = 0;
+          while (done < take) {
+            const added = tmp.appendFrom(topK.store, cols, ids, at + done, take - done);
+            if (added === 0) {
+              await this.#evaluator.io.need(
+                tmp.appendFromNeed(topK.store, cols, ids[at + done] ?? 0),
+              );
+              this.#evaluator.checkAborted();
+              continue;
+            }
+            done += added;
+          }
+          const columns: Vector[] = this.spec.types.map((_, col) => tmp.chunk(col, 0));
+          if (topK.skippedPartition && partCol >= 0) {
+            let partVec = topK.partitionColumnFor(gids, at, take, this.#evaluator.pool);
+            while (partVec !== null && "needed" in partVec) {
+              await this.#evaluator.io.need(partVec.needed);
+              this.#evaluator.checkAborted();
+              partVec = topK.partitionColumnFor(gids, at, take, this.#evaluator.pool);
+            }
+            if (partVec !== null) columns[partCol] = partVec;
+          }
+          const batch: Batch = { length: take, columns, selection: null };
+          if (!fellBack && grouped !== null) {
+            if (!grouped.add(batch)) {
+              fellBack = true;
+              this.#grouped = grouped;
+              grouped = null;
+              await this.#fallback();
+              if (this.#sort.push(batch) === "blocked") await this.#sort.ready();
+            }
+          } else {
+            if (this.#sort.push(batch) === "blocked") await this.#sort.ready();
+          }
+          at += take;
+          await yieldTask();
+          this.#evaluator.checkAborted();
+        }
+        topK.store.truncate(c * topK.store.chunkRows);
+      }
+      if (!fellBack && grouped !== null) {
+        this.#grouped = grouped;
+        grouped = null;
+        switched = true;
+      }
+    } finally {
+      tmp.close();
+      topK.close();
+      if (!switched && grouped !== null) grouped.close();
+    }
+  }
+
+  /**
+   * Whether `GroupedRows` has accumulated enough rows per group that switching back to bounded
+   * `GroupedTopK` will immediately discard a large fraction of buffered rows and cap all future
+   * memory at `O(groups * k)`.
+   */
+  #canReturnToTopK(grouped: GroupedRows, onRefusal: boolean): boolean {
+    if (!this.#topKEligible || this.#lockedToTopK) return false;
+    const k = this.spec.topK ?? 0;
+    if (k <= 0 || k > TOP_K_FAST_MAX) return false;
+    const keptBound = grouped.groups * k;
+    return onRefusal ? keptBound * 4 <= grouped.rows * 3 : keptBound * 2 <= grouped.rows;
+  }
+
+  /**
+   * Returns from `GroupedRows` to `GroupedTopK`, draining reverse chunks and truncating
+   * `GroupedRows` after each chunk so memory passes cleanly without doubling. Locks the
+   * operator in `GroupedTopK` so it never oscillates. Returns true if `GroupedTopK` now owns
+   * the rows; false if it had to fall back to `this.#sort` (or if `GroupedTopK` could not start).
+   */
+  async #switchGroupedToTopK(): Promise<boolean> {
+    const grouped = this.#grouped;
+    if (grouped === null) return false;
+    this.#grouped = null;
+    this.#lockedToTopK = true;
+    grouped.releaseTracking();
+    let topK: GroupedTopK | null = null;
+    try {
+      topK = new GroupedTopK(
+        this.spec.types,
+        this.spec.partitionBy,
+        this.spec.orderBy,
+        this.spec.topK ?? 1,
+        this.#topKRanking,
+        new Charge(this.#context.grant),
+        partitionRead(this.spec),
+      );
+    } catch {
+      // Allocation failed: drain `grouped` straight to `this.#sort` below.
+    }
+    const store = grouped.store;
+    let fellBack = topK === null;
+    try {
+      this.#evaluator.checkAborted();
+      for (let c = store.chunkCount - 1; c >= 0; c--) {
+        let columns = grouped.batchColumns(c, this.#evaluator.pool);
+        while ("needed" in columns) {
+          await this.#evaluator.io.need(columns.needed);
+          this.#evaluator.checkAborted();
+          columns = grouped.batchColumns(c, this.#evaluator.pool);
+        }
+        const length = Math.min(store.chunkRows, store.rows - c * store.chunkRows);
+        const raw: Batch = { length, columns, selection: null };
+        if (length > 0) {
+          if (!fellBack && topK !== null) {
+            if (!topK.add(raw)) {
+              fellBack = true;
+              this.#groupedTopK = topK;
+              topK = null;
+              await this.#fallbackTopK();
+              if (this.#sort.push(raw) === "blocked") await this.#sort.ready();
+            }
+          } else {
+            if (this.#sort.push(raw) === "blocked") await this.#sort.ready();
+          }
+        }
+        store.truncate(c * store.chunkRows);
+        await yieldTask();
+        this.#evaluator.checkAborted();
+      }
+      if (!fellBack && topK !== null) {
+        this.#groupedTopK = topK;
+        topK = null;
+        return true;
+      }
+      return false;
+    } finally {
+      grouped.close();
+      if (topK !== null) topK.close();
+    }
+  }
+
+  /**
+   * The grant refused `GroupedTopK` (or a checkpoint was requested): release tracking arrays,
+   * then drain reverse chunks of surviving candidates to `GroupTopKOperator`, truncating
+   * `topK.store` after each chunk so memory passes cleanly without forcing premature spills.
    */
   async #fallbackTopK(): Promise<void> {
     const topK = this.#groupedTopK;
     if (topK === null) return;
     this.#groupedTopK = null;
-    const { ids, gids, count } = topK.liveRowIds();
+    const { ids, gids, count } = topK.liveRowIdsByChunk();
     this.#topKRowsIn += topK.rowsIn - count;
     this.#topKRejected += topK.rejected;
     this.#topKCompactions += topK.compactions + (topK.rowsIn > count ? 1 : 0);
+    topK.releaseTracking();
     const cols = this.spec.types.map((_, c) => c);
     const partCol = this.spec.partitionBy[0] ?? -1;
     // The sort copies what it is given and may borrow for it, so the rows are pushed from the
-    // store itself: a copy made on a loan of its own would leave the sort none.
+    // store itself (last chunk first, truncating after each chunk so memory passes cleanly).
     const { store } = topK;
     const chunks: number[][] = Array.from({ length: store.chunkCount }, () => []);
     for (let i = 0; i < count; i++) chunks[(ids[i] ?? 0) >>> store.chunkShift]?.push(i);
     try {
       this.#evaluator.checkAborted();
-      for (let k = 0; k < chunks.length; k++) {
+      for (let k = chunks.length - 1; k >= 0; k--) {
         const live = chunks[k] ?? [];
-        if (live.length === 0) continue;
-        const columns: Vector[] = cols.map((c) => store.chunk(c, k));
-        const length = Math.min(store.chunkRows, store.rows - k * store.chunkRows);
-        const rows = Uint16Array.from(live, (i) => (ids[i] ?? 0) & store.chunkMask).sort();
-        if (topK.skippedPartition && partCol >= 0) {
-          const groups = new Int32Array(length);
-          for (const i of live) groups[(ids[i] ?? 0) & store.chunkMask] = gids[i] ?? 0;
-          const partVec = topK.partitionColumnFor(groups, 0, length);
-          if (partVec !== null) columns[partCol] = partVec;
+        if (live.length > 0) {
+          const columns: Vector[] = cols.map((c) => store.chunk(c, k));
+          const length = Math.min(store.chunkRows, store.rows - k * store.chunkRows);
+          const rows = Uint16Array.from(live, (i) => (ids[i] ?? 0) & store.chunkMask).sort();
+          if (topK.skippedPartition && partCol >= 0) {
+            const groups = new Int32Array(length);
+            for (const i of live) groups[(ids[i] ?? 0) & store.chunkMask] = gids[i] ?? 0;
+            let partVec = topK.partitionColumnFor(groups, 0, length, this.#evaluator.pool);
+            while (partVec !== null && "needed" in partVec) {
+              await this.#evaluator.io.need(partVec.needed);
+              this.#evaluator.checkAborted();
+              partVec = topK.partitionColumnFor(groups, 0, length, this.#evaluator.pool);
+            }
+            if (partVec !== null) columns[partCol] = partVec;
+          }
+          const selection = { rows, count: rows.length };
+          if (this.#sort.push({ length, columns, selection }) === "blocked")
+            await this.#sort.ready();
+          await yieldTask();
+          this.#evaluator.checkAborted();
         }
-        const selection = { rows, count: rows.length };
-        if (this.#sort.push({ length, columns, selection }) === "blocked") await this.#sort.ready();
-        await yieldTask();
-        this.#evaluator.checkAborted();
+        store.truncate(k * store.chunkRows);
       }
     } finally {
       topK.close();
@@ -632,19 +1003,25 @@ export class WindowOperator implements Operator {
     const grouped = this.#grouped;
     if (grouped === null) return;
     this.#grouped = null;
+    grouped.releaseTracking();
     this.#evaluator.profile.groupedFallbacks++;
     try {
       // Queued behind its fence: an abort may have landed before it started.
       this.#evaluator.checkAborted();
-      if (this.spec.checkpointable) await this.#enableOrdinals();
+      if (this.spec.checkpointable && !this.#boundedRanking) await this.#enableOrdinals();
       const store = grouped.store;
       for (let k = store.chunkCount - 1; k >= 0; k--) {
-        const columns = grouped.batchColumns(k);
+        let columns = grouped.batchColumns(k, this.#evaluator.pool);
+        while ("needed" in columns) {
+          await this.#evaluator.io.need(columns.needed);
+          columns = grouped.batchColumns(k, this.#evaluator.pool);
+        }
         const length = Math.min(store.chunkRows, store.rows - k * store.chunkRows);
+        const raw = { length, columns, selection: null };
         if (
           length > 0 &&
           this.#sort.push(
-            this.#withOrdinals({ length, columns, selection: null }, BigInt(k * store.chunkRows)),
+            this.#boundedRanking ? raw : this.#withOrdinals(raw, BigInt(k * store.chunkRows)),
           ) === "blocked"
         )
           await this.#sort.ready();
@@ -722,6 +1099,19 @@ export class WindowOperator implements Operator {
         this.#evaluator.checkAborted();
         if (topK.add(batch)) {
           transfer?.release();
+          if (
+            !this.#lockedToTopK &&
+            topK.shouldSwitchToGroupedRows(
+              this.spec.roomBytes ?? this.#grant.held,
+              this.spec.estimatedRows,
+            ) &&
+            groupedSortable(this.spec.types, this.spec.partitionBy, this.spec.orderBy)
+          ) {
+            this.#pending = this.#track(
+              this.#groupedLikelyFits ? this.#switchTopKToGrouped() : this.#fallbackTopK(),
+            );
+            return "blocked";
+          }
           return "ready";
         }
         return this.#pushAfterFallback(() => this.#fallbackTopK(), batch, start, transfer);
@@ -731,7 +1121,52 @@ export class WindowOperator implements Operator {
         this.#evaluator.checkAborted();
         if (grouped.add(batch)) {
           transfer?.release();
+          if (grouped.rows >= this.#nextGroupedRecheck) {
+            this.#nextGroupedRecheck = grouped.rows + 32_768;
+            if (this.#canReturnToTopK(grouped, false)) {
+              this.#pending = this.#track(this.#switchGroupedToTopK().then(() => undefined));
+              return "blocked";
+            }
+          }
           return "ready";
+        }
+        if (this.#canReturnToTopK(grouped, true)) {
+          this.#pending = this.#track(
+            Promise.resolve()
+              .then(() => this.#switchGroupedToTopK())
+              .then(
+                async (returned) => {
+                  try {
+                    this.#evaluator.checkAborted();
+                  } catch (error) {
+                    transfer?.release();
+                    throw error;
+                  }
+                  if (returned && this.#groupedTopK !== null) {
+                    if (this.#groupedTopK.add(batch)) {
+                      transfer?.release();
+                      return;
+                    }
+                    await this.#fallbackTopK();
+                  } else if (this.#grouped !== null) {
+                    await this.#fallback();
+                  }
+                  try {
+                    this.#evaluator.checkAborted();
+                  } catch (error) {
+                    transfer?.release();
+                    throw error;
+                  }
+                  if (this.#sort.push(this.#withOrdinals(batch, start), transfer) === "blocked")
+                    return this.#sort.ready();
+                },
+                (error: unknown) => {
+                  transfer?.release();
+                  throw error;
+                },
+              ),
+          );
+          return "blocked";
         }
         // The fence is published before the fallback starts: an abort it causes waits for it.
         return this.#pushAfterFallback(() => this.#fallback(), batch, start, transfer);
@@ -802,17 +1237,25 @@ export class WindowOperator implements Operator {
         if (grouped !== null) {
           // Once sorted, the sort operator is not needed: released before the evaluator ends.
           const sorted = this.#evaluator.finishGrouped(grouped, () => {
-            if (this.#sort instanceof SortOperator) this.#sort.discard();
+            if (this.#sort instanceof GroupTopKOperator)
+              this.#sort.abort(new Error("Window ranking route retired"));
+            else this.#sort.discard();
           });
           const after = (done: boolean): MaybePromise<void> => {
             if (done) {
               this.#grouped = null;
-              return;
+              return this.#sort instanceof GroupTopKOperator ? this.#sort.closed : undefined;
             }
             // The grant refused the sort's arrays: the sort operator sorts instead.
             return this.#track(Promise.resolve().then(() => this.#fallback())).then(() => {
               this.#dropOrdinals();
-              return this.#sort.finish();
+              const inner = this.#sort.finish();
+              if (!(this.#sort instanceof GroupTopKOperator)) return inner;
+              const close = async () => {
+                this.#evaluator.close();
+                await this.closed;
+              };
+              return isPromise(inner) ? inner.then(close) : close();
             });
           };
           result = isPromise(sorted) ? sorted.then(after) : after(sorted);
@@ -1053,6 +1496,13 @@ interface Output {
   readonly ids: Int32Array;
 }
 
+/** Rows `ids[at …]` of a store. */
+interface StoreRows {
+  store: ColumnStore;
+  ids: Int32Array;
+  at: number;
+}
+
 /**
  * The partition evaluator: the sort's downstream. Receives sorted rows, gathers one partition
  * at a time, computes its functions and pushes its rows with their results.
@@ -1090,10 +1540,15 @@ class Evaluator implements Operator {
   /**
    * The output rows of small partitions, gathered into one batch: a partition of one row went
    * down as a batch of its own, and one sum per customer spent nearly all its time in pushes.
-   * It goes down before a larger partition's rows, a loan or an error, so the rows before those
-   * reach the consumer as they would alone.
+   * Batch targets ramp up from 1 row by 4x per flush up to `BATCH_ROWS` / `PACKED_BYTES`, so a
+   * small `LIMIT` stops after a few partitions while a full query still amortizes pushes.
+   * Partitions gathered into the same batch ARE evaluated before the batch goes down; `#packed`
+   * flushes before a larger partition's rows, a loan, or an error, so if earlier rows already
+   * satisfy a `LIMIT`, the later partition's error is suppressed.
    */
   #packed: ColumnStore | null = null;
+  /** Minimum rows to gather into `#packed` before flushing; grows 4x per flush up to `BATCH_ROWS`. */
+  #packTarget = 1;
   /** Offsets and defaults are evaluated after the rows before them were consumed: never packed. */
   readonly #packs: boolean;
   /** A push is on the stack: an error is the consumer's, which takes no more rows. */
@@ -1126,8 +1581,11 @@ class Evaluator implements Operator {
   /** Held row ids of the grouped path's current block (its arguments copy from them). */
   readonly #identity = new Int32Array(BATCH_ROWS);
   #loan: Loan | null = null;
+  /** What `keepRoom` keeps for good. */
+  #room = 0;
   /** Every function can stream: a partition the grant cannot hold streams instead of borrowing. */
   readonly #canStream: boolean;
+  readonly #canFastSingleRow: boolean;
   readonly #needsPeers: boolean;
   readonly #directShift: readonly boolean[];
   #argsMaterialized = false;
@@ -1152,6 +1610,8 @@ class Evaluator implements Operator {
     loans: 0,
     groupedRows: 0,
     groupedFallbacks: 0,
+    singleRowPartitions: 0,
+    flagRefusals: 0,
     sort: undefined as unknown as SortProfile,
   };
 
@@ -1187,6 +1647,7 @@ class Evaluator implements Operator {
     const skip = partitionRead(spec) ? -1 : this.#partitionColumn;
     this.#heldColumns = this.#allColumns.map((c) => (c === skip && c >= 0 ? -1 : c));
     this.#canStream = spec.functions.every((call) => streamable(spec, call) === null);
+    this.#canFastSingleRow = spec.functions.every((call) => canFastSingleRowCall(spec.types, call));
     this.#packs = spec.functions.every(
       (call) => call.offsetValue === undefined && !ordersDefault(call),
     );
@@ -1305,6 +1766,7 @@ class Evaluator implements Operator {
     const { types, functions } = this.spec;
     const room = windowMinimumBytes(types, functions.length) - sortMinimumBytes(types);
     if (!this.charge.keep(room)) throw new RangeError("A window's minimum must be admitted");
+    this.#room = room;
   }
 
   checkAborted(): void {
@@ -1463,77 +1925,87 @@ class Evaluator implements Operator {
     const groups = groupOf.length;
     let p = 0;
     let pPos = starts[0] ?? 0;
-    while (p < groups && !this.context.stopped?.()) {
-      const batchStart = pPos;
-      let batchCount = 0;
-      while (p < groups && batchCount < BATCH_ROWS) {
-        const pEnd = starts[p + 1] ?? 0;
-        const avail = pEnd - pPos;
-        if (avail <= 0) {
-          p++;
-          pPos = starts[p] ?? pPos;
-          continue;
+    try {
+      while (p < groups && !this.context.stopped?.()) {
+        const batchStart = pPos;
+        let batchCount = 0;
+        while (p < groups && batchCount < BATCH_ROWS) {
+          const pEnd = starts[p + 1] ?? 0;
+          const avail = pEnd - pPos;
+          if (avail <= 0) {
+            p++;
+            pPos = starts[p] ?? pPos;
+            continue;
+          }
+          const take = Math.min(avail, BATCH_ROWS - batchCount);
+          if (skippedPart) batchGids.fill(groupOf[p] ?? 0, batchCount, batchCount + take);
+          batchCount += take;
+          pPos += take;
+          if (pPos >= pEnd) {
+            p++;
+            pPos = starts[p] ?? pPos;
+          }
         }
-        const take = Math.min(avail, BATCH_ROWS - batchCount);
-        if (skippedPart) batchGids.fill(groupOf[p] ?? 0, batchCount, batchCount + take);
-        batchCount += take;
-        pPos += take;
-        if (pPos >= pEnd) {
-          p++;
-          pPos = starts[p] ?? pPos;
-        }
-      }
-      if (batchCount === 0) break;
-      gatherStore.reset(true);
-      const step = new RowStep(this.io, "window", "a row of the first ranks");
-      let added = gatherStore.appendFrom(topK.store, gatherCols, ids, batchStart, batchCount);
-      while (added === 0) {
+        if (batchCount === 0) break;
         gatherStore.reset(true);
-        yield step.ask(gatherStore.appendFromNeed(topK.store, gatherCols, ids[batchStart] ?? 0));
-        added = gatherStore.appendFrom(topK.store, gatherCols, ids, batchStart, 1);
-      }
-      step.end();
-      if (added < batchCount) {
-        // A refusal ends the batch at the rows it has: the next one goes on from there.
-        batchCount = added;
-        pPos = batchStart + added;
-        while (p > 0 && (starts[p] ?? 0) > pPos) p--;
-      }
-      const columns: Vector[] = this.spec.types.map((_, c) => gatherStore.chunk(c, 0));
-      if (skippedPart) {
-        const partVec = topK.partitionColumnFor(batchGids, 0, batchCount);
-        if (partVec !== null) columns[partCol] = partVec;
-      }
-      const rankVec: FlatVector =
-        call.type.kind === "int32"
-          ? (() => {
-              for (let i = 0; i < batchCount; i++) output.i32[i] = ranks[batchStart + i] ?? 0;
-              return {
+        const step = new RowStep(this.io, "window", "a row of the first ranks");
+        let added = gatherStore.appendFrom(topK.store, gatherCols, ids, batchStart, batchCount);
+        while (added === 0) {
+          gatherStore.reset(true);
+          yield step.ask(gatherStore.appendFromNeed(topK.store, gatherCols, ids[batchStart] ?? 0));
+          added = gatherStore.appendFrom(topK.store, gatherCols, ids, batchStart, 1);
+        }
+        step.end();
+        if (added < batchCount) {
+          // A refusal ends the batch at the rows it has: the next one goes on from there.
+          batchCount = added;
+          pPos = batchStart + added;
+          while (p > 0 && (starts[p] ?? 0) > pPos) p--;
+        }
+        const columns: Vector[] = this.spec.types.map((_, c) => gatherStore.chunk(c, 0));
+        if (skippedPart) {
+          const partStep = new RowStep(this.io, "window", "a partition key dictionary");
+          let partVec = topK.partitionColumnFor(batchGids, 0, batchCount, this.pool);
+          while (partVec !== null && "needed" in partVec) {
+            yield partStep.ask(partVec.needed);
+            partVec = topK.partitionColumnFor(batchGids, 0, batchCount, this.pool);
+          }
+          partStep.end();
+          if (partVec !== null) columns[partCol] = partVec;
+        }
+        const rankVec: FlatVector =
+          call.type.kind === "int32"
+            ? (() => {
+                for (let i = 0; i < batchCount; i++) output.i32[i] = ranks[batchStart + i] ?? 0;
+                return {
+                  form: "flat",
+                  type: call.type,
+                  length: batchCount,
+                  validity: null,
+                  data: { layout: "i32", values: output.i32 },
+                };
+              })()
+            : {
                 form: "flat",
                 type: call.type,
                 length: batchCount,
                 validity: null,
-                data: { layout: "i32", values: output.i32 },
-              };
-            })()
-          : {
-              form: "flat",
-              type: call.type,
-              length: batchCount,
-              validity: null,
-              data: {
-                layout: "int64",
-                values: {
-                  repr: "safe",
-                  values: ranks.subarray(batchStart, batchStart + batchCount),
+                data: {
+                  layout: "int64",
+                  values: {
+                    repr: "safe",
+                    values: ranks.subarray(batchStart, batchStart + batchCount),
+                  },
                 },
-              },
-            };
-      columns.push(rankVec);
-      this.profile.rowsOut += batchCount;
-      if (this.downstream.push({ length: batchCount, columns, selection: null }) === "blocked")
-        yield this.downstream.ready();
-      if (this.slice.due()) yield;
+              };
+        columns.push(rankVec);
+        this.profile.rowsOut += batchCount;
+        if (this.downstream.push({ length: batchCount, columns, selection: null }) === "blocked")
+          yield this.downstream.ready();
+        if (this.slice.due()) yield;
+      }
+    } finally {
+      topK.releaseReconstruct();
     }
     return true;
   }
@@ -1577,9 +2049,41 @@ class Evaluator implements Operator {
     const { ids, starts, breaks, groupOf } = order;
     this.profile.rowsIn += rows.rows;
     this.profile.groupedRows += rows.rows;
+    const soleCall = this.spec.functions.length === 1 ? this.spec.functions[0] : undefined;
+    if (
+      this.spec.streamRows === undefined &&
+      soleCall?.frame === null &&
+      (soleCall.fn === "row_number" || soleCall.fn === "rank" || soleCall.fn === "dense_rank") &&
+      (this.spec.topK !== undefined || !this.#canFastSingleRow || rows.rows > starts.length - 1)
+    ) {
+      const topK =
+        this.spec.topK !== undefined && Number.isSafeInteger(this.spec.topK) && this.spec.topK > 0
+          ? this.spec.topK
+          : null;
+      yield* this.#emitGroupedRanking(rows, order, soleCall, topK);
+      return true;
+    }
     for (let p = 0; p + 1 < starts.length && !this.context.stopped?.(); p++) {
       const s = starts[p] ?? 0;
       const e = starts[p + 1] ?? 0;
+      // Vectorized batch path for runs of consecutive 1-row partitions: avoids per-partition
+      // gather, scratch evaluation, 1-row packing, and store resets.
+      if (
+        this.#canFastSingleRow &&
+        e - s === 1 &&
+        p + 2 < starts.length &&
+        (starts[p + 2] ?? 0) - e === 1
+      ) {
+        let runEnd = p + 2;
+        while (
+          runEnd + 1 < starts.length &&
+          (starts[runEnd + 1] ?? 0) - (starts[runEnd] ?? 0) === 1
+        )
+          runEnd++;
+        yield* this.#emitSingleRowRun(rows, ids, starts, groupOf, p, runEnd);
+        p = runEnd - 1;
+        continue;
+      }
       if (e > s && this.#partitionColumn >= 0) {
         // The partition's value, once: its rows go out with it as a constant.
         const value = (this.#partitionStore ??= new ColumnStore(
@@ -1605,6 +2109,409 @@ class Evaluator implements Operator {
     }
     yield* this.#pushPacked();
     return true;
+  }
+
+  /**
+   * Batch-coalesced emission for sole `row_number`/`rank`/`dense_rank` over `GroupedRows`:
+   * avoids per-partition staging when there are many small partitions, and slices each
+   * partition at `topK` (preserving boundary peers for `rank` and peer groups for `dense_rank`).
+   */
+  *#emitGroupedRanking(
+    rows: GroupedRows,
+    order: {
+      readonly ids: Int32Array;
+      readonly starts: Int32Array;
+      readonly breaks: Uint8Array;
+      readonly groupOf: Int32Array;
+    },
+    call: WindowFunctionSpec,
+    topK: number | null,
+  ): SlicedJob<void> {
+    const { ids, starts, breaks, groupOf } = order;
+    const output = this.#outputs.value?.[0];
+    if (output === undefined) throw new RangeError("No window output");
+    const partCol = this.#partitionColumn;
+    const skippedPart = rows.skippedPartition && partCol >= 0;
+    const gatherCols = skippedPart ? this.#heldColumns : this.#allColumns;
+    const batchIds = this.#identity;
+    const batchGids = output.ids;
+    const batchF64 = output.f64;
+    const batchI32 = output.i32;
+    const isI32 = call.type.kind === "int32";
+    const fn = call.fn;
+    const gatherStore = (this.#block ??= new ColumnStore(
+      skippedPart
+        ? this.spec.types.map((type, c) => (c === partCol ? { kind: "bool" } : type))
+        : this.spec.types,
+      this.pool,
+      { chunkRows: BATCH_ROWS, targetBytes: Infinity, varlenBytes: 4096 },
+    ));
+    let batchCount = 0;
+    let batchTarget = 1;
+    const flushBatch = function* (self: Evaluator): SlicedJob<void> {
+      if (batchCount === 0) return;
+      const total = batchCount;
+      batchCount = 0;
+      const step = new RowStep(self.io, "window", "a row of grouped ranks");
+      let done = 0;
+      while (done < total) {
+        gatherStore.reset(true);
+        const most = step.held ? 1 : total - done;
+        let added = gatherStore.appendFrom(rows.store, gatherCols, batchIds, done, most);
+        while (added === 0) {
+          gatherStore.reset(true);
+          yield step.ask(gatherStore.appendFromNeed(rows.store, gatherCols, batchIds[done] ?? 0));
+          added = gatherStore.appendFrom(rows.store, gatherCols, batchIds, done, 1);
+        }
+        step.end();
+        const columns: Vector[] = self.spec.types.map((_, c) => gatherStore.chunk(c, 0));
+        if (skippedPart) {
+          const partStep = new RowStep(self.io, "window", "a partition key dictionary");
+          let partVec = rows.partitionColumnFor(batchGids, done, added, self.pool);
+          while (partVec !== null && "needed" in partVec) {
+            yield partStep.ask(partVec.needed);
+            partVec = rows.partitionColumnFor(batchGids, done, added, self.pool);
+          }
+          partStep.end();
+          if (partVec !== null) columns[partCol] = partVec;
+        }
+        const rankVec: FlatVector = isI32
+          ? {
+              form: "flat",
+              type: call.type,
+              length: added,
+              validity: null,
+              data: { layout: "i32", values: done === 0 ? batchI32 : batchI32.subarray(done) },
+            }
+          : {
+              form: "flat",
+              type: call.type,
+              length: added,
+              validity: null,
+              data: {
+                layout: "int64",
+                values: { repr: "safe", values: done === 0 ? batchF64 : batchF64.subarray(done) },
+              },
+            };
+        columns.push(rankVec);
+        self.profile.rowsOut += added;
+        done += added;
+        if (self.downstream.push({ length: added, columns, selection: null }) === "blocked")
+          yield self.downstream.ready();
+        if (self.context.stopped?.()) return;
+      }
+      if (batchTarget < BATCH_ROWS) batchTarget = Math.min(BATCH_ROWS, batchTarget * 4);
+    };
+    const groups = starts.length - 1;
+    try {
+      for (let p = 0; p < groups && !this.context.stopped?.(); p++) {
+        const s = starts[p] ?? 0;
+        const e = starts[p + 1] ?? 0;
+        const gid = groupOf[p] ?? 0;
+        let rank = 0;
+        let pos = 0;
+        for (let i = s; i < e; i++, pos++) {
+          if (fn === "row_number") {
+            rank = pos + 1;
+            if (topK !== null && rank > topK) break;
+          } else if (fn === "rank") {
+            if (pos === 0 || (breaks[i] ?? 1) !== 0) rank = pos + 1;
+            if (topK !== null && rank > topK) break;
+          } else {
+            if (pos === 0 || (breaks[i] ?? 1) !== 0) rank++;
+            if (topK !== null && rank > topK) break;
+          }
+          batchIds[batchCount] = ids[i] ?? 0;
+          if (skippedPart) batchGids[batchCount] = gid;
+          if (isI32) batchI32[batchCount] = rank;
+          else batchF64[batchCount] = rank;
+          batchCount++;
+          if (batchCount >= batchTarget) {
+            yield* flushBatch(this);
+            if (this.context.stopped?.()) return;
+          }
+          if (this.slice.tick()) yield;
+        }
+        if (this.slice.tick()) yield;
+      }
+      yield* flushBatch(this);
+    } finally {
+      rows.releaseReconstruct();
+    }
+  }
+
+  /**
+   * Emits consecutive 1-row partitions `[pFrom .. pTo)` in dense `BATCH_ROWS` batches directly
+   * from `rows.store`, bypassing per-partition `#held`/`#compute`/`#pack` cycles.
+   */
+  *#emitSingleRowRun(
+    rows: GroupedRows,
+    ids: Int32Array,
+    starts: Int32Array,
+    groupOf: Int32Array,
+    pFrom: number,
+    pTo: number,
+  ): SlicedJob<void> {
+    const outputs = this.#outputs.value;
+    if (outputs === null) throw new RangeError("No window outputs");
+    const partCol = this.#partitionColumn;
+    const skippedPart = rows.skippedPartition && partCol >= 0;
+    const gatherCols = skippedPart ? this.#heldColumns : this.#allColumns;
+    const gatherStore = new ColumnStore(
+      skippedPart
+        ? this.spec.types.map((type, c) => (c === partCol ? { kind: "bool" } : type))
+        : this.spec.types,
+      this.pool,
+      { chunkRows: BATCH_ROWS, targetBytes: Infinity, varlenBytes: 4096 },
+    );
+    let p = pFrom;
+    try {
+      while (p < pTo && !this.context.stopped?.()) {
+        const batchStart = starts[p] ?? 0;
+        const limitTarget = this.context.stopped !== undefined ? this.#packTarget : BATCH_ROWS;
+        const want = Math.min(limitTarget, BATCH_ROWS, pTo - p);
+        gatherStore.reset(true);
+        const step = new RowStep(this.io, "window", "a single-row partition batch");
+        let added = gatherStore.appendFrom(rows.store, gatherCols, ids, batchStart, want);
+        while (added === 0) {
+          gatherStore.reset(true);
+          yield step.ask(gatherStore.appendFromNeed(rows.store, gatherCols, ids[batchStart] ?? 0));
+          added = gatherStore.appendFrom(rows.store, gatherCols, ids, batchStart, 1);
+        }
+        step.end();
+        const columns: Vector[] = this.spec.types.map((_, c) => gatherStore.chunk(c, 0));
+        if (skippedPart) {
+          const partStep = new RowStep(this.io, "window", "a partition key dictionary");
+          let partVec = rows.partitionColumnFor(groupOf, p, added, this.pool);
+          while (partVec !== null && "needed" in partVec) {
+            yield partStep.ask(partVec.needed);
+            partVec = rows.partitionColumnFor(groupOf, p, added, this.pool);
+          }
+          partStep.end();
+          if (partVec !== null) columns[partCol] = partVec;
+        }
+        for (let f = 0; f < this.spec.functions.length; f++) {
+          const call = this.spec.functions[f];
+          const output = outputs[f];
+          if (call === undefined || output === undefined) continue;
+          columns.push(this.#singleRowVector(call, output, columns, added));
+        }
+        this.profile.partitions += added;
+        this.profile.singleRowPartitions += added;
+        if (this.#packs && added <= PACKED_PARTITION_ROWS) {
+          if (!(yield* this.#pack(columns, added))) {
+            yield* this.#pushPacked();
+            yield* this.#deliver(columns, added);
+          }
+        } else {
+          yield* this.#pushPacked();
+          yield* this.#deliver(columns, added);
+          if (this.#packTarget < BATCH_ROWS)
+            this.#packTarget = Math.min(BATCH_ROWS, this.#packTarget * 4);
+        }
+        p += added;
+        if (this.slice.due()) yield;
+      }
+    } finally {
+      rows.releaseReconstruct();
+      gatherStore.close();
+    }
+  }
+
+  /** Vectorized 1-row-partition result for `call` across `count` single-row partitions. */
+  #singleRowVector(
+    call: WindowFunctionSpec,
+    output: Output,
+    columns: readonly Vector[],
+    count: number,
+  ): Vector {
+    switch (call.fn) {
+      case "row_number":
+      case "rank":
+      case "dense_rank":
+        return call.type.kind === "int32"
+          ? { form: "constant", type: call.type, length: count, value: CONST_I32_ONE }
+          : { form: "constant", type: call.type, length: count, value: CONST_I64_ONE };
+      case "percent_rank":
+        return { form: "constant", type: call.type, length: count, value: CONST_F64_ZERO };
+      case "cume_dist":
+        return { form: "constant", type: call.type, length: count, value: CONST_F64_ONE };
+      case "ntile":
+        return { form: "constant", type: call.type, length: count, value: CONST_I32_ONE };
+      case "lag":
+      case "lead": {
+        const offset = typeof call.amount === "number" ? call.amount : 1;
+        if (offset === 0 && call.arg !== null) return columnOf(columns, call.arg);
+        const fb = call.fallback;
+        if (fb == null) return nullConstant(call.type, count);
+        if (fb.form === "constant") return { ...fb, length: count };
+        if (fb.form === "flat")
+          return { form: "constant", type: call.type, length: count, value: fb };
+        return nullConstant(call.type, count);
+      }
+      case "count_star":
+        return { form: "constant", type: call.type, length: count, value: CONST_I64_ONE };
+      case "count": {
+        if (call.arg === null)
+          return { form: "constant", type: call.type, length: count, value: CONST_I64_ONE };
+        const arg = columnOf(columns, call.arg);
+        if (arg.form === "constant") {
+          const ok = arg.value.validity === null || ((arg.value.validity[0] ?? 0) & 1) === 1;
+          if (ok) return { form: "constant", type: call.type, length: count, value: CONST_I64_ONE };
+          output.f64.fill(0, 0, count);
+          return {
+            form: "flat",
+            type: call.type,
+            length: count,
+            validity: null,
+            data: {
+              layout: "int64",
+              values: { repr: "safe", values: output.f64.subarray(0, count) },
+            },
+          };
+        }
+        const bits = arg.validity;
+        if (bits === null)
+          return { form: "constant", type: call.type, length: count, value: CONST_I64_ONE };
+        const dst = output.f64;
+        for (let i = 0; i < count; i++) dst[i] = ((bits[i >>> 5] ?? 0) >>> (i & 31)) & 1;
+        return {
+          form: "flat",
+          type: call.type,
+          length: count,
+          validity: null,
+          data: { layout: "int64", values: { repr: "safe", values: dst.subarray(0, count) } },
+        };
+      }
+      case "min":
+      case "max":
+      case "first_value":
+      case "last_value":
+        return columnOf(columns, call.arg ?? 0);
+      case "nth_value":
+        return call.amount === 1
+          ? columnOf(columns, call.arg ?? 0)
+          : nullConstant(call.type, count);
+      case "sum": {
+        const arg = columnOf(columns, call.arg ?? 0);
+        if (call.type.kind === "int64" && arg.form === "flat" && arg.data.layout === "i32") {
+          const src = arg.data.values;
+          const dst = output.f64;
+          for (let i = 0; i < count; i++) dst[i] = src[i] ?? 0;
+          return {
+            form: "flat",
+            type: call.type,
+            length: count,
+            validity: arg.validity,
+            data: { layout: "int64", values: { repr: "safe", values: dst.subarray(0, count) } },
+          };
+        }
+        if (
+          call.type.kind === "decimal" &&
+          (call.type.scale === null || call.type.scale === 0) &&
+          arg.form === "flat"
+        ) {
+          if (arg.data.layout === "i32") {
+            const src = arg.data.values;
+            const dst = output.f64;
+            for (let i = 0; i < count; i++) dst[i] = src[i] ?? 0;
+            return {
+              form: "flat",
+              type: call.type,
+              length: count,
+              validity: arg.validity,
+              data: {
+                layout: "decimal",
+                scale: 0,
+                scales: null,
+                coefficients: { repr: "safe", values: dst.subarray(0, count) },
+                specials: null,
+              },
+            };
+          }
+          if (arg.data.layout === "int64") {
+            return {
+              form: "flat",
+              type: call.type,
+              length: count,
+              validity: arg.validity,
+              data: {
+                layout: "decimal",
+                scale: 0,
+                scales: null,
+                coefficients:
+                  arg.data.values.repr === "safe"
+                    ? { repr: "safe", values: arg.data.values.values }
+                    : { repr: "int64", values: arg.data.values.values },
+                specials: null,
+              },
+            };
+          }
+        }
+        return arg;
+      }
+      case "avg": {
+        const arg = columnOf(columns, call.arg ?? 0);
+        if (call.type.kind === "float64") {
+          // PostgreSQL float8_accum starts with sum = +0, so avg(-0) = (+0 + -0) / 1 = +0.
+          if (arg.form === "flat" && arg.data.layout === "f64") {
+            const src = arg.data.values;
+            const dst = output.f64;
+            for (let i = 0; i < count; i++) {
+              const v = src[i] ?? 0;
+              dst[i] = v === 0 ? 0 : v;
+            }
+            return {
+              form: "flat",
+              type: call.type,
+              length: count,
+              validity: arg.validity,
+              data: { layout: "f64", values: dst.subarray(0, count) },
+            };
+          }
+          if (arg.form === "constant" && arg.value.data.layout === "f64") {
+            const ok = arg.value.validity === null || ((arg.value.validity[0] ?? 0) & 1) === 1;
+            if (ok && Object.is(arg.value.data.values[0] ?? 0, -0))
+              return { form: "constant", type: call.type, length: count, value: CONST_F64_ZERO };
+          }
+          return arg;
+        }
+        if (arg.form !== "flat") throw new TypeError("Expected flat integer average argument");
+        const bits = arg.validity;
+        if (bits === null) {
+          SINGLE_AVG_VALID.fill(1, 0, count);
+        } else {
+          for (let i = 0; i < count; i++)
+            SINGLE_AVG_VALID[i] = ((bits[i >>> 5] ?? 0) >>> (i & 31)) & 1;
+        }
+        let exact: ((row: number) => bigint) | null = null;
+        if (arg.data.layout === "i32") {
+          const src = arg.data.values;
+          for (let i = 0; i < count; i++) SINGLE_AVG_SUMS[i] = src[i] ?? 0;
+        } else if (arg.data.layout === "int64") {
+          if (arg.data.values.repr === "safe") {
+            SINGLE_AVG_SUMS.set(arg.data.values.values.subarray(0, count), 0);
+          } else {
+            const bigs = arg.data.values.values;
+            exact = (row) => bigs[row] ?? 0n;
+          }
+        }
+        return integerAverages(
+          call.type,
+          SINGLE_AVG_SUMS,
+          exact,
+          ONE_DIVISORS,
+          SINGLE_AVG_VALID,
+          bits,
+          0,
+          count,
+          output.limbs.subarray(0, 4 * count),
+          new Uint16Array(output.f32.buffer, 0, count),
+        );
+      }
+      default:
+        throw new TypeError(`Unsupported single-row window function ${call.fn}`);
+    }
   }
 
   /**
@@ -1716,43 +2623,39 @@ class Evaluator implements Operator {
       );
       done++;
     }
-    let source = store;
-    let rowIds = ids;
-    let from = at;
+    const given: StoreRows = { store, ids, at };
+    let rows = given;
     if (!spilled) {
       // The block is the held rows before … before + count.
       const identity = this.#identity;
       for (let i = 0; i < count; i++) identity[i] = before + i;
-      source = this.#held;
-      rowIds = identity;
-      from = 0;
+      rows = { store: this.#held, ids: identity, at: 0 };
     }
     this.#rows += count;
     const matOffset = materializedAt ?? 0;
-    const matFrom = from + matOffset;
-    const matCount = count - matOffset;
     if (
       this.#argsMaterialized &&
       this.#argColumns.length > 0 &&
-      matCount > 0 &&
-      !(yield* this.#appendAllFrom(this.#args, source, this.#argColumns, rowIds, matFrom, matCount))
+      matOffset < count &&
+      !(yield* this.#appendAllFrom(this.#args, rows, given, this.#argColumns, matOffset, count))
     ) {
       // The partition streams: the held rows (this block's included) go to its run.
       yield* this.#startStream();
       return;
     }
+    // Taken now: a refusal below may copy the held rows' lazy arguments, these rows' included.
+    const lazy = !this.#argsMaterialized;
     for (let f = 0; f < this.#sources.length; f++) {
       const isDirect = this.#directShift[f] === true;
-      if (isDirect && !this.#argsMaterialized) continue;
+      if (isDirect && lazy) continue;
       const target = this.#sources[f];
       const call = this.spec.functions[f];
       if (target === null || target === undefined || call?.arg === null || call === undefined)
         continue;
-      const srcFrom = isDirect ? matFrom : from;
-      const srcCount = isDirect ? matCount : count;
+      const first = isDirect ? matOffset : 0;
       if (
-        srcCount > 0 &&
-        !(yield* this.#appendAllFrom(target, source, [call.arg], rowIds, srcFrom, srcCount))
+        first < count &&
+        !(yield* this.#appendAllFrom(target, rows, given, [call.arg], first, count))
       ) {
         yield* this.#startStream();
         return;
@@ -1760,22 +2663,37 @@ class Evaluator implements Operator {
     }
   }
 
-  /** `#appendAll` from a store by row ids (true when done; false: the partition streams). */
+  /**
+   * `#appendAll` of `rows` from `first` up to `count`, by row ids (true when done; false: the
+   * partition streams). The rows may be the held ones: once those leave memory, `rows` names the
+   * same rows where they were `given`.
+   */
   *#appendAllFrom(
     target: ColumnStore,
-    source: ColumnStore,
+    rows: StoreRows,
+    given: StoreRows,
     columns: readonly number[],
-    ids: Int32Array,
-    at: number,
+    first: number,
     count: number,
   ): SlicedJob<boolean> {
-    let done = 0;
+    let done = first;
+    let reclaimed = -1;
     while (done < count) {
-      done += target.appendFrom(source, columns, ids, at + done, count - done);
+      done += target.appendFrom(rows.store, columns, rows.ids, rows.at + done, count - done);
       if (done >= count) return true;
       if (yield* this.#releasePacked()) continue;
       if (this.#canStream) return false;
-      const need = target.appendFromNeed(source, columns, ids[at + done] ?? 0) + 64 * 1024;
+      if (this.#held.rows > 0) {
+        Object.assign(rows, given);
+        yield* this.#spillRows();
+        continue;
+      }
+      const id = rows.ids[rows.at + done] ?? 0;
+      const need = target.appendFromNeed(rows.store, columns, id) + 64 * 1024;
+      if (reclaimed !== done) {
+        reclaimed = done;
+        if (yield* this.#reclaim(need)) continue;
+      }
       if (this.#loan !== null) throw noRoom("window", need, "a partition's arguments");
       yield* this.#borrow(need);
     }
@@ -1837,8 +2755,10 @@ class Evaluator implements Operator {
     // Partition and peer boundaries for the whole batch, column by column (row 0 against the
     // last row taken).
     if (count > (this.#changes.value?.part.length ?? 0)) {
-      if (!this.charge.allocate(2 * count))
-        throw new RangeError("Window boundary flags could not be allocated");
+      // Only a batch past `BATCH_ROWS` grows them; the sort's output stores end at that.
+      let held = this.charge.allocate(2 * count);
+      if (!held && (yield* this.#releasePacked())) held = this.charge.allocate(2 * count);
+      if (!held) throw noRoom("window", 2 * count, "a batch's boundary flags");
       const part = new Uint8Array(count);
       const peer = new Uint8Array(count);
       const grown = new WindowOwner({ part, peer }, this.charge, 2 * count);
@@ -1862,7 +2782,7 @@ class Evaluator implements Operator {
     let from = 0;
     for (let r = 0; r < count; r++) {
       if (this.#rows + (r - from) === 0) {
-        this.#flag(0, 1);
+        if (!this.#flag(0, 1)) yield* this.#roomForFlags(0, 1);
         continue;
       }
       if (partChanged[r] === 1) {
@@ -1870,27 +2790,35 @@ class Evaluator implements Operator {
         from = r;
         yield* this.#flushPartition();
         if (this.context.stopped?.()) return;
-        this.#flag(0, 1);
+        if (!this.#flag(0, 1)) yield* this.#roomForFlags(0, 1);
         continue;
       }
-      this.#flag(this.#rows + (r - from), peerChanged[r] ?? 1);
+      if (!this.#flag(this.#rows + (r - from), peerChanged[r] ?? 1)) {
+        // The rows before this one join the partition first: they may have to leave memory.
+        yield* this.#gather(columns, from, r - from);
+        from = r;
+        yield* this.#roomForFlags(this.#rows, peerChanged[r] ?? 1);
+      }
       if ((r & 1023) === 1023 && this.slice.due()) yield;
     }
     yield* this.#gather(columns, from, count - from);
     if (count > 0) yield* this.#remember(columns, count - 1);
   }
 
-  /** Marks partition row `i` as starting a peer group (1) or not (0), growing the flags. */
-  #flag(i: number, value: number): void {
-    // A streaming partition finds its peers again as it is read.
-    if (this.#streaming) return;
+  /**
+   * Marks partition row `i` as starting a peer group (1) or not (0), growing the flags. False,
+   * with nothing marked, when the grant refuses the growth (`#roomForFlags`).
+   */
+  #flag(i: number, value: number): boolean {
+    // No function reads them, or a streaming partition finds its peers again as it is read.
+    if (!this.#needsPeers || this.#streaming) return true;
     const length = this.#newGroup?.value?.length ?? 0;
     if (i >= length) {
       const size = Math.max(4096, length * 2, i + 1);
       // Charged in full while the old flags are copied (governor rule 4), then the old freed.
       const charge =
         size === 4096 && !this.pool.owes && this.pool.room >= size ? this.pool : this.charge;
-      if (!charge.allocate(size)) throw noRoom("window", size, "a partition's peer flags");
+      if (!charge.allocate(size)) return false;
       const grown = new Uint8Array(size);
       if (this.#newGroup?.value != null) grown.set(this.#newGroup.value);
       this.#newGroup?.release();
@@ -1898,6 +2826,30 @@ class Evaluator implements Operator {
     }
     const flags = this.#newGroup?.value;
     if (flags != null) flags[i] = value;
+    return true;
+  }
+
+  /**
+   * `#flag(i, value)` was refused memory: gives back what the partition can work without. The
+   * gathered output goes first; then the partition streams, which needs no flags, or, where a call
+   * has no streamed form, its rows go to the run. Then others' reclaimable memory is asked for,
+   * and last comes the one progress loan.
+   */
+  *#roomForFlags(i: number, value: number): SlicedJob<void> {
+    this.profile.flagRefusals++;
+    if ((yield* this.#releasePacked()) && this.#flag(i, value)) return;
+    if (this.#canStream) {
+      yield* this.#startStream();
+      return;
+    }
+    if (this.#held.rows > 0) {
+      yield* this.#spillRows();
+      if (this.#flag(i, value)) return;
+    }
+    const need = Math.max(4096, 2 * i);
+    if ((yield* this.#reclaim(need)) && this.#flag(i, value)) return;
+    if (this.#loan === null) yield* this.#borrow(need);
+    if (!this.#flag(i, value)) throw noRoom("window", need, "a partition's peer flags");
   }
 
   /** The kept key row is compared: room borrowed for it goes back before the next step borrows. */
@@ -1981,9 +2933,11 @@ class Evaluator implements Operator {
         return;
       }
     }
+    // Taken now: a refusal below may copy the held rows' lazy arguments, these rows' included.
+    const lazy = !this.#argsMaterialized;
     for (let f = 0; f < this.#sources.length; f++) {
       const isDirect = this.#directShift[f] === true;
-      if (isDirect && !this.#argsMaterialized) continue;
+      if (isDirect && lazy) continue;
       const source = this.#sources[f];
       const call = this.spec.functions[f];
       if (source === null || source === undefined || call?.arg === null || call === undefined)
@@ -2002,8 +2956,8 @@ class Evaluator implements Operator {
 
   /**
    * Appends every row to an argument or source store: true when done. `streamable`: on a
-   * refusal, false (the caller streams the partition instead); else one progress loan, or false
-   * without `borrow`.
+   * refusal, false (the caller streams the partition instead); else the held rows go to the run,
+   * others' memory is reclaimed and one progress loan is taken, or false without `borrow`.
    */
   *#appendAll(
     store: ColumnStore,
@@ -2014,13 +2968,22 @@ class Evaluator implements Operator {
     borrow = true,
   ): SlicedJob<boolean> {
     let done = 0;
+    let reclaimed = -1;
     while (done < count) {
       done += store.append(vectors, null, from + done, count - done);
       if (done >= count) return true;
       if (yield* this.#releasePacked()) continue;
       if (!borrow || (streamable && this.#canStream)) return false;
+      if (this.#held.rows > 0) {
+        yield* this.#spillRows();
+        continue;
+      }
       // One bounded step (rule 5): the next row (its chunk, if it opens one) and headroom.
       const need = store.appendNeed(vectors, from + done) + 64 * 1024;
+      if (reclaimed !== done) {
+        reclaimed = done;
+        if (yield* this.#reclaim(need)) continue;
+      }
       if (this.#loan !== null) throw noRoom("window", need, "a partition's arguments");
       yield* this.#borrow(need);
     }
@@ -2154,9 +3117,7 @@ class Evaluator implements Operator {
           yield* this.#streamResident();
           return;
         }
-        if (this.#loan === null) yield* this.#borrow(bytes);
-        else yield* this.#spillRows();
-        if (!this.charge.allocate(bytes))
+        if (!(yield* this.#allocateUnstreamed(bytes)))
           throw noRoom("window", bytes, "a partition's exact values");
       }
       this.#wideResults = new WindowOwner(scratch.big, this.charge, bytes);
@@ -2243,6 +3204,10 @@ class Evaluator implements Operator {
 
   /** Copies a small partition's output into `#packed`; false when it must go down by itself. */
   *#pack(columns: readonly Vector[], count: number): SlicedJob<boolean> {
+    if (this.#packTarget === 1 && (this.#packed === null || this.#packed.rows === 0)) {
+      this.#packTarget = 4;
+      return false;
+    }
     const packed = (this.#packed ??= new ColumnStore(
       [
         ...this.spec.types,
@@ -2256,7 +3221,10 @@ class Evaluator implements Operator {
     ));
     for (;;) {
       const before = packed.rows;
-      if (packed.append(columns, null, 0, count) === count) return true;
+      if (packed.append(columns, null, 0, count) === count) {
+        if (packed.rows >= this.#packTarget) yield* this.#pushPacked();
+        return true;
+      }
       // Full, or refused by the grant: a partition's rows stay together.
       packed.truncate(before);
       if (before === 0) return false;
@@ -2272,6 +3240,8 @@ class Evaluator implements Operator {
     if (this.context.stopped?.() !== true) yield* this.#deliver(packed.vectors(), packed.rows);
     emptyWideChunks(packed);
     packed.reset();
+    if (this.#packTarget < BATCH_ROWS)
+      this.#packTarget = Math.min(BATCH_ROWS, this.#packTarget * 4);
   }
 
   /**
@@ -2307,17 +3277,48 @@ class Evaluator implements Operator {
     return true;
   }
 
+  /**
+   * Charges `bytes` for a partition that cannot stream, after giving back what it can work
+   * without: its rows go to the run first. Then others' reclaimable memory is asked for (caches,
+   * rows that can be flushed), and last comes the one (small) progress loan.
+   */
+  *#allocateUnstreamed(bytes: number): SlicedJob<boolean> {
+    if (this.charge.allocate(bytes)) return true;
+    if (this.#held.rows > 0) {
+      yield* this.#spillRows();
+      if (this.charge.allocate(bytes)) return true;
+    }
+    if ((yield* this.#reclaim(bytes)) && this.charge.allocate(bytes)) return true;
+    if (this.#loan !== null) return false;
+    yield* this.#borrow(bytes);
+    return this.charge.allocate(bytes);
+  }
+
+  /** Asks for others' reclaimable memory: the statement fails without `bytes`. */
+  *#reclaim(bytes: number): SlicedJob<boolean> {
+    let room = false;
+    if (this.grant.reclaimRoom !== undefined)
+      yield this.grant.reclaimRoom(bytes, this.context.signal, true).then((made) => {
+        room = made;
+      });
+    return room;
+  }
+
   /** Sends the held rows of a partition that cannot stream to its run, their arguments kept. */
   *#spillRows(): SlicedJob<void> {
     if (this.#held.rows > 0) yield* this.#materializeArgs();
     if (this.#held.rows > 0) yield this.#spillHeld();
   }
 
-  /** One progress loan, after the gathered output went down and gave its memory back. */
+  /**
+   * One progress loan, after the gathered output went down and gave its memory back. Held whole
+   * until it is repaid: the sort shares the grant, and would take what is not in use yet.
+   */
   *#borrow(bytes: number): SlicedJob<void> {
     yield* this.#releasePacked();
     yield this.grant.borrow(bytes, this.context.signal).then((loan) => {
       this.#loan = loan;
+      this.charge.holdMore(bytes);
       this.profile.loans++;
     });
   }
@@ -2334,17 +3335,21 @@ class Evaluator implements Operator {
     const current = this.#scratch;
     const previousCapacity = current?.value?.capacity ?? 0;
     if (previousCapacity >= n) return current?.value ?? null;
-    const capacity = Math.max(n, 2 * (previousCapacity || 1024));
-    const bytes = Scratch.bytes(capacity, this.spec.functions.length, this.#argColumns.length);
+    let capacity = Math.max(n, 2 * (previousCapacity || 1024));
+    let bytes = Scratch.bytes(capacity, this.spec.functions.length, this.#argColumns.length);
     // The new scratch is charged in full while the old one is live (governor rule 4), then
     // the old one's charge goes (review B7-p2d-1 #5).
     let held = this.charge.allocate(bytes);
     if (!held && (yield* this.#releasePacked())) held = this.charge.allocate(bytes);
     if (!held) {
       if (this.#canStream) return null;
-      if (this.#loan === null) yield* this.#borrow(bytes);
-      else yield* this.#spillRows();
-      if (!this.charge.allocate(bytes)) throw noRoom("window", bytes, "a partition's rows");
+      // The last partition's scratch goes first, and this one's is no larger than its rows.
+      current?.release();
+      this.#scratch = null;
+      capacity = n;
+      bytes = Scratch.bytes(capacity, this.spec.functions.length, this.#argColumns.length);
+      if (!(yield* this.#allocateUnstreamed(bytes)))
+        throw noRoom("window", bytes, "a partition's rows");
     }
     const scratch = new Scratch(capacity, this.spec.functions.length, this.#argColumns.length);
     this.#scratch = new WindowOwner(scratch, this.charge, bytes);
@@ -3307,8 +4312,10 @@ class Evaluator implements Operator {
     if (run !== null) yield this.files.release(run);
     this.profile.peakHeldBytes = Math.max(this.profile.peakHeldBytes, this.charge.peak);
     if (this.#loan !== null) {
-      // The loan may back the scratch and the peer flags: they go first, then the loan.
+      // The loan may back the packed output, the scratch and the peer flags: they go first.
+      yield* this.#releasePacked();
       this.#dropScratch();
+      this.charge.keep(this.#room);
       this.#loan.repay();
       this.#loan = null;
     }
@@ -3372,14 +4379,15 @@ class Evaluator implements Operator {
     this.#dropWideResults();
     this.#dropScratch();
     this.#changes.release();
-    this.#loan?.repay();
-    this.#loan = null;
     if (this.#defaultBatch !== null) emptyWideChunks(this.#defaultBatch);
     this.#defaultBatch?.close();
     this.#defaultBatch = null;
     this.pages.close();
     this.pool.close();
     this.charge.keep(0);
+    // Last: the pool, or the room this window keeps, may be what the loan backs by now.
+    this.#loan?.repay();
+    this.#loan = null;
     this.profile.spilledBytes = this.files.written;
     this.#closing = this.files.closeAll().finally(() => {
       this.grant.close();

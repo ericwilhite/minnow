@@ -12,6 +12,7 @@ import type {
   TableIndex,
 } from "../../engine/schema.js";
 import type { SqlDomain } from "../../storage/types.js";
+import { physicalTypeOfName, samePhysicalType } from "../types.js";
 
 const INT64_MIN = -(2n ** 63n);
 const INT64_MAX = 2n ** 63n - 1n;
@@ -179,6 +180,19 @@ export const nativeMigrationHooks: NativeMigrationHooks = {
       throw new TypeError(
         `Column domains cannot change: ${tableName}.${columnName} (existing ${existingDeclaredType ?? existing.type}, schema says ${definedDeclaredType ?? defined.type})`,
       );
+    }
+  },
+  sameArrayType(existing: SqlDomain | undefined, defined: SqlDomain | undefined): boolean {
+    if (existing?.kind !== "array" || defined?.kind !== "array") return false;
+    // `INTEGER[]`, as SQL records it, `integer[]` and `int4[]` are one type, as for a scalar.
+    try {
+      return samePhysicalType(
+        physicalTypeOfName(existing.element),
+        physicalTypeOfName(defined.element),
+      );
+    } catch {
+      // An element type with no storage of its own: only the same name is the same type.
+      return false;
     }
   },
   nativeValuesEqual,

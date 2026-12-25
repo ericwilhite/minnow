@@ -5,6 +5,7 @@
  */
 import { describe, expect, it, vi } from "vitest";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
+import { bigintBytes } from "../memory/governor.js";
 import { SpillCorruptionError } from "../spill/contract.js";
 import { MemorySpillFile, MemorySpillService } from "../spill/memory-spill.js";
 import type { PhysicalType } from "../types.js";
@@ -19,6 +20,7 @@ import {
   SpilledRun,
   decodePage,
   pageHeader,
+  wideDecimalSlotBytes,
 } from "./spill-pages.js";
 
 const FREE = { allocate: () => true, free: () => undefined };
@@ -728,5 +730,51 @@ describe("runs that share one spill file", () => {
     await files.sealAll();
     expect(log.sealed).toBe(3);
     await files.closeAll();
+  });
+
+  it("wideDecimalSlotBytes rounds up 64-bit limbs and matches decodePage charges against bigintBytes", () => {
+    // Exact limb-rounding boundaries (kills Math.floor(byteLength / 8) undercharging).
+    expect(wideDecimalSlotBytes(0)).toBe(24);
+    expect(wideDecimalSlotBytes(1)).toBe(24);
+    expect(wideDecimalSlotBytes(8)).toBe(24);
+    expect(wideDecimalSlotBytes(9)).toBe(32);
+    expect(wideDecimalSlotBytes(16)).toBe(32);
+    expect(wideDecimalSlotBytes(17)).toBe(40);
+    expect(wideDecimalSlotBytes(24)).toBe(40);
+    expect(wideDecimalSlotBytes(25)).toBe(48);
+
+    // Every wide BigInt from 1 to 64 magnitude bytes charges at least `bigintBytes(v)` on decode
+    // and matches `PageWriter.lastWideBytes` identically.
+    const values: bigint[] = [0n];
+    for (let bytes = 1; bytes <= 64; bytes++) {
+      const mag = (1n << BigInt(bytes * 8 - 2)) + 3n;
+      values.push(mag, -mag);
+    }
+    const type: PhysicalType = { kind: "decimal", precision: null, scale: null };
+    const col: FlatVector = {
+      form: "flat",
+      type,
+      length: values.length,
+      validity: null,
+      data: {
+        layout: "decimal",
+        scale: null,
+        scales: new Uint16Array(values.length),
+        coefficients: { repr: "wide", values },
+        specials: null,
+      },
+    };
+    const writer = new PageWriter(FREE, 16 * 1024);
+    const page = writer.encode(
+      { queryId: 1, run: 0, partition: 0, sequence: 0 },
+      [col],
+      values.length,
+    );
+    expect(page).not.toBeNull();
+    const decoded = decodeOrThrow(defined(page), [type]);
+    expect(decoded.charged).toBe(writer.lastWideBytes);
+    let minBigintSum = 0;
+    for (const v of values) minBigintSum += bigintBytes(v);
+    expect(decoded.charged).toBeGreaterThanOrEqual(minBigintSum);
   });
 });

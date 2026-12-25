@@ -158,11 +158,14 @@ describe("subplans that several operators need", () => {
     ]);
   });
 
-  it("computes small tables again", () => {
+  it("computes small tables again for two uses, but shares three or more", () => {
     const sql = twice("SELECT k a,sum(m) b FROM o GROUP BY k");
+    const thrice =
+      "WITH c AS (SELECT k a,sum(m) b FROM o GROUP BY k) SELECT count(*) FROM c x JOIN c y ON x.a=y.a JOIN c z ON z.a=x.a";
     rows = 999;
     try {
       expect(shared(sql)).toEqual([]);
+      expect(shared(thrice)).toEqual(["aggregate 2"]);
     } finally {
       rows = 10_000;
     }

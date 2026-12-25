@@ -46,7 +46,7 @@ import { compileIntervalArithmetic } from "./interval-arithmetic.js";
 import { compileTimeArithmetic } from "./time-arithmetic.js";
 import { compileTemporalSubtract } from "./temporal-subtract.js";
 import { compileDateTrunc } from "./date-trunc.js";
-import { compileJson } from "./json.js";
+import { compileJson, jsonHostOf } from "./json.js";
 import { compileRegex } from "./regex.js";
 import { compileJsonEdit } from "./json-edit.js";
 import { compileJsonInspect } from "./json-inspect.js";
@@ -65,7 +65,14 @@ import { compileExtremum, compileText } from "./text.js";
 import { compileCast } from "./cast.js";
 import { compileCompare, compileDistinctFrom } from "./compare.js";
 import { compileInList, compileJunction, compileNot, compileTest } from "./logic.js";
-import { flatOf, isValidSlot, slotOf, type Compiled, type OutputArena } from "./vectors.js";
+import {
+  flatOf,
+  isValidSlot,
+  retyped,
+  slotOf,
+  type Compiled,
+  type OutputArena,
+} from "./vectors.js";
 
 /** Parameter slot values, filled per execution (`BoundParameters.slots` plus init plans and clock). */
 export interface ParameterSlots {
@@ -193,7 +200,7 @@ class RetypeNode implements Compiled {
     readonly input: Compiled,
   ) {}
   evaluate(batch: Batch, rows: Selection | null): Vector {
-    return { ...this.input.evaluate(batch, rows), type: this.type };
+    return retyped(this.input.evaluate(batch, rows), this.type);
   }
 }
 
@@ -208,6 +215,33 @@ class ConstantNode implements Compiled {
   evaluate(batch: Batch): Vector {
     this.#vector.length = batch.length;
     return this.#vector;
+  }
+}
+
+/**
+ * An expression that two places of one evaluation read: computed for the first (`evaluate`), and
+ * given to the second as it is (`again`, asked for some of the same rows). Computed for each, a
+ * volatile expression would give them different values, and one that a slice stops (row-expr-host.ts)
+ * would drop the result for the one's rows whenever the other's were asked for, without end.
+ */
+class OnceNode implements Compiled {
+  #value: Vector | null = null;
+  readonly again: Compiled;
+  constructor(readonly inner: Compiled) {
+    this.again = {
+      type: inner.type,
+      evaluate: () => {
+        const value = this.#value;
+        if (value === null) throw new Error("An expression was read again before it was computed");
+        return value;
+      },
+    };
+  }
+  get type(): PhysicalType {
+    return this.inner.type;
+  }
+  evaluate(batch: Batch, rows: Selection | null): Vector {
+    return (this.#value = this.inner.evaluate(batch, rows));
   }
 }
 
@@ -308,12 +342,41 @@ function fillRandomBytes(target: Uint8Array): void {
   }
 }
 
+function sameVolatileSelection(
+  cachedRows: Uint16Array | null,
+  cachedCount: number,
+  rows: Selection | null,
+): boolean {
+  if (rows === null) return cachedCount === -1;
+  if (cachedRows === null || cachedCount !== rows.count) return false;
+  const b = rows.rows;
+  for (let k = 0; k < cachedCount; k++) {
+    if (cachedRows[k] !== b[k]) return false;
+  }
+  return true;
+}
+
 function compileVolatile(fn: string, type: PhysicalType, arena: OutputArena): Compiled {
   if (fn === "random") {
     const out = arena.flat({ kind: "float64" });
+    let cachedEpoch = 0;
+    let cachedBatchLen = -1;
+    let cachedCount = -2;
+    let cachedRows: Uint16Array | null = null;
     return {
       type,
       evaluate(batch, rows) {
+        // Look up the host lazily: `random()` is often compiled before a sibling JSON node
+        // installs the `RowExpressionHost` on `arena`.
+        const epoch = jsonHostOf(arena)?.volatileEpoch ?? 0;
+        if (
+          epoch !== 0 &&
+          epoch === cachedEpoch &&
+          batch.length === cachedBatchLen &&
+          sameVolatileSelection(cachedRows, cachedCount, rows)
+        ) {
+          return out.vector;
+        }
         const values = (out.vector.data as { values: Float64Array }).values;
         if (rows === null) {
           for (let i = 0; i < batch.length; i++) values[i] = Math.random();
@@ -325,15 +388,42 @@ function compileVolatile(fn: string, type: PhysicalType, arena: OutputArena): Co
         }
         out.vector.length = batch.length;
         out.vector.validity = null;
+        if (epoch !== 0) {
+          cachedEpoch = epoch;
+          cachedBatchLen = batch.length;
+          if (rows === null) {
+            cachedCount = -1;
+            cachedRows = null;
+          } else {
+            cachedCount = rows.count;
+            if (cachedRows === null || cachedRows.length < rows.count) {
+              cachedRows = new Uint16Array(rows.count);
+            }
+            cachedRows.set(rows.rows.subarray(0, rows.count));
+          }
+        }
         return out.vector;
       },
     };
   }
   if (fn === "gen_random_uuid") {
     const out = arena.flat({ kind: "uuid" });
+    let cachedEpoch = 0;
+    let cachedBatchLen = -1;
+    let cachedCount = -2;
+    let cachedRows: Uint16Array | null = null;
     return {
       type,
       evaluate(batch, rows) {
+        const epoch = jsonHostOf(arena)?.volatileEpoch ?? 0;
+        if (
+          epoch !== 0 &&
+          epoch === cachedEpoch &&
+          batch.length === cachedBatchLen &&
+          sameVolatileSelection(cachedRows, cachedCount, rows)
+        ) {
+          return out.vector;
+        }
         const bytes = (out.vector.data as { bytes: Uint8Array }).bytes;
         if (rows === null) {
           if (batch.length > 0) {
@@ -354,6 +444,20 @@ function compileVolatile(fn: string, type: PhysicalType, arena: OutputArena): Co
         }
         out.vector.length = batch.length;
         out.vector.validity = null;
+        if (epoch !== 0) {
+          cachedEpoch = epoch;
+          cachedBatchLen = batch.length;
+          if (rows === null) {
+            cachedCount = -1;
+            cachedRows = null;
+          } else {
+            cachedCount = rows.count;
+            if (cachedRows === null || cachedRows.length < rows.count) {
+              cachedRows = new Uint16Array(rows.count);
+            }
+            cachedRows.set(rows.rows.subarray(0, rows.count));
+          }
+        }
         return out.vector;
       },
     };
@@ -823,15 +927,16 @@ function bindKernel(
       const nullValue = allocateFlat(expr.type, 1);
       nullValue.length = 1;
       nullValue.validity = new Uint32Array(1);
+      const once = new OnceNode(a);
       return compileCase(
         expr.type,
         [
           {
-            when: compileCompare("=", a, b, null, arena),
+            when: compileCompare("=", once, b, null, arena),
             then: new ConstantNode(expr.type, nullValue),
           },
         ],
-        a,
+        once.again,
         arena,
       );
     }

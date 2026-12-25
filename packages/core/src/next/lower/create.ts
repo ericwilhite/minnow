@@ -40,7 +40,14 @@ import { markEitherJoins } from "./either-joins.js";
 import { orderedPages } from "./ordered-page.js";
 import { narrowReads } from "./narrow-reads.js";
 import { pageFirst } from "./page-first.js";
-import { descriptorOf, lowerDdl, relationExists, tableInput, tryLowerNativeDdl } from "./ddl.js";
+import {
+  ctasQueryText,
+  descriptorOf,
+  lowerDdl,
+  relationExists,
+  tableInput,
+  tryLowerNativeDdl,
+} from "./ddl.js";
 import { frontEndError, PlanningError, unsupported } from "./errors.js";
 import type { ExpressionState } from "./expressions.js";
 import type { RowLocking, CompiledQuery } from "../../plan/model.js";
@@ -119,18 +126,6 @@ const SETTINGS: Readonly<Record<string, string>> = {
   is_superuser: "on",
   max_identifier_length: "63",
 };
-
-/**
- * The query of `CREATE TABLE [IF NOT EXISTS] name AS query`, as written: the compiled statement
- * keeps no text of it, and its follow-up INSERT must lower it again at the new catalog version.
- */
-
-function ctasQueryText(text: string): string {
-  const match =
-    /^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"(?:[^"]|"")+"|[^\s(]+)\s+AS\s+/iu.exec(text);
-  if (match === null) throw new PlanningError("Malformed CREATE TABLE AS", "42601");
-  return text.slice(match[0].length).replace(/;\s*$/u, "");
-}
 
 interface Planning {
   readonly builder: PlanBuilder;
@@ -855,6 +850,7 @@ function lowerStatementText(text: string, context: LoweringContext): LoweredStat
         parameters: [],
         change: result.change,
         followUp: result.followUp,
+        ...(result.added === undefined ? {} : { added: result.added }),
       };
     }
   }

@@ -23,7 +23,7 @@
 import type { ColumnDef, IndexDef, TableDef } from "../access/catalog.js";
 import { FEW_LOOKUP_KEYS, lookupLimits } from "../ir/costs.js";
 import type { Rel, ScalarExpr } from "../ir/ir.js";
-import { jsonExpression } from "../ir/json-expression.js";
+import { jsonExpression, slicedJsonInspect } from "../ir/json-expression.js";
 import { samePhysicalType, type PhysicalType, type StatValue } from "../types.js";
 import {
   civilFromDays,
@@ -1382,7 +1382,8 @@ export function accessPath(
   // 3. Synchronous scan predicates cannot own resumable JSON workspaces. Keep the full
   // conjunction in one filter frame, preserving its short-circuit order and IR profiles.
   const predicate = andOf(conjuncts);
-  const deferred = predicate !== null && jsonExpression(predicate);
+  const deferred =
+    predicate !== null && (jsonExpression(predicate) || slicedJsonInspect(predicate));
   const scan: Rel = {
     op: "scan",
     id: builder.id(),

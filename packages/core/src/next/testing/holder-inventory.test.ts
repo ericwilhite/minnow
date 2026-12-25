@@ -73,6 +73,11 @@ export const HOLDER_INVENTORY: readonly Row[] = [
     reports: ["held grants and a lent owner"],
   },
   {
+    file: "owner/added-default.ts",
+    label: "alter/added-default",
+    reports: ["held grants and a lent owner"],
+  },
+  {
     file: "owner/native-root-credits.ts",
     label: "native root step",
     reports: ["held grants and a lent owner"],
@@ -378,6 +383,20 @@ const ROW_TESTS: Readonly<Record<string, () => Promise<void>>> = {
       const seen = recordHolders();
       await migrate(schema([table("t", { id: column.integer().unique().autoIncrement() })]));
       const [request] = checkRow(seen, row("migration/identity"));
+      sameGrants(request?.holdings?.lent?.grants, writerOf(core.harness.path));
+      expect(typeof request?.holdings?.pins).toBe("function");
+    } finally {
+      await core.close();
+    }
+  },
+
+  async "alter/added-default"() {
+    const core = await new StorageCore(4).open();
+    try {
+      await core.execute("CREATE TABLE t(id INT PRIMARY KEY)");
+      const seen = recordHolders();
+      await core.execute("ALTER TABLE t ADD COLUMN c DATE DEFAULT CURRENT_DATE");
+      const [request] = checkRow(seen, row("alter/added-default"));
       sameGrants(request?.holdings?.lent?.grants, writerOf(core.harness.path));
       expect(typeof request?.holdings?.pins).toBe("function");
     } finally {

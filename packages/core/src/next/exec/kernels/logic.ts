@@ -429,6 +429,7 @@ const LOOKUP_KINDS: Partial<Record<PhysicalType["kind"], InLookup["kind"]>> = {
   text: "bytes",
   bytes: "bytes",
   uuid: "bytes",
+  enum: "bytes",
   decimal: "ordered",
 };
 const INT64_SAFE = Number.MAX_SAFE_INTEGER;

@@ -63,6 +63,10 @@ export class KeptCharge extends Charge {
   keep(bytes: number): boolean {
     return this.#set(bytes, this.#used);
   }
+  /** Holds `bytes` more than it does now, such as a loan just taken, until the next `keep`. */
+  holdMore(bytes: number): boolean {
+    return this.#set(Math.max(this.#kept, this.#used) + bytes, this.#used);
+  }
   override allocate(bytes: number): boolean {
     return this.#set(this.#kept, this.#used + bytes);
   }
@@ -515,13 +519,15 @@ export class SpillIo {
 
   /** Called with each staging chunk before it is encoded as a page (the sort measures pages). */
   onFlush: ((staging: ColumnStore) => void) | null = null;
-  /** Scalar page statistics only; does not disable borrowed oversized-row writes. */
+  /** Scalar page statistics after encoding; does not disable borrowed oversized-row writes. */
   onPage:
     | ((
         run: SpilledRun,
         columns: readonly FlatVector[],
         rows: number,
         header: { run: number; partition: number },
+        encodedBytes: number,
+        wideDecodeBytes: number,
       ) => void)
     | null = null;
 
@@ -648,9 +654,6 @@ export class SpillIo {
     if (staging.rows === 0) return;
     this.onFlush?.(staging);
     const columns = staging.vectors();
-    this.onPage?.(run, columns, staging.rows, header);
-    const oversized =
-      staging.rows === 1 && PageWriter.encodedBytes(columns, 1) > staging.targetBytes;
     const pageHeader = {
       queryId: this.context.queryId,
       run: header.run,
@@ -663,6 +666,8 @@ export class SpillIo {
       page = this.pages.encode(pageHeader, columns, staging.rows);
       if (page === null) throw new RangeError("A spill page could not be encoded");
     }
+    this.onPage?.(run, columns, staging.rows, header, page.length, this.pages.lastWideBytes);
+    const oversized = staging.rows === 1 && page.length > staging.targetBytes;
     if (run.write) await run.write(page, staging.rows);
     else await this.files.append(run, page, staging.rows);
     this.pages.shrinkIf(oversized || this.pool.owes);
@@ -712,7 +717,6 @@ export class SpillIo {
             const views = vectors
               .slice(0, staging.types.length)
               .map((vector) => sortRowView(vector, row));
-            this.onPage?.(run, views, 1, header);
             const page = this.pages.encode(
               { queryId: this.context.queryId, ...header, sequence: run.pageCount },
               views,
@@ -724,6 +728,7 @@ export class SpillIo {
                 this.pages.growthFor(views, 1),
                 "a row's page",
               );
+            this.onPage?.(run, views, 1, header, page.length, this.pages.lastWideBytes);
             if (run.write) await run.write(page, 1);
             else await this.files.append(run, page, 1);
             this.pages.shrinkIf(true);

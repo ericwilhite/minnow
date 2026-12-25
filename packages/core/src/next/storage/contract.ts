@@ -300,6 +300,9 @@ export interface RangeRead {
   readonly target: Uint8Array;
 }
 
+/** Runs one bounded step of an audit when its caller has room for it. */
+export type AuditTurn = (step: () => Promise<void>) => Promise<void>;
+
 export interface StoreSession {
   readonly epoch: number;
   /** Owner-private identity for prepared root frames; wrappers preserve this value. */
@@ -374,8 +377,11 @@ export interface StoreSession {
    * that throws, rejects, gives NaN, or does not answer within a second counts as null too.
    */
   estimateRoom?(): Promise<number | null>;
-  /** Optional backend-wide physical integrity check; called by audit and test-build open. */
-  audit?(signal?: AbortSignal): Promise<void>;
+  /**
+   * Optional backend-wide physical integrity check; called by audit and test-build open. Writes may
+   * run beside it: it reads in steps, each consistent in itself, and `turn` runs one step at a time.
+   */
+  audit?(signal?: AbortSignal, turn?: AuditTurn): Promise<void>;
 
   /** Body length in bytes (excluding header slots), as this session sees it. */
   logLength(): number;

@@ -27,6 +27,10 @@
  * (`openScan`): it funds the index's cursor, the row reads beside it and the sort together, and
  * names what the check keeps meanwhile. With that granted, nothing queues any more: whoever the
  * memory waits for may itself wait for what the check holds.
+ *
+ * **Giving way.** A comparison can run for as long as its index is large, and a commit that needs
+ * the memory it holds would wait as long. Once a write has waited `WRITE_WAIT_MS`, a comparison
+ * that sorts gives its sort up, and one that does not is refused, which ends the check.
  */
 import type { IndexDef, TableDef } from "../access/catalog.js";
 import type { IndexRangePlan, MaybePromise } from "../access/key-index.js";
@@ -41,6 +45,7 @@ import { StoreQuotaError } from "../storage-errors.js";
 import type { StoreSession } from "../storage/contract.js";
 import { ReadDeniedError } from "../storage/extents.js";
 import { withDeadline } from "../storage/fence.js";
+import { linkSignals, ownedController } from "../signals.js";
 import { taskClock, yieldTask } from "../task.js";
 import type { Vector } from "../vector/vector.js";
 import { compareBytes } from "../vector/varlen.js";
@@ -82,6 +87,8 @@ const ROOM_TRIES = 50;
 export const SORT_ROOM_TRIES = 5;
 /** How long a store may take to say what room it has. A browser's estimate may never come. */
 export const ROOM_ANSWER_MS = 1_000;
+/** How long a write may wait for memory before a comparison gives its own back (`besideWrites`). */
+const WRITE_WAIT_MS = 1_000;
 /** What writing a piece needs beside it: an encoder's block index, fences and buffers. */
 const WRITE_BYTES = 2 * 1024 * 1024;
 
@@ -97,6 +104,8 @@ export interface IndexCheckHost {
   endSort(sort: IndexBuild): Promise<void>;
   /** Whether the store has room for `bytes` of temporary data and for other writes beside them. */
   hasDiskRoom(bytes: number): Promise<boolean>;
+  /** How long a write has waited for memory now; 0 when none waits. */
+  writeWaitedMs(): number;
 }
 
 export interface IndexCheckInput {
@@ -174,6 +183,7 @@ export class IndexSortError extends Error {
 
 /** `error`, which ended a step of the sort's own, as what the check does about it. */
 function sortError(error: unknown): Error {
+  if (error instanceof SortRefusedError) return error;
   return isBudgetRefusal(error) ||
     error instanceof MemtableMemoryError ||
     error instanceof MemoryAdmissionError ||
@@ -730,6 +740,29 @@ async function openScan(host: IndexCheckHost, input: IndexCheckInput): Promise<O
   }
 }
 
+/**
+ * Runs a comparison, with a signal that aborts with `refusal` once a write has waited too long for
+ * memory (see "Giving way").
+ */
+async function besideWrites<T>(
+  host: IndexCheckHost,
+  { signal, ...input }: Comparison,
+  refusal: () => Error,
+  work: (input: Comparison) => Promise<T>,
+): Promise<T> {
+  const way = ownedController();
+  const linked = linkSignals([signal, way.signal]);
+  const timer = setInterval(() => {
+    if (host.writeWaitedMs() >= WRITE_WAIT_MS) way.abort(refusal());
+  }, WRITE_WAIT_MS / 4);
+  try {
+    return await work({ ...input, signal: linked.signal });
+  } finally {
+    clearInterval(timer);
+    linked.release();
+  }
+}
+
 /** Null when the sort's memory is not free now: a wait for it could take longer than it saves. */
 async function compareSorted(
   host: IndexCheckHost,
@@ -742,10 +775,12 @@ async function compareSorted(
     if (!sortGrant.tryGrow(minimumBytes + besideBytes)) return null;
     sortGrant.release(besideBytes);
     const room = sortRoom(opened.input.grant);
-    return await mergeSorted(
+    return await besideWrites(
       host,
       { ...opened.input, room },
-      { scan, keys, sortGrant, pieceBytes, diskBytes },
+      () => new SortRefusedError(null),
+      (comparison) =>
+        mergeSorted(host, comparison, { scan, keys, sortGrant, pieceBytes, diskBytes }),
     );
   } finally {
     opened.close();
@@ -874,94 +909,104 @@ async function compareByRow(
   host: IndexCheckHost,
   input: IndexCheckInput,
 ): Promise<IndexCheckResult> {
-  const { table, def, index, signal } = input;
+  // First: a wait for memory begins here, with none of the rows' held yet.
+  const opened = await openScan(host, input);
+  try {
+    return await besideWrites(
+      host,
+      opened.input,
+      () => new ReadDeniedError(opened.input.grant.held),
+      (comparison) => compareRows(comparison, opened),
+    );
+  } finally {
+    opened.close();
+  }
+}
+
+async function compareRows(
+  input: Comparison,
+  { scan, keys: batch }: Pick<Opened, "scan" | "keys">,
+): Promise<IndexCheckResult> {
+  const { table, def, index, signal, grant } = input;
   const columns = new KeyColumns(def, index);
   let expected = 0,
     valid = 0,
     orphans = 0;
-  // First: a wait for memory begins here, with none of the rows' held yet.
-  const opened = await openScan(host, input);
-  const { scan, keys: batch } = opened;
-  const { grant } = opened.input;
-  try {
-    if (columns.required) for (const segment of table.segments) expected += segment.liveRowCount;
-    else
-      await eachLiveChunk(opened.input, columns, (vectors, ids) => {
-        for (let row = 0; row < ids.length; row++) if (!columns.hasNull(vectors, row)) expected++;
-        return Promise.resolve();
-      });
-    const { bytes, offsets } = scan.capture;
-    for (;;) {
-      signal.throwIfAborted();
-      const next = scan.next();
-      const count = next instanceof Promise ? await next : next;
-      if (count === 0) break;
-      const deletions = new Map<number, DeletionVector | null>();
-      const ids: number[] = [];
-      const entries: number[] = [];
-      try {
-        for (let k = 0; k < count; k++) {
-          const rowId = scan.accept(k);
-          if (rowId === null) continue;
-          const locator = scan.locators[k] ?? 0;
-          const segment = Math.floor(locator / SEGMENT_ROWS);
-          let deleted = deletions.get(segment);
-          if (deleted === undefined) {
-            deleted = await withRoom(
-              grant,
-              (budget) => need(table.segments[segment]).deletions(budget),
-              signal,
-            );
-            deletions.set(segment, deleted);
-          }
-          if (deleted?.isDeleted(locator % SEGMENT_ROWS) === true) {
-            orphans++;
-            continue;
-          }
-          ids.push(rowId);
-          entries.push(k);
+  if (columns.required) for (const segment of table.segments) expected += segment.liveRowCount;
+  else
+    await eachLiveChunk(input, columns, (vectors, ids) => {
+      for (let row = 0; row < ids.length; row++) if (!columns.hasNull(vectors, row)) expected++;
+      return Promise.resolve();
+    });
+  const { bytes, offsets } = scan.capture;
+  for (;;) {
+    signal.throwIfAborted();
+    const next = scan.next();
+    const count = next instanceof Promise ? await next : next;
+    if (count === 0) break;
+    const deletions = new Map<number, DeletionVector | null>();
+    const ids: number[] = [];
+    const entries: number[] = [];
+    try {
+      for (let k = 0; k < count; k++) {
+        const rowId = scan.accept(k);
+        if (rowId === null) continue;
+        const locator = scan.locators[k] ?? 0;
+        const segment = Math.floor(locator / SEGMENT_ROWS);
+        let deleted = deletions.get(segment);
+        if (deleted === undefined) {
+          deleted = await withRoom(
+            grant,
+            (budget) => need(table.segments[segment]).deletions(budget),
+            signal,
+          );
+          deletions.set(segment, deleted);
         }
-        if (ids.length > 0) {
-          const read = await readKeys(opened.input, columns, ids);
-          try {
-            const nulls = await eachKeyBatch(
-              opened.input,
-              columns,
-              batch,
-              read.vectors,
-              ids.length,
-              (from, encoded) => {
-                for (let k = 0; k < encoded; k++) {
-                  const entry = need(entries[from + k]);
-                  const same = compareBytes(
-                    batch.writer.bytes,
-                    batch.offsets[k] ?? 0,
-                    batch.offsets[k + 1] ?? 0,
-                    bytes,
-                    offsets[entry] ?? 0,
-                    offsets[entry + 1] ?? 0,
-                  );
-                  if (same === 0) valid++;
-                  else orphans++;
-                }
-              },
-            );
-            // An index holds no entry of a null key.
-            orphans += nulls;
-          } finally {
-            grant.free(read.charged);
-          }
+        if (deleted?.isDeleted(locator % SEGMENT_ROWS) === true) {
+          orphans++;
+          continue;
         }
-      } finally {
-        for (const segment of deletions.keys()) dropRoot(table.segments[segment]);
-        releaseUnused(grant);
+        ids.push(rowId);
+        entries.push(k);
       }
-      await breathe(signal);
+      if (ids.length > 0) {
+        const read = await readKeys(input, columns, ids);
+        try {
+          const nulls = await eachKeyBatch(
+            input,
+            columns,
+            batch,
+            read.vectors,
+            ids.length,
+            (from, encoded) => {
+              for (let k = 0; k < encoded; k++) {
+                const entry = need(entries[from + k]);
+                const same = compareBytes(
+                  batch.writer.bytes,
+                  batch.offsets[k] ?? 0,
+                  batch.offsets[k + 1] ?? 0,
+                  bytes,
+                  offsets[entry] ?? 0,
+                  offsets[entry + 1] ?? 0,
+                );
+                if (same === 0) valid++;
+                else orphans++;
+              }
+            },
+          );
+          // An index holds no entry of a null key.
+          orphans += nulls;
+        } finally {
+          grant.free(read.charged);
+        }
+      }
+    } finally {
+      for (const segment of deletions.keys()) dropRoot(table.segments[segment]);
+      releaseUnused(grant);
     }
-    return result(expected, valid, orphans + scan.orphans);
-  } finally {
-    opened.close();
+    await breathe(signal);
   }
+  return result(expected, valid, orphans + scan.orphans);
 }
 
 function isNullAt(vector: Vector, row: number): boolean {

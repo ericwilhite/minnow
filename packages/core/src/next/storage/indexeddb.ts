@@ -73,6 +73,7 @@ import {
   StoreClosedError,
   StoreCorruptionError,
   type AcquireOptions,
+  type AuditTurn,
   type DataRange,
   type OwnerLease,
   type RangeRead,
@@ -1061,7 +1062,7 @@ class IdbSession implements StoreSession {
   }
 
   /** Whole physical record/index checks are explicit, fenced, and never silently omitted. */
-  async audit(signal?: AbortSignal): Promise<void> {
+  async audit(signal?: AbortSignal, turn?: AuditTurn): Promise<void> {
     this.#live();
     signal?.throwIfAborted();
     if (this.#failure === null) await this.#commit();
@@ -1069,8 +1070,8 @@ class IdbSession implements StoreSession {
       close: () => undefined,
       transaction: (stores, _mode, _durability, body) => this.#lease.read(stores, body),
     };
-    await ByteStore.audit(db, "data", signal);
-    await ByteStore.audit(db, "log", signal);
+    await ByteStore.audit(db, "data", signal, turn);
+    await ByteStore.audit(db, "log", signal, turn);
   }
 
   async dataLength(): Promise<number> {

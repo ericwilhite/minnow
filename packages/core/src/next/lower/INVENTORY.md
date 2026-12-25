@@ -825,6 +825,8 @@ absence remains SQL NULL. API fractional numbers and Date inputs use their decla
 types. Generated-column/backfill combinations refuse before mutation. The constant-only
 backfill boundary remains explicit: values requiring executor-only casts (for example UUID,
 INTERVAL and JSONB) still refuse with 0A000; this unit does not evaluate runtime casts in lowering.
+SQL's `ADD COLUMN ... DEFAULT` has no such boundary: lowering returns a default that is not a literal
+as `LoweredDdl.added`, and the owner computes it when the statement runs (`owner/added-default.ts`).
 `catalog-backfill-create.test.ts` compares shipped introspection and rows, with ordinary WAL
 and native checkpoint reopen, continued writes and zero retained governor bytes.
 
@@ -844,8 +846,8 @@ No extension-policy proposal is implemented here; existing framing and gates are
 
 Initial managed-table creation forwards literal/generator backfills to the same typed
 `tableInput` path. Each generator runs once per create, and its value (never the function)
-survives WAL/native reopen. Identical migrations do not rerun it. REAL backfills requiring
-runtime casts remain 0A000: the primitive API Float64 shortcut is not a SQL REAL evaluator.
+survives WAL/native reopen. Identical migrations do not rerun it. SQL REAL defaults of an added
+column use the executor's cast, never the primitive API Float64 shortcut.
 The PGlite control includes ordinary fractions and both overflow/underflow (22003) boundaries.
 
 ### Catalog default source identity

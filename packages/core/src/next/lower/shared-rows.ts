@@ -23,8 +23,10 @@ import type { AggregateCall, OutputColumn, PhysicalPlan, Rel, ScalarExpr } from 
 import { mapColumns, type PlanBuilder } from "./plan.js";
 import { mapInputs } from "./tree.js";
 
-/** Below this many rows read, the plans cost less than keeping rows does. */
+/** Below this many rows read, two uses cost less than keeping rows does. */
 const WORTH_ROWS = 1_000;
+/** At this many uses or more, sharing avoids repeated aggregate/DISTINCT/window runs even on small tables. */
+const WORTH_USES = 3;
 
 const VOLATILE: ReadonlySet<string> = new Set([
   ...VOLATILE_FUNCTIONS,
@@ -248,7 +250,8 @@ export function shareRepeatedRows(
   };
   plans.forEach(visit);
 
-  const worth = (rel: Rel): boolean => {
+  const worth = (rel: Rel, uses: readonly Shareable[]): boolean => {
+    if (uses.length >= WORTH_USES) return true;
     builder.dependsOnStatistics();
     return rowsRead(rel, builder) >= WORTH_ROWS;
   };
@@ -262,7 +265,7 @@ export function shareRepeatedRows(
     if (uses === undefined || uses.length < 2) return marked;
     let plan = shared.get(id);
     if (plan === undefined) {
-      plan = worth(rel) ? new Shared(builder, shapes, marked, uses) : null;
+      plan = worth(rel, uses) ? new Shared(builder, shapes, marked, uses) : null;
       shared.set(id, plan);
       if (plan !== null)
         sharedPlans.push({

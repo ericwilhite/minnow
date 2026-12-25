@@ -7,6 +7,7 @@
  * As for `json-parts.ts`, a writer declines what it does not write itself (coefficients past
  * 2^53, a scale past 15, values of a megabyte), and the caller runs the general kernel for it.
  */
+import { isBoundedDecimalText } from "../../ir/json-expression.js";
 import { formatDate } from "../../temporal.js";
 import { formatSqlTimestamp } from "../../temporal-text.js";
 import { int64At } from "../../vector/int64.js";
@@ -14,6 +15,7 @@ import type { Int64Values, Vector } from "../../vector/vector.js";
 import { sqlScalarText } from "../sql-array-text.js";
 import { writeDate, writeTimestamp } from "./digits.js";
 import {
+  DECLINED,
   FLOAT_TEXT,
   INT32_TEXT,
   INT64_TEXT,
@@ -31,8 +33,19 @@ import {
   type JsonPart,
   type JsonRowWriter,
 } from "./json-parts.js";
-import type { DecimalData } from "./numeric.js";
+import { coefficientAt, scaleAt, type DecimalData } from "./numeric.js";
 import { flatOf, isValidSlot } from "./vectors.js";
+
+/** Formats a bounded finite `NUMERIC(p, s)` (`0 <= s <= p <= 38`) in PostgreSQL decimal notation. */
+export function formatBoundedDecimal(coefficient: bigint, scale: number): string {
+  const negative = coefficient < 0n;
+  const digits = (negative ? -coefficient : coefficient).toString();
+  if (scale === 0) return negative ? `-${digits}` : digits;
+  const sign = negative ? "-" : "";
+  if (digits.length <= scale) return `${sign}0.${"0".repeat(scale - digits.length)}${digits}`;
+  const split = digits.length - scale;
+  return `${sign}${digits.slice(0, split)}.${digits.slice(split)}`;
+}
 
 /** The widest constant that is copied into a batch's fixed text. */
 const CONSTANT_BYTES = 4096;
@@ -90,6 +103,8 @@ class DecimalPart extends Slots implements JsonPart {
     vector: Vector,
     readonly data: DecimalData,
     readonly bound: number,
+    /** Declared `NUMERIC(p, s)` with `0 <= s <= p <= 38`: fits in `BOUNDED_TEXT_WIDTH` without declining. */
+    readonly bounded: boolean,
   ) {
     super(vector);
   }
@@ -99,7 +114,13 @@ class DecimalPart extends Slots implements JsonPart {
     const special = this.data.specials?.[slot] ?? 0;
     if (special !== 0)
       return writeAscii(special === 1 ? "NaN" : special === 2 ? "Infinity" : "-Infinity", out, at);
-    return writeDecimalSlot(this.data, slot, out, at);
+    const end = writeDecimalSlot(this.data, slot, out, at);
+    if (end !== DECLINED || !this.bounded) return end;
+    return writeAscii(
+      formatBoundedDecimal(coefficientAt(this.data, slot), scaleAt(this.data, slot)),
+      out,
+      at,
+    );
   }
 }
 class DatePart extends Slots implements JsonPart {
@@ -189,8 +210,14 @@ export function textPart(
       return data.layout === "f32" || data.layout === "f64"
         ? new FloatPart(vector, data.values, count * FLOAT_TEXT)
         : null;
-    case "decimal":
-      return data.layout === "decimal" ? new DecimalPart(vector, data, count * FLOAT_TEXT) : null;
+    case "decimal": {
+      if (data.layout !== "decimal") return null;
+      const bounded = isBoundedDecimalText(type);
+      // Bounded NUMERIC(p, s) (0 <= s <= p <= 38) prints at most p + 3 bytes (`-0.` + p digits),
+      // and writeDecimalSlot requires at least FLOAT_TEXT bytes of trailing room.
+      const width = bounded ? Math.max(FLOAT_TEXT, (type.precision ?? 38) + 3) : FLOAT_TEXT;
+      return new DecimalPart(vector, data, count * width, bounded);
+    }
     case "bool":
       return data.layout === "bool"
         ? new FormattedPart(

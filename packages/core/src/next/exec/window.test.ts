@@ -677,6 +677,7 @@ export async function runWindow(
     int64?: "safe" | "int64";
     allocations?: number[];
     sink?: CollectSink;
+    stopped?: () => boolean;
   } = {},
 ) {
   const minimum = windowMinimumBytes(spec.types, spec.functions.length);
@@ -696,7 +697,16 @@ export async function runWindow(
   const ownedGrant = observeGrant(grant, options.allocations);
   const kept = observeKept(ownedGrant, options.allocations);
   const sink = options.sink ?? new CollectSink(options.blockEvery ?? 0);
-  const op = new WindowOperator(spec, { grant: ownedGrant, spill, queryId: 6 }, sink);
+  const op = new WindowOperator(
+    spec,
+    {
+      grant: ownedGrant,
+      spill,
+      queryId: 6,
+      ...(options.stopped === undefined ? {} : { stopped: options.stopped }),
+    },
+    sink,
+  );
   try {
     await drive(
       new ArraySource(
@@ -1331,16 +1341,61 @@ describe("window: partitions of mixed sizes against the oracle", () => {
         if (blockEvery > 0) reach.reach("a blocked consumer");
         if (lazy) reach.reach(plain ? "a column default" : "a lazy default");
         if (result.profile.streamedPartitions > 0) reach.reach("a streamed partition");
-        // A batch holds 2,048 rows, or fewer of wide text. A large partition goes down by itself,
-        // after the rows gathered before it.
+        // A batch ramps 1 -> 4 -> 16 -> 64 -> 256 -> 1,024 -> 2,048 rows (at most 6 extra pushes),
+        // then holds 2,048 rows (or fewer of wide text). A large partition goes down by itself.
         const alone = sizes.filter((size) => size > 256).length;
         if ((!lazy || plain) && !streams)
           expect(
             result.pushes,
             `${String(rows.length)} rows in ${String(sizes.length)} partitions`,
-          ).toBeLessThanOrEqual(2 * Math.ceil(rows.length / 2048) + 3 * alone + 1);
+          ).toBeLessThanOrEqual(2 * Math.ceil(rows.length / 2048) + 3 * alone + 7);
       }
     }, 120_000);
+
+  it("evaluates few partitions before a small LIMIT stops", async () => {
+    for (const [partSize, limit, maxPartitions] of [
+      [1, 5, 5],
+      [2, 5, 3],
+      [20, 5, 1],
+      [200, 5, 1],
+      [2, 100, 180],
+    ] as const) {
+      for (const sortPath of ["grouped", "sort"] as const) {
+        reach.beginHistory();
+        const total = 4096;
+        const rows: Row[] = Array.from({ length: total }, (_, id) => [
+          Math.floor(id / partSize),
+          id,
+          (id % 17) / 2,
+          BigInt(id % 11),
+          `s${String(id % 7)}`,
+          1,
+          id,
+        ]);
+        const spec: WindowSpec = {
+          types: TYPES,
+          partitionBy: [P],
+          orderBy: [{ column: K, direction: "asc", nulls: "last", collation: null }],
+          functions: [
+            { fn: "sum", arg: X, frame: null, type: DBL },
+            { fn: "count", arg: X, frame: null, type: BIG },
+            { fn: "min", arg: Y, frame: null, type: BIG },
+            { fn: "max", arg: Y, frame: null, type: BIG },
+          ],
+          sortPath,
+        };
+        const sink = new CollectSink(0);
+        const stopped = () => sink.rows.length >= limit;
+        const result = await runWindow(spec, rows, { sink, stopped });
+        expect(sink.rows.length).toBeGreaterThanOrEqual(limit);
+        expect(
+          result.profile.partitions,
+          `partSize=${String(partSize)} limit=${String(limit)} path=${sortPath}`,
+        ).toBeLessThanOrEqual(maxPartitions);
+        reach.reach("small limit stops early");
+      }
+    }
+  });
 
   // The rows small partitions left gathered are the first memory a large one gets back, then its
   // own rows, then the progress loan: however little there is, it completes. Its calls have no
@@ -2842,6 +2897,33 @@ describe("window: R23 slices and the abort signal", () => {
       }
     },
   );
+
+  it("closes the evaluator grant when finish-time grouped ranking falls back to GroupTopKOperator (kills q2-fallback-keeps-evaluator-open)", async () => {
+    const sink = new CollectSink();
+    const topKSpec: WindowSpec = {
+      types: TYPES,
+      partitionBy: [P],
+      orderBy: [
+        { column: K, direction: "asc", nulls: "last", collation: null },
+        { column: ID, direction: "asc", nulls: "last", collation: null },
+      ],
+      functions: [{ fn: "row_number", arg: null, frame: null, type: BIG }],
+      topK: 1050,
+    };
+    const { op, governor } = await operator(topKSpec, sink);
+    // eslint-disable-next-line require-yield -- simulates grant refusal of sort arrays during finish()
+    const sorting = vi.spyOn(GroupedRows.prototype, "sortJob").mockImplementation(function* () {
+      return null;
+    });
+    try {
+      await pushAll(op, generateRows(mulberry32(17), 3000, 4));
+      await op.finish();
+      // Without external abort(), finish() itself must have closed the evaluator and released its grant.
+      expect(governor.usedBytes).toBe(0);
+    } finally {
+      sorting.mockRestore();
+    }
+  });
 });
 
 describe("window: a streamed partition across ring slides", () => {
@@ -2888,4 +2970,45 @@ describe("window: a streamed partition across ring slides", () => {
     expect(result.profile.streamedPartitions).toBe(1);
     checkWindow(spec, rows, result.rows);
   }, 120_000);
+
+  it("orders >64 int32 partitions identically to sort path across sign extremes, NULLs, and sorted/unsorted arrivals", async () => {
+    const spec: WindowSpec = {
+      types: TYPES,
+      partitionBy: [P],
+      orderBy: [{ column: K, direction: "asc", nulls: "last", collation: null }],
+      functions: [{ fn: "row_number", arg: null, frame: null, type: BIG }],
+    };
+    const extremes: Array<number | null> = [
+      -2147483648,
+      -100000,
+      -257,
+      -256,
+      -1,
+      0,
+      1,
+      255,
+      256,
+      100000,
+      2147483647,
+      null,
+    ];
+    for (const mode of ["unsorted", "sorted"] as const) {
+      const rows: Row[] = [];
+      let id = 0;
+      const keys: Array<number | null> = [...extremes];
+      for (let i = 0; i < 120; i++)
+        keys.push(mode === "sorted" ? i * 7 - 400 : ((i * 7919) % 500) - 250);
+      if (mode === "sorted") {
+        keys.sort((a, b) => (a === null ? 1 : b === null ? -1 : a - b));
+      }
+      for (const p of keys) {
+        rows.push([p, (id * 17) % 13, 1.5, 1n, "a", 1, id++]);
+        rows.push([p, (id * 29) % 13, 2.5, 2n, "b", 1, id++]);
+      }
+      const grouped = await runWindow({ ...spec, sortPath: "grouped" }, rows);
+      const sorted = await runWindow({ ...spec, sortPath: "sort" }, rows);
+      expect(grouped.rows).toEqual(sorted.rows);
+      checkWindow(spec, rows, grouped.rows);
+    }
+  });
 });
