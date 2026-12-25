@@ -60,6 +60,8 @@ describe("storage contract boundaries", () => {
             "./snapshot-format.js",
             "../block-format/index.js",
             "../block-format/physical.js",
+            "../block-format/types.js",
+            "../block-format/unicode.js",
             "../date-value.js",
             // Import-free version-1 FTS limit constants shared by both engines.
             "../full-text/limits.js",
