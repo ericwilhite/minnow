@@ -4744,7 +4744,7 @@ describe("window: a streamed partition across ring slides", () => {
         const g = new Int32Array(rows);
         const id = new Int32Array(rows);
         const coeffs = new Array<bigint>(rows);
-        const scales = new Int32Array(rows);
+        const scales = new Uint16Array(rows);
         const specials = new Uint8Array(rows);
         for (let i = 0; i < rows; i++) {
           g[i] = i % groups;
@@ -5040,10 +5040,16 @@ describe("window: a streamed partition across ring slides", () => {
       const out: Array<[number, number, number]> = [];
       const sink: Operator = {
         push: (batch) => {
-          const gv = (batch.columns[0]?.data as { layout: "i32"; values: Int32Array }).values;
-          const kv = (batch.columns[1]?.data as { layout: "i32"; values: Int32Array }).values;
+          const c0 = batch.columns[0];
+          const c1 = batch.columns[1];
+          const c3 = batch.columns[3];
+          if (c0?.form !== "flat" || c1?.form !== "flat" || c3?.form !== "flat") {
+            throw new Error("expected flat output vectors");
+          }
+          const gv = (c0.data as { layout: "i32"; values: Int32Array }).values;
+          const kv = (c1.data as { layout: "i32"; values: Int32Array }).values;
           const rv = (
-            batch.columns[3]?.data as {
+            c3.data as {
               layout: "int64";
               values:
                 { repr: "safe"; values: Float64Array } | { repr: "int64"; values: BigInt64Array };
@@ -5568,7 +5574,7 @@ describe("window: a streamed partition across ring slides", () => {
           const g = new Int32Array(len);
           const id = new Int32Array(len);
           const coeffs = new Array<bigint>(len);
-          const scales = new Int32Array(len);
+          const scales = new Uint16Array(len);
           const specials = new Uint8Array(len);
           for (let i = 0; i < len; i++) {
             const idx = off + i;
