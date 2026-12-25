@@ -780,6 +780,64 @@ export class WindowOperator implements Operator {
     let releaseLists: (() => void) | null = null;
     let switched = false;
     try {
+      // Fast bulk path when no rows were evicted and the partition column was not skipped:
+      // every row in `topK.store` is live, so drain whole chunks directly into `GroupedRows`
+      // without materializing `liveRowIds` or gathering through a temporary `ColumnStore`.
+      const allLiveDirect = topK.evicted === 0 && !topK.skippedPartition;
+      const cols = this.spec.types.map((_, c) => c);
+      if (allLiveDirect) {
+        const liveCount = topK.store.rows;
+        this.#topKRowsIn += topK.rowsIn - liveCount;
+        this.#topKRejected += topK.rejected;
+        this.#topKCompactions += topK.compactions + (topK.rowsIn > liveCount ? 1 : 0);
+        topK.releaseTracking();
+        try {
+          grouped = new GroupedRows(
+            this.spec.types,
+            this.spec.partitionBy,
+            this.spec.orderBy,
+            new Charge(this.#context.grant),
+            partitionRead(this.spec),
+          );
+        } catch {
+          // Allocation failed; grouped stays null and drains straight to `#sort` below.
+        }
+        this.#evaluator.checkAborted();
+        let fellBack = grouped === null;
+        const { store } = topK;
+        for (let c = store.chunkCount - 1; c >= 0; c--) {
+          const length = Math.min(store.chunkRows, store.rows - c * store.chunkRows);
+          if (length > 0) {
+            const columns: Vector[] = cols.map((col) => store.chunk(col, c));
+            const batch: Batch = { length, columns, selection: null };
+            if (!fellBack && grouped !== null) {
+              if (!grouped.add(batch)) {
+                fellBack = true;
+                this.#grouped = grouped;
+                grouped = null;
+                await this.#fallback();
+                if (this.#sort.push(batch) === "blocked") await this.#sort.ready();
+              }
+            } else {
+              if (this.#sort.push(batch) === "blocked") await this.#sort.ready();
+            }
+          }
+          store.truncate(c * store.chunkRows);
+          if (this.#pushSlice.due()) {
+            await yieldTask();
+            afterYield(this.#pushSlice.clock);
+            this.#evaluator.checkAborted();
+          }
+        }
+        if (!fellBack && grouped !== null) {
+          this.#grouped = grouped;
+          grouped = null;
+          this.#lockedToGrouped = topK.lockGroupedSwitch;
+          switched = true;
+        }
+        return;
+      }
+
       const { ids, gids, offsets, count, release } = await runSliced(
         topK.liveRowIdsByChunkJob(this.#pushSlice, true),
         this.#pushSlice,
@@ -801,7 +859,6 @@ export class WindowOperator implements Operator {
       } catch {
         // Allocation failed; grouped stays null and drains straight to `#sort` below.
       }
-      const cols = this.spec.types.map((_, c) => c);
       const partCol = this.spec.partitionBy[0] ?? -1;
       const gather = new ColumnStore(topK.store.types, this.#evaluator.pool, {
         chunkRows: BATCH_ROWS,
@@ -854,9 +911,11 @@ export class WindowOperator implements Operator {
             if (this.#sort.push(batch) === "blocked") await this.#sort.ready();
           }
           at += done;
-          await yieldTask();
-          afterYield(this.#pushSlice.clock);
-          this.#evaluator.checkAborted();
+          if (this.#pushSlice.due()) {
+            await yieldTask();
+            afterYield(this.#pushSlice.clock);
+            this.#evaluator.checkAborted();
+          }
         }
         topK.store.truncate(c * topK.store.chunkRows);
       }
@@ -1107,7 +1166,7 @@ export class WindowOperator implements Operator {
         topK.rowsIn < 8_192
           ? 8_192 - topK.rowsIn
           : topK.rowsIn >= 32_768 && topK.rejected * 4 >= topK.rowsIn
-            ? 65_536
+            ? 16_384
             : 8_192;
       this.#nextTopKCostCheck = topK.rowsIn + step;
       if (

@@ -4737,9 +4737,9 @@ describe("window: a streamed partition across ring slides", () => {
         minimumBytes: 64 << 20,
         spillable: false,
       });
-      const topK = new GroupedTopK(decTypes, [0], ascOrder, 20, "row_number", grant);
+      const topK = new GroupedTopK(decTypes, [0], ascOrder, 80, "row_number", grant);
       try {
-        const groups = 40;
+        const groups = 20;
         const rows = 2048;
         const g = new Int32Array(rows);
         const id = new Int32Array(rows);
@@ -4815,7 +4815,7 @@ describe("window: a streamed partition across ring slides", () => {
         expect(topK.hasPendingFlushes).toBe(true);
         const plan = topK.planEmit();
         if (plan === null) throw new Error("planEmit null");
-        expect(plan.totalOut).toBe(groups * 20);
+        expect(plan.totalOut).toBe(groups * 80);
       } finally {
         topK.close();
         grant.close();
@@ -4823,8 +4823,8 @@ describe("window: a streamed partition across ring slides", () => {
       expect(gov.usedBytes).toBe(0);
     }
 
-    // 2. Falling rank() <= 20 tie plateaus: 40,000 tied rows of 2 evicted when 2,048 rows of 1
-    //    arrive; deferred flush yields cleanly and leaves only the 2,048 rank-1 rows.
+    // 2. Falling rank() <= 80 tie plateaus (buffered) and rank() <= 20 (inline O(k) plateau):
+    //    40,000 tied rows of 2 evicted cleanly when 2,048 rows of 1 arrive.
     {
       const gov = new Governor(64 << 20);
       const grant = await gov.admit({
@@ -4832,31 +4832,28 @@ describe("window: a streamed partition across ring slides", () => {
         minimumBytes: 32 << 20,
         spillable: false,
       });
-      const topK = new GroupedTopK(intTypes, [], ascOrder, 20, "rank", grant);
+      const topK = new GroupedTopK(intTypes, [], ascOrder, 80, "rank", grant);
+      const inlineTopK = new GroupedTopK(intTypes, [], ascOrder, 20, "rank", grant);
       try {
         for (let off = 0; off < 40_000; off += 2048) {
-          expect(
-            topK.add(
-              mkIntBatch(
-                off,
-                Math.min(2048, 40_000 - off),
-                () => 0,
-                () => 2,
-              ),
-            ),
-          ).toBe(true);
+          const b = mkIntBatch(
+            off,
+            Math.min(2048, 40_000 - off),
+            () => 0,
+            () => 2,
+          );
+          expect(topK.add(b)).toBe(true);
+          expect(inlineTopK.add(b)).toBe(true);
         }
         expect(topK.liveRows).toBe(40_000);
-        expect(
-          topK.add(
-            mkIntBatch(
-              40_000,
-              2048,
-              () => 0,
-              () => 1,
-            ),
-          ),
-        ).toBe(true);
+        expect(inlineTopK.liveRows).toBe(40_000);
+        const dropBatch = mkIntBatch(
+          40_000,
+          2048,
+          () => 0,
+          () => 1,
+        );
+        expect(topK.add(dropBatch)).toBe(true);
         expect(topK.hasPendingFlushes).toBe(true);
         const gen = topK.flushPendingJob(new Slice(0));
         while (!gen.next().done) {
@@ -4868,8 +4865,17 @@ describe("window: a streamed partition across ring slides", () => {
         if (plan === null) throw new Error("planEmit null");
         expect(plan.totalOut).toBe(2048);
         for (let i = 0; i < plan.totalOut; i++) expect(plan.ranks[i]).toBe(1);
+
+        expect(inlineTopK.add(dropBatch)).toBe(true);
+        expect(inlineTopK.liveRows).toBe(2048);
+        expect(inlineTopK.evicted).toBe(40_000);
+        const inlinePlan = inlineTopK.planEmit();
+        if (inlinePlan === null) throw new Error("inlinePlan null");
+        expect(inlinePlan.totalOut).toBe(2048);
+        for (let i = 0; i < inlinePlan.totalOut; i++) expect(inlinePlan.ranks[i]).toBe(1);
       } finally {
         topK.close();
+        inlineTopK.close();
         grant.close();
       }
       expect(gov.usedBytes).toBe(0);
@@ -5178,6 +5184,451 @@ describe("window: a streamed partition across ring slides", () => {
         expect(topK.chargedBytes).toBe(before);
       } finally {
         topK.close();
+        grant.close();
+      }
+      expect(gov.usedBytes).toBe(0);
+    }
+  });
+
+  it("tightens buffered thresholds mid-batch, detects rising-then-falling past 32k, and kills speed/yield mutants (Items 4-8)", async () => {
+    const intTypes: PhysicalType[] = [INT, INT, INT];
+    const ascOrder: SortColumn[] = [
+      { column: 1, direction: "asc", nulls: "last", collation: null },
+    ];
+    const mkIntBatch = (
+      offset: number,
+      len: number,
+      gFn: (i: number) => number,
+      vFn: (i: number) => number,
+    ): Batch => {
+      const g = new Int32Array(len);
+      const v = new Int32Array(len);
+      const id = new Int32Array(len);
+      for (let i = 0; i < len; i++) {
+        const idx = offset + i;
+        g[i] = gFn(idx);
+        v[i] = vFn(idx);
+        id[i] = idx;
+      }
+      return {
+        length: len,
+        selection: null,
+        columns: [
+          {
+            form: "flat",
+            type: INT,
+            length: len,
+            validity: null,
+            data: { layout: "i32", values: g },
+          },
+          {
+            form: "flat",
+            type: INT,
+            length: len,
+            validity: null,
+            data: { layout: "i32", values: v },
+          },
+          {
+            form: "flat",
+            type: INT,
+            length: len,
+            validity: null,
+            data: { layout: "i32", values: id },
+          },
+        ],
+      };
+    };
+
+    // 1. Item 4: single-group buffered batch (k=100) tightens threshold mid-batch and rejects
+    //    most of the 2,048 rows before storing them, with exact atomic rollback on refusal.
+    {
+      const gov = new Governor(64 << 20);
+      const grant = await gov.admit({
+        label: "item4-grouped",
+        minimumBytes: 32 << 20,
+        spillable: false,
+      });
+      const topK = new GroupedTopK(intTypes, [0], ascOrder, 100, "row_number", grant);
+      try {
+        expect(
+          topK.add(
+            mkIntBatch(
+              0,
+              2048,
+              () => 0,
+              (i) => (i * 48271) % 1_000_003,
+            ),
+          ),
+        ).toBe(true);
+        // Without mid-batch `#tightenBatchThreshold`, all 2,048 rows would be stored (rejected === 0).
+        expect(topK.rejected).toBeGreaterThanOrEqual(1_400);
+        expect(topK.liveRows).toBe(100);
+      } finally {
+        topK.close();
+        grant.close();
+      }
+
+      // Refusal after `#tightenBatchThreshold` updated `gs.thresh*` must roll back cleanly.
+      let allocs = 0;
+      let held = 0;
+      let failAfter = Number.POSITIVE_INFINITY;
+      const charge = {
+        allocate: (b: number) => {
+          allocs++;
+          if (allocs > failAfter) return false;
+          held += b;
+          return true;
+        },
+        free: (b: number) => {
+          held -= b;
+        },
+      };
+      const tk = new GroupedTopK(intTypes, [0], ascOrder, 80, "row_number", charge);
+      try {
+        // Seed 40 rows (group not yet full); next 2,048-row batch tightens threshold at row 80,
+        // then fails store.append when the next chunk allocation is refused.
+        expect(
+          tk.add(
+            mkIntBatch(
+              0,
+              40,
+              () => 0,
+              (i) => 10_000 + i,
+            ),
+          ),
+        ).toBe(true);
+        failAfter = allocs; // fail on next store allocation (or reserveKeys growth)
+        const refused = tk.add(
+          mkIntBatch(
+            100,
+            2048,
+            () => 0,
+            (i) => (i * 48271) % 1_000_003,
+          ),
+        );
+        expect(refused).toBe(false);
+        expect(tk.rowsIn).toBe(40);
+        expect(tk.liveRows).toBe(40);
+        failAfter = Number.POSITIVE_INFINITY;
+        // Adding a larger value > 10_040 must NOT be falsely rejected by a stale rolled-back threshold.
+        expect(
+          tk.add(
+            mkIntBatch(
+              3000,
+              40,
+              () => 0,
+              (i) => 20_000 + i,
+            ),
+          ),
+        ).toBe(true);
+        expect(tk.liveRows).toBe(80);
+      } finally {
+        tk.close();
+      }
+      expect(held).toBe(0);
+    }
+
+    // 2. Item 5 + Item 8 mutant 1 (arrival-order sample removed / 32k gate restored):
+    //    rising for first 40,000 rows then falling for 10,000 rows across 500 groups (k=100,
+    //    dense_rank, 0 evictions) must stay false during rising and flip to true after falling.
+    {
+      const gov = new Governor(128 << 20);
+      const grant = await gov.admit({
+        label: "item5-risefall",
+        minimumBytes: 64 << 20,
+        spillable: false,
+      });
+      const riseFall = new GroupedTopK(intTypes, [0], ascOrder, 100, "dense_rank", grant);
+      const shuffled = new GroupedTopK(intTypes, [0], ascOrder, 100, "dense_rank", grant);
+      try {
+        for (let off = 0; off < 40_000; off += 2048) {
+          const len = Math.min(2048, 40_000 - off);
+          expect(
+            riseFall.add(
+              mkIntBatch(
+                off,
+                len,
+                (i) => i % 500,
+                (i) => i,
+              ),
+            ),
+          ).toBe(true);
+          expect(
+            shuffled.add(
+              mkIntBatch(
+                off,
+                len,
+                (i) => i % 500,
+                (i) => (i * 48271) % 1_000_003,
+              ),
+            ),
+          ).toBe(true);
+        }
+        expect(riseFall.shouldSwitchToGroupedRows(64 << 20, 200_000)).toBe(false);
+        for (let off = 40_000; off < 49_152; off += 2048) {
+          const len = Math.min(2048, 49_152 - off);
+          expect(
+            riseFall.add(
+              mkIntBatch(
+                off,
+                len,
+                (i) => i % 500,
+                (i) => 1_000_000 - i,
+              ),
+            ),
+          ).toBe(true);
+          expect(
+            shuffled.add(
+              mkIntBatch(
+                off,
+                len,
+                (i) => i % 500,
+                (i) => (i * 48271) % 1_000_003,
+              ),
+            ),
+          ).toBe(true);
+        }
+        expect(riseFall.evicted).toBe(0);
+        expect(riseFall.shouldSwitchToGroupedRows(64 << 20, 200_000)).toBe(true);
+        expect(shuffled.shouldSwitchToGroupedRows(64 << 20, 200_000)).toBe(false);
+      } finally {
+        riseFall.close();
+        shuffled.close();
+        grant.close();
+      }
+      expect(gov.usedBytes).toBe(0);
+    }
+
+    // 3. Item 6 & 7: 20,000 groups with k=1 out of 100k estimated rows stays in GroupedTopK
+    //    (no hallucinated 4x group multiplier).
+    {
+      const gov = new Governor(64 << 20);
+      const grant = await gov.admit({
+        label: "item7-lateral-groups",
+        minimumBytes: 32 << 20,
+        spillable: false,
+      });
+      const tk = new GroupedTopK(intTypes, [0], ascOrder, 1, "row_number", grant);
+      try {
+        for (let off = 0; off < 20_000; off += 2048) {
+          expect(
+            tk.add(
+              mkIntBatch(
+                off,
+                Math.min(2048, 20_000 - off),
+                (i) => i,
+                (i) => (i * 48271) % 1_000_003,
+              ),
+            ),
+          ).toBe(true);
+        }
+        expect(tk.shouldSwitchToGroupedRows(64 << 20, 100_000)).toBe(false);
+      } finally {
+        tk.close();
+        grant.close();
+      }
+      expect(gov.usedBytes).toBe(0);
+    }
+
+    // 4. Item 8 mutant 2 (per-group buffer cap `65_536 / groups` removed):
+    //    with 8,192 groups and k=100, `effectiveBufCap` drops from 25 to 8, so adding 10 better
+    //    rows to a full group flushes and evicts immediately (whereas uncapped 25 evicts 0).
+    {
+      const gov = new Governor(64 << 20);
+      const grant = await gov.admit({
+        label: "item8-bufcap",
+        minimumBytes: 32 << 20,
+        spillable: false,
+      });
+      const tk = new GroupedTopK(intTypes, [0], ascOrder, 100, "row_number", grant);
+      try {
+        for (let off = 0; off < 8_192; off += 2048) {
+          expect(
+            tk.add(
+              mkIntBatch(
+                off,
+                2048,
+                (i) => i,
+                (i) => 10_000 + i,
+              ),
+            ),
+          ).toBe(true);
+        }
+        expect(
+          tk.add(
+            mkIntBatch(
+              10_000,
+              99,
+              () => 0,
+              (i) => 10_000 + i,
+            ),
+          ),
+        ).toBe(true);
+        expect(tk.evicted).toBe(0);
+        // Add 10 better rows to group 0: 10 >= effectiveBufCap (8) -> flushes and evicts 10.
+        expect(
+          tk.add(
+            mkIntBatch(
+              20_000,
+              10,
+              () => 0,
+              (i) => i,
+            ),
+          ),
+        ).toBe(true);
+        expect(tk.evicted).toBe(10);
+      } finally {
+        tk.close();
+        grant.close();
+      }
+      expect(gov.usedBytes).toBe(0);
+    }
+
+    // 5. Item 8 mutant 3 (rank flush limit `sLen >>> 2` removed):
+    //    with 1,000 tied rows in rank() <= 100 (`sLen = 1,000 > 2*100`, `limit = 250`),
+    //    100 better rows (`>= k = 100`, so a premature flush would evict all 1,000 tied rows)
+    //    must stay deferred (`100 < 250`), then 150 more trigger flush and evict all 1,000 rows.
+    {
+      const gov = new Governor(64 << 20);
+      const grant = await gov.admit({
+        label: "item8-rank-limit",
+        minimumBytes: 32 << 20,
+        spillable: false,
+      });
+      const tk = new GroupedTopK(intTypes, [], ascOrder, 100, "rank", grant);
+      try {
+        expect(
+          tk.add(
+            mkIntBatch(
+              0,
+              1_000,
+              () => 0,
+              () => 5,
+            ),
+          ),
+        ).toBe(true);
+        expect(tk.liveRows).toBe(1_000);
+        expect(
+          tk.add(
+            mkIntBatch(
+              1_000,
+              100,
+              () => 0,
+              () => 4,
+            ),
+          ),
+        ).toBe(true);
+        expect(tk.evicted).toBe(0);
+        expect(tk.hasPendingFlushes).toBe(false);
+        expect(
+          tk.add(
+            mkIntBatch(
+              2_000,
+              150,
+              () => 0,
+              () => 4,
+            ),
+          ),
+        ).toBe(true);
+        if (tk.hasPendingFlushes) {
+          const gen = tk.flushPendingJob(new Slice(Number.POSITIVE_INFINITY));
+          while (!gen.next().done) {
+            // drain deferred flush
+          }
+        }
+        expect(tk.evicted).toBe(1_000);
+        expect(tk.liveRows).toBe(250);
+      } finally {
+        tk.close();
+        grant.close();
+      }
+      expect(gov.usedBytes).toBe(0);
+    }
+
+    // 6. Item 8 mutant 4 (`#flushAllPendingJob(slice)` yield removed):
+    //    30 wide-NUMERIC groups with 90 partial rows each (< k=100, so unflushed during `add`)
+    //    must yield >= 15 times inside `planEmitJob(new Slice(0))` via `#flushAllPendingJob`.
+    {
+      const decTypes: PhysicalType[] = [
+        INT,
+        { kind: "decimal", precision: null, scale: null },
+        INT,
+      ];
+      const gov = new Governor(64 << 20);
+      const grant = await gov.admit({
+        label: "item8-flush-yield",
+        minimumBytes: 32 << 20,
+        spillable: false,
+      });
+      const tk = new GroupedTopK(decTypes, [0], ascOrder, 100, "row_number", grant);
+      try {
+        const groups = 30;
+        const rows = 90 * groups;
+        for (let off = 0; off < rows; off += 2048) {
+          const len = Math.min(2048, rows - off);
+          const g = new Int32Array(len);
+          const id = new Int32Array(len);
+          const coeffs = new Array<bigint>(len);
+          const scales = new Int32Array(len);
+          const specials = new Uint8Array(len);
+          for (let i = 0; i < len; i++) {
+            const idx = off + i;
+            g[i] = idx % groups;
+            id[i] = idx;
+            coeffs[i] = BigInt(100_000 - idx) * 100_000_000_000_000_000n;
+            scales[i] = 2;
+          }
+          expect(
+            tk.add({
+              length: len,
+              selection: null,
+              columns: [
+                {
+                  form: "flat",
+                  type: INT,
+                  length: len,
+                  validity: null,
+                  data: { layout: "i32", values: g },
+                },
+                {
+                  form: "flat",
+                  type: { kind: "decimal", precision: null, scale: null },
+                  length: len,
+                  validity: null,
+                  data: {
+                    layout: "decimal",
+                    scale: null,
+                    scales,
+                    specials,
+                    coefficients: { repr: "wide", values: coeffs },
+                  },
+                },
+                {
+                  form: "flat",
+                  type: INT,
+                  length: len,
+                  validity: null,
+                  data: { layout: "i32", values: id },
+                },
+              ],
+            }),
+          ).toBe(true);
+        }
+        const gen = tk.planEmitJob(new Slice(0));
+        let yields = 0;
+        let plan = null;
+        for (;;) {
+          const step = gen.next();
+          if (step.done) {
+            plan = step.value;
+            break;
+          }
+          yields++;
+        }
+        expect(yields).toBeGreaterThanOrEqual(15);
+        expect(plan?.totalOut).toBe(rows);
+      } finally {
+        tk.close();
         grant.close();
       }
       expect(gov.usedBytes).toBe(0);
