@@ -20,7 +20,14 @@ export type ScalarConstResult =
       readonly error?: { readonly message: string; readonly sqlState: string };
     };
 
-export type ScalarConstEvaluator = (expr: ScalarExpr) => ScalarConstResult;
+/**
+ * The longest jsonb constant its kernel reads twice, once while the statement is lowered and once
+ * where a row takes it. A longer one waits for the row, whose cast runs in slices.
+ */
+export const CHECKED_JSON_LENGTH = 4096;
+
+/** `checksInput`: the caller needs the error of a malformed constant, however long it is. */
+export type ScalarConstEvaluator = (expr: ScalarExpr, checksInput?: boolean) => ScalarConstResult;
 
 const ATTACHED = new WeakMap<object, ScalarConstEvaluator>();
 
@@ -47,6 +54,9 @@ export function withScalarConstEvaluator<T>(
   }
 }
 
-export function evalActiveScalarConst(expr: ScalarExpr): ScalarConstResult | undefined {
-  return activeScalarEvaluator?.(expr);
+export function evalActiveScalarConst(
+  expr: ScalarExpr,
+  checksInput = false,
+): ScalarConstResult | undefined {
+  return activeScalarEvaluator?.(expr, checksInput);
 }

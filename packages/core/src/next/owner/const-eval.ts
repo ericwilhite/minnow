@@ -8,7 +8,7 @@ import { compileExpr, type ParameterSlots } from "../exec/kernels/compile.js";
 import { ExpressionMemoryError, OutputArena, validAt } from "../exec/kernels/vectors.js";
 import { RowExpressionHost } from "../exec/row-expr-host.js";
 import type { ScalarExpr } from "../ir/ir.js";
-import type { ScalarConstResult } from "../lower/active-const-eval.js";
+import { CHECKED_JSON_LENGTH, type ScalarConstResult } from "../lower/active-const-eval.js";
 import type { PhysicalType } from "../types.js";
 import { decodeUtf8, type ByteCharge } from "../vector/varlen.js";
 import {
@@ -250,17 +250,15 @@ function encodeValueKey(
   }
 }
 
-/** A constant's jsonb input, `'{"a": 1}'::jsonb`. */
-function isJsonbInput(expr: ScalarExpr): boolean {
-  return (
-    expr.op === "cast" &&
-    expr.type.kind === "json" &&
-    expr.type.binary &&
-    expr.input.op === "literal"
-  );
+/** Whether `expr` is a constant's jsonb input, `'{"a": 1}'::jsonb`, that is read here. */
+function readsJsonb(expr: ScalarExpr, checksInput: boolean): boolean {
+  if (expr.op !== "cast" || expr.type.kind !== "json" || !expr.type.binary) return false;
+  if (expr.input.op !== "literal") return false;
+  const { data } = expr.input.value;
+  return checksInput || (data.layout === "varlen" && data.bytes.length <= CHECKED_JSON_LENGTH);
 }
 
-export function evalConstScalar(expr: ScalarExpr): ScalarConstResult {
+export function evalConstScalar(expr: ScalarExpr, checksInput = false): ScalarConstResult {
   const cacheKey = scalarExprCacheKey(expr);
   if (cacheKey !== null) {
     const cached = constScalarCache.get(cacheKey);
@@ -294,7 +292,7 @@ export function evalConstScalar(expr: ScalarExpr): ScalarConstResult {
   const arena = new OutputArena(charge, 1);
   try {
     // The JSON kernels run on a host; outside a suspendable epoch it runs them to the end.
-    if (isJsonbInput(expr)) new RowExpressionHost(arena);
+    if (readsJsonb(expr, checksInput)) new RowExpressionHost(arena);
     const compiled = compileExpr(expr, { arena, params: EMPTY_PARAMS, input: [] });
     const vec = compiled.evaluate(ONE_ROW_BATCH, null);
     if (isNullAt0(vec)) {

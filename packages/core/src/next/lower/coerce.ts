@@ -34,7 +34,7 @@ import {
   MAX_ARRAY_DIMENSIONS,
   type ArrayElement,
 } from "../vector/array-value.js";
-import { evalActiveScalarConst } from "./active-const-eval.js";
+import { CHECKED_JSON_LENGTH, evalActiveScalarConst } from "./active-const-eval.js";
 import { PlanningError, unsupported } from "./errors.js";
 import { sqlTypeName } from "./result.js";
 
@@ -699,12 +699,6 @@ function parsePgArrayLiteral(
   };
 }
 
-/**
- * The longest jsonb constant its kernel reads twice, once here and once where a row takes it. A
- * longer one that the runtime's own parser accepts waits for the row, whose cast runs in slices.
- */
-const CHECKED_JSON_LENGTH = 4096;
-
 function isJsonText(text: string): boolean {
   try {
     JSON.parse(text);
@@ -735,7 +729,8 @@ function constantOf(text: string, type: PhysicalType, context: CoercionContext):
         return textLiteral(text, type);
       }
       // jsonb input reports its first defect in text order with its own codes (22P05 for
-      // \u0000): its cast checks it (exec/kernels/jsonb-canonical.ts).
+      // \u0000): its cast checks it (exec/kernels/jsonb-canonical.ts), now unless it is long and
+      // the runtime's own parser accepts it.
       return text.length > CHECKED_JSON_LENGTH && isJsonText(text)
         ? castTo(textLiteral(text), type, assignment)
         : inputCast(textLiteral(text), type, assignment);
@@ -799,7 +794,7 @@ function constantOf(text: string, type: PhysicalType, context: CoercionContext):
  */
 function inputCast(constant: ScalarExpr, type: PhysicalType, assignment: boolean): ScalarExpr {
   const cast = castTo(constant, type, assignment);
-  const input = evalActiveScalarConst(cast);
+  const input = evalActiveScalarConst(cast, true);
   if (input?.ok === false && input.error?.sqlState.startsWith("22") === true)
     throw new PlanningError(input.error.message, input.error.sqlState);
   return cast;
