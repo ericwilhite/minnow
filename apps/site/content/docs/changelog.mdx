@@ -418,6 +418,24 @@ for the semver and stored-format compatibility policy.
 
 ### Fixed
 
+- **Faster multi-table opens (`@minnowdb/core`).** Opening a database with many tables now reads
+  table metadata and statistics in batches instead of issuing one storage read per table.
+- **Large updates and inserts after `CREATE INDEX` under small memory limits (`@minnowdb/core`).**
+  Large `UPDATE` statements use much less memory for tracking deleted rows and spilled index
+  entries, so a full-table `UPDATE` over 200,000 rows on a narrow table (integer key and value
+  columns) fits and reopens within a 32 MiB memory limit; wider tables with text columns and
+  several indexes still require more memory. Large inserts after `CREATE INDEX` in the same
+  transaction now spill to disk instead of staying in memory until `COMMIT`, provided the
+  transaction had not already spilled earlier writes on that table before creating the index.
+- **Shorter main-thread pauses during large writes and rollbacks, and faster IndexedDB temporary storage (`@minnowdb/core`).**
+  Large inserts, updates, deletes, upserts, rollbacks (including `ROLLBACK TO SAVEPOINT`), and
+  background flushes and merges now yield between small slices of work (measured under 8 ms per
+  write-path slice up to 400,000 rows, excluding JavaScript garbage collection and planning large
+  `VALUES` lists), and committing a large transaction marks its changes committed directly in under
+  3 ms even at 400,000 rows. Writers waiting for background work
+  to catch up wake as soon as room opens rather than waiting for the entire backlog to finish. On
+  IndexedDB, temporary disk storage used by large sorts and writes now batches writes and reads
+  ahead when the memory limit is at least 64 MiB, without holding back memory below 64 MiB.
 - **`NULLIF` with a random value (`@minnowdb/core`).** `NULLIF(a, b)` computed `a` twice, so with a
   volatile `a` it could return the very value it should turn into `NULL`: `NULLIF(floor(random() * 3), 0)`
   returned `0` for about one row in five. It now computes `a` once, as PostgreSQL does.

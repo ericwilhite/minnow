@@ -129,7 +129,7 @@
  * Every implementation runs `storage/conformance.ts`.
  */
 import { MinnowError } from "../../minnow-error.js";
-import type { CacheMemory } from "./extents.js";
+import type { ByteBudget, CacheMemory } from "./extents.js";
 
 /** Data-space extents start at multiples of this. */
 export const DATA_ALIGN = 4096;
@@ -178,6 +178,15 @@ export interface ScratchSpace {
    * (OPFS) keeps nothing per extent and has no such method.
    */
   chargeTo?(memory: CacheMemory): void;
+  /**
+   * Optional (additive): dedicated I/O batching floor in bytes for a scratch backend whose writes
+   * each cost a platform transaction (IndexedDB). When positive, the owner admits a permanent
+   * grant of this size and passes it to `attachIoBudget` so spill writes can batch even while
+   * spilling operators occupy all ordinary memory.
+   */
+  ioBufferBytes?(capBytes: number): number;
+  /** Optional (additive): installs the dedicated I/O batching budget returned by `ioBufferBytes`. */
+  attachIoBudget?(budget: ByteBudget, bytes: number): void;
   /** Optional (additive): drop that bookkeeping and return its charge (sweep, close). */
   dispose?(): Promise<void>;
 }

@@ -45,6 +45,7 @@ import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { openOwner } from "../owner/native-boot.js";
 import { MemoryBackend } from "../storage/memory-store.js";
+import { SimBackend, SimDisk } from "../storage/sim-disk.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
 vi.setConfig({ testTimeout: 300_000 });
@@ -456,3 +457,68 @@ describe.each([
     }
   });
 });
+
+it("commits UPDATE t SET v = v + 1 over 200,000 rows within a 32 MiB cap and preserves every row across reopen", async () => {
+  const backend = new SimBackend(new SimDisk());
+  const runSession = async (fn: (client: ProtocolClient) => Promise<void>) => {
+    const owner = await openOwner({ backend, memoryLimitBytes: 32 * MiB });
+    const channel = new MessageChannel();
+    const client = new ProtocolClient();
+    try {
+      owner.accept(channel.port2);
+      await client.connect(channel.port1);
+      await fn(client);
+    } finally {
+      client.close();
+      await owner.close();
+    }
+  };
+  await runSession(async (client) => {
+    await client.query("CREATE TABLE t200k (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)");
+    for (let start = 0; start < 200_000; start += 10_000) {
+      const vals: string[] = [];
+      for (let i = start; i < start + 10_000; i++) vals.push(`(${String(i)}, ${String(i)})`);
+      await client.query(`INSERT INTO t200k VALUES ${vals.join(",")}`);
+    }
+    await client.query("UPDATE t200k SET v = v + 1");
+    const check = await client.query("SELECT COUNT(*) AS c, SUM(v) AS s FROM t200k");
+    expect(check.rows()).toEqual([[200_000, (200_000 * 200_001) / 2]]);
+  });
+  await runSession(async (client) => {
+    const check = await client.query("SELECT COUNT(*) AS c, SUM(v) AS s FROM t200k");
+    expect(check.rows()).toEqual([[200_000, (200_000 * 200_001) / 2]]);
+  });
+}, 60_000);
+
+it("commits 60,000-row INSERT ... SELECT ... ON CONFLICT DO UPDATE within a 22 MiB cap", async () => {
+  const prevStall = Governor.stallAfterMs;
+  Governor.stallAfterMs = 15_000;
+  const backend = new MemoryBackend();
+  const owner = await openOwner({ backend, memoryLimitBytes: 22 * MiB, durability: "strict" });
+  const channel = new MessageChannel();
+  const client = new ProtocolClient();
+  try {
+    owner.accept(channel.port2);
+    await client.connect(channel.port1);
+    const N = 60_000;
+    await client.query(
+      "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL, g INT, u INT, pad TEXT)",
+    );
+    await client.query("CREATE UNIQUE INDEX t_u ON t(u)");
+    await client.query("CREATE INDEX t_g ON t(g, v)");
+    for (let a = 1; a <= N; a += 20_000) {
+      await client.query(
+        `INSERT INTO t SELECT i, i % 101, (i * 7919) % 997, i * 2, md5(i::text) FROM generate_series(${String(a)}, ${String(Math.min(N, a + 19_999))}) AS s(i)`,
+      );
+    }
+    await client.query(
+      `INSERT INTO t SELECT id + ${String(N / 2)}, v, g, u + ${String(N)}, pad FROM t ON CONFLICT (id) DO UPDATE SET v = t.v + excluded.v, pad = excluded.pad || 'x'`,
+    );
+    const check = await client.query("SELECT count(*), sum(length(pad)) FROM t");
+    expect(check.rows()).toEqual([[90_000, 90_000 * 32 + 30_000]]);
+  } finally {
+    Governor.stallAfterMs = prevStall;
+    client.close();
+    await owner.close();
+  }
+}, 60_000);

@@ -22,7 +22,13 @@ export class RunSink {
     readonly outputs: RunSummary[],
   ) {}
 
-  drain(force = false): MaybePromise<void> {
+  get needsDrain(): boolean {
+    return this.builder.hasPendingBloom;
+  }
+
+  drain(force = false, check?: () => void): MaybePromise<void> {
+    if (this.builder.hasPendingBloom)
+      return this.builder.drainBloom(check).then(() => this.drain(force, check));
     if (this.builder.cutPending) return this.#drainCuts();
     const bytes = this.builder.queuedBytes;
     if (bytes === 0 || (!force && bytes < 256 * 1024)) return;
@@ -65,11 +71,11 @@ export class RunSink {
   }
 
   /** The runs written, in key order (empty when the builder held no entry). */
-  async finish(): Promise<RunRef[]> {
+  async finish(check?: () => void): Promise<RunRef[]> {
     // Finished first, then drained: the cut runs are sealed in order, then the last one's parts.
-    const summary = this.builder.finish();
+    const summary = await this.builder.finishAsync(check);
     if (summary !== null) this.outputs.push(summary);
-    await this.drain(true);
+    await this.drain(true, check);
     if (summary !== null) await this.#seal(summary);
     return this.#pieces;
   }

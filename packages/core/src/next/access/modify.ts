@@ -180,6 +180,8 @@ export interface Statement {
   end(signal?: AbortSignal): Promise<void>;
   /** Undoes everything the statement wrote, including its DDL. Idempotent. */
   rollback(): void;
+  /** Cooperative sliced statement rollback; safe alongside a concurrent sync `rollback()`. */
+  rollbackAsync?(): Promise<void>;
   /**
    * The writer's holdings while this statement holds the writer turn (null for a read-only
    * statement): its grants, and the bytes of them it keeps however long the statement waits.
