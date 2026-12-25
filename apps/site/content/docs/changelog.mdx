@@ -442,6 +442,9 @@ for the semver and stored-format compatibility policy.
     tables, such as `FROM a JOIN b ON false FULL JOIN c ON c.k = a.k`.
   - A subquery tied to the outer row by a column with a dot in its name, such as `e."x.y"`, beside a
     subquery in `FROM` that has a column `e`.
+- **`FULL JOIN` in a subquery that reads the outer row (`@minnowdb/core`).** When a side of the
+  `FULL JOIN` is a subquery that reads a column of the outer query, the statement could return or
+  delete wrong rows. It now fails with `0A000`, as most other correlated `FULL JOIN`s already did.
 - **More names and subqueries are accepted (`@minnowdb/core`).** `LATERAL` works inside a subquery and
   in a trigger body. `LIMIT $1` works after a `VALUES` list and in a `LATERAL` subquery with a column
   alias (`LATERAL (…) AS x(total)`), unless that subquery groups its rows. A quoted alias can be a

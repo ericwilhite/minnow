@@ -115,9 +115,6 @@ describe("older wrong rows beside the changed code", () => {
     "SELECT count(*) FROM p x JOIN q ON false FULL JOIN e ON e.k = x.k",
   ])("%s", compare, 60_000);
   it.fails.each([
-    // A FULL JOIN whose side reads the outer row.
-    "DELETE FROM p WHERE id NOT IN (SELECT o FROM (SELECT a AS o FROM q) z FULL JOIN e ON e.v = o) RETURNING id",
-    'DELETE FROM p WHERE id >= ALL (SELECT p.o / 2 FROM (SELECT a AS o FROM "x.y") p FULL JOIN e q ON q.v = p.o) RETURNING id',
     // The column names of a source of a DELETE are not used: z.id reads q.id, not q.k.
     "DELETE FROM p USING q z (a, id) WHERE p.k < z.id RETURNING p.id",
   ])("%s", compare, 60_000);
@@ -132,6 +129,16 @@ async function states(sql: string): Promise<{ postgres: string | null; minnow: s
   const postgres = await inPostgres(sql).then(() => null, stateOf);
   return { postgres, minnow: await inMinnow(sql).then(() => null, stateOf) };
 }
+
+// These deleted wrong rows. Each row of p would need a FULL JOIN of its own: a known limit.
+it.each([
+  "DELETE FROM p WHERE id NOT IN (SELECT o FROM (SELECT a AS o FROM q) z FULL JOIN e ON e.v = o) RETURNING id",
+  'DELETE FROM p WHERE id >= ALL (SELECT p.o / 2 FROM (SELECT a AS o FROM "x.y") p FULL JOIN e q ON q.v = p.o) RETURNING id',
+  "SELECT id, (SELECT count(o) FROM e FULL JOIN (SELECT p.id AS o FROM q WHERE q.id = p.id) z ON e.id = o) FROM p",
+])("a FULL JOIN whose side reads the outer row is refused: %s", async (sql) => {
+  expect((await states(sql)).minnow).toBe("0A000");
+  expect(await inMinnow("SELECT count(*) FROM p")).toEqual(['["7"]']);
+});
 
 describe("constants that no row reaches", () => {
   const long = `[${'{"a": 1}, '.repeat(600)}`;
