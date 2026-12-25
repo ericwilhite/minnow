@@ -28,8 +28,10 @@ import {
 } from "../memory/holder-reports.test-support.js";
 import { migrateCatalog } from "../owner/catalog-migration.js";
 import { openOwner } from "../owner/native-boot.js";
+import { ProtocolClient } from "../owner/client.js";
 import { NativeRootCredits } from "../owner/native-root-credits.js";
 import { SCRATCH_CONTROL_BYTES } from "../spill/scratch-ranges.js";
+import { MemoryBackend } from "../storage/memory-store.js";
 import { SimBackend, SimDisk } from "../storage/sim-disk.js";
 import { WriteCredits } from "../write/credits.js";
 import type { WritePathImpl } from "../write/engine.js";
@@ -105,6 +107,12 @@ export const HOLDER_INVENTORY: readonly Row[] = [
     label: "snapshot publication check",
     // The import's funding (transport, spool credit), and at the publish attempt the load's grant,
     // held while the check waits (#71 r9 P1 2, r11).
+    reports: ["held grants and a lent owner"],
+  },
+  {
+    file: "owner/native-boot.ts",
+    label: "in-memory snapshot scratch",
+    // What the publication check names: an import into an in-memory store spools into the cap.
     reports: ["held grants and a lent owner"],
   },
 ];
@@ -572,6 +580,34 @@ const ROW_TESTS: Readonly<Record<string, () => Promise<void>>> = {
     } finally {
       await source.close();
       await target.close();
+    }
+  },
+
+  async "in-memory snapshot scratch"() {
+    const source = await snapshotOwner("OPFS", "inventory-scratch-source");
+    const target = await openOwner({
+      backend: new MemoryBackend(),
+      memoryLimitBytes: 64 << 20,
+    });
+    const pair = new MessageChannel(),
+      into = new ProtocolClient();
+    try {
+      const from = await source.current.connect();
+      await from.query("CREATE TABLE t (v INT)");
+      await from.query("INSERT INTO t VALUES (1)");
+      const archive = await from.exportSnapshot();
+      target.accept(pair.port1);
+      await into.connect(pair.port2);
+      const seen = recordHolders();
+      await into.importSnapshot(archive);
+      const mine = checkRow(seen, row("in-memory snapshot scratch"));
+      expect(mine.every((entry) => (entry.holdings?.grants.length ?? 0) > 0)).toBe(true);
+    } finally {
+      into.close();
+      pair.port1.close();
+      pair.port2.close();
+      await target.close();
+      await source.close();
     }
   },
 };

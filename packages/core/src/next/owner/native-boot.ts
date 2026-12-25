@@ -268,13 +268,21 @@ class MemorySnapshotScratch implements ScratchSpace {
     if (bytes === 0) return;
     const signal = this.#signal;
     const holdings = this.#holdings;
-    const admitted = await this.#governor.admit({
-      label: "in-memory snapshot scratch",
-      minimumBytes: bytes,
-      spillable: false,
-      ...(signal === undefined ? {} : { signal }),
-      ...(holdings === undefined ? {} : { holdings }),
-    });
+    const label = "in-memory snapshot scratch";
+    // An import keeps its other grants while it waits for a page.
+    const chain = holdings === undefined ? null : holderChain(this.#governor, label);
+    let admitted: Grant;
+    try {
+      admitted = await this.#governor.admit({
+        label,
+        minimumBytes: bytes,
+        spillable: false,
+        ...(signal === undefined ? {} : { signal }),
+        ...(chain === null || holdings === undefined ? {} : { holdsCredit: chain, holdings }),
+      });
+    } finally {
+      chain?.close();
+    }
     if (!admitted.allocate(bytes)) {
       admitted.close();
       throw new TypeError("Lost in-memory snapshot scratch admission");

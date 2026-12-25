@@ -11,16 +11,18 @@
  * non-import client requests with `SnapshotHandleError` while `#restorer !== null`.
  *
  * At the `owner.governor` level, however, omitting `holdsCredit` leaves `"snapshot publication
- * check"` and `reopen`'s `"owner startup"` in `#session` instead of `#holders`: while any
- * holder-tier waiter is queued in `#holders` waiting for the import's grants, `#drain` never
- * reaches `#serveStatements()` and `#breakKnots` refuses the import's own admission with
- * `MemoryAdmissionError`. With `holdsCredit`, both enter `#holders` and are served immediately.
+ * check"`, `reopen`'s `"owner startup"` and the in-memory backend's `"in-memory snapshot scratch"`
+ * in `#session` instead of `#holders`: while any holder-tier waiter is queued in `#holders` waiting
+ * for the import's grants, `#drain` never reaches `#serveStatements()` and `#breakKnots` refuses
+ * the import's own admission with `MemoryAdmissionError`. With `holdsCredit`, each enters
+ * `#holders` and is served immediately.
  */
 import { describe, expect, it } from "vitest";
 import { MemoryOpfs } from "../../testing/opfs-shim.js";
 import { holderChain, type AdmitOptions, type Grant } from "../memory/governor.js";
 import { ProtocolClient } from "../owner/client.js";
 import { openOwner } from "../owner/native-boot.js";
+import { MemoryBackend } from "../storage/memory-store.js";
 import { createOpfsBackend } from "../storage/opfs.js";
 import { SimLocks } from "../storage/sim-disk.js";
 
@@ -50,15 +52,18 @@ async function makeArchive(): Promise<Uint8Array> {
 }
 
 describe("shipped openOwner snapshot import holder chains", () => {
-  it.each(["snapshot publication check", "owner startup"] as const)(
+  it.each(["snapshot publication check", "owner startup", "in-memory snapshot scratch"] as const)(
     "serves %s in #holders when a queued holder waits for the import's grants",
     async (targetLabel) => {
       const bytes = await makeArchive();
-      const backend = createOpfsBackend({
-        name: "dst",
-        locks: new SimLocks(),
-        directory: new MemoryOpfs().root,
-      });
+      const backend =
+        targetLabel === "in-memory snapshot scratch"
+          ? new MemoryBackend()
+          : createOpfsBackend({
+              name: "dst",
+              locks: new SimLocks(),
+              directory: new MemoryOpfs().root,
+            });
       const owner = await openOwner({ backend, memoryLimitBytes: 64 * MIB });
       const pair = new MessageChannel();
       const client = new ProtocolClient();
