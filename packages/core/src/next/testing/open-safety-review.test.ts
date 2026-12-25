@@ -149,8 +149,7 @@ it("goes on after an import that met an export opened while it waited", async ()
   expect(read).toBe("ok");
 });
 
-// `IdbLease.write` marks the lease for writes to the `log` store; headers are in `meta`.
-it.fails("stores a log header that an earlier session of the IndexedDB lease left", async () => {
+it("stores a log header that an earlier session of the IndexedDB lease left", async () => {
   for (let seed = 1; seed <= 20; seed++) {
     const disk = new SimDisk({ seed });
     const backend = () =>

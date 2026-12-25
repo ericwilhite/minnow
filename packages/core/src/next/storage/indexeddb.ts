@@ -459,8 +459,9 @@ class IdbLease implements OwnerLease {
 
   readonly #closeConnection: () => Promise<ReleaseReport>;
   /**
-   * Whether this lease committed log bytes after its newest strict commit, which stores every
-   * commit before it. Other owners left none: taking the epoch is a strict commit.
+   * Whether its sessions committed bytes of the log or its headers after their newest strict
+   * commit, which stores every commit before it. Other owners left none: taking the epoch is a
+   * strict commit.
    */
   logUnsettled = false;
   #metadataCache: IdbMetadataCache | null = null;
@@ -531,8 +532,7 @@ class IdbLease implements OwnerLease {
       nativeSettled?.();
       throw error;
     }
-    if (stores.includes("log")) this.logUnsettled = true;
-    const committed = this.database.transaction(
+    return this.database.transaction(
       [...new Set([...stores, "meta"])],
       "readwrite",
       durability,
@@ -550,10 +550,16 @@ class IdbLease implements OwnerLease {
       },
       nativeSettled,
     );
-    if (durability === "relaxed") return committed;
-    return committed.then(() => {
-      this.logUnsettled = false;
-    });
+  }
+
+  /**
+   * Notes a commit of a session that succeeded; `log` if it wrote the log or its headers. One that
+   * was refused is not noted: it left nothing, and a full disk could refuse the flush too, and the
+   * open with it. Data does not count either: only a root, stored strictly, makes an open read it.
+   */
+  committed(durability: "strict" | "relaxed", log: boolean): void {
+    if (durability === "strict") this.logUnsettled = false;
+    else if (log) this.logUnsettled = true;
   }
 
   publication(): PublicationGate {
@@ -845,11 +851,12 @@ class IdbSession implements StoreSession {
       if (barrier?.roots === true && this.#refused !== null) throw this.#refused;
       if (all.length === 0) return;
       try {
-        const commit = () =>
-          transact(
+        const durability = barrier?.durability ?? "relaxed";
+        const commit = async () => {
+          await transact(
             this.#lease,
             spaces,
-            barrier?.durability ?? "relaxed",
+            durability,
             (tx) => {
               inOrder(
                 all.length,
@@ -861,6 +868,8 @@ class IdbSession implements StoreSession {
             },
             extra,
           );
+          this.#lease.committed(durability, spaces.includes(this.#log) || extra.includes("meta"));
+        };
         if (barrier?.publication === undefined) await commit();
         else await barrier.publication(commit);
       } catch (error) {
@@ -1287,7 +1296,7 @@ class IdbSession implements StoreSession {
     if (bytes.length > LOG_HEADER_SLOT_BYTES) throw new RangeError("Log header slot overflow");
     const padded = new Uint8Array(LOG_HEADER_SLOT_BYTES);
     padded.set(bytes);
-    await this.#enqueue([], [], LOG_HEADER_SLOT_BYTES, (tx, next) => {
+    await this.#enqueue([], ["meta"], LOG_HEADER_SLOT_BYTES, (tx, next) => {
       tx.store("meta").put(`header-${String(slot)}`, padded.buffer);
       next();
     });
