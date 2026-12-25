@@ -1,45 +1,213 @@
 # Memory governor and admission rules
 
-One `Governor` (`governor.ts`) enforces `memoryLimitBytes` across the entire owner: memtables,
-page and metadata caches, active query operators, scratch spill buffers, and retained live stores.
+One `Governor` (`governor.ts`) enforces `memoryLimitBytes` across the whole owner: memtables, page
+and metadata caches, running queries, spill buffers, and live queries' stores. It counts managed
+memory; what the browser uses beside it is not counted.
 
-## Core primitives
+The law behind every rule here: a statement finishes, or is refused with SQLSTATE `53200`. It never
+waits for something that cannot come.
 
-- **Native credit groups (`admitGroup`):** Acquire a complete operator or step minimum in one FIFO
-  admission and split it into named grants. No part holds credit while waiting; cancelling returns
-  the entire admission. Zero-total groups create empty grants without queueing.
-- **Ordinary capacity vs. private progress:** By default admissions draw from ordinary capacity
-  (`cap − reserve`), leaving the shared progress reserve available to in-flight loans. A group
-  carrying its own complete progress budget sets `includesProgress: true` and uses the full cap
-  without taking shared loans.
-- **Credit transfers (`transferCredit`):** Move unused ordinary credit between live grants of the
-  same governor without releasing to the queue. Loan-backed bytes and live allocations cannot move.
-- **Retained-cache takeovers:** Cache `takeFrom` transfers an allocated buffer's charge directly out
-  of a grant so held/allocation counts stay exact with no secondary counter.
-- **Optional work:** Speculative probes (such as dictionary probes) request a small bounded amount
-  (never above the progress reserve) and fall back cleanly when refused rather than blocking the
-  queue or raising an error.
+## GOVERNOR-WAIT-POLICY
 
-## Liveness and waiting-for-caller rules
+Code comments cite these points by number.
 
-1. **Complete minima only:** A statement or write step whose complete minimum exceeds what could
-   ever be available refuses immediately with `MemoryAdmissionError` (SQLSTATE `53200`) rather than
-   waiting indefinitely.
-2. **Wait bound (`servableNow` and knot detection):** Every waiting request is judged against what
-   it keeps while waiting — its own grants, what its live snapshots pin from release (reported by
-   identity via `WaitingHoldings.pins` so shared holds count once per space), permanent owner
-   holdings, and (while holding the writer turn) what the writer keeps until the statement ends.
-   Independent finite holders are excluded so a request waiting for ordinary active work is never
-   prematurely refused.
-3. **Admission tiers:** Holder growth (`holdsCredit`, maintenance tier) is served before session and
-   ordinary admission tiers so in-flight work that frees memory finishes first. Within ordinary
-   admissions, requests serve FIFO while preventing starvation across tiers.
-4. **One write engine per governor:** Memtables leave memory only via publication, so `write/owner-claim.ts`
-   enforces at most one write engine per governor (`WriteOwnerConflictError`).
-5. **Cancellation and callback safety:** Aborting a queued admission withdraws it with the caller's
-   abort reason without affecting already-served grants; `endsWaitOnly` cancels only while queued.
-   A throwing `holdings`/`returns`/`owner`/`onLeave` callback rejects only its own request with
-   `GovernorCallbackError` (SQLSTATE `XX000`).
+- **Point 3.** A request for memory has three outcomes: a grant, a wait that can be cancelled, or a
+  spill. Never an untyped internal error.
+- **Rule 4, lifetime holdings.** Memory that stays until close (the write path's fixed accounts, the
+  scratch control, the space's permanent storage) is registered as held for good, at its exact
+  figure. Every bound subtracts it.
+- **Point 5, the wait bound.** A waiting request is judged against what can come back: the cap less
+  the lifetime holdings and less what its own statement keeps while it waits. A request above that
+  bound is refused at once. One at or below it waits, and is served once the others release. What
+  an independent holder has now never decides a refusal.
+- **Point 6, one holder chain.** Growth asked for while its asker holds memory (`holdsCredit`) goes
+  before other requests. This is free of deadlock only because holder chains never wait for each
+  other: growth names an open chain, a governor has one writer chain, and no other chain grows while
+  a writing transaction is open. The governor checks this (`HolderChainInvariantError`).
+
+## Native credit groups
+
+- `admitGroup` takes the complete minimum of an operator or a step in one admission and splits it
+  into named grants. No part is held while the group waits, and cancelling returns all of it. The
+  entire minimum is one FIFO admission.
+- By default a group draws from ordinary capacity (the cap less the progress reserve, one eighth of
+  the cap and at least 1 MiB). A group whose minimum already holds all it needs to progress sets
+  `includesProgress: true` and may use the whole cap. It must then never ask for a shared loan.
+- `transferCredit` moves unused ordinary credit between two live grants of one governor. The queue
+  never sees it. Loaned bytes and live allocations cannot move.
+- A cache's `takeFrom` moves a buffer's charge out of a grant, so there is one count and no second
+  counter that can go stale.
+
+## Optional work
+
+Work that a statement can do without (a probe for a faster plan, a late sort) asks for little:
+never more than the progress reserve, and less than the statement's own next step. Past that it
+grows only when memory is free at once. When it is refused, the statement takes its other plan and
+returns the same rows. A larger request would wait at the head of the queue and hold up every other
+statement for something its own statement does not need.
+
+## Write-owner minimum
+
+- The write path admits its row, I/O, metadata, commit and merge accounts together.
+- Memtable rows leave memory only through a publication, so they count as required input. Two write
+  engines on one governor could each keep rows that the other's step needs. `write/owner-claim.ts`
+  therefore allows one write engine for each governor (`WriteOwnerConflictError`).
+- A background merge whose minimum cannot fit is left unmerged and does not fail the write path.
+  `maintenance.mergeFailures` counts the refusals and `maintenance.lastMergeFailure` keeps the last
+  message.
+
+## Execution admission
+
+- **Read steps.** A step's complete minimum is admitted before it allocates, and opening the readers
+  it needs is part of the step. An admitted execution never asks for memory that another execution
+  keeps: it spills, or goes on within its minimum.
+- **What a statement keeps while it waits.** Its own grants, the memory its snapshots keep from
+  release, and, while it has the writer's turn, what the writer keeps until the statement ends.
+- **One count for each byte.** A grant counts once by identity, whatever role names it. Snapshots
+  report pins by identity (`WaitingHoldings.pins`), and the pins of one space count as a union, so a
+  hold that two statements share is counted once. A figure (`pinned`) counts as separate from every
+  other one, so engine statements never report a figure.
+- **The contract** for an owner whose grant a waiting statement keeps, beside other grants with bytes
+  in them: it says where its figure lies (`LentHoldings.retainedIn`). A figure alone says how much
+  stays, not which grant holds it. Test builds throw `OwnerPlacementRequiredError`; production
+  counts such a figure beside the kept grants, never above what can come back.
+- **The memo rule.** A memo only saves reading an unchanged figure. It never keeps what it was read
+  from beyond the waiters that use it. A figure that can change without moving its space's version
+  is read live every time.
+- **A required step.** A running statement may take free room for what it fails without (one row's
+  expression, one value's bytes) though others are queued (`Grant.reclaimRoom` with `required`).
+  With no ordinary room left, that one step is lent from the reserve if it can be at once.
+- **A callback that throws.** A `holdings`, `returns`, `owner` or `onLeave` callback that throws
+  refuses only its own request, typed (`GovernorCallbackError`, SQLSTATE `XX000`). In `servableNow`
+  (which has no side effects) a holder whose callback throws counts as one that named nothing.
+- **The refusal's label.** `overCap: false` means it fits once others finish, so a retry makes sense.
+  `overCap: true` means it can never fit at this cap. The decision counts what would still be held
+  after every open cursor and cached page has gone.
+
+Test builds check these rules: `MINNOW_VERIFY_CACHED_BYTES` reads every memoized figure again,
+`MINNOW_VERIFY_KNOT_CACHE` runs the whole safety order beside every shortcut, and
+`MINNOW_REQUIRE_HOLDER_REPORTS` refuses holder growth that reports nothing.
+
+**The row step's hold.** From the moment a write step is admitted until it has stored its rows, the
+row credit it was given is a floor that reclaim cannot take. Otherwise a request served in the same
+pass could take it back, and the step would fail part way though it completes alone.
+
+## Admission order (R*)
+
+Below loans and reads, requests are served in three tiers:
+
+1. **Maintenance** (holder growth, `holdsCredit`): the owner's own progress, such as a flush's or a
+   merge's. Any request here that fits is served, though an earlier one waits.
+2. **Session**: requests of statements that keep memory while they wait. Any that fits is served. A
+   request moves here when its statement comes to keep memory. So no statement waits behind a
+   request that waits for the memory it keeps.
+3. **Admissions**: requests of statements that keep nothing. First in, first out.
+
+**Running work.** What the writer holds is finite while its own work runs: the work ends, returns
+it, and wakes the queue. A request beside it waits. Once the work ends, the request is decided
+exactly: served, or refused.
+
+### Knots
+
+A knot is a set of waiting requests in which each needs memory that another one keeps. No release
+can untie it. Whenever a pass over the queue serves nothing, the governor runs a safety order over
+all waiting requests: it assumes every finite holder has released, and asks who can be served, then
+who can be served after that. Those it never reaches are blocked by a knot.
+
+- The youngest member of a minimal knot is refused with `53200`, and the order runs again. A knot
+  is refused, never left waiting.
+- Only a member of the knot is refused, never a bystander that waits behind it.
+- Each object counts once, as above.
+- The result "no knot" is kept only while every input the order reads is the same. Anything new that
+  the order reads must become part of that comparison (`Governor.#knotInputs`).
+
+### Bounded fairness
+
+No tier waits for good while others are served. These bounds apply to a request that fits beside
+everything the waiting session requests keep. One that needs their memory waits for them to end.
+
+- A new admission that fits goes first once the session tier has been served past it
+  `SESSION_BYPASS_LIMIT` (2) times. Only the head of the queue goes, not the whole queue.
+- The oldest session request goes first once younger ones have been served past it that many times.
+- Once `WRITER_TURN_LIMIT` (2) writer turns have completed while the same request waited longest, new
+  writers that keep nothing wait at the turnstile (`Governor.turnstile`), so the writer goes idle and
+  can return memory. The turnstile opens when that request is served, or when the writer goes idle
+  and the request still cannot be served. A writer that keeps memory while it waits skips it.
+- Every place that frees the writer's slot reports the end of the turn, a cancelled `begin` and
+  maintenance too. One that did not would leave new writers at the turnstile.
+
+## Liveness argument
+
+Admission waits FIFO while holding nothing. Once admitted, every active operator already has room
+for its next step, so no execution waits for another one's minimum or pinned pages. Growth spills or
+goes on within the minimum. What remains depends on things outside the governor: a storage operation
+that settles, and a caller that reads its results.
+
+## Waiting for the caller
+
+A cursor's memory comes back only when its caller reads on, and a caller may never do so.
+
+- While a cursor waits for its reader, its memory counts as staying (`waitForCaller`). A request that
+  cannot fit beside it is refused at once (`overCap: false`). The cursor is not touched.
+- A cursor is therefore sized to hold little. It keeps the recent rows of its snapshot in memory
+  instead of room to read them back: keeping its recent rows costs a cursor no reads.
+- Writer growth that a statement awaits (its rows, its metadata, its commit) passes `statementWaits`
+  and names what the statement keeps, so it is refused beside a cursor like any other request. Only
+  background work leaves it out.
+- `nextval` logs its reservation in the middle of a statement and never waits in the governor: the
+  commit account keeps `SEQUENCE_LOG_BYTES` (16 KiB) for it until close.
+- A log recycle whose work waits for memory gives the frames it kept back to the old log and stops,
+  since a statement may wait for those frames to be durable.
+
+### A flush
+
+- A write step that waits for a flush asks `ownerWorkBlocked`. When the flush can never get its
+  memory beside what the statement keeps, the statement is refused and the flush runs.
+- The writer's own work never fails beside an open transaction, whose end frees what it keeps. It is
+  judged again when the transaction ends.
+- A COMMIT goes before a waiting flush. If the flush cannot fit beside the transaction's rows at all,
+  the COMMIT is refused and rolled back, because those rows leave memory only through that flush.
+
+## The backstop
+
+The safety order is only as exact as each holder's figure. So the governor also watches itself while
+anything waits (`watchQuiet`). When nothing has moved for three ticks of 100 ms, and nothing that
+runs could free memory, the youngest waiting statement is refused.
+
+- **What runs.** A grant that no waiter keeps counts as running work. The write path's own work holds
+  no such grant, so it registers itself (`QuietOwner`): it runs while one of its storage operations
+  is in flight, and it moves when one starts or settles.
+- **What must be named.** All that the statement with the writer's turn keeps is named in
+  `StatementImpl.keptWhileWaiting`. A grant left out looks like running work, and the wait is never
+  refused. A wrapper is named by the grants behind it (`accountsOf`).
+- **Waits that ask for nothing.** A statement that waits for a flush, a merge or older readers
+  registers the wait (`waitForWork`). It must never wait for something its own query holds.
+- **What is left waiting.** A request without the turn waits for an open cursor, a live query or an
+  idle transaction. Those are their callers' to end; the transaction's idle timeout ends the last.
+- **Repeats must end.** An attempt that is refused metadata starts again from nothing. From its second
+  refusal on, `MetadataBudget.retry` also gives it as much ahead as it has grown by so far, when
+  that is free. Without this, a flush could start over for every few hundred bytes.
+
+## Cancellation ends a reopen wait
+
+An import's reopen passes the caller's signal with `waitOnly`. Cancellation ends a wait, never an
+admission that fits: one that fits when it is made is served even with the signal already aborted,
+one served before the abort is kept, and one still queued is withdrawn with the caller's reason.
+What the caller is told is in the `next/` README, "Import replaces the target".
+
+## Fixed object sizes
+
+These sizes are what the write path charges (`write/step-charge.ts`, `write/ordered-entries.ts`).
+`write/step-charge-docs.test.ts` keeps this text and the code the same.
+
+- **Deletion marks.** The marks of stored rows are a table of 16-byte slots that is at most three
+  quarters full and doubles as it grows. A table's first mark costs 512 bytes: the table's 128, its
+  slot array's 256 and eight slots. After that, a mark costs from about 21 to 43 bytes. In short: 512
+  bytes for a table's first mark and about 21 to 43 bytes for each further one. A table whose marks
+  were partly pruned keeps its capacity until compaction retires the runs it marks.
+- **Index leaves.** An index's first leaf is alone (520 bytes), and each next shared array holds twice
+  as many leaves, up to 16 (4,436 bytes, 278 a leaf), so a small table's index asks for 520 bytes, not
+  4,436.
 
 ## Holder inventory
 
