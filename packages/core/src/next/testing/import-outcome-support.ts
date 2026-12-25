@@ -136,7 +136,7 @@ export function wrapSessions(
           return (...args: unknown[]) => {
             const replaced = override(target, key);
             if (typeof replaced === "function")
-              return (replaced as (...a: unknown[]) => unknown)(...args);
+              return (replaced as (...a: unknown[]) => unknown).apply(target, args);
             return (base as (...a: unknown[]) => unknown).apply(target, args);
           };
         }
