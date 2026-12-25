@@ -805,6 +805,23 @@ it("rankingBounds descends into recursive and apply subtrees and respects shared
     if (!("batches" in actual)) throw new Error("expected batches");
     expect(oracleRows(actual).map((r) => Object.values(r))).toEqual(expected);
 
+    // In the recursive term the bound applies again at every level.
+    const stepSql = `WITH RECURSIVE r(id, p, v, depth) AS (
+      SELECT id, p, v, 0 FROM wrec WHERE v < 45
+      UNION ALL
+      SELECT id, p, v, depth FROM (
+        SELECT w.id, w.p, w.v, r.depth + 1 AS depth,
+          row_number() OVER (PARTITION BY w.p ORDER BY w.v DESC, w.id, r.id) AS rn
+        FROM r JOIN wrec w ON w.p = r.p WHERE r.depth < 3
+      ) s WHERE rn <= 2
+    ) SELECT id, p, v, depth FROM r ORDER BY depth, p, v, id`;
+    expect(rankingBounds(core.prepare(stepSql).plan.root).size).toBe(1);
+    const levels = await core.execute(stepSql);
+    if (!("batches" in levels)) throw new Error("expected batches");
+    expect(oracleRows(levels).map((r) => Object.values(r))).toEqual(
+      (await pg.query<Record<string, unknown>>(stepSql)).rows.map((r) => Object.values(r)),
+    );
+
     // Apply outer & inner subtrees (and shared-use across apply must suppress the bound).
     const baseFilter = core.prepare(
       "SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY p ORDER BY v) AS rn FROM wrec) s WHERE rn <= 2",
