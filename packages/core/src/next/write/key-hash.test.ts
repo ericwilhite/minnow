@@ -8,7 +8,12 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { PENDING_BASE } from "../access/snapshot.js";
 import { seedsFor } from "../../testing/seeds.js";
-import { KeyDelta } from "./key-hash.js";
+import {
+  KEY_DELTA_OBJECT_BYTES,
+  KeyDelta,
+  keyDeltaInitialBytes,
+  residualOrderBytes,
+} from "./key-hash.js";
 
 describe("KeyDelta.forEachSorted", () => {
   for (const seed of seedsFor("next-write-key-delta-stream", [0x4b44]))
@@ -190,11 +195,15 @@ describe("KeyDelta short-key collisions and residual delta order", () => {
     old.add(kA, 0, kA.length, 5, PENDING_BASE + 2, true); // kept (newer tombstone on same key)
 
     const stats = await old.residualStats(100, 200);
-    expect(stats).toEqual({ keys: 2, entries: 4, arena: 10 });
+    expect(stats).toEqual({ keys: 2, entries: 4, arena: 10, ascendingLinear: false });
     const next = new KeyDelta(undefined, 0, stats);
     const remap = new Int32Array(old.entryCount).fill(-1);
     await old.copyResidualInto(next, 100, 200, remap);
+    const beforeOrder = next.chargedBytes;
     await next.buildBulkOrderInSlices(() => undefined);
+    const orderPlan = residualOrderBytes(stats);
+    expect(next.chargedBytes - beforeOrder).toBeLessThanOrEqual(orderPlan.retained);
+    expect(orderPlan.peak).toBeGreaterThanOrEqual(orderPlan.retained);
 
     expect(Array.from(remap)).toEqual([0, 1, -1, -1, 2, 3]);
     // Chain for kB must remain newest-first: tombstone (entry 1) -> foreign put (entry 0).
@@ -214,5 +223,39 @@ describe("KeyDelta short-key collisions and residual delta order", () => {
       "1.0.0.0.2:10:false",
       "1.0.0.0.2:10:true",
     ]);
+  });
+
+  it("residualStats detects ascendingLinear residuals and residualOrderBytes bounds buildBulkOrderInSlices", async () => {
+    const old = new KeyDelta();
+    const count = 256;
+    for (let i = 0; i < count; i++) {
+      const k = new Uint8Array([1, 0, 0, (i >> 8) & 0xff, i & 0xff]);
+      old.add(k, 0, k.length, i, PENDING_BASE + 1, true); // kept tombstone
+      old.add(k, 0, k.length, 1000 + i, PENDING_BASE + 1, false); // dropped own put
+    }
+    const plan = await old.residualStats(1000, 1000 + count);
+    expect(plan).toEqual({ keys: count, entries: count, arena: count * 5, ascendingLinear: true });
+    let peak = 0;
+    let live = 0;
+    const charge = {
+      allocate(bytes: number) {
+        live += bytes;
+        if (live > peak) peak = live;
+        return true;
+      },
+      free(bytes: number) {
+        live -= bytes;
+      },
+    };
+    const baseBytes = keyDeltaInitialBytes(plan, KEY_DELTA_OBJECT_BYTES);
+    const order = residualOrderBytes(plan);
+    const next = new KeyDelta(charge, KEY_DELTA_OBJECT_BYTES, plan);
+    expect(live).toBe(baseBytes);
+    const remap = new Int32Array(old.entryCount).fill(-1);
+    await old.copyResidualInto(next, 1000, 1000 + count, remap);
+    await next.buildBulkOrderInSlices(() => undefined);
+    expect(peak).toBe(baseBytes + order.peak);
+    expect(live).toBe(baseBytes + order.retained);
+    expect(order.peak).toBeLessThan(1024);
   });
 });

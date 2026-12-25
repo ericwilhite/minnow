@@ -72,7 +72,12 @@ import {
   type SortState,
 } from "./index-check.js";
 import { INDEX_BUILD_BYTES, IndexBuild, IndexFill } from "./index-build.js";
-import { KeyDelta, keyDeltaInitialBytes } from "./key-hash.js";
+import {
+  KeyDelta,
+  keyDeltaInitialBytes,
+  residualOrderBytes,
+  type ResidualPlan,
+} from "./key-hash.js";
 import { ReplayColumnMappings, type ReplayColumnMapping } from "./replay-columns.js";
 
 /**
@@ -6359,44 +6364,37 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const noteRefused = () => {
       if (tx !== null) tx.seenRefusedGrowths = this.#governor.refusedGrowths ?? 0;
     };
+    const finishAfterStage = (): MaybePromise<void> => {
+      if (this.#funded(bytes, growth, step)) {
+        noteRefused();
+        return undefined;
+      }
+      return this.#relieve(bytes, growth, signal, step).finally(noteRefused);
+    };
+    const afterStageRefusal = (error: unknown): MaybePromise<void> => {
+      if (!this.#isStageMemoryRefusal(error)) throw error;
+      return finishAfterStage();
+    };
     if (tx !== null && refusedNow !== tx.seenRefusedGrowths) {
       tx.seenRefusedGrowths = refusedNow;
       if (this.#freezeOversizedLive()) {
         const pressured = this.#stageCandidates();
         if (pressured !== null && this.#canAttemptStage(pressured))
-          return this.#stage(pressured, signal).then(() => {
-            if (this.#funded(bytes, growth, step)) {
-              noteRefused();
-              return undefined;
-            }
-            return this.#relieve(bytes, growth, signal, step).finally(noteRefused);
-          });
+          return this.#stage(pressured, signal).then(finishAfterStage, afterStageRefusal);
       }
     }
     // Stage eagerly only when unstaged frozen rows exceed the memory bound (or reduced memtable
     // tuning is active); otherwise keep them resident while funded and stage lazily on pressure.
     const eager = this.#frozenPastBound() ? this.#stageCandidates() : null;
     if (eager !== null && this.#shouldStageEagerly(eager) && this.#canAttemptStage(eager))
-      return this.#stage(eager, signal).then(() => {
-        if (this.#funded(bytes, growth, step)) {
-          noteRefused();
-          return undefined;
-        }
-        return this.#relieve(bytes, growth, signal, step).finally(noteRefused);
-      });
+      return this.#stage(eager, signal).then(finishAfterStage, afterStageRefusal);
     if (this.#funded(bytes, growth, step)) {
       noteRefused();
       return;
     }
     const stage = eager ?? this.#stageCandidates();
     if (stage !== null && this.#canAttemptStage(stage))
-      return this.#stage(stage, signal).then(() => {
-        if (this.#funded(bytes, growth, step)) {
-          noteRefused();
-          return undefined;
-        }
-        return this.#relieve(bytes, growth, signal, step).finally(noteRefused);
-      });
+      return this.#stage(stage, signal).then(finishAfterStage, afterStageRefusal);
     return this.#relieve(bytes, growth, signal, step).finally(noteRefused);
   }
 
@@ -6473,7 +6471,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // transaction rows. Freezing is representation-only; row/delta undo still names it,
       // and staging remaps those records before releasing their native buffers.
       const stage = this.#stageCandidates();
-      if (stage !== null && this.#canAttemptStage(stage)) await this.#stage(stage, signal);
+      if (stage !== null && this.#canAttemptStage(stage)) {
+        try {
+          await this.#stage(stage, signal);
+        } catch (error) {
+          if (!this.#isStageMemoryRefusal(error)) throw error;
+        }
+      }
       signal?.throwIfAborted();
       this.#scheduleFlush();
       const observe = step === undefined ? null : WritePathImpl.observeRelief;
@@ -10657,17 +10661,21 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return false;
   }
 
+  #isStageMemoryRefusal(error: unknown): boolean {
+    return (
+      error instanceof MemtableMemoryError ||
+      error instanceof MemoryAdmissionError ||
+      error instanceof MetadataAllocationTooLargeError
+    );
+  }
+
   #recordStageRefusal(
     candidates: ReadonlyMap<TableState, readonly Memtable[]>,
     error: unknown,
   ): void {
     const tx = this.#holder;
     if (tx === null) return;
-    if (
-      error instanceof MemtableMemoryError ||
-      error instanceof MemoryAdmissionError ||
-      error instanceof MetadataAllocationTooLargeError
-    ) {
+    if (this.#isStageMemoryRefusal(error)) {
       tx.stageRefused = {
         memtables: this.#flattenCandidates(candidates),
         governorFree: this.governorFree(),
@@ -10854,36 +10862,31 @@ export class WritePathImpl implements WritePath, EngineHooks {
     if (tables.size === 0) return;
     // Measure residual key-delta sizes and preflight metadata headroom BEFORE opening a writer
     // or writing any group/run extents to storage, so a memory refusal discards 0 disk bytes.
-    const residualPlans = new Map<
-      Memtable,
-      Map<number, { readonly keys: number; readonly entries: number; readonly arena: number }>
-    >();
-    let totalResidualBytes = 0;
-    let peakOrderScratch = 0;
+    const residualPlans = new Map<Memtable, Map<number, ResidualPlan>>();
+    let runningRetained = 0;
+    let peakResidualBytes = 0;
     for (const [state, list] of adds) {
       if (this.#tables.get(state.tableId) !== state) continue;
       for (const memtable of list) {
         const first = memtable.firstRowId;
         const end = first + memtable.rowCount;
-        const plans = new Map<
-          number,
-          { readonly keys: number; readonly entries: number; readonly arena: number }
-        >();
+        const plans = new Map<number, ResidualPlan>();
         for (const [indexId, old] of memtable.deltas) {
           const plan = await old.residualStats(first, end, () => this.#check());
           plans.set(indexId, plan);
-          totalResidualBytes += keyDeltaInitialBytes(plan, memtable.deltaObjects);
-          if (plan.entries > 0) {
-            totalResidualBytes += plan.entries * 4 + Math.ceil(plan.entries / 64) * 96;
-            const scratch = plan.keys * 12 + 8192;
-            if (scratch > peakOrderScratch) peakOrderScratch = scratch;
-          }
+          const base = keyDeltaInitialBytes(
+            plan.entries > 0 ? plan : { keys: 0, entries: 0, arena: 0 },
+            memtable.deltaObjects,
+          );
+          const order = residualOrderBytes(plan);
+          const peakHere = runningRetained + base + order.peak;
+          if (peakHere > peakResidualBytes) peakResidualBytes = peakHere;
+          runningRetained += base + order.retained;
         }
         residualPlans.set(memtable, plans);
       }
     }
-    if (totalResidualBytes + peakOrderScratch > 0)
-      this.#metadataBudget.preflightAllocation(totalResidualBytes + peakOrderScratch);
+    if (peakResidualBytes > 0) this.#metadataBudget.preflightAllocation(peakResidualBytes);
     id ??= this.#nextStagingId++;
     const writer = this.#space.beginWrite("stage", { ownershipBudget: this.#metadataBudget });
     this.#metadataWriters++;
@@ -11226,10 +11229,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     owned: Provisional,
     index: number,
     outputs: RunSummary[],
-    precomputedPlans?: ReadonlyMap<
-      number,
-      { readonly keys: number; readonly entries: number; readonly arena: number }
-    >,
+    precomputedPlans?: ReadonlyMap<number, ResidualPlan>,
   ): Promise<{
     part: StagedPart;
     residual: Map<number, { readonly delta: KeyDelta; readonly charge: DetachedCharge }>;

@@ -238,6 +238,39 @@ export function keyDeltaInitialBytes(
   return slotCap * 4 + 5 * keyCap * 4 + arenaCap + entryCap * ENTRY_BYTES + objects;
 }
 
+/** Exact dimensions of the residual (non-own-put) entries of a `KeyDelta` over `[first, end)`. */
+export interface ResidualPlan {
+  readonly keys: number;
+  readonly entries: number;
+  readonly arena: number;
+  /** True when copying residual entries in entry order inserts strictly ascending unique keys,
+   * so `buildBulkOrderInSlices` takes its O(1)-memory linear fast path. */
+  readonly ascendingLinear: boolean;
+}
+
+/**
+ * Retained and peak-transient byte costs of `buildBulkOrderInSlices()` on a freshly copied
+ * residual delta described by `plan`.
+ */
+export function residualOrderBytes(plan: ResidualPlan): {
+  readonly retained: number;
+  readonly peak: number;
+} {
+  if (plan.entries === 0) return { retained: 0, peak: 0 };
+  if (plan.ascendingLinear) return { retained: ORDER_OBJECT_BYTES, peak: ORDER_OBJECT_BYTES };
+  const leaves = Math.ceil(plan.entries / 64);
+  const order = EMPTY_ORDER.growthBytes(leaves);
+  const retained = ORDER_OBJECT_BYTES + order;
+  // Phase 1 (sort): ORDER_OBJECT_BYTES + keyOrder + keySortBytes (freed before Phase 2).
+  const sortPhase = ORDER_OBJECT_BYTES + plan.keys * 4 + keySortBytes(plan.keys);
+  // Phase 2 (pack leaves): ORDER_OBJECT_BYTES + keyOrder + chainPeak + flushBuf + order.
+  const maxChain = Math.max(1, plan.entries - plan.keys + 1);
+  const chainCap = grownTo(64, maxChain);
+  const chainPeak = chainCap > 64 ? chainCap * 4 + (chainCap / 2) * 4 : 64 * 4;
+  const packPhase = ORDER_OBJECT_BYTES + plan.keys * 4 + chainPeak + 1024 * 4 + order;
+  return { retained, peak: Math.max(sortPhase, packPhase) };
+}
+
 export class KeyDelta implements OrderHost {
   // Fields are TypeScript-private, not `#` (#70 round 14): V8 defines a `#` field as a keyed store,
   // and an object past 12 fields stored outside it becomes a dictionary. Whether a delta's fields
@@ -620,22 +653,52 @@ export class KeyDelta implements OrderHost {
   }
 
   /** Counts residual (non-own-put) keys, entries, and arena bytes for `[first, end)` directly over backing arrays. */
-  async residualStats(
-    first: number,
-    end: number,
-    check?: () => void,
-  ): Promise<{ readonly keys: number; readonly entries: number; readonly arena: number }> {
-    const heads = this._head;
-    const nexts = this._next;
+  async residualStats(first: number, end: number, check?: () => void): Promise<ResidualPlan> {
     const rowIds = this._rowIds;
     const tombstones = this._tombstones;
     const starts = this._keyStart;
     const ends = this._keyEnd;
+    /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+    if (this._ascendingKeys) {
+      const keyOf = this._keyOf;
+      const count = this.entryCount;
+      let prevSlot = -1;
+      let residualKeys = 0;
+      let residualArena = 0;
+      let ascendingLinear = true;
+      for (let at = 0; at < count; at++) {
+        if ((at & 2047) === 2047 && taskClock.due()) {
+          await yieldTask();
+          check?.();
+        }
+        if ((tombstones[at] as number) === 0) {
+          const rowId = rowIds[at] as number;
+          if (rowId >= first && rowId < end) continue;
+        }
+        const slot = keyOf[at] as number;
+        if (slot <= prevSlot) {
+          ascendingLinear = false;
+          break;
+        }
+        prevSlot = slot;
+        residualKeys++;
+        residualArena += (ends[slot] as number) - (starts[slot] as number);
+      }
+      if (ascendingLinear) {
+        return {
+          keys: residualKeys,
+          entries: residualKeys,
+          arena: residualArena,
+          ascendingLinear: true,
+        };
+      }
+    }
+    const heads = this._head;
+    const nexts = this._next;
     const keyCount = this.keyCount;
     let residualKeys = 0;
     let residualEntries = 0;
     let residualArena = 0;
-    /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
     for (let slot = 0; slot < keyCount; slot++) {
       if ((slot & 2047) === 2047 && taskClock.due()) {
         await yieldTask();
@@ -654,7 +717,12 @@ export class KeyDelta implements OrderHost {
       }
     }
     /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
-    return { keys: residualKeys, entries: residualEntries, arena: residualArena };
+    return {
+      keys: residualKeys,
+      entries: residualEntries,
+      arena: residualArena,
+      ascendingLinear: false,
+    };
   }
 
   /**
