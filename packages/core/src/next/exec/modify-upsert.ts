@@ -118,13 +118,57 @@ interface ClosedSetColSpec {
   readonly allowed: readonly string[];
 }
 
+function indexColumnKeyCost(
+  column: TableDef["columns"][number],
+):
+  | { readonly kind: "fixed"; readonly cost: number; readonly alwaysExceeds?: boolean }
+  | { readonly kind: "decimal" | "varlen" } {
+  switch (column.type.kind) {
+    case "bool":
+      return { kind: "fixed", cost: 1 };
+    case "int32":
+    case "int64":
+    case "float32":
+    case "float64":
+    case "timestamp":
+      return { kind: "fixed", cost: 16 };
+    case "uuid":
+      return { kind: "fixed", cost: 285 };
+    case "date":
+      return { kind: "fixed", cost: 155 };
+    case "time":
+      return { kind: "fixed", cost: 180 };
+    case "interval":
+      return { kind: "fixed", cost: 355 };
+    case "enum": {
+      let maxLabel = 0;
+      for (const label of column.type.labels)
+        if (label.length > maxLabel) maxLabel = label.length;
+      // Worst-case JSON-escaped domain + name + label + rank upper bound.
+      const units = 38 + 6 * column.type.name.length + 6 * maxLabel;
+      return { kind: "fixed", cost: 5 * units + 5, alwaysExceeds: units > 16_384 };
+    }
+    case "decimal":
+      return { kind: "decimal" };
+    default:
+      return { kind: "varlen" };
+  }
+}
+
+function indexKeyLimitInfo(index: TableDef["indexes"][number]): {
+  readonly scalar: boolean;
+  readonly limit: number;
+} {
+  const scalar =
+    index.keyLimit === "scalar" ||
+    (index.keyLimit === undefined && index.role === "primary" && index.columnIds.length === 1);
+  return { scalar, limit: scalar || index.role === "primary" ? 16_384 : 65_536 };
+}
+
 function buildIndexLimitSpecs(table: TableDef): readonly IndexLimitSpec[] {
   const specs: IndexLimitSpec[] = [];
   for (const index of table.indexes) {
-    const scalar =
-      index.keyLimit === "scalar" ||
-      (index.keyLimit === undefined && index.role === "primary" && index.columnIds.length === 1);
-    const limit = scalar || index.role === "primary" ? 16_384 : 65_536;
+    const { scalar, limit } = indexKeyLimitInfo(index);
     let fixedCost = 0;
     let alwaysExceeds = false;
     const dynamicCols: Array<{ readonly pos: number; readonly kind: "varlen" | "decimal" }> = [];
@@ -132,45 +176,12 @@ function buildIndexLimitSpecs(table: TableDef): readonly IndexLimitSpec[] {
       const pos = table.columns.findIndex((column) => column.id === colId);
       const column = table.columns[pos];
       if (column === undefined) continue;
-      switch (column.type.kind) {
-        case "bool":
-          fixedCost += 1;
-          break;
-        case "int32":
-        case "int64":
-        case "float32":
-        case "float64":
-        case "timestamp":
-          fixedCost += 16;
-          break;
-        case "uuid":
-          fixedCost += 285;
-          break;
-        case "date":
-          fixedCost += 155;
-          break;
-        case "time":
-          fixedCost += 180;
-          break;
-        case "interval":
-          fixedCost += 355;
-          break;
-        case "enum": {
-          let maxLabel = 0;
-          for (const label of column.type.labels)
-            if (label.length > maxLabel) maxLabel = label.length;
-          // Worst-case JSON-escaped domain + name + label + rank upper bound.
-          const units = 38 + 6 * column.type.name.length + 6 * maxLabel;
-          if (units > 16_384) alwaysExceeds = true;
-          fixedCost += 5 * units + 5;
-          break;
-        }
-        case "decimal":
-          dynamicCols.push({ pos, kind: "decimal" });
-          break;
-        default:
-          dynamicCols.push({ pos, kind: "varlen" });
-          break;
+      const entry = indexColumnKeyCost(column);
+      if (entry.kind === "fixed") {
+        fixedCost += entry.cost;
+        if (entry.alwaysExceeds) alwaysExceeds = true;
+      } else {
+        dynamicCols.push({ pos, kind: entry.kind });
       }
     }
     if (alwaysExceeds || dynamicCols.length > 0 || (!scalar && fixedCost > limit)) {
@@ -203,10 +214,7 @@ function buildUpdateIndexLimitSpecs(
       }
     }
     if (!touchesAssigned) continue;
-    const scalar =
-      index.keyLimit === "scalar" ||
-      (index.keyLimit === undefined && index.role === "primary" && index.columnIds.length === 1);
-    const limit = scalar || index.role === "primary" ? 16_384 : 65_536;
+    const { scalar, limit } = indexKeyLimitInfo(index);
     let fixedCost = 0;
     let alwaysExceeds = false;
     let hasUnchangedDynamic = false;
@@ -219,46 +227,14 @@ function buildUpdateIndexLimitSpecs(
       const column = table.columns[pos];
       if (column === undefined) continue;
       const writeIdx = writeIdxByPos.get(pos);
-      switch (column.type.kind) {
-        case "bool":
-          fixedCost += 1;
-          break;
-        case "int32":
-        case "int64":
-        case "float32":
-        case "float64":
-        case "timestamp":
-          fixedCost += 16;
-          break;
-        case "uuid":
-          fixedCost += 285;
-          break;
-        case "date":
-          fixedCost += 155;
-          break;
-        case "time":
-          fixedCost += 180;
-          break;
-        case "interval":
-          fixedCost += 355;
-          break;
-        case "enum": {
-          let maxLabel = 0;
-          for (const label of column.type.labels)
-            if (label.length > maxLabel) maxLabel = label.length;
-          const units = 38 + 6 * column.type.name.length + 6 * maxLabel;
-          if (units > 16_384) alwaysExceeds = true;
-          fixedCost += 5 * units + 5;
-          break;
-        }
-        case "decimal":
-          if (writeIdx !== undefined) assignedDynamicCols.push({ writeIdx, kind: "decimal" });
-          else hasUnchangedDynamic = true;
-          break;
-        default:
-          if (writeIdx !== undefined) assignedDynamicCols.push({ writeIdx, kind: "varlen" });
-          else hasUnchangedDynamic = true;
-          break;
+      const entry = indexColumnKeyCost(column);
+      if (entry.kind === "fixed") {
+        fixedCost += entry.cost;
+        if (entry.alwaysExceeds) alwaysExceeds = true;
+      } else if (writeIdx !== undefined) {
+        assignedDynamicCols.push({ writeIdx, kind: entry.kind });
+      } else {
+        hasUnchangedDynamic = true;
       }
     }
     if (

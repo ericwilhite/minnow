@@ -228,14 +228,68 @@ class Evaluator implements BoundTableRules {
       if (g.reads.size === 0 || changed.some((id) => g.reads.has(id))) ids.add(g.columnId);
     return ids;
   }
-  check(batch: Batch, changed: readonly number[] | null): ReturnType<TableRules["check"]> {
-    this.#validate(batch);
+  #activeChecks(changed: readonly number[] | null) {
     const ids = this.#changed(changed);
-    const checks = this.#checks.filter((c) => {
+    return this.#checks.filter((c) => {
       if (c.reads.size === 0 || ids === null) return true;
       for (const id of c.reads) if (ids.has(id)) return true;
       return false;
     });
+  }
+  #checkFailed(result: Vector, row: number): boolean {
+    if (!isValidSlot(result, row)) return false;
+    const data = flatOf(result).data;
+    if (data.layout !== "bool") throw new TypeError("CHECK kernel did not produce BOOLEAN");
+    return data.values[slotIndex(result, row)] === 0;
+  }
+  #columnPrefix(batch: Batch): NotNullViolationError | ClosedSetViolationError | null {
+    const prefix = this.#prefix;
+    prefix.count = 0;
+    for (let k = 0; k < (batch.selection?.count ?? batch.length); k++) {
+      const row = batch.selection?.rows[k] ?? k;
+      const columnFailure = this.#columnFailure(batch, row);
+      if (columnFailure) return columnFailure;
+      prefix.rows[prefix.count++] = row;
+    }
+    return null;
+  }
+  #storeGenerated(
+    g: { readonly expr: ScalarExpr; store: ColumnStore | null },
+    batch: Batch,
+    target: Extract<Vector, { form: "flat" }>,
+    value: Vector,
+  ): void {
+    let store: ColumnStore | null = new ColumnStore([g.expr.type], this.charge, {
+      chunkRows: this.#arena.capacity,
+    });
+    try {
+      const source = [value];
+      let active = 0;
+      for (let row = 0; row < batch.length; row++) {
+        this.options.signal?.throwIfAborted();
+        const take =
+          batch.selection === null ||
+          (active < batch.selection.count && batch.selection.rows[active] === row);
+        if (take) active++;
+        this.#one.rows[0] = row;
+        source[0] = take ? value : target;
+        if (store.append(source, this.#one.rows, 0, 1) !== 1)
+          throw new ExpressionMemoryError(store.fixedBytes(batch.length));
+      }
+      const out = store.vectors()[0];
+      if (!out) throw new TypeError("Missing generated result");
+      // Replace the caller-owned wrapper, preserving OLD's borrowed backing buffers.
+      Object.assign(target, { data: out.data, validity: out.validity, length: batch.length });
+      g.store?.close();
+      g.store = store;
+      store = null;
+    } finally {
+      store?.close();
+    }
+  }
+  check(batch: Batch, changed: readonly number[] | null): ReturnType<TableRules["check"]> {
+    this.#validate(batch);
+    const checks = this.#activeChecks(changed);
     // Common comparisons run once per batch. Potentially throwing expressions run only
     // when their row/constraint is reached, preserving PostgreSQL's first-error order.
     try {
@@ -247,10 +301,7 @@ class Evaluator implements BoundTableRules {
         this.#one.rows[0] = row;
         for (const c of checks) {
           const result = c.value ?? c.kernel.evaluate(batch, this.#one);
-          if (!isValidSlot(result, row)) continue;
-          const data = flatOf(result).data;
-          if (data.layout !== "bool") throw new TypeError("CHECK kernel did not produce BOOLEAN");
-          if (data.values[slotIndex(result, row)] === 0) return { row, checkId: c.def.id };
+          if (this.#checkFailed(result, row)) return { row, checkId: c.def.id };
         }
         if (this.#host.nodeCount > 0) this.#arena.retireVarlen();
       }
@@ -272,16 +323,11 @@ class Evaluator implements BoundTableRules {
   }
   validate(batch: Batch, changed: readonly number[] | null): void {
     this.#validate(batch);
-    const prefix = this.#prefix;
-    prefix.count = 0;
-    let columnFailure: NotNullViolationError | ClosedSetViolationError | null = null;
-    for (let k = 0; k < (batch.selection?.count ?? batch.length); k++) {
-      const row = batch.selection?.rows[k] ?? k;
-      columnFailure = this.#columnFailure(batch, row);
-      if (columnFailure) break;
-      prefix.rows[prefix.count++] = row;
-    }
-    const failure = this.check(columnFailure ? { ...batch, selection: prefix } : batch, changed);
+    const columnFailure = this.#columnPrefix(batch);
+    const failure = this.check(
+      columnFailure ? { ...batch, selection: this.#prefix } : batch,
+      changed,
+    );
     if (failure) throw this.#checkViolation(failure);
     if (columnFailure) throw columnFailure;
   }
@@ -367,34 +413,9 @@ class Evaluator implements BoundTableRules {
       const target = batch.columns[g.index];
       if (target?.form !== "flat")
         throw new TypeError("Generated target must be an owned flat vector wrapper");
-      let store: ColumnStore | null = null;
       try {
-        const value = g.kernel.evaluate(batch, batch.selection);
-        store = new ColumnStore([g.expr.type], this.charge, {
-          chunkRows: this.#arena.capacity,
-        });
-        const source = [value];
-        let active = 0;
-        for (let row = 0; row < batch.length; row++) {
-          this.options.signal?.throwIfAborted();
-          const take =
-            batch.selection === null ||
-            (active < batch.selection.count && batch.selection.rows[active] === row);
-          if (take) active++;
-          this.#one.rows[0] = row;
-          source[0] = take ? value : target;
-          if (store.append(source, this.#one.rows, 0, 1) !== 1)
-            throw new ExpressionMemoryError(store.fixedBytes(batch.length));
-        }
-        const out = store.vectors()[0];
-        if (!out) throw new TypeError("Missing generated result");
-        // Replace the caller-owned wrapper, preserving OLD's borrowed backing buffers.
-        Object.assign(target, { data: out.data, validity: out.validity, length: batch.length });
-        g.store?.close();
-        g.store = store;
-        store = null;
+        this.#storeGenerated(g, batch, target, g.kernel.evaluate(batch, batch.selection));
       } finally {
-        store?.close();
         this.#host.retire();
       }
     }
@@ -435,12 +456,7 @@ class Evaluator implements BoundTableRules {
     changed: readonly number[] | null,
   ): Promise<ReturnType<TableRules["check"]>> {
     this.#validate(batch);
-    const ids = this.#changed(changed);
-    const checks = this.#checks.filter((c) => {
-      if (c.reads.size === 0 || ids === null) return true;
-      for (const id of c.reads) if (ids.has(id)) return true;
-      return false;
-    });
+    const checks = this.#activeChecks(changed);
     try {
       for (const c of checks) if (c.total) c.value = c.kernel.evaluate(batch, batch.selection);
       const count = batch.selection?.count ?? batch.length;
@@ -451,10 +467,7 @@ class Evaluator implements BoundTableRules {
         for (const c of checks) {
           const result =
             c.value ?? (await this.#host.evalAsync(() => c.kernel.evaluate(batch, this.#one)));
-          if (!isValidSlot(result, row)) continue;
-          const data = flatOf(result).data;
-          if (data.layout !== "bool") throw new TypeError("CHECK kernel did not produce BOOLEAN");
-          if (data.values[slotIndex(result, row)] === 0) return { row, checkId: c.def.id };
+          if (this.#checkFailed(result, row)) return { row, checkId: c.def.id };
         }
         this.#arena.retireVarlen();
       }
@@ -466,17 +479,9 @@ class Evaluator implements BoundTableRules {
   }
   async #validateAsync(batch: Batch, changed: readonly number[] | null): Promise<void> {
     this.#validate(batch);
-    const prefix = this.#prefix;
-    prefix.count = 0;
-    let columnFailure: NotNullViolationError | ClosedSetViolationError | null = null;
-    for (let k = 0; k < (batch.selection?.count ?? batch.length); k++) {
-      const row = batch.selection?.rows[k] ?? k;
-      columnFailure = this.#columnFailure(batch, row);
-      if (columnFailure) break;
-      prefix.rows[prefix.count++] = row;
-    }
+    const columnFailure = this.#columnPrefix(batch);
     const failure = await this.#checkAsync(
-      columnFailure ? { ...batch, selection: prefix } : batch,
+      columnFailure ? { ...batch, selection: this.#prefix } : batch,
       changed,
     );
     if (failure) throw this.#checkViolation(failure);
@@ -517,33 +522,10 @@ class Evaluator implements BoundTableRules {
       const target = batch.columns[g.index];
       if (target?.form !== "flat")
         throw new TypeError("Generated target must be an owned flat vector wrapper");
-      let store: ColumnStore | null = null;
       try {
         const value = await this.#host.evalAsync(() => g.kernel.evaluate(batch, batch.selection));
-        store = new ColumnStore([g.expr.type], this.charge, {
-          chunkRows: this.#arena.capacity,
-        });
-        const source = [value];
-        let active = 0;
-        for (let row = 0; row < batch.length; row++) {
-          this.options.signal?.throwIfAborted();
-          const take =
-            batch.selection === null ||
-            (active < batch.selection.count && batch.selection.rows[active] === row);
-          if (take) active++;
-          this.#one.rows[0] = row;
-          source[0] = take ? value : target;
-          if (store.append(source, this.#one.rows, 0, 1) !== 1)
-            throw new ExpressionMemoryError(store.fixedBytes(batch.length));
-        }
-        const out = store.vectors()[0];
-        if (!out) throw new TypeError("Missing generated result");
-        Object.assign(target, { data: out.data, validity: out.validity, length: batch.length });
-        g.store?.close();
-        g.store = store;
-        store = null;
+        this.#storeGenerated(g, batch, target, value);
       } finally {
-        store?.close();
         this.#host.retire();
       }
     }

@@ -632,9 +632,8 @@ export class ResultSink implements Operator {
           )
             needed += bigintBytes(data.coefficients.values[slot] ?? 0n);
         }
-        const free = allocatableFree(this.grant);
-        const missing = Math.max(0, needed - free);
-        if (missing > 0 && this.grant.tryGrow(missing)) {
+        const commitOneRow = (loan: Loan | null): PushResult => {
+          frame.loan = loan;
           if (!frame.metadata) {
             if (!this.grant.allocate(this.#metadataBytes))
               throw new Error("result metadata reservation failed");
@@ -647,8 +646,26 @@ export class ResultSink implements Operator {
           this.#pending = null;
           this.#at++;
           this.#rows++;
+          if (loan !== null) {
+            // A grant may own only one progress loan: do not start another frame until this one
+            // returns its loan, even when its payload is smaller than the wire credit window.
+            const returned = new Promise<void>((resolve) => {
+              frame.returned = resolve;
+            });
+            this.#offer(frame, 1);
+            this.#wait(this.channel.waitForRelease(returned));
+            return "blocked";
+          }
           if (this.#offer(frame, 1) === "blocked") {
             this.#wait(this.channel.ready());
+            return "blocked";
+          }
+          return "ready";
+        };
+        const free = allocatableFree(this.grant);
+        const missing = Math.max(0, needed - free);
+        if (missing > 0 && this.grant.tryGrow(missing)) {
+          if (commitOneRow(null) === "blocked") {
             if (this.#at === count) this.#releaseInput();
             return "blocked";
           }
@@ -683,30 +700,7 @@ export class ResultSink implements Operator {
               const curFree = allocatableFree(this.grant);
               if (curFree < needed) this.grant.tryGrow(needed - curFree);
             }
-            frame.loan = loan;
-            if (!frame.metadata) {
-              if (!this.grant.allocate(this.#metadataBytes))
-                throw new Error("result metadata reservation failed");
-              frame.metadata = true;
-            }
-            if (frame.extraBytes === 0 && !stage(frame))
-              throw new Error("result dictionary reservation failed");
-            if (pendingStore.append(input, batch.selection?.rows ?? null, this.#at, 1) !== 1)
-              throw new Error("result reservation did not cover one row");
-            this.#pending = null;
-            this.#at++;
-            this.#rows++;
-            if (loan !== null) {
-              // A grant may own only one progress loan: do not start another frame until this one
-              // returns its loan, even when its payload is smaller than the wire credit window.
-              const returned = new Promise<void>((resolve) => {
-                frame.returned = resolve;
-              });
-              this.#offer(frame, 1);
-              this.#wait(this.channel.waitForRelease(returned));
-            } else if (this.#offer(frame, 1) === "blocked") {
-              this.#wait(this.channel.ready());
-            }
+            commitOneRow(loan);
           }),
         );
         return "blocked";
