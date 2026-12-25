@@ -7,7 +7,7 @@ import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { MemoryOpfs } from "../../testing/opfs-shim.js";
 import { createReach, GROUP_AGGREGATE_NATIVE_INT_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
-import { readGroupAggregate, groupAggregateCoefficient } from "../page/group-aggregate.js";
+import { readGroupAggregates, groupAggregateCoefficient } from "../page/group-aggregate.js";
 import { createOpfsBackend } from "../storage/opfs.js";
 import { createIndexedDbBackend } from "../storage/indexeddb.js";
 import { openIndexedDb } from "../storage/idb-like.js";
@@ -81,14 +81,15 @@ for (const seed of seedsFor("next-group-aggregate-native-int", [0xb2f6, 0xb2f7])
                   .reduce((sum, n) => sum + BigInt(n), 0n);
                 const checkOld = async () => {
                   expect(segment.group.deletions).toBeNull();
-                  const held = await readGroupAggregate(old.pages, segment.group, column, {
+                  const held = await readGroupAggregates(old.pages, segment.group, [column], {
                     budget: grant,
                   });
                   if (held === null) throw new Error("Lost old pinned record");
                   try {
-                    const sum = held.value.sum;
-                    if (sum === null) throw new Error("Lost old pinned SUM");
-                    expect(held.value.nonNullCount).toBe(segment.group.rowCount);
+                    const first = held.values[0];
+                    const sum = first?.sum ?? null;
+                    if (first === undefined || sum === null) throw new Error("Lost old pinned SUM");
+                    expect(first.nonNullCount).toBe(segment.group.rowCount);
                     expect(groupAggregateCoefficient(sum.coefficientBytes)).toBe(expected);
                   } finally {
                     held.release();
@@ -120,7 +121,7 @@ for (const seed of seedsFor("next-group-aggregate-native-int", [0xb2f6, 0xb2f7])
                   expect(changed.aggregateSummary).toEqual(column.aggregateSummary);
                   reach.reach("summary refs unchanged");
                   expect(current.group.deletions).not.toBeNull();
-                  const stale = await readGroupAggregate(fresh.pages, current.group, changed, {
+                  const stale = await readGroupAggregates(fresh.pages, current.group, [changed], {
                     budget: grant,
                   });
                   try {

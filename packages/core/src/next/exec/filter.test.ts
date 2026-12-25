@@ -224,12 +224,13 @@ describe("filter and project", () => {
     };
     host.memory(node);
     let caught: unknown;
+    const previous = host.beginSuspendable();
     try {
-      host.evalOrSuspend(() =>
-        host.evaluate(node, { length: 1, selection: null, columns: [] }, null),
-      );
+      host.evaluate(node, { length: 1, selection: null, columns: [] }, null);
     } catch (error) {
       caught = error;
+    } finally {
+      host.endSuspendable(previous);
     }
     expect(isRowSuspension(caught)).toBe(true);
     expect(discarded).toBe(false);

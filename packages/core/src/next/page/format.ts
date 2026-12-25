@@ -57,10 +57,9 @@
  * in place.
  */
 import { MinnowError } from "../../minnow-error.js";
-import { DURABLE_CODECS, DURABLE_FORMATS, PAGE_CODEC } from "../durable-format.js";
+import { DURABLE_CODECS, PAGE_CODEC } from "../durable-format.js";
 import type { PhysicalType } from "../types.js";
 
-export const PAGE_FORMAT_VERSION = DURABLE_FORMATS.page.version;
 export const PAGE_HEADER_BYTES = 16;
 /** Rows per delta block: a delta page restarts its prefix sum every this many rows. */
 export const DELTA_BLOCK = PAGE_CODEC.deltaRows;

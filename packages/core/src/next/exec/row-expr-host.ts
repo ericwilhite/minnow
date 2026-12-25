@@ -452,22 +452,6 @@ export class RowExpressionHost implements JsonHost {
     this.#suspendable = previous;
   }
 
-  /**
-   * Runs `fn` synchronously until a variable expression yields on slice expiry, in which case
-   * throws the suspended `RowRequest` so the caller can continue asynchronously via `resumeAsync`
-   * without adding async overhead to fast batches.
-   */
-  evalOrSuspend<T>(fn: () => T): T {
-    this.check();
-    if (this.#nodes.length === 0) return fn();
-    const previous = this.beginSuspendable();
-    try {
-      return fn();
-    } finally {
-      this.#suspendable = previous;
-    }
-  }
-
   /** Finishes a suspended `RowRequest` cooperatively and completes `fn` in async mode. */
   async resumeAsync<T>(suspended: RowRequest, fn: () => T): Promise<T> {
     const previous = this.#asyncMode;

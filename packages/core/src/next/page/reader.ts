@@ -105,18 +105,6 @@ import type { BlobCache } from "../format/blob-cache.js";
 
 export { MAX_BLOB_BYTES, MAX_READ_BYTES };
 
-/**
- * Selection-aware decode: below this fraction of a span's rows, `gather` of the selected rows
- * beats `decodeRange` of the span; at or above it, decode the span densely and keep the
- * selection over it. Measured by scripts/pushdown-bench.mts on the W1M table's 30 projected
- * columns (gather / dense: 0.31 at 10 %, 0.74 at 30 %, 1.1–1.25 at 50–60 %, 2.2 at 70 % and up).
- */
-export const DENSE_SELECTION = 0.4;
-
-/** Whether `selected` rows of a `span`-row range should be decoded densely (`DENSE_SELECTION`). */
-export const prefersDense = (selected: number, span: number): boolean =>
-  selected >= span * DENSE_SELECTION;
-
 type Rows = Uint16Array | Uint32Array | Int32Array;
 export type MaybePromise<T> = T | Promise<T>;
 

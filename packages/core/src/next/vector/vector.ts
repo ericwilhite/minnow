@@ -65,19 +65,6 @@ export const BATCH_ROWS = 2048;
 /** Target bytes of one batch across all its columns; wide rows get fewer rows. */
 export const BATCH_TARGET_BYTES = 1024 * 1024;
 
-/**
- * Rows per batch for rows of about `rowBytes` bytes (all columns, including varlen estimates):
- * at most `BATCH_ROWS`, at most `BATCH_TARGET_BYTES` in total, a multiple of 64 when ≥ 64, and
- * at least 1.
- */
-export function batchRowsFor(rowBytes: number): number {
-  if (!(rowBytes > 0)) return BATCH_ROWS;
-  const rows = Math.floor(BATCH_TARGET_BYTES / rowBytes);
-  if (rows >= BATCH_ROWS) return BATCH_ROWS;
-  if (rows >= 64) return rows - (rows % 64);
-  return Math.max(1, rows);
-}
-
 /** A validity bitmap: bit `i % 32` of word `i >>> 5`, set = valid. */
 export type Validity = Uint32Array;
 

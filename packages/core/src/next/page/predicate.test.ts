@@ -18,7 +18,7 @@ import {
   type DecimalConstant,
   type PredicateConstant,
 } from "./predicate.js";
-import { ChunkReader, DENSE_SELECTION, prefersDense } from "./reader.js";
+import { ChunkReader } from "./reader.js";
 import { defined, writeGroup, type DecimalValue, type TestValue } from "./test-support.js";
 
 const SEEDS = seedsFor("next-predicate-pushdown", [0x9e11, 0x2a, 0x77d1]);
@@ -651,16 +651,6 @@ describe("predicate pushdown: fixed cases", () => {
       expect(Array.from(out.subarray(0, count)), `scale ${String(scale)}`).toEqual(rows);
       reader.close();
     }
-  });
-
-  it("prefers a dense decode from DENSE_SELECTION of a span (the measured crossover)", () => {
-    expect(DENSE_SELECTION).toBe(0.4);
-    expect([
-      prefersDense(0, 100),
-      prefersDense(39, 100),
-      prefersDense(40, 100),
-      prefersDense(100, 100),
-    ]).toEqual([false, false, true, true]);
   });
 
   it("keeps an all-NaN page for every test NaN satisfies", async () => {

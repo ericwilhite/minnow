@@ -129,27 +129,3 @@ export class MinimumBudget implements ByteBudget {
     this.allocated -= bytes;
   }
 }
-
-export class WorkingSet {
-  private constructor(readonly parts: readonly Grant[]) {}
-  static async admit(
-    governor: MemoryGovernor,
-    sizes: readonly number[],
-    signal?: AbortSignal,
-  ): Promise<WorkingSet> {
-    const grants = await admitWorkingSet(governor, {
-      label: "execution/whole-minimum",
-      includesProgress: true,
-      grants: sizes.map((minimumBytes, index) => ({
-        label: `part#${String(index)}`,
-        minimumBytes,
-        spillable: false,
-      })),
-      ...(signal ? { signal } : {}),
-    });
-    return new WorkingSet(grants);
-  }
-  close(): void {
-    for (const grant of this.parts) grant.close();
-  }
-}

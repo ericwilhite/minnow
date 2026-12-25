@@ -201,17 +201,6 @@ export function valueLength(data: VarlenData, index: number): number {
   return (data.offsets[index + 1] ?? 0) - (data.offsets[index] ?? 0);
 }
 
-/** Byte equality of slot `i` of `left` and slot `j` of `right`. */
-export function varlenEqual(left: VarlenData, i: number, right: VarlenData, j: number): boolean {
-  const leftStart = left.offsets[i] ?? 0;
-  const length = (left.offsets[i + 1] ?? 0) - leftStart;
-  const rightStart = right.offsets[j] ?? 0;
-  if ((right.offsets[j + 1] ?? 0) - rightStart !== length) return false;
-  for (let k = 0; k < length; k++)
-    if (left.bytes[leftStart + k] !== right.bytes[rightStart + k]) return false;
-  return true;
-}
-
 /** Unsigned byte order (= code point order for UTF-8, PostgreSQL's C collation): −1, 0, 1. */
 export function compareBytes(
   left: Uint8Array,

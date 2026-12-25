@@ -1,11 +1,9 @@
 /** Read leases use admitted step credit, then move to the consuming operator before it runs. */
 import type { ByteBudget, ReadLease, SpaceReader } from "../access/space.js";
 import { ReadDeniedError } from "../access/space.js";
-import { MAX_READ_BYTES } from "../access/space.js";
 import { ReadStepBoundaryError } from "../memory/governor.js";
 import { ioLink, linkSignals, type LinkedSignal } from "../signals.js";
 
-export const READ_STEP_BYTES = MAX_READ_BYTES;
 const ONCE_PEEK = { once: true } as const;
 function dropLease(lease: ReadLease | null): void {
   lease?.release();

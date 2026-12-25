@@ -501,7 +501,8 @@ it("RowExpressionHost invalidates cached node output when the same node is evalu
   const selA: Selection = { rows: new Uint16Array([0, 2]), count: 2 };
   const selB: Selection = { rows: new Uint16Array([1, 3]), count: 2 };
 
-  host.evalOrSuspend(() => {
+  const previous = host.beginSuspendable();
+  try {
     const v1 = host.evaluate(node, batch, selA) as FlatVector;
     expect((v1.data as { values: Int32Array }).values[0]).toBe(1);
     expect((v1.data as { values: Int32Array }).values[2]).toBe(21);
@@ -562,7 +563,9 @@ it("RowExpressionHost invalidates cached node output when the same node is evalu
     expect(slotHex(1)).not.toBe("0".repeat(32));
     expect(slotHex(3)).not.toBe("0".repeat(32));
     expect((uBytes[16 + 6] ?? 0) & 0xf0).toBe(0x40);
-  });
+  } finally {
+    host.endSuspendable(previous);
+  }
 });
 
 it("reaches every declared JSON suspension state", () => {
