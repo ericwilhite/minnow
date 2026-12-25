@@ -4635,12 +4635,57 @@ export class WritePathImpl implements WritePath, EngineHooks {
       (this.#ftsMutations === null ? 0 : FTS_MUTATION_BASE_BYTES);
     for (const state of this.#ownedStates())
       metadata += state.metadataBytes + state.view.groups.chargedBytes;
-    for (const reader of this.#lifetimeReaders()) metadata += reader.bytes;
     return (
       metadata +
+      this.#lifetimeReaderBytes() +
       (this.#changes === null ? 0 : CHANGE_FEED_BYTES + this.#changes.historyBytes) +
       (this.#currentPin === null ? 0 : (this.#statePins.get(this.#state)?.pin.bytes ?? 0))
     );
+  }
+
+  /** An open run reader joined or left `#runReaders`. */
+  #runReadersChanged(): void {
+    this.#readersVersion++;
+    residentChanged();
+  }
+  #readersVersion = 0;
+  /** `#lifetimeReaderBytes` as last summed, and what it was summed from. */
+  #readerBytesAt: {
+    readonly version: number;
+    readonly runs: ReadonlyArray<TableView["runs"]>;
+    readonly bytes: number;
+  } | null = null;
+
+  /**
+   * The bytes of `#lifetimeReaders`. Every admission and every step of the governor's drain asks
+   * for it, and a table written under pressure has thousands of small runs: summed each time, it
+   * was two thirds of the work of statements beside each other at 24 MiB. A view's runs never
+   * change in place, and a reader's bytes are fixed.
+   */
+  #lifetimeReaderBytes(): number {
+    const last = this.#readerBytesAt;
+    if (last !== null && last.version === this.#readersVersion && this.#ownsRuns(last.runs)) {
+      // Test builds sum it again: a stale figure would refuse, or overcommit, somewhere else.
+      if (VERIFY_CACHED_BYTES && last.bytes !== this.#sumLifetimeReaders())
+        throw new RangeError("The kept sum of the run readers' bytes is stale");
+      return last.bytes;
+    }
+    const runs: Array<TableView["runs"]> = [];
+    for (const state of this.#ownedStates()) runs.push(state.view.runs);
+    const bytes = this.#sumLifetimeReaders();
+    this.#readerBytesAt = { version: this.#readersVersion, runs, bytes };
+    return bytes;
+  }
+  #sumLifetimeReaders(): number {
+    let bytes = 0;
+    for (const reader of this.#lifetimeReaders()) bytes += reader.bytes;
+    return bytes;
+  }
+  /** Whether `runs` are those of the owned states' views, in order. */
+  #ownsRuns(runs: ReadonlyArray<TableView["runs"]>): boolean {
+    let at = 0;
+    for (const state of this.#ownedStates()) if (runs[at++] !== state.view.runs) return false;
+    return at === runs.length;
   }
 
   /** The open run readers the owned states' runs use (each once). */
@@ -8692,7 +8737,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           // A drop while it opened took the entry away: give the charge back.
           if (this.#runReaders.get(key) === pending) {
             this.#runReaders.set(key, reader);
-            residentChanged();
+            this.#runReadersChanged();
             this.#rememberReader(ref, reader);
           } else this.#chargeMetadata(-reader.bytes);
           return reader;
@@ -8706,12 +8751,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#runReaders.set(key, pending);
       pending.catch(() => {
         this.#runReaders.delete(key);
-        residentChanged();
+        this.#runReadersChanged();
       });
       return pending;
     }
     this.#runReaders.set(key, opened);
-    residentChanged();
+    this.#runReadersChanged();
     this.#rememberReader(ref, opened);
     return opened;
   }
@@ -13588,7 +13633,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const reader = this.#runReaders.get(key);
       if (reader === undefined) continue;
       this.#runReaders.delete(key);
-      residentChanged();
+      this.#runReadersChanged();
       // One still opening returns its charge when it resolves (#runReader sees it gone).
       if (!(reader instanceof Promise)) this.#chargeMetadata(-reader.bytes);
     }
