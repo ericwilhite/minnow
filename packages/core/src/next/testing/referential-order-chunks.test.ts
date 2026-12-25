@@ -234,3 +234,41 @@ it("looks up each parent a bounded number of times where an action stops every c
   expect(lookups).toBeLessThan(2 * 1500 * 6);
   await db.close();
 }, 30_000);
+
+it("asks again from where the actions began when two rules could refuse", async () => {
+  // `c` goes with `p` before its own keys are asked, key by key: k_g1 (row 2) refuses first. Asked
+  // again row by row, the rows of `c` have to be back, or nothing leads to k_g2 (row 1).
+  const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  await db.execute("CREATE TABLE p (id INT PRIMARY KEY)");
+  await db.execute(
+    "CREATE TABLE c (id INT PRIMARY KEY, u INT UNIQUE, a INT REFERENCES p(id) ON DELETE CASCADE)",
+  );
+  await db.execute(
+    "CREATE TABLE g1 (id INT PRIMARY KEY, c INT CONSTRAINT k_g1 REFERENCES c(id) ON DELETE NO ACTION)",
+  );
+  await db.execute(
+    "CREATE TABLE g2 (id INT PRIMARY KEY, c INT CONSTRAINT k_g2 REFERENCES c(u) ON DELETE RESTRICT)",
+  );
+  await db.execute("INSERT INTO p VALUES (1), (2)");
+  await db.execute("INSERT INTO c VALUES (1, 101, 1), (2, 102, 2)");
+  await db.execute("INSERT INTO g1 VALUES (1, 2)");
+  await db.execute("INSERT INTO g2 VALUES (1, 101)");
+  const before = { ...deleteOrderWork };
+  await expect(db.execute("DELETE FROM p")).rejects.toMatchObject({
+    sqlState: "23001",
+    constraintName: "k_g2",
+  });
+  expect(deleteOrderWork.again - before.again).toBe(1);
+  expect(deleteOrderWork.other - before.other).toBe(1);
+  // The refused statement left nothing behind, and the next one finds all of it.
+  expect((await db.query("SELECT * FROM c ORDER BY id")).tuples()).toEqual([
+    [1, 101, 1],
+    [2, 102, 2],
+  ]);
+  await db.execute("DELETE FROM g1");
+  await db.execute("DELETE FROM g2");
+  expect((await db.execute("DELETE FROM p")).affectedRows).toBe(2);
+  expect((await db.query("SELECT * FROM c")).tuples()).toEqual([]);
+  expect((await db.checkIntegrity()).ok).toBe(true);
+  await db.close();
+});
