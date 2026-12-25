@@ -149,6 +149,26 @@ describe("projection expression memory classification and warm-cache eviction", 
     }
   });
 
+  it("reports overCap: true on an idle owner when a finished row does not fit beside its evaluated copy", async () => {
+    // Unflushed recent rows in the source make a scan's own need shrink later, never the row's.
+    Governor.stallAfterMs = null;
+    const opened = await productionOwner(64 * MiB);
+    try {
+      await opened.db.migrate(schema([t]));
+      await opened.db.insert("t", [{ id: 1, n: 0, body: "a" }]);
+      for (const mib of [14, 14.5, 15, 20]) {
+        const res = await timed(
+          `${String(mib)} MiB value`,
+          opened.db.query(`SELECT repeat('x', id * ${String(mib * MiB)}) AS r FROM t`),
+        );
+        expect(res.error, `${String(mib)} MiB`).toMatchObject(DETERMINISTIC);
+        expect(classifyError(res.error), `${String(mib)} MiB`).toMatchObject({ retryable: false });
+      }
+    } finally {
+      await opened.close();
+    }
+  });
+
   it("reports overCap: true on an idle owner for wide JSON beside a recursion that also builds JSON", async () => {
     // A recursion's own JSON runs inside its levels; it must not take the spooled plan, whose
     // minimum is known before any row is read, from the rest of the statement.

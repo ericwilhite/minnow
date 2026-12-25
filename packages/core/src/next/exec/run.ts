@@ -3087,6 +3087,8 @@ export class QueryExecution implements Execution {
             false,
             0,
             false,
+            // A flush lowers what the scan reads, never the finished row beside its evaluated copy.
+            false,
           ),
       },
     );
@@ -3599,9 +3601,10 @@ export const memoryExceeded = (message: string) =>
   new ExecutionError(`${message}: out of memory`, "MINNOW_MEMORY_EXCEEDED", "53200");
 
 /**
- * Classifies a required single-row expression or result refusal as deterministic (`overCap: true`)
- * or retryable (`overCap: false`), accounting for other work, evictable cache, and full-storage
- * passing holds.
+ * Refuses a required single-row expression or result step: `overCap: true` when the statement alone
+ * needs more than the cap can give it, else retryable, because other queries, open cursors, an
+ * evictable cache, full browser storage, or (`flushServes`) unflushed recent rows the statement
+ * reads hold memory whose release can serve the step.
  */
 export function throwExpressionAdmissionError(
   runtime: QueryRuntime,
@@ -3613,6 +3616,7 @@ export function throwExpressionAdmissionError(
   allowBoundedExtra: boolean,
   statementFloor = 0,
   allowProgress = true,
+  flushServes = runtime.hasMemorySegmentScan,
 ): never {
   const permanent = runtime.governor.permanentBytes ?? 0;
   const passing = runtime.governor.passingBytes ?? 0;
@@ -3654,7 +3658,7 @@ export function throwExpressionAdmissionError(
     ownNeed > grantCap ||
     statementFloor > grantCap ||
     (otherWork === 0 && evictableCache === 0) ||
-    (!runtime.hasMemorySegmentScan &&
+    (!flushServes &&
       (ownStatementNeed > grantCap || available + evictableCache + otherWork < borrowBytes))
   ) {
     if (!boundedBlocked && passing > 0) {
@@ -3670,7 +3674,7 @@ export function throwExpressionAdmissionError(
       if (
         ownNeed <= grantCapWithoutPassing &&
         statementFloor <= grantCapWithoutPassing &&
-        (runtime.hasMemorySegmentScan ||
+        (flushServes ||
           (ownStatementNeed <= grantCapWithoutPassing &&
             available + evictableCache + otherWork + passing >= borrowBytes))
       ) {
