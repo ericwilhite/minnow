@@ -86,7 +86,11 @@ describe("a CTE with a volatile function", () => {
         if (this.spilledBytes > 0) paged++;
         return read.apply(this, args);
       });
-      for (let cap = 96 * MIB; cap > 1.4 * MIB; cap /= 1.25) {
+      const caps: number[] = [];
+      for (let cap = 96 * MIB; cap > 1.4 * MIB; cap /= 1.25) caps.push(cap);
+      // More caps where the rows no longer fit in memory, but the query still does.
+      for (const mib of [28, 26, 24, 23, 22]) caps.push(mib * MIB);
+      for (const cap of caps) {
         const governor = new Governor(Math.floor(cap));
         try {
           const result = await core.execute(`${R} ${uses}`, [], undefined, governor);
