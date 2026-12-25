@@ -54,16 +54,20 @@ export class MinnowDatabase extends MinnowDatabaseClient {
       await client.connect(activeChannel.port1, options.signal);
       options.signal?.throwIfAborted();
       client.onConnectionReset = () => {
-        if (closed || replaced !== null) return;
+        // A reopen under way connects the client to the next owner itself.
+        if (closed || replaced !== null || reopening !== null) return;
         const previous = activeChannel;
         const next = createLocalChannel();
         activeChannel = next;
         previous.port1.close();
         previous.port2.close();
         setStatus("reconnecting");
-        owner.accept(next.port2);
-        const attempt = client
-          .reconnect(next.port1)
+        // Whatever fails here, a closed owner included, must reach the client's waiting requests.
+        const connect = async () => {
+          owner.accept(next.port2);
+          await client.reconnect(next.port1);
+        };
+        const attempt = connect()
           .then(
             () => {
               if (!closed && replaced === null && !client.gaveUp) setStatus("ready");
@@ -88,25 +92,31 @@ export class MinnowDatabase extends MinnowDatabaseClient {
         owner.accept(next.port2);
         await client.reconnect(next.port1);
       };
-      const isClosed = () => closed; // Read again after each await.
+      const ended = () => closed || replaced !== null; // Read again after each await.
+      /** Nobody is left to serve: another open may take the store. */
+      const leave = () => owner.close().catch(() => undefined); // `close` reports its error.
       const reopen = () => {
-        if (closed || replaced !== null || reopening !== null) return;
+        if (reopening !== null) return;
+        if (ended()) {
+          void leave();
+          return;
+        }
         setStatus("reconnecting");
         retired = owner;
         const attempt = (async () => {
           await owner.close().catch((error: unknown) => {
             console.error("Native owner close before reopening failed", error);
           });
-          if (isClosed()) return;
+          if (ended()) return;
           // The caller's signal bounded the first open only.
           const again = { ...options };
           delete again.signal;
           owner = await openOwner(again);
-          if (isClosed()) return;
-          owner.onReopenDue(reopen);
+          if (ended()) return;
+          owner.onReopenDue(reopen, performance.now() + fullStorageTiming.restartMs);
           await serve(createLocalChannel());
           storageFull = null;
-          if (!isClosed() && !client.gaveUp) setStatus("ready");
+          if (!ended() && !client.gaveUp) setStatus("ready");
         })()
           .catch((error: unknown) => {
             if (closed || replaced !== null) return;
@@ -116,6 +126,7 @@ export class MinnowDatabase extends MinnowDatabaseClient {
             setStatus("unresponsive");
             if (storageFull !== null) reopenTimer = setTimeout(reopen, fullStorageTiming.restartMs);
           })
+          .then(() => (ended() ? leave() : undefined))
           .finally(() => {
             if (reopening === attempt) reopening = null;
           });

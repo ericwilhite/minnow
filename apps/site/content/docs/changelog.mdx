@@ -437,6 +437,24 @@ for the semver and stored-format compatibility policy.
   cannot free space on a full disk.
   The stored format does not change. See
   [When storage is full](/docs/storage#when-storage-is-full).
+- **Databases that did not open after a power loss (`@minnowdb/core`).** When a tab was closed or
+  crashed at one exact moment of a write, and the device lost power soon after the next tab had
+  opened the database, an OPFS database could fail to open with `LogCorruptionError`. A row that the
+  next tab had already shown could also be gone, with strict durability too. Opening a database now
+  first makes sure that what it found is on disk.
+- **Requests that never got an answer (`@minnowdb/core`).** With `MinnowDatabase.open()`, a storage
+  error during `importSnapshot()` could leave that call, or every query after it, waiting for ever.
+  They now fail with an error or work: the database opens itself again at once. `compact()` and
+  `close()` could also wait for ever after storage failed in the middle of another `compact()`.
+- **One refusal no longer ends a database in the page (`@minnowdb/core`).** If the disk filled at the
+  moment where Minnow cannot tell whether its last step was stored, a database opened with
+  `MinnowDatabase.open()` failed every later query. It now opens itself again, as a database in a
+  worker does. The error, `SpaceFailedError`, has the new field `storageFull: true` then.
+- **Imports that were stored but reported as not stored (`@minnowdb/core`).** If the imported
+  database was stored but could not be opened again, `importSnapshot()` failed with a
+  `MemoryAdmissionError`, and `classifyError()` called it safe to retry. It now fails with the new
+  `ImportPublishedError` (`MINNOW_IMPORT_PUBLISHED`), with `mayHavePublished: true` and
+  `retryable: false`. Its SQLSTATE is still `53200`.
 - **Repeated sequence values (`@minnowdb/core`).** A storage error at one exact moment, while Minnow
   replaced its log, could make `nextval` and generated keys give out the same values again after the
   database was reopened. A value that was given out is now never given out again, on OPFS and on

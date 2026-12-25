@@ -20,7 +20,7 @@ import {
 } from "../memory/governor.js";
 import { Governor, holderChain, waitOnly } from "../memory/governor.js";
 import { SpaceFailedError, type CacheMemory, type ExtentSpace } from "../storage/extents.js";
-import { quotaRefusal, StoreQuotaError } from "../storage-errors.js";
+import { failedForSpace, quotaRefusal, StoreQuotaError } from "../storage-errors.js";
 import { openBackendSession } from "../storage/session-accounting.js";
 import { openExtentSpace } from "../storage/space.js";
 import { listedRootExtents, reachableExtents } from "../format/reachable.js";
@@ -943,10 +943,13 @@ export interface Owner {
   readonly spill: SpillService;
   accept(port: ServerPort): void;
   /**
-   * Calls `listener` once when this owner should be closed and opened again because of full
-   * storage: there is room again, or a commit was refused in a way only a reopen can settle.
+   * Calls `listener` once when this owner should be closed and opened again: there is room again
+   * after full storage; or this owner failed, and answers no reads any more, because of full
+   * storage or because an import could not reopen the store. A failed one is replaced at once, but
+   * after full storage not before `soonest` (`performance.now()`): a store that keeps failing is
+   * not reopened in a loop. After any other failure the owner closes itself.
    */
-  onReopenDue(listener: () => void): void;
+  onReopenDue(listener: () => void, soonest?: number): void;
   close(): Promise<void>;
 }
 export async function openOwner(input: OwnerBootOptions): Promise<Owner> {
@@ -960,17 +963,20 @@ export async function openOwner(input: OwnerBootOptions): Promise<Owner> {
     await lease.release();
     throw error;
   }
-  const openedAt = performance.now();
   let reopenDue: (() => void) | null = null;
+  let soonest = 0;
   let reopenTimer: ReturnType<typeof setTimeout> | undefined;
   const reopen = () => {
     if (closing === null) reopenDue?.();
   };
   const server = new OwnerServer(resources.engine, {
     onFatal: (error) => {
-      if (reopenDue !== null && quotaRefusal(error) !== null) {
+      // Stepping down before it is closed: an import ended this owner (`finishReplacement`).
+      if (reopenDue !== null && (failedForSpace(error) || server.steppingDown !== null)) {
         // Until then this owner answers each request with the failure, typed (host.ts).
-        notBefore(openedAt + fullStorageTiming.restartMs, (timer) => (reopenTimer = timer), reopen);
+        const from = server.steppingDown === null ? soonest : 0;
+        if (performance.now() >= from) reopen();
+        else notBefore(from, (timer) => (reopenTimer = timer), reopen);
         return;
       }
       console.error("Native owner fatal storage/write-path failure; closing", error);
@@ -1031,8 +1037,9 @@ export async function openOwner(input: OwnerBootOptions): Promise<Owner> {
       checkLease(lease);
       server.accept(port);
     },
-    onReopenDue: (listener) => {
+    onReopenDue: (listener, from = 0) => {
       reopenDue = listener;
+      soonest = from;
     },
     close,
   };

@@ -36,6 +36,7 @@ import {
   type StoreSession,
   type SyncFile,
 } from "./contract.js";
+import { rootUnsettled } from "../storage-errors.js";
 import { planSlabs } from "./slabs.js";
 
 export type { SyncFile } from "./contract.js";
@@ -211,10 +212,8 @@ export class FileStoreSession implements StoreSession {
       this.#unsettled.delete(file);
     } catch (error) {
       if (!(error instanceof StoreQuotaError)) throw error;
-      // The slot is whole by now, so a reopen may find this root. A refusal would say it cannot
-      // (contract.ts "Refused space"), also as a cause.
-      // eslint-disable-next-line preserve-caught-error -- the cause would call the root refused
-      throw new Error(`A root was written and may not be stored: ${error.message}`);
+      // The slot is whole by now, so a reopen may find this root (contract.ts "Refused space").
+      throw rootUnsettled(error);
     }
   }
 
