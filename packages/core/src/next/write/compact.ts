@@ -788,7 +788,6 @@ export async function relocateTailGroup(input: {
   const oldRoot = heldRoot.value;
   let activeWriter: GroupWriter | null = null;
   const readers: Array<{
-    readonly colIdx: number;
     readonly column: (typeof def.columns)[number];
     readonly stored: NonNullable<(typeof oldRoot.columns)[number]>;
     readonly reader: ChunkReader;
@@ -807,15 +806,14 @@ export async function relocateTailGroup(input: {
       keptColumns.push({ column, stored });
     }
 
-    for (let i = 0; i < keptColumns.length; i++) {
-      const entry = need(keptColumns[i]);
+    for (const entry of keptColumns) {
       const opened = ChunkReader.open(space, entry.stored, {
         budget,
         once: true,
         ...(signal === undefined ? {} : { signal }),
       });
       const reader = opened instanceof Promise ? await opened : opened;
-      readers.push({ colIdx: i, column: entry.column, stored: entry.stored, reader });
+      readers.push({ column: entry.column, stored: entry.stored, reader });
     }
 
     activeWriter = new GroupWriter({

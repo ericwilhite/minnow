@@ -26,8 +26,6 @@ import {
 const METADATA_PAGE_BYTES = SHARED_METADATA_PAGE_BYTES;
 
 export const METADATA_WORKSPACE_BYTES = 512 * 1024;
-/** Eight direct-mapped compact control pages, including buffer/view/header allowance. */
-export const METADATA_CONTROL_CACHE_BYTES = 2752;
 const MAGIC = 0x504d4e4d; // MNMP; private to this owner, not a supported database encoding.
 const HEADER = 24;
 const CHECKSUM = METADATA_PAGE_BYTES - 4;

@@ -778,15 +778,6 @@ export class ExtentListKeeper {
   }
 }
 
-/** Extents holding pages of `before` that no page of `after` lives in. */
-export function retiredPageExtents(before: ExtentList, after: ExtentList): ExtentRef[] {
-  const kept = new Set(after.map((page) => page.blob.extent.offset));
-  const out = new Map<number, ExtentRef>();
-  for (const page of before)
-    if (!kept.has(page.blob.extent.offset)) out.set(page.blob.extent.offset, page.blob.extent);
-  return [...out.values()];
-}
-
 async function retiredInSlices(
   before: ExtentList,
   after: ExtentList,

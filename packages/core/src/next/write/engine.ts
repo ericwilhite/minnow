@@ -487,7 +487,7 @@ const KEYED_BOUND_BYTES = CHEAP_BOUND_BYTES / 4;
 const CHEAP_BOUND_FACTOR = 2;
 
 /** A replay step's cheap bound was outside its exact charge's range (test builds only). */
-export class ReplayBoundError extends Error {
+class ReplayBoundError extends Error {
   constructor(bound: number, exact: number, precise?: number | null) {
     super(
       precise === undefined
@@ -16065,18 +16065,10 @@ class DeltaPublication {
    * added to `retired`) and returns it for the root; then tells the sink, if any, the attempt's
    * whole delta (the list pages included, so `added`/`released` stay exact for a full walk).
    */
-  async prepare(
-    sequence: number,
-    writer: ExtentWriter,
-    retired: ExtentRef[],
-    inventory?: RetirementInventory,
-  ): Promise<ExtentList> {
-    if (inventory !== undefined && this.#ftsInventory !== undefined)
-      throw new Error("Publication supplied two retirement inventories");
+  async prepare(sequence: number, writer: ExtentWriter, retired: ExtentRef[]): Promise<ExtentList> {
     // Preserve the existing small-array observer contract with a charged bounded fast path.
     // Larger ownership is always streamed; no extent-sized materialization is permitted.
     if (
-      inventory === undefined &&
       this.#ftsRetireHeads === undefined &&
       this.#ftsInventory !== undefined &&
       this.#ftsInventory.count <= 64
@@ -16100,7 +16092,6 @@ class DeltaPublication {
       }
     }
     if (
-      inventory === undefined &&
       this.#residentStaged === undefined &&
       this.#ftsInventory !== undefined &&
       this.#stagedSources.length > 0 &&
@@ -16124,7 +16115,7 @@ class DeltaPublication {
       this.#ftsInventory = filtered;
       this.#filteredFromInventory = oldInventory;
     }
-    if (this.#residentStaged === undefined) inventory ??= this.#ftsInventory;
+    const inventory = this.#residentStaged === undefined ? this.#ftsInventory : undefined;
     this.#retirementInventory = inventory;
     const attempt = this.nextAttempt();
     this.#attempt = attempt;

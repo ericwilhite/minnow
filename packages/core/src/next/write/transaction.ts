@@ -6301,4 +6301,4 @@ function nullVector(type: import("../types.js").PhysicalType): Vector {
   return chunk.view();
 }
 
-export { hexId, CatalogChangeError };
+export { hexId };
