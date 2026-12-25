@@ -13,7 +13,7 @@ import { Governor } from "../memory/governor.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
-import { UNCHARGED } from "./bytes.js";
+import { need, UNCHARGED } from "./bytes.js";
 import {
   autocommit,
   batch,
@@ -46,22 +46,21 @@ describe("staged RunReaders count as staying metadata and release on rollback", 
           table: tableInput("t", [column("id", INT, false), column("pad", TEXT)]),
         });
         tableId = created.id ?? 0;
-        const padCol = stmt.tx.catalog.table(tableId)?.columns[1];
+        const padCol = need(stmt.tx.catalog.table(tableId)?.columns[1]);
         await stmt.changeCatalog({
           kind: "createIndex",
           index: {
             tableId,
             name: "t_pad",
-            columnIds: [padCol!.id],
+            columnIds: [padCol.id],
             unique: false,
             role: "secondary",
           },
         });
       });
       await h.path.quiesce();
-      const def = h.path.catalog.table(tableId)!;
-      const padIndex = def.indexes.find((idx) => idx.name === "t_pad");
-      expect(padIndex).toBeDefined();
+      const def = need(h.path.catalog.table(tableId));
+      const padIndex = need(def.indexes.find((idx) => idx.name === "t_pad"));
 
       const tx = await h.path.begin();
       try {
@@ -93,7 +92,7 @@ describe("staged RunReaders count as staying metadata and release on rollback", 
             probeKeys,
           );
           const out = { probes: new Int32Array(8), locators: new Float64Array(8), count: 0 };
-          await view.index(def.id, padIndex!.id).probe(probeKeys, out);
+          await view.index(def.id, padIndex.id).probe(probeKeys, out);
           expect(out.count).toBe(2);
 
           const afterProbe = h.path.stayingMetadataBytes;
