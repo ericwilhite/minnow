@@ -623,14 +623,6 @@ class PartitionMap {
     }
   }
 
-  sortOrder(): number[] {
-    const groups = this.groups;
-    const order = Array.from({ length: groups }, (_, g) => g);
-    if (groups <= 1) return order;
-    order.sort(this.#groupComparator());
-    return order;
-  }
-
   partitionValue(gid: number): FlatVector | null {
     const part = this.part;
     if (part === null) return null;
@@ -1132,10 +1124,6 @@ export class GroupedRows {
       this.#parts.close();
       this.#arrays.release();
     }
-  }
-
-  prepareFallback(): void {
-    this.releaseTracking();
   }
 
   /** Order of rows `a`, `b` by keys `from …` (−1, 0, 1). */

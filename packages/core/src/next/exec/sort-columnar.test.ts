@@ -21,7 +21,7 @@ import {
   type Row,
 } from "./join-fixtures.js";
 import { SortOperator, sortMinimumBytes, type SortSpec } from "./sort.js";
-import { columnarNumericSort } from "./sort-columnar.js";
+import { columnarSort } from "./sort-columnar.js";
 import type { SortColumn } from "./sort-keys.js";
 
 const reach = createReach("next-sort-columnar", COLUMNAR_SORT_REACH);
@@ -736,16 +736,14 @@ it("governor-requested fallback reclaim keeps its buffer charged through cancell
   reach.reach("fallback reclaim fence");
 });
 
-it("columnarNumericSort handles deep OFFSET/LIMIT windows and empty windows", async () => {
+it("columnarSort handles deep OFFSET/LIMIT windows and empty windows", async () => {
   const types: PhysicalType[] = [DBL, BIG];
   const keys: SortColumn[] = [
     { column: 0, direction: "asc", nulls: "last", collation: null },
     { column: 1, direction: "asc", nulls: "last", collation: null },
   ];
-  expect(columnarNumericSort({ types, keys, limit: 100, offset: 4500, withTies: false })).toBe(
-    true,
-  );
-  expect(columnarNumericSort({ types, keys, limit: 100, offset: 0, withTies: false })).toBe(false);
+  expect(columnarSort({ types, keys, limit: 100, offset: 4500, withTies: false })).toBe(true);
+  expect(columnarSort({ types, keys, limit: 100, offset: 0, withTies: false })).toBe(false);
 
   const count = 5000;
   const rows: Array<[number, number]> = Array.from({ length: count }, (_, i) => [

@@ -81,24 +81,6 @@ export function sortMode(
   return ranks ? "ranks" : "keys";
 }
 
-/** Writes the first `PREFIX_WORDS × 4` bytes of `bytes[start … end)` as big-endian words (zero padded). */
-export function writePrefix(
-  bytes: Uint8Array,
-  start: number,
-  end: number,
-  out: Int32Array,
-  at: number,
-): void {
-  for (let w = 0; w < PREFIX_WORDS; w++) {
-    let word = 0;
-    for (let b = 0; b < 4; b++) {
-      const index = start + w * 4 + b;
-      word = (word << 8) | (index < end ? (bytes[index] ?? 0) : 0);
-    }
-    out[at + w] = word;
-  }
-}
-
 /** Unsigned byte order of two ranges: −1, 0, 1. */
 export function compareRanges(
   a: Uint8Array,

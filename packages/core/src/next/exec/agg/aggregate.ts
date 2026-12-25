@@ -865,9 +865,6 @@ export class AggregateOperator implements Operator {
     }));
   }
 
-  saveGroup(group: number, row: StateRow): void {
-    for (const call of this.stateCalls) this.saveCall(call, group, row);
-  }
   /** Checkpoint lanes have one schema per transition owner. Shared SUM/AVG saves once. */
   get stateCalls(): readonly number[] {
     return this.#aggregates.flatMap((a, call) => (a.updates ? [call] : []));
@@ -903,9 +900,6 @@ export class AggregateOperator implements Operator {
     );
     return this.#gids[row] ?? 0;
   }
-  restoreGroup(group: number, row: StateReader): void {
-    for (const call of this.stateCalls) this.restoreCall(call, group, row);
-  }
   /** Registry values include NULL IDs that have no membership. Save original first-seen
    * order separately: bitmap widths and byte-arena capacities depend on those IDs. */
   *distinctValues(): Generator<{ call: number; id: number }, void, void> {
@@ -918,11 +912,6 @@ export class AggregateOperator implements Operator {
     const d = this.#aggregates[call]?.distinct;
     if (!(d instanceof DistinctSet)) throw new Error("Missing DISTINCT value registry");
     d.restoreValue(vector, row);
-  }
-  /** Layout metadata is part of the exact checkpoint, not a fresh strategy decision. */
-  distinctMode(call: number): number | null {
-    const d = this.#aggregates[call]?.distinct;
-    return d instanceof DistinctSet ? d.checkpointMode : null;
   }
   *distinctMembers(): Generator<
     { call: number; group: number; id: number } | undefined,
