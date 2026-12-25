@@ -164,7 +164,7 @@ it.each(seedsFor("next-agg-hash-bound", [0x4a5b, 0x4a5c, 0x4a5d]))(
           probe.close();
           if (bounds === null) throw new Error("The domains are past the certificate");
 
-          const groups = domains.reduce((a, b) => a * b, 1);
+          const groups = domains.reduce<number>((a, b) => a * b, 1);
           const batches = perBatch === 0 ? 4 : Math.ceil(groups / perBatch) + 1;
           const source = Array.from({ length: batches }, (_, batch) => {
             const seen = perBatch === 0 ? groups : Math.min(groups, (batch + 1) * perBatch);
@@ -209,8 +209,7 @@ it.each(seedsFor("next-agg-hash-bound", [0x4a5b, 0x4a5c, 0x4a5d]))(
               DISCARD,
             );
             const compiled = ledger.held;
-            for (const batch of source)
-              if (operator.push(batch) === "blocked") await operator.ready();
+            for (const batch of source) operator.push(batch);
             await operator.finish();
             operator.abort(undefined);
             arena.close();

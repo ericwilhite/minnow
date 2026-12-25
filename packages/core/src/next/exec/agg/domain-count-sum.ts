@@ -227,10 +227,7 @@ export class DomainCountSumOperator implements Operator {
   push(batch: Batch): "ready" {
     this.#check();
     if (!this.#sealed) throw new TypeError("Direct domain requires a completed probe");
-    if (this.#state.length === 0) {
-      this.#fallback.push(batch);
-      return "ready";
-    }
+    if (this.#state.length === 0) return this.#fallback.push(batch);
     const keys = batch.columns[this.#key],
       values = batch.columns[this.#sum];
     if (!keys || !values) throw new TypeError("Missing aggregate input");
@@ -302,8 +299,7 @@ export class DomainCountSumOperator implements Operator {
         this.directRows++;
       }
     }
-    if (out.count > 0) this.#fallback.push({ ...batch, selection: out });
-    return "ready";
+    return out.count > 0 ? this.#fallback.push({ ...batch, selection: out }) : "ready";
   }
 
   ready(): Promise<void> {

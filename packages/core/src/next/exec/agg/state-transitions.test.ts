@@ -210,9 +210,8 @@ it.each(seedsFor("next-agg-refusals", [0xb474, 0xb475]))(
           const row = Array.from({ length: groups }, (_, i) => i);
           const wide = 1n << 140n;
           const batch = (step: number): Vector | null => {
-            switch (input?.kind) {
-              case undefined:
-                return null;
+            if (input === null) return null;
+            switch (input.kind) {
               case "text":
                 return texts(row.map((i) => "x".repeat(20 * step) + String(i)));
               case "int64":
