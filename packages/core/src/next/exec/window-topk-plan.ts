@@ -134,10 +134,18 @@ export function rankingBounds(root: Rel, placeholderCount = 0): ReadonlyMap<numb
         }
       }
     }
-    if ("input" in rel) visit(rel.input);
-    if ("left" in rel) visit(rel.left);
-    if ("right" in rel) visit(rel.right);
-    if ("inputs" in rel) for (const input of rel.inputs) visit(input);
+    if (rel.op === "apply") {
+      visit(rel.outer);
+      visit(rel.inner);
+    } else if (rel.op === "recursive") {
+      visit(rel.base);
+      visit(rel.step);
+    } else {
+      if ("input" in rel) visit(rel.input);
+      if ("left" in rel) visit(rel.left);
+      if ("right" in rel) visit(rel.right);
+      if ("inputs" in rel) for (const input of rel.inputs) visit(input);
+    }
   };
   visit(root);
   for (const [id, count] of uses) if (count !== 1) bounds.delete(id);
