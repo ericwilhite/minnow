@@ -149,11 +149,7 @@ export function takeRows(
   })();
 }
 /** `write` after a refusal: again with an empty fragment, if room was all that it lacked. */
-async function writeLater(
-  out: JsonStream,
-  part: JsonPart | null,
-  row: number,
-): Promise<boolean> {
+async function writeLater(out: JsonStream, part: JsonPart | null, row: number): Promise<boolean> {
   if (part === null) return false;
   let end = out.write(part, row);
   if (end === NO_ROOM) {

@@ -132,12 +132,7 @@ function countAt(vector: Vector | undefined, row: number): bigint {
  * left - right, INTERSECT ALL min(left, right); without ALL each keeps one row that qualifies;
  * distinct UNION keeps one of every row on either side.
  */
-function copiesOf(
-  kind: SetOperationKind,
-  all: boolean,
-  left: bigint,
-  right: bigint,
-): bigint {
+function copiesOf(kind: SetOperationKind, all: boolean, left: bigint, right: bigint): bigint {
   switch (kind) {
     case "except":
       return all ? left - right : left > 0n && right === 0n ? 1n : 0n;

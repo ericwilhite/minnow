@@ -22,9 +22,12 @@ import {
   type Row,
 } from "./join-fixtures.js";
 import { EitherIndex, joinEitherOf } from "./join-either.js";
+import type { HashJoinKind, HashJoinSpec } from "./join.js";
 
 function spyEitherJoins(cb: (event: "built" | "offered", pairs: number) => void): () => void {
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- Rebound with .apply(EitherIndex, ...) below.
   const origBuild = EitherIndex.buildJob;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- Rebound with .call(this, ...) below.
   const origOffer = EitherIndex.prototype.offer;
   const s1 = vi.spyOn(EitherIndex, "buildJob").mockImplementation(function* (...args) {
     const index = yield* origBuild.apply(EitherIndex, args);
@@ -49,7 +52,6 @@ function spyEitherJoins(cb: (event: "built" | "offered", pairs: number) => void)
     s2.mockRestore();
   };
 }
-import type { HashJoinKind, HashJoinSpec } from "./join.js";
 
 const PROBE = [INT, INT, INT, TEXT, INT];
 const BUILD = [INT, INT, INT, TEXT, INT, TEXT];

@@ -30,11 +30,26 @@ import {
 } from "../lower/create.js";
 import { CteRows } from "../exec/cte-rows.js";
 import { RangeIndex, type JoinRange } from "../exec/join-range.js";
+import type { Rel } from "../ir/ir.js";
+import type { LoweringContext } from "../lower/lowerer.js";
+import { placeCtes } from "../lower/shared-ctes.js";
+import { mapInputs } from "../lower/tree.js";
+import { Governor } from "../memory/governor.js";
+import { MinnowDatabase } from "../owner/entries/index.js";
+import { MemoryBackend } from "../owner/entries/storage/memory.js";
+import { LiveStore } from "../owner/live-store.js";
+import { resultCell } from "../owner/result.js";
+import { oracleRows } from "./differential-adapter.js";
+import { checkPlan } from "./ir-check.js";
+import { setup, until } from "./live-runtime.test-support.js";
+import { StorageCore } from "./storage-core.js";
 
 function spyRangeJoins(
   cb: (event: "built" | "exact" | "narrowed", range: JoinRange) => void,
 ): () => void {
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- Rebound with .apply(RangeIndex, ...) below.
   const origBuild = RangeIndex.buildJob;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- Rebound with .apply(this, ...) below.
   const origLocate = RangeIndex.prototype.locate;
   const s1 = vi.spyOn(RangeIndex, "buildJob").mockImplementation(function* (...args) {
     const index = yield* origBuild.apply(RangeIndex, args);
@@ -54,19 +69,6 @@ function spyRangeJoins(
     s2.mockRestore();
   };
 }
-import type { Rel } from "../ir/ir.js";
-import type { LoweringContext } from "../lower/lowerer.js";
-import { placeCtes } from "../lower/shared-ctes.js";
-import { mapInputs } from "../lower/tree.js";
-import { Governor } from "../memory/governor.js";
-import { MinnowDatabase } from "../owner/entries/index.js";
-import { MemoryBackend } from "../owner/entries/storage/memory.js";
-import { LiveStore } from "../owner/live-store.js";
-import { resultCell } from "../owner/result.js";
-import { oracleRows } from "./differential-adapter.js";
-import { checkPlan } from "./ir-check.js";
-import { setup, until } from "./live-runtime.test-support.js";
-import { StorageCore } from "./storage-core.js";
 
 /** Plans with the tables' statistics, as an open database does. */
 class PlannedCore extends StorageCore {

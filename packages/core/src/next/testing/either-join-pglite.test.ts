@@ -13,9 +13,13 @@ import {
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { EitherIndex } from "../exec/join-either.js";
+import { oracleRows } from "./differential-adapter.js";
+import { StorageCore } from "./storage-core.js";
 
 function spyEitherJoins(cb: (event: "built" | "offered", pairs: number) => void): () => void {
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- Rebound with .apply(EitherIndex, ...) below.
   const origBuild = EitherIndex.buildJob;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- Rebound with .call(this, ...) below.
   const origOffer = EitherIndex.prototype.offer;
   const s1 = vi.spyOn(EitherIndex, "buildJob").mockImplementation(function* (...args) {
     const index = yield* origBuild.apply(EitherIndex, args);
@@ -40,8 +44,6 @@ function spyEitherJoins(cb: (event: "built" | "offered", pairs: number) => void)
     s2.mockRestore();
   };
 }
-import { oracleRows } from "./differential-adapter.js";
-import { StorageCore } from "./storage-core.js";
 
 let pg: PGlite;
 let core: StorageCore;

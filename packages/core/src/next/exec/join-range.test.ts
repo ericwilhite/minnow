@@ -21,11 +21,14 @@ import {
   type Row,
 } from "./join-fixtures.js";
 import { RangeIndex, joinRangeOf, type JoinRange } from "./join-range.js";
+import type { HashJoinKind, HashJoinSpec } from "./join.js";
 
 function spyRangeJoins(
   cb: (event: "built" | "exact" | "narrowed", range: JoinRange) => void,
 ): () => void {
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- Rebound with .apply(RangeIndex, ...) below.
   const origBuild = RangeIndex.buildJob;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- Rebound with .apply(this, ...) below.
   const origLocate = RangeIndex.prototype.locate;
   const s1 = vi.spyOn(RangeIndex, "buildJob").mockImplementation(function* (...args) {
     const index = yield* origBuild.apply(RangeIndex, args);
@@ -45,7 +48,6 @@ function spyRangeJoins(
     s2.mockRestore();
   };
 }
-import type { HashJoinKind, HashJoinSpec } from "./join.js";
 
 const PROBE = [INT, INT, INT];
 const BUILD = [INT, INT, INT, INT, TEXT];

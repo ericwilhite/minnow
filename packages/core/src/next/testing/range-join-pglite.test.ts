@@ -9,11 +9,15 @@ import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { createReach, NEAREST_ROWS_REACH, RANGE_JOIN_SQL_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { RangeIndex, type JoinRange } from "../exec/join-range.js";
+import { oracleRows } from "./differential-adapter.js";
+import { StorageCore } from "./storage-core.js";
 
 function spyRangeJoins(
   cb: (event: "built" | "exact" | "narrowed", range: JoinRange) => void,
 ): () => void {
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- Rebound with .apply(RangeIndex, ...) below.
   const origBuild = RangeIndex.buildJob;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- Rebound with .apply(this, ...) below.
   const origLocate = RangeIndex.prototype.locate;
   const s1 = vi.spyOn(RangeIndex, "buildJob").mockImplementation(function* (...args) {
     const index = yield* origBuild.apply(RangeIndex, args);
@@ -33,8 +37,6 @@ function spyRangeJoins(
     s2.mockRestore();
   };
 }
-import { oracleRows } from "./differential-adapter.js";
-import { StorageCore } from "./storage-core.js";
 
 let pg: PGlite;
 let core: StorageCore;

@@ -52,13 +52,7 @@ function divisionScale(c1: bigint, s1: number, c2: bigint, s2: number): number {
 }
 
 /** (c1·10^−s1) / (c2·10^−s2) rounded half away from zero to `rscale`; c2 ≠ 0. */
-function divideRounded(
-  c1: bigint,
-  s1: number,
-  c2: bigint,
-  s2: number,
-  rscale: number,
-): bigint {
+function divideRounded(c1: bigint, s1: number, c2: bigint, s2: number, rscale: number): bigint {
   const e = rscale - s1 + s2;
   const numerator = e >= 0 ? c1 * 10n ** BigInt(e) : c1;
   const denominator = e < 0 ? c2 * 10n ** BigInt(-e) : c2;
