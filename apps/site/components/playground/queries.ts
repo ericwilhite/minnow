@@ -3,7 +3,7 @@
  * do something different — a grouped scan, a three-way join, a window function, a correlated
  * subquery, a recursive CTE — and each answers a question a retailer would actually ask.
  */
-export interface SampleQuery {
+interface SampleQuery {
   id: string;
   label: string;
   /** What the query is for, and what part of the engine it exercises. */

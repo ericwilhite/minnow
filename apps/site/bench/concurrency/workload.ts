@@ -15,7 +15,7 @@ import {
   type TabRunReport,
 } from "./protocol";
 
-export interface LedgerInitOptions {
+interface LedgerInitOptions {
   accountsCount: number;
   initialBalance: number;
 }
@@ -200,7 +200,7 @@ export async function executeAtomicTransfer(
   }
 }
 
-export interface RunPeerWorkloadOptions {
+interface RunPeerWorkloadOptions {
   client: MinnowDatabaseClient;
   tabId: string;
   label: string;

@@ -2,9 +2,9 @@
 /**
  * The playground: a real database, built in the visitor's browser, with two consoles over it.
  *
- * The engine runs in a worker and stores its blocks in IndexedDB, so the first visit builds the
- * dataset behind a progress bar and every visit after that opens what is already on disk. That
- * persistence is not a detail of the demo — it is the demo.
+ * The engine runs in a worker and persists in OPFS (or IndexedDB when OPFS is unavailable), so the
+ * first visit builds the dataset behind a progress bar and every visit after that opens what is
+ * already on disk. That persistence is not a detail of the demo — it is the demo.
  *
  * This component owns the database and nothing else draws it. Both tabs are handed the same
  * client, so switching between them costs nothing and a row written through one is visible to the

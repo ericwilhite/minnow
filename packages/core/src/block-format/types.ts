@@ -1,3 +1,15 @@
+export const MAX_PHYSICAL_COLUMN_BYTE_LENGTH = 64 * 1024 * 1024;
+/**
+ * Hard row ceiling for one physical block. Bitmap columns otherwise fit 268 million rows under
+ * the byte limit, which would require an unsafe decoded JS array even for a valid block.
+ */
+export const MAX_BLOCK_ROW_COUNT = 1_048_576;
+export const BLOCK_HEADER_LENGTH = 44;
+export const MAX_BLOCK_METADATA_BYTE_LENGTH = 1_024;
+/** Absolute persisted value ceiling: envelope + metadata + maximum stored payload. */
+export const MAX_STORED_BLOCK_BYTE_LENGTH =
+  BLOCK_HEADER_LENGTH + MAX_BLOCK_METADATA_BYTE_LENGTH + MAX_PHYSICAL_COLUMN_BYTE_LENGTH;
+
 export const logicalTypes = ["boolean", "number", "string", "datetime"] as const;
 
 export type LogicalType = (typeof logicalTypes)[number];

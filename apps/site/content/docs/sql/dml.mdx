@@ -133,6 +133,8 @@ The source is a table, a view, or a query. Name its columns after the alias when
 TRUNCATE TABLE staged_products
 ```
 
+A read transaction or cursor that started before the `TRUNCATE` keeps seeing the rows it started with. PostgreSQL shows such a transaction an empty table instead.
+
 ## Rekeying offline records
 
 When an offline-first app creates rows with temporary client IDs (like `'tmp:42'`) and later receives permanent IDs from a server, you can rekey them cleanly with a regular `UPDATE`:
