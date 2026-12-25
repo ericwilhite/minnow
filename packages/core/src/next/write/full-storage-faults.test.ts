@@ -9,7 +9,7 @@
  */
 import { expect, it, vi } from "vitest";
 import { DATA_ALIGN, StoreQuotaError, type StoreSession } from "../storage/contract.js";
-import { SpaceFailedError } from "../storage-errors.js";
+import { rootUnsettled, SpaceFailedError } from "../storage-errors.js";
 import { BoundedFreeSpaceMap } from "../storage/bounded-free-space.js";
 import { createIndexedDbBackend } from "../storage/indexeddb.js";
 import { QuotaDisk } from "../storage/quota-disk.test-support.js";
@@ -230,26 +230,69 @@ it("never pins a strict commit that was refused, also when asked for its LSN", a
   await harness.close();
 });
 
-it("gives back what it wrote to see whether there is room", async () => {
-  for (const room of [Infinity, 700_000]) {
-    const { harness, session, disk } = await opened();
-    harness.space.refuse?.(refusal());
-    const before = await session.dataLength();
-    if (room !== Infinity) disk.fill(room);
-    const write = session.writeData.bind(session);
-    let probed = 0;
-    session.writeData = async (offset, bytes) => {
-      if (offset >= before) probed++;
-      await write(offset, bytes);
+it.each(["OPFS", "IndexedDB"] as const)(
+  "gives back what it wrote to see whether there is room, each time it asks (%s)",
+  async (store) => {
+    // Law (`probeStorage`): when it rejects, nothing changed. IndexedDB stores the blocks that still
+    // fit, and then its session refuses every change until the log is settled again.
+    for (const room of [Infinity, 700_000]) {
+      const { harness, session, disk } = await opened("strict", store);
+      harness.space.refuse?.(refusal());
+      const before = await session.dataLength();
+      const write = session.writeData.bind(session);
+      let probed = 0;
+      let longest = before;
+      session.writeData = async (offset, bytes) => {
+        if (offset >= before) probed++;
+        await write(offset, bytes);
+        longest = Math.max(longest, await session.dataLength());
+      };
+      for (let asked = 0; asked < (room === Infinity ? 1 : 3); asked++) {
+        disk.free();
+        if (room !== Infinity) disk.fill(room);
+        const error = await settled(harness.path.probeStorage());
+        if (room === Infinity) expect(error).toBeNull();
+        else expect(error).toBeInstanceOf(StoreQuotaError);
+        expect(probed, "it wrote past the end").toBeGreaterThan(0);
+        // OPFS is asked for the last block first, and charges a file by its length.
+        if (store === "IndexedDB" || room === Infinity)
+          expect(longest, "some of it was stored").toBeGreaterThan(before + 100_000);
+        expect(await session.dataLength(), `room ${String(room)}`).toBeLessThan(before + 4096);
+        probed = 0;
+      }
+      disk.free();
+      await harness.close();
+    }
+  },
+);
+
+it("answers every compaction, and the close, after a root was refused in the middle", async () => {
+  // Law (access/write-path.ts): once the space failed, work that needs it is refused, not left
+  // waiting. The publication that finds no writer must let the next one in.
+  let refusedBeforeWriting = 0;
+  for (const at of [1, 2, 3, 4]) {
+    const { harness, session, table } = await opened();
+    const { path } = harness;
+    await insert(path, table, 1, 40, 200);
+    await path.compact();
+    await insert(path, table, 100, 40, 200);
+    let roots = 0;
+    const publish = session.publish.bind(session);
+    session.publish = async (root) => {
+      await publish(root);
+      if (++roots === at) throw rootUnsettled(refusal());
     };
-    const error = await settled(harness.path.probeStorage());
-    if (room === Infinity) expect(error).toBeNull();
-    else expect(error).toBeInstanceOf(StoreQuotaError);
-    expect(probed, "it wrote past the end").toBeGreaterThan(0);
-    expect(await session.dataLength(), `room ${String(room)}`).toBeLessThan(before + 4096);
-    disk.free();
-    await harness.close();
+    await settled(path.compact());
+    const answers = Array.from({ length: 3 }, () => settled(path.compact()));
+    const late = new Promise<string>((resolve) => setTimeout(() => resolve("no answer"), 5_000));
+    for (const answer of answers) {
+      const end = await Promise.race([answer, late]);
+      expect(end, `root ${String(at)}`).not.toBe("no answer");
+      if (end instanceof SpaceFailedError) refusedBeforeWriting++;
+    }
+    expect(await Promise.race([settled(harness.close()), late])).not.toBe("no answer");
   }
+  expect(refusedBeforeWriting).toBeGreaterThan(0);
 });
 
 /** Faults of a log recycle after which a reopen reads the new incarnation, or may. */
