@@ -957,11 +957,10 @@ function condition(
 ): VectorPredicate | null {
   if (expr === null) return null;
   const host =
-    options?.host !== undefined
-      ? options.host
-      : jsonExpression(expr) || slicedJsonInspect(expr)
-        ? ensureRowExpressionHost(context.arena, { signal: options?.signal })
-        : null;
+    options?.host ??
+    (jsonExpression(expr) || slicedJsonInspect(expr)
+      ? ensureRowExpressionHost(context.arena, { signal: options?.signal })
+      : null);
   const parts = options?.threeValued === true ? [expr] : conjuncts(expr);
   const terms = parts.map((part) => compileExpr(part, context));
   const cols: Vector[] = [];
