@@ -12,10 +12,12 @@
  */
 import { deterministicAdmissionError, MemoryAdmissionError } from "../memory-values.js";
 import { ValueTooLargeError, type Grant } from "../memory/governor.js";
+import { retryGuard } from "../memory/retry-guard.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { ReservedGrant } from "./admission.js";
 import { DeferredGrant } from "./deferred-grant.js";
 import type { Batch, Selection, Vector } from "../vector/vector.js";
+import { DeferredInitPlanError, PendingSequenceError } from "./kernels/compile.js";
 import {
   installJsonHost,
   type JsonHost,
@@ -182,6 +184,49 @@ export async function ensurePoolRoom(
       onRefuse(missing, allocatableFree(grant));
     }
     throw error;
+  }
+}
+
+/**
+ * Evaluates a pool-backed single-row expression callback, retrying on pending sequences,
+ * deferred initPlans (when `resolveInitPlan` is provided), and `ExpressionMemoryError`
+ * by growing `pool` under `grant`.
+ */
+export async function evalPoolWithRetry<T>(
+  options: {
+    readonly label: string;
+    readonly signal: AbortSignal;
+    readonly arena: OutputArena;
+    readonly pool: Pool;
+    readonly grant: Grant;
+    readonly host?: RowExpressionHost | undefined;
+    readonly resolveInitPlan?: ((slot: number) => Promise<void>) | undefined;
+  },
+  run: () => Promise<T> | T,
+): Promise<T> {
+  const { label, signal, arena, pool, grant, host, resolveInitPlan } = options;
+  const guard = retryGuard(label);
+  let need = 0;
+  for (;;) {
+    signal.throwIfAborted();
+    try {
+      return await run();
+    } catch (error) {
+      arena.retireVarlen();
+      if (error instanceof DeferredInitPlanError && resolveInitPlan !== undefined) {
+        await resolveInitPlan(error.slot);
+        continue;
+      }
+      if (error instanceof PendingSequenceError) {
+        await error.wait;
+        continue;
+      }
+      if (!(error instanceof ExpressionMemoryError)) throw error;
+      const denied = Math.max(error.bytes, host?.consumeDenied() ?? 0);
+      need = Math.max(need + Math.max(65536, denied), pool.room + denied);
+      guard.round(need);
+      await ensurePoolRoom(pool, grant, need, signal, host?.onRefuse);
+    }
   }
 }
 

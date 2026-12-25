@@ -10,7 +10,7 @@ import type { PhysicalType } from "../types.js";
 import { BATCH_ROWS, type Batch, type Selection, type Vector } from "../vector/vector.js";
 import { varlenMatchesString } from "../vector/varlen.js";
 import { ColumnStore } from "./column-store.js";
-import { compileExpr, PendingSequenceError, type CompileContext } from "./kernels/compile.js";
+import { compileExpr, type CompileContext } from "./kernels/compile.js";
 import {
   ExpressionMemoryError,
   isValidSlot,
@@ -20,7 +20,7 @@ import {
 } from "./kernels/vectors.js";
 import { ReturningProjector, requireReturningRules, type ModifyRel } from "./modify-returning.js";
 import type { Operator, Transfer } from "./pipeline.js";
-import { ensurePoolRoom, type RowExpressionHost } from "./row-expr-host.js";
+import { ensurePoolRoom, evalPoolWithRetry, type RowExpressionHost } from "./row-expr-host.js";
 import { rowHooksFor, type RowTriggerHooks } from "./row-hooks.js";
 import { PageBudgetError } from "../page/reader.js";
 import type { ChunkReads } from "./scan.js";
@@ -552,12 +552,16 @@ export class UpsertWriter implements Operator {
     ];
     const evaluate: Batch = { length: 1, selection: null, columns: values };
     this.#sequenceAttempt.value += 1;
-    const guard = retryGuard("upsert expression");
-    let matched = true;
-    let need = 0;
-    for (;;) {
-      this.signal.throwIfAborted();
-      try {
+    const matched = await evalPoolWithRetry(
+      {
+        label: "upsert expression",
+        signal: this.signal,
+        arena: this.context.arena,
+        pool: this.pool,
+        grant: this.grant,
+        host: this.#rowHost,
+      },
+      async () => {
         if (this.#kernels.where) {
           const whereKernel = this.#kernels.where;
           const condition = this.#rowHost
@@ -566,28 +570,16 @@ export class UpsertWriter implements Operator {
           const data = flatOf(condition).data;
           if (data.layout !== "bool") throw new TypeError("Conflict WHERE must be boolean");
           if (!isValidSlot(condition, 0) || data.values[slotIndex(condition, 0)] !== 1) {
-            matched = false;
-            break;
+            return false;
           }
         }
         for (const [j, kernel] of this.#kernels.assignments.entries())
           values[2 * n + j] = this.#rowHost
             ? await this.#rowHost.evalAsync(() => kernel.evaluate(evaluate, null))
             : kernel.evaluate(evaluate, null);
-        break;
-      } catch (error) {
-        this.context.arena.retireVarlen();
-        if (error instanceof PendingSequenceError) {
-          await error.wait;
-          continue;
-        }
-        if (!(error instanceof ExpressionMemoryError)) throw error;
-        const denied = Math.max(error.bytes, this.#rowHost?.consumeDenied() ?? 0);
-        need = Math.max(need + Math.max(65536, denied), this.pool.room + denied);
-        guard.round(need);
-        await ensurePoolRoom(this.pool, this.grant, need, this.signal, this.#rowHost?.onRefuse);
-      }
-    }
+        return true;
+      },
+    );
     if (!matched) {
       this.scope?.retire(this.table.id);
       this.context.arena.retireVarlen();
