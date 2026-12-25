@@ -569,6 +569,10 @@ function bindQuotedIdentifiers(
         if (block.joins.some((j) => j.using !== undefined || j.natural === true)) return true;
         return [block.base, ...block.joins].some(hasMergedWildcardSource);
       };
+      // The column of an outer query, which comes before a row of this one's sources.
+      const outerColumn = (): boolean =>
+        source.parts.length === 1 &&
+        outerSources.some((entry) => findColumnOrdinals(names(entry), name).length > 0);
       const match = matches[0];
       if (match !== undefined) {
         if (!hasMergedWildcardSource(match.entry) || name.includes(".")) {
@@ -578,7 +582,8 @@ function bindQuotedIdentifiers(
       } else if (
         source.parts.length === 1 &&
         !(aliasMode === "fallback" && outputAliases.has(name)) &&
-        sources.some((entry) => entry.alias === entryName(name))
+        sources.some((entry) => entry.alias === entryName(name)) &&
+        !outerColumn()
       ) {
         // No column has the name but a source does: the whole row, which `expandRowReferences`
         // expands next, as it does for the unquoted spelling.
@@ -587,10 +592,7 @@ function bindQuotedIdentifiers(
       } else if (
         !(allowUnresolvedOuter && source.parts.length === 1) &&
         !(aliasMode === "fallback" && source.parts.length === 1 && outputAliases.has(name)) &&
-        !(
-          source.parts.length === 1 &&
-          outerSources.some((entry) => findColumnOrdinals(names(entry), name).length > 0)
-        ) &&
+        !outerColumn() &&
         candidates.every((entry) => names(entry) !== undefined)
       )
         throw new PlanningError(`column "${name}" does not exist`, "42703");

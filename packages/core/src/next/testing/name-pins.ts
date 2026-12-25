@@ -114,6 +114,7 @@ export const NAME_PINS: Readonly<Record<string, readonly Pin[]>> = {
     "WITH t AS (SELECT k AS a, id AS i FROM p) SELECT t.i FROM t WHERE EXISTS (SELECT 1 FROM q WHERE q.id = a)",
   ],
   "a name that holds a dot": [
+    'SELECT count(*) FROM "v.w" e WHERE "i.d" IN (SELECT "k.l" FROM p "k.l")',
     'SELECT k AS "e.id", count(*) FROM e AS "e.id" GROUP BY "e.id" ORDER BY "e.id"',
     'SELECT k, count(*) FROM e AS "x.y" GROUP BY "x.y".k HAVING "x.y".k > 0',
     'SELECT "p.q".id, "l.m".v FROM p "p.q", LATERAL (SELECT v FROM e "x.y" WHERE "x.y".k = "p.q".id) "l.m"',
