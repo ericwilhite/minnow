@@ -222,7 +222,7 @@ function runOptimizePlan(
   options: OptimizeOptions,
   foldConstants: ((block: CompiledQuery) => void) | undefined,
 ): CompiledQuery {
-  const optimized = clonePlanRoot(plan);
+  const optimized = options.owned === true ? plan : clonePlanRoot(plan);
   const aliases = new Set<string>();
   const invalidCast = collectPlanAliases(optimized, aliases, declaredTypesActive());
   const prevTableColumns = activeTableColumns;
@@ -263,6 +263,8 @@ export interface OptimizeOptions {
    * synthetic DELETE/UPDATE/MERGE target block), so top-level-only rewrites do not run on it.
    */
   readonly nested?: boolean;
+  /** The plan is a copy that nothing else holds, so it is rewritten in place. */
+  readonly owned?: boolean;
   /** Known table column lists when `resolvedNames` is true, for disambiguating unqualified refs. */
   readonly tableColumns?: ReadonlyMap<string, readonly string[]>;
   /** The spelling of a column of `block`'s sources, or undefined when its type is not known. */

@@ -3963,13 +3963,15 @@ function orderInner(
   const open: Array<{ readonly conjunct: Conjunct; readonly position: number; units: number[] }> =
     [];
   const openAt: number[][] = Array.from({ length: n }, () => []);
-  const hasUnusedNonVolatileGuard = pool.some(
-    (c) =>
-      !c.used &&
-      !c.fromJoinOn &&
-      !exprMayBeVolatile(c.typed.expr) &&
-      (c.sources.size === 0 || unitsOf(c.sources) !== null),
-  );
+  let unusedGuard: boolean | undefined;
+  const hasUnusedNonVolatileGuard = (): boolean =>
+    (unusedGuard ??= pool.some(
+      (c) =>
+        !c.used &&
+        !c.fromJoinOn &&
+        !exprMayBeVolatile(c.typed.expr) &&
+        (c.sources.size === 0 || unitsOf(c.sources) !== null),
+    ));
   let priorZeroBarrierOpen = false;
   for (const [position, conjunct] of pool.entries()) {
     if (conjunct.used) continue;
@@ -3992,7 +3994,7 @@ function orderInner(
       // A fallible JOIN ON must not jump ahead of an unused non-volatile WHERE guard.
       const safeToJoin =
         (!analysis.mayError && !exprMayBeVolatile(expr)) ||
-        (conjunct.fromJoinOn && !exprMayBeVolatile(expr) && !hasUnusedNonVolatileGuard);
+        (conjunct.fromJoinOn && !exprMayBeVolatile(expr) && !hasUnusedNonVolatileGuard());
       if (!safeToJoin) continue;
     }
     const units = unitsOf(conjunct.sources);

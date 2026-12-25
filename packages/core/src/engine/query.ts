@@ -2035,7 +2035,8 @@ function compileQueryInternal(
       legacy.annotatePlanIntegerDivision(plan);
       legacy.resolvePlanExactNumericConstants(plan);
     }
-    if (recordDeclaredTypes) plan = separateAliases(plan);
+    // An alias can only hide one of a query around it.
+    if (recordDeclaredTypes && parser.selectBlocks > 1) plan = separateAliases(plan);
     if (options.optimize === false && planHasPendingSelectShapes(plan)) {
       plan.preserveUnoptimizedShape = true;
     }
@@ -3848,19 +3849,26 @@ export function chargeRewriteClones<T>(fn: () => T): T {
 }
 
 export function clonePlanTree<T>(value: T): T {
-  planCloneStats.clones += 1;
-  return cloneTreeValue(
+  return countedClone(
     value,
-    new Map<object, unknown>(),
     activeCloneBudget ?? { remaining: MAX_CLONED_AST_NODES, limit: MAX_CLONED_AST_NODES },
-  ) as T;
+  );
+}
+
+function countedClone<T>(value: T, budget: CloneBudget): T {
+  const memo = new Map<object, unknown>();
+  planCloneStats.clones += 1;
+  try {
+    return cloneTreeValue(value, memo, budget) as T;
+  } finally {
+    planCloneStats.nodes += memo.size;
+  }
 }
 
 function clonePlanTreeBudgeted<T>(value: T, budget: CloneBudget, position = 0, length = 0): T {
-  planCloneStats.clones += 1;
   budget.position = position;
   budget.length = length;
-  return cloneTreeValue(value, new Map<object, unknown>(), budget) as T;
+  return countedClone(value, budget);
 }
 
 /** A whole-plan pass copy (the pass returns it in place of its input). Metered at its own size. */
@@ -4249,7 +4257,6 @@ function cloneTreeValue(
   if (typeof value !== "object" || value === null) return value;
   const existing = memo.get(value);
   if (existing !== undefined) return existing;
-  planCloneStats.nodes += 1;
   if (budget !== undefined && (budget.remaining -= 1) < 0) {
     throw new SqlCompileError(
       `SQL plan exceeds maximum AST size (${String(budget.limit ?? MAX_CLONED_AST_NODES)} nodes)`,
@@ -11481,6 +11488,8 @@ class Parser {
    */
   #compoundMember = false;
 
+  /** How many SELECTs were parsed, those inside others included. */
+  selectBlocks = 0;
   /** Set when the statement names CURRENT_DATE, CURRENT_TIMESTAMP, or LOCALTIME. */
   usesStatementDatetime = false;
   /** Set when the statement names NEXTVAL or CURRVAL. */
@@ -14156,6 +14165,7 @@ class Parser {
     // own tail: only the member's outermost SELECT leaves the compound's clauses alone.
     const compoundMember = this.#compoundMember;
     this.#compoundMember = false;
+    this.selectBlocks += 1;
     this.#keyword("SELECT");
     let distinct = false;
     let distinctOn: Expression[] | undefined;

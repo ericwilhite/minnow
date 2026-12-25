@@ -250,12 +250,11 @@ function physicalPlan(
     slot: entry.slot,
     plan: placed(simplified(entry.plan), false),
   }));
+  const loweredCtes: ReadonlyMap<number, Rel> = ctes?.plans() ?? new Map();
   const { ctePlans, ...withCtes } = placeCtes(
     optimizedRoot,
     optimizedInitPlans,
-    new Map(
-      [...(ctes?.plans() ?? [])].map(([slot, rel]) => [slot, placed(simplified(rel), false)]),
-    ),
+    new Map([...loweredCtes].map(([slot, rel]) => [slot, placed(simplified(rel), false)])),
     () => plan.builder.slot({ kind: "bool" }),
     attempted,
   );
@@ -292,7 +291,8 @@ function physicalPlan(
     volatile: plan.state.volatile,
     hasRowLocking: plan.builder.rowLocking !== undefined,
   };
-  assertPlacedSubplans(result);
+  // Only a CTE that was lowered has scans to place.
+  if (loweredCtes.size > 0) assertPlacedSubplans(result);
   return result;
 }
 

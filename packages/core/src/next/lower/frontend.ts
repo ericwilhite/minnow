@@ -696,7 +696,9 @@ function prepareTypedQuery(
   const compatiblePartitionKey = compatiblePartitionKeys(front.physicalTypes, typeOf);
   if (blockHasSubqueries(plan)) {
     plan = separateAliases(plan, columnsOf);
+    // A plan with a subquery comes back from the first step as a copy.
     plan = optimizeNativePlan(qualifyCorrelatedReferences(plan, front.columns), {
+      owned: true,
       resolvedNames: true,
       tableColumns: front.columns,
       spelling,
