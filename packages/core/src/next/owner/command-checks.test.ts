@@ -1398,6 +1398,7 @@ for (const seed of seedsFor("next-native-ri-restriction", [0xb635, 0xb636]))
                   commands: f.commands,
                   targets: f.targets,
                   checks: f.checks,
+                  following,
                   signal: f.stop.signal,
                   charge: f.grant,
                 }),

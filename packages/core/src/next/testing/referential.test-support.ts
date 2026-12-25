@@ -272,6 +272,7 @@ export async function referentialFixture(
       commands,
       targets,
       checks,
+      following,
       signal,
       charge,
     }),

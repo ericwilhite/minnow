@@ -7,9 +7,10 @@ import type {
   ReferentialEntry,
   RowTargetRange,
 } from "../access/statement-command.js";
+import type { MaybePromise } from "../access/key-index.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { SpillCorruptionError } from "../spill/contract.js";
-import type { RegistryCommands } from "./registry-commands.js";
+import type { AcceptedCommandRow, RegistryCommands } from "./registry-commands.js";
 import type { RegistryDirectory } from "./registry-directory.js";
 import type { RegistryTargets } from "./registry-targets.js";
 import type { NativeChildInputRef } from "./child-inputs.js";
@@ -29,7 +30,9 @@ const FOLLOWING = 9,
   FOLLOW_INPUT = 14,
   FOLLOW_TARGET_NAMESPACE = 15,
   FOLLOW_TARGET_BITMAP = 16,
-  CASCADE_TARGET_NAMESPACE = 19;
+  LATE_CHILD = 19,
+  LATE_KEY = 20;
+type ParentRow = Pick<AcceptedCommandRow, "tableId" | "images">;
 export interface RegistryFollowingScope {
   readonly rootId: number;
   readonly frames?: number;
@@ -40,7 +43,10 @@ export interface RegistryFollowingScope {
   >;
   readonly directory: RegistryDirectory;
   readonly targets: RegistryTargets;
-  readonly checks: Pick<NativeCommandChecks, "captureChildren">;
+  readonly checks: Pick<
+    NativeCommandChecks,
+    "captureChildren" | "parentKeyHolder" | "sameParentKeyLeft"
+  >;
   readonly charge: ByteCharge;
   readonly signal: AbortSignal;
 }
@@ -61,6 +67,8 @@ export class RegistryFollowing {
   #failure: { reason: unknown } | null = null;
   #closed = false;
   #nextVisited = 0;
+  /** Whether `#reserve` recorded any key. */
+  #leftLateOnce = false;
   readonly #bytes: number;
   #keys: Float64Array | null = null;
   #groups: Array<{ command: CommandToken | null; heads: Float64Array }> = [];
@@ -198,10 +206,13 @@ export class RegistryFollowing {
   }
   /** After newly accepted primary rows pass uniqueness and before their AFTER drain.
    * Every new follow range is sealed before any RI writer runs. Subsequent checkpoints
-   * visit NEW accepted rows only; re-probing an old key after follow writes is wrong. */
+   * visit NEW accepted rows only; re-probing an old key after follow writes is wrong.
+   * The children of a key that its row left late (`#leftLate`) are recorded here too, whatever its
+   * action does with them: from the first action on, the key has the children of both rows. */
   prepare(command: CommandToken, signal: AbortSignal): Promise<void> {
     return this.#work(signal, async (stop) => {
       if (command.rootId !== this.scope.rootId) invalid();
+      let first = true;
       await this.scope.commands.verify(
         command,
         "followTargets",
@@ -211,7 +222,12 @@ export class RegistryFollowing {
             row.images,
           )) {
             this.#check(inner);
-            if (entry.kind !== "follow") continue;
+            if (entry.kind !== "follow") {
+              if (entry.event === "parentUpdate" && entry.kind !== "noAction")
+                if (await this.#leftLate(entry, row, first, inner))
+                  await this.#reserve(entry, row, null, inner);
+              continue;
+            }
             const { child, fk } = this.#foreignKey(entry);
             if (fk.parentTableId !== row.tableId || row.event !== "update") invalid();
             if (await this.#read(entry, inner)) continue;
@@ -274,7 +290,10 @@ export class RegistryFollowing {
               await this.scope.directory.put(FOLLOWING, leader, record);
               this.#check(inner);
             }
+            if (await this.#leftLate(entry, row, first, inner))
+              await this.#reserve(entry, row, range, inner);
           }
+          first = false;
         },
         stop,
       );
@@ -372,97 +391,208 @@ export class RegistryFollowing {
    * bitmap prevents re-follow cycles without retaining a Set or a file per action. */
   testAndSetFollowTarget(id: number, originalId: number, signal: AbortSignal): Promise<boolean> {
     return this.#work(signal, async (stop) => {
+      if (!Number.isSafeInteger(originalId) || originalId < 0) invalid();
       const entry = await this.scope.commands.resolveReferential(id);
       this.#foreignKey(entry);
-      return this.#visit(
-        FOLLOW_TARGET_NAMESPACE,
-        entry.commandId,
-        entry.fkId,
-        originalId,
-        true,
-        stop,
-      );
+      const record = this.#record ?? invalid(),
+        found = await this.scope.directory.get(
+          FOLLOW_TARGET_NAMESPACE,
+          entry.fkId,
+          record,
+          entry.commandId,
+        );
+      this.#check(stop);
+      let namespace: number;
+      const view = viewOf(record);
+      if (found) {
+        namespace = view.getFloat64(0, true);
+        if (
+          !Number.isSafeInteger(namespace) ||
+          namespace < 1 ||
+          view.getFloat64(8, true) !== entry.fkId ||
+          view.getFloat64(16, true) !== entry.commandId ||
+          view.getFloat64(24, true) !== this.scope.rootId
+        )
+          corrupt();
+      } else {
+        if (!Number.isSafeInteger(this.#nextVisited + 1)) invalid();
+        namespace = ++this.#nextVisited;
+        record.fill(0);
+        view.setFloat64(0, namespace, true);
+        view.setFloat64(8, entry.fkId, true);
+        view.setFloat64(16, entry.commandId, true);
+        view.setFloat64(24, this.scope.rootId, true);
+        await this.scope.directory.put(
+          FOLLOW_TARGET_NAMESPACE,
+          entry.fkId,
+          record,
+          entry.commandId,
+        );
+        this.#check(stop);
+      }
+      const block = Math.floor(originalId / 1024),
+        bit = originalId % 1024,
+        byte = Math.floor(bit / 8),
+        mask = 1 << (bit % 8);
+      await this.scope.directory.get(FOLLOW_TARGET_BITMAP, block, record, namespace);
+      this.#check(stop);
+      const seen = ((record[byte] ?? 0) & mask) !== 0;
+      if (!seen) {
+        record[byte] = (record[byte] ?? 0) | mask;
+        await this.scope.directory.put(FOLLOW_TARGET_BITMAP, block, record, namespace);
+        this.#check(stop);
+      }
+      return seen;
     });
   }
-  /** Whether this command already gave the child the key that ON UPDATE CASCADE `id` found it
-   * under (`markCascadeTarget`). */
-  cascadeTargetMoved(id: number, originalId: number, signal: AbortSignal): Promise<boolean> {
-    return this.#work(signal, async (stop) => {
-      const entry = await this.scope.commands.resolveReferential(id);
-      return this.#visit(
-        CASCADE_TARGET_NAMESPACE,
-        entry.commandId,
-        entry.fkId,
-        originalId,
-        false,
-        stop,
-      );
-    });
+  /** The foreign key of a parent action, of any mode. */
+  #parentKey(entry: ReferentialEntry): { child: TableDef; fk: ForeignKeyDef } {
+    for (const child of this.scope.catalog.tables)
+      for (const fk of child.foreignKeys) if (fk.id === entry.fkId) return { child, fk };
+    return invalid();
   }
-  /** Records that action `id` moves this child to another key of each of `keys`, its foreign keys:
-   * the action's own and those that share a column it changes. */
-  markCascadeTarget(
-    id: number,
-    originalId: number,
-    keys: readonly number[],
+  /**
+   * Whether another key of `child` writes a column of `fk` out of row order. The actions of a key
+   * that follows run for all parent rows at once, so the actions they lead to are not in the order
+   * of the rows either: such a key, or one above it, is enough.
+   */
+  #outOfOrder(child: TableDef, fk: ForeignKeyDef): boolean {
+    const others = child.foreignKeys.filter(
+      (other) => other.id !== fk.id && other.columnIds.some((id) => fk.columnIds.includes(id)),
+    );
+    if (others.length === 0) return false;
+    const above = new Set<number>(),
+      keys = [...others, fk];
+    for (const key of keys) {
+      if (key.onUpdate === "follow") return true;
+      if (above.has(key.parentTableId)) continue;
+      above.add(key.parentTableId);
+      const parent = this.scope.catalog.table(key.parentTableId) ?? invalid();
+      for (const next of parent.foreignKeys) keys.push(next);
+    }
+    return false;
+  }
+  /**
+   * Whether another row took the key that `row` left before `row` left it. PostgreSQL refuses such
+   * a statement (23505). In all others, the children of a key are read when its action runs, as in
+   * PostgreSQL. (Except where the actions are not in row order, `#outOfOrder`, and children may
+   * come to any key: PostgreSQL has no key that follows.) `first`: no row was written before this.
+   */
+  async #leftLate(
+    entry: ReferentialEntry,
+    row: AcceptedCommandRow,
+    first: boolean,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const { child, fk } = this.#parentKey(entry);
+    if (entry.kind !== "follow" && this.#outOfOrder(child, fk)) return true;
+    if (first) return false;
+    const holder = await this.scope.checks.parentKeyHolder(row, fk.parentIndexId, signal);
+    this.#check(signal);
+    // Row IDs ascend in the order the versions are written.
+    return holder !== null && holder < (row.newRowId ?? invalid());
+  }
+  /** Records the children of the key `row` left as those of `entry`, until it has run. */
+  async #reserve(
+    entry: ReferentialEntry,
+    row: AcceptedCommandRow,
+    captured: RowTargetRange | null,
     signal: AbortSignal,
   ): Promise<void> {
+    const { child, fk } = this.#parentKey(entry),
+      { checks, directory, targets } = this.scope,
+      record = this.#record ?? invalid(),
+      range = captured ?? (await checks.captureChildren(row, child.id, fk.id, targets, signal));
+    for await (const { originalId } of targets.rows(range, signal)) {
+      if ((await this.#heir(entry, row, originalId, signal)) === "other") continue;
+      record.fill(0);
+      const view = viewOf(record);
+      view.setFloat64(0, this.scope.rootId, true);
+      view.setFloat64(8, entry.id, true);
+      await directory.put(LATE_CHILD, originalId, record, fk.id);
+      this.#check(signal);
+    }
+    record.fill(0);
+    const view = viewOf(record);
+    view.setFloat64(0, this.scope.rootId, true);
+    view.setFloat64(8, row.images.row, true);
+    view.setFloat64(16, row.tableId, true);
+    await directory.put(LATE_KEY, entry.id, record);
+    this.#check(signal);
+    this.#leftLateOnce = true;
+  }
+  /** Whose child this is: this action's, that of another action still to run for the same key, or
+   * of no action that `#reserve` recorded. */
+  async #heir(
+    entry: ReferentialEntry,
+    parent: ParentRow,
+    originalId: number,
+    signal: AbortSignal,
+  ): Promise<"own" | "other" | "none"> {
+    if (!this.#leftLateOnce) return "none";
+    const record = this.#record ?? invalid(),
+      view = viewOf(record),
+      { rootId, directory, checks } = this.scope,
+      found = await directory.get(LATE_CHILD, originalId, record, entry.fkId);
+    this.#check(signal);
+    if (!found) return "none";
+    const id = view.getFloat64(8, true);
+    if (view.getFloat64(0, true) !== rootId) corrupt();
+    if (id === entry.id) return "own";
+    const named = await directory.get(LATE_KEY, id, record);
+    this.#check(signal);
+    if (!named || view.getFloat64(0, true) !== rootId) corrupt();
+    if (view.getUint8(24) !== 0) return "none";
+    const other = {
+        tableId: view.getFloat64(16, true),
+        images: { spoolId: rootId, row: view.getFloat64(8, true) },
+      },
+      same = await checks.sameParentKeyLeft(
+        other,
+        parent,
+        this.#parentKey(entry).fk.parentIndexId,
+        signal,
+      );
+    this.#check(signal);
+    return same ? "other" : "none";
+  }
+  /**
+   * Whether the child, which holds the key that `parent` left, is one of `parent`. Unique keys are
+   * checked when the statement ends, so another row may hold that key already, and its children
+   * have it too once its own action has run.
+   */
+  actsOn(
+    entry: ReferentialEntry,
+    parent: ParentRow,
+    originalId: number,
+    signal: AbortSignal,
+  ): MaybePromise<boolean> {
+    if (!this.#leftLateOnce) return true;
     return this.#work(signal, async (stop) => {
-      const entry = await this.scope.commands.resolveReferential(id);
-      for (const fkId of keys)
-        await this.#visit(CASCADE_TARGET_NAMESPACE, entry.commandId, fkId, originalId, true, stop);
+      const heir = await this.#heir(entry, parent, originalId, stop);
+      if (heir !== "none") return heir === "own";
+      const late = await this.scope.directory.get(LATE_KEY, entry.id, this.#record ?? invalid());
+      this.#check(stop);
+      if (!late) return true;
+      // A child that came to the key later stays with the row that holds it, if one still does.
+      const { fk } = this.#parentKey(entry),
+        holder = await this.scope.checks.parentKeyHolder(parent, fk.parentIndexId, stop);
+      this.#check(stop);
+      return holder === null;
     });
   }
-  /** Whether the bitmap of `fkId` in `commandId` holds this child; `mark` adds it. */
-  async #visit(
-    kind: typeof FOLLOW_TARGET_NAMESPACE | typeof CASCADE_TARGET_NAMESPACE,
-    commandId: number,
-    fkId: number,
-    originalId: number,
-    mark: boolean,
-    stop: AbortSignal,
-  ): Promise<boolean> {
-    if (!Number.isSafeInteger(originalId) || originalId < 0) invalid();
-    const record = this.#record ?? invalid(),
-      found = await this.scope.directory.get(kind, fkId, record, commandId);
-    this.#check(stop);
-    let namespace: number;
-    const view = viewOf(record);
-    if (found) {
-      namespace = view.getFloat64(0, true);
-      if (
-        !Number.isSafeInteger(namespace) ||
-        namespace < 1 ||
-        view.getFloat64(8, true) !== fkId ||
-        view.getFloat64(16, true) !== commandId ||
-        view.getFloat64(24, true) !== this.scope.rootId
-      )
-        corrupt();
-    } else {
-      if (!mark) return false;
-      if (!Number.isSafeInteger(this.#nextVisited + 1)) invalid();
-      namespace = ++this.#nextVisited;
-      record.fill(0);
-      view.setFloat64(0, namespace, true);
-      view.setFloat64(8, fkId, true);
-      view.setFloat64(16, commandId, true);
-      view.setFloat64(24, this.scope.rootId, true);
-      await this.scope.directory.put(kind, fkId, record, commandId);
+  /** Action `id` has run: what references its key from here on is not its own. */
+  settle(id: number, signal: AbortSignal): MaybePromise<void> {
+    if (!this.#leftLateOnce) return;
+    return this.#work(signal, async (stop) => {
+      const record = this.#record ?? invalid(),
+        late = await this.scope.directory.get(LATE_KEY, id, record);
       this.#check(stop);
-    }
-    const block = Math.floor(originalId / 1024),
-      bit = originalId % 1024,
-      byte = Math.floor(bit / 8),
-      mask = 1 << (bit % 8);
-    await this.scope.directory.get(FOLLOW_TARGET_BITMAP, block, record, namespace);
-    this.#check(stop);
-    const seen = ((record[byte] ?? 0) & mask) !== 0;
-    if (!seen && mark) {
-      record[byte] = (record[byte] ?? 0) | mask;
-      await this.scope.directory.put(FOLLOW_TARGET_BITMAP, block, record, namespace);
+      if (!late) return;
+      viewOf(record).setUint8(24, 1);
+      await this.scope.directory.put(LATE_KEY, id, record);
       this.#check(stop);
-    }
-    return seen;
+    });
   }
   completeGroup(id: number, signal: AbortSignal): Promise<void> {
     return this.#work(signal, async (stop) => {

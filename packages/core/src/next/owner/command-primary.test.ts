@@ -1241,7 +1241,8 @@ it.each(seedsFor("next-native-action-unique", [0xb602]))(
                   await f.commands.addReferential(f.command, parent.images, {
                     fkId: i + 1,
                     event: "parentUpdate",
-                    kind: "setDefault",
+                    // (A kind that needs no key of the catalog: these have none.)
+                    kind: "noAction",
                     targets: null,
                   }),
                 );

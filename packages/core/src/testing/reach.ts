@@ -567,6 +567,15 @@ export const KEY_SHIFT_REACH = [
   "a grandchild",
   "a trigger",
   "refused by the child's own key, parent by parent",
+  "two keys over one column",
+  "two keys that share a column",
+  "a row that two keys change",
+  "a child under two tables",
+  "accepted by PostgreSQL",
+  "accepted by PostgreSQL in two steps",
+  "accepted by PostgreSQL, with a trigger",
+  "refused by PostgreSQL, with a trigger",
+  "refused by a unique key",
 ] as const;
 
 /** next/testing/referential-order-pglite.test.ts: how the actions of a DELETE ran and ended. */

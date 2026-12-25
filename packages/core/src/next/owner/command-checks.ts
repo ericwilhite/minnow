@@ -236,6 +236,7 @@ export class NativeCommandChecks {
       image.release();
     }
   }
+  /** Up to `maximum` rows under `key`: their count; `#out` holds their native IDs. */
   async #matches(
     tableId: number,
     index: IndexDef,
@@ -265,6 +266,8 @@ export class NativeCommandChecks {
         if (part === 0) break;
         count += part;
       }
+      const table = view.internalTable(tableId);
+      for (let i = 0; i < count; i++) out[i] = table.rowId(out[i] ?? invalid());
       return count;
     } finally {
       cursor?.close();
@@ -545,25 +548,22 @@ export class NativeCommandChecks {
   }
 
   /** Unchanged and NULL OLD keys have no RI action. Save equality bytes in prepaid
-   * scratch before encoding NEW; the shared KeyBatch is overwritten on each encode. With
-   * `columns`: whether those of the key changed. */
+   * scratch before encoding NEW; the shared KeyBatch is overwritten on each encode. */
   parentKeyChanged(
     row: Pick<AcceptedCommandRow, "tableId" | "images">,
     indexId: number,
     signal: AbortSignal,
-    columns?: readonly number[],
   ): Promise<boolean> {
     return this.#work(signal, async (stop) => {
       const table = tableOf(this.scope.statement.catalog, row.tableId),
         index = table.indexes.find((index) => index.id === indexId) ?? invalid(),
-        ids = columns ?? index.columnIds,
-        old = await this.#key(row, index, ids, stop, "old"),
+        old = await this.#key(row, index, index.columnIds, stop, "old"),
         previous = this.#previous ?? invalid();
       if (!old) return false;
       if (old.length > previous.length) invalid();
       previous.set(old);
       const length = old.length,
-        next = await this.#key(row, index, ids, stop, "new");
+        next = await this.#key(row, index, index.columnIds, stop, "new");
       if (next?.length !== length) return true;
       for (let i = 0; i < length; i++) if (previous[i] !== next[i]) return true;
       return false;
@@ -642,21 +642,45 @@ export class NativeCommandChecks {
       return key !== null && (await this.#matches(table.id, index, key, 1, stop)) !== 0;
     });
   }
-  /** Ordered parent constraint action. A complete fresh child capture established
-   * referenced; no callback or mutation runs between that capture and this check. */
-  /** Whether the parent key that `row` left is held again: another row took it. */
-  parentKeyTaken(
+  /** The row that holds the parent key `row` left, by its native ID; null when none does. */
+  parentKeyHolder(
     row: Pick<AcceptedCommandRow, "tableId" | "images">,
-    parentIndexId: number,
+    indexId: number,
+    signal: AbortSignal,
+  ): Promise<number | null> {
+    return this.#work(signal, async (stop) => {
+      const table = tableOf(this.scope.statement.catalog, row.tableId),
+        index = table.indexes.find((index) => index.id === indexId) ?? invalid(),
+        key = await this.#key(row, index, index.columnIds, stop, "old");
+      if (key === null || (await this.#matches(table.id, index, key, 1, stop)) === 0) return null;
+      return this.#out?.[0] ?? invalid();
+    });
+  }
+  /** Whether two rows of one parent table left the same key. */
+  sameParentKeyLeft(
+    a: Pick<AcceptedCommandRow, "tableId" | "images">,
+    b: Pick<AcceptedCommandRow, "tableId" | "images">,
+    indexId: number,
     signal: AbortSignal,
   ): Promise<boolean> {
     return this.#work(signal, async (stop) => {
-      const table = tableOf(this.scope.statement.catalog, row.tableId),
-        index = table.indexes.find((candidate) => candidate.id === parentIndexId) ?? invalid(),
-        key = await this.#key(row, index, index.columnIds, stop, "old");
-      return key !== null && (await this.#matches(table.id, index, key, 1, stop)) !== 0;
+      if (a.tableId !== b.tableId) invalid();
+      const table = tableOf(this.scope.statement.catalog, a.tableId),
+        index = table.indexes.find((index) => index.id === indexId) ?? invalid(),
+        first = await this.#key(a, index, index.columnIds, stop, "old"),
+        previous = this.#previous ?? invalid();
+      if (!first) return false;
+      if (first.length > previous.length) invalid();
+      previous.set(first);
+      const length = first.length,
+        second = await this.#key(b, index, index.columnIds, stop, "old");
+      if (second?.length !== length) return false;
+      for (let i = 0; i < length; i++) if (previous[i] !== second[i]) return false;
+      return true;
     });
   }
+  /** Ordered parent constraint action. A complete fresh child capture established
+   * referenced; no callback or mutation runs between that capture and this check. */
   verifyParentRestriction(
     row: Pick<AcceptedCommandRow, "tableId" | "images">,
     foreignKeyId: number,

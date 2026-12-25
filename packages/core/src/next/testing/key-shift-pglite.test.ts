@@ -11,9 +11,15 @@
  * table that references itself, a grandchild, triggers, which rows change and how, and whether the
  * actions run for all parent rows together or parent by parent.
  *
+ * The second generated test lets the keys change at random, beside other actions, and its first law is
+ * PostgreSQL itself: a statement it accepts gives the same rows. Only what it refuses for its order
+ * of the unique checks (23505) is compared with the two steps.
+ *
  * Limits: parent by parent, a child whose own unique key is the reference may meet the key of a
- * child that has not moved yet: PostgreSQL's 23505. What triggers write is not compared, as they
- * fire twice in PostgreSQL's two steps. Two composite keys that share a column are pinned below.
+ * child that has not moved yet: PostgreSQL's 23505. What triggers write is not compared where
+ * PostgreSQL refuses the statement, as they fire twice in its two steps; those cases are pinned, as
+ * are two composite keys that share a column. SET DEFAULT is not generated: PostgreSQL checks the
+ * default after each of the two steps.
  */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
@@ -206,6 +212,264 @@ it.each(seedsFor("key-shift-pglite", [4401, 4402, 4403, 4404]))(
     }
   },
 );
+
+/** The tables of the second test, and what fills them for `rows` parents. */
+const SHAPES = {
+  "two keys over one column": {
+    tables: ["p", "c"],
+    ddl: (mode: () => string) => [
+      "CREATE TABLE p (id INT PRIMARY KEY, t INT, k INT UNIQUE)",
+      `CREATE TABLE c (id INT PRIMARY KEY, a INT, CONSTRAINT f1 FOREIGN KEY (a) REFERENCES p (k)${mode()}, CONSTRAINT f2 FOREIGN KEY (a) REFERENCES p (k)${mode()})`,
+    ],
+    fill: ["INSERT INTO c SELECT id * 10 + n, k FROM p, generate_series(1, 2) s(n)"],
+  },
+  "two keys that share a column": {
+    tables: ["p", "c"],
+    ddl: (mode: () => string) => [
+      "CREATE TABLE p (id INT PRIMARY KEY, t INT, k INT, UNIQUE (t, k))",
+      `CREATE TABLE c (id INT PRIMARY KEY, ct INT, a INT, b INT, FOREIGN KEY (ct, a) REFERENCES p (t, k)${mode()}, FOREIGN KEY (ct, b) REFERENCES p (t, k)${mode()})`,
+    ],
+    fill: [
+      "INSERT INTO c SELECT x.id * 10 + y.id, x.t, x.k, CASE WHEN x.id = 2 THEN NULL ELSE y.k END FROM p x, p y WHERE x.t = y.t AND (x.id + y.id) % 3 < 2",
+    ],
+  },
+  "a row that two keys change": {
+    tables: ["p", "q", "c"],
+    ddl: (mode: () => string) => [
+      "CREATE TABLE p (id INT PRIMARY KEY, t INT, k INT UNIQUE)",
+      "CREATE TABLE q (id INT PRIMARY KEY, a INT REFERENCES p (k) ON UPDATE CASCADE, b INT REFERENCES p (k) ON UPDATE CASCADE, UNIQUE (a, b))",
+      `CREATE TABLE c (id INT PRIMARY KEY, a INT, b INT, FOREIGN KEY (a, b) REFERENCES q (a, b)${mode()})`,
+    ],
+    fill: [
+      "INSERT INTO q SELECT x.id * 10 + y.id, x.k, y.k FROM p x, p y WHERE (x.id + y.id) % 3 < 2",
+      "INSERT INTO c SELECT * FROM q",
+    ],
+  },
+  "a child under two tables": {
+    tables: ["p", "q", "r", "c"],
+    ddl: (mode: () => string) => [
+      "CREATE TABLE p (id INT PRIMARY KEY, t INT, k INT UNIQUE)",
+      "CREATE TABLE q (id INT PRIMARY KEY, a INT UNIQUE REFERENCES p (k) ON UPDATE CASCADE)",
+      "CREATE TABLE r (id INT PRIMARY KEY, a INT UNIQUE REFERENCES p (k) ON UPDATE CASCADE)",
+      `CREATE TABLE c (id INT PRIMARY KEY, a INT, CONSTRAINT f1 FOREIGN KEY (a) REFERENCES q (a)${mode()}, CONSTRAINT f2 FOREIGN KEY (a) REFERENCES r (a)${mode()})`,
+    ],
+    fill: [
+      "INSERT INTO q SELECT id, k FROM p",
+      "INSERT INTO r SELECT id, k FROM p",
+      "INSERT INTO c SELECT id * 10 + n, k FROM p, generate_series(1, 2) s(n)",
+    ],
+  },
+} as const;
+
+it.each(seedsFor("key-shift-pglite any keys", [5501, 5502, 5503]))(
+  "gives PostgreSQL's rows for every statement it accepts (seed %i)",
+  async (seed) => {
+    const random = mulberry32(seed);
+    const below = (n: number): number => Math.floor(random() * n);
+    const pick = <T>(of: readonly T[]): T => of[below(of.length)] as T;
+    const shuffled = <T>(of: readonly T[]): T[] =>
+      of
+        .map((value) => ({ value, at: random() }))
+        .sort((a, b) => a.at - b.at)
+        .map(({ value }) => value);
+    const names = Object.keys(SHAPES) as Array<keyof typeof SHAPES>;
+    for (let history = 0; history < 60; history++) {
+      reach.beginHistory();
+      const name = pick(names);
+      const shape = SHAPES[name];
+      const ddl = shape.ddl(() =>
+        pick([
+          " ON UPDATE CASCADE",
+          " ON UPDATE CASCADE",
+          " ON UPDATE CASCADE",
+          " ON UPDATE SET NULL",
+          " ON UPDATE RESTRICT",
+        ]),
+      );
+      const count = 2 + below(5);
+      const keys = Array.from({ length: count }, (_, n) => n + 1);
+      const held = shuffled(keys);
+      const fill = [
+        `INSERT INTO p VALUES ${shuffled(held.map((k, n) => `(${String(n + 1)}, ${String(1 + (k % 2))}, ${String(k)})`)).join(", ")}`,
+        ...shape.fill,
+      ];
+      // A shift down, which PostgreSQL accepts in most row orders, or any other keys.
+      const next = pick(["down", "down", "up", "other"]);
+      const other = shuffled(keys);
+      const to = held.map((k, n) =>
+        next === "down" ? k - 1 : next === "up" ? k + 1 : (other[n] ?? 0),
+      );
+      const rows = keys.filter(() => random() < 0.8);
+      if (rows.length === 0) continue;
+      const change = (away: string): string =>
+        `UPDATE p SET k = CASE id ${rows.map((id) => `WHEN ${String(id)} THEN ${String(to[id - 1])}`).join(" ")} END${away} WHERE id IN (${rows.join(", ")})`;
+      const trigger = pick([
+        null,
+        null,
+        `UPDATE c SET a = ${String(1 + below(count))} WHERE a = NEW.k`,
+        "INSERT INTO c (id, a) VALUES (NEW.id + 1000, NEW.k)",
+      ]);
+      const fires = trigger !== null && !name.startsWith("two keys that");
+      await pg.exec(
+        ["g", "c", "r", "q", "p"].map((table) => `DROP TABLE IF EXISTS ${table}`).join("; "),
+      );
+      const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+      for (const sql of [...ddl, ...fill]) {
+        await pg.exec(sql);
+        await db.execute(sql);
+      }
+      if (fires) {
+        await pg.exec(
+          `CREATE OR REPLACE FUNCTION z() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ${trigger}; RETURN NULL; END $$;
+           CREATE TRIGGER z AFTER UPDATE ON p FOR EACH ROW EXECUTE FUNCTION z()`,
+        );
+        await db.execute(`CREATE TRIGGER z AFTER UPDATE ON p FOR EACH ROW BEGIN ${trigger}; END`);
+      }
+      const label = `seed ${String(seed)}, history ${String(history)}\n${[...ddl, ...fill, ...(fires ? [trigger] : []), change("")].join(";\n")}`;
+      let expected = await stateOf(pg.exec(change("")));
+      const accepted = expected === null;
+      if (expected === "23505" && !fires) {
+        expected = await stateOf(pg.exec(change(` + ${String(AWAY)}`)));
+        expected ??= await stateOf(
+          pg.exec(`UPDATE p SET k = k - ${String(AWAY)} WHERE k > ${String(AWAY / 2)}`),
+        );
+      }
+      triggerBatchTuning.enabled = random() < 0.5;
+      const actual = await stateOf(db.execute(change("")));
+      if (!accepted && fires) reach.reach("refused by PostgreSQL, with a trigger");
+      else if (!accepted && actual === "23505") reach.reach("refused by a unique key");
+      else {
+        expect(actual, label).toBe(expected);
+        for (const table of shape.tables) {
+          const query = `SELECT * FROM ${table} ORDER BY id`;
+          // (A key that SET NULL left in part keeps the value of PostgreSQL's first step.)
+          const rowsOf = (await pg.query<Array<number | null>>(query, [], { rowMode: "array" }))
+            .rows;
+          expect((await db.execute(query)).tuples(), `${label}\n${table}`).toEqual(
+            rowsOf.map((row) => row.map((v) => (v !== null && v > AWAY / 2 ? v - AWAY : v))),
+          );
+        }
+        if (actual === null) {
+          reach.reach(name);
+          reach.reach(accepted ? "accepted by PostgreSQL" : "accepted by PostgreSQL in two steps");
+          if (fires) reach.reach("accepted by PostgreSQL, with a trigger");
+        }
+      }
+      expect((await db.checkIntegrity()).ok, label).toBe(true);
+      await db.close();
+    }
+  },
+);
+
+const PARENT = "CREATE TABLE p (id INT PRIMARY KEY, k INT UNIQUE)";
+it.each([
+  {
+    name: "a row that two keys change",
+    sql: [
+      PARENT,
+      "CREATE TABLE q (id INT PRIMARY KEY, a INT REFERENCES p (k) ON UPDATE CASCADE, b INT REFERENCES p (k) ON UPDATE CASCADE, UNIQUE (a, b))",
+      "CREATE TABLE c (id INT PRIMARY KEY, a INT, b INT, FOREIGN KEY (a, b) REFERENCES q (a, b) ON UPDATE CASCADE)",
+      "INSERT INTO p VALUES (1, 1), (2, 5), (3, 4)",
+      "INSERT INTO q VALUES (1, 1, 5), (2, 1, 4)",
+      "INSERT INTO c VALUES (1, 1, 5), (2, 1, 4)",
+      "UPDATE p SET k = CASE k WHEN 1 THEN 2 ELSE k + 1 END",
+    ],
+    rows: [
+      [1, 2, 6],
+      [2, 2, 5],
+    ],
+  },
+  {
+    name: "a child that a trigger gives to a row that moves later",
+    sql: [
+      PARENT,
+      "CREATE TABLE c (id INT PRIMARY KEY, a INT REFERENCES p (k) ON UPDATE CASCADE)",
+      "INSERT INTO p VALUES (1, 5), (2, 2), (3, 1)",
+      "INSERT INTO c VALUES (1, 5), (2, 2), (3, 1)",
+      "CREATE TRIGGER z AFTER UPDATE ON p FOR EACH ROW BEGIN UPDATE c SET a = 2 WHERE a = NEW.k AND NEW.k = 6; END",
+      "UPDATE p SET k = CASE k WHEN 5 THEN 6 WHEN 2 THEN 3 ELSE 2 END",
+    ],
+    rows: [
+      [1, 3],
+      [2, 3],
+      [3, 2],
+    ],
+  },
+  {
+    name: "a child that a trigger inserts for the row that took the key",
+    sql: [
+      PARENT,
+      "CREATE TABLE c (id INT PRIMARY KEY, a INT REFERENCES p (k) ON UPDATE CASCADE)",
+      "INSERT INTO p VALUES (1, 1), (2, 2), (3, 3)",
+      "INSERT INTO c VALUES (1, 1), (2, 2), (3, 3)",
+      "CREATE TRIGGER z AFTER UPDATE ON p FOR EACH ROW BEGIN INSERT INTO c VALUES (NEW.id + 100, NEW.k); END",
+      "UPDATE p SET k = k + 1",
+    ],
+    rows: [
+      [1, 2],
+      [2, 3],
+      [3, 4],
+      [101, 2],
+      [102, 3],
+      [103, 4],
+    ],
+  },
+  {
+    name: "a row that took the key and is deleted by a trigger",
+    sql: [
+      PARENT,
+      "CREATE TABLE l (id INT PRIMARY KEY, k INT)",
+      "CREATE TABLE c (id INT PRIMARY KEY, a INT REFERENCES p (k) ON UPDATE CASCADE ON DELETE CASCADE)",
+      "INSERT INTO p VALUES (1, 1), (2, 2)",
+      "INSERT INTO c VALUES (1, 1), (2, 2)",
+      "INSERT INTO l VALUES (1, 2)",
+      "CREATE TRIGGER y AFTER DELETE ON l FOR EACH ROW BEGIN DELETE FROM p WHERE k = OLD.k; END",
+      "CREATE TRIGGER z AFTER UPDATE ON p FOR EACH ROW BEGIN DELETE FROM l WHERE k = NEW.k; END",
+      "UPDATE p SET k = k + 1",
+    ],
+    rows: [[2, 3]],
+  },
+  ...["SET NULL", "SET DEFAULT", "RESTRICT"].map((action) => ({
+    name: `${action} after CASCADE over one column`,
+    sql: [
+      PARENT,
+      `CREATE TABLE c (id INT PRIMARY KEY, a INT, CONSTRAINT f1 FOREIGN KEY (a) REFERENCES p (k) ON UPDATE CASCADE, CONSTRAINT f2 FOREIGN KEY (a) REFERENCES p (k) ON UPDATE ${action})`,
+      "INSERT INTO p VALUES (1, 1), (2, 2), (3, 3)",
+      "INSERT INTO c VALUES (1, 1), (2, 2), (3, 3)",
+      "UPDATE p SET k = k + 1",
+    ],
+    rows: [
+      [1, 2],
+      [2, 3],
+      [3, 4],
+    ],
+  })),
+  ...["", " ON UPDATE CASCADE"].map((above) => ({
+    name: `a key without a clause beside CASCADE, two tables below (${above === "" ? "none" : "cascades"} above)`,
+    sql: [
+      PARENT,
+      `CREATE TABLE q (id INT PRIMARY KEY, a INT UNIQUE REFERENCES p (k)${above})`,
+      `CREATE TABLE r (id INT PRIMARY KEY, a INT UNIQUE REFERENCES p (k)${above})`,
+      `CREATE TABLE c (id INT PRIMARY KEY, a INT, CONSTRAINT f1 FOREIGN KEY (a) REFERENCES q (a)${above === "" ? " ON UPDATE CASCADE" : ""}, CONSTRAINT f2 FOREIGN KEY (a) REFERENCES r (a) ON UPDATE CASCADE)`,
+      "INSERT INTO p VALUES (1, 3), (2, 2), (3, 1)",
+      "INSERT INTO q SELECT * FROM p",
+      "INSERT INTO r SELECT * FROM p",
+      "INSERT INTO c SELECT * FROM p",
+      "UPDATE p SET k = k + 1",
+    ],
+    rows: [
+      [1, 4],
+      [2, 3],
+      [3, 2],
+    ],
+  })),
+])("whose child it is: $name", async ({ sql, rows }) => {
+  const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  for (const statement of sql) await db.execute(statement);
+  expect((await db.execute("SELECT * FROM c ORDER BY id")).tuples()).toEqual(rows);
+  expect((await db.checkIntegrity()).ok).toBe(true);
+  await db.close();
+});
 
 it.each([true, false])(
   "two composite keys that share the column that shifts (together: %s)",

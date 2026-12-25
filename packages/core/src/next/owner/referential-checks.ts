@@ -6,6 +6,7 @@ import type { ReferentialEntry, CommandToken } from "../access/statement-command
 import type { RegistryCommands } from "./registry-commands.js";
 import type { RegistryTargets } from "./registry-targets.js";
 import type { NativeCommandChecks } from "./command-checks.js";
+import type { RegistryFollowing } from "./registry-following.js";
 
 export const NATIVE_REFERENTIAL_CHECK_BYTES = 1024;
 interface ReferenceScope {
@@ -13,6 +14,7 @@ interface ReferenceScope {
   readonly commands: RegistryCommands;
   readonly targets: RegistryTargets;
   readonly checks: NativeCommandChecks;
+  readonly following: Pick<RegistryFollowing, "actsOn" | "settle">;
   readonly signal: AbortSignal;
   readonly charge: ByteCharge;
 }
@@ -97,13 +99,22 @@ export class NativeReferentialChecks {
         signal,
       );
       check();
+      let referenced = false;
+      for await (const { originalId } of scope.targets.rows(range, signal)) {
+        check();
+        referenced = await scope.following.actsOn(entry, row, originalId, signal);
+        check();
+        if (referenced) break;
+      }
       await scope.checks.verifyParentRestriction(
         row,
         entry.fkId,
-        range.count > 0,
+        referenced,
         entry.kind === "restrict",
         signal,
       );
+      check();
+      await scope.following.settle(entry.id, signal);
       check();
     } finally {
       this.#active--;

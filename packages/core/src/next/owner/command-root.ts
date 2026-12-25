@@ -367,7 +367,15 @@ export class NativeCommandRoot {
         (v) => v.close(),
       ),
       restrictions = this.#own(
-        new NativeReferentialChecks({ catalog, commands, targets, checks, charge, signal }),
+        new NativeReferentialChecks({
+          catalog,
+          commands,
+          targets,
+          checks,
+          following,
+          charge,
+          signal,
+        }),
         (v) => v.close(),
       );
     this.#images = images;
