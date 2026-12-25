@@ -75,16 +75,25 @@ for (const seed of seedsFor("next-integrity-beside-ddl", [1, 2, 3, 4, 5, 6, 7, 8
       else if (kind === 4) await core.execute(`TRUNCATE ${name}`);
       else await core.execute(`DROP INDEX IF EXISTS ${name}_v`);
     };
-    /** Runs a check, and `then` at its `at`th read. */
+    /** Runs a check, starting `then` at its `at`th read without blocking the read itself. */
     const check = async (verifyIndexes: boolean, at: number, then: () => Promise<void>) => {
       let reads = 0;
-      beforeRead = async () => {
-        if (reads++ !== at) return;
+      const side: Array<Promise<void>> = [];
+      beforeRead = () => {
+        if (reads++ !== at) return Promise.resolve();
         beforeRead = () => Promise.resolve();
-        await then();
+        // Do not block `readDataInto` while DDL runs: store reads inside `PageCache.withReadSlab`
+        // or `Space.#metadata` hold locks that DDL's publication also needs.
+        side.push(then());
+        return Promise.resolve();
       };
-      const report = await path.checkIntegrity({ verifyIndexes });
-      beforeRead = () => Promise.resolve();
+      let report: Awaited<ReturnType<typeof path.checkIntegrity>>;
+      try {
+        report = await path.checkIntegrity({ verifyIndexes });
+      } finally {
+        beforeRead = () => Promise.resolve();
+        await Promise.all(side);
+      }
       expect(report.issues).toEqual([]);
       expect(report.ok).toBe(true);
       return reads;
