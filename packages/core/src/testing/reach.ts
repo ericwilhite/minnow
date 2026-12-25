@@ -355,7 +355,29 @@ export const AGG_GROWTH_REACH = [
   "one group copied many values",
 ] as const;
 
-/** Reach of the certified grouped hash workspace property (`exec/agg/hash-bound.test.ts`). */
+/** next/exec/agg/state-transitions.test.ts: float8_accum's state, one update at a time. */
+export const AGG_TRANSITION_REACH = [
+  "flat",
+  "dictionary",
+  "constant",
+  "NULL",
+  "selection",
+  "groups grow",
+  "ordinary values",
+  "special values",
+  "near 2^400 values",
+  "overflow values",
+  "Sxx overflow",
+] as const;
+
+/** next/exec/agg/state-transitions.test.ts: where a state's allocation was refused. */
+export const AGG_REFUSAL_REACH = [
+  "refused first",
+  "refused with buffers held",
+  "complete",
+] as const;
+
+/** next/exec/agg/hash-bound.test.ts: the shapes whose certified workspace was checked. */
 export const AGG_HASH_BOUND_REACH = [
   "flat keys",
   "dictionary keys",
