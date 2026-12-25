@@ -22,19 +22,8 @@ afterAll(async () => {
 });
 
 const seeds = seedsFor("next-json-group-step-peak", [0xb740, 0xb741]);
-// `semanticStepBytes` and `SemanticStep.compare` loop uniformly over `keys` with no branch on
-// middle counts: boundary counts (1 = single key, 2 = first multi-key handoff, 4 = 4x64 KiB
-// 16 MiB cap overflow regression, 16 = wide multi-key) catch key-summing and simultaneous-decode
-// defects identically to 1..16.
-const KEY_COUNTS = {
-  literal: [1, 2, 4, 16],
-  computed: [1, 2, 4, 16],
-  jsonb: [1, 2, 4],
-  array: [1, 2, 4],
-} as const;
-
 for (const family of ["literal", "computed", "jsonb", "array"] as const)
-  for (const keys of KEY_COUNTS[family])
+  for (let keys = 1; keys <= (family === "literal" || family === "computed" ? 16 : 4); keys++)
     describe(`${family} ${String(keys)} keys at 16MiB`, () => {
       const countState = JSON_GROUP_STEP_COUNTS_REACH[keys - 1];
       if (!countState) throw new Error("Invalid semantic key-count dimension");
