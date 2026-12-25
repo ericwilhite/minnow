@@ -887,7 +887,8 @@ cursor itself is untouched. `callerHeldBytes` reports the parked total.
 So a cursor is sized to hold little (`exec/plan.ts`, `endsByItself` false). It keeps the recent rows
 of its snapshot (`retryResidentSources`; cursors over one table share them) instead of room to read
 their pages should they be flushed: about 25 MB for each cursor. Its read-ahead window is 1/128 of
-the cap, at least 1 MiB, and none under a 64 MiB cap. It needs nothing back later: it goes on with what it holds
+the cap. Where that is less than 1 MiB, which saves no reads, the first open cursor that reads every column has 1 MiB (none
+under a 64 MiB cap) and the others have none. It needs nothing back later: it goes on with what it holds
 (`testing/parked-cursor-memory.test.ts`). It keeps the rows before it is sized, and still reads
 ordinary batches (`QueryRuntime.fullBatches`): the smaller batches of kept rows are for a statement
 that is short of memory.

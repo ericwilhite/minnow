@@ -107,7 +107,7 @@ const STEPS: Record<History["step"], string> = {
   explain: "SELECT id, v FROM big WHERE id = 1",
 };
 
-/** What B and C ask for: 9 MB rows, so that they wait beside a holder at either cap. */
+/** What B and C ask for: 9 MB rows, so that they often wait beside a holder (more at 28 MB). */
 const WIDE_READ = "SELECT id, v || v || v AS v FROM big";
 const B3M = "b".repeat(3_000_000);
 const S3M = "s".repeat(3_000_000);

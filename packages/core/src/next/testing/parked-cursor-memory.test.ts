@@ -29,8 +29,24 @@ const SUITE = "parked cursor memory";
 const reach = createReach(SUITE, PARKED_CURSOR_MEMORY_REACH);
 const MIB = 1024 * 1024;
 /** What one parked cursor over the whole table may hold, on average: its unread frames (twice, as
- * the result's grants report them), one batch, and a window of 1/128 of the cap, at least 1 MiB. */
-const mostHeld = (cap: number) => 8 * MIB + 3 * Math.max(MIB, cap / 128);
+ * the result's grants report them), one batch, and a window of 1/128 of the cap. One cursor's window is at
+ * least 1 MiB. */
+const mostHeld = (cap: number, count: number) =>
+  8 * MIB + (3 * cap) / 128 + (3 * Math.max(0, MIB - cap / 128)) / count;
+
+/** Every cursor has filled its window and waits for its caller, holding more than `than`. */
+async function parked(governor: { readonly callerHeldBytes: number }, than: number) {
+  let held = -1;
+  await vi.waitFor(
+    () => {
+      const before = held;
+      held = governor.callerHeldBytes;
+      expect(held).toBeGreaterThan(than);
+      expect(held).toBe(before);
+    },
+    { interval: 40 },
+  );
+}
 
 interface Row {
   readonly id: number;
@@ -76,7 +92,7 @@ it.each(seedsFor(SUITE, [1, 2, 3, 4, 5, 6, 7, 8]))(
       await vi.waitFor(() => {
         expect(governor.callerHeldBytes, label).toBeGreaterThan(0);
       });
-      expect(governor.callerHeldBytes / count, label).toBeLessThan(mostHeld(cap));
+      expect(governor.callerHeldBytes / count, label).toBeLessThan(mostHeld(cap, count));
 
       let last = rows;
       for (let k = 0; k < 8; k++) {
@@ -120,6 +136,70 @@ it.each(seedsFor(SUITE, [1, 2, 3, 4, 5, 6, 7, 8]))(
     }
   },
 );
+
+it("leaves the window at 64 MB to the first cursor that can use it", async () => {
+  const owner = await publicOwner({ capBytes: 64 * MIB });
+  const { governor } = owner.core.harness;
+  try {
+    const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+    await db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL, pad TEXT NOT NULL)");
+    await db.execute(
+      "INSERT INTO t SELECT i, 0, repeat('p', i % 300) FROM generate_series(1, 40000) s(i)",
+    );
+    await db.compact();
+    /** What one more parked cursor holds. */
+    const open = async (sql: string) => {
+      const before = governor.callerHeldBytes;
+      const cursor = db.cursor<Row>(sql, [], { frameRows: 100 });
+      await cursor[Symbol.asyncIterator]().next();
+      await parked(governor, before);
+      return { cursor, held: governor.callerHeldBytes - before };
+    };
+    // Only a read of every column reads ahead: this one leaves the window to others.
+    const some = await open("SELECT id, pad FROM t");
+    const first = await open("SELECT * FROM t");
+    const second = await open("SELECT * FROM t");
+    expect(first.held - second.held).toBeGreaterThan(MIB);
+    // The first gives it back when it ends.
+    await first.cursor.close();
+    const third = await open("SELECT * FROM t");
+    expect(third.held - second.held).toBeGreaterThan(MIB);
+    for (const { cursor } of [some, second, third]) await cursor.close();
+  } finally {
+    await owner.close();
+  }
+});
+
+it("lets every write through beside six cursors at 64 MB", async () => {
+  // Each cursor with a window of 1 MiB leaves the writes 1 of 8 (the review of a4ac15aca).
+  const owner = await publicOwner({ capBytes: 64 * MIB });
+  const { governor } = owner.core.harness;
+  try {
+    const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+    await db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL, pad TEXT NOT NULL)");
+    for (const [from, to] of [
+      [1, 20_000],
+      [20_001, 40_000],
+    ] as const)
+      await db.execute(
+        "INSERT INTO t SELECT i, 0, repeat('p', i % 300) FROM generate_series($1::int, $2::int) s(i)",
+        [from, to],
+      );
+    await db.compact();
+    const cursors = [];
+    for (let k = 0; k < 6; k++) {
+      const cursor = db.cursor<Row>("SELECT * FROM t", [], { frameRows: 100 });
+      await cursor[Symbol.asyncIterator]().next();
+      cursors.push(cursor);
+    }
+    await parked(governor, 0);
+    for (let k = 0; k < 8; k++) await db.execute("UPDATE t SET v = v + 1");
+    for (const cursor of cursors) await cursor.close();
+    expect((await db.query("SELECT min(v) AS n FROM t")).rows()).toEqual([{ n: 8 }]);
+  } finally {
+    await owner.close();
+  }
+});
 
 /**
  * Law (memory/README.md, "Waiting for the caller"): keeping its recent rows costs a cursor no reads.

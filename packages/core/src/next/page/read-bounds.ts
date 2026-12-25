@@ -244,7 +244,17 @@ class SizingBudget implements ByteBudget {
   }
 }
 
-const NO_ALLOCATION: ByteBudget = { allocate: () => false, free: () => undefined };
+export const NO_ALLOCATION: ByteBudget = { allocate: () => false, free: () => undefined };
+
+/** Whether `columns` are all of the table's, in order: only such a read has a read-ahead window. */
+export function readsEveryColumn(
+  columns: readonly number[],
+  table: { readonly columns: ReadonlyArray<{ readonly id: number }> },
+): boolean {
+  return (
+    columns.length === table.columns.length && columns.every((id, k) => id === table.columns[k]?.id)
+  );
+}
 
 // A driver may stop awaiting a cancelled sizing job before its borrowed IO unwinds.
 // No registry entry or wrapper is allocated for a synchronous sizing result.
@@ -388,9 +398,7 @@ export function boundSource(
     preloadedTable = view.table(source.tableId, { budget: NO_ALLOCATION });
     if (!(preloadedTable instanceof Promise)) {
       const table = preloadedTable;
-      const fullColumns =
-        source.columns.length === table.columns.length &&
-        source.columns.every((id, k) => id === table.columns[k]?.id);
+      const fullColumns = readsEveryColumn(source.columns, table);
       const retain = !(source.retain === false && fullColumns);
       if (retain) {
         const windowBytes = fullColumns ? source.windowBytes : 0;
@@ -486,9 +494,7 @@ export function boundSource(
       table.liveRowCount,
       source.rows === null && source.segments === undefined,
     );
-    const fullColumns =
-      source.columns.length === table.columns.length &&
-      source.columns.every((id, k) => id === table.columns[k]?.id);
+    const fullColumns = readsEveryColumn(source.columns, table);
     const windowBytes = fullColumns ? source.windowBytes : 0;
     const retention = source.retain === false && fullColumns ? { retain: false } : {};
     const cacheEligible = cacheEligibleBase && retention.retain !== false;

@@ -126,10 +126,17 @@ import {
   trackSizing,
   type ReadSource,
   type ReadBound,
+  NO_ALLOCATION,
+  readsEveryColumn,
 } from "../page/read-bounds.js";
 import { directoryCacheFor } from "../page/directory-cache.js";
 import { deterministicAdmissionError } from "../memory-values.js";
-import { batchTargetFor, MemoryAdmissionError, type Grant } from "../memory/governor.js";
+import {
+  batchTargetFor,
+  MemoryAdmissionError,
+  type Grant,
+  type MemoryGovernor,
+} from "../memory/governor.js";
 import { retryGuard } from "../memory/retry-guard.js";
 import {
   RowExpressionHost,
@@ -559,6 +566,24 @@ function arrayQuantifiedCacheBytes(
 
 /** The NULLs a plan's expressions are measured with, made once: a plan has many expressions. */
 const measuredParameters = new WeakMap<object, readonly FlatVector[]>();
+
+/** The least read-ahead window that saves reads. */
+const LEAST_WINDOW_BYTES = 1024 * 1024;
+/** The cursor of each governor that has the least window although its share of the cap is less. */
+const leastWindowOf = new WeakMap<MemoryGovernor, QueryRuntime>();
+
+/** Whether `runtime` has, or now takes, its governor's one least window; the first to ask
+ * keeps it until it ends. */
+function takesLeastWindow(runtime: QueryRuntime): boolean {
+  const { governor } = runtime.request;
+  const holder = leastWindowOf.get(governor);
+  if (holder !== undefined) return holder === runtime;
+  runtime.dispose(() => {
+    leastWindowOf.delete(governor);
+  });
+  leastWindowOf.set(governor, runtime);
+  return true;
+}
 function nullParameters(plan: {
   readonly parameters: PhysicalPlan["parameters"];
 }): readonly FlatVector[] {
@@ -3188,10 +3213,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             (context, grant, retire) => ({ context, grant, retire }),
             ({ context, grant, retire }) =>
               then(pagedTable(runtime, rel, runtime.table(rel.tableId, grant)), (table) => {
-                const terminalFull =
-                  terminal &&
-                  rel.columns.length === table.columns.length &&
-                  rel.columns.every((id, k) => id === table.columns[k]?.id);
+                const terminalFull = terminal && readsEveryColumn(rel.columns, table);
                 const owner = terminalFull
                   ? downstream instanceof ResultSink
                     ? downstream
@@ -6830,14 +6852,20 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     const sizeSources = function* (): SlicedJob<void> {
       const fixedAdmissions = entries.map(({ minimum, loanSlots }) => ({ minimum, loanSlots }));
       // A cursor keeps its window for as long as its caller leaves it open, read or not: a small
-      // part of the cap, at least the 1 MiB that saves reads, and none below 64 MiB.
+      // part of the cap. Where that is below the 1 MiB that saves reads, one cursor at a time gets
+      // 1 MiB (from 64 MiB on), and the others none.
       const share = Math.floor(runtime.sizingBytes / 128);
-      const mostWindow =
-        runtime.request.endsByItself === true
-          ? Infinity
-          : share < 512 * 1024
-            ? 0
-            : Math.max(1024 * 1024, share);
+      let mostWindow =
+        runtime.request.endsByItself === true ? Infinity : share >= LEAST_WINDOW_BYTES ? share : 0;
+      if (mostWindow === 0 && share >= LEAST_WINDOW_BYTES / 2)
+        for (const source of sources) {
+          if (source.windowBytes === 0) continue;
+          const table = yield* readValue(
+            runtime.sourceView().table(source.tableId, { budget: NO_ALLOCATION }),
+          );
+          if (readsEveryColumn(source.columns, table) && takesLeastWindow(runtime))
+            mostWindow = LEAST_WINDOW_BYTES;
+        }
       let windows = true,
         singleRows = false,
         // The last recipe before refusing: two copies of each out-of-line value, not the
