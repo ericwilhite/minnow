@@ -134,8 +134,8 @@ import { deterministicAdmissionError } from "../memory-values.js";
 import {
   batchTargetFor,
   MemoryAdmissionError,
-  STORAGE_FULL_HOLDS,
   type Grant,
+  type Loan,
   type MemoryGovernor,
 } from "../memory/governor.js";
 import { retryGuard } from "../memory/retry-guard.js";
@@ -272,8 +272,8 @@ import { drive, isPromise, type BatchSource, type Operator } from "./pipeline.js
 import type { ScanPageConsumer } from "./page-consumer.js";
 import { hasResidualFilter } from "./pushdown.js";
 import {
-  REQUIRED_STEP_LOAN_BYTES,
   runInitPlan,
+  throwExpressionAdmissionError,
   type QueryRuntime,
   type Program,
   type OperatorIdentity,
@@ -354,92 +354,57 @@ function variableWidthExpr(expr: ScalarExpr): boolean {
   return false;
 }
 
-function throwExpressionAdmissionError(
+/**
+ * Reclaims or borrows room for a required single-row expression step, or throws a classified
+ * `MemoryAdmissionError` via `throwExpressionAdmissionError`.
+ */
+async function growRequiredStep(
   runtime: QueryRuntime,
   grant: Grant,
   label: string,
   bytes: number,
-  ownNeed: number,
-  borrowBytes: number,
-  allowBoundedExtra: boolean,
-  statementFloor = 0,
-  allowProgress = true,
-): never {
-  const permanent = runtime.governor.permanentBytes ?? 0;
-  const passing = runtime.governor.passingBytes ?? 0;
-  const ordinaryUsable = Math.max(
-    0,
-    runtime.governor.capBytes - runtime.governor.reserveBytes - permanent,
-  );
-  const maxProgress =
-    allowProgress && grant instanceof ReservedGrant && (allowBoundedExtra || !grant.bounded)
-      ? (grant.progress?.capacity ?? 0)
-      : 0;
-  // A single growth step can reach ordinaryUsable via reclaimRoom/growRequiredExtra, plus
-  // maxProgress via grant.borrow() only when the shortfall fits in maxProgress, or a small loan
-  // from the reserve (`borrowForRequiredStep`).
-  const lent = allowProgress && grant instanceof ReservedGrant ? REQUIRED_STEP_LOAN_BYTES : 0;
-  const effectiveProgress =
-    borrowBytes <= maxProgress ? maxProgress : borrowBytes <= lent ? lent : 0;
-  const grantCap = Math.min(
-    Math.max(0, runtime.governor.capBytes - permanent),
-    ordinaryUsable + effectiveProgress,
-  );
-  const ownQueryHeld = runtime.ownHeldBytes;
-  const otherWork =
-    runtime.governor.otherWorkHeldBytes?.(runtime.waitingHoldings()) ??
-    Math.max(0, runtime.governor.usedBytes - permanent - ownQueryHeld);
-  const evictableCache = runtime.governor.evictableCacheBytes ?? 0;
-  const ownStatementNeed = Math.max(ownQueryHeld - grant.held + ownNeed, statementFloor);
-  const physicalFree = Math.max(0, runtime.governor.capBytes - runtime.governor.usedBytes);
-  const ordinaryFree = Math.max(
-    0,
-    runtime.governor.capBytes -
-      runtime.governor.reserveBytes -
-      (runtime.governor.usedBytes - (runtime.governor.loanedBytes ?? 0)),
-  );
-  const available = Math.min(physicalFree, ordinaryFree + effectiveProgress);
-  const boundedBlocked = !allowBoundedExtra && grant instanceof ReservedGrant && grant.bounded;
-  if (
-    boundedBlocked ||
-    ownNeed > grantCap ||
-    statementFloor > grantCap ||
-    (otherWork === 0 && evictableCache === 0) ||
-    (!runtime.hasMemorySegmentScan &&
-      (ownStatementNeed > grantCap || available + evictableCache + otherWork < borrowBytes))
-  ) {
-    if (!boundedBlocked && passing > 0) {
-      const permanentWithoutPassing = Math.max(0, permanent - passing);
-      const ordinaryWithoutPassing = Math.max(
-        0,
-        runtime.governor.capBytes - runtime.governor.reserveBytes - permanentWithoutPassing,
-      );
-      const grantCapWithoutPassing = Math.min(
-        Math.max(0, runtime.governor.capBytes - permanentWithoutPassing),
-        ordinaryWithoutPassing + effectiveProgress,
-      );
-      if (
-        ownNeed <= grantCapWithoutPassing &&
-        statementFloor <= grantCapWithoutPassing &&
-        (runtime.hasMemorySegmentScan ||
-          (ownStatementNeed <= grantCapWithoutPassing &&
-            available + evictableCache + otherWork + passing >= borrowBytes))
-      ) {
-        throw new MemoryAdmissionError(label, bytes, available, STORAGE_FULL_HOLDS);
-      }
-    }
-    throw deterministicAdmissionError(
-      label,
-      Math.max(ownNeed, ownStatementNeed),
-      grantCap,
-      "needs more memory than the cap admits beside its own statement: plan smaller batches",
-    );
+  options: { readonly allowBoundedExtra?: boolean; readonly allowProgress?: boolean } = {},
+): Promise<Loan | null> {
+  const allowBoundedExtra = options.allowBoundedExtra ?? false;
+  const allowProgress = options.allowProgress ?? true;
+  const ownNeed = grant.allocated + bytes;
+  if (allowBoundedExtra && grant instanceof ReservedGrant && grant.bounded) {
+    const extraLoan = await runtime.growRequiredExtra(grant, bytes, runtime.signal);
+    if (extraLoan !== null) return extraLoan;
+  } else {
+    const ok = await runtime.reclaimForRequiredStep(grant, bytes, runtime.signal);
+    if (ok && allocatableFree(grant) >= bytes) return null;
   }
-  throw new MemoryAdmissionError(
+  const afterFree = allocatableFree(grant);
+  if (afterFree >= bytes) return null;
+  const borrowBytes = Math.max(0, bytes - afterFree);
+  if (allowProgress) {
+    const borrowCap =
+      grant instanceof ReservedGrant
+        ? (grant.progress?.capacity ?? 0)
+        : (grant.lendable ?? runtime.governor.reserveBytes);
+    if (
+      (allowBoundedExtra || !(grant instanceof ReservedGrant && grant.bounded)) &&
+      borrowBytes > 0 &&
+      borrowBytes <= borrowCap &&
+      grant.loaned === 0 &&
+      runtime.governor.usedBytes + borrowBytes <= runtime.governor.capBytes
+    ) {
+      return await grant.borrow(borrowBytes, runtime.signal);
+    }
+    const loan = await runtime.borrowForRequiredStep(grant, bytes, runtime.signal);
+    if (loan !== null) return loan;
+  }
+  throwExpressionAdmissionError(
+    runtime,
+    grant,
     label,
     bytes,
-    available,
-    "needs memory other active queries, live queries, or open cursors currently hold: retry once they finish or close",
+    ownNeed,
+    borrowBytes,
+    allowBoundedExtra,
+    0,
+    allowProgress,
   );
 }
 
@@ -3112,21 +3077,9 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     );
                   const spare = grant.held - Math.max(minimum, grant.allocated) - grant.loaned;
                   if (spare > 0) grant.release(spare);
-                  const ok = await runtime.reclaimForRequiredStep(grant, need, runtime.signal);
-                  const afterFree = allocatableFree(grant);
-                  if (!ok || afterFree < need) {
-                    throwExpressionAdmissionError(
-                      runtime,
-                      grant,
-                      "values expression",
-                      need,
-                      grant.allocated + need,
-                      Math.max(0, need - afterFree),
-                      false,
-                      0,
-                      false,
-                    );
-                  }
+                  await growRequiredStep(runtime, grant, "values expression", need, {
+                    allowProgress: false,
+                  });
                 };
                 if (firstError !== undefined) await handleError(firstError);
                 for (;;) {
@@ -3285,45 +3238,10 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                   emitLocator: rel.emitLocator,
                   context,
                   loans: { borrow: (bytes) => grant.borrow(bytes, runtime.signal) },
-                  growFilter: async (bytes) => {
-                    const ownNeed = grant.allocated + bytes;
-                    if (grant instanceof ReservedGrant && grant.bounded) {
-                      const extraLoan = await runtime.growRequiredExtra(
-                        grant,
-                        bytes,
-                        runtime.signal,
-                      );
-                      if (extraLoan !== null) return extraLoan;
-                    } else {
-                      const ok = await runtime.reclaimForRequiredStep(grant, bytes, runtime.signal);
-                      if (ok && allocatableFree(grant) >= bytes) return null;
-                    }
-                    const afterFree = allocatableFree(grant);
-                    if (afterFree >= bytes) return null;
-                    const borrowBytes = Math.max(0, bytes - afterFree);
-                    if (
-                      !(
-                        grant instanceof ReservedGrant &&
-                        (grant.progress?.capacity ?? 0) < borrowBytes
-                      ) &&
-                      borrowBytes > 0 &&
-                      grant.loaned === 0 &&
-                      runtime.governor.usedBytes + borrowBytes <= runtime.governor.capBytes
-                    ) {
-                      return await grant.borrow(borrowBytes, runtime.signal);
-                    }
-                    const loan = await runtime.borrowForRequiredStep(grant, bytes, runtime.signal);
-                    if (loan !== null) return loan;
-                    throwExpressionAdmissionError(
-                      runtime,
-                      grant,
-                      "filter expression",
-                      bytes,
-                      ownNeed,
-                      borrowBytes,
-                      true,
-                    );
-                  },
+                  growFilter: (bytes) =>
+                    growRequiredStep(runtime, grant, "filter expression", bytes, {
+                      allowBoundedExtra: true,
+                    }),
                   // An aborted scan's read in flight settles before the execution does.
                   retire: (work) => {
                     trackSizing(runtime.signal, work);
@@ -3677,37 +3595,13 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                       grant.held - Math.max(effectiveMinimum, grant.allocated) - grant.loaned;
                     if (idle > 0) grant.release(idle);
                   },
-                  grow: async (bytes: number) => {
-                    const ownNeed = grant.allocated + bytes;
-                    const ok = await runtime.reclaimForRequiredStep(grant, bytes, runtime.signal);
-                    if (ok && allocatableFree(grant) >= bytes) return null;
-                    const afterFree = allocatableFree(grant);
-                    if (afterFree >= bytes) return null;
-                    const borrowBytes = Math.max(0, bytes - afterFree);
-                    if (
-                      !(grant instanceof ReservedGrant && grant.bounded) &&
-                      !(
-                        grant instanceof ReservedGrant &&
-                        (grant.progress?.capacity ?? 0) < borrowBytes
-                      ) &&
-                      borrowBytes > 0 &&
-                      grant.loaned === 0 &&
-                      runtime.governor.usedBytes + borrowBytes <= runtime.governor.capBytes
-                    ) {
-                      return await grant.borrow(borrowBytes, runtime.signal);
-                    }
-                    const loan = await runtime.borrowForRequiredStep(grant, bytes, runtime.signal);
-                    if (loan !== null) return loan;
-                    throwExpressionAdmissionError(
+                  grow: (bytes: number) =>
+                    growRequiredStep(
                       runtime,
                       grant,
                       rel.op === "filter" ? "filter expression" : "projection expression",
                       bytes,
-                      ownNeed,
-                      borrowBytes,
-                      false,
-                    );
-                  },
+                    ),
                 }
               : undefined;
           let actualExprs = exprs;
@@ -4907,39 +4801,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     const idle = active.held - active.allocated - active.loaned;
                     if (idle > 0) active.release(idle);
                   },
-                  grow: async (bytes: number) => {
-                    const active = keyGrant ?? grant;
-                    const ownNeed = active.allocated + bytes;
-                    const ok = await runtime.reclaimForRequiredStep(active, bytes, runtime.signal);
-                    if (ok && allocatableFree(active) >= bytes) return null;
-                    const afterFree = allocatableFree(active);
-                    if (afterFree >= bytes) return null;
-                    const borrowBytes = Math.max(0, bytes - afterFree);
-                    const borrowCap =
-                      active instanceof ReservedGrant
-                        ? (active.progress?.capacity ?? 0)
-                        : (active.lendable ?? runtime.governor.reserveBytes);
-                    if (
-                      !(active instanceof ReservedGrant && active.bounded) &&
-                      borrowBytes > 0 &&
-                      borrowBytes <= borrowCap &&
-                      active.loaned === 0 &&
-                      runtime.governor.usedBytes + borrowBytes <= runtime.governor.capBytes
-                    ) {
-                      return await active.borrow(borrowBytes, runtime.signal);
-                    }
-                    const loan = await runtime.borrowForRequiredStep(active, bytes, runtime.signal);
-                    if (loan !== null) return loan;
-                    throwExpressionAdmissionError(
-                      runtime,
-                      active,
-                      "join key expression",
-                      bytes,
-                      ownNeed,
-                      borrowBytes,
-                      false,
-                    );
-                  },
+                  grow: (bytes: number) =>
+                    growRequiredStep(runtime, keyGrant ?? grant, "join key expression", bytes),
                 }
               : undefined;
           const build = new ProjectOperator(

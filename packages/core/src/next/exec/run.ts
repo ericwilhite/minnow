@@ -27,13 +27,14 @@ import { readTable } from "./read-table.js";
 import type { ByteBudget } from "../access/space.js";
 import type { Snapshot, TableSnapshot, TableReadRecipe } from "../access/snapshot.js";
 import type { Bound, PhysicalPlan, Rel } from "../ir/ir.js";
-import type {
-  CallerHoldings,
-  Grant,
-  LentHoldings,
-  Loan,
-  MemoryGovernor,
-  StatementHoldings,
+import {
+  STORAGE_FULL_HOLDS,
+  type CallerHoldings,
+  type Grant,
+  type LentHoldings,
+  type Loan,
+  type MemoryGovernor,
+  type StatementHoldings,
 } from "../memory/governor.js";
 import { rowHooksFor, type RowTriggerHooks } from "./row-hooks.js";
 import { PreparationGovernor, PreparationWouldWait, preparationGovernor } from "./preparation.js";
@@ -3159,38 +3160,18 @@ export class QueryExecution implements Execution {
       {
         deferEnd: true,
         maxRows: this.request.resultFrameRows ?? null,
-        onRefuse: (needed, available) => {
-          const governor = runtime.governor;
-          const permanent = governor.permanentBytes ?? 0;
-          const ordinaryUsable = Math.max(0, governor.capBytes - governor.reserveBytes - permanent);
-          const ownQueryHeld = runtime.ownHeldBytes;
-          const otherWork =
-            governor.otherWorkHeldBytes?.(runtime.waitingHoldings()) ??
-            Math.max(0, governor.usedBytes - permanent - ownQueryHeld);
-          const evictableCache = governor.evictableCacheBytes ?? 0;
-          const missing = Math.max(0, needed - available);
-          const ownNeed = grant.allocated + needed;
-          const ownStatementNeed = ownQueryHeld - grant.held + ownNeed;
-          if (
-            ownNeed > ordinaryUsable ||
-            (otherWork === 0 && evictableCache === 0) ||
-            ownStatementNeed > ordinaryUsable ||
-            available + evictableCache + otherWork < missing
-          ) {
-            throw deterministicAdmissionError(
-              grant.label,
-              Math.max(ownNeed, ownStatementNeed),
-              ordinaryUsable,
-              "needs more memory than the cap admits beside its own statement: plan smaller batches",
-            );
-          }
-          throw new MemoryAdmissionError(
+        onRefuse: (needed, available) =>
+          throwExpressionAdmissionError(
+            runtime,
+            grant,
             grant.label,
             needed,
-            available,
-            "needs memory other active queries, live queries, or open cursors currently hold: retry once they finish or close",
-          );
-        },
+            grant.allocated + needed,
+            Math.max(0, needed - available),
+            false,
+            0,
+            false,
+          ),
       },
     );
     this.#bind(runtime, grant);
@@ -3700,6 +3681,100 @@ export async function runInnerPlan(
 
 export const memoryExceeded = (message: string) =>
   new ExecutionError(`${message}: out of memory`, "MINNOW_MEMORY_EXCEEDED", "53200");
+
+/**
+ * Classifies a required single-row expression or result refusal as deterministic (`overCap: true`)
+ * or retryable (`overCap: false`), accounting for other work, evictable cache, and full-storage
+ * passing holds.
+ */
+export function throwExpressionAdmissionError(
+  runtime: QueryRuntime,
+  grant: Grant,
+  label: string,
+  bytes: number,
+  ownNeed: number,
+  borrowBytes: number,
+  allowBoundedExtra: boolean,
+  statementFloor = 0,
+  allowProgress = true,
+): never {
+  const permanent = runtime.governor.permanentBytes ?? 0;
+  const passing = runtime.governor.passingBytes ?? 0;
+  const ordinaryUsable = Math.max(
+    0,
+    runtime.governor.capBytes - runtime.governor.reserveBytes - permanent,
+  );
+  const maxProgress =
+    allowProgress && grant instanceof ReservedGrant && (allowBoundedExtra || !grant.bounded)
+      ? (grant.progress?.capacity ?? 0)
+      : 0;
+  // A single growth step can reach ordinaryUsable via reclaimRoom/growRequiredExtra, plus
+  // maxProgress via grant.borrow() only when the shortfall fits in maxProgress, or a small loan
+  // from the reserve (`borrowForRequiredStep`).
+  const lent = allowProgress && grant instanceof ReservedGrant ? REQUIRED_STEP_LOAN_BYTES : 0;
+  const effectiveProgress =
+    borrowBytes <= maxProgress ? maxProgress : borrowBytes <= lent ? lent : 0;
+  const grantCap = Math.min(
+    Math.max(0, runtime.governor.capBytes - permanent),
+    ordinaryUsable + effectiveProgress,
+  );
+  const ownQueryHeld = runtime.ownHeldBytes;
+  const otherWork =
+    runtime.governor.otherWorkHeldBytes?.(runtime.waitingHoldings()) ??
+    Math.max(0, runtime.governor.usedBytes - permanent - ownQueryHeld);
+  const evictableCache = runtime.governor.evictableCacheBytes ?? 0;
+  const ownStatementNeed = Math.max(ownQueryHeld - grant.held + ownNeed, statementFloor);
+  const physicalFree = Math.max(0, runtime.governor.capBytes - runtime.governor.usedBytes);
+  const ordinaryFree = Math.max(
+    0,
+    runtime.governor.capBytes -
+      runtime.governor.reserveBytes -
+      (runtime.governor.usedBytes - (runtime.governor.loanedBytes ?? 0)),
+  );
+  const available = Math.min(physicalFree, ordinaryFree + effectiveProgress);
+  const boundedBlocked = !allowBoundedExtra && grant instanceof ReservedGrant && grant.bounded;
+  if (
+    boundedBlocked ||
+    ownNeed > grantCap ||
+    statementFloor > grantCap ||
+    (otherWork === 0 && evictableCache === 0) ||
+    (!runtime.hasMemorySegmentScan &&
+      (ownStatementNeed > grantCap || available + evictableCache + otherWork < borrowBytes))
+  ) {
+    if (!boundedBlocked && passing > 0) {
+      const permanentWithoutPassing = Math.max(0, permanent - passing);
+      const ordinaryWithoutPassing = Math.max(
+        0,
+        runtime.governor.capBytes - runtime.governor.reserveBytes - permanentWithoutPassing,
+      );
+      const grantCapWithoutPassing = Math.min(
+        Math.max(0, runtime.governor.capBytes - permanentWithoutPassing),
+        ordinaryWithoutPassing + effectiveProgress,
+      );
+      if (
+        ownNeed <= grantCapWithoutPassing &&
+        statementFloor <= grantCapWithoutPassing &&
+        (runtime.hasMemorySegmentScan ||
+          (ownStatementNeed <= grantCapWithoutPassing &&
+            available + evictableCache + otherWork + passing >= borrowBytes))
+      ) {
+        throw new MemoryAdmissionError(label, bytes, available, STORAGE_FULL_HOLDS);
+      }
+    }
+    throw deterministicAdmissionError(
+      label,
+      Math.max(ownNeed, ownStatementNeed),
+      grantCap,
+      "needs more memory than the cap admits beside its own statement: plan smaller batches",
+    );
+  }
+  throw new MemoryAdmissionError(
+    label,
+    bytes,
+    available,
+    "needs memory other active queries, live queries, or open cursors currently hold: retry once they finish or close",
+  );
+}
 
 /**
  * The first grant of an inner plan's result. While an outer inner plan runs it may not wait.
