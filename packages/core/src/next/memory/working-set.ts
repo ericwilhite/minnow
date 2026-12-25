@@ -2,7 +2,7 @@
 import type { Grant, MemoryGovernor, NativeGrantGroupOptions } from "./governor.js";
 type ByteBudget = Pick<Grant, "allocate" | "free">;
 
-/** R6 keeps an uncontended admission synchronous. No buffer exists during this split.
+/** Uncontended admission stays synchronous; no buffer exists during this split.
  * If any synchronous part cannot be obtained, return EVERYTHING before the FIFO group wait.
  * This transfers only idle ordinary credit; it never moves a lease or live allocation. */
 export function admitWorkingSet(
