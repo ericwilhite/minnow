@@ -20121,14 +20121,21 @@ function bindPendingSelectShapesInternal(
     return sequence;
   };
 
+  // One expression can stand in two slots of a block: SELECT DISTINCT groups by the objects of its
+  // select list. It is bound once, for every slot. Bound for each, its subqueries would come out
+  // as two blocks over the same joins, and a rewrite of either would add its joins to both.
+  const boundExpressions = new Map<Expression, Expression>();
   const bindExpressionBlocks = (expression: Expression): Expression => {
-    if (expression.kind === "subquery" || expression.kind === "exists") {
-      return { ...expression, block: bindBlock(expression.block) };
-    }
-    if (expression.kind === "window") {
-      return mapWindowExpression(expression, bindExpressionBlocks);
-    }
-    return mapChildExpressions(expression, bindExpressionBlocks);
+    const known = boundExpressions.get(expression);
+    if (known !== undefined) return known;
+    const result =
+      expression.kind === "subquery" || expression.kind === "exists"
+        ? { ...expression, block: bindBlock(expression.block) }
+        : expression.kind === "window"
+          ? mapWindowExpression(expression, bindExpressionBlocks)
+          : mapChildExpressions(expression, bindExpressionBlocks);
+    if (result !== expression) boundExpressions.set(expression, result);
+    return result;
   };
 
   const bindSource = (source: TableSource): void => {

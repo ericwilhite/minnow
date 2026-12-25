@@ -13,22 +13,24 @@
  * for that comparison. Each holds every EXISTS inside it, so a level that keeps its own copy of
  * them doubles the planning work.
  *
- * Left out, with two older defects of its own: SELECT DISTINCT of an EXISTS whose list is `*`. A
- * NOT EXISTS three levels in can give `false` for `true`, and from five or six levels on the plan
- * doubles with each level and is refused with 53200.
+ * SELECT DISTINCT groups by the expressions of its select list, so each stands in two places. An
+ * EXISTS whose list is `*` is bound late, and bound for each place it became two subqueries over
+ * the same joins: a NOT EXISTS three levels in gave `false` for `true`, and from five or six
+ * levels on the plan doubled with each level and was refused with 53200.
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createReach, NESTED_EXISTS_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
+import { Governor } from "../memory/governor.js";
 import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
 
 const OPERATORS = ["=", "=", "<", "<>", "IS NOT DISTINCT FROM"] as const;
 /** Select lists and conditions with a name or a type PostgreSQL refuses. */
 const FAULTS = ["nosuch", "lower(5)", "t9.k", "k + true"] as const;
-const FORMS = ["filter", "value", "sort", "group"] as const;
+const FORMS = ["filter", "value", "distinct", "sort", "group"] as const;
 
 interface Level {
   readonly not: boolean;
@@ -55,6 +57,8 @@ function statement(form: (typeof FORMS)[number], a: string, b: string): string {
       return `SELECT t0.id FROM t t0 WHERE ${a}`;
     case "value":
       return `SELECT t0.id, ${a} AS b FROM t t0`;
+    case "distinct":
+      return `SELECT DISTINCT ${a} AS b FROM t t0`;
     case "sort":
       return `SELECT DISTINCT ${a} AS b FROM t t0 ORDER BY ${b}`;
     case "group":
@@ -66,13 +70,13 @@ function statement(form: (typeof FORMS)[number], a: string, b: string): string {
  * A correlated subquery in DISTINCT or GROUP BY is not supported (0A000), so those read no outer
  * row. A table nobody has looks like an outer one there, so it is refused with that code too.
  */
-const firstOf = (form: (typeof FORMS)[number]) => (form === "sort" || form === "group" ? 1 : 0);
+const firstOf = (form: (typeof FORMS)[number]) => (form === "filter" || form === "value" ? 0 : 1);
 
 const level: fc.Arbitrary<Level> = fc.record({
   not: fc.boolean(),
   operator: fc.constantFrom(...OPERATORS),
   out: fc.constantFrom(1, 1, 1, 2, 3),
-  select: fc.constantFrom("1", "2", "*", "$.k", "1 / 0"),
+  select: fc.constantFrom("1", "2", "*", "$.*", "$.k", "1 / 0"),
   from: fc.constantFrom("t", "t", "u"),
 });
 
@@ -115,9 +119,12 @@ describe("nested EXISTS against PGlite", () => {
   };
   const inPostgres = (sql: string) =>
     outcome(async () => (await pg.query<Record<string, unknown>>(sql)).rows);
+  // Eight levels that skip some, written twice, run in a database of 186 MiB. This store does not
+  // fit a statement to its memory as a database does, and can refuse them with its own 256 MiB.
+  const governor = new Governor(512 << 20);
   const inMinnow = (sql: string) =>
     outcome(async () => {
-      const result = await core.execute(sql);
+      const result = await core.execute(sql, [], undefined, governor);
       if (!("batches" in result)) throw new Error("Expected rows");
       return oracleRows(result);
     });
@@ -126,7 +133,7 @@ describe("nested EXISTS against PGlite", () => {
   afterAll(() => {
     reach.assertReached();
   });
-  it.each(seedsFor("next-nested-exists", [0xe151, 0xe152]))(
+  it.each(seedsFor("next-nested-exists", [0xe151, 0xe152, 7501]))(
     "gives PostgreSQL's rows or its SQLSTATE at every depth (seed %i)",
     async (seed) => {
       await fc.assert(
@@ -135,14 +142,10 @@ describe("nested EXISTS against PGlite", () => {
           const text =
             firstOf(form) === 1 && fault?.text === "t9.k" ? "nosuch" : (fault?.text ?? "");
           const faultAt = fault === null ? -1 : fault.at % chain.length;
-          const listed = (item: Level): Level =>
-            form === "sort" && item.select === "*" ? { ...item, select: "$.k" } : item;
-          const a = chain.map((item, at) =>
-            at === faultAt ? { ...item, select: text } : listed(item),
-          );
+          const a = chain.map((item, at) => (at === faultAt ? { ...item, select: text } : item));
           const otherAt = other === null ? -1 : other.at % chain.length;
           const b = a.map((item, at) =>
-            other !== null && at === otherAt && at !== faultAt ? listed(other.level) : item,
+            other !== null && at === otherAt && at !== faultAt ? other.level : item,
           );
           const sql = statement(form, render(a, firstOf(form)), render(b, firstOf(form)));
           const expected = await inPostgres(sql);
@@ -152,6 +155,11 @@ describe("nested EXISTS against PGlite", () => {
           reach.reach(refused ? expected : `${form}, answered`);
           if (faultAt >= 4) reach.reach("a fault five levels in");
           if (chain.length >= 6 && !refused) reach.reach("six levels answered");
+          const outermost = a[0]?.select;
+          if ((form === "distinct" || form === "sort") && chain.length >= 4 && !refused)
+            if (outermost === "*") reach.reach("DISTINCT of EXISTS (SELECT *), four levels");
+            else if (outermost === "$.*")
+              reach.reach("DISTINCT of EXISTS (SELECT t.*), four levels");
           if (form !== "sort" && form !== "group") return;
           const differs = JSON.stringify(a) !== JSON.stringify(b);
           if (faultAt < 0 && chain.length >= 4)
@@ -185,13 +193,17 @@ describe("nested EXISTS against PGlite", () => {
     return calls;
   };
   it.each(FORMS)("does not double the planning work with each level: %s", async (form) => {
-    for (const operator of ["=", "<"] as const) {
+    for (const [operator, select] of [
+      ["=", "1"],
+      ["<", "1"],
+      ["=", "*"],
+    ] as const) {
       const work = async (depth: number) => {
         const chain = Array.from({ length: depth }, (): Level => ({
           not: false,
           operator,
           out: 1,
-          select: "1",
+          select,
           from: "t",
         }));
         const text = render(chain, firstOf(form));
@@ -202,7 +214,7 @@ describe("nested EXISTS against PGlite", () => {
       // Doubled with each level, it would be 128 times. It grows with the cube of the depth.
       expect(
         fourteen / seven,
-        `${form} ${operator}: ${String(seven)}, ${String(fourteen)}`,
+        `${form} ${operator} ${select}: ${String(seven)}, ${String(fourteen)}`,
       ).toBeLessThan(12);
     }
   });

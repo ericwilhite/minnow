@@ -331,9 +331,12 @@ export const RECURSIVE_PHASE_REACH = [
 export const NESTED_EXISTS_REACH = [
   "filter, answered",
   "value, answered",
+  "distinct, answered",
   "sort, answered",
   "group, answered",
   "six levels answered",
+  "DISTINCT of EXISTS (SELECT *), four levels",
+  "DISTINCT of EXISTS (SELECT t.*), four levels",
   "42703",
   "42883",
   "42P01",

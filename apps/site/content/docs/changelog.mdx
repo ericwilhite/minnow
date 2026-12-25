@@ -430,6 +430,11 @@ for the semver and stored-format compatibility policy.
   `SELECT sum(o.quantity), sum(o.weight) FROM customers c JOIN orders o ON o.customer_id = c.id`
   could return `0` for the first sum. `sum`, `avg`, `stddev`, and other aggregates over the `INTEGER`
   column were affected. No stored value was wrong.
+- **`SELECT DISTINCT` of an `EXISTS (SELECT * …)` (`@minnowdb/core`).** `SELECT DISTINCT` of an
+  `EXISTS` whose list was `*` or `t.*`, with more `EXISTS` or `NOT EXISTS` subqueries inside it, could
+  return `false` where PostgreSQL returns `true`, or the reverse. `NOT EXISTS` and an `EXISTS` inside
+  `CASE` were affected too. With five or more levels, such a query could fail with `53200` instead.
+  The list of an `EXISTS` no longer changes its answer. No stored value was wrong.
 - **`NULLIF` with a random value (`@minnowdb/core`).** `NULLIF(a, b)` computed `a` twice, so with a
   volatile `a` it could return the very value it should turn into `NULL`: `NULLIF(floor(random() * 3), 0)`
   returned `0` for about one row in five. It now computes `a` once, as PostgreSQL does.
