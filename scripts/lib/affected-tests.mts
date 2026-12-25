@@ -32,7 +32,7 @@ export const GLOBAL_INPUTS: readonly RegExp[] = [
   /^(?:pnpm-lock\.yaml|pnpm-workspace\.yaml|package-lock\.json)$/u,
   /(^|\/)tsconfig[^/]*\.json$/u,
   /^vitest[^/]*\.config\.ts$/u,
-  /^scripts\/(test-shards\.ts|test-parts\.mjs|reach-directory\.ts|pglite-snapshot(\.client)?\.ts|[^/]+\.setup\.ts|ci-install\.sh)$/u,
+  /^scripts\/(test-shards\.ts|test-parts\.mjs|reach-directory\.ts|pglite-snapshot(\.client)?\.ts|fast-check-draws\.client\.ts|[^/]+\.setup\.ts|ci-install\.sh)$/u,
   /^\.github\/actions\//u,
 ];
 

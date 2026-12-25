@@ -10,7 +10,7 @@ import { NumericOutOfRangeError } from "../errors.js";
 import { I32, I64, UNCHARGED, col, decimal, decimals, valueAt } from "../kernels/test-support.js";
 import { IDENTITY, OutputArena } from "../kernels/vectors.js";
 import { AggregateOperator } from "./aggregate.js";
-import { avgOperator, counting, feed, sinkOf } from "./review-helpers.test-support.js";
+import { avgOperator, counting, feed, sinkOf } from "./operator.test-support.js";
 import { accumulatorFor } from "./states.js";
 import { GroupValues } from "./values.js";
 

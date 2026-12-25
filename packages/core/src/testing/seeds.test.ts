@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import regressions from "../../regression-seeds.json" with { type: "json" };
 import { committedSeeds, seededExamples, seedsFor } from "./seeds.js";
@@ -114,41 +115,6 @@ function assertCalls(text: string): string[] {
   return calls;
 }
 
-/** Counts top-level elements of a literal `examples: [...]` array in an `fc.assert` call, or null. */
-function literalExampleCount(call: string): number | null {
-  const match = /\bexamples\s*:\s*\[/u.exec(call);
-  if (match === null) return null;
-  let depth = 0;
-  let items = 0;
-  let quote: string | null = null;
-  let escaped = false;
-  for (let i = match.index + match[0].length - 1; i < call.length; i += 1) {
-    const ch = call[i] ?? "";
-    if (quote !== null) {
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'" || ch === "`") {
-      quote = ch;
-    } else if (ch === "[") {
-      depth += 1;
-      if (depth === 2) items += 1;
-    } else if (ch === "]") {
-      depth -= 1;
-      if (depth === 0) return items;
-    }
-  }
-  return null;
-}
-
-/** Numeric literal `numRuns: N` in an `fc.assert` call, or null when computed dynamically. */
-function literalNumRuns(call: string): number | null {
-  const match = /\bnumRuns\s*:\s*(\d+)\s*(?:,|\}|$)/u.exec(call);
-  return match === null ? null : Number(match[1]);
-}
-
 describe("regression seeds", () => {
   afterEach(() => {
     vi.unstubAllEnvs();
@@ -219,23 +185,34 @@ describe("regression seeds", () => {
     }
   });
 
-  it("never lets pinned examples exhaust or exceed numRuns (zero random draws)", () => {
-    // In fast-check, examples consume numRuns first: examples.length >= numRuns draws zero random
-    // cases and silently drops trailing examples when examples.length > numRuns.
-    const violations: string[] = [];
-    for (const { path, text } of testFiles()) {
-      if (!text.includes("fc.assert(")) continue;
-      for (const call of assertCalls(text)) {
-        const examples = literalExampleCount(call);
-        const numRuns = literalNumRuns(call);
-        if (examples !== null && numRuns !== null && examples >= numRuns) {
-          violations.push(
-            `${path}: examples (${String(examples)}) >= numRuns (${String(numRuns)})`,
-          );
-        }
-      }
+  it("refuses a property whose pinned examples leave no random run, however they are built", () => {
+    const property = fc.property(fc.nat(), () => undefined);
+    const examples = Array.from({ length: 3 }, (_, i): [number] => [i]);
+    const [seed = 0] = seedsFor("never-recorded", [1]);
+    for (const numRuns of [2, 3]) {
+      expect(() => fc.assert(property, { seed, numRuns, examples })).toThrow(RangeError);
+      expect(() => fc.check(property, { seed, numRuns, examples })).toThrow(RangeError);
     }
-    expect(violations).toEqual([]);
+    expect(fc.check(property, { seed, numRuns: 4, examples }).numRuns).toBe(4);
+    // A replay runs the case its path names.
+    fc.assert(property, { seed, numRuns: 1, path: "0", examples });
+  });
+
+  it("draws the same random cases on a seed with its examples and without them", () => {
+    const seeds = [0x10, 0x20];
+    const examples: Array<[number]> = [[-1], [-2], [-3]];
+    const drawn = (seed: number, campaign: readonly number[]) => {
+      const values: number[] = [];
+      fc.assert(
+        fc.property(fc.integer({ min: 0 }), (value) => {
+          values.push(value);
+        }),
+        seededExamples(seed, campaign, 5, examples),
+      );
+      return values;
+    };
+    // `MINNOW_SEED` makes the second seed the only one, so the replay runs the examples first.
+    expect(drawn(0x20, [0x20])).toEqual([-1, -2, -3, ...drawn(0x20, seeds)]);
   });
 
   it("names every suite the soak runner explores", () => {

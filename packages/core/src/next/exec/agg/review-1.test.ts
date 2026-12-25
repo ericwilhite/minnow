@@ -26,7 +26,7 @@ import { IDENTITY, OutputArena } from "../kernels/vectors.js";
 import { yieldTask, type Operator, type PushResult } from "../pipeline.js";
 import { AggregateOperator, type AggregateOptions } from "./aggregate.js";
 import { Charged, GroupTable } from "./groups.js";
-import { counting } from "./review-helpers.test-support.js";
+import { counting } from "./operator.test-support.js";
 import { accumulatorFor } from "./states.js";
 import { GroupValues, flatBytes } from "./values.js";
 

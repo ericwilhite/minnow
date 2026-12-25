@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 import { bigintBytes } from "../../memory/governor.js";
 import { decimal, decimals } from "../kernels/test-support.js";
 import { IDENTITY } from "../kernels/vectors.js";
-import { avgOperator, counting, feed, sinkOf } from "./review-helpers.test-support.js";
+import { avgOperator, counting, feed, sinkOf } from "./operator.test-support.js";
 import { accumulatorFor } from "./states.js";
 
 const D = decimal(null, null);
