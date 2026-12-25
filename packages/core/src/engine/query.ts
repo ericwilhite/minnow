@@ -19521,7 +19521,10 @@ function lowerSelectBlock(
     }
   }
   if (having.length > 0) {
+    // HAVING alone makes the block grouped, one group with no GROUP BY (PostgreSQL). The 0.x
+    // executors group by a GROUP BY or an aggregate only, so they refuse it.
     const grouped =
+      declaredTypesActive() ||
       parts.groupBy.length > 0 ||
       select.some((item) => hasAggregate(item.expression)) ||
       having.some((predicate) => hasAggregate(predicate.left) || hasAggregate(predicate.right));

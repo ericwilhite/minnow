@@ -154,6 +154,9 @@ for the semver and stored-format compatibility policy.
     `DOUBLE PRECISION` or `REAL` column no longer repeats a row when two values round to the same
     float, and `GROUP BY` and `DISTINCT` over a `NUMERIC` and another column show `1.00` where the
     group's rows hold `1.00`, not another group's `1.0`.
+  - `HAVING` without `GROUP BY` or an aggregate: `SELECT 1 FROM t HAVING true` returns one row, also
+    when the table is empty. Before, it failed with `42601`. Two sources with one name in a `FROM`
+    (`FROM t, t`) now fail with `42712`, not `42601`.
   - `ORDER BY` in any aggregate (`SUM(x ORDER BY y)`), and `FILTER` on `PERCENTILE_CONT`,
     `PERCENTILE_DISC`, and `MODE`.
   - `LIMIT NULL`, `OFFSET NULL`, `OFFSET` before `LIMIT`, and row counts above 100,000.

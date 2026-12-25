@@ -192,7 +192,8 @@
     {
       "id": "having",
       "status": "supported",
-      "example": "SELECT region, COUNT(*) AS count FROM rows GROUP BY region HAVING COUNT(*) > 1"
+      "example": "SELECT region, COUNT(*) AS count FROM rows GROUP BY region HAVING COUNT(*) > 1",
+      "notes": "HAVING without GROUP BY makes one group of all rows, as in PostgreSQL: one row when the condition holds, also over an empty table, and none when it does not."
     },
     {
       "id": "aggregate.count",
