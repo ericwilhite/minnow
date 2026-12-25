@@ -356,6 +356,15 @@ export const DURABLE_EMISSIONS: Readonly<
     count: 1,
     kinds: ["deletionBitmap"],
   },
+  // Filler that asks whether a full store has room again: released at once, and never read.
+  "write/engine.ts:WritePathImpl.probeStorage:this.#session.writeData -> StoreSession.writeData": {
+    count: 1,
+    kinds: [],
+  },
+  "write/log.ts:LogAppender.recover:this.#session.appendLog -> StoreSession.appendLog": {
+    count: 1,
+    kinds: LOG,
+  },
   "write/log.ts:LogAppender.appendStream:this.#session.appendLog -> StoreSession.appendLog": {
     count: 1,
     kinds: LOG,

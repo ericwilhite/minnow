@@ -858,6 +858,18 @@ export interface StepDown {
 export const LEASE_RELEASE_FAILURE_CONTEXT =
   "lease.release: outcome unknown; reload this page before continuing";
 
+/** The context of the diagnostic an owner sends its clients while storage is full. */
+export const STORAGE_FULL_CONTEXT =
+  "storage: the browser refused space; writes are refused until space is freed";
+
+/**
+ * The context of the diagnostic an owner sends when it stops while storage is full and commits it
+ * acknowledged under relaxed durability were never stored: they are gone. Its error is the
+ * `StoreQuotaError`. The release itself was clean, so reconnecting is safe.
+ */
+export const COMMITS_LOST_CONTEXT =
+  "storage: relaxed commits were lost because the browser refused space until the owner stopped";
+
 /** A failure that belongs to no request (maintenance, coordination), for `onOwnerError`. */
 export interface Diagnostic {
   readonly t: "diagnostic";

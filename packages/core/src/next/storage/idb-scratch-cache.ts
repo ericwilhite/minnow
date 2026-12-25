@@ -10,7 +10,12 @@
  * Every byte stored in the cache is charged to `CacheMemory` before copying (exact buffer
  * bytes plus conservative per-entry and control overhead). Dirty evictions retain their charge
  * until the native IndexedDB transaction settles, then wake the governor.
+ *
+ * An eviction the browser refuses space for loses nothing: the bytes belong to whichever statement
+ * spilled them, a cursor opened long before included, so they stay here, readable and not
+ * evictable, until a write is accepted again or their owner releases them.
  */
+import { quotaRefusal } from "../storage-errors.js";
 import { ownedSignal } from "../signals.js";
 import { StoreClosedError, StoreCorruptionError, type DataRange } from "./contract.js";
 import type { CacheMemory, EvictableCacheLike } from "./extents.js";
@@ -90,6 +95,8 @@ export class IdbScratchCache implements EvictableCacheLike {
   #queue: Promise<unknown> = Promise.resolve();
   #failure: Error | null = null;
   #evicting = false;
+  /** The last write of dirty bytes was refused for space: only clean entries can go. */
+  #refused = false;
   #closed = false;
   readonly #onLost: () => void;
 
@@ -150,7 +157,12 @@ export class IdbScratchCache implements EvictableCacheLike {
   }
 
   get evictableBytes(): number {
-    return this.#closed || this.#evicting ? 0 : this.#bytes;
+    if (this.#closed || this.#evicting) return 0;
+    if (!this.#refused) return this.#bytes;
+    let clean = 0;
+    for (const entry of this.#entries?.values() ?? [])
+      if (!entry.dirty) clean += entry.bytes.byteLength + IDB_SCRATCH_ENTRY_BYTES;
+    return clean;
   }
 
   get oldestUnusedAt(): number | undefined {
@@ -180,7 +192,9 @@ export class IdbScratchCache implements EvictableCacheLike {
   }
 
   #oldest(): Entry | undefined {
-    return this.#entries?.values().next().value;
+    if (!this.#refused) return this.#entries?.values().next().value;
+    for (const entry of this.#entries?.values() ?? []) if (!entry.dirty) return entry;
+    return undefined;
   }
 
   #touch(entry: Entry): void {
@@ -267,7 +281,13 @@ export class IdbScratchCache implements EvictableCacheLike {
         }
       }
     };
-    await this.backing.writeBatch(items, settled);
+    try {
+      await this.backing.writeBatch(items, settled);
+    } catch (error) {
+      if (quotaRefusal(error) !== null) this.#refused = true;
+      throw error;
+    }
+    this.#refused = false;
     this.#live();
     this.#hasIdbData = true;
     this.#idbEnd = maxEnd;
@@ -306,7 +326,12 @@ export class IdbScratchCache implements EvictableCacheLike {
           }
         }
         if (victims.length > 0) {
-          await this.#flushEntries(victims);
+          try {
+            await this.#flushEntries(victims);
+          } catch (error) {
+            if (quotaRefusal(error) === null) throw error;
+            return;
+          }
           for (const victim of victims) this.#remove(victim);
         }
       },
@@ -612,6 +637,7 @@ export class IdbScratchCache implements EvictableCacheLike {
         if (this.#idbEnd === 0) this.#hasIdbData = false;
       }
       for (const entry of toRemove) this.#remove(entry);
+      this.#refused = false; // Space came back: a write may be asked again.
       this.#recomputeEnds();
     });
   }
@@ -631,6 +657,7 @@ export class IdbScratchCache implements EvictableCacheLike {
           }
           this.#recomputeEnds();
           this.#failure = null;
+          this.#refused = false;
           return;
         }
         const toRemove: Entry[] = [];

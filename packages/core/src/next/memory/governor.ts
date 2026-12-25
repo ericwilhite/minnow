@@ -369,10 +369,7 @@ export interface MemoryGovernor {
     bytes: () => number,
     label?: string,
     grant?: Grant,
-    grantHoldings?: {
-      readonly grants?: readonly Grant[];
-      readonly bytes: () => number;
-    },
+    grantHoldings?: LifetimeInGrants,
   ): () => void;
   /**
    * The no-progress backstop. The governor refuses a wait that no finite holder's release could
@@ -560,6 +557,18 @@ export interface StatementHoldings extends WaitingHoldings {
  */
 export interface PinSet {
   readonly space: PinSpace;
+}
+
+/** The part of a registered lifetime holding that lies in shared grants (`registerPermanent`). */
+export interface LifetimeInGrants {
+  readonly grants?: readonly Grant[];
+  readonly bytes: () => number;
+  /**
+   * Of the registered bytes, those that stay only until an event outside this page: rows that full
+   * browser storage cannot take. Nothing running here returns them, so they are lifetime holdings,
+   * but a request that fits without them is refused as transient (`overCap` false).
+   */
+  readonly passing?: () => number;
 }
 
 /** What work parked on an outside caller holds (`MemoryGovernor.waitForCaller`), read live. */
@@ -2511,10 +2520,7 @@ export class Governor implements MemoryGovernor {
      * grants and are subtracted only when `holdings.lent === undefined` (e.g. `LiveRuntime`'s
      * `CHANGE_LISTENER_BYTES` on the write path's metadata account).
      */
-    grantHoldings?: {
-      readonly grants?: readonly Grant[];
-      readonly bytes: () => number;
-    },
+    grantHoldings?: LifetimeInGrants,
   ): () => void {
     this.assertMutable();
     this.#permanent.set(bytes, label);
@@ -2535,10 +2541,7 @@ export class Governor implements MemoryGovernor {
   readonly #permanentGrants = new Set<GrantImpl>();
 
   /** Shared-grant lifetime holdings subtracted by `otherWorkHeldBytes`. */
-  readonly #permanentGrantHoldings = new Map<
-    () => number,
-    { readonly grants?: readonly Grant[]; readonly bytes: () => number }
-  >();
+  readonly #permanentGrantHoldings = new Map<() => number, LifetimeInGrants>();
 
   /** Registered lifetime bytes that lie in `grants` (`registerPermanent`'s `grantHoldings`). */
   #lifetimeIn(grants: readonly Grant[]): number {
@@ -2885,6 +2888,13 @@ export class Governor implements MemoryGovernor {
       }
       total += Math.min(held, Math.max(0, Number.isFinite(evictable) ? evictable : 0));
     }
+    return total;
+  }
+
+  /** Of `permanentBytes`, what an event outside this page returns (`LifetimeInGrants.passing`). */
+  get #passingBytes(): number {
+    let total = 0;
+    for (const { passing } of this.#permanentGrantHoldings.values()) total += passing?.() ?? 0;
     return total;
   }
 
@@ -3703,6 +3713,13 @@ export class Governor implements MemoryGovernor {
             : "needs memory open live queries keep: close unused live queries, or retry once they close",
       );
     }
+    if (cause === "lifetime" && bytes <= capacity + this.#passingBytes)
+      return new MemoryAdmissionError(
+        label,
+        bytes,
+        capacity,
+        "needs memory that holds rows full browser storage cannot take: retry once there is room",
+      );
     return deterministicAdmissionError(
       label,
       bytes,

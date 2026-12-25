@@ -5,7 +5,8 @@
  * and `sqlState`.
  *
  * Safety invariant for offline mutation queues: whenever a write or publish may have taken
- * effect (`OutcomeUnknownError`, `ImportOutcomeUnknownError`, `CommittedWithoutResultError`,
+ * effect (`OutcomeUnknownError`, `ImportOutcomeUnknownError`, `ImportPublishedError` (it did),
+ * `CommittedWithoutResultError`,
  * `StatementWithoutResultError`, `RequestExpiredError`, `WritePathFailedError`,
  * `SpaceFailedError`, or `SessionLostError` / `OwnerUnreachableError` with `effect: "unknown"`),
  * `mayHavePublished` is `true` and `retryable` is `false`.
@@ -26,6 +27,7 @@ import {
   DurableFormatError,
   ImportNotPublishedError,
   ImportOutcomeUnknownError,
+  ImportPublishedError,
   LegacyDataError,
   LogCorruptionError,
   ManifestCorruptionError,
@@ -389,6 +391,23 @@ function classifyRecord(
       mayHavePublished: true,
       connectionUsable: false,
       sqlState: sqlState ?? "40003",
+    };
+  }
+  if (
+    matchIdentity(
+      error,
+      record,
+      ImportPublishedError,
+      "ImportPublishedError",
+      "MINNOW_IMPORT_PUBLISHED",
+    )
+  ) {
+    return {
+      kind: "unknown-outcome",
+      retryable: false,
+      mayHavePublished: true,
+      connectionUsable: false,
+      sqlState: sqlState ?? "53200",
     };
   }
   if (

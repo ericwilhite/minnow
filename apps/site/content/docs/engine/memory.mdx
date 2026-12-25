@@ -76,6 +76,8 @@ A statement that needs memory other work still uses waits for that work, and run
 
 One wait can last longer: a statement can wait for memory that **another connection's open transaction** keeps. Only that transaction's end frees it, and Minnow cannot know when your code will end it. So do not wait for a large query on a second connection from inside a transaction. When the cap is small and the transaction has changed many rows, the query waits for the transaction and your code waits for the query. This ends when the transaction has been idle for `transactionIdleTimeoutMs` (30 seconds by default): it is rolled back with `25P03`, and the query runs. Run the query on the transaction itself, or before or after it.
 
+While the browser's storage is full, rows that could not be written stay in memory. A statement that fits only without them is refused with `err.overCap` `false`: run it again once there is room. See [When storage is full](/docs/storage#when-storage-is-full).
+
 If a value is larger than 64 MiB and also larger than the cap allows (a 65 MiB value at a 64 MiB cap), the memory check can refuse it with `53200` before the 64 MiB limit refuses it with `54000`.
 
 ## Deletion-mark accounting

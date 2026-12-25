@@ -180,6 +180,7 @@
  * as staged records, one transaction per call, the epoch check inside each. The space never
  * assumes a file.
  */
+import type { StoreQuotaError } from "../storage-errors.js";
 import type { TaskWork } from "../task.js";
 import type {
   RetirementInput,
@@ -596,7 +597,12 @@ export interface PublishChange extends TaskWork {
    * metadata work on both sides is outside: a fault there before `attempting` leaves the old root,
    * and one after `durable` leaves the new one. Neither may throw.
    */
-  readonly durableWrite?: { readonly attempting: () => void; readonly durable: () => void };
+  readonly durableWrite?: {
+    readonly attempting: () => void;
+    /** Storage refused it space: the root is surely not written. */
+    readonly refused?: () => void;
+    readonly durable: () => void;
+  };
 }
 
 export interface SpaceStats {
@@ -654,8 +660,17 @@ export interface ExtentSpace extends ExtentReader {
   readonly previousRoot: Uint8Array | null;
   /** The current generation (0 at open). */
   readonly generation: number;
-  /** Set when a publish was rejected or ownership was lost; writes and publishes then refuse. */
+  /**
+   * Set when a publish was rejected, ownership was lost or the platform refused space; writes and
+   * publishes then refuse (with the `StoreQuotaError` itself when space was refused). Nothing the
+   * space holds is written over, freed or published after that, so every pinned root stays
+   * readable for as long as the space is open.
+   */
   readonly failed: Error | null;
+  /** Called once, in the same turn, when refused space fails this space. */
+  onRefused?: ((refusal: StoreQuotaError) => void) | null;
+  /** Stops this space as refused space of its own does: the log's was refused. */
+  refuse?(refusal: StoreQuotaError): void;
   readonly stats: SpaceStats;
 
   /**

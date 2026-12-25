@@ -319,6 +319,24 @@ export class ImportNotPublishedError extends MinnowError {
 }
 
 /**
+ * A snapshot import replaced the database, and then its owner could not open the store again, or
+ * could not clean up: `cause` says why, `message` in which way. The imported data is stored. Do
+ * not import again: open the database again to see it. SQLSTATE 53200, whatever the cause (#71 r9
+ * review P1 1: a published import is never answered with a bare storage error).
+ */
+export class ImportPublishedError extends MinnowError {
+  readonly code = "MINNOW_IMPORT_PUBLISHED";
+  override readonly sqlState = "53200";
+  override readonly name = "ImportPublishedError";
+  constructor(why: string, options?: ErrorOptions) {
+    super(
+      `The snapshot import was published, but ${why}: open the database again to see the imported data`,
+      options,
+    );
+  }
+}
+
+/**
  * Whether a snapshot import replaced the database cannot be known now: it was cancelled or could
  * not reopen, and the owner could not tell from the store whether the replacement was published
  * (its deciding read failed). `cause` is the storage or memory error. The owner stepped down: a
@@ -393,6 +411,8 @@ export class OwnerUnreachableError extends MinnowError {
       readonly effect?: "none" | "unknown";
       /** It was sent, but as a read outside any transaction: `effect` is `none`. */
       readonly read?: boolean;
+      /** Why the owner could not start, when that is known. */
+      readonly cause?: unknown;
     } = {},
   ) {
     const effect = options.effect ?? "none";
@@ -405,6 +425,7 @@ export class OwnerUnreachableError extends MinnowError {
               ? `; request ${String(options.sequence)} was a read outside any transaction and changed nothing; discard any rows it already returned before running it again`
               : `; request ${String(options.sequence)} was never sent, so nothing took effect`
             : `; request ${String(options.sequence)} was sent and never answered: it may have taken effect, check before retrying`),
+      options.cause === undefined ? undefined : { cause: options.cause },
     );
     this.sequence = options.sequence ?? null;
     this.effect = effect;
@@ -586,6 +607,7 @@ export const ownerErrorRegistry: ErrorRegistry = new Map<string, new (...args: n
   ["OutcomeUnknownError", OutcomeUnknownError],
   ["ImportOutcomeUnknownError", ImportOutcomeUnknownError],
   ["ImportNotPublishedError", ImportNotPublishedError],
+  ["ImportPublishedError", ImportPublishedError],
   ["RequestExpiredError", RequestExpiredError],
   ["CancelledError", CancelledError],
   ["SupersededError", SupersededError],

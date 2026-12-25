@@ -894,13 +894,14 @@ export class ColumnStore {
 
   /**
    * The arena size growth picks: doubling, but in single-chunk mode exactly the need once it
-   * passes the target (one oversized value is charged at its size, not twice it).
+   * passes the target (one oversized value is charged at its size, not twice it), and never past
+   * the target before that: an arena may start at any size, and doubling need not land on it.
    */
   #growTo(length: number, need: number): number {
     if (this.targetBytes !== Infinity && need > this.targetBytes) return need;
     let size = Math.max(1, length) * 2;
     while (size < need) size *= 2;
-    return size;
+    return Math.min(size, this.targetBytes);
   }
 
   /** Bytes a varlen arena of chunk k must grow by to take `length` more (0 if it fits). */

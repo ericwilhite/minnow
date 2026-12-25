@@ -12,6 +12,10 @@
  * Publication order (guarantee 1): make sure the log's header region exists (flushed); flush the
  * data file; write the inactive root slot; flush it.
  * A torn slot fails its checksum and the other slot, the previous root, stays current.
+ *
+ * What an open reads as a root or as the log is flushed first (guarantee 8): the process that wrote
+ * it may have ended before its own flush. A root is chosen and the log it covers is cleared, or a
+ * row is shown, only from bytes that a power loss can no longer take away.
  */
 import type { PublicationGate } from "./fence.js";
 import { ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
@@ -25,12 +29,14 @@ import {
   LOG_HEADER_SLOT_BYTES,
   StoreClosedError,
   StoreCorruptionError,
+  StoreQuotaError,
   type DataRange,
   type ScratchSpace,
   type ScratchMetadata,
   type StoreSession,
   type SyncFile,
 } from "./contract.js";
+import { rootUnsettled } from "../storage-errors.js";
 import { planSlabs } from "./slabs.js";
 
 export type { SyncFile } from "./contract.js";
@@ -79,6 +85,8 @@ export class FileStoreSession implements StoreSession {
   readonly #guard: () => void;
   #logLength: number;
   #closed = false;
+  /** Files whose bytes this session does not know to be stored: read only after a flush. */
+  readonly #unsettled: Set<SyncFile>;
 
   /** `guard` throws `OwnershipLostError` once the lease is lost; it runs before every effect. */
   constructor(
@@ -93,6 +101,16 @@ export class FileStoreSession implements StoreSession {
     this.epoch = epoch;
     this.#guard = guard;
     this.#logLength = Math.max(0, files.log.getSize() - HEADER_REGION);
+    this.#unsettled = new Set([files.log, ...files.roots]);
+  }
+
+  /** `file`, stored as far as it is written. If that fails, nothing may be read from it. */
+  #settled(file: SyncFile): SyncFile {
+    if (this.#unsettled.has(file)) {
+      file.flush();
+      this.#unsettled.delete(file);
+    }
+    return file;
   }
 
   #live(): FileSet {
@@ -123,11 +141,11 @@ export class FileStoreSession implements StoreSession {
 
   async readRootSlot(slot: 0 | 1): Promise<Uint8Array | null> {
     const roots = this.#live().roots;
-    const file = roots[slot],
+    const file = this.#settled(roots[slot]),
       length = file.getSize();
     if (length > ROOT_SLOT_MAX_BYTES) {
       // An oversized torn slot falls back to an intact sibling; if both are unusable, refuse.
-      const sibling = roots[slot === 0 ? 1 : 0];
+      const sibling = this.#settled(roots[slot === 0 ? 1 : 0]);
       const siblingLength = sibling.getSize();
       if (
         siblingLength === 0 ||
@@ -149,7 +167,7 @@ export class FileStoreSession implements StoreSession {
     const roots = this.#live().roots;
     const slots: [Uint8Array | null, Uint8Array | null] = [null, null];
     for (const index of [0, 1] as const) {
-      const file = roots[index];
+      const file = this.#settled(roots[index]);
       const size = file.getSize();
       if (size > ROOT_SLOT_MAX_BYTES) {
         oversized = true;
@@ -186,9 +204,17 @@ export class FileStoreSession implements StoreSession {
     files.data.flush();
     const slot = prepared?.frame.slotBytes ?? encodeRootSlot(chosen?.nextSequence ?? 1, root);
     const file = files.roots[nextSlot];
+    this.#unsettled.add(file);
     writeAll(file, slot, 0);
-    file.truncate(slot.length);
-    file.flush();
+    try {
+      file.truncate(slot.length);
+      file.flush();
+      this.#unsettled.delete(file);
+    } catch (error) {
+      if (!(error instanceof StoreQuotaError)) throw error;
+      // The slot is whole by now, so a reopen may find this root (contract.ts "Refused space").
+      throw rootUnsettled(error);
+    }
   }
 
   async writeData(offset: number, bytes: Uint8Array): Promise<void> {
@@ -248,7 +274,7 @@ export class FileStoreSession implements StoreSession {
   }
 
   async readLogHeaders(): Promise<readonly [Uint8Array | null, Uint8Array | null]> {
-    const log = this.#live().log;
+    const log = this.#settled(this.#live().log);
     const size = log.getSize();
     const slot = (index: number) =>
       size >= (index + 1) * LOG_HEADER_SLOT_BYTES

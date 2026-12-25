@@ -47,9 +47,32 @@ You don't need to configure manual compaction jobs, garbage collection timers, o
 
 - **Automatic background maintenance:** Memtable flushes, index run merges, log recycling, and freed-space reclamation all happen automatically in bounded background steps.
 - **Dual redundant root & log-header slots:** Every durable publication alternates between two checksummed root slots and two log-header slots. If a sudden power loss or crash leaves one slot torn or oversized, Minnow automatically falls back to the intact sibling on the next open.
+- **What you read after a reload is stored:** If a tab is closed or crashes in the middle of a write, the next one first makes sure that everything it found is on disk, and only then answers. A power loss after that cannot take back rows your app has already shown. If the disk refuses, opening fails with the storage error.
 - **Non-destructive refusal on unrecoverable damage:** If no valid root slot survives (both slots are corrupt, or the only written slot is corrupt while durable WAL/data exists or on atomic IndexedDB storage), or if a published OPFS root is missing its initialized WAL log file, Minnow refuses immediately with `StoreCorruptionError` (`MINNOW_STORE_CORRUPT`) without mutating a single byte, creating files, or advancing the epoch. IndexedDB only initializes a brand-new database (`oldVersion === 0` with no object stores) and refuses unrelated layouts without mutating their schema or version.
 - **0.x legacy store protection:** Opening a 0.x database name with 1.0 refuses immediately with `LegacyDataError` (`MINNOW_LEGACY_DATA`) without touching the old store.
-- **Full storage:** If the browser's origin quota fills up (`StoreQuotaError`), the owner restarts at most about once every five seconds and keeps answering what it can between restarts. Once space is freed, the next restart recovers on its own. If the storage is too full even to open the database, Minnow stops retrying and statements fail with `StoreQuotaError`: free some space, then call `db.ready()` (or reload the page) to start again. Note that `DELETE` writes WAL records and Chromium/WebKit do not immediately return OPFS quota on file truncation (unlike IndexedDB, which reclaims interior space directly), so recovering from a completely full OPFS origin quota may require freeing space elsewhere in the origin (or deleting unused stores with `deleteDatabase`) before writing again.
+- **Full storage:** Reads keep working when the browser refuses more space, and writes fail with `StoreQuotaError`. See [When storage is full](#when-storage-is-full).
+
+## When storage is full
+
+When the browser refuses more space, Minnow stops writing and keeps answering reads. No committed row is lost.
+
+- **Reads work.** Queries, cursors, live queries, `readOnly` transactions, `exportSnapshot()`, `checkIntegrity()` and `catalog()` answer from the rows committed so far. Only a query that needs temporary space can fail, with `SpillQuotaError`: one that sorts, groups or joins more than fits in the memory it gets. Queries that run at the same time share `memoryLimitBytes`, so with a small limit a small query can fail this way too. Run it again when fewer run at once, or raise the limit. The rows that storage could not take stay in memory and use part of that limit too. A read or export that does not fit beside them fails at once with `MemoryAdmissionError`; `classifyError()` reports it as `retryable`, because it fits again once there is room. A cursor that was open before the disk filled goes on to its end. `checkIntegrity()` cannot check how the files use their space then, and reports `storageChecked: false`.
+- **Writes fail with `StoreQuotaError`.** The write was not stored, so you can safely try it again later. This covers schema changes, `compact()`, `importSnapshot()`, and ordinary transactions, which need the writer from the start even if they only read. Pass `{ readOnly: true }` to `db.transaction()` to read in one. `db.migrate()` works if the database already has that schema.
+- **`DELETE` does not free space.** `DELETE`, `TRUNCATE`, `DROP TABLE` and `compact()` write before they free anything, so they fail too.
+- **Minnow recovers on its own.** It checks for room every few seconds while your app tries to write, and about once a minute while it only reads. Once there is enough, it reopens the database behind the same client, and writes work again about ten seconds after the next one you try. You do not reload the page or open a new client. Enough means as much as the rows still in memory take, at least 1 MiB and at most 32 MiB. If there is some room but not enough, a check on IndexedDB has to write to find out, so checks come less often: up to about two minutes apart while you write. A cursor or transaction that is open at that moment can end with `SessionLostError`. An export that is running can end with `SnapshotHandleError`: start it again.
+- **A `compact()` or a background step can fail with `SpaceFailedError`.** The disk filled at the one moment where Minnow cannot tell whether its last step was stored. No committed row is lost. `err.storageFull` is then `true`, and Minnow reopens the database by itself, in the page as in a worker, so the next query works.
+
+To free space, remove other data your origin stores (such as Cache Storage or unused databases), or ask the user to free disk space. If this database holds the space, move it: call `exportSnapshot()`, keep the bytes outside the browser's storage, close the database, call `deleteDatabase()`, then open it again and call `importSnapshot()`.
+
+**Opening on a full disk.** An existing OPFS database opens and answers reads. A new database cannot be created, and an IndexedDB database needs a few bytes to record its new owner, so either may fail to open with `StoreQuotaError`. `db.ready()` and every statement then fail with the same error. Minnow then tries again on its own while the page has live queries, after five seconds at first and later once a minute. A new statement makes it try again too, at most once every five seconds, and waits for the result. `db.ready()` tries at once. If `MinnowDatabase.open()` itself failed, there is no client that could try again: call it again.
+
+**Relaxed durability.** Commits that resolved just before the disk filled, a `db.migrate()` among them, may not be stored yet. They stay readable, in every tab, and are stored once there is room. Until then only the tab that runs the database (the owner) has them. They are lost if that tab goes away first, as in a crash, even if other tabs stay open:
+
+- You call `db.close()` in that tab. It rejects with `StoreQuotaError`, so you know.
+- The browser closes, discards or freezes that tab, or puts it in the back/forward cache.
+- Another tab takes the database over, because this one stopped answering or a newer build of your app asked it to.
+
+The other tabs then report `storage: relaxed commits were lost …` to `onOwnerError`, or to the console without one. A mobile tab that is only hidden keeps running the database while it has such commits. A phone can still suspend it, and then other tabs wait until it is back or closed. Use strict durability, the default, for data you cannot lose.
 
 ## Requesting persistent storage
 
@@ -72,6 +95,7 @@ const report = await db.checkIntegrity();
 if (!report.ok) {
   console.warn("Integrity issues:", {
     storageOk: report.storageOk,
+    storageChecked: report.storageChecked,
     invalidIndexes: report.invalidIndexes,
     corruptIndexes: report.corruptIndexes,
     issues: report.issues,
@@ -84,7 +108,8 @@ if (!report.ok) {
 - The check does not start over when your app writes. It checks the data as it was when the check began, and writes go on beside it, so it takes longer in an app that writes all the time. Space that those writes free is reused after the check has let go of it.
 - The check reads each table and index page a small, fixed number of times, even when only a few of them fit in memory. Its time grows with the amount of stored data.
 - To check a large index, Minnow sorts its keys and may write temporary data to the database's own storage: up to about twice the size of that index. The space is free again when the check ends.
-- The check leaves about 64 MB of storage free for your own writes. When less would be left, by the browser's own estimate of free storage, it writes no temporary data. It does the same when other queries hold the memory for the sort. The check then takes longer but finds the same problems.
+- The check leaves about 64 MB of storage free for your own writes. When less would be left, by the browser's own estimate of free storage, it writes no temporary data. It does the same when other queries hold the memory for the sort. The check then takes longer but finds the same problems. If the browser gives no estimate and refuses the temporary data, [writes stop](#when-storage-is-full) as for any other refusal, until Minnow finds room again.
+- When storage is full, the check still reads every table and index, but it cannot check how the files use their space, which needs temporary space. `storageChecked` is then `false`, and `storageOk` and `ok` speak only for what was read. Run the check again once writes work.
 - Checks asked for at the same time run one after another.
 - If other queries hold the memory the check needs, it waits. If it cannot get the memory, it fails with `53200`; run it again later. That error does not mean the data is damaged.
 - Writes come before the check. When a write has waited about a second for memory, the check gives back what it can, and fails with `53200` if that is not enough. With a `memoryLimitBytes` of about 32 MB or less, expect that error from a full check in an app that writes all the time. Check at a quiet time, raise the limit, or pass `{ verifyIndexes: false }`, which needs less memory.

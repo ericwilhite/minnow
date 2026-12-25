@@ -58,6 +58,7 @@ import {
  * the liveness lock (`liveness { held: true }`) before anything else is sent on it.
  */
 import { SessionLostError, DatabaseReplacedError } from "../errors.js";
+import { StoreQuotaError, quotaRefusal } from "../storage-errors.js";
 import type { PhysicalType } from "../types.js";
 import { decodeUtf8 } from "../vector/varlen.js";
 import {
@@ -607,6 +608,8 @@ export class ProtocolClient {
   #lastMessageAt = 0;
   /** Why the client gave up on reaching an owner (`giveUp`), until the next connection. */
   #unreachable: string | null = null;
+  /** Full storage, when that is why (the owner could not start): what requests then fail with. */
+  #storageFull: StoreQuotaError | null = null;
   #welcome: { resolve: (welcome: Welcome) => void; reject: (error: Error) => void } | null = null;
   /**
    * Whether requests may go on the current connection: its welcome came and the requests made
@@ -940,6 +943,7 @@ export class ProtocolClient {
   giveUp(detail: string, cause: Error = new OwnerUnreachableError(detail)): void {
     if (this.#closed || this.#superseded !== null) return;
     this.#unreachable = detail;
+    this.#storageFull = quotaRefusal(cause);
     const awaitingRead = new Set(
       [...this.#live].filter((live) => live.waiter !== null || this.#pending.has(live.seq)),
     );
@@ -990,11 +994,14 @@ export class ProtocolClient {
       } else
         this.#fail(
           pending,
-          new OwnerUnreachableError(detail, {
-            sequence: pending.seq,
-            effect,
-            read: pending.sent && changesNothing(pending),
-          }),
+          effect === "none" && this.#storageFull !== null
+            ? this.#unreachableError(detail)
+            : new OwnerUnreachableError(detail, {
+                sequence: pending.seq,
+                effect,
+                read: pending.sent && changesNothing(pending),
+                ...(this.#storageFull === null ? {} : { cause: this.#storageFull }),
+              }),
         );
     }
     // Notify active live subscriptions that were not awaiting an initial subscribe request
@@ -1002,10 +1009,23 @@ export class ProtocolClient {
     // `.catch`).
     for (const live of [...this.#live]) {
       if (live.closed || awaitingRead.has(live)) continue;
-      this.#liveError(live, formatted(new OwnerUnreachableError(detail, { effect: "none" })));
+      this.#liveError(live, formatted(this.#unreachableError(detail)));
     }
-    this.#rejectWindowWaiters(formatted(new OwnerUnreachableError(detail, { effect: "none" })));
+    this.#rejectWindowWaiters(formatted(this.#unreachableError(detail)));
   }
+
+  /** What a request without effect fails with once the client gave up: its true cause. */
+  #unreachableError(detail: string): Error {
+    return this.#storageFull === null
+      ? new OwnerUnreachableError(detail, { effect: "none" })
+      : new StoreQuotaError(this.#storageFull.message);
+  }
+
+  /**
+   * After a give-up over full storage: whether the owner is being started again, or is now because
+   * of this request, which then waits for the outcome (another give-up, or the connection).
+   */
+  onRequestWhileFull: (() => boolean) | null = null;
 
   /** Whether the client gave up (`giveUp`) and has not connected since. */
   get gaveUp(): boolean {
@@ -1973,13 +1993,14 @@ export class ProtocolClient {
     if (this.#replaced !== null) return this.#refuse(this.#replaced, cursor);
     if (this.#superseded !== null) return this.#refuse(this.#superseded, cursor);
     if (this.#closed) return this.#refuse(new ClientClosedError(), cursor);
+    if (this.#storageFull !== null && this.onRequestWhileFull?.() === true) {
+      this.#unreachable = null;
+      this.#storageFull = null;
+    }
     if (this.#unreachable !== null) {
       // Gave up on reaching an owner: never sent, so nothing takes effect. Still activity: the
       // connector tries to connect again.
-      const refused = this.#refuse(
-        new OwnerUnreachableError(this.#unreachable, { effect: "none" }),
-        cursor,
-      );
+      const refused = this.#refuse(this.#unreachableError(this.#unreachable), cursor);
       this.onActivity?.();
       return refused;
     }

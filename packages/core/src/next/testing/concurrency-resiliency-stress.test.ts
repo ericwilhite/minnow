@@ -3,9 +3,9 @@
  * 1. Multi-client concurrent read storm during sustained write bursts, flushes, index merges, and
  *    log recycles (zero read errors, snapshot consistency, bounded latency).
  * 2. Wire fidelity for all 9 storage/write/corruption/quota error classes over `ownerErrorRegistry`.
- * 3. Automatic owner step-down and fresh-owner recovery on foreground `WritePathFailedError`
- *    (caused by `StoreQuotaError` or transient IO error), allowing subsequent `DELETE` / reads /
- *    writes to succeed transparently.
+ * 3. Automatic owner step-down and fresh-owner recovery on foreground `WritePathFailedError`, and
+ *    after full storage has room again, allowing subsequent `DELETE` / reads / writes to succeed
+ *    transparently.
  * 4. Automatic owner step-down and `maintenance` diagnostic emission on background flush/publish
  *    `StoreQuotaError` / `SpaceFailedError` without wedging `ping`.
  */
@@ -365,7 +365,7 @@ describe("multi-client concurrent read storm during sustained write bursts", () 
 });
 
 describe("owner self-healing on quota and transient IO failures", () => {
-  it("automatically steps down on foreground StoreQuotaError/WritePathFailedError and recovers so DELETE and later writes succeed", async () => {
+  it("answers reads while a write is refused space, and replaces the owner once there is room so DELETE and later writes succeed", async () => {
     const inner = new MemoryBackend();
     const control: FaultControl = {
       failAppendLog: null,
@@ -395,25 +395,27 @@ describe("owner self-healing on quota and transient IO failures", () => {
     await db.execute("INSERT INTO items VALUES (1, 'keep'), (2, 'delete-me')");
     expect(owners.started).toHaveLength(1);
 
-    // Simulate quota exhaustion on log append -> WritePathFailedError(cause: StoreQuotaError).
+    // The origin is full (docs, storage, "When storage is full"): the refused row is known not to
+    // be stored, the owner stays for the reads, and every write names the cause.
     control.failAppendLog = new StoreQuotaError("QuotaExceededError: disk full");
-    let caught: unknown;
-    try {
-      await db.execute("INSERT INTO items VALUES (3, 'too-big')");
-    } catch (error) {
-      caught = error;
+    const refused = () =>
+      db.execute("INSERT INTO items VALUES (3, 'too-big')").then(
+        () => null,
+        (error: unknown) => error,
+      );
+    const committed = async () => (await db.query("SELECT id FROM items ORDER BY id")).rows();
+    for (let k = 0; k < 3; k++) {
+      expect(await refused()).toBeInstanceOf(WireStoreQuotaError);
+      expect(await committed()).toEqual([{ id: 1 }, { id: 2 }]);
     }
-    expect(caught).toBeInstanceOf(WritePathFailedError);
-    expect((caught as Error).cause).toBeInstanceOf(WireStoreQuotaError);
+    expect(owners.started).toHaveLength(1);
 
-    // The wedged owner must automatically step down instead of staying alive holding locks!
+    // Room again: the owner that stopped writing gives way to one that can, on its own.
+    control.failAppendLog = null;
     const firstHandle = owners.handles[0];
     if (firstHandle === undefined) throw new Error("Missing initial owner handle");
-    const reason = await firstHandle.stopped;
-    expect(reason).toBe("closing");
+    expect(await firstHandle.stopped).toBe("closing");
 
-    // Quota is freed / room exists for DELETE to succeed on the recovered fresh owner.
-    control.failAppendLog = null;
     await db.execute("DELETE FROM items WHERE id = 2");
     await db.execute("INSERT INTO items VALUES (4, 'recovered')");
     const rows = (await db.query("SELECT id, body FROM items ORDER BY id")).rows();
@@ -581,7 +583,7 @@ describe("owner self-healing on quota and transient IO failures", () => {
       if (capturedPath !== null) {
         const path = capturedPath;
         capturedPath = null;
-        control.failFlushLog = new StoreQuotaError("open-window quota failure");
+        control.failFlushLog = new Error("EIO: open-window failure");
         await autocommit(path, (s) =>
           s.changeCatalog({
             kind: "createTable",

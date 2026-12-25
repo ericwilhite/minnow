@@ -8,7 +8,8 @@
  * (`createOverDisk(disk)`): the file store over `SimDisk` handles (what OPFS runs, with real
  * handles in browsers); an IndexedDB backend over a simulated IndexedDB with the same physical
  * step and power-loss hooks (storage track). Each crash point is followed by a fresh backend over
- * the same disk, as a new process would be.
+ * the same disk, as a new process would be. A second sweep kills the process at every step instead,
+ * lets a new one read the store, and cuts the power then (guarantee 8).
  */
 import { xxHash32 } from "../hash/xxhash32.js";
 import { storeConformanceCases } from "./conformance.js";
@@ -98,6 +99,67 @@ async function checkRoots(session: StoreSession, acknowledged: Acknowledged, lab
   if (previous !== null) await checkExtent(session, previous, `${label}: the previous root`);
 }
 
+/** What a new owner reads of the roots and the log before it changes anything. */
+async function stored(session: StoreSession) {
+  const slots = (await session.readLogHeaders()).map((slot) => (slot === null ? "" : slot.join()));
+  const root = decode(await session.readRoot());
+  const previous = decode(await session.readPreviousRoot());
+  return { root, previous, slots, log: await session.readLog(0, session.logLength()) };
+}
+
+/** Guarantee 8: what a reopen read after a kill at `step` is still there after a power loss. */
+async function checkKept(
+  createOverDisk: (disk: SimDisk) => StorageBackend,
+  step: number,
+  seed: number,
+): Promise<void> {
+  const disk = new SimDisk({ killAtStep: step, seed });
+  try {
+    await workload(await open(createOverDisk(disk)), {
+      published: [],
+      inFlight: null,
+      logBytes: new Uint8Array(0),
+    });
+  } catch (error) {
+    if (!(error instanceof SimulatedCrash)) throw error;
+  }
+  disk.kill(); // Also when the workload ended before the step.
+  const label = `killed at step ${String(step)}, seed ${String(seed)}`;
+  const shown = await stored(await open(createOverDisk(disk)));
+  disk.powerLoss();
+  const session = await open(createOverDisk(disk));
+  const kept = await stored(session);
+  if (kept.root !== shown.root || kept.previous !== shown.previous)
+    fail(`${label}: a root that a reopen read was lost with the power`);
+  if (kept.root !== null) await checkExtent(session, kept.root, `${label}: the root`);
+  if (
+    kept.slots.some((slot, index) => slot !== shown.slots[index]) ||
+    kept.log.length !== shown.log.length ||
+    kept.log.some((byte, index) => byte !== shown.log[index])
+  )
+    fail(`${label}: a log that a reopen read was lost with the power`);
+}
+
+/** Guarantee 8 within one lease: a snapshot import closes the session and opens another. */
+async function checkKeptOnLease(
+  createOverDisk: (disk: SimDisk) => StorageBackend,
+  seed: number,
+): Promise<void> {
+  const disk = new SimDisk({ seed });
+  const backend = createOverDisk(disk);
+  const lease = await backend.acquire({ timeoutMs: 2_000 });
+  const first = await backend.open(lease);
+  await first.resetLog();
+  await first.appendLog(logBytes(1));
+  await first.writeLogHeader(1, logBytes(2).subarray(0, 64));
+  await first.close(); // Without the flush.
+  const shown = await stored(await backend.open(lease));
+  disk.powerLoss();
+  const kept = await stored(await open(createOverDisk(disk)));
+  if (JSON.stringify(kept) !== JSON.stringify(shown))
+    fail(`seed ${String(seed)}: a log that a second session of the lease read was lost`);
+}
+
 async function open(backend: StorageBackend): Promise<StoreSession> {
   return backend.open(await backend.acquire({ timeoutMs: 2_000 }));
 }
@@ -148,4 +210,8 @@ export async function runStorageKit(
       if (read.some((byte, index) => byte !== flushed[index]))
         fail(`${label}: acknowledged log bytes changed`);
     }
+  for (let step = 0; step <= steps; step++)
+    for (let seed = 1; seed <= seeds; seed++)
+      await checkKept(createOverDisk, step, seed * 7907 + step);
+  for (let seed = 1; seed <= seeds; seed++) await checkKeptOnLease(createOverDisk, seed);
 }

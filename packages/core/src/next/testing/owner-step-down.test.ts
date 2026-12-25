@@ -361,7 +361,7 @@ async function controlledHost(
 
 describe("the complete step-down contract", () => {
   /**
-   * Law: docs/storage "Quota self-healing" (the owner steps down cleanly and never wedges) and
+   * Law: docs/storage "When storage is full" (the owner steps down cleanly and never wedges) and
    * errors.ts (a refusal for space is typed). On a full origin every successor failed at its first
    * background flush: owners replaced each other about once a second (62 in 60 s in Chromium), and
    * a read and a write waited through all of them without an answer.

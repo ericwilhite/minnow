@@ -13,6 +13,8 @@
  *   last flush plus a seeded choice for each later operation, in order: a write is kept, lost or
  *   torn (512-byte sectors mixed old/new, one sector cut mid-way); a truncate is applied or not.
  *   Handles die and locks are released.
+ * - **Kill (`kill`, `killAtStep`)**: the process ends, the machine goes on. Files keep every write
+ *   made, and what was not flushed still is not: a later `powerLoss` may take it.
  * - **Flush modes.** `honest`: a completed flush is durable. `lying`: a completed flush only
  *   queues its writes; at a crash each file keeps an in-order prefix of the queued writes and
  *   loses the rest, plus everything after (a write-back cache lost at power-off).
@@ -100,6 +102,8 @@ function apply(image: Uint8Array, operation: Operation): Uint8Array {
 export interface SimDiskOptions {
   readonly seed?: number;
   readonly crashAtStep?: number;
+  /** The process is killed at this physical step (`crashAtStep` without the power loss). */
+  readonly killAtStep?: number;
   /** Called at the planned crash, before the crashing call throws (a test snapshots its state). */
   readonly onCrash?: () => void;
   readonly flush?: "honest" | "lying";
@@ -112,8 +116,10 @@ export class SimDisk {
   /** IndexedDB-style durable epoch record (the epoch fence). */
   epoch = 0;
   steps = 0;
-  /** Power losses so far: a simulated IndexedDB reloads its state from disk after each. */
+  /** Power losses and kills so far: a simulated IndexedDB reloads its state from disk after each. */
   crashes = 0;
+  /** The running write only frees space: a quota lets it pass (quota-disk.test-support.ts). */
+  frees = false;
   readonly #options: SimDiskOptions;
   readonly #random: () => number;
   #armed = true;
@@ -187,6 +193,22 @@ export class SimDisk {
       this.powerLoss();
       throw new SimulatedCrash();
     }
+    if (this.#armed && step === this.#options.killAtStep) {
+      this.kill();
+      throw new SimulatedCrash();
+    }
+  }
+
+  /** The process ends: handles die, and nothing it wrote is lost, nor stored more than before. */
+  kill(): void {
+    this.#armed = false;
+    this.crashes += 1;
+    for (const state of this.files.values()) this.#drop(state);
+  }
+
+  #drop(state: FileState): void {
+    for (const handle of state.handles) handle.dead = true;
+    state.handles.clear();
   }
 
   flushFile(state: FileState): void {
@@ -231,8 +253,7 @@ export class SimDisk {
       state.current = image;
       state.pending = [];
       state.queued = [];
-      for (const handle of state.handles) handle.dead = true;
-      state.handles.clear();
+      this.#drop(state);
     }
   }
 
