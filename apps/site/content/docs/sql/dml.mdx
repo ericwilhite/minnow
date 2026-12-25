@@ -143,7 +143,7 @@ SET order_id = 'srv:9081'
 WHERE order_id = 'tmp:42'
 ```
 
-If child tables declare `FOREIGN KEY (order_id) REFERENCES orders (order_id) ON UPDATE CASCADE` (enforced or `NOT ENFORCED`), Minnow updates the parent and all referencing child rows atomically in the same statement. If the server already sent a copy of the permanent row, merge the child rows and delete the temporary parent inside one `db.transaction()` block.
+If child tables declare `FOREIGN KEY (order_id) REFERENCES orders (order_id) ON UPDATE CASCADE`, Minnow updates the parent and all referencing child rows atomically in the same statement. The same happens if you leave `ON UPDATE` out, also for a `NOT ENFORCED` foreign key. A `NOT ENFORCED` key that names an action does not run it, as in PostgreSQL. If the server already sent a copy of the permanent row, merge the child rows and delete the temporary parent inside one `db.transaction()` block.
 
 ## Bulk writes without SQL parsing
 

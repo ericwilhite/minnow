@@ -28,7 +28,8 @@ export function registryFollowingBytes(catalog: CatalogView, frames = 3): number
 const FOLLOWING = 9,
   FOLLOW_INPUT = 14,
   FOLLOW_TARGET_NAMESPACE = 15,
-  FOLLOW_TARGET_BITMAP = 16;
+  FOLLOW_TARGET_BITMAP = 16,
+  CASCADE_TARGET_NAMESPACE = 19;
 export interface RegistryFollowingScope {
   readonly rootId: number;
   readonly frames?: number;
@@ -371,59 +372,97 @@ export class RegistryFollowing {
    * bitmap prevents re-follow cycles without retaining a Set or a file per action. */
   testAndSetFollowTarget(id: number, originalId: number, signal: AbortSignal): Promise<boolean> {
     return this.#work(signal, async (stop) => {
-      if (!Number.isSafeInteger(originalId) || originalId < 0) invalid();
       const entry = await this.scope.commands.resolveReferential(id);
       this.#foreignKey(entry);
-      const record = this.#record ?? invalid(),
-        found = await this.scope.directory.get(
-          FOLLOW_TARGET_NAMESPACE,
-          entry.fkId,
-          record,
-          entry.commandId,
-        );
-      this.#check(stop);
-      let namespace: number;
-      const view = viewOf(record);
-      if (found) {
-        namespace = view.getFloat64(0, true);
-        if (
-          !Number.isSafeInteger(namespace) ||
-          namespace < 1 ||
-          view.getFloat64(8, true) !== entry.fkId ||
-          view.getFloat64(16, true) !== entry.commandId ||
-          view.getFloat64(24, true) !== this.scope.rootId
-        )
-          corrupt();
-      } else {
-        if (!Number.isSafeInteger(this.#nextVisited + 1)) invalid();
-        namespace = ++this.#nextVisited;
-        record.fill(0);
-        view.setFloat64(0, namespace, true);
-        view.setFloat64(8, entry.fkId, true);
-        view.setFloat64(16, entry.commandId, true);
-        view.setFloat64(24, this.scope.rootId, true);
-        await this.scope.directory.put(
-          FOLLOW_TARGET_NAMESPACE,
-          entry.fkId,
-          record,
-          entry.commandId,
-        );
-        this.#check(stop);
-      }
-      const block = Math.floor(originalId / 1024),
-        bit = originalId % 1024,
-        byte = Math.floor(bit / 8),
-        mask = 1 << (bit % 8);
-      await this.scope.directory.get(FOLLOW_TARGET_BITMAP, block, record, namespace);
-      this.#check(stop);
-      const seen = ((record[byte] ?? 0) & mask) !== 0;
-      if (!seen) {
-        record[byte] = (record[byte] ?? 0) | mask;
-        await this.scope.directory.put(FOLLOW_TARGET_BITMAP, block, record, namespace);
-        this.#check(stop);
-      }
-      return seen;
+      return this.#visit(
+        FOLLOW_TARGET_NAMESPACE,
+        entry.commandId,
+        entry.fkId,
+        originalId,
+        true,
+        stop,
+      );
     });
+  }
+  /** Whether this command already gave the child the key that ON UPDATE CASCADE `id` found it
+   * under (`markCascadeTarget`). */
+  cascadeTargetMoved(id: number, originalId: number, signal: AbortSignal): Promise<boolean> {
+    return this.#work(signal, async (stop) => {
+      const entry = await this.scope.commands.resolveReferential(id);
+      return this.#visit(
+        CASCADE_TARGET_NAMESPACE,
+        entry.commandId,
+        entry.fkId,
+        originalId,
+        false,
+        stop,
+      );
+    });
+  }
+  /** Records that action `id` moves this child to another key of each of `keys`, its foreign keys:
+   * the action's own and those that share a column it changes. */
+  markCascadeTarget(
+    id: number,
+    originalId: number,
+    keys: readonly number[],
+    signal: AbortSignal,
+  ): Promise<void> {
+    return this.#work(signal, async (stop) => {
+      const entry = await this.scope.commands.resolveReferential(id);
+      for (const fkId of keys)
+        await this.#visit(CASCADE_TARGET_NAMESPACE, entry.commandId, fkId, originalId, true, stop);
+    });
+  }
+  /** Whether the bitmap of `fkId` in `commandId` holds this child; `mark` adds it. */
+  async #visit(
+    kind: typeof FOLLOW_TARGET_NAMESPACE | typeof CASCADE_TARGET_NAMESPACE,
+    commandId: number,
+    fkId: number,
+    originalId: number,
+    mark: boolean,
+    stop: AbortSignal,
+  ): Promise<boolean> {
+    if (!Number.isSafeInteger(originalId) || originalId < 0) invalid();
+    const record = this.#record ?? invalid(),
+      found = await this.scope.directory.get(kind, fkId, record, commandId);
+    this.#check(stop);
+    let namespace: number;
+    const view = viewOf(record);
+    if (found) {
+      namespace = view.getFloat64(0, true);
+      if (
+        !Number.isSafeInteger(namespace) ||
+        namespace < 1 ||
+        view.getFloat64(8, true) !== fkId ||
+        view.getFloat64(16, true) !== commandId ||
+        view.getFloat64(24, true) !== this.scope.rootId
+      )
+        corrupt();
+    } else {
+      if (!mark) return false;
+      if (!Number.isSafeInteger(this.#nextVisited + 1)) invalid();
+      namespace = ++this.#nextVisited;
+      record.fill(0);
+      view.setFloat64(0, namespace, true);
+      view.setFloat64(8, fkId, true);
+      view.setFloat64(16, commandId, true);
+      view.setFloat64(24, this.scope.rootId, true);
+      await this.scope.directory.put(kind, fkId, record, commandId);
+      this.#check(stop);
+    }
+    const block = Math.floor(originalId / 1024),
+      bit = originalId % 1024,
+      byte = Math.floor(bit / 8),
+      mask = 1 << (bit % 8);
+    await this.scope.directory.get(FOLLOW_TARGET_BITMAP, block, record, namespace);
+    this.#check(stop);
+    const seen = ((record[byte] ?? 0) & mask) !== 0;
+    if (!seen && mark) {
+      record[byte] = (record[byte] ?? 0) | mask;
+      await this.scope.directory.put(FOLLOW_TARGET_BITMAP, block, record, namespace);
+      this.#check(stop);
+    }
+    return seen;
   }
   completeGroup(id: number, signal: AbortSignal): Promise<void> {
     return this.#work(signal, async (stop) => {

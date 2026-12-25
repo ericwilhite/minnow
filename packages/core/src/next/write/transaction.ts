@@ -2980,7 +2980,6 @@ export class StatementImpl implements Statement {
         const support = need(child.indexes.find((index) => index.id === fk.supportIndexId));
         const index = new ViewIndex(nonUnique(support), view.internalTable(child.id));
         const mode = this.runsReferentialActions ? fk.onUpdate : "follow";
-        if (mode === "cascade") this.#refuseChains(mine);
         const same = this.#sameForEveryChild(child, fk, mode, mine);
         for (const check of mine) {
           const pause = pauseIfDue(
@@ -3092,18 +3091,6 @@ export class StatementImpl implements Statement {
     if (checks.some((check) => byteString(check.key) === key))
       throw new ActionsTogetherError("the default is a key that leaves");
     return values.map((vector) => ({ vector, row: 0 }));
-  }
-
-  /**
-   * CASCADE moves the children of a key at once, row by row: where a later row leaves the key an
-   * earlier one took, its children move on with it (unlike `follow`, by identity).
-   */
-  #refuseChains(checks: readonly ParentCheck[]): void {
-    const taken = new Set<string>();
-    for (const { key, next } of checks) {
-      if (taken.has(byteString(key))) throw new ActionsTogetherError("a key leaves twice");
-      taken.add(need(next?.key));
-    }
   }
 
   /**

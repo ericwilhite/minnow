@@ -741,6 +741,12 @@ for the semver and stored-format compatibility policy.
   sorting by it or comparing it with another such text fails, with `42P22`. A `WHERE` outside the
   subquery that compares it with ordinary text also fails with `42P22`, where PostgreSQL uses the
   ordinary text's collation.
+- **Children no longer move to the wrong parent (`@minnowdb/core`).** An `UPDATE` that hands a key
+  from one row to another, such as `UPDATE p SET id = id + 1` or a swap of two keys, moved child rows
+  twice when their foreign key says `ON UPDATE CASCADE`. All children could end at one parent, and no
+  error was reported. Each child now stays with its own parent. Foreign keys without an `ON UPDATE`
+  clause were not affected. PostgreSQL refuses such an `UPDATE` with `23505`; Minnow checks unique keys
+  when the statement ends. Child rows that an earlier version moved are not corrected.
 - **Order of foreign-key actions (`@minnowdb/core`).** When a `DELETE` reaches the same table through two
   foreign keys with different actions, the actions now run row by row, in the order the keys were
   made, as in PostgreSQL. Before, a `CASCADE` could delete rows that an earlier `RESTRICT` key

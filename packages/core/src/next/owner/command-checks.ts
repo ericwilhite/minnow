@@ -545,22 +545,25 @@ export class NativeCommandChecks {
   }
 
   /** Unchanged and NULL OLD keys have no RI action. Save equality bytes in prepaid
-   * scratch before encoding NEW; the shared KeyBatch is overwritten on each encode. */
+   * scratch before encoding NEW; the shared KeyBatch is overwritten on each encode. With
+   * `columns`: whether those of the key changed. */
   parentKeyChanged(
     row: Pick<AcceptedCommandRow, "tableId" | "images">,
     indexId: number,
     signal: AbortSignal,
+    columns?: readonly number[],
   ): Promise<boolean> {
     return this.#work(signal, async (stop) => {
       const table = tableOf(this.scope.statement.catalog, row.tableId),
         index = table.indexes.find((index) => index.id === indexId) ?? invalid(),
-        old = await this.#key(row, index, index.columnIds, stop, "old"),
+        ids = columns ?? index.columnIds,
+        old = await this.#key(row, index, ids, stop, "old"),
         previous = this.#previous ?? invalid();
       if (!old) return false;
       if (old.length > previous.length) invalid();
       previous.set(old);
       const length = old.length,
-        next = await this.#key(row, index, index.columnIds, stop, "new");
+        next = await this.#key(row, index, ids, stop, "new");
       if (next?.length !== length) return true;
       for (let i = 0; i < length; i++) if (previous[i] !== next[i]) return true;
       return false;
@@ -641,6 +644,19 @@ export class NativeCommandChecks {
   }
   /** Ordered parent constraint action. A complete fresh child capture established
    * referenced; no callback or mutation runs between that capture and this check. */
+  /** Whether the parent key that `row` left is held again: another row took it. */
+  parentKeyTaken(
+    row: Pick<AcceptedCommandRow, "tableId" | "images">,
+    parentIndexId: number,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    return this.#work(signal, async (stop) => {
+      const table = tableOf(this.scope.statement.catalog, row.tableId),
+        index = table.indexes.find((candidate) => candidate.id === parentIndexId) ?? invalid(),
+        key = await this.#key(row, index, index.columnIds, stop, "old");
+      return key !== null && (await this.#matches(table.id, index, key, 1, stop)) !== 0;
+    });
+  }
   verifyParentRestriction(
     row: Pick<AcceptedCommandRow, "tableId" | "images">,
     foreignKeyId: number,

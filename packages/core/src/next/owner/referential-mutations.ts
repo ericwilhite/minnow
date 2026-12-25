@@ -2,7 +2,7 @@
  * Full OLD inputs are sealed before any mutation;
  * child BEFORE runs inline, while child AFTER appends through the caller's hooks. */
 import type { StatementImpl } from "../write/transaction.js";
-import type { CatalogView } from "../access/catalog.js";
+import type { CatalogView, ForeignKeyDef, IndexDef, TableDef } from "../access/catalog.js";
 import type {
   CommandToken,
   NativeRowHooks,
@@ -14,7 +14,7 @@ import type { NativeChildInputs } from "./child-inputs.js";
 import type { NativeCommandChecks } from "./command-checks.js";
 import type { NativeDefaults } from "./native-defaults.js";
 import type { NativeRows } from "./native-rows.js";
-import type { RegistryCommands } from "./registry-commands.js";
+import type { AcceptedCommandRow, RegistryCommands } from "./registry-commands.js";
 import type { RegistryFollowing } from "./registry-following.js";
 import type { RegistryImages, RegistryImagePatch } from "./registry-images.js";
 import type { RegistryTargets } from "./registry-targets.js";
@@ -178,6 +178,13 @@ export class NativeReferentialMutations {
         check();
         if (shape.tableId !== child.id) throw new TypeError("Foreign RI child input");
         scope.releaseIdleStep();
+        const moves =
+          parent.event === "update" && (entry.kind === "cascade" || entry.kind === "follow")
+            ? await this.movedKeys(entry, parent, child, fk, parentIndex, signal)
+            : null;
+        check();
+        /** Whether another parent row holds the key that left; asked once a child needs it. */
+        let taken: boolean | null = null;
         for (let i = 0; i < shape.count; i++) {
           await scope.checkpoint();
           check();
@@ -191,6 +198,25 @@ export class NativeReferentialMutations {
             );
             check();
             if (repeated) continue;
+          } else if (moves !== null) {
+            // Unique keys are checked when the statement ends, so a row may take the key that a
+            // later one leaves. The children moved to it belong to the row that took it: only
+            // those the leaving row had move on. (PostgreSQL refuses such a statement, 23505.)
+            const moved = await scope.following.cascadeTargetMoved(
+              entry.id,
+              row.originalId,
+              signal,
+            );
+            check();
+            if (moved) {
+              taken ??= await scope.checks.parentKeyTaken(parent, parentIndex.id, signal);
+              check();
+              if (taken) continue;
+            }
+          }
+          if (moves !== null && moves.length > 0) {
+            await scope.following.markCascadeTarget(entry.id, row.originalId, moves, signal);
+            check();
           }
           const event = entry.kind === "cascade" && parent.event === "delete" ? "delete" : "update";
           let images = row.images;
@@ -257,6 +283,35 @@ export class NativeReferentialMutations {
       slot.changes.length = 0;
       slot.command = 0;
     }
+  }
+  /** The child's ON UPDATE CASCADE keys that this action gives another value: its own, and those
+   * that share a column with it which the parent's change moves. */
+  private async movedKeys(
+    entry: ReferentialEntry,
+    parent: AcceptedCommandRow,
+    child: TableDef,
+    fk: ForeignKeyDef,
+    parentIndex: IndexDef,
+    signal: AbortSignal,
+  ): Promise<readonly number[]> {
+    const keys = entry.kind === "cascade" ? [fk.id] : [];
+    const others = child.foreignKeys.filter(
+      (other) =>
+        other.id !== fk.id &&
+        other.onUpdate === "cascade" &&
+        other.columnIds.some((id) => fk.columnIds.includes(id)),
+    );
+    if (others.length === 0) return keys;
+    const changed = new Set<number>();
+    for (const [i, id] of fk.columnIds.entries()) {
+      const column = parentIndex.columnIds[i];
+      if (column === undefined) throw new TypeError("Missing parent key column");
+      if (await this.scope.checks.parentKeyChanged(parent, parentIndex.id, signal, [column]))
+        changed.add(id);
+    }
+    for (const other of others)
+      if (other.columnIds.some((id) => changed.has(id))) keys.push(other.id);
+    return keys;
   }
   close(): void {
     if (!this.#scope) return;

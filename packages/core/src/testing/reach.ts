@@ -549,6 +549,26 @@ export const REFERENTIAL_BATCH_REACH = [
   "reopened",
 ] as const;
 
+/** next/testing/key-shift-pglite.test.ts: how parent keys changed hands, and what followed them. */
+export const KEY_SHIFT_REACH = [
+  "shift up",
+  "shift down",
+  "swap",
+  "rotation",
+  "part of the rows",
+  "a shared column",
+  "two rows would hold one key",
+  "all parents together",
+  "parent by parent",
+  "a table that references itself",
+  "a composite key",
+  "two foreign keys over one column",
+  "two foreign keys over two columns",
+  "a grandchild",
+  "a trigger",
+  "refused by the child's own key, parent by parent",
+] as const;
+
 /** next/testing/referential-order-pglite.test.ts: how the actions of a DELETE ran and ended. */
 export const REFERENTIAL_ORDER_REACH = [
   "deleted",
