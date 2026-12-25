@@ -6,10 +6,8 @@
  *   rows committed so far, and writes work again once there is room.
  * - Strict durability (docs, storage): what a statement answered from after a reopen is stored. A
  *   power loss afterwards takes nothing of it away, and the database opens.
- *
- * The three `it.fails` cases are known defects, older than full-storage support: an open trusts a
- * root or log bytes that were never flushed, without flushing them itself. Make them plain `it` with
- * the fix (storage/file-store.ts `readRootSlot` and `readLogHeaders`).
+ *   (storage/contract.ts guarantee 8.) An open therefore flushes the roots and the log it reads: the
+ *   tab that wrote them may have been killed, or refused, just before its own flush.
  */
 import { beforeEach, expect, it, vi } from "vitest";
 import { MinnowDatabase } from "../owner/database.js";
@@ -69,7 +67,7 @@ const ids = async (db: MinnowDatabase): Promise<number[]> =>
 /** What a crash keeps of an unflushed write differs by seed: some of these lose it. */
 const SEEDS = Array.from({ length: 12 }, (_, index) => index + 1);
 
-it.fails("opens after a power loss that follows a root whose flush failed", async () => {
+it("opens after a power loss that follows a root whose flush failed", async () => {
   for (const seed of SEEDS) {
     const disk = new FlushFaultDisk({ seed });
     const locks = new SimLocks();
@@ -96,56 +94,49 @@ it.fails("opens after a power loss that follows a root whose flush failed", asyn
   }
 });
 
-it.fails(
-  "opens after a power loss that follows a tab killed before it flushed a root",
-  async () => {
-    for (const seed of SEEDS) {
-      const disk = new FlushFaultDisk({ seed });
-      let db = await open(disk, new SimLocks());
-      await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
-      await db.execute("INSERT INTO t VALUES (1), (2)");
-      // From the flush of the root that starts a new log on, this process stores nothing more.
-      let roots = 0;
-      disk.fails = (file) =>
-        roots >= 3 || (file.startsWith("root-") && ++roots === 3) ? new Error("killed") : null;
-      disk.dead = () => roots >= 3;
-      expect(await refused(db.compact())).toBeInstanceOf(Error);
-      expect(roots, "it was killed there").toBe(3);
-      await db.close().catch(() => undefined);
-      disk.fails = null;
-      disk.dead = null;
-      db = await open(disk, new SimLocks());
-      await db.execute("INSERT INTO t VALUES (3)");
-      disk.powerLoss();
-      const after = await open(disk, new SimLocks());
-      expect(await ids(after), `seed ${String(seed)}`).toEqual([1, 2, 3]);
-      await after.close();
-    }
-  },
-);
+it("opens after a power loss that follows a tab killed before it flushed a root", async () => {
+  for (const seed of SEEDS) {
+    const disk = new FlushFaultDisk({ seed });
+    let db = await open(disk, new SimLocks());
+    await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+    await db.execute("INSERT INTO t VALUES (1), (2)");
+    // From the flush of the root that starts a new log on, this process stores nothing more.
+    let roots = 0;
+    disk.fails = (file) =>
+      roots >= 3 || (file.startsWith("root-") && ++roots === 3) ? new Error("killed") : null;
+    disk.dead = () => roots >= 3;
+    expect(await refused(db.compact())).toBeInstanceOf(Error);
+    expect(roots, "it was killed there").toBe(3);
+    await db.close().catch(() => undefined);
+    disk.fails = null;
+    disk.dead = null;
+    db = await open(disk, new SimLocks());
+    await db.execute("INSERT INTO t VALUES (3)");
+    disk.powerLoss();
+    const after = await open(disk, new SimLocks());
+    expect(await ids(after), `seed ${String(seed)}`).toEqual([1, 2, 3]);
+    await after.close();
+  }
+});
 
-it.fails(
-  "keeps through a power loss a row that a strict database showed after a reopen",
-  async () => {
-    for (const seed of SEEDS) {
-      const disk = new FlushFaultDisk({ seed });
-      const locks = new SimLocks();
-      let db = await open(disk, locks);
-      await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
-      disk.fails = (file) =>
-        file === "log" ? new DOMException("I/O error", "UnknownError") : null;
-      expect(await refused(db.execute("INSERT INTO t VALUES (1)"))).toBeInstanceOf(Error);
-      disk.fails = null;
-      await db.close().catch(() => undefined);
-      db = await open(disk, locks);
-      const shown = await ids(db);
-      disk.powerLoss();
-      const after = await open(disk, new SimLocks());
-      expect(await ids(after), `seed ${String(seed)}`).toEqual(shown);
-      await after.close();
-    }
-  },
-);
+it("keeps through a power loss a row that a strict database showed after a reopen", async () => {
+  for (const seed of SEEDS) {
+    const disk = new FlushFaultDisk({ seed });
+    const locks = new SimLocks();
+    let db = await open(disk, locks);
+    await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+    disk.fails = (file) => (file === "log" ? new DOMException("I/O error", "UnknownError") : null);
+    expect(await refused(db.execute("INSERT INTO t VALUES (1)"))).toBeInstanceOf(Error);
+    disk.fails = null;
+    await db.close().catch(() => undefined);
+    db = await open(disk, locks);
+    const shown = await ids(db);
+    disk.powerLoss();
+    const after = await open(disk, new SimLocks());
+    expect(await ids(after), `seed ${String(seed)}`).toEqual(shown);
+    await after.close();
+  }
+});
 
 it("reads with the stored schema after a schema change was refused", async () => {
   const disk = new QuotaDisk({ tear: true });
@@ -178,3 +169,26 @@ it("reserves both identity slots after a create whose first bytes were refused i
   expect(await ids(again)).toEqual([1]);
   await again.close();
 });
+
+it.each(["root-0", "root-1", "log"])(
+  "refuses an open that cannot store what it read of %s, and shows it once it can",
+  async (name) => {
+    const disk = new FlushFaultDisk();
+    const locks = new SimLocks();
+    let db = await open(disk, locks);
+    await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+    await db.execute("INSERT INTO t VALUES (1)");
+    await db.compact();
+    await db.execute("INSERT INTO t VALUES (2)");
+    await db.close();
+    disk.fails = (file) =>
+      file === name ? new DOMException("The quota has been exceeded.", "QuotaExceededError") : null;
+    expect(await refused(open(disk, locks))).toBeInstanceOf(StoreQuotaError);
+    disk.fails = (file) => (file === name ? new DOMException("I/O error", "UnknownError") : null);
+    expect(await refused(open(disk, locks))).toMatchObject({ name: "UnknownError" });
+    disk.fails = null;
+    db = await open(disk, locks);
+    expect(await ids(db)).toEqual([1, 2]);
+    await db.close();
+  },
+);

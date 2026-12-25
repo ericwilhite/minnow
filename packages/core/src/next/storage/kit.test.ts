@@ -35,6 +35,39 @@ describe("storage kit (conformance + physical durability sweep)", () => {
     await expect(runStorageKit(withoutFlush("log"))).rejects.toThrow(/acknowledged log bytes/u);
   });
 
+  it.each([
+    ["root-0", /a root that a reopen read was lost/u],
+    ["log", /a log that a reopen read was lost/u],
+  ] as const)("rejects a store that reads %s without a flush", async (file, reason) => {
+    // Its flushes work once it has written the file: only the one before the first read does not.
+    const trusting = (disk: SimDisk) => {
+      const backend = new SimBackend(disk);
+      const acquire = backend.acquire.bind(backend);
+      backend.acquire = async (options) => {
+        const lease = await acquire(options);
+        const target = file === "log" ? lease.files.log : lease.files.roots[0];
+        const write = target.write.bind(target);
+        const truncate = target.truncate.bind(target);
+        const flush = target.flush.bind(target);
+        let mine = false;
+        target.write = (bytes, at) => {
+          mine = true;
+          return write(bytes, at);
+        };
+        target.truncate = (size) => {
+          mine = true;
+          truncate(size);
+        };
+        target.flush = () => {
+          if (mine) flush();
+        };
+        return lease;
+      };
+      return backend;
+    };
+    await expect(runStorageKit(trusting)).rejects.toThrow(reason);
+  });
+
   it("rejects a store that loses the previous root on reopen (review A1-5 mutant)", async () => {
     // The reviewer's probe: readPreviousRoot answers only within the session that published.
     const losesPrevious = (disk: SimDisk) => {

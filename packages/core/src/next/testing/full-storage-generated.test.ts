@@ -10,6 +10,8 @@
  * - Once there is room, the same database object writes again, with no reopen by the caller; an
  *   open that storage refused fails with `StoreQuotaError`, and works later.
  * - A power loss keeps every strict commit; of relaxed ones it may lose the last, each whole.
+ * - What a reopened database showed is stored (storage/contract.ts guarantee 8): a power loss takes
+ *   none of it, also when the tab before was killed just before it flushed.
  */
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { FULL_STORAGE_REACH, createReach } from "../../testing/reach.js";
@@ -27,6 +29,8 @@ vi.setConfig({ testTimeout: 240_000 });
 const STEPS = 45;
 /** Before this step each history fills the disk during a merge or a flush. */
 const DIRECTED_STEP = 15;
+/** Before these steps the tab is killed before a flush; the next one opens, then the power goes. */
+const KILLED_STEPS: readonly number[] = [6, 20, 28, 36];
 /** The least an owner asks the browser for before it reopens (write/engine.ts). */
 const ROOM_PROBE_BYTES = 1024 * 1024;
 const SEEDS = seedsFor(
@@ -336,6 +340,58 @@ for (const seed of SEEDS) {
       }
       disk.onGrow = null;
     };
+    /**
+     * The tab is killed before a flush; the next one opens, and then the power goes: after a write
+     * (which may count on the root it opened with), or with nothing but reads (which showed rows).
+     */
+    const killedBeforeFlush = async () => {
+      disk.free();
+      await expect.poll(write, { timeout: 30_000, interval: 20 }).toBe(true);
+      const compacts = random() < 0.6;
+      // A compaction writes up to three roots; the last one starts a new log.
+      let flushes = compacts ? Math.min(3, 1 + int(5)) : 1;
+      const killed = { met: false }; // Set from the disk's callback.
+      disk.onFlush = (file) => {
+        const counted = shape.store === "IndexedDB" || file.startsWith(compacts ? "root-" : "log");
+        if (!counted || --flushes > 0) return false;
+        killed.met = true;
+        reach.reach(
+          shape.store === "IndexedDB"
+            ? "killed before a transaction's flush"
+            : compacts
+              ? "killed before a root's flush"
+              : "killed before the log's flush",
+        );
+        return true;
+      };
+      const { sql, next } = change();
+      const run = compacts ? db.compact() : db.execute(sql);
+      const ended = run.then(
+        () => true,
+        () => false,
+      );
+      const done = await Promise.race([ended, pause(3_000).then(() => false)]);
+      disk.onFlush = null;
+      if (!compacts) {
+        if (done) floor.push((rows = next));
+        else maybe = next;
+      }
+      const gone = db;
+      world.kill();
+      await Promise.race([gone.close().catch(() => undefined), pause(200)]);
+      await open(shape.durability === "relaxed");
+      const wrote = compacts || random() < 0.3 ? await write() : false;
+      world.powerLoss();
+      if (killed.met)
+        reach.reach(
+          wrote
+            ? "power loss after a kill, a reopen and a write"
+            : "power loss after a kill, a reopen and reads",
+        );
+      const second = db;
+      await Promise.race([second.close().catch(() => undefined), pause(200)]);
+      await open(shape.durability === "relaxed");
+    };
     const steps: ReadonlyArray<readonly [weight: number, name: string, run: () => Promise<void>]> =
       [
         [14, "write", async () => void (await write())],
@@ -537,6 +593,10 @@ for (const seed of SEEDS) {
           trace.push("fill during a merge or flush");
           await fillDuring(seed % 16 < 8 ? "full during a merge" : "full during a flush");
           await check();
+        }
+        if (KILLED_STEPS.includes(step)) {
+          trace.push("killed before a flush, reopened, power loss");
+          await killedBeforeFlush();
         }
         let at = random() * total;
         const chosen = steps.find(([weight]) => (at -= weight) < 0) ?? steps[0];

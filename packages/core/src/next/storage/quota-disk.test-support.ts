@@ -8,8 +8,10 @@
  *   land first, as a refused write is allowed to leave them; otherwise nothing does.
  * - **Planned.** `refuseAt` makes the n-th growing write (from 0) meet a full disk: from then on
  *   `quota` is what is used, until a test raises it again (`free`).
+ * - **Killed before a flush.** `onFlush` may end the process there: what was written stays, not
+ *   stored, until another process flushes it or the power goes.
  */
-import { SimDisk, type SimDiskOptions } from "./sim-disk.js";
+import { SimDisk, SimulatedCrash, type SimDiskOptions } from "./sim-disk.js";
 
 type State = Parameters<SimDisk["step"]>[0];
 type Operation = Parameters<SimDisk["step"]>[1];
@@ -37,6 +39,8 @@ export class QuotaDisk extends SimDisk {
   onGrow: (() => void) | null = null;
   /** Called at each refusal, before the write fails. */
   onRefuse: ((file: string) => void) | null = null;
+  /** Called before each flush: true kills the process that asked for it. */
+  onFlush: ((file: string) => boolean) | null = null;
   readonly #plan: QuotaDiskOptions;
   #planned = true;
   readonly #charged = new Map<State, number>();
@@ -57,7 +61,16 @@ export class QuotaDisk extends SimDisk {
     this.quota = this.used + bytes;
   }
 
+  #name(state: State): string {
+    return [...this.files].find(([, file]) => file === state)?.[0] ?? "?";
+  }
+
   override step(state: State, operation: Operation): void {
+    if (operation === null && this.onFlush?.(this.#name(state)) === true) {
+      this.onFlush = null;
+      this.kill();
+      throw new SimulatedCrash();
+    }
     if (operation?.kind === "write") {
       const charged = this.#charged.get(state) ?? 0;
       const end = operation.at + operation.bytes.length;
@@ -70,7 +83,7 @@ export class QuotaDisk extends SimDisk {
         this.onGrow?.();
         const room = this.quota - this.used;
         if (end - charged > room) {
-          const name = [...this.files].find(([, file]) => file === state)?.[0] ?? "?";
+          const name = this.#name(state);
           const landed = charged + room - operation.at;
           if (this.#plan.tear === true && landed > 0) {
             super.step(state, { ...operation, bytes: operation.bytes.slice(0, landed) });

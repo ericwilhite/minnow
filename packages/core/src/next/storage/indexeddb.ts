@@ -458,6 +458,11 @@ class IdbLease implements OwnerLease {
   #unwatch: () => void = () => undefined;
 
   readonly #closeConnection: () => Promise<ReleaseReport>;
+  /**
+   * Whether this lease committed log bytes after its newest strict commit, which stores every
+   * commit before it. Other owners left none: taking the epoch is a strict commit.
+   */
+  logUnsettled = false;
   #metadataCache: IdbMetadataCache | null = null;
   #metadataUsers = 0;
   registerCache: ((cache: EvictableCacheLike) => CacheMemory) | null = null;
@@ -526,7 +531,8 @@ class IdbLease implements OwnerLease {
       nativeSettled?.();
       throw error;
     }
-    return this.database.transaction(
+    if (stores.includes("log")) this.logUnsettled = true;
+    const committed = this.database.transaction(
       [...new Set([...stores, "meta"])],
       "readwrite",
       durability,
@@ -544,6 +550,10 @@ class IdbLease implements OwnerLease {
       },
       nativeSettled,
     );
+    if (durability === "relaxed") return committed;
+    return committed.then(() => {
+      this.logUnsettled = false;
+    });
   }
 
   publication(): PublicationGate {
@@ -1181,6 +1191,8 @@ class IdbSession implements StoreSession {
   }
 
   async readLogHeaders(): Promise<readonly [Uint8Array | null, Uint8Array | null]> {
+    // Guarantee 8: an earlier session of this lease may have ended before its own flush.
+    if (this.#lease.logUnsettled && this.#durability === "strict") await this.flushLog();
     let headers: [Uint8Array | null, Uint8Array | null] = [null, null];
     await this.#read(["meta"], (tx) => {
       const meta = tx.store("meta");
