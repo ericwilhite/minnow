@@ -16363,6 +16363,9 @@ export const KNOT_REACH = [
   // #77 r3 review finding 5: pins by identity over shared regions, the overlap changing after
   // queueing (every pin's own size kept).
   "knot formed by a change in pin overlap",
+  // Spillable grants of the waiting statements, asked by themselves or behind maintenance.
+  "a waiter spills",
+  "a waiter spills behind maintenance",
 ] as const;
 
 /**

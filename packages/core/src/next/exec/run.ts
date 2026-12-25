@@ -2293,7 +2293,11 @@ export class QueryRuntime {
     const immediate = governor.tryAdmit(options);
     if (immediate !== null) return this.#adopt(immediate, rel);
     const start = performance.now();
-    return governor.admit({ ...options, signal: this.signal }).then((grant) => {
+    // The plan's reservation covers most operators. The rest (an operator inside a recursive CTE
+    // once a later phase runs, `Phases` in exec/plan.ts) are admitted beside what it already
+    // holds, so a request that can never fit beside that is refused here, not left waiting.
+    const waiting = { ...options, signal: this.signal, holdings: () => this.heldWhileWaiting() };
+    return governor.admit(waiting).then((grant) => {
       this.#wait += performance.now() - start;
       return this.#adopt(grant, rel);
     });

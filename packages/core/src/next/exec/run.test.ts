@@ -197,6 +197,59 @@ it.each(seedsFor("next-executor-explicit-loans", [0xb4cd, 0xb4ce]))(
   },
 );
 
+/**
+ * Law (GOVERNOR-WAIT-POLICY point 5, memory/README.md): a request that can never be served beside
+ * what its own statement keeps is refused 53200; any other waits, and is served once the memory
+ * of others is free. An operator admitted outside the plan's reservation is such a request.
+ */
+it.each(seedsFor("next-executor-unreserved", [0xb4d1, 0xb4d2]))(
+  "refuses an unreserved operator that never fits beside its own statement (seed %i)",
+  async (seed) => {
+    const reach = createReach("unreserved operators", ["fits at once", "waits", "never fits"]);
+    const share = fc.integer({ min: 0, max: 12 });
+    await fc.assert(
+      fc.asyncProperty(share, share, share, async (kept, others, asked) => {
+        reach.beginHistory();
+        const h = input(),
+          runtime = new QueryRuntime(
+            h.plan,
+            h.request,
+            h.request.snapshot,
+            new AbortController().signal,
+          );
+        const room = h.governor.capBytes - h.governor.reserveBytes;
+        const unit = Math.floor(room / 12);
+        fc.pre(kept + others <= 12);
+        const own = await runtime.admit("own", kept * unit, false);
+        const other = await h.governor.admit({
+          label: "another statement",
+          minimumBytes: others * unit,
+          spillable: false,
+        });
+        let outcome = "waits";
+        const settled = Promise.resolve(runtime.admit("late", asked * unit, false)).then(
+          () => (outcome = "served"),
+          (error: unknown) =>
+            (outcome = (error as { sqlState?: string }).sqlState ?? String(error)),
+        );
+        await new Promise((resolve) => setImmediate(resolve));
+        const never = kept + asked > 12;
+        const now = kept + others + asked <= 12;
+        expect(outcome).toBe(never ? "53200" : now ? "served" : "waits");
+        reach.reach(never ? "never fits" : now ? "fits at once" : "waits");
+        other.close();
+        await settled;
+        expect(outcome).toBe(never ? "53200" : "served");
+        own.close();
+        await runtime.close();
+        expect(h.governor.usedBytes).toBe(0);
+      }),
+      { seed, numRuns: 60 },
+    );
+    reach.assertReached();
+  },
+);
+
 it.each(seedsFor("next-executor-helper-profile", [0xd10b, 0xd10c]))(
   "attributes simultaneous helper holdings to the plan operator (seed %i)",
   async (seed) => {

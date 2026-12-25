@@ -5,7 +5,8 @@
  *
  * Each history: 0–2 finite holders; maybe a queued maintenance job (holder growth that holds
  * nothing, asking 1–20); three or four statements, each keeping 0–10 units (a grant; none one
- * time in three) and a pin of 0–6, asking 1–30, queued in order; then one statement's pin
+ * time in three; half of the grants are spillable and give part of it back, at once or later) and
+ * a pin of 0–6, asking 1–30, queued in order; then one statement's pin
  * changes (a drop it is older than, or a hold released) and the queue is woken; then one statement
  * may be cancelled; then the finite holders release one at a time, and every statement that was
  * refused or cancelled ends (its grant closes). A served statement ends at once.
@@ -53,6 +54,11 @@ interface Statement {
   readonly ask: number;
   /** Pins by identity (`identity` histories): the regions of a shared space it keeps. */
   readonly regions?: readonly number[];
+  /**
+   * Its grant is spillable: asked while the statement waits, it gives this many units back, once,
+   * at once or `later`. Asked while the statement still runs, it gives nothing.
+   */
+  readonly spill?: { readonly gives: number; readonly later: boolean };
 }
 
 /** Units a shared region keeps (`identity` histories): counted once however many pins keep it. */
@@ -78,12 +84,19 @@ interface History {
   readonly identity?: boolean;
 }
 
-const statement = fc.record({
+const plainStatement = fc.record({
   // A statement that keeps nothing (an autocommit read's preparation) one time in three.
   keep: fc.oneof(fc.constant(0), fc.integer({ min: 1, max: 10 }), fc.integer({ min: 1, max: 10 })),
   pin: fc.oneof(fc.constant(0), fc.integer({ min: 1, max: 6 })),
   ask: fc.integer({ min: 1, max: 30 }),
 });
+
+const statement: fc.Arbitrary<Statement> = fc.oneof(
+  plainStatement,
+  fc
+    .tuple(plainStatement, fc.integer({ min: 0, max: 10 }), fc.boolean())
+    .map(([s, gives, later]) => ({ ...s, spill: { gives: Math.min(gives, s.keep), later } })),
+);
 
 const anyHistory: fc.Arbitrary<History> = fc
   .record({
@@ -283,7 +296,19 @@ async function run(h: History, reach: ReturnType<typeof createReach<(typeof KNOT
   const finite: Grant[] = [];
   for (const bytes of h.finite) finite.push(await take(g, "finite holder", bytes * UNIT));
   const keeps: Grant[] = [];
-  for (const s of h.statements) keeps.push(await take(g, "statement keeps", s.keep * UNIT));
+  for (const [i, s] of h.statements.entries()) {
+    const keep = await take(g, "statement keeps", s.keep * UNIT, s.spill !== undefined);
+    keeps.push(keep);
+    let gives = (s.spill?.gives ?? 0) * UNIT;
+    const give = () => {
+      if (queued[i] !== true || gives === 0 || !g.isOpen(keep)) return;
+      keep.release(gives);
+      gives = 0;
+      reach.reach(jobWaiting() === null ? "a waiter spills" : "a waiter spills behind maintenance");
+    };
+    if (s.spill !== undefined)
+      keep.onReclaimRequest(s.spill.later ? () => turn().then(give) : give);
+  }
   const pins = h.statements.map((s) => s.pin);
   // `identity`: each statement's pin as one set object of a shared space whose version moves
   // with any change (`PinSpace.version`), as the engine's views keep theirs.
@@ -382,7 +407,8 @@ async function run(h: History, reach: ReturnType<typeof createReach<(typeof KNOT
               [
                 i,
                 {
-                  kept: s.keep + (h.identity === true ? 0 : (pins[i] ?? 0)),
+                  // What its grant can give back comes back once it is asked.
+                  kept: s.keep - (s.spill?.gives ?? 0) + (h.identity === true ? 0 : (pins[i] ?? 0)),
                   regions: h.identity === true ? (sets[i]?.regions ?? []) : [],
                   ask: s.ask,
                 },
@@ -399,8 +425,8 @@ async function run(h: History, reach: ReturnType<typeof createReach<(typeof KNOT
     const jobBefore = jobWaiting();
     const refusedBefore = order.length;
     act();
-    await turn();
-    await turn();
+    // Two for the drain and its settlements, and as many for a grant that gives later.
+    for (let i = 0; i < 4; i++) await turn();
     const refused = order.slice(refusedBefore).filter((id) => outcome[id] === "53200");
     for (const [k, id] of refused.entries()) {
       // Spared: with the point's other refusals applied, it would still never be served.
