@@ -147,7 +147,7 @@ export async function withRestoredAggregate(options: RestoredFixtureOptions): Pr
         ]).flat(),
       ],
     });
-    native.push(...parts);
+    for (const grant of parts) native.push(grant);
     const part = (i: number) => {
       const value = parts[i];
       if (!value) throw new Error("Missing native restore grant");

@@ -57,11 +57,11 @@ for (const family of ["literal", "computed", "jsonb", "array"] as const)
         [Array.from({ length: keys }, () => 2048), 3, 65536, false, false, true],
       ];
       for (const seed of seeds) {
-        const config = seededExamples(seed, seeds, 2, examples);
+        const totalRuns = seededExamples(seed, seeds, 2, examples).numRuns;
         describe(`seed ${String(seed)}`, () => {
           // Replay the same RNG sequence per bounded body. Exactly ONE indexed history executes;
           // the others only advance fast-check's sequence.
-          for (let slot = 0; slot < config.numRuns; slot++)
+          for (let slot = 0; slot < totalRuns; slot++)
             it(`history ${String(slot)}`, async () => {
               const campaign = new JsonCampaign();
               let seen = 0,
@@ -112,11 +112,11 @@ for (const family of ["literal", "computed", "jsonb", "array"] as const)
                   },
                 ),
                 {
-                  ...config,
+                  ...seededExamples(seed, seeds, 2, examples),
                   endOnFailure: true,
                 },
               );
-              expect(seen).toBe(config.numRuns);
+              expect(seen).toBe(totalRuns);
               expect(executed).toBe(1);
               await campaign.close();
             }, 120000);
