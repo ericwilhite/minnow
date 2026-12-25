@@ -293,6 +293,15 @@ export function sameOrderExpression(
       return sameOrderExpression(oa ?? sa, ob ?? sb, resolveDecorrelated);
     }
   }
+  return sameStructure(a, b, (x, y) => sameOrderExpression(x, y, resolveDecorrelated));
+}
+
+/** Structural equality over plain values, typed arrays, and own-property objects. */
+export function sameStructure(
+  a: unknown,
+  b: unknown,
+  recurse: (x: unknown, y: unknown) => boolean,
+): boolean {
   if (a === b) return true;
   if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
   if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
@@ -313,9 +322,7 @@ export function sameOrderExpression(
   return (
     x.length === y.length &&
     x.every(
-      ([key, value]) =>
-        Object.hasOwn(b, key) &&
-        sameOrderExpression(value, (b as Record<string, unknown>)[key], resolveDecorrelated),
+      ([key, value]) => Object.hasOwn(b, key) && recurse(value, (b as Record<string, unknown>)[key]),
     )
   );
 }

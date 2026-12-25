@@ -114,12 +114,4 @@ export function conjunctsOf(expr: ScalarExpr | null): readonly ScalarExpr[] {
 }
 
 /** Structural identity (literals by value). */
-export function identity(expr: ScalarExpr): string {
-  return JSON.stringify(expr, (_key, value: unknown) =>
-    typeof value === "bigint"
-      ? `${value.toString()}n`
-      : typeof value === "number" && (!Number.isFinite(value) || Object.is(value, -0))
-        ? `#${Object.is(value, -0) ? "-0" : String(value)}`
-        : value,
-  );
-}
+export { identity } from "../ir/join-range.js";

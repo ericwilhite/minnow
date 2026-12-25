@@ -133,23 +133,27 @@ function unboundedTextOutputCast(expr: ScalarExpr): boolean {
   return from.kind === "array" || from.kind === "bytes";
 }
 
-/** Whether `expr` contains a `jsonb_contains` call that yields cooperatively via `RowExpressionHost`. */
-export function slicedJsonInspect(expr: ScalarExpr): boolean {
-  if (expr.op === "call" && expr.fn === "jsonb_contains") return true;
+/** Whether any direct child `ScalarExpr` of `expr` (including CASE branches) satisfies `test`. */
+function someChildExpr(expr: ScalarExpr, test: (child: ScalarExpr) => boolean): boolean {
   for (const value of Object.values(expr)) {
     if (value === null || typeof value !== "object" || ArrayBuffer.isView(value)) continue;
     for (const child of Array.isArray(value) ? value : [value]) {
       if (child === null || typeof child !== "object") continue;
-      if ("op" in child && slicedJsonInspect(child as ScalarExpr)) return true;
+      if ("op" in child && test(child as ScalarExpr)) return true;
       if (
         "then" in child &&
-        (slicedJsonInspect((child as { then: ScalarExpr }).then) ||
-          slicedJsonInspect((child as { when: ScalarExpr }).when))
+        (test((child as { then: ScalarExpr }).then) || test((child as { when: ScalarExpr }).when))
       )
         return true;
     }
   }
   return false;
+}
+
+/** Whether `expr` contains a `jsonb_contains` call that yields cooperatively via `RowExpressionHost`. */
+export function slicedJsonInspect(expr: ScalarExpr): boolean {
+  if (expr.op === "call" && expr.fn === "jsonb_contains") return true;
+  return someChildExpr(expr, slicedJsonInspect);
 }
 
 /** Such expressions need the owner even when a CASE/COALESCE only relays a JSON column. */
@@ -186,29 +190,7 @@ export function jsonExpression(expr: ScalarExpr): boolean {
       expr.fn === "to_jsonb")
   )
     return true;
-  for (const value of Object.values(expr)) {
-    if (value === null || typeof value !== "object") continue;
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        if (
-          item !== null &&
-          typeof item === "object" &&
-          "op" in item &&
-          jsonExpression(item as ScalarExpr)
-        )
-          return true;
-        if (
-          item !== null &&
-          typeof item === "object" &&
-          "then" in item &&
-          (jsonExpression((item as { then: ScalarExpr }).then) ||
-            jsonExpression((item as { when: ScalarExpr }).when))
-        )
-          return true;
-      }
-    } else if ("op" in value && jsonExpression(value as ScalarExpr)) return true;
-  }
-  return false;
+  return someChildExpr(expr, jsonExpression);
 }
 
 /** Binary JSON canonicalization can expand; its frame needs checkpoint/re-admission. */
@@ -259,38 +241,12 @@ export function expandingJsonExpression(expr: ScalarExpr): boolean {
     expr.args[0].type.binary
   )
     return true;
-  for (const value of Object.values(expr)) {
-    if (value === null || typeof value !== "object" || ArrayBuffer.isView(value)) continue;
-    for (const child of Array.isArray(value) ? value : [value]) {
-      if (child === null || typeof child !== "object") continue;
-      if ("op" in child && expandingJsonExpression(child as ScalarExpr)) return true;
-      if (
-        "then" in child &&
-        (expandingJsonExpression((child as { then: ScalarExpr }).then) ||
-          expandingJsonExpression((child as { when: ScalarExpr }).when))
-      )
-        return true;
-    }
-  }
-  return false;
+  return someChildExpr(expr, expandingJsonExpression);
 }
 
 /** New scalar/array output functions serialize native TEXT before a phase is sealed.
  * Completed native rows need their measured delivery copies, not JSON conversion scratch. */
 export function nativeTextExpression(expr: ScalarExpr): boolean {
   if (unboundedTextOutputCast(expr)) return true;
-  for (const value of Object.values(expr)) {
-    if (value === null || typeof value !== "object" || ArrayBuffer.isView(value)) continue;
-    for (const child of Array.isArray(value) ? value : [value]) {
-      if (child === null || typeof child !== "object") continue;
-      if ("op" in child && nativeTextExpression(child as ScalarExpr)) return true;
-      if (
-        "then" in child &&
-        (nativeTextExpression((child as { then: ScalarExpr }).then) ||
-          nativeTextExpression((child as { when: ScalarExpr }).when))
-      )
-        return true;
-    }
-  }
-  return false;
+  return someChildExpr(expr, nativeTextExpression);
 }

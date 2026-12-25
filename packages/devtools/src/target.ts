@@ -15,6 +15,7 @@ import type {
   UpdateBatchResult,
 } from "./types.js";
 import type { LiveSet } from "./live.js";
+import { sqlTypeToLogical } from "./explorer/catalog.js";
 
 /** Diagnostic lowered plan returned by 1.0 `explain()`. */
 export interface DevtoolsExplainDescription {
@@ -432,22 +433,6 @@ function sqlTypeToDomain(sqlType: string): SqlDomain | null {
   return null;
 }
 
-function sqlTypeToColumnType(sqlType: string): TableDefinition["columns"][number]["type"] {
-  const normalized = sqlType.trim().toLowerCase();
-  if (normalized.endsWith("[]")) return "string";
-  if (normalized === "boolean" || normalized === "bool") return "boolean";
-  // Keep BIGINT, NUMERIC/DECIMAL, and temporal text (TIMESTAMP/TIMESTAMPTZ/DATE/TIME) as exact
-  // strings so editing and keyset paging preserve microseconds and never shift local time zones.
-  if (
-    /^(?:smallint|integer|int|int2|int4|real|float4|double precision|float8|serial)\b/.test(
-      normalized,
-    )
-  ) {
-    return "number";
-  }
-  return "string";
-}
-
 function quoteIdentifier(name: string): string {
   return `"${name.replaceAll('"', '""')}"`;
 }
@@ -647,7 +632,7 @@ function adaptNativeTarget(native: DevtoolsClient): DevtoolsTarget {
           ...(uniqueKey === undefined ? {} : { uniqueKey }),
           columns: table.columns.map((column) => ({
             name: column.name,
-            type: sqlTypeToColumnType(column.sqlType),
+            type: sqlTypeToLogical(column.sqlType),
             nullable: column.nullable,
             ...(column.enumValues === null ? {} : { enumValues: [...column.enumValues] }),
           })),
