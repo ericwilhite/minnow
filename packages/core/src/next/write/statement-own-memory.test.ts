@@ -15,6 +15,7 @@ import {
   STATEMENT_OWN_MEMORY_REACH,
 } from "../../testing/reach.js";
 import { Governor, type Grant } from "../memory/governor.js";
+import { taskClock } from "../task.js";
 import {
   autocommit,
   batch,
@@ -35,9 +36,15 @@ type Statement = ReturnType<Transaction["statement"]>;
 
 const MIB = 1024 * 1024;
 const CAP = 40 * MIB;
-/** How long the statement gets before the flush beside it may publish, and then to be decided. */
+/** How long the statement gets before the flush beside it may publish. */
 const BESIDE_MS = 150;
-const DEADLINE_MS = 5_000;
+/**
+ * A wait without end is one in which nothing moves: this many ticks in a row. Work that goes on may
+ * take as long as its machine needs, but only so many steps: the longest case takes about 1,000.
+ */
+const TICK_MS = 100;
+const STILL_TICKS = 50;
+const MOST_STEPS = 20_000;
 
 const OPERATIONS = [
   "insert",
@@ -69,20 +76,31 @@ interface Case {
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-/** `work`, or an error when it takes longer than any step may. */
-async function decided<T>(work: Promise<T>, what: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
+/**
+ * `work`, or an error when it waits or goes round without end. Sixteen cases share this thread, so
+ * the quiet watch may be put off while another one computes (`taskClock.resumed`): not still yet.
+ */
+async function decided<T>(governor: Governor, work: Promise<T>, what: string): Promise<T> {
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const first = governor.progressStamp;
+  let last = -1;
+  let still = 0;
   try {
     return await Promise.race([
       work,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          reject(new Error(`${what} still waits`));
-        }, DEADLINE_MS);
+        timer = setInterval(() => {
+          const moved = governor.progressStamp + taskClock.resumed;
+          still = moved === last ? still + 1 : 0;
+          last = moved;
+          if (still >= STILL_TICKS) reject(new Error(`${what} still waits`));
+          else if (governor.progressStamp - first > MOST_STEPS)
+            reject(new Error(`${what} goes round without end`));
+        }, TICK_MS);
       }),
     ]);
   } finally {
-    clearTimeout(timer);
+    clearInterval(timer);
   }
 }
 
@@ -260,7 +278,7 @@ async function runCase(it: Case, reach: (state: string) => void): Promise<void> 
     const early = await Promise.race([answer, sleep(BESIDE_MS)]);
     hold = false;
     for (const go of waiting.splice(0)) go();
-    const outcome = early ?? (await decided(answer, name));
+    const outcome = early ?? (await decided(governor, answer, name));
     reach(outcome);
     // A sequence's own log always has its room.
     if (it.operation.startsWith("sequence")) expect(outcome, name).toBe("completes");
@@ -279,11 +297,11 @@ async function runCase(it: Case, reach: (state: string) => void): Promise<void> 
       transaction?.rollback();
     }
   }
-  await decided(recycle ?? Promise.resolve(), `the recycle of ${name}`);
+  await decided(governor, recycle ?? Promise.resolve(), `the recycle of ${name}`);
   if (path.maintenance.stages > 0) reach("rows staged");
   if (path.maintenance.recyclesAbandoned > 0) reach("a recycle gave its frames back");
   expect(path.failure, name).toBeNull();
-  await decided(harness.close(), `the close of ${name}`);
+  await decided(governor, harness.close(), `the close of ${name}`);
   expect(governor.usedBytes, name).toBe(0);
 }
 
