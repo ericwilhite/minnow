@@ -10,13 +10,13 @@ Minnow gives you full ACID transactions with **MVCC snapshot isolation**: every 
 When one tab is running a large batch write or holding an open transaction:
 
 - **Other tabs' reads (`db.query()`) never block.** They pin the latest committed snapshot immediately and run in parallel alongside the write.
-- **Same-tab reads (`db.query()`) also never block behind autocommit writes or `db.transaction()`.** Autocommit SQL DML and batch writes (`db.insert()`, `db.upsert()`, `db.update()`, `db.delete()`) are non-blocking for Session 0 reads, and `db.transaction()` runs on its own dedicated session ID so `db.query()` on the outer `db` handle keeps running without waiting.
+- **Same-tab reads (`db.query()`) also never block behind autocommit writes or `db.transaction()`.** Autocommit SQL DML and batch writes (`db.insert()`, `db.upsert()`, `db.update()`, `db.delete()`) do not block concurrent `db.query()` reads, and `db.transaction()` runs on its own dedicated session so `db.query()` on the outer `db` handle keeps running without waiting.
 - **Long writes yield cooperatively** on the worker thread so interactive reads stay snappy (typically under 10–20 ms) even during bulk imports.
 
 When _does_ a read wait?
 
 1. **`tx.query()` inside an open `db.transaction(tx)`:** runs in order behind `tx`'s own writes so you see your uncommitted changes.
-2. **Non-bypassable Session 0 statements:** `SELECT ... FOR UPDATE`, queries with volatile functions (`nextval`, `random`), `db.execute("SELECT ...")`, or reads queued behind DDL (`CREATE TABLE` / `ALTER TABLE`).
+2. **Non-bypassable statements on `db`:** `SELECT ... FOR UPDATE`, queries with volatile functions (`nextval`, `random`), `db.execute("SELECT ...")`, or reads queued behind DDL (`CREATE TABLE` / `ALTER TABLE`).
 3. **Memory cap contention:** if a huge write and a heavy query together exceed `memoryLimitBytes`, the memory governor queues briefly until memory frees (or returns `53200`).
 
 Writes serialize cleanly through one writer slot at a time so two concurrent writers never corrupt each other or fail with optimistic-lock conflicts.

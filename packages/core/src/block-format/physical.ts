@@ -1,18 +1,15 @@
-import type {
-  BlockMetadata,
-  LogicalType,
-  PhysicalColumnMeasurement,
-  PhysicalColumnPayload,
-  PhysicalColumnRange,
-  ValidatedPhysicalColumn,
+import {
+  MAX_BLOCK_ROW_COUNT,
+  MAX_PHYSICAL_COLUMN_BYTE_LENGTH,
+  type BlockMetadata,
+  type LogicalType,
+  type PhysicalColumnMeasurement,
+  type PhysicalColumnPayload,
+  type PhysicalColumnRange,
+  type ValidatedPhysicalColumn,
 } from "./types.js";
 
-export const MAX_PHYSICAL_COLUMN_BYTE_LENGTH = 64 * 1024 * 1024;
-/**
- * Hard row ceiling for one physical block. Bitmap columns otherwise fit 268 million rows under
- * the byte limit, which would require an unsafe decoded JS array even for a valid block.
- */
-export const MAX_BLOCK_ROW_COUNT = 1_048_576;
+export { MAX_BLOCK_ROW_COUNT, MAX_PHYSICAL_COLUMN_BYTE_LENGTH };
 const MAX_DATETIME_MILLISECONDS = 8_640_000_000_000_000;
 
 /**

@@ -90,13 +90,14 @@ description: Clean overview of Minnow 1.0 package entry points, client methods, 
 
 ## `Result<TRow>`
 
-| Member                | Type / Description                                                                             |
-| --------------------- | ---------------------------------------------------------------------------------------------- |
-| `command`             | SQL command tag (`"SELECT"`, `"INSERT"`, `"UPDATE"`, `"DELETE"`, `"CREATE TABLE"`, etc.).      |
-| `columns`             | `readonly ResultColumn[]` (`name`, `sqlType`, `nullable`, `type`).                             |
-| `rowCount`            | Number of returned rows.                                                                       |
-| `affectedRows`        | Number of modified rows (`null` for `SELECT`).                                                 |
-| `rows()`              | Lazily materializes and caches `TRow[]`.                                                       |
-| `tuples()`            | Lazily materializes `Value[][]` (positional, safe with duplicate column names).                |
-| `column(nameOrIndex)` | Returns a zero-copy typed `ColumnView` (`Int32Array`, `Float64Array`, etc. + validity bitmap). |
-| `row(i)`              | Returns the `i`-th row object.                                                                 |
+| Member                | Type / Description                                                                                       |
+| --------------------- | -------------------------------------------------------------------------------------------------------- |
+| `command`             | SQL command tag (`"SELECT"`, `"INSERT"`, `"UPDATE"`, `"DELETE"`, `"CREATE TABLE"`, etc.).                |
+| `columns`             | `readonly ResultColumn[]` (`name`, `sqlType`, `nullable`, `type`).                                       |
+| `rowCount`            | Number of returned rows.                                                                                 |
+| `affectedRows`        | Number of modified rows (`null` for `SELECT`).                                                           |
+| `rows()`              | Lazily materializes and caches `TRow[]`.                                                                 |
+| `tuples()`            | Lazily materializes `Value[][]` (positional, safe with duplicate column names).                          |
+| `column(nameOrIndex)` | Returns a zero-copy typed `ColumnView` (`Int32Array`, `Float64Array`, etc. + validity bitmap).           |
+| `values(nameOrIndex)` | Returns a plain `Value[]` array for one column (throws `AmbiguousResultColumnError` on duplicate names). |
+| `row(i)`              | Returns the `i`-th row object.                                                                           |

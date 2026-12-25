@@ -22,7 +22,7 @@ export function datasetStorageName(record: DatasetRecord, engine: EngineId = "mi
   return `mdb-v1-${engine}-${record.id}`;
 }
 
-export interface MinnowStorageBackend {
+interface MinnowStorageBackend {
   id: EngineId;
   persistence: string;
   openBackend(record: DatasetRecord): Promise<StorageBackend>;

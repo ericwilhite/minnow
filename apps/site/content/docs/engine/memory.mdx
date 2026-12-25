@@ -45,7 +45,7 @@ They need about 100 bytes for each row of the largest partition, and about 25 mo
 
 Building an index works the same way: `CREATE INDEX`, `db.reindex()` and migrations sort the keys in parts of at most an eighth of the cap (32 MiB at most) and write each part to storage. So an index can be larger than `memoryLimitBytes`. If the app closes before the new index is saved, the next open builds it again, in the same small parts.
 
-Every operator still requires a fixed minimum working buffer (for example, hash-join partition staging and batch buffers). If a query's fixed minimum exceeds `memoryLimitBytes` — such as a tight cap with very wide rows or an unusually deep multi-way join tree (e.g. 68–101+ simultaneous hash joins under the default 256 MiB cap, or 36–49+ under a 128 MiB cap, depending on projected column widths) — Minnow refuses cleanly with `MemoryAdmissionError` (SQLSTATE `53200`) and frees every byte it allocated. Raising `memoryLimitBytes` lets those deep join pipelines run.
+Every operator still requires a fixed minimum working buffer (for example, hash-join partition staging and batch buffers). If a query's fixed minimum exceeds `memoryLimitBytes` — such as a tight cap with very wide rows or an unusually deep multi-way join tree (from about 68 hash joins at once under the default 256 MiB cap, or 36 under a 128 MiB cap; wider rows reach it sooner) — Minnow refuses cleanly with `MemoryAdmissionError` (SQLSTATE `53200`) and frees every byte it allocated. Raising `memoryLimitBytes` lets those deep join pipelines run.
 
 ## Large values and the cap
 
@@ -62,7 +62,7 @@ Some statements need more room than that:
 - A scan returning several large values at once (`SELECT *` over rows with two 64 MiB values).
 - `ORDER BY` over large values, or `max(length(body))`.
 - An `UPDATE` that changes one value near the 64 MiB limit (`SET body = upper(body)` on a 64 MiB value): it needs the old and the new value at once.
-- An `UPDATE` that changes a small column of many rows that hold large values, more than about 105 MiB of rows in one statement. At the default cap, `UPDATE t SET n = n + 1` over 21 rows that each hold a 5 MiB value fits and over 22 such rows is refused, while `UPDATE t SET body = upper(body)` over 60 such rows fits.
+- An `UPDATE` that changes a small column of many rows holding large values (more than roughly 100 MiB of total row data in one statement under the default cap).
 
 An `INSERT` can be larger than the cap: Minnow writes the new rows to storage while the statement runs. An `UPDATE` or `DELETE` keeps a small entry for each changed row and each index until its transaction ends, about 75 to 100 bytes, and so do the rows a cascade changes. On a table with three indexes, one statement can change about 50,000 rows at a 32 MiB cap, and a second change of the same rows in one transaction counts again. A row trigger's own inserts do not count.
 
@@ -79,10 +79,6 @@ One wait can last longer: a statement can wait for memory that **another connect
 While the browser's storage is full, rows that could not be written stay in memory. A statement that fits only without them is refused with `err.overCap` `false`: run it again once there is room. See [When storage is full](/docs/storage#when-storage-is-full).
 
 If a value is larger than 64 MiB and also larger than the cap allows (a 65 MiB value at a 64 MiB cap), the memory check can refuse it with `53200` before the 64 MiB limit refuses it with `54000`.
-
-## Deletion-mark accounting
-
-In-memory deletion marks are held in a table of 16-byte slots that is at most three quarters full and doubles as it grows. A table's first mark costs 512 bytes: the table's 128, its slot array's 256 and eight slots. At steady state, a mark costs from about 21 to 43 bytes depending on how recently the table doubled. A table whose marks were partly pruned keeps its capacity until compaction retires the table's deleted runs.
 
 ## Cancelling queries and writes
 

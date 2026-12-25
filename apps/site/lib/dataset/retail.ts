@@ -39,7 +39,7 @@ export { retailDefinition, retailTables } from "./schema";
 
 export type ColumnType = SchemaColumnType;
 
-export interface ColumnSpec {
+interface ColumnSpec {
   name: string;
   type: ColumnType;
   nullable?: boolean;
@@ -65,7 +65,7 @@ export type Row = Record<string, Value>;
  * What each table holds, in one line. Read by the Kysely console, which prints them as doc
  * comments on the generated row types — so hovering `orders` in the editor says what an order is.
  */
-export const retailDescriptions: Record<string, string> = {
+const retailDescriptions: Record<string, string> = {
   stores: "Physical locations, each with a city, a format, and an opening date.",
   employees: "Staff assigned to a store, with a role and an hourly rate.",
   products: "The catalogue: SKU, category, brand, cost and list price.",
@@ -93,7 +93,7 @@ export const retailSchema: readonly TableSpec[] = retailTables.map((definition: 
 });
 
 /** How many rows each size produces, and roughly how long a browser spends building it. */
-export interface RetailSize {
+interface RetailSize {
   id: string;
   label: string;
   /** Multiplier over the base counts below. */
@@ -126,7 +126,7 @@ const START = Date.UTC(2023, 0, 2);
 const END = Date.UTC(2026, 0, 1);
 const DAYS = Math.round((END - START) / 86_400_000);
 
-export interface RetailCounts {
+interface RetailCounts {
   stores: number;
   employees: number;
   products: number;
@@ -140,7 +140,7 @@ export interface RetailCounts {
 const scaled = (base: number, scale: number): number => Math.max(1, Math.round(base * scale));
 
 /** Row counts for the fixed tables; lines and returns are counted as they are produced. */
-export function retailPlan(scale: number): Omit<RetailCounts, "order_items" | "returns"> {
+function retailPlan(scale: number): Omit<RetailCounts, "order_items" | "returns"> {
   return {
     stores: scaled(BASE.stores, Math.min(scale, 2)),
     employees: scaled(BASE.employees, Math.min(scale, 2)),
@@ -315,14 +315,14 @@ interface GeneratedProduct {
   discontinued: boolean;
 }
 
-export interface RetailBatch {
+interface RetailBatch {
   table: string;
   rows: Row[];
   /** Rows emitted so far across every table, for a progress bar. */
   emitted: number;
 }
 
-export interface RetailOptions {
+interface RetailOptions {
   scale: number;
   seed?: number;
   /** Rows per emitted batch. Larger batches load faster; smaller ones update progress sooner. */

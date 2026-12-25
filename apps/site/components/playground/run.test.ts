@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { runSnippet, toRunnableBody } from "./run";
+import { runSnippet, runtimeImports, toRunnableBody, unsupportedRuntimeImports } from "./run";
 
 /**
  * The rewriter is the one place in the console where a snippet stops being the reader's code and
@@ -95,5 +95,16 @@ describe("running a snippet", () => {
     expect(caught.output).toEqual([
       { level: "log", values: ['The console has no "react". It can import "kysely".'] },
     ]);
+  });
+
+  it("collects static, dynamic, and re-exported runtime imports", () => {
+    const compiled = [
+      'import { sql } from "kysely";',
+      'const core = await import("@minnowdb/core");',
+      'export { x } from "other";',
+    ].join("\n");
+    expect(runtimeImports(compiled)).toEqual(["@minnowdb/core", "kysely", "other"]);
+    expect(unsupportedRuntimeImports(compiled, ["kysely", "@minnowdb/core"])).toEqual(["other"]);
+    expect(runtimeImports('import { sql } from "kysely";\nconsole.log(sql);')).toEqual(["kysely"]);
   });
 });

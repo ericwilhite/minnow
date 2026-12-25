@@ -317,7 +317,7 @@ write(
     ]),
     "## Optional",
     "",
-    `- [Console](${url("/#console")}): a live database of ~590,000 rows, generated in the browser, with SQL and TypeScript editors backed by the published declarations.`,
+    `- [Console](${url("/#console")}): a live database of ~150,000 rows by default (up to 1.8 million), generated in the browser, with SQL and TypeScript editors backed by the published declarations.`,
     `- [Benchmarks](${url("/benchmarks/")}): Minnow against SQLite Wasm, PGlite, and DuckDB-Wasm, run in the visitor's browser.`,
     `- [Concurrency & Resiliency Benchmark](${url("/benchmarks/concurrency/")}): live single-tab multi-client and real multi-tab / multi-window stress benchmark with owner-kill failover and ledger invariant verification.`,
     `- [Source](https://github.com/ericwilhite/minnow): the repository, MIT licensed.`,

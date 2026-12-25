@@ -63,8 +63,7 @@ broker ports by clearing `onmessage = null` instead of calling `.close()`.
 
 ## Repro
 
-Scripts and raw results: `~/.cache/b5-opfs-close/` on the machine where this was found
-(`shared.mjs` with `ISOLATED=1 BURST=1`; `FINDINGS.md`). The essentials, to rebuild elsewhere:
+Minimal steps to reproduce without Minnow:
 
 1. Serve two pages and a SharedWorker script (`type: "module"`) from one origin with the two
    isolation headers above.
