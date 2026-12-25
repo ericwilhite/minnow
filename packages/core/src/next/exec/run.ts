@@ -2255,19 +2255,19 @@ export class QueryRuntime {
     return profile;
   }
 
-  /** Independent loan owner installed by the atomic plan reservation. */
-  loan(rel: OperatorIdentity, slot: number): Grant {
-    const grant = this.#reserved?.get(`${rel.op}#${String(rel.id)}/loan/${String(slot)}`);
-    if (grant === undefined) throw new TypeError("Missing reserved operator loan slot");
-    return this.#repeating ? grant.lease() : grant;
-  }
-
   /**
    * Whether `admit(label)` now gives the plan's own share, which stays open when the phase or the
    * recursion level that takes it ends. Any other grant closes with it.
    */
   isLastingShare(label: string): boolean {
     return !this.#repeating && this.#reserved?.has(label) === true;
+  }
+
+  /** Independent loan owner installed by the atomic plan reservation. */
+  loan(rel: OperatorIdentity, slot: number): Grant {
+    const grant = this.#reserved?.get(`${rel.op}#${String(rel.id)}/loan/${String(slot)}`);
+    if (grant === undefined) throw new TypeError("Missing reserved operator loan slot");
+    return this.#repeating ? grant.lease() : grant;
   }
 
   admit(
