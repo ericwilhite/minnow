@@ -155,7 +155,7 @@ export function generatedValue(def: ColumnDef, scope: Scope, state: ExpressionSt
 }
 
 /** A CHECK condition over `scope`, as bool. */
-export function checkCondition(
+function checkCondition(
   sql: string,
   name: string,
   scope: Scope,

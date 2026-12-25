@@ -16,7 +16,7 @@ import type { RegistryTargets } from "./registry-targets.js";
 import type { NativeChildInputRef } from "./child-inputs.js";
 import type { NativeCommandChecks } from "./command-checks.js";
 
-export const REGISTRY_FOLLOWING_BYTES = 1024;
+const REGISTRY_FOLLOWING_BYTES = 1024;
 export function registryFollowingBytes(catalog: CatalogView, frames = 3): number {
   if (!Number.isInteger(frames) || frames < 1 || frames > 3) invalid();
   let keys = 0;

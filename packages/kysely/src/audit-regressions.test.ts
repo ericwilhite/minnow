@@ -4,7 +4,7 @@ import { MemoryBackend } from "@minnowdb/core/storage/memory";
 import type { LiveDriver, LiveStore } from "@minnowdb/core/live";
 import { Kysely, sql } from "kysely";
 import { MinnowDialect, MinnowKyselyDriver, createKysely, createKyselyLiveQueries } from "./index.js";
-import { decodedRows } from "./driver.js";
+import { decodeResultRows } from "./driver.js";
 
 interface DB {
   items: { id: number; amount: string; payload: string };
@@ -198,20 +198,20 @@ describe("kysely P1 audit regressions", () => {
       expect(typeof numRows[0]?.total).toBe("number");
 
       // Huge bigint outside IEEE-754 finite range throws RangeError just like overflowed NUMERIC text.
-      expect(() =>
-        decodedRows(
-          [{ total: 10n ** 400n }],
-          [
-            {
-              name: "total",
-              sqlType: "numeric",
-              nullable: true,
-              type: { kind: "decimal", precision: null, scale: 0 },
-            },
-          ],
-          { numeric: "number" },
-        ),
-      ).toThrow(RangeError);
+      const overflowResult = {
+        columns: [
+          {
+            name: "total",
+            sqlType: "numeric",
+            nullable: true,
+            type: { kind: "decimal", precision: null, scale: 0 },
+          },
+        ],
+        rowCount: 1,
+        rows: () => [{ total: 10n ** 400n }],
+        values: () => [10n ** 400n],
+      } as unknown as Parameters<typeof decodeResultRows>[0];
+      expect(() => decodeResultRows(overflowResult, { numeric: "number" })).toThrow(RangeError);
     } finally {
       await rawDb.destroy();
       await numDb.destroy();

@@ -61,7 +61,7 @@ export const INDEX_RANGE_MAX_FRACTION = 0.05;
  * Non-unique `= ANY(array)` lookups fetch rows randomly per matched locator, so they only beat
  * a vectorized columnar scan when one key matches a tiny fraction of the table.
  */
-export const ARRAY_LOOKUP_MAX_KEY_FRACTION = 0.01;
+const ARRAY_LOOKUP_MAX_KEY_FRACTION = 0.01;
 
 const DEFAULT_EQ_SEL = 0.005;
 /**

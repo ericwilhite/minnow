@@ -8,7 +8,7 @@ import type { ScalarExpr } from "./ir.js";
  * resumable frame: at most 11 bytes for an int4, 20 for an int8, 24 for a float8
  * ("-1.7976931348623157e+308"), 36 for a uuid and 15 for a time ("23:59:59.999999").
  */
-export const BOUNDED_TEXT_KINDS: ReadonlySet<string> = new Set([
+const BOUNDED_TEXT_KINDS: ReadonlySet<string> = new Set([
   "bool",
   "int32",
   "int64",
@@ -49,7 +49,7 @@ const TEMPORAL_TEXT_WIDTH: Readonly<Record<string, number>> = {
  * kernel. A batch of 2,048 such rows stays far below the 64 MiB text output limit, so the
  * kernel never refuses a value PostgreSQL would produce.
  */
-export const BOUNDED_TEXTCAT_BYTES = 8192;
+const BOUNDED_TEXTCAT_BYTES = 8192;
 
 /**
  * The most UTF-8 bytes `expr`, a TEXT expression, can produce for any row, when that bound is
@@ -58,7 +58,7 @@ export const BOUNDED_TEXTCAT_BYTES = 8192;
  * kind, a `varchar(n)` cast, a TEXT-to-TEXT cast of a bounded input, and `textcat` of two
  * bounded operands.
  */
-export function boundedTextBytes(expr: ScalarExpr): number | null {
+function boundedTextBytes(expr: ScalarExpr): number | null {
   if (expr.type.kind !== "text") return null;
   switch (expr.op) {
     case "literal": {

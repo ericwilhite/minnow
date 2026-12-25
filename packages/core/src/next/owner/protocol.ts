@@ -896,16 +896,6 @@ export type OwnerMessage =
   | DatabaseReplaced
   | { readonly t: "connectionReset" };
 
-/** Whether `message` is the last message about its seq. */
-export function isTerminal(message: OwnerMessage): boolean {
-  return (
-    message.t === "done" ||
-    message.t === "error" ||
-    message.t === "prepared" ||
-    message.t === "value"
-  );
-}
-
 // --- Parsing -----------------------------------------------------------------------------------
 
 /** A message that is not a protocol message or breaks its shape: the connection is closed. */

@@ -5,7 +5,6 @@ import { evalConstScalar } from "./const-eval.js";
 import { withAddedDefault } from "./added-default.js";
 import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
 import { statementRuleReach } from "../exec/statement-reach.js";
-import { nativeTriggerFiringEnabled } from "./native-trigger-gate.js";
 import {
   checkInput,
   checkPlan,
@@ -1860,10 +1859,7 @@ class ComposedSession implements EngineSession {
         this.#state = "failed";
         return failedRun(error);
       }
-      if (
-        nativeTriggerFiringEnabled() &&
-        !(openRoot.kind === "merge" && rowHookTables(tx.catalog, openRoot) !== null)
-      ) {
+      if (!(openRoot.kind === "merge" && rowHookTables(tx.catalog, openRoot) !== null)) {
         const reach = statementRuleReach(tx.catalog, openRoot.tableId, openRoot);
         if (reach.triggers || reach.unsupportedReferentialActions)
           return this.#nativeModify(active, activeParams, context, batchInput);
@@ -2018,10 +2014,7 @@ class ComposedSession implements EngineSession {
         const activeParams = resolved.params;
         const activeRoot = active.plan.root;
         if (activeRoot.op !== "modify") throw new TypeError("Missing modification root");
-        if (
-          nativeTriggerFiringEnabled() &&
-          !(activeRoot.kind === "merge" && rowHookTables(tx.catalog, activeRoot) !== null)
-        ) {
+        if (!(activeRoot.kind === "merge" && rowHookTables(tx.catalog, activeRoot) !== null)) {
           const reach = statementRuleReach(tx.catalog, activeRoot.tableId, activeRoot);
           if (reach.triggers || reach.unsupportedReferentialActions)
             return this.#startNative(active, activeParams, context, tx, batchInput);

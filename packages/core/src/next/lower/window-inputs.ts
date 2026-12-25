@@ -13,7 +13,7 @@ export function windowInputsOf(node: object): WindowInputs {
   return inputs.get(node) ?? empty;
 }
 
-export function rememberWindowInputs<T extends object>(node: T, value: WindowInputs): T {
+function rememberWindowInputs<T extends object>(node: T, value: WindowInputs): T {
   inputs.set(node, value);
   return node;
 }

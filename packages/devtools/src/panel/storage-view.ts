@@ -84,7 +84,7 @@ export function describeStat(key: string, value: unknown): string {
  * reports are rendered by their own keys rather than a fixed list, so a field the engine adds
  * shows up here without a change.
  */
-export function flattenStats(
+function flattenStats(
   report: Record<string, unknown>,
   prefix = "",
 ): Array<[string, string]> {

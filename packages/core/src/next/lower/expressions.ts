@@ -314,7 +314,7 @@ const BINARY_FUNCTIONS: Readonly<Record<string, string>> = {
 };
 
 /** The type a CAST target literal names (`"number-integer"` + `declaredTypeName`, …). */
-export function castTargetType(
+function castTargetType(
   target: Expression,
   catalog?: import("../access/catalog.js").CatalogView,
 ): PhysicalType {

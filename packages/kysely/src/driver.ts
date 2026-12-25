@@ -66,37 +66,6 @@ function setField(row: Record<string, unknown>, name: string, value: unknown): v
   }
 }
 
-/** Rows as the dialect hands them to Kysely: domain values decoded per `resultDecoding`. */
-export function decodedRows<R>(
-  rows: ReadonlyArray<Record<string, Value>>,
-  columns: readonly ResultColumn[],
-  decoding: MinnowResultDecoding,
-): R[] {
-  if (decoding.numeric === undefined && decoding.json === undefined) {
-    return rows as unknown as R[];
-  }
-  const decoders = buildDecoders(columns, decoding);
-  if (decoders.every((decoder) => decoder === undefined)) return rows as unknown as R[];
-  // Last column wins when duplicate names share one row object.
-  const lastByName = new Map<string, number>();
-  columns.forEach((column, index) => {
-    lastByName.set(column.name, index);
-  });
-  return rows.map((row) => {
-    let decoded: Record<string, unknown> = row;
-    for (const [name, index] of lastByName) {
-      const decode = decoders[index];
-      if (decode === undefined) continue;
-      const before = Object.prototype.hasOwnProperty.call(row, name) ? row[name] : undefined;
-      const after = decode(before);
-      if (after === before) continue;
-      if (decoded === row) decoded = { ...row };
-      setField(decoded, name, after);
-    }
-    return decoded as R;
-  });
-}
-
 export function decodeResultRows<R>(result: Result, decoding: MinnowResultDecoding): R[] {
   if (decoding.numeric === undefined && decoding.json === undefined) {
     return result.rows() as unknown as R[];

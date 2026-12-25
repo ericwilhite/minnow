@@ -392,9 +392,3 @@ export function sharedSignal(
   slot.composite ??= follower(signals);
   return slot.composite.signal;
 }
-
-/** `sharedSignal` as a `LinkedSignal`, for code written against links: nothing to release. */
-export function sharedLink(signals: readonly AbortSignal[]): LinkedSignal {
-  const signal = sharedSignal(signals);
-  return { signal, check: () => signal.throwIfAborted(), release: NONE };
-}

@@ -154,7 +154,7 @@ function createTableAs(tokens: readonly LeadingToken[]): boolean {
  * block comments nest), whitespace and comments between tokens; it ends at a top-level `;`.
  * Unterminated text runs to the end.
  */
-export function statementTokens(text: string, count: number): LeadingToken[] {
+function statementTokens(text: string, count: number): LeadingToken[] {
   const tokens: LeadingToken[] = [];
   let index = 0;
   let depth = 0;

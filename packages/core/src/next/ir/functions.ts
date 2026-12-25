@@ -403,7 +403,7 @@ export const IMPLICIT_CASTS: Readonly<Partial<Record<SqlType, readonly SqlType[]
 const NUMERIC_TYPES: readonly SqlType[] = ["int2", "int4", "int8", "float4", "float8", "numeric"];
 
 /** Explicit casts beyond numeric ↔ numeric and anything ↔ text (`pg_cast` among these types). */
-export const EXPLICIT_CASTS: Readonly<Partial<Record<SqlType, readonly SqlType[]>>> = {
+const EXPLICIT_CASTS: Readonly<Partial<Record<SqlType, readonly SqlType[]>>> = {
   bool: ["int4"],
   int4: ["bool"],
   date: ["timestamp", "timestamptz"],

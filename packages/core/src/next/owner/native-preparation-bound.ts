@@ -21,17 +21,17 @@ export const PREPARATION_TOKEN_BYTES = 1024;
 /** Retained string/byte content per source character. */
 export const PREPARATION_TEXT_BYTES = 4;
 /** Retained per column of a named table (types, names, default/generated slots). */
-export const PREPARATION_COLUMN_BYTES = 2048;
+const PREPARATION_COLUMN_BYTES = 2048;
 /** Retained per table a statement names, before its columns. */
-export const PREPARATION_TABLE_BYTES = 8192;
+const PREPARATION_TABLE_BYTES = 8192;
 /** Retained per index column or foreign key of a named table. */
-export const PREPARATION_KEY_BYTES = 512;
+const PREPARATION_KEY_BYTES = 512;
 /** Retained per lowered body before its tokens (plan root, runner and binding program). */
-export const PREPARATION_BODY_BYTES = 16384;
+const PREPARATION_BODY_BYTES = 16384;
 /** Retained per OLD/NEW binding (binding program column and slot). */
-export const PREPARATION_BINDING_BYTES = 512;
+const PREPARATION_BINDING_BYTES = 512;
 /** Retained per table rule set before its expressions (compiled program and defaults). */
-export const PREPARATION_RULE_BYTES = 16384;
+const PREPARATION_RULE_BYTES = 16384;
 
 export interface SqlScan {
   readonly tokens: number;
@@ -120,7 +120,7 @@ function textBytes(scan: SqlScan): number {
 }
 
 /** One named table's retained share: its columns, stored expressions and keys. */
-export function tablePreparationBound(table: TableDef): number {
+function tablePreparationBound(table: TableDef): number {
   let bytes = PREPARATION_TABLE_BYTES + PREPARATION_TEXT_BYTES * table.name.length;
   for (const column of table.columns) {
     bytes += PREPARATION_COLUMN_BYTES + PREPARATION_TEXT_BYTES * column.name.length;
@@ -203,7 +203,7 @@ export function containerPreparationBound(
   );
 }
 /** A zoned timestamp clock parameter: a small fixed object with one bigint. */
-export const CLOCK_BOUND_BYTES = 1024;
+const CLOCK_BOUND_BYTES = 1024;
 
 /**
  * A superset of the command reach (owner/command-reach.ts) and its preparation bound, from the
