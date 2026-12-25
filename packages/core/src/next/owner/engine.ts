@@ -1,7 +1,7 @@
 import type { LiveRuntime } from "../live/runtime.js";
 import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
 /**
- * The owner worker's inside: the boundary between the protocol server (this track) and the
+ * The owner worker's inside: the boundary between the protocol server and the
  * engine composed from the other tracks. The server owns connections, request admission and
  * outcomes, liveness, cancellation, frame delivery, session state and the idle-transaction
  * timeout; the engine owns planning, execution, writes and storage.
