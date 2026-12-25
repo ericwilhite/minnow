@@ -201,10 +201,6 @@ function retainedOf(owner: LentHoldings, pinned: number): number {
 }
 
 /**
- * The knot check's cache said "no knot" where the whole order finds one (`VERIFY_KNOT_CACHE`):
- * an input the order reads is missing from `#knotInputs`. A programming error, never a refusal.
- */
-/**
  * The knot ledger's opening state differs from the safety order's own (`VERIFY_KNOT_CACHE`): a
  * member's part kept past a change, or a total the order counts differently.
  */
@@ -218,6 +214,10 @@ export class StaleKnotLedgerError extends Error {
   }
 }
 
+/**
+ * The knot check's cache said "no knot" where the whole order finds one (`VERIFY_KNOT_CACHE`):
+ * an input the order reads is missing from `#knotInputs`. A programming error, never a refusal.
+ */
 export class KnotCacheInvariantError extends Error {
   readonly code = "MINNOW_KNOT_CACHE_INVARIANT";
   constructor(blocked: readonly string[]) {
@@ -950,12 +950,6 @@ function roomShortfall(
   );
 }
 
-interface RoomState {
-  readonly used: number;
-  readonly loaned: number;
-  readonly idle: number;
-}
-
 /** The most `roomShortfall` lets one request of that class take from `state`. */
 function roomMost(
   governor: { readonly capBytes: number; readonly reserveBytes: number },
@@ -1280,16 +1274,16 @@ class KnotLedger {
     return grant instanceof GrantImpl && this.#refs.has(grant);
   }
 
-  /**
-   * What the members keep, values read now: their grants (each once), figure pins, retained input
-   * and unions (`members`' spaces); and the figure pins in each lent owner.
-   */
   /** The members' pin sets of `space` (`sync`ed). */
   setsOf(space: PinSpace): readonly PinSet[] {
     const entry = this.#spaces.get(space);
     return entry === undefined ? [] : [...entry.sets.values()];
   }
 
+  /**
+   * What the members keep, values read now: their grants (each once), figure pins, retained input
+   * and unions (`members`' spaces); and the figure pins in each lent owner.
+   */
   totals(): {
     used: number;
     loaned: number;
@@ -1623,8 +1617,6 @@ class GrantImpl implements Grant {
   }
 }
 
-/** The reference governor: rules 1–8. */
-/** One holder in a stall report: the grants of one label, summed. */
 /** One grant, reported synchronously at the moment the governor makes it (`observeGrants`). */
 export interface GrantEvent {
   readonly label: string;
@@ -1642,6 +1634,7 @@ export interface GrantEvent {
   };
 }
 
+/** One holder in a stall report: the grants of one label, summed. */
 export interface StallHolder {
   readonly label: string;
   readonly held: number;
@@ -1724,6 +1717,7 @@ export const QUIET_TICKS = 3;
 export const STORAGE_FULL_HOLDS =
   "needs memory that holds rows full browser storage cannot take: retry once there is room";
 
+/** The reference governor: rules 1–8. */
 export class Governor implements MemoryGovernor {
   /**
    * Test builds only; null in production. When set, a queued request that sees no governor
@@ -2038,23 +2032,8 @@ export class Governor implements MemoryGovernor {
     // judging the other jobs beside what is held now too decides nothing more).
     const unnamedJob = (job: Request) => returnsOf.get(job) === null && job.owner === undefined;
     // What is held now, less the members' own spillable grants whose reclaim is not asked yet:
-    // that reclaim returns them (#71 r4 F1).
-    let ownSpillable = 0;
-    const spillableSeen = new Set<Grant>();
-    for (const member of live)
-      if (member.unasked)
-        for (const grant of member.holdings.grants)
-          if (
-            grant instanceof GrantImpl &&
-            grant.governor === this &&
-            !grant.closed &&
-            grant.spillable &&
-            !spillableSeen.has(grant)
-          ) {
-            spillableSeen.add(grant);
-            ownSpillable += grant.held;
-          }
-    const now = { used: this.usedBytes - ownSpillable, loaned: this.#loaned, idle: 0 };
+    // that reclaim returns them.
+    const now = this.#heldNow(members);
     // Of each grant, the most any served job returns (never the sum: two jobs naming one account
     // return it once).
     const credited = new Map<Grant, number>();
@@ -3522,53 +3501,10 @@ export class Governor implements MemoryGovernor {
     }
   }
 
-  /**
-   * `NativeGrantGroupOptions.statementWaits`: the oldest such job the safety order never serves
-   * (judged beside every waiting member, every finite holder released) that would fit without the
-   * memory held for outside events is refused, transient. A job that would not fit even without
-   * them is left as other owner work is. Read only while such a job waits beside such memory.
-   */
-  #refuseBesideOutside(members: readonly Member[]): boolean {
-    const candidate = (request: Request) =>
-      request.statementWaits === true &&
-      request.holdings === null &&
-      request.pending.size === 0 &&
-      request.reclaimTried;
-    if (!this.#holders.some(candidate)) return false;
-    const outside = this.pinnedCacheBytes + this.callerHeldBytes;
-    if (outside <= 0) return false;
-    const progress = this.#progress;
-    const { state, left, without } = this.#bank(members, false);
-    if (this.#progress !== progress) return false;
-    let freed: RoomState | null = null;
-    for (const job of left) {
-      if (!candidate(job)) continue;
-      const rawRoom = roomMost(this, state, job.includesProgress);
-      // Fits once the outside events release what they keep, counted as the state counts it (a
-      // parked cursor's progress loan frees no ordinary room: Neon P2-3).
-      freed ??= without();
-      if (job.bytes > roomMost(this, freed, job.includesProgress)) continue;
-      const queue = this.#queueOf(job);
-      if (queue === null) continue;
-      this.#reject(
-        queue,
-        job,
-        this.#refusal(job.label, job.bytes, job.includesProgress, Math.max(0, rawRoom), "external"),
-      );
-      return true;
-    }
-    return false;
-  }
-
-  #outsideBlockErrorFor(
-    chain: HolderChain,
+  #findOutsideBlocked(
     members: readonly Member[],
-  ): MemoryAdmissionError | null {
-    const candidate = (request: Request) =>
-      request.chain === chain &&
-      request.holdings === null &&
-      request.pending.size === 0 &&
-      request.reclaimTried;
+    candidate: (request: Request) => boolean,
+  ): { readonly job: Request; readonly error: MemoryAdmissionError } | null {
     if (!this.#holders.some(candidate)) return null;
     const outside = this.pinnedCacheBytes + this.callerHeldBytes;
     if (outside <= 0) return null;
@@ -3579,17 +3515,60 @@ export class Governor implements MemoryGovernor {
     for (const job of left) {
       if (!candidate(job)) continue;
       const rawRoom = roomMost(this, state, job.includesProgress);
+      // Fits once the outside events release what they keep, counted as the state counts it (a
+      // parked cursor's progress loan frees no ordinary room).
       freed ??= without();
       if (job.bytes > roomMost(this, freed, job.includesProgress)) continue;
-      return this.#refusal(
-        job.label,
-        job.bytes,
-        job.includesProgress,
-        Math.max(0, rawRoom),
-        "external",
-      );
+      return {
+        job,
+        error: this.#refusal(
+          job.label,
+          job.bytes,
+          job.includesProgress,
+          Math.max(0, rawRoom),
+          "external",
+        ),
+      };
     }
     return null;
+  }
+
+  /**
+   * `NativeGrantGroupOptions.statementWaits`: the oldest such job the safety order never serves
+   * (judged beside every waiting member, every finite holder released) that would fit without the
+   * memory held for outside events is refused, transient. A job that would not fit even without
+   * them is left as other owner work is. Read only while such a job waits beside such memory.
+   */
+  #refuseBesideOutside(members: readonly Member[]): boolean {
+    const hit = this.#findOutsideBlocked(
+      members,
+      (request) =>
+        request.statementWaits === true &&
+        request.holdings === null &&
+        request.pending.size === 0 &&
+        request.reclaimTried,
+    );
+    if (hit === null) return false;
+    const queue = this.#queueOf(hit.job);
+    if (queue === null) return false;
+    this.#reject(queue, hit.job, hit.error);
+    return true;
+  }
+
+  #outsideBlockErrorFor(
+    chain: HolderChain,
+    members: readonly Member[],
+  ): MemoryAdmissionError | null {
+    return (
+      this.#findOutsideBlocked(
+        members,
+        (request) =>
+          request.chain === chain &&
+          request.holdings === null &&
+          request.pending.size === 0 &&
+          request.reclaimTried,
+      )?.error ?? null
+    );
   }
 
   ownerWorkBlocked(chain: HolderChain, holdings: WaitingHoldings): MemoryAdmissionError | null {
