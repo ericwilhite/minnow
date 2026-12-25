@@ -4,89 +4,13 @@
  * operator's close and abort release its state (exec/pipeline.ts); R23 for yields.
  */
 import { describe, expect, it } from "vitest";
-import type { AggregateCall } from "../../ir/ir.js";
 import { bigintBytes } from "../../memory/governor.js";
-import type { ByteCharge } from "../../vector/varlen.js";
-import type { Batch } from "../../vector/vector.js";
-import { I32, UNCHARGED, col, decimal, decimals, numbers } from "../kernels/test-support.js";
-import { IDENTITY, OutputArena } from "../kernels/vectors.js";
-import type { Operator, PushResult } from "../pipeline.js";
-import { AggregateOperator, type AggregateOptions } from "./aggregate.js";
+import { decimal, decimals } from "../kernels/test-support.js";
+import { IDENTITY } from "../kernels/vectors.js";
+import { avgOperator, counting, feed, sinkOf } from "./review-helpers.test-support.js";
 import { accumulatorFor } from "./states.js";
 
 const D = decimal(null, null);
-
-function counting(): ByteCharge & { held: number } {
-  const charge = {
-    held: 0,
-    allocate(bytes: number) {
-      charge.held += bytes;
-      return true;
-    },
-    free(bytes: number) {
-      charge.held -= bytes;
-    },
-  };
-  return charge;
-}
-
-const sinkOf = (push: (batch: Batch) => PushResult): Operator => ({
-  push,
-  ready: () => Promise.resolve(),
-  finish: () => undefined,
-  abort: () => undefined,
-});
-
-function avgOperator(
-  charge: ByteCharge,
-  sink: Operator,
-  options?: AggregateOptions,
-): AggregateOperator {
-  const avg: AggregateCall = {
-    fn: "avg",
-    type: D,
-    args: [col(1, D)],
-    distinct: false,
-    filter: null,
-    orderBy: [],
-  };
-  return new AggregateOperator(
-    {
-      id: 1,
-      op: "aggregate",
-      output: [],
-      input: { id: 0, op: "values", output: [], rows: [] },
-      groupBy: [0],
-      groupingSets: null,
-      aggregates: [avg],
-    },
-    { arena: new OutputArena(UNCHARGED, 2048), input: [I32, D], params: { slots: [] } },
-    charge,
-    sink,
-    options,
-  );
-}
-
-/** 2,048 groups, each averaging `x`, in 16 input batches of 128 rows. */
-function feed(operator: AggregateOperator, x: bigint, groups = 2048): void {
-  for (let from = 0; from < groups; from += 128)
-    operator.push({
-      length: 128,
-      selection: null,
-      columns: [
-        numbers(
-          I32,
-          Array.from({ length: 128 }, (_, i) => from + i),
-        ),
-        decimals(
-          D,
-          Array.from({ length: 128 }, () => [x, 0] as const),
-          "wide",
-          0,
-        ),
-      ],
-    });
-}
 
 /** Captures the arrays a callback pushes BigInts into (the AVG cache), restoring `push` after. */
 function capturingBigIntArrays<T>(run: () => T): { result: T; arrays: bigint[][] } {

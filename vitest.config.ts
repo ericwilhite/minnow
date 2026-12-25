@@ -219,6 +219,11 @@ export default defineConfig({
         "packages/core/src/testing/reach-union.ts",
         "packages/core/src/testing/reach-unions.ts",
         "packages/core/src/testing/directory-compat-seeds.test-support.ts",
+        "packages/core/src/next/exec/agg/restored-fixture.test-support.ts",
+        "packages/core/src/next/exec/agg/review-helpers.test-support.ts",
+        "packages/core/src/next/testing/json-pressure.test-support.ts",
+        "packages/core/src/next/testing/progress-pressure.test-support.ts",
+        "packages/react/src/worker-fixture.test.fixture.ts",
       ],
       /**
        * A ratchet, not a target. Each floor sits just under what the suite measured when it was

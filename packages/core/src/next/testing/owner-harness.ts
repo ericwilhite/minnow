@@ -10,7 +10,12 @@ import { MemorySpillService } from "../spill/memory-spill.js";
 import { ProtocolClient } from "../owner/client.js";
 import { composeEngine } from "../owner/compose.js";
 import type { StatementPlanner } from "../owner/planner.js";
-import { PROTOCOL_VERSION, type OwnerMessage, type WireValue } from "../owner/protocol.js";
+import {
+  PROTOCOL_VERSION,
+  type OwnerMessage,
+  type PreparedStatementKind,
+  type WireValue,
+} from "../owner/protocol.js";
 import { OwnerServer, type ServerPort } from "../owner/server.js";
 import { createLowerer } from "../lower/create.js";
 import { StandinExecutor, StandinWritePath, withTestStatements } from "./owner-standins.js";
@@ -213,4 +218,84 @@ export async function seed(client: ProtocolClient, rows = 3): Promise<void> {
   await client.query("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, name TEXT)");
   for (let id = 1; id <= rows; id++)
     await client.query("INSERT INTO t VALUES ($1, $2, $3)", [id, 0, `row ${String(id)}`]);
+}
+
+/** A fake owner port: welcomes every hello, records what the client sends, replies on demand. */
+export function fakeOwner() {
+  const sent: Array<Record<string, unknown>> = [];
+  const port = {
+    onmessage: null as ((event: { data: unknown }) => void) | null,
+    close: () => undefined,
+    postMessage(message: Record<string, unknown>) {
+      sent.push(message);
+      if (message.t === "hello")
+        queueMicrotask(() =>
+          port.onmessage?.({
+            data: { t: "welcome", databaseId: 1n, ownerId: "o", protocol: PROTOCOL_VERSION },
+          }),
+        );
+    },
+  };
+  const reply = (data: unknown) => {
+    port.onmessage?.({ data });
+  };
+  const lastSeq = () => sent.at(-1)?.seq as number;
+  const done = (seq: number, command: string, transaction: string) => {
+    reply({
+      t: "done",
+      seq,
+      columns: [],
+      frames: [],
+      summary: {
+        command,
+        rowCount: null,
+        counts: null,
+        lsn: null,
+        replayed: false,
+        closedEarly: false,
+        transaction,
+        catalogVersion: 1,
+      },
+    });
+  };
+  const doneFrames = (seq: number, frames: unknown[]) => {
+    reply({
+      t: "done",
+      seq,
+      columns: [],
+      frames,
+      summary: {
+        command: "SELECT",
+        rowCount: 1,
+        counts: null,
+        lsn: null,
+        replayed: false,
+        closedEarly: false,
+        transaction: "idle",
+        catalogVersion: 1,
+      },
+    });
+  };
+  const prepared = (seq: number, id: number, statementKind: PreparedStatementKind) => {
+    reply({
+      t: "prepared",
+      seq,
+      id,
+      columns: [],
+      parameters: [],
+      catalogVersion: 1,
+      controlsTransaction: statementKind !== "other",
+      statementKind,
+      readOnly: false,
+    });
+  };
+  return {
+    port: port as unknown as MessagePort,
+    sent,
+    reply,
+    lastSeq,
+    done,
+    doneFrames,
+    prepared,
+  };
 }

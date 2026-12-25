@@ -26,29 +26,9 @@ import { IDENTITY, OutputArena } from "../kernels/vectors.js";
 import { yieldTask, type Operator, type PushResult } from "../pipeline.js";
 import { AggregateOperator, type AggregateOptions } from "./aggregate.js";
 import { Charged, GroupTable } from "./groups.js";
+import { counting } from "./review-helpers.test-support.js";
 import { accumulatorFor } from "./states.js";
 import { GroupValues, flatBytes } from "./values.js";
-
-/** A charge that counts what is held, optionally refusing. */
-function counting(refuse: (bytes: number) => boolean = () => false): ByteCharge & {
-  held: number;
-  peak: number;
-} {
-  const charge = {
-    held: 0,
-    peak: 0,
-    allocate(bytes: number) {
-      if (refuse(bytes)) return false;
-      charge.held += bytes;
-      charge.peak = Math.max(charge.peak, charge.held);
-      return true;
-    },
-    free(bytes: number) {
-      charge.held -= bytes;
-    },
-  };
-  return charge;
-}
 
 function aggregate(
   input: readonly PhysicalType[],
