@@ -174,6 +174,22 @@ export class MarkTable {
   }
 
   /**
+   * Restamps the marks at `positions[from, to)` to `lsn` where those are few for this table, and
+   * says whether it did: `restampAllPending` walks the whole table, which a commit of one row
+   * among 30,000 deleted before it pays for every time. Never allocates: a bitmap, whose one seq
+   * is restamped at once, is left to that walk.
+   */
+  restampFew(positions: Uint16Array, from: number, to: number, lsn: number): boolean {
+    const slots = (this.#data?.length ?? 0) / 2;
+    if ((to - from) * 8 > slots) return false;
+    for (let k = from; k < to; k++) {
+      const position = positions[k] ?? 0;
+      if (this.has(position)) this.set(position, lsn);
+    }
+    return true;
+  }
+
+  /**
    * Restamps every pending mark (`seq >= PENDING_BASE`) in this table to `lsn` without allocating.
    * O(1) when the table has no pending marks or is in uniform-seq bitmap mode; one linear pass
    * over `#data` otherwise.

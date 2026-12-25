@@ -199,7 +199,8 @@ export function restampRows(record: DeletedRows, seq: number): void {
   const { positions } = record;
   for (const run of record.runs) {
     if (run.memtable !== null) {
-      for (let k = run.from; k < run.to; k++) run.memtable.deletions.set(positions[k] ?? 0, seq);
+      const marks = run.memtable.deletions;
+      if (!marks.restampFew(positions, run.from, run.to, seq)) marks.restampAllPending(seq);
     } else {
       run.deletes.restampRun(run.groupId, positions, run.from, run.to, seq);
     }

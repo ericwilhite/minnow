@@ -416,6 +416,9 @@ function hexId(bytes: Uint8Array): string {
   return out;
 }
 
+/** Undo entries up to which a commit restamps its deleted rows by their positions (`restamp`). */
+const SMALL_COMMIT_UNDOS = 64;
+
 export class TransactionImpl implements WriteTransaction {
   readonly baseLsn: number;
   state: WriteTransaction["state"] = "open";
@@ -1065,6 +1068,9 @@ export class TransactionImpl implements WriteTransaction {
     if (this.#trackedUndoLen === this.undo.length) {
       for (const memtable of this.#touchedMemtables) memtable.restamp(PENDING_BASE, lsn);
       for (const delta of this.#touchedDeltas) delta.restampPending(lsn);
+      // A small commit's own rows first: then nothing is pending, and no table is walked.
+      if (this.#deleteUndos > 0 && this.undo.length <= SMALL_COMMIT_UNDOS)
+        for (const entry of this.undo) if (entry.kind === "deletes") restampRows(entry, lsn);
       for (const marks of this.#touchedMarks) marks.restampAllPending(lsn);
       for (const built of this.#touchedBuilds) built.seq = lsn;
       return;

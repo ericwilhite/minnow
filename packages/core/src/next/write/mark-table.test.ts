@@ -252,10 +252,12 @@ it("countUnder, countBetween, collect*, fillBitsUnder, and prunedBytes match Map
   checkAll();
 
   // Restamp half of pending marks to committed LSN 25; delete the other half (rollback)
-  for (let i = 0; i < 10; i++) {
-    table.set(200 + i, 25);
-    model.set(200 + i, 25);
-  }
+  const positions = Uint16Array.from({ length: 400 }, (_, i) => 200 + i);
+  expect(table.restampFew(positions, 0, 400, 24)).toBe(false); // Too many: a walk is cheaper.
+  checkAll();
+  expect(table.restampFew(positions, 0, 10, 25)).toBe(true);
+  for (let i = 0; i < 10; i++) model.set(200 + i, 25);
+  checkAll();
   for (let i = 10; i < 20; i++) {
     expect(table.delete(200 + i)).toBe(true);
     model.delete(200 + i);
@@ -420,6 +422,9 @@ it("compact uniform-seq bitmap covers growth, O(1) pending restamp, promotion, r
 
   // 2. O(1) restampAllPending changes every pending mark to committed LSN 42 with zero allocation.
   limit = held;
+  // One row's restamp would turn the bitmap into a hash table: left to the restamp of all.
+  expect(table.restampFew(Uint16Array.of(5), 0, 1, 42)).toBe(false);
+  expect(table.get(5)).toBe(pendingSeq);
   expect(table.restampAllPending(42)).toBe(true);
   expect(table.get(0)).toBe(42);
   expect(table.get(32_767)).toBe(42);

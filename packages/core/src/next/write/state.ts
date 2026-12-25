@@ -122,15 +122,10 @@ export class GroupDeletes {
     if (marks?.has(position) === true) marks.set(position, seq);
   }
 
-  /** Restamps a run of pending marks of one committing transaction (O(1) for uniform bitmaps; never allocates). */
+  /** Restamps a run of one committing transaction's marks, or every pending one. Never allocates. */
   restampRun(groupId: number, positions: Uint16Array, from: number, to: number, seq: number): void {
     const marks = this.byGroup.get(groupId);
-    if (marks === undefined) return;
-    if (marks.restampAllPending(seq)) return;
-    for (let k = from; k < to; k++) {
-      const position = positions[k] ?? 0;
-      if (marks.has(position)) marks.set(position, seq);
-    }
+    if (marks?.restampFew(positions, from, to, seq) === false) marks.restampAllPending(seq);
   }
 
   /** Positions of `groupId` deleted with `after < seq ≤ bound`. */

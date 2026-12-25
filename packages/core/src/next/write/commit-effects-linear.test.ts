@@ -5,10 +5,12 @@
  * commit quadratic: 42% of a 20,000-row trigger INSERT's CPU. Law: undo reads per entry stay
  * bounded as the log grows, and the committed rows are exactly the transaction's.
  */
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { createReach, COMMIT_EFFECTS_LINEAR_REACH } from "../../testing/reach.js";
 import type { Undo } from "./transaction.js";
+import { MAX_STATEMENTS, PENDING_BASE } from "../access/snapshot.js";
 import { probe } from "./crash-sweep.test-support.js";
+import { MarkTable } from "./mark-table.js";
 import {
   autocommit,
   batch,
@@ -17,6 +19,7 @@ import {
   INT,
   ints,
   locators,
+  rowsOf,
   rules,
   tableInput,
 } from "./test-support.js";
@@ -122,3 +125,53 @@ it("encodes a commit with undo reads linear in its undo entries", async () => {
   expect(perEntry(large)).toBeLessThan(perEntry(small) * 1.25 + 1);
   reach.assertReached();
 }, 300_000);
+
+/**
+ * Law: this file's: a commit costs what it changed. The marks of a row group's deleted rows are one
+ * hash table, and `restampAllPending` walks all of it: a commit of one deleted row among 1,000
+ * deleted before it must leave that walk nothing to do.
+ */
+it("a commit of one deleted row walks no table of the rows deleted before it", async () => {
+  const h = new Harness("strict", "memory");
+  const path = await h.open();
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- forwarded with its receiver
+  const { restampAllPending } = MarkTable.prototype;
+  const walked: number[] = [];
+  try {
+    let t = -1;
+    await autocommit(path, async (s) => {
+      const created = await s.changeCatalog({
+        kind: "createTable",
+        table: tableInput("t", [column("id", INT, false)]),
+      });
+      t = created.id ?? -1;
+    });
+    const ids = Array.from({ length: 2_000 }, (_, k) => k);
+    await autocommit(path, (s) => s.table(t).insert(batch(ints(ids)), null));
+    await path.compact();
+    const at = await probe(path, t, path.catalog.table(t)?.primaryKey ?? 0, ids);
+    const remove = (rows: readonly number[]) =>
+      autocommit(path, (s) => s.table(t).delete(batch(locators(rows, t)), null));
+    // Two commits: marks of one alone are a bitmap, restamped at once.
+    await remove(at.filter((_, k) => k % 4 === 1));
+    await remove(at.filter((_, k) => k % 4 === 3));
+    vi.spyOn(MarkTable.prototype, "restampAllPending").mockImplementation(function (
+      this: MarkTable,
+      lsn: number,
+    ) {
+      if (this.size > 500)
+        walked.push(this.collectBetween(PENDING_BASE - 1, PENDING_BASE + MAX_STATEMENTS).length);
+      return restampAllPending.call(this, lsn);
+    });
+    await remove(at.slice(0, 1));
+    expect(walked).toEqual([0]);
+    // That row is deleted, and no other one with it.
+    const snapshot = path.pin();
+    const left = (await rowsOf(snapshot, t)).map(([id]) => Number(id)).sort((a, b) => a - b);
+    snapshot.release();
+    expect(left).toEqual(ids.filter((id) => id % 2 === 0 && id > 0));
+  } finally {
+    vi.restoreAllMocks();
+    await h.close();
+  }
+});
