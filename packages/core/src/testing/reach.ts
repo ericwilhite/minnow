@@ -18178,6 +18178,18 @@ export const CORRELATED_KEY_REACH = [
   "an UPDATE to the answer",
 ] as const;
 
+/** next/testing/planning-fixes-review-pglite.test.ts: entries that hide the LATERAL steps. */
+export const HIDDEN_ALIAS_REACH = [
+  "aggregate step",
+  "first row step",
+  "shared prefix",
+  "alias of a step used again",
+  "count",
+  "first row",
+  "EXISTS",
+  "IN",
+] as const;
+
 /** `checkIntegrity()` while DDL commits (`integrity-beside-ddl`). */
 export const INTEGRITY_BESIDE_DDL_REACH = [
   "DROP TABLE during the check",
