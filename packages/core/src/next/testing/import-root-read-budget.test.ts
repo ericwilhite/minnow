@@ -10,7 +10,7 @@
  *
  * One root is too large for a prepaid frame: the snapshot's or the old database's. The publish's
  * acknowledgement is lost after a durable write and the caller cancels at that moment. The reopen
- * then finds the governor full and is refused, and the slots decide the answer: published (53200).
+ * then finds the governor full and is refused, and the slots decide the answer: published (40003).
  */
 import { IDBFactory } from "fake-indexeddb";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -268,7 +268,7 @@ for (const store of ["OPFS", "IndexedDB"] as const)
       ).toBe(true);
       expect(fitsAtEntry, "the reopen found the governor full").toBe(false);
       expect(rows, "the snapshot is the database").toEqual([[1]]);
-      expect((outcome as { sqlState?: string }).sqlState).toBe("53200");
+      expect(outcome).toMatchObject({ name: "ImportPublishedError", sqlState: "40003" });
       expect((outcome as Error).message).toMatch(/published/);
       // Until a slot shows the new root (#71 r10 review P2: one is enough).
       expect(reads.length, "a slot read under pressure").toBeGreaterThan(0);

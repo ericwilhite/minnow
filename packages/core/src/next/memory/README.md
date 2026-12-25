@@ -406,7 +406,7 @@ and when the cleanup failed:
   Reconnecting starts a new owner over the old database (`testing/import-step-down-host.test.ts`);
   the database in the page does that by itself (`testing/page-recovery.test.ts`).
 - **Advanced (published):** the import succeeds when the reopen fits and the cleanup finished.
-  Otherwise it ends at once with `ImportPublishedError` (SQLSTATE 53200), and a fresh open sees it;
+  Otherwise it ends at once with `ImportPublishedError` (SQLSTATE 40003), and a fresh open sees it;
   the reopen's or the cleanup's fault is its `cause` (#71 r10 review P1 1: a cleanup fault was
   answered bare).
 - **Unknown (the deciding read failed):** the import rejects with `ImportOutcomeUnknownError`

@@ -6094,7 +6094,7 @@ one slot holding a newer root proves it, whatever the other slot does. Then:
   before any attempt, with the fault itself. A bare storage error from an import therefore means no
   publish was attempted, and the old database stands.
 - **Published:** it succeeds when the owner reopened and cleaned up. Otherwise it rejects with
-  `ImportPublishedError` (SQLSTATE 53200, code `MINNOW_IMPORT_PUBLISHED`; the fault, the reopen's
+  `ImportPublishedError` (SQLSTATE 40003, code `MINNOW_IMPORT_PUBLISHED`; the fault, the reopen's
   or the cleanup's, is its `cause`), and a fresh open sees it. `classifyError` never calls it
   retryable.
 - **Unknown** (the publish was attempted, its acknowledgement was lost, and neither the reopened

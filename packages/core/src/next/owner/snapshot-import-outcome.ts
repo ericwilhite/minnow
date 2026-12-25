@@ -79,7 +79,7 @@ export interface ImportAnswer {
  * The snapshot was published, but the owner could not reopen: its caller cancelled while the
  * reopen waited for memory, the reopen could not fit, or it failed (a storage fault, its `cause`);
  * or cleaning up after it failed (#71 r10 review P1 1, the fault its `cause`).
- * SQLSTATE 53200 either way, so a published import is never answered with a bare storage error
+ * SQLSTATE 40003 either way, so a published import is never answered with a bare storage error
  * (#71 r9 review P1 1). The owner steps down unopened, and a fresh open sees the imported database.
  */
 export function publishedUnopened(
@@ -106,7 +106,7 @@ export function publishedUnopened(
  *   (`slots`), else nobody can.
  *
  * Then:
- * - published: success when the owner reopened and cleaned up; else `ImportPublishedError` (53200,
+ * - published: success when the owner reopened and cleaned up; else `ImportPublishedError` (40003,
  *   `publishedUnopened`), the fault as its cause;
  * - not published: the caller's own reason when it cancelled, whatever else failed (#71 r8 P2,
  *   r10 review P2); after an attempt, `ImportNotPublishedError`, its cause the fault that stopped

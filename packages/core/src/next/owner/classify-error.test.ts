@@ -463,7 +463,12 @@ describe("1.0 classifyError()", () => {
             retryable: false,
             mayHavePublished: true,
             connectionUsable: false,
-            sqlState: "53200",
+            sqlState: "40003",
+          });
+          // Code that knows only the SQLSTATE (a client older than this error) does not repeat it.
+          expect(classifyError({ sqlState: classifyError(each).sqlState })).toMatchObject({
+            retryable: false,
+            mayHavePublished: true,
           });
           // Also below an error that wraps it.
           expect(classifyError(new Error("import", { cause: each }))).toMatchObject({

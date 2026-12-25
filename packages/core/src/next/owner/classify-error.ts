@@ -407,7 +407,7 @@ function classifyRecord(
       retryable: false,
       mayHavePublished: true,
       connectionUsable: false,
-      sqlState: sqlState ?? "53200",
+      sqlState: sqlState ?? "40003",
     };
   }
   if (

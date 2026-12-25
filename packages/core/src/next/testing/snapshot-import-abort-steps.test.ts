@@ -4,7 +4,7 @@
  * atomic, and a recovered new incarnation proves it, so a late cancellation can finish
  * successfully. A cancellation before publication rejects with the signal's reason and keeps the
  * old data. A cancellation after publication still ends any wait at once: when the owner's reopen
- * cannot be funded then, the import rejects with a typed 53200 saying the snapshot was published,
+ * cannot be funded then, the import rejects with `ImportPublishedError` (40003),
  * the owner steps down, and a fresh open sees the imported data. No step waits, and the governor
  * drains to zero.
  *
@@ -31,9 +31,6 @@ type Step =
   | "the reopen fits"
   | "the startup waits"
   | "the owner minimum waits";
-
-const code = (error: unknown) =>
-  (error as { sqlState?: string } | null)?.sqlState ?? (error as Error | null)?.message;
 
 async function importCancelled(step: Step) {
   const source = await snapshotOwner("OPFS", "source"),
@@ -179,10 +176,10 @@ it("finishes a cancellation after publication when the reopen fits", async () =>
   expect(r.seen.every((s) => s.missing === 0)).toBe(true);
 });
 
-it("ends a reopen wait after publication with a typed 53200 saying it was published", async () => {
+it("ends a reopen wait after publication with an error saying it was published", async () => {
   for (const step of ["the startup waits", "the owner minimum waits"] as const) {
     const r = await importCancelled(step);
-    expect(code(r.outcome), step).toBe("53200");
+    expect(r.outcome, step).toMatchObject({ name: "ImportPublishedError", sqlState: "40003" });
     expect((r.outcome as Error).message, step).toMatch(/published/u);
     expect(r.elapsed, step).toBeLessThan(2_000);
     expect(r.fatal, step).toBe(true);

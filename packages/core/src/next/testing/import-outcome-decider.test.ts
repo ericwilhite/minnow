@@ -81,7 +81,7 @@ for (const store of STORES)
         expect(seen.failures, "the cleanup fault was injected").toBe(1);
         expect(await freshRows(backend, 64)).toEqual([[1]]);
         if (result === "ok") throw new Error("the cleanup fault was not answered");
-        expect(result.sqlState).toBe("53200");
+        expect(result).toMatchObject({ name: "ImportPublishedError", sqlState: "40003" });
         expect(result.message).toMatch(/published/);
         expect((result.cause as Error | undefined)?.message).toMatch(/truncate failed/);
       });
@@ -154,7 +154,7 @@ for (const store of STORES)
       } else {
         expect(seen.delivered).toBe(1);
         if (result === "ok") throw new Error("the reopen fit with the slots offline");
-        expect(result.sqlState).toBe("53200");
+        expect(result).toMatchObject({ name: "ImportPublishedError", sqlState: "40003" });
         expect(result.message).toMatch(/published/);
       }
     });
@@ -209,7 +209,10 @@ for (const store of STORES)
         expect(seen.failed).toBeGreaterThan(0);
         expect(await freshRows(backend, 64)).toEqual([[1]]);
         if (result === "ok") throw new Error("the reopen fit with a slot unreadable");
-        expect(result.sqlState).toBe(unreadable === "older" ? "53200" : "40003");
+        expect(result.sqlState).toBe("40003");
+        expect(result.name).toBe(
+          unreadable === "older" ? "ImportPublishedError" : "ImportOutcomeUnknownError",
+        );
       });
 
 // P2: a caller that cancelled where the old database is shown to stand gets its own reason, even
@@ -275,9 +278,10 @@ for (const store of STORES)
       expect(seen.reopenReads, "the reopen's read failed").toBeGreaterThan(0);
       if (old) expect(result).toBe(reason);
       else if (mode === "lost, the new root")
-        expect(result).toMatchObject({ sqlState: "53200", message: /published/ });
+        expect(result).toMatchObject({ name: "ImportPublishedError", sqlState: "40003" });
       else
         expect(result).toMatchObject({
+          name: "ImportOutcomeUnknownError",
           sqlState: "40003",
           cause: { message: "the deciding read failed" },
         });

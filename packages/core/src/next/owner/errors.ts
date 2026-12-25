@@ -321,12 +321,14 @@ export class ImportNotPublishedError extends MinnowError {
 /**
  * A snapshot import replaced the database, and then its owner could not open the store again, or
  * could not clean up: `cause` says why, `message` in which way. The imported data is stored. Do
- * not import again: open the database again to see it. SQLSTATE 53200, whatever the cause (#71 r9
- * review P1 1: a published import is never answered with a bare storage error).
+ * not import again: open the database again to see it. SQLSTATE 40003 as for the other import whose
+ * caller must look before it acts, whatever the cause (#71 r9 review P1 1: a published import is
+ * never answered with a bare storage error): code that knows only the SQLSTATE repeats a statement
+ * after 53200, never after 40003.
  */
 export class ImportPublishedError extends MinnowError {
   readonly code = "MINNOW_IMPORT_PUBLISHED";
-  override readonly sqlState = "53200";
+  override readonly sqlState = "40003";
   override readonly name = "ImportPublishedError";
   constructor(why: string, options?: ErrorOptions) {
     super(
