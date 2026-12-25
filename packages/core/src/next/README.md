@@ -72,3 +72,134 @@ Enforced by [`dependency-rules.test.ts`](./dependency-rules.test.ts):
 
 3. **Shared frontend leaves.** Non-bridge `next/` production modules (everything except `lower/`, `owner/`, and `testing/`) may import code outside `next/` only as `import type`, except for the neutral leaf modules (`date-value.js`, `minnow-error.js`, `display-names.js`, `numeric-input.js`, `numeric-math.js`, `like-escape.js`, `full-text/limits.js`, `full-text/semantics.js`, and `mint` only from `engine/minted-names.js`). Those leaves may depend only on each other and `block-format/unicode.js`.
 4. **0.x data refusal.** Opening a database name or snapshot containing 0.x data refuses with `LegacyDataError` / `LegacySnapshotError` without mutating the 0.x store.
+
+## Engine rules
+
+Rules that more than one module depends on. Code comments and tests cite them by name.
+
+### One writer at a time
+
+`begin()` hands out the writer's turn in FIFO order, so transactions never conflict. Readers never
+take it. A session's plain read-only query does not queue behind that session's own autocommit
+write while the write waits for its turn. Everywhere else a session's requests keep their order:
+inside a transaction, behind DDL or transaction control, and for a read that locks rows or calls a
+volatile function such as `nextval`.
+
+### Exactly-once
+
+- Every commit runs once. A bounded ledger keeps the outcomes of each client's requests
+  (`format/ledger.ts`), so a retry gets the first answer. A request whose outcome has expired is
+  refused (`RequestExpiredError`), never run again.
+- A statement inside an open transaction has an outcome for as long as its session lives, so a
+  duplicate never runs twice.
+- Everything else runs at least once: a standalone read, and a standalone `SELECT nextval(…)`.
+- A client's statements are one sequence. Each is sent once and in issue order, also across a
+  handshake and a reconnect. A session is lost only by a transaction that was open on the old
+  connection. `owner/protocol.ts` holds the full contract.
+
+### Sequences are not transactional
+
+Values are reserved in blocks by their own log frames, so `nextval` waits for one flush of the log
+and never for COMMIT. A rollback does not give a value back. A reopen skips the rest of a block, so
+gaps are normal; a value is never handed out twice.
+
+### Holder priority
+
+Growth of work that already holds memory (`holdsCredit`) is served before new admissions, which hold
+nothing. A holder would otherwise wait behind a request that only its own release can serve.
+Priority changes the order, never the limits: an admission within the usable cap is served once the
+finite holders ahead of it finish. Every statement ends, with its answer or with `53200`. Unflushed
+rows count as memory the idle writer returns, so an idle writer must always find a flush for every
+row it has frozen. Rows that no flush can take would make a statement wait for good. The rules in
+full are in [`memory/README.md`](./memory/README.md).
+
+### Bounded work
+
+- **Long work yields.** All code that runs on the worker shares one task clock (`task.ts`) and yields
+  after `YIELD_INTERVAL_MS` (0.5 ms). An operator never keeps a clock of its own, because several
+  operators in one task would add up.
+- **Signals.** A statement's abort signals are composed a bounded number of times, whatever its row
+  count (`signals.ts`). A composite for each read costs more than a small read does.
+- **Replay heap law.** What the replay of the log keeps without charging it to the governor stays
+  small: at most 8 MiB, and at most 1 MiB for an index build over many small groups. It must not
+  grow with the log. `testing/replay-heap.ts` measures live memory after full collections.
+  `MINNOW_REPLAY_SITES=1` lists every charged allocation by the place that made it
+  (`testing/replay-allocations.ts`).
+
+### Predicates on encoded pages
+
+- A one-column comparison with constants is compiled once for each chunk (`page/predicate.ts`) and
+  tested on the encoded page. `compilePredicate` returns null for a type or operator it cannot push
+  down, and the caller tests decoded values instead.
+- Statistics skip a page only when they prove that no row matches. Statistics that are missing or of
+  another shape never skip anything.
+- The meaning is PostgreSQL's: NULL never matches, float NaN equals NaN and sorts above infinity, -0
+  equals 0, decimals compare exactly, and text compares by bytes.
+
+### Bulk writes
+
+A statement that changes many rows pays its fixed costs once for each step, not once for each row.
+`testing/bulk-write-work.test.ts` holds the counts.
+
+- A DELETE of every row drops the storage instead of visiting the rows (`exec/modify-truncate.ts`).
+  The rows are visited when something is owed for each one: `RETURNING`, a trigger, a foreign key that
+  names the table, a full-text index, or a live query. They are also visited inside an explicit
+  transaction, and below `CLEAR_TABLE_ROWS` (8,192) rows.
+- Other deletes read only the columns of the table's indexes.
+- UPDATE and DELETE take up to 2,048 rows in a step, bounded by bytes. A read that the cap refuses is
+  done in halves, down to 256 rows.
+- Index keys go in as a sorted batch. A flush reads that order and sorts nothing. A refused batch
+  adds nothing.
+- An index build is an external sort (`write/index-build.ts`), so its memory does not grow with the
+  index. Its runs are in no root until the table's next flush. The log holds only the catalog
+  change, so an open that finds it builds the index again.
+
+### Row triggers in batches
+
+- The bodies of row triggers run for up to 2,048 rows at once when the definitions prove that nothing
+  could tell the difference. Otherwise they run row by row, which is the reference. The header of
+  `owner/trigger-batch-plan.ts` lists what may run in a batch and what may not.
+- What a statement costs is its own, not one plan and one admission for each row.
+- A batch never reports an error. When anything but a cancellation goes wrong, the statement is
+  rolled back and run again row by row in the same transaction, and that run decides the result.
+- Memory that cannot be had is a reason to go row by row. Memory the writer keeps idle can be had, so
+  it is reclaimed first.
+
+### Foreign-key actions in batches
+
+- The actions of all changed parent rows run together at the end of the statement when each table they
+  write is written through one foreign key only. A table that references itself goes row by row.
+- As with triggers, a batch that meets a broken rule is undone and the row by row run decides the
+  error.
+- `NO ACTION` asks whether another row took the key. `RESTRICT` does not.
+
+### FK action provenance
+
+An omitted `ON UPDATE` is stored as `follow`, apart from an explicit `CASCADE` and from PostgreSQL's
+default `NO ACTION`: the children follow the row to its new key. The catalog keeps which one was
+written, because they differ when two rows swap keys, and because the inspector must show what the
+schema said.
+
+### Portable snapshots through the owner
+
+- An export pins one committed view. It sends one acknowledged 1 MiB chunk at a time, and gathers
+  small pieces into 512 KiB (`SNAPSHOT_GATHER_BYTES`).
+- An import that cannot reopen the database beside its own memory makes the owner step down and
+  release its lease. The connector then reconnects by itself, over whichever database is live.
+- A successful import ends every old connection with `MINNOW_DATABASE_REPLACED`. After a failed one,
+  clients reconnect to the unchanged database. A transfer never survives a reconnect.
+
+### Import replaces the target
+
+Publication is atomic. The import builds an unpublished copy, checks its footer and checksums, and
+then writes the root. One function (`importAnswer` in `owner/snapshot-import-outcome.ts`) answers every failure, and
+it first decides whether the import was published: from the store's acknowledgement, else from the
+reopened store, else from the root slots.
+
+- **Nothing published.** The old data stays. The caller gets its own abort reason when it cancelled,
+  else `ImportNotPublishedError` when the store refused the publish. A bare storage error means that
+  no publish was tried.
+- **Published.** The import succeeds. If the reopen or the clean-up then fails, it rejects with
+  `ImportPublishedError`, and a fresh open sees the new data.
+- **Unknown.** When neither the store nor the slots can say, it rejects with
+  `ImportOutcomeUnknownError`. Opening the database again shows which one is live.

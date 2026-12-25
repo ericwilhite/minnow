@@ -1,7 +1,8 @@
 # Live-query runtime
 
 This directory implements reactive SQL subscriptions on the owner (`runtime.ts`, `state.ts`,
-`rows.ts`, `rekeys.ts`) and their receiving state cells consumed by `owner/live-store.ts`.
+`rows.ts`) and their receiving state cells consumed by `owner/live-store.ts`. The key changes it
+follows are recorded by `write/live-rekeys.ts`.
 
 ## Execution and delivery
 
@@ -16,6 +17,12 @@ This directory implements reactive SQL subscriptions on the owner (`runtime.ts`,
   reconnect bypass the 4,096 / 256 caps so already-open live queries are never dropped).
   `onResult` and `onError` promises backpressure delivery; a 60 s unacknowledged delivery ends the
   owner handle and triggers client re-subscription.
+- **Request slot:** Initial `done` settles the ordinary request slot. Later `live` updates use their
+  own handle and acknowledgement token.
+- **Acknowledgement:** `onResult` resolves once the rows are installed, all or nothing, and rejects
+  before that. A rejection gives the credit back, keeps the last good rows and does not advance the
+  accepted version, so the same rows are tried again. A refresh or a new connection replaces the
+  running decoder job, which must check that it is still current before it publishes.
 - **Retirement:** Owner close and snapshot import drain every run's `cleaned` (`Execution.settled()`)
   fence before closing or admitting replacement so cancelled scans and diagnostic scratch never leak.
 
