@@ -136,10 +136,24 @@ for (const rows of [8_000, 11_000, 14_000, 32_000])
  * The same wait one level down. The query of a trigger's body writes to the same transaction, and
  * the rows it is writing are its own: they were in no list, so when the write had to grow while a
  * body ran, the governor waited for the body and the body for the write.
+ *
+ * The cursor decides the outcome. Its last frames are sent and not read, and while the owner keeps
+ * their memory nothing else can serve the MERGE: 53200, and no row changes. The owner takes back
+ * what nobody has read for `ABANDONED_STREAM_MS` (owner/protocol.ts), 30 s, and the MERGE then has
+ * the room to finish. A slow machine reaches that limit, so each case here sets its own.
  */
-for (const cap of [22.5, 23, 23.5])
-  it(`a MERGE that must grow while a trigger's body runs ends at ${String(cap)} MiB beside a cursor`, async () => {
-    const owner = await publicOwner({ capBytes: cap * MiB });
+for (const [cap, takenBack] of [
+  [22.5, false],
+  [23, false],
+  [23.5, false],
+  [23, true],
+] as const)
+  it(`a MERGE that must grow while a trigger's body runs ends at ${String(cap)} MiB beside a cursor${takenBack ? " whose memory the owner takes back" : ""}`, async () => {
+    const owner = await publicOwner({
+      capBytes: cap * MiB,
+      // The MERGE needs seconds, on any machine, before it is refused.
+      abandonedStreamMs: takenBack ? 200 : 1e9,
+    });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     const { governor } = owner.core.harness;
     const stop = new AbortController();
@@ -156,7 +170,7 @@ for (const cap of [22.5, 23, 23.5])
       ])
         await db.execute(sql);
       const cursor = db.queryCursor("SELECT id, c FROM t ORDER BY id")[Symbol.asyncIterator]();
-      await cursor.next();
+      const first = (await cursor.next()) as IteratorYieldResult<{ readonly rowCount: number }>;
       const outcome = await endOf(governor, stop, () =>
         db.execute(
           "MERGE INTO t USING (SELECT i AS k FROM generate_series(1, 40001) s(i)) s ON t.id = s.k WHEN MATCHED AND t.id % 5 = 0 THEN DELETE WHEN MATCHED THEN UPDATE SET a = a + 1 WHEN NOT MATCHED THEN INSERT VALUES (s.k, 1, 'x')",
@@ -164,15 +178,23 @@ for (const cap of [22.5, 23, 23.5])
           { signal: stop.signal },
         ),
       );
-      // The cursor keeps what it would need, so nothing else can serve it.
-      expect(outcome).toBe("53200");
-      await cursor.return?.();
-      await db.execute("INSERT INTO lg VALUES (1, 1, 1)");
+      expect(outcome).toBe(takenBack ? "done" : "53200");
+      // Every frame was sent before the MERGE, so the cursor loses no row either way.
+      let read = first.value.rowCount;
+      for (let next = await cursor.next(); next.done !== true; next = await cursor.next())
+        read += next.value.rowCount;
+      expect(read).toBe(20_000);
+      await db.execute("INSERT INTO lg VALUES (0, 1, 1)");
+      // 20,000 rows (i, i): every fifth goes, the others gain 1 and are logged, 20,001 are new.
+      const old = (20_000 * 20_001) / 2;
+      const kept = old - 5 * ((4_000 * 4_001) / 2) + 16_000;
       expect(
         (
-          await db.query("SELECT (SELECT count(*)::int FROM t), (SELECT count(*)::int FROM lg)")
+          await db.query(
+            "SELECT (SELECT count(*)::int FROM t), (SELECT sum(a)::int FROM t), (SELECT count(*)::int FROM lg), (SELECT sum(n - o)::int FROM lg)",
+          )
         ).tuples()[0],
-      ).toEqual([20_000, 1]);
+      ).toEqual(takenBack ? [36_001, kept + 20_001, 16_001, 16_000] : [20_000, old, 1, 0]);
     } finally {
       stop.abort();
       await db.close();

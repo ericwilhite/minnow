@@ -18444,6 +18444,7 @@ export const JOIN_REPLAY_PASS_REACH = [
   "a partition split again",
   "text on the probe side only",
   "rows of one key in chunks",
+  "an output left pairs for the next one",
 ] as const;
 
 /** next/exec/join-source-order.test.ts: the joins whose match order was checked. */
