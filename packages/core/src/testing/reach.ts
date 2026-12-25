@@ -17594,6 +17594,14 @@ export const SUBQUERY_FORMS_LIVE_REACH = [
   "changed by DELETE",
 ] as const;
 
+/** next/testing/plain-input.test.ts: constants accepted by their text, and others. */
+export const PLAIN_INPUT_REACH = [
+  ...["date", "time", "timestamp", "timestamptz", "float8", "real", "varchar"].map(
+    (name) => `${name}: accepted`,
+  ),
+  ...["malformed", "numeric: accepted", "numeric: too large"],
+] as const;
+
 /** next/testing/name-scopes-pglite.test.ts: the names of statements that gave rows. */
 export const NAME_SCOPES_REACH = [
   ...["query", "view", "create table as", "insert", "update", "delete"].map(

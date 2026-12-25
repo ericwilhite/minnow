@@ -8,7 +8,11 @@ import { compileExpr, type ParameterSlots } from "../exec/kernels/compile.js";
 import { ExpressionMemoryError, OutputArena, validAt } from "../exec/kernels/vectors.js";
 import { RowExpressionHost } from "../exec/row-expr-host.js";
 import type { ScalarExpr } from "../ir/ir.js";
-import { CHECKED_JSON_LENGTH, type ScalarConstResult } from "../lower/active-const-eval.js";
+import {
+  CHECKED_JSON_LENGTH,
+  readsJsonNow,
+  type ScalarConstResult,
+} from "../lower/active-const-eval.js";
 import type { PhysicalType } from "../types.js";
 import { decodeUtf8, type ByteCharge } from "../vector/varlen.js";
 import {
@@ -255,11 +259,15 @@ function readsJsonb(expr: ScalarExpr, checksInput: boolean): boolean {
   if (expr.op !== "cast" || expr.type.kind !== "json" || !expr.type.binary) return false;
   if (expr.input.op !== "literal") return false;
   const { data } = expr.input.value;
-  return checksInput || (data.layout === "varlen" && data.bytes.length <= CHECKED_JSON_LENGTH);
+  if (checksInput) return true;
+  if (data.layout !== "varlen" || data.bytes.length > CHECKED_JSON_LENGTH) return false;
+  return readsJsonNow(decodeUtf8(data, 0));
 }
 
 export function evalConstScalar(expr: ScalarExpr, checksInput = false): ScalarConstResult {
-  const cacheKey = scalarExprCacheKey(expr);
+  // A jsonb input is read once, so its key, as long as itself, would be made for nothing.
+  const jsonb = checksInput && readsJsonb(expr, true);
+  const cacheKey = jsonb ? null : scalarExprCacheKey(expr);
   if (cacheKey !== null) {
     const cached = constScalarCache.get(cacheKey);
     if (cached !== undefined) {
@@ -299,6 +307,8 @@ export function evalConstScalar(expr: ScalarExpr, checksInput = false): ScalarCo
       return storeCache({ ok: true, isNull: true, key: `const:null:${typeKey(vec.type)}` });
     }
     const { flat, slot } = flatSlot(vec);
+    if (jsonb && flat.data.layout === "varlen")
+      return { ok: true, isNull: false, key: "", json: decodeUtf8(flat.data, slot) };
     const encoded = encodeValueKey(flat, slot);
     return storeCache({
       ok: true,

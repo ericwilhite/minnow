@@ -31,16 +31,24 @@ it("reads a jsonb constant up to its limit, and a longer one only to check it", 
   const long = array(CHECKED_JSON_LENGTH + 1);
   expect(evalConstScalar(jsonb(long)).ok).toBe(false);
   // Past the longest cache key too.
-  for (const text of [array(20_000), array(200_000)]) {
+  for (const text of [array(40_000), array(200_000)]) {
     expect(evalConstScalar(jsonb(text)).ok).toBe(false);
     expect(evalConstScalar(jsonb(text), true).ok).toBe(true);
   }
 });
 
 it("reports a malformed jsonb constant of any length when its input is checked", () => {
-  for (const length of [10, 20_000])
+  for (const length of [10, 40_000])
     expect(evalConstScalar(jsonb(`${array(length)}x`), true)).toMatchObject({
       ok: false,
       error: { sqlState: "22P02" },
     });
+});
+
+it("leaves a jsonb constant to its row when its numbers are far longer than its text", () => {
+  const numbers = (count: number): string => `[${Array(count).fill("1e131000").join(",")}]`;
+  expect(evalConstScalar(jsonb(numbers(3))).ok).toBe(true);
+  expect(evalConstScalar(jsonb(numbers(50))).ok).toBe(false);
+  // Digits like these in a string say nothing.
+  expect(evalConstScalar(jsonb(`["${"3e123".padEnd(400)}"]`)).ok).toBe(true);
 });

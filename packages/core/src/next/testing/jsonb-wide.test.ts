@@ -55,7 +55,9 @@ it.each(seedsFor("next-jsonb-wide", [0xb688, 0xb689]))(
           expect(valueBytes).toBeGreaterThan(65536);
           reach.reach("multiple payload fragments");
           const sql =
-            `SELECT '{"n":"small"}'::jsonb ->> $1::text AS j` + (stored ? " FROM jsonb_dummy" : "");
+            // Through text: a jsonb constant is read while it is lowered, and leaves no cast.
+            `SELECT '{"n":"small"}'::text::jsonb ->> $1::text AS j` +
+            (stored ? " FROM jsonb_dummy" : "");
           const lowered = core.lowerer.lower(sql, core.context());
           if (lowered.kind !== "query" || lowered.plan.root.op !== "project")
             throw new Error("Expected JSONB projection");

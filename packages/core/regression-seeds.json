@@ -106,6 +106,7 @@
     "next-except-spill": [770102, 770107],
     "next-index-build": [],
     "next-operator-sqlstate": [770107, 770108],
+    "next-plain-input": [],
     "next-referential-batches": [770109],
     "next-referential-order": [],
     "next-shared-rows": [770109, 770110],

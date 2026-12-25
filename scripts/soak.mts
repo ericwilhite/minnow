@@ -42,6 +42,7 @@ const SUITES: Suite[] = [
     name: "next-operator-sqlstate",
     file: "packages/core/src/next/testing/operator-sqlstate-pglite.test.ts",
   },
+  { name: "next-plain-input", file: "packages/core/src/next/testing/plain-input.test.ts" },
   {
     name: "next-referential-batches",
     file: "packages/core/src/next/testing/referential-batches-pglite.test.ts",

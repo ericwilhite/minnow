@@ -11,6 +11,8 @@ export type ScalarConstResult =
       readonly isNull: boolean;
       readonly bool?: boolean;
       readonly text?: string;
+      /** The canonical text of a jsonb constant that was read for `checksInput`. */
+      readonly json?: string;
       readonly key: string;
     }
   | {
@@ -20,11 +22,20 @@ export type ScalarConstResult =
       readonly error?: { readonly message: string; readonly sqlState: string };
     };
 
+/** The longest jsonb constant that is read while its statement is lowered. */
+export const CHECKED_JSON_LENGTH = 32_768;
+
+/** The longest one that may hold a number like `1e131000`, which is far longer once it is read. */
+const EXPANDING_JSON_LENGTH = 256;
+const EXPANDING_NUMBER = /(?:^|[[:,\s])-?\d+(?:\.\d+)?e[+-]?\d{3}/iu;
+
 /**
- * The longest jsonb constant its kernel reads twice, once while the statement is lowered and once
- * where a row takes it. A longer one waits for the row, whose cast runs in slices.
+ * Whether a jsonb constant is read while its statement is lowered, at once and to its end. Any other
+ * is checked by the runtime's own parser and waits for the row, whose cast runs in slices.
  */
-export const CHECKED_JSON_LENGTH = 4096;
+export const readsJsonNow = (text: string): boolean =>
+  text.length <= EXPANDING_JSON_LENGTH ||
+  (text.length <= CHECKED_JSON_LENGTH && !EXPANDING_NUMBER.test(text));
 
 /** `checksInput`: the caller needs the error of a malformed constant, however long it is. */
 export type ScalarConstEvaluator = (expr: ScalarExpr, checksInput?: boolean) => ScalarConstResult;
