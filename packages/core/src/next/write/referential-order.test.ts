@@ -2,7 +2,7 @@
 import { expect, it } from "vitest";
 import type { ForeignKeyDef, TableDef } from "../access/catalog.js";
 import type { Catalog } from "./catalog.js";
-import { deletePlan, keysOfParent } from "./referential-order.js";
+import { canBatchSetNull, deletePlan, keysOfParent } from "./referential-order.js";
 
 const table = (
   id: number,
@@ -59,4 +59,42 @@ it("takes the keys of a parent in the order they were made, not by table", () =>
     1,
   );
   expect(keys.map(({ fk }) => fk.id)).toEqual([4, 8, 9]);
+});
+
+it("only batches ON DELETE SET NULL when it cannot fail or alias another key", () => {
+  const base = table(2, [
+    [1, 1, "setNull"],
+    [2, 1, "noAction"],
+  ]);
+  const [fk1, fk2] = base.foreignKeys;
+  if (fk1 === undefined || fk2 === undefined) throw new Error("missing fixture keys");
+  const both = [fk1, fk2];
+  expect(canBatchSetNull(base, fk1, both)).toBe(true);
+  expect(canBatchSetNull(base, fk2, both)).toBe(false);
+
+  // NOT NULL on the FK column: cannot batch.
+  const notNullChild = {
+    ...base,
+    columns: base.columns.map((c) => (c.id === 2 ? { ...c, nullable: false } : c)),
+  } as unknown as TableDef;
+  expect(canBatchSetNull(notNullChild, fk1, both)).toBe(false);
+
+  // CHECK referencing the FK column: cannot batch.
+  const checkedChild = {
+    ...base,
+    checks: [{ id: 1, name: "chk", columnIds: [2] }],
+  } as unknown as TableDef;
+  expect(canBatchSetNull(checkedChild, fk1, both)).toBe(false);
+
+  // Generated column in a UNIQUE index: cannot batch (could map NULL to a constant).
+  const genUniqueChild = {
+    ...base,
+    columns: [...base.columns, { id: 4, nullable: true, generatedSql: "COALESCE(c2, 0)" }],
+    indexes: [...base.indexes, { id: 99, columnIds: [4], unique: true }],
+  } as unknown as TableDef;
+  expect(canBatchSetNull(genUniqueChild, fk1, both)).toBe(false);
+
+  // Sibling key sharing a column: cannot batch.
+  const sharedFk2 = { ...fk2, columnIds: [2] };
+  expect(canBatchSetNull(base, fk1, [fk1, sharedFk2])).toBe(false);
 });

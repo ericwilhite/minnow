@@ -7,7 +7,7 @@
 import { decodeDeletionBitmap } from "../format/deletion-bitmap.js";
 import type { TaskWork } from "../task.js";
 import { ParseBudgetError, decodeGroupRoot } from "../format/manifest-codec.js";
-import { compareRunBound, runOutsideKeys } from "./run-bounds.js";
+import { compareRunBound, runOutsideKeys, runOutsideRange } from "./run-bounds.js";
 import { hashKey } from "./key-hashes.js";
 import { xxHash32 } from "../hash/xxhash32.js";
 import { GroupRead } from "../page/group-read.js";
@@ -1671,6 +1671,7 @@ export class ViewIndex implements IndexReader {
   }
 
   readonly #hashes = { first: 0, second: 0 };
+  #ctx: MutableResolveContext | null = null;
 
   #begin(
     bytes: Uint8Array,
@@ -1687,23 +1688,34 @@ export class ViewIndex implements IndexReader {
     }
     this.#hitCount = 0;
     this.#deadRows?.clear();
-    const done = this.#resolveLayers({
-      bytes,
-      start,
-      end,
-      hash1: this.#hashes.first,
-      hash2: this.#hashes.second,
-      unique: this.def.unique,
-      layerEntries: this.#layer,
-      bounded: null,
-      addDead: (rowId) => {
-        this.#dead.add(rowId);
-      },
-      isDead: (rowId) => this.#deadRows?.has(rowId) === true,
-      addHit: (rowId) => this.#hit(rowId),
-      hasHit: () => this.#hitCount > 0,
-      skipRun: (run) => this.#skip?.has(run) === true,
-    });
+    let ctx = this.#ctx;
+    if (ctx === null) {
+      ctx = {
+        bytes,
+        start,
+        end,
+        hash1: this.#hashes.first,
+        hash2: this.#hashes.second,
+        unique: this.def.unique,
+        layerEntries: this.#layer,
+        bounded: null,
+        addDead: (rowId) => {
+          this.#dead.add(rowId);
+        },
+        isDead: (rowId) => this.#deadRows?.has(rowId) === true,
+        addHit: (rowId) => this.#hit(rowId),
+        hasHit: () => this.#hitCount > 0,
+        skipRun: (run) => this.#skip?.has(run) === true,
+      };
+      this.#ctx = ctx;
+    } else {
+      ctx.bytes = bytes;
+      ctx.start = start;
+      ctx.end = end;
+      ctx.hash1 = this.#hashes.first;
+      ctx.hash2 = this.#hashes.second;
+    }
+    const done = this.#resolveLayers(ctx);
     return done instanceof Promise ? done : undefined;
   }
 
@@ -1811,10 +1823,8 @@ export class ViewIndex implements IndexReader {
     const memtables = this.table.tableView.memtables;
     const runs = this.table.tableView.runs.get(this.def.id) ?? NO_RUNS;
     const layers = memtables.length + runs.length;
-    const key = () =>
-      ctx.start === 0 && ctx.end === ctx.bytes.length
-        ? ctx.bytes
-        : ctx.bytes.subarray(ctx.start, ctx.end);
+    let keyView: Uint8Array | null =
+      ctx.start === 0 && ctx.end === ctx.bytes.length ? ctx.bytes : null;
     for (let layer = from; layer < layers; layer++, sub = 0) {
       if (ctx.bounded !== null) {
         if (ctx.bounded.isClosed()) return;
@@ -1835,7 +1845,8 @@ export class ViewIndex implements IndexReader {
           for (let k = sub; k < own.length; k++) {
             const run = need(own[k]);
             if (ctx.skipRun(run)) continue;
-            const pending = this.#runLayer(ctx, run, key(), layer, k + 1, Infinity);
+            keyView ??= ctx.bytes.subarray(ctx.start, ctx.end);
+            const pending = this.#runLayer(ctx, run, keyView, layer, k + 1, Infinity);
             if (pending !== null) return pending;
             if (unique && ctx.hasHit()) return;
           }
@@ -1847,7 +1858,8 @@ export class ViewIndex implements IndexReader {
         for (let k = Math.max(0, sub - head); k < staged.length; k++) {
           const run = need(staged[k]);
           if (ctx.skipRun(run)) continue;
-          const pending = this.#runLayer(ctx, run, key(), layer, head + k + 1, limit);
+          keyView ??= ctx.bytes.subarray(ctx.start, ctx.end);
+          const pending = this.#runLayer(ctx, run, keyView, layer, head + k + 1, limit);
           if (pending !== null) return pending;
           if (unique && ctx.hasHit()) return;
         }
@@ -1855,7 +1867,8 @@ export class ViewIndex implements IndexReader {
       }
       const run = runs[layer - memtables.length];
       if (run === undefined || ctx.skipRun(run)) continue;
-      const pending = this.#runLayer(ctx, run, key(), layer, -1, Infinity);
+      keyView ??= ctx.bytes.subarray(ctx.start, ctx.end);
+      const pending = this.#runLayer(ctx, run, keyView, layer, -1, Infinity);
       if (pending !== null) return pending;
       if (unique && ctx.hasHit()) return;
     }
@@ -2019,13 +2032,31 @@ export class ViewIndex implements IndexReader {
     return (await this.collect(prefixRange(key))).length > 0;
   }
 
+  /** Whether this view has any durable, published, or staged run for this index. */
+  hasRuns(): boolean {
+    const id = this.def.id;
+    if ((this.table.tableView.runs.get(id)?.length ?? 0) > 0) return true;
+    for (const memtable of this.table.tableView.memtables) {
+      if ((memtable.published?.runs.get(id)?.length ?? 0) > 0) return true;
+      if ((memtable.staged?.runs.get(id)?.length ?? 0) > 0) return true;
+    }
+    return false;
+  }
+
   /** Live row ids holding `key`, exactly or (with `prefix`) as the key's leading columns. */
-  async holders(key: Uint8Array, prefix: boolean): Promise<number[]> {
-    if (prefix) return (await this.collect(prefixRange(key))).map((entry) => entry.rowId);
-    const rows: number[] = [];
-    const result = this.resolve(key, rows);
-    if (result instanceof Promise) await result;
-    return rows;
+  holders(key: Uint8Array, prefix: boolean): MaybePromise<number[]> {
+    if (prefix)
+      return this.collect(prefixRange(key)).then((entries) => entries.map((entry) => entry.rowId));
+    if (this.def.invalid === true) throw new IndexUnavailableError(this.def.id);
+    const deliver = (): number[] => {
+      if (this.#hitCount === 0) return EMPTY_ROWS;
+      const rows = new Array<number>(this.#hitCount);
+      for (let k = 0; k < this.#hitCount; k++) rows[k] = this.#hits[k] ?? 0;
+      if (!this.def.unique && rows.length > 1) rows.sort((a, b) => a - b);
+      return rows;
+    };
+    const done = this.#begin(key, 0, key.length);
+    return done === undefined ? deliver() : done.then(deliver);
   }
 
   pointProbeMinimumBytes(): number | null {
@@ -2272,16 +2303,19 @@ export class ViewIndex implements IndexReader {
     const add = (key: Uint8Array) => {
       if (inKeyRange(range, key)) keys.set(byteString(key), key.slice());
     };
+    const from = range.lower?.key ?? null;
     for (const memtable of this.table.tableView.memtables) {
       for (const run of memtable.staged?.runs.get(this.def.id) ?? []) {
+        if (runOutsideRange(run, range)) continue;
         const reader = await shared.runReader(run);
-        await reader.scan(shared.space, shared.budget, accept, (key) => add(key));
+        await reader.scan(shared.space, shared.budget, accept, (key) => add(key), from);
       }
       const published = memtable.published;
       if (published !== null && memtable.deltasDropped) {
         for (const run of published.runs.get(this.def.id) ?? NO_RUNS) {
+          if (runOutsideRange(run, range)) continue;
           const reader = await shared.runReader(run);
-          await reader.scan(shared.space, shared.budget, accept, (key) => add(key));
+          await reader.scan(shared.space, shared.budget, accept, (key) => add(key), from);
         }
         continue;
       }
@@ -2340,8 +2374,9 @@ export class ViewIndex implements IndexReader {
       }
     }
     for (const run of this.table.tableView.runs.get(this.def.id) ?? []) {
+      if (runOutsideRange(run, range)) continue;
       const reader = await shared.runReader(run);
-      await reader.scan(shared.space, shared.budget, accept, (key) => add(key));
+      await reader.scan(shared.space, shared.budget, accept, (key) => add(key), from);
     }
     const sorted = [...keys.values()].sort((a, b) => compareBytes(a, 0, a.length, b, 0, b.length));
     const out: Array<{ key: Uint8Array; rowId: number }> = [];
@@ -2356,13 +2391,14 @@ export class ViewIndex implements IndexReader {
 }
 
 const POINT_PROBE_RUN_BYTES = 16 * 1024;
+const EMPTY_ROWS: number[] = [];
 
-interface ResolveContext {
-  readonly bytes: Uint8Array;
-  readonly start: number;
-  readonly end: number;
-  readonly hash1: number;
-  readonly hash2: number;
+interface MutableResolveContext {
+  bytes: Uint8Array;
+  start: number;
+  end: number;
+  hash1: number;
+  hash2: number;
   readonly unique: boolean;
   readonly layerEntries: RunEntry[];
   readonly bounded: {
@@ -2376,6 +2412,8 @@ interface ResolveContext {
   readonly hasHit: () => boolean;
   readonly skipRun: (run: RunRef) => boolean;
 }
+
+type ResolveContext = Readonly<MutableResolveContext>;
 
 /**
  * Fast point-probe cursor for complete exact unique equality keys over encoding-1 runs and

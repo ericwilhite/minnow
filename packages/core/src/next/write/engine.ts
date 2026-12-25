@@ -5610,6 +5610,24 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return true;
   }
 
+  /**
+   * Admits the step `step` of `bytes` rows when the row account has them, or grows by them at once:
+   * false otherwise, and beside another step. It neither waits nor relieves (nothing is flushed,
+   * reclaimed or taken from the other accounts), as its caller does without the memory: the chunks
+   * of a statement's foreign-key actions (`#takeScratch` in write/transaction.ts). Held to
+   * `stepStored`, as `admit`'s.
+   */
+  admitAtOnce(bytes: number, step: object): boolean {
+    this.#check();
+    if (this.#step !== null) return false;
+    const rows = this.#credits.rows;
+    const missing = bytes - (rows.held - rows.allocated - rows.loaned);
+    if (missing > 0 && !rows.tryGrow(missing)) return false;
+    this.#step = step;
+    this.#holdNeed(bytes);
+    return true;
+  }
+
   /** Test observation only: an admitted step's rows are held (`admit` to `stepStored`). */
   get stepHeld(): boolean {
     return this.#stepHold !== null;

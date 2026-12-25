@@ -563,6 +563,11 @@ export const REFERENTIAL_ORDER_REACH = [
   "a table of its own rows",
   "triggers of the children",
   "a shared column",
+  "ask-only chunked refusal",
+  "chunked writes",
+  "filtered in chunk",
+  "mid-chunk barrier",
+  "chunk shrunk",
 ] as const;
 
 /** next/write/key-delta-batch.test.ts: what a batch of delta entries met. */
@@ -16904,6 +16909,7 @@ export const LIVE_KEY_WRITER_STEPS_REACH = [
   "an update changes an indexed key",
   "arbiter keys past 4 KiB",
   "a cascade delete",
+  "a cascade in PostgreSQL's order, a chunk at a time",
   "a re-key capture taken",
   "a re-key reservation refused, the rows reset",
   "an update keeps wide index keys",
