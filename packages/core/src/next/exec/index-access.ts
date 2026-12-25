@@ -2193,6 +2193,7 @@ export async function runIndexAccess(
             minimumBytes: (firstCap + remaining) * Float64Array.BYTES_PER_ELEMENT,
             spillable: false,
           });
+          if (bufGrant !== null) runtime.keep(bufGrant);
         }
         if (count === firstCap && (remaining === 0 || bufGrant !== null)) {
           // Single-pass buffered path: read up to `maxRows` locators into one flat buffer without
