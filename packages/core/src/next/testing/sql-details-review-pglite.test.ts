@@ -80,8 +80,8 @@ async function compare(sql: string): Promise<void> {
 }
 
 describe("an ON reads the outer entry when a later entry repeats its alias", () => {
-  // Refused with 42P01 since `separateAliases`: every ON is read as if it saw the whole FROM.
-  it.fails.each([
+  // Refused with 42P01 while `separateAliases` read every ON as if it saw the whole FROM.
+  it.each([
     "SELECT e.id FROM e WHERE EXISTS (SELECT 1 FROM q JOIN (SELECT e.id AS o) n ON e.k = 2 JOIN p e ON e.a = 5)",
     "SELECT e.id FROM e WHERE EXISTS (SELECT 1 FROM q JOIN (SELECT e.id AS o) n ON e.k = 2, p e WHERE e.a = 5)",
     "SELECT n FROM (VALUES (1),(2)) AS e(n) WHERE NOT EXISTS (SELECT 1 FROM e, p JOIN q ON q.k = p.id AND q.id = n WHERE n IS NULL)",
@@ -274,5 +274,45 @@ it("a trigger body names its table with a dot", async () => {
   } finally {
     await db.close();
     await owner.close();
+  }
+}, 60_000);
+
+it("a stored view and trigger whose ON a later alias repeats still work after a reopen", async () => {
+  // Every use of them failed with 42P01 in a database that an earlier build had written.
+  const exists =
+    "EXISTS (SELECT 1 FROM q JOIN (SELECT e.id AS o) n ON e.k = 2 JOIN p e ON e.a = 5)";
+  const read = "SELECT * FROM w ORDER BY id";
+  const first = await publicOwner({});
+  let db = new MinnowDatabaseClient(first.client, { ready: Promise.resolve() });
+  try {
+    for (const sql of [
+      ...TABLES,
+      ...ROWS,
+      `CREATE VIEW w AS SELECT e.id FROM e WHERE ${exists}`,
+      "CREATE TABLE f (id INT PRIMARY KEY)",
+      `CREATE TRIGGER g AFTER INSERT ON f FOR EACH ROW BEGIN
+        UPDATE e SET v = 40 + NEW.id WHERE ${exists};
+      END`,
+    ])
+      await db.execute(sql, []);
+  } finally {
+    await db.close();
+    await first.close();
+  }
+  const again = await publicOwner({ core: first.core });
+  db = new MinnowDatabaseClient(again.client, { ready: Promise.resolve() });
+  try {
+    await pg.exec(`CREATE VIEW w AS SELECT e.id FROM e WHERE ${exists}`);
+    const expected = (await pg.query<object>(read)).rows;
+    expect(expected).toEqual([{ id: 3 }, { id: 7 }]);
+    expect((await db.execute(read, [])).rows()).toEqual(expected);
+    await db.execute("INSERT INTO f VALUES (2)", []);
+    expect((await db.execute("SELECT id FROM e WHERE v = 42 ORDER BY id", [])).rows()).toEqual(
+      expected,
+    );
+  } finally {
+    await pg.exec("DROP VIEW w");
+    await db.close();
+    await again.close();
   }
 }, 60_000);

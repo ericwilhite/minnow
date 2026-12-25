@@ -243,4 +243,13 @@ export const NAME_PINS: Readonly<Record<string, readonly Pin[]>> = {
     "SELECT DISTINCT ON (1) (SELECT max(v) FROM e WHERE e.k = p.k), (SELECT min(v) FROM e WHERE e.k = p.k), p.id FROM p ORDER BY 1, 2, 3",
     "SELECT DISTINCT ON (1) (SELECT max(v) FROM e WHERE e.k = p.k) AS m, p.id FROM p ORDER BY 1, 2",
   ],
+  "an ON and the aliases after it": [
+    "SELECT e.id FROM e WHERE EXISTS (SELECT 1 FROM q JOIN (SELECT e.id AS o) n ON e.k = 2 JOIN p e ON e.a = 50)",
+    "SELECT e.id FROM e WHERE e.id IN (SELECT q.id FROM q JOIN (SELECT e.id AS o) n ON e.k = 2 JOIN p e ON e.a = 50)",
+    "SELECT e.id, (SELECT count(*) FROM q JOIN (SELECT e.id AS o) n ON e.k = 2 JOIN p e ON e.a = 50) FROM e",
+    "SELECT e.id, l.c FROM e, LATERAL (SELECT count(*) AS c FROM q JOIN (SELECT e.id AS o) n ON e.k = 2 JOIN p e ON e.a = 50) l",
+    "SELECT e.id FROM e WHERE EXISTS (SELECT 1 FROM q LEFT JOIN p n ON e.k = n.id JOIN p e ON e.a = 10 WHERE n.id = 2)",
+    "SELECT e.id FROM e WHERE EXISTS (SELECT 1 FROM p e, q JOIN p n ON n.id = e.id AND n.id = q.id WHERE e.a = 50)",
+    "INSERT INTO q SELECT e.id + 100, e.k FROM e WHERE EXISTS (SELECT 1 FROM q JOIN (SELECT e.id AS o) n ON e.k = 2 JOIN p e ON e.a = 50) RETURNING id, k",
+  ],
 };

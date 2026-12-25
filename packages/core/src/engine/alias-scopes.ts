@@ -57,19 +57,35 @@ function walk(
     const visible = source.lateral === true ? all.slice(0, index) : [];
     for (const nested of nestedBlocks(source)) walk(nested, { all, visible, outer }, enter, visit);
   });
-  const level: Level = { all, visible: all, outer };
+  const whole: Level = { all, visible: all, outer };
   const seen = new Set<Expression>();
-  const each = (expression: Expression): void => {
+  const each = (expression: Expression, level: Level): void => {
     if (seen.has(expression)) return;
     seen.add(expression);
     visit(expression, level);
     if (expression.kind === "subquery" || expression.kind === "exists")
       walk(expression.block, level, enter, visit);
-    else childExpressions(expression).forEach(each);
+    else for (const child of childExpressions(expression)) each(child, level);
   };
-  forEachBlockExpression(block, each);
+  // An ON reads the entries joined so far, so its conditions come first, with those alone.
+  const within = (aliases: readonly string[] | undefined, ...of: readonly Expression[]): void => {
+    if (aliases === undefined) return;
+    const visible = all.filter(({ alias }) => aliases.includes(alias));
+    for (const expression of of) each(expression, { all, visible, outer });
+  };
   for (const owner of [block, block.base])
-    for (const { expr } of recordedJoinScopesOf(owner)) each(expr);
+    for (const { expr, visibleAliases } of recordedJoinScopesOf(owner))
+      within(visibleAliases, expr);
+  for (const join of block.joins) {
+    const { left, right, on } = join;
+    const aliases = scopedAliasesOf(join) ?? (on === undefined ? undefined : scopedAliasesOf(on));
+    within(aliases, left, right, ...(on === undefined ? [] : [on]));
+  }
+  for (const predicate of block.predicates)
+    within(scopedAliasesOf(predicate), predicate.left, predicate.right);
+  forEachBlockExpression(block, (expression) => {
+    each(expression, whole);
+  });
 }
 
 /** Whether two entries of `plan`, at any level, have one alias. Without that nothing is captured. */
