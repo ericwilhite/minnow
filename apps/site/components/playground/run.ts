@@ -16,21 +16,26 @@ const IMPORT = /^[ \t]*import(?:\s+([\s\S]*?)\s+from)?\s*(['"])([^'"]+)\2\s*;?[ 
 const DYNAMIC_IMPORT = /\bimport\s*\(\s*(['"])([^'"]+)\1\s*\)/g;
 const REEXPORT = /^[ \t]*export\s+(?:\*|\{[\s\S]*?\})\s+from\s*(['"])([^'"]+)\1\s*;?[ \t]*$/gm;
 
-/** Runtime imports left after TypeScript erases `import type`, outside the page's module registry. */
-export function unsupportedRuntimeImports(compiled: string, allowed: readonly string[]): string[] {
-  const accepted = new Set(allowed);
-  const unsupported = new Set<string>();
+/** Runtime module specifiers left after TypeScript erases `import type`. */
+export function runtimeImports(compiled: string): string[] {
+  const specifiers = new Set<string>();
   for (const match of compiled.matchAll(new RegExp(IMPORT.source, IMPORT.flags))) {
     const specifier = match[3];
-    if (specifier !== undefined && !accepted.has(specifier)) unsupported.add(specifier);
+    if (specifier !== undefined) specifiers.add(specifier);
   }
   for (const pattern of [DYNAMIC_IMPORT, REEXPORT]) {
     for (const match of compiled.matchAll(new RegExp(pattern.source, pattern.flags))) {
       const specifier = match[2];
-      if (specifier !== undefined && !accepted.has(specifier)) unsupported.add(specifier);
+      if (specifier !== undefined) specifiers.add(specifier);
     }
   }
-  return [...unsupported].sort();
+  return [...specifiers].sort();
+}
+
+/** Runtime imports left after TypeScript erases `import type`, outside the page's module registry. */
+export function unsupportedRuntimeImports(compiled: string, allowed: readonly string[]): string[] {
+  const accepted = new Set(allowed);
+  return runtimeImports(compiled).filter((specifier) => !accepted.has(specifier));
 }
 
 /**
@@ -95,7 +100,7 @@ export interface RunResult {
   failure?: string;
 }
 
-export interface RunScope {
+interface RunScope {
   modules: Record<string, unknown>;
   /** Names bound in the snippet's scope: `db`, `database`, `sql`. */
   globals: Record<string, unknown>;

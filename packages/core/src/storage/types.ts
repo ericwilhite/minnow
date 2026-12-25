@@ -5,11 +5,8 @@ export {
 } from "../full-text/limits.js";
 import { MAX_FTS_QUERY_TERMS } from "../full-text/limits.js";
 import { dateIsoString, dateMilliseconds } from "../date-value.js";
-import {
-  assertWellFormedString,
-  MAX_BLOCK_ROW_COUNT,
-  MAX_STORED_BLOCK_BYTE_LENGTH,
-} from "../block-format/index.js";
+import { MAX_BLOCK_ROW_COUNT, MAX_STORED_BLOCK_BYTE_LENGTH } from "../block-format/types.js";
+import { assertWellFormedString } from "../block-format/unicode.js";
 
 export const storeNames = [
   "catalog",

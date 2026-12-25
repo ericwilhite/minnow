@@ -63,7 +63,7 @@ export interface ReferenceQueryDefinition {
   oracle: (tables: ReadonlyMap<string, DatabaseRow[]>) => unknown[];
 }
 
-export interface ReferenceQueryContext {
+interface ReferenceQueryContext {
   tables: ReadonlyMap<string, DatabaseRow[]>;
   regionsById: ReadonlyMap<number, DatabaseRow>;
   customersById: ReadonlyMap<number, DatabaseRow>;
