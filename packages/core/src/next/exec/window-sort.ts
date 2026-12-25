@@ -4667,7 +4667,8 @@ export class GroupedTopK {
 
   /**
    * Cooperatively build the sorted partition & candidate emission plan in bounded slices
-   * (charged; null when grant refuses). Releases temporary sort scratch and uncommitted plan
+   * (charged; null when grant refuses). Reuses `starts` as `sortOrderJob` scratch before filling
+   * offsets so no separate temporary buffer or transfer is needed, and releases uncommitted plan
    * buffers cleanly in `finally` on refusal or abort.
    */
   *planEmitJob(slice: Slice): SlicedJob<GroupedTopKPlan | null> {
@@ -4676,7 +4677,6 @@ export class GroupedTopK {
     const useDensePeers = this.#useDensePeers;
     const totalOut = this.liveRows;
     const planBytes = 4 * totalOut + 8 * totalOut + 4 * (groups + 1) + 4 * groups;
-    const tempBytes = groups * 4;
     if (!this.charge.allocate(planBytes)) return null;
     const ids = new Int32Array(totalOut);
     const ranks = new Float64Array(totalOut);
@@ -4685,20 +4685,9 @@ export class GroupedTopK {
     const planViews: ArrayBufferView[] = [ids, ranks, starts, groupOf];
     const planOwner = new WindowOwner<object>(planViews, this.charge, planBytes);
     planOwner.ownAll(planViews);
-    let tempOwner: WindowOwner<object> | null = null;
     let committed = false;
     try {
-      let temp: Int32Array;
-      if (tempBytes > 0) {
-        if (!this.charge.allocate(tempBytes)) return null;
-        temp = new Int32Array(groups);
-        tempOwner = new WindowOwner<object>(temp, this.charge, tempBytes);
-      } else {
-        temp = new Int32Array(0);
-      }
-      yield* this.#parts.sortOrderJob(groupOf, temp, slice);
-      tempOwner?.release();
-      tempOwner = null;
+      yield* this.#parts.sortOrderJob(groupOf, starts.subarray(0, groups), slice);
 
       const keys = this.#keys;
       const isDenseRank = this.#isDenseRank;
@@ -4750,7 +4739,6 @@ export class GroupedTopK {
       committed = true;
       return { ids, ranks, starts, groupOf, totalOut };
     } finally {
-      tempOwner?.release();
       if (!committed) planOwner.release();
     }
   }
