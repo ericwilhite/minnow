@@ -481,6 +481,9 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
       for (const { body, values } of noted) await runBody(body, values);
       noted.length = 0;
     },
+    get grants() {
+      return grant === null ? [] : [grant];
+    },
     close: () => {
       noted.length = 0;
       if (grant === null) return;

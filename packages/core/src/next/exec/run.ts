@@ -35,6 +35,7 @@ import type {
   MemoryGovernor,
   StatementHoldings,
 } from "../memory/governor.js";
+import { rowHooksFor, type RowTriggerHooks } from "./row-hooks.js";
 import { PreparationGovernor, PreparationWouldWait, preparationGovernor } from "./preparation.js";
 import {
   CardinalityError,
@@ -2930,6 +2931,7 @@ export class QueryExecution implements Execution {
     // restored to its outer's when it settles.
     const statement = request.statement;
     if (statement !== null) {
+      this.#rowHooks = rowHooksFor(statement);
       const outer = statement.waitHoldings ?? null;
       const own = (): StatementHoldings => {
         const holdings = this.#runtime?.waitingHoldings() ?? { grants: [], ...pinsOf(view) };
@@ -2945,7 +2947,16 @@ export class QueryExecution implements Execution {
         statement.waitHoldings = outer;
         statement.waitSignal = outerSignal;
       };
-      void this.executed.then(restore, restore);
+      // One refused before its writer was made has nobody else to close them.
+      const failed = () => {
+        restore();
+        const hooks = this.#rowHooks;
+        if (outer !== null || hooks === undefined) return;
+        void this.settled().then(() => {
+          hooks.close();
+        });
+      };
+      void this.executed.then(restore, failed);
     }
     if (watchSignal !== null && onAbort !== null)
       watchSignal.addEventListener("abort", onAbort, { once: true });
@@ -2984,6 +2995,8 @@ export class QueryExecution implements Execution {
     }
   }
 
+  /** What fires the statement's row triggers, where its writer goes one row at a time. */
+  #rowHooks: RowTriggerHooks | undefined;
   /** The unregistration of this execution's grants as held for its caller, while parked. */
   #unpark: (() => void) | null = null;
 
@@ -3184,7 +3197,7 @@ export class QueryExecution implements Execution {
   #newRuntime(): QueryRuntime {
     const view = this.request.statement?.view ?? this.request.snapshot;
     if (view === null) throw new TypeError("execution requires a view");
-    return new QueryRuntime(
+    const runtime = new QueryRuntime(
       this.plan,
       this.request,
       view,
@@ -3192,6 +3205,8 @@ export class QueryExecution implements Execution {
       null,
       this.#preparation ?? this.request.governor,
     );
+    for (const grant of this.#rowHooks?.grants ?? []) runtime.keep(grant);
+    return runtime;
   }
 
   /** One preparation attempt; a would-wait restarts it from scratch (exec/preparation.ts). */

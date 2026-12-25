@@ -4,6 +4,7 @@
  * before it looks at the next, as PostgreSQL does.
  */
 import type { Statement } from "../access/modify.js";
+import type { Grant } from "../memory/governor.js";
 import type { Vector } from "../vector/vector.js";
 
 export type RowHookEvent = "insert" | "update" | "delete";
@@ -26,6 +27,9 @@ export interface RowTriggerHooks {
   ): void;
   /** Runs the AFTER triggers noted, once every row is written. */
   flushAfter(): Promise<void>;
+  /** What keeps that memory: the statement's own while it waits, like its query's grants. */
+  readonly grants: readonly Grant[];
+  /** Idempotent. The writer closes it, or whoever ends a statement that never made one. */
   close(): void;
 }
 

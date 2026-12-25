@@ -26,7 +26,7 @@ import { describeCatalog, catalogDescriptionBytes } from "./catalog-description.
 import { describeExplain, explainDescriptionBytes } from "./explain-description.js";
 import { StatementRules } from "../exec/statement-rules.js";
 import { UnsupportedPlanError } from "../exec/errors.js";
-import { registerRowHooks } from "../exec/row-hooks.js";
+import { registerRowHooks, rowHooksFor } from "../exec/row-hooks.js";
 import { rowHookTables, rowTriggerHooks } from "./row-trigger-hooks.js";
 import type { FlatVector } from "../vector/vector.js";
 import type { PhysicalType } from "../types.js";
@@ -1899,6 +1899,7 @@ class ComposedSession implements EngineSession {
           );
           return { execution, statement };
         } catch (error) {
+          rowHooksFor(statement)?.close();
           statement.rollback();
           throw error;
         }
@@ -2048,6 +2049,7 @@ class ComposedSession implements EngineSession {
             batchInput,
           );
         } catch (error) {
+          rowHooksFor(statement)?.close();
           statement.rollback();
           throw error;
         }
@@ -2345,6 +2347,7 @@ class ComposedSession implements EngineSession {
         batchInput,
       );
     } catch (error) {
+      rowHooksFor(statement)?.close();
       statement.rollback();
       throw error;
     }
