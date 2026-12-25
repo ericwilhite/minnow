@@ -1300,8 +1300,8 @@ export function commonType(
 }
 
 /**
- * An implicit cast a common type may use: next/'s json -> jsonb cast is not one (PostgreSQL has
- * none, `json-to-jsonb-implicit-cast`), so json beside jsonb is one category neither converts to
+ * An implicit cast a common type may use: next/'s json -> jsonb cast is not one (PostgreSQL casts
+ * json to jsonb only in an assignment or explicitly), so json beside jsonb is one category neither converts to
  * (42846, "COALESCE could not convert type jsonb to json").
  */
 function resultCast(from: PhysicalType, to: PhysicalType): boolean {

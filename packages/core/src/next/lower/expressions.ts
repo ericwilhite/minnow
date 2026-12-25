@@ -702,8 +702,8 @@ function unify(
     : commonType(values, what);
   const type = compared ? baseType(common) : common;
   // An untyped `$n` compared with CHAR is CHAR (bpchar has its own operators). PostgreSQL's
-  // 42P08 for `$1 IN (ch, s)` needs its item-by-item IN rule, which next/ doesn't have yet
-  // (divergence `in-list-over-columns`).
+  // 42P08 for `$1 IN (ch, s)` needs its item-by-item IN rule (transformAExprIn), which next/
+  // does not have yet.
   const param = compared && isChar(common) ? CHAR : type;
   return values.map((value) =>
     coerce(value, value.pending?.kind === "param" ? param : type, "implicit", state.parameters),
@@ -1148,7 +1148,7 @@ export function lowerCondition(
       // without one, each item compared on its own, OR-ed (AND-ed for NOT IN) in list order, so
       // an item without an operator is that pair's 42883 ("operator does not exist").
       // PostgreSQL also compares an item that reads a column of this query on its own when a
-      // common type exists; next/ does not yet (next-parity-gaps.md "IN lists over columns").
+      // common type exists; next/ does not yet.
       // A list of constants only (no item reads a column) is compared in its common type
       // without a length or scale (select_common_type without a context, `listCommonType`): the
       // array PostgreSQL builds, whose refusal names that type (`j IN ('1', '1')` is json = json).
