@@ -1,7 +1,10 @@
 // @vitest-environment happy-dom
 import { act, createElement, StrictMode, Suspense, type ReactElement, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { renderToString } from "react-dom/server";
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
+import { MinnowDatabase } from "@minnowdb/core";
+import { MemoryBackend } from "@minnowdb/core/storage/memory";
 import {
   useLiveQuery,
   useLiveSelector,
@@ -373,5 +376,30 @@ describe("LiveStore structural and runtime compatibility", () => {
       container.remove();
     }
     expect(harness.subscriberCount()).toBe(0);
+  });
+
+  it("renders canonical bigint and duplicate-label rows from a real MinnowDatabase via useSuspenseLiveQuery", async () => {
+    const db = await MinnowDatabase.open({
+      backend: new MemoryBackend(),
+      memoryLimitBytes: 64 << 20,
+    });
+    const store = db.liveQuery<{ n: bigint; x: number }>(
+      "SELECT 9007199254740993::bigint n, 1 x, 2 x",
+    );
+    try {
+      await store.refresh();
+      function Rows() {
+        const snapshot = useSuspenseLiveQuery(store);
+        return createElement(
+          "p",
+          null,
+          `${String(snapshot.rows[0]?.n)}:${String(snapshot.rows[0]?.x)}`,
+        );
+      }
+      expect(renderToString(createElement(Rows))).toBe("<p>9007199254740993:2</p>");
+    } finally {
+      await store.close();
+      await db.close();
+    }
   });
 });

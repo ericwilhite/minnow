@@ -93,7 +93,7 @@ const SUITES: Suite[] = [
     name: "next-live-store-capture",
     file: "packages/core/src/next/testing/live-store-binding.test.ts",
   },
-  { name: "next-native-kysely-live", file: "packages/kysely/next/src/live.test.ts" },
+  { name: "next-native-kysely-live", file: "packages/kysely/src/live.test.ts" },
   {
     name: "next-live-store-binding",
     file: "packages/core/src/next/testing/live-store-binding.test.ts",

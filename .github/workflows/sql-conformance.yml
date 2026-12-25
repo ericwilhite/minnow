@@ -121,7 +121,7 @@ jobs:
       - uses: ./.github/actions/install
         with:
           node-version: 24
-      # Some soaked suites import the built packages (packages/kysely/next imports core/dist), so
+      # Some soaked suites import the built packages (packages/kysely imports core/dist), so
       # build them first, as the unit-test jobs do. Without it every scheduled soak since 5fa5fbb5
       # failed at next-native-kysely-live with ERR_MODULE_NOT_FOUND, skipping every suite after it.
       - run: pnpm run test:prepare

@@ -1,17 +1,17 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from "vitest";
 // Loaded on first use by the panel, and here first: the waits below time the panel, not the module
-// transform (see ../../src/devtools-ux.dom.test.ts).
+// transform (see ./devtools-ux.dom.test.ts).
 import "@minnowdb/core/snapshots";
-import "../../dist/statements.js";
-import { MinnowDatabase } from "../../../core/dist/next/owner/database.js";
-import { MemoryBackend } from "../../../core/dist/next/storage/memory-store.js";
-import { SimLocks } from "../../../core/dist/next/storage/sim-disk.js";
-import { createDevtools } from "../../dist/index.js";
-import { toCatalogFromDescription } from "../../src/explorer/catalog.js";
-import type { Filter, FilterOperator } from "../../src/explorer/filters.js";
-import { buildPageQuery, cursorFrom } from "../../src/sql/select.js";
-import { resolveTarget } from "../../src/target.js";
+import "./statements.js";
+import { MinnowDatabase } from "@minnowdb/core";
+import { MemoryBackend } from "@minnowdb/core/storage/memory";
+import { SimLocks } from "../../core/dist/next/storage/sim-disk.js";
+import { createDevtools } from "./index.js";
+import { toCatalogFromDescription } from "./explorer/catalog.js";
+import type { Filter, FilterOperator } from "./explorer/filters.js";
+import { buildPageQuery, cursorFrom } from "./sql/select.js";
+import { resolveTarget } from "./target.js";
 
 vi.setConfig({ testTimeout: 30_000 });
 

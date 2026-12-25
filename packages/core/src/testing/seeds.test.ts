@@ -11,15 +11,15 @@ const coreSource = fileURLToPath(new URL("..", import.meta.url));
 const repoRoot = fileURLToPath(new URL("../../../..", import.meta.url));
 
 /**
- * Every core test and private native companion test, with its text. A `*.test-support.ts` module counts: a
+ * Every core test and companion package test, with its text. A `*.test-support.ts` module counts: a
  * campaign split across files draws its seeds there once and runs every one of them across its
  * files (next/write/directory-publication-compat.test-support.ts).
  */
 function testFiles(): Array<{ path: string; text: string }> {
   const roots = [
     coreSource,
-    ...["react", "kysely", "devtools"].map((name) =>
-      join(repoRoot, "packages", name, "next", "src"),
+    ...["react", "kysely", "devtools", "export"].map((name) =>
+      join(repoRoot, "packages", name, "src"),
     ),
   ];
   return roots
