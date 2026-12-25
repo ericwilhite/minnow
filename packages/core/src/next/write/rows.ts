@@ -815,7 +815,10 @@ function readColumns(
         assembledCharge !== undefined &&
         !assembledCharge.allocate(totalVarlenCharge)
       )
-        throw new ReadDeniedError(shortfall(totalVarlenCharge + maxStreamingPart));
+        throw new ReadDeniedError(
+          shortfall(totalVarlenCharge + maxStreamingPart),
+          totalVarlenCharge,
+        );
 
       // 2b. Column-by-column single-copy assembly (all varlen outputs already charged above).
       const vectors: Vector[] = [];

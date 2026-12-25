@@ -722,7 +722,11 @@ export class ReadDeniedError extends Error {
   readonly code = "MINNOW_READ_DENIED";
   /** PostgreSQL's out_of_memory, for the statement that had no loan left to retry with. */
   readonly sqlState = "53200";
-  constructor(readonly bytes: number) {
+  constructor(
+    readonly bytes: number,
+    /** The request the budget refused, where `bytes` also counts what the read needs next. */
+    readonly refused: number = bytes,
+  ) {
     super(`A read needs ${String(bytes)} bytes the budget does not have`);
     this.name = "ReadDeniedError";
   }

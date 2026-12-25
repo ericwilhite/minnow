@@ -476,6 +476,15 @@ export const INDEX_ROOT_REACH = [
   "power lost at a storage step",
 ] as const;
 
+/** next/testing/index-replay-values.test.ts: what an index build replayed at open reads. */
+export const INDEX_REPLAY_REACH = [
+  "values stored out of line in a group",
+  "rows in memory beside groups",
+  "rows deleted from a group",
+  "several indexes replayed",
+  "a read refused memory for its values and a part of a large one",
+] as const;
+
 /** next/testing/many-tables-maintenance.test.ts: publications past a writer's resident window. */
 export const MANY_TABLES_REACH = [
   "tables' metadata moved together",

@@ -2805,7 +2805,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             error instanceof PageBudgetError ||
             error instanceof ParseBudgetError
           ) ||
-          !budget.refusedRequest(error.bytes)
+          !budget.refusedRequest(error instanceof ReadDeniedError ? error.refused : error.bytes)
         )
           throw error;
         // The request that failed this attempt (the first refusal, which the reader
