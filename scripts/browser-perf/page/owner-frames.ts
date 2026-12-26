@@ -456,7 +456,7 @@ export class BenchFrameAssembler {
     }
   }
   // A separate activation keeps the release handle from retaining the serializer's borrowed
-  // dictionaries/fallback vectors through a shared closure context (the p2j lifetime rule).
+  // dictionaries/fallback vectors through a shared closure context.
   #releaseFrame(bytes: number, adoptedBytes = 0, transfer?: Transfer): () => void {
     let released = false;
     return () => {

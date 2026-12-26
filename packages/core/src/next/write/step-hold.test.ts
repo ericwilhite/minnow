@@ -2677,8 +2677,7 @@ it("ends a duplicate key's statement beside R with its violation or a typed refu
 // An ordinary foreign-key child beside R: the step is written and R served once it is stored, and
 // the check at the statement's end reads the parent's stored key in memory R now holds. It is
 // refused there, typed (53200), before the statement's effect is kept, or committed when the read
-// fits; alone, committed. The read's funding is R* PR 3b's and 4's: the statement could be served
-// once R ends.
+// fits; alone, committed. The statement could be served once R ends.
 it("ends a foreign-key child's statement beside R committed or refused typed", async () => {
   const h: History = { kind: "insert", rows: 4, width: MiB, memtableRows: 2, share: 0.9, fk: true };
   const beside = await history(h);

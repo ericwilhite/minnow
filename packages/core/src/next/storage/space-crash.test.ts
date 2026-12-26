@@ -87,7 +87,7 @@ describe("extent space crash sweep", () => {
     (
       [
         ["files", "growing in place", false],
-        ["files", "relocating at seal (review B1-p2a)", true],
+        ["files", "relocating at seal", true],
         ["IndexedDB", "growing in place", false],
         ["IndexedDB", "relocating at seal", true],
       ] as const

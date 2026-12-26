@@ -1,5 +1,5 @@
 /**
- * Post-flush idle writer credit reclamation (P0-M1):
+ * Post-flush idle writer credit reclamation:
  * After a bulk load flushes and the writer turn is free, dormant multi-MiB row/commit/merge
  * credit above the owner's fixed floors returns promptly to the governor so hot page caches
  * are not evicted ahead of idle writer holdings, while keeping the commit and merge floors

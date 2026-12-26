@@ -3,7 +3,7 @@
  * PostgreSQL.
  *
  * Law (PostgreSQL, "Unique Constraints"): a statement that leaves two rows with one value of a
- * unique column fails with SQLSTATE 23505 and changes nothing. next/ checks uniqueness when the
+ * unique column fails with SQLSTATE 23505 and changes nothing. Minnow checks uniqueness when the
  * statement ends: each write step records the keys it gives a second live holder (suspects), and
  * the end verifies them. An update whose assigned columns are not a unique index's key columns
  * keeps that key and tombstones the old version in the same step, so the key keeps the holders it
@@ -16,7 +16,7 @@
  *   still fails with 23505);
  * - an UPDATE or ON CONFLICT DO UPDATE that assigns `u` on one row, onto another row's value or a
  *   fresh one (the probe runs: 23505 exactly when PostgreSQL raises it).
- * One row's key at a time: PostgreSQL checks each row when it is written and next/ when the
+ * One row's key at a time: PostgreSQL checks each row when it is written and Minnow when the
  * statement ends, which differ for a statement that moves keys through each other (a known
  * divergence, not this change's).
  */
@@ -157,7 +157,7 @@ it.each(seedsFor("next-unique-probe-skip", [0x23505, 0x23506]))(
  * changes its key when the index covers a generated column the step regenerates. Here an FK action
  * moves a child's `pk`, which regenerates its unique `g`. A step that skipped that probe would
  * commit two children with one `g`. PostgreSQL's reference spells the parent-key follow as
- * `ON UPDATE CASCADE`; next/ follows a referenced key's update without it.
+ * `ON UPDATE CASCADE`; Minnow follows a referenced key's update without it.
  */
 it("probes a unique generated key that an FK action regenerates", async () => {
   const pg = new PGlite();

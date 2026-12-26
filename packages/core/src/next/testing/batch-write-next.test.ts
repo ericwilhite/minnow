@@ -53,7 +53,7 @@ function makeValidityBytes(flags: readonly boolean[]): Uint8Array {
   return bytes;
 }
 
-describe("next/ typed batch CRUD (ComposedSession.write + IR input)", () => {
+describe("typed batch CRUD (ComposedSession.write + IR input)", () => {
   it("matches PGlite across insert, ignoreConflicts, upsert, update, delete with returning", async () => {
     const owner = await publicOwner({ planCacheBytes: 0 });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });

@@ -3,7 +3,7 @@
  *
  * Law (GOVERNOR-WAIT-POLICY point 5, memory/README.md): a request is refused (53200) only when it
  * could never be served beside what its statement keeps, and never left waiting.
- * - A1, A2, A3 (P1): the owner's holdings a queued holder holds count once, by the owner's one
+ * - The owner's holdings a queued holder holds count once, by the owner's one
  *   figure (`NativeGrantGroupOptions.owner`, `LentHoldings.retained`), beyond its lifetime holding
  *   and the statement's pin inside them: never twice (a false 53200).
  * - Nameless holders: a queued holder that names neither `returns` nor `owner` holds credit nobody named:

@@ -105,7 +105,7 @@ describe("IndexedDB backend over the simulated IndexedDB", () => {
     expect(await session.dataLength()).toBe(4096);
   });
 
-  it("queues a transferred whole buffer as it is and copies everything else (p2e)", async () => {
+  it("queues a transferred whole buffer as it is and copies everything else", async () => {
     const backend = backendOver(new SimDisk());
     const session = await backend.open(await backend.acquire());
     expect(session.keepsWrites).toBe(true);

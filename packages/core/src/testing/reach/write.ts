@@ -2215,7 +2215,7 @@ export const RESIDENT_RANGE_REACH = [
 ] as const;
 
 /**
- * A write step's hold to its last append (next/write/step-hold.test.ts, R* PR 3a): a step that
+ * A write step's hold to its last append (next/write/step-hold.test.ts, R*): a step that
  * waits for its rows, with a request queued behind it.
  */
 export const STEP_HOLD_REACH = [

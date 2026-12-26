@@ -1,16 +1,16 @@
 /**
- * Whether a statement next/ could not lower takes its transaction's snapshot, decided from its
+ * Whether a statement Minnow could not lower takes its transaction's snapshot, decided from its
  * first tokens (owner/compose.ts `statementFailed`, `prepared`). A statement that lowers decides
  * by its planned kind instead (compose.ts `#guard`, `prepared`).
  *
  * PostgreSQL 18 takes a transaction's snapshot for a statement once its raw parse succeeds: at
  * parse analysis for the statements `analyze_requires_snapshot` accepts (queries, data changes,
  * EXPLAIN, DECLARE, CREATE TABLE AS, CREATE MATERIALIZED VIEW, CALL), and when a utility
- * statement runs for every other one `PlannedStmtRequiresSnapshot` accepts (utility.c). next/'s
+ * statement runs for every other one `PlannedStmtRequiresSnapshot` accepts (utility.c). Minnow's
  * parser reads a subset of PostgreSQL's grammar, so its failure says nothing about PostgreSQL's
  * raw parse: a failed statement counts as raw-parsed, and its first tokens decide. A statement
  * PostgreSQL rejects before its snapshot (a raw syntax error, or several statements in one
- * request) takes the snapshot in next/ unless its first word starts a statement that takes none:
+ * request) takes the snapshot in Minnow unless its first word starts a statement that takes none:
  * the divergence `syntax-error-snapshot` (testing/divergences.ts).
  */
 import { quoteContinuation } from "../../quote-continuation.js";

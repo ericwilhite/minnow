@@ -51,7 +51,7 @@ import { allocateData, dataBytes } from "../vector/vector.js";
 import { FakeLockRegistry } from "./fake-locks.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
-describe("P0 NUMERIC > 2^53 DELETE/UPDATE/RETURNING on flushed groups", () => {
+describe("NUMERIC > 2^53 DELETE/UPDATE/RETURNING on flushed groups", () => {
   it("allocateData honors int64Representation for decimal layout with matching dataBytes", () => {
     const type = { kind: "decimal" as const, precision: 20, scale: 2 };
     const safeData = allocateData(type, 16, 0, "safe");
@@ -109,7 +109,7 @@ describe("P0 NUMERIC > 2^53 DELETE/UPDATE/RETURNING on flushed groups", () => {
       await owner.core.harness.path.quiesce();
       expect(owner.core.harness.path.maintenance.flushes).toBeGreaterThanOrEqual(8);
 
-      // Exact P0 repro: DELETE over flushed NUMERIC > 2^53 rows with RETURNING.
+      // DELETE over flushed NUMERIC > 2^53 rows with RETURNING.
       const deleted = await client.execute<{ id: number; n: string | null }>(
         "DELETE FROM t WHERE id % 1000 = 7 RETURNING id, n",
       );

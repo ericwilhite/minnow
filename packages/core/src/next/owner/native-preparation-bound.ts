@@ -42,7 +42,7 @@ export interface SqlScan {
 /**
  * Counts SQL tokens without building them. Identifiers (unquoted ones folded to lower case) are
  * reported to `name`; strings, quoted identifiers, numbers, comments and operators are skipped
- * in place. Comments end where next/'s front end ends them: a `--` at a line feed or a carriage
+ * in place. Comments end where the front end ends them: a `--` at a line feed or a carriage
  * return, a bracketed comment at its own `*` `/` (they nest). Unknown characters count as one token
  * each, which only raises the bound.
  */

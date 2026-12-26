@@ -18,7 +18,7 @@
  * - A placeholder below the highest a statement names that it never names has no type: 42P18
  *   "could not determine data type of parameter $n" (it was bound as text, and a value for it was
  *   refused 22023). Named means named in the text: one in an unused CTE or in a subquery's column
- *   nothing reads is typed text, as PostgreSQL types it, though next/ never lowers it.
+ *   nothing reads is typed text, as PostgreSQL types it, though Minnow never lowers it.
  *
  * Law: PostgreSQL 18.3 for every case: the SQLSTATE and message of a refusal; the result columns'
  * types and values of an answer.
@@ -45,7 +45,7 @@ function parameter(value: unknown): unknown {
   return bigint === undefined ? Number(number) : BigInt(bigint);
 }
 
-/** A value next/ returns, as PostgreSQL's text output reads for the column's type. */
+/** A value Minnow returns, as PostgreSQL's text output reads for the column's type. */
 function same(type: string, value: unknown, text: string): boolean {
   if (type === "real") return Object.is(Math.fround(Number(text)), value);
   if (type === "double precision") return Object.is(Number(text), value);

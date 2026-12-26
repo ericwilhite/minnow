@@ -92,7 +92,7 @@ const FORMS = [
   "ilike",
   "similar to",
   // Not covered: IN lists over an outer query's columns, an EXISTS's probe block or a window. They
-  // need PostgreSQL's item-by-item rule (transformAExprIn), which next/ does not have: it compares
+  // need PostgreSQL's item-by-item rule (transformAExprIn), which Minnow does not have: it compares
   // a list in one common type.
 ] as const;
 type Form = (typeof FORMS)[number];
@@ -166,7 +166,7 @@ function joined(sql: string, source: Source): string {
 
 /**
  * A compared column's name in upper case: PostgreSQL folds an unquoted name, under NOT too. Only
- * the operands, and not a join's merged `id`: next/ refuses an upper-case name for a USING or
+ * the operands, and not a join's merged `id`: Minnow refuses an upper-case name for a USING or
  * NATURAL join's merged column, NOT or not (`USING (id) WHERE ID = i` is 42703), a known limit.
  */
 function spelled(operand: string, upper: boolean, source: Source): string {
@@ -176,7 +176,7 @@ function spelled(operand: string, upper: boolean, source: Source): string {
 
 /**
  * `sql` with its predicate under NOT: the WHERE condition, a join's ON condition or a CHECK. The front
- * end's negation pass rewrites `NOT (x op y)` into `x op' y` before next/ lowers it; PostgreSQL
+ * end's negation pass rewrites `NOT (x op y)` into `x op' y` before lowering; PostgreSQL
  * resolves the operator written, so its errors name that one. Null for a form with no predicate to
  * negate (CASE, NULLIF).
  */
@@ -571,7 +571,7 @@ it("matches PostgreSQL SQLSTATEs on unresolved ARRAY parameters and same-categor
 it("matches PostgreSQL SQLSTATEs on NOT'd operators, deduced parameters, construct names, and enum and json conversions", async () => {
   // Every refusal's message is compared, not only its SQLSTATE.
   for (const sql of [
-    // next/ compares an IN list in one common type, where PostgreSQL compares an item that reads a
+    // Minnow compares an IN list in one common type, where PostgreSQL compares an item that reads a
     // column on its own (transformAExprIn). These agree in SQLSTATE and message all the same.
     // json in an IN list names its common type, json.
     "SELECT id FROM t WHERE j IN ('1', '1') ORDER BY id",
@@ -643,7 +643,7 @@ it("matches PostgreSQL SQLSTATEs on NOT'd operators, deduced parameters, constru
 
 it("matches PostgreSQL SQLSTATEs on predicates under NOT with folded names and merged joins, and IN lists beside length-limited columns", async () => {
   for (const sql of [
-    // Under NOT, next/'s front-end passes still apply (upper-case names fold, USING and
+    // Under NOT, the front-end passes still apply (upper-case names fold, USING and
     // NATURAL joins merge): the written operator is rebuilt over the current operands.
     "SELECT id FROM t WHERE NOT (I = 1) ORDER BY id",
     "SELECT id FROM t JOIN u USING (id) WHERE NOT (id = 1) ORDER BY id",
@@ -802,7 +802,7 @@ for (const seed of seedsFor("next-operator-sqlstate", [0x6501, 0x6502]))
           if (list && rights.length > 1) reach.reach("multi-item list");
           // Rows where PostgreSQL compares the list in one common type: an ARRAY's, one of
           // constants, one of one item. It compares an item that reads a column on its own
-          // (transformAExprIn), which next/ does not yet; the
+          // (transformAExprIn), which Minnow does not yet; the
           // SQLSTATE and message are compared there.
           const rowsOf =
             form === "any array" ||
@@ -812,14 +812,14 @@ for (const seed of seedsFor("next-operator-sqlstate", [0x6501, 0x6502]))
                 rights.every((right) => (UNTYPED as readonly string[]).includes(right))));
           const untyped = (UNTYPED as readonly string[]).includes(left);
           // A known difference: PostgreSQL types an untyped CASE test as
-          // text; next/'s front end desugars CASE x WHEN v before lowering sees the test.
+          // text; the front end desugars CASE x WHEN v before lowering sees the test.
           if (untyped && form === "case when") return;
           if (untyped) reach.reach("untyped left");
           const literals = rights.filter((right) => (UNTYPED as readonly string[]).includes(right));
           // A known limit: an IN list that holds a column beside an untyped value (an item, or the
           // left side). PostgreSQL types the column items apart (transformAExprIn), so even its
           // SQLSTATE can differ (`i IN (n52, '1.2345')` and `'1.2345' IN (i, n)` refuse '1.2345' as
-          // an integer; next/ compares the list as numeric).
+          // an integer; Minnow compares the list as numeric).
           if (
             (form === "in list" || form === "not in list") &&
             literals.length < rights.length &&

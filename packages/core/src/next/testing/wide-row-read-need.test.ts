@@ -251,8 +251,8 @@ it.each(cases)(
         }
         if (stored === true && read.sql.endsWith("ORDER BY id")) {
           // Pinned known limit (Limits): a scan's and a sort's own lanes keep the four-copy
-          // envelope (fix 1 covers reads by key), so over stored groups this ordered read asks
-          // 65,148,872 bytes at 64 MiB for a 31.4 MB need. Scheduled with P1's sort sizing.
+          // envelope (reads by key stay bounded), so over stored groups this ordered read asks
+          // 65,148,872 bytes at 64 MiB for a 31.4 MB need (tracks sort sizing).
           if (Array.isArray(outcome)) expect(outcome).toEqual(read.expected);
           else {
             expect(outcome, "the sort lane's four-copy envelope (P1)").toMatchObject(REFUSED);

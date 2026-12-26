@@ -15,7 +15,7 @@ import {
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-/** Structural mirror of next/'s LiveSnapshot<R> without depending on @minnowdb/core. */
+/** Structural mirror of LiveSnapshot<R> without depending on @minnowdb/core. */
 type NativeLiveSnapshotLike<R extends object> =
   | { readonly status: "loading"; readonly rows: readonly R[] }
   | {
@@ -31,7 +31,7 @@ type NativeLiveSnapshotLike<R extends object> =
       readonly error: unknown;
     };
 
-/** Structural mirror of next/'s LiveStore<R> contract. */
+/** Structural mirror of the LiveStore<R> contract. */
 interface NativeLiveStoreLike<R extends object> extends RefreshableLiveExternalStore<
   NativeLiveSnapshotLike<R>
 > {

@@ -1127,8 +1127,8 @@ export class TableSnapshotImpl implements TableSnapshot {
 
   /**
    * The segment at `index`, built alone on first use: a read builds the wrappers it uses, not the
-   * table's whole list (a mixed-key read beside 64 stored groups funded 64
-   * wrappers it never read, 16,640 B more than main; P3: one short facade operation built all 129).
+   * table's whole list (otherwise a mixed-key read beside 64 stored groups funded 64
+   * wrappers it never read, 16,640 B extra, and a short facade operation built all 129).
    * Like the list (`segments`), it is the view's and lives as long as the view.
    */
   segmentAt(index: number): Segment | undefined {
@@ -1581,7 +1581,7 @@ export class SnapshotImpl implements Snapshot {
    * the snapshot, a recipe's own segments included. Segments, not the table views handed out:
    * a view that holds no borrow is not kept (every handed-out view stayed
    * until the transaction ended, three for each stored read, so a long read-only transaction
-   * grew with the statements it ran; and P3: a recipe's private segment escaped the release).
+   * grew with the statements it ran, and a recipe's private segment escaped release).
    * Segments whose borrow has ended are dropped as the set grows.
    */
   #borrowing: Set<{ readonly borrowing: boolean; endBorrow(): void }> | null = null;

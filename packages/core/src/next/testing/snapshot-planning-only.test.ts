@@ -12,7 +12,7 @@
  * a query or data statement and CREATE TABLE AS, parsed or failing analysis; not a schema change,
  * not a raw syntax error. Checked here against PGlite's Parse alone (no Bind, no Execute). An
  * explain without running is not a statement PostgreSQL sees at all (EXPLAIN without ANALYZE is
- * one, and takes the snapshot; `admin("explain")` is next/'s inspection request).
+ * one, and takes the snapshot; `admin("explain")` is Minnow's inspection request).
  *
  * The probe: after `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY`, changing the isolation
  * level is refused with 25001 exactly when something took the snapshot.
@@ -52,7 +52,7 @@ async function postgresParse(sql: string): Promise<{ took: boolean; failed: bool
   return { took: changed === "25001", failed };
 }
 
-/** next/ over the owner harness, one raw connection, session 1 in a read-only transaction. */
+/** Minnow over the owner harness, one raw connection, session 1 in a read-only transaction. */
 async function session() {
   const { server, connect } = harness();
   const setup = await connect();
@@ -124,7 +124,7 @@ it("a prepare takes the snapshot exactly where PostgreSQL's Parse does", async (
     "INSERT INTO t VALUES (1, 1)",
     "CREATE TABLE z AS SELECT 1 AS a",
     // Analysis fails after the snapshot: taken (and the transaction aborts: 25P02 in
-    // PostgreSQL; next/ keeps it open, `FAILED_PREPARE_KEEPS_TRANSACTION`).
+    // PostgreSQL; Minnow keeps it open, `FAILED_PREPARE_KEEPS_TRANSACTION`).
     "SELECT missing_column FROM t",
     "SELECT * FROM missing_table",
     "UPDATE missing_table SET v = 1",
@@ -149,10 +149,10 @@ it("a prepare takes the snapshot exactly where PostgreSQL's Parse does", async (
     "CREATE MATERIALIZED VIEW mv AS SELECT 1 WITH NO DATA",
     // A table whose element list holds an AS is no CREATE TABLE AS.
     "CREATE TABLE z (a integer GENERATED ALWAYS AS (1) STORED)",
-    // ... and when next/ cannot lower it (an unknown type), its failed prepare reads past CREATE.
+    // ... and when Minnow cannot lower it (an unknown type), its failed prepare reads past CREATE.
     "CREATE TABLE z (a integer GENERATED ALWAYS AS (1) STORED, b no_such_type)",
     "CREATE TABLE z (a text DEFAULT E'a'\n'\\') AS (', b no_such_type)",
-    // Analysed at Parse: EXPLAIN, DECLARE, CALL (failing in next/ too). Not: DO, PREPARE.
+    // Analysed at Parse: EXPLAIN, DECLARE, CALL (failing in Minnow too). Not: DO, PREPARE.
     "EXPLAIN SELECT 1",
     "DECLARE c CURSOR FOR SELECT 1",
     "CALL no_such()",
@@ -169,7 +169,7 @@ it("a prepare takes the snapshot exactly where PostgreSQL's Parse does", async (
     const request = { ...header(), t: "prepare", session: 1, id: 7, text: sql };
     port.deliver(request);
     const reply = await port.reply(request.seq);
-    // Where each fails may differ (next/ reads the catalog when it prepares a DROP; PostgreSQL
+    // Where each fails may differ (Minnow reads the catalog when it prepares a DROP; PostgreSQL
     // when it runs one): the snapshot may not.
     const context = `prepare ${sql} (PostgreSQL ${postgres.failed ? "failed" : "parsed"}, next/ ${reply.t}; ${FAILED_PREPARE_KEEPS_TRANSACTION.id} for the abort)`;
     expect(await took(), `${context}: the snapshot`).toBe(postgres.took);

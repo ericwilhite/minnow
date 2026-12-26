@@ -124,7 +124,7 @@ async function sha(text: string): Promise<string> {
 }
 const short = async (text: string) =>
   text.length <= 256 ? text : `sha256:${await sha(text)}:${String(text.length)}`;
-/** PostgreSQL's text of a value as next/ returns it. */
+/** PostgreSQL's text of a value as Minnow returns it. */
 async function text(type: string, value: unknown): Promise<string | null> {
   if (value === null) return null;
   if (type === "boolean") return value === true ? "t" : "f";
@@ -132,7 +132,7 @@ async function text(type: string, value: unknown): Promise<string | null> {
   return short(typeof value === "string" ? value : JSON.stringify(value));
 }
 
-/** next/ refuses these (0A000); PostgreSQL stores the value. */
+/** Minnow refuses these (0A000); PostgreSQL stores the value. */
 const PAST_128_BITS = new Set([
   "store/param 1e39",
   "store/param 170141183460469231731687303715884105728",

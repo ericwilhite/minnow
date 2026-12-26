@@ -1549,7 +1549,7 @@ describe("long-lived database maintenance and db.compact()", () => {
   });
 });
 
-describe("interaction simulator compaction coverage over next/", () => {
+describe("interaction simulator compaction coverage", () => {
   const reach = createReach("interaction-compact over next/", INTERACTION_COMPACT_REACH);
   afterAll(() => {
     reach.assertReached();

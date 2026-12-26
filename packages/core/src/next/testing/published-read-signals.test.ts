@@ -7,7 +7,7 @@
  * - A page reader stopped its read's signal and borrowed through a scoped grant with it while
  *   the grant's governor was full: the read stayed pending, 2,623,240 B charged, until another
  *   holder repaid. Its signal was the read's owned signal; it now gets a target of its own.
- * - P2: a caller listener that released the snapshot or closed the memo ended the read with a
+ * - A caller listener that released the snapshot or closed the memo ended the read with a
  *   default AbortError; a reader that failed after the abort replaced the caller's reason.
  *
  * Generated: memo or not, what the reader does (borrows through a blocked scoped grant, waits for

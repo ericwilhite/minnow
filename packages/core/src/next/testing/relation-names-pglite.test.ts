@@ -1,7 +1,7 @@
 /**
  * Law (PostgreSQL 18, sql-syntax-lexical "Identifiers and Key Words"): a quoted identifier may
  * hold any character but the zero byte, so a relation or column may be named like anything the
- * parser makes for itself. next/ tells what it made by structure, never by a name: the one-row
+ * parser makes for itself. Minnow tells what it made by structure, never by a name: the one-row
  * source of a block with no FROM (`TableSource.noFrom`), a VALUES list (`TableSource.union.values`,
  * which PostgreSQL's messages name VALUES), and `generate_series`, recursive references, derived
  * tables, MERGE sources and bound views by their `union`, `recursive` or `derived` parts.
@@ -14,7 +14,7 @@
  * compared with PGlite: the rows, or the SQLSTATE (and the message where it names VALUES or the
  * set operation).
  *
- * Left out, refused by next/ whatever the names (filed): a scalar subquery planned as an init plan
+ * Left out, refused by Minnow whatever the names (filed): a scalar subquery planned as an init plan
  * (0A000), `CREATE TABLE … AS` of a block with no FROM, `GROUP BY ()`, and a grouped column
  * qualified by a relation name holding a dot (QUOTED_DOT_GROUPED_REFERENCE: 42803).
  */
@@ -179,7 +179,7 @@ async function next(sql: string): Promise<string> {
 
 const history = fc
   .record({
-    // "(dual)" a third of the time: the one name next/ once told a source by.
+    // "(dual)" a third of the time: the one name the parser once told a source by.
     name: fc.oneof(
       { weight: 1, arbitrary: fc.constant("(dual)") },
       { weight: 2, arbitrary: fc.constantFrom(...NAMES) },
@@ -189,13 +189,13 @@ const history = fc
       { weight: 2, arbitrary: fc.constant("x") },
       { weight: 3, arbitrary: fc.constantFrom(...COLUMNS) },
     ),
-    // A plain column name written bare or quoted: next/ binds the two by different passes.
+    // A plain column name written bare or quoted: the engine binds the two by different passes.
     bare: fc.boolean(),
     values: fc.array(fc.constantFrom(1, 2, 3), { maxLength: 3 }),
     shapes: fc.array(fc.constantFrom(...Object.keys(SHAPES)), { minLength: 1, maxLength: 2 }),
   })
   // QUOTED_DOT_GROUPED_REFERENCE (filed, pre-existing): a grouped column qualified by a relation
-  // name holding a dot is 42803 in next/, whatever else the name is.
+  // name holding a dot is 42803 in Minnow, whatever else the name is.
   .filter(
     ({ name, shapes }) =>
       !(name.includes(".") && shapes.some((shape) => QUALIFIED_GROUPED.has(shape))),
@@ -278,7 +278,7 @@ for (const seed of seedsFor("next-relation-names", [0xd0a1, 0xd0a2]))
 // clause where the engine builds a name of its own, beside a table `t (z, y)`. The spellings are
 // printable ones an engine could have used for such names, near misses of them, ordinary
 // names (controls), and spellings that would hold NUL, raw or through U&"\0000": PostgreSQL has no
-// identifier holding NUL (08P01 for a raw one, 42601 for the escape), and next/ refuses either with
+// identifier holding NUL (08P01 for a raw one, 42601 for the escape), and Minnow refuses either with
 // 0A000 (it reads no U& identifier at all), so no SQL text spells what `mint` makes.
 const ENGINE_SPELLINGS = [
   "(dual)",
@@ -586,7 +586,7 @@ for (const seed of seedsFor("next-relation-names", [0xd0a1, 0xd0a2]))
         fc.integer({ min: 3, max: 80 }),
         async ([role, drawn], x) => {
           if (drawn.kind === "nul" || drawn.kind === "uescape") {
-            // No such identifier exists in PostgreSQL; next/ refuses each statement that writes it.
+            // No such identifier exists in PostgreSQL; Minnow refuses each statement that writes it.
             const n = drawn.kind === "nul" ? quoteName(drawn.name) : drawn.sql;
             await next("CREATE TABLE t (z integer, y integer)");
             try {
@@ -626,8 +626,8 @@ for (const seed of seedsFor("next-relation-names", [0xd0a1, 0xd0a2]))
   }, 900_000);
 
 // The schema DSL names tables and columns without SQL text, so the tokenizer's refusal of NUL does
-// not reach it: next/ refuses such a name itself. Each history draws a kind the engine mints and
-// gives its next/ spelling to a DSL table or column, or names a DSL table like the binding of a
+// not reach it: Minnow refuses such a name itself. Each history draws a kind the engine mints and
+// gives its engine spelling to a DSL table or column, or names a DSL table like the binding of a
 // stored view's source (computed from the catalog's ids), and checks the refusal and the view.
 // A SQL table spelled like that binding without its NULs is an ordinary table: neither the view
 // nor a read of the table may confuse the two.

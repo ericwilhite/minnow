@@ -3539,7 +3539,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         await pg.exec(stmt);
       }
 
-      // P0 #1: `(SELECT * FROM u) s JOIN t b ON id = b.id` is ambiguous (`s.id` vs `b.id`) -> 42702
+      // `(SELECT * FROM u) s JOIN t b ON id = b.id` is ambiguous (`s.id` vs `b.id`) -> 42702
       // both with `SELECT 1` and `SELECT *` in EXISTS, and without a subquery.
       for (const sql of [
         "DELETE FROM t USING (SELECT * FROM u) s JOIN t b ON id = b.id WHERE EXISTS (SELECT 1 FROM t a WHERE a.id = b.id) RETURNING t.id",
@@ -3554,13 +3554,13 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         });
       }
 
-      // P0 #2: parenthesized join outer ON referencing mutation target `t` -> 42P01.
+      // Parenthesized join outer ON referencing mutation target `t` -> 42P01.
       const parenTargetRef =
         "DELETE FROM t USING u JOIN (t b JOIN u2 c ON c.key2 = b.id) ON t.id = b.id RETURNING t.id";
       await expect(pg.query(parenTargetRef)).rejects.toMatchObject({ code: "42P01" });
       await expect(db.execute(parenTargetRef)).rejects.toMatchObject({ sqlState: "42P01" });
 
-      // P0 #3: comma-separated USING item starts a fresh lexical scope (`u` not visible in `c JOIN b ON`).
+      // Comma-separated USING item starts a fresh lexical scope (`u` not visible in `c JOIN b ON`).
       const commaQualRef = "DELETE FROM t USING u, u2 c JOIN t b ON u.k = b.id RETURNING t.id";
       await expect(pg.query(commaQualRef)).rejects.toMatchObject({ code: "42P01" });
       await expect(db.execute(commaQualRef)).rejects.toMatchObject({ sqlState: "42P01" });
@@ -3595,14 +3595,14 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       ["SELECT id, v FROM t ORDER BY id"],
       true,
     );
-    // P1 #3: `u, u2 c JOIN t b USING(id)` resolves USING against `c` (current comma window), not `u`.
+    // `u, u2 c JOIN t b USING(id)` resolves USING against `c` (current comma window), not `u`.
     await runDiff(
       schema,
       "DELETE FROM t USING u, u2 c JOIN t b USING (id) RETURNING t.id",
       ["SELECT id, v FROM t ORDER BY id"],
       true,
     );
-    // P1 #4: `(SELECT * FROM u JOIN u2 USING(id)) s JOIN t b ON v = 10` computes exact USING output columns.
+    // `(SELECT * FROM u JOIN u2 USING(id)) s JOIN t b ON v = 10` computes exact USING output columns.
     await runDiff(
       schema,
       "DELETE FROM t USING (SELECT * FROM u JOIN u2 USING (id)) s JOIN t b ON v = 10 WHERE t.id = s.k RETURNING t.id",
@@ -3937,7 +3937,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "INSERT INTO u2 VALUES (1, 1), (2, 2), (3, 3)",
     ];
 
-    // P0 #1: correlated scalar `(SELECT id)` over `u FULL JOIN u2 c USING(id)` resolves to `COALESCE(u.id, c.id)`,
+    // Correlated scalar `(SELECT id)` over `u FULL JOIN u2 c USING(id)` resolves to `COALESCE(u.id, c.id)`,
     // both WITH and WITHOUT an outer `CROSS JOIN (SELECT 1 AS w) h`, for both DELETE and UPDATE.
     await runDiff(
       schema,
@@ -3976,7 +3976,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       true,
     );
 
-    // P0 #2: `outerProbePrefix` includes subsequent FULL JOIN so NULL-extended `u.id IS NULL` rows are probed.
+    // `outerProbePrefix` includes subsequent FULL JOIN so NULL-extended `u.id IS NULL` rows are probed.
     await runDiff(
       schema,
       "DELETE FROM t USING (SELECT c.id FROM u FULL JOIN u2 c ON u.id = c.id WHERE NOT EXISTS (SELECT 1 WHERE u.id IS NULL)) s WHERE t.id = s.id RETURNING t.id",
@@ -4098,8 +4098,8 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       true,
     );
 
-    // P1 Repro A: a name the inner source with the alias does not have is the outer source's.
-    // P1 Repro B: a derived FROM source of EXISTS reads the outer row.
+    // A name the inner source with the alias does not have is the outer source's.
+    // A derived FROM source of EXISTS reads the outer row.
     for (const sql of [
       "DELETE FROM t WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS z) t WHERE v = 10) RETURNING id",
       "DELETE FROM t USING (SELECT c.id FROM (SELECT 9 AS id) e CROSS JOIN (u LEFT JOIN u2 c USING (id) JOIN (SELECT 1 AS z) b ON EXISTS (SELECT 1 FROM (SELECT id AS x) d WHERE d.x = 1))) s WHERE t.id = s.id RETURNING t.id, t.v",
@@ -4116,15 +4116,15 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       }
 
       for (const sql of [
-        // P0 #1: direct FULL JOIN in DELETE USING / UPDATE FROM cannot be flattened after target CROSS JOIN.
+        // Direct FULL JOIN in DELETE USING / UPDATE FROM cannot be flattened after target CROSS JOIN.
         "DELETE FROM t USING (u FULL JOIN u2 c ON u.id = c.id) JOIN (SELECT 1 AS w) e ON TRUE WHERE t.id = c.id AND EXISTS (SELECT 1 WHERE u.id IS NULL) RETURNING t.id, t.v",
         "DELETE FROM t USING u FULL JOIN u2 c ON u.id = c.id WHERE t.id = c.id RETURNING t.id, t.v",
         "UPDATE t SET v = t.v + 1 FROM u FULL JOIN u2 c ON u.id = c.id WHERE t.id = c.id RETURNING t.id, t.v",
-        // P0 #2: FULL JOIN after a parenthesized join with ON cannot hoist the ON past the FULL JOIN.
+        // FULL JOIN after a parenthesized join with ON cannot hoist the ON past the FULL JOIN.
         "DELETE FROM t USING (SELECT e.id FROM u JOIN (u2 c CROSS JOIN u2 b) ON u.id = c.id FULL JOIN u2 e ON u.id = e.id WHERE u.id IS NULL) s WHERE t.id = s.id RETURNING t.id, t.v",
         "UPDATE t SET v = t.v + 1 FROM (SELECT e.id FROM u JOIN (u2 c CROSS JOIN u2 b) ON u.id = c.id FULL JOIN u2 e ON u.id = e.id WHERE u.id IS NULL) s WHERE t.id = s.id RETURNING t.id, t.v",
         "DELETE FROM t USING (SELECT e.id FROM (u JOIN (u2 c CROSS JOIN u2 b) ON u.id = c.id) FULL JOIN u2 e ON u.id = e.id WHERE u.id IS NULL) s WHERE t.id = s.id RETURNING t.id, t.v",
-        // P1 Repro A: an ON in a parenthesized join reads a USING column past an inner source that
+        // An ON in a parenthesized join reads a USING column past an inner source that
         // has the alias of its table.
         "DELETE FROM t USING (SELECT c.id FROM (SELECT 9 AS id) e CROSS JOIN (u LEFT JOIN u2 c USING (id) JOIN (SELECT 1 AS z) b ON EXISTS (SELECT 1 FROM (SELECT 1 AS z) u WHERE id = 1))) s WHERE t.id = s.id RETURNING t.id, t.v",
         "UPDATE t SET v = t.v + 1 FROM (SELECT c.id FROM (SELECT 9 AS id) e CROSS JOIN (u LEFT JOIN u2 c USING (id) JOIN (SELECT 1 AS z) b ON EXISTS (SELECT 1 FROM (SELECT 1 AS z) u WHERE id = 1))) s WHERE t.id = s.id RETURNING t.id, t.v",
@@ -4154,7 +4154,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "INSERT INTO u2 VALUES (1, 1), (2, 2), (3, 3)",
     ];
 
-    // P0 #1: nested EXISTS re-declaring alias `t` (`FROM u t`) keeps its local `t.id`.
+    // Nested EXISTS re-declaring alias `t` (`FROM u t`) keeps its local `t.id`.
     await runDiff(
       schema,
       "DELETE FROM t WHERE EXISTS (SELECT 1 WHERE t.id = 2 AND EXISTS (SELECT 1 FROM u t WHERE t.id = 2)) RETURNING t.id, t.v",
@@ -4174,7 +4174,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       true,
     );
 
-    // P1 #1: derived FROM source re-declaring alias `t` (`FROM u t`) keeps its local `t.id`.
+    // Derived FROM source re-declaring alias `t` (`FROM u t`) keeps its local `t.id`.
     await runDiff(
       schema,
       "DELETE FROM t WHERE EXISTS (SELECT 1 FROM (SELECT t.id AS z FROM u t) d WHERE t.id = 2 AND d.z = 1) RETURNING t.id, t.v",
@@ -4195,7 +4195,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       true,
     );
 
-    // P1 #2: a LEFT JOIN ON inside EXISTS may read the outer row; a FULL JOIN is 0A000 (never XX000).
+    // A LEFT JOIN ON inside EXISTS may read the outer row; a FULL JOIN is 0A000 (never XX000).
     for (const sql of [
       "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u LEFT JOIN u2 c ON u.id = c.id AND t.id = u.id WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
       "UPDATE t SET v = t.v + 1 WHERE EXISTS (SELECT 1 FROM u LEFT JOIN u2 c ON u.id = c.id AND t.id = u.id WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
@@ -4239,7 +4239,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "INSERT INTO u2 VALUES (1, 1), (2, 2), (3, 3)",
     ];
 
-    // P0 #1: later `CROSS JOIN u2 t` must not shadow outer `t` in earlier `JOIN ON t.id = u.id`.
+    // Later `CROSS JOIN u2 t` must not shadow outer `t` in earlier `JOIN ON t.id = u.id`.
     await runDiff(
       schema,
       "DELETE FROM t WHERE EXISTS (SELECT 1 WHERE t.id = 2 AND EXISTS (SELECT 1 FROM u JOIN u2 c ON u.id = c.id AND t.id = u.id CROSS JOIN u2 t)) RETURNING t.id, t.v",
@@ -4274,10 +4274,10 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       }
 
       for (const sql of [
-        // P1 #1: later `CROSS JOIN u2 t` must not bypass the FULL JOIN ON 0A000 guard.
+        // Later `CROSS JOIN u2 t` must not bypass the FULL JOIN ON 0A000 guard.
         "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u FULL JOIN u2 c ON u.id = c.id AND t.id = u.id CROSS JOIN u2 t WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
         "UPDATE t SET v = t.v + 1 WHERE EXISTS (SELECT 1 FROM u FULL JOIN u2 c ON u.id = c.id AND t.id = u.id CROSS JOIN u2 t WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
-        // P0 #2: correlated scalar / aggregate subquery with inner FULL JOIN refuses cleanly (0A000).
+        // Correlated scalar / aggregate subquery with inner FULL JOIN refuses cleanly (0A000).
         "DELETE FROM t WHERE (SELECT COUNT(*) FROM u FULL JOIN u2 c ON u.id = c.id WHERE c.id = t.id + 0) = 0 RETURNING t.id, t.v",
         "UPDATE t SET v = t.v + 1 WHERE (SELECT COUNT(*) FROM u FULL JOIN u2 c ON u.id = c.id WHERE c.id = t.id + 0) = 0 RETURNING t.id, t.v",
         "DELETE FROM t WHERE EXISTS (SELECT SUM(10 / (c.id - 2)) FROM u FULL JOIN u2 c ON u.id = c.id WHERE c.id = t.id + 0) RETURNING t.id, t.v",
@@ -4308,7 +4308,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "INSERT INTO u2 VALUES (1, 1), (2, 2), (3, 3)",
     ];
 
-    // P0 #1: scalar `shape.expression` (`MAX(t.id)`) keeps local `CROSS JOIN u2 t` while earlier
+    // Scalar `shape.expression` (`MAX(t.id)`) keeps local `CROSS JOIN u2 t` while earlier
     // `JOIN ON t.id = u.id` binds to outer `t`.
     await runDiff(
       schema,
@@ -4329,7 +4329,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       true,
     );
 
-    // P0 #2: parenthesized inner join `(u JOIN u2 c ON u.id=c.id AND t.id=u.id)` after `u2 t CROSS JOIN`
+    // Parenthesized inner join `(u JOIN u2 c ON u.id=c.id AND t.id=u.id)` after `u2 t CROSS JOIN`
     // does not see preceding `u2 t` inside its ON clause; `t.id` binds to outer `t`.
     await runDiff(
       schema,
@@ -4344,7 +4344,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       true,
     );
 
-    // P0 #3: hoisted parenthesized `ON u.id = c.id AND t.id = u.id` before `CROSS JOIN u2 t`
+    // Hoisted parenthesized `ON u.id = c.id AND t.id = u.id` before `CROSS JOIN u2 t`
     // preserves its parse-time scope `{u, c, b}`, so `t.id` binds to outer `t`.
     await runDiff(
       schema,
@@ -4365,7 +4365,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       true,
     );
 
-    // P0 #2 LEFT JOIN variant: preceding `u2 t CROSS JOIN (u LEFT JOIN u2 c ON ... AND t.id = u.id)`
+    // LEFT JOIN variant: preceding `u2 t CROSS JOIN (u LEFT JOIN u2 c ON ... AND t.id = u.id)`
     // binds `t.id` to outer `t` too.
     for (const sql of [
       "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u2 t CROSS JOIN (u LEFT JOIN u2 c ON u.id = c.id AND t.id = u.id) WHERE c.id IS NOT NULL) RETURNING t.id, t.v",

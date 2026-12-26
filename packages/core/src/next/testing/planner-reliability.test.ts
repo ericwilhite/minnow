@@ -71,7 +71,7 @@ function collectRels(root: Rel, predicate: (rel: Rel) => boolean): Rel[] {
 }
 
 describe("Reliability 1: bool_and / bool_or / every NULL semantics", () => {
-  it("matches PostgreSQL on empty, all-NULL, mixed, and GROUP BY inputs in next/", () => {
+  it("matches PostgreSQL on empty, all-NULL, mixed, and GROUP BY inputs", () => {
     const db = new LoweredDatabase();
     db.execute("CREATE TABLE flags (grp integer, val boolean)");
     // Empty table -> NULL, NULL, NULL

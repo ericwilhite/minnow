@@ -1059,7 +1059,7 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
         );
       }
       // An index a foreign key references goes only with the key (2BP01). A key's support is
-      // the primary key's index or one next/ built under a name SQL cannot spell (write/catalog.ts).
+      // the primary key's index or one the engine built under a name SQL cannot spell (write/catalog.ts).
       if (
         catalog.tables.some((table) =>
           table.foreignKeys.some((key) => key.parentIndexId === index.id),

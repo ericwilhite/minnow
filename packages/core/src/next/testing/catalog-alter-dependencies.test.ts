@@ -365,7 +365,7 @@ for (const seed of seedsFor("next-drop-column-dependents", [0xb7a4, 0xb7a5]))
             await owner.close();
             owner = await publicOwner({ core });
             db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
-            // A surviving `serial` w would take nextval, which next/ does not run in DML yet
+            // A surviving `serial` w would take nextval, which Minnow does not run in DML yet
             // (0A000, sequences come with DML): name w, so the inserts test the constraints.
             const serialKept =
               c.other.includes("sequence") && !(drop.startsWith("ok") && c.end !== "rollback");
@@ -525,7 +525,7 @@ for (const seed of seedsFor("next-drop-column-fk-support", [0xb7ca, 0xb7cb]))
             parent2 = (k: number) => (c.wide ? `(${String(k)}, 1, 1)` : `(${String(k)}, 1)`),
             parent3 = (k: number) => (c.wide ? `(${String(k)}, 1, 1, 1)` : `(${String(k)}, 1, 1)`),
             vNotNull = c.wider === "not null" || c.wider === "last of two nullable",
-            // `u` gets a value: next/ refuses a short VALUES list (filed parity gap, 42601).
+            // `u` gets a value: Minnow refuses a short VALUES list (filed parity gap, 42601).
             v = vNotNull ? `1${c.wider === "last of two nullable" ? ", NULL" : ""}` : "NULL",
             cascade = c.cascade ? " ON DELETE CASCADE" : "";
           await pg.exec("ROLLBACK; DROP SCHEMA public CASCADE; CREATE SCHEMA public");
@@ -561,7 +561,7 @@ for (const seed of seedsFor("next-drop-column-fk-support", [0xb7ca, 0xb7cb]))
               "CREATE TABLE s (a int)",
               "CREATE UNIQUE INDEX si ON s (a)",
               "CREATE TABLE c3 (x int REFERENCES s (a))",
-              // Another child with two foreign keys whose supports next/ builds: two built
+              // Another child with two foreign keys whose supports the engine builds: two built
               // supports on one table, each under its own name.
               `CREATE TABLE t2 (id int PRIMARY KEY, x int, y int, v int, CONSTRAINT fk2 FOREIGN KEY (${key}) REFERENCES p (${cols}), CONSTRAINT fk3 FOREIGN KEY (v) REFERENCES t2 (id))`,
               `CREATE TABLE t (id int${pk ? "" : " PRIMARY KEY"}, x int, y int, w int${c.source === "unique nullable" ? "" : " NOT NULL"}, z text NOT NULL, n int, v int${vNotNull ? " NOT NULL" : ""}${c.wider === "last of two nullable" ? ", u int" : ""}, ${pk ? `PRIMARY KEY (${key}, w)` : `CONSTRAINT t_src UNIQUE (${key}, w)`}, ${c.wider === "none" ? "" : c.wider === "last of two nullable" ? `CONSTRAINT fkw FOREIGN KEY (${key}, v, u) REFERENCES p3 (${cols}, c, d), ` : `CONSTRAINT fkw FOREIGN KEY (${key}, v) REFERENCES p2 (${cols}, c), `}CONSTRAINT fk FOREIGN KEY (${key}) REFERENCES p (${cols})${cascade}${c.second ? `, CONSTRAINT fk2 FOREIGN KEY (${key}) REFERENCES p (${cols})${cascade}` : ""})`,

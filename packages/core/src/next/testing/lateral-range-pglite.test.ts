@@ -1355,7 +1355,7 @@ it.each(seedsFor("next-lateral-exists-agg", [0x7e21, 0x7e22]))(
     );
     reach.reach("nested subquery unqualified outer ref");
 
-    // P3(b): 3-step LATERAL with quoted mixed-case alias, expanded `l.*`, and window functions
+    // 3-step LATERAL with quoted mixed-case alias, expanded `l.*`, and window functions
     // shares its prefix and runs well under 128 MB (previously 265.9 MB fixed buffers).
     reach.beginHistory();
     const p3bSql =

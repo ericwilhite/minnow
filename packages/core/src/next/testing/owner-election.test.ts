@@ -1411,7 +1411,7 @@ describe("failover and session isolation during owner handoff", () => {
             terminated++;
             handle.terminate();
           },
-          // Stopping it gracefully counts too (p2e: the page steps its owner down).
+          // Stopping it gracefully counts too (the page steps its owner down).
           stepDown: (reason) => {
             terminated++;
             return handle.stepDown?.(reason) ?? Promise.resolve();
@@ -1856,7 +1856,7 @@ describe("after a reconnect, a session's state is the resolution of its whole un
   );
 });
 
-describe("p2d: a client notices that its owner was replaced", () => {
+describe("a client notices that its owner was replaced", () => {
   /**
    * a hosts; b is connected to a's owner and idle. a's owner dies; a's page elects a new owner at
    * once (a request of its own). b's port to the dead owner never says so.

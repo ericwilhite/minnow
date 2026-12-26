@@ -5,7 +5,7 @@
  * undo entry, allowing duplicate primary keys and leaking across savepoints).
  *
  * Law (PostgreSQL: a failed statement changes nothing, in or out of a transaction, and ROLLBACK TO
- * SAVEPOINT undoes it; next/ refuses a NUMERIC past 128 bits with 0A000 and a refused memory charge
+ * SAVEPOINT undoes it; Minnow refuses a NUMERIC past 128 bits with 0A000 and a refused memory charge
  * with 53200, PostgreSQL's out-of-memory class): after the refused statement, the table holds the
  * rows it held before (and the transaction's own, where it goes on), alike by scan, by its primary
  * key and by its secondary index, and the same after a reopen, with or without a flush first. A key

@@ -21,7 +21,7 @@ export type MinnowVariant = "next-opfs" | "next-idb";
 export const MINNOW_VARIANTS: readonly MinnowVariant[] = ["next-opfs", "next-idb"];
 
 /**
- * next/'s owner governor limit for cells that name none. PROVISIONAL until the default is
+ * Minnow's owner governor limit for cells that name none. PROVISIONAL until the default is
  * reviewed. It does not cap whole-owner memory (e.g. IndexedDB can copy up to 4 MiB of log data
  * outside the governor), or renderer RSS. Spill cells set their own cap.
  */

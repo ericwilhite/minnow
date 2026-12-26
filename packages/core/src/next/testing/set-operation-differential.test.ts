@@ -173,7 +173,7 @@ for (const seed of seedsFor("next-set-operations", [0x5e71, 0x5e72]))
               expected = await pg.query<Record<string, unknown>>(sql);
             } catch (error) {
               // A statement PostgreSQL refuses (arm types that cannot be matched, a value of the
-              // wrong type for its column) is refused by next/ with the same SQLSTATE.
+              // wrong type for its column) is refused by Minnow with the same SQLSTATE.
               const code = (error as { code?: string }).code ?? "unknown";
               await expect(core.execute(sql), sql).rejects.toMatchObject({ sqlState: code });
               reach.reach("refused like PostgreSQL");
@@ -314,7 +314,7 @@ it("compares blank-padded CHAR and json like PostgreSQL, or refuses", async () =
     for (const ddl of [
       "CREATE TABLE p(id INT PRIMARY KEY, j JSON)",
       "INSERT INTO p VALUES (1, '{\"x\":1}'), (2, '{\"x\":1}'), (3, '[1]')",
-      // next/ cannot write CHAR(n) values yet (bounded text casts are refused), so this table
+      // Minnow cannot write CHAR(n) values yet (bounded text casts are refused), so this table
       // stays empty; the refusal below comes from planning, before any row is read.
       "CREATE TABLE q(id INT PRIMARY KEY, c CHAR(3))",
     ]) {
@@ -323,7 +323,7 @@ it("compares blank-padded CHAR and json like PostgreSQL, or refuses", async () =
     }
     for (const kind of ["UNION", "INTERSECT", "INTERSECT ALL", "EXCEPT", "EXCEPT ALL"]) {
       // CHAR(n) compares without trailing blanks (bpchar equality, so 'a' = 'a  '). The
-      // hash-count operator keys the stored text, so next/ refuses rather than split them.
+      // hash-count operator keys the stored text, so Minnow refuses rather than split them.
       const chars = `SELECT c FROM q ${kind} SELECT c FROM q`;
       expect((await pg.query(chars)).rows, chars).toEqual([]);
       const refusal: unknown = await core.execute(chars).then(
@@ -356,8 +356,8 @@ it("compares blank-padded CHAR and json like PostgreSQL, or refuses", async () =
 
 // Known divergence, pinned so the planning-time folding fix flips it: PostgreSQL folds immutable
 // constant expressions while planning (eval_const_expressions), so a constant 1/0 raises 22012
-// before any row is produced, whatever LIMIT says. next/ evaluates it lazily, like 0.20 and like
-// next/ without a set operation (SELECT 1/0 LIMIT 0). Data-dependent errors stay lazy in both.
+// before any row is produced, whatever LIMIT says. Minnow evaluates it lazily, just as it does
+// without a set operation (SELECT 1/0 LIMIT 0). Data-dependent errors stay lazy in both.
 it("known divergence: a constant error in a later UNION ALL arm is skipped by LIMIT", async () => {
   const pg = new PGlite();
   const core = await new StorageCore(32).open();

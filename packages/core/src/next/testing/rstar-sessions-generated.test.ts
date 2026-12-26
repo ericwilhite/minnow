@@ -88,7 +88,7 @@ const history: fc.Arbitrary<History> = fc
 
 /**
  * A refusal: "53200", or "53200 memtable" for the write path's own memtable step, named apart so a
- * failure says which (R* PR 3a removed it beside B: a step keeps the rows it was admitted).
+ * failure says which (a step keeps the rows it was admitted beside B).
  */
 const describe = (error: unknown) => {
   const e = error as { name?: string; sqlState?: string; message?: string };
@@ -466,7 +466,7 @@ for (const seed of seedsFor("next-rstar-sessions", [0x72a1, 0x72a2]))
           expect(written, `${context}: every writer completes`).toBe("served");
         if (beside.writersBesideB && beside.written.length > 0)
           reach.reach("writers served beside a waiting B");
-        // Completes alone ⇒ completes beside B (the write path's memtable step too, since R* PR 3a).
+        // Completes alone ⇒ completes beside B (including the write path's memtable step).
         if (alone.step === "served")
           expect(beside.step, `${context}: completes beside B as it does alone`).toBe("served");
         reach.reach(h.a === "writable" ? "writable transaction" : "read-only transaction");

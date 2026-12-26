@@ -35,7 +35,7 @@ import {
   wrapSessions,
 } from "./import-outcome-support.js";
 
-// P1 1: the publish's reply is lost (after or without a durable write), and the slots cannot be
+// Publish reply lost (after or without a durable write) and slots unreadable until reconnect,
 // read until reconnect, so the reopen fails too: unknown, with the storage error as its cause.
 for (const store of STORES)
   for (const wrote of [false, true])
@@ -76,7 +76,7 @@ for (const store of STORES)
         expect((result.cause as Error | undefined)?.message).toContain("slots unavailable");
       });
 
-// P1 1, the other half: the slots can be read, but the reopen fails with a storage fault. Published,
+// Slots are readable, but the reopen fails with a storage fault. Published,
 // `ImportPublishedError` with the reopen's fault as cause; unpublished, `ImportNotPublishedError` with the
 // publish's fault as cause and the reopen's beside it (the old database stands).
 for (const store of STORES)
@@ -127,7 +127,7 @@ for (const store of STORES)
       }
     });
 
-// P1 2: an ordinary admission waits for nearly all the memory the import holds; the 90 B check
+// An ordinary admission waits for nearly all the memory the import holds; the 90 B check
 // must not queue behind it (neither could ever go). A watchdog withdraws the competitor after
 // 250 ms: the check must be served before it fires.
 for (const store of STORES)
@@ -175,7 +175,7 @@ for (const store of STORES)
       expect(seen.watchdog, "the check waited for the watchdog").toBe(false);
     });
 
-// P1 3: beside another owner's lifetime holding, the load asks one byte more than its bound with
+// Beside another owner's lifetime holding, the load asks one byte more than its bound with
 // the check counted: refused at once (53200), never left waiting for the watchdog.
 for (const store of STORES)
   for (const cap of [26, 64])
@@ -250,7 +250,7 @@ for (const store of STORES)
       expect(result.sqlState).toBe("53200");
     });
 
-// P2: the publish resolved (durable), then the reopen cannot fit and a redundant slot read would
+// Publish resolved (durable), then reopen cannot fit and a redundant slot read would
 // fail: `ImportPublishedError`, cancelled or not.
 for (const store of STORES)
   for (const cap of [22, 64])
@@ -336,7 +336,7 @@ for (const store of STORES)
         expect(seen.checkAtCleanup, "the reserve, released before the cleanup").toBe(0);
       });
 
-// P2: cancelled before any publish (at the check's admission, or as the first slot read fails),
+// Cancelled before any publish (at the check's admission, or as the first slot read fails),
 // with the reopen blocked: the caller's reason, nothing published, the old database live.
 for (const store of STORES)
   for (const cap of [22, 64])
@@ -393,7 +393,7 @@ for (const store of STORES)
         expect(result).toBe(reason);
       });
 
-// P2: cancelled at the check's admission, with a physically allocated buffer holding the rest of
+// Cancelled at the check's admission, with a physically allocated buffer holding the rest of
 // the cap: no slot is read (nothing was published), so nothing is read outside the cap.
 for (const store of STORES)
   it(`reads no slot without its funding after a cancel before any publish (${store})`, async () => {

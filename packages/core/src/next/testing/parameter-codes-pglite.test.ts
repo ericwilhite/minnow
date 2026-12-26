@@ -20,13 +20,13 @@
  * Oracle gaps, both PGlite's strtof (musl) where PostgreSQL's is glibc's:
  * - It rounds a negative text just past a midpoint between two subnormal floats toward zero
  *   (`-2.1019477e-45` is -1e-45, and just past -2^-150 is refused 22003), where PostgreSQL's
- *   rounds it to the nearest float, as next/ does (-3e-45 and -1e-45). strtof is odd-symmetric
+ *   rounds it to the nearest float, as Minnow does (-3e-45 and -1e-45). strtof is odd-symmetric
  *   under round-to-nearest, and PGlite is right on every positive text, so a negative subnormal
  *   midpoint is checked against PGlite's answer for its positive text, negated
  *   (`subnormalMirror`); parameter-codes-postgres.json holds PostgreSQL's own answers for some.
  * - A hexadecimal float that overflows or underflows (`-0x.de363bdc76627fp164`,
  *   `0x7771ca0f.2638f49c76fp-259` for real) is ±Infinity or ±0 with no ERANGE, where PostgreSQL
- *   refuses it 22003, as next/ does. No hex float with an exponent is drawn;
+ *   refuses it 22003, as Minnow does. No hex float with an exponent is drawn;
  *   parameter-codes-postgres.json holds PostgreSQL's answers (`0x1.ffffffp127`, `0x1p-1075`,
  *   `0x1p99999999999`).
  */

@@ -159,7 +159,7 @@ test("pagehide terminates the owner; another tab takes over on its next request"
   expect(await call(a, "status")).toMatchObject({ hosting: false });
   expect(await n(b)).toBe(0);
   // A synthetic pagehide leaves a's page alive, so either tab may win the election; whichever
-  // does, b is served (an idle b whose owner was replaced follows the announcement, p2d).
+  // does, b is served (an idle b whose owner was replaced follows the announcement).
   const hosts = [
     ((await call(a, "status")) as { hosting: boolean }).hosting,
     ((await call(b, "status")) as { hosting: boolean }).hosting,
@@ -365,7 +365,7 @@ test("closing before the owner worker is ready settles start() and frees the hos
   expect(await call(page, "closeBeforeReady", dbName("close-early"))).toBe("ClientClosedError");
 });
 
-// ---- p2d: a client notices that its owner was replaced ----
+// ---- Client notices that its owner was replaced ----
 
 test("an idle tab whose owner was replaced reconnects at once (the owner's tab re-elected first)", async ({
   page,

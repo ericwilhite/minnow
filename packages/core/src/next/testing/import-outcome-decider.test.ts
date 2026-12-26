@@ -33,7 +33,7 @@ import {
   wrapSessions,
 } from "./import-outcome-support.js";
 
-// P1 1: a cleanup fault after a durable publish was answered bare though the import committed.
+// A cleanup fault after a durable publish must not be answered bare when the import committed.
 for (const store of STORES)
   for (const reply of ["delivered", "lost"] as const)
     for (const cancel of [false, true])
@@ -86,7 +86,7 @@ for (const store of STORES)
         expect((result.cause as Error | undefined)?.message).toMatch(/truncate failed/);
       });
 
-// P1 2: a metadata fault inside the space's publish, on either side of the store's root write,
+// A metadata fault inside the space's publish, on either side of the store's root write,
 // with the caller cancelling and the root slots unreadable afterwards.
 for (const store of STORES)
   for (const side of ["before", "after"] as const)
@@ -159,7 +159,7 @@ for (const store of STORES)
       }
     });
 
-// P2: one readable slot holding a newer root proves publication, whatever the other does.
+// One readable slot holding a newer root proves publication, whatever the other does.
 for (const store of STORES)
   for (const toggled of [false, true])
     for (const unreadable of ["older", "newer"] as const)
@@ -215,7 +215,7 @@ for (const store of STORES)
         );
       });
 
-// P2: a caller that cancelled where the old database is shown to stand gets its own reason, even
+// A caller that cancelled where the old database is shown to stand gets its own reason, even
 // when the reopen fails; and unknown carries the deciding fault, not the reopen's.
 for (const store of STORES)
   for (const mode of [

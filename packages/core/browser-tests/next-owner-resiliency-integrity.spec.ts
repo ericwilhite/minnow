@@ -3,7 +3,7 @@ import { requireWorkerOpfs, test } from "./fixtures.js";
 
 /**
  * Real-browser resiliency, corruption self-healing, `checkIntegrity()`, and `reindex()` stress
- * suite for MinnowDB 1.0 (`next/`) over real Web Workers and multiple tabs on BOTH OPFS and
+ * suite for MinnowDB 1.0 over real Web Workers and multiple tabs on BOTH OPFS and
  * IndexedDB:
  *
  * 1. Live `checkIntegrity()` & `memoryStats()` (default 256 MiB cap with omitted

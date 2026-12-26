@@ -83,10 +83,10 @@ export const FTS_RENDERING_AUTHORITY = {
  * Minnow's parser reads a subset of PostgreSQL's grammar, so a statement that fails to lower
  * counts as raw-parsed, and its first words decide its snapshot (lower/snapshot-rule.ts).
  * Only statements PostgreSQL rejects before its snapshot are affected: a raw syntax error, or
- * several statements in one request (refused by PostgreSQL's extended protocol, and by next/),
- * fixes a transaction's snapshot in next/ unless its first word starts a statement that takes
+ * several statements in one request (refused by PostgreSQL's extended protocol, and by Minnow),
+ * fixes a transaction's snapshot in Minnow unless its first word starts a statement that takes
  * none (`SELEC 1` takes one; bare `SHOW` takes none); in PostgreSQL it takes none. So does a
- * syntax next/ accepts as an extension (`?` placeholders, MATCH ... AGAINST, `SELECT 1e`).
+ * syntax Minnow accepts as an extension (`?` placeholders, MATCH ... AGAINST, `SELECT 1e`).
  * Prepared, such text takes the snapshot when it starts like a statement PostgreSQL's Parse
  * analyses (`failedPrepareTakesSnapshot`). snapshot-corpus-pglite.test.ts checks every other
  * statement of its seeded corpus agrees, run and prepared, and reports how many take the snapshot
@@ -102,7 +102,7 @@ export const SYNTAX_ERROR_SNAPSHOT = {
 /**
  * PostgreSQL's extended-protocol Parse that fails (a syntax error, an unknown column) aborts the
  * open transaction, and every later statement is refused with 25P02 until ROLLBACK (checked in
- * PGlite). next/'s failed prepare request (`prepareTask`, owner/server.ts `#prepare`) answers
+ * PGlite). Minnow's failed prepare request (`prepareTask`, owner/server.ts `#prepare`) answers
  * the error and leaves the transaction open. Its snapshot follows PostgreSQL's Parse
  * (snapshot-planning-only.test.ts).
  */

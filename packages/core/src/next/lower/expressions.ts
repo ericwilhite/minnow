@@ -715,7 +715,7 @@ function unify(
     : commonType(values, what);
   const type = compared ? baseType(common) : common;
   // An untyped `$n` compared with CHAR is CHAR (bpchar has its own operators). PostgreSQL's
-  // 42P08 for `$1 IN (ch, s)` needs its item-by-item IN rule (transformAExprIn), which next/
+  // 42P08 for `$1 IN (ch, s)` needs its item-by-item IN rule (transformAExprIn), which Minnow
   // does not have yet.
   const param = compared && isChar(common) ? CHAR : type;
   return values.map((value) =>
@@ -1161,7 +1161,7 @@ export function lowerCondition(
       // without one, each item compared on its own, OR-ed (AND-ed for NOT IN) in list order, so
       // an item without an operator is that pair's 42883 ("operator does not exist").
       // PostgreSQL also compares an item that reads a column of this query on its own when a
-      // common type exists; next/ does not yet.
+      // common type exists; Minnow does not yet.
       // A list of constants only (no item reads a column) is compared in its common type
       // without a length or scale (select_common_type without a context, `listCommonType`): the
       // array PostgreSQL builds, whose refusal names that type (`j IN ('1', '1')` is json = json).
@@ -1652,7 +1652,7 @@ function lowerCall(
       return lowerExpression(operand, scope, state);
     }
     case "MINNOW_TO_CHAR_LOCAL":
-      // Front-end wrapper for TO_CHAR over zoneless timestamp; next/ already tracks zoned=false.
+      // Front-end wrapper for TO_CHAR over zoneless timestamp; lowering already tracks zoned=false.
       return callFunction(
         "to_char",
         args.map((arg) => lowerExpression(arg, scope, state)),

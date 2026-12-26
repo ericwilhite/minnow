@@ -557,14 +557,14 @@ describe("dynamic index lookup for col = ANY($1)", () => {
       await core.execute("CREATE INDEX idx_col_t_k ON col_t(k)");
       await core.execute("INSERT INTO col_t VALUES (1, 'a'), (2, 'b'), (3, 'c')");
 
-      // P3: non-byte collation stays on scan and raises UnsupportedPlanError like = and IN.
+      // Non-byte collation stays on scan and raises UnsupportedPlanError like = and IN.
       const icuSql = `SELECT id FROM col_t WHERE k COLLATE "und-x-icu" = ANY('{a}')`;
       const loweredIcu = core.lowerer.lower(icuSql, core.context());
       if (loweredIcu.kind !== "query") throw new Error("query expected");
       expect(operators(loweredIcu.plan.root)).not.toContain("keyLookup");
       await expect(core.execute(icuSql)).rejects.toThrow(UnsupportedPlanError);
 
-      // P2: ir-reference evaluates literal arrayKeys for SELECT and UPDATE (never silently []).
+      // ir-reference evaluates literal arrayKeys for SELECT and UPDATE (never silently []).
       const selSql = "SELECT id FROM col_t WHERE id = ANY('{1,2}') ORDER BY id";
       const loweredSel = core.lowerer.lower(selSql, core.context());
       if (loweredSel.kind !== "query") throw new Error("query expected");
@@ -602,7 +602,7 @@ describe("dynamic index lookup for col = ANY($1)", () => {
         [3n, "z"],
       ]);
 
-      // P2: owner-standins StandinExecutor refuses arrayKeys with UnsupportedPlanError (not []).
+      // owner-standins StandinExecutor refuses arrayKeys with UnsupportedPlanError (not []).
       const standinPath = new StandinWritePath();
       const standinExec = new StandinExecutor();
       const snap = standinPath.pin();
@@ -886,7 +886,7 @@ describe("dynamic index lookup for col = ANY($1)", () => {
   }, 90_000);
 
   it("handles fallback scans across small-group tables, 24/64 MiB caps, production MinnowDatabase transactions, and literal arrays without statistics", async () => {
-    // Repro P1-a #1: StorageCore(256), 20k rows, caps 24 MiB and 64 MiB, n=34, 50, 200, UPDATE RETURNING.
+    // StorageCore(256), 20k rows, caps 24 MiB and 64 MiB, n=34, 50, 200, UPDATE RETURNING.
     for (const capMiB of [24, 64]) {
       const core = new StorageCore(256);
       const governor = new Governor(capMiB << 20);
@@ -929,7 +929,7 @@ describe("dynamic index lookup for col = ANY($1)", () => {
       }
     }
 
-    // Repro P1-a #2 & P1-b: Production MinnowDatabase with 100k rows inside db.transaction,
+    // Production MinnowDatabase with 100k rows inside db.transaction,
     // large fallback arrays (2001 PK keys, 601 secondary keys), and literal arrays without stats.
     const backend = new MemoryBackend();
     let db = await MinnowDatabase.open({ backend });
@@ -965,7 +965,7 @@ describe("dynamic index lookup for col = ANY($1)", () => {
       await db.close();
       db = await MinnowDatabase.open({ backend });
 
-      // P1-b: Without planning statistics, literal arrays still plan keyLookup (not scan).
+      // Without planning statistics, literal arrays still plan keyLookup (not scan).
       expect(
         (await db.explain("SELECT id FROM prod_big WHERE id = ANY('{1,2,3,4,5,6,7,8,9}')")).text,
       ).toContain("keyLookup");

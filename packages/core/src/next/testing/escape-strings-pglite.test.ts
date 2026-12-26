@@ -428,7 +428,7 @@ const CONTEXTS: Record<
     drop: ["DROP VIEW IF EXISTS w"],
     state: "in a view body",
   },
-  // The literal ends the body's statement, whose text next/ saves and compiles again, as PL/pgSQL
+  // The literal ends the body's statement, whose text Minnow saves and compiles again, as PL/pgSQL
   // compiles its function's body: the saved text must hold the whole constant, UESCAPE clause too.
   trigger: {
     run: (l) => [
@@ -498,7 +498,7 @@ const history = fc.oneof(
   },
   {
     // PL/pgSQL compiles the body at CREATE FUNCTION (check_function_bodies), so a faulty constant
-    // is refused there, as next/ refuses it at CREATE TRIGGER; the INSERT then fires nothing.
+    // is refused there, as Minnow refuses it at CREATE TRIGGER; the INSERT then fires nothing.
     weight: 1,
     arbitrary: fc.record({
       literal,
