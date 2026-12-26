@@ -1,6 +1,6 @@
 /**
  * A table whose memtable publishes while a pin keeps it, and a point read of one of its rows as
- * the point fetch reads it (from the #84 round 3 review's published-fixture.ts).
+ * the point fetch reads it.
  */
 import { expect } from "vitest";
 

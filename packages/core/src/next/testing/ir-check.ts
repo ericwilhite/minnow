@@ -1,7 +1,7 @@
 /**
  * Structural type checks of a physical plan, for tests: every column reference is in range and
  * of its input column's type, every projection and VALUES row produces its declared output
- * types, every call's argument types are an overload of `ir/functions.ts` (R19), every explicit
+ * types, every call's argument types are an overload of `ir/functions.ts`, every explicit
  * cast exists, and `modify` inputs have the shapes access/ requires. Parameter reads, init plans
  * and apply bindings are checked against the plan's slot types; window calls against their
  * signatures and frames; work-table scans against the recursion that binds them. Types are
@@ -135,8 +135,8 @@ const FLOAT8: PhysicalType = { kind: "float64" };
 const ORDERED_SET: ReadonlySet<string> = new Set(["percentile_cont", "percentile_disc", "mode"]);
 
 /**
- * An aggregate's argument and result types: exactly an overload of ir/functions.ts `AGGREGATES`
- * (R19), for every aggregate. An ordered-set aggregate's WITHIN GROUP key is its one ORDER BY.
+ * An aggregate's argument and result types: exactly an overload of ir/functions.ts `AGGREGATES`,
+ * for every aggregate. An ordered-set aggregate's WITHIN GROUP key is its one ORDER BY.
  */
 function checkAggregateSignature(
   fn: string,

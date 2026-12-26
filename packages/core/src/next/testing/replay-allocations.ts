@@ -1,5 +1,5 @@
 /**
- * The replay allocation oracle (#70 round 7): every byte the write owner's accounts allocate while
+ * The replay allocation oracle: every byte the write owner's accounts allocate while
  * an open replays, attributed to what admitted it.
  *
  * - A replay step (write/engine.ts `#replayStep`, seen through `holdRowsWhileWaiting`) admits its
@@ -74,9 +74,7 @@ export interface AllocationWatch {
   readonly heap: () => (HeapWatch["worst"] & { lastSampled: number; decodes: number }) | null;
   /** With `heap`: the most live memory grew inside a sampled read attempt beyond what the
    * governor's holders allocated meanwhile and what the attempt was admitted but has not spent,
-   * measured at each of its first three allocations (#70 round 9 review: an index build's read built
-   * 9.9 MB of workspace before its first charge, on a 0 B admission), and how many reads were
-   * sampled. */
+   * measured at each of its first three allocations, and how many reads were sampled. */
   readonly readHeap: () => { excess: number; at: string; reads: number };
   readonly stop: () => void;
 }
@@ -234,9 +232,8 @@ export function watchReplayAllocations(
     hook("loan");
   };
 
-  // Inside reads (round 9): the first 8 read attempts, then every 2nd for 8, every 4th, and so
-  // on; each at its start and at its first three allocations (each sample is a full collection:
-  // six a read made the generator's seeds run past their 15 minutes).
+  // Inside reads: the first 8 read attempts, then every 2nd for 8, every 4th, and so on; each at
+  // its start and at its first three allocations (each sample is a full collection).
   const readSampling = { stride: 1, seen: 0, sampled: 0 };
   const readWorst = { excess: 0, at: "" };
   let inRead: {
@@ -253,9 +250,8 @@ export function watchReplayAllocations(
     return governor.usedBytes - unused;
   };
   const outside = heap ?? (() => 0);
-  // The heap as each logged commit's body is decoded (#70 round 10 review: the decoder's working
-  // set, 30.5 MB beyond its charge, was seen only at the next sampled step): every decode until 16
-  // are sampled, then every second, and so on.
+  // Sample the heap as each logged commit's body is decoded (the decoder's working set can grow
+  // between steps): every decode until 16 are sampled, then every second, and so on.
   const decodeSampling = { stride: 1, seen: 0, sampled: 0 };
   REPLAY_ACTIVITY.decoded = () => {
     if (heapWatch === null || !opening) return;
@@ -302,17 +298,14 @@ export function watchReplayAllocations(
   // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver below
   const hold = WriteCredits.prototype.holdRowsWhileWaiting;
   // A plain patch, not vi.spyOn: a spy keeps every call's result, here each step's release, which
-  // holds the step's account snapshot: 10,000 steps kept about 7 MB the heap side counted as
-  // replay's (#70 round 9).
+  // holds the step's account snapshot and inflates live heap measurements.
   const holding = function (this: WriteCredits, bytes: number) {
     owner = Math.max(owner, this.ownerHoldingsBytes);
     minimum ??= minimumOf(this);
-    // The heap side (round 8): live memory against all the governor holds, before this step's
-    // admission (what replay holds uncharged so far). Sampled across the whole replay: every
-    // `stride`th step, the stride doubling after each 16 such samples (about 80 samples to
-    // 17,000 steps, the last within a stride of the end: #70 round 8 review, 64 samples were
-    // spent by step 4,032 of 17,094 and the peak at step 16,897 was never seen), and every step
-    // of 2 MiB or more (at most 64 of them).
+    // The heap side: live memory against all the governor holds, before this step's admission
+    // (what replay holds uncharged so far). Sampled across the whole replay: every `stride`th
+    // step, the stride doubling after each 16 such samples so late steps remain covered, and every
+    // step of 2 MiB or more (at most 64 of them).
     const strided = steps.length % sampling.stride === 0;
     const large = bytes >= 2 * 1024 * 1024 && sampling.large < 64;
     if (heapWatch !== null && opening && (strided || large)) {
@@ -364,8 +357,7 @@ export function watchReplayAllocations(
   // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver below
   const retry = MetadataBudget.prototype.retry;
   // A plain patch, not vi.spyOn: a spy keeps every call's arguments (mock.calls), and a retry's
-  // work closure holds what it replays (a commit's decoded body), so the oracle itself would
-  // keep every replayed body alive (round 8, found by the heap side).
+  // work closure holds what it replays (a commit's decoded body), keeping replayed bodies alive.
   const retries = function (this: MetadataBudget, ...args: Parameters<MetadataBudget["retry"]>) {
     retrying++;
     let result: ReturnType<MetadataBudget["retry"]>;

@@ -417,7 +417,7 @@ export class StandinWritePath implements WritePath {
         else out.values[offset + i] = value;
       }
       this.#sequenceValues.set(sequenceId, value);
-      // A block frame of its own (ruling R4): durable with the next flush.
+      // A block frame of its own: durable with the next flush.
       const lsn = ++this.appliedLsn;
       this.#scheduleFlush();
       return lsn;
@@ -634,12 +634,12 @@ interface Program {
   readonly streamBy: number | null;
   /**
    * Busy CPU work of this many ms before the result, in slices of `YIELD_SLICE_MS` with a task
-   * yield between them, as the executor's driver yields (ruling R16.4): an analytic load.
+   * yield between them, as the executor's driver yields: an analytic load.
    */
   readonly spinMs?: (params: readonly ParameterValue[]) => number;
 }
 
-/** The executor yields at least this often (B4 `YIELD_INTERVAL_MS`). */
+/** The executor yields at least this often (`YIELD_INTERVAL_MS`). */
 export const YIELD_SLICE_MS = YIELD_INTERVAL_MS;
 
 /** A task boundary (a message, not a timer: no clamping). */
@@ -1566,8 +1566,8 @@ const SPIN = /^\s*SELECT\s+spin\(\$1\)\s*;?\s*$/iu;
 
 /**
  * Lowering, plus `SELECT spin($1)`: an analytic load of $1 ms in the owner, working in
- * `YIELD_SLICE_MS` slices with a task yield between them, as the executor's driver must (ruling
- * R16.4). The latency lane measures point reads beside it. Everything else is lowering's.
+ * `YIELD_SLICE_MS` slices with a task yield between them, as the executor's driver must. The
+ * latency lane measures point reads beside it. Everything else is lowering's.
  */
 export function withTestStatements(lowerer: StatementPlanner): StatementPlanner {
   return {
