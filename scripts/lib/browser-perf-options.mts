@@ -19,7 +19,6 @@ export const MIN_WARM = 5;
 
 const OPTIONS = new Set(["suite", "minnow", "scale", "only", "warm", "timeout-ms", "out"]);
 const FLAGS = new Set([
-  "with-sqlite",
   "with-competitors",
   "reload",
   "update",
@@ -72,29 +71,19 @@ export function laneOptions(argv: readonly string[]): LaneOptions {
   const flag = (name: string): boolean => parsed.has(name);
   const option = (name: string): string | undefined => parsed.get(name);
 
-  const minnowVariant = (option("minnow") ?? "legacy") as MinnowVariant;
+  const minnowVariant = (option("minnow") ?? "next-opfs") as MinnowVariant;
   if (!MINNOW_VARIANTS.includes(minnowVariant))
     throw new Error(`--minnow must be one of ${MINNOW_VARIANTS.join(", ")}`);
-  // Rebuild variants default to analytics (keeping existing CI commands unchanged) and also
-  // support --suite=point and --suite=all via the SharedWorker broker.
-  const suite = option("suite") ?? (minnowVariant === "legacy" ? "all" : "analytics");
+  const suite = option("suite") ?? "analytics";
   if (suite !== "point" && suite !== "analytics" && suite !== "all")
     throw new Error(`--suite must be point, analytics or all`);
-  if (minnowVariant !== "legacy" && flag("with-sqlite"))
-    throw new Error("--with-sqlite is available only with --minnow=legacy");
-  if (minnowVariant === "legacy" && flag("with-competitors"))
-    throw new Error("--with-competitors is available only with --minnow=next-opfs or next-idb");
   const update = flag("update");
   if (flag("provisional") && flag("final"))
     throw new Error("--provisional and --final cannot be used together");
-  if (flag("measure-margin") && (update || minnowVariant === "legacy"))
-    throw new Error(
-      "--measure-margin requires next-opfs or next-idb and cannot be used with --update",
-    );
-  if (flag("limits") && (update || flag("measure-margin") || minnowVariant === "legacy"))
-    throw new Error(
-      "--limits requires next-opfs or next-idb and cannot be used with --update or --measure-margin",
-    );
+  if (flag("measure-margin") && update)
+    throw new Error("--measure-margin cannot be used with --update");
+  if (flag("limits") && (update || flag("measure-margin")))
+    throw new Error("--limits cannot be used with --update or --measure-margin");
   if (!update && (flag("provisional") || flag("final")))
     throw new Error("--provisional and --final cannot be used without --update");
   const positiveInteger = (name: string, fallback: number) => {
@@ -123,29 +112,25 @@ export function laneOptions(argv: readonly string[]): LaneOptions {
             ? ANALYTICS_DATASETS.filter((d) => !SMOKE_DATASETS.includes(d.id))
             : scale.split(",").map(analyticsDataset);
 
-  /** Point cells that require legacy `autoCompact: false` / explicit `compactTable()` controls. */
+  /** Point cells that require explicit compaction controls not exposed by 1.0. */
   const NEXT_UNSUPPORTED_POINT_CELLS = new Set<PointCellName>([
     "pk_read_compacted",
     "pk_read_after_2k_writes",
   ]);
 
-  const availablePointCells =
-    minnowVariant === "legacy"
-      ? POINT_CELLS
-      : POINT_CELLS.filter((cell) => !NEXT_UNSUPPORTED_POINT_CELLS.has(cell));
-  if (minnowVariant !== "legacy" && suite !== "analytics") {
+  const availablePointCells = POINT_CELLS.filter((cell) => !NEXT_UNSUPPORTED_POINT_CELLS.has(cell));
+  if (suite !== "analytics") {
     for (const unsupported of NEXT_UNSUPPORTED_POINT_CELLS) {
       if (only.length > 0 && matchesOnly(`point/${unsupported}`, only)) {
         throw new Error(
-          `${unsupported} requires legacy autoCompact:false / explicit compactTable() (unsupported on ${minnowVariant})`,
+          `${unsupported} requires explicit compactTable() controls (unsupported on ${minnowVariant})`,
         );
       }
     }
   }
   const includeAnalytics = (cell: AnalyticsCell): boolean => matchesOnly(cell.id, only);
   const includePoint = (cell: PointCellName): boolean =>
-    (minnowVariant === "legacy" || !NEXT_UNSUPPORTED_POINT_CELLS.has(cell)) &&
-    matchesOnly(`point/${cell}`, only);
+    !NEXT_UNSUPPORTED_POINT_CELLS.has(cell) && matchesOnly(`point/${cell}`, only);
   const pointSelected = suite !== "analytics" && availablePointCells.some(includePoint);
   const selected = [
     ...(pointSelected ? availablePointCells.filter(includePoint).map((c) => `point/${c}`) : []),

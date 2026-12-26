@@ -227,8 +227,6 @@ export interface CellObservation {
     readonly reopenFailed?: boolean;
     /** Minnow's result against the reference engine or independent expected answer. */
     readonly check?: ResultCheck;
-    /** An explicit legacy query outcome, followed by a successful reopen. */
-    readonly observedCapFailure?: true;
   };
   readonly referenceOutcome?: EngineOutcome;
   /** DuckDB reported exhaustion at the cap verified when the query connection opened. */
@@ -392,15 +390,6 @@ export function evaluate(
       `DuckDB exceeded its verified ${String(cap)}-byte cap; no reference timing`,
       baseline?.threshold !== undefined,
     );
-    if (
-      missing === undefined &&
-      !minnow.ok &&
-      (minnow.observedCapFailure !== true ||
-        baseline?.status !== "fails" ||
-        baseline.failure !== minnow.failure)
-    ) {
-      add("missing-evidence", "Minnow did not supply its expected legacy query outcome", true);
-    }
   }
   if (missing !== undefined) add("missing-evidence", missing, true);
   if (verdicts.some((verdict) => verdict.fatal)) return verdicts;

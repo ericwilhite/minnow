@@ -1,0 +1,30 @@
+{
+  "description": "Frozen Minnow 0.x stored-format fixtures written by the real 0.x engine (IndexedDbBlockStore I8, OpfsBlockStore O13, MinnowDatabase.exportSnapshot) before 0.x removal. Used to prove 1.0 refuses 0.x data without mutating a single byte.",
+  "indexedDbSchemaVersion": 8,
+  "opfsLayoutFormatVersion": 13,
+  "snapshotArtifactsImportedToIdb": [
+    "block2-snapshot1.minnow",
+    "block2-snapshot2-1024-block-stages.minnow",
+    "block2-snapshot2.minnow",
+    "block2-snapshot3-1024-block-stages.minnow",
+    "block2-snapshot3.minnow"
+  ],
+  "files": {
+    "indexeddb-0x.json": {
+      "bytes": 7324,
+      "sha256": "cbe4faa5be16e27593877c89cedc8347ce1c9f8acd53a9530fd97832d728aff3"
+    },
+    "opfs-0x.json": {
+      "bytes": 3525,
+      "sha256": "00c8c9b90adf6613b045e8798af1c58137bd7eb5191a8ccaef6d642c9aeebb4e"
+    },
+    "snapshot-0x.minnow": {
+      "bytes": 3317,
+      "sha256": "c19c4872a2300a8c74006e8a72560cc1270af5cc814ee20fe84375da34c4322a"
+    },
+    "indexeddb-0x-snapshots.json.gz": {
+      "bytes": 146054,
+      "sha256": "d8354f4c35ed7d0e8b794d8071ec95743779ff51efb397c8750257b829caba44"
+    }
+  }
+}

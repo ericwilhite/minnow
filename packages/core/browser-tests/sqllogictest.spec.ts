@@ -6,7 +6,7 @@ const PROGRESS_PREFIX = "[minnow-sqllogictest-progress] ";
 /**
  * The recorded SQLLogicTest corpus in real browsers, over real storage.
  *
- * Node runs this corpus over MemoryBlockStore on V8 (`npm run test:sql:standard`). Here the same
+ * Node runs this corpus over MemoryBackend on V8 (`pnpm run test:sql:standard`). Here the same
  * files run through the published module worker against IndexedDB and OPFS in Chromium, Firefox,
  * and WebKit, so a browser JavaScript engine's Date, regex, or number-formatting difference, a
  * result that does not survive structured cloning across the worker boundary, or a durable

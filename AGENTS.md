@@ -29,8 +29,7 @@
   Test interruption/power loss and retry at every conversion publication step, corruption
   refusal, concurrent openers, and older-writer refusal after upgrade. Manual export/import
   is not an acceptable upgrade path for a supported version. A format bump without this
-  regression coverage is unfinished. Existing 0.x compatibility tests remain for the 0.x engine;
-  they do not imply a 0.x-to-1.0 converter.
+  regression coverage is unfinished.
 - A fix in an area a generated suite owns (the interaction simulator, the live, index, FTS and
   compaction oracles, the SQLite/PGlite diffs, the fast-check properties) carries this evidence
   in its commit message:
@@ -149,7 +148,7 @@ What the suites do and do not cover:
   Node and in all three real browsers over IndexedDB and OPFS (`sqllogictest.spec.ts`), and the
   interaction-plan simulator (`testing/interaction-simulator.ts`) checks the SQL surface against
   a shadow model in Node and across real tabs (`interaction.spec.ts`); a seed that fails belongs
-  in `regression-seeds.json` and its reduction in `simulator-regressions.test.ts`. The console's TypeScript snippets are both
+  in `regression-seeds.json`. The console's TypeScript snippets are both
   typechecked against the published declarations and executed (`snippets.test.ts`) — that suite
   also proves the whole editor pipeline offline, so a broken `paths` map or a declaration the
   resolver cannot follow fails in Vitest rather than in a browser. The SQL feature matrix's examples are a

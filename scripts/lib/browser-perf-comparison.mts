@@ -1,44 +1,10 @@
 /** Untimed comparison contract for analytics. The wire digest is evidence, not a verdict. */
 import { canonicalValue, WrongResult } from "../browser-perf/page/canonical.ts";
-import type { QueryAnswer } from "../browser-perf/protocol.ts";
 
 export type ResultCheck = "match" | "tolerance" | "ties" | "mismatch" | "mismatch-unverifiable";
-type Row = ReadonlyArray<number | string>;
 
 export function isMismatch(check: ResultCheck | undefined): boolean {
   return check === "mismatch" || check === "mismatch-unverifiable";
-}
-
-/** Frozen #100 verdict for published 0.x, including its approximate dump fallback. */
-export function compareLegacyResults(
-  reference: QueryAnswer,
-  candidate: QueryAnswer,
-  ordered: boolean,
-): ResultCheck {
-  if (reference.hash !== undefined && reference.hash === candidate.hash) return "match";
-  if (reference.dump === undefined || candidate.dump === undefined) return "mismatch-unverifiable";
-  const a = reference.dump;
-  const b = candidate.dump;
-  if (a.length !== b.length) return "mismatch";
-  const agree = (x: Row, y: Row): boolean =>
-    x.length === y.length &&
-    x.every((v, i) => {
-      const w = y[i];
-      return (
-        v === w ||
-        (typeof v === "number" &&
-          typeof w === "number" &&
-          Math.abs(v - w) <= Math.max(1e-6, 1e-9 * Math.max(Math.abs(v), Math.abs(w))))
-      );
-    });
-  if (ordered && a.every((row, i) => agree(row, b[i] ?? []))) return "tolerance";
-  const sortKey = (row: Row): string =>
-    row.map((v) => (typeof v === "number" ? v.toPrecision(8) : v)).join("\u001f");
-  const sortedA = [...a].sort((x, y) => (sortKey(x) < sortKey(y) ? -1 : 1));
-  const sortedB = [...b].sort((x, y) => (sortKey(x) < sortKey(y) ? -1 : 1));
-  if (sortedA.every((row, i) => agree(row, sortedB[i] ?? [])))
-    return ordered ? "ties" : "tolerance";
-  return "mismatch";
 }
 
 const binary64 = new DataView(new ArrayBuffer(8));

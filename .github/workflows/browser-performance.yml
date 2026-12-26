@@ -1,14 +1,12 @@
 # The browser performance lane, nightly and off the merge path.
 #
-# Minnow against SQLite-Wasm (point suite) and single-thread DuckDB-Wasm (analytics suite) in real
-# Chromium, with the browser profile -- and so OPFS -- on the runner's disk. Like the Node gate the
-# legacy lane judges ratios against a competitor measured in the same run, confirms a flagged cell
-# in a fresh browser before failing, and never blocks a merge: a shared runner measures itself as
-# much as the code. Unlike the Node gate it also fails at once when a Minnow store will not reopen
-# after a failed cell, or when an answer fails the suite's correctness check.
+# Minnow 1.0 (next-opfs, next-idb) against SQLite-Wasm (point suite) and single-thread DuckDB-Wasm
+# (analytics suite) in real Chromium, with the browser profile -- and so OPFS -- on the runner's
+# disk. The lane fails at once when a Minnow store will not reopen after a failed cell, or when an
+# answer fails the suite's PostgreSQL reference check.
 #
-# The 1.0 lanes (next-opfs, next-idb) judge absolute time limits instead: each cell's cold run and
-# warm median, in milliseconds, from `limits` in packages/core/browser-perf-baseline.json. A limit is
+# The 1.0 lanes (next-opfs, next-idb) judge absolute time limits: each cell's cold run and warm
+# median, in milliseconds, from `limits` in packages/core/browser-perf-baseline.json. A limit is
 # 4 times the median of recorded hosted runs. Over the 13 nightly runs it was set from, the ratio to
 # DuckDB moved as much from night to night as the time did (one cell in ten had a night 2.3 times
 # above its usual ratio), and a ratio needs recalibrating for every Chromium major and does not see
@@ -25,20 +23,20 @@ name: Browser performance
 
 on:
   schedule:
-    # 08:00 UTC daily, after the Node performance gate: every Minnow variant.
+    # 08:00 UTC daily, after the Node performance gate: every Minnow 1.0 backend.
     - cron: "0 8 * * *"
   workflow_dispatch:
     inputs:
       minnow:
-        description: "Which Minnow: legacy (published 0.x), next-opfs or next-idb (the 1.0 rebuild), or all"
-        default: legacy
+        description: "Which Minnow 1.0 backend: next-opfs, next-idb, or all"
+        default: all
         type: choice
-        options: [all, legacy, next-opfs, next-idb]
+        options: [all, next-opfs, next-idb]
       scale:
-        description: "Analytics datasets: default (W1M, W500, S1), large (W5M, S5), smoke (rebuild-only: W50K, S01, T5K), or all"
-        default: default
+        description: "Analytics datasets: smoke (W50K, S01, T5K), default (W1M, W500, S1), large (W5M, S5), or all"
+        default: smoke
         type: choice
-        options: [default, large, smoke, all]
+        options: [smoke, default, large, all]
       recalibrate:
         description: "Hosted calibration only: S_q7 cites the 4e7b6a0c NUMERIC ROUND correction; cells records the cells named below"
         default: none
@@ -49,7 +47,7 @@ on:
         default: ""
         type: string
       measure_margin:
-        description: "Measure next/ elapsed time and disk only; no baseline ratios, time limits or writes"
+        description: "Measure elapsed time and disk only; no baseline ratios, time limits or writes"
         default: false
         type: boolean
 
@@ -59,7 +57,6 @@ permissions:
 jobs:
   reference:
     name: PostgreSQL reference (${{ matrix.scale }})
-    if: github.event_name == 'schedule' || inputs.minnow != 'legacy'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -112,23 +109,22 @@ jobs:
   lane:
     name: Browser performance lane (${{ matrix.minnow }}, ${{ matrix.scale }})
     needs: reference
-    # Legacy has no calibrated smoke cells; an explicit legacy/smoke request skips the lane.
-    if: always() && !cancelled() && !(inputs.scale == 'smoke' && inputs.minnow == 'legacy')
+    if: always() && !cancelled()
     runs-on: ubuntu-latest
     # Each variant on its own runner, with its own DuckDB and SQLite references measured there.
     strategy:
       fail-fast: false
-      # BROWSER_LANE_LARGE_REFERENCES: restore the scheduled rebuild sizes and their gates
+      # BROWSER_LANE_LARGE_REFERENCES: restore the scheduled sizes and their gates
       # together once the larger PG references qualify.
       matrix: >-
         ${{ fromJSON(
           github.event_name == 'schedule' &&
-            '{"include":[{"minnow":"legacy","scale":"default"},{"minnow":"next-opfs","scale":"smoke"},{"minnow":"next-idb","scale":"smoke"}]}' ||
+            '{"include":[{"minnow":"next-opfs","scale":"smoke"},{"minnow":"next-idb","scale":"smoke"}]}' ||
           format('{{"minnow":{0},"scale":["{1}"]}}',
             (inputs.minnow || 'all') == 'all' &&
-              (inputs.scale == 'smoke' && '["next-opfs","next-idb"]' || '["legacy","next-opfs","next-idb"]') ||
+              '["next-opfs","next-idb"]' ||
               format('["{0}"]', inputs.minnow),
-            inputs.scale || 'default')
+            inputs.scale || 'smoke')
         ) }}
     # Measured locally (8 threads, busy): a whole default run -- the point suite, then W1M, W500 and
     # S1 including their first loads and one W1M reload after a corrupted store -- took 62 minutes;
@@ -153,7 +149,6 @@ jobs:
       - name: Install Chromium
         run: pnpm exec playwright install --with-deps chromium
       - uses: actions/download-artifact@v5
-        if: matrix.minnow != 'legacy'
         with:
           pattern: pg-reference-*
           merge-multiple: true
@@ -171,14 +166,14 @@ jobs:
           MINNOW: ${{ matrix.minnow }}
           RECALIBRATE: ${{ inputs.recalibrate || 'none' }}
           CELLS: ${{ inputs.cells || '' }}
-          MEASURE_MARGIN: ${{ matrix.minnow != 'legacy' && inputs.measure_margin || false }}
+          MEASURE_MARGIN: ${{ inputs.measure_margin || false }}
         run: |
           SMOKE=false
           if [[ "$SCALE" == smoke ]]; then SMOKE=true SCALE=W50K,S01,T5K; fi
           args=(--minnow="$MINNOW" --scale="$SCALE" --out=browser-perf-results)
           if [[ "$MEASURE_MARGIN" == true ]]; then
             args+=(--measure-margin)
-          elif [[ "$MINNOW" != legacy && "$SMOKE" == true && "$RECALIBRATE" == none ]]; then
+          elif [[ "$SMOKE" == true && "$RECALIBRATE" == none ]]; then
             # The time limits cover the smoke scale, on this runner size.
             args+=(--limits)
           fi
@@ -204,8 +199,8 @@ jobs:
         # The rebuild core's storage in real Chromium on the runner's disk, OPFS and IndexedDB:
         # cache hits, a cold coalesced slab read, publish latency, commit latency with and without
         # a log flush. Recorded nightly next to the lane's results; nothing judges it yet.
-        # Independent of the lane's Minnow variant: once per run, beside the legacy lane.
-        if: always() && matrix.minnow == 'legacy'
+        # Independent of the lane's Minnow variant: once per run, beside the next-opfs lane.
+        if: always() && matrix.minnow == 'next-opfs'
         shell: bash
         run: |
           mkdir -p browser-perf-results
@@ -220,8 +215,8 @@ jobs:
         # renderer RSS peak, worker heap and pool residency. This bypasses the real scan and
         # result transport; the next step measures those. Both are recorded, not judged.
         # A runner whose disk cannot take the table can lower MINNOW_EXPORT_ROWS.
-        # Independent of the lane's Minnow variant: once per run, beside the legacy lane.
-        if: always() && matrix.minnow == 'legacy'
+        # Independent of the lane's Minnow variant: once per run, beside the next-opfs lane.
+        if: always() && matrix.minnow == 'next-opfs'
         shell: bash
         env:
           MINNOW_EXPORT_ROWS: "1048576"
@@ -236,8 +231,8 @@ jobs:
         # Five cold exports share one owner; record rows/s, setup-excluded worker CPU and RSS
         # from a fixed post-setup baseline. The generated group is copied to distinct addresses.
         # No throughput or memory threshold is enforced by this recorded-only step.
-        # Independent of the lane's Minnow variant: once per run, beside the legacy lane.
-        if: always() && matrix.minnow == 'legacy'
+        # Independent of the lane's Minnow variant: once per run, beside the next-opfs lane.
+        if: always() && matrix.minnow == 'next-opfs'
         shell: bash
         env:
           MINNOW_EXPORT_ROWS: "1048576"
@@ -253,8 +248,8 @@ jobs:
         # of a worker running builders, publish, reclaim, log flush and truncate, and spill; after
         # each, a new worker reopens, checks the acknowledged root and log bytes, audits exactly and
         # carries on. Any corruption fails the step; the kill and phase table is recorded.
-        # Independent of the lane's Minnow variant: once per run, beside the legacy lane.
-        if: always() && matrix.minnow == 'legacy'
+        # Independent of the lane's Minnow variant: once per run, beside the next-opfs lane.
+        if: always() && matrix.minnow == 'next-opfs'
         shell: bash
         run: |
           mkdir -p browser-perf-results
