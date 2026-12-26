@@ -14,8 +14,7 @@ export function countListeners(signal: AbortSignal): () => number {
 function countOn(signal: AbortSignal): () => number {
   const live = new Set<EventListenerOrEventListenerObject>();
   // A `once` listener is registered as a wrapper that forgets it when it runs, and its removal
-  // removes that wrapper: no second callback that keeps the listener (#84 round 2 review, P3: 128
-  // released links counted 0 while the signal held 128).
+  // removes that wrapper so released links never leave wrapper listeners behind on the signal.
   const wrappers = new Map<EventListenerOrEventListenerObject, EventListener>();
   /* eslint-disable @typescript-eslint/unbound-method -- called with the signal below */
   const add = signal.addEventListener;

@@ -28,7 +28,7 @@ type Run = typeof import("../browser/next-storage-run.js");
 const RUN = "/packages/core/browser/next-storage-run.ts";
 /**
  * The kill campaign's page, cross-origin isolated (vite.library.config.ts): its observation
- * barrier reads the worker's message counter in shared memory (review B1-p2g finding 1).
+ * barrier reads the worker's message counter in shared memory.
  */
 const CHAOS_PAGE = "/packages/core/browser/?isolated=1";
 
@@ -78,7 +78,7 @@ test.describe("rebuild core storage on OPFS", () => {
     // waited-on worker's last steps and (after a verification) the store's locks and handles.
     expect(result.failure, JSON.stringify(result.failure, null, 2)).toBeNull();
     expect(result.iterations).toHaveLength(12);
-    // Every phase of a round was the moment of a kill, several times (review B1-p2b finding 5).
+    // Every phase of a round was the moment of a kill, several times.
     for (const phase of ["writing", "publishing", "published"] as const)
       expect(result.iterations.filter((iteration) => iteration.target === phase)).toHaveLength(4);
     for (const iteration of result.iterations) {
@@ -550,8 +550,8 @@ test.describe("rebuild core storage kill campaign (Gate A)", () => {
             await page.goto(CHAOS_PAGE);
             await throttleStorageCpu(page, browserName);
           } else {
-            // IndexedDB: `in-<step>` needs a transaction open (review B1-p2g finding 2); a step
-            // begun with none open lands `window-<step>`, which reaches nothing. OPFS: its edges.
+            // IndexedDB: `in-<step>` needs a transaction open; a step begun with none open lands
+            // `window-<step>`, which reaches nothing. OPFS: its edges.
             reach.recordHistory([
               kind === "indexeddb"
                 ? landing.landed
@@ -614,13 +614,13 @@ test.describe("rebuild core storage kill campaign: its isolated page", () => {
   });
 });
 
-test.describe("rebuild core storage kill campaign: its own failure paths (review B1-p2f)", () => {
+test.describe("rebuild core storage kill campaign: its own failure paths", () => {
   test("a failure posted before the kill fails it, though it arrives after, in both kill modes", async ({
     page,
   }) => {
-    // Review B1-p2g finding 3: the kill is decided once the shared counter shows the injected
-    // failure posted (the page handles no message meanwhile), not on a timer, so the failure is
-    // always posted before the kill and is received only through the observation barrier.
+    // The kill is decided once the shared counter shows the injected failure posted (the page
+    // handles no message meanwhile), not on a timer, so the failure is always posted before the
+    // kill and is received only through the observation barrier.
     test.setTimeout(180_000);
     await page.goto(CHAOS_PAGE);
     for (const mode of ["terminate", "page"] as const) {
@@ -648,7 +648,7 @@ test.describe("rebuild core storage kill campaign: its own failure paths (review
   test("a step that posted began but issued no platform request lands in its window, not in it", async ({
     page,
   }) => {
-    // Review B1-p2g finding 2: `in-<step>` needs an open platform request, not only `began`.
+    // `in-<step>` needs an open platform request, not only `began`.
     test.setTimeout(120_000);
     await page.goto(CHAOS_PAGE);
     const dir = `began-${Date.now().toString(36)}`;
@@ -747,13 +747,13 @@ test.describe("rebuild core storage concurrent kill campaign (Gate A)", () => {
         const cpuThrottlingRate = await throttleStorageCpu(page, browserName);
         const random = mulberry32(seed);
         const dir = `concurrent-${kind}-${String(seed)}-${Date.now().toString(36)}`;
-        // A seeded delay arms a native request checkpoint (IDB: two operation windows open).
-        // Reach counts platform requests open at the kill (review B1-p2g finding 2), not workload
-        // windows: on IndexedDB a transaction created and not ended (one at a time: the backend
-        // serializes them per connection), beside operations in their windows. OPFS's calls are
-        // synchronous: at most one is open at a kill and never stopped halfway; there the
-        // interleavings are the simulated power-loss sweep's (spill/chaos-crash.test.ts,
-        // STORAGE_CONCURRENT_CRASH_REACH). Windows and requests are both reported.
+        // A seeded delay arms a native request checkpoint (IDB: two operation windows open). Reach
+        // counts platform requests open at the kill, not workload windows: on IndexedDB a
+        // transaction created and not ended (one at a time: the backend serializes them per
+        // connection), beside operations in their windows. OPFS's calls are synchronous: at most
+        // one is open at a kill and never stopped halfway; there the interleavings are the
+        // simulated power-loss sweep's (spill/chaos-crash.test.ts, STORAGE_CONCURRENT_CRASH_REACH).
+        // Windows and requests are both reported.
         const required: ReadonlyArray<(typeof STORAGE_CONCURRENT_KILL_REACH)[number]> =
           kind === "indexeddb" ? STORAGE_CONCURRENT_KILL_REACH : [];
         const reach = createReach(`concurrent storage kills ${kind} ${browserName}`, required, {
@@ -998,7 +998,7 @@ test.describe("rebuild core storage graceful step-down (the WebKit IndexedDB wed
 });
 
 // Opt-in because building a million independently allocated group extents writes ~4 GB.
-test.describe("R25 list reopen (Gate A, opt-in)", () => {
+test.describe("extent list reopen (Gate A, opt-in)", () => {
   for (const kind of ["opfs", "indexeddb"] as const)
     for (const groups of [100_000, 1_000_000])
       test(`${kind}, ${String(groups)} groups`, async ({ page, browserName }, info) => {

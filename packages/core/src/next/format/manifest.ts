@@ -344,3 +344,6 @@ export interface RunRef {
   readonly minKey: Uint8Array;
   readonly maxKey: Uint8Array;
 }
+
+/** Maximum rows stored in one column group (bounded by 16-bit locator positions). */
+export const MAX_GROUP_ROWS = 65_536;

@@ -470,7 +470,7 @@ describe("a fold's group roots are read with the writer's own memory", () => {
   });
 });
 
-describe("an open with staging reads no group root (R25; review B3-p2c-1 #2)", () => {
+describe("an open with staging reads no group root", () => {
   it("a committed large transaction not yet folded: replay names its groups, reads none", async () => {
     // The crashed process never folds (its flushes never publish).
     let generation = 0;

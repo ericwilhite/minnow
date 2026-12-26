@@ -323,10 +323,10 @@ function fail(): never {
 }
 
 /**
- * The bench's measured working set (review B2-p2g #2): a hot set, the first page of 30 columns of
- * `outside` (a group the export does not read), used twice (protected); and every page of those
- * columns in the export's first group, used once (probation), which the export then hits. A scan
- * that promoted its hits would grow protected past the hot set and push it out of the cache.
+ * The bench's measured working set: a hot set, the first page of 30 columns of `outside` (a group
+ * the export does not read), used twice (protected); and every page of those columns in the
+ * export's first group, used once (probation), which the export then hits. A scan that promoted
+ * its hits would grow protected past the hot set and push it out of the cache.
  */
 export interface WorkingSet {
   readonly hot: readonly BlobRef[];

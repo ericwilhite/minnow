@@ -1,6 +1,7 @@
 /** Catalogue-only oracle: SQL ORDER BY constrains keys, not the order within equal-key peers.
  * PostgreSQL authority: https://www.postgresql.org/docs/18/queries-order.html
  */
+import { mint } from "../../engine/minted-names.js";
 import { compileQuery } from "../../engine/query.js";
 import { encodeValue } from "../../testing/differential-harness.js";
 
@@ -12,7 +13,7 @@ export function catalogueOrderColumns(sql: string, columns: readonly string[]): 
   const plan = compileQuery(sql, { optimize: false });
   // The parser hides unselected sort expressions behind this projection wrapper. Such a
   // query needs a PostgreSQL key witness instead of silently losing its order check.
-  if (plan.base.alias === "(ordered)")
+  if (plan.base.alias === mint("ordered"))
     throw new Error("unselected catalogue ORDER BY key behind parser projection");
   return plan.orderBy.map(({ expression }) => {
     if (expression.kind !== "column") throw new Error("unmapped catalogue ORDER BY expression");

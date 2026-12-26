@@ -1,7 +1,7 @@
 # WebKit 26.6 replaces a SharedWorker when the page that created it closes
 
-Found 2026-11-06 while running the owner lane on Playwright's Linux WebKit build 2359 (WebKit
-26.6). Not yet confirmed in Safari on macOS; report it upstream once it is.
+Observed on Playwright's Linux WebKit build 2359 (WebKit 26.6). Not yet confirmed in Safari on
+macOS; report it upstream once it is.
 
 ## What happens
 
@@ -44,7 +44,7 @@ The fix is in election.ts "Reaching the owner": bounded, retried broker requests
 id the broker answers once, and an instance id that makes owners register again and clients ask
 again.
 
-## Second quirk (found 2026-12-21): reattached port drop and `.close()` main-thread freeze
+## Second quirk: reattached port drop and `.close()` main-thread freeze
 
 When two tabs survive the creator tab's close (without COOP/COEP too) and WebKit replaces the
 SharedWorker:

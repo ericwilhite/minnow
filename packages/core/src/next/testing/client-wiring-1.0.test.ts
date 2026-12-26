@@ -57,7 +57,7 @@ function writePathOf(owner: Owner): WritePathImpl {
   return (owner.engine as unknown as { readonly writePath: WritePathImpl }).writePath;
 }
 
-describe("Wave 8 Lane 1: MinnowDatabaseClient & native-boot 1.0 wiring", () => {
+describe("MinnowDatabaseClient and native-boot 1.0 wiring", () => {
   describe("SnapshotApi over MinnowDatabase.open (MemoryBackend) and OwnerServer/MessageChannel", () => {
     it("round-trips tables, rows, triggers, CHECK, and FTS via exportSnapshot/importSnapshot and streaming over MemoryBackend and SimBackend", async () => {
       for (const mode of ["memory", "sim"] as const) {

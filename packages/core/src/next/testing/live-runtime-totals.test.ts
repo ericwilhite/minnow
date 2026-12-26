@@ -10,11 +10,7 @@ import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { openOwner } from "../owner/native-boot.js";
 import type { LiveHandle } from "../live/runtime.js";
-
-async function until(check: () => boolean): Promise<void> {
-  for (let i = 0; i < 2_000 && !check(); i++) await new Promise((r) => setTimeout(r, 1));
-  expect(check()).toBe(true);
-}
+import { until } from "./live-runtime.test-support.js";
 
 for (const seed of seedsFor("next-live-runtime-totals", [0x7071, 0x7072]))
   it(`running totals equal the scan through subscribe, commit, ack, eviction and close (${String(seed)})`, async () => {

@@ -939,7 +939,7 @@ describe("table scan: pushdown, gather and late materialization never change the
     300_000,
   );
 
-  it("borrows a progress loan for one row the grant cannot hold, and repays it (R18.3)", async () => {
+  it("borrows a progress loan for one row the grant cannot hold, and repays it", async () => {
     const space = new MemoryExtentSpace();
     const rows = rowsOf(mulberry32(3), 40, false).map((r, k) =>
       k === 20 ? { ...r, t: `huge-${"y".repeat(200_000)}` } : r,
@@ -1015,12 +1015,11 @@ describe("table scan: pushdown, gather and late materialization never change the
 });
 
 /**
- * Review B4-p2c-2: each finding's probe as a regression test. Law: memory/governor.ts (rule 3 batch
- * targets, rule 5 and `Loan`: repay after freeing, one loan per grant), exec/pipeline.ts and ruling
- * R23 (task yields within long synchronous work, cancellation checked when work resumes, scratch
- * charged to the instance), the scan's own contract (table-scan.ts header).
+ * Law: memory/governor.ts (rule 3 batch targets, rule 5 and `Loan`: repay after freeing, one loan
+ * per grant), exec/pipeline.ts (task yields within long synchronous work, cancellation checked when
+ * work resumes, scratch charged to the instance), the scan's own contract (table-scan.ts header).
  */
-describe("review B4-p2c-2: the scan's lifecycle, budget and pacing", () => {
+describe("scan lifecycle, budget, and pacing", () => {
   /** 40 rows, row 20 holding a 200,005-byte text value (stored out of line). */
   async function hugeRowTable(space: MemoryExtentSpace): Promise<{
     table: TableSnapshot;
@@ -1248,7 +1247,7 @@ describe("review B4-p2c-2: the scan's lifecycle, budget and pacing", () => {
     }
   });
 
-  it("R23.4: the slice runs on across next() calls a caller makes at once", async () => {
+  it("the slice runs on across next() calls a caller makes at once", async () => {
     // Each next() rejects one resident segment, then emits the next one's chunk. A caller that
     // asks again at once (await, a microtask) is no task yield, so the scan's slice must not
     // restart per call: a task queued before the loop runs long before its 200 calls end.
@@ -1460,11 +1459,11 @@ describe("review B4-p2c-2: the scan's lifecycle, budget and pacing", () => {
 });
 
 /**
- * Review B4-p2c-3: loan lifecycles under the real governor (memory/governor.ts rule 5 and `Loan`:
+ * Loan lifecycles under the real governor (memory/governor.ts rule 5 and `Loan`:
  * a loan covers one bounded step, its bytes are freed before it is repaid, and a grant repays
  * before borrowing again), and the scan's abort contract (table-scan.ts "Pacing and ending").
  */
-describe("review B4-p2c-3: loans under the real governor", () => {
+describe("scan loans under the real governor", () => {
   it.each(seedsFor("next-owned-result-budget", [0xb2ad, 0xb2ae]))(
     "result allocations wait for released credit, including abort seed %i",
     async (seed) => {

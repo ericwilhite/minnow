@@ -9,8 +9,8 @@
  * (step-charge-docs.test.ts).
  */
 /* eslint-disable @typescript-eslint/prefer-for-of -- Replay charges every step of every commit
-   here: a `for...of` iterator per loop was 4.8 MB of allocation per 25 opens of 2,048 wide rows
-   in commits of 8, and its GC most of their replay's extra CPU (#70 round 13). */
+   here. A `for...of` iterator per loop allocated 4.8 MB over 25 opens of 2,048 wide rows in
+   commits of 8, and collecting it was most of the extra CPU of their replay. */
 import { orderedSlabBytes } from "./ordered-entries.js";
 import type { TableDef } from "../access/catalog.js";
 import { MAX_LSN } from "../access/snapshot.js";
@@ -1722,8 +1722,8 @@ export function replayEntryBytes(t: StepTable, columns: readonly Vector[], plan:
  * once. Null for any other step, which the two functions price. Test builds check it equals them
  * (write/engine.ts `#replayRows`).
  *
- * pricing a small commit's step through the general functions was the whole of a
- * wide-row replay's regression against main (wide8: +5.1% with it, −3.8% with the bound stubbed).
+ * Pricing each small commit's step through the general functions made a wide-row replay about 9%
+ * slower.
  */
 export function liveStepBound(
   t: StepTable,
@@ -2068,8 +2068,7 @@ export function tombstoneBytes(
     | undefined,
   entries: number,
   keyBytes: number,
-  /** Keys the tombstones add: distinct, and not already in `delta` (it shares those: #70 round
-   * 6, deletes of rows that share a key charged each tombstone a key of its own). */
+  /** Keys the tombstones add: distinct, and not already in `delta` (duplicate keys share entries). */
   keys = entries,
 ): number {
   if (entries === 0) return 0;

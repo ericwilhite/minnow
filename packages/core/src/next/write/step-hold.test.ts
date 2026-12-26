@@ -1,18 +1,12 @@
 /**
- * A write step keeps the rows it was admitted until it has stored them (R* PR 3a, G1): a request
- * queued behind it, served from what a finite holder frees, never reclaims them first.
+ * A write step keeps the rows it was admitted until it has stored them: a request queued behind
+ * it, served from what a finite holder frees, never reclaims them first. The step's hold runs
+ * from `admit` to its last allocation (`stepStored`); the wait refreshes it, and a hold's release
+ * clears the floor only while it is still the newest (`holdRowsWhileWaiting`, by identity).
  *
- * Before, `#waitForRows` released its floor when the wait was served, and the step appended a
- * turn later. A request R queued behind the step was served by the same drain or the next, and
- * its reclaim took the step's idle rows back: the step was refused part way, 53200 "write path
- * memtable … (2097152 bytes, 0 available)", although it completes alone. The step's hold now
- * runs from `admit` to its last allocation (`stepStored`); the wait refreshes it, and a hold's
- * release clears the floor only while it is still the newest (`holdRowsWhileWaiting`, by
- * identity).
- *
- * Law (GOVERNOR-WAIT-POLICY point 5; design note §7, "hold the step's protection until use"):
- * a step that completes alone completes beside other waiting work; refused only before its
- * effect, typed, when it could never be served. PostgreSQL statement atomicity.
+ * Law (GOVERNOR-WAIT-POLICY point 5): a step that completes alone completes beside other waiting
+ * work; refused only before its effect, typed, when it could never be served. PostgreSQL
+ * statement atomicity.
  *
  * The pressure is placed directly, as in row-wait.test.ts: the writer's idle credit is allocated,
  * and another holder takes all free memory but 64 KiB (the step's metadata) after the statement
@@ -22,6 +16,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import fc from "fast-check";
 import { afterEach, expect, it } from "vitest";
+import { sleep } from "../async.test-support.js";
 import { MAX_LSN, type Snapshot } from "../access/snapshot.js";
 import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
 import { Governor, GovernorStallError, type Grant } from "../memory/governor.js";
@@ -66,10 +61,6 @@ const within = <T>(work: Promise<T>, ms: number) =>
       }, ms);
     }),
   ]);
-const sleep = (ms: number) =>
-  new Promise<void>((resolve) => {
-    setTimeout(resolve, ms);
-  });
 /** The row wait a step's admission makes in the governor (`#waitForRows`, engine.ts). */
 const ROW_WAIT = "write path memtable";
 /** The step a governor request is made for: the work run inside `stepTag.run(tag, …)`. */
@@ -99,25 +90,24 @@ interface StepView {
   stalled(): string | undefined;
 }
 /**
- * Each wait a step makes in the governor, by the step that made it (STEP_HOLD_REACH_TIMING; #115
- * review: net queue counts credited a flush begun before the step to it, and missed a waiter the
- * stall detector replaced). An `admit` or `admitGroup` made inside `stepTag.run(tag, …)` is the
- * step's: its row wait, its metadata growth (credits.ts `#growTo`), and the growth of a flush its
- * relief runs on its call path. Work begun outside the step, such as an earlier write's flush
- * still running, keeps the context it began in and is the step's only while the step's relief
- * awaits that flush (`WritePathImpl.observeRelief`, by the step's admission token, naming the
- * tables whose frozen memtables it awaits): then the writer's growth (`WRITER_GROWTH`) made inside
- * a flush of one of those tables (`WritePathImpl.nameWork`) is credited to the step, under its
- * own label, from the window's opening (a growth already queued is listed then) until it leaves
- * the queue or the window closes. Only that flush's: a merge grows the same account under the same
- * label, and the step's relief does not await it (#115 in a narrower window). Credited before the
- * window, an earlier flush's growth released the other holder before the step had begun (#115);
- * never credited, the step's relief waited on that growth beside a holder the harness never
- * released, and the governor's stall detector ended it (LIVE_KEY_WRITER_UNSTEPPED, seed 14850).
- * A request is listed from its call until it leaves the queue: `onLeave`, which the governor runs
- * as it serves or withdraws it, or its settlement. Once the microtasks have run, a listed one is
- * queued, since the governor queues a request it cannot serve in the call itself. `tick` orders
- * those leaves against another request's (`onLeave` of R's).
+ * Each wait a step makes in the governor, by the step that made it (STEP_HOLD_REACH_TIMING). Net
+ * queue counts would credit a flush begun before the step to it, and miss a waiter the stall
+ * detector replaced. An `admit` or `admitGroup` made inside `stepTag.run(tag, …)` is the step's:
+ * its row wait, its metadata growth (credits.ts `#growTo`), and the growth of a flush its relief
+ * runs on its call path. Work begun outside the step, such as an earlier write's flush still
+ * running, keeps the context it began in and is the step's only while the step's relief awaits that
+ * flush (`WritePathImpl.observeRelief`, by the step's admission token, naming the tables whose
+ * frozen memtables it awaits): then the writer's growth (`WRITER_GROWTH`) made inside a flush of
+ * one of those tables (`WritePathImpl.nameWork`) is credited to the step, under its own label, from
+ * the window's opening (a growth already queued is listed then) until it leaves the queue or the
+ * window closes. Only that flush's: a merge grows the same account under the same label, and the
+ * step's relief does not await it. Credited before the window, an earlier flush's growth would
+ * release the other holder before the step had begun; never credited, the step's relief would wait
+ * on that growth beside a holder the harness never releases, until the governor's stall detector
+ * ends it (seed 14850). A request is listed from its call until it leaves the queue: `onLeave`,
+ * which the governor runs as it serves or withdraws it, or its settlement. Once the microtasks have
+ * run, a listed one is queued, since the governor queues a request it cannot serve in the call
+ * itself. `tick` orders those leaves against another request's (`onLeave` of R's).
  */
 function watchStepWaits() {
   const prototype = Governor.prototype;
@@ -289,7 +279,7 @@ async function settledOrWaiting<T>(
       );
   }
 }
-/** A release that found the step waiting found a request of the step's own (#115 review). */
+/** A release that found the step waiting found a request of the step's own. */
 const expectOwnWait = (
   step: string,
   released: { result: unknown; own: readonly string[]; parked: boolean },
@@ -343,7 +333,7 @@ interface History {
    * its hold. */
   readonly tight?: "pin" | "zero";
   /** R queued before the statement begins, not behind the waiting step: the step's relief and
-   * wait run while R is first in the queue (#89 r3 review P2-1). */
+   * wait run while R is first in the queue. */
   readonly rFirst?: boolean;
   /** A reader pins the state before the statement: each state the step publishes keeps its pin
    * beside the old one's, so its state pins do not net out. */
@@ -361,8 +351,7 @@ interface History {
    * once served, and says so: it registers what it holds as a lifetime holding
    * (`registerPermanent`), so the governor refuses a request that could be served only once R
    * ends (53200) instead of leaving it waiting. Unregistered, R's hold waited on the step the
-   * governor took to wait on R, a cycle it could not see, and the step stalled (#89 r4 review
-   * P2-1). */
+   * governor took to wait on R, a cycle it could not see, and the step stalled. */
   readonly rHolds?: boolean;
   /** The other holder keeps its memory for good, registered as a lifetime holding
    * (`registerPermanent`), instead of closing once the step waits on a request of its own: no
@@ -384,15 +373,15 @@ interface History {
    * the flush's metadata account must grow. */
   readonly flushMetadata?: number;
   /** The table written is a foreign-key child of a parent with the same ids, written and flushed
-   * before the statement: its end's check reads the parent's stored key (#89 r4 review P3-5). */
+   * before the statement: its end's check reads the parent's stored key. */
   readonly fk?: boolean;
   /** Free memory the other holder leaves beside the step's metadata (default 64 KiB). */
   readonly leftKiB?: number;
   /** The table updated is a foreign-key parent: c references each row the step writes (ON DELETE
    * RESTRICT), and the statement also deletes a row of t c does not reference, so its end runs the
-   * parent-side check of c's index (`#actions`; #89 r4 review P2-2). With "cascade" or "setNull",
-   * c's foreign key has that action and one row of c references the deleted row: the check's
-   * action writes c (#89 r6 review P3-3). */
+   * parent-side check of c's index (`#actions`). With "cascade" or "setNull", c's foreign key has
+   * that action and one row of c references the deleted row: the check's action writes
+   * c. */
   readonly parentDelete?: true | "cascade" | "setNull";
 }
 
@@ -432,7 +421,7 @@ interface Outcome {
 async function history(h: History, withR = true, released?: () => void): Promise<Outcome> {
   Governor.stallAfterMs = 5_000;
   // A pin moved mid-step holds the rest again: its floor must stay within the row account, the
-  // rows already appended counted once (#89 r3 review P2-2).
+  // rows already appended counted once.
   let watched: WritePathImpl | null = null;
   let floorAbove = 0;
   let pinsSeen = 0;
@@ -613,7 +602,7 @@ async function history(h: History, withR = true, released?: () => void): Promise
         });
       }
       // The flushes and merges those writes scheduled end first: one still running when the step
-      // began decided by timing whether it waited (#89 r3: the H2 pin was written, or waited and
+      // began decided by timing whether it waited (the H2 pin was written, or waited and
       // was refused, run to run, on r2 and here). Only the H7 pins keep it running.
       if (h.flushRunning !== true) await path.quiesce();
       if (h.spilled === true) {
@@ -780,7 +769,7 @@ async function history(h: History, withR = true, released?: () => void): Promise
         // A free of the writer's credit wakes reclaim as production's does (`MetadataBudget.free` →
         // `notifyReclaimable`, engine.ts: a `release(0)` on an account not backed by a loan). Freed
         // directly, nothing asked again, and a step servable only by reclaiming the writer's
-        // metadata waited until the stall detector (#89 r4 review P2-2, seed 1999).
+        // metadata waited until the stall detector (seed 1999).
         const account = path
           .writerHoldings()
           .grants.find((grant) => grant.held >= grant.allocated + grant.loaned);
@@ -1102,13 +1091,12 @@ it("funds a flush's growth from a closing commit window and free memory together
   await flushBesideClosingWindow(10 * MiB, 3 * 1024, false);
 }, 60_000);
 
-// LIVE_KEY_WRITER_UNSTEPPED's harness credit (#115's rule), pinned: an earlier write's flush loop,
-// begun outside the step, runs a flush the step's relief awaits, and that flush's metadata growth
-// queues beside the other holder. It is the step's wait only while the step's relief awaits it
-// (`WritePathImpl.observeRelief`): listed under its own label, never as the row wait; it leaves when
-// the governor serves it, not when the window closes; and the stall detector ending it is the
-// step's stall. Never credited, the harness kept the other holder and the step stalled (seed 14850
-// on the WIP, 3/10).
+// An earlier write's flush loop, begun outside the step, runs a flush the step's relief awaits, and
+// that flush's metadata growth queues beside the other holder. It is the step's wait only while the
+// step's relief awaits it (`WritePathImpl.observeRelief`): listed under its own label, never as the
+// row wait; it leaves when the governor serves it, not when the window closes; and the stall
+// detector ending it is the step's stall. Never credited, the harness would keep the other holder
+// and the step would stall.
 for (const holder of ["lets go", "keeps"] as const)
   it(`credits an earlier flush's growth to the step only while its relief awaits it (holder ${holder})`, async () => {
     Governor.stallAfterMs = 5_000;
@@ -1264,7 +1252,7 @@ for (const holder of ["lets go", "keeps"] as const)
     }
   }, 60_000);
 
-// The same window, #115's rule from the other side: a merge grows the writer's accounts under the
+// The same window from the other side: a merge grows the writer's accounts under the
 // same label prefix, outside every step, while the step's relief awaits a flush. The step does not
 // await the merge, so its growth is never the step's (credited, the harness would release the other
 // holder for work the step is not blocked on).
@@ -1408,9 +1396,9 @@ const typed = (answer: string) =>
  * Refused before the step's admission: an UPDATE's delete half grows its memtable's key delta
  * (`#deleteRows` → `KeyDelta.add`, 96 bytes), and reads the old versions' pages, before `admit`,
  * with no hold and no wait, and R queued first takes what they would grow into. Pre-existing on
- * main: the delta growth is typed (53200) and the step's exact charge funds it (R* PR 3b, G4; #89 r3
- * review P2-3, pinned below); the read is untyped (`ReadDeniedError`), the write path's unfunded
- * reads (R* PR 4). Not this law's: the hold starts at `admit`.
+ * main: the delta growth is typed (53200) and the step's exact charge funds it (pinned below); the
+ * read is untyped (`ReadDeniedError`), the write path's unfunded reads (R* PR 4). Not this law's:
+ * the hold starts at `admit`.
  */
 const deleteHalf = (h: History, outcome: Outcome) =>
   h.kind === "update" &&
@@ -1435,14 +1423,14 @@ function lawsOf(h: History, beside: Outcome, alone: Outcome | null): string[] {
   for (const outcome of alone === null ? [beside] : [beside, alone]) {
     // Never left waiting, alone or beside: a bound that drops below what it asks is refused
     // then (`Grant.free` judges the waiters again; it woke nothing, and the step waited until
-    // the stall detector, #89 r3).
+    // the stall detector).
     if (outcome.step === "pending" || outcome.step.startsWith("GovernorStallError"))
       wrong.push("the step never stalls");
-    // Refused only typed: a freeze's pin its hold cannot fund too (#89 r3 review P2-1).
+    // Refused only typed: a freeze's pin its hold cannot fund too.
     else if (outcome.step !== "written" && !typed(outcome.step) && !deleteHalf(h, outcome))
       wrong.push("the step refused typed");
     if (outcome.failure !== "null") wrong.push("the write path stays usable");
-    // The statement's end: committed, its own violation, or refused typed (#89 r3 review P3-3).
+    // The statement's end: committed, its own violation, or refused typed.
     if (
       outcome.ended !== "n/a" &&
       outcome.ended !== "committed" &&
@@ -1465,9 +1453,9 @@ async function besideAndAlone(h: History) {
   return { beside, alone, wrong: lawsOf(h, beside, alone) };
 }
 
-// G2b (#89 r3 review P2-1, 15378:16): R first, no idle metadata, the old state pinned. The step
-// moves both pins for most memtables it opens; with half the count it was refused part way,
-// untyped (ParseBudgetError "Parsing manifest metadata needs 346 bytes").
+// R first, no idle metadata, the old state pinned. The step moves both pins for most memtables it
+// opens; with half the count it would be refused part way, untyped (ParseBudgetError "Parsing
+// manifest metadata needs 346 bytes").
 const PINNED_G2B: History = {
   kind: "insert",
   rows: 10,
@@ -1482,9 +1470,9 @@ const PINNED_G2B: History = {
   snapshot: true,
 };
 
-// Pinned histories of the generator below (#89 r2 review): each completes alone, and beside R.
+// Pinned histories of the generator below: each completes alone, and beside R.
 const PINNED: ReadonlyArray<readonly [string, History]> = [
-  // P1: relief flushes a memtable whose metadata must grow; the step's full need, held through
+  // Relief flushes a memtable whose metadata must grow; the step's full need, held through
   // relief, counted beside the flushing rows, and the growth was refused as above the cap.
   [
     "a flush whose metadata grows during the step's relief",
@@ -1576,10 +1564,10 @@ const PINNED: ReadonlyArray<readonly [string, History]> = [
     "a rollback pin after relief flushed committed rows",
     { kind: "insert", rows: 5, width: MiB / 2, memtableRows: 2, share: 0.9, preRows: 4 },
   ],
-  // #89 r4 review P2-2 (seed 1999): the test frees the `tight` cut of the writer's metadata
-  // directly, R queued first: the step is servable only by reclaiming that metadata. Nothing asked
-  // the writer again (the free's knot check only refuses), and the step stalled; production's
-  // frees wake reclaim (`notifyReclaimable`), and so does the harness's now.
+  // Seed 1999: the test frees the `tight` cut of the writer's metadata directly, R queued first:
+  // the step is servable only by reclaiming that metadata. Nothing asked the writer again (the
+  // free's knot check only refuses), and the step stalled; production's frees wake reclaim
+  // (`notifyReclaimable`), and so does the harness's now.
   [
     "the writer's freed metadata reclaimed for the step, R first (seed 1999)",
     {
@@ -1609,12 +1597,10 @@ for (const [label, h] of PINNED)
     });
   }, 60_000);
 
-// The #89 r4 review's failing histories with R holding for good (seeds 23, 91157, 5150, and 1999
-// with R holding), as drawn then: the step stalled. r4's generator draws other histories for those
-// seeds (#89 r4 review P3-2), so they are pinned. Now each is written alone, and beside R written or
-// refused typed by its wait (GOVERNOR-WAIT-POLICY point 5), naming memory held for good as the cause,
-// not a batch too large (it said "needs a minimum above the cap: plan smaller batches" for a 1.7 MB
-// step at a 32 MiB cap; #89 r4 review P3-1). Seed 1999 with R closing is pinned above.
+// Histories with R holding for good (first drawn by seeds 23, 91157, 5150 and 1999, which now draw
+// others, so they are pinned). Each is written alone, and beside R written or refused typed by its
+// wait (GOVERNOR-WAIT-POLICY point 5), naming memory held for good as the cause, not a batch too
+// large: a 1.7 MB step is not too large for a 32 MiB cap. Seed 1999 with R closing is pinned above.
 const R4_HOLDING: ReadonlyArray<readonly [string, History]> = [
   [
     "seed 23",
@@ -1710,19 +1696,18 @@ const anyHistory: fc.Arbitrary<History> = fc
     // R's share: below 0.6 it fits beside the step's rows, and nothing is at stake.
     share: fc.constantFrom(0.6, 0.75, 0.9, 0.95),
     tight: fc.constantFrom(undefined, "pin", "zero"),
-    // R first in the queue while the step's relief and wait run (#89 r3 review P2-1).
+    // R first in the queue while the step's relief and wait run.
     rFirst: fc.boolean(),
     snapshot: fc.boolean(),
     // Idle credit usually funds the step at once: a third of the histories.
     idleRows: fc.constantFrom(false, false, true),
     rHolds: fc.boolean(),
-    // The earlier writes' flushes still running when the step begins, a third of the
-    // histories (#89 r4 review: drawn only in pins, H7 was rejected by them alone).
+    // The earlier writes' flushes still running when the step begins, a third of the histories.
     flushRunning: fc.constantFrom(false, false, true),
-    // Committed rows its relief flushes (#89 r2 review P2-1), wide or not.
+    // Committed rows its relief flushes, wide or not.
     preRows: fc.constantFrom(undefined, 0, 1, 2, 4, 8),
     preWide: fc.boolean(),
-    // A flush whose metadata must grow beside the step (P1), half the histories.
+    // A flush whose metadata must grow beside the step, half the histories.
     flushMetadata: fc.constantFrom(0, 0, 512 * 1024, 2 * MiB),
     leftKiB: fc.constantFrom(64, 64, 512),
   })
@@ -1734,8 +1719,7 @@ const anyHistory: fc.Arbitrary<History> = fc
   );
 /**
  * Relief that flushes committed rows the step's live memtable shares, beside the earlier writes'
- * flush still running, R queued behind (H7's family, #89 r4 review: the uniform draw almost never
- * reached it, and H7 was rejected by its two pins alone).
+ * flush still running, R queued behind (the uniform draw almost never reaches it).
  */
 const reliefHistory: fc.Arbitrary<History> = fc.record<History>({
   kind: fc.constantFrom("insert", "update"),
@@ -1782,7 +1766,7 @@ it("keeps every waiting step's rows from requests queued behind it, generated", 
         { weight: 1, arbitrary: reliefHistory },
         { weight: 1, arbitrary: pinHistory },
       ),
-      // 96 (was 64): half the draws are relief's or the pins' family now (#89 r4 review).
+      // 96 runs, because half the draws are relief's or the pins' family.
       { seed, numRuns: 96 },
     )) {
       reach.beginHistory();
@@ -1824,13 +1808,12 @@ it("keeps every waiting step's rows from requests queued behind it, generated", 
 }, 900_000);
 
 // UPDATE's delete half (its tombstones, marks and key delta) is funded by its step: admitted for
-// both halves before either allocates (R* PR 3b, G4; LIVE_KEY_WRITER_UNSTEPPED ruling 1). It grew
-// its memtable's key delta before the step's admission, with no hold and no wait, and R queued
-// first took what it would grow into: refused there, typed, though written alone (#89 r3 review
-// P2-3; 15361:2). Now it waits beside R and is written, R is served once the statement has ended,
-// and no hold is left (`history`). An untyped escape fails the outcome, and an unbounded wait the
-// history's own checks (`settledOrWaiting`, `within`).
-it("funds an R-first UPDATE's delete half in its step, and writes it beside R (3b, G4)", async () => {
+// both halves before either allocates (R*). Growing its memtable's key delta before the step's
+// admission, with no hold and no wait, would let an R queued first take what it grows into, and
+// refuse an UPDATE that is written when alone. It waits beside R and is written, R is served once
+// the statement has ended, and no hold is left (`history`). An untyped escape fails the outcome,
+// and an unbounded wait the history's own checks (`settledOrWaiting`, `within`).
+it("funds an R-first UPDATE's delete half in its step, and writes it beside R", async () => {
   const engine = WritePathImpl.prototype;
   // eslint-disable-next-line @typescript-eslint/unbound-method -- forwarded with its receiver
   const admit = engine.admit;
@@ -1940,15 +1923,13 @@ it("writes an UPDATE whose step the writer's returned rows fund", async () => {
 
 // A freeze publishes a new state over the root already published, and every state over one root
 // shares that root's space pin (`#pinRoot`, state-pin-publish-race.test.ts): it charges no pin, so
-// no pressure on the metadata account can refuse it. Each state had its own pin before, and these
-// tests forced that pin's refusal (#89 r2 review P2-2 to r8 review P2-1), which is now unreachable.
-// They keep the same pressure (the metadata account and the move of the hold's credit into it refuse
-// everything a freeze asks) and hold the freeze to the stronger law: it asks nothing, and the
+// no pressure on the metadata account can refuse it. These tests make the metadata account, and
+// the move of the hold's credit into it, refuse everything a freeze asks: it asks nothing, and the
 // step is written.
 
-// UPDATE's delete half opens a live memtable for its tombstones when none is live, inside its step
-// (LIVE_KEY_WRITER_UNSTEPPED ruling 1). `spilled`: the statement finds no live memtable, and the
-// spill's flush is released once the step's relief awaits it.
+// UPDATE's delete half opens a live memtable for its tombstones when none is live, inside its step.
+// `spilled`: the statement finds no live memtable, and the spill's flush is released once the
+// step's relief awaits it.
 it("charges no pin for the delete half's new memtable in its step", async () => {
   const engine = WritePathImpl.prototype;
   // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (apply/call)
@@ -2071,7 +2052,7 @@ for (const kind of ["insert", "update"] as const)
     }
   }, 60_000);
 
-/** A step rolled back while it waits for its rows, then the next step (#89 r6 review P2-2). */
+/** A step rolled back while it waits for its rows, then the next step. */
 interface Cancelled {
   /** A's INSERT: rows × width, waiting for its rows when its owner rolls it back. */
   readonly aRows: number;
@@ -2253,7 +2234,7 @@ async function cancelled(o: Cancelled, withA: boolean) {
       ?.release(0);
     const settled = await within(bWrite, 8_000);
     const b = settled === PENDING ? "pending" : settled;
-    // The rolled-back write answers its caller (#115 review P1): a lost answer hangs it.
+    // The rolled-back write answers its caller: a lost answer hangs it.
     expect(await within(aWrite, 2_000), "the rolled-back write settles").not.toBe(PENDING);
     let ended = "n/a";
     if (b === "written")
@@ -2290,16 +2271,14 @@ async function cancelled(o: Cancelled, withA: boolean) {
   }
 }
 
-// The step's admission state (its hold, its need record, its pins) was one slot per write path,
-// keyed by the published state, not by the step (#89 r6 review P2-2): a statement rolled back while
-// its step waited (no abort) left its admission chain alive, and once served it reused the next
-// step's need, replaced its hold and ended it while that step was in flight. B was refused 53200
-// where it is written alone (statement mode, 6 or 8 × 512 KiB, tight, 2 MiB left: a regression
-// since r4), and beside A's chain in 8 more statement shapes (pre-existing). Each step now owns its
-// admission (a token): a chain whose step is no longer current transfers nothing and ends nothing.
-// Law: B answers no worse than it does alone (WriteTransaction.rollback, "the owner may cancel
-// before commit": a cancelled statement leaves the next one nothing to pay).
-// Drawn: the review's 32 shapes, and a wider family around them.
+// Each step owns its admission state (its hold, its need record, its pins) by a token: a chain
+// whose step is no longer current transfers nothing and ends nothing. A statement rolled back while
+// its step waits (no abort) leaves its admission chain alive. Were that state one slot per write
+// path, the chain would, once served, reuse the next step's need, replace its hold and end it in
+// flight, and statement B would be refused 53200 where it is written alone. Law: B answers no worse
+// than it does alone (WriteTransaction.rollback, "the owner may cancel before commit": a cancelled
+// statement leaves the next one nothing to pay). Drawn: 32 shapes that would fail with one slot,
+// and a wider family around them.
 const CANCEL_SHAPES: fc.Arbitrary<Cancelled> = fc
   .record<Cancelled>({
     aRows: fc.constant(4),
@@ -2360,7 +2339,7 @@ it("lets a step rolled back while it waits take nothing from the next step, gene
           ? beside.b === "written" && beside.ended === alone.ended
           : typed(alone.b) && (beside.b === "written" || typed(beside.b)));
       if (!laws) wrong.push({ seed, ...o, beside: answer(beside), alone: answer(alone) });
-      // Credited only when A had its own row wait queued at its rollback (#115 review).
+      // Credited only when A had its own row wait queued at its rollback.
       if (beside.aLiveWait) reach.reach(`a step rolled back while it waited (${o.mode})`);
       if (beside.aWaited && beside.aEnded !== "before B")
         reach.reach("its admission resumed after the next step began");
@@ -2378,15 +2357,14 @@ it("lets a step rolled back while it waits take nothing from the next step, gene
 // memtables an attempt, and the step is written at once from what they free, never waiting in the
 // governor for memory its own flush would free. The metadata account and the move of the hold's
 // credit refuse everything relief's publications ask, which is nothing: a freeze charges no pin
-// (the note at "the delete half's new memtable"). A refused pin once threw out of relief with its
-// first memtable frozen and unflushed (#89 r6 review P2-1), or after one attempt (#89 r7 P2-1), and
-// the step stalled.
-// Shape: u holds 6 × 1 MiB committed live rows, t one small row; the other holder takes all free
-// memory but 64 KiB; the step inserts 2 × 1 MiB into t. Or the first attempt is short: v holds
-// 3 × 1 MiB and u 2 × 1 MiB. Or the memory relief could free is spread over 40 live memtables of
-// 128 KiB (#89 r8 review P2-1): relief that stopped after 8 attempts (16 freezes) left the step
-// waiting in the governor for the 24 it had not frozen, stalled while the holder kept its memory
-// (main the same); it now goes on while an attempt froze something.
+// (the note at "the delete half's new memtable"). Relief that ended with its first memtable frozen
+// and unflushed, or after one attempt, would leave the step stalled. Shape: u holds 6 × 1 MiB
+// committed live rows, t one small row; the other holder takes all free memory but 64 KiB; the step
+// inserts 2 × 1 MiB into t. Or the first attempt is short: v holds 3 × 1 MiB and u 2 × 1 MiB. Or
+// the memory relief could free is spread over 40 live memtables of 128 KiB: relief that stopped
+// after 8 attempts (16 freezes) left the step waiting in the governor for the 24 it had not frozen,
+// stalled while the holder kept its memory (main the same); it now goes on while an attempt froze
+// something.
 const RELIEF = [
   ["keeps", "first freeze funds"],
   ["lets go", "first freeze funds"],
@@ -2501,7 +2479,7 @@ for (const [holder, shape] of RELIEF)
         );
       if (holder === "lets go") {
         // The holder lets go once the step is written, refused or waiting on its own request, so
-        // relief meets it first on every machine (#115 review): not after a fixed 200 ms.
+        // relief meets it first on every machine: not after a fixed 200 ms.
         expectOwnWait(
           "the step",
           await settledOrWaiting("the step", write, governor, steps.step(stepId)),
@@ -2546,10 +2524,10 @@ for (const [holder, shape] of RELIEF)
   }, 60_000);
 
 // A statement that deletes a parent's row runs the parent-side check at its end (`#actions`:
-// `#deleted` or `#inOrder` reads the children's index for the key); its refused read escaped as the untyped
-// ReadDeniedError (32 bytes; #89 r4 review P2-2, 2 of 2 runs), outside the check's mapping. Now
-// 53200, typed, before the statement's effect is kept. Forced: the children's index read refuses only
-// under those two, alone and beside R. The read's funding is R* PR 4's.
+// `#deleted` or `#inOrder` reads the children's index for the key); its refused read is inside the
+// check's mapping: 53200, typed, not the untyped ReadDeniedError, before the statement's effect is
+// kept. Forced: the children's index read refuses only under those two, alone and beside R. The
+// read's funding is R* PR 4's.
 it("refuses a parent-side foreign-key check's read at the statement's end, typed", async () => {
   const index = ViewIndex.prototype;
   // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (call)
@@ -2563,8 +2541,8 @@ it("refuses a parent-side foreign-key check's read at the statement's end, typed
     return holders.apply(this, args);
   };
   // The figure the refusal prints: what the governor had free above its reserve when the check was
-  // refused, read from the governor the step's write path runs under (#89 r8 review P3-2: a
-  // constant "0 available" with 13,255,492 B free).
+  // refused, read from the governor the step's write path runs under (a constant "0 available" with
+  // 13,255,492 B free).
   const governors = Governor.prototype;
   // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (apply)
   const { admit } = governors;
@@ -2601,7 +2579,7 @@ it("refuses a parent-side foreign-key check's read at the statement's end, typed
       const outcome = await history(h, withR);
       ends.push({ step: outcome.step, ended: typed(outcome.ended) ? "typed" : outcome.ended });
       // Its reason names what happened, a refused read, not who holds the memory: alone, R has
-      // closed and nothing else holds any (#89 r7 review P3-2: "other sessions hold", alone too).
+      // closed and nothing else holds any ("other sessions hold", alone too).
       expect(outcome.ended).toContain("statement constraint check was refused memory for its read");
       const printed = Number(/\(32 bytes, (\d+) available\)/.exec(outcome.ended)?.[1] ?? NaN);
       expect(printed, "the free memory the refusal prints").toBeGreaterThan(0);
@@ -2620,11 +2598,11 @@ it("refuses a parent-side foreign-key check's read at the statement's end, typed
   }
 }, 60_000);
 
-// The 53200 mapping covers the check's own reads only (#89 r6 review P3-3): it wrapped all of
-// `#actions`, so a cascade's or SET NULL's child write refused memory was answered "statement
-// constraint check … other sessions hold", alone too. Forced: the child write (`#deleted`'s
-// `applyDelete` or `applyUpdate`) is refused as its old rows' read is, untyped until R* PR 4 funds
-// it. Alone, the statement's end answers that refusal as it is, with its own type and text.
+// The 53200 mapping covers the check's own reads only. Around all of `#actions`, a cascade's or SET
+// NULL's child write refused memory would be answered "statement constraint check … other sessions
+// hold", alone too. Forced: the child write (`#deleted`'s `applyDelete` or `applyUpdate`) is
+// refused as its old rows' read is, untyped until R* PR 4 funds it. Alone, the statement's end
+// answers that refusal as it is, with its own type and text.
 it("keeps a cascade's or SET NULL's own refusal at the statement's end, not the check's", async () => {
   const writer = TableWriterImpl.prototype;
   // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (apply)
@@ -2673,9 +2651,9 @@ it("keeps a cascade's or SET NULL's own refusal at the statement's end, not the 
 }, 60_000);
 
 // A duplicate key beside R: the step is written and R served once it is stored, and the unique
-// check at the statement's end reads the stored key in memory R now holds. Its refusal escaped
-// untyped (ReadDeniedError, 17 bytes; #89 r3 review P3-3): now 53200, typed, before the statement's
-// effect is kept, or its own 23505 when the read fits. Alone: 23505.
+// check at the statement's end reads the stored key in memory R now holds. Its refusal is 53200,
+// typed (not the untyped ReadDeniedError), before the statement's effect is kept, or its own 23505
+// when the read fits. Alone: 23505.
 it("ends a duplicate key's statement beside R with its violation or a typed refusal", async () => {
   const h: History = {
     kind: "insert",
@@ -2701,8 +2679,8 @@ it("ends a duplicate key's statement beside R with its violation or a typed refu
 // An ordinary foreign-key child beside R: the step is written and R served once it is stored, and
 // the check at the statement's end reads the parent's stored key in memory R now holds. It is
 // refused there, typed (53200), before the statement's effect is kept, or committed when the read
-// fits; alone, committed (#89 r4 review P3-5: 4 of 8 such runs refused). The read's funding is
-// R* PR 3b's and 4's: the statement could be served once R ends.
+// fits; alone, committed. The read's funding is R* PR 3b's and 4's: the statement could be served
+// once R ends.
 it("ends a foreign-key child's statement beside R committed or refused typed", async () => {
   const h: History = { kind: "insert", rows: 4, width: MiB, memtableRows: 2, share: 0.9, fk: true };
   const beside = await history(h);
@@ -2721,8 +2699,7 @@ it("ends a foreign-key child's statement beside R committed or refused typed", a
 
 // A step's freezes ask no pin of its hold: with the metadata account unable to grow and every move
 // of the hold's credit into it refused while they publish, the step is written as it is unforced.
-// The state pin's ParseBudgetError escaped here untyped when the hold's pin count ran out (#89 r3
-// review P2-1); the shared root pin leaves nothing to refuse (the note above).
+// All states over one root share its pin, so there is nothing to refuse (the note above).
 it("charges no pin for a step's own freezes", async () => {
   // Only a step's freeze (`liveMemtable` with rows, inside the step's hold): the metadata account's
   // other growth moves credit from the rows too.
@@ -2786,9 +2763,8 @@ it("charges no pin for a step's own freezes", async () => {
   }
 }, 60_000);
 
-// A hold that throws as it is armed again after the wait ends the step's hold with the step (#89 r2
-// review P3-2): its re-arm was outside the failure handling, and the hold stayed set after the
-// statement had failed, keeping the row account's idle credit from reclaim.
+// A hold that throws as it is armed again after the wait ends the step's hold with the step. Left
+// set after the statement has failed, it would keep the row account's idle credit from reclaim.
 it("ends the step's hold when its re-arm after the wait throws", async () => {
   const probe = WriteCredits.prototype as unknown as {
     holdRowsWhileWaiting: (this: WriteCredits, bytes: number) => () => void;

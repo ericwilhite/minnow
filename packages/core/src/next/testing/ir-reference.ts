@@ -1,9 +1,8 @@
 /**
- * A row-at-a-time reference interpreter for the IR lowering emits, used only by tests: it checks
- * that lowered plans compute what PostgreSQL computes (the lowering-pglite suites), apart from the
- * executor. It is deliberately simple and slow, and it is not the executor's specification: the
- * IR contract comments are. Init plans run lazily, on the first read of their slot (R24.1);
- * window frames follow PostgreSQL's ROWS / RANGE / GROUPS and EXCLUDE rules.
+ * A row-at-a-time reference interpreter for lowered IR, used only by tests to check that lowered
+ * plans compute what PostgreSQL computes. It is deliberately simple and slow, and it is not the
+ * executor's specification: the IR contract comments are. Init plans run lazily on the first read
+ * of their slot; window frames follow PostgreSQL's ROWS / RANGE / GROUPS and EXCLUDE rules.
  *
  * Values: null; booleans; every integer as an exact `bigint`, range-checked at its type
  * (PostgreSQL's 22003); floats as numbers (NaN sorts above every other value and equals NaN, as
@@ -332,7 +331,7 @@ export interface Environment {
   /** Recursive work tables in scope, by id. */
   readonly workTables?: ReadonlyMap<number, readonly Row[]>;
   /**
-   * Init plans by slot (ir.ts `initPlans`, R24.1): each runs on the first read of its slot and
+   * Init plans by slot (ir.ts `initPlans`): each runs on the first read of its slot and
    * keeps its value, so a query whose rows never reach the read never runs it.
    */
   readonly initPlans?: ReadonlyMap<number, () => Value>;
@@ -1044,7 +1043,7 @@ function joinRows(rel: Extract<Rel, { op: "join" }>, env: Environment): Row[] {
   const nullsLeft = (): Row => rel.left.output.map(() => null);
   const nullsRight = (): Row => rel.right.output.map(() => null);
   if (rel.kind === "mark") {
-    // R20.5: participation by correlation keys and `filter`; the mark from the tested keys and
+    // Participation by correlation keys and `filter`; the mark from the tested keys and
     // `residual`, three-valued.
     const correlated = rel.correlated ?? 0;
     return left.map((l) => {

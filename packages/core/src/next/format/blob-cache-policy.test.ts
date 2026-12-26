@@ -1,5 +1,5 @@
 /**
- * The blob cache's eviction order under one-pass pins (review B2-p2h #2): parsed directories and
+ * The blob cache's eviction order under one-pass pins: parsed directories and
  * inflated pages a one-pass scan reuses. Law (format/blob-cache.ts, ChunkReadOptions.once): a
  * one-pass pin is not a use; while every pin of an entry is one, it keeps its place and its
  * `usedAt`, and an ordinary pin meanwhile counts as usual.
@@ -8,7 +8,7 @@
  * ordinary pins, unpins and evictions; one also receives one-pass pins, held or not. With no
  * one-pass pin outstanding they hold the same entries after every eviction and drain in the same
  * order; and the accounting (evictable bytes, cache charge) agrees. The reader's use of it (a
- * one-pass reader's directory and inflated pins) is in page/review-p2h.test.ts.
+ * one-pass reader's directory and inflated pins) is in `page/one-pass-eviction-order.test.ts`.
  */
 import { afterAll, describe, expect, it } from "vitest";
 import { createReach } from "../../testing/reach.js";

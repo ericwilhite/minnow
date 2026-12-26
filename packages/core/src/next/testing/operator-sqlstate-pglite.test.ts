@@ -39,7 +39,7 @@ const COLUMNS = {
   uuid: "u",
   json: "j",
   jsonb: "jb",
-  // Neon's round 3 of #63: columns with a type modifier, inside an ARRAY beside untyped literals.
+  // Columns with a type modifier, inside an ARRAY beside untyped literals.
   "character varying(3)": "v3",
   "character(3)": "c3",
   "numeric(5,2)": "n52",
@@ -51,16 +51,16 @@ const SETUP = [
   "INSERT INTO t VALUES (1, 1, 1, true, '1', DATE '2020-01-01', TIMESTAMP '2020-01-01 00:00:00', 1, 1, NULL, '1', '1', 1, 1, NULL, NULL, NULL, NULL, NULL, '1', '1', 1.5)",
   "INSERT INTO t VALUES (2, 2, 3, false, 'a', DATE '2020-01-02', TIMESTAMP '2020-01-02 12:00:00', 2.5, 2.5, NULL, 'a', 'a', 2, 2.5, NULL, NULL, NULL, NULL, NULL, 'abc', 'a', 2.25)",
   "INSERT INTO t VALUES (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
-  // #63 round 5 (P1): a numeric one past 2^53 beside the bigint 2^53 and a NULL float8. An IN
-  // list compared in its common type (float8) finds `n IN (g, f)` true here; PostgreSQL compares
-  // n with g as numeric (false), then with f (NULL).
-  // Round 5 (P3): two enum types, one category (E) neither converts to.
+  // A numeric one past 2^53 beside the bigint 2^53 and a NULL float8. An IN list compared in its
+  // common type (float8) finds `n IN (g, f)` true here; PostgreSQL compares n with g as numeric
+  // (false), then with f (NULL). Two enum types: one category (E), and neither converts to the
+  // other.
   "CREATE TYPE mood AS ENUM ('a', 'b')",
   "CREATE TYPE mood2 AS ENUM ('a', 'c')",
   "CREATE TABLE te (id integer PRIMARY KEY, e mood, e2 mood2)",
   "INSERT INTO te VALUES (1, 'a', 'a')",
   "INSERT INTO t VALUES (4, NULL, 9007199254740992, NULL, NULL, NULL, NULL, 9007199254740993, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
-  // Round 6: a table to join t with USING (id) or NATURAL JOIN (id is their one shared name).
+  // A table to join t with USING (id) or NATURAL JOIN (id is their one shared name).
   "CREATE TABLE u (id integer PRIMARY KEY, k integer)",
   "INSERT INTO u VALUES (1, 10), (2, 20), (3, 30), (4, 40)",
 ];
@@ -79,7 +79,6 @@ const FORMS = [
   "in subquery",
   "case when",
   "nullif",
-  // Neon's review of #63: forms the first generator lacked.
   "is true",
   "is not false",
   "any array",
@@ -92,9 +91,9 @@ const FORMS = [
   "like",
   "ilike",
   "similar to",
-  // Round 10: the forms rounds 6-9 added for IN lists over an outer query's columns, an EXISTS's
-  // probe block and a window are the follow-up's (plan: next-scope-analysis.md), with the
-  // item-by-item rule they test.
+  // Not covered: IN lists over an outer query's columns, an EXISTS's probe block or a window. They
+  // need PostgreSQL's item-by-item rule (transformAExprIn), which next/ does not have: it compares
+  // a list in one common type.
 ] as const;
 type Form = (typeof FORMS)[number];
 
@@ -151,7 +150,7 @@ function statement(form: Form, operator: Operator, l: string, rs: readonly strin
   }
 }
 
-/** FROM t as written, or joined with u on their shared `id` (round 6: USING / NATURAL merges). */
+/** FROM t as written, or joined with u on their shared `id` (USING / NATURAL merge it). */
 const SOURCES = ["t", "t JOIN u USING (id)", "t NATURAL JOIN u"] as const;
 type Source = (typeof SOURCES)[number];
 
@@ -166,10 +165,9 @@ function joined(sql: string, source: Source): string {
 }
 
 /**
- * A compared column's name in upper case (round 6): PostgreSQL folds an unquoted name, and
- * next/'s NOT handling skipped the fold. Only the operands, and not a join's merged `id`: main's
- * next/ refuses an upper-case name for a USING or NATURAL join's merged column, NOT or not
- * (`USING (id) WHERE ID = i` is 42703; reported apart, not this change's).
+ * A compared column's name in upper case: PostgreSQL folds an unquoted name, under NOT too. Only
+ * the operands, and not a join's merged `id`: next/ refuses an upper-case name for a USING or
+ * NATURAL join's merged column, NOT or not (`USING (id) WHERE ID = i` is 42703), a known limit.
  */
 function spelled(operand: string, upper: boolean, source: Source): string {
   if (!upper || !/^[a-z][a-z0-9]*$/u.test(operand)) return operand;
@@ -177,10 +175,10 @@ function spelled(operand: string, upper: boolean, source: Source): string {
 }
 
 /**
- * `sql` with its predicate under NOT (#63 round 5): the WHERE condition, a join's ON condition or
- * a CHECK. The front end's negation pass rewrites `NOT (x op y)` into `x op' y` before next/ lowers it;
- * PostgreSQL resolves the operator written, so its errors name that one. Null for a form with no
- * predicate to negate (CASE, NULLIF).
+ * `sql` with its predicate under NOT: the WHERE condition, a join's ON condition or a CHECK. The front
+ * end's negation pass rewrites `NOT (x op y)` into `x op' y` before next/ lowers it; PostgreSQL
+ * resolves the operator written, so its errors name that one. Null for a form with no predicate to
+ * negate (CASE, NULLIF).
  */
 function negate(sql: string): string | null {
   const where = /^(.* WHERE )(.*?)( ORDER BY id)?$/u.exec(sql);
@@ -221,7 +219,7 @@ let next: LoweredDatabase;
 /** The real engine (storage, executor) over the same rows: what lowering accepts it runs. */
 let core: StorageCore;
 
-/** A new PostgreSQL over SETUP (round 6: a run of thousands of statements outgrows one PGlite,
+/** A new PostgreSQL over SETUP (a run of thousands of statements outgrows one PGlite,
  * which then answers 54001 "stack depth limit exceeded" or 25P02 to valid statements). */
 async function freshAuthority(): Promise<void> {
   await pg.close();
@@ -418,16 +416,16 @@ it("compares an IN list without a common type item by item, as PostgreSQL does",
     await compare(sql, undefined, true);
 });
 
-it("answers every form Neon's review of #63 named, as PostgreSQL does", async () => {
+it("matches PostgreSQL SQLSTATEs on boolean predicates, ANY/ALL arrays, parameter conflicts, and LIKE/json operators", async () => {
   for (const sql of [
-    // P1: IS [NOT] TRUE/FALSE needs a boolean (42804), not an operator.
+    // IS [NOT] TRUE/FALSE needs a boolean (42804), not an operator.
     "SELECT 1 FROM t WHERE i IS TRUE",
     "SELECT 1 FROM t WHERE i IS NOT TRUE",
     "SELECT 1 FROM t WHERE s IS FALSE",
     "SELECT 1 FROM t WHERE i IS NOT FALSE",
     "SELECT 1 FROM t WHERE b IS TRUE",
     "SELECT 1 FROM t WHERE i IS DISTINCT FROM b",
-    // P1: = ANY / <> ALL over an ARRAY constructor build the array first (42804).
+    // = ANY / <> ALL over an ARRAY constructor build the array first (42804).
     "SELECT '1' = ANY (ARRAY[1, true])",
     "SELECT '1' <> ALL (ARRAY[1, true])",
     "SELECT NULL = ANY (ARRAY[1, true])",
@@ -436,7 +434,7 @@ it("answers every form Neon's review of #63 named, as PostgreSQL does", async ()
     "SELECT 1 FROM t WHERE i = ANY (ARRAY[true, false])",
     "SELECT 1 FROM t WHERE i = ANY (ARRAY[1, 2])",
     "SELECT '1' IN (1, true)",
-    // P2: a parameter this expression fixed to another type (42P08).
+    // A parameter this expression fixed to another type (42P08).
     "SELECT 1 FROM t WHERE $1 IN (i, b)",
     "SELECT 1 FROM t WHERE $1 IN (1, true)",
     "SELECT 1 FROM t WHERE $1 NOT IN (1, true)",
@@ -445,21 +443,21 @@ it("answers every form Neon's review of #63 named, as PostgreSQL does", async ()
     "SELECT 1 FROM t WHERE $1 IS DISTINCT FROM ($1 = 1)",
     "SELECT 1 FROM t WHERE b IN ($1, ($1 = 1))",
     "SELECT 1 FROM t WHERE $1 = i AND $1 = b",
-    // P2: json has no comparison operator (42883 at lowering).
+    // json has no comparison operator (42883 at lowering).
     "SELECT 1 FROM t WHERE j = j",
     "SELECT 1 FROM t WHERE j < j",
     "SELECT 1 FROM t WHERE j = jb",
     "SELECT 1 FROM t WHERE jb = j",
     "SELECT 1 FROM t WHERE j IS DISTINCT FROM j",
     "SELECT NULLIF(j, j) FROM t",
-    // P2: LIKE, ILIKE and SIMILAR TO are operators (42883).
+    // LIKE, ILIKE and SIMILAR TO are operators (42883).
     "SELECT 1 FROM t WHERE i LIKE '1%'",
     "SELECT 1 FROM t WHERE s LIKE 1",
     "SELECT 1 FROM t WHERE i ILIKE '1%'",
     "SELECT 1 FROM t WHERE i NOT LIKE '1%'",
     "SELECT 1 FROM t WHERE i SIMILAR TO '1%'",
     "SELECT 1 FROM t WHERE i SIMILAR TO vc",
-    // P2: NOT IN (subquery) is NOT (x = ANY (subquery)): its message names =.
+    // NOT IN (subquery) is NOT (x = ANY (subquery)): its message names =.
     "SELECT 1 FROM t WHERE i NOT IN (SELECT b FROM t)",
     "SELECT 1 FROM t WHERE i NOT IN (SELECT b FROM t LIMIT 1)",
     "SELECT 1 FROM t WHERE i <> ALL (SELECT b FROM t)",
@@ -467,9 +465,9 @@ it("answers every form Neon's review of #63 named, as PostgreSQL does", async ()
     await compare(sql);
 });
 
-it("answers every form Neon's re-check of #63 (a1f129e4) named, as PostgreSQL does", async () => {
+it("matches PostgreSQL SQLSTATEs on DISTINCT FROM NULL, ARRAY element coercions, and GREATEST/LEAST", async () => {
   for (const sql of [
-    // P1: against an untyped NULL, IS [NOT] DISTINCT FROM is IS [NOT] NULL (no operator).
+    // Against an untyped NULL, IS [NOT] DISTINCT FROM is IS [NOT] NULL (no operator).
     "SELECT id FROM t WHERE j IS DISTINCT FROM NULL ORDER BY id",
     "SELECT id FROM t WHERE j IS NOT DISTINCT FROM NULL ORDER BY id",
     "SELECT id FROM t WHERE NULL IS DISTINCT FROM j ORDER BY id",
@@ -478,7 +476,7 @@ it("answers every form Neon's re-check of #63 (a1f129e4) named, as PostgreSQL do
     "SELECT NULL IS DISTINCT FROM NULL",
     // ... but a typed NULL is an operand: json has no = (42883).
     "SELECT id FROM t WHERE j IS DISTINCT FROM NULL::json ORDER BY id",
-    // P2: the ARRAY is built first: its element type, its items coerced to it.
+    // The ARRAY is built first: its element type, its items coerced to it.
     "SELECT id FROM t WHERE i = ANY (ARRAY['1', '2']) ORDER BY id",
     "SELECT id FROM t WHERE i <> ALL (ARRAY['1', '2']) ORDER BY id",
     "SELECT id FROM t WHERE i = ANY (ARRAY[NULL, NULL]) ORDER BY id",
@@ -491,14 +489,14 @@ it("answers every form Neon's re-check of #63 (a1f129e4) named, as PostgreSQL do
     "SELECT id FROM t WHERE j = ANY (ARRAY[NULL, NULL])",
     "SELECT id FROM t WHERE i = ANY (ARRAY[1, '2']) ORDER BY id",
     "SELECT id FROM t WHERE s = ANY (ARRAY['a', NULL]) ORDER BY id",
-    // P2: = ANY (ARRAY[...]) and IN (...) are one expression to GROUP BY (no AST mark leaks
+    // = ANY (ARRAY[...]) and IN (...) are one expression to GROUP BY (no AST mark leaks
     // into the query identity).
     "SELECT (i IN (1, 2)) FROM t GROUP BY (i = ANY (ARRAY[1, 2])) ORDER BY 1",
     "SELECT (i = ANY (ARRAY[1, 2])) FROM t GROUP BY (i IN (1, 2)) ORDER BY 1",
-    // P3: json and jsonb in one ARRAY (42846, the first item's type kept).
+    // json and jsonb in one ARRAY (42846, the first item's type kept).
     "SELECT id FROM t WHERE i = ANY (ARRAY[j, jb])",
     "SELECT id FROM t WHERE i = ANY (ARRAY[jb, j])",
-    // P3: GREATEST and LEAST compare: json has no comparison function (42883).
+    // GREATEST and LEAST compare: json has no comparison function (42883).
     "SELECT GREATEST(j, j) FROM t",
     "SELECT LEAST(j, j) FROM t",
     "SELECT GREATEST(jb, jb) FROM t",
@@ -506,24 +504,24 @@ it("answers every form Neon's re-check of #63 (a1f129e4) named, as PostgreSQL do
     await compare(sql, undefined, true);
 });
 
-it("answers every form Neon's round 3 of #63 (8ac4d272) named, as PostgreSQL does", async () => {
+it("matches PostgreSQL SQLSTATEs on ARRAY literal modifiers, mixed categories, and parameter inference", async () => {
   for (const sql of [
-    // P1: an untyped literal in an ARRAY takes the element's base type, never a column's modifier.
+    // An untyped literal in an ARRAY takes the element's base type, never a column's modifier.
     "SELECT id FROM t WHERE '12345' = ANY (ARRAY[v3, '12345']) ORDER BY id",
     "SELECT id FROM t WHERE '123' = ANY (ARRAY[v3, '12345']) ORDER BY id",
     "SELECT id FROM t WHERE '12345' = ANY (ARRAY[c3, '12345']) ORDER BY id",
     "SELECT id FROM t WHERE 1.2345 = ANY (ARRAY[n52, '1.2345']) ORDER BY id",
     "SELECT id FROM t WHERE 1.23 = ANY (ARRAY[n52, '1.2345']) ORDER BY id",
     "SELECT id FROM t WHERE 999999.99 = ANY (ARRAY[n52, '999999.99']) ORDER BY id",
-    // P2: an item of another type is ARRAY's 42804 before json beside jsonb's 42846.
+    // An item of another type is ARRAY's 42804 before json beside jsonb's 42846.
     "SELECT id FROM t WHERE i = ANY (ARRAY[1, j, jb])",
     "SELECT id FROM t WHERE i = ANY (ARRAY[j, 1, jb])",
     "SELECT id FROM t WHERE i = ANY (ARRAY[j, jb, 1])",
     "SELECT id FROM t WHERE i = ANY (ARRAY[jb, 1, j])",
     "SELECT id FROM t WHERE i = ANY (ARRAY[NULL, j, jb])",
-    // P2: a parameter a later item fixes to another type (42P08).
+    // A parameter a later item fixes to another type (42P08).
     "SELECT id FROM t WHERE b = ANY (ARRAY[true, $1, ($1 = 1)])",
-    // P3: PostgreSQL's type names in ARRAY's 42804.
+    // PostgreSQL's type names in ARRAY's 42804.
     "SELECT id FROM t WHERE i = ANY (ARRAY[1, true])",
     "SELECT id FROM t WHERE i = ANY (ARRAY[1, 1.5, true])",
     "SELECT id FROM t WHERE i = ANY (ARRAY[vc, true])",
@@ -538,22 +536,22 @@ it("answers every form Neon's round 3 of #63 (8ac4d272) named, as PostgreSQL doe
     await compare(sql, undefined, true);
 });
 
-it("answers every form Neon's round 4 of #63 (9326c7a4) named, as PostgreSQL does", async () => {
+it("matches PostgreSQL SQLSTATEs on unresolved ARRAY parameters and same-category non-castable types", async () => {
   for (const sql of [
-    // P2: a parameter unresolved when its item is lowered is UNKNOWN to the element type.
+    // A parameter unresolved when its item is lowered is UNKNOWN to the element type.
     "SELECT id FROM t WHERE i = ANY (ARRAY[1, $1, ($1 = true)])",
     "SELECT id FROM t WHERE i = ANY (ARRAY[$1, 1, ($1 = true)])",
     "SELECT id FROM t WHERE i = ANY (ARRAY[tm, $1, ($1 = iv)])",
     "SELECT id FROM t WHERE i = ANY (ARRAY[j, $1, ($1 = 1)])",
     "SELECT id FROM t WHERE i = ANY (ARRAY[true, $1, ($1 = 1)])",
     "SELECT id FROM t WHERE i = ANY (ARRAY[$1, true, ($1 = 1)])",
-    // P2: the array's element type in the operator's refusal; the first name kept.
+    // The array's element type in the operator's refusal; the first name kept.
     "SELECT id FROM t WHERE i = ANY (ARRAY['1', v3]) ORDER BY id",
     "SELECT id FROM t WHERE i <> ALL (ARRAY['1', v3]) ORDER BY id",
     "SELECT id FROM t WHERE i = ANY (ARRAY['1', c3]) ORDER BY id",
     "SELECT id FROM t WHERE i = ANY (ARRAY[vc, ch, i]) ORDER BY id",
     "SELECT id FROM t WHERE i = ANY (ARRAY[ch, v3]) ORDER BY id",
-    // P2: one category, no cast either way: the conversion refusal (42846).
+    // One category, no cast either way: the conversion refusal (42846).
     "SELECT 1 FROM t WHERE i = ANY (ARRAY[d, tm])",
     "SELECT 1 FROM t WHERE i = ANY (ARRAY[tm, d])",
     "SELECT 1 FROM t WHERE i = ANY (ARRAY[ts, tm])",
@@ -564,22 +562,22 @@ it("answers every form Neon's round 4 of #63 (9326c7a4) named, as PostgreSQL doe
     "SELECT d FROM t UNION SELECT tm FROM t",
     "SELECT CASE WHEN i = 1 THEN d ELSE tm END FROM t",
     "SELECT 1 FROM t WHERE jb IN (u)",
-    // P3: items coerced in order: an earlier input error first.
+    // Items coerced in order: an earlier input error first.
     "SELECT id FROM t WHERE i = ANY (ARRAY[j, 'x', jb])",
   ])
     await compare(sql, undefined, true);
 });
 
-it("answers every form the round 4 review of #63 (74b63d1d) named, as PostgreSQL does", async () => {
+it("matches PostgreSQL SQLSTATEs on NOT'd operators, deduced parameters, construct names, and enum and json conversions", async () => {
   // Every refusal's message is compared, not only its SQLSTATE.
   for (const sql of [
-    // Round 10: the item-by-item rule for an IN list's columns (transformAExprIn) is the
-    // follow-up's (next-scope-analysis.md); these keep their SQLSTATEs and messages.
-    // P2: json in an IN list names its common type, json.
+    // next/ compares an IN list in one common type, where PostgreSQL compares an item that reads a
+    // column on its own (transformAExprIn). These agree in SQLSTATE and message all the same.
+    // json in an IN list names its common type, json.
     "SELECT id FROM t WHERE j IN ('1', '1') ORDER BY id",
     "SELECT id FROM t WHERE j IN (NULL, NULL) ORDER BY id",
     "SELECT 1 FROM t WHERE j IN ($1, $2)",
-    // P2: under NOT, the operator as written.
+    // Under NOT, the operator as written.
     "SELECT 1 FROM t WHERE NOT (i = s)",
     "SELECT 1 FROM t WHERE NOT (i < s)",
     "SELECT 1 FROM t WHERE NOT (i IN (1, true))",
@@ -596,12 +594,12 @@ it("answers every form the round 4 review of #63 (74b63d1d) named, as PostgreSQL
     "SELECT 1 FROM t WHERE NOT (i = 1 AND i = s)",
     "SELECT 1 FROM t AS a JOIN t AS b ON NOT (a.i = b.s)",
     "SELECT 1 FROM t GROUP BY i HAVING NOT (i = 'x'::text)",
-    // P2: 42P08 needs the exact type deduced, not a cast to it.
+    // 42P08 needs the exact type deduced, not a cast to it.
     "SELECT id FROM t WHERE n = ANY (ARRAY[$1, 1.5, ($1 + 1)])",
     "SELECT id FROM t WHERE n IN ($1, 1.5, ($1 + 1))",
     "SELECT id FROM t WHERE $1 IN (1.5, ($1 + 1))",
     "SELECT id FROM t WHERE i = ANY (ARRAY[$1, g, ($1 + 1)])",
-    // P2: an untyped $n is unknown in COALESCE, GREATEST, LEAST, CASE and UNION too.
+    // An untyped $n is unknown in COALESCE, GREATEST, LEAST, CASE and UNION too.
     "SELECT COALESCE($1, ($1 = 1))",
     "SELECT GREATEST($1, ($1 = 1))",
     "SELECT LEAST($1, ($1 = 1))",
@@ -609,11 +607,11 @@ it("answers every form the round 4 review of #63 (74b63d1d) named, as PostgreSQL
     "SELECT CASE WHEN true THEN $1 ELSE ($1 = 1) END",
     "SELECT CASE WHEN true THEN $1 WHEN false THEN 1.5 ELSE ($1 + 1) END",
     "SELECT $1 UNION SELECT ($1 = 1)",
-    // P3: input errors in item order, before a later item's conversion refusal.
+    // Input errors in item order, before a later item's conversion refusal.
     "SELECT id FROM t WHERE i = ANY (ARRAY[u, 'x', j])",
     "SELECT id FROM t WHERE b = ANY (ARRAY['t', 1])",
     "SELECT id FROM t WHERE 'x' IN (s, i) ORDER BY id",
-    // P3: PostgreSQL's names for the construct.
+    // PostgreSQL's names for the construct.
     "SELECT COALESCE(i, true) FROM t",
     "SELECT GREATEST(i, true) FROM t",
     "SELECT LEAST(d, tm) FROM t",
@@ -624,12 +622,12 @@ it("answers every form the round 4 review of #63 (74b63d1d) named, as PostgreSQL
     "SELECT * FROM (VALUES (1, 'a'), (true, 'b')) v(x, y)",
     "VALUES (DATE '2020-01-01'), (TIME '10:00')",
     "VALUES (1), ('x')",
-    // P3: enums are category E; two of them are 42846.
+    // Enums are category E; two of them are 42846.
     "SELECT e FROM te UNION SELECT e2 FROM te",
     "SELECT CASE WHEN id = 1 THEN e ELSE e2 END FROM te",
     "SELECT COALESCE(e, e2) FROM te",
     "SELECT 1 FROM te WHERE 1 = ANY (ARRAY[e, e2])",
-    // P3: json beside jsonb is 42846 outside ARRAY too.
+    // json beside jsonb is 42846 outside ARRAY too.
     "SELECT GREATEST(j, jb) FROM t",
     "SELECT GREATEST(jb, j) FROM t",
     "SELECT COALESCE(j, jb) FROM t",
@@ -643,9 +641,9 @@ it("answers every form the round 4 review of #63 (74b63d1d) named, as PostgreSQL
     await compare(sql, undefined, true, true);
 });
 
-it("answers every form the round 5 review of #63 (f964d3a1) named, as PostgreSQL does", async () => {
+it("matches PostgreSQL SQLSTATEs on predicates under NOT with folded names and merged joins, and IN lists beside length-limited columns", async () => {
   for (const sql of [
-    // P1-1: under NOT, next/'s front-end passes still apply (upper-case names fold, USING and
+    // Under NOT, next/'s front-end passes still apply (upper-case names fold, USING and
     // NATURAL joins merge): the written operator is rebuilt over the current operands.
     "SELECT id FROM t WHERE NOT (I = 1) ORDER BY id",
     "SELECT id FROM t JOIN u USING (id) WHERE NOT (id = 1) ORDER BY id",
@@ -659,7 +657,7 @@ it("answers every form the round 5 review of #63 (f964d3a1) named, as PostgreSQL
     "SELECT 1 FROM t JOIN u USING (id) WHERE NOT (i = s)",
     "SELECT 1 FROM t JOIN u USING (id) WHERE NOT (id = s)",
     "SELECT 1 FROM t NATURAL JOIN u WHERE NOT (id = s)",
-    // P3: the names survive a subquery anywhere in the statement (its second optimizer pass),
+    // The names survive a subquery anywhere in the statement (its second optimizer pass),
     // and a De Morgan rewrite that fails on another branch.
     "SELECT 1 FROM t WHERE NOT (i = s) AND EXISTS (SELECT 1)",
     "SELECT 1 FROM t WHERE NOT (i = 1 AND i = s) AND EXISTS (SELECT 1)",
@@ -672,11 +670,11 @@ it("answers every form the round 5 review of #63 (f964d3a1) named, as PostgreSQL
     "SELECT 1 FROM t WHERE NOT NOT NOT (i = s)",
     "SELECT 1 FROM t WHERE ((i = s) = FALSE) = FALSE",
     "SELECT 1 FROM t WHERE ((NOT (i = s)) = FALSE AND id = 1) = TRUE",
-    // Perf (round 6): the written form is lowered only when the rewritten one fails, from the
-    // parameter types as they were before it: `$1` is still unknown on the left.
+    // The written form is lowered only when the rewritten one fails, from the parameter types as
+    // they were before it: `$1` is still unknown on the left.
     "SELECT 1 FROM t WHERE NOT ($1 = ($1 = 1))",
     "SELECT 1 FROM t WHERE NOT ($1 = i AND $1 = b)",
-    // P1-2: an IN list's constants take the common type without its length (typmod -1).
+    // An IN list's constants take the common type without its length (typmod -1).
     "SELECT id FROM t WHERE v3 IN ('abcd', 'xyz') ORDER BY id",
     "SELECT id FROM t WHERE v3 NOT IN ('abcd', 'xyz') ORDER BY id",
     "SELECT id, v3 IN ('abcd', 'q') AS r FROM t ORDER BY id",
@@ -689,8 +687,8 @@ it("answers every form the round 5 review of #63 (f964d3a1) named, as PostgreSQL
 });
 
 it("keeps ARRAY's 42804 for a condition pushed into a derived table or CTE", async () => {
-  // The derived-table pushdown (`rewriteForInner`) copies the
-  // ARRAY constructor's mark; without that copy the condition runs and returns every row.
+  // The derived-table pushdown (`rewriteForInner`) copies the ARRAY constructor's mark; without
+  // that copy the condition runs and returns every row.
   for (const sql of [
     "SELECT x.id FROM (SELECT * FROM t) AS x WHERE '1' = ANY (ARRAY[x.i, true]) ORDER BY x.id",
     "WITH x AS (SELECT * FROM t) SELECT x.id FROM x WHERE '1' = ANY (ARRAY[x.i, true]) ORDER BY x.id",
@@ -699,9 +697,9 @@ it("keeps ARRAY's 42804 for a condition pushed into a derived table or CTE", asy
 });
 
 it("types NULLIF's untyped parameter from its other argument, as PostgreSQL does", async () => {
-  // Round 8 (P2): the arguments are coerced to their common type before either settles, so an
-  // untyped `$1` takes it (character, varchar, integer, numeric): settled first, it was text,
-  // and then 42P08 beside CHAR, 42804 beside integer or numeric(5,2).
+  // The arguments are coerced to their common type before either settles, so an untyped `$1` takes
+  // it (character, varchar, integer, numeric): settled first, it was text, and then 42P08 beside
+  // CHAR, 42804 beside integer or numeric(5,2).
   const outcome = async (run: () => Promise<Array<Record<string, unknown>>>) => {
     try {
       return { state: "00000", rows: (await run()).map((row) => Object.values(row).map(String)) };
@@ -730,14 +728,14 @@ it("types NULLIF's untyped parameter from its other argument, as PostgreSQL does
 });
 
 it("types a set operation's untyped parameter from its partner, as PostgreSQL does", async () => {
-  // Round 5 (P2): PostgreSQL leaves a set operation member's $n unknown until the columns are
+  // PostgreSQL leaves a set operation member's $n unknown until the columns are
   // matched, so the statements run (each compared with bound values).
   for (const [sql, params] of [
     ["SELECT $1 UNION SELECT 1.5", ["1"]],
     ["SELECT * FROM (VALUES ($1), (1)) v(x)", ["2"]],
     ["SELECT * FROM (VALUES ($1), (true)) v(x)", ["t"]],
     ["SELECT $1, $2 UNION ALL SELECT 1, 'a'", ["2", "b"]],
-    // Round 6: beside VARCHAR, `$1` is text (varchar has no `=` of its own), so text is no
+    // Beside VARCHAR, `$1` is text (varchar has no `=` of its own), so text is no
     // conflict; CHAR's own bpchar is (`$1 IN (ch, s)`, 42P08, above).
     ["SELECT id FROM t WHERE $1 IN (vc, s) ORDER BY id", ["a"]],
   ] as const) {
@@ -774,7 +772,7 @@ for (const seed of seedsFor("next-operator-sqlstate", [0x6501, 0x6502]))
             arbitrary: fc.constantFrom(...TYPES).map((type) => COLUMNS[type] as string),
           },
           { weight: 1, arbitrary: fc.constantFrom<string>(...UNTYPED) },
-          // Round 6: the key a USING / NATURAL join merges.
+          // The key a USING / NATURAL join merges.
           { weight: 1, arbitrary: fc.constant("id") },
         ),
         // Right operands: columns, or an untyped literal (NULL or '1') on that side too.
@@ -784,18 +782,16 @@ for (const seed of seedsFor("next-operator-sqlstate", [0x6501, 0x6502]))
               weight: 6,
               arbitrary: fc.constantFrom(...TYPES).map((type) => COLUMNS[type] as string),
             },
-            // Round 5: two in eight, so lists mixing columns and constants are common.
+            // Two in eight, so lists mixing columns and constants are common.
             { weight: 2, arbitrary: fc.constantFrom<string>(...UNTYPED) },
           ),
           { minLength: 1, maxLength: 3 },
         ),
-        // Round 5: the predicate under NOT, a third of the time.
+        // The predicate under NOT, a third of the time.
         fc.integer({ min: 0, max: 2 }).map((n) => n === 0),
-        // Round 6: t joined by USING or NATURAL JOIN, and column names in upper case.
+        // t joined by USING or NATURAL JOIN, and column names in upper case.
         fc.constantFrom(...SOURCES),
         fc.boolean(),
-        // Round 9: the derived tables, CTEs and precision operands round 8 added here live in
-        // the rewrite-shape property below, so this mix (USING / NATURAL, upper case) is round 7's.
         async (form, operator, left, rights, not, source, upper) => {
           reach.beginHistory();
           const list =
@@ -820,10 +816,10 @@ for (const seed of seedsFor("next-operator-sqlstate", [0x6501, 0x6502]))
           if (untyped && form === "case when") return;
           if (untyped) reach.reach("untyped left");
           const literals = rights.filter((right) => (UNTYPED as readonly string[]).includes(right));
-          // Round 10: an IN list that holds a column beside an untyped value (an item, or the left
-          // side) is the follow-up's: PostgreSQL types the column items apart (transformAExprIn),
-          // so even its SQLSTATE can differ (`i IN (n52, '1.2345')` and `'1.2345' IN (i, n)`
-          // refuse '1.2345' as an integer; next/ compares the list as numeric).
+          // A known limit: an IN list that holds a column beside an untyped value (an item, or the
+          // left side). PostgreSQL types the column items apart (transformAExprIn), so even its
+          // SQLSTATE can differ (`i IN (n52, '1.2345')` and `'1.2345' IN (i, n)` refuse '1.2345' as
+          // an integer; next/ compares the list as numeric).
           if (
             (form === "in list" || form === "not in list") &&
             literals.length < rights.length &&
@@ -862,7 +858,7 @@ for (const seed of seedsFor("next-operator-sqlstate", [0x6501, 0x6502]))
           await compare(sql, reach, rowsOf);
         },
       ),
-      // Round 6: 1,000 runs (was 400), so the added dimensions still reach every state per seed.
+      // 1,000 runs, so that every seed reaches every state across all dimensions.
       { seed, numRuns: 1000 },
     );
     reach.assertReached();

@@ -1,8 +1,7 @@
 /**
- * The exhaustive crash sweep's scenarios and checks (review B3-p2a-1), shared by
- * crash-sweep.test.ts and crash-sweep-merges.test.ts. The sweep is split across two files only so
- * parallel test runners can start its longest case beside the others; every case, step, and check
- * is the one the single file ran.
+ * The exhaustive crash sweep's scenarios and checks, shared by crash-sweep.test.ts and
+ * crash-sweep-merges.test.ts. The sweep is split across two files so parallel test runners can
+ * run its longest case beside the others.
  *
  * `MINNOW_CRASH_STEP=n` starts each sweep at step n (to replay a failure first).
  */
@@ -39,7 +38,7 @@ export interface Outcome {
   /**
    * One transaction that removes `before` and adds `after` (an insert-truncate-insert commit):
    * after any crash exactly one side holds, all of `before` and none of `after`, or the reverse.
-   * Two independent atomic groups would also accept both sides, or neither (#88 review).
+   * Two independent atomic groups would also accept both sides, or neither.
    */
   readonly replacements?: Array<{ readonly before: number[]; readonly after: number[] }>;
   /** Indexes whose creation was acknowledged: each is there after any crash. */

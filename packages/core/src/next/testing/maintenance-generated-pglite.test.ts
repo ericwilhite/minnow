@@ -22,6 +22,7 @@
 import { PGlite } from "@electric-sql/pglite";
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { sleep } from "../async.test-support.js";
 import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { column, schema, table } from "../../engine/schema.js";
 import { MAINTENANCE_GENERATED_REACH, createReach } from "../../testing/reach.js";
@@ -312,7 +313,6 @@ const need = <T>(value: T | undefined): T => {
   if (value === undefined) throw new Error("missing");
   return value;
 };
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 /** The one way a statement may fail that PostgreSQL does not: it cannot fit in memory. */
 const refusedForMemory = (error: unknown) =>
   (error as { sqlState?: string } | null)?.sqlState === "53200";

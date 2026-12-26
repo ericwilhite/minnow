@@ -4,10 +4,7 @@ import { MinnowDatabase } from "../owner/database.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { Catalog } from "../write/catalog.js";
 import { column as writeCol, INT, tableInput } from "../write/test-support.js";
-
-function sqlStateOf(error: unknown): string | undefined {
-  return (error as { sqlState?: string } | null | undefined)?.sqlState;
-}
+import { sqlStateOf } from "./sql-assert.test-support.js";
 
 describe("circular foreign keys in single-pass migrate()", () => {
   it("migrates 2-table enforced circular FKs in one pass without mutating inputs, enforces them, is idempotent, and survives reopen", async () => {

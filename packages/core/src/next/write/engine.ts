@@ -9200,7 +9200,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   close(): Promise<void> {
     this.#checkAbort.abort(new WritePathClosedError());
     // A closed engine never waits for growth: even a failed close frees the governor for
-    // recovery's new engine (owner/native.ts reopens after an indeterminate import).
+    // recovery's new engine (owner/native-boot.ts reopens after an indeterminate import).
     return (this.#closing ??= this.#closeNow().finally(() => this.#ownerClaim?.release()));
   }
 
@@ -16156,7 +16156,7 @@ class DeltaPublication {
       if (result !== null) {
         if (result.pages.length > 0 || result.list.length > 0)
           throw new ExtentSinkError(
-            new RangeError("The root's extent list is the write path's own (ruling R25)"),
+            new RangeError("The root's extent list is the write path's own"),
           );
         for (const extent of result.retire) retired.push(extent);
       }

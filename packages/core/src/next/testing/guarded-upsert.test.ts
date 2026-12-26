@@ -5,10 +5,6 @@ import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { openOwner } from "../owner/native-boot.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 
-function sqlStateOf(error: unknown): string | undefined {
-  return (error as { sqlState?: string } | null | undefined)?.sqlState;
-}
-
 describe("guarded columnar upsert(..., { conflictWhere })", () => {
   it("guards updates with boolean equality (_synced = true), inserts new rows, skips false/NULL, and matches affectedRows/RETURNING", async () => {
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
@@ -384,7 +380,7 @@ describe("guarded columnar upsert(..., { conflictWhere })", () => {
         db.upsert("t", [{ id: 1, n: 20 }], {
           conflictWhere: { column: "does_not_exist", operator: "=", value: 1 },
         }),
-      ).rejects.toSatisfy((err: unknown) => sqlStateOf(err) === "42703");
+      ).rejects.toMatchObject({ sqlState: "42703" });
 
       await expect(
         db.upsert("t", [{ id: 1, n: 20 }], {
@@ -406,7 +402,7 @@ describe("guarded columnar upsert(..., { conflictWhere })", () => {
         db.upsert("t", [{ id: 1, n: 20 }], {
           conflictWhere: { column: "n", operator: "is", value: true },
         }),
-      ).rejects.toSatisfy((err: unknown) => sqlStateOf(err) === "42804");
+      ).rejects.toMatchObject({ sqlState: "42804" });
 
       await expect(
         db.upsert("t", [{ id: 1, n: 20 }], {

@@ -97,6 +97,7 @@ import { Slice, runSliced, type SlicedJob } from "./slices.js";
 /** Immutable pipeline recipes; every execution instantiates its own operators and kernels. */
 import type { MaybePromise } from "../access/key-index.js";
 import { columnsRead } from "../ir/columns-read.js";
+import { VOLATILE_OR_SEQUENCE_FUNCTIONS } from "../ir/functions.js";
 import type {
   Bound,
   IndexBound,
@@ -7471,17 +7472,6 @@ function oneChunk(locators: Float64Array): boolean {
   );
 }
 
-const VOLATILE_PROBE_CONST_FNS = new Set([
-  "nextval",
-  "currval",
-  "lastval",
-  "setval",
-  "random",
-  "gen_random_uuid",
-  "clock_timestamp",
-  "timeofday",
-]);
-
 const EMPTY_CONST_BATCH: Batch = { length: 1, columns: [], selection: null };
 
 function boolConstExpr(value: boolean | null): Extract<ScalarExpr, { op: "literal" }> {
@@ -7537,7 +7527,7 @@ function exprContainsVolatile(expr: ScalarExpr, volatileInitSlots?: ReadonlySet<
     expr,
     (node) =>
       (node.op === "param" && volatileInitSlots?.has(node.slot) === true) ||
-      (node.op === "call" && VOLATILE_PROBE_CONST_FNS.has(node.fn)),
+      (node.op === "call" && VOLATILE_OR_SEQUENCE_FUNCTIONS.has(node.fn)),
   );
 }
 
@@ -8098,7 +8088,7 @@ function runPureConstantValidation(
             : null;
         }
         const foldedArgs: LitExpr[] = [];
-        let allConst = !VOLATILE_PROBE_CONST_FNS.has(expr.fn);
+        let allConst = !VOLATILE_OR_SEQUENCE_FUNCTIONS.has(expr.fn);
         for (const arg of expr.args) {
           const f = foldExpr(arg, owner);
           if (f !== null) foldedArgs.push(f);

@@ -23,14 +23,7 @@ import { BATCH_ROWS } from "../vector/vector.js";
 import { column, INT, rules, tableInput } from "../write/test-support.js";
 import { raw } from "./owner-harness.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
-
-function sqlStateOf(error: unknown): string | null {
-  if (typeof error === "object" && error !== null) {
-    if ("sqlState" in error && typeof error.sqlState === "string") return error.sqlState;
-    if ("code" in error && typeof error.code === "string") return error.code;
-  }
-  return null;
-}
+import { sqlStateOf } from "./sql-assert.test-support.js";
 
 async function expectSqlState(fn: () => Promise<unknown>, expected: string): Promise<unknown> {
   try {

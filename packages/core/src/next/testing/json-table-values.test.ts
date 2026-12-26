@@ -6,6 +6,7 @@ import {
   createReach,
   JSON_TABLE_VALUES_REACH,
   JSON_TABLE_NULL_REACH,
+  JSON_TABLE_PATHS_REACH,
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { StorageCore } from "./storage-core.js";
@@ -209,7 +210,7 @@ it("reads every JSON value into every type as PG, with NULL where the type refus
 it.each(seedsFor("next-json-table-paths", [0xb619, 0xb61a]))(
   "finds what a lax path finds in nested JSON, as PG (seed %i)",
   async (seed) => {
-    const reach = createReach<string>("JSON_TABLE paths", ["found", "missing", "into an array"]);
+    const reach = createReach("JSON_TABLE paths", JSON_TABLE_PATHS_REACH);
     const { value } = fc.letrec<{ value: string }>((tie) => ({
       value: fc.oneof(
         { depthSize: "small", withCrossShrink: true },

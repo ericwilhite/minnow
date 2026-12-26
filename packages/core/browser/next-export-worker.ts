@@ -146,7 +146,7 @@ async function open(
       reachable: jsonReachable,
       budget: startup ?? countingBudget(Number.POSITIVE_INFINITY),
       registerCache: (cache) => {
-        // R25 also registers retained metadata; the hot-set audit must evict page data.
+        // Extent space also registers retained metadata; the hot-set audit must evict page data.
         if (cache instanceof PageCache) registered?.(cache);
         return governor === null
           ? { charge: () => true, release: () => undefined }

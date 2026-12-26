@@ -39,7 +39,7 @@ describe("exactly-once request ledger", () => {
     });
   });
 
-  it("does not report a failed request as committed when a later one commits (review probe)", () => {
+  it("does not report a failed request as committed when a later one commits", () => {
     const ledger = new RequestLedger();
     ledger.admit(request(1), T0);
     ledger.admit(request(2), T0);
@@ -144,7 +144,7 @@ describe("exactly-once request ledger", () => {
   });
 });
 
-describe("settling requests with no durable effect (Phase B ruling)", () => {
+describe("settling requests with no durable effect", () => {
   it("frees a read without recording an outcome, so its retry runs again", () => {
     const ledger = new RequestLedger();
     expect(ledger.admit(request(1), T0).kind).toBe("execute");
@@ -169,7 +169,7 @@ describe("settling requests with no durable effect (Phase B ruling)", () => {
   });
 });
 
-describe("statements inside an open transaction (review A1-4 finding 3)", () => {
+describe("statements inside an open transaction", () => {
   const statement = (rowCount: number) =>
     ({
       kind: "statement",
@@ -182,7 +182,7 @@ describe("statements inside an open transaction (review A1-4 finding 3)", () => 
   const inTransaction = (sequence: number, extra: Partial<RequestIdentity> = {}) =>
     request(sequence, { scope: "transaction", ...extra });
 
-  it("answers a retried in-transaction statement from its session outcome, never twice (review probe)", () => {
+  it("answers a retried in-transaction statement from its session outcome, never twice", () => {
     const ledger = new RequestLedger();
     let executed = 0;
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -209,7 +209,7 @@ describe("statements inside an open transaction (review A1-4 finding 3)", () => 
   });
 });
 
-describe("session generations (review A1-5 finding 2, rulings R16.1 and R16.2)", () => {
+describe("session generations", () => {
   const statement = {
     kind: "statement",
     status: "ok",
@@ -240,7 +240,7 @@ describe("session generations (review A1-5 finding 2, rulings R16.1 and R16.2)",
     expect(ledger2.admit(inTransaction(2, { generation: 2 }), T0 + 10).kind).toBe("execute");
   });
 
-  it("ignores a completion that arrives after its generation ended (review probe)", () => {
+  it("ignores a completion that arrives after its generation ended", () => {
     const ledger = new RequestLedger();
     ledger.admit(inTransaction(1), T0);
     ledger.endSession("c1", "s1", 1, T0);
@@ -261,7 +261,7 @@ describe("session generations (review A1-5 finding 2, rulings R16.1 and R16.2)",
     expect(ledger.checkpoint()[0]?.outcomes.map((o) => o.sequence)).toEqual([1]);
   });
 
-  it("ends one session of a client without touching another's retry protection (R16.1)", () => {
+  it("ends one session of a client without touching another's retry protection", () => {
     const ledger = new RequestLedger();
     const s2 = (sequence: number) => inTransaction(sequence, { sessionId: "s2" });
     ledger.admit(inTransaction(1), T0);
@@ -282,7 +282,7 @@ describe("session generations (review A1-5 finding 2, rulings R16.1 and R16.2)",
     expect(ledger.admit(s2(2), T0).kind).toBe("duplicate");
   });
 
-  it("runs standalone queries at least once: a settled nextval is re-executed (R16.2)", () => {
+  it("runs standalone queries at least once: a settled nextval is re-executed", () => {
     const ledger = new RequestLedger();
     expect(ledger.admit(request(1), T0).kind).toBe("execute"); // SELECT nextval('s')
     ledger.settle("c1", 1);

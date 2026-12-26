@@ -7,6 +7,7 @@ import {
   type Statement,
 } from "../access/modify.js";
 import type { TableSnapshot } from "../access/snapshot.js";
+import { VOLATILE_OR_SEQUENCE_FUNCTIONS } from "../ir/functions.js";
 import type { ScalarExpr } from "../ir/ir.js";
 import type { StatementRules } from "./statement-rules.js";
 import type { Grant } from "../memory/governor.js";
@@ -58,15 +59,6 @@ export function upsertTypes(rel: ModifyRel): readonly PhysicalType[] {
 const BATCH_CONFLICT_BYTES = BATCH_ROWS * 23;
 /** Rows an update that fails is no longer cut into halves for. */
 const ROW_BY_ROW = 8;
-const VOLATILE_OR_SEQ_FNS = new Set([
-  "nextval",
-  "setval",
-  "currval",
-  "lastval",
-  "random",
-  "gen_random_uuid",
-  "clock_timestamp",
-]);
 
 function analyzeConflictExprs(
   exprs: readonly ScalarExpr[],
@@ -83,7 +75,8 @@ function analyzeConflictExprs(
     if ("op" in item) {
       const expr = item as ScalarExpr;
       if (expr.op === "column" && expr.index < tableColumnCount) oldColumns.add(expr.index);
-      else if (expr.op === "call" && VOLATILE_OR_SEQ_FNS.has(expr.fn)) hasVolatileOrSequence = true;
+      else if (expr.op === "call" && VOLATILE_OR_SEQUENCE_FUNCTIONS.has(expr.fn))
+        hasVolatileOrSequence = true;
     }
     for (const value of Object.values(item)) visit(value);
   };

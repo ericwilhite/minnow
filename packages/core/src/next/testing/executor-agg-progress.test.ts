@@ -4,6 +4,7 @@ import fc from "fast-check";
 import { afterAll, expect, it } from "vitest";
 import { createReach, AGGREGATE_PROGRESS_REACH } from "../../testing/reach.js";
 import { seededExamples, seedsFor } from "../../testing/seeds.js";
+import { deferred } from "../async.test-support.js";
 import { Governor } from "../memory/governor.js";
 import type { Batch } from "../vector/vector.js";
 import type { Execution, PreparedPlan } from "../exec/executor.js";
@@ -82,16 +83,6 @@ async function consume(prepared: PreparedPlan, execution: Execution) {
   await execution.delivered;
   return canonical(oracleRows({ columns: prepared.columns, batches }));
 }
-function deferred() {
-  let resolve: () => void = () => {
-    throw new Error("deferred not installed");
-  };
-  const promise = new Promise<void>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}
-
 const aggProgressSeeds = seedsFor("next-aggregation-native-progress", [0xb49b, 0xb49c]);
 const aggProgressReach = createReach("aggregation memory progress", AGGREGATE_PROGRESS_REACH);
 afterAll(() => {

@@ -22,9 +22,8 @@ const settle = async () => {
   for (let i = 0; i < 5; i++) await Promise.resolve();
 };
 
-/** A signal that counts its live abort listeners. */
-/** A caller's signal, and the listeners the engine keeps on it: on its owned signal, where the
- * engine listens (next/signals.ts; #84 round 3 review: never on the caller's own). */
+/** A caller's signal, and the count of live listeners the engine keeps on it: on its owned signal,
+ * where the engine listens, never on the caller's own (next/signals.ts). */
 function countingSignal() {
   const controller = new AbortController();
   let live = 0;
@@ -119,7 +118,7 @@ describe("memory governor: admission and progress", () => {
   });
 });
 
-describe("synchronous admission (ruling R14, ported from rebuild/exec 3ad7c99)", () => {
+describe("synchronous admission", () => {
   it("tryAdmit admits synchronously when it fits and never jumps a queue", async () => {
     const governor = new Governor(16 * MiB);
     const usable = 16 * MiB - governor.reserveBytes;
@@ -205,8 +204,8 @@ describe("memory governor: cache, reclaim and lifecycle", () => {
   });
 
   it("keeps no unregistered cache once it holds nothing", async () => {
-    // #82 round 3 review: every query's root cache stayed in the governor's table after it
-    // unregistered, and with it the query's preparation governor, for the governor's life.
+    // A query's root cache left in the governor's table after it unregisters would keep the query's
+    // preparation governor alive for the governor's life.
     setFlagsFromString("--expose-gc");
     const gc = runInNewContext("gc") as () => void;
     const governor = new Governor(16 * MiB);
@@ -253,7 +252,7 @@ describe("memory governor: cache, reclaim and lifecycle", () => {
     expect(governor.usedBytes).toBeLessThanOrEqual(16 * MiB - governor.reserveBytes);
   });
 
-  it("evicts several caches oldest entry first; one without times first; a stuck one is skipped (review B2-p2a #2)", () => {
+  it("evicts several caches oldest entry first; one without times first; a stuck one is skipped", () => {
     const governor = new Governor(16 * MiB);
     const order: string[] = [];
     /** A cache of `entries` 1 MiB entries, last used at the given times (oldest first). */
@@ -418,7 +417,7 @@ describe("suballocation inside admitted minimums (rule 4)", () => {
   });
 });
 
-describe("loan races (review A1-3 finding 3)", () => {
+describe("loan races", () => {
   const ticks = async (count: number) => {
     for (let i = 0; i < count; i++) await Promise.resolve();
   };

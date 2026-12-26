@@ -598,7 +598,7 @@ it.each(seedsFor("next-encoded-wide32", [0xb4ed, 0xb4ee]))(
 );
 
 /** The safe flag is a decode promise, not permission to hide a corrupt demanded slot.
- * Header parsing deliberately does not inspect these scalar bytes (page/review.test.ts).
+ * Header parsing deliberately does not inspect these scalar bytes (`page/bounds-and-cache-invariants.test.ts`).
  */
 it.each(seedsFor("next-encoded-count-validation", [0xb4ef, 0xb4f0]))(
   "keeps safe-number corruption on the ordinary demanded-slot boundary (seed %i)",

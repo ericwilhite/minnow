@@ -3,6 +3,7 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, WRITE_RUN_OUTPUT_STATES } from "../../testing/reach.js";
+import { deferred } from "../async.test-support.js";
 import { RunBuilder, type RunSummary } from "./runs.js";
 import { RunSink } from "./run-output.js";
 import {
@@ -16,14 +17,6 @@ import {
   tableInput,
   watchGrants,
 } from "./test-support.js";
-
-function deferred() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}
 
 const reach = createReach("encoded storage handoff", WRITE_RUN_OUTPUT_STATES);
 for (const seed of seedsFor("next-write-run-output", [0xb5a4]))

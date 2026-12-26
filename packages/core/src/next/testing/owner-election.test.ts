@@ -16,6 +16,7 @@ import {
   createReach,
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
+import { sleep, until as pollUntil } from "../async.test-support.js";
 import type { ChunkReads } from "../exec/scan.js";
 import { Governor } from "../memory/governor.js";
 import { Broker } from "../owner/broker.js";
@@ -51,15 +52,9 @@ afterEach(() => {
   for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 });
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
-async function until(condition: () => boolean, ms = 3_000): Promise<void> {
-  const end = Date.now() + ms;
-  while (!condition()) {
-    if (Date.now() > end) throw new Error("condition not reached");
-    await sleep(2);
-  }
-}
+/** Polled every 2 ms: some states these tests wait for last only a few milliseconds. */
+const until = (condition: () => boolean, timeoutMs = 3_000): Promise<void> =>
+  pollUntil(condition, timeoutMs, 2);
 
 interface World {
   readonly registry: FakeLockRegistry;
@@ -890,7 +885,7 @@ describe("step-down and version skew", () => {
   });
 });
 
-describe("review of increment 2 (B5-p2b-review-1)", () => {
+describe("failover and session isolation during owner handoff", () => {
   const seedTable = async (client: ProtocolClient) => {
     await client.query("CREATE TABLE t (id INT PRIMARY KEY, n INT, name TEXT)");
     await client.query("INSERT INTO t VALUES ($1, $2, $3)", [1, 0, "x"]);
@@ -1142,7 +1137,7 @@ describe("review of increment 2 (B5-p2b-review-1)", () => {
     await sleep(20);
     killTab(w, a, 0);
     await b.client.query("SELECT * FROM t").catch(() => undefined);
-    // The lost session must be ended before it is used again (finding 1's ruling).
+    // The lost session must be ended before it is used again.
     await b.client.query("ROLLBACK");
     await b.client.query("BEGIN");
     await b.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1]);
@@ -1192,7 +1187,7 @@ describe("review of increment 2 (B5-p2b-review-1)", () => {
     await until(() => ready !== undefined);
     connector.close();
     // Terminated at close, not when (if ever) it would have become ready; and start() settles at
-    // close although this owner never reports ready (review 2, finding 4).
+    // close although this owner never reports ready.
     expect(terminated).toBe(1);
     expect(await Promise.race([starting, sleep(200).then(() => "hung")])).toBe("ClientClosedError");
     await sleep(1);
@@ -1440,7 +1435,7 @@ describe("review of increment 2 (B5-p2b-review-1)", () => {
   });
 });
 
-describe("review 2 of increment 2 (B5-p2b-review-2)", () => {
+describe("prepared commit durability across owner loss", () => {
   it("2: a prepared COMMIT whose reply died with a durable commit is answered from the ledger", async () => {
     const w = world();
     const killOnSave = { armed: false };
@@ -1518,7 +1513,7 @@ function wiredClient(w: World, index: number) {
   return { client, drop, connect: () => client.connect(channel.port2), reconnectTo };
 }
 
-describe("review 3 of increment 2 (B5-p2b-review-3): pending requests resolve through the ledger", () => {
+describe("pending requests resolve through the ledger", () => {
   async function setup(settings: Readonly<Record<string, unknown>> = {}) {
     const w = world();
     const saves = { count: 0, killAt: Number.POSITIVE_INFINITY };
@@ -1550,7 +1545,7 @@ describe("review 3 of increment 2 (B5-p2b-review-3): pending requests resolve th
     return { w, a, wired, saves, killAtSave, failover };
   }
 
-  it("1: a durable autocommit after an unanswered COMMIT is answered from the ledger (the review's probe)", async () => {
+  it("1: a durable autocommit after an unanswered COMMIT is answered from the ledger", async () => {
     const { wired, saves, killAtSave, failover } = await setup();
     const c = wired.client;
     await c.begin(0);
@@ -1697,7 +1692,7 @@ describe("review 3 of increment 2 (B5-p2b-review-3): pending requests resolve th
   );
 });
 
-describe("B1 (B5-p2d review 1): after a reconnect, a session's state is the resolution of its whole unanswered sequence", () => {
+describe("after a reconnect, a session's state is the resolution of its whole unanswered sequence", () => {
   type Op = "begin" | "inc" | "commit" | "rollback";
   interface Step {
     readonly session: 0 | 1;
@@ -1795,8 +1790,8 @@ describe("B1 (B5-p2d review 1): after a reconnect, a session's state is the reso
           );
           const outcomes = await Promise.race([settled, sleep(3_000).then(() => null)]);
           if (outcomes === null) throw new Error("pipeline outcomes did not settle");
-          // The ruling, in send order: a loss cause for a session open at the loss and for each
-          // BEGIN; an end the owner confirmed left the session idle discharges the causes before it.
+          // The law, in send order: a loss cause for a session open at the loss and for each BEGIN;
+          // an end the owner confirmed left the session idle discharges the causes before it.
           const confirmedThenLost = [false, false];
           const expectLost = [0, 1].map((session) => {
             let lost = openFirst[session];
@@ -1935,7 +1930,7 @@ describe("p2d: a client notices that its owner was replaced", () => {
   });
 });
 
-describe("D1 (B5-p2d review 1): announcements are hints, checked before anything is torn down", () => {
+describe("announcements are hints, checked before anything is torn down", () => {
   /** A hosts with a table; b is connected with an open transaction on session 1. */
   async function liveTransaction(options: Parameters<typeof tab>[1] = {}) {
     const w = world();
@@ -2055,7 +2050,7 @@ describe("D1 (B5-p2d review 1): announcements are hints, checked before anything
   });
 });
 
-describe("D2 (B5-p2d review 2): a silent connection is probed, backed off, and eventually replaced", () => {
+describe("a silent connection is probed, backed off, and eventually replaced", () => {
   /**
    * The review's probe: a hosts; b connects through an owner whose posts to b's ports (old and
    * new) can be dropped, while the owner and its locks live. `hide()` makes `locks.query` absent,
@@ -2089,7 +2084,7 @@ describe("D2 (B5-p2d review 2): a silent connection is probed, backed off, and e
     return { w, a, b, host, drop, hide, connects };
   }
 
-  it("the review's probe at the production deadline: no rediscovery loop", async () => {
+  it("at the production deadline: no rediscovery loop", async () => {
     const { b, drop, hide, connects } = await silentOwner();
     hide();
     drop.on = true;
@@ -2879,7 +2874,7 @@ function discoveryChannel(): { port1: MessagePort; port2: MessagePort } {
 }
 
 /** Whole-attempt liveness, independent of whether individual discovery messages are answered. */
-describe("review P1: responsive discovery still has a deadline", () => {
+describe("responsive discovery still has a deadline", () => {
   const seeds = seedsFor("next-owner-discovery-bound", [0xd15c]);
   it.each(seeds)(
     "generated negative replies and failed handshakes (seed %i)",
@@ -3059,7 +3054,7 @@ describe("review P1: responsive discovery still has a deadline", () => {
                         // Ready at 5 ms, gone 1 ms later without answering the hello (a worker
                         // that dies on the first hello, the same way each time).
                         // "silent then dies": ready at 5 ms, the hello ignored, gone 2 ms after the
-                        // page's 5 ms handshake timeout (#140 review 4, R10), each time.
+                        // page's 5 ms handshake timeout, each time.
                         if (mode === "ready then dies" || mode === "silent then dies")
                           return {
                             ready: new Promise<string>((ready) => {
@@ -3360,8 +3355,8 @@ describe("this page's own owner startup is bounded by its progress, not the disc
 
   it("a live own owner that misses one handshake is reached again, not failed as stopped", async () => {
     const w = world();
-    // R9 (#140 review 3): a 400 ms startup, then the page's first hello to it is dropped. The
-    // owner is alive and registered, so the broker hands the page the same owner again.
+    // A 400 ms startup, then the page's first hello to it is dropped. The owner is alive and
+    // registered, so the broker hands the page the same owner again.
     const slow = slowOwner(w, 4, 100);
     let started = 0;
     const startOwner: StartOwner = (init) => {
@@ -3457,7 +3452,7 @@ describe("this page's own owner startup is bounded by its progress, not the disc
   });
 });
 
-it("P1: recovery to the same owner after give-up creates a usable connection", async () => {
+it("recovery to the same owner after give-up creates a usable connection", async () => {
   const w = world();
   const { owner } = await hosted(w);
   const { connector, client, silent } = silentTab(w, [], {
@@ -3480,7 +3475,7 @@ it("P1: recovery to the same owner after give-up creates a usable connection", a
   expect((await client.query("SELECT 1")).rows()).toEqual([[1]]);
 });
 
-it("P2: losing one register after the instance announcement does not strand its owner", async () => {
+it("losing one register after the instance announcement does not strand its owner", async () => {
   const w = world();
   const { owner } = await hosted(w, {
     settings: { registrationTimeoutMs: 5, registrationBoundMs: 200 },
@@ -3493,7 +3488,7 @@ it("P2: losing one register after the instance announcement does not strand its 
   expect(w.broker.current?.registrations.get("db")).toBe(owner.ownerId);
 });
 
-describe("P2: acknowledged registration survives independent loss", () => {
+describe("acknowledged registration survives independent loss", () => {
   const seeds = seedsFor("next-owner-broker-registration", [0xb052]);
   it.each(seeds)(
     "generated registration and acknowledgement loss (seed %i)",

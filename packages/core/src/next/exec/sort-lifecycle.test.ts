@@ -1,9 +1,9 @@
 /**
- * The sort operators' lifecycle under ruling R23 (review B7-p2b-1): operator-owned scratch
- * (two operators interleaved on one worker), finish work in task-yielding slices (a zero-delay
- * timer runs before finish completes), the abort signal checked before finish, at every slice and
- * after backpressure, and compare mode's decoded operands charged to the grant. Also the review's
- * resource probes: an oversized row refused cleanly, and a wide spill that stays bounded.
+ * The sort operators' lifecycle: operator-owned scratch (two operators interleaved on one worker),
+ * finish work in task-yielding slices (a zero-delay timer runs before finish completes), the abort
+ * signal checked before finish, at every slice and after backpressure, and compare mode's decoded
+ * operands charged to the grant. Also the resource limits: an oversized row refused cleanly, and a
+ * wide spill that stays bounded.
  */
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { createReach } from "../../testing/reach.js";
@@ -96,8 +96,8 @@ async function lockstep(a: Operator, aBatches: Batch[], b: Operator, bBatches: B
   return blocked;
 }
 
-describe("R23.1: two interleaved operators keep their own scratch", () => {
-  it("spilled group top-k sorts keep private partition lengths (review probe)", async () => {
+describe("two interleaved operators keep their own scratch", () => {
+  it("spilled group top-k sorts keep private partition lengths", async () => {
     const types = [TEXT, INT];
     const make = async (label: string) => {
       const { context: ctx, governor, spill } = await context(types, 0);
@@ -170,7 +170,7 @@ describe("R23.1: two interleaved operators keep their own scratch", () => {
   }, 180_000);
 });
 
-describe("R23.1: operator-owned scratch is charged", () => {
+describe("operator-owned scratch is charged", () => {
   it("a sorter charges its batch scratch and radix histograms when it is built", async () => {
     // The spill pool (1 MiB), the batch-row scratch (10 bytes a row) and the two radix
     // histograms are held from construction; the rest of the minimum is the encoders' and pages'.
@@ -190,7 +190,7 @@ describe("R23.1: operator-owned scratch is charged", () => {
   });
 });
 
-describe("R23.2/R23.3: finish runs in task-yielding slices", () => {
+describe("finish runs in task-yielding slices", () => {
   const cases: Array<{
     name: string;
     types: PhysicalType[];
@@ -283,7 +283,7 @@ describe("R23.2/R23.3: finish runs in task-yielding slices", () => {
    * worker's task are both due there, whatever the clock read when finish began. The operator's
    * next boundary must then yield a real task, and a task yield runs every timer due before it
    * (task.ts `createYieldTask`). An operator that chains its output through resolved promises
-   * without yielding (R23.4) completes with the timer still queued.
+   * without yielding completes with the timer still queued.
    */
   async function timerBeforeFinish(
     op: Operator,
@@ -307,7 +307,7 @@ describe("R23.2/R23.3: finish runs in task-yielding slices", () => {
     expect(sink.finished).toBe(true);
   }
   for (const c of cases)
-    it(`a zero-delay timer runs before finish completes: ${c.name}, downstream blocked with a resolved ready (R23.4)`, async () => {
+    it(`a zero-delay timer runs before finish completes: ${c.name}, downstream blocked with a resolved ready`, async () => {
       const { context: ctx } = await context(c.types, c.slack);
       const sink = new ResolvedBlockSink();
       const op = c.make(ctx, sink);
@@ -322,7 +322,7 @@ describe("R23.2/R23.3: finish runs in task-yielding slices", () => {
    * immediate still queued, however fast or slow the host.
    */
   for (const c of cases.filter((c) => c.oneOutput !== true))
-    it(`an immediate queued at the first push runs before the second: ${c.name}, downstream blocked with a resolved ready (R23.4)`, async () => {
+    it(`an immediate queued at the first push runs before the second: ${c.name}, downstream blocked with a resolved ready`, async () => {
       const { context: ctx } = await context(c.types, c.slack);
       const sink = new ResolvedBlockSink();
       const op = c.make(ctx, sink);
@@ -357,7 +357,7 @@ describe("R23.2/R23.3: finish runs in task-yielding slices", () => {
     }, 60_000);
 });
 
-describe("R23.2: the merge itself yields", () => {
+describe("the merge itself yields", () => {
   it("a timer set at the merge's first page read runs before finish completes", async () => {
     // OFFSET skips nearly every merged row, so nothing downstream yields; the runs exist before
     // finish, so the first read starts the merge (its passes and the final one).
@@ -401,7 +401,7 @@ describe("R23.2: the merge itself yields", () => {
   }, 60_000);
 });
 
-describe("R23.2/R23.3: the abort signal", () => {
+describe("the abort signal", () => {
   for (const spilled of [false, true])
     for (const group of [false, true])
       it(`an abort before finish rejects (${group ? "group top-k" : "sort"}, ${spilled ? "spilled" : "resident"})`, async () => {
@@ -580,11 +580,11 @@ describe("wide sort keys under a tight grant", () => {
     }, 60_000);
 });
 
-describe("review B7-p2b-2 #2: slices bound work, not rows", () => {
+describe("slices bound work, not rows", () => {
   // A controlled clock: each comparison costs one unit; the deadline is four units. The deadline
   // is checked every `TICKS` comparisons (`Slice.tick`), so a job yields within a few check
   // periods, never after thousands of comparisons.
-  it("refining equal prefixes yields within a few comparisons (reviewer: 1,664 units)", () => {
+  it("refining equal prefixes yields within a few comparisons", () => {
     let now = 0;
     const slice = new Slice(4, new TaskClock(() => now));
     const n = 400;
@@ -610,7 +610,7 @@ describe("review B7-p2b-2 #2: slices bound work, not rows", () => {
     for (let i = 0; i < n; i++) expect(tuples[i * TUPLE_WORDS + PREFIX_WORDS]).toBe(n - 1 - i);
   });
 
-  it("a merge sort yields within a few comparisons (reviewer: 5,120 units)", () => {
+  it("a merge sort yields within a few comparisons", () => {
     let now = 0;
     const slice = new Slice(4, new TaskClock(() => now));
     const ids = Int32Array.from({ length: 1024 }, (_, i) => 1024 - i);
@@ -630,7 +630,7 @@ describe("review B7-p2b-2 #2: slices bound work, not rows", () => {
   });
 
   it("400 keys sharing a 64 KiB prefix: finish's first synchronous segment stays short", async () => {
-    // The reviewer's operator case: 598 ms in one segment before the fix.
+    // Compared without yielding, these keys take about 600 ms in one segment.
     const types = [TEXT, INT];
     const { context: ctx, governor } = await context(types);
     const sink = new CollectSink();
@@ -686,7 +686,7 @@ describe("review B7-p2b-2 #2: slices bound work, not rows", () => {
   }, 60_000);
 });
 
-describe("review B7-p2b-2 #3: suspended sorts hold charged histograms", () => {
+describe("suspended sorts hold charged histograms", () => {
   it("two sorts suspended mid-finish both show their radix histograms in their grants", async () => {
     const make = async () => {
       const { context: ctx } = await context([INT]);
@@ -779,7 +779,7 @@ describe("top-N whose grant cannot hold the compaction reserve", () => {
   }, 120_000);
 });
 
-describe("review B7-p2c-1 #1: group top-k thresholds are charged", () => {
+describe("group top-k thresholds are charged", () => {
   const types = [INT, TEXT];
   const rows: Row[] = Array.from({ length: 66_000 }, (_, i) => [
     i % 1000,
@@ -821,7 +821,7 @@ describe("review B7-p2c-1 #1: group top-k thresholds are charged", () => {
     }
   };
 
-  it("every copied threshold byte is charged (review probe: 1,038,000 bytes)", async () => {
+  it("every copied threshold byte is charged (1,038,000 bytes)", async () => {
     const { context: ctx, governor } = await context(types);
     const sink = new CollectSink();
     const op = new GroupTopKOperator(
@@ -984,8 +984,8 @@ describe("review B7-p2c-1 #1: group top-k thresholds are charged", () => {
   });
 });
 
-describe("review B7-p2c-1 #2: the MSD stack is bounded and charged", () => {
-  // The reviewer's high-fanout keys: a shared first two bytes, then 65,536 two-row buckets.
+describe("the MSD stack is bounded and charged", () => {
+  // High-fanout keys: a shared first two bytes, then 65,536 two-row buckets.
   const n = 131_072;
   const fill = (t: Uint32Array) => {
     const S = TUPLE_WORDS;
@@ -996,7 +996,7 @@ describe("review B7-p2c-1 #2: the MSD stack is bounded and charged", () => {
       t[i * S + PREFIX_WORDS] = i;
     }
   };
-  it("two jobs in lockstep sort within a stack of n / 49 ranges (reviewer: 196,608 live numbers)", () => {
+  it("two jobs in lockstep sort within a stack of n / 49 ranges", () => {
     const S = TUPLE_WORDS;
     const a = new Uint32Array(n * S);
     const b = new Uint32Array(n * S);
@@ -1056,7 +1056,7 @@ describe("review B7-p2c-1 #2: the MSD stack is bounded and charged", () => {
   }, 60_000);
 });
 
-describe("review B7-p2b-1 resource probes", () => {
+describe("sort resource bounds", () => {
   for (const group of [false, true]) {
     const make = (
       types: PhysicalType[],
@@ -1103,7 +1103,7 @@ describe("review B7-p2b-1 resource probes", () => {
   }
 });
 
-describe("the merge sort checks its deadline inside run tails (review B7-p2b-2 #2)", () => {
+describe("the merge sort checks its deadline inside run tails", () => {
   it("a long tail copy reads the clock without any comparison", () => {
     // Two disjoint natural runs ([2^18..2^19-1] followed by [0..2^18-1]): the merge exhausts the
     // right run against the left run's minimum, then copies the 2^18-element left tail with zero
@@ -1139,7 +1139,7 @@ describe("the merge sort checks its deadline inside run tails (review B7-p2b-2 #
   });
 });
 
-describe("the store-wide operand decode checks its deadline per chunk (review B7-p2b-2 #3)", () => {
+describe("the store-wide operand decode checks its deadline per chunk", () => {
   it("an ICU sort that falls back to compare mode at its sort decodes in sliced chunks", async () => {
     // 6,000 distinct ~400-character values under an ICU collation, with a grant that holds the
     // rows and their distinct set but not the ranks' strings: the sort falls back to compare
@@ -1202,7 +1202,7 @@ describe("the store-wide operand decode checks its deadline per chunk (review B7
   }, 60_000);
 });
 
-describe("R23.5: one task clock per worker", () => {
+describe("one task clock per worker", () => {
   // The worker's clock reads a fake time here (restored after): every operator's deadline is a
   // Slice on it, as in production.
   function withTime(run: (advance: (ms: number) => number) => void): void {
@@ -1293,7 +1293,7 @@ const admissionReach = createReach("next-sort-scratch-admission", [
   "admitted",
 ]);
 afterAll(() => admissionReach.assertReached());
-describe("R19: sort scratch admission", () => {
+describe("sort scratch admission", () => {
   for (const kind of ["sort", "group"] as const)
     for (const refuseAt of [1, 2, 0])
       it(`${kind} constructs radix only after admission, refusal ${String(refuseAt)}`, async () => {

@@ -193,7 +193,7 @@ describe("lowering's errors carry PostgreSQL's SQLSTATE", () => {
   });
 });
 
-describe("transaction modes (ruling R11.2, review B6-p2b-2 findings 1 and 2)", () => {
+describe("transaction modes", () => {
   /** PostgreSQL's access mode after `begin` (on / off), or its SQLSTATE. */
   const pgMode = async (begin: string): Promise<string> => {
     try {
@@ -272,7 +272,7 @@ describe("transaction modes (ruling R11.2, review B6-p2b-2 findings 1 and 2)", (
   });
 });
 
-describe("HAVING names and frame offsets (review B6-p2b-3 finding 3)", () => {
+describe("HAVING names and frame offsets", () => {
   /** A fresh schema in both with `setup`; the lowered database. */
   const fixture = async (setup: readonly string[]): Promise<LoweredDatabase> => {
     await pg.exec("DROP SCHEMA IF EXISTS hf CASCADE; CREATE SCHEMA hf; SET search_path TO hf");
@@ -289,8 +289,8 @@ describe("HAVING names and frame offsets (review B6-p2b-3 finding 3)", () => {
     "CREATE TABLE e (id integer, v integer)",
     "INSERT INTO a VALUES (1, 10), (2, 20), (2, 5)",
     "INSERT INTO b VALUES (1, 7)",
-    // A NUMERIC key, where a RANGE offset is NUMERIC too and keeps its exact sign (review
-    // B6-p2b-5: -1e-400 is negative).
+    // A NUMERIC key, where a RANGE offset is NUMERIC too and keeps its exact sign (-1e-400 is
+    // negative).
     "CREATE TABLE n (id integer, v numeric)",
     "INSERT INTO n VALUES (1, 1.5), (2, 2), (2, NULL)",
   ];
@@ -501,8 +501,8 @@ describe("HAVING names and frame offsets (review B6-p2b-3 finding 3)", () => {
       "1",
       "'1'",
       "INTERVAL '1 day'",
-      // Review B6-p2b-4: a sign is not a value. Signed zeros are zero; ROWS / GROUPS round a
-      // numeric literal half away from zero before the sign check (-0.4 is 0, -0.5 is -1).
+      // A sign is not a value. Signed zeros are zero; ROWS / GROUPS round a numeric literal half
+      // away from zero before the sign check (-0.4 is 0, -0.5 is -1).
       "-0",
       "- 0",
       "-0.0",
@@ -512,12 +512,12 @@ describe("HAVING names and frame offsets (review B6-p2b-3 finding 3)", () => {
       "-0.4",
       "-0.5",
       "1.5",
-      // Review B6-p2b-5: sign and zero from the digits, past what a double holds.
+      // Sign and zero from the digits, past what a double holds.
       "1e-400",
       "-1e-400",
       "1e400",
       "-0e-400",
-      // Review B6-p2b-6: the signed bigint range, [-2^63, 2^63 - 1], exactly, with the rounding
+      // The signed bigint range, [-2^63, 2^63 - 1], exactly, with the rounding
       // neighbourhoods on both sides.
       "9223372036854775807",
       "9223372036854775807.4",

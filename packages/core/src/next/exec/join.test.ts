@@ -139,7 +139,7 @@ describe("hash join: examples", () => {
     );
   });
 
-  it("a mark's NULL residual makes the match UNKNOWN (ruling R20.1)", async () => {
+  it("a mark's NULL residual makes the match UNKNOWN", async () => {
     const s = spec("mark", [INT, INT], [INT, INT], 1, { correlated: 0 });
     // Residual: probe payload < build payload, NULL when the build payload is NULL.
     const residual = (p: Row, b: Row) =>
@@ -168,7 +168,7 @@ describe("hash join: examples", () => {
     );
   });
 
-  it("a mark's filter is the subquery's WHERE: rows where it is NULL take no part (R20.5)", async () => {
+  it("a mark's filter is the subquery's WHERE: rows where it is NULL take no part", async () => {
     // p(x = 1, w = 0), b(y = 1, z = NULL): x NOT IN (SELECT y FROM b WHERE b.z > p.w) is TRUE
     // in PostgreSQL, so the mark (x IN …) is FALSE. As a residual it would be NULL.
     const s = spec("mark", [INT, INT], [INT, INT], 1, { correlated: 0 });
@@ -191,7 +191,7 @@ describe("hash join: examples", () => {
     ).toThrow("Only a mark join has a filter");
   });
 
-  it("1 NOT IN (SELECT 1 WHERE NULL::int > 0) is TRUE: the WHERE excludes the row (review #5)", async () => {
+  it("1 NOT IN (SELECT 1 WHERE NULL::int > 0) is TRUE: the WHERE excludes the row", async () => {
     const s = spec("mark", [INT], [INT, INT], 1, { correlated: 0 });
     const where = (_p: Row, b: Row) => (b[1] === null ? null : (b[1] as number) > 0);
     const result = await runJoin({ ...s, filter: residualOf(1, where) }, [[1, null]], [[1]]);
@@ -606,7 +606,7 @@ describe("hash join: spill", () => {
   });
 
   for (const pad of [450, 700, 850])
-    it(`${String(pad)} KiB values progress in row-sized spill steps (review #1)`, async () => {
+    it(`${String(pad)} KiB values progress in row-sized spill steps`, async () => {
       // Keep the original 450 KiB case; eager spilling now avoids its staging loans.
       // 850 KiB values force loans even when a one-row probe is borrowed instead of copied.
       const types = [INT, TEXT];
@@ -770,7 +770,7 @@ describe("hash join: spill", () => {
   });
 });
 
-describe("hash join: R23.1 two joins interleaved on one worker", () => {
+describe("hash join: two joins interleaved on one worker", () => {
   it("spilled joins with different key types keep their own scratch", async () => {
     // Both spill, block on their sinks and resume interleaved: shared module scratch (key
     // extraction, the mark join's compatibility test) would mix their rows.
@@ -880,7 +880,7 @@ describe("hash join: lifecycle", () => {
     expect(spill.bytesInUse).toBe(0);
   });
 
-  it("a cancel while a spill file is being created leaks no spill space (review B7-p2a #3)", async () => {
+  it("a cancel while a spill file is being created leaks no spill space", async () => {
     const service = new MemorySpillService();
     let resume: (() => void) | null = null;
     let entered: (() => void) | null = null;

@@ -6,9 +6,9 @@
  * A failed transaction does not stop the chain. `serializeTransactions: false` (benchmarks) lets
  * them overlap, which shows the probe can see an overlap.
  *
- * The chain belongs to the connection object, not to an acquisition (review B1-p2h-2 finding 1):
+ * The chain belongs to the connection object, not to an acquisition:
  * acquisitions, and backends, handed the same object share it, so a stealing acquisition's fence
- * waits for its predecessor's transaction. The reviewer's simulator and fake-indexeddb probes, and
+ * waits for its predecessor's transaction. The simulator and fake-indexeddb cases, and
  * seeded steal/release interleavings over two backends, check that.
  */
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
@@ -117,8 +117,8 @@ describe("every transaction of a connection runs through one serialized chain", 
   });
 });
 
-describe("one chain per connection object, across acquisitions and backends (review B1-p2h-2 finding 1)", () => {
-  it("the reviewer's simulator probe: a steal's fence waits for the predecessor's transaction", async () => {
+describe("one chain per connection object, across acquisitions and backends", () => {
+  it("on the simulator, a steal's fence waits for the predecessor's transaction", async () => {
     const inner = simIndexedDb(new SimDisk());
     let held = false;
     let live = 0;
@@ -165,7 +165,7 @@ describe("one chain per connection object, across acquisitions and backends (rev
     expect(observed).toBe(1);
   });
 
-  it("the reviewer's fake-indexeddb probe: no second native transaction before the first ends", async () => {
+  it("on fake-indexeddb, no second native transaction before the first ends", async () => {
     const factory = new IDBFactory();
     let native: IDBDatabase | null = null;
     const opening = {

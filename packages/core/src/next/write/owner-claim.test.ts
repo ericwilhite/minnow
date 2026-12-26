@@ -18,7 +18,7 @@ const assertClaimed = (governor: MemoryGovernor) =>
 const assertFree = (governor: MemoryGovernor) => claimWriteOwner(governor).release();
 
 // With a caller's signal (`Harness.signal`), the refusal's own abort must still reach the writer:
-// an open that passed the caller's signal alone left it waiting (#122 round 3).
+// an open that passed the caller's signal alone would leave it waiting.
 it.each([false, true])(
   "a refused startup handoff leaves no writer waiting for unrelated credit (caller's signal: %s)",
   async (withCaller) => {
@@ -180,7 +180,7 @@ it("frees the governor after a failed close, so recovery can reopen", async () =
   const settled = vi.spyOn(path.sequences, "settled").mockRejectedValueOnce(failure);
   await expect(path.close()).rejects.toBe(failure);
   settled.mockRestore();
-  // owner/native.ts closes the storage and reopens a fresh write path on the same governor.
+  // owner/native-boot.ts closes the storage and reopens a fresh write path on the same governor.
   await failed.close().catch(() => undefined);
   const fresh = await storage(governor);
   try {

@@ -18,6 +18,8 @@
 import type { PageEntry } from "../format/manifest.js";
 import { PageEncoding as IMPORTED_PageEncoding } from "../format/manifest.js";
 import { ByteSet } from "../hash/byte-set.js";
+import { INT64_MAX, INT64_MIN } from "../types.js";
+import { INT128_MAX, INT128_MIN } from "../vector/int128.js";
 import type { FlatVector } from "../vector/vector.js";
 import {
   checkDictionaryCodes,
@@ -40,10 +42,6 @@ const ValueTag = IMPORTED_ValueTag;
 type Rows = Uint16Array | Uint32Array | Int32Array;
 
 const TWO32 = 4_294_967_296;
-const INT64_MIN = -(2n ** 63n);
-const INT64_MAX = 2n ** 63n - 1n;
-const INT128_MIN = -(2n ** 127n);
-const INT128_MAX = 2n ** 127n - 1n;
 
 /** Decode buffers for the pages that are compared after decoding; grown by the owner (charged). */
 export interface SelectScratch {
