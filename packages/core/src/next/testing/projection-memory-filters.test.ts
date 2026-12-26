@@ -25,7 +25,7 @@ import {
 useMemoryWaitHarness();
 
 describe("projection expression memory classification and warm-cache eviction", () => {
-  it("Round 10: handles varlen filter ExpressionMemoryError cleanly, classifies impossible projections beside tiny live queries as overCap: true, and serves fixed scalar max(length(upper(body))) after unrelated SELECT", async () => {
+  it("handles varlen filter ExpressionMemoryError cleanly, classifies impossible projections beside tiny live queries as overCap: true, and serves fixed scalar max(length(upper(body))) after unrelated SELECT", async () => {
     Governor.stallAfterMs = null;
 
     // Fable P1: 2048 x 1 KiB memtable + 300 x 4 KiB durable WHERE lower/upper/trim/replace(body) = 'x'
@@ -435,7 +435,7 @@ describe("projection expression memory classification and warm-cache eviction", 
     }
   });
 
-  it("Round 12: nested and multi-term pushed filters over memtable and durable rows at 64 MiB", async () => {
+  it("nested and multi-term pushed filters over memtable and durable rows at 64 MiB", async () => {
     Governor.stallAfterMs = null;
     // Astra P2 #1 + Fable P2-1 Repro A/B: memtable & durable 1 MiB nested/multi-term filters @ 64 MiB
     const backend = new MemoryBackend();
@@ -493,7 +493,7 @@ describe("projection expression memory classification and warm-cache eviction", 
     }
   });
 
-  it("Round 12: multi-term and additive filters over 20 durable 1 MiB rows at 64 MiB", async () => {
+  it("multi-term and additive filters over 20 durable 1 MiB rows at 64 MiB", async () => {
     Governor.stallAfterMs = null;
     // Neon P1 + Fable P3 doubling: durable 20 x 1 MiB multi-term & additive filters @ 64 MiB
     const backend = new MemoryBackend();
@@ -543,7 +543,7 @@ describe("projection expression memory classification and warm-cache eviction", 
     }
   });
 
-  it("Round 12: FilterOperator HAVING and subquery filters reclaim and classify", async () => {
+  it("FilterOperator HAVING and subquery filters reclaim and classify", async () => {
     Governor.stallAfterMs = null;
     // Neon P2: non-pushed FilterOperator (LIMIT subquery WHERE & HAVING) reclaims and classifies
     const backend = new MemoryBackend();
@@ -604,7 +604,7 @@ describe("projection expression memory classification and warm-cache eviction", 
     }
   });
 
-  it("Round 12: DML with ModifySpool and owned JSON delivery succeeds at the default cap", async () => {
+  it("DML with ModifySpool and owned JSON delivery succeeds at the default cap", async () => {
     Governor.stallAfterMs = null;
     // Fable P2-2: DML with ModifySpool + owned JsonPhaseOperator delivery succeeds at default cap
     const opened = await productionOwner();
@@ -649,7 +649,7 @@ describe("projection expression memory classification and warm-cache eviction", 
     }
   });
 
-  it("Round 12: single-row inserts beside a parked cursor classify by whether they can ever fit", async () => {
+  it("single-row inserts beside a parked cursor classify by whether they can ever fit", async () => {
     Governor.stallAfterMs = null;
     // Astra P2 #2: impossible 32 MiB single-row db.insert @ 64 MiB stays overCap: true beside a
     //    parked cursor, while feasible 16 MiB stays overCap: false and succeeds after cursor close.
@@ -714,7 +714,7 @@ describe("projection expression memory classification and warm-cache eviction", 
     }
   });
 
-  it("Round 13 (Astra P1): FilterOperator evaluates compound nextval() predicates row-by-row so memory growth never advances a sequence twice", async () => {
+  it("FilterOperator evaluates compound nextval() predicates row-by-row so memory growth never advances a sequence twice", async () => {
     const t = table("t", { id: column.integer(), body: column.text() }, { primaryKey: ["id"] });
     const backend = new MemoryBackend();
     const owner = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
@@ -746,7 +746,7 @@ describe("projection expression memory classification and warm-cache eviction", 
     }
   });
 
-  it("Round 13 (Astra P2 #1 + Neon P1): fresh memtable pushed filters capture retired varlen bytes and avoid spin loops", async () => {
+  it("fresh memtable pushed filters capture retired varlen bytes and avoid spin loops", async () => {
     const t = table("t", { id: column.integer(), body: column.text() }, { primaryKey: ["id"] });
     const backend = new MemoryBackend();
     const owner = await openOwner({ backend, memoryLimitBytes: 64 * MiB });

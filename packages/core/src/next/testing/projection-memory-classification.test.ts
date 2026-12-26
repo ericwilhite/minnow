@@ -277,7 +277,7 @@ describe("projection expression memory classification and warm-cache eviction", 
     }
   });
 
-  it("Round 10: pre-charged single-copy readRows allocates 0 B on over-cap refusal, bounds 1x2x24 MiB to 48 MiB, is column-order independent, and matches cold/warm at 128 MiB", async () => {
+  it("pre-charged single-copy readRows allocates 0 B on over-cap refusal, bounds 1x2x24 MiB to 48 MiB, is column-order independent, and matches cold/warm at 128 MiB", async () => {
     Governor.stallAfterMs = null;
     const OrigU8 = globalThis.Uint8Array;
     const trackLargeAllocs = async (fn: () => Promise<void>): Promise<number> => {

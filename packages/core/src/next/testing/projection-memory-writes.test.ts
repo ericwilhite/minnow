@@ -22,7 +22,7 @@ import {
 useMemoryWaitHarness();
 
 describe("projection expression memory classification and warm-cache eviction", () => {
-  it("Round 13 (Astra P2 #2 + Neon P2): parked-cursor inserts use exact cell byte floors across UTF-8, json, jsonb, and text[]", async () => {
+  it("parked-cursor inserts use exact cell byte floors across UTF-8, json, jsonb, and text[]", async () => {
     const t = table("t", { id: column.integer(), body: column.text() }, { primaryKey: ["id"] });
     const u = table(
       "u",
@@ -144,7 +144,7 @@ describe("projection expression memory classification and warm-cache eviction", 
     }
   });
 
-  it("Round 13/14 (Fable P1 + P2): UPDATE ... RETURNING under tight cap never hangs, succeeds cleanly when feasible after idle flush, and never flips after overCap:true", async () => {
+  it("UPDATE ... RETURNING under tight cap never hangs, succeeds cleanly when feasible after idle flush, and never flips after overCap:true", async () => {
     const previousStall = Governor.stallAfterMs;
     Governor.stallAfterMs = null;
     try {
@@ -298,7 +298,7 @@ describe("projection expression memory classification and warm-cache eviction", 
     }
   });
 
-  it("Round 14 (Astra P2-1/2/3 + Neon P1): classifies VALUES overflow, RETURNING/MERGE parked-cursor pool loans, and array string literals accurately", async () => {
+  it("classifies VALUES overflow, RETURNING/MERGE parked-cursor pool loans, and array string literals accurately", async () => {
     // 1. Astra P2-3: SQL INSERT ... VALUES overflow throws typed deterministic MemoryAdmissionError.
     {
       const t = table("t", { id: column.integer(), body: column.text() }, { primaryKey: ["id"] });
@@ -468,7 +468,7 @@ describe("projection expression memory classification and warm-cache eviction", 
     }
   });
 
-  it("Round 15 (Astra P2-1/2/3, Neon P1-1/2 & P2-1, Fable P2): classifies VALUES/SpillIo/ResultSink/array literals and eliminates db.transaction() DET->OK flips", async () => {
+  it("classifies VALUES/SpillIo/ResultSink/array literals and eliminates db.transaction() DET->OK flips", async () => {
     // 1. Astra P2-1/2/3 + Neon P1-1/2 + Neon P2-1 on a 64 MiB disk-backed DB.
     const backend = new MemoryBackend();
     const pad = table("pad", { id: column.integer(), body: column.text() }, { primaryKey: ["id"] });

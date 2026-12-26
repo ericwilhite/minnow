@@ -887,7 +887,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   }, 60_000);
 
-  it("matches PostgreSQL for R7–R18 derived pull-up, predicate cost ordering, and constant folding", async () => {
+  it("matches PostgreSQL for derived pull-up, predicate cost ordering, and constant folding", async () => {
     const schema = PARAMETERIZED_DIFF_SCHEMA;
     const harness = createParameterizedDiffHarness();
     const runParameterizedDiff = harness.run;
@@ -1479,7 +1479,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   }, 60_000);
 
-  it("matches PostgreSQL for R19–R37 numeric/float/cast folding and error ordering", async () => {
+  it("matches PostgreSQL for numeric/float/cast folding and error ordering", async () => {
     const harness = createParameterizedDiffHarness();
     const runParameterizedDiff = harness.run;
     try {
@@ -1783,7 +1783,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   }, 60_000);
 
-  it("matches PostgreSQL for R38–R55 high-scale numeric math folding", async () => {
+  it("matches PostgreSQL for high-scale numeric math folding", async () => {
     const harness = createParameterizedDiffHarness();
     const runParameterizedDiff = harness.run;
     try {
@@ -2012,7 +2012,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   }, 60_000);
 
-  it("matches PostgreSQL for R56–R79 numeric offsets, constant barriers, and JSON LIMIT deferral", async () => {
+  it("matches PostgreSQL for numeric offsets, constant barriers, and JSON LIMIT deferral", async () => {
     const schema = PARAMETERIZED_DIFF_SCHEMA;
     const harness = createParameterizedDiffHarness();
     const runParameterizedDiff = harness.run;
@@ -2224,7 +2224,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   }, 60_000);
 
-  it("matches PostgreSQL for R80/R81 zero-source constant barriers, FULL JOIN WHERE FALSE, and nullable IN ordering", async () => {
+  it("matches PostgreSQL for zero-source constant barriers, FULL JOIN WHERE FALSE, and nullable IN ordering", async () => {
     const cases = [
       // R80: true uncertain constants still reach later errors ahead of row filters, and
       // leading zero-source errors run on ready[0] before nonmatching equijoins.
@@ -3378,7 +3378,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   });
 
-  it("closes R4 gaps: derived sources in JOIN ON, join.left/right scope, and aggregate EXISTS forms", async () => {
+  it("handles derived sources in JOIN ON, join.left/right scope, and aggregate EXISTS forms", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -3485,7 +3485,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     );
   });
 
-  it("closes R6 gaps: wildcard derived source ambiguity, parenthesized join ON target exclusion, and comma FROM boundaries", async () => {
+  it("handles wildcard derived source ambiguity, parenthesized join ON target exclusion, and comma FROM boundaries", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -3563,7 +3563,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   });
 
-  it("closes R7 gaps: NATURAL outer ON, parse-time parenthesized/comma join scopes, USING across comma, and USING wildcard output columns", async () => {
+  it("handles NATURAL outer ON, parse-time parenthesized/comma join scopes, USING across comma, and USING wildcard output columns", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -3670,7 +3670,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   });
 
-  it("closes R8 gaps: comma-window USING wildcard, parenthesized NATURAL left operand, step-by-step surviving owners, and hoisted bare qualification", async () => {
+  it("handles comma-window USING wildcard, parenthesized NATURAL left operand, step-by-step surviving owners, and hoisted bare qualification", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -3779,7 +3779,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   });
 
-  it("closes R9 gaps: scoped merged-column rewrites, duplicate left-side NATURAL owners, and inner parenthesized ON bare qualification", async () => {
+  it("handles scoped merged-column rewrites, duplicate left-side NATURAL owners, and inner parenthesized ON bare qualification", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -3861,7 +3861,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   });
 
-  it("closes R10 regression: FULL JOIN USING merged column qualifies to COALESCE(u.id, c.id) in subsequent JOIN ON", async () => {
+  it("qualifies FULL JOIN USING merged column to COALESCE(u.id, c.id) in subsequent JOIN ON", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -3906,7 +3906,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     );
   });
 
-  it("closes R11 gaps: correlated subquery reads COALESCE(u.id, c.id) from FULL JOIN USING and outerProbePrefix retains FULL JOIN NULL-extended rows", async () => {
+  it("reads COALESCE(u.id, c.id) from FULL JOIN USING in correlated subqueries and retains FULL JOIN NULL-extended rows in outerProbePrefix", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -3982,7 +3982,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     );
   });
 
-  it("closes R12 gaps: refuses right-nested/post-comma FULL or RIGHT JOIN (0A000) and qualifies parenthesized correlated ON subqueries", async () => {
+  it("refuses right-nested/post-comma FULL or RIGHT JOIN (0A000) and qualifies parenthesized correlated ON subqueries", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -4052,7 +4052,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   });
 
-  it("closes R13 gaps: refuses direct mutation FULL JOIN, FULL JOIN after parenthesized ON and a shadowed USING column in ON (0A000), and reads the outer row past a shadowing alias and in a derived FROM of EXISTS", async () => {
+  it("refuses direct mutation FULL JOIN, FULL JOIN after parenthesized ON, and shadowed USING column in ON (0A000), and reads outer rows past shadowing aliases", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -4123,7 +4123,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   });
 
-  it("closes R14 gaps: preserves inner/derived alias shadowing in probe replacement, takes a correlated LEFT JOIN ON and refuses a FULL JOIN (0A000)", async () => {
+  it("preserves inner/derived alias shadowing in probe replacement, accepts correlated LEFT JOIN ON, and refuses FULL JOIN (0A000)", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -4208,7 +4208,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   });
 
-  it("closes R15 gaps: per-join local-alias visibility and correlated scalar/aggregate FULL JOIN refusal (0A000)", async () => {
+  it("enforces per-join local-alias visibility and refuses correlated scalar/aggregate FULL JOIN (0A000)", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -4277,7 +4277,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   });
 
-  it("closes R16 gaps: scalar MAX(t.id) local shadowing and parse-time parenthesized JOIN ON / hoisted predicate alias scopes", async () => {
+  it("preserves scalar MAX(t.id) local shadowing and parse-time parenthesized JOIN ON / hoisted predicate alias scopes", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -4353,7 +4353,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await runDiff(schema, sql, ["SELECT id, v FROM t ORDER BY id"], true);
   });
 
-  it("closes R17 P1: qualifyCorrelatedReferences honors scopedAliasesOf(join) when preceding alias shares outer table name", async () => {
+  it("qualifyCorrelatedReferences honors scopedAliasesOf(join) when preceding alias shares outer table name", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -4397,7 +4397,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await runDiff(schema, sql, ["SELECT id, v FROM t ORDER BY id"], true);
   });
 
-  it("closes R18 P1: validateBlockScope and validateBlockRecordedScopes honor parse-time scopedAliases in nested JOIN ON and hoisted predicates", async () => {
+  it("validateBlockScope and validateBlockRecordedScopes honor parse-time scopedAliases in nested JOIN ON and hoisted predicates", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
