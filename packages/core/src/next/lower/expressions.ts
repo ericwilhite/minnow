@@ -519,11 +519,6 @@ function lowerLiteral(expression: Extract<Expression, { kind: "literal" }>): Typ
       }
       case "date":
         return { expr: dateConstant(text), nullable: false, big: false };
-      case "json":
-      case "jsonb":
-        // JSON_TABLE literals have already crossed the shipped front end's
-        // normalizer. It cannot supply their original number spelling to the raw JSON core.
-        throw unsupported("function", "front-end materialized JSON without source spelling");
       case "interval": {
         return { expr: parseIntervalFromDomainValue(value), nullable: false, big: false };
       }

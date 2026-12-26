@@ -1851,6 +1851,8 @@ function nativeJsonTableDocumentText(expression: Expression): string {
  */
 function nativeJsonTableAtPath(member: unknown, path: string): unknown {
   const text = path.trim();
+  const unsupported = () => new TypeError(`JSON_TABLE path is not supported: ${text}`);
+  if (/^(?:lax|strict)\s/iu.test(text)) throw unsupported();
   if (!text.startsWith("$")) throw new TypeError("JSON_TABLE paths start at $");
   let current: unknown[] = [member];
   const elements = (value: unknown): readonly unknown[] =>
@@ -1873,7 +1875,9 @@ function nativeJsonTableAtPath(member: unknown, path: string): unknown {
       cursor += 1;
       const start = cursor;
       while (cursor < text.length && /[A-Za-z0-9_]/.test(text[cursor] ?? "")) cursor += 1;
-      if (cursor === start) throw new TypeError("JSON_TABLE path expects a member name after .");
+      if (cursor === text.length && cursor === start)
+        throw new TypeError("JSON_TABLE path expects a member name after .");
+      if (cursor === start) throw unsupported();
       current = named(text.slice(start, cursor));
       continue;
     }
@@ -1892,9 +1896,8 @@ function nativeJsonTableAtPath(member: unknown, path: string): unknown {
         current = named(quoted[1]);
         continue;
       }
-      throw new TypeError(`JSON_TABLE paths take array indexes and member names, not: ${inner}`);
     }
-    throw new TypeError(`JSON_TABLE path is not understood: ${text}`);
+    throw unsupported();
   }
   return current.length === 1 ? current[0] : undefined;
 }
@@ -15495,7 +15498,7 @@ class Parser {
         }
         this.#expectPunctuation(")");
         this.#expectPunctuation(")");
-        const alias = this.#sourceAlias();
+        const alias = this.#sourceAlias() ?? (this.legacy === undefined ? "json_table" : undefined);
         if (alias === undefined) throw new TypeError("JSON_TABLE requires an alias");
         const derived =
           this.legacy !== undefined

@@ -143,7 +143,7 @@ export const FRONT_END_STATES: ReadonlyArray<readonly [RegExp, string]> = [
   [SIZE_LIMIT, "54000"],
   // SQL that PostgreSQL runs.
   [
-    /^Row constructors cannot nest$|^A row constructor is only allowed in |^CUBE supports at most | positions cannot be used with SELECT \*|^GENERATE_SERIES arguments cannot refer to table rows$|^ON CONFLICT DO UPDATE cannot reassign the conflict key$/u,
+    /^Row constructors cannot nest$|^A row constructor is only allowed in |^CUBE supports at most | positions cannot be used with SELECT \*|^GENERATE_SERIES arguments cannot refer to table rows$|^ON CONFLICT DO UPDATE cannot reassign the conflict key$|^JSON_TABLE (?:currently requires a constant document|document must be JSON text)$/u,
     "0A000",
   ],
   [/^number of columns does not match number of values$/u, "42601"],

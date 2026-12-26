@@ -383,8 +383,8 @@ for the semver and stored-format compatibility policy.
   plain `GROUP BY`.
 - **More PostgreSQL spellings (`@minnowdb/core`).** `TRIM(LEADING 'x')`, `TRIM(BOTH a, 'xy')`, and
   `TRIM(FROM a)`; `CURRENT_TIMESTAMP(3)` and any greater precision; a `RETURNING` label without `AS`
-  (`RETURNING id key`); `[[]]` as an array parameter, which is the empty array; and a subquery in `FROM`
-  without an alias.
+  (`RETURNING id key`); `[[]]` as an array parameter, which is the empty array; and a subquery or
+  `JSON_TABLE` in `FROM` without an alias.
 - **SQL that should fail (`@minnowdb/core`).** `LAG('x')`, `FIRST_VALUE(NULL)`, `ANY_VALUE('x')`,
   `JSON_AGG('x')`, and `MODE()` or `PERCENTILE_DISC` over `'x'` fail with `42804`, and `ARRAY_AGG('x')`
   with `42725`, as in PostgreSQL. Give the value a type: `LAG('x'::text)`.

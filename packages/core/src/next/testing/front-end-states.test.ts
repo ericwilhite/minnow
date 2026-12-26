@@ -113,6 +113,18 @@ const CASES: ReadonlyArray<readonly [sql: string, message: string, source?: "pub
     "SELECT * FROM JSON_TABLE('{}', '$.a' COLUMNS (v INT PATH '$')) j",
     "JSON_TABLE row path supports only",
   ],
+  ...["$.*", "$[0 to 1]", "$.a ? (@ > 1)", "strict $"].map((path): readonly [string, string] => [
+    `SELECT * FROM JSON_TABLE('{}', '$' COLUMNS (v INT PATH '${path}')) j`,
+    "JSON_TABLE path is not supported: ",
+  ]),
+  [
+    "SELECT 1 FROM b, JSON_TABLE(b.id::text, '$' COLUMNS (v INT PATH '$')) j",
+    "JSON_TABLE currently requires a constant document",
+  ],
+  [
+    "SELECT 1 FROM JSON_TABLE(NULL, '$' COLUMNS (v INT PATH '$')) j",
+    "JSON_TABLE document must be JSON text",
+  ],
   [
     "SELECT 1 FROM a RIGHT JOIN jsonb_array_elements(to_jsonb(a.id)) AS x ON true",
     "invalid reference to FROM-clause entry for table in the arguments of x",

@@ -255,6 +255,15 @@ it.each([
   await expect(core.execute(sql)).rejects.toMatchObject({ sqlState: code });
 });
 
+it.each([
+  "SELECT * FROM JSON_TABLE('[1, 2]', '$[*]' COLUMNS (v INT PATH '$'))",
+  "SELECT json_table.v FROM JSON_TABLE('[1, 2]', '$[*]' COLUMNS (v INT PATH '$')) WHERE v > 1",
+])("names a JSON_TABLE without an alias json_table, as PG: %s", async (sql) => {
+  const result = await core.execute(sql);
+  if (!("batches" in result)) throw new Error("Expected JSON_TABLE rows");
+  expect(oracleRows(result)).toEqual((await pg.query(sql)).rows);
+});
+
 it("reads a document that is no array as one row of $[*]", async () => {
   const sql = `SELECT v FROM JSON_TABLE('{"v": 7}', '$[*]' COLUMNS (v INT PATH '$.v')) AS j`;
   const result = await core.execute(sql);
