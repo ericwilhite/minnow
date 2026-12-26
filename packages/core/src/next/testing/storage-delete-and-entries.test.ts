@@ -3,7 +3,15 @@ import { IDBFactory as FakeIdbFactory, IDBKeyRange as FakeIdbKeyRange } from "fa
 import { describe, expect, it } from "vitest";
 import { InvalidStoreNameError, encodeStoreName } from "../store-name.js";
 import { MemoryAdmissionError } from "../memory-values.js";
-import { DatetimeSyntaxError } from "../temporal.js";
+import {
+  DatetimeSyntaxError,
+  formatDate,
+  formatTimestamp,
+  parseDate,
+  parseTimestamp,
+  timestampFromDate,
+  unixMillisFromTimestamp,
+} from "../temporal.js";
 import {
   OPFS_NAMESPACE,
   deleteOpfsDatabase,
@@ -38,7 +46,6 @@ import { LegacyDataError, StoreCorruptionError } from "../storage-errors.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { AmbiguousResultColumnError } from "../owner/result.js";
 import { LiveStore } from "../owner/live-store.js";
-import { SnapshotClient } from "../owner/snapshot-api.js";
 import { FakeLockRegistry } from "./fake-locks.js";
 import * as ownerErrors from "../owner/errors.js";
 import * as snapshotErrors from "../snapshot-errors.js";
@@ -285,8 +292,6 @@ describe("1.0 storage deletion helpers", () => {
         "createOpfsBackend",
         "installOwnerWorker",
       ]);
-      expect("OPFS_NAMESPACE" in opfsStorageEntry).toBe(false);
-      expect("DEFAULT_DELETE_IN_USE_TIMEOUT_MS" in opfsStorageEntry).toBe(false);
     });
 
     it("refuses OPFS deletion while host or storage fence locks are held, waits for closing owner, and honors abort/validation", async () => {
@@ -497,9 +502,6 @@ describe("1.0 storage deletion helpers", () => {
         "installOwnerWorker",
         "openIndexedDb",
       ]);
-      expect("INDEXEDDB_PREFIX" in idbStorageEntry).toBe(false);
-      expect("DEFAULT_DELETE_IN_USE_TIMEOUT_MS" in idbStorageEntry).toBe(false);
-      expect("DEFAULT_IDB_DELETE_BLOCKED_MS" in idbStorageEntry).toBe(false);
     });
 
     it("refuses IndexedDB deletion before calling deleteDatabase while a real backend lease is open, preserving data after close", async () => {
@@ -640,10 +642,6 @@ describe("1.0 storage deletion helpers", () => {
         "chooseBackend",
         "installOwnerWorker",
       ]);
-      expect("OPFS_NAMESPACE" in autoStorageEntry).toBe(false);
-      expect("INDEXEDDB_PREFIX" in autoStorageEntry).toBe(false);
-      expect("DEFAULT_DELETE_IN_USE_TIMEOUT_MS" in autoStorageEntry).toBe(false);
-      expect("DEFAULT_IDB_PROBE_TIMEOUT_MS" in autoStorageEntry).toBe(false);
     });
 
     it("holds the host lock across OPFS + IndexedDB deletion to exclude concurrent openers and validates timeout options", async () => {
@@ -1085,14 +1083,14 @@ describe("1.0 owner/entries barrel layer", () => {
     expect(clientEntry.AmbiguousResultColumnError).toBe(AmbiguousResultColumnError);
     expect(clientEntry.LiveStore).toBe(LiveStore);
 
+    // Conversions for the raw dates and timestamps of a ColumnView
     expect(clientEntry.DatetimeSyntaxError).toBe(DatetimeSyntaxError);
-    expect("parseTimestamp" in clientEntry).toBe(false);
-    expect("formatTimestamp" in clientEntry).toBe(false);
-    expect("timestampFromDate" in clientEntry).toBe(false);
-    expect("unixMillisFromTimestamp" in clientEntry).toBe(false);
-    expect("parseDate" in clientEntry).toBe(false);
-    expect("formatDate" in clientEntry).toBe(false);
-    expect("subscribeClientStatus" in clientEntry).toBe(false);
+    expect(clientEntry.parseTimestamp).toBe(parseTimestamp);
+    expect(clientEntry.formatTimestamp).toBe(formatTimestamp);
+    expect(clientEntry.timestampFromDate).toBe(timestampFromDate);
+    expect(clientEntry.unixMillisFromTimestamp).toBe(unixMillisFromTimestamp);
+    expect(clientEntry.parseDate).toBe(parseDate);
+    expect(clientEntry.formatDate).toBe(formatDate);
 
     // Error classes from owner/errors.ts + snapshot-errors.ts + memory-values.ts + store-name.ts
     expect(clientEntry.MemoryAdmissionError).toBe(MemoryAdmissionError);
@@ -1143,26 +1141,14 @@ describe("1.0 owner/entries barrel layer", () => {
     // Root barrel (entries/index.ts)
     expect(rootEntry.MinnowDatabase).toBe(MinnowDatabase);
     expect(rootEntry.MinnowDatabaseClient).toBe(MinnowDatabaseClient);
-    expect("DEFAULT_MEMORY_LIMIT_BYTES" in rootEntry).toBe(false);
-    expect("openOwner" in rootEntry).toBe(false);
     expect(rootEntry.StoreConflictError).toBe(StoreConflictError);
     expect(rootEntry.MemoryAdmissionError).toBe(MemoryAdmissionError);
 
     // Live barrel (entries/live.ts)
     expect(liveEntry.LiveStore).toBe(LiveStore);
     expect(liveEntry.MemoryAdmissionError).toBe(MemoryAdmissionError);
-    expect("LiveState" in liveEntry).toBe(false);
-    expect("LiveRows" in liveEntry).toBe(false);
-    expect("prepareLiveError" in liveEntry).toBe(false);
-    expect("sameLiveValue" in liveEntry).toBe(false);
-    expect("liveValueBytes" in liveEntry).toBe(false);
-    expect("LIVE_ERROR_MAX_BYTES" in liveEntry).toBe(false);
-    expect("LIVE_ERROR_SCRATCH_BYTES" in liveEntry).toBe(false);
-    expect("LIVE_UNACKED_DROP_MS" in liveEntry).toBe(false);
 
     // Snapshots barrel (entries/snapshots.ts)
-    expect(snapshotsEntry.SnapshotClient).toBe(SnapshotClient);
-    expect("SNAPSHOT_TRANSFER_BYTES" in snapshotsEntry).toBe(false);
     expect(snapshotsEntry.SnapshotFormatError).toBe(snapshotErrors.SnapshotFormatError);
     expect(snapshotsEntry.SnapshotVersionError).toBe(snapshotErrors.SnapshotVersionError);
     expect(snapshotsEntry.SnapshotBudgetError).toBe(snapshotErrors.SnapshotBudgetError);

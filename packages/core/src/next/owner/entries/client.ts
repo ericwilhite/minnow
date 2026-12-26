@@ -74,7 +74,17 @@ export type {
   ExplainDescription,
 } from "../inspection.js";
 
-export { DatetimeSyntaxError } from "../../temporal.js";
+export {
+  DatetimeSyntaxError,
+  formatDate,
+  formatTimestamp,
+  parseDate,
+  parseTimestamp,
+  timestampFromDate,
+  unixMillisFromTimestamp,
+} from "../../temporal.js";
+export type { PhysicalType } from "../../types.js";
+export type { Int128Values, Int64Values, WideCoefficients } from "../../vector/vector.js";
 
 export {
   CancelledError,

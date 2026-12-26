@@ -66,6 +66,35 @@ console.log(res.columns); // [{ name: "order_id", sqlType: "integer", nullable: 
 
 If a query returns two columns with the same name, `res.column(name)` and `res.values(name)` throw `AmbiguousResultColumnError`, while `res.rows()` keeps the last column with that name — alias duplicates with `AS` or read them by position with `res.tuples()` or `res.column(index)`.
 
+### Dates in column views
+
+`rows()`, `tuples()`, and `values()` return dates and timestamps as text. A column view holds the raw numbers instead: a `DATE` is the number of days since `2000-01-01`, and a `TIMESTAMP` or `TIMESTAMPTZ` is the number of microseconds since `2000-01-01T00:00:00Z`. Note that this is not the 1970 epoch of `Date`. Convert the numbers with the helpers from `@minnowdb/core` (also in `@minnowdb/core/client`):
+
+```ts
+import { formatTimestamp, unixMillisFromTimestamp } from "@minnowdb/core";
+
+const orders = await db.query(`SELECT placed_at FROM orders ORDER BY placed_at LIMIT 100`);
+const view = orders.column("placed_at");
+if (view.kind === "timestamp") {
+  for (const value of view.values) {
+    const micros = BigInt(value); // a view holds numbers, or bigints when a value needs them
+    const date = new Date(unixMillisFromTimestamp(micros)); // for a chart axis
+    const text = formatTimestamp(micros, view.zoned); // the text rows() returns
+  }
+}
+```
+
+| Helper                            | Converts                                                                                |
+| --------------------------------- | --------------------------------------------------------------------------------------- |
+| `formatDate(days)`                | Days to `DATE` text.                                                                    |
+| `formatTimestamp(micros, zoned)`  | Microseconds to ISO 8601 text, with a `Z` when `zoned` is `true`.                       |
+| `unixMillisFromTimestamp(micros)` | Microseconds to the milliseconds `new Date()` takes.                                    |
+| `parseDate(text)`                 | `DATE` text to days. Throws `DatetimeSyntaxError` when the text is not a date.          |
+| `parseTimestamp(text)`            | ISO 8601 text in UTC or without a zone to microseconds, or `null` when it does not fit. |
+| `timestampFromDate(date)`         | A `Date` to microseconds.                                                               |
+
+Use the last three to compare a view with a date of your own. In parameters and writes, pass text (or a `Date` for timestamps), not these numbers. Skip `NULL` rows first: their numbers mean nothing, and `view.validity` marks them.
+
 ## Streaming with cursors
 
 When a query might return tens of thousands of rows, iterate frame by frame with `cursor()`:
