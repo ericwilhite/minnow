@@ -926,13 +926,18 @@ class ComposedEngine implements CatalogOwnerEngine {
         "loanedBytes" in governor && typeof governor.loanedBytes === "number"
           ? governor.loanedBytes
           : 0;
-      const rawQueues = governor.queueLengths ?? {
-        loans: 0,
-        reads: 0,
-        holders: 0,
-        session: 0,
-        admissions: 0,
-      };
+      const rawQueues =
+        "queueLengths" in governor &&
+        typeof governor.queueLengths === "object" &&
+        governor.queueLengths !== null
+          ? (governor.queueLengths as {
+              readonly loans: number;
+              readonly reads: number;
+              readonly holders: number;
+              readonly session: number;
+              readonly admissions: number;
+            })
+          : { loans: 0, reads: 0, holders: 0, session: 0, admissions: 0 };
       const turnstile =
         "turnstileWaiters" in governor && typeof governor.turnstileWaiters === "number"
           ? governor.turnstileWaiters

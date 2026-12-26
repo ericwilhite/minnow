@@ -106,9 +106,6 @@ export class WriteCredits {
   }
   #rowStep = 0;
   #nextRowStep = 0;
-  /** Credit `fundFromIdle` moved from `commits` into `rows` while a native row step prepares and
-   * executes (`protectRows.release()` returns unused row credit to `commits` and clears this). */
-  #borrowedFromCommits = 0;
   #changed: ((growth?: boolean) => void) | null = null;
 
   /** One write-owner controller, not a listener or account per row. */
@@ -275,20 +272,7 @@ export class WriteCredits {
     statementWaits = false,
   ): MaybePromise<void> {
     const metadata = this.metadata.allocated + headroom;
-    // Inside an active prepared native row step (`#rowStep !== 0`), `fundFromIdle` may have
-    // borrowed part of the commit window into `rows` for this row's worst-case growth floor;
-    // `protectRows.release()` returns the unused credit right back to `commits` once the row
-    // finishes. Refilling `commits` mid-row would force `#growTo` to dump the rest of the commit
-    // window and wait behind readers on every row.
-    const commitCovered =
-      this.commits.held >= this.minimum.commits ||
-      (this.#rowStep !== 0 &&
-        this.commits.held + this.#borrowedFromCommits >= this.minimum.commits);
-    if (
-      this.rows.held >= this.nativeRowFloorBytes &&
-      commitCovered &&
-      this.metadata.held >= metadata
-    ) {
+    if (this.#nativeReady() && this.metadata.held >= metadata) {
       return this.prepareMetadata(headroom, signal, includesProgress, undefined, statementWaits);
     }
     return this.#growTo(
@@ -317,29 +301,10 @@ export class WriteCredits {
     return this.#mergeActive !== null;
   }
 
-  /** Returns idle credit above active native floors back to `commits` up to its window. */
-  #returnBorrowedCommitCredit(): void {
-    if (this.commits.held < this.minimum.commits) {
-      for (const [source, floor] of [
-        [this.rows, this.nativeRowFloorBytes],
-        [this.merge, this.#mergeFloor],
-      ] as const) {
-        const want = this.minimum.commits - this.commits.held;
-        if (want <= 0) break;
-        const spare = Math.max(0, source.held - Math.max(source.allocated + source.loaned, floor));
-        const returned = Math.min(want, spare);
-        if (returned > 0 && !this.governor.transferCredit(source, this.commits, returned))
-          throw new Error("Idle native step credit was not returned to commit window");
-      }
-    }
-    if (this.#rowStep === 0) this.#borrowedFromCommits = 0;
-  }
-
   /** Return high-water estimates between native steps without using a live primary or a
    * merge's progress: down to what a native step protects (`nativeProtectedBytes`). Commit
    * credit is never returned here (`nativeCommitBytes`). */
   reclaimNativeStep(): void {
-    this.#returnBorrowedCommitCredit();
     const released =
       releaseIdle(this.rows, this.nativeRowFloorBytes) + releaseIdle(this.merge, this.#mergeFloor);
     this.reclaimMetadata();
@@ -742,7 +707,6 @@ export class WriteCredits {
   reclaimIdleForecasts(): number {
     const working = this.#workingMinimum();
     this.#metadataHeadroom = 0;
-    this.#borrowedFromCommits = 0;
     const released =
       releaseIdle(this.rows, Math.max(this.#rowsKept, working.rows ?? 0)) +
       releaseIdle(
@@ -822,7 +786,6 @@ export class WriteCredits {
         released = true;
         this.#rowStep = this.#rowFloor = 0;
         this.rows.free(WRITE_ROW_STEP_BYTES);
-        this.#returnBorrowedCommitCredit();
         this.#changed?.();
       },
     };
@@ -1136,30 +1099,14 @@ export class WriteCredits {
           );
         throw new MemoryAdmissionError(`complete grow ${grant.label}`, complete - loaned, ordinary);
       }
-      // Dormant row, WAL, metadata and merge forecasts are all revocable. Release them before a
-      // wait so the writer never waits while holding another owner's progress hostage. When no
-      // higher-priority or prior holder work is queued and the deficit already fits free memory,
-      // holder growth is served synchronously without dumping warm windows to a queued admission.
-      const deficitNow = desired.reduce(
-        (sum, bytes, i) => sum + Math.max(0, bytes - (accounts[i]?.held ?? 0)),
-        0,
-      );
-      const limitNow = includesProgress ? this.governor.capBytes : ordinary;
-      const queues = this.governor.queueLengths;
-      const servedAtOnce =
-        this.#ownWaits.size === 0 &&
-        queues?.loans === 0 &&
-        queues.reads === 0 &&
-        queues.holders === 0 &&
-        (queues.session > 0 || queues.admissions > 0) &&
-        this.governor.usedBytes + deficitNow <= limitNow;
-      if (!servedAtOnce) {
-        for (let i = 0; i < accounts.length; i++) {
-          const account = accounts[i];
-          if (account) releaseIdle(account, floors[i] ?? 0);
-        }
-        this.#trimMetadataHeadroom();
+      // Dormant row, WAL, metadata and merge forecasts are all revocable. Admit
+      // the next phase together instead of waiting for a deficit while holding
+      // another owner's progress hostage. A live step's prepaid buffers stay owned.
+      for (let i = 0; i < accounts.length; i++) {
+        const account = accounts[i];
+        if (account) releaseIdle(account, floors[i] ?? 0);
       }
+      this.#trimMetadataHeadroom();
       // What the attempt can use ahead goes along, as much as is free when the growth is asked for: the
       // growth is served before the reads that wait for this work, and small steps keep them waiting.
       const deficit = desired.reduce(
@@ -1511,7 +1458,6 @@ export class WriteCredits {
       if (moved <= 0) continue;
       if (!this.governor.transferCredit(source, grant, moved))
         throw new Error("Idle native phase credit was not transferred");
-      if (source === this.commits && grant === this.rows) this.#borrowedFromCommits += moved;
       if (grant.held >= wanted) break;
     }
     if (grant.held < wanted) return false;

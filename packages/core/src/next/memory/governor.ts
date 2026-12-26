@@ -415,14 +415,6 @@ export interface MemoryGovernor {
   readonly progressStamp?: number;
   /** Monotonic count of non-blocking growths refused for lack of room (observational only). */
   readonly refusedGrowths?: number;
-  /** Current waiting counts by admission tier (observational; absent on custom wrappers). */
-  readonly queueLengths?: {
-    readonly loans: number;
-    readonly reads: number;
-    readonly holders: number;
-    readonly session: number;
-    readonly admissions: number;
-  };
   /**
    * Registers a holder chain (`HolderChain`): at most one `"writer"` chain is open per governor.
    * Optional for wrapping governors, which forward holder growth to the governor that checks it.

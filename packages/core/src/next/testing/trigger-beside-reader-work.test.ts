@@ -7,6 +7,8 @@
  *   by row. It is reclaimed, and the batches are tried once more; nothing of the first try stays.
  * - owner/trigger-batches.ts, `ROW_BY_ROW_ROWS`: a large statement that memory refused is not run
  *   again row by row.
+ * - memory/README.md, "Bounded fairness": no request waits for good while others are served. A query
+ *   does not wait for all the rows of a statement that goes row by row.
  *
  * Limits: one owner on the memory store.
  */
@@ -15,7 +17,7 @@ import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
 import { ProtocolClient } from "../owner/client.js";
 import { NativeCommandRoot } from "../owner/command-root.js";
 import { MinnowDatabaseClient as DatabaseClient } from "../owner/database-client.js";
-import { TriggerBatches, triggerBatchWork } from "../owner/trigger-batches.js";
+import { TriggerBatches, triggerBatchTuning, triggerBatchWork } from "../owner/trigger-batches.js";
 import { MemoryAdmissionError } from "../memory/governor.js";
 import { BATCH_ROWS } from "../vector/vector.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
@@ -31,6 +33,7 @@ const UPDATE_SQL =
 
 afterEach(() => {
   vi.restoreAllMocks();
+  triggerBatchTuning.enabled = true;
 });
 
 /** The tables `a` (with the trigger) and `b`, `otherTables` more, and two clients. */
@@ -182,6 +185,18 @@ it("a large UPDATE that memory refused twice does not go row by row", async () =
     expect(
       (await env.db.query("SELECT sum(v)::int, (SELECT count(*)::int FROM l) FROM a")).tuples(),
     ).toEqual([[0, 0]]);
+  } finally {
+    await env.close();
+  }
+});
+
+it("a query does not wait for all the rows of an UPDATE that goes row by row", async () => {
+  triggerBatchTuning.enabled = false;
+  const env = await setup(2_000, 3);
+  try {
+    const reads = await env.besideReader(env.db.execute(UPDATE_SQL));
+    expect(reads).toBeGreaterThanOrEqual(5);
+    await env.expectUpdated();
   } finally {
     await env.close();
   }
