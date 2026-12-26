@@ -1,7 +1,7 @@
 /**
- * Review B1-p2d finding 4 on IndexedDB byte spaces (idb-bytes.ts, indexeddb.ts): the in-memory
- * record index is blocked (insert and delete O(log n + block)) and charged to a memory
- * registration, and small log appends of one batch share records.
+ * IndexedDB byte spaces (idb-bytes.ts, indexeddb.ts): the in-memory record index is blocked (insert
+ * and delete O(log n + block)) and charged to a memory registration, and small log appends of one
+ * batch share records.
  */
 import { describe, expect, it } from "vitest";
 import { expectBytes } from "./space-test-support.js";

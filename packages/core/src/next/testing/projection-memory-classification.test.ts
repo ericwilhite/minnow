@@ -26,9 +26,9 @@ useMemoryWaitHarness();
 
 describe("projection expression memory classification and warm-cache eviction", () => {
   it("reports zero idle otherWork and classifies the 52..62 MiB band cleanly on an idle 64 MiB owner", async () => {
-    // Astra P2 #1 / Neon P2 #1 / Fable P3-B: PreparationGovernor forwards permanentBytes,
-    // loanedBytes, evictableCacheBytes, and otherWorkHeldBytes, and Governor.otherWorkHeldBytes
-    // excludes shared-grant lifetime bytes so idle refusals across 52.5..62 MiB are overCap: true.
+    // PreparationGovernor forwards permanentBytes, loanedBytes, evictableCacheBytes, and
+    // otherWorkHeldBytes, and Governor.otherWorkHeldBytes excludes shared-grant lifetime bytes so
+    // idle refusals across 52.5..62 MiB are overCap: true.
     Governor.stallAfterMs = null;
     const opened = await productionOwner(64 * MiB);
     try {
@@ -59,9 +59,9 @@ describe("projection expression memory classification and warm-cache eviction", 
   });
 
   it("keeps unflushed-memtable 1 x 1 MiB repeat(body, 30) retryable and lets required 128 KiB upper(body) succeed at 64 MiB", async () => {
-    // Astra P2 #1 @ 9e2825fff: right after inserting 1 x 1 MiB at 64 MiB, the unpublished memtable
-    // takes a large fallback scan minimum that shrinks once idle flush runs; Attempt 1 must not be
-    // labelled overCap: true, and retrying after flush succeeds.
+    // Right after inserting 1 x 1 MiB at 64 MiB, the unpublished memtable takes a large fallback
+    // scan minimum that shrinks once idle flush runs; Attempt 1 must not be labelled overCap: true,
+    // and retrying after flush succeeds.
     Governor.stallAfterMs = null;
     {
       const opened = await productionOwner(64 * MiB);
@@ -91,8 +91,8 @@ describe("projection expression memory classification and warm-cache eviction", 
         await opened.close();
       }
     }
-    // Fable P2-3 @ 9e2825fff: speculative #growthSlack must not block a required 128 KiB single-row
-    // projection growth on 160 x 128 KiB at 64 MiB.
+    // Speculative #growthSlack must not block a required 128 KiB single-row projection growth on
+    // 160 x 128 KiB at 64 MiB.
     {
       const opened = await productionOwner(64 * MiB);
       try {
@@ -197,9 +197,9 @@ describe("projection expression memory classification and warm-cache eviction", 
   });
 
   it("reports overCap: false under real parked-cursor contention and evicts warm block cache on repeat scans", async () => {
-    // Fable P2-A & warm-cache #growthRoom fix: real cursor contention over 24 x 5 MiB must report
-    // overCap: false (retryable) and succeed once the cursors close; warm block cache must be
-    // evicted on repeat(body, 4) and repeat(body, 12) instead of blocking optional growth.
+    // Real cursor contention over 24 x 5 MiB must report overCap: false (retryable) and succeed
+    // once the cursors close; warm block cache must be evicted on repeat(body, 4) and repeat(body,
+    // 12) instead of blocking optional growth.
     Governor.stallAfterMs = null;
     const opened = await productionOwner();
     try {
@@ -318,7 +318,7 @@ describe("projection expression memory classification and warm-cache eviction", 
       { primaryKey: ["id"] },
     );
 
-    // Astra P1 Repro B: 1 row x four 24 MiB @ 64 MiB -> overCap: true with 0 B large alloc.
+    // 1 row x four 24 MiB @ 64 MiB -> overCap: true with 0 B large alloc.
     {
       const backend = new MemoryBackend();
       const writer = await openOwner({ backend, memoryLimitBytes: 512 * MiB });
@@ -368,7 +368,7 @@ describe("projection expression memory classification and warm-cache eviction", 
       }
     }
 
-    // Astra P1 Repro C: 1 row x two 24 MiB @ 64 MiB -> succeeds with exactly 48 MiB (never 112 MiB).
+    // 1 row x two 24 MiB @ 64 MiB -> succeeds with exactly 48 MiB (never 112 MiB).
     {
       const backend = new MemoryBackend();
       const writer = await openOwner({ backend, memoryLimitBytes: 512 * MiB });
@@ -406,7 +406,7 @@ describe("projection expression memory classification and warm-cache eviction", 
       }
     }
 
-    // Astra P2 #2: multi-column order independence (44, 12) vs (12, 44) @ 64 MiB beside 5 MiB live.
+    // Multi-column order independence (44, 12) vs (12, 44) @ 64 MiB beside 5 MiB live.
     for (const [s1, s2] of [
       [44 * MiB, 12 * MiB],
       [12 * MiB, 44 * MiB],
@@ -467,7 +467,7 @@ describe("projection expression memory classification and warm-cache eviction", 
       }
     }
 
-    // Fable P2-A: cold and warm cache match at 128 MiB — feasible 21 x 5 MiB (105 MiB) succeeds
+    // Cold and warm cache match at 128 MiB — feasible 21 x 5 MiB (105 MiB) succeeds
     // both ways after idle writer forecast reclaim, and over-cap 22 x 5 MiB (110 MiB) refuses
     // overCap: true both ways.
     const run128 = async (rows: number, warm: boolean): Promise<unknown> => {

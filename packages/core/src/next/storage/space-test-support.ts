@@ -33,8 +33,9 @@ export function at<T>(items: readonly T[], index: number): T {
 
 /**
  * The first offset where `actual` and `expected` differ (the shorter length when one is a prefix
- * of the other), or -1 when they are equal. Four bytes a step where both views are aligned so
- * large byte comparisons do not walk element by element.
+ * of the other), or -1 when they are equal. Four bytes a step where both views are aligned: a
+ * deep `toEqual` walks byte arrays element by element, which cost the extent-space interleaving
+ * test 14 s, and under coverage every loop iteration is counted.
  */
 export function firstDifference(actual: Uint8Array, expected: Uint8Array): number {
   const length = Math.min(actual.length, expected.length);

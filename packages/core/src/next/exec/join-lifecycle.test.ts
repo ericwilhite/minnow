@@ -1,8 +1,8 @@
 /**
- * The hash join's lifecycle under ruling R23.2/R23.3: the table build, the runtime-filter build,
- * probe output and unmatched-row emission run in task-yielding slices (a zero-delay timer runs
- * before the phase completes), resident and spilled; the abort signal is checked before each
- * finish and after downstream backpressure. The sliced jobs themselves yield per store chunk.
+ * The hash join's lifecycle: the table build, the runtime-filter build, probe output and
+ * unmatched-row emission run in task-yielding slices (a zero-delay timer runs before the phase
+ * completes), resident and spilled; the abort signal is checked before each finish and after
+ * downstream backpressure. The sliced jobs themselves yield per store chunk.
  */
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
@@ -563,7 +563,7 @@ describe("join work is bounded by key bytes", () => {
     ["raw keys", [0]],
     ["encoded keys", [0, 1]],
   ] as const)
-    it(`the table build's first segment is short (${name}; reviewer: 5,642 ms)`, () => {
+    it(`the table build's first segment is short (${name})`, () => {
       const store = new ColumnStore(types, FREE);
       for (const batch of batchesOf(types, rows, { batchRows: 8 }))
         expect(store.append(batch.columns, null, 0, batch.length)).toBe(batch.length);
@@ -595,7 +595,7 @@ describe("join work is bounded by key bytes", () => {
       store.close();
     }, 120_000);
 
-  it("a dictionary probe batch hashes and looks up each entry once (reviewer: 3,879 ms)", () => {
+  it("a dictionary probe batch hashes and looks up each entry once", () => {
     const store = new ColumnStore(types, FREE);
     for (const batch of batchesOf(types, rows.slice(0, 2), { batchRows: 2 }))
       store.append(batch.columns, null, 0, batch.length);
@@ -838,9 +838,9 @@ describe("no key work past a due step", () => {
     expect(work.spend(1, due)).toBe(false);
   });
 
-  // The reviewer's probe, generated over the carried remainder of the budget and the mismatch
-  // position: 8 colliding keys (both hashes forced to 42) one byte apart at `at`, inserted (each
-  // compared with the chain so far) and looked up (a missing key compared with all of them).
+  // Generated over the carried remainder of the budget and the mismatch position: 8 colliding keys
+  // (both hashes forced to 42) one byte apart at `at`, inserted (each compared with the chain so
+  // far) and looked up (a missing key compared with all of them).
   it("a mismatch that exhausts the budget yields: insertion and lookup, every remainder", () => {
     const one = vi.spyOn(hashing, "xxHash32").mockReturnValue(42);
     const digest = vi.spyOn(XxHash32Stream.prototype, "digest").mockReturnValue(42);
@@ -894,8 +894,8 @@ describe("no key work past a due step", () => {
 
 describe("mark joins hash and compare in steps", () => {
   const types3 = [TEXT, INT, INT];
-  // The reviewer's operator probes: a 10 MiB text key and a nullable int key, build (x, NULL),
-  // probe (x, 1): the mark is NULL. No one-shot hash may cover more than a step's bytes.
+  // A 10 MiB text key and a nullable int key, build (x, NULL), probe (x, 1): the mark is NULL. No
+  // one-shot hash may cover more than a step's bytes.
   for (const correlated of [0, 1])
     it(`no synchronous whole-key hash (correlated ${String(correlated)})`, async () => {
       const x = "x".repeat(10 << 20);

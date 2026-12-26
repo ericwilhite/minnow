@@ -424,8 +424,8 @@ describe("DML", () => {
     const orders = catalog.view.tableByName("orders");
     const id = (name: string) => orders?.columns.find((column) => column.name === name)?.id;
     expect(root.kind).toBe("update");
-    // Assigned columns in statement order, then generated placeholders filled in the bound row-rule scope, placed in
-    // a second projection from the materialized qty (review finding 3).
+    // Assigned columns in statement order, then generated placeholders filled in the bound row-rule
+    // scope, placed in a second projection from the materialized qty.
     expect(root.assigned).toEqual([id("qty"), id("note"), id("total")]);
     expect(chain(root)).toEqual(["modify", "project", "project", "keyLookup"]);
     const lookup = find(root, "keyLookup");

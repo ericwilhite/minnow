@@ -1,10 +1,10 @@
 /**
- * Ruling R25 / R8: an extent is released by exactly one publication. A rolled-back transaction's
- * staging has two retirement routes - the rollback's own deferred retirement (`#dropStaging`) and,
- * when its table was dropped, the next root's walk of everything the durable table root reaches
- * (`#nextRoot`). Which of them runs first depends on who holds the publish lock when the rollback
- * happens. This file forces the order the random campaign (`extent-deltas.test.ts`, seed 701)
- * reached only by timing: the walk first, then the deferred retirement.
+ * An extent is released by exactly one publication. A rolled-back transaction's staging has two
+ * retirement routes - the rollback's own deferred retirement (`#dropStaging`) and, when its table
+ * was dropped, the next root's walk of everything the durable table root reaches (`#nextRoot`).
+ * Which of them runs first depends on who holds the publish lock when the rollback happens. This
+ * file forces the order the random campaign (`extent-deltas.test.ts`, seed 701) reached only by
+ * timing: the walk first, then the deferred retirement.
  *
  * The order, by the lock queue (FIFO):
  *   1. a staged transaction on table T is durable in the root;

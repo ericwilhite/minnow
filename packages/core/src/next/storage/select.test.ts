@@ -178,7 +178,7 @@ describe("backend choice", () => {
     );
   });
 
-  it("refuses the pre-reset engine's data, in OPFS or IndexedDB, before creating anything (finding 3)", async () => {
+  it("refuses the pre-reset engine's data, in OPFS or IndexedDB, before creating anything", async () => {
     const name = "orders é/1";
     const encodedLegacyName = "orders%20%C3%A9%2F1";
     const root = directory();
@@ -208,7 +208,7 @@ describe("backend choice", () => {
     );
   });
 
-  it("never opens OPFS over this database's IndexedDB store (finding 2)", async () => {
+  it("never opens OPFS over this database's IndexedDB store", async () => {
     const databases = new Map([["minnow-core:db", ["meta", "roots", "data", "log", "spill"]]]);
     await expect(
       chooseBackend("db", withOpfs(directory(), databases), new SimLocks()),

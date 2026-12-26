@@ -458,7 +458,7 @@ describe("checkPlan checks every aggregate against ir/functions.ts AGGREGATES", 
 
   it("rejects a result type the overload does not give", () => {
     const { plan, check } = setup();
-    // sum(int8) is numeric with scale 0 (R17.2): unconstrained numeric is another type.
+    // sum(int8) is numeric with scale 0: unconstrained numeric is another type.
     const summed = plan("SELECT sum(CAST(id AS bigint)) AS s FROM a");
     const aggregate = all(summed.root).find((rel) => rel.op === "aggregate");
     if (aggregate?.op !== "aggregate") throw new Error("Expected an aggregate");

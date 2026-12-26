@@ -1,7 +1,12 @@
 /**
- * Scaled-float safe-integer boundaries (`format.ts` `scaledFloatSafe`), bit-exact float64
- * constant pages (preserving distinct NaN payloads), deduplicating repeated readers in
- * `loadTogether`, and empty ranges on constant float pages.
+ * Float page edge cases:
+ * - Scaled floats stay within safe integers (`format.ts` `scaledFloatSafe`), judged by the deltas
+ *   a page stores, not by the largest its width could hold.
+ * - A constant page keeps the exact bits, distinct NaN payloads included. The tests compare raw
+ *   bits, because `Object.is` treats every NaN alike.
+ * - `loadTogether` merges repeated readers before any work, so no page is installed twice and no
+ *   lease leaks.
+ * - An empty range of a constant page is empty.
  */
 import { describe, expect, it } from "vitest";
 import { PageEncoding } from "../format/manifest.js";

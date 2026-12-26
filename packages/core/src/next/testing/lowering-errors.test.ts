@@ -237,8 +237,8 @@ describe("HAVING names and frame offsets", () => {
     "CREATE TABLE e (id integer, v integer)",
     "INSERT INTO a VALUES (1, 10), (2, 20), (2, 5)",
     "INSERT INTO b VALUES (1, 7)",
-    // A NUMERIC key, where a RANGE offset is NUMERIC too and keeps its exact sign (review
-    // B6-p2b-5: -1e-400 is negative).
+    // A NUMERIC key, where a RANGE offset is NUMERIC too and keeps its exact sign (-1e-400 is
+    // negative).
     "CREATE TABLE n (id integer, v numeric)",
     "INSERT INTO n VALUES (1, 1.5), (2, 2), (2, NULL)",
   ];
@@ -449,8 +449,8 @@ describe("HAVING names and frame offsets", () => {
       "1",
       "'1'",
       "INTERVAL '1 day'",
-      // Review B6-p2b-4: a sign is not a value. Signed zeros are zero; ROWS / GROUPS round a
-      // numeric literal half away from zero before the sign check (-0.4 is 0, -0.5 is -1).
+      // A sign is not a value. Signed zeros are zero; ROWS / GROUPS round a numeric literal half
+      // away from zero before the sign check (-0.4 is 0, -0.5 is -1).
       "-0",
       "- 0",
       "-0.0",
@@ -460,12 +460,12 @@ describe("HAVING names and frame offsets", () => {
       "-0.4",
       "-0.5",
       "1.5",
-      // Review B6-p2b-5: sign and zero from the digits, past what a double holds.
+      // Sign and zero from the digits, past what a double holds.
       "1e-400",
       "-1e-400",
       "1e400",
       "-0e-400",
-      // Review B6-p2b-6: the signed bigint range, [-2^63, 2^63 - 1], exactly, with the rounding
+      // The signed bigint range, [-2^63, 2^63 - 1], exactly, with the rounding
       // neighbourhoods on both sides.
       "9223372036854775807",
       "9223372036854775807.4",

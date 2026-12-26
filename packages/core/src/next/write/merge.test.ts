@@ -10,7 +10,7 @@
  *   `compact()` runs beside flushes asked for meanwhile, which wait a few tasks before publishing.
  *   It leaves one sorted run an index, and a second call merges nothing (docs, "Automatic
  *   maintenance & compacting storage").
- * - Ruling R23: a merge yields to the event loop in slices, and stops at a slice when the write
+ * - A merge yields to the event loop in slices, and stops at a slice when the write
  *   path closes.
  */
 import { afterAll, describe, expect, it } from "vitest";
@@ -65,8 +65,7 @@ describe("streaming merge", () => {
         const length = long ? 300 + Math.floor(random() * 700) : 1 + Math.floor(random() * 12);
         return Uint8Array.from({ length }, () => 97 + Math.floor(random() * 3));
       });
-      // A hot key (review B3-p2b-1 #3): one long key holding many row ids, so splits must fall
-      // inside its entries.
+      // A hot key: one long key holding many row ids, so splits must fall inside its entries.
       const hot = random() < 0.5 ? new Uint8Array(600 + Math.floor(random() * 600)).fill(98) : null;
       // Entries per input run (index 0 = newest). Each (key, row) has at most one put and one
       // tombstone, the tombstone in the same run or a newer one; some tombstones' puts lie below.
@@ -252,7 +251,7 @@ describe("streaming merge", () => {
       maxKey: key(max),
     });
     // Level 1: two split pieces of one merge (the second continues it), then an older merge's
-    // run; equal or ascending endpoints alone prove nothing (review B3-p2b-2 B4).
+    // run; equal or ascending endpoints alone prove nothing.
     const runs = [
       run(0, 5, 9),
       run(1, 1, 3),
@@ -594,8 +593,6 @@ describe("merges in the engine (generated)", () => {
     reach.assertReached();
   });
 });
-
-// ── Ruling R23 ──────────────────────────────────────────────────────────────────────────────
 
 describe("merge slices", () => {
   async function loaded(rows: number) {

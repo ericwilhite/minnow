@@ -1137,7 +1137,7 @@ describe("failover and session isolation during owner handoff", () => {
     await sleep(20);
     killTab(w, a, 0);
     await b.client.query("SELECT * FROM t").catch(() => undefined);
-    // The lost session must be ended before it is used again (finding 1's ruling).
+    // The lost session must be ended before it is used again.
     await b.client.query("ROLLBACK");
     await b.client.query("BEGIN");
     await b.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1]);
@@ -1187,7 +1187,7 @@ describe("failover and session isolation during owner handoff", () => {
     await until(() => ready !== undefined);
     connector.close();
     // Terminated at close, not when (if ever) it would have become ready; and start() settles at
-    // close although this owner never reports ready (review 2, finding 4).
+    // close although this owner never reports ready.
     expect(terminated).toBe(1);
     expect(await Promise.race([starting, sleep(200).then(() => "hung")])).toBe("ClientClosedError");
     await sleep(1);
@@ -1790,8 +1790,8 @@ describe("after a reconnect, a session's state is the resolution of its whole un
           );
           const outcomes = await Promise.race([settled, sleep(3_000).then(() => null)]);
           if (outcomes === null) throw new Error("pipeline outcomes did not settle");
-          // The ruling, in send order: a loss cause for a session open at the loss and for each
-          // BEGIN; an end the owner confirmed left the session idle discharges the causes before it.
+          // The law, in send order: a loss cause for a session open at the loss and for each BEGIN;
+          // an end the owner confirmed left the session idle discharges the causes before it.
           const confirmedThenLost = [false, false];
           const expectLost = [0, 1].map((session) => {
             let lost = openFirst[session];
@@ -3054,7 +3054,7 @@ describe("responsive discovery still has a deadline", () => {
                         // Ready at 5 ms, gone 1 ms later without answering the hello (a worker
                         // that dies on the first hello, the same way each time).
                         // "silent then dies": ready at 5 ms, the hello ignored, gone 2 ms after the
-                        // page's 5 ms handshake timeout (#140 review 4, R10), each time.
+                        // page's 5 ms handshake timeout, each time.
                         if (mode === "ready then dies" || mode === "silent then dies")
                           return {
                             ready: new Promise<string>((ready) => {
@@ -3355,8 +3355,8 @@ describe("this page's own owner startup is bounded by its progress, not the disc
 
   it("a live own owner that misses one handshake is reached again, not failed as stopped", async () => {
     const w = world();
-    // R9 (#140 review 3): a 400 ms startup, then the page's first hello to it is dropped. The
-    // owner is alive and registered, so the broker hands the page the same owner again.
+    // A 400 ms startup, then the page's first hello to it is dropped. The owner is alive and
+    // registered, so the broker hands the page the same owner again.
     const slow = slowOwner(w, 4, 100);
     let started = 0;
     const startOwner: StartOwner = (init) => {
@@ -3452,7 +3452,7 @@ describe("this page's own owner startup is bounded by its progress, not the disc
   });
 });
 
-it("P1: recovery to the same owner after give-up creates a usable connection", async () => {
+it("recovery to the same owner after give-up creates a usable connection", async () => {
   const w = world();
   const { owner } = await hosted(w);
   const { connector, client, silent } = silentTab(w, [], {
@@ -3475,7 +3475,7 @@ it("P1: recovery to the same owner after give-up creates a usable connection", a
   expect((await client.query("SELECT 1")).rows()).toEqual([[1]]);
 });
 
-it("P2: losing one register after the instance announcement does not strand its owner", async () => {
+it("losing one register after the instance announcement does not strand its owner", async () => {
   const w = world();
   const { owner } = await hosted(w, {
     settings: { registrationTimeoutMs: 5, registrationBoundMs: 200 },
@@ -3488,7 +3488,7 @@ it("P2: losing one register after the instance announcement does not strand its 
   expect(w.broker.current?.registrations.get("db")).toBe(owner.ownerId);
 });
 
-describe("P2: acknowledged registration survives independent loss", () => {
+describe("acknowledged registration survives independent loss", () => {
   const seeds = seedsFor("next-owner-broker-registration", [0xb052]);
   it.each(seeds)(
     "generated registration and acknowledgement loss (seed %i)",

@@ -350,10 +350,9 @@ describe("array validation before writing (review A1-4 follow-up)", () => {
     expect(decodeArrayValue(int, encodeArrayValue(int, empty))).toEqual(empty);
   });
 
-  it("validates what it decodes (review A1-5 probe: SMALLINT 40000, upper bound past int32)", () => {
+  it("validates what it decodes (SMALLINT 40000, upper bound past int32)", () => {
     const smallint: PhysicalType = { kind: "int32", bits: 16 };
-    // The reviewer's bytes: one SMALLINT at lower bound 2147483647, rewritten to two elements
-    // 40000 and 40001.
+    // One SMALLINT at lower bound 2147483647, rewritten to two elements 40000 and 40001.
     const bytes = encodeArrayValue(smallint, {
       dimensions: [1],
       lowerBounds: [2_147_483_647],

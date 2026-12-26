@@ -2,8 +2,10 @@
  * Translation-map reentrancy and one-pass reader cache behavior:
  * - Reentry into `translationMap` with the same interner is refused, a `close` from the interner
  *   discards the map, and any unrecorded reservation is returned.
- * - A one-pass reader peeks with `once` (no promotion) for pages, parts, and directories.
- * - A one-pass reader attaches no descriptor to concurrent ordinary cache entries.
+ * - A one-pass reader looks up pages, parts and directories with `once`, which promotes nothing:
+ *   otherwise one scan would push the hot set out of the cache.
+ * - A one-pass reader attaches no descriptor to an entry an ordinary reader cached meanwhile: that
+ *   would hold two buffers with one of them charged.
  */
 import fc from "fast-check";
 import { afterAll, describe, expect, it, vi } from "vitest";

@@ -1,5 +1,5 @@
 /**
- * Review B1-p2h-1 on the IndexedDB lease release (indexeddb.ts, `TrackedConnection`):
+ * The IndexedDB lease release (indexeddb.ts, `TrackedConnection`):
  *
  * 1. A release whose wait runs out aborts the transactions still running, waits for their terminal
  *    events, and only then closes the connection and releases the lock: the next owner never
@@ -9,14 +9,14 @@
  * 2. Every acquisition has its own connection: releasing an obsolete (stolen) lease closes only
  *    its own, never its successor's.
  *
- * The reviewer's probes run over fake-indexeddb (real transactions, abort events and close); the
- * concurrent (unserialized) case over a double whose transactions never finish by themselves.
+ * 3. An aborted transaction that never reports its end does not hold the lock forever. After a
+ *    second bound the release closes, releases the lock and rejects with `ReleaseUnsettledError`;
+ *    the transaction's operation rejects with it too (outcome unknown, never acknowledged). A
+ *    terminal event arriving later changes nothing, a repeated release rejects the same way, and a
+ *    successor owns the database afterwards, on the same connection object too.
  *
- * Review B1-p2h-2 finding 2: an aborted transaction that never reports its end must not hold the
- * lock forever. After a second bound the release closes, releases the lock and rejects with
- * `ReleaseUnsettledError`; the transaction's operation rejects with it too (outcome unknown, never
- * acknowledged). A terminal event arriving later changes nothing, a repeated release rejects the
- * same way, and a successor owns the database afterwards, on the same connection object too.
+ * Most cases run over fake-indexeddb (real transactions, abort events and close); the concurrent
+ * (unserialized) case runs over a double whose transactions never finish by themselves.
  */
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { describe, expect, it } from "vitest";
@@ -70,7 +70,7 @@ function instrumentedFactory() {
 }
 
 describe("a release whose wait runs out aborts, settles, closes, then unlocks", () => {
-  it("the reviewer's probe: no native transaction is live when the next owner gets the lock", async () => {
+  it("no native transaction is live when the next owner gets the lock", async () => {
     const { factory, natives } = instrumentedFactory();
     const locks = new SimLocks();
     const events: string[] = [];
@@ -240,7 +240,7 @@ describe("a release whose wait runs out aborts, settles, closes, then unlocks", 
 });
 
 describe("every acquisition has its own connection", () => {
-  it("the reviewer's probe: releasing a stolen lease leaves its successor's connection open", async () => {
+  it("releasing a stolen lease leaves its successor's connection open", async () => {
     const disk = new SimDisk();
     const closed: number[] = [];
     let opened = 0;
@@ -266,7 +266,7 @@ describe("every acquisition has its own connection", () => {
     const session = await backend.open(second);
     await first.release();
     expect(closed).toEqual([1]);
-    // The reviewer's sequence: the successor's read after the obsolete lease's release.
+    // The successor reads after the obsolete lease's release.
     expect(await session.readRoot()).toBe(null);
     await session.publish(new Uint8Array([2]));
     expect(await session.readRoot()).toEqual(new Uint8Array([2]));
@@ -301,7 +301,7 @@ describe("every acquisition has its own connection", () => {
     expect(closes).toBe(1);
   });
 
-  it("the reviewer's races: double release, release during open, session close during release", async () => {
+  it("races: double release, release during open, session close during release", async () => {
     const inner = simIndexedDb(new SimDisk());
     const backend = createIndexedDbBackend({
       database: () => ({
@@ -457,7 +457,7 @@ describe("a release gives up on aborted transactions that never end", () => {
     expect(await successor.release()).toEqual({ drained: 0, aborted: 0 });
   });
 
-  it("the reviewer's probe: queued work behind the hung transaction is refused, not unknown", async () => {
+  it("queued work behind the hung transaction is refused, not unknown", async () => {
     const { state, database } = faultyConnection();
     const backend = createIndexedDbBackend({
       database: () => database,

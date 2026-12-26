@@ -1,8 +1,8 @@
 /**
  * `yieldTask` (exec/pipeline.ts `createYieldTask`) in a browser-like host: an event loop that
  * services message tasks strictly before timers (the worst case a user agent may choose; WebKit
- * was seen to starve timers behind messages, review B5-p2d-1). Law: the pipeline contract
- * (exec/pipeline.ts header, ruling R23): long work yields so the owner's other tasks, timers
+ * was seen to starve timers behind messages). Law: the pipeline contract
+ * (exec/pipeline.ts header): long work yields so the owner's other tasks, timers
  * included, run within about a slice; here a due timer must run within `TIMER_TURN_MS` plus a
  * slice of becoming due, however long the query runs.
  */
@@ -130,7 +130,7 @@ describe("yieldTask takes timer turns where messages could starve timers", () =>
 });
 
 /**
- * Node's real event loop. Law (task.ts `createYieldTask`, ruling R23): when a yield resumes, every
+ * Node's real event loop. Law (task.ts `createYieldTask`): when a yield resumes, every
  * timer due and every message delivered before it has run. An immediate runs in the check phase of
  * the turn it was queued in, so a single one queued from a message (the owner's dispatch: the poll
  * phase) or a timer callback resumes the work before them.

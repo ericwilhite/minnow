@@ -16085,7 +16085,7 @@ const isHexDigitOrUnderscore = (c: number): boolean =>
 
 function tokenize(sql: string): Token[] {
   // next/ refuses NUL anywhere in a statement, a quoted identifier too, as PostgreSQL has no text
-  // that holds one (#109 r2): so no SQL text can spell a name the engine mints (`mint`).
+  // that holds one: so no SQL text can spell a name the engine mints (`mint`).
   if (recordDeclaredTypes) {
     const nul = sql.indexOf(NUL);
     if (nul >= 0) throw new SqlCompileError("Unsupported SQL character: U+0000", nul, 1);

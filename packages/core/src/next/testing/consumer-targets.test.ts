@@ -71,9 +71,9 @@ it("a live decoder's signal is its own: a nested read leaves no engine listener 
 });
 
 it("a decoder's signal kept past its decode is followed as itself by a later query", async () => {
-  // #84 round 5 review, P2: once decode returned, its target no longer aborted with the live
-  // query, yet a query given that target was cancelled with the live query's statement, with the
-  // target itself live (no reason). Outward state and the engine's reading must agree.
+  // Once decode returns, its target no longer aborts with the live query. A query given that target
+  // must then not be cancelled with the live query's statement either: what the signal shows and
+  // what the engine reads from it must agree.
   const owner = await publicOwner(),
     waiting = new ProtocolClient();
   const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
@@ -150,8 +150,7 @@ it("a read and its fallback each get a target of their own, their tasks' too", a
 it.each(["primary", "fallback"])(
   "a read whose pacing task alone is cancelled fails with the task's reason (%s)",
   async (mode) => {
-    // #84 round 5 review, P2: the task's target followed only the step's and the caller's
-    // signals, so both reads succeeded; main rejected them with the task's reason.
+    // The task's target must follow the task's own signal, not only the step's and the caller's.
     const budget = countingBudget(Infinity);
     const step = new ReadStep(budget, new AbortController().signal);
     const task = new AbortController();
@@ -184,8 +183,8 @@ it.each(["primary", "fallback"])(
 );
 
 it("an injected page-provider factory gets a target per stored group, released with it", async () => {
-  // #84 round 5 review, P2: a target per open, kept until the scan's teardown, left 128
-  // listeners on the scan's signal in a 16,384-row scan with at most two readers open.
+  // A target kept until the scan's teardown would leave 128 listeners on the scan's signal in a
+  // 16,384-row scan with at most two readers open.
   const core = await new StorageCore(256).open();
   let snapshot: { release(): void } | undefined;
   try {
@@ -288,8 +287,8 @@ it("a snapshot source's read gets a target of its own and keeps its destination 
 });
 
 it("verifying a snapshot's prefix again gives each read a target of its own", async () => {
-  // #84 round 5 review, P2: a retried load's prefix verification handed the source the load's
-  // own signal; the replay's reads already got targets of their own.
+  // A retried load verifies its prefix by reading the source again. Those reads must not be handed
+  // the load's own signal.
   const prefix = new SnapshotSourcePrefix(64),
     budget = countingBudget(Infinity);
   const scope = ownedController(),

@@ -362,11 +362,10 @@ function tableRoot(pool: readonly ExtentRef[], tableId: number): fc.Arbitrary<Ta
 }
 
 /**
- * Strings a decoder must keep byte for byte (review B2-p2a #3, #4): a leading byte-order mark,
- * which a default TextDecoder strips, and keys that name Object.prototype members. And each
- * outcome's RETURNING flag in both states and its command tag (#121 review P3-11): a nonempty tag,
- * and two outcomes of one root whose tags differ, so a codec that dropped, fixed or shared the tag
- * would not round-trip.
+ * Strings a decoder must keep byte for byte: a leading byte-order mark, which a default TextDecoder
+ * strips, and keys that name Object.prototype members. And each outcome's RETURNING flag in both
+ * states and its command tag: a nonempty tag, and two outcomes of one root whose tags differ, so a
+ * codec that dropped, fixed or shared the tag would not round-trip.
  */
 const BOM = "\ufeff";
 const ledgerReach = createReach("next-manifest-codecs ledger strings", [

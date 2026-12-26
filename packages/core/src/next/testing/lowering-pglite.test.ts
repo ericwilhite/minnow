@@ -1,5 +1,5 @@
 /**
- * Lowering against PostgreSQL itself (PGlite): every finding of review B6-p2a, each probe a case.
+ * Lowering against PostgreSQL itself (PGlite).
  * The same setup and statement run in PGlite and through lowering + the IR reference interpreter
  * (lowering-harness.ts); the outcome must match: the same SQLSTATE, or the same rows and result
  * types. PostgreSQL is the authority here, so this evidence shares no code with lowering.

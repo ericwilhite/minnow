@@ -2,14 +2,12 @@
  * The retry guard (memory/retry-guard.ts) counts only rounds without progress, and a spin it
  * reports is never retried or recovered from.
  *
- * Astra's review of #60:
- * - `MetadataBudget.retry` counted every pressure retry, also those funded for more than the one
- *   before: 66 one-byte allocations, unwinding between attempts and funding each larger request,
- *   threw `RetrySpinError` on attempt 65 despite continuous progress. A retry now starts the
- *   count again when it is funded for more (`checkRetries` with the progress-reset count).
- * - The merge loop's generic recovery (write/engine.ts `#runMerges`) took a `RetrySpinError` for
- *   a failed merge: after two it left the inputs unmergeable and maintenance ended with
- *   `path.failure === null`. A spin now fails the write path.
+ * - `MetadataBudget.retry` starts the count again when a retry is funded for more than the one
+ *   before (`checkRetries` with the progress-reset count): 66 one-byte allocations, unwinding
+ *   between attempts and funding each larger request, make progress and never throw.
+ * - The merge loop's generic recovery (write/engine.ts `#runMerges`) does not take a
+ *   `RetrySpinError` for a failed merge, which would leave the inputs unmergeable and end
+ *   maintenance with `path.failure === null`: a spin fails the write path.
  *
  * Law: GOVERNOR-WAIT-POLICY (next/memory/README.md): a wait that cannot end is reported, not
  * hidden; the guard's contract (retry-guard.ts): only rounds without progress count, and its
@@ -79,7 +77,7 @@ function onebyte(metadata: MetadataBudget, total: number) {
 
 it("lets a metadata retry that is funded for more each time run past the limit", async () => {
   expect(RETRY_GUARD_LIMIT, "the guard is on in this suite").toBe(64);
-  // One byte held: the work needs 66, and each refusal is funded one byte more (Astra's probe).
+  // One byte held: the work needs 66, and each refusal is funded one byte more.
   const { metadata, grow } = budget(1, true);
   const work = onebyte(metadata, 66);
   const attempts: unknown = await Promise.resolve(metadata.retry(work, () => undefined, grow)).then(

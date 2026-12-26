@@ -71,7 +71,7 @@ describe("ledgerAction", () => {
   });
 });
 
-describe("the reviewer's double-execute probe (R12)", () => {
+describe("the same request executed twice", () => {
   /**
    * A live session runs `BEGIN; UPDATE counter SET n = n + 1` and the UPDATE arrives twice on the
    * same session (a duplicate before the client acknowledged it). The owner's loop: admit, run on

@@ -18,7 +18,7 @@ const assertClaimed = (governor: MemoryGovernor) =>
 const assertFree = (governor: MemoryGovernor) => claimWriteOwner(governor).release();
 
 // With a caller's signal (`Harness.signal`), the refusal's own abort must still reach the writer:
-// an open that passed the caller's signal alone left it waiting (#122 round 3).
+// an open that passed the caller's signal alone would leave it waiting.
 it.each([false, true])(
   "a refused startup handoff leaves no writer waiting for unrelated credit (caller's signal: %s)",
   async (withCaller) => {

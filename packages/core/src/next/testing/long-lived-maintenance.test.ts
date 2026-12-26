@@ -1130,7 +1130,7 @@ describe("long-lived database maintenance and db.compact()", () => {
 
       // 8 flushed bursts of ~3 MiB each (1.5x the 2 MiB group cap) of incompressible 8 KiB rows.
       // Flushing each burst guarantees separate oversized durable groups that split into full +
-      // remainder groups during Phase 1 (reproducing Round 8 R8-1).
+      // remainder groups during Phase 1.
       for (let b = 0; b < 8; b++) {
         await db.insert(
           "bursts",
@@ -1181,7 +1181,7 @@ describe("long-lived database maintenance and db.compact()", () => {
       }
 
       // Mixed-compressibility table (half compressible/dict text, half incompressible random text,
-      // 1/3 deleted) to pin Round 11 R11-1: post-reopen Call 1 must do 0 rewrites and 0 growth.
+      // 1/3 deleted): after a reopen, call 1 must do 0 rewrites and 0 growth.
       let mixedId = 1;
       for (let b = 0; b < 10; b++) {
         await db.insert(
@@ -1307,8 +1307,8 @@ describe("long-lived database maintenance and db.compact()", () => {
         return out.slice(0, len);
       };
 
-      // R11-1 workload: half dictionary text, half incompressible noise, 1,992 rows × 16 bursts
-      // with a secondary index and 1/3 deleted.
+      // Mixed compressibility: half dictionary text, half incompressible noise, 1,992 rows × 16
+      // bursts with a secondary index and 1/3 deleted.
       let nextMixed = 1;
       for (let b = 0; b < 16; b++) {
         await db.insert(
@@ -1324,7 +1324,7 @@ describe("long-lived database maintenance and db.compact()", () => {
       await db.execute("DELETE FROM dict50 WHERE id % 3 = 0");
       await owner.core.harness.path.recycleLog();
 
-      // R12-1 workload: 2 KiB dictionary-encoded text, 2,050 rows × 10 bursts, 10% deleted.
+      // Highly compressible: 2 KiB dictionary-encoded text, 2,050 rows × 10 bursts, 10% deleted.
       let nextDrip = 1;
       for (let b = 0; b < 10; b++) {
         await db.insert(
@@ -1346,8 +1346,8 @@ describe("long-lived database maintenance and db.compact()", () => {
       expect(r2.groupsRewritten).toBe(0);
       expect(r2.groupsDropped).toBe(0);
 
-      // Reopen (clearing all in-memory caches) and verify R11-1: Call 1 after reopen does ZERO
-      // rewrites and ZERO file growth on both mixed-compressibility and dictionary tables.
+      // Reopen (clearing all in-memory caches) and check that the first compaction does no
+      // rewrites and grows no file on both mixed-compressibility and dictionary tables.
       await owner.close();
       const reopened = await publicOwner({
         core: owner.core,
@@ -1361,15 +1361,15 @@ describe("long-lived database maintenance and db.compact()", () => {
         expect(rr1.groupsDropped).toBe(0);
         expect(rr1.groupsRewritten).toBe(0);
 
-        // R12-1 explicit check: deleting 1 row and compacting `comp_drip` must rewrite only the
-        // touched group (<= 2), NOT the whole table's 10–20 compressed groups.
+        // Deleting 1 row and compacting `comp_drip` must rewrite only the touched group (<= 2), NOT
+        // the whole table's 10–20 compressed groups.
         await db2.execute("DELETE FROM comp_drip WHERE id = 1");
         await reopened.core.harness.path.recycleLog();
         const afterOne = await db2.compact({ tableName: "comp_drip" });
         expect(afterOne.groupsRewritten).toBeLessThanOrEqual(2);
 
-        // R12-1 background auto-compaction drip check: 15 flushed 1-row deletes on `comp_drip`
-        // must NOT trigger background rewrite storms (file growth <= 1.5×, reads <= 5 MiB).
+        // Background auto-compaction: 15 flushed 1-row deletes on `comp_drip` must NOT trigger
+        // background rewrite storms (file growth <= 1.5×, reads <= 5 MiB).
         const baseData = reopened.core.harness.space.stats.dataBytes;
         const baseReadBytes = reopened.core.harness.space.stats.cache.bytesRead;
         let maxData = baseData;
@@ -1400,7 +1400,7 @@ describe("long-lived database maintenance and db.compact()", () => {
   }, 60_000);
 
   it("keeps background auto-compaction stable on insert-only dictionary growth at default memtableRows", async () => {
-    // Pins the background-planner half of R12-1 independently of explicit `db.compact()`:
+    // The background planner on its own, without an explicit `db.compact()`:
     // 30 flushed bursts of 500 × 2 KiB dictionary-encoded rows (~1 MiB decoded, tiny stored
     // bytes) must NOT trigger background small-group rewrite storms when `decodedBytes` is
     // persisted and consulted by the background planner.

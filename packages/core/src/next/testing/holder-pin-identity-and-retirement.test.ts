@@ -320,42 +320,43 @@ it("checks an unreported holder in the browser test build", async () => {
 });
 
 /**
- * A bound never promises room behind a holder that cannot fit: retiring a served holder's pin
- * re-reads the owner's figure at the remaining pins, and beside two owners a figure pin counts
- * on top of both.
+ * A bound never promises room behind a holder that cannot fit. Retired pin: a served statement
+ * holder's 4 MiB pin lies in an 8 MiB account the owner's next queued job keeps whole; retiring the
+ * pin reads the owner's figure again at the pins left, so the account still counts 8. Two owners: a
+ * figure pin lies in neither account and counts on top of both.
  */
 for (const [which, label] of [
-  ["A2", "retired pin inside retained owner account"],
-  ["A3", "figure pin beside two owners"],
+  ["retired", "retired pin inside retained owner account"],
+  ["two owners", "figure pin beside two owners"],
 ] as const)
   it(`${label}: promises no room behind a holder that cannot fit`, async () => {
     const g = new Governor(20 * M);
     const a = g.openHolderChain("A", "owner"),
       b = g.openHolderChain("B", "owner");
-    const take = (label: string, n: number) =>
-      g.admit({ label, minimumBytes: n * M, spillable: false });
-    const A = await take("A", which === "A2" ? 8 : 6),
-      B = await take("B", which === "A2" ? 0 : 8);
+    const take = (name: string, n: number) =>
+      g.admit({ label: name, minimumBytes: n * M, spillable: false });
+    const A = await take("A", which === "retired" ? 8 : 6),
+      B = await take("B", which === "retired" ? 0 : 8);
     const S = await take("S", 2),
-      F = await take("finite", which === "A2" ? 6 : 1);
+      F = await take("finite", which === "retired" ? 6 : 1);
     const figure = (grant: typeof A): LentHoldings => ({
       grants: [grant],
       retained: (p) => Math.max(0, grant.held - p),
     });
     const stop = new AbortController();
     const jobs: Array<Promise<string>> = [];
-    const add = (label: string, bytes: number, options: Record<string, unknown>) =>
+    const add = (name: string, bytes: number, options: Record<string, unknown>) =>
       jobs.push(
         outcome(
           g.admitGroup({
-            label,
-            grants: [{ label, minimumBytes: bytes * M, spillable: false }],
+            label: name,
+            grants: [{ label: name, minimumBytes: bytes * M, spillable: false }],
             signal: stop.signal,
             ...options,
           }),
         ),
       );
-    if (which === "A2") {
+    if (which === "retired") {
       add("statement", 2, {
         holdsCredit: a,
         holdings: () => ({ grants: [], lent: figure(A), pinned: () => 4 * M }),
@@ -372,7 +373,7 @@ for (const [which, label] of [
       add("B1", 4, { holdsCredit: b, owner: figure(B), returns: () => [] });
     }
     await turn();
-    const bound = g.servableNow({ grants: [S], pinned: () => (which === "A2" ? 0 : 4 * M) });
+    const bound = g.servableNow({ grants: [S], pinned: () => (which === "retired" ? 0 : 4 * M) });
     stop.abort(new Error("cleanup"));
     await Promise.all(jobs);
     for (const grant of [A, B, S, F]) grant.close();

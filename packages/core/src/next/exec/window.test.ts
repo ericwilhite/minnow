@@ -1317,7 +1317,7 @@ describe("window: the grouped sort against the oracle (window-sort.ts)", () => {
   });
 });
 
-// --- exact int64, wide floats, long offsets (review B7-p2d-1; the generator ruling) --------
+// --- exact int64, wide floats, long offsets --------------------------------------------
 
 const TWO53 = 9007199254740992n;
 const BIG_VALUES = [
@@ -2585,8 +2585,8 @@ describe("window: slices and the abort signal", () => {
     },
   );
 
-  // Adversarial review of #108: no abort or error path may refund or detach a buffer that the
-  // grouped fallback, the sort or the grouped job still uses.
+  // No abort or error path may refund or detach a buffer that the grouped fallback, the sort or the
+  // grouped job still uses.
   it.each(
     // A checkpointable fallback needs room for its ordinal sort, which this grant gave away.
     [

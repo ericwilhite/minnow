@@ -261,7 +261,7 @@ describe("session generations", () => {
     expect(ledger.checkpoint()[0]?.outcomes.map((o) => o.sequence)).toEqual([1]);
   });
 
-  it("ends one session of a client without touching another's retry protection (R16.1)", () => {
+  it("ends one session of a client without touching another's retry protection", () => {
     const ledger = new RequestLedger();
     const s2 = (sequence: number) => inTransaction(sequence, { sessionId: "s2" });
     ledger.admit(inTransaction(1), T0);

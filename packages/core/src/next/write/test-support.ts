@@ -272,7 +272,8 @@ export class Harness {
       // As the native owner's (owner/native-boot.ts): the space's budget returns its idle credit.
       returnIdleOnReclaim(startup);
       const started = performance.now();
-      // Startup reads the roots' extent lists; every open cross-checks them against the full walk.
+      // Startup reads the roots' extent lists; every open and audit cross-checks them against the
+      // full walk.
       space = this.space = await openExtentSpace(session, {
         reachable: listedRootExtents(),
         walk: reachableExtents(),

@@ -1,8 +1,8 @@
 /**
- * Idle maintenance (ruling R10) and the level-0 stall. On an idle database whose retired space
- * waits past its bound, one no-change root is published so the space is reusable, then nothing
- * stays armed; an open transaction defers it. Writers wait while an index has `stallRuns`
- * level-0 runs, until merges bring it below.
+ * Idle maintenance and the level-0 stall. On an idle database whose retired space waits past its
+ * bound, one no-change root is published so the space is reusable, then nothing stays armed; an
+ * open transaction defers it. Writers wait while an index has `stallRuns` level-0 runs, until
+ * merges bring it below.
  */
 import { afterAll, describe, expect, it } from "vitest";
 import { createReach, POST_LOAD_STALL_REACH } from "../../testing/reach.js";
@@ -177,7 +177,7 @@ describe("idle publish and close", () => {
     return { harness, path, t, resume, restore: () => (harness.space.publish = publish) };
   }
 
-  it("close waits for an idle publication already in flight (the reviewer's probe)", async () => {
+  it("close waits for an idle publication already in flight", async () => {
     const { harness, path, t, resume, restore } = await gated(false);
     let closed = false;
     const closing = path.close().then(() => {

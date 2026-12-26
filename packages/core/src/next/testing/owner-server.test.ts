@@ -59,7 +59,7 @@ describe("handshake", () => {
   });
 
   // `connected` is "welcomed and not lost" (owner/client.ts): a handshake the owner refused, or
-  // ended with a step-down before its welcome, leaves no connection open (#93 round 9 review).
+  // ended with a step-down before its welcome, leaves no connection open.
   it.each(["refused", "stepDown", "steppedDownOwner"] as const)(
     "a handshake answered with %s leaves the client not connected",
     async (answer) => {
@@ -156,7 +156,7 @@ describe("statements end to end", () => {
     expect((await client.query("SHOW timezone")).rows()).toEqual([["UTC"]]);
   });
 
-  it("answers a warm point read inside its message event: one post, no await (R6)", async () => {
+  it("answers a warm point read inside its message event: one post, no await", async () => {
     const { server, connect } = harness();
     await seed(await connect());
     const port = raw(server);
@@ -209,7 +209,7 @@ describe("statements end to end", () => {
   });
 });
 
-describe("RETURNING and the commit order (R2)", () => {
+describe("RETURNING and the commit order", () => {
   it("delivers an autocommit write's RETURNING rows only after its commit is durable", async () => {
     const { connect, server, writePath, executor } = harness({ autoFlush: false });
     const acknowledgedDurable: boolean[] = [];
@@ -260,7 +260,7 @@ describe("RETURNING and the commit order (R2)", () => {
 });
 
 describe("exactly-once and resends", () => {
-  it("runs a duplicated in-transaction UPDATE once: the reviewer's probe, end to end", async () => {
+  it("runs a duplicated in-transaction UPDATE once, end to end", async () => {
     const { connect, server, writePath } = harness();
     await seed(await connect(), 1);
     const port = raw(server);
@@ -484,7 +484,7 @@ describe("transaction state", () => {
   });
 });
 
-describe("result windows and releases (R3)", () => {
+describe("result windows and releases", () => {
   it("bounds the frames in flight by the window and releases them as the cursor takes them", async () => {
     const { connect, server } = harness({ rowsPerFrame: 10 });
     const client = await connect();
@@ -573,7 +573,7 @@ describe("result windows and releases (R3)", () => {
   });
 });
 
-describe("cancellation and the commit boundary (R9)", () => {
+describe("cancellation and the commit boundary", () => {
   it("cancels a write waiting for the writer slot, with no effect", async () => {
     const { connect, writePath } = harness();
     const client = await connect();

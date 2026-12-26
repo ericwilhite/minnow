@@ -2,7 +2,7 @@
  * Owner read-only transaction enforcement, catalog-identity rule caching, rule cache bounds, and
  * pending-release cleanup on `close()`.
  *
- * 1. SQL BEGIN READ ONLY must never open a writable transaction.
+ * 1. SQL BEGIN READ ONLY never opens a writable transaction: a write in it fails with 25006.
  * 2. Table rules are cached by catalog identity, never by (table id, version): two histories at
  *    one version do not share rules, and a transaction's own rules die with it (rollback, rollback
  *    to a savepoint).

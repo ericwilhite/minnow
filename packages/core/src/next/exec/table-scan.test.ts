@@ -1015,10 +1015,9 @@ describe("table scan: pushdown, gather and late materialization never change the
 });
 
 /**
- * Review B4-p2c-2: each finding's probe as a regression test. Law: memory/governor.ts (rule 3 batch
- * targets, rule 5 and `Loan`: repay after freeing, one loan per grant), exec/pipeline.ts and ruling
- * R23 (task yields within long synchronous work, cancellation checked when work resumes, scratch
- * charged to the instance), the scan's own contract (table-scan.ts header).
+ * Law: memory/governor.ts (rule 3 batch targets, rule 5 and `Loan`: repay after freeing, one loan
+ * per grant), exec/pipeline.ts (task yields within long synchronous work, cancellation checked when
+ * work resumes, scratch charged to the instance), the scan's own contract (table-scan.ts header).
  */
 describe("scan lifecycle, budget, and pacing", () => {
   /** 40 rows, row 20 holding a 200,005-byte text value (stored out of line). */
@@ -1460,7 +1459,7 @@ describe("scan lifecycle, budget, and pacing", () => {
 });
 
 /**
- * Review B4-p2c-3: loan lifecycles under the real governor (memory/governor.ts rule 5 and `Loan`:
+ * Loan lifecycles under the real governor (memory/governor.ts rule 5 and `Loan`:
  * a loan covers one bounded step, its bytes are freed before it is repaid, and a grant repays
  * before borrowing again), and the scan's abort contract (table-scan.ts "Pacing and ending").
  */

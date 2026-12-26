@@ -1,9 +1,9 @@
 /**
  * Governor loan-counting, credit-move refusal, and owner grant-list fault invariants.
  *
- * Law (GOVERNOR-WAIT-POLICY point 5; `roomShortfall`: an ordinary request fits when
- * `used - loaned + ask <= cap - reserve`, counting each loaned byte once;
- * `NativeGrantGroupOptions.holdings`: a request above its bound is refused 53200 wherever it sits;
+ * Law (GOVERNOR-WAIT-POLICY point 5; `roomShortfall`: an ordinary request fits when `used - loaned
+ * + ask <= cap - reserve`, counting each loaned byte once; `NativeGrantGroupOptions.holdings`: a
+ * request above its bound is refused 53200 wherever it sits, never left waiting;
  * `GovernorCallbackError`):
  * - a reserve loan in a grant kept by a waiting statement and also listed by its lent owner counts
  *   once;

@@ -274,8 +274,9 @@ describe("LiveStore decode headroom release and replacement iterator", () => {
       };
       await db.insert("wide", { columns: cols });
 
-      // Excess pre-decode headroom must be released so 3 wide stores stay within the 64 MiB cap.
-      // CLIENT_LIVE_CAP and threw MemoryAdmissionError("live client decode").
+      // A decode reserves headroom of 1,024 B a value. Kept, it would be about 84.5 MB for 3 stores
+      // of 2,500 rows and 11 columns, past the 64 MiB `CLIENT_LIVE_CAP`, so each decode must
+      // release what it did not use.
       const store1 = db.liveQuery<Record<string, unknown>>("SELECT * FROM wide ORDER BY id");
       const store2 = db.liveQuery<Record<string, unknown>>(
         "SELECT * FROM wide WHERE id <= 2500 ORDER BY id",
@@ -295,7 +296,7 @@ describe("LiveStore decode headroom release and replacement iterator", () => {
           const snap = s.getSnapshot();
           expect(snap.status === "error" ? snap.error : snap.status).toBe("ready");
           expect(snap.rows.length).toBe(rowCount);
-          // Retained memory must shrink well below the old ~28 MB/store over-charge.
+          // Far below the ~28 MB a store would keep with its headroom.
           expect(s.usedBytes).toBeLessThan(12 * 1024 * 1024);
         }
       } finally {

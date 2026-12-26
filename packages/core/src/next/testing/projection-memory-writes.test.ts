@@ -299,7 +299,7 @@ describe("projection expression memory classification and warm-cache eviction", 
   });
 
   it("classifies VALUES overflow, RETURNING/MERGE parked-cursor pool loans, and array string literals accurately", async () => {
-    // 1. Astra P2-3: SQL INSERT ... VALUES overflow throws typed deterministic MemoryAdmissionError.
+    // 1. SQL INSERT ... VALUES overflow throws typed deterministic MemoryAdmissionError.
     {
       const t = table("t", { id: column.integer(), body: column.text() }, { primaryKey: ["id"] });
       const owner = await openOwner({ backend: new MemoryBackend(), memoryLimitBytes: 64 * MiB });
@@ -328,7 +328,7 @@ describe("projection expression memory classification and warm-cache eviction", 
       }
     }
 
-    // 2. Astra P2-1, Astra P2-2, and Neon P1 on disk-backed tables beside parked cursors.
+    // 2. Disk-backed tables beside parked cursors.
     const backend = new MemoryBackend();
     const pad = table("pad", { id: column.integer(), body: column.text() }, { primaryKey: ["id"] });
     const t = table(
@@ -391,25 +391,25 @@ describe("projection expression memory classification and warm-cache eviction", 
 
         const cases: Array<{ readonly name: string; readonly run: () => Promise<unknown> }> = [
           {
-            name: "Astra P2-2 bigint[] literal",
+            name: "bigint[] literal",
             run: () => db.insert("u", [{ id: 10, txt: null, arr: bigintLit, tarr: null }]),
           },
           {
-            name: "Neon P1 UPDATE..RETURNING 4+6+8",
+            name: "UPDATE..RETURNING 4+6+8",
             run: () =>
               db.execute(
                 "UPDATE t SET n = n + 1 WHERE id = 1 RETURNING id, length(repeat(body, 4)) + length(repeat(body, 6)) + length(repeat(body, 8)) AS big",
               ),
           },
           {
-            name: "Neon P1 UPDATE..RETURNING 1+18",
+            name: "UPDATE..RETURNING 1+18",
             run: () =>
               db.execute(
                 "UPDATE t SET n = n + 1 WHERE id = 1 RETURNING id, length(repeat(body, 1)) + length(repeat(body, 18)) AS big",
               ),
           },
           {
-            name: "Neon P1 MERGE 1+18",
+            name: "MERGE 1+18",
             run: () =>
               db.execute(
                 "MERGE INTO t USING (SELECT 1 AS id) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET n = t.n + length(repeat(t.body, 1)) + length(repeat(t.body, 18))",
@@ -422,18 +422,17 @@ describe("projection expression memory classification and warm-cache eviction", 
           expect(classifyError(res.error).retryable, c.name).toBe(true);
         }
 
-        // Astra P2-1 & P2-2 whitespace literal: either succeed under contention or refuse transient
-        // (never overCap: true).
+        // Either succeed under contention or refuse transient (never overCap: true).
         for (const [name, run] of [
           [
-            "Astra P2-1 INSERT..RETURNING 4+5",
+            "INSERT..RETURNING 4+5",
             () =>
               db.execute(
                 "INSERT INTO u(id,txt) VALUES (2,repeat('a',524288)) RETURNING id,length(repeat(txt,4)) AS a,length(repeat(txt,5)) AS b",
               ),
           ],
           [
-            "Astra P2-2 text[] ws literal",
+            "text[] ws literal",
             () => db.insert("u", [{ id: 11, txt: null, arr: null, tarr: wsTextLit }]),
           ],
         ] as const) {
@@ -469,7 +468,7 @@ describe("projection expression memory classification and warm-cache eviction", 
   });
 
   it("classifies VALUES/SpillIo/ResultSink/array literals and eliminates db.transaction() DET->OK flips", async () => {
-    // 1. Astra P2-1/2/3 + Neon P1-1/2 + Neon P2-1 on a 64 MiB disk-backed DB.
+    // 1. On a 64 MiB disk-backed database.
     const backend = new MemoryBackend();
     const pad = table("pad", { id: column.integer(), body: column.text() }, { primaryKey: ["id"] });
     const u = table(
@@ -518,7 +517,7 @@ describe("projection expression memory classification and warm-cache eviction", 
     await proto.connect(ch.port1);
     const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
     try {
-      // Neon P2-1: Idle 64 MiB INSERT ... RETURNING with 3 x 3 MiB output columns succeeds.
+      // Idle 64 MiB INSERT ... RETURNING with 3 x 3 MiB output columns succeeds.
       {
         const res = await db.execute(
           "INSERT INTO u2(id, txt) VALUES (18, repeat('z', 3145728)) RETURNING id, txt AS b1, txt AS b2, txt AS b3",
@@ -551,28 +550,28 @@ describe("projection expression memory classification and warm-cache eviction", 
           readonly run: () => Promise<unknown>;
         }> = [
           {
-            name: "Astra P2-1 / Neon P1-1 VALUES 10M plain",
+            name: "VALUES 10M plain",
             run: () => db.execute("INSERT INTO u(id, txt) VALUES (1, repeat('a', 10485760))"),
           },
           {
-            name: "Astra P2-1 / Neon P1-1 VALUES 10M RETURNING",
+            name: "VALUES 10M RETURNING",
             run: () =>
               db.execute("INSERT INTO u(id, txt) VALUES (2, repeat('a', 10485760)) RETURNING id"),
           },
           {
-            name: "Astra P2-2 VALUES temp 24M expression",
+            name: "VALUES temp 24M expression",
             run: () =>
               db.execute("INSERT INTO u(id, txt) VALUES (3, length(repeat('a', 25165824))::text)"),
           },
           {
-            name: "Neon P1-2 INSERT 3M RETURNING 4 cols",
+            name: "INSERT 3M RETURNING 4 cols",
             run: () =>
               db.execute(
                 "INSERT INTO u(id, txt) VALUES (5, repeat('z', 3145728)) RETURNING id, txt AS b1, txt AS b2, txt AS b3, txt AS b4",
               ),
           },
           {
-            name: "Neon P1-2 UPDATE 2M RETURNING 4 cols",
+            name: "UPDATE 2M RETURNING 4 cols",
             run: () =>
               db.execute(
                 "UPDATE u SET id = id WHERE id = 100 RETURNING id, txt AS b1, txt AS b2, txt AS b3, txt AS b4",
@@ -606,8 +605,7 @@ describe("projection expression memory classification and warm-cache eviction", 
       }>;
       expect(row3).toEqual([{ txt: "25165824" }]);
 
-      // Astra P2-3 + Neon P1-2 (1M x 5 cols): succeed or refuse transient (NEVER overCap: true)
-      // while parked.
+      // Succeed or refuse transient (NEVER overCap: true) while parked.
       const cur4 = db.cursor("SELECT id, body FROM pad", [], { frameRows: 18 });
       const cur5 = db.cursor("SELECT id, body FROM pad", [], { frameRows: 18 });
       const c4 = cur4[Symbol.asyncIterator]();
@@ -624,22 +622,22 @@ describe("projection expression memory classification and warm-cache eviction", 
           readonly run: () => Promise<unknown>;
         }> = [
           {
-            name: "Neon P1-2 INSERT 1M RETURNING 5 cols",
+            name: "INSERT 1M RETURNING 5 cols",
             run: () =>
               db.execute(
                 "INSERT INTO u2(id, txt) VALUES (4, repeat('z', 1048576)) RETURNING id, txt AS b1, txt AS b2, txt AS b3, txt AS b4, txt AS b5",
               ),
           },
           {
-            name: "Astra P2-3 bigint[] 2.4M NULLs",
+            name: "bigint[] 2.4M NULLs",
             run: () => db.insert("u2", [{ id: 10, txt: null, arr: nullBigintLit, tarr: null }]),
           },
           {
-            name: "Astra P2-3 text[] 2.4M NULLs",
+            name: "text[] 2.4M NULLs",
             run: () => db.insert("u2", [{ id: 11, txt: null, arr: null, tarr: nullTextLit }]),
           },
           {
-            name: "Astra P2-3 text[] 2M NBSP",
+            name: "text[] 2M NBSP",
             run: () => db.insert("u2", [{ id: 12, txt: null, arr: null, tarr: nbspTextLit }]),
           },
         ];
@@ -661,7 +659,7 @@ describe("projection expression memory classification and warm-cache eviction", 
       await owner.close();
     }
 
-    // 2. Fable P2: db.transaction() 64 MiB 1728K & 2048K succeed 4/4 with zero DET->OK flips.
+    // 2. db.transaction() at 64 MiB 1728K & 2048K succeed 4/4 with zero DET->OK flips.
     const f = table(
       "f",
       {

@@ -780,9 +780,8 @@ describe("key batch construction (review A1-4 follow-up)", () => {
 });
 
 /**
- * A charged key writer builds no buffer before its charge has admitted it (#124 review P3-1: each
- * writer built a 32-byte digit buffer first, so a refused one still made it). Decimal digits now
- * use one shared buffer, or a bigint's own text.
+ * A charged key writer builds no buffer before its charge has admitted it: decimal
+ * digits use one shared buffer, or a bigint's own text, not a new digit buffer for each writer.
  */
 it("builds no buffer before its charge refuses it", () => {
   const events: string[] = [];

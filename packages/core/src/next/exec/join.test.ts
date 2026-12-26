@@ -139,7 +139,7 @@ describe("hash join: examples", () => {
     );
   });
 
-  it("a mark's NULL residual makes the match UNKNOWN (ruling R20.1)", async () => {
+  it("a mark's NULL residual makes the match UNKNOWN", async () => {
     const s = spec("mark", [INT, INT], [INT, INT], 1, { correlated: 0 });
     // Residual: probe payload < build payload, NULL when the build payload is NULL.
     const residual = (p: Row, b: Row) =>
@@ -168,7 +168,7 @@ describe("hash join: examples", () => {
     );
   });
 
-  it("a mark's filter is the subquery's WHERE: rows where it is NULL take no part (R20.5)", async () => {
+  it("a mark's filter is the subquery's WHERE: rows where it is NULL take no part", async () => {
     // p(x = 1, w = 0), b(y = 1, z = NULL): x NOT IN (SELECT y FROM b WHERE b.z > p.w) is TRUE
     // in PostgreSQL, so the mark (x IN …) is FALSE. As a residual it would be NULL.
     const s = spec("mark", [INT, INT], [INT, INT], 1, { correlated: 0 });

@@ -5,8 +5,8 @@
  * `#prepareMinimum` waits for the running flushes when the step's metadata would have to wait to
  * grow while one has its writer open (provisional writer work settles before any metadata growth
  * waits: governor rules 4/5/7, native-write-pressure.test.ts). That wait holds the statement's
- * memory outside the governor, so it must end when the statement is cancelled (Astra's review of
- * #56). A flush waiting for its own credit is still funding and is not waited for.
+ * memory outside the governor, so it must end when the statement is cancelled. A flush waiting for
+ * its own credit is still funding and is not waited for.
  *
  * Law: a statement's waits end with its cancellation (`StatementOptions.signal`: "cancels waits
  * inside the statement"); PostgreSQL statement atomicity: a cancelled statement writes nothing.

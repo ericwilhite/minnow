@@ -1,5 +1,5 @@
 /**
- * Ruling R25: every publication's extent delta (access/write-path.ts `PublishDelta`) is exact.
+ * Every publication's extent delta (access/write-path.ts `PublishDelta`) is exact.
  * Replaying the deltas from an empty set gives, after each publication, exactly the extents a full
  * reachability walk of the published root finds - across flushes, folded deletions, merges,
  * index and table DDL, log recycles, idle publishes and reopens. Each delta adds only extents the
@@ -230,7 +230,7 @@ describe("extent deltas", () => {
       const hookInt = (n: number) => Math.floor(hookRandom() * n);
       // Some merge attempts fail after their prepare, at the encode step (a hook) or at metadata
       // admission (the next allocation refused): the attempt aborts, the merge retries, the path
-      // goes on (review B3-p2b-3 C2).
+      // goes on.
       let refuseNextAllocation = false;
       const harness = new Harness("strict", "sim", 6, undefined, {
         merges: { fanIn: 2 },
@@ -709,8 +709,8 @@ describe("extent deltas", () => {
         // The path failed first: the commit is refused with that failure, and writes nothing.
         await expect(tx.commit(null)).rejects.toBe(path.failure);
       }
-      // The lead's #86 r2/r3 ruling: an unclassified failure (this plain Error) is the write path's
-      // invariant failure (XX000), with the injected error as its cause.
+      // An unclassified failure (this plain Error) is the write path's invariant failure (XX000),
+      // with the injected error as its cause.
       expect(path.failure).toBeInstanceOf(WritePathInvariantError);
       expect(path.failure?.cause).toBe(failure);
       // Nothing commits after it.
@@ -791,7 +791,7 @@ async function oneTable(path: WritePathImpl): Promise<number> {
 }
 
 describe("a sink whose commit or abort throws", () => {
-  it("a throwing commit after a durable merge: installed, never retried, the path fails (the reviewer's probe)", async () => {
+  it("a throwing commit after a durable merge: installed, never retried, the path fails", async () => {
     const harness = new Harness("strict", "memory", 4, undefined, {
       merges: { mode: "manual", fanIn: 2 },
     });
@@ -1139,7 +1139,7 @@ it("an observer cannot retire an unlisted unpublished allocation", async () => {
       },
     );
     await path.quiesce().catch(() => undefined);
-    // Surfaced typed (#86 r2): the space's RangeError is the failure's cause.
+    // Surfaced typed: the space's RangeError is the failure's cause.
     expect(path.failure).toBeInstanceOf(WritePathInvariantError);
     expect(path.failure?.cause).toBeInstanceOf(RangeError);
     expect(path.failure?.message).toMatch(/retirement.*current\/new root difference/);

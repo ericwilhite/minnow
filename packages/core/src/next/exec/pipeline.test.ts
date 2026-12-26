@@ -413,7 +413,7 @@ describe("pipeline driver memory", () => {
         sink,
         withSignal ? controller.signal : undefined,
       );
-      // The reviewer measured +25.6 MB live heap for 100k batches before the fix.
+      // Keeping something per batch shows here: 256 bytes each would be +25.6 MB for 100k batches.
       expect(growth, `signal: ${String(withSignal)}`).toBeLessThan(2 * 1024 * 1024);
       expect(listeners).toBe(0);
     }

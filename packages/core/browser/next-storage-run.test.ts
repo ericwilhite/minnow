@@ -1,15 +1,15 @@
 import { chaosPoster } from "./next-storage-post.js";
 /**
- * The kill campaign's page controller (next-storage-run.ts) under a scheduling double (review
- * B1-p2g findings 1–3): a Worker and MessageChannel whose campaign messages can be delivered late
- * (in order, as a port delivers), lost, or posted after the kill decision, with the worker's
- * claimed-message counter in shared memory as in the browser. The controller is the exported one.
+ * The kill campaign's page controller (next-storage-run.ts) under a scheduling double: a Worker and
+ * MessageChannel whose campaign messages can be delivered late (in order, as a port delivers),
+ * lost, or posted after the kill decision, with the worker's claimed-message counter in shared
+ * memory as in the browser. The controller is the exported one.
  *
  * - A failure or a strict acknowledgement posted before the kill is received through the
  *   observation barrier however late it arrives; a message posted before the kill that never
  *   arrives fails the campaign loudly; claims after the counter read are not waited for.
  * - A step that posted `began` with no platform request open lands in its window, not inside it.
- * - The failure-path regression kills once the counter shows the injected failure posted.
+ * - The failure-path test kills once the counter shows the injected failure posted.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { mulberry32, seedsFor } from "../src/testing/seeds.js";

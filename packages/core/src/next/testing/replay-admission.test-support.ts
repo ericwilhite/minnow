@@ -734,8 +734,8 @@ async function writeTail(c: Case, reach: Reach) {
       // w(id, n INT, v TEXT), 2,048 rows of one wide value, the same for every
       // row, flushed and recycled from the log; the tail is CREATE INDEX ON w(n). The backfill's
       // reads are refused by the chunk reader's directory charge (PageBudgetError), which replay
-      // retries with its need admitted, as an extent read's refusal (at 64 and 96 MiB it escaped
-      // untyped). The model compares n (the second column) for this table.
+      // retries with its need admitted, as it does an extent read's refusal. The model compares n
+      // (the second column) for this table.
       const bytes = c.large ? 64 * 1024 : 8 * 1024;
       const wide = "w".repeat(bytes);
       const wideVec = texts(Array.from({ length: 32 }, () => wide));
@@ -1475,9 +1475,9 @@ async function writeTail(c: Case, reach: Reach) {
     case "kitchen": {
       // Stored rows under four indexes in 64-row memtables; a tail of wide pad rows past the log's
       // recycle size, so the open recycles and flushes at once, with index builds still pending;
-      // ALTER, more rows, index builds, updates
-      // and deletes. Beside a holder that leaves on a timer, that first flush's freeze needed
-      // metadata the holder had: the flush loop died, and close() threw untyped with 18 MB held.
+      // ALTER, more rows, index builds, updates and deletes. Beside a holder that leaves on a
+      // timer, that first flush's freeze needs metadata the holder has, so it must wait for it: a
+      // refusal there would end the flush loop.
       const core = new StorageCore(undefined, undefined, h);
       // `repeat('c', n)` as a bound parameter (the lowering has no repeat()).
       const sql = (text: string) => {
@@ -2080,8 +2080,8 @@ const REPLAY_PIN = pinBytes("current state");
 const HEAP_ALLOWANCE = 8 * MiB;
 /**
  * An index build over many small groups holds no per-group object past its group: each group's
- * root and entry are released before moving on. The groups tails walk up to 2,048 groups (~0.5 MB
- * measured).
+ * root and entry are released before moving on. The groups tails walk up to 2,048 groups: ~0.5 MB
+ * measured, and 3.6 MB with the roots kept.
  */
 const GROUP_WALK_ALLOWANCE = MiB;
 /** Inside a read attempt, against what it and the owner's accounts charged meanwhile: the

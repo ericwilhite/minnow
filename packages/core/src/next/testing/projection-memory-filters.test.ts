@@ -28,7 +28,7 @@ describe("projection expression memory classification and warm-cache eviction", 
   it("handles varlen filter ExpressionMemoryError cleanly, classifies impossible projections beside tiny live queries as overCap: true, and serves fixed scalar max(length(upper(body))) after unrelated SELECT", async () => {
     Governor.stallAfterMs = null;
 
-    // Fable P1: 2048 x 1 KiB memtable + 300 x 4 KiB durable WHERE lower/upper/trim/replace(body) = 'x'
+    // 2048 x 1 KiB memtable + 300 x 4 KiB durable WHERE lower/upper/trim/replace(body) = 'x'
     {
       const opened = await productionOwner();
       try {
@@ -58,9 +58,9 @@ describe("projection expression memory classification and warm-cache eviction", 
       }
     }
 
-    // Fable P1 + Astra/Fable/Neon Round 10 P2: durable TableScan filter expressions grow via
-    // ReservedGrant.growRequiredExtra when they fit, classify impossible idle filters as
-    // deterministic (`overCap: true`), and classify contended filters as transient (`overCap: false`).
+    // Durable TableScan filter expressions grow via ReservedGrant.growRequiredExtra when they fit,
+    // classify impossible idle filters as deterministic (`overCap: true`), and classify contended
+    // filters as transient (`overCap: false`).
     {
       const backend = new MemoryBackend();
       const writer = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
@@ -207,8 +207,8 @@ describe("projection expression memory classification and warm-cache eviction", 
       }
     }
 
-    // Astra P2 #2 + Fable P3: reopened durable 99 x 512 KiB @ 64 MiB UPDATE SET body = NULL
-    // succeeds (multi-row durable pages do not over-report 1 MiB streamingPart in Pass 1).
+    // Reopened durable 99 x 512 KiB @ 64 MiB UPDATE SET body = NULL succeeds (multi-row durable
+    // pages do not over-report 1 MiB streamingPart in Pass 1).
     {
       const backend = new MemoryBackend();
       const writer = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
@@ -248,7 +248,7 @@ describe("projection expression memory classification and warm-cache eviction", 
       }
     }
 
-    // Fable P2-2: 16 x 1 MiB reopened @ 64 MiB UPDATE succeeds on the very first attempt without
+    // 16 x 1 MiB reopened @ 64 MiB UPDATE succeeds on the very first attempt without
     // requiring a prior unrelated SELECT to flush the WAL-replayed memtable.
     {
       const backend = new MemoryBackend();
@@ -294,7 +294,7 @@ describe("projection expression memory classification and warm-cache eviction", 
       }
     }
 
-    // Fable P3: 20 x 2 MiB inserted via two db.insert batches of 10 @ 64 MiB -> 5/5 SELECTs
+    // 20 x 2 MiB inserted via two db.insert batches of 10 @ 64 MiB -> 5/5 SELECTs
     // succeed immediately without a transient first-query refusal; and 40 MiB single-row db.insert
     // @ 64 MiB idle refuses deterministically (`overCap: true`, `retryable: false`).
     {
@@ -333,7 +333,8 @@ describe("projection expression memory classification and warm-cache eviction", 
       }
     }
 
-    // Astra P2 #1: 52.5 MiB generate_series & durable 20 x 1 MiB repeat(25..40) beside tiny 19 KiB live query -> overCap: true
+    // 52.5 MiB generate_series & durable 20 x 1 MiB repeat(25..40) beside tiny 19 KiB live query ->
+    // overCap: true
     {
       const backend = new MemoryBackend();
       const writer = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
@@ -407,7 +408,8 @@ describe("projection expression memory classification and warm-cache eviction", 
       }
     }
 
-    // Fable P2-B: 20 x 2 MiB @ 64 MiB Q1/Q2/Q3 max(length(upper(body))) succeeds before & after unrelated SELECT
+    // 20 x 2 MiB @ 64 MiB Q1/Q2/Q3 max(length(upper(body))) succeeds before & after unrelated
+    // SELECT
     {
       const opened = await productionOwner(64 * MiB);
       try {
@@ -437,7 +439,7 @@ describe("projection expression memory classification and warm-cache eviction", 
 
   it("nested and multi-term pushed filters over memtable and durable rows at 64 MiB", async () => {
     Governor.stallAfterMs = null;
-    // Astra P2 #1 + Fable P2-1 Repro A/B: memtable & durable 1 MiB nested/multi-term filters @ 64 MiB
+    // Memtable & durable 1 MiB nested/multi-term filters @ 64 MiB
     const backend = new MemoryBackend();
     const writer = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
     {
@@ -495,7 +497,7 @@ describe("projection expression memory classification and warm-cache eviction", 
 
   it("multi-term and additive filters over 20 durable 1 MiB rows at 64 MiB", async () => {
     Governor.stallAfterMs = null;
-    // Neon P1 + Fable P3 doubling: durable 20 x 1 MiB multi-term & additive filters @ 64 MiB
+    // Durable 20 x 1 MiB multi-term & additive filters @ 64 MiB
     const backend = new MemoryBackend();
     const writer = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
     {
@@ -545,7 +547,7 @@ describe("projection expression memory classification and warm-cache eviction", 
 
   it("FilterOperator HAVING and subquery filters reclaim and classify", async () => {
     Governor.stallAfterMs = null;
-    // Neon P2: non-pushed FilterOperator (LIMIT subquery WHERE & HAVING) reclaims and classifies
+    // Non-pushed FilterOperator (LIMIT subquery WHERE & HAVING) reclaims and classifies
     const backend = new MemoryBackend();
     const writer = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
     {
@@ -606,7 +608,7 @@ describe("projection expression memory classification and warm-cache eviction", 
 
   it("DML with ModifySpool and owned JSON delivery succeeds at the default cap", async () => {
     Governor.stallAfterMs = null;
-    // Fable P2-2: DML with ModifySpool + owned JsonPhaseOperator delivery succeeds at default cap
+    // DML with ModifySpool + owned JsonPhaseOperator delivery succeeds at default cap
     const opened = await productionOwner();
     try {
       await opened.db.migrate(schema([t, u]));
@@ -651,7 +653,7 @@ describe("projection expression memory classification and warm-cache eviction", 
 
   it("single-row inserts beside a parked cursor classify by whether they can ever fit", async () => {
     Governor.stallAfterMs = null;
-    // Astra P2 #2: impossible 32 MiB single-row db.insert @ 64 MiB stays overCap: true beside a
+    // Impossible 32 MiB single-row db.insert @ 64 MiB stays overCap: true beside a
     //    parked cursor, while feasible 16 MiB stays overCap: false and succeeds after cursor close.
     const backend = new MemoryBackend();
     const writer = await openOwner({ backend, memoryLimitBytes: 64 * MiB });

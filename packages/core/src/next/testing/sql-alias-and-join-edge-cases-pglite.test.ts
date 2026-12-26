@@ -1,7 +1,7 @@
 /**
  * SQL alias shadowing, join scoping, collation conflict, subquery grouping, view column lists,
- * timestamp rounding, and trigger-table qualification against PostgreSQL. Any `it.fails` marks a
- * documented limitation beside it.
+ * timestamp rounding, and trigger-table qualification. The authority is PostgreSQL's rows, and the
+ * tables after a write. A test marked `it.fails` is a known limit, described beside it.
  */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";

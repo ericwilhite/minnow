@@ -4,14 +4,14 @@
  *
  * Law: GOVERNOR-WAIT-POLICY point 5 (next/memory/README.md): a waiting request no finite holder's
  * release can serve is refused 53200, never left waiting. A streaming cursor waiting for its caller
- * to take frames is not finite: nothing running here makes it go on (Astra High P1: an UPDATE
- * waited 45 s beside such a cursor's grants, forever under a liveness lock). `overCap`
- * (memory-values.ts, docs engine/errors.mdx): deterministic only when the request fails the same
- * way on an otherwise idle database; transient when it fits once an outside event (a live query
- * closing, a cursor's caller reading or closing it) releases what stays.
+ * to take frames is not finite: nothing running here makes it go on, and under a liveness lock an
+ * UPDATE beside its grants would wait forever. `overCap` (memory-values.ts, docs
+ * engine/errors.mdx): deterministic only when the request fails the same way on an otherwise idle
+ * database; transient when it fits once an outside event (a live query closing, a cursor's caller
+ * reading or closing it) releases what stays.
  *
- * Neon High P3: the room beside what stays was clamped to 0 before the cause was named, so a
- * request whose shortfall exceeded the external bytes was still named transient.
+ * The room beside what stays is not clamped to 0 before the cause is named: a request whose
+ * shortfall exceeds the external bytes is not transient.
  */
 import { afterEach, expect, it } from "vitest";
 import {
@@ -116,12 +116,12 @@ it("counts a parked work's grant once when a waiting statement keeps it too", as
 });
 
 /**
- * Neon High P3: the room beside what stays may be negative (what a member keeps already passes
- * the ordinary limit). Clamped to 0 before the cause was named, a request needing more than the
- * pinned bytes would free was named transient ("external"). A live query's cache pins `pinned`;
- * the member keeps `kept` through a private-progress grant and asks 2 MiB more. Room beside what
- * stays: USABLE − (pinned + kept). Transient only when that room plus the pinned bytes covers the
- * ask: the request fits once the live query closes.
+ * The room beside what stays may be negative (what a member keeps already passes the ordinary
+ * limit). Clamped to 0 before the cause is named, a request needing more than the pinned bytes free
+ * would be named transient ("external"). A live query's cache pins `pinned`; the member keeps
+ * `kept` through a private-progress grant and asks 2 MiB more. Room beside what stays: USABLE −
+ * (pinned + kept). Transient only when that room plus the pinned bytes covers the ask: the request
+ * fits once the live query closes.
  */
 it.each([
   // Room −2 MiB; with the 2 MiB gone, room 0 < 2 MiB: never fits beside what it keeps.
@@ -129,7 +129,7 @@ it.each([
   // Room −2 MiB; with the 4 MiB gone, room 2 MiB: fits once the live query closes.
   { pinned: 4 * MiB, kept: USABLE - 2 * MiB, overCap: false },
 ])(
-  "names a refusal transient only when the pinned bytes cover the whole shortfall (Neon P3: pinned $pinned, overCap $overCap)",
+  "names a refusal transient only when the pinned bytes cover the whole shortfall (pinned $pinned, overCap $overCap)",
   async ({ pinned, kept, overCap }) => {
     const governor = new Governor(CAP);
     expect(pinned + kept).toBeLessThanOrEqual(CAP);
@@ -233,18 +233,18 @@ it.each([
 );
 
 /**
- * Neon P2-3: a parked cursor's progress loan frees no ordinary room. A cursor parks holding 1 MiB
+ * A parked cursor's progress loan frees no ordinary room. A cursor parks holding 1 MiB
  * of ordinary credit and a 4 MiB progress loan (`Grant.borrow`, physical room only). A statement
  * keeping 24 MiB asks 6 MiB more, ordinary: once the cursor goes it has 28 − 24 = 4 MiB, so it can
- * never fit, on an idle database too (`overCap: true`). The whole 5 MiB the cursor holds was added
- * to the ordinary room, and it was named transient. Asking 4 MiB fits once the cursor goes:
+ * never fit, on an idle database too (`overCap: true`). Adding the whole 5 MiB the cursor holds to
+ * the ordinary room would name it transient. Asking 4 MiB fits once the cursor goes:
  * transient.
  */
 it.each([
   { ask: 6 * MiB, overCap: true },
   { ask: 4 * MiB, overCap: false },
 ])(
-  "counts a parked cursor's progress loan as no ordinary room (Neon P2-3: ask $ask, overCap $overCap)",
+  "counts a parked cursor's progress loan as no ordinary room (ask $ask, overCap $overCap)",
   async ({ ask, overCap }) => {
     const governor = new Governor(CAP);
     expect(USABLE).toBe(28 * MiB);
@@ -266,11 +266,11 @@ it.each([
 );
 
 /**
- * Neon P2-3, for owner work a statement waits for (`#refuseBesideOutside`): beside a parked cursor
+ * The same for owner work a statement waits for (`#refuseBesideOutside`): beside a parked cursor
  * holding 1 MiB and a 4 MiB progress loan, the writer keeps a 4 MiB floor and its commit asks
  * 25 MiB, ordinary. Once the cursor goes it has 28 − 4 = 24 MiB: not this rule's (it waits, as
  * other owner work does, and is served once the writer's floor goes). Counting the loan as
- * ordinary room, it was refused as transient.
+ * ordinary room would refuse it as transient.
  */
 it("leaves owner work beside a parked progress loan waiting when it would not fit once the cursor goes", async () => {
   const governor = new Governor(CAP);
@@ -341,10 +341,10 @@ it("refuses at once a waiter that credit moved into a parked grant makes unserva
 });
 
 /**
- * Neon P3-1: the knot check's cache keys on each owner's figure at the pins in it (`#knotInputs`),
- * and the order counts the parked works' pins in their space's union, inside that space's owner
- * (`#bank`). The cache read the union without them: with no waiting member pinning in the space,
- * it read the owner's figure at 0 only, never at the parked pins the order reads it at.
+ * The knot check's cache keys on each owner's figure at the pins in it (`#knotInputs`), and the
+ * order counts the parked works' pins in their space's union, inside that space's owner (`#bank`).
+ * The cache must read the union with them: without, and with no waiting member pinning in the
+ * space, it reads the owner's figure at 0 only, never at the parked pins the order reads it at.
  *
  * Cap 40 MiB (ordinary 35). The writer's 30 MiB account is lent to a waiting step S (6 MiB) and
  * named by queued maintenance J (2 MiB, returning 2 MiB of it once served). A cursor parks with a
@@ -355,7 +355,7 @@ it("refuses at once a waiter that credit moved into a parked grant makes unserva
  * (`VERIFY_KNOT_CACHE`); with the parked pins among the inputs the check misses, and the order
  * refuses S.
  */
-it("keys the knot check's cache on an owner's figure at parked pins no waiter shares (Neon P3-1)", async () => {
+it("keys the knot check's cache on an owner's figure at parked pins no waiter shares", async () => {
   expect(process.env.MINNOW_VERIFY_KNOT_CACHE).toBe("1");
   const g = new Governor(40 * MiB);
   expect(g.capBytes - g.reserveBytes).toBe(35 * MiB);

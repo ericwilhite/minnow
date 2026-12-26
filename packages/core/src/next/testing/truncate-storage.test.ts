@@ -6,7 +6,7 @@
  * rolls back, and ROLLBACK TO a savepoint taken before it undoes it); a table another table's
  * foreign key references is refused (0A000, "cannot truncate a table referenced in a foreign key
  * constraint") unless that table is truncated in the same command (heap_truncate_check_FKs).
- * Divergence, by ruling (testing/divergences.ts `TRUNCATE_KEEPS_OLDER_SNAPSHOTS`): PostgreSQL's
+ * Divergence (testing/divergences.ts `TRUNCATE_KEEPS_OLDER_SNAPSHOTS`): PostgreSQL's
  * TRUNCATE is not MVCC-safe (its docs: an older snapshot sees the table empty once it commits);
  * here a snapshot pinned before the truncate keeps reading the rows it saw.
  *
@@ -101,16 +101,15 @@ const unitArb = fc.record({
  */
 type After = "none" | "flush" | "reopen" | "power loss" | "close" | "close, reopen";
 /**
- * The close dimension's second transaction, begun while the closing unit's commit waits for its
- * log flush (held), so the close in that commit's acknowledgment finds two truncates pending
- * (#88 r4 review P2): it commits a truncate of the same tables ("same") or of the others
- * ("other"), or truncates the same tables and stays open ("open"), a younger open truncate over
- * the committed one.
+ * The close dimension's second transaction, begun while the closing unit's commit waits for its log
+ * flush (held), so the close in that commit's acknowledgment finds two truncates pending: it
+ * commits a truncate of the same tables ("same") or of the others ("other"), or truncates the same
+ * tables and stays open ("open"), a younger open truncate over the committed one.
  */
 type Pipeline = "same" | "other" | "open";
 type Unit = (typeof unitArb extends fc.Arbitrary<infer T> ? T : never) & {
   readonly pipeline?: Pipeline;
-  /** A power cut at this physical step of the close (#88 r4 review P3: during it, not after). */
+  /** A power cut at this physical step of the close (during it, not after). */
   readonly cutAt?: number;
 };
 interface Case {
@@ -124,13 +123,13 @@ const anyCase: fc.Arbitrary<Case> = fc.record({
 
 /**
  * Most histories are drawn from everything; the rest start with a rare shape and stay random in
- * what follows, so each committed seed's random runs reach every state on their own (#86 r4
- * review: a reach met only by pinned examples leaves the generator dimension unguarded).
+ * what follows, so each committed seed's random runs reach every state on their own (a reach met
+ * only by pinned examples leaves the generator dimension unguarded).
  */
 const caseArb: fc.Arbitrary<Case> = fc.oneof(
   { weight: 3, arbitrary: anyCase },
   // A truncate while another table's index build is pending, then a transaction that stages rows
-  // of the truncated table and commits, then a reopen or a power loss (#88 r2 review P1).
+  // of the truncated table and commits, then a reopen or a power loss.
   {
     weight: 1,
     arbitrary: fc
@@ -169,9 +168,9 @@ const caseArb: fc.Arbitrary<Case> = fc.oneof(
       }),
   },
   // A committed TRUNCATE of stored rows, acknowledged while another table's flush is held before
-  // its publish, and the write path closed in the acknowledgment's own turn (#88 r3 review P1:
-  // close() suppressed the truncate's finalize, the held flush's root claimed its LSN with the
-  // replaced storage, and the rows came back after a clean reopen). A second transaction may
+  // its publish, and the write path closed in the acknowledgment's own turn. Were the truncate's
+  // finalize skipped by close(), the held flush's root would claim its LSN with the replaced
+  // storage, and the rows would come back after a clean reopen. A second transaction may
   // leave another truncate pending at the close (`Pipeline`), and the power may go during it.
   {
     weight: 1,
@@ -678,7 +677,7 @@ async function history(c: Case, reach: Reach<(typeof TRUNCATE_STORAGE_REACH)[num
         if (truncated) reach.reach("reopened after a close at the acknowledgment");
         continue;
       }
-      // A reader pinned before the unit still sees what it saw (the divergence by ruling).
+      // A reader pinned before the unit still sees what it saw (the divergence above).
       expect(await read(pinned, ids), "the pinned reader").toEqual(seen);
       if (truncated && seen.parent.length + seen.child.length + seen.lone.length > 0)
         reach.reach("older snapshot keeps rows");
@@ -726,8 +725,8 @@ async function history(c: Case, reach: Reach<(typeof TRUNCATE_STORAGE_REACH)[num
 
 for (const seed of seedsFor("next-truncate-storage", [0x7c01, 0x7c02]))
   it(`TRUNCATE replaces a table's storage transactionally (seed ${String(seed)})`, async () => {
-    // Random histories alone meet the reach; the pinned ones run in their own test (#86 r4
-    // review: a reach met only by pinned examples leaves the generator dimension unguarded).
+    // Random histories alone meet the reach; the pinned ones run in their own test (a reach met
+    // only by pinned examples leaves the generator dimension unguarded).
     const reach = createReach("truncate storage", TRUNCATE_STORAGE_REACH);
     await fc.assert(
       fc.asyncProperty(caseArb, (c) => history(c, reach)),
@@ -736,14 +735,14 @@ for (const seed of seedsFor("next-truncate-storage", [0x7c01, 0x7c02]))
     reach.assertReached();
   });
 
-it("TRUNCATE replaces a table's storage transactionally (the reviews' pinned histories)", async () => {
+it("TRUNCATE replaces a table's storage transactionally (pinned histories)", async () => {
   const reach = createReach("truncate storage, pinned", TRUNCATE_STORAGE_REACH);
   for (const c of PINNED) await history(c, reach);
 });
 
 /**
- * The interactions whose credit is exact (#88 review: the savepoint and staging counters credited
- * any truncate of the unit): a transaction whose full memtables staged before it truncated that
+ * The interactions whose credit is exact (the savepoint and staging counters credit any
+ * truncate of the unit): a transaction whose full memtables staged before it truncated that
  * table, committed and rolled back to a savepoint; and a truncate after the savepoint, undone.
  */
 const PINNED: Case[] = [
@@ -790,10 +789,10 @@ const PINNED: Case[] = [
       },
     ],
   },
-  // #88 r2 review P1: an index build on another unflushed table holds the global LSN below a
-  // TRUNCATE; a later transaction's staged rows of the truncated table are in a durable root and
-  // commit. Recovery truncated them again ("Transaction 1 is not staged"), on a clean reopen and
-  // after a power loss alike.
+  // An index build on another unflushed table holds the global LSN below a TRUNCATE; a later
+  // transaction's staged rows of the truncated table are in a durable root and commit. Recovery
+  // truncated them again ("Transaction 1 is not staged"), on a clean reopen and after a power loss
+  // alike.
   ...(["reopen", "power loss"] as const).map((after): Case => ({
     memtableRows: 4,
     units: [

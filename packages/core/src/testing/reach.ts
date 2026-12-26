@@ -1,3 +1,24 @@
+/**
+ * Declared reach for a generated campaign.
+ *
+ * A generated suite enforces its laws only in the states its histories actually enter. A run can
+ * pass any number of seeds and still check nothing where a law matters: the generator never
+ * produced a matching UPDATE, every fault hit a missing row, every live delivery was a full
+ * re-run. Counting passing runs does not show that; seed 1349451771 in regression-seeds.json is
+ * the case where it did not.
+ *
+ * A campaign declares the states its laws depend on. Each history (a seed's plan, a fast-check
+ * run) starts with `beginHistory()` and calls `reach(state)` when it enters one. After the
+ * campaign, `assertReached()` fails for every declared state fewer than `minimum` histories
+ * entered. A history counts once per state however often it enters it. The states themselves are
+ * declared in ./reach/, one file per area.
+ *
+ * A `MINNOW_SEED` replay checks one history, not the campaign, so the assertion stands aside
+ * then; so does a filtered run in which no history ran. The idea and the name are TanStack DB's
+ * (`packages/db/tests/oracle-reach.ts`). Like ./seeds.ts, this module is excluded from the
+ * published tarball.
+ */
+
 export interface Reach<State extends string> {
   /** Starts one generated history. */
   beginHistory(): void;

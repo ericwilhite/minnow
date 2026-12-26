@@ -1,5 +1,5 @@
 /**
- * ir/functions.ts is the authority (R19); bindings.ts binds its entries. This suite fails when an
+ * ir/functions.ts is the authority; bindings.ts binds its entries. This suite fails when an
  * entry has neither a kernel nor an explicit refusal with a construct key, when a binding names
  * no entry, when a kernel binding does not compile and evaluate, and when a refusal is not the
  * shared `UnsupportedPlanError` (stage "execute", its construct key).

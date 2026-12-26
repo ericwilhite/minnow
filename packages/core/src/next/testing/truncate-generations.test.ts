@@ -258,9 +258,9 @@ it("after a refused end, a truncating statement can only roll back", async () =>
 });
 
 /**
- * #88 r2 review P3: a statement's foreign-key checks run against its final rows (access/modify.ts
- * "after every row of the statement is written"; PostgreSQL's RI check skips a row no longer
- * live). A child row the statement truncated away is not checked; one written after is.
+ * A statement's foreign-key checks run against its final rows (access/modify.ts "after every row of
+ * the statement is written"; PostgreSQL's RI check skips a row no longer live). A child row the
+ * statement truncated away is not checked; one written after is.
  */
 for (const [variant, pid, truncated, refused] of [
   ["an orphan child, then the child truncated", 99, ["child"], false],
@@ -558,10 +558,10 @@ function refuseFinalize() {
 const macrotask = () => new Promise((resolve) => setImmediate(resolve));
 
 /**
- * #88 r4 review P2: a TRUNCATE's finalize published its state (the state's pin, a metadata
- * charge) with no retry and no catch: a refusal escaped as an unhandled rejection, and the link
- * to the replaced generation stayed on the published state. Now the committed state changes at
- * once and its publication is deferred and retried, as a DROP's.
+ * A TRUNCATE's finalize changes the committed state at once; publishing that state (its pin, a
+ * metadata charge) may be refused, and is then deferred and retried, as a DROP's. A refusal must
+ * not escape as an unhandled rejection, nor leave the link to the replaced generation on the
+ * published state.
  */
 for (const refused of [false, true])
   it(`a ${refused ? "refused" : "funded"} finalize publication is retried, never an unhandled rejection`, async () => {
@@ -598,8 +598,8 @@ for (const refused of [false, true])
         path.state().tables.get(t)?.replaced,
         "the retried publication drops the link",
       ).toBeUndefined();
-      // #88 r5 review P2: once a state without the link is current (and no older reader is open),
-      // the replaced generation's memory is given back, while the path is open.
+      // Once a state without the link is current (and no older reader is open), the replaced
+      // generation's memory is given back, while the path is open.
       expect(replaced.released.size, "the replaced memtables are released while open").toBe(
         replaced.count,
       );
@@ -626,12 +626,11 @@ for (const refused of [false, true])
   });
 
 /**
- * #88 r4 review P2: two committed truncates of one table become durable in one log group, and
- * the newer one's waiter finalized the older inside it. Refused there, the newer stayed pending:
- * every root's LSN was held below it (`#rootLsn`), where a table created later does not exist, so
- * that table's flushes were held until a log recycle (456 commits with a 256 KiB log bound, more
- * than 3,000 with the default). Now nothing stays pending: the table flushes as without a
- * refusal (about 20 commits).
+ * Two committed truncates of one table become durable in one log group, and the newer one's waiter
+ * finalized the older inside it. Refused there, the newer stayed pending: every root's LSN was held
+ * below it (`#rootLsn`), where a table created later does not exist, so that table's flushes were
+ * held until a log recycle (456 commits with a 256 KiB log bound, more than 3,000 with the
+ * default). Now nothing stays pending: the table flushes as without a refusal (about 20 commits).
  */
 it("a refused finalize leaves no truncate pending to hold another table's flushes", async () => {
   const { refusal, beforeDropPublish, stop } = refuseFinalize();
@@ -715,9 +714,9 @@ it("a refused finalize leaves no truncate pending to hold another table's flushe
 });
 
 /**
- * #88 r5 review P2: the finalize's publication stays deferred (every pin refused, its growth
- * refused 53200, as under lasting pressure) until the path closes. The replaced generation is
- * still owned meanwhile (`#ownedStates`), so the close gives its memory back.
+ * The finalize's publication stays deferred (every pin refused, its growth refused 53200, as under
+ * lasting pressure) until the path closes. The replaced generation is still owned meanwhile
+ * (`#ownedStates`), so the close gives its memory back.
  */
 it("a close while the finalize's publication is deferred releases the replaced generation", async () => {
   const unhandled: string[] = [];
@@ -809,12 +808,11 @@ it("a close while the finalize's publication is deferred releases the replaced g
 });
 
 /**
- * #88 r5 review P2 (since stage 1): under strict durability, a TRUNCATE and then a DROP of the
- * same table, durable in one log group. The truncate's finalize cut the chain before its
- * dropped-table return, and the DROP's state work (once it is durable) walks that chain: the
- * replaced generation was released by neither, and held its memory until close (the governor
- * grew by about 0.13 MiB a round). Each round's replaced memtables must go while the path is open,
- * and the governor must stay flat.
+ * Under strict durability, a TRUNCATE and then a DROP of the same table, durable in one log group.
+ * The truncate's finalize cut the chain before its dropped-table return, and the DROP's state work
+ * (once it is durable) walks that chain: the replaced generation was released by neither, and held
+ * its memory until close (the governor grew by about 0.13 MiB a round). Each round's replaced
+ * memtables must go while the path is open, and the governor must stay flat.
  */
 it("a strict TRUNCATE then DROP in one log group releases the replaced generation while open", async () => {
   const h = new Harness("strict", "sim", 4096, undefined, { merges: { mode: "off" } });

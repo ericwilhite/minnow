@@ -7,8 +7,6 @@
  * it: next/'s tokenizer refuses NUL anywhere in a statement, and PostgreSQL has no identifier
  * that contains NUL. So no table, view, CTE, alias or column a user names can equal or resolve
  * to one. The 0.x engine keeps the spellings it always had, which exist only in `LEGACY`.
- *
- * A0 replaces these names with structural ids; until then this function is the single seam.
  */
 import { NUL } from "../display-names.js";
 
