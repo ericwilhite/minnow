@@ -1,9 +1,8 @@
 /**
- * Review B7-p2d-1's probes against PostgreSQL itself (PGlite), resident and streamed: exact
- * int64 MIN/MAX past 2^53 (BigInt64Array input), RANGE offsets over int64 keys one apart past
- * 2^53, COUNT over floats that sum past 2^53, a negative LEAD offset past the 4,096-row head,
- * and cancellation-prone float moving sums. The generated campaign over the same dimensions is
- * window.test.ts "exact int64, wide floats and long offsets".
+ * Window operator edge cases against PostgreSQL (PGlite), resident and streamed: exact int64
+ * MIN/MAX past 2^53 (BigInt64Array input), RANGE offsets over int64 keys one apart past 2^53,
+ * COUNT over floats that sum past 2^53, a negative LEAD offset past the 4,096-row head, and
+ * cancellation-prone float moving sums. Generated coverage lives in `window.test.ts`.
  */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -38,7 +37,7 @@ afterAll(async () => {
   await pg.close();
 });
 
-describe("review probes", () => {
+describe("window operator edge cases against PostgreSQL", () => {
   for (const streamRows of [100000, 1]) {
     for (const fn of ["min", "max"])
       it(`bigint ${fn} streamRows=${String(streamRows)}`, async () => {

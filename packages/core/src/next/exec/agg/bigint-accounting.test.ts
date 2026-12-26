@@ -1,7 +1,6 @@
 /**
- * Review B4-p2b-3: the probes as committed regression tests. Law: memory/governor.ts "Accounting
- * unit" (`bigintBytes` per BigInt held in operator state, charged before it is kept); an
- * operator's close and abort release its state (exec/pipeline.ts); R23 for yields.
+ * Prepared BigInt aggregate result accounting (`memory/governor.ts` `bigintBytes` charged before
+ * retention; close and abort release state per `exec/pipeline.ts`).
  */
 import { describe, expect, it } from "vitest";
 import { bigintBytes } from "../../memory/governor.js";
@@ -28,7 +27,7 @@ function capturingBigIntArrays<T>(run: () => T): { result: T; arrays: bigint[][]
   }
 }
 
-describe("review B4-p2b-3", () => {
+describe("prepared BigInt aggregate accounting", () => {
   it("prepared AVG results are charged by bigintBytes before they are kept, and cleared at close", () => {
     const charge = counting();
     const avg = accumulatorFor("avg", D, D, charge);

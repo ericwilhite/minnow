@@ -1,5 +1,5 @@
 /**
- * Wave 3 Lane 1 regression & property tests:
+ * Encoded page-sum, GroupTopN direct offering, compact key tables, and DistinctSet fallback tests:
  * - Scalar NUMERIC encoded page-sum (`page-decimal.ts`, `DecimalSumAccumulator.pageKernel`,
  *   `scalarHashMinimum`) preserving PostgreSQL exact arithmetic, scale alignment, base*count
  *   BigInt folding, and fallback on specials/mixed-scales without decoding supported dec64 pages.
@@ -8,8 +8,7 @@
  * - `Int32Keys` lazy min/max in hash mode + load-0.5 2x growth & `ByteKeys` 5 B/slot tag-guarded
  *   open addressing (including XXH32 collision handling & growthBytes funding).
  * - Mixed-input fallback batching & suffix bitmap hysteresis in `DistinctSet` & `ScalarByteDistinct`
- *   (PR #193 follow-up: zero per-row GroupTable.assign churn, lossless migration, zero
- *   leaked bytes within growthBytes).
+ *   (zero per-row GroupTable.assign churn, lossless migration, zero leaked bytes within growthBytes).
  * - `HybridAggregateOperator` synchronous headroom fast path & spill parity.
  */
 import { PGlite } from "@electric-sql/pglite";
@@ -455,10 +454,10 @@ describe("GroupTopN.offerDirect for text keys and SUM(float64)", () => {
     ).toBe(false);
   });
 
-  it.each(seedsFor("wave3-group-top-n-direct", [0xe311, 0xe312]))(
+  it.each(seedsFor("group-top-n-direct", [0xe311, 0xe312]))(
     "ranks text keys and SUM(float64) with exact PG NULL/NaN/Inf/-0 ordering and single-batch emit (seed %i)",
     async (seed) => {
-      const reach = createReach("wave3 group top-N direct", [
+      const reach = createReach("group top-N direct", [
         "null-sum",
         "nan-sum",
         "inf-sum",

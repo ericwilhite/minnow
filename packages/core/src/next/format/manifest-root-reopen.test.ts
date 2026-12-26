@@ -226,7 +226,7 @@ for (const kind of ["opfs", "indexeddb"] as const)
   });
 
 for (const kind of ["opfs", "indexeddb"] as const)
-  it(`refuses the frozen pre-R25 development root through ordinary ${kind} open`, async () => {
+  it(`refuses the frozen legacy development root through ordinary ${kind} open`, async () => {
     const store = backend(kind);
     const seed = await store.acquire();
     try {

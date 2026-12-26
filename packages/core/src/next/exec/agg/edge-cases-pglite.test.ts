@@ -1,7 +1,6 @@
 /**
- * Review B4-p2b-1: each finding's probe as a committed regression test (PostgreSQL via PGlite is
- * the law for values; the pipeline contract in exec/pipeline.ts and the governor's charge-first
- * rule for memory and pacing).
+ * Aggregate operator edge cases: PostgreSQL via PGlite is the authority for values; the pipeline
+ * contract (`exec/pipeline.ts`) and the governor's charge-first rule govern memory and pacing.
  */
 import { PGlite } from "@electric-sql/pglite";
 import { describe, expect, it } from "vitest";
@@ -72,8 +71,8 @@ const call = (
   type,
 });
 
-describe("review B4-p2b-1", () => {
-  it("1. NUMERIC SUM crosses ±2^127 exactly (int128 batch, then a safe one), as PostgreSQL", async () => {
+describe("aggregate value, memory, and pacing invariants", () => {
+  it("NUMERIC SUM crosses ±2^127 exactly (int128 batch, then a safe one), as PostgreSQL", async () => {
     const pg = new PGlite();
     try {
       const D = decimal(null, null);
@@ -125,7 +124,7 @@ describe("review B4-p2b-1", () => {
     }
   }, 60_000);
 
-  it("2. a growing text MIN/MAX value survives compaction, and dead bytes stay counted", () => {
+  it("a growing text MIN/MAX value survives compaction, and dead bytes stay counted", () => {
     const values = new GroupValues(TEXT, UNCHARGED);
     values.append(texts(["a".repeat(1500)]), 0);
     values.set(0, texts(["b".repeat(1600)]), 0);
@@ -151,7 +150,7 @@ describe("review B4-p2b-1", () => {
     store.close();
   });
 
-  it("3. output batches are charged before they are built, byte-bounded, and released", async () => {
+  it("output batches are charged before they are built, byte-bounded, and released", async () => {
     const charge = counting();
     let heldDuringPush = 0;
     let pushed = 0;
@@ -198,7 +197,7 @@ describe("review B4-p2b-1", () => {
     expect(charge.held).toBe(0); // state and output both returned
   });
 
-  it("3. a refused output charge shrinks the batch, and refuses only a single group", () => {
+  it("a refused output charge shrinks the batch, and refuses only a single group", () => {
     let limit = Infinity;
     const charge = counting((bytes) => bytes > limit);
     const sizes: number[] = [];
@@ -211,7 +210,7 @@ describe("review B4-p2b-1", () => {
       finish: () => undefined,
       abort: () => undefined,
     };
-    // A frozen task clock: only a real Promise could make the finish async (ruling R23.5).
+    // A frozen task clock: only a real Promise could make the finish async.
     const op = aggregate([I32], [0], [], charge, sink, { now: () => 0 });
     op.push({
       length: 1000,
@@ -229,7 +228,7 @@ describe("review B4-p2b-1", () => {
     expect(sizes.reduce((a, b) => a + b, 0)).toBe(1000);
   });
 
-  it("4. a long finish yields with a task and stops when aborted", async () => {
+  it("a long finish yields with a task and stops when aborted", async () => {
     let batches = 0;
     let tick = 0;
     const sink: Operator = {
@@ -271,14 +270,14 @@ describe("review B4-p2b-1", () => {
     const reason = new Error("cancelled");
     op.abort(reason);
     const atAbort = batches;
-    // A finish resumed after an abort rejects with its reason (R23), emitting nothing more.
+    // A finish resumed after an abort rejects with its reason, emitting nothing more.
     await expect(result).rejects.toBe(reason);
     await new Promise<void>((resolve) => setTimeout(resolve, 5));
     expect(batches).toBe(atAbort);
     expect(batches).toBeLessThan(100);
   });
 
-  it("5. typed arrays are charged before they are constructed (a refusal builds nothing)", () => {
+  it("typed arrays are charged before they are constructed (a refusal builds nothing)", () => {
     for (const Type of [Uint8Array, Int32Array] as const) {
       const Real = globalThis[Type.name as "Uint8Array" | "Int32Array"];
       let constructed = 0;
@@ -302,7 +301,7 @@ describe("review B4-p2b-1", () => {
     }
   });
 
-  it("6. wide int8 keys are charged like safe ones (no Map), and representations share ids", () => {
+  it("wide int8 keys are charged like safe ones (no Map), and representations share ids", () => {
     const run = (wide: boolean) => {
       const charge = counting();
       const table = new GroupTable([I64], charge);
@@ -343,7 +342,7 @@ describe("review B4-p2b-1", () => {
     table.close();
   });
 
-  it("7. a constructor that throws leaves nothing charged", () => {
+  it("a constructor that throws leaves nothing charged", () => {
     const charge = counting();
     const stringAgg: AggregateCall = { ...call("string_agg", TEXT, TEXT), args: [col(0, TEXT)] };
     expect(() =>

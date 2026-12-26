@@ -1,7 +1,7 @@
 /**
- * Ruling R23 for the aggregate operator: output in bounded slices with task yields (a zero-delay
- * timer scheduled before `finish` runs before it completes), the abort signal checked at every
- * slice and after backpressure (an aborted signal rejects with its reason), and no shared
+ * Cooperative slicing for the aggregate operator: output in bounded slices with task yields (a
+ * zero-delay timer scheduled before `finish` runs before it completes), the abort signal checked
+ * at every slice and after backpressure (an aborted signal rejects with its reason), and no shared
  * scratch across suspensions (two interleaved instances on one worker give each one's answer).
  */
 import { describe, expect, it } from "vitest";
@@ -98,7 +98,7 @@ function batch(from: number, count: number, groups: number, value: (row: number)
 
 const AGGREGATES = [call("count_star", I64, null), call("avg", D, D), call("count", I64, D, true)];
 
-describe("R23: the aggregate operator's finish", () => {
+describe("aggregate operator finish slicing", () => {
   it("lets a zero-delay timer run before a finish longer than one slice completes", async () => {
     let tick = 0;
     const step = YIELD_INTERVAL_MS / 4;
@@ -152,9 +152,9 @@ describe("R23: the aggregate operator's finish", () => {
   });
 
   it("yields a task even when every output batch meets backpressure that is ready at once", async () => {
-    // Review B4-p2c-4 finding 1: one group per batch, each push "blocked" with a ready() already
-    // resolved (a microtask), 1 ms of downstream work per push. The slice must still end at
-    // 4 ms and yield a task, so a queued task runs long before the 200 batches are done.
+    // One group per batch, each push "blocked" with a ready() already resolved (a microtask),
+    // 1 ms of downstream work per push. The slice must still end at 4 ms and yield a task, so a
+    // queued task runs long before the 200 batches are done.
     let tick = 0;
     let pushes = 0;
     let pushesBeforeTask = -1;

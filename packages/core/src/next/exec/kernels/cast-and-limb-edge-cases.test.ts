@@ -1,11 +1,9 @@
 /**
- * Review B4-p2a-2: each finding's probe as a committed regression test.
- *
- * 1. A cast's compiled node carries the cast's target type, so a call over a widened argument
- *    binds the overload lowering chose (R19): every implicit coercion lowering emits, composed with
- *    a call or comparison on the target type, plus `SELECT $1 + 40000` lowered for real.
- * 2. More than 32 (scale, scale) pairs in one batch stay in the limb tiers.
- * 3. DATE → TIMESTAMP(TZ) is 22008 outside PostgreSQL's finite timestamp range.
+ * Cast target typing, multi-scale NUMERIC limb tiers, and DATE -> TIMESTAMP(TZ) range checks:
+ * - A cast's compiled node carries the cast's target type, so a call over a widened argument
+ *   binds the overload lowering chose (`ir/functions.ts`).
+ * - More than 32 (scale, scale) pairs in one batch stay in the limb tiers.
+ * - DATE → TIMESTAMP(TZ) is 22008 outside PostgreSQL's finite timestamp range.
  */
 import { PGlite } from "@electric-sql/pglite";
 import { describe, expect, it } from "vitest";
@@ -55,7 +53,7 @@ const PAIRS = Object.entries(IMPLICIT_CASTS).flatMap(([from, targets]) =>
   targets.map((to) => [`${from} → ${to}`, from as SqlType, to] as const),
 );
 
-describe("review B4-p2a-2", () => {
+describe("cast target typing, limb tiers, and temporal cast bounds", () => {
   it.each(PAIRS)(
     "1. an implicit %s cast composes with calls on its target type",
     (_n, from, to) => {
@@ -83,14 +81,14 @@ describe("review B4-p2a-2", () => {
     },
   );
 
-  it("1. widened int2 arguments bind as int4 (40000 + 1 does not overflow int2)", () => {
+  it("widened int2 arguments bind as int4 (40000 + 1 does not overflow int2)", () => {
     const cast: ScalarExpr = { op: "cast", input: col(0, I16), type: I32 };
     const compiled = compileFor(call("add", I32, cast, col(1, I32)), [I16, I32]);
     const out = compiled.evaluate(batchOf([numbers(I16, [1]), numbers(I32, [40000])]), null);
     expect(valueAt(out, 0)).toBe(40001);
   });
 
-  it("1. lowered SELECT $1 + 40000 with a SMALLINT parameter compiles and evaluates", async () => {
+  it("lowered SELECT $1 + 40000 with a SMALLINT parameter compiles and evaluates", async () => {
     const { createLowerer } = await import("../../lower/create.js");
     const { MemoryCatalog } = await import("../../lower/memory-catalog.js");
     const lowered = createLowerer().lower("SELECT $1 + 40000", {
@@ -118,7 +116,7 @@ describe("review B4-p2a-2", () => {
     );
   }, 120_000);
 
-  it("2. 33 scale pairs with int64-size coefficients stay in the limb tiers", () => {
+  it("33 scale pairs with int64-size coefficients stay in the limb tiers", () => {
     const D = decimal(null, null);
     const a = decimals(
       D,
@@ -139,7 +137,7 @@ describe("review B4-p2a-2", () => {
     for (let i = 0; i < 33; i++) expect(valueAt(out, i)).toEqual([2n ** 60n + 1n, i]);
   });
 
-  it("2. 2,048 rows over more than 1,900 distinct scale pairs stay in the limb tiers", () => {
+  it("2,048 rows over more than 1,900 distinct scale pairs stay in the limb tiers", () => {
     const D = decimal(null, null);
     const n = 2048;
     // Pairs (sa, sa + d) with |d| ≤ 10: thousands of distinct pairs, every aligned value and
@@ -173,7 +171,7 @@ describe("review B4-p2a-2", () => {
     }
   });
 
-  it("3. DATE → TIMESTAMP(TZ) is 22008 past PostgreSQL's finite range, as PostgreSQL", async () => {
+  it("DATE → TIMESTAMP(TZ) is 22008 past PostgreSQL's finite range, as PostgreSQL", async () => {
     const pg = new PGlite();
     try {
       const bounds = await pg.query<{ last: number; first: number }>(

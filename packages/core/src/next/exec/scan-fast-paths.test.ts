@@ -1,6 +1,6 @@
 /**
- * Regression and invariant tests for Wave 3 Lane 3 analytical scan, decode, projection,
- * column-store, reader, and index-access optimizations.
+ * Invariant tests for analytical scan, decode, projection, column-store, reader, and index-access
+ * fast paths.
  */
 import { describe, expect, it } from "vitest";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
@@ -174,7 +174,7 @@ function ownedFrameBytes(batch: Batch, sentDictionaries: Set<number>): number {
   return bytes;
 }
 
-describe("Wave 3 Lane 3: owned dictionary sizing, sync dense scan, and sparse coalescing", () => {
+describe("owned dictionary sizing, sync dense scan, and sparse coalescing", () => {
   it("accounts for first-batch text dictionary delta bytes in owned export sizing", async () => {
     const space = new MemoryExtentSpace();
     const rowCount = 4096;
@@ -487,7 +487,7 @@ describe("Wave 3 Lane 3: owned dictionary sizing, sync dense scan, and sparse co
   });
 });
 
-describe("Wave 3 Lane 3: page parsePage safe-range validation and ChunkReader.loadTogether", () => {
+describe("page parsePage safe-range validation and ChunkReader.loadTogether", () => {
   it("accepts safe-range scaledFloat pages and rejects corrupt out-of-range bases and deltas", async () => {
     const space = new MemoryExtentSpace();
     const values = Array.from({ length: 64 }, (_, i) => i + 100);
@@ -762,7 +762,7 @@ describe("Wave 3 Lane 3: page parsePage safe-range validation and ChunkReader.lo
   });
 });
 
-describe("Wave 3 Lane 3: ColumnStore, ProjectOperator, and IndexAccess fast paths", () => {
+describe("ColumnStore, ProjectOperator, and IndexAccess fast paths", () => {
   it("copies nullable fixed-width ranges across unaligned bit offsets and preserves all-valid null validity", () => {
     const ledger = new TestBudget();
     const store = new ColumnStore([I32, F64], ledger, { chunkRows: 256 });
@@ -946,7 +946,7 @@ describe("Wave 3 Lane 3: ColumnStore, ProjectOperator, and IndexAccess fast path
   it("encodes bare literal and parameter index keys via the fast path identically to expression evaluation", async () => {
     const governor = new Governor(16 * 1024 * 1024);
     const grant = await governor.admit({
-      label: "wave3-index-key-test",
+      label: "index-key-fast-path-test",
       minimumBytes: 1024 * 1024,
       spillable: false,
       signal: new AbortController().signal,
@@ -1006,7 +1006,7 @@ describe("Wave 3 Lane 3: ColumnStore, ProjectOperator, and IndexAccess fast path
   });
 });
 
-describe("Wave 3 Lane 3: grouped top-K thresholds, release, and key encoder sizing", () => {
+describe("grouped top-K thresholds, release, and key encoder sizing", () => {
   /** One ORDER BY value of the top-K matrix: NULL, a NUMERIC special, or an exact number. */
   type Key =
     | null
@@ -1094,7 +1094,7 @@ describe("Wave 3 Lane 3: grouped top-K thresholds, release, and key encoder sizi
     };
   }
 
-  const TOP_K_SEEDS = seedsFor("wave3-grouped-topk-thresholds", [0x51ed, 0x7a11, 0x0c0de]);
+  const TOP_K_SEEDS = seedsFor("grouped-topk-thresholds", [0x51ed, 0x7a11, 0x0c0de]);
   const RANKINGS = ["row_number", "rank", "dense_rank"] as const;
   const SHAPES = ["numeric", "numeric-mixed", "int32", "float64"] as const;
 

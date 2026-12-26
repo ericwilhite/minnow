@@ -1,6 +1,6 @@
 /**
- * Review B4-p2a-1's probes, kept as regression tests (one per finding). Expected values are
- * PostgreSQL's (checked against PGlite by the reviewer; pglite.test.ts generates around them).
+ * Scalar kernel edge cases (PostgreSQL semantics, with generated differential coverage in
+ * `pglite.test.ts`).
  */
 import { describe, expect, it } from "vitest";
 import type { ScalarExpr } from "../../ir/ir.js";
@@ -39,8 +39,8 @@ const cast = (input: FlatVector, type: ScalarExpr["type"]): ScalarExpr => ({
   type,
 });
 
-describe("review B4-p2a-1 probes", () => {
-  it("1. IN over a dictionary re-reads re-bound parameters (also NOT IN)", () => {
+describe("scalar kernel edge cases", () => {
+  it("IN over a dictionary re-reads re-bound parameters (also NOT IN)", () => {
     const values = dictionary(numbers(I32, [1, 2]), [0, 1]);
     const params = { slots: [numbers(I32, [1])] };
     for (const negated of [false, true]) {
@@ -62,7 +62,7 @@ describe("review B4-p2a-1 probes", () => {
     }
   });
 
-  it("2. REAL underflow is detected after rounding to float4", () => {
+  it("REAL underflow is detected after rounding to float4", () => {
     const product = (x: number) =>
       evaluate(
         call("mul", F32, col(0, F32), col(1, F32)),
@@ -74,7 +74,7 @@ describe("review B4-p2a-1 probes", () => {
     expect(product(1e-10)[0]).toBe(Math.fround(Math.fround(1e-10) * Math.fround(1e-20)));
   });
 
-  it("3. NUMERIC → float overflow and underflow are errors", () => {
+  it("NUMERIC → float overflow and underflow are errors", () => {
     for (const [c, s, type, message] of [
       [10n ** 400n, 0, F64, "value out of range: overflow"],
       [1n, 400, F64, "value out of range: underflow"],
@@ -88,7 +88,7 @@ describe("review B4-p2a-1 probes", () => {
     }
   });
 
-  it("4. REAL → NUMERIC goes through 6 significant digits", () => {
+  it("REAL → NUMERIC goes through 6 significant digits", () => {
     const input = numbers(F32, [0.1, 1.234567, 1234567]);
     expect(evaluate(cast(input, D), batchOf([input])).map(decimalValue)).toEqual([
       "1e-1",
@@ -97,7 +97,7 @@ describe("review B4-p2a-1 probes", () => {
     ]);
   });
 
-  it("5. negative NUMERIC scales round to tens/hundreds and store scale 0", () => {
+  it("negative NUMERIC scales round to tens/hundreds and store scale 0", () => {
     const input = decimals(D, [
       [12345n, 0],
       [12355n, 1],
@@ -114,7 +114,7 @@ describe("review B4-p2a-1 probes", () => {
     );
   });
 
-  it("6. comparisons never read garbage under NULL (decimal and int64 exact paths)", () => {
+  it("comparisons never read garbage under NULL (decimal and int64 exact paths)", () => {
     const a = decimals(D, [null, [1n, 0]]);
     (a.data as { coefficients: { values: Float64Array } }).coefficients.values[0] = NaN;
     const b = decimals(D, [
@@ -127,14 +127,14 @@ describe("review B4-p2a-1 probes", () => {
     expect(evaluate(cmp("<", col(0, I64), col(1, I64)), batchOf([x, y]))).toEqual([null, true]);
   });
 
-  it("7. arithmetic over a dictionary of exact BIGINT values", () => {
+  it("arithmetic over a dictionary of exact BIGINT values", () => {
     const values = dictionary(bigints(I64, [9007199254740992n, -(2n ** 62n)]), [0, 1, null]);
     expect(
       evaluate(call("add", I64, col(0, I64), lit(numbers(I64, [1]))), batchOf([values])),
     ).toEqual([9007199254740993n, -(2n ** 62n) + 1n, null]);
   });
 
-  it("8. COALESCE and CASE over intervals with exact int64 microseconds", () => {
+  it("COALESCE and CASE over intervals with exact int64 microseconds", () => {
     const interval = { kind: "interval" } as const;
     const value: FlatVector = {
       form: "flat",
@@ -158,7 +158,7 @@ describe("review B4-p2a-1 probes", () => {
     expect([...(out.data.micros.values as BigInt64Array).subarray(0, 2)]).toEqual([2n ** 60n, -1n]);
   });
 
-  it("9. a text CASE with more than 256 populated branches", () => {
+  it("a text CASE with more than 256 populated branches", () => {
     const n = 300;
     const branches = Array.from({ length: n }, (_, k) => ({
       when: cmp("=", col(0, I32), lit(numbers(I32, [k]))),
@@ -176,7 +176,7 @@ describe("review B4-p2a-1 probes", () => {
     expect(out).toEqual(Array.from({ length: n }, (_, k) => `v${String(k)}`));
   });
 
-  it("10. text output growth keeps the grant's accounting exact", () => {
+  it("text output growth keeps the grant's accounting exact", () => {
     let used = 0;
     const charge = {
       allocate: (bytes: number) => {
@@ -199,7 +199,7 @@ describe("review B4-p2a-1 probes", () => {
     expect(used).toBe(0);
   });
 
-  it("11. a NUMERIC product past the maximum display scale rounds to it (16,383)", () => {
+  it("a NUMERIC product past the maximum display scale rounds to it (16,383)", () => {
     const v = decimals(D, [[1n, 10_000]], "safe", 10_000);
     expect(evaluate(call("mul", D, col(0, D), col(0, D)), batchOf([v]))).toEqual([[0n, 16_383]]);
     const w = decimals(D, [[5n, 8192]]);
@@ -207,7 +207,7 @@ describe("review B4-p2a-1 probes", () => {
     expect(evaluate(call("mul", D, col(0, D), col(0, D)), batchOf([w]))).toEqual([[3n, 16_383]]);
   });
 
-  it("12. NUMERIC past 2^53 stays in the int64 and int128 tiers (no wide fallback)", () => {
+  it("NUMERIC past 2^53 stays in the int64 and int128 tiers (no wide fallback)", () => {
     const a = decimals(
       D,
       [
@@ -246,7 +246,7 @@ describe("review B4-p2a-1 probes", () => {
     ]);
   });
 
-  it("13. −(+0.0) is −0 for floats; integers never hold −0", () => {
+  it("−(+0.0) is −0 for floats; integers never hold −0", () => {
     const out = evaluate(call("neg", F64, col(0, F64)), batchOf([numbers(F64, [0, -0, 1.5])]));
     expect(Object.is(out[0], -0)).toBe(true);
     expect(Object.is(out[1], 0)).toBe(true);

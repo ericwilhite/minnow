@@ -1,7 +1,7 @@
 /**
- * Review B4-p2b-2: each finding's probe as a committed regression test. Law: PostgreSQL via
- * PGlite for NUMERIC values and limits; memory/governor.ts "Accounting unit" (`bigintBytes` per
- * retained BigInt) for charges; exec/pipeline.ts and R23 for deadlines and cancellation.
+ * Aggregate NUMERIC limits and memory accounting: PostgreSQL via PGlite for NUMERIC values and
+ * limits; `memory/governor.ts` (`bigintBytes` per retained BigInt) for charges; `exec/pipeline.ts`
+ * for deadlines and cancellation.
  */
 import { PGlite } from "@electric-sql/pglite";
 import { describe, expect, it } from "vitest";
@@ -16,8 +16,8 @@ import { GroupValues } from "./values.js";
 
 const D = decimal(null, null);
 
-describe("review B4-p2b-2", () => {
-  it("1. a huge SUM's state is charged by bigintBytes, grows with it, and returns at close", () => {
+describe("aggregate NUMERIC limits and memory accounting", () => {
+  it("a huge SUM's state is charged by bigintBytes, grows with it, and returns at close", () => {
     const charge = counting();
     const sum = accumulatorFor("sum", D, D, charge);
     sum.grow(1);
@@ -33,7 +33,7 @@ describe("review B4-p2b-2", () => {
     expect(charge.held).toBe(0);
   });
 
-  it("1. a MIN/MAX replacement by a larger (or smaller) coefficient charges the size change", () => {
+  it("a MIN/MAX replacement by a larger (or smaller) coefficient charges the size change", () => {
     const charge = counting();
     const values = new GroupValues(D, charge);
     values.append(decimals(D, [[1n << 129n, 0]], "wide", 0), 0);
@@ -48,7 +48,7 @@ describe("review B4-p2b-2", () => {
     expect(charge.held).toBe(0);
   });
 
-  it("2. AVG over huge coefficients emits byte-bounded batches (real BigInt sizes)", async () => {
+  it("AVG over huge coefficients emits byte-bounded batches (real BigInt sizes)", async () => {
     const charge = counting();
     let oversized = 0;
     let rows = 0;
@@ -74,7 +74,7 @@ describe("review B4-p2b-2", () => {
     expect(charge.held).toBe(0);
   }, 120_000);
 
-  it("3. AVG's per-group divisions stop at the deadline mid-batch and resume after a task", async () => {
+  it("AVG's per-group divisions stop at the deadline mid-batch and resume after a task", async () => {
     let tick = 0;
     const lengths: number[] = [];
     let timerRan = false;
@@ -102,8 +102,8 @@ describe("review B4-p2b-2", () => {
     expect(timerBeforeLast).toBe(true);
   }, 120_000);
 
-  it("3. finish after abort rejects with the abort's reason (R23)", async () => {
-    const reason = new Error("cancel review");
+  it("finish after abort rejects with the abort's reason", async () => {
+    const reason = new Error("cancelled");
     const op = new AggregateOperator(
       {
         id: 1,
@@ -122,7 +122,7 @@ describe("review B4-p2b-2", () => {
     await expect(Promise.resolve().then(() => op.finish())).rejects.toBe(reason);
   });
 
-  it("4. a selection-buffer failure after a DISTINCT set unwinds every charge", () => {
+  it("a selection-buffer failure after a DISTINCT set unwinds every charge", () => {
     const charge = counting();
     const arena = new OutputArena(UNCHARGED, 2048);
     const Real = globalThis.Uint16Array;
@@ -167,7 +167,7 @@ describe("review B4-p2b-2", () => {
     expect(charge.held).toBe(0);
   });
 
-  it("5. NUMERIC results past PostgreSQL's limits are 22003 at emission, as PostgreSQL", async () => {
+  it("NUMERIC results past PostgreSQL's limits are 22003 at emission, as PostgreSQL", async () => {
     const pg = new PGlite();
     try {
       const x = 10n ** 131072n - 1n;
