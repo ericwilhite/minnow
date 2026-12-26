@@ -366,6 +366,14 @@ for the semver and stored-format compatibility policy.
   type, `NATURAL JOIN` works over subqueries and CTEs, `FETCH FIRST n ROWS WITH TIES` works with an ICU
   collation, and quotes and comments work in every definition and default. `QUOTE_LITERAL()` takes a
   value of any type, and an integer constant past `2^53` returns as a `bigint`.
+- **Column lists after a source name (`@minnowdb/core`).** `FROM (SELECT ...) q(x)`, a `VALUES` list, a
+  `LATERAL` subquery, and `WITH q(x) AS (...)` may name only the first columns, as in PostgreSQL. The
+  others keep their names. `WITH RECURSIVE r ... FROM r q(x)` works, and too many names fail with
+  `42P10`. `to_jsonb(q)` and the other JSON functions over `FROM t q(x)` returned only the columns in
+  the list. They return the whole row now, with the names of the table.
+- **More PostgreSQL spellings (`@minnowdb/core`).** `TRIM(LEADING 'x')`, `TRIM(BOTH a, 'xy')`, and
+  `TRIM(FROM a)`; `CURRENT_TIMESTAMP(3)` and any greater precision; a `RETURNING` label without `AS`
+  (`RETURNING id key`); and `[[]]` as an array parameter, which is the empty array.
 - **SQL that should fail (`@minnowdb/core`).** `LAG('x')`, `FIRST_VALUE(NULL)`, `ANY_VALUE('x')`,
   `JSON_AGG('x')`, and `MODE()` or `PERCENTILE_DISC` over `'x'` fail with `42804`, and `ARRAY_AGG('x')`
   with `42725`, as in PostgreSQL. Give the value a type: `LAG('x'::text)`.

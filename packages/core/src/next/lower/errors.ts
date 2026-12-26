@@ -65,7 +65,6 @@ export function unsupported(construct: UnsupportedConstruct, detail: string): Un
 export const FRONT_END_STATES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^recursive (reference to )?query ".*" (must not appear|does not have the form) /u, "42P19"],
   [/^aggregate functions are not allowed in a recursive query's recursive term$/u, "42P19"],
-  [/^WITH query ".*" has \d+ columns available but \d+ columns specified$/u, "42P10"],
   [/ in a recursive query is not implemented$/u, "0A000"],
   [/^Multiple ON .* clauses are not allowed$/u, "42601"],
   // X is the message snapshot's interpolation marker; runtime diagnostics name the operator.
@@ -121,7 +120,7 @@ export const FRONT_END_STATES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^Offset RANGE frames require exactly one ORDER BY expression$/u, "42P20"],
   [/^Window frame (bounds are reversed|end cannot precede frame start)$/u, "42P20"],
   [/^GROUPS frames require ORDER BY inside/u, "42P20"],
-  [/^table \S+ has \d+ columns available but \d+ columns specified$/u, "42P10"],
+  [/^(?:table|WITH query) ".*" has \d+ columns available but \d+ columns specified$/u, "42P10"],
   [/^invalid reference to FROM-clause entry for table .+: the combining JOIN type /u, "42P10"],
   [/^Unknown window name: /u, "42704"],
   [/^Duplicate window name: /u, "42P20"],

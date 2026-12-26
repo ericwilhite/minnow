@@ -114,7 +114,15 @@ import type {
   WindowSpec,
 } from "../plan/model.js";
 import { DUAL_TABLE, crossJoinPlan } from "../plan/model.js";
-import { isMinted, mint, NUL, numbered, qualifiedOutput, setNativeNames } from "./minted-names.js";
+import {
+  isMinted,
+  mint,
+  NUL,
+  numbered,
+  ownName,
+  qualifiedOutput,
+  setNativeNames,
+} from "./minted-names.js";
 export type {
   AggregateName,
   BinaryOperator,
@@ -2052,9 +2060,10 @@ function compileQueryInternal(
   let compiled: CompiledQuery;
   try {
     // A derived source's alias used as a value (`json_agg(agg)`) expands here, where its
-    // columns are already known; a plain table's alias waits for the catalog.
+    // columns are already known; a plain table's alias waits for the catalog. So do all of next/:
+    // a column list may name only the first columns of a `SELECT *`.
     if (recordDeclaredTypes) rejectRepeatedColumnReferences(plan, () => undefined);
-    plan = expandRowReferences(plan, () => undefined);
+    else plan = expandRowReferences(plan, () => undefined);
     if (legacy !== undefined) {
       legacy.annotatePlanTimestampText(plan);
       legacy.annotatePlanIntegerDivision(plan);
@@ -7536,6 +7545,12 @@ export function expandRowReferences(
       if (recordDeclaredTypes && columns.some((name) => name === "*" || name.endsWith(".*")))
         return undefined;
       if (columns.length === 0 || columns.some((name) => isMinted(name))) return undefined;
+      // The row of a table keeps the table's own names (PostgreSQL's composite type).
+      const labels = !recordDeclaredTypes
+        ? undefined
+        : catalogSource(source)
+          ? tableColumns(source.table)
+          : sourceRowOutputNames(source, tableColumns);
       const call: Expression = {
         kind: "call",
         name: "JSON_OBJECT",
@@ -7545,9 +7560,7 @@ export function expandRowReferences(
           return [
             {
               kind: "literal",
-              value: recordDeclaredTypes
-                ? (sourceRowOutputNames(source, tableColumns)?.[ordinal] ?? name)
-                : name,
+              value: labels?.[ordinal] ?? name,
             },
             field,
           ];
@@ -11766,7 +11779,7 @@ class Parser {
         // name resolve to an outer CTE or underlying base table (or fail as unknown relation).
         const block = this.#queryExpression("(cte)");
         this.#expectPunctuation(")");
-        if (columns !== undefined) renameBlockOutputs(block, columns, name);
+        if (columns !== undefined) renameBlockOutputs(block, columns, withQuery(name));
         this.#recursiveCtes.delete(name);
         this.#ctes.set(name, block);
       }
@@ -15099,7 +15112,7 @@ class Parser {
     try {
       const base = this.#selectBlock("(cte)");
       // Before the step parses: it reads the working set by the declared names.
-      if (columns !== undefined) renameBlockOutputs(base, columns, name);
+      if (columns !== undefined) renameBlockOutputs(base, columns, withQuery(name));
       if (this.#recursiveUses.has(name)) {
         throw new TypeError("A recursive CTE may only reference itself in its step member");
       }
@@ -15119,7 +15132,7 @@ class Parser {
         throw new TypeError("A recursive CTE takes exactly one UNION between base and step");
       }
       this.#expectPunctuation(")");
-      if (columns !== undefined) renameBlockOutputs(step, columns, name);
+      if (columns !== undefined) renameBlockOutputs(step, columns, withQuery(name));
       if (!this.#recursiveUses.has(name)) {
         // No self-reference: the body is an ordinary two-member compound.
         this.#ctes.set(
@@ -15150,7 +15163,7 @@ class Parser {
       const body = this.#queryExpression("(cte)");
       this.#expectPunctuation(")");
       if (candidate.references === 0) {
-        if (columns !== undefined) renameBlockOutputs(body, columns, name);
+        if (columns !== undefined) renameBlockOutputs(body, columns, withQuery(name));
         this.#ctes.set(name, body);
         return;
       }
@@ -15161,7 +15174,7 @@ class Parser {
         candidate.references,
         this.nextDerivedSequence,
       );
-      if (columns !== undefined) renameBlockOutputs(base, columns, name);
+      if (columns !== undefined) renameBlockOutputs(base, columns, withQuery(name));
       const recursive = { name, reference, base, step, all };
       if (!planHasPendingSelectShapes(base)) nameRecursiveColumns(recursive);
       this.#recursiveCtes.set(name, recursive);
@@ -15217,8 +15230,8 @@ class Parser {
   }
 
   /** Renames a derived table's output columns from an AS alias(name, ...) list. */
-  #applyColumnAliases(derived: CompiledQuery): void {
-    renameBlockOutputs(derived, this.#columnAliases(), "derived table");
+  #applyColumnAliases(derived: CompiledQuery, alias: string): void {
+    renameBlockOutputs(derived, this.#columnAliases(), `table "${alias}"`);
   }
 
   /** The column list of `USING (a, b)`. */
@@ -15296,7 +15309,7 @@ class Parser {
       this.#expectPunctuation(")");
       const alias = this.#sourceAlias();
       if (alias === undefined) throw new TypeError("A derived table requires an alias");
-      if (this.#punctuation("(")) this.#applyColumnAliases(derived);
+      if (this.#punctuation("(")) this.#applyColumnAliases(derived, alias);
       return this.#derivedSource(derived, alias);
     }
     let tableToken = this.#peek();
@@ -15315,7 +15328,7 @@ class Parser {
       const alias = this.#sourceAlias();
       if (alias === undefined) throw new TypeError("A LATERAL derived table requires an alias");
       if (this.#punctuation("(")) {
-        this.#applyColumnAliases(derived);
+        this.#applyColumnAliases(derived, alias);
       }
       return { ...this.#derivedSource(derived, alias), lateral: true };
     }
@@ -15393,7 +15406,7 @@ class Parser {
                 this.nextDerivedSequence,
               );
         if (derived === undefined) throw new TypeError("UNNEST requires an ARRAY constructor");
-        if (this.#punctuation("(")) this.#applyColumnAliases(derived);
+        if (this.#punctuation("(")) this.#applyColumnAliases(derived, alias);
         return this.#derivedSource(derived, alias);
       }
       if (upper === "GENERATE_SERIES") {
@@ -15491,7 +15504,7 @@ class Parser {
       this.#cteReferences.add(source);
       if (this.#symbolAhead("(")) {
         this.#expectPunctuation("(");
-        this.#applyColumnAliases(source);
+        this.#applyColumnAliases(source, alias);
       }
       const derived = this.#derivedSource(source, alias);
       markWrittenAlias(derived, parsedAlias);
@@ -15517,6 +15530,8 @@ class Parser {
           Math.max(1, tableToken.end - tableToken.start),
         ),
       };
+      if (recordDeclaredTypes && this.#punctuation("("))
+        recSource.columnAliases = this.#columnAliases();
       markWrittenAlias(recSource, parsedAlias);
       return recSource;
     }
@@ -20616,6 +20631,8 @@ export function expandNaturalJoins(
   return expanded;
 }
 
+type ColumnsOf = (tableName: string) => readonly string[] | undefined;
+
 /** The column list as it was written, by the whole list that `completeColumnLists` made of it. */
 const writtenColumnLists = new WeakMap<readonly string[], readonly string[]>();
 
@@ -20626,23 +20643,34 @@ const writtenColumnLists = new WeakMap<readonly string[], readonly string[]>();
  */
 export function completeColumnLists(
   plan: Pick<CompiledQuery, "base" | "joins"> & Partial<CompiledQuery>,
-  columnsOf: (tableName: string) => readonly string[] | undefined,
+  columnsOf: ColumnsOf,
+  outputsOf: (block: CompiledQuery, columnsOf: ColumnsOf) => readonly string[] | undefined,
 ): void {
+  const complete = (list: readonly string[], columns: readonly string[] | undefined): string[] => {
+    const written = writtenColumnLists.get(list) ?? list;
+    const whole = [...written, ...(columns ?? []).slice(written.length)];
+    if (whole.length > written.length) writtenColumnLists.set(whole, written);
+    return whole;
+  };
   for (const source of [plan.base, ...plan.joins]) {
     if (source.columnAliases === undefined) continue;
-    const written = writtenColumnLists.get(source.columnAliases) ?? source.columnAliases;
-    const columns = sourceWildcardColumns(source, columnsOf);
-    if (columns === undefined || columns.length <= written.length) {
-      source.columnAliases = [...written];
-      continue;
-    }
-    source.columnAliases = [...written, ...columns.slice(written.length)];
-    writtenColumnLists.set(source.columnAliases, written);
+    const body = source.recursive?.base;
+    const columns = body === undefined ? undefined : outputsOf(body, columnsOf);
+    source.columnAliases = complete(
+      source.columnAliases,
+      columns ?? sourceWildcardColumns(source, columnsOf),
+    );
   }
   const visit = (inner: CompiledQuery): void => {
-    completeColumnLists(inner, columnsOf);
+    completeColumnLists(inner, columnsOf, outputsOf);
   };
   if (plan.select === undefined) return;
+  const pending = plan.pendingOutputAliases;
+  if (pending !== undefined) {
+    const { pendingOutputAliases, ...block } = plan as CompiledQuery;
+    void pendingOutputAliases;
+    pending.columns = complete(pending.columns, outputsOf(block, columnsOf));
+  }
   forEachNestedBlock(plan as CompiledQuery, visit);
   forEachSubqueryBlock(plan as CompiledQuery, visit);
 }
@@ -20668,7 +20696,7 @@ export function expandSourceColumnAliases(
     }
     if (columns.length !== names.length) {
       throw new TypeError(
-        `Column alias list must match the table's column count: ${source.table} has ${String(columns.length)}`,
+        `table "${source.alias}" has ${String(columns.length)} columns available but ${String(names.length)} columns specified`,
       );
     }
     // The projection reads from the source exactly as it stands — which for an expanded view is
@@ -21462,13 +21490,29 @@ function namingMember(block: CompiledQuery): CompiledQuery {
     : block;
 }
 
+/** A CTE, as messages name it. */
+const withQuery = (name: string): string => `WITH query "${name}"`;
+
+/**
+ * Names for a select list that is not known yet. `WITH q(a, b) AS (SELECT * …) … FROM q r(c)`: a
+ * second list hides only the names it covers.
+ */
+function addPendingNames(block: CompiledQuery, columns: readonly string[], name: string): void {
+  const before = block.pendingOutputAliases?.columns ?? [];
+  block.pendingOutputAliases = {
+    columns: [...columns, ...before.slice(columns.length)],
+    sourceName: name,
+  };
+}
+
+/** `name` is the relation the names are for, as messages show it. */
 function renameBlockOutputs(block: CompiledQuery, columns: readonly string[], name: string): void {
   // Set-operation output names come from the first member. Its width may itself be pending on a
   // wildcard, so preserve the alias list on the compound until all members have schema-bound.
   if (block.base.union !== undefined && block.select[0]?.expression.kind === "wildcard") {
     const first = block.base.union.blocks[0];
     if (first === undefined || planHasPendingSelectShapes(first)) {
-      block.pendingOutputAliases = { columns: [...columns], sourceName: name };
+      addPendingNames(block, columns, name);
       return;
     }
     const named = namingMember(first);
@@ -21478,7 +21522,7 @@ function renameBlockOutputs(block: CompiledQuery, columns: readonly string[], na
     return;
   }
   if (block.pendingSelectShape !== undefined) {
-    block.pendingOutputAliases = { columns: [...columns], sourceName: name };
+    addPendingNames(block, columns, name);
     return;
   }
   if (block.select.some((item) => item.expression.kind === "wildcard")) {
@@ -21488,21 +21532,17 @@ function renameBlockOutputs(block: CompiledQuery, columns: readonly string[], na
     if (name === ARRAY_SUBQUERY) throw new TypeError("subquery must return only one column");
     if (name === ROW_ASSIGNMENT)
       throw new TypeError("number of columns does not match number of values");
-    if (name === "derived table") {
-      throw new TypeError("Column alias list must match the derived table's column count");
-    }
-    if (recordDeclaredTypes && columns.length > block.select.length)
+    // The list may name only the first columns.
+    if (!recordDeclaredTypes || columns.length > block.select.length)
       throw new TypeError(
-        `WITH query "${name}" has ${String(block.select.length)} columns available but ${String(columns.length)} columns specified`,
+        `${name} has ${String(block.select.length)} columns available but ${String(columns.length)} columns specified`,
       );
-    throw new TypeError(
-      `CTE ${name} declares ${String(columns.length)} columns but selects ${String(block.select.length)}`,
-    );
   }
   const oldSelect = block.select;
   const seenAliases = new Set<string>();
   block.select = oldSelect.map((item, index) => {
-    const base = columns[index] ?? item.alias;
+    // Under a new list a repeated name may stand alone: `p(a, a) … FROM p q(b)` has b and a.
+    const base = columns[index] ?? ownName(item.alias);
     let uniqueAlias = base;
     if (seenAliases.has(uniqueAlias)) {
       let suffix = 2;

@@ -54,7 +54,7 @@ import {
   type ExpressionState,
   type Scope,
 } from "./expressions.js";
-import { parseQuery, prepareQuery, statementCatalog } from "./frontend.js";
+import { blockOutputColumns, parseQuery, prepareQuery, statementCatalog } from "./frontend.js";
 import { lowerFrom, SOURCE_STRIDE, sourceOf, virtual, type FromClause } from "./from.js";
 import {
   mapColumns,
@@ -721,7 +721,8 @@ function prepareMutationSubqueries(
     );
   }
   const catalogColumns = statementCatalog(builder.catalog, builder.ctes).columns;
-  if (sources !== undefined) completeColumnLists(sources, (name) => catalogColumns.get(name));
+  if (sources !== undefined)
+    completeColumnLists(sources, (name) => catalogColumns.get(name), blockOutputColumns);
   const baseJoins: JoinPlan[] =
     sources === undefined ? [] : [crossJoinPlan(sources.base), ...sources.joins];
   const synthetic: CompiledQuery = {

@@ -161,6 +161,12 @@ export function qualifiedOutput(alias: string, name: string): string {
   return declaredTypesActive() ? `${name}${NUL}${alias}${NUL}` : `${alias}.${name}`;
 }
 
+/** The column's own name in a name that `numbered` or `qualifiedOutput` made (next/). */
+export function ownName(name: string): string {
+  const mark = name.indexOf(NUL);
+  return mark > 0 ? name.slice(0, mark) : name;
+}
+
 /** Whether `name` is one the engine made (any NUL-prefixed name, the 0.x hidden ones too). */
 export function isMinted(name: string): boolean {
   return name.startsWith(NUL);
