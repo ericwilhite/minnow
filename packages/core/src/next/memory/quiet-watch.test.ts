@@ -343,6 +343,23 @@ it("refuses the reader that lacks room, not a younger one that waits behind it",
   expect(await after(waitsBehind)).toBe("served");
 });
 
+it("refuses the write that lacks room while a reader keeps coming back behind it", async () => {
+  const { ask, statement } = await setup();
+  statement([]);
+  const commit = ask("commit", SHORT, { growth: "awaited" });
+  const reads: Outcome[] = [];
+  const reading = { on: true };
+  const reader = (async () => {
+    while (reading.on) reads.push(await ask("reader", 1));
+  })();
+  const outcome = await after(commit);
+  reading.on = false;
+  await reader;
+  expect(outcome).toMatchObject(refused);
+  // It had room all along, and only waited for its place in line.
+  expect(new Set(reads)).toEqual(new Set(["served"]));
+});
+
 it("refuses the statement with the writer's turn beside a parked cursor, to be tried again", async () => {
   const { governor, ask, statement, hold } = await setup();
   const cursor = await hold("cursor", 4 * MiB);
