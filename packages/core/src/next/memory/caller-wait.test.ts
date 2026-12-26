@@ -272,7 +272,7 @@ it.each([
  * other owner work does, and is served once the writer's floor goes). Counting the loan as
  * ordinary room, it was refused as transient.
  */
-it("leaves owner work beside a parked progress loan waiting when it would not fit once the cursor goes (Neon P2-3)", async () => {
+it("leaves owner work beside a parked progress loan waiting when it would not fit once the cursor goes", async () => {
   const governor = new Governor(CAP);
   const chain = governor.openHolderChain("writer", "writer");
   const owner = await governor.admit({ label: "writer", minimumBytes: 4 * MiB, spillable: false });
@@ -306,13 +306,12 @@ it("leaves owner work beside a parked progress loan waiting when it would not fi
 });
 
 /**
- * Neon P3-1: bytes moved into a parked work's grant (`transferCredit`) raise what stays beside every
- * waiter, so the knot check runs at once (`#refuseDropped` reads only grants the last check read,
- * and the parked works' grants were not among them). A waiter servable once a running holder ends
+ * Bytes moved into a parked work's grant (`transferCredit`) raise what stays beside every
+ * waiter, so the knot check runs at once. A waiter servable once a running holder ends
  * is unservable once that holder's credit moves into the parked cursor's grant: refused then,
  * transient (it fits once the cursor goes), not left waiting until some later drain.
  */
-it("refuses at once a waiter that credit moved into a parked grant makes unservable (Neon P3-1)", async () => {
+it("refuses at once a waiter that credit moved into a parked grant makes unservable", async () => {
   const governor = new Governor(CAP);
   const own = await governor.admit({ label: "own", minimumBytes: 4 * MiB, spillable: false });
   const cursor = await governor.admit({ label: "cursor", minimumBytes: 2 * MiB, spillable: false });

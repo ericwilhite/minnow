@@ -162,9 +162,9 @@ async function nativeStabilization(rounds: number, yieldTo: "timer" | "microtask
   }
 }
 
-it("lets native stabilization that releases memory through timers run 66 rounds (Astra)", async () => {
-  // Astra's re-check of #60: a finite scope that yields through a timer, cuts protected memory by
-  // 64 bytes and reports the change on each of 66 rounds threw on round 65.
+it("lets native stabilization that releases memory through timers run 66 rounds", async () => {
+  // A finite scope that yields through a timer and reduces protected memory on each round must
+  // not trip the retry-spin guard.
   expect(await nativeStabilization(66, "timer")).toBe("finished");
 });
 

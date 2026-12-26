@@ -418,7 +418,7 @@ it("compares an IN list without a common type item by item, as PostgreSQL does",
     await compare(sql, undefined, true);
 });
 
-it("answers every form Neon's review of #63 named, as PostgreSQL does", async () => {
+it("matches PostgreSQL SQLSTATEs on boolean predicates, ANY/ALL arrays, parameter conflicts, and LIKE/json operators", async () => {
   for (const sql of [
     // P1: IS [NOT] TRUE/FALSE needs a boolean (42804), not an operator.
     "SELECT 1 FROM t WHERE i IS TRUE",
@@ -467,7 +467,7 @@ it("answers every form Neon's review of #63 named, as PostgreSQL does", async ()
     await compare(sql);
 });
 
-it("answers every form Neon's re-check of #63 (a1f129e4) named, as PostgreSQL does", async () => {
+it("matches PostgreSQL SQLSTATEs on DISTINCT FROM NULL, ARRAY element coercions, and GREATEST/LEAST", async () => {
   for (const sql of [
     // P1: against an untyped NULL, IS [NOT] DISTINCT FROM is IS [NOT] NULL (no operator).
     "SELECT id FROM t WHERE j IS DISTINCT FROM NULL ORDER BY id",
@@ -506,7 +506,7 @@ it("answers every form Neon's re-check of #63 (a1f129e4) named, as PostgreSQL do
     await compare(sql, undefined, true);
 });
 
-it("answers every form Neon's round 3 of #63 (8ac4d272) named, as PostgreSQL does", async () => {
+it("matches PostgreSQL SQLSTATEs on ARRAY literal modifiers, mixed categories, and parameter inference", async () => {
   for (const sql of [
     // P1: an untyped literal in an ARRAY takes the element's base type, never a column's modifier.
     "SELECT id FROM t WHERE '12345' = ANY (ARRAY[v3, '12345']) ORDER BY id",
@@ -538,7 +538,7 @@ it("answers every form Neon's round 3 of #63 (8ac4d272) named, as PostgreSQL doe
     await compare(sql, undefined, true);
 });
 
-it("answers every form Neon's round 4 of #63 (9326c7a4) named, as PostgreSQL does", async () => {
+it("matches PostgreSQL SQLSTATEs on unresolved ARRAY parameters and same-category non-castable types", async () => {
   for (const sql of [
     // P2: a parameter unresolved when its item is lowered is UNKNOWN to the element type.
     "SELECT id FROM t WHERE i = ANY (ARRAY[1, $1, ($1 = true)])",

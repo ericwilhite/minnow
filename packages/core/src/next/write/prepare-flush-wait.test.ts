@@ -127,12 +127,10 @@ it("cancels a write step waiting for a running flush before its metadata grows",
   }
 }, 60_000);
 
-it("stops waiting for a flush that queues its funding again, deciding the step (Astra)", async () => {
-  // Astra's review of #56, round 2: the flush the step waited for was open when it started
-  // waiting, then met pressure at its publication, unwound its writer and queued 4,123 bytes of
-  // funding for memory the statement holds, while the step still waited for it: a cycle only
-  // cancellation broke. The step now wakes when the writer queues growth and prepares again,
-  // its growth carrying the statement's holdings: served, or refused typed.
+it("stops waiting for a flush that queues its funding again, deciding the step", async () => {
+  // When a flush meets pressure at publication, unwinds its writer, and queues funding for memory
+  // the statement holds, the waiting step wakes and prepares again with its own holdings so it is
+  // served or refused typed instead of deadlocking.
   let hold = false,
     held = 0;
   let resume: (() => void) | null = null;
