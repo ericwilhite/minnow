@@ -160,7 +160,7 @@ await db.update("products", [{ product_id: 1001, unit_price: 29.0 }]);
 await db.delete("products", [{ product_id: 1001 }]);
 ```
 
-All four methods take the same two input shapes: an array of row objects, or columns of equal length as `{ columns: { ... } }`. Every row object names the same columns; leave a column out of all rows to use its default. When a key appears twice in one call, `insert()` fails with SQLSTATE `23505` and `upsert()` with `21000`, while `update()` and `delete()` use its first row. The columnar form skips building one object per row, and plain arrays and typed arrays (`Float64Array`, `Int32Array`, `BigInt64Array`) both work:
+All four methods take the same two input shapes: an array of row objects, or columns of equal length as `{ columns: { ... } }`. Every row object names the same columns; leave a column out of all rows to use its default. When a key appears twice in one call, `insert()` fails with SQLSTATE `23505` and `upsert()` with `21000`, and `update()` throws a `TypeError`; `delete()` deletes that row once. The columnar form skips building one object per row, and plain arrays and typed arrays (`Float64Array`, `Int32Array`, `BigInt64Array`) both work:
 
 ```ts
 await db.update("products", {

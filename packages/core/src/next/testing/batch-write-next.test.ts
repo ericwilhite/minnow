@@ -618,7 +618,7 @@ describe("next/ typed batch CRUD (ComposedSession.write + IR input)", () => {
     expect(owner.core.harness.governor.usedBytes).toBe(0);
   });
 
-  it("needs the same columns in every row, and takes the first row of a repeated key", async () => {
+  it("needs the same columns in every row, and refuses a repeated key where one row must win", async () => {
     const owner = await publicOwner();
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     try {
@@ -640,10 +640,11 @@ describe("next/ typed batch CRUD (ComposedSession.write + IR input)", () => {
       ];
       await expectSqlState(() => db.insert("t", twice), "23505");
       await expectSqlState(() => db.upsert("t", twice), "21000");
-      expect((await db.update("t", twice)).affectedRows).toBe(1);
+      await expect(db.update("t", twice)).rejects.toThrow("Duplicate key in update");
+      // Either row deletes the same one.
       expect((await db.delete("t", [{ id: 2 }, { id: 2 }, { id: 9 }])).affectedRows).toBe(1);
       expect((await db.query("SELECT id, a, b FROM t ORDER BY id")).tuples()).toEqual([
-        [1, 10, "d"],
+        [1, 1, "d"],
         [3, 3, "d"],
       ]);
     } finally {
