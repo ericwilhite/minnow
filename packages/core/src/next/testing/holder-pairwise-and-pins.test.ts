@@ -1,11 +1,10 @@
 /**
- * #71 round-5 independent review scenarios (093cd21b), ported (X1, the pairwise sweep S, X5; X2 is
- * in write/range-cursor.test.ts, X4 in testing/holder-inventory.test.ts).
+ * Pairwise sweep of governor holder kinds and multi-owner pin attribution.
  *
- * Law: GOVERNOR-WAIT-POLICY point 5 (packages/core/src/next/memory/README.md): a request is refused
- * (53200) only when it could never be served beside what its statement keeps, and never left
- * waiting; "each byte counted once, by the one figure its owner gives". LentHoldings.retained
- * (governor.ts): `pinned` is "the statement's WaitingHoldings.pinned, which these grants hold too:
+ * Law: GOVERNOR-WAIT-POLICY point 5 (`packages/core/src/next/memory/README.md`): a request is
+ * refused (53200) only when it could never be served beside what its statement keeps, and never
+ * left waiting; each byte is counted once by the one figure its owner gives. `LentHoldings.retained`
+ * (`governor.ts`): `pinned` is the statement's `WaitingHoldings.pinned`, which these grants hold too:
  * retired rows and run readers kept for its snapshots"; engine.ts writerHoldings: "What the
  * statement's snapshots pin (retired memtables, run readers, superseded state) is charged to these
  * grants too".
@@ -19,7 +18,6 @@ import {
   type WaitingHoldings,
 } from "../memory/governor.js";
 
-// The review wrote its observations to a file; the ported assertions stand alone.
 const out = (...parts: unknown[]): void => {
   void parts;
 };
@@ -122,7 +120,7 @@ async function x1(bounded: boolean, pinInside: boolean) {
   return { cursorFirst, bound, first, cursorThen, final, used: g.usedBytes };
 }
 
-it("X1 a queued cursor's statement pin is counted twice beside a turn-less reader", async () => {
+it("a queued cursor's statement pin is not double-counted beside a turn-less reader", async () => {
   const result = {
     "pin inside W (the contract): bounded": await x1(true, true),
     "pin inside W: unbounded": await x1(false, true),
@@ -322,7 +320,7 @@ async function sweepCase(c: Case, bounded: boolean) {
   return { final, holderStates, used: g.usedBytes };
 }
 
-it("S pairwise sweep of holder kinds beside a turn-less reader: bounded vs unbounded", async () => {
+it("pairwise sweep of holder kinds beside a turn-less reader: bounded vs unbounded", async () => {
   const pairs: Kind[][] = [
     ["J"],
     ["C"],
@@ -413,7 +411,7 @@ it("S pairwise sweep of holder kinds beside a turn-less reader: bounded vs unbou
  * grants count for nothing, so the bound is too large. The drain itself refuses that holder
  * (typed), so this is the side-effect-free API only.
  */
-it("X5 servableNow beside a holder whose holdings or pinned throws", async () => {
+it("servableNow beside a holder whose holdings or pinned throws", async () => {
   const results: Record<string, unknown> = {};
   for (const which of ["holdings", "pinned", "none"] as const) {
     const g = new Governor(20 * M);
@@ -459,23 +457,18 @@ it("X5 servableNow beside a holder whose holdings or pinned throws", async () =>
     results[which] = { cursorFirst, cursorEnd, bound, used: g.usedBytes };
   }
   out("X5", JSON.stringify(results));
-  // The cursor can never fit beside what T keeps. In R* (#77) it is a maintenance-tier member
-  // whose knot with the reader the knot check breaks, so `servableNow` reports the order's state
-  // beside it (not at most 0, as #71's FIFO walk does). A holder whose callback throws counts as
-  // naming nothing (README): never a larger bound than the same holder's report gives.
+  // The cursor can never fit beside what T keeps. Under R* it is a maintenance-tier member whose
+  // knot with the reader the knot check breaks, so `servableNow` reports the order's state beside
+  // it. A holder whose callback throws counts as naming nothing (never a larger bound).
   const none = (results.none as { bound: number }).bound;
   for (const which of ["holdings", "pinned"])
     expect((results[which] as { bound: number }).bound, which).toBeLessThanOrEqual(none);
 });
 
 /**
- * E3, the attribution beside two owners (#71 r6): a turn-less reader's pin (4) lies in A. Beside
- * two owners no figure can say which holds it, so neither leaves it out. Taken out of the wrong
- * one (B, whose job B0 queued first) the total stays right until A's last job is served and A's
- * figure goes: then the pin's bytes in A are lost. Cap 20 (17.5). A 6 (pin 4 inside), B 8, S 2,
- * F 1. Jobs: B0 (1, owner B), job A (1, owner A; its work leaves A only the pin), job B (4, owner
- * B). Once F goes, B0 and A are served; job B needs 4 beside A's 4, B 8 and S 2 = 18 > 17.5:
- * never. The reader behind it must be refused, never left waiting.
+ * Attribution beside two owners: a turn-less reader's pin (4) lies in A. Beside two owners no
+ * figure can say which holds it, so neither subtracts it; the reader behind an unservable job
+ * must be refused, never left waiting.
  */
 async function e3b(bounded: boolean) {
   Governor.stallAfterMs = null;
@@ -553,7 +546,7 @@ async function e3b(bounded: boolean) {
   return { bound, final, used: g.usedBytes };
 }
 
-it("E3b a pin beside two owners leaves neither figure, whichever queued first", async () => {
+it("a pin beside two owners leaves neither figure, whichever queued first", async () => {
   const bounded = await e3b(true);
   const unbounded = await e3b(false);
   out("E3b", JSON.stringify({ bounded, unbounded }));
@@ -565,14 +558,9 @@ it("E3b a pin beside two owners leaves neither figure, whichever queued first", 
 });
 
 /**
- * K2 (#77, R*): a holder's kept bytes (a snapshot load's retained input) lie in no owner's
- * accounts, so no figure leaves them out; only a waiting statement's pin lies in the one owner.
- * Cap 20 (17.5). The writer W 8, the load's retained input K 4, the reader's S 2, finite F 2.
- * Queued: the writer's own job J (6, owner W) and the load L (6, keeps K). Each needs 6 beside W 8,
- * K 4 and S 2 = 20 > 17.5. The load and the reader are a knot: the knot check refuses the load (its
- * member), which releases its input, and J and the reader are served. Taking K out of W's figure,
- * the order would serve J (4 + 4 + 2 + 6 = 16), free W, serve L, refuse nothing, and leave the
- * reader waiting (J never fits while K is held).
+ * A holder's kept bytes (a snapshot load's retained input) lie in no owner's accounts, so no
+ * figure subtracts them; only a waiting statement's pin lies in the one owner. The load and the
+ * reader form a knot: refusing the load releases its input, and the writer job and reader finish.
  */
 async function k2(bounded: boolean) {
   Governor.stallAfterMs = null;
@@ -642,7 +630,7 @@ async function k2(bounded: boolean) {
   return { bound, final, load: loadOutcome, used: g.usedBytes };
 }
 
-it("K2 a load's kept bytes lie in no owner, beside the writer's own work", async () => {
+it("a load's kept bytes lie in no owner, beside the writer's own work", async () => {
   // The load is bounded in either run (it carries holdings), so only the bounded reader is told.
   const bounded = await k2(true);
   out("K2", JSON.stringify({ bounded }));

@@ -1,11 +1,12 @@
 /**
- * The second review of R22 and the real-Lowerer swap (B5-p2c-review-2): its probes, kept as tests.
+ * Rule-cache governor eviction, expression size walking (including BigInts), close cleanup, and
+ * typed READ ONLY mode handling.
  *
- * 1. The rule cache is one of the governor's evictable caches (rule 6): it yields before an
- *    operator's growth is refused.
+ * 1. The rule cache is one of the governor's evictable caches: it yields before an operator's
+ *    growth is refused.
  * 2. Its size is walked, not serialized: a CHECK with a large int64 literal (a BigInt) compiles.
  * 3. `engine.close()` returns the committed rule cache's charge, even if the write path fails.
- * 4. The READ ONLY guard reads modes as the front end does (identifier words).
+ * 4. Valid SQL transaction access modes are parsed as typed modes; malformed modes are rejected.
  */
 import { PGlite } from "@electric-sql/pglite";
 import { describe, expect, it } from "vitest";
@@ -37,7 +38,7 @@ function catalogOf(sql: string): CatalogView {
 const EMPTY = { checks: [], generated: [], defaults: [] };
 const RULES: TableRules = { check: () => null, generate: () => undefined };
 
-describe("finding 2 (review): the rule cache yields before an operator's growth is refused", () => {
+describe("the rule cache yields before an operator's growth is refused", () => {
   it("an operator at cap − reserve − entry grows by evicting the rule entry", () => {
     const governor = new Governor(8 * MiB);
     const cache = new RuleCache(governor);
@@ -80,8 +81,8 @@ describe("finding 2 (review): the rule cache yields before an operator's growth 
   });
 });
 
-describe("finding 1 (review): sizing walks the expressions, BigInts included", () => {
-  it("compiles and charges a CHECK with a literal beyond 2^53 (the review's probe)", () => {
+describe("sizing walks the expressions, BigInts included", () => {
+  it("compiles and charges a CHECK with a literal beyond 2^53", () => {
     const { engine, governor } = harness();
     const view = catalogOf("CREATE TABLE t (id BIGINT CHECK (id > 9007199254740993))");
     const table = view.tables[0];
@@ -136,7 +137,7 @@ function withRules() {
   return { ...h, compileLast };
 }
 
-describe("finding 3 (review): engine.close() returns the committed rule cache's charge", () => {
+describe("engine.close() returns the committed rule cache's charge", () => {
   it("releases it on close", async () => {
     const { connect, engine, governor, compileLast } = withRules();
     const client = await connect();
@@ -167,8 +168,8 @@ describe("finding 3 (review): engine.close() returns the committed rule cache's 
   });
 });
 
-describe("finding 4 (review): typed READ ONLY modes cannot open a writable transaction", () => {
-  it("uses typed access modes for valid SQL instead of the retired token guard", () => {
+describe("typed READ ONLY modes cannot open a writable transaction", () => {
+  it("uses typed access modes for valid SQL", () => {
     const lower = (text: string) =>
       createLowerer().lower(text, {
         catalog: new MemoryCatalog().view,

@@ -1,9 +1,10 @@
 /**
- * #71 r6 review cases, over the governor and the write path's real `ReaderRegistry`.
+ * Pin identity, pin retirement on holder service, and throwing pin callbacks over the governor
+ * and `ReaderRegistry`.
  *
- * Law (GOVERNOR-WAIT-POLICY points 5–6; `LentHoldings.retained`: the owner's grants "hold too"
- * what the statements' snapshots pin; memory/README.md "Holder inventory"): a statement is refused
- * 53200 only when the FIFO order could not serve it once everything finite is released. A queued
+ * Law (GOVERNOR-WAIT-POLICY points 5–6; `LentHoldings.retained`: the owner's grants hold too what
+ * the statements' snapshots pin; `memory/README.md` "Holder inventory"): a statement is refused
+ * 53200 only when the order could not serve it once everything finite is released. A queued
  * holder's pin is retired when it is served (its statement goes on and closes its snapshot), and
  * its owner's figure is read again at the pins left; a hold that two snapshots keep is counted
  * once when they report it by identity (`WaitingHoldings.pins`). A callback that throws counts as
@@ -40,7 +41,7 @@ afterEach(() => {
   Governor.stallAfterMs = null;
 });
 
-/** The review's retired-pin case: a 6 MiB hold only the cursor's snapshot keeps. */
+/** Retired-pin case: a 6 MiB hold only the cursor's snapshot keeps. */
 async function retiredPin(bounded: boolean) {
   const g = new Governor(20 * M);
   const take = (label: string, n: number) =>
@@ -104,7 +105,7 @@ it("retires a served holder's sole pin: its owner keeps only the pins left", asy
   expect([bounded.used, unbounded.used]).toEqual([0, 0]);
 });
 
-/** The review's shared-pin case: two snapshots keeping the same 6 MiB hold. */
+/** Shared-pin case: two snapshots keeping the same 6 MiB hold. */
 async function sharedPin(bounded: boolean) {
   const g = new Governor(20 * M);
   const take = (label: string, n: number) =>
@@ -210,7 +211,7 @@ it("refuses a holder whose owner's figure throws only at a waiter's pin (typed)"
   const w = await g.admit({ label: "writer", minimumBytes: 6 * M, spillable: false });
   const f = await g.admit({ label: "finite", minimumBytes: 10 * M, spillable: false });
   // The waiter's pin by identity in the owner's space, as the engine reports it (a figure pin of a
-  // statement lending none counts beside every owner under R*, #77 r3).
+  // statement lending none counts beside every owner under R*).
   const space: PinSpace = { union: (sets) => (sets.length > 0 ? M : 0) };
   const pin: PinSet = { space };
   let throws = 0;
@@ -319,13 +320,15 @@ it("checks an unreported holder in the browser test build", async () => {
 });
 
 /**
- * The review's A2 and A3: a bound never promises room behind a holder that cannot fit. A2: a
- * served statement holder's 4 MiB pin lies in an 8 MiB account the owner's next queued job keeps
- * whole; retiring the pin reads the owner's figure again at the pins left, so the account still
- * counts 8. A3: beside two owners, a figure pin lies in neither and counts on top of both.
+ * A bound never promises room behind a holder that cannot fit: retiring a served holder's pin
+ * re-reads the owner's figure at the remaining pins, and beside two owners a figure pin counts
+ * on top of both.
  */
-for (const which of ["A2", "A3"] as const)
-  it(`${which}: promises no room behind a holder that cannot fit`, async () => {
+for (const [which, label] of [
+  ["A2", "retired pin inside retained owner account"],
+  ["A3", "figure pin beside two owners"],
+] as const)
+  it(`${label}: promises no room behind a holder that cannot fit`, async () => {
     const g = new Governor(20 * M);
     const a = g.openHolderChain("A", "owner"),
       b = g.openHolderChain("B", "owner");

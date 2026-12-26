@@ -1,8 +1,8 @@
 /**
- * The review of R22 and the real-Lowerer swap (B5-p2c-review-1): its probes, kept as tests.
+ * Owner read-only transaction enforcement, catalog-identity rule caching, rule cache bounds, and
+ * pending-release cleanup on `close()`.
  *
- * 1. SQL BEGIN READ ONLY must never open a writable transaction. Until lowering reports its
- *    access mode, the owner refuses it (0A000); once it does, a write in it fails with 25006.
+ * 1. SQL BEGIN READ ONLY must never open a writable transaction.
  * 2. Table rules are cached by catalog identity, never by (table id, version): two histories at
  *    one version do not share rules, and a transaction's own rules die with it (rollback, rollback
  *    to a savepoint).
@@ -31,7 +31,7 @@ const LOWERING_READS_ACCESS_MODE = (() => {
   return lowered.kind === "transactionControl" && lowered.readOnly;
 })();
 
-describe("finding 1: SQL BEGIN READ ONLY never opens a writable transaction", () => {
+describe("SQL BEGIN READ ONLY never opens a writable transaction", () => {
   for (const [session, text] of [
     [1, "BEGIN READ ONLY"],
     [0, "start transaction read only"],
@@ -116,8 +116,8 @@ function spied(planCacheSize?: number) {
   return { ...h, compiled, rulesOfLast };
 }
 
-describe("finding 2: rules follow catalog identity, not (table id, version)", () => {
-  it("two histories at one version and table id never share rules (the review's probe)", () => {
+describe("rules follow catalog identity, not (table id, version)", () => {
+  it("two histories at one version and table id never share rules", () => {
     const { engine } = harness();
     const lowerer = createLowerer();
     const history = (sql: string) => {
@@ -161,7 +161,7 @@ describe("finding 2: rules follow catalog identity, not (table id, version)", ()
     await client.query("CREATE TABLE u (id INT PRIMARY KEY)", [], { session: 1 });
     await client.query("INSERT INTO u VALUES (1)", [], { session: 1 });
     const second = rulesOfLast("u");
-    // The collision the review found: same version, same table id, different definitions.
+    // Same version, same table id, different definitions.
     expect([second.version, second.table.id]).toEqual([first.version, first.table.id]);
     expect(second.rules).not.toBe(first.rules);
     expect(compiled.map((entry) => entry.checks)).toEqual([1, 0]);
@@ -200,7 +200,7 @@ describe("finding 2: rules follow catalog identity, not (table id, version)", ()
   });
 });
 
-describe("finding 3: the rule cache is bounded, charged, and drops unreachable catalogs", () => {
+describe("the rule cache is bounded, charged, and drops unreachable catalogs", () => {
   it("keeps only the committed catalog's entries as it moves on (600 versions)", async () => {
     const { connect, engine, governor, rulesOfLast } = spied(0);
     const client = await connect();
@@ -225,7 +225,7 @@ describe("finding 3: the rule cache is bounded, charged, and drops unreachable c
   });
 });
 
-describe("finding 4: close() discards pending releases", () => {
+describe("close() discards pending releases", () => {
   it("clears the delayed-release timer, so nothing is posted after close", async () => {
     const sent: Array<Record<string, unknown>> = [];
     let closed = false;

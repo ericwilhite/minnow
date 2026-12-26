@@ -1,10 +1,10 @@
 /**
- * The second review of increment 2 (B5-p2b-review-2): its probes, kept as tests, and the ruling's
- * cases around them.
+ * Owner reconnect, statement classification, ledger resolution, cursor error propagation, and
+ * close settlement behavior.
  *
  * - Statement kinds come from authority: prepared statements from the owner's `prepared` reply,
- *   SQL text from the client's classifier (sequence.ts, checked against the front end in
- *   owner-statement-kind.test.ts). A lost reply for a begin or unknown statement marks its session
+ *   SQL text from the client's classifier (`sequence.ts`, checked against the front end in
+ *   `owner-statement-kind.test.ts`). A lost reply for a begin or unknown statement marks its session
  *   lost and is never resent (session 0 too); commit goes to the ledger; rollback ends the session.
  * - Reconnect failures reach cursor consumers.
  * - `close()` settles every pending startup and discovery wait.
@@ -47,7 +47,7 @@ const refuse = (owner: ReturnType<typeof fakeOwner>, seq: number, effect: "none"
   });
 };
 
-describe("finding 1: a lost BEGIN binds its session, however it was spelled (review 3: through the ledger)", () => {
+describe("a lost BEGIN binds its session, however it was spelled", () => {
   const spellings = [
     "BEGIN",
     "start transaction",
@@ -196,7 +196,7 @@ function fakeSilent(): MessagePort {
   } as unknown as MessagePort;
 }
 
-describe("finding 2: a prepared COMMIT goes through the ledger like a typed one", () => {
+describe("a prepared COMMIT goes through the ledger like a typed one", () => {
   it("is resent after a reconnect, and its replayed answer ends the lost session", async () => {
     const client = new ProtocolClient();
     const first = fakeOwner();
@@ -252,7 +252,7 @@ describe("finding 2: a prepared COMMIT goes through the ledger like a typed one"
   });
 });
 
-describe("finding 3: reconnect failures reach cursor consumers", () => {
+describe("reconnect failures reach cursor consumers", () => {
   it("wakes a cursor of a lost transaction waiting for its first frame", async () => {
     const client = new ProtocolClient();
     const first = fakeOwner();
@@ -299,7 +299,7 @@ describe("finding 3: reconnect failures reach cursor consumers", () => {
   });
 });
 
-describe("finding 4: close() settles every startup and discovery wait", () => {
+describe("close() settles every startup and discovery wait", () => {
   const page = () => ({
     kind: "page" as const,
     visible: true,
@@ -404,7 +404,7 @@ describe("finding 4: close() settles every startup and discovery wait", () => {
   });
 });
 
-describe("checked sound by the review (kept as regression tests)", () => {
+describe("ledger expiry, broker registration cleanup, and aborted handshakes", () => {
   it("a missing, old-generation or expired COMMIT never reports success", async () => {
     const { server, connect } = harness();
     await seed(await connect(), 1);

@@ -1,12 +1,12 @@
 /**
- * #71 r7 review cases over the governor, the preparation facade, the write owner's minimum and a
- * scan's query roots.
+ * `waitOnly` abort semantics, unreported holder refusal on every entry point, owner-minimum
+ * precheck accounting, `StatementHoldings` pin typing, and unregistered cache bounds.
  *
  * Laws:
- * - `AdmitOptions.endsWaitOnly` (`waitOnly`; lead rulings 2026-11-29 and 2026-11-30): a signal
- *   ends a wait only. An admission that fits when it is made is served and kept, single or
- *   grouped, even when the signal has already aborted; the governor tells one served before the
- *   abort arrives (kept) from one still queued (withdrawn at that moment), with no grace period.
+ * - `AdmitOptions.endsWaitOnly` (`waitOnly`): a signal ends a wait only. An admission that fits
+ *   when it is made is served and kept, single or grouped, even when the signal has already
+ *   aborted; the governor distinguishes one served before the abort arrives (kept) from one still
+ *   queued (withdrawn at that moment), with no grace period.
  * - memory/README.md "Holder inventory" (`REQUIRE_HOLDER_REPORTS`): in test builds, holder growth
  *   that reports nothing it keeps is refused XX000 on every entry point, served at once or queued.
  * - `WriteCredits.open`: the owner minimum's precheck counts the grants its caller keeps beside it
@@ -66,9 +66,9 @@ it.each(["single", "group"] as const)(
   },
 );
 
-// #71 r8 review P2: the governor decides at the moment the abort arrives, with no grace period. A
-// signal already aborted at an admission that cannot fit then withdraws it at once, even if room
-// frees a microtask later; one served before the abort arrives is kept.
+// The governor decides at the moment the abort arrives, with no grace period. A signal already
+// aborted at an admission that cannot fit then withdraws it at once, even if room frees a
+// microtask later; one served before the abort arrives is kept.
 for (const kind of ["single", "group"] as const) {
   it(`${kind}: withdrawn when aborted before it could be served, though room frees just after`, async () => {
     const g = new Governor(20 * M),

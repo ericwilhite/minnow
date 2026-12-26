@@ -1,21 +1,14 @@
 /**
- * The adversarial probes of review B5-p2a (Astra 6, 2026-11-05), adopted into the suite. Each
- * probe states the defect it found; all must pass for the reason it names.
+ * Owner protocol edge cases: transaction state, replies and resends, frame credit lifecycles,
+ * and cancellation / failed commit handling.
  */
 import { describe, expect, it, vi } from "vitest";
+import { deferred } from "../async.test-support.js";
 import { ProtocolClient } from "../owner/client.js";
 import type { Execution } from "../exec/executor.js";
 import { flushUntil, harness, raw, seed, sleep } from "./owner-harness.js";
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}
-
-/** A fake port for client-only probes: answers hello (and prepare) and records what is sent. */
+/** A fake port for client-only tests: answers hello (and prepare) and records what is sent. */
 function fakePort(onSend: (message: Record<string, unknown>) => void = () => undefined) {
   const port = {
     onmessage: null as ((event: { data: unknown }) => void) | null,
@@ -50,12 +43,11 @@ function fakePort(onSend: (message: Record<string, unknown>) => void = () => und
 
 const asPort = (port: ReturnType<typeof fakePort>): MessagePort => port as unknown as MessagePort;
 
-describe("transaction state (findings 6, 7, 8)", () => {
+describe("transaction state", () => {
   it("a read-only refusal aborts the transaction (25P02)", async () => {
     const { connect } = harness();
     const client = await connect();
     await seed(client, 1);
-    // The protocol's own read-only BEGIN: lowering does not read BEGIN READ ONLY's access mode yet.
     await client.begin(0, true);
     await expect(client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1])).rejects.toMatchObject({
       sqlState: "25006",
@@ -120,7 +112,7 @@ describe("transaction state (findings 6, 7, 8)", () => {
   });
 });
 
-describe("replies and resends (findings 1, 3, 5, 11)", () => {
+describe("replies and resends", () => {
   it("refuses a lost RETURNING reply's retry with CommittedWithoutResultError, never an empty result", async () => {
     const { server, connect } = harness();
     await seed(await connect(), 1);
@@ -196,7 +188,7 @@ describe("replies and resends (findings 1, 3, 5, 11)", () => {
 });
 
 // Frame-only accounting tests disable plan retention; the cache has its own charge/reclaim campaign.
-describe("frames and their charge (findings 9, 10, 12)", () => {
+describe("frames and their charge", () => {
   it("frees a finished cursor's frames when the client closes it", async () => {
     const { connect, server, executor, governor } = harness({ planCacheSize: 0 });
     const client = await connect();
@@ -380,7 +372,7 @@ describe("frames and their charge (findings 9, 10, 12)", () => {
       expect(governor.usedBytes).toBe(17);
       expect(server.stats.outstandingFrames).toBe(1);
       release();
-      await execution.delivered; // R2/R11: stream ended, every frame released, result grant closed
+      await execution.delivered; // stream ended, every frame released, result grant closed
       expect(delivered).toBe(true);
       expect(server.stats.outstandingFrames).toBe(0);
       expect(governor.usedBytes).toBe(0);
@@ -388,7 +380,7 @@ describe("frames and their charge (findings 9, 10, 12)", () => {
   );
 });
 
-describe("cancellation and failed commits (findings 2, 4)", () => {
+describe("cancellation and failed commits", () => {
   it("never runs a write cancelled while it waited behind its session", async () => {
     const { connect, writePath } = harness({ rowsPerFrame: 1 });
     const client = await connect();

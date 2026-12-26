@@ -1,10 +1,11 @@
 /**
- * The third review of increment 2 (B5-p2b-review-3): its probes, kept as tests.
+ * Owner session-loss barriers, early cursor rejections, ledger-absence proofs, session queues,
+ * and alive signals on the request path.
  *
  * 1. A pending request's fate comes from the owner's ledger, never from the client's guess: what
  *    the server's refusal says its absence proves (`effect`), and "none" locally only for a
  *    request that was never sent. (The durable-hit and miss paths through real owner deaths, and
- *    the generated property, are in owner-election.test.ts.)
+ *    the generated property, are in `owner-election.test.ts`.)
  * 2. Every early rejection reaches a cursor's consumer.
  * 3. A lost session's barrier clears only when the owner confirms a ROLLBACK, never on send.
  */
@@ -40,7 +41,7 @@ async function lostSession(session: number) {
   return { client, second };
 }
 
-describe("finding 2: every early rejection reaches the cursor", () => {
+describe("every early rejection reaches the cursor", () => {
   it("a cursor opened on an already lost session rejects with SessionLostError", async () => {
     const { client } = await lostSession(1);
     const cursor = client.cursor("SELECT 1", [], { session: 1 });
@@ -74,7 +75,7 @@ describe("finding 2: every early rejection reaches the cursor", () => {
   });
 });
 
-describe("finding 3: a lost session's barrier clears only on a confirmed rollback", () => {
+describe("a lost session's barrier clears only on a confirmed rollback", () => {
   it("classifies every ROLLBACK ... TO spelling as savepoint, never as rollback", () => {
     for (const text of [
       "ROLLBACK TO a",
@@ -135,7 +136,7 @@ describe("finding 3: a lost session's barrier clears only on a confirmed rollbac
     client.close();
   });
 
-  it("through the composed engine: ROLLBACK WORK TO SAVEPOINT keeps the barrier (the review's probe)", async () => {
+  it("through the composed engine: ROLLBACK WORK TO SAVEPOINT keeps the barrier", async () => {
     const h = harness();
     const client = await h.connect();
     await seed(client, 1);
@@ -156,7 +157,7 @@ describe("finding 3: a lost session's barrier clears only on a confirmed rollbac
   });
 });
 
-describe("finding 1: the owner's refusal says what the ledger's absence proves", () => {
+describe("the owner's refusal says what the ledger's absence proves", () => {
   const retry = (seq: number, extra: object) => ({
     seq,
     sentAtMs: Date.now(),
@@ -241,7 +242,7 @@ describe("finding 1: the owner's refusal says what the ledger's absence proves",
   });
 });
 
-describe("the session queue (found by the generated ledger property)", () => {
+describe("the session queue", () => {
   it("a synchronous answer behind an asynchronous request does not stall the requests behind it", async () => {
     const { server, connect } = harness();
     await seed(await connect(), 1);
@@ -280,7 +281,7 @@ describe("the session queue (found by the generated ledger property)", () => {
   });
 });
 
-describe("ending a generation (found on the restacked p2c by timing)", () => {
+describe("ending a generation while busy", () => {
   it("a retry arriving while the ended generation's session is still busy meets an ended session", async () => {
     const { server, connect } = harness();
     await seed(await connect(), 1);
@@ -322,7 +323,7 @@ describe("ending a generation (found on the restacked p2c by timing)", () => {
   });
 });
 
-describe("B1 (B5-p2d review 1): a confirmed end discharges only the losses before it", () => {
+describe("a confirmed end discharges only the losses before it", () => {
   it("a replayed earlier COMMIT does not clear a later unanswered BEGIN (wire)", async () => {
     const client = new ProtocolClient();
     const first = fakeOwner();
@@ -382,7 +383,7 @@ describe("B1 (B5-p2d review 1): a confirmed end discharges only the losses befor
     client.close();
   });
 
-  it("through the composed engine: COMMIT replayed, later BEGIN refused, next UPDATE refused (the review's probe)", async () => {
+  it("through the composed engine: COMMIT replayed, later BEGIN refused, next UPDATE refused", async () => {
     const h = harness();
     const { port1, port2 } = new MessageChannel();
     const post = port1.postMessage.bind(port1);
@@ -421,7 +422,7 @@ describe("B1 (B5-p2d review 1): a confirmed end discharges only the losses befor
   });
 });
 
-describe("p2d: an owner whose timers do not run still says it is alive on the request path", () => {
+describe("an owner whose timers do not run still says it is alive on the request path", () => {
   it("sends an overdue alive to a busy connection when any message arrives", async () => {
     // No interval timer at all, as in a WebKit worker whose long statement yields through
     // message tasks: the request path is the only source of `alive`.

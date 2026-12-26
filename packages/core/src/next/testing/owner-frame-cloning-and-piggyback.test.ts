@@ -1,6 +1,7 @@
 /**
- * Ruling R22: tiny result messages are cloned, not transferred (R22.1), and releases ride on the
- * next request or go alone after a short delay or at half the window (R22.2).
+ * Wire-frame cloning and piggybacked releases: tiny result messages are cloned rather than
+ * transferred, and releases ride on the next request or go alone after a short delay or at half
+ * the window.
  */
 import { describe, expect, it } from "vitest";
 import { ProtocolClient } from "../owner/client.js";
@@ -66,7 +67,7 @@ const frame = (sequence: number, bytes: number) => ({
   ],
 });
 
-describe("R22.1: tiny frames are cloned", () => {
+describe("tiny frames are cloned", () => {
   it("pins the threshold", () => {
     expect(TRANSFER_MIN_BYTES).toBe(1024);
     const small = [new ArrayBuffer(512), new ArrayBuffer(511)];
@@ -93,7 +94,7 @@ describe("R22.1: tiny frames are cloned", () => {
   });
 });
 
-describe("R22.2: releases ride on the next request", () => {
+describe("releases ride on the next request", () => {
   it("attaches a pending release to the next request instead of sending it alone", async () => {
     const owner = fakeOwner();
     const client = new ProtocolClient();

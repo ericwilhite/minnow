@@ -1,11 +1,11 @@
 /**
- * #71 round-4 independent review scenarios (7e25a8d5). Pure governor plus the real WriteCredits,
- * wired as the engine wires them (`bindOwner` puts the writer's figure on its holder chain).
+ * Governor holder-chain accounting scenarios, using the governor and real `WriteCredits` wired as
+ * the engine wires them (`bindOwner` puts the writer's figure on its holder chain).
  *
- * Law: GOVERNOR-WAIT-POLICY point 5 (packages/core/src/next/memory/README.md): a request is refused
- * (53200) only when it could never be served beside what its statement keeps, and never left
- * waiting. "A queued holder holds what its work holds until it is served ... so that counts as
- * kept."
+ * Law: GOVERNOR-WAIT-POLICY point 5 (`packages/core/src/next/memory/README.md`): a request is
+ * refused (53200) only when it could never be served beside what its statement keeps, and never
+ * left waiting. A queued holder holds what its work holds until it is served, so that counts as
+ * kept.
  */
 import { afterEach, expect, it } from "vitest";
 import {
@@ -17,7 +17,6 @@ import {
 } from "../memory/governor.js";
 import { WriteCredits } from "../write/credits.js";
 
-/** The review recorded each scenario's figures; kept as a no-op so the scenarios read as written. */
 const out = (...a: unknown[]) => {
   void a;
 };
@@ -44,14 +43,9 @@ afterEach(() => {
 });
 
 /**
- * E1: a writer-chain holder that names nothing itself (range-cursor.ts:168 `admit({holdsCredit})`,
- * catalog-migration.ts:68, native-root-credits.ts:279) holds its own statement's grants while it
- * waits ("inside a write statement the writer holds its floors and the statement its rows"). The
- * engine binds the writer's figure to the chain (credits.ts:226), so `#holderSnapshot` gives the
- * holder the chain's owner (governor.ts:890-893): it is no longer "naming nothing", the
- * conservative default (blockedNow) does not apply, and the walk counts only the writer's figure,
- * not the holder's statement's grants. The cursor can never be served (T 6 + writer 4 + S 4 + 5 =
- * 19 > 17.5); a reader behind it is left waiting.
+ * A writer-chain holder that names nothing itself (`admit({ holdsCredit })`) holds its own
+ * statement's grants while it waits. When the engine binds the writer's figure to the chain, the
+ * walk counts only the writer's figure unless the holder reports its statement's grants.
  */
 async function e1(bounded: boolean, wiring: "pure" | "credits", chainBound: boolean) {
   // The stall guard watches only the reader's step (armed just before it queues).
@@ -139,7 +133,7 @@ async function e1(bounded: boolean, wiring: "pure" | "credits", chainBound: bool
   return { cursorFirst, bound, first, final, cursorThen, cursorFinal, used: g.usedBytes };
 }
 
-it("E1 range-cursor-shaped holder in the engine-bound writer chain: reader left waiting", async () => {
+it("range-cursor-shaped holder in the engine-bound writer chain: reader left waiting", async () => {
   const results: Record<string, unknown> = {};
   for (const wiring of ["pure", "credits"] as const)
     for (const chainBound of [false, true]) {
@@ -163,15 +157,9 @@ it("E1 range-cursor-shaped holder in the engine-bound writer chain: reader left 
 });
 
 /**
- * E2: a nameless holder's credit is held while it waits, so a named holder AHEAD of it needs room
- * beside that credit too. The default (blockedNow) judges only the nameless holder itself against
- * what is held now; the walk checks the holder ahead without the nameless holder's credit.
- * Two owner chains (exclusive owner work), H1 named (returns its account), H2 naming nothing.
- * Cap 20 (ordinary 17.5). GA 2 (H1's), GB 6 (H2's owner keeps it until H2 is served), S 4.
- * H1 asks 9: 2 + 6 + 4 + 9 = 21 > 17.5, never; H2 (1) waits behind H1 (FIFO): S never served.
- * R* (#77): the maintenance tier is served work-conserving, so a nameless H2 that fits now is
- * served at once and leaves the queue (its credit is then a finite holder's); H2 asks 6 here
- * (12 + 6 > 17.5), so it stays queued beside H1, the case this is about.
+ * A nameless holder's credit is held while it waits, so a named holder ahead of it needs room
+ * beside that credit too. Under R*, the maintenance tier is work-conserving, so a nameless H2
+ * that fits now is served at once; H2 asks 6 here (12 + 6 > 17.5) so it stays queued beside H1.
  */
 async function e2(bounded: boolean) {
   // The stall guard watches only the reader's step (armed just before it queues).
@@ -224,7 +212,7 @@ async function e2(bounded: boolean) {
   return { queued, bound, first, final, used: g.usedBytes };
 }
 
-it("E2 a named holder ahead of a nameless holder's credit: reader left waiting", async () => {
+it("a named holder ahead of a nameless holder's credit: reader left waiting", async () => {
   const bounded = await e2(true);
   const unbounded = await e2(false);
   out("E2", JSON.stringify({ bounded, unbounded }));
@@ -272,7 +260,7 @@ async function f1(bounded: boolean) {
   return { queued, first, final, holder: h, used: g.usedBytes };
 }
 
-it("F1 the conservative default: a reader behind a nameless holder that waiting would serve", async () => {
+it("the conservative default: a reader behind a nameless holder that waiting would serve", async () => {
   const bounded = await f1(true);
   const unbounded = await f1(false);
   out("F1", JSON.stringify({ bounded, unbounded }));
@@ -283,15 +271,10 @@ it("F1 the conservative default: a reader behind a nameless holder that waiting 
 });
 
 /**
- * F1 (#71 r4, the second half): beside what is held now, a statement's own spillable grant whose
- * reclaim is not asked yet counts nothing: the reclaim its wait asks for returns it. Cap 20, so
- * ordinary 17.5: the statement's spillable X 4 and another statement's F 8 are held; a nameless
- * holder H asks 6, which fits beside what is held now only without X (8 + 6 = 14, with X 18).
- * H's wait asks X's reclaim, which returns X a little later (an asynchronous spill), so the step
- * (1, naming X) is checked while X is still held: it is not refused, and once X returns H is
- * served, then the step.
+ * Beside what is held now, a statement's own spillable grant whose reclaim has not yet been
+ * requested counts nothing: the reclaim its wait requests returns it.
  */
-it("F1 a waiting statement's own unasked spillable grant counts nothing beside what is held now", async () => {
+it("a waiting statement's own unasked spillable grant counts nothing beside what is held now", async () => {
   Governor.stallAfterMs = 1_500;
   const g = new Governor(20 * M);
   const load = g.openHolderChain("portable snapshot load", "owner");
@@ -336,7 +319,7 @@ it("F1 a waiting statement's own unasked spillable grant counts nothing beside w
  * it returns rows above its floor (capped at the figure: 3), cursor fits; bound 17.5 − 5 = 12.5.
  * Double counted it would be 9.5 or less.
  */
-it("G1 lent + queued + a chain holder carrying its statement's holdings: the writer's one figure counts once", async () => {
+it("lent + queued + a chain holder carrying its statement's holdings: the writer's one figure counts once", async () => {
   Governor.stallAfterMs = 1_500;
   const g = new Governor(20 * M);
   const credits = await WriteCredits.open(g, { rows: 6 * M, metadata: 0, commits: 0, merge: 0 });
@@ -359,8 +342,7 @@ it("G1 lent + queued + a chain holder carrying its statement's holdings: the wri
   );
   const growthFirst = await Promise.race([grew, turn()]);
   const stopCursor = new AbortController();
-  // As the engine opens a write statement's range cursor (#71 r5): it carries its statement's
-  // holdings (the write statement S, holding the writer's turn).
+  // As the engine opens a write statement's range cursor, it carries its statement's holdings.
   const cursor = g
     .admitGroup({
       label: "write index range",
@@ -409,7 +391,7 @@ it("G1 lent + queued + a chain holder carrying its statement's holdings: the wri
 });
 
 /** H1: callbacks that throw: servableNow refuses nothing; the drain refuses only the holder, typed. */
-it("H1 a throwing owner.retained / chain.holdings: servableNow side-effect free, drain typed", async () => {
+it("a throwing owner.retained / chain.holdings: servableNow side-effect free, drain typed", async () => {
   const g = new Governor(20 * M);
   const chain = g.openHolderChain("write engine", "writer");
   const W = await g.admit({ label: "writer", minimumBytes: 4 * M, spillable: false });
@@ -480,7 +462,7 @@ it("H1 a throwing owner.retained / chain.holdings: servableNow side-effect free,
  * reader waits; the reader's own step withdrawn behind a nameless-chain holder; a growth
  * cancelled from inside owner.retained. usedBytes and queuedGrowth back to 0.
  */
-it("C2 cancellations: last owner holder withdrawn, step withdrawn, abort inside retained", async () => {
+it("cancellations: last owner holder withdrawn, step withdrawn, abort inside retained", async () => {
   Governor.stallAfterMs = 1_500;
   const g = new Governor(20 * M);
   const credits = await WriteCredits.open(g, { rows: 6 * M, metadata: 0, commits: 0, merge: 0 });
@@ -552,7 +534,7 @@ it("C2 cancellations: last owner holder withdrawn, step withdrawn, abort inside 
  * released memory, untyped, instead of refusing its own request (README: "A holdings, returns,
  * owner or onLeave callback that throws refuses only its own request, typed").
  */
-it("H2 a throwing pinned / lent.retained inside a waiter's holdings", async () => {
+it("a throwing pinned / lent.retained inside a waiter's holdings", async () => {
   const results: Record<string, unknown> = {};
   for (const which of ["pinned", "lent.retained"] as const) {
     const g = new Governor(20 * M);
@@ -669,7 +651,7 @@ async function e3(bounded: boolean) {
   return { bound, first, jobA: a, final, used: g.usedBytes };
 }
 
-it("E3 a pin passed whole to two owners' figures (design note)", async () => {
+it("a pin passed whole to two owners' figures", async () => {
   const bounded = await e3(true);
   const unbounded = await e3(false);
   out("E3", JSON.stringify({ bounded, unbounded }));
