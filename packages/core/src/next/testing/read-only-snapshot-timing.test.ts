@@ -1,7 +1,7 @@
 /**
  * A read-only transaction takes its snapshot at its first statement, not at BEGIN.
  *
- * next/ pinned a READ ONLY transaction's snapshot when BEGIN ran (owner/compose.ts `begin`), so
+ * Minnow previously pinned a READ ONLY transaction's snapshot when BEGIN ran (owner/compose.ts `begin`), so
  * a row another connection committed between `BEGIN READ ONLY` and the first SELECT was not seen.
  * The pin is now taken by the first query or data statement (`#guard`, `#transactionPin`), even
  * one refused as a write, and by `SET TRANSACTION READ ONLY` only after a statement already ran.
@@ -39,7 +39,7 @@ type First =
 
 /**
  * First statements that fail: the query and the SQLSTATE each gives. Analysis errors take the
- * snapshot first (PostgreSQL). A syntax error fails in PostgreSQL's raw parse, before it; next/
+ * snapshot first (PostgreSQL). A syntax error fails in PostgreSQL's raw parse, before it; Minnow
  * cannot tell PostgreSQL's raw parse from its own, so a failed statement counts as parsed and its
  * first word decides (lower/snapshot-rule.ts): `SELEC` takes the snapshot (divergence
  * `syntax-error-snapshot`), and a syntax error behind a first word that takes none (bare `SHOW`)
@@ -139,7 +139,7 @@ async function run(history: History, reach?: ReturnType<typeof createReach>): Pr
       }
     };
     await gapEnds();
-    // Every entry is REPEATABLE READ, the level the law describes (next/ runs every level on
+    // Every entry is REPEATABLE READ, the level the law describes (Minnow runs every level on
     // the transaction's snapshot; READ COMMITTED's per-statement snapshot is a documented
     // divergence, sql/dml.mdx).
     if (history.entry === "begin read only")
@@ -265,8 +265,8 @@ it("sees a row committed between BEGIN READ ONLY and the first SELECT", async ()
 }, 30_000);
 
 it("keeps the snapshot a first statement took although its analysis failed", async () => {
-  // Astra's repro (review of #59): BEGIN READ ONLY; SAVEPOINT s; SELECT missing_column FROM t
-  // (42703); another connection commits; ROLLBACK TO s; SELECT count(*) sees 1, as in PostgreSQL.
+  // BEGIN READ ONLY; SAVEPOINT s; SELECT missing_column FROM t (42703); another connection
+  // commits; ROLLBACK TO s; SELECT count(*) sees 1, as in PostgreSQL.
   const { connect, close } = await open();
   try {
     const a = await connect();
@@ -292,8 +292,8 @@ it("keeps the snapshot a first statement took although its analysis failed", asy
 
 for (const statement of ["SELECT *", "/* c */ SELECT no_such_function(1)", "-- c\nSELECT *"])
   it(`keeps the snapshot ${JSON.stringify(statement)} took, though it failed after parsing`, async () => {
-    // Astra's re-check of #59: `SELECT *` without FROM is 42601 from analysis, after PostgreSQL
-    // took the snapshot; a leading comment must not hide that a SELECT was read.
+    // `SELECT *` without FROM is 42601 from analysis, after PostgreSQL took the snapshot;
+    // a leading comment must not hide that a SELECT was read.
     const { connect, close } = await open();
     try {
       const a = await connect();
@@ -357,7 +357,7 @@ for (const seed of seedsFor("next-read-only-snapshot-timing", [0x6101, 0x6102]))
         seed,
         numRuns: 40,
         examples: [
-          // Astra's review of #59: the failed first statement fixed the snapshot.
+          // Failed first statement fixed the snapshot.
           [
             "begin read only",
             ["savepoint"],

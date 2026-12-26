@@ -3,9 +3,8 @@
  * after nothing waits, when the last waiter leaves by cancellation or refusal: `#drain` returns at
  * once when every queue is empty, so `#breakKnots` (which clears them) never runs.
  *
- * Law: memory/README.md (the #71 r9 review P3 rule the PR cites): "a memo saves reading an
- * unchanged figure; it never keeps what it was read from beyond the waiters that use it"; the
- * PR: "The ledger lets go of every member once nothing waits".
+ * Law (memory/README.md): a memo saves reading an unchanged figure and never keeps what it was
+ * read from beyond the waiters that use it; the ledger lets go of every member once nothing waits.
  */
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";

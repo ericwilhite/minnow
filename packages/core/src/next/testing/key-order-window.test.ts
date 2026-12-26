@@ -73,7 +73,7 @@ const canonical = (rows: ReadonlyArray<Record<string, unknown>>) =>
   rows.map((r) => [Number(r.id), r.v === null ? null : Number(r.v), r.s]);
 
 /**
- * Runs `sql` on both engines; returns the group roots the next/ query read, and whether each
+ * Runs `sql` on Minnow and PostgreSQL; returns the group roots the Minnow query read, and whether each
  * root was read by more than one reader (sizing and fetch use different readers: a group the
  * fetch reads that sizing never saw would be read once).
  */
@@ -185,7 +185,7 @@ it("keeps PostgreSQL's order and rows for ties and DESC on other keys", async ()
 });
 
 it("sizes a window by its own cursor exactly when it fits one cursor batch", async () => {
-  // Lead design decision under the governor law: size before admission, release, then admit.
+  // Governor rule: size before admission, release, then admit.
   const counts = { plans: 0, resident: 0, sizing: 0, execution: 0, closes: 0 };
   // eslint-disable-next-line @typescript-eslint/unbound-method -- captured once; wrappers preserve receivers
   const planRange = ViewIndex.prototype.planRange;
@@ -362,7 +362,7 @@ it("reads the pinned snapshot when a writer commits between sizing and execution
   await run(sql);
 });
 
-it("charges the window's segment list until sizing releases it (review repro)", async () => {
+it("charges the window's segment list until sizing releases it", async () => {
   // 2048 locators in 2048 distinct segments: the list is as large as its bound.
   const governor = new Governor(16 << 20);
   const rows = 2048;
@@ -394,7 +394,7 @@ it("charges the window's segment list until sizing releases it (review repro)", 
 });
 
 it("never waits for memory while holding the window's segment list (FIFO repro)", async () => {
-  // Review repro on a 16 MiB governor: the window holds its segment list; another query queues
+  // On a 16 MiB governor: the window holds its segment list; another query queues
   // an admission of the whole ordinary capacity, which fits only once this query holds nothing
   // at all (its source recipe and the list included). Window sizing must not then queue behind
   // it: the would-wait releases the whole preparation attempt, and the query prepares again

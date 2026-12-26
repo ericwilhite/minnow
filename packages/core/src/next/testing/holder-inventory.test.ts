@@ -449,7 +449,7 @@ const ROW_TESTS: Readonly<Record<string, () => Promise<void>>> = {
       await core.execute("CREATE TABLE t(id INT PRIMARY KEY, s TEXT)");
       // A statement's step hands its statement's holdings to the growth, which passes them
       // unchanged into its request (write/credits.ts `#growTo`; queued only when no idle account
-      // funds it: testing/servable-holder-keeps.test.ts B2 makes it wait).
+      // funds it: testing/servable-holder-keeps.test.ts makes it wait).
       // The writer's holdings are one live object: what the step lends is read at the
       // step, beside the writer's grants then.
       const steps: Array<{

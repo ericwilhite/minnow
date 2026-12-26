@@ -48,7 +48,7 @@ afterAll(() => {
 });
 
 describe("inline stream parts over pooled pages", () => {
-  it("preserves the reviewer's 80-byte part while page 1 reuses page 0's buffer", async () => {
+  it("preserves an 80-byte inline part while page 1 reuses page 0's buffer", async () => {
     expect(VERIFY_CACHED_BYTES).toBe(false);
     const f = await fixture();
     const reader = await ChunkReader.open(f.space, f.chunk, { budget: f.budget, once: true });

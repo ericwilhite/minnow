@@ -2247,7 +2247,7 @@ class Connection {
       planned = session === null ? engine.plan(request.text) : session.plan(request.text);
     } catch (error) {
       // PostgreSQL's failed Parse takes the snapshot for what it analyses, and aborts the
-      // transaction (25P02); next/ keeps it open (divergence failed-prepare-keeps-transaction).
+      // transaction (25P02); Minnow keeps it open (divergence failed-prepare-keeps-transaction).
       session?.prepared(request.text, null);
       this.post({ t: "error", seq: request.seq, error: toWireError(error) });
       return;

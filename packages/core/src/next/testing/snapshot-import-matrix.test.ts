@@ -1,22 +1,22 @@
 /**
- * An import cancelled at every step, at four caps, through the real owner protocol (#71 r7
- * review's matrix). The cancel is delivered to the `OwnerServer` before the step goes on, so the
+ * An import cancelled at every step, at four caps, through the real owner protocol.
+ * The cancel is delivered to the `OwnerServer` before the step goes on, so the
  * server, not the client, sees it.
  *
- * Law (lead ruling 2026-11-29; next/README.md "Import replaces the target"; storage/contract.ts
+ * Law (next/README.md "Import replaces the target"; storage/contract.ts
  * `publish`): publication is atomic, and what recovery reads decides it, not the publish call's
  * acknowledgement.
  * - A publish attempted and refused, not cancelled: `ImportNotPublishedError` with the store's
- *   fault as its cause, the old data (lead ruling 2026-12-01).
+ *   fault as its cause, the old data.
  * - Before publication: the caller's own abort reason, the old data, and no wait on memory; a
- *   publish that fails as it is cancelled is the caller's reason too (#71 r8 P2). When the owner
+ *   publish that fails as it is cancelled is the caller's reason too. When the owner
  *   stepped down, the next call on that connection is `OwnerUnreachableError`.
  * - After publication: success when the reopen fits; otherwise `ImportPublishedError`
  *   (40003), at once, never a wait on an independent holder. A fresh open sees the new
  *   data.
  * - When the store cannot say which (the read deciding it fails): `ImportOutcomeUnknownError`
- *   (40003) with that error as its cause, never the caller's reason (#71 r8 P1). One readable slot
- *   holding the newer root says so, whatever the other does (#71 r10 review P2): here the new root
+ *   (40003) with that error as its cause, never the caller's reason. One readable slot
+ *   holding the newer root says so, whatever the other does: here the new root
  *   lands in slot 1, so a failing slot 0 is published, a failing slot 1 unknown.
  * - An I/O error during an ordinary reopen stays that I/O error, cancelled or not.
  * - Every governor drains to zero.
@@ -59,7 +59,6 @@ const STAGES = [
   "the owner minimum waits",
   "a root read fails",
   "a root read fails, not cancelled",
-  // #71 r8 review.
   "the import's admission",
   "the spool's write",
   "a load data write",
@@ -365,13 +364,13 @@ for (const store of ["OPFS", "IndexedDB"] as const)
           // Stepped down unopened: the next call says the owner is gone (reconnect to recover).
           expect(next, `${context}: the next call`).toBe("MINNOW_OWNER_UNREACHABLE");
         if (stage === "the deciding read fails (slot 0)") {
-          // The older slot fails, the newer one shows the new root: published (#71 r10 P2).
+          // The older slot fails, the newer one shows the new root: published.
           expect(faulted, context).toBe(true);
           expect(error?.sqlState, context).toBe("40003");
           expect(error?.name, context).toBe("ImportPublishedError");
           expect(error?.message, context).toMatch(/published/);
         } else if (deciding) {
-          // Published, and the store could not say so: unknown, with the read's error (#71 r8 P1).
+          // Published, and the store could not say so: unknown, with the read's error.
           expect(faulted, context).toBe(true);
           expect(error?.sqlState, context).toBe("40003");
           expect(error?.name, context).toBe("ImportOutcomeUnknownError");
@@ -382,8 +381,7 @@ for (const store of ["OPFS", "IndexedDB"] as const)
           expect(faulted, context).toBe(true);
           expect(error?.message, context).toMatch(/root read I\/O/);
         } else if (stage === "the publish fails, not cancelled") {
-          // Attempted, refused, and nothing published: typed, the fault its cause (lead ruling
-          // 2026-12-01, #71 r11 review P2: answered bare).
+          // Attempted, refused, and nothing published: typed, with the fault as its cause (never bare).
           expect(error?.name, context).toBe("ImportNotPublishedError");
           expect(String((error?.cause as Error | undefined)?.message), context).toContain(
             "write stopped before commit",
@@ -400,7 +398,7 @@ for (const store of ["OPFS", "IndexedDB"] as const)
         } else if (ioStage) {
           // Published (acknowledged), and the reopen failed with a storage fault: typed, saying
           // so, with the fault as its cause; a bare storage error always means the old
-          // database stands (#71 r9 review P1 1, lead ruling: never a bare storage error).
+          // database stands.
           expect(error?.sqlState, context).toBe("40003");
           expect(error?.name, context).toBe("ImportPublishedError");
           expect(error?.message, context).toMatch(/published/);

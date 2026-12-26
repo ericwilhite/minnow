@@ -210,7 +210,7 @@ const CASES: ReadonlyArray<readonly [sql: string, message: string]> = [
     "SELECT count(*) OVER (w) FROM a WINDOW w AS (ORDER BY id ROWS 1 PRECEDING)",
     'cannot copy window "w" because it has a frame clause',
   ],
-  // Review B6-p2b-3 finding 3: an unknown HAVING name, and invalid frame offsets.
+  // Unknown HAVING name and invalid frame offsets.
   ["SELECT id FROM a GROUP BY id HAVING nope > 0", 'column "nope" does not exist'],
   ["SELECT id FROM a GROUP BY id HAVING a.nope > 0", "column a.nope does not exist"],
   ["SELECT a.id FROM a GROUP BY a.id HAVING z.v > 0", 'missing FROM-clause entry for table "z"'],

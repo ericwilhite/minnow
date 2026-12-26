@@ -1,7 +1,6 @@
 /**
  * A restored aggregate cancelled between its restored output batches fails with the reason
- * before it pushes a batch downstream, and both governors and the spill service end empty (#84
- * round 2 review).
+ * before it pushes a batch downstream, and both governors and the spill service end empty.
  */
 import { expect, it } from "vitest";
 import { batchesOf } from "../exec/join-fixtures.js";

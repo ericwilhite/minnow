@@ -64,7 +64,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-/** Runs the statements in both engines, in a database with room for them. */
+/** Runs the statements in Minnow and PostgreSQL, in a database with room for them. */
 async function load(statements: readonly string[]): Promise<void> {
   const db = await MinnowDatabase.open({ backend, memoryLimitBytes: 256 << 20 });
   try {

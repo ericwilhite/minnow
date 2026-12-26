@@ -132,7 +132,7 @@ for (const seed of seedsFor("next-write-recovery-holdings", [47315, 47316]))
             await h.close();
             holdings.close();
           }
-          // A simulated crash abandons the old engine's grants, as a dead worker would.
+          // A simulated crash abandons the crashed owner's grants, as a dead worker would.
           if (mode === "reopen") {
             expect(h.governor.usedBytes).toBe(0);
             reach.reach("zero final charge");

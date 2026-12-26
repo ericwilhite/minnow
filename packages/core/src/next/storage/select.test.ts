@@ -201,7 +201,7 @@ describe("backend choice", () => {
       location: name,
     });
     expect([...databases.keys()]).toEqual([name]);
-    // An unrelated database of the same name is not the old engine's.
+    // An unrelated database of the same name is not a Minnow 0.x store.
     const unrelated = new Map([[name, ["notes"]]]);
     expect((await chooseBackend(name, withOpfs(directory(), unrelated), new SimLocks())).kind).toBe(
       "opfs",

@@ -7,10 +7,10 @@
  * the writer runs no work of its own, what the writer keeps is what stays
  * (`LentHoldings.retained`, `WriteCredits.retainedWhileOpen`); the rest must really come back.
  *
- * The defect (Fable High, final triad review): 60 rows of 5 MiB at the default 256 MiB cap, a bulk
- * UPDATE refused, smaller UPDATEs and reads, then the bulk UPDATE again hung forever, and every
- * later statement queued behind it. The writer's figure left out the FTS mutation records an
- * UPDATE leaves on the writer's metadata account until a publication covers them (1 KiB here). The
+ * At the default 256 MiB cap with 60 rows of 5 MiB, a bulk UPDATE refused, smaller UPDATEs and
+ * reads, and then the bulk UPDATE again must not hang or queue later statements behind it: the
+ * writer's figure must include FTS mutation records an UPDATE leaves on the writer's metadata
+ * account until a publication covers them (1 KiB here). The
  * safety order counted them as finite, the row read's retry (`#retryReadWithBudget`) clamped its
  * ask to exactly what that order said could come back, and waited for 1 KiB nothing would free:
  * no flush runs while the statement holds the turn.
@@ -18,10 +18,10 @@
  * The stall detector turns a wait that makes no progress into a typed `GovernorStallError`, so the
  * defect fails fast here instead of timing out.
  *
- * The same hang, three more ways (Fable High, class review), each before a bulk UPDATE on the
+ * The same stall check, three more ways, each before a bulk UPDATE on the
  * production owner (`openOwner`): an open live query, an earlier UPDATE in the same transaction,
- * and `checkIntegrity`. Each left bytes the governor counted as finite that nothing would free: the
- * live runtime's per-subscription records (19,442 B in its cache, which nothing evicts), the
+ * and `checkIntegrity`. Each leaves bytes the governor must not count as finite when nothing will
+ * free them: the live runtime's per-subscription records (19,442 B in its cache, which nothing evicts), the
  * transaction's rollback pin on the writer's metadata account (346 B), and the idle credit the
  * storage space's startup budget kept after the audit (76,731 B, a spillable grant whose reclaim
  * did nothing). With the stall detector off (production) each hung forever, and every later read
@@ -329,10 +329,10 @@ describe.each([
 });
 
 /**
- * Astra High, P1: the same bulk UPDATE beside an open live query, and a read from a second client
+ * The same bulk UPDATE beside an open live query, and a read from a second client
  * issued during its wait. The live query's per-subscription records stay while it is open, and
- * no eviction returns them, yet the safety order counted them as finite: it found the wait
- * servable and never refused it. Only the write path's no-progress backstop did, and only while
+ * no eviction returns them, so the safety order must not count them as finite (otherwise it finds
+ * the wait servable and never refuses it). Only the write path's no-progress backstop did, and only while
  * nothing else was queued: the second client's `SELECT count(*)`, queued behind the wait, turned
  * the backstop off, and both stayed pending for 31 s and more (forever in production).
  *
@@ -414,10 +414,10 @@ describe.each([
   });
 
   /**
-   * Astra High, P2: 21 rows of 5 MiB fit at the default cap, but not beside a live query whose
-   * 5 MiB parameter its subscription keeps. That refusal was deterministic (`overCap: true`,
-   * `retryable: false`: "cannot fit even on an otherwise idle database"), yet closing the live
-   * query made the identical UPDATE succeed. Law: `MemoryAdmissionError.overCap` (memory-values.ts)
+   * 21 rows of 5 MiB fit at the default cap, but not beside a live query whose
+   * 5 MiB parameter its subscription keeps. That refusal must be transient (`overCap: false`,
+   * `retryable: true`), since closing the live query lets the identical UPDATE succeed.
+   * Law: `MemoryAdmissionError.overCap` (memory-values.ts)
    * is deterministic only when the request fails the same way on every retry; memory a live query
    * keeps returns when it closes, so the refusal is transient (`classifyError`: retryable).
    */

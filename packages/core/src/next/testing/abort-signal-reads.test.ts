@@ -1,12 +1,11 @@
 /**
- * A spilling GROUP BY under a small cap (PR #81's review, A-1). Each memtable read made an
- * `AbortSignal.any` of the statement's signal (write/memory-read.ts), and the size job reads one
- * hint per interval: about 400,000 composites on one long-lived signal. Node links each as a
- * dependant of its sources and drops it through a FinalizationRegistry callback that walks all of a
- * source's dependants per collected one, as a task of its own: quadratic, 2-6 s per task.
+ * A spilling GROUP BY under a small cap. Each memtable read must not create an
+ * `AbortSignal.any` of the statement's signal (write/memory-read.ts): the size job reads one
+ * hint per interval (~400,000 composites on one long-lived signal), and Node's FinalizationRegistry
+ * walks all dependants per collected composite (quadratic, 2-6 s per task).
  *
- * Laws: ruling R23 (long work yields to the owner's other tasks within about a slice; next/README
- * pipeline section) and next/signals.ts: a read's cancellation is linked for that read and removed
+ * Laws (next/README pipeline section and next/signals.ts): long work yields to the owner's other
+ * tasks within about a slice, and a read's cancellation is linked for that read and removed
  * when it ends, so a statement's signal keeps nothing per finished read.
  */
 import { expect, it, onTestFinished } from "vitest";
@@ -26,11 +25,10 @@ const ROWS = 30_000;
 const LONGEST_TASK_MS = 1000;
 /** Signals composed per statement at most, never per read or step: its write credits' growth
  * signal (only once a growth waits) and its read step's, each one shared composite for the
- * statement's whole life (next/signals.ts `sharedSignal`; #84 r2 moved these off per-call
- * listener links), and the engine-owned signal that follows the caller's (`ownedSignal`, #84 r3:
- * no engine listener on a caller's signal). Per-site recurrence is checked separately
- * (testing/stopped-caller-signals.test.ts, "one caller's 128 credit growths … compose at most
- * once"). */
+ * statement's whole life (next/signals.ts `sharedSignal`), and the engine-owned signal that
+ * follows the caller's (`ownedSignal`, avoiding engine listeners on a caller's signal). Per-site
+ * recurrence is checked separately (testing/stopped-caller-signals.test.ts, "one caller's 128
+ * credit growths … compose at most once"). */
 const PER_STATEMENT = 3;
 /** A native statement with a trigger body composes a few per statement (its command root, its
  * registries, its session: 9 here), never per row. */
@@ -148,8 +146,8 @@ it("inserts, updates and deletes over an index compose no signal per step or rea
 /**
  * Single-row INSERTs, each its own statement, whose write credits grow at once. Each composed its
  * growth signal up front (write/credits.ts `#growTo`): one composite per statement, made before
- * anything waited (200 for 200 INSERTs), which made single-row INSERTs 5-9% slower than before
- * #84. A growth composes it only when it waits.
+ * anything waited (200 for 200 INSERTs), slowing single-row INSERTs by 5-9%.
+ * A growth composes it only when it waits.
  */
 it("single-row INSERTs whose memory is served at once compose no signal per statement", async () => {
   const core = new StorageCore();
@@ -200,8 +198,8 @@ it("a trigger UPDATE through the native owner composes no signal per row", async
 
 /**
  * A parent key update: an indexed `ON UPDATE CASCADE` and an informational (NOT ENFORCED) key.
- * Each changed parent row's capture composed two signals (#84 review: 265 for 128 parents, 73 for
- * 32; the non-key UPDATE above never reaches the capture). Composites must not grow with rows.
+ * Each changed parent row's capture must not compose per-row signals (the non-key UPDATE above
+ * never reaches the capture). Composites must not grow with rows.
  */
 it.each([
   ["ON UPDATE CASCADE", 128],

@@ -55,7 +55,7 @@ export function harness(options: HarnessOptions = {}) {
   const executor = new StandinExecutor(
     options.rowsPerFrame === undefined ? {} : { rowsPerFrame: options.rowsPerFrame },
   );
-  // Lowering itself (B6, on main), plus the tests' analytic-load statement.
+  // Real lowering plus the tests' analytic-load statement.
   const planner = options.planner ?? withTestStatements(createLowerer());
   const governor = new Governor(64 * 1024 * 1024);
   const engine = composeEngine({

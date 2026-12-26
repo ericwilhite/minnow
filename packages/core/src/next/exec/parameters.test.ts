@@ -414,10 +414,9 @@ it("normalizes timestamp offsets exactly, with PostgreSQL's zoned/unzoned distin
     }
 });
 
-// float.c float4in_internal reads its text once, in time linear in its length (#94 r2 review
-// P2-1: the midpoint check stripped trailing zeros with /0+$/u, quadratic in a run of zeros that
-// does not end the text; 100,000 zeros took 9 s). Each text is just above the midpoint between
-// 16777216 and 16777218, so it rounds up.
+// float.c float4in_internal reads its text once, in time linear in its length (stripping
+// trailing zeros with /0+$/u is quadratic on long runs of zeros not at the end: 100,000 zeros
+// takes ~9 s). Each text is just above the midpoint between 16777216 and 16777218, so it rounds up.
 it("reads a long real text at a midpoint in linear time", () => {
   for (const text of [
     `16777217.${"0".repeat(100_000)}1`,
@@ -661,7 +660,7 @@ function decimalPlan(types: readonly PhysicalType[]): PhysicalPlan {
   };
 }
 
-// #151 review, P2: a NUMERIC run binds when conversion reaches it, so an earlier slot's refusal
+// A NUMERIC run binds when conversion reaches it, so an earlier slot's refusal
 // comes first, before any later NUMERIC is parsed.
 it("refuses an earlier slot before parsing a later NUMERIC run", async () => {
   const numeric: PhysicalType = { kind: "decimal", precision: null, scale: null };
@@ -682,7 +681,7 @@ it("refuses an earlier slot before parsing a later NUMERIC run", async () => {
   );
 });
 
-// #151 review, P2: the deadline is checked at the end of a short bind, so a bind that starts
+// The deadline is checked at the end of a short bind, so a bind that starts
 // after the task's slice is due yields instead of finishing synchronously.
 it("yields at the end of a short bind when the task's slice is already due", async () => {
   const types: PhysicalType[] = [{ kind: "int32", bits: 32 }];
@@ -717,7 +716,7 @@ it("ends a NUMERIC run where the precision changes", async () => {
   ).rejects.toMatchObject({ slot: 2, sqlState: "22003" });
 });
 
-// #151 re-review, P1: a NUMERIC bound alone may be costly ('1e131071' expands to 131,072
+// A NUMERIC bound alone may be costly ('1e131071' expands to 131,072
 // digits), so the deadline is checked right after it rather than amortized over cheap slots;
 // a cancellation queued behind it is observed before a later slot's refusal.
 it("checks the deadline right after a costly NUMERIC conversion", async () => {
@@ -739,7 +738,7 @@ it("checks the deadline right after a costly NUMERIC conversion", async () => {
   await expect(result).rejects.toMatchObject({ slot: 2, sqlState: "22P02" });
 });
 
-// #151 third review, P2: an enum label is searched among its type's labels, so it is not a
+// An enum label is searched among its type's labels, so it is not a
 // cheap slot: the deadline is checked after it rather than amortized.
 it("checks the deadline right after an enum label search", async () => {
   const labels = Array.from(

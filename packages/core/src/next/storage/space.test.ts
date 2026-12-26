@@ -371,7 +371,7 @@ describe("extent space: per-builder staging buffers (writer budget)", () => {
   });
 });
 
-describe("extent space: two-generation reclaim (ruling R8)", () => {
+describe("extent space: two-generation reclaim", () => {
   async function publishOne(space: ExtentSpace, retired: ExtentRef[], seed: number) {
     const writer = space.beginWrite(`w${String(seed)}`);
     const written = await writer.write([bytesOf(DATA_ALIGN, seed)]);
@@ -693,7 +693,7 @@ describe("extent space: reads, leases and the cache", () => {
     const { blobs } = await writer.write([bytesOf(1000, 1), bytesOf(3000, 2)]);
     const budget = countingBudget(1 << 20);
     const lease = await space.read(blobs, { budget });
-    // Pinned: the bytes are the reader's, the entries' headers the cache's (#70 round 9 review).
+    // Pinned: the bytes are the reader's, the entries' headers the cache's.
     expect(memory.used).toBe(FIXED_CACHE_BYTES + space.stats.retainedBytes + 2 * ENTRY_OVERHEAD);
     expect(space.stats.cache.pinnedBytes).toBe(4000);
     expect(memory.cache?.evictableBytes).toBe(0);
@@ -754,8 +754,7 @@ describe("extent space: test support", () => {
   });
 });
 
-/** Each probe of review B1-p2a (161efd9), kept as a test. */
-describe("review B1-p2a findings", () => {
+describe("extent space: conflicting roots, blob identity, and edge cases", () => {
   const options = () => ({
     reachable: jsonReachable,
     budget: countingBudget(Infinity),

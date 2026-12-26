@@ -1,8 +1,8 @@
 /**
  * A cached entry's header (`ENTRY_OVERHEAD`: the entry object and its two map memberships) stays
- * charged to the cache for as long as the entry lives, through every pin (#70 round 9 review: a
- * warm read of a 32-byte page took the cache's and the reader's accounting from 800 B to 32 B
- * while the entry and its memberships survived, and back to 800 B on release). Law: the charging
+ * charged to the cache for as long as the entry lives, through every pin (otherwise a
+ * warm read of a 32-byte page would drop the cache's and reader's accounting from 800 B to 32 B
+ * while the entry and its memberships survive, then jump back to 800 B on release). Law: the charging
  * contract in storage/page-cache.ts, and memory/governor.ts rule 2.
  */
 import { expect, it } from "vitest";

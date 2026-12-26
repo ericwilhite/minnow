@@ -14,7 +14,7 @@
  *
  * Law (GOVERNOR-WAIT-POLICY, next/memory/README.md): every request is served, or refused with
  * 53200 before its effect; none waits forever. PostgreSQL statement atomicity for a refusal,
- * read back through SQL (since #52, a read by key is sized to the row it fetches) and through
+ * read back through SQL (a read by key is sized to the row it fetches) and through
  * the write path's own view.
  *
  * The spin keeps timers from running, so a timeout cannot see it: the test counts the step's
@@ -118,7 +118,7 @@ async function history(
     if (lastWritten) v1 = "b".repeat(second);
     expect(admissions, `${context}: the waits make progress`).toBeLessThanOrEqual(SPIN);
     // Statement atomicity: what was written is there, and nothing of a refused statement.
-    // Through SQL (#52 sizes a read by key to the row it fetches, so it is served at these
+    // Through SQL (a read by key is sized to the row it fetches, so it is served at these
     // caps), and through the write path's own view, which needs no admission at all.
     const read = await core.execute("SELECT v FROM t WHERE id = 1").then(
       (result) => result,

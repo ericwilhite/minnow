@@ -36,8 +36,8 @@ it.each([
       wake: (() => void) | undefined,
       opens = 0,
       closes = 0,
-      // A window of at most one cursor batch is sized first by its own cursor (lead design
-      // decision under the governor law: size before admission, release, then admit).
+      // A window of at most one cursor batch is sized first by its own cursor (governor rule:
+      // size before admission, release, then admit).
       sizingOpens = 0,
       executionOpens = 0,
       gated: "sizing" | "execution" | null = null,

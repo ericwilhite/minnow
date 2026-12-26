@@ -1,5 +1,5 @@
 /** End-to-end exact hash COUNT(DISTINCT), including selected bitmap and pair controls.
- * Law: PG nodeAgg.c "Spilling To Disk" and the lead's hybrid-hash ruling. Raw
+ * Law: PG nodeAgg.c "Spilling To Disk" and hybrid-hash spilling. Raw
  * distinct-bitmap.test.ts separately proves the bitmap/pair memory-saving relationship.
  */
 import fc from "fast-check";

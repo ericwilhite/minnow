@@ -105,7 +105,7 @@ describe("IndexedDB backend over the simulated IndexedDB", () => {
     expect(await session.dataLength()).toBe(4096);
   });
 
-  it("queues a transferred whole buffer as it is and copies everything else (p2e)", async () => {
+  it("queues a transferred whole buffer as it is and copies everything else", async () => {
     const backend = backendOver(new SimDisk());
     const session = await backend.open(await backend.acquire());
     expect(session.keepsWrites).toBe(true);
@@ -230,8 +230,7 @@ describe("simulated IndexedDB", () => {
   });
 });
 
-/** Each finding of review B1-p2c, kept as tests. */
-describe("review B1-p2c: IndexedDB epochs, fencing, batching and empty ranges", () => {
+describe("IndexedDB epochs, fencing, batching and empty ranges", () => {
   const setEpoch = (disk: SimDisk, value: unknown) =>
     simIndexedDb(disk).transaction(["meta"], "readwrite", "strict", (tx) => {
       tx.store("meta").put("epoch", value);

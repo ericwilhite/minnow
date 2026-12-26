@@ -119,7 +119,7 @@ const layers = [
     .filter((e) => e.isDirectory())
     .map((e) => e.name),
 ];
-it.each(layers)("keeps only proven bounded call spreads in rebuild layer %s", (layer) => {
+it.each(layers)("keeps only proven bounded call spreads in layer %s", (layer) => {
   // The finite overload registry cannot grow this exception without a new bound or a loop.
   for (const overloads of Object.values(FUNCTIONS))
     expect(overloads.length).toBeLessThanOrEqual(32);

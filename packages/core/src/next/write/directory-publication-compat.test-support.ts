@@ -6,7 +6,7 @@
  * competing-open and damage cases. Each records what it reached (testing/reach-union.ts), and
  * directory-publication-compat.reach.test.ts asserts the union against the declared reach. The
  * part files create the reach and draw the seeds (testing/directory-compat-seeds.test-support.ts):
- * next/ modules other than tests use the old code only as types (dependency-rules.test.ts). Every
+ * non-test `next/` modules import outside code only as types (dependency-rules.test.ts). Every
  * seed, build, transition and edge runs exactly as the single file ran it. */
 import { deepStrictEqual } from "node:assert/strict";
 import { beforeAll, expect, it } from "vitest";

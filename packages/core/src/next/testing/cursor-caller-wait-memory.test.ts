@@ -1,7 +1,7 @@
 /**
  * Memory a streaming cursor holds while it waits for its caller, and a bulk UPDATE's rows read at
  * once: refused promptly, with the right `overCap`, never left waiting for the abandoned-stream
- * sweep (final triad audit: Astra High P1 and P2, Fable High P3, Neon High P3).
+ * sweep.
  *
  * Law: GOVERNOR-WAIT-POLICY point 5 (next/memory/README.md): a waiting request that no finite
  * holder's release can serve is refused 53200, never left waiting. A cursor whose window of frames
@@ -13,25 +13,22 @@
  * database is deterministic (`overCap` true). engine/transactions.mdx and PostgreSQL: statements
  * issued while a cursor is open run without changing what it returns.
  *
- * The defects, each on the production owner (`openOwner`) at the default 256 MiB cap:
- * - Astra P1: 21 rows of 5 MiB, `SELECT id, body FROM t` with `frameRows: 1`, and inside the
- *   first frame `UPDATE t SET n = n + 1`: the UPDATE waited 45 s for the cursor's grants (the
- *   governor counted them as running work), until the sweep failed the cursor with
- *   `SessionLostError`. With 60 rows and a second client's `count(*)`, both waited 45 s. A client
- *   holding its liveness lock is exempt from the sweep: forever.
- * - Fable P3: a full rewrite of an 11 MB table in every frame of an open cursor waited 37 s from
- *   frame 30 (the cursor's snapshot kept every rewrite's retired memtables, 198 MB, which the
- *   order counted as finite), then the cursor failed; an unread cursor on a second client stalled
- *   an UPDATE the same way.
- * - Astra P2 (with Neon P3's unclamped room): 60 rows of 5 MiB beside a live query with a 1 MiB or
- *   5 MiB parameter were refused `overCap: false`, judged on the next 1 MiB page of a read that
- *   needs all 300 MiB at once; once the live query closed, `overCap: true`. Then 45 rows (225 MiB):
- *   the read knew only the 44 stored rows' values, not the one still in a memtable, and compared
- *   them with the cap less the reserve, not less the lifetime holdings too.
- * - Fable P1: only a commit's preparation was holder growth the governor refuses beside parked
- *   cursors (`statementWaits`); a statement's metadata minimum (its `begin`, its step) waited for
- *   them. Two clients' parked `SELECT * FROM u ORDER BY id` over 60,000 rows of 5 KB, and a third
- *   client's 100-row UPDATEs: the second waited 43 s (`GovernorStallError` "complete grow write path
+ * Scenarios on the production owner (`openOwner`) at the default 256 MiB cap:
+ * - 21 rows of 5 MiB, `SELECT id, body FROM t` with `frameRows: 1`, and inside the first frame
+ *   `UPDATE t SET n = n + 1`: the UPDATE must not wait 45 s for the cursor's grants until the
+ *   abandoned-stream sweep fails the cursor with `SessionLostError` (or wait forever when a client
+ *   holds its liveness lock). With 60 rows and a second client's `count(*)`, neither may stall.
+ * - A full rewrite of an 11 MB table in every frame of an open cursor keeps every rewrite's
+ *   retired memtables for the cursor's snapshot (up to 198 MB), which must not be counted as
+ *   finite; an unread cursor on a second client must likewise refuse an UPDATE promptly.
+ * - 60 rows of 5 MiB beside a live query with a 1 MiB or 5 MiB parameter need all 300 MiB at once
+ *   and must report `overCap: true` both beside the live query and after it closes. 45 rows
+ *   (225 MiB) must include memtable rows and compare against the cap less reserve and lifetime
+ *   holdings.
+ * - A statement's metadata minimum (`begin`, step) as well as a commit's preparation must be
+ *   refused promptly (`statementWaits`) beside parked cursors: two clients' parked
+ *   `SELECT * FROM u ORDER BY id` over 60,000 rows of 5 KB and a third client's 100-row UPDATEs
+ *   must not stall on metadata growth.
  *   metadata" under the stall detector). Thirteen parked cursors over 50,000 narrow rows: a 1-row
  *   UPDATE or INSERT waited 29-45 s (the INSERT's wait ended by the sweep failing a cursor with
  *   `SessionLostError`), and forever with the liveness lock held.
@@ -80,7 +77,7 @@ describe.each([
   });
 
   /**
-   * Astra P1, and the liveness-lock form: the UPDATE inside the first frame cannot fit beside what
+   * Same-client cursor (with and without liveness lock): the UPDATE inside the first frame cannot fit beside what
    * the cursor holds, which only its caller (the loop awaiting that UPDATE) frees. Refused at once,
    * transient; the cursor reads every row, and the identical UPDATE applies once it has ended.
    */
@@ -132,7 +129,7 @@ describe.each([
   );
 
   /**
-   * Astra P1 with 60 rows and a second client's read issued while the UPDATE runs: the UPDATE never
+   * 60 rows with a second client's read issued while the UPDATE runs: the UPDATE never
    * fits (300 MiB of rows at a 256 MiB cap), so it is refused deterministic, at once; the read is
    * served at once; the cursor reads every row.
    */
@@ -173,7 +170,7 @@ describe.each([
   });
 
   /**
-   * Fable P3: a cursor on a second client, opened and left unread. An UPDATE that needs what it
+   * A cursor on a second client, opened and left unread. An UPDATE that needs what it
    * holds is refused at once, transient; once that client closes its cursor, the UPDATE applies.
    */
   it("an UPDATE beside a second client's unread cursor is refused at once, and applies once it closes", async () => {
@@ -204,7 +201,7 @@ describe.each([
 });
 
 /**
- * Fable P3: a full rewrite of an 11 MB table in every frame of an open same-client cursor. Every
+ * A full rewrite of an 11 MB table in every frame of an open same-client cursor. Every
  * rewrite's retired memtables stay for the cursor's snapshot until it ends; once they fill the
  * cap, each rewrite is refused at once, transient, and the cursor reads its whole snapshot.
  */
@@ -254,7 +251,7 @@ it("a full rewrite in every frame of an open cursor settles at once each time, a
 });
 
 /**
- * Fable P3: a slow reader on a second client and a writer rewriting the table it reads. Each
+ * A slow reader on a second client and a writer rewriting the table it reads. Each
  * rewrite settles at once, applied or refused (transient); the reader reads its whole snapshot.
  * The reader takes its first frame, then reads nothing until the writer has rewritten the table
  * `PAUSE_REWRITES` times, however long this machine needs for that, then reads on slowly. The pause
@@ -325,7 +322,7 @@ it("a writer beside a slow second-client reader never waits for that reader", as
 });
 
 /**
- * Astra P2: a bulk UPDATE beside a live query that keeps a parameter. 30, 45 and 60 rows of 5 MiB
+ * A bulk UPDATE beside a live query that keeps a parameter. 30, 45 and 60 rows of 5 MiB
  * never fit at the cap: deterministic, beside the live query and after it closes. 30 rows: the
  * UPDATE's new versions and the rows it read need more than the cap at once (the memtable step).
  * 45 and 60: the row read alone needs every value at once (225 and 300 MiB; the cap admits 224 MiB
@@ -397,10 +394,10 @@ async function parkedBeyond(governor: Governor, before: number) {
 }
 
 /**
- * Fable P1, the two-client form: two clients each park one `SELECT * FROM u ORDER BY id` over
+ * Two-client parked sorts: two clients each park one `SELECT * FROM u ORDER BY id` over
  * 60,000 rows of 5 KB (each sorts, and holds memory while it waits for its caller), and a
  * third client runs 100-row UPDATEs. Each settles at once, under the stall detector: the first is
- * refused at its commit's preparation, the next ones at their metadata minimum (which waited 43 s).
+ * refused at its commit's preparation, the next ones at their metadata minimum.
  * Refused transient, naming open cursors; the cursors read on, and once they close the UPDATE
  * applies.
  */
@@ -451,7 +448,7 @@ it("100-row UPDATEs beside two other clients' parked wide cursors settle at once
 });
 
 /**
- * Fable P1, the many-cursor form: clients park a default cursor over 50,000 narrow rows until one
+ * Many-cursor form: clients park a default cursor over 50,000 narrow rows until one
  * is refused (they keep the cap), then a 1-row UPDATE or INSERT. It settles at once, refused
  * transient, naming open cursors, with and without the liveness lock (which exempts the cursors
  * from the abandoned-stream sweep, so nothing else could end the wait); every cursor reads on.
@@ -674,7 +671,7 @@ describe("large-column UPDATE and DELETE size sweep beside live queries and curs
   });
 
   it("1 x 45..54 MiB reopened at 64 MiB matches idle feasibility beside a 5 MiB live query", async () => {
-    // Astra P2 #2 @ 9e2825fff + Round 10 pre-charged single-copy readRows(): charging both the
+    // Pre-charged single-copy readRows(): charging both the
     // exact output FlatVector and <= 1 MiB streaming part places the idle boundary at 49 MiB
     // (49 + 1 = 50 MiB <= ~50.8 MiB admits), so 45/49 MiB stay transient and succeed after close
     // while 50..54 MiB report overCap: true both beside the live query and idle.
@@ -759,7 +756,7 @@ describe("large-column UPDATE and DELETE size sweep beside live queries and curs
   });
 
   it("45 x 5 MiB UPDATE SET body = NULL stays overCap: true before and after an unrelated SELECT", async () => {
-    // Fable P2-2 @ 9e2825fff: warming PageCache with a SELECT must not let a 225 MiB row read
+    // Warming PageCache with a SELECT must not let a 225 MiB row read
     // bypass the 256 MiB cap or turn a deterministic overCap: true refusal into a success.
     Governor.stallAfterMs = null;
     const opened = await productionOwner();
@@ -780,7 +777,7 @@ describe("large-column UPDATE and DELETE size sweep beside live queries and curs
   });
 
   it("10 x 21 MiB UPDATE SET body = NULL inside a same-client cursor loop is transient and succeeds after the loop", async () => {
-    // Fable T5: #admitBeside must classify no-progress refusals beside parked cursors as transient
+    // #admitBeside must classify no-progress refusals beside parked cursors as transient
     // (overCap: false) when closing the cursor can free enough memory, matching agents.mdx.
     Governor.stallAfterMs = null;
     const opened = await productionOwner();

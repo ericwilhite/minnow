@@ -253,7 +253,7 @@ export const SCAN_WINDOW_RESIDENCY_REACH = [
   "disabled",
 ] as const;
 
-/** B9 short byte keys must keep boundary, collision, dictionary and slice laws. */
+/** Short byte keys must keep boundary, collision, dictionary and slice laws. */
 export const JOIN_SHORT_KEY_REACH = [
   "view hash",
   "source byte offset",

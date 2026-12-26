@@ -12,8 +12,8 @@ import { MinnowDatabase } from "../owner/database.js";
 import { yieldTask } from "../task.js";
 
 const MiB = 1 << 20;
-// B8's existing SQL route asks this much. If B9 reduces that estimate, real reader-owned
-// padding preserves the admission law without pinning the executor's oversized estimate.
+// The SQL query route asks this much; reader-owned padding preserves the admission law
+// independently of future estimate reductions.
 const readerMinimum = 44_170_564;
 for (const seed of seedsFor("next-write-query-reclaim", [47225, 47226]))
   it(`admits a fitting reader after native writes retire their forecasts (seed ${String(seed)})`, async () => {

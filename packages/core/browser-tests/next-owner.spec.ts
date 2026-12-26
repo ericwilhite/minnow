@@ -3,7 +3,7 @@ import { PROTOCOL_VERSION } from "../dist/next/owner/protocol.js";
 import { test } from "./fixtures.js";
 
 /**
- * The next core's owner across real tabs (B5 increment 2): election through the Web Lock, the
+ * The owner across real tabs: election through the Web Lock, the
  * broker SharedWorker, the owner worker with its fence, owner death and resends, lifecycle
  * step-down and flush, version skew. Statements go through real lowering; the executor and write
  * path are the stand-ins (testing/owner-standins.ts) over OPFS, or IndexedDB where workers have no
@@ -159,7 +159,7 @@ test("pagehide terminates the owner; another tab takes over on its next request"
   expect(await call(a, "status")).toMatchObject({ hosting: false });
   expect(await n(b)).toBe(0);
   // A synthetic pagehide leaves a's page alive, so either tab may win the election; whichever
-  // does, b is served (an idle b whose owner was replaced follows the announcement, p2d).
+  // does, b is served (an idle b whose owner was replaced follows the announcement).
   const hosts = [
     ((await call(a, "status")) as { hosting: boolean }).hosting,
     ((await call(b, "status")) as { hosting: boolean }).hosting,
@@ -243,7 +243,7 @@ test("a closed tab's open transaction is rolled back and the writer slot freed",
   expect(await n(a)).toBe(1);
 });
 
-// ---- the review of increment 2 (B5-p2b-review-1) ----
+// ---- lifecycle, skew, and lost sessions ----
 
 test("freeze, which fires on the document, terminates the owner", async ({ page }) => {
   await tab(page);
@@ -288,7 +288,7 @@ test("a transaction lost with its owner stays lost until ROLLBACK, never autocom
   expect(await n(b)).toBe(1);
 });
 
-// ---- the second review of increment 2 (B5-p2b-review-2) ----
+// ---- unanswered requests on owner loss ----
 
 /**
  * Leaves a request unanswered by hanging tab `a`'s owner: an autocommit write is saved, then the
@@ -365,7 +365,7 @@ test("closing before the owner worker is ready settles start() and frees the hos
   expect(await call(page, "closeBeforeReady", dbName("close-early"))).toBe("ClientClosedError");
 });
 
-// ---- p2d: a client notices that its owner was replaced ----
+// ---- Client notices that its owner was replaced ----
 
 test("an idle tab whose owner was replaced reconnects at once (the owner's tab re-elected first)", async ({
   page,
@@ -435,7 +435,7 @@ test("graceful step-down under concurrent reads and writes recovers every time",
     }
   }
   samples.sort((a, b) => a - b);
-  // Record, do not enforce absolute saturated-host timing (R22.3). Five samples do not certify
+  // Record, do not enforce absolute saturated-host timing. Five samples do not certify
   // the quiet-host p95 target; the assertion above requires a clean release on every round.
   console.log(
     JSON.stringify({

@@ -1,10 +1,10 @@
 /**
  * How a message shows a name the engine made for itself. `engine/minted-names.ts` mints those
  * names as NUL, a label, NUL; this leaf only renders them, so an error class that formats its
- * message (next/'s `PlanningError`) can do so without loading the front end. It imports nothing.
+ * message (`PlanningError`) can do so without loading the front end. It imports nothing.
  */
 
-/** The character no SQL text next/ accepts holds. */
+/** The character no accepted SQL text holds. */
 export const NUL = "\u0000";
 
 const MINTED = new RegExp(`${NUL}([^${NUL}]*)${NUL}?`, "gu");

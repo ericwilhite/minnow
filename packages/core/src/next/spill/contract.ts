@@ -30,7 +30,7 @@
  *             data buffers (int128 limbs, wide decimals as length-prefixed two's complement),
  *             varlen offsets and bytes, display scales and specials, each 8-byte aligned
  *   Pages are uncompressed (spill is bandwidth-bound and short-lived). The codec belongs to the
- *   executor track and must round-trip every `VectorData` variant exactly, locators included.
+ *   executor and must round-trip every `VectorData` variant exactly, locators included.
  * - Implementations batch small appends into large sequential writes (≥256 KiB). The batching
  *   buffer is charged to the `budget` given to `create` (the writing operator's grant); when the
  *   budget refuses it, appends write each page directly, so operators need no additional workspace beyond the

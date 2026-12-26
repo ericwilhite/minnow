@@ -1,7 +1,7 @@
 /**
  * The behaviour under the extent space's interface (extents.ts): the free map, builder
  * reservations that extend in place or relocate at seal, two-generation reclaim under pins, and
- * read coalescing. The space itself arrives in phase 2.
+ * read coalescing.
  */
 import { describe, expect, it } from "vitest";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";

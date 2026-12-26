@@ -13,7 +13,7 @@ beforeAll(async () => {
 }, 60_000);
 afterAll(() => pg.close());
 
-/** Both engines with the same table `t`. */
+/** Minnow and PostgreSQL with the same table `t`. */
 async function tables(create: string, insert: string): Promise<StorageCore> {
   const core = await new StorageCore().open();
   core.useStoredStatistics();

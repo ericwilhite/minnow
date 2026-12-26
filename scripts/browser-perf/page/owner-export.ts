@@ -1,5 +1,5 @@
 /** BENCH fixture only: real ProtocolClient (page) -> OwnerServer -> composeEngine -> SQL lowerer
- * -> production executor/result path. Catalog and immutable snapshot descriptors replace B3 root
+ * -> production executor/result path. Catalog and immutable snapshot descriptors replace catalog root
  * discovery; OPFS pages are real. No stand-in frame handle or credit loop. Setup is not timed.
  */
 import type { WritePath } from "../../../packages/core/src/next/access/write-path.js";

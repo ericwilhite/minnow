@@ -42,7 +42,7 @@ export function splitStatements(text: string): string[] {
   return out.map((statement) => statement.trim()).filter((statement) => statement !== "");
 }
 
-/** Inside next/'s `CREATE TRIGGER ... BEGIN ... END` body, whose statements end in semicolons. */
+/** Inside Minnow's `CREATE TRIGGER ... BEGIN ... END` body, whose statements end in semicolons. */
 function openTriggerBody(statement: string): boolean {
   return (
     /^\s*CREATE\s+TRIGGER\b[\s\S]*\bBEGIN\b/iu.test(statement) && !/\bEND\s*$/iu.test(statement)
@@ -104,7 +104,7 @@ function consoleQueries(): CorpusSource {
 }
 
 /**
- * PostgreSQL's own forms of statements next/ reads differently or not at all, as its documentation
+ * PostgreSQL's own forms of statements Minnow reads differently or not at all, as its documentation
  * writes them: without them no mutation reaches the trigger, view and query forms only PostgreSQL
  * has. Which of their mutations PostgreSQL's grammar reads is still decided by PostgreSQL.
  */

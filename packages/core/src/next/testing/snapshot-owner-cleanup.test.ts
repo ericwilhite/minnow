@@ -23,8 +23,8 @@ for (const seed of seedsFor("next-snapshot-owner-cleanup", [0xb2ed, 0xb2ee]))
             await into.query("INSERT INTO t VALUES ($1)", [-value]);
             const before = target.current.engine.databaseId;
             target.failReclaim();
-            // Published, then the cleanup failed: typed, saying so, the store's quota
-            // fault its cause (#71 r10 review P1 1, lead ruling 2026-11-30: never answered bare).
+            // Published, then the cleanup failed: typed, saying so, with the store's quota
+            // fault as its cause (never answered bare).
             await expect(into.importSnapshot(bytes)).rejects.toMatchObject({
               name: "ImportPublishedError",
               sqlState: "40003",

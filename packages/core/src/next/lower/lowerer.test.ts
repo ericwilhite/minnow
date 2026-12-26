@@ -299,7 +299,7 @@ describe("SELECT", () => {
     expect(chain(lowered.plan.root)).toEqual(["project", "values"]);
   });
 
-  it("lowers the milestone M3 surface and preserves direct ordered-set arguments", () => {
+  it("lowers the core SQL surface and preserves direct ordered-set arguments", () => {
     const { run } = database(...RETAIL);
     const construct = (sql: string): string | null => {
       try {

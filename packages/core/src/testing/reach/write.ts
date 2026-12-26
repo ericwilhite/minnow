@@ -380,7 +380,7 @@ export const FREE_MAP_PRESSURE_REACH = [
   "closed without charge",
 ] as const;
 
-/** B4's publication-stable memory provider, independently bounded before value I/O. */
+/** Publication-stable memory provider, independently bounded before value I/O. */
 export const MEMORY_READ_BOUND_STATES = [
   "single-slot wide resident",
   "single-slot wide repointed",
@@ -474,7 +474,7 @@ export const WRITE_LOW_CAP_STATES = [
   "commit buffers independently charged",
 ] as const;
 
-/** B3: low-cap commit encoding owns a bounded, independently counted set of actual buffers. */
+/** Low-cap commit encoding owns a bounded, independently counted set of actual buffers. */
 export const WRITE_COMMIT_BUFFER_STATES = [
   "request metadata",
   "value over 64 KiB",
@@ -492,7 +492,7 @@ export const WRITE_COMMIT_BUFFER_STATES = [
   "production constructor precharge",
 ] as const;
 
-/** B3: physical power loss at multipart prefixes and the complete but unacknowledged body. */
+/** Physical power loss at multipart prefixes and the complete but unacknowledged body. */
 export const WRITE_STREAM_CRASH_STATES = [
   "strict",
   "relaxed",
@@ -501,7 +501,7 @@ export const WRITE_STREAM_CRASH_STATES = [
   "retry and reopen",
 ] as const;
 
-/** B3: bounded canonical row-id ordering of a large deletion body. */
+/** Bounded canonical row-id ordering of a large deletion body. */
 export const WRITE_DELETE_STREAM_STATES = [
   "reverse",
   "zigzag",
@@ -510,7 +510,7 @@ export const WRITE_DELETE_STREAM_STATES = [
   "empty after reopen",
 ] as const;
 
-/** B3: the bounded byte sink preserves all supported frame-column representations. */
+/** The bounded byte sink preserves all supported frame-column representations. */
 export const WRITE_COLUMN_WINDOW_STATES = [
   "bool",
   "f32",
@@ -525,7 +525,7 @@ export const WRITE_COLUMN_WINDOW_STATES = [
   "signaling f32",
 ] as const;
 
-/** B3: string metadata uses owned UTF-8 storage or bounded streaming before stringification. */
+/** String metadata uses owned UTF-8 storage or bounded streaming before stringification. */
 export const WRITE_REQUEST_BUFFER_STATES = [
   "streamed metadata",
   "single-buffer metadata",
@@ -533,7 +533,7 @@ export const WRITE_REQUEST_BUFFER_STATES = [
   "no unowned string buffer",
 ] as const;
 
-/** B3: one oversized input call admits bounded pieces without changing statement atomicity. */
+/** One oversized input call admits bounded pieces without changing statement atomicity. */
 export const WRITE_BATCH_ADMISSION_STATES = [
   "memory",
   "indexeddb",
@@ -2215,7 +2215,7 @@ export const RESIDENT_RANGE_REACH = [
 ] as const;
 
 /**
- * A write step's hold to its last append (next/write/step-hold.test.ts, R* PR 3a): a step that
+ * A write step's hold to its last append (next/write/step-hold.test.ts, R*): a step that
  * waits for its rows, with a request queued behind it.
  */
 export const STEP_HOLD_REACH = [

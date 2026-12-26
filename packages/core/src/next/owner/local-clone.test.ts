@@ -290,9 +290,8 @@ describe("localClone", () => {
 
   // The one deliberate difference from structuredClone (local-clone.ts module comment): shared
   // memory would stay shared through the copy, so the protocol refuses it on every path.
-  // Astra re-audit #4: the checks read `view.buffer` and the buffer's `Symbol.toStringTag`, both
-  // of which a caller can override on the instance, so shared memory passed. The internal slots
-  // decide now, whatever own properties, tag or prototype the value carries.
+  // The internal slots must decide rather than `view.buffer` or `Symbol.toStringTag`, both of
+  // which a caller can override on the instance.
   it("refuses shared memory whatever a view's own buffer, the buffer's tag or its prototype claim", () => {
     const refusal = /does not accept SharedArrayBuffer/u;
     const shadowBuffer = <T extends ArrayBufferView>(view: T): T =>
@@ -371,10 +370,9 @@ describe("localClone", () => {
     expect(copied.buffer).toBeInstanceOf(ArrayBuffer);
   });
 
-  // Astra / Neon final audit P3: the walk asked a buffer's slots only when a plain-prototype
-  // object had no own keys, so a SharedArrayBuffer given `null` or `Object.prototype` and one own
-  // enumerable key was copied as `{ a: 1 }`, and one given `Date.prototype` threw V8's "not a Date
-  // object". Every buffer is told by its slots now, whatever its keys or prototype.
+  // Every buffer is identified by its internal slots, whatever its own keys or prototype: a
+  // SharedArrayBuffer given `null` or `Object.prototype` and an own key must not copy as
+  // `{ a: 1 }`, and one given `Date.prototype` must not throw "not a Date object".
   it("refuses a SharedArrayBuffer given a plain or Date prototype, own keys or not", () => {
     const refusal = /does not accept SharedArrayBuffer/u;
     const disguise = (proto: object | null, keys: Record<string, unknown>) =>

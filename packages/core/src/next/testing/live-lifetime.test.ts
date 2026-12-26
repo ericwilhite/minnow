@@ -1,5 +1,5 @@
 /**
- * Review 10 of #11 (GOVERNOR-WAIT-POLICY, lifetime holdings): lazily created structures that live
+ * GOVERNOR-WAIT-POLICY, lifetime holdings: lazily created structures that live
  * until close are registered when they are created. The change feed (base and retained history)
  * belongs to the write engine; a live-query runtime (base and its feed listener) to the owner. With
  * either created and idle, the whole usable cap is served, and at that grant every other holding is

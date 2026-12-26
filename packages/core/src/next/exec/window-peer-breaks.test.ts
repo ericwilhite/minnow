@@ -1,12 +1,12 @@
 /**
  * The peer-break pass of a grouped window sort (window-sort.ts `peerBreaksJob`) is sliced work.
  *
- * Law: ruling R23.2 (exec/slices.ts) — long loops check the task deadline per chunk of rows
+ * Law (exec/slices.ts): long loops check the task deadline per chunk of rows
  * (`SLICE_ROWS`) and comparator-bound work per `TICKS` comparisons (`Slice.tick`), so a job yields
  * and its cancellation (`runSliced`'s `between`) runs within a bounded amount of work. A partition
- * equal on its first window key is one run: before this fix its scan skipped the deadline check on
- * every equal row and its peer comparisons had none, so a 200,000-row partition ran 400,000 key
- * reads and then 200,000 comparisons between two checks (Astra 1.0 review, P3).
+ * equal on its first window key is one run: both its scan over equal rows and its peer comparisons
+ * must check the deadline so a 200,000-row partition cannot run 400,000 key reads and 200,000
+ * comparisons without yielding.
  *
  * Generated: partitions ordered on a first key of few or many distinct values, with a second key
  * of few or many distinct values in any order; slicing at every check (`Slice(0)`) gives the same

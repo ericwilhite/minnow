@@ -2,7 +2,7 @@
  * The crash sweep's verifier (crash-sweep.test-support.ts `verify`) is itself an oracle: it must
  * refuse a recovered store that no crash of the history could leave. One transaction that replaces
  * rows [1, 2] with [3, 4] (insert-truncate-insert) has exactly two legal recoveries; a store holding
- * all four keys or none of them is neither (#88 review: two independent all-or-none groups accepted
+ * all four keys or none of them is neither (two independent all-or-none groups would accept
  * both).
  *
  * Law: PostgreSQL commits a transaction atomically (all of its effects or none).

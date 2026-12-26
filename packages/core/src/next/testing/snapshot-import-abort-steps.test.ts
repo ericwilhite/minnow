@@ -102,7 +102,7 @@ async function importCancelled(step: Step) {
     return single(options);
   };
   if (step === "the sweep fails before the spool")
-    // An I/O failure before the spool owns its funding (the review's import.test.ts): the
+    // An I/O failure before the spool owns its funding: the
     // spool copy and source credit are still the import's through its reopen.
     vi.spyOn(ScratchSpillService.prototype, "sweep").mockRejectedValueOnce(
       new Error("sweep failed before the spool"),

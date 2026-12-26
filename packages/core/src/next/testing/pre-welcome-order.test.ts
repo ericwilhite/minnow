@@ -1,12 +1,11 @@
 /**
  * A client's requests reach the owner in issue order across its connections, a call cancelled
  * before its request was sent ends with the caller's reason and no effect, and the data is what
- * running the uncancelled requests one at a time in issue order gives. #84 round 5 review, P1:
- * an UPDATE issued after hello and before welcome was posted at once and ran before the INSERT
- * issued before it; a transaction cancelled in that interval left a request pending. Round 6
- * review, P1: a request issued while an earlier one's parameters were copied overtook the queue
- * (3, 1, 2 where issue order is 1, 2, 3), a replaced connection's continuation drained the new
- * one early, and a BEGIN issued during a reconnect was refused as lost. Law: next/README.md (a
+ * running the uncancelled requests one at a time in issue order gives. An UPDATE issued after
+ * hello and before welcome must not overtake an earlier INSERT; a transaction cancelled in that
+ * interval must not leave a request pending; a request issued while an earlier one's parameters
+ * are copied must not overtake the queue; a replaced connection's continuation must not drain the
+ * new one early; and a BEGIN issued during a reconnect must not be refused as lost. Law: next/README.md (a
  * client's statements are a sequence, sent once and in issue order, also across a handshake and
  * a reconnect; a session is lost only by a transaction that was open on the old connection) and
  * the unsent-request contract.
@@ -117,11 +116,11 @@ const write = (a: number, b: number, entry: Op["entry"] = "facade"): Op => ({
   stopped: false,
 });
 
-/** The reviews' cases. */
+/** Pinned ordering cases across handshakes and reconnects. */
 const PINNED: Array<[Case]> = [
-  // Round 5: a write before connect, then one during hello.
+  // A write before connect, then one during hello.
   [{ connection: "first", ops: [write(2, 1), { ...write(3, 0), stage: "during hello" }] }],
-  // Round 5: a callback transaction cancelled during hello, with and without a stopping listener.
+  // A callback transaction cancelled during hello, with and without a stopping listener.
   ...[false, true].map((stopped): [Case] => [
     {
       connection: "first",
@@ -131,7 +130,7 @@ const PINNED: Array<[Case]> = [
       ],
     },
   ]),
-  // Round 5: a write between the welcome and the drain.
+  // A write between the welcome and the drain.
   [
     {
       connection: "first",
@@ -143,9 +142,9 @@ const PINNED: Array<[Case]> = [
       ],
     },
   ],
-  // Round 6: a write issued while an earlier one's parameters are copied for the wire.
+  // A write issued while an earlier one's parameters are copied for the wire.
   [{ connection: "first", ops: [{ ...write(2, 1, "protocol"), kind: "nested" }, write(3, 2)] }],
-  // Round 6: a connection replaced at its welcome, before its drain, with writes on both sides.
+  // A connection replaced at its welcome, before its drain, with writes on both sides.
   [
     {
       connection: "replace",
@@ -156,7 +155,7 @@ const PINNED: Array<[Case]> = [
       ],
     },
   ],
-  // Round 6: a transaction issued during a reconnect's hello, and one before its drain.
+  // A transaction issued during a reconnect's hello, and one before its drain.
   ...(["during hello", "before drain"] as const).map((stage): [Case] => [
     {
       connection: "reconnect",

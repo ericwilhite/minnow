@@ -1221,7 +1221,7 @@ export function arrayElementType(
   readonly unconvertible: ReadonlyMap<number, string>;
 } {
   // json and jsonb never convert to each other implicitly in PostgreSQL: the running type is the
-  // first one's, whatever next/'s implicit json -> jsonb would make it, and the other kind is an
+  // first one's, whatever the engine's implicit json -> jsonb would make it, and the other kind is an
   // item the type cannot be converted from.
   const firstJson = items.find(
     (item) => item.pending === undefined && item.expr.type.kind === "json",
@@ -1308,7 +1308,7 @@ export function commonType(
 }
 
 /**
- * An implicit cast a common type may use: next/'s json -> jsonb cast is not one (PostgreSQL casts
+ * An implicit cast a common type may use: the engine's json -> jsonb cast is not one (PostgreSQL casts
  * json to jsonb only in an assignment or explicitly), so json beside jsonb is one category neither
  * converts to (42846, "COALESCE could not convert type jsonb to json").
  */

@@ -554,7 +554,7 @@ export async function runMicrobench(): Promise<Record<string, Record<string, num
   return out;
 }
 
-// ── The storage kill campaign (Gate A; next-storage-chaos.ts) ────────────────────────────────
+// ── The storage kill campaign (next-storage-chaos.ts) ────────────────────────────────────────
 
 /** A request-gated termination, a legacy timer probe, or a separately observed page close. */
 export interface KillPlan {
@@ -1095,7 +1095,7 @@ export async function chaosEnd(kind: StoreKind, dir: string): Promise<void> {
 }
 
 /**
- * Gate A's reopen at the storage layer (next-storage-reopen.ts): builds a space of `blobs` blobs in
+ * Storage-layer reopen benchmark (next-storage-reopen.ts): builds a space of `blobs` blobs in
  * `layout` once, then reopens it `repeats` times, each in a fresh worker, and returns the build and
  * every timing.
  */

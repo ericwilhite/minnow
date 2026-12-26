@@ -1,4 +1,4 @@
-/** Repeated non-unique keys are unbounded chains; ordering is linear or O(n log n), sliced on R23.5's task clock. */
+/** Repeated non-unique keys are unbounded chains; ordering is linear or O(n log n), sliced on the task clock. */
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";

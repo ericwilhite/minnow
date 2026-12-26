@@ -1,5 +1,5 @@
 /**
- * The exhaustive crash sweep over index merges (review B3-p2a-1): crash-sweep.test.ts's scenario
+ * The exhaustive crash sweep over index merges: crash-sweep.test.ts's scenario
  * with every second flush merging, crashed at every physical step. It is the sweep's longest case,
  * in a file of its own only so a parallel runner can start it beside the others.
  *

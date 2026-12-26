@@ -1,5 +1,5 @@
 /**
- * The backends' platform-request observer (`StorageObserver`, review B1-p2g finding 2): the kill
+ * The backends' platform-request observer (`StorageObserver`): the kill
  * campaign counts a kill as inside storage only with a request open, so the observer must report a
  * request exactly while it exists. IndexedDB: from the moment the transaction is created (its body
  * runs), never while it waits on the connection's chain, until it completes or aborts. OPFS: around

@@ -113,9 +113,9 @@ it.each(seedsFor("next-executor-key-order-demand", [0xb9f01, 0xb9f02]))(
               const result = await core.execute(sql, [1, offset]);
               if (!("batches" in result)) throw Error("query rows");
               expect(oracleRows(result)).toEqual((await pg.query(sql, [1, offset])).rows);
-              // Lead design decision under the governor law (size before admission, release,
-              // then admit): LIMIT 1 over a resident one-chunk table keeps its single-use
-              // resident range, unsized; otherwise its own planned cursor sizes the window first.
+              // Governor rule (size before admission, release, then admit): LIMIT 1 over a
+              // resident one-chunk table keeps its single-use resident range, unsized; otherwise
+              // its own planned cursor sizes the window first.
               expect([ordinary.mock.calls.length, resident.mock.calls.length]).toEqual(
                 !stored && count <= 2048 ? [0, 1] : [2, 0],
               );

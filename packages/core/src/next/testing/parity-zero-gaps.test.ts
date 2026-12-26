@@ -406,7 +406,7 @@ describe("row-site-variable-expression parity", () => {
     expect(core.harness.governor.usedBytes).toBe(0);
   });
 
-  it("handles large variable CHECK on INSERT, plain UPDATE, and UPSERT without double-validation or raw ExpressionMemoryError (B1)", async () => {
+  it("handles large variable CHECK on INSERT, plain UPDATE, and UPSERT without double-validation or raw ExpressionMemoryError", async () => {
     const owner = await publicOwner({ capBytes: 256 * 1024 * 1024 });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     try {
@@ -492,7 +492,7 @@ describe("row-site-variable-expression parity", () => {
     expect(owner.core.harness.governor.usedBytes).toBe(0);
   });
 
-  it("handles variable join keys, join residuals, and index keys under realistic and tight memory caps (B2)", async () => {
+  it("handles variable join keys, join residuals, and index keys under realistic and tight memory caps", async () => {
     const owner = await publicOwner({ capBytes: 64 * 1024 * 1024 });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     try {
@@ -643,7 +643,7 @@ describe("row-site-variable-expression parity", () => {
       expect(cap128.core.harness.governor.usedBytes).toBe(0);
 
       // Correlated EXISTS with 6 x 120 KB rows inserted across separate auto-commit statements
-      // (reproduces the exact R4 probe where sizing enters retryResidentSources + batchRows=1)
+      // (sizing enters retryResidentSources + batchRows=1)
       const cap128Auto = await publicOwner({ capBytes: 128 * 1024 * 1024 });
       const db128Auto = new MinnowDatabaseClient(cap128Auto.client, { ready: Promise.resolve() });
       try {
@@ -920,7 +920,7 @@ describe("trigger-indexed-domain-preflight parity", () => {
     expect(owner.core.harness.governor.usedBytes).toBe(0);
   });
 
-  it("enforces FK scan fallback on invalidated support indexes across RESTRICT, NO ACTION, CASCADE, and SET NULL (with and without triggers) matching PostgreSQL (B3)", async () => {
+  it("enforces FK scan fallback on invalidated support indexes across RESTRICT, NO ACTION, CASCADE, and SET NULL (with and without triggers) matching PostgreSQL", async () => {
     const actions = ["RESTRICT", "NO ACTION", "CASCADE", "SET NULL"] as const;
     const longKey = "k".repeat(15_000);
     const altKey = "m".repeat(15_000);

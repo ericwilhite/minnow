@@ -1,7 +1,6 @@
 /**
- * What the page cache's entries hold live, against what it charges for them (#70 round 8
- * review: an entry was charged 64 bytes beside its data and held about 500, so an index build
- * over 4,096 one-row groups held 5.1 MB more than the governor saw, growing with the entries).
+ * What the page cache's entries hold live, against what it charges for them (an entry holds
+ * ~500 B beyond its data, so charging 64 B would undercount by ~5.1 MB over 4,096 one-row groups).
  *
  * Law (memory/governor.ts rule 2): every buffer is charged before it exists, its headers with it.
  * Live memory is measured as the replay heap oracle measures it (testing/replay-heap.ts: full

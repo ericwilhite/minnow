@@ -1,5 +1,5 @@
 /**
- * Review B3-p2b-2 B2: merges that keep failing at the level-0 stall bound. Writers must never
+ * Merges that keep failing at the level-0 stall bound. Writers must never
  * wait for a merge that cannot run (they get the slot), never busy-wait (the wait yields tasks),
  * keep writing while the fault persists, and the debt merges once it is gone.
  */
@@ -59,7 +59,7 @@ async function guardedBegin(path: WritePathImpl): Promise<unknown> {
   }
 }
 
-it("a writer gets the slot after two failed merges at the stall bound (the reviewer's probe)", async () => {
+it("a writer gets the slot after two failed merges at the stall bound", async () => {
   const { harness, path, t, fault } = await setUp();
   for (let from = 0; from < 12; from += 4)
     await autocommit(path, (s) =>

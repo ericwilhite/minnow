@@ -977,7 +977,7 @@ describe("1.0 Schema DSL full parity", () => {
           );
           expect(await wireConn.client.catalog()).toEqual(await directConn.client.catalog());
 
-          // Insert a row on both engines before v2 backfill migration (omitting shard, big_def, big_min, weight, $minnowLiteralRef so their defaults evaluate!)
+          // Insert a row on direct and wire clients before v2 backfill migration (omitting shard, big_def, big_min, weight, $minnowLiteralRef so their defaults evaluate!)
           const insertSql = `INSERT INTO assets (id, digest, title, price, updated_at) VALUES ($1, $2, 'alpha', 9.99, $3)`;
           await directConn.client.execute(insertSql, [9_007_199_254_740_999n, rawDefault, stamp]);
           await wireConn.client.execute(insertSql, [9_007_199_254_740_999n, rawDefault, stamp]);
@@ -1024,7 +1024,7 @@ describe("1.0 Schema DSL full parity", () => {
             },
           ]);
 
-          // Batch client.insert() with bigint > 2^53, smallint, real, and Uint8Array bytea on both engines
+          // Batch client.insert() with bigint > 2^53, smallint, real, and Uint8Array bytea on direct and wire clients
           const batchBytes = new Uint8Array([0x01, 0x02, 0x03, 0x04]);
           const batchRow = {
             id: 9_007_199_254_741_050n,

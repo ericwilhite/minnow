@@ -1,4 +1,4 @@
-/** Lead 1.0 decision: row rules precede statement-end UNIQUE/PK verification.
+/** Row rules precede statement-end UNIQUE/PK verification.
  * PG chooses the earlier duplicate. */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";

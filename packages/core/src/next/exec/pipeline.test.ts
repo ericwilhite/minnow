@@ -1,7 +1,7 @@
 /**
- * The push protocol under the four situations review A1-1 named (hash-aggregate spill mid-push,
- * external-sort output, join fan-out, slow result consumer), plus retain-without-copy credits and
- * cancellation. Toy operators keep the logic visible; real operators follow the same shape.
+ * The push protocol under hash-aggregate spill mid-push, external-sort output, join fan-out, and
+ * a slow result consumer, plus retain-without-copy credits and cancellation. Toy operators keep
+ * the logic visible; real operators follow the same shape.
  */
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";

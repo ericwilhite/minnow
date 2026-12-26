@@ -1390,7 +1390,7 @@ function readRefs(reader: ByteReader, extent: BlobRef["extent"], maximum = Infin
   }));
 }
 
-/** Reads `refs` a few at a time (bounded per read: B1 `MAX_READ_BYTES`), copying the bytes. */
+/** Reads `refs` a few at a time (bounded per read by `MAX_READ_BYTES`), copying the bytes. */
 async function readAll(
   space: SpaceReader,
   refs: readonly BlobRef[],

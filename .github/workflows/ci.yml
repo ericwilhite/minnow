@@ -945,14 +945,14 @@ jobs:
           if-no-files-found: ignore
           overwrite: true
           retention-days: 14
-      # The rebuild owner's specs run once per engine, under their own cross-origin-isolated
+      # The owner's specs run once per engine, under their own cross-origin-isolated
       # server. R6 latency targets are reported here; absolute acceptance requires a qualified
       # quiet runner. The nightly shared runner observes, never grants acceptance.
-      - name: Test rebuild owner in ${{ matrix.browser }}
+      - name: Test owner in ${{ matrix.browser }}
         id: next-owner
         if: matrix.site
         run: pnpm exec playwright test --config playwright.next-owner.config.ts --project ${{ matrix.browser }}
-      - name: Upload rebuild owner reports and traces
+      - name: Upload owner reports and traces
         if: always() && (steps.next-owner.outcome == 'success' || steps.next-owner.outcome == 'failure')
         uses: actions/upload-artifact@v7
         with:
@@ -1079,11 +1079,11 @@ jobs:
           if-no-files-found: ignore
           overwrite: true
           retention-days: 14
-      - name: Test rebuild owner in webkit
+      - name: Test owner in webkit
         id: next-owner
         if: matrix.site
         run: pnpm exec playwright test --config playwright.next-owner.config.ts --project webkit
-      - name: Upload rebuild owner reports and traces
+      - name: Upload owner reports and traces
         if: always() && (steps.next-owner.outcome == 'success' || steps.next-owner.outcome == 'failure')
         uses: actions/upload-artifact@v7
         with:

@@ -1,4 +1,4 @@
-/** Wave 8 Lane 1: End-to-end 1.0 MinnowDatabaseClient & native-boot wiring for
+/** End-to-end 1.0 MinnowDatabaseClient & native-boot wiring for
  * SnapshotApi (exportSnapshot, exportSnapshotStream, importSnapshot, importSnapshotStream),
  * readSnapshotSummary, migrate() over the wire, and storageStats().
  */

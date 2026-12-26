@@ -1,4 +1,4 @@
-/** PC2/PC4 and R15.7: retaining native queries reuse validated immutable directories.
+/** Retaining native queries reuse validated immutable directories.
  * Work counts are observable calls, never a wall-clock deadline. PostgreSQL owns rows.
  */
 import { PGlite } from "@electric-sql/pglite";

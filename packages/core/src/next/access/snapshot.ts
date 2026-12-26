@@ -304,7 +304,7 @@ export interface GroupSegment extends SegmentBase {
   /** End this scan step's metadata borrow after its chunk readers close. */
   releaseRoot?(): void;
   /**
-   * The chunk of `columnId` for the format track's chunk reader, or null when the group predates
+   * The chunk of `columnId` for the chunk reader, or null when the group predates
    * the column (ALTER TABLE ADD COLUMN): every row then has `ColumnDef.missing`. Requires `root()`
    * to have resolved.
    */

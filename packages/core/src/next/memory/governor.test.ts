@@ -65,7 +65,7 @@ describe("memory governor: admission and progress", () => {
     expect(governor.peakBytes).toBeLessThanOrEqual(governor.capBytes);
   });
 
-  it("a queued admission never blocks an admitted pipeline's progress (review probe)", async () => {
+  it("a queued admission never blocks an admitted pipeline's progress", async () => {
     const governor = new Governor(16 * MiB);
     const a = await governor.admit({ label: "A", minimumBytes: 2 * MiB, spillable: true });
     expect(a.tryGrow(12 * MiB)).toBe(true);
@@ -297,7 +297,7 @@ describe("memory governor: cache, reclaim and lifecycle", () => {
     grant?.close();
   });
 
-  it("charges each request once when the cache releases synchronously (review probe)", async () => {
+  it("charges each request once when the cache releases synchronously", async () => {
     const governor = new Governor(16 * MiB);
     let cached = 14 * MiB;
     const cache: EvictableCache = {
@@ -337,7 +337,7 @@ describe("memory governor: cache, reclaim and lifecycle", () => {
     expect(governor.usedBytes).toBe(0);
   });
 
-  it("makes a closed grant inert and rejects its queued loan (review probe)", async () => {
+  it("makes a closed grant inert and rejects its queued loan", async () => {
     const governor = new Governor(16 * MiB);
     const closed = await governor.admit({ label: "closed", minimumBytes: MiB, spillable: true });
     closed.close();
@@ -381,7 +381,7 @@ describe("memory governor: cache, reclaim and lifecycle", () => {
 });
 
 describe("suballocation inside admitted minimums (rule 4)", () => {
-  it("a non-spillable grant builds varlen buffers from its minimum, then a loan (review probe)", async () => {
+  it("a non-spillable grant builds varlen buffers from its minimum, then a loan", async () => {
     const governor = new Governor(16 * MiB);
     const scan = await governor.admit({ label: "scan", minimumBytes: 64 * 1024, spillable: false });
     const builder = new VarlenBuilder(64, scan, 32 * 1024, 1024);
@@ -401,7 +401,7 @@ describe("suballocation inside admitted minimums (rule 4)", () => {
     expect(governor.usedBytes).toBe(0);
   });
 
-  it("a spillable grant charges growth overlap once, not twice (review probe)", async () => {
+  it("a spillable grant charges growth overlap once, not twice", async () => {
     const governor = new Governor(16 * MiB);
     const grant = await governor.admit({ label: "concat", minimumBytes: 8192, spillable: true });
     const builder = new VarlenBuilder(64, grant, 1 << 16, 1024);
@@ -435,7 +435,7 @@ describe("loan races", () => {
   }
 
   it.each([0, 1, 2, 3, 5, 8])(
-    "close %i microtasks after a served borrow returns the loan (review probe)",
+    "close %i microtasks after a served borrow returns the loan",
     async (delay) => {
       const governor = new Governor(16 * MiB);
       const a = await governor.admit({ label: "A", minimumBytes: 14 * MiB, spillable: true });
@@ -477,7 +477,7 @@ describe("loan races", () => {
     }
   });
 
-  it("repay validates before it mutates, so a refused repay can be retried (review probe)", async () => {
+  it("repay validates before it mutates, so a refused repay can be retried", async () => {
     const governor = new Governor(16 * MiB);
     const c = await governor.admit({ label: "C", minimumBytes: 14 * MiB, spillable: true });
     const loan = await c.borrow(2 * MiB);
@@ -495,7 +495,7 @@ describe("loan races", () => {
     await reserveIntact(governor);
   });
 
-  it("loan-backed bytes leave only through repay (review A1-4 probe)", async () => {
+  it("loan-backed bytes leave only through repay", async () => {
     const governor = new Governor(16 * MiB);
     const a = await governor.admit({ label: "a", minimumBytes: 14 * MiB, spillable: true });
     const loan = await a.borrow(2 * MiB);

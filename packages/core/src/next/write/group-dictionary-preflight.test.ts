@@ -226,7 +226,7 @@ for (const seed of seedsFor("next-write-dictionary-preflight", [47239, 47240]))
           [4096, 4, 32, "reclaimed", "cycle"],
           [89, 8, 8, "shared", "cycle"],
           [4096, 4, 32, "shared", "cycle"],
-          // 32,768 entries resized up through the funded growth (review of #145, P2).
+          // 32,768 entries resized up through the funded growth.
           [65536, 1, 8, "plenty", "paired"],
           [65536, 1, 8, "shared", "paired"],
         ],

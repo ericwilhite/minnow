@@ -109,7 +109,7 @@ export const VALUE_CODECS = {
   decimalRepr: [0, 1, 2],
 } as const;
 
-/** Lead-confirmed catalog1 allocation; selectors are isolated at stage1 integration. */
+/** Native catalog format 1 constants. */
 export const CATALOG_NATIVE_GRAMMAR = {
   version: 1,
   recordVersion: 1,

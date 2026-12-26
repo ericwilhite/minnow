@@ -1,5 +1,5 @@
 /**
- * A store written by main at a6e72266, before #121: manifest format 16, commit body 9. It holds a
+ * A frozen pre-1.0 development store (manifest format 16, commit body 9). It holds a
  * table `m (k int NOT NULL)` and two committed INSERTs (41, 42), each with a request record in the
  * commit log, then a quiesce, so the root checkpoints both outcomes. Made with
  * write/test-support.ts `Harness("strict", "sim", 1)` on that commit, and frozen here as the

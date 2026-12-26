@@ -1,15 +1,15 @@
 /**
- * #71 round-3 review scenarios: what a queued holder keeps beside a waiting statement.
+ * What a queued holder keeps beside a waiting statement.
  *
  * Law (GOVERNOR-WAIT-POLICY point 5, memory/README.md): a request is refused (53200) only when it
  * could never be served beside what its statement keeps, and never left waiting.
- * - A1, A2, A3 (P1): the owner's holdings a queued holder holds count once, by the owner's one
+ * - The owner's holdings a queued holder holds count once, by the owner's one
  *   figure (`NativeGrantGroupOptions.owner`, `LentHoldings.retained`), beyond its lifetime holding
  *   and the statement's pin inside them: never twice (a false 53200).
- * - B1, B2 (P2): a queued holder that names neither `returns` nor `owner` holds credit nobody named:
+ * - Nameless holders: a queued holder that names neither `returns` nor `owner` holds credit nobody named:
  *   refused (53200), never a stall.
- * - D (P3): a lent grant's loan a served job returns lowers the loans too.
- * - C1: cancellations around them leave nothing held.
+ * - Lent loans: a lent grant's loan a served job returns lowers the loans too.
+ * - Cancellations around them leave nothing held.
  */
 import { afterEach, expect, it } from "vitest";
 import { Governor, type Grant, type WaitingHoldings } from "../memory/governor.js";
@@ -147,11 +147,11 @@ it("A2 real WriteCredits: lifetime inside rows counted twice -> false 53200", as
 });
 
 /**
- * B1: a queued holder that names no `returns` (range cursor of a write statement, native root's
+ * A queued holder that names no `returns` (range cursor of a write statement, native root's
  * retained base, catalog migration, snapshot load, a statement step) still counts as finite for a
- * turn-less waiter: the r2 N1 knot with a different holder kind.
+ * turn-less waiter.
  */
-it("B1 holder growth without returns (range-cursor shape) beside a turn-less statement", async () => {
+it("holder growth without returns (range-cursor shape) beside a turn-less statement", async () => {
   Governor.stallAfterMs = 600;
   const g = new Governor(20 * M);
   const writer = g.openHolderChain("writer", "writer");
@@ -202,7 +202,7 @@ it("B1 holder growth without returns (range-cursor shape) beside a turn-less sta
   expect(c, "the cursor is served once the statement ends").toBe("served");
 });
 
-it("B2 the turn holder's statement step (WriteCredits.growTo with holdings) beside a turn-less statement", async () => {
+it("the turn holder's statement step (WriteCredits.growTo with holdings) beside a turn-less statement", async () => {
   Governor.stallAfterMs = 600;
   const g = new Governor(20 * M);
   const credits = await WriteCredits.open(g, { rows: 8 * M, metadata: 0, commits: 0, merge: 0 });
@@ -299,12 +299,11 @@ async function a3(bounded: boolean) {
   return { bound, first, final, grew, used: g.usedBytes };
 }
 
-// A declared limit under R* (#77 r3): a figure pin of a statement that lends no owner counts on
+// A declared limit under R*: a figure pin of a statement that lends no owner counts on
 // its own, beside the owner's figure, so this reader is refused early, typed, never left waiting.
-// Placed in the one owner counted (#71 r3 A3's fix, which #71's FIFO walk keeps), it hid that
-// owner's account when the pin lay in an owner no waiter names, and a knot went unrefused
-// (serving-orders-generated, `two` with figures). Engine statements pin by identity in their
-// space's owner, where A3's law holds (the identity cases above).
+// Placing it inside the one counted owner hides that owner's account when the pin lies in an
+// owner no waiter names, leaving a knot unrefused (serving-orders-generated, `two` with figures).
+// Engine statements pin by identity in their space's owner (the identity cases above).
 it("A3 a turn-less reader's figure pin inside the writer's account: early under R*, declared", async () => {
   const bounded = await a3(true);
   const unbounded = await a3(false);
@@ -415,8 +414,8 @@ it("C1 cancel the turn-less step, then the growth, then inside returns(): usedBy
   expect([s2, s2final]).toEqual(["served", "served"]);
 });
 
-it("B3 a nameless step of the writer chain counts the chain's owner, so a reader waits and is served", async () => {
-  // As B2, with the writer's holdings bound to its chain (as the engine binds them) and a finite
+it("a nameless step of the writer chain counts the chain's owner, so a reader waits and is served", async () => {
+  // With the writer's holdings bound to its chain (as the engine binds them) and a finite
   // holder: the step names nothing, so the reader counts the chain's owner (4) as kept until the
   // step is served: 4 + 4 + 5 fits once F releases; the reader waits and is then served. Counted
   // as credit nobody named, it would be refused at once (it does not fit beside what is held now).
@@ -494,8 +493,8 @@ it("servableNow has no side effects: a holder whose returns throw stays queued",
   expect(g.usedBytes).toBe(0);
 });
 
-it("N1 with the owner named: its kept figure counts until its growth is served (r3)", async () => {
-  // r2 N1 through the owner path: the writer keeps 8 (its figure), queues 5; a statement without
+it("counts the named owner's kept figure until its growth is served", async () => {
+  // Through the owner path: the writer keeps 8 (its figure), queues 5; a statement without
   // the turn keeps 8 and asks 1. 8 + 8 + 5 > 20: the growth never fits beside the statement, so
   // the step is refused at once. Counted as nothing, the bound would let it wait (a stall).
   Governor.stallAfterMs = 1_000;
@@ -567,9 +566,9 @@ it("credits a grant two queued holders name once, and frees it whole at its last
   expect(g.usedBytes).toBe(0);
 });
 
-it("B4 a writer-chain cursor carrying its statement's holdings counts the writer once, so a reader waits and is served", async () => {
+it("a writer-chain cursor carrying its statement's holdings counts the writer once, so a reader waits and is served", async () => {
   // A range cursor of the writer chain carries its statement's holdings, the writer's figure lent
-  // (#71 r4: as the engine's cursor does; a cursor naming nothing is credit nobody named whatever
+  // (as the engine's cursor does; a cursor naming nothing is credit nobody named whatever
   // its chain carries). Writer 4, reader 4, finite 8; the cursor asks 5: 4 + 4 + 5 fits once F
   // releases, so the reader's step waits and is served. Counted as credit nobody named, the cursor
   // would not fit beside what is held now: the reader refused at once.

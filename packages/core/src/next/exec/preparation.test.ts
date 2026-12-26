@@ -87,7 +87,7 @@ it("grows the credit geometrically: restarts are bounded by log2(capacity / firs
   expect(governor.usedBytes).toBe(0);
 });
 
-it("reuses freed preparation bytes across phases: the credit needs only the peak (review repro)", async () => {
+it("reuses freed preparation bytes across phases: the credit needs only the peak", async () => {
   // Recipe cap/8, then scratch 3cap/4 (closed), then the reservation 3cap/4: the peak is 7cap/8.
   // A FIFO competitor asks for one byte more than the free room at every attempt.
   const governor = new Governor(16 << 20);
@@ -144,7 +144,7 @@ it("reuses freed preparation bytes across phases: the credit needs only the peak
   expect(governor.usedBytes).toBe(0);
 });
 
-it("never asks for more than the usable capacity: lifetime holdings cap the doubling (review repro)", async () => {
+it("never asks for more than the usable capacity: lifetime holdings cap the doubling", async () => {
   const MiB = 1 << 20;
   const governor = new Governor(16 * MiB);
   // Lifetime holdings (never returned while the owner lives) leave usable = ordinary - 4 MiB.
@@ -154,7 +154,7 @@ it("never asks for more than the usable capacity: lifetime holdings cap the doub
     spillable: false,
   });
   if (lifetime === null) throw new Error("lifetime");
-  // Registered as a lifetime holding (#11): the governor's usable capacity is 4 MiB smaller.
+  // Registered as a lifetime holding: the governor's usable capacity is 4 MiB smaller.
   const unregister = governor.registerPermanent(() => lifetime.held);
   const facade = new PreparationGovernor(governor);
   expect(governor.usableCapacity()).toBe(10 * MiB);
@@ -187,7 +187,7 @@ it("never asks for more than the usable capacity: lifetime holdings cap the doub
   expect(governor.usedBytes).toBe(0);
 });
 
-it("counts growth after admission in the peak need (review repro)", async () => {
+it("counts growth after admission in the peak need", async () => {
   // Retain 1 MiB, admit 1 MiB of spillable scratch, grow it to 7 MiB, close it, then block on a
   // 1 MiB admission: the attempt's peak was 8 MiB, so that is the next request.
   const MiB = 1 << 20;
@@ -214,7 +214,7 @@ it("counts growth after admission in the peak need (review repro)", async () => 
   expect(governor.usedBytes).toBe(0);
 });
 
-it("counts a loan served from pooled idle credit in the peak, once it is complete (review repro)", async () => {
+it("counts a loan served from pooled idle credit in the peak, once it is complete", async () => {
   const MiB = 1 << 20;
   const governor = new Governor(16 * MiB);
   const facade = new PreparationGovernor(governor);

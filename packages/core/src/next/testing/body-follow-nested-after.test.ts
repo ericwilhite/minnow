@@ -1,4 +1,4 @@
-/** Lead's implicit-follow law: nested USER AFTER waits; nested RI/checks remain immediate.
+/** Implicit-follow law: nested USER AFTER waits; nested RI/checks remain immediate.
  * Captured children are unique only at the complete group checkpoint, across nested writers. */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";

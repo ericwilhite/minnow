@@ -1088,7 +1088,7 @@ describe("the 1 MiB blob cap", () => {
   });
 
   it("stores a value over the blob cap out of line, and refuses one over MAX_VALUE_BYTES with a typed error", async () => {
-    // Ruling R15.4: values up to 64 MiB are stored out of line in ≤ 1 MiB parts (large-value.ts).
+    // Values up to 64 MiB are stored out of line in ≤ 1 MiB parts (large-value.ts).
     const over = noise(MAX_BLOB_BYTES + 1, 4);
     const { space, group } = await writeGroup([{ type: { kind: "bytes" }, values: [over] }]);
     const read = await readChunk(space, defined(group.columns[0]));

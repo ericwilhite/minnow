@@ -1,4 +1,4 @@
-/** Unpublished rebuild formats have explicit refusal, never implicit upgrade. */
+/** Unpublished pre-1.0 formats have explicit refusal, never implicit upgrade. */
 import { DURABLE_CODECS } from "../durable-format.js";
 import { UnsupportedEncodingError } from "../errors.js";
 

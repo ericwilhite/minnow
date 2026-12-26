@@ -1,4 +1,4 @@
-/** Native B8 binding reproduction, sharing the unchanged64MiB owner governor. */
+/** Native live-query binding pressure sharing the 64 MiB owner governor. */
 import { expect, it, vi } from "vitest";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { openOwner } from "../owner/native-boot.js";

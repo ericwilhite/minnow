@@ -1,5 +1,5 @@
 /**
- * Cancellation that lands late is still seen (#84 round 3 review): zero-growth root funding fails
+ * Cancellation that lands late is still seen: zero-growth root funding fails
  * with the caller's reason when the caller cancels as an already-prepared native boundary comes
  * back, and a read on a capture's signal, cancelled while its lease is handed over and with the
  * abort event stopped by an earlier listener, settles with the reason and releases its lease once.

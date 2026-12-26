@@ -1,14 +1,14 @@
 /**
- * #77 r2 review: the knot rule (`#knotCore`) over four waiters: the youngest member of a minimal
+ * The knot rule (`#knotCore`) over four waiters: the youngest member of a minimal
  * knot is refused, never a request hanging off it.
  *
- * Law (memory/README.md "Knots", as this PR states it): "Only a member of the knot is refused,
+ * Law (memory/README.md "Knots"): "Only a member of the knot is refused,
  * never a bystander that waits behind it: a request of a lower tier, or one that needs only the
  * credit of a member whose transaction ends once that member is refused."
  *
  * Every request here is a private-progress group (whole cap). Each statement keeps a real grant
  * (counted in usedBytes) plus a pin (the bank only) that grows later, so the knot forms only once
- * every waiter is queued, as in the first review's histories. A finite holder F keeps every
+ * every waiter is queued. A finite holder F keeps every
  * request waiting for real until it closes.
  */
 import { afterEach, expect, it } from "vitest";
@@ -225,7 +225,7 @@ it("K4 (the 'without' test ignoring queued maintenance) is not equivalent: maint
     .admitGroup({
       label: "J growth",
       holdsCredit: chain,
-      // It names what it holds: nothing (#71 r3: one naming nothing holds credit nobody named).
+      // It names what it holds (nothing); a holder naming nothing holds credit nobody named.
       returns: () => [],
       includesProgress: true,
       grants: [{ label: "J growth", minimumBytes: 20 * MiB, spillable: false }],

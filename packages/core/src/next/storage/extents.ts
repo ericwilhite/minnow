@@ -528,7 +528,7 @@ export interface ExtentBuilder {
   readonly length: number;
   /**
    * Adds `bytes` of capacity, synchronously, so a writer can stream a chunk whose
-   * size it only estimated (the page track's `GroupWriter`).
+   * size it only estimated (the page layer's `GroupWriter`).
    * - Returns true when the space after the reservation was free and it grew in place: no cost.
    * - Returns false when it was not: a new segment is reserved elsewhere, appends continue into
    *   it (a blob may straddle the two), and `seal` relocates the extent into one contiguous range.
@@ -555,7 +555,7 @@ export interface ExtentBuilder {
 
 // ── The space ──────────────────────────────────────────────────────────────────────────────────
 
-/** Options of `beginWrite` (an additive change after the Phase 1 freeze). */
+/** Options of `beginWrite`. */
 export interface WriteOptions {
   /** Prepaid ordinary funding for the writer's bounded ownership descriptors. Their charge
    * moves into native non-evictable memory and returns at publication/abort, independently of

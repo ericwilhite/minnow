@@ -1,5 +1,5 @@
 /**
- * Foreign-key actions against PostgreSQL (PGlite), generated (review B3-p2b-1 #1 and #2):
+ * Foreign-key actions against PostgreSQL (PGlite), generated:
  * - **Follow.** Parent keys shifted by one UPDATE so that old and new key sets overlap (a key one
  *   row leaves, another takes): children must follow their parent's identity (ON UPDATE CASCADE).
  *   Only statements PostgreSQL accepts are compared (it checks uniqueness row by row, so the rows
@@ -138,7 +138,7 @@ describe("foreign-key actions vs PostgreSQL (generated)", () => {
         // PostgreSQL updates rows in insertion order and checks each at once: insert so that every
         // moved row's target is already vacated (descending for an upward shift).
         const order = [...ids].sort((a, b) => (shift > 0 ? b - a : a - b));
-        // The child's shape (review B3-p2b-2 B1): one foreign key; two sharing one column; two on
+        // The child's shape: one foreign key; two sharing one column; two on
         // two columns, each following its own parent.
         const shape = (["single", "shared", "two"] as const)[int(3)] ?? "single";
         const children = ids.flatMap((id) => Array.from({ length: int(3) }, () => id));

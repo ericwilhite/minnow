@@ -97,7 +97,7 @@ const BOUNDARIES = ["retirement", "group"] as const;
  * at the first one a competing reader takes every idle byte the write owner may give up (never a
  * running commit's window) and all free room; it takes newly idle credit again whenever the
  * flush's metadata growth is about to wait. `forceYields`: every task-clock check yields while a
- * commit encodes (`taskClock.due()`, the review's repro of #64 P1), so the concurrent flush can
+ * commit encodes (`taskClock.due()`), so the concurrent flush can
  * reach its boundary, and the reader arrive, inside a commit's encoding.
  */
 function sixInserts(boundary: (typeof BOUNDARIES)[number], forceYields: boolean) {
@@ -131,7 +131,7 @@ function sixInserts(boundary: (typeof BOUNDARIES)[number], forceYields: boolean)
     };
     // While a commit encodes (after its window is prepared, before its frames are appended),
     // every task-clock check yields (`forceYields`): the flush then reaches its boundaries
-    // inside the encoding (review of #64, P1).
+    // inside the encoding.
     let encoding = false;
     let pressed = false;
     const clockDue = taskClock.due.bind(taskClock);
@@ -377,7 +377,7 @@ for (const boundary of BOUNDARIES)
     60000,
   );
 
-// Review of #64 (P1): with yields at every task-clock check inside each commit's encoding, the
+// With yields at every task-clock check inside each commit's encoding, the
 // flush's retirement boundary can fall inside the fifth commit's encoding. The reader then must
 // not take that commit's window, and the flush's metadata growth still waits for the reader. A
 // group writer is built while the flush writes its groups, before it publishes, so the group

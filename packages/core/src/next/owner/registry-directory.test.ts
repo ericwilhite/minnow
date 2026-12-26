@@ -475,7 +475,7 @@ it.each(seedsFor("next-registry-directory-allocation", [0xb5d9]))(
       {
         seed,
         // Examples count toward numRuns: every allocation construction makes, then 12 drawn
-        // from the seed (PR #55 review r2; at numRuns 12 allocations 13-17 were never failed).
+        // from the seed (so allocations 13-17 are failed as well).
         numRuns: 1 + REGISTRY_DIRECTORY_LEAVES + 12,
         examples: Array.from({ length: 1 + REGISTRY_DIRECTORY_LEAVES }, (_, k) => [k + 1]),
       },
@@ -487,10 +487,10 @@ it.each(seedsFor("next-registry-directory-allocation", [0xb5d9]))(
 
 /**
  * The directory's charge is what it retains (memory/governor.ts "Accounting": bytes plus
- * OBJECT_OVERHEAD_BYTES per retained object; PR #55 review, P2): its control, every view made
+ * OBJECT_OVERHEAD_BYTES per retained object): its control, every view made
  * while constructing it (Uint8Array or DataView), each distinct backing buffer, and one record per
  * resident leaf. Views are counted where they are made, not inferred from the buffer count, so a
- * view retained beside a leaf's bytes changes the expected charge (PR #55 review r2).
+ * view retained beside a leaf's bytes changes the expected charge.
  */
 it("charges every buffer, view and leaf record it retains", () => {
   const nativeBytes = globalThis.Uint8Array,

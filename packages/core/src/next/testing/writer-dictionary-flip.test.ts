@@ -478,7 +478,7 @@ for (const cap of [12 << 20, 24 << 20, 40 << 20])
         expect(bounds, "a refused optional window keeps the fallback").toBeNull();
         expect((await probe())?.groups, "with memory free it answers").toBe(2);
         // One-row windows (a read bound sized for one row) still read each page once: a page
-        // stays loaded while the next window is on it (review of #145, P2).
+        // stays loaded while the next window is on it.
         const fresh = new Map<number, number>();
         // eslint-disable-next-line @typescript-eslint/unbound-method -- Called with its receiver below.
         const load = ChunkReader.prototype.load;

@@ -1,5 +1,5 @@
 /**
- * MetadataBudget.retry under a reclaiming governor (review 9). A refused attempt is retried after
+ * MetadataBudget.retry under a reclaiming governor. A refused attempt is retried after
  * its credit grows. Two laws keep that finite and bounded:
  * - the credit grown for an attempt stays held through it: the owner's reclaim keeps
  *   `fundedBytes` (the write engine's working minimum includes it), so a queued request's reclaim

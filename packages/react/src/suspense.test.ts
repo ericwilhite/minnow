@@ -781,7 +781,7 @@ it("kicks mounted useSuspenseLiveQuery refresh from commit without render-phase 
   }
 });
 
-it("does not trip ErrorBoundary when a replaced store closes before Suspense child subscribes (R2 P1-3)", async () => {
+it("does not trip ErrorBoundary when a replaced store closes before Suspense child subscribes", async () => {
   const closedError = Object.assign(new Error("Live store is closed"), {
     name: "ClientClosedError",
     code: "MINNOW_CLIENT_CLOSED",

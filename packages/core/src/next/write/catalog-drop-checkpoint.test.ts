@@ -354,7 +354,7 @@ async function scenario(backend: Backend, plan: Plan) {
     fail = plan.recover;
     release();
     if (plan.recover) {
-      // The lead's #86 r2/r3 ruling: an unclassified failure (this plain Error) is the write
+      // An unclassified failure (this plain Error) becomes the write
       // path's invariant failure (XX000), with the injected error as its cause.
       await expect(p.quiesce()).rejects.toBeInstanceOf(WritePathInvariantError);
       expect(p.failure).toBeInstanceOf(WritePathInvariantError);

@@ -1,10 +1,9 @@
 /**
  * The engine's statement holdings refuse a pin report by figure, in the built declarations a
- * strict TypeScript consumer compiles against (#71 r8 review P2: the access-layer `Statement`
- * still accepted `pinned` and `retainedInput`, so a consumer could install a figure the
- * concrete statement then dropped).
+ * strict TypeScript consumer compiles against (the access-layer `Statement` must not accept
+ * `pinned` or `retainedInput`, which the concrete statement would drop).
  *
- * Law (lead decision 2026-11-29, memory/README.md "Holder inventory"): an engine statement reports
+ * Law (memory/README.md "Holder inventory"): an engine statement reports
  * its snapshots' pins by identity only (`StatementHoldings`); retained input is the portable
  * loader's own field. The compiler, not a runtime check, refuses the rest.
  *

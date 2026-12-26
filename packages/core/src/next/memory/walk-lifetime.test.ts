@@ -1,12 +1,12 @@
 /**
- * The governor keeps no finished owner alive once nothing waits (#71 r9 review P3): the last walk
+ * The governor keeps no finished owner alive once nothing waits: the last walk
  * (`BoundMemo`'s shared walk) is dropped when the holder and admission queues empty, whether or
  * not the owner reports a pin space.
  *
  * Law (memory/README.md "Execution admission", the memo list): a memo saves reading an unchanged
- * figure; it never keeps what it was read from beyond the waiters that use it. The reviewer found a
- * withdrawn reader's walk kept a finished owner's 8 MiB backing array with 0 B charged until the
- * next `servableNow`.
+ * figure; it never keeps what it was read from beyond the waiters that use it. A withdrawn
+ * reader's walk must not retain a finished owner's backing array with 0 B charged until the next
+ * `servableNow`.
  */
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";

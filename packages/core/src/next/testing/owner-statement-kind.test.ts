@@ -8,7 +8,7 @@
  *
  * Law: when the front end compiles the text, the classifier gives the same kind (its transaction
  * action, or `other`). Text with a statement separator besides one trailing `;` is `unknown`
- * (the reconnect ruling: multi-statement text is never trusted). Text the front end refuses
+ * (multi-statement text is never trusted for reconnect classification). Text the front end refuses
  * runs nothing, so any class is safe there; the suite still requires the classifier not to throw.
  */
 import fc from "fast-check";
@@ -184,7 +184,7 @@ describe("classifyStatementText against the front end", () => {
     reach.assertReached();
   });
 
-  it("pins the spellings the reconnect review named", () => {
+  it("pins transaction-control spellings used by reconnect classification", () => {
     const cases: ReadonlyArray<readonly [string, StatementKind]> = [
       ["BEGIN", "begin"],
       ["  begin work ;", "begin"],

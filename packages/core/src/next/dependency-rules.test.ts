@@ -1,6 +1,6 @@
 /**
  * The module rules of the engine (next/README.md, "Dependency rules"), enforced so a stray
- * import fails CI instead of quietly coupling tracks:
+ * import fails CI instead of quietly coupling layers:
  *
  * 1. Nothing outside `next/` imports `next/`, except the test and tool code of `testing/`, which
  *    the package does not ship.

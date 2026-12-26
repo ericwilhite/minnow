@@ -6,10 +6,9 @@
  * ends: with its answer, or with a refusal that changed nothing. At the end the rows are those
  * the statements that succeeded left, and `checkIntegrity()` finds nothing.
  *
- * Found with this load (2026-12-23), at 32 MB, by a review of `checkIntegrity()`: every statement
- * stopped for good. testing/publication-refusal.test.ts and testing/index-change-flush.test.ts
- * pin its two causes, and testing/optional-probe.test.ts the request the others queued behind;
- * this suite keeps the load itself, since the next cause will be another one.
+ * At 32 MB with concurrent statements and `checkIntegrity()`, no statement may stall.
+ * testing/publication-refusal.test.ts, testing/index-change-flush.test.ts, and
+ * testing/optional-probe.test.ts isolate specific stall causes; this suite keeps the mixed load.
  *
  * A statement that waits is not left to the test's timeout: the governor names the waiter and
  * every holder after `STALL_MS` without progress, and `NOTHING_ENDS_MS` without any statement

@@ -2,10 +2,10 @@
  * A read that could never be served beside what its own snapshot keeps from release is refused
  * typed (53200) at once, even when another snapshot keeps the same memory.
  *
- * Found by the admission-ordering council (2026-11-24, S9), pure SQL on main: two read-only
- * transactions open, then another connection drops two tables whose rows (about 8.5 MB) stay for
- * readers older than the drop. Each transaction then reads 19 MB at 28 MiB. Both kept the dropped
- * rows from release, but `ReaderRegistry.exclusiveBytes` counted a hold only for the oldest
+ * Pure SQL scenario: two read-only transactions open, then another connection drops two tables
+ * whose rows (about 8.5 MB) stay for readers older than the drop. Each transaction then reads
+ * 19 MB at 28 MiB. Both keep the dropped rows from release, so `ReaderRegistry.exclusiveBytes`
+ * counting a hold only for the oldest would undercount the second transaction's holdings.
  * reader, and only up to the next live reader: with two readers it counted 0 for both, so
  * neither read was refused, neither could be served, and both waited forever.
  *
@@ -19,8 +19,7 @@
  * Law: GOVERNOR-WAIT-POLICY point 5 (next/memory/README.md): a request that could never be served
  * beside what its statement keeps is refused typed (53200), never left waiting. A hold returns only
  * once every reader older than it closes (write/state.ts `holdUntilOlderClose`), so each of those
- * readers keeps all of it while it stays open (council R*, adopted 2026-11-24:
- * `ReaderRegistry.blockedBytes`).
+ * readers keeps all of it while it stays open (`ReaderRegistry.blockedBytes`).
  */
 import { expect, it } from "vitest";
 import { chunkReads } from "../exec/scan.js";

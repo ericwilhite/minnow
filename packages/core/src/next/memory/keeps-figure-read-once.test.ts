@@ -1,5 +1,5 @@
 /**
- * #77 r4 review: a lent owner's figure read again, unguarded, by `#keeps`.
+ * A lent owner's figure must not be read a second time, unguarded, by `#keeps`.
  *
  * Law (the callback-fault contract, `GovernorCallbackError`: a callback that throws refuses its own
  * request, typed, and never escapes through another caller's release; owner-read-once.test.ts's

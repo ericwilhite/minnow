@@ -1,4 +1,4 @@
-/** R8 / spill contract: interleaving must not create uncharged resident extent state. */
+/** Spill contract: interleaving must not create uncharged resident extent state. */
 import { afterAll, expect, it } from "vitest";
 import { createReach, SCRATCH_METADATA_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";

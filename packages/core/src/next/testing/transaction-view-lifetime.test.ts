@@ -1,9 +1,9 @@
 /**
  * A read-only transaction keeps its snapshot pinned, but not the table views its finished point
- * reads were handed. #82 round 3 review: the snapshot kept every handed-out table view until its
- * release, so a transaction's views (and what they hold) grew with every read. Law: the snapshot's
- * borrow contract in access/snapshot.ts (a pin costs O(1) owner heap; release ends the borrows of
- * the table snapshots taken from it), so at most 2 handed-out views stay alive after collections.
+ * reads were handed (keeping every handed-out table view until snapshot release would grow with
+ * every read). Law: the snapshot's borrow contract in access/snapshot.ts (a pin costs O(1) owner
+ * heap; release ends the borrows of the table snapshots taken from it), so at most 2 handed-out
+ * views stay alive after collections.
  */
 // eslint-disable-next-line no-restricted-imports -- Test-only GC access.
 import { setFlagsFromString } from "node:v8";

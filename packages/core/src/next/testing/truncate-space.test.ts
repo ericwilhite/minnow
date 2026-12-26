@@ -3,10 +3,9 @@
  * reading its rows (write/engine.ts `#finalizeTruncate`: the replaced root's extents are walked
  * from its metadata and retired by the next root).
  *
- * Law: the lead's ruling for TRUNCATE (2026-12-01): a truncate of a large table frees its
- * storage through the normal maintenance path, with charged memory and no full-table read;
- * R25 (access/write-path.ts `ExtentDeltaSink`): every root reaches what its extent list names
- * (the audit). Repeated load-and-truncate cycles keep the store's used bytes bounded.
+ * Law for TRUNCATE: a truncate of a large table frees its storage through the normal maintenance
+ * path, with charged memory and no full-table read; every root reaches what its extent list names
+ * (access/write-path.ts `ExtentDeltaSink`). Repeated load-and-truncate cycles keep the store's used bytes bounded.
  */
 import { expect, it, vi } from "vitest";
 import {
@@ -101,8 +100,8 @@ it("truncating a large table frees its storage without reading its rows", async 
 });
 
 /**
- * The retirement walk's inventory grows with the replaced table's extent count (#88 review: it
- * was uncharged, one reference and one key per extent). Each entry is charged to the metadata
+ * The retirement walk's inventory grows with the replaced table's extent count (one reference
+ * and one key per extent). Each entry is charged to the metadata
  * budget for the life of the publication that retires it: while that publication prepares its
  * extent list, the charge covers every extent it releases, and it is returned when the
  * publication settles.

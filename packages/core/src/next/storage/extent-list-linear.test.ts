@@ -1,4 +1,4 @@
-/** R25's page traversal is linear even when each page names only one extent. */
+/** Extent-list page traversal is linear even when each page names only one extent. */
 import { expect, it } from "vitest";
 import { encodeListPage, listedExtents, type ExtentList } from "./extent-list.js";
 import type { ExtentReader } from "./extents.js";

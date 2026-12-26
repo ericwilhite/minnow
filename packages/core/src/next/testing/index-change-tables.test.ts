@@ -7,9 +7,9 @@
  * misses the set that works, those rows are never flushed, they grow with every later write, and
  * a statement that waits for their memory never ends (next/README.md, "Holder priority").
  *
- * Found by review (2026-12-23): the search added each table once, to cover the first build that
- * held the root, and never took it further. A table that joined for an earlier build and had a
- * later one of its own (its index replaced twice) kept every table from flushing for good.
+ * The search must continue past the first build that holds the root; otherwise a table joined for
+ * an earlier build with a later build of its own (its index replaced twice) keeps every table from
+ * flushing.
  */
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { createReach, INDEX_CHANGE_TABLES_REACH } from "../../testing/reach.js";

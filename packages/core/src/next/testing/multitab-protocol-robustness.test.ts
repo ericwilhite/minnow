@@ -628,7 +628,7 @@ describe("multi-tab protocol robustness", () => {
       await verify9b.close();
     }
 
-    // 9c (Opus Probe A): db.close() during an open transaction flushes independent in-flight
+    // 9c: db.close() during an open transaction flushes independent in-flight
     // writes and reads cleanly instead of turning them into OutcomeUnknownError.
     for (const readOnly of [true, false] as const) {
       const backendProbeA = new MemoryBackend();

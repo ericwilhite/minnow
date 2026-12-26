@@ -1398,9 +1398,8 @@ describe("writeColumns client-side columnar packing", () => {
     }
   });
 
-  // Astra re-audit #4: the client's checks read `view.buffer` and the buffer's tag, both of which
-  // the caller can override on the instance: three variants inserted rows from a genuine
-  // SharedArrayBuffer. The internal slots decide now, on every path.
+  // Internal slots must decide rather than `view.buffer` or `Symbol.toStringTag`, which a caller
+  // can override on the instance to smuggle a SharedArrayBuffer.
   it("refuses SharedArrayBuffer memory behind a shadowed buffer, a spoofed tag or a replaced prototype", async () => {
     const owner = await publicOwner();
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
@@ -1435,9 +1434,8 @@ describe("writeColumns client-side columnar packing", () => {
         "a SharedArrayBuffer with ArrayBuffer.prototype",
         () => Object.setPrototypeOf(new SharedArrayBuffer(8), ArrayBuffer.prototype) as unknown,
       ],
-      // Astra / Neon final audit P3: the clone asked a plain-prototype object's slots only when
-      // it had no own keys, so these were copied as `{ a: 1 }`, and the Date one threw V8's
-      // "this is not a Date object" instead of the refusal.
+      // Every buffer is identified by its slots regardless of own keys or prototype, so these
+      // must be refused rather than copied as `{ a: 1 }` or failing with "this is not a Date object".
       [
         "a SharedArrayBuffer with no prototype and an own key",
         () =>

@@ -1,8 +1,7 @@
 /**
- * A read that walks a table gets the view's segment list, not a second index of every wrapper.
- * #82 round 6 review (P2): `segmentAt` built wrappers one at a time for point reads, and a full
- * scan over 2,048 stored groups went through it too, filling a map of all 2,048 wrappers per view
- * (492-500 KB a view against 465 KB for main's list). Law: the bounded-lifetime rule (a view keeps
+ * A read that walks a table gets the view's segment list, not a second index of every wrapper
+ * (`segmentAt` builds wrappers one at a time for point reads; a full scan over 2,048 stored
+ * groups must not fill a second map of all 2,048 wrappers per view). Law: the bounded-lifetime rule (a view keeps
  * the wrappers it built once, never two indexes of them) and write/view.ts `segmentAt`: past
  * `SPARSE_SEGMENTS` it builds the list, which keeps those already built.
  *

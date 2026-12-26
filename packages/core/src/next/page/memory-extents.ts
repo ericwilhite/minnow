@@ -1,5 +1,5 @@
 /**
- * An in-memory extent space for the page suites and benchmarks: the storage track's
+ * An in-memory extent space for the page suites and benchmarks: the storage layer's
  * `ExtentReader`, `ExtentWriter` and `ExtentBuilder` (storage/extents.ts) over one growable byte
  * array, with the same observable rules, so the page writer and reader are tested against the
  * contract rather than a private allocator. Not a production space: no publish, pins or reclaim

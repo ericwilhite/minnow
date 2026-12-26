@@ -1,12 +1,12 @@
 /**
- * Wave 6 Lane 2 resiliency & correctness suite:
- * 1. P0 `NUMERIC > 2^53` DELETE / UPDATE / RETURNING / INSERT ... SELECT on flushed groups,
+ * Resiliency & correctness suite:
+ * 1. `NUMERIC > 2^53` DELETE / UPDATE / RETURNING / INSERT ... SELECT on flushed groups,
  *    plus indexed `NUMERIC(20,2)`, `NUMERIC(38,6)` 128-bit coefficients, and decimal specials.
  * 2. Logical index integrity verification in `checkIntegrity()` and online `reindex()`
  *    self-healing (missing entries, orphan entries, catalog-invalid secondary indexes, reopen
  *    durability, atomicity/rollback, and governor memory return).
  * 3. Shared leaf error module (`storage-errors.ts`) single class identity & wire round-trip.
- * 4. Reviewed public `DEFAULT_MEMORY_LIMIT_BYTES` (256 MiB) in `openOwner` and
+ * 4. Public `DEFAULT_MEMORY_LIMIT_BYTES` (256 MiB) in `openOwner` and
  *    `startNativeOwnerHost`.
  */
 import { describe, expect, it, vi } from "vitest";
@@ -51,7 +51,7 @@ import { allocateData, dataBytes } from "../vector/vector.js";
 import { FakeLockRegistry } from "./fake-locks.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
-describe("P0 NUMERIC > 2^53 DELETE/UPDATE/RETURNING on flushed groups", () => {
+describe("NUMERIC > 2^53 DELETE/UPDATE/RETURNING on flushed groups", () => {
   it("allocateData honors int64Representation for decimal layout with matching dataBytes", () => {
     const type = { kind: "decimal" as const, precision: 20, scale: 2 };
     const safeData = allocateData(type, 16, 0, "safe");
@@ -109,7 +109,7 @@ describe("P0 NUMERIC > 2^53 DELETE/UPDATE/RETURNING on flushed groups", () => {
       await owner.core.harness.path.quiesce();
       expect(owner.core.harness.path.maintenance.flushes).toBeGreaterThanOrEqual(8);
 
-      // Exact P0 repro: DELETE over flushed NUMERIC > 2^53 rows with RETURNING.
+      // DELETE over flushed NUMERIC > 2^53 rows with RETURNING.
       const deleted = await client.execute<{ id: number; n: string | null }>(
         "DELETE FROM t WHERE id % 1000 = 7 RETURNING id, n",
       );

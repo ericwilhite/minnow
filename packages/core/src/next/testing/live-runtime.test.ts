@@ -752,8 +752,8 @@ describe("native live-query runtime and MessageChannel transport", () => {
 
 describe("live runtime parameters", () => {
   it("refuses a SharedArrayBuffer view whose own buffer property claims private memory", async () => {
-    // Astra re-audit #4: `view.buffer` can be shadowed on the instance; the runtime sized and
-    // cloned the parameter by it, so a view of shared memory passed as private.
+    // `view.buffer` can be shadowed on the instance; the runtime must check internal slots
+    // so a view of shared memory cannot pass as private.
     const active = await setup();
     const runtime = active.engine.live;
     if (runtime === undefined) throw new Error("Live runtime missing");
@@ -805,9 +805,9 @@ describe("live subscription memory refusals say whether a retry can succeed", ()
   };
 
   it("a second identical subscription refused beside the first is transient and succeeds once the first closes", async () => {
-    // Astra re-audit #2: at a 32 MiB cap, two identical live queries with a 2 MiB text parameter.
-    // The second was refused with `overCap: true` (permanent, not retryable), yet closing the
-    // first made the same request succeed at once.
+    // At a 32 MiB cap, two identical live queries with a 2 MiB text parameter:
+    // the second must refuse as transient (`overCap: false`), since closing the
+    // first lets the same request succeed at once.
     const owner = await publicOwner({ capBytes: 32 << 20 });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     const text = "x".repeat(2 << 20);

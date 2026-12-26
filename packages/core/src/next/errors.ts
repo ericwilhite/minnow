@@ -1,5 +1,5 @@
 /**
- * Errors that cross module and track boundaries, defined once so every side (storage acquisition,
+ * Errors that cross module boundaries, defined once so every side (storage acquisition,
  * the owner, the client) throws and recognizes the same class and `code`.
  */
 import { markMinnowError, MinnowError } from "../minnow-error.js";

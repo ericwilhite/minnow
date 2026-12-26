@@ -300,8 +300,7 @@ describe("backends created without locks", () => {
   });
 });
 
-/** Each probe of review B1-p2b (9ae988c), kept as a test. */
-describe("review B1-p2b: acquisition cleanup and the epoch counter", () => {
+describe("OPFS acquisition cleanup and the epoch counter", () => {
   const named = (name: string) => Object.assign(new Error(name), { name });
   /** Wraps one file's handle; `fail` decides whether its writes throw `QuotaExceededError`. */
   const failingEpoch = (disk: SimDisk, fail: () => boolean, closeThrows = false) =>

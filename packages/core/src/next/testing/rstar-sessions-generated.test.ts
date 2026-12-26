@@ -1,11 +1,10 @@
 /**
- * The R* admission order over SQL sessions on a real owner (council 2026-11-24: S1, S5, S8, S9,
- * S11; L-P's probes R1, R2, R3, R4). Session A keeps credit (a writable transaction's uncommitted
+ * The R* admission order over SQL sessions on a real owner. Session A keeps credit (a writable transaction's uncommitted
  * rows, or a read-only transaction's pin over a dropped table); session B's wide read is sent and
  * observed queued in the governor; then A takes its next step: a read, a write, a write that fires
  * a trigger (the native root), or an EXPLAIN (owner inspection). A then ends; B is answered.
  *
- * Laws (memory/README.md GOVERNOR-WAIT-POLICY; council laws; lead ruling 2026-11-24):
+ * Laws (memory/README.md GOVERNOR-WAIT-POLICY):
  * - Liveness: every request settles, served or refused typed (53200); never a stall
  *   (`GovernorStallError`) or an untyped error.
  * - No early refusal: a step A completes alone at a cap, it completes with B queued at that cap
@@ -13,17 +12,16 @@
  *   step is a session request and goes before it.
  * - B is served, or refused typed, once A ends; nothing stays held after both end.
  *
- * #77 review dimensions: a third waiter C (the same wide read, queued after B), B cancelled once
+ * Extra dimensions: a third waiter C (the same wide read, queued after B), B cancelled once
  * A's step is answered, six autocommit writers pipelined while B (a holding request: its
  * prepared grants put it in the session tier) waits, and a flush of the writer held writing its
  * groups through A's step (running writer work, in a world of four-row memtables; it ends once
  * A's step is sent). It starts once A's setup has ended, beside a read-only A only: a writable A
  * holds the writer's turn, and a flush held through its setup was released by a 400 ms timer
  * when the setup waited for it (relief and metadata growth wait for running flushes), so whether
- * it ran during A's step was the machine's speed (#89 r3 review P2-4). Each settles: served or refused typed;
- * C is served once A ends; every writer completes. Until R* PR 3a (a write step keeps the rows it
- * was admitted until it has stored them) a writer here, and A's write step, could meet the write
- * path's memtable refusal beside B: the one declared exception, now gone (memory/rstar-ordering.test.ts
+ * it ran during A's step would depend on machine speed. Each settles: served or refused typed;
+ * C is served once A ends; every writer completes (a write step keeps the rows it was admitted
+ * until it has stored them, so writers no longer meet a memtable refusal beside B; memory/rstar-ordering.test.ts
  * holds the turnstile beside a holding request).
  */
 import fc from "fast-check";
@@ -58,7 +56,7 @@ interface History {
   readonly cancel: boolean;
   readonly writers: boolean;
   readonly running: boolean;
-  /** A log recycle between the writers' turns (#77 r3 review P1: it ended a turn silently). */
+  /** A log recycle between the writers' turns (must not end a turn silently). */
   readonly recycle: boolean;
 }
 
@@ -82,8 +80,7 @@ const history: fc.Arbitrary<History> = fc
       : h,
   )
   // Writers beside a read-only A only: beside a writable A they wait for its turn, not at the
-  // turnstile, and the DDL in A's setup makes a queued autocommit's plan stale (0A000) on this
-  // base (#69 plans on the turn instead).
+  // turnstile, and the DDL in A's setup makes a queued autocommit's plan stale (0A000).
   .map((h) => (h.a === "writable" && h.writers ? { ...h, writers: false } : h))
   // A running flush beside a read-only A only: it starts once A's setup has ended, and a writable
   // A holds the writer's turn then.
@@ -91,7 +88,7 @@ const history: fc.Arbitrary<History> = fc
 
 /**
  * A refusal: "53200", or "53200 memtable" for the write path's own memtable step, named apart so a
- * failure says which (R* PR 3a removed it beside B: a step keeps the rows it was admitted).
+ * failure says which (a step keeps the rows it was admitted beside B).
  */
 const describe = (error: unknown) => {
   const e = error as { name?: string; sqlState?: string; message?: string };
@@ -469,7 +466,7 @@ for (const seed of seedsFor("next-rstar-sessions", [0x72a1, 0x72a2]))
           expect(written, `${context}: every writer completes`).toBe("served");
         if (beside.writersBesideB && beside.written.length > 0)
           reach.reach("writers served beside a waiting B");
-        // Completes alone ⇒ completes beside B (the write path's memtable step too, since R* PR 3a).
+        // Completes alone ⇒ completes beside B (including the write path's memtable step).
         if (alone.step === "served")
           expect(beside.step, `${context}: completes beside B as it does alone`).toBe("served");
         reach.reach(h.a === "writable" ? "writable transaction" : "read-only transaction");

@@ -206,7 +206,7 @@ describe("EncodedTableScan and grouped-aggregate fast-path correctness (PGlite o
     try {
       await drive(scan, agg);
       // Warm cached pass: pages are already resident, so synchronous consumeEncodedDense runs all
-      // 4 ranges in-loop and MUST still honor R23 pacing yields between 2048-row ranges.
+      // 4 ranges in-loop and MUST still honor cooperative pacing yields between 2048-row ranges.
       const warmAnswers: unknown[][] = [];
       const warmSink: Operator = {
         push(batch) {

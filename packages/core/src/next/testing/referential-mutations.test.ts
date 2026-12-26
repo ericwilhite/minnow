@@ -1,4 +1,4 @@
-/** PG authority for concrete native RI, through real row writers and the B6 queue. */
+/** PG authority for concrete native RI, through real row writers and the trigger queue. */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { expect, it } from "vitest";

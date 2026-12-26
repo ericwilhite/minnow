@@ -1,7 +1,6 @@
 /**
  * The root-slot reads that decide whether an import published stay inside the memory cap, even
- * when finite work has taken every byte the reopen could use (#71 r8 review P2, the reviewer's
- * root-read-budget scenario).
+ * when finite work has taken every byte the reopen could use.
  *
  * Law (memory/README.md "Holder inventory", GOVERNOR-WAIT-POLICY): every byte the owner reads is
  * funded by a grant. The publication check reserves the maximum slot size before the baseline
@@ -263,7 +262,7 @@ for (const store of ["OPFS", "IndexedDB"] as const)
       expect(rows, "the snapshot is the database").toEqual([[1]]);
       expect(outcome).toMatchObject({ name: "ImportPublishedError", sqlState: "40003" });
       expect((outcome as Error).message).toMatch(/published/);
-      // Until a slot shows the new root (#71 r10 review P2: one is enough).
+      // Until a slot shows the new root (one is enough).
       expect(reads.length, "a slot read under pressure").toBeGreaterThan(0);
       expect(
         Math.max(...reads.map((read) => read.bytes)),

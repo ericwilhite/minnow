@@ -1,4 +1,4 @@
-/** R25.5: each index page's three bulk requests are queued before any completes. */
+/** Each index page's three bulk requests are queued before any completes. */
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { expect, it } from "vitest";
 import { ByteStore, LOAD_PAGE } from "./idb-bytes.js";

@@ -1,4 +1,4 @@
-/** R25/R5: retained allocator and retirement state survives the startup grant. */
+/** Retained allocator and retirement state survives the startup grant. */
 import { expect, it } from "vitest";
 import { seedsFor, mulberry32 } from "../../testing/seeds.js";
 import { createReach } from "../../testing/reach.js";

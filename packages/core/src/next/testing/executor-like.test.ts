@@ -58,7 +58,7 @@ it.each(seedsFor("next-like-sql", [0xb783, 0xb784]))(
         if (r.kind !== "rows" || !("batches" in r)) throw new Error("missing lazy rows");
         expect(oracleRows(r)).toEqual((await pg.query(sql)).rows);
       }
-      // Lead ruling 2026-11-12: uniform constant-fold error timing is a separate issue.
+      // Constant-fold errors on LIMIT 0 still raise their SQLSTATEs.
       for (const [sql, state] of [
         ["SELECT 1/0 LIMIT 0", "22012"],
         ["SELECT 'a' LIKE '%_\\' AS x LIMIT 0", "22025"],

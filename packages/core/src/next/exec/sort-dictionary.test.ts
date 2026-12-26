@@ -608,7 +608,7 @@ for (const seed of seedsFor("next-sort-dictionary-borrow", [0x83a1, 0x84a2]))
     reach.reach("borrow-only receiver");
   });
 
-// Agreed with #147 (direct radix): a direct-eligible sort keeps that route when its text payload
+// Direct radix: a direct-eligible sort keeps that route when its text payload
 // switches from dictionary to flat partway through, at no higher sort-charge peak.
 it("a direct-radix sort keeps its route when the text payload turns plain partway", async () => {
   const types = [INT, DBL, TEXT],

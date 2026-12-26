@@ -2,7 +2,7 @@
  * GOVERNOR-WAIT-POLICY point 5 over the governor's real holder queue (`servableNow`): every
  * request here is queued for real, and each outcome is observed from the drain.
  *
- * Law (memory/README.md, lead rulings 2026-11-24 on #71's review): a request is refused 53200
+ * Law (memory/README.md): a request is refused 53200
  * only if it could never be served beside what its statement keeps; otherwise it waits, and every
  * finite holder (anything the statement does not keep) is taken to release. The holder growth
  * queued ahead of it is run as the drain runs it: scanned (any that fits), by the drain's own room rule; growth that
@@ -52,9 +52,9 @@ const step = (
   );
 
 it("waits beside a finite independent holder, and is served once it releases", async () => {
-  // Reviewer P1: the statement holds 8, the writer 5 and asks 6 more, another holder 4. Judged on
-  // what is free now (3), the writer's 6 never fits and the statement was refused 53200; with the
-  // other holder released (it is finite) the writer's growth fits (13 + 6 ≤ 20).
+  // The statement holds 8, the writer 5 and asks 6 more, another holder 4. Judged on
+  // what is free now (3), the writer's 6 would not fit and the statement would be refused 53200;
+  // with the other holder released (it is finite) the writer's growth fits (13 + 6 ≤ 20).
   const governor = new Governor(CAP);
   const owner = new Owner(governor);
   const statement = await take(governor, "statement", 8 * MiB);
@@ -78,9 +78,9 @@ it("waits beside a finite independent holder, and is served once it releases", a
 });
 
 it("serves maintenance that fits past a head that waits, and bounds the statement so (work-conserving)", async () => {
-  // Reviewer P1 on #71: B asks 9 at the head, A behind it asks 7 and returns 2. With a FIFO
-  // maintenance tier A never passed B, B waited for the statement's own 8, and the statement was
-  // refused. R* (PR 2) scans the maintenance tier: A is served past B, returns 2, then B fits.
+  // B asks 9 at the head, A behind it asks 7 and returns 2. With a FIFO maintenance tier A would
+  // not pass B, B would wait for the statement's own 8, and the statement would be refused. R*
+  // scans the maintenance tier: A is served past B, returns 2, then B fits.
   // The bound runs the same order: the statement may get up to 20 − 8.
   const governor = new Governor(CAP);
   const owner = new Owner(governor);
@@ -130,8 +130,8 @@ it("waits behind holder growth the drain serves in order, and is served after it
 });
 
 it("credits a lent grant two queued jobs name once", async () => {
-  // Reviewer P1: two jobs of one owner both name its 5 MiB account. Counted per job, the bound
-  // grew by 5 MiB more than the owner could ever return (17 MiB, though the statement alone holds
+  // Two jobs of one owner both name its 5 MiB account. Counted per job, the bound would grow
+  // by 5 MiB more than the owner could ever return (17 MiB, though the statement alone holds
   // 8 of 20). The owner also lends 3 MiB no job returns: that stays kept.
   const governor = new Governor(CAP);
   const owner = new Owner(governor);
@@ -156,9 +156,9 @@ it("credits a lent grant two queued jobs name once", async () => {
 });
 
 it("drops a withdrawn job's owner record before the drain its withdrawal starts", async () => {
-  // Reviewer P2: a cancelled job's record outlived it through the drain its cancel ran, so the
-  // owner still reported everything it holds (as while its work is queued): 53200. Here the owner
-  // keeps all 5 while a job of its is queued and 1 otherwise (its reclaimer returns the rest).
+  // A cancelled job's record must not outlive it through the drain its cancel runs, or the owner
+  // would still report everything it holds (as while its work is queued) and trigger 53200. Here
+  // the owner keeps all 5 while a job of its is queued and 1 otherwise (its reclaimer returns the rest).
   const governor = new Governor(CAP);
   const chain = governor.openHolderChain("writer", "writer");
   const records = new Set<string>(["B"]);
@@ -215,9 +215,9 @@ it("drops a withdrawn job's owner record before the drain its withdrawal starts"
 });
 
 it("bounds an ordinary request beside a held loan by the drain's own room rule", async () => {
-  // Reviewer P2: the statement holds 8 and a loan of the whole reserve; the writer holds 5 and asks
+  // The statement holds 8 and a loan of the whole reserve; the writer holds 5 and asks
   // cap − reserve − 13 of ordinary growth. The drain serves that growth (loans do not count against
-  // the ordinary limit); the bound charged the loan to both limits and found nothing servable.
+  // the ordinary limit); the bound must not charge the loan to both limits.
   const governor = new Governor(CAP);
   const reserve = governor.reserveBytes;
   const owner = new Owner(governor);
@@ -245,8 +245,8 @@ it("bounds an ordinary request beside a held loan by the drain's own room rule",
 });
 
 it("refuses only the request whose leave hook throws, with that hook's error", async () => {
-  // Reviewer P3: the hook's error escaped through an unrelated grant's close(), untyped, and left
-  // the removed request pending.
+  // A throwing leave hook must refuse only its own request, never escape through an unrelated
+  // grant's close() or leave the removed request pending.
   const governor = new Governor(CAP);
   const blocker = await take(governor, "blocker", 16 * MiB);
   const fault = Object.assign(new Error("hook fault"), { sqlState: "55000" });
@@ -305,11 +305,11 @@ it("looks at each queued holder once per bound (one pass)", async () => {
   expect(governor.usedBytes).toBe(0);
 });
 
-it("counts what queued holder growth holds for a statement that does not hold the turn (r2 N1)", async () => {
-  // #71 r2 P2: the writer holds 8 and queues 5 of growth (a background flush's); a statement that
+it("counts what queued holder growth holds for a statement that does not hold the turn", async () => {
+  // The writer holds 8 and queues 5 of growth (a background flush's); a statement that
   // does not hold the turn keeps 8 and asks 1. The writer cannot release its 8 before its growth
   // is served, and 8 + 8 + 5 > 20: the growth never fits beside the statement, so neither does
-  // anything the statement asks. The bound took the writer's 8 for finite: a wait, then a stall.
+  // anything the statement asks. Taking the writer's 8 for finite would wait and stall.
   Governor.stallAfterMs = 2_000;
   const governor = new Governor(CAP);
   const chain = governor.openHolderChain("writer", "writer");
@@ -340,9 +340,9 @@ it("counts what queued holder growth holds for a statement that does not hold th
   expect(governor.usedBytes).toBe(0);
 });
 
-it("counts a loan inside the lent writer's grants as a loan (r2 N3, N3b)", async () => {
-  // #71 r2 P3: the lent writer account carries a reserve loan. The drain leaves loans out of the
-  // ordinary limit; the bound counted the lent bytes as used but not their loan as loaned.
+it("counts a loan inside the lent writer's grants as a loan", async () => {
+  // The lent writer account carries a reserve loan. The drain leaves loans out of the
+  // ordinary limit, so the bound must count lent loans as loaned rather than ordinary bytes.
   const governor = new Governor(CAP);
   const account = await take(governor, "writer account", 4 * MiB);
   const loan = await account.borrow(governor.reserveBytes);
@@ -363,7 +363,7 @@ it("counts a loan inside the lent writer's grants as a loan (r2 N3, N3b)", async
   expect(governor.usedBytes).toBe(0);
 });
 
-it("refuses only the request whose holdings or returns throw, typed, the drain going on (r2 N2, N4, N4b)", async () => {
+it("refuses only the request whose holdings or returns throw, typed, the drain going on", async () => {
   const governor = new Governor(CAP);
   const chain = governor.openHolderChain("writer", "writer");
   const blocker = await take(governor, "blocker", 15 * MiB);

@@ -2,10 +2,10 @@
  * An aggregate's result value larger than its admission is the typed memory refusal (53200),
  * never an untyped error.
  *
- * Astra's review of #53: `INSERT INTO t SELECT 11, string_agg($1, ''), 'x' FROM
- * generate_series(1, 11)` with a 1,000,000-character parameter, at 64 MiB beside another
- * connection's held read, threw the untyped "Result-owned buffers exceed their complete
- * admission" (exec/result-buffer.ts). `string_agg`'s value is not yet sized from its inputs (the
+ * `INSERT INTO t SELECT 11, string_agg($1, ''), 'x' FROM generate_series(1, 11)` with a
+ * 1,000,000-character parameter, at 64 MiB beside another connection's held read, must not throw
+ * an untyped "Result-owned buffers exceed their complete admission" (exec/result-buffer.ts).
+ * `string_agg`'s value is not yet sized from its inputs (the
  * sum of its inputs and separators, with a row-count bound: its own measured change); until
  * then its result allocation beyond the admission is refused typed.
  *

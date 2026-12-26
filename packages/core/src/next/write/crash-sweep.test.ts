@@ -1,5 +1,5 @@
 /**
- * The exhaustive crash sweep (review B3-p2a-1): one scenario crossing commits, memtable flushes,
+ * The exhaustive crash sweep: one scenario crossing commits, memtable flushes,
  * publishes (with retired extents), a CREATE INDEX build and a reopen, crashed at every physical
  * step of the simulated disk in turn (honest flush). After each crash the store reopens and must
  * hold every acknowledged change and nothing that was never attempted; the indexes must agree with

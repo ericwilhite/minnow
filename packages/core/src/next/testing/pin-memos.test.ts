@@ -1,5 +1,5 @@
 /**
- * The engine's memoized pin figures follow every change they cover (#71 r9 perf).
+ * The engine's memoized pin figures follow every change they cover.
  *
  * Law (memory/README.md "Execution admission", the memo list): a memo may only save reading an
  * unchanged figure again. A view's pin set's union (`ViewPinSpace`, kept under the reader

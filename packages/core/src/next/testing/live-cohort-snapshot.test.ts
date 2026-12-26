@@ -2,10 +2,9 @@
  * A live sweep's cohort reads one committed state, and every plan matches its snapshot's catalog,
  * even when a commit or DDL lands while the sweep runs.
  *
- * Neon's review of #59 (f361faf1): a read-only transaction now takes its snapshot at its first
- * statement, so `begin(true)` no longer pinned one. `LiveRuntime.#sweep` relied on it ("No
- * await between these pins: every session captures the same committed state"): it planned every
- * entry against the unpinned catalog, and each session pinned lazily when its worker reached
+ * A read-only transaction takes its snapshot at its first statement rather than at `begin(true)`.
+ * `LiveRuntime.#sweep` must pin explicitly so every session captures the same committed state
+ * instead of planning against an unpinned catalog and pinning lazily when each worker reaches its
  * `run`, after awaits. With more than eight queries (the worker cap), a commit between the first
  * eight runs and the rest split the cohort (LSN 2 and 3 delivered together), and a DROP TABLE
  * failed the late entries ("The plan was lowered at catalog version 1, the snapshot is at 4").

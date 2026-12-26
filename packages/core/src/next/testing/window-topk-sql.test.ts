@@ -82,7 +82,7 @@ for (const seed of seedsFor("next-window-topk-sql", [0xb720, 0xb721]))
             const expected = (await pg.query(sql, [], { rowMode: "array" })).rows;
             const bounds = rankingBounds(core.prepare(sql).plan.root);
             // PostgreSQL windowfuncs.c SupportRequestOptimizeWindowClause ignores rank frames;
-            // reviewed lower/windows.ts canonicalizes them to null before this optimization.
+            // lower/windows.ts canonicalizes them to null before this optimization.
             expect(bounds.size).toBe(1);
             const finish = Object.getOwnPropertyDescriptor(WindowOperator.prototype, "finish")
               ?.value as WindowOperator["finish"];
@@ -453,7 +453,7 @@ it("adapts bounded top-K path to groups * k, cuts dense_rank, and ramps/stops gr
   }
 }, 60_000);
 
-it("keeps bounded top-K memory proportional to groups*k, returns from GroupedRows, preserves skipped partition handover, and spills exact k rows (R3, R5)", async () => {
+it("keeps bounded top-K memory proportional to groups*k, returns from GroupedRows, preserves skipped partition handover, and spills exact k rows", async () => {
   const core = await new StorageCore().open();
   try {
     const both = async (sql: string) => {
@@ -480,7 +480,7 @@ it("keeps bounded top-K memory proportional to groups*k, returns from GroupedRow
       return core.lastProfile?.operators.find((o) => o.op === "window");
     };
 
-    // 1. Pin live row counts and bytes on large-group bounded top-K shapes (R3):
+    // 1. Pin live row counts and bytes on large-group bounded top-K shapes:
     //    4,200 groups x k=1 and 1,000 groups x k=17 must NEVER switch to GroupedRows or buffer
     //    the 70,000-row input; liveRows stays <= groups * k + one batch (inline k <= 256) or
     //    <= 1.5 * groups * k + one batch (buffered k > 256 with per-group tail <= k/2).
@@ -524,7 +524,7 @@ it("keeps bounded top-K memory proportional to groups*k, returns from GroupedRow
       }
     }
 
-    // 2. Way-back return from GroupedRows to GroupedTopK when table row count is unknown (R3):
+    // 2. Way-back return from GroupedRows to GroupedTopK when table row count is unknown:
     //    `WHERE id > 0` hides the scan row count, so at 32,768 rows (2,000 groups x k=16 = 32,000)
     //    the first phase hands off to GroupedRows; at 65,536 rows `groups * k * 2 <= rows`
     //    triggers #switchGroupedToTopK() and returns to bounded GroupedTopK before finish().
@@ -560,7 +560,7 @@ it("keeps bounded top-K memory proportional to groups*k, returns from GroupedRow
       }
     }
 
-    // 3. R5 mutant (hand-over's partition column):
+    // 3. Hand-over's partition column:
     //    A TEXT partition column (not referenced by window function args or ORDER BY) sets
     //    `skippedPartition = true` in GroupedTopK. When handing off to GroupedRows (1,000 groups
     //    x k=64 on 70k rows -> 64k * 3 >= 70k), #switchTopKToGrouped must reconstruct `pt`
@@ -580,7 +580,7 @@ it("keeps bounded top-K memory proportional to groups*k, returns from GroupedRow
       }
     }
 
-    // 4. R5 mutant (spilled cut keeps k-1 rows):
+    // 4. Spilled cut keeps all k winners (not k-1):
     //    Two partition columns route directly to GroupTopKOperator (not groupedSortable) in
     //    `keys` mode; selecting `w` keeps the 1.5 KB payload unpruned so it spills under a tight
     //    cap with strictly unique ascending keys (all k=5 winners per partition live in Run 1).
@@ -604,7 +604,7 @@ it("keeps bounded top-K memory proportional to groups*k, returns from GroupedRow
       ).toBeGreaterThan(0);
     }
 
-    // 5. P2-2 #1 (kills return-refused-chunk-lost):
+    // 5. Refused chunk during return from GroupedRows must still reach sort:
     //    When #switchGroupedToTopK() drains GroupedRows chunks back into GroupedTopK and
     //    topK.add(raw) is refused mid-drain, the refused chunk `raw` must still reach `this.#sort`.
     {
@@ -647,7 +647,7 @@ it("keeps bounded top-K memory proportional to groups*k, returns from GroupedRow
       }
     }
 
-    // 6. P2-2 #2 (kills batch-after-return-lost):
+    // 6. Triggering batch after return to GroupedTopK must not be dropped:
     //    When GroupedRows.add(batch) is refused while #canReturnToTopK(grouped, true) is true
     //    (groups * k * 4 <= grouped.rows * 3), #switchGroupedToTopK() succeeds and the triggering
     //    `batch` must be added to `this.#groupedTopK` rather than dropped.
@@ -678,7 +678,7 @@ it("keeps bounded top-K memory proportional to groups*k, returns from GroupedRow
       }
     }
 
-    // 7. P2-2 #3 (kills spill-partition-ids-from-0):
+    // 7. Spilled partition reconstruction must use each chunk's gid offset:
     //    A TEXT partition column (`pt`, skippedPartition = true) with >= 2 store chunks (> 2,048
     //    live rows) when #fallbackTopK() drains near the end of input must reconstruct chunk 1's
     //    partition strings from `gids` starting at `at = offsets[1] > 0`, not `0`.
@@ -715,7 +715,7 @@ it("keeps bounded top-K memory proportional to groups*k, returns from GroupedRow
       }
     }
 
-    // 8. P2-1 (spilled per-group cut backoff + GroupedRows.releaseTracking keeps "keys" mode):
+    // 8. Spilled per-group cut backoff + GroupedRows.releaseTracking keeps "keys" mode:
     //    Capture the real `WindowProfile` (including `sort.thresholdBytes`, `sort.mode`,
     //    `sort.spilledRuns`, and `groupedFallbacks`).
     const captureWindowProfile = async (

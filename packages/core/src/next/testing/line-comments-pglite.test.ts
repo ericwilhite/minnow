@@ -1,7 +1,7 @@
 /**
- * A `--` comment ends at a line feed or a carriage return in next/, as in PostgreSQL (scan.l:
- * `newline [\n\r]`), in queries and in the view, CHECK, generated-column and DEFAULT texts next/
- * stores. Each script runs in PGlite and in next/ through its client: both return the same rows
+ * A `--` comment ends at a line feed or a carriage return in Minnow, as in PostgreSQL (scan.l:
+ * `newline [\n\r]`), in queries and in the view, CHECK, generated-column and DEFAULT texts Minnow
+ * stores. Each script runs in PGlite and in Minnow through its client: both return the same rows
  * from its last statement, or both refuse the same statement.
  */
 import { PGlite } from "@electric-sql/pglite";
@@ -31,7 +31,7 @@ const SCRIPTS: ReadonlyArray<readonly string[]> = [
   ["SELECT 1 -- a /* b\r AS x"],
   ["SELECT 1 /* a -- b */ AS x"],
   ["SELECT '-- c\r' AS x"],
-  // The review of #96's stored shapes (P2-B), as next/ stores and reads them.
+  // Stored DDL/view/trigger shapes as Minnow stores and reads them.
   [
     "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)",
     "INSERT INTO t VALUES (1, 1), (2, 2)",
@@ -103,7 +103,7 @@ async function inNext(script: readonly string[]): Promise<Outcome> {
   }
 }
 
-describe("line comments in next/", () => {
+describe("line comments", () => {
   it("end at a line feed or a carriage return, as in PostgreSQL", async () => {
     const mismatches: string[] = [];
     for (const script of SCRIPTS) {

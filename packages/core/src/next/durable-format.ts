@@ -1009,7 +1009,7 @@ function canonicalVocabulary(value: unknown): string {
 
 /** FNV-1a is a source-vocabulary guard, NOT an on-disk checksum or an integrity boundary.
  * Required catalog field IDs/codecs participate. Read-optional fields need only a writer gate;
- * their source property names are not durable tags. B6 owns their capability classification. */
+ * their source property names are not durable tags. Lowering owns their capability classification. */
 export function nativeVocabularyFingerprint(
   schemas: Readonly<Record<string, readonly string[]>> = CATALOG_RECORD_SCHEMAS,
   features: ReadonlyArray<{

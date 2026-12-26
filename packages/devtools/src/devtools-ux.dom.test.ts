@@ -509,7 +509,7 @@ describe("1.0 explain viewer, ARIA roles, Escape handling, and destroy teardown"
     expect(desc.slice(2)).toEqual([2, 1, Number.NEGATIVE_INFINITY]);
   });
 
-  it("P3-16 & double-mount: sets isOpen=false on destroy() and cleans up prior mount on same root", () => {
+  it("double-mount: sets isOpen=false on destroy() and cleans up prior mount on same root", () => {
     const { target } = makeNativeStub();
     const host = document.createElement("div");
     document.body.append(host);

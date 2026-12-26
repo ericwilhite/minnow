@@ -390,7 +390,7 @@ describe("browser lane result checks", () => {
   });
 });
 
-describe("next/ results in the lane's canonical form", () => {
+describe("Minnow results in the lane's canonical form", () => {
   it("reads zone-less TIMESTAMP text as UTC whatever the host's zone", () => {
     const zone = process.env.TZ;
     process.env.TZ = "America/New_York";

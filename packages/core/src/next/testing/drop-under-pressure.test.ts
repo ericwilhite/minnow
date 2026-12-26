@@ -1,5 +1,5 @@
 /**
- * DROP TABLE under memory pressure beside waiting readers (#77 review, "DROP makes").
+ * DROP TABLE under memory pressure beside waiting readers.
  *
  * A read-only transaction A is older than two drops; A's wide read and C's wide read wait in the
  * governor (a finite holder takes most of the room: what is left, with the writer's idle credit
@@ -11,8 +11,8 @@
  *
  * Law: a refused metadata charge never escapes as an unhandled rejection, and leaves nothing half
  * done: the state without the dropped table becomes current once its pin is funded, and its
- * memory goes when the readers older than the drop close (the write path's ruling 5,
- * `write/engine.ts` `#dropTableState`). GOVERNOR-WAIT-POLICY point 5 and memory/README.md
+ * memory goes when the readers older than the drop close (`write/engine.ts` `#dropTableState`).
+ * GOVERNOR-WAIT-POLICY point 5 and memory/README.md
  * "Knots": C waits only for A's transaction (a finite holder once A
  * ends) and is never refused.
  */
@@ -76,7 +76,7 @@ it("drops a table's state under metadata pressure and refuses no bystander reade
     const drop2 = other.query("DROP TABLE dropped2").then(() => "served", describe);
     expect(await within(drop2, 2_000), "the DROP itself is answered").toBe("served");
     // The metadata retry publishes the state without it promptly, before A's transaction ends
-    // (#77 r2 review P3: counted as a metadata writer, its grown credit is not reclaimed).
+    // (counted as a metadata writer, its grown credit is not reclaimed).
     for (let k = 0; k < 200 && w.h.path.state().tables.size > 2; k++)
       await new Promise((resolve) => setTimeout(resolve, 10));
     expect(w.h.path.state().tables.size, "the drop publishes before A ends").toBe(2);
@@ -99,7 +99,7 @@ it("drops a table's state under metadata pressure and refuses no bystander reade
 }, 120_000);
 
 it("forgets a dropped table's pending index builds at once, though its state's pin waits", async () => {
-  // #77 r2 review P3: while a drop waits for its state's pin, the table's pending index records
+  // While a drop waits for its state's pin, the table's pending index records
   // must not stay (they would hold the root's LSN back, `#rootLsn`, and stop the log's recycle).
   // The pin is refused once (`tuning.beforeDropPublish`); the records are gone at that moment.
   let refuse = false;

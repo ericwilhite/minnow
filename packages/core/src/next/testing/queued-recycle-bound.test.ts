@@ -2,10 +2,10 @@
  * Work queued behind a statement's writer turn frees nothing for that statement, so it does not
  * suspend the statement's bound (GOVERNOR-WAIT-POLICY point 5; `LentHoldings.retained`).
  *
- * Review #51 (Astra), on its head: sequence writes start an automatic log recycle while a
- * statement holds the turn; the recycle waits for the writer slot, which the statement holds.
- * Counted as the writer's own work, it made the writer's holdings count nothing, so a request
- * that can never fit beside them waited forever (the recycle waits for the statement, the
+ * Sequence writes start an automatic log recycle while a statement holds the turn; the recycle
+ * waits for the writer slot, which the statement holds. Counting it as the writer's own work
+ * would zero the writer's holdings, leaving a request that cannot fit beside them waiting forever
+ * (the recycle waits for the statement, the
  * statement for memory its own writer keeps). A recycle counts only once it holds the slot.
  */
 import { expect, it } from "vitest";

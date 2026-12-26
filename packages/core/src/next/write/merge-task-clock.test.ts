@@ -1,4 +1,4 @@
-/** R23.5: a merge spends the same task budget as work before the merge began. */
+/** A merge spends the same task budget as work before the merge began. */
 import { expect, it, vi } from "vitest";
 import * as pipeline from "../exec/pipeline.js";
 import { createReach } from "../../testing/reach.js";

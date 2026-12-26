@@ -1,7 +1,7 @@
 import { runSliced, Slice } from "./slices.js";
 /**
  * The window operator against an oracle with PostgreSQL's window semantics: the reference
- * interpreter's `windowRows` (testing/ir-reference.ts on rebuild/lower-p2b, itself checked
+ * interpreter's `windowRows` (testing/ir-reference.ts, itself checked
  * against PostgreSQL), ported to rows here. Peers make the order of equal-key rows free, so the
  * oracle runs on the operator's own output order after checking that order is sorted; every
  * function value must then match exactly (float sums add in frame order on both sides).

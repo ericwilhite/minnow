@@ -426,9 +426,8 @@ for (const seed of seedsFor("next-registry-three-checkpoints", [0xb621, 0xb622])
   }, 60000);
 
 // A checkpoint that rejects on the command's root after the gate's caller aborted reports the
-// caller's reason, the first aborted source in order, as every check after a wait does (#84 round
-// 7 review, P2: seed 33953 of stopped-caller-gates saw `CancelledError` where the caller supplied
-// `Error("caller")`; native-command.ts's checkpoint checks the root when its pause ends).
+// caller's reason, the first aborted source in order, as every check after a wait does
+// (native-command.ts's checkpoint checks the root when its pause ends).
 it("a checkpoint rejecting on the root keeps the gate caller's earlier reason", async () => {
   const root = new AbortController(),
     caller = new AbortController();

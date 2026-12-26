@@ -1,4 +1,4 @@
-/** R23: the stop callback is honored at its first requested task slice, without more rows. */
+/** The stop callback is honored at its first requested task slice, without more rows. */
 import fc from "fast-check";
 import { afterAll, expect, it, vi } from "vitest";
 import { createReach, MERGE_STOP_STATES } from "../../testing/reach.js";

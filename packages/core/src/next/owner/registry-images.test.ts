@@ -1,4 +1,4 @@
-/** Actual native registry image storage, projected into the independently owned B6 copier. */
+/** Actual native registry image storage, projected into the row copier. */
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import {

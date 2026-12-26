@@ -391,7 +391,7 @@ function makeMockOwner(
   };
 }
 
-describe("Target 1 (P0): self-hosted hung owner worker is terminated and replaced", () => {
+describe("self-hosted hung owner worker is terminated and replaced", () => {
   it("terminates its own hung hosted worker on SILENT_PROBES_LIMIT, frees hostLock, and recovers both tabs", async () => {
     const registry = new TestLockRegistry();
     const broker = new Broker(registry.context());
@@ -562,7 +562,7 @@ describe("a terminated hung worker that the browser frees late", () => {
   });
 });
 
-describe("Target 2 (P0): hung remote owner is bounded to 10-15 s instead of ~45.5 s", () => {
+describe("hung remote owner is bounded to 10-15 s instead of ~45.5 s", () => {
   it.each([
     ["the wall clock runs on", 0],
     ["the wall clock is set back an hour", -3_600_000],
@@ -694,7 +694,7 @@ describe("Target 2 (P0): hung remote owner is bounded to 10-15 s instead of ~45.
   });
 });
 
-describe("Target 3 (P1): db.execute() passes mutation: true for exactly-once ledger retention on giveUp()", () => {
+describe("db.execute() passes mutation: true for exactly-once ledger retention on giveUp()", () => {
   it("emits OutcomeUnknownError and retains pending.seq on giveUp() for sent db.execute() DML", async () => {
     const ch = syncChannel();
     let mute = false;
@@ -755,7 +755,7 @@ describe("Target 3 (P1): db.execute() passes mutation: true for exactly-once led
   });
 });
 
-describe("Target 4 (P1): liveness lock is awaited before BEGIN/cursor and actual live flag is sent", () => {
+describe("liveness lock is awaited before BEGIN/cursor and actual live flag is sent", () => {
   it("awaits liveness lock before posting BEGIN/cursor, sends live: true, and frees writer slot immediately on crash", async () => {
     const registry = new TestLockRegistry();
     const broker = new Broker(registry.context());
@@ -896,7 +896,7 @@ describe("Target 4 (P1): liveness lock is awaited before BEGIN/cursor and actual
   });
 });
 
-describe("Target 5 (P1): 3+ tab reconnection storm wakes immediately on registered during settleSkew", () => {
+describe("3+ tab reconnection storm wakes immediately on registered during settleSkew", () => {
   it("wakes waiting tabs immediately when registered arrives during the 200 ms skew window instead of sleeping 1.2 s", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
     try {

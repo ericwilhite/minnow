@@ -818,7 +818,7 @@ describe("hash join: lifecycle", () => {
 
   it("runs synchronously end to end when nothing spills", async () => {
     const { governor, join } = await setup(spec("inner", types, types, 1), 64 << 20);
-    // No task yields (the task clock is frozen, and a task begins first: R23.5): the join itself
+    // No task yields (the task clock is frozen, and a task begins first): the join itself
     // never awaits.
     const options = { yieldIntervalMs: Infinity };
     const real = taskClock.now;

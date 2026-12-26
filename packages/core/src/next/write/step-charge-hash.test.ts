@@ -1,9 +1,9 @@
 /**
  * `deltaKeys` buckets a step's keys by a hash of their values (step-charge.ts `valueHash`) and
- * compares within a bucket. #70 round 6: distinct f64 keys past 2^53 or near 0, and int64 keys a
- * multiple of 2^32 apart, shared one hash (it multiplied then truncated a float, or kept the low
- * 32 bits of an integer), so a 2,048-row step compared every pair (118 ms a call). Law: equal
- * keys hash equal (-0 and 0, every NaN), and distinct keys of every value family spread.
+ * compares within a bucket. Distinct f64 keys past 2^53 or near 0, and int64 keys a
+ * multiple of 2^32 apart, must not collide into one bucket (a 2,048-row step comparing every pair
+ * takes ~118 ms). Law: equal keys hash equal (-0 and 0, every NaN), and distinct keys of every
+ * value family spread.
  */
 import { expect, it } from "vitest";
 import type { FlatVector } from "../vector/vector.js";

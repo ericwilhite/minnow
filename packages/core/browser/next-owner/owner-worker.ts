@@ -1,6 +1,6 @@
 /**
- * The owner worker of the browser lane: the next core's owner host (owner/host.ts) over real
- * lowering (lower/, B6) and the stand-in executor and write path (testing/owner-standins.ts), whose durable state lives in one OPFS file opened
+ * The owner worker of the browser suite: the owner host (owner/host.ts) over real
+ * lowering (lower/) and the stand-in executor and write path (testing/owner-standins.ts), whose durable state lives in one OPFS file opened
  * with a sync access handle (the fence) — or, where workers have no OPFS (WebKit's pinned Linux
  * build), in IndexedDB, fenced by the Web Lock alone.
  *

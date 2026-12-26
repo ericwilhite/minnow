@@ -298,7 +298,7 @@ describe("spill pages", () => {
     expect(() => decodeOrThrow(broken, [{ kind: "text" }])).toThrow(SpillCorruptionError);
   });
 
-  it("decodes into views of the page, charging only what must be copied (review B7-p2a #4)", () => {
+  it("decodes into views of the page, charging only what must be copied", () => {
     let charged = 0;
     let limit = Infinity;
     const charge = {
@@ -404,8 +404,8 @@ function gate(): { promise: Promise<void>; resolve: () => void } {
   return { promise, resolve };
 }
 
-describe("spill close failures are counted per file (review B7-p2b-2 #1)", () => {
-  it("one failed close is reported once when closeAll and release overlap (review probe)", async () => {
+describe("spill close failures are counted per file", () => {
+  it("one failed close is reported once when closeAll and release overlap", async () => {
     const files = new SpillFiles(new MemorySpillService(), 1, FREE);
     const run = new SpilledRun();
     await files.append(run, new Uint8Array(8), 1);
@@ -438,7 +438,7 @@ describe("spill close failures are counted per file (review B7-p2b-2 #1)", () =>
   });
 });
 
-describe("spill file lifecycle (review B7-p2a-2 #1)", () => {
+describe("spill file lifecycle", () => {
   it("closeAll waits for a late-created file's close", async () => {
     const service = new MemorySpillService();
     const create = gate();
@@ -526,7 +526,7 @@ describe("spill file lifecycle (review B7-p2a-2 #1)", () => {
   });
 });
 
-describe("spill decoding charges (review B7-p2a-2 #2, #3)", () => {
+describe("spill decoding charges", () => {
   const wide = (value: bigint): FlatVector => ({
     form: "flat",
     type: { kind: "decimal", precision: null, scale: 0 },

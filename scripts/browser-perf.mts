@@ -19,8 +19,8 @@
  *   --timeout-ms=<ms>               per-run deadline in the page (default 120000)
  *   --reload                        ignore cached databases and load again
  *   --update [--provisional|--final] write this profile's calibration to the baseline
- *   --measure-margin                check next/ before calibration, without thresholds or writes
- *   --limits                        judge next/ by the recorded cold and warm time limits instead
+ *   --measure-margin                check Minnow before calibration, without thresholds or writes
+ *   --limits                        judge Minnow by the recorded cold and warm time limits instead
  *                                   of ratios; the limits are set for the hosted runners
  *   --out=<dir>                     where to write cells.jsonl and summary.txt
  *   --no-confirm                    do not re-run flagged cells

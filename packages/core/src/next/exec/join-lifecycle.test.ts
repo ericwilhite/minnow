@@ -587,8 +587,8 @@ describe("join work is bounded by key bytes", () => {
       }
       expect(first).toBeLessThan(100);
       // ~128 MiB of key bytes in 4 ms slices: many segments. The count is wall time, so it
-      // falls as the work gets cheaper (encoded keys are no longer escaped: review B7-p2c-3 #4,
-      // 72 segments on a loaded host); the per-step work bound is the B7-p2c-2 suite below.
+      // falls as the work gets cheaper (encoded keys are not escaped: ~72 segments on a loaded
+      // host); the per-step work bound is checked in the suite below.
       expect(segments).toBeGreaterThan(20);
       expect(step.value?.inserted).toBe(2048);
       step.value?.close();
@@ -1024,7 +1024,7 @@ describe("encoded join keys copy text once, in steps", () => {
       expect(sync.hashes[0]).toBe(scratch.hashes[0]);
     }, 60_000);
 
-  // Review B7-p2c-4 (its probe): every copy counts, buffer growth included. Each step's bytes
+  // Every copy counts, buffer growth included. Each step's bytes
   // copied by Uint8Array.prototype.set (the writer's pieces, and any regrowth of the buffer
   // copying the written prefix) must stay within the budget.
   it("a 10 MiB key's copies, buffer growth included, stay within each step's budget", () => {
@@ -1145,7 +1145,7 @@ describe("encoded join keys copy text once, in steps", () => {
     });
 });
 
-// R23.4/R23.5: measure every readiness chain, including chains after earlier legitimate yields.
+// Measure every readiness chain, including chains after earlier legitimate yields.
 for (const blockEvery of [1, 2])
   it(`resolved readiness preserves the task clock, blocked every ${String(blockEvery)} outputs`, async () => {
     const now = taskClock.now;

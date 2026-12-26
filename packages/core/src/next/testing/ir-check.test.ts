@@ -394,7 +394,7 @@ describe("checkPlan: slot producers and every expression position", () => {
 });
 
 describe("checkPlan checks every aggregate against ir/functions.ts AGGREGATES", () => {
-  /** The review's plan: SUM's argument a lowered text literal, its result and outputs text. */
+  /** Plan with SUM over a lowered text literal, its result and outputs text. */
   function sumOfText(): { plan: PhysicalPlan; check: (plan: PhysicalPlan) => () => void } {
     const { plan, check } = setup();
     const text = plan("SELECT 'a' AS t");

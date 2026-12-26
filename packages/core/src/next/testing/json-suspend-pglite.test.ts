@@ -421,7 +421,7 @@ it("volatile random() and gen_random_uuid() are never re-evaluated on suspension
               for (const r of rows) expect(r.a).toBe(`v${String(r.id)}`);
             }
 
-            // 6. R5 mutant (filter retry uses a new epoch):
+            // 6. Filter retry keeps the same volatile epoch:
             //    random() < 0.5 AND d->>'a' = 'v' || id AND id >= (SELECT min(id) FROM v)
             //    suspends on d->>'a', then hits DeferredInitPlanError on the scalar subquery;
             //    FilterOperator retries via host.continueAsync() in the SAME epoch so Math.random()
@@ -542,7 +542,7 @@ it("RowExpressionHost invalidates cached node output when the same node is evalu
     expect((v2.data as { values: Int32Array }).values[1]).toBe(12);
     expect((v2.data as { values: Int32Array }).values[3]).toBe(32);
 
-    // R5 mutant (random() memo ignores the selection):
+    // random() memo must respect the active selection:
     // Evaluating the same compiled random() / gen_random_uuid() kernel on a different selection
     // within the same volatile epoch must recompute rather than returning stale slots.
     const compiledRandom = compileExpr(

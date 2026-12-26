@@ -11,10 +11,10 @@
  * - A constant with a point and no digits after it adds no fraction digit: `5.` is the numeric 5,
  *   `5.e1` is 50, `1_000.` is 1000.
  *
- * Each case runs on PGlite and on next/: the same SQLSTATE, or the same result type and text.
+ * Each case runs on PGlite and on Minnow: the same SQLSTATE, or the same result type and text.
  *
  * The pinned grids below cover operand × cast × form in a plain select list. The property at the
- * end adds the statement context as a generator dimension (#99 r1 review): the front end rewrites
+ * end adds the statement context as a generator dimension: the front end rewrites
  * a select list beside a window function (`desugarWindows` computes each window-free subtree as a
  * hidden column) and tokenizes a statement with a placeholder a second time
  * (`namedPlaceholders`), and either can lose the minus's reading.
@@ -34,7 +34,7 @@ let db: MinnowDatabaseClient;
 const SETUP = [
   "CREATE TABLE m (id integer PRIMARY KEY, si smallint, i integer, g bigint, n numeric, n31 numeric(3, 1), r real, f double precision)",
   "INSERT INTO m VALUES (1, 7, 7, 7, 2.50, 2.5, 2.5, 2.5), (2, -32768, -2147483648, -9223372036854775808, 0, -0.5, -0.5, -0.5)",
-  // One row each, for the property: next/ evaluates a window's argument and a decorrelated
+  // One row each, for the property: Minnow evaluates a window's argument and a decorrelated
   // subquery's select list on rows PostgreSQL never evaluates (WINDOW_AND_DECORRELATED_ARGS_
   // EVALUATED_EAGERLY, on main too), so each of its statements reads a one-row table.
   "CREATE TABLE m1 (id integer PRIMARY KEY, si smallint, i integer, g bigint, n numeric, n31 numeric(3, 1), r real, f double precision)",
@@ -64,7 +64,7 @@ type Case = readonly [expression: string, params: readonly string[], row?: numbe
 
 /**
  * A float as the value it names: PostgreSQL writes a real's shortest float4 text (`-9.223372e+18`),
- * next/ returns the number (-9223372036854775808).
+ * Minnow returns the number (-9223372036854775808).
  */
 const outcome = (type: string, text: string): Outcome =>
   `${type} ${
@@ -136,7 +136,7 @@ const OPERANDS: readonly Case[] = [
   ["'-9223372036854775808'", []],
   ["9223372036854775808", []],
 ];
-// A text operand cast to real or double precision is outside next/ (0A000 "casts from text",
+// A text operand cast to real or double precision is outside Minnow (0A000 "casts from text",
 // with or without a minus); those operands meet the float types as constants only.
 const TEXT_OPERAND = /^'|^\$1$/u;
 const TARGETS = [
@@ -195,7 +195,7 @@ describe("prefix minus and casts", () => {
 
   it("keeps the operand's type beside a window function", async () => {
     // The front end computes a window's select item over hidden columns of an inner block; the
-    // minus stays outside them (#99 r1 review: these served integer or double precision).
+    // minus stays outside them (preserving smallint instead of widening to integer/double).
     const cases: Case[] = [
       ["-min(si) OVER ()::smallint", [], 2],
       ["-sum(i) OVER ()::smallint", []],
@@ -251,7 +251,7 @@ describe("a numeric constant with a trailing point", () => {
       "-5.::integer",
       ".5",
       "5.0",
-      // A statement naming a placeholder is tokenized again for its names, as next/ reads it.
+      // A statement naming a placeholder is tokenized again for its names, as Minnow reads it.
       "$1::integer + 1_000.",
       "$1::integer + 1_000.e1",
     ];
@@ -268,14 +268,14 @@ describe("prefix minus in every statement context", () => {
     readonly point?: true;
   }
   const operands: readonly Operand[] = [
-    // Qualified: next/ does not resolve an unqualified outer column inside a FROM-less subquery
-    // (42703, on main too), which the subquery context would otherwise meet.
+    // Qualified: Minnow does not resolve an unqualified outer column inside a FROM-less subquery
+    // (42703), which the subquery context would otherwise meet.
     ...["si", "i", "g", "n", "r", "f"].map((c): Operand => ({
       text: `m.${c}`,
       kind: "column",
       params: [],
     })),
-    // next/ refuses first_value without ORDER BY (42601) and max or sum over numeric (0A000),
+    // Minnow refuses first_value without ORDER BY (42601) and max or sum over numeric (0A000),
     // with or without a minus, so the window operands avoid them.
     { text: "min(si) OVER ()", kind: "window", params: [] },
     { text: "first_value(r) OVER (ORDER BY id)", kind: "window", params: [] },
@@ -334,7 +334,7 @@ describe("prefix minus in every statement context", () => {
           params,
         };
       case "subquery": {
-        // Correlated (m.id), so next/ plans it as an apply, not an init plan (0A000 there).
+        // Correlated (m.id), so Minnow plans it as an apply, not an init plan (0A000 there).
         const sub = `(SELECT ${expression} WHERE m.id > 0)`;
         return {
           pg: `SELECT pg_typeof(${sub})::text, (${sub})::text ${from}`,
@@ -398,7 +398,7 @@ describe("prefix minus in every statement context", () => {
     })
     .filter(
       ({ operand, cast, context }) =>
-        // next/ has no casts from text to a float (0A000), with or without a minus.
+        // Minnow has no casts from text to a float (0A000), with or without a minus.
         !(operand.kind === "untyped" && (cast === "real" || cast === "double precision")) &&
         // A window function inside a scalar subquery would aggregate the outer row.
         !(operand.kind === "window" && context === "subquery"),

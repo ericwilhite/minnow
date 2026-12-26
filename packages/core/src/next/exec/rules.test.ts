@@ -1,6 +1,6 @@
 /**
  * `compileTableRules` (exec/rules.ts): the expressions lowering hands over must match the table
- * exactly, and a table without rules gets free no-op rules. Evaluation is Phase 2.
+ * exactly, and a table without rules gets free no-op rules.
  */
 import { describe, expect, it } from "vitest";
 import type { ColumnDef, TableDef } from "../access/catalog.js";

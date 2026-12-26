@@ -167,7 +167,7 @@ describe("ORDER BY vs PostgreSQL", () => {
     }, 120_000);
 });
 
-describe("ORDER BY vs PostgreSQL at the prefix-word boundaries (review B7-p2b-1 probe)", () => {
+describe("ORDER BY vs PostgreSQL at the prefix-word boundaries", () => {
   it("text keys around the 4 × PREFIX_WORDS byte prefix, both directions and NULLS", async () => {
     // Keys equal through the prefix words and differing just past them, or ending inside them.
     const values = [

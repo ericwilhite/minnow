@@ -17,9 +17,8 @@
  *   forever for a doubled credit of exactly the usable capacity, which its own result grant and
  *   the writer's live bytes kept out of reach.
  *
- * Since statement-sizing PR 2 the 3.25 MiB row is written, and no generated history at this cap
- * reaches the memtable's refusal (the fixed buffers refuse first): its mapping to 53200 is
- * forced in one test here.
+ * The 3.25 MiB row fits at this cap, and no generated history at this cap reaches the memtable's
+ * refusal (the fixed buffers refuse first): its mapping to 53200 is forced in one test here.
  *
  * Every statement here either writes its row exactly or is refused with 53200 writing nothing,
  * and every read either returns exactly the written rows or is refused with 53200. A stall fails
@@ -199,15 +198,15 @@ it("refuses it before waiting while another statement holds memory too", async (
 }, 60_000);
 
 it("writes the 3.25 MiB VALUES row whose memtable refusal was once untyped", async () => {
-  // The memtable now charges what a step allocates, from the writer's idle credit too
-  // (statement-sizing PR 2): the row fits at this cap.
+  // The memtable charges what a step allocates, from the writer's idle credit too: the row fits
+  // at this cap.
   const [outcome] = await run([{ form: "values", width: 3_407_872, copies: 1 }]);
   expect(outcome?.refused).toBeNull();
 }, 60_000);
 
 it("reports the write path's memtable refusal through SQL as the typed 53200, writing nothing", async () => {
-  // Forced: no generated history at this cap reaches the memtable's refusal since PR 2 (the
-  // fixed buffers refuse first); the mapping must hold wherever it is reached.
+  // Forced: no generated history at this cap reaches the memtable's refusal (the fixed buffers
+  // refuse first); the mapping must hold wherever it is reached.
   const core = new StorageCore();
   Object.defineProperty(core.harness, "governor", { value: new Governor(CAP) });
   await core.open();

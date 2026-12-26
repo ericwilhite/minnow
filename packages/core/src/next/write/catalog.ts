@@ -978,7 +978,7 @@ export class Catalog implements CatalogView {
           index.columnIds
             .slice(columnIds.length)
             .every((id) => columns.find((column) => column.id === id)?.nullable === false);
-        // Only the primary key's index or one next/ built may support the key, never a UNIQUE
+        // Only the primary key's index or one the engine built may support the key, never a UNIQUE
         // constraint's or a user's: PostgreSQL lets a user drop their own
         // index, a unique one included, whatever foreign keys the table has.
         const reusable = (index: IndexDef) =>
@@ -1039,7 +1039,7 @@ export class Catalog implements CatalogView {
         ? {}
         : { dependencies: resolveDependencies(check.dependencies, ids) }),
     }));
-    // A support next/ built goes once no enforced key uses it (PostgreSQL has no such index).
+    // A support index the engine built goes once no enforced key uses it (PostgreSQL has no such index).
     const supports = new Set(foreignKeys.map((key) => key.supportIndexId));
     const table: TableDef = {
       id: tableId,

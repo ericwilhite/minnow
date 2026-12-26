@@ -1,5 +1,5 @@
 /**
- * The interaction-plan simulator's generated plans, shadow model and judgments over next/,
+ * The interaction-plan simulator's generated plans, shadow model and judgments over Minnow,
  * through the public owner path (simulator-driver.ts). Every plan must run to the end with no
  * skipped or gap-stopped interactions. Replay a seed with MINNOW_SEED.
  */
@@ -72,7 +72,7 @@ const SETS: ReadonlyArray<[string, InteractionPlanOptions, readonly number[]]> =
     seedsFor("interaction-simulator-next-full-text", [1, 2, 3, 4]),
   ],
 ];
-describe.each(SETS)("interaction simulator over next/: %s", (name, options, seeds) => {
+describe.each(SETS)("interaction simulator: %s", (name, options, seeds) => {
   const reach = createReach(`interaction simulator over next/: ${name}`, DECLARED[name] ?? []);
   afterAll(() => {
     if (process.env.MINNOW_SEED === undefined) reach.assertReached();
@@ -100,7 +100,7 @@ describe.each(SETS)("interaction simulator over next/: %s", (name, options, seed
  * Both foreign-key sides, pinned (the generated plans rarely delete a RESTRICT-referenced parent):
  * an insert naming no parent is refused as the referencing side, and a delete of a referenced
  * parent as the referenced side. Each must be judged by its own side (PostgreSQL's 23503 "is not
- * present in table" vs "is still referenced from table"; next/'s typed `problem`).
+ * present in table" vs "is still referenced from table"; Minnow's typed `problem`).
  */
 it("judges each foreign-key side by its own refusal (pinned plan)", async () => {
   const parent = { name: "p", columns: [{ name: "c0", type: "integer" as const, nullable: true }] };

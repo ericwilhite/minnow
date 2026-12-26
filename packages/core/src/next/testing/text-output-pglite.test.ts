@@ -134,7 +134,7 @@ for (const seed of seedsFor("text-output", [47065, 47066]))
         },
       );
       reach.assertReached();
-      // Pin the review's ordinary SQL path independently of storage fixtures.
+      // Pin the ordinary SQL text-concatenation path independently of storage fixtures.
       const pinned = await core.execute("SELECT 'x'||1 a,TRUE::text b");
       if (!("batches" in pinned)) throw new Error("Rows required");
       expect(oracleRows(pinned)).toEqual((await pg.query("SELECT 'x'||1 a,TRUE::text b")).rows);

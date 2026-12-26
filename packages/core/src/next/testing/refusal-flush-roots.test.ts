@@ -84,7 +84,7 @@ type Case = typeof caseArb extends fc.Arbitrary<infer T> ? T : never;
  * leaves no frozen memtable behind (its rows never left the live one), and is kept as coverage.
  */
 const PINNED: Case[] = [
-  // #70's counterexample class: a cap refusal over separately created indexes.
+  // A cap refusal over separately created indexes.
   {
     tables: 3,
     unique: false,
@@ -229,7 +229,7 @@ for (const seed of seedsFor("next-refusal-flush-roots", [0x7f1, 0x7f2]))
             statement.rollback();
             tx.rollback();
           }
-          // The outcome this history chose, exactly (#86 review: a memory refusal where a cancel
+          // The outcome this history chose, exactly (a memory refusal where a cancel
           // was intended, or a refusal where a commit was, must fail the history).
           if (c.first === "commit") expect(refused, "the first transaction commits").toBeNull();
           if (c.first === "cancel") {

@@ -950,7 +950,7 @@ describe("root-listed keeper pages", () => {
     const retiredBy = new Set<number>();
     const added: Array<{ offset: number; length: number }> = [];
     harness.extentDeltas = {
-      // R25 now supplies the root field and real keeper pages. The observer sees their
+      // The extent-list keeper supplies the root field and real keeper pages. The observer sees their
       // retirement in released; an extra unlisted sink allocation is never root ownership.
       prepare: (_attempt, delta) => {
         for (const extent of delta.added) added.push(extent);
@@ -1001,7 +1001,7 @@ describe("root-listed keeper pages", () => {
   });
 
   it("with no pin, a retired page waits for the next publish like a released extent: the previous root stays intact", async () => {
-    // R8 (storage/extents.ts): space retired by the publish of generation g is reused only once
+    // Space retired by the publish of generation g is reused only once (storage/extents.ts)
     // g + 1 is durable; until then the other root slot holds g − 1, the root a reopen may choose,
     // so whatever it reaches must stay readable. Every writer of generation g allocates before
     // g + 1 is durable: none may get the page, nor a `released` extent of the same publication.

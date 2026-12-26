@@ -1,5 +1,5 @@
 /**
- * The R* admission order (admission-ordering council 2026-11-24, adopted by the lead): the tiers
+ * The R* admission order: the tiers
  * below loans and reads are maintenance (holder growth), the session tier (requests of statements
  * that keep credit while they wait) and new admissions. Every request here is queued for real and
  * observed through the drain (`observeGrants`).
@@ -75,7 +75,7 @@ it("serves no session request while maintenance waits, and no admission while th
       label: "maintenance",
       grants: [{ label: "maintenance", minimumBytes: 2 * MiB, spillable: false }],
       holdsCredit: chain,
-      // The owner's work names what it holds (here nothing): finite (#71 r3: one naming nothing
+      // The owner's work names what it holds (here nothing): finite (a holder naming nothing
       // holds credit nobody named).
       returns: () => [],
     })
@@ -304,7 +304,7 @@ it("keeps a session request that fits waiting while maintenance waits", async ()
       label: "maintenance",
       grants: [{ label: "maintenance", minimumBytes: 4 * MiB, spillable: false }],
       holdsCredit: chain,
-      // The owner's work names what it holds (here nothing): finite (#71 r3: one naming nothing
+      // The owner's work names what it holds (here nothing): finite (a holder naming nothing
       // holds credit nobody named).
       returns: () => [],
     })
@@ -324,7 +324,7 @@ it("keeps a session request that fits waiting while maintenance waits", async ()
   expect(governor.usedBytes).toBe(0);
 });
 
-it("closes the turnstile for a request in the session tier, and serves it within the bound (#77 review)", async () => {
+it("closes the turnstile for a request in the session tier, and serves it within the bound", async () => {
   // As S11, but B's statement keeps 1 MiB while it waits (its prepared source recipe, as every
   // executor query does once prepared): B waits in the session tier, not the admissions. The
   // turnstile still closes after WRITER_TURN_LIMIT turns, and B is served once the writer idles.
@@ -370,7 +370,7 @@ it("closes the turnstile for a request in the session tier, and serves it within
   expect(governor.usedBytes).toBe(0);
 });
 
-it("counts an identity pin of an uncounted owner on its own beside the only owner (#71 r6 D14)", async () => {
+it("counts an identity pin of an uncounted owner on its own beside the only owner", async () => {
   // W (8 MiB) keeps a waiting statement's 6 MiB pin, but no queued work or member of W is
   // counted; B (2 MiB) is the only owner counted, through its queued job J (10). The pin is W's
   // space's: it lies in no counted owner, so it counts on its own: 6 + 2 + 10 > 17.5, J never

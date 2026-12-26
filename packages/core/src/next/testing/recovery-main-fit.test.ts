@@ -1,5 +1,5 @@
 /**
- * An intact store a supported writer produced opens (#70 round 13 review, P1a and P1b).
+ * An intact store a supported writer produced opens.
  *
  * Law: recovery replays committed transactions and discards a torn tail (format/log-frame.ts:
  * `commit` is called only for a complete, validated transaction). Under a memory cap it may refuse
@@ -9,11 +9,11 @@
  *
  * - Torn multipart prefix: one 36 MiB transaction over six tables, cut by power loss after its
  *   28th frame. The prefix has no commit marker, so recovery opens the acknowledged row alone. Round
- *   13 charged the prefix's frame copies as they arrived and refused at 24 MiB (21.9 MiB needed).
+ *   Charging the prefix's frame copies as they arrive would refuse at 24 MiB (21.9 MiB needed).
  *   The same transaction complete still refuses at 24 MiB, and opens on the same store at 96 MiB.
- * - Safe BIGINT row: one committed row of 1,024 non-null BIGINTs (values 0…1023). Round 13 quoted a
- *   NULL bitmap and a widened int64 array per column that a safe non-null vector never makes, and
- *   refused at 40 MiB (36.6 MiB needed).
+ * - Safe BIGINT row: one committed row of 1,024 non-null BIGINTs (values 0…1023). Quoting a
+ *   NULL bitmap and a widened int64 array per column that a safe non-null vector never makes
+ *   would refuse at 40 MiB (36.6 MiB needed).
  */
 import { expect, it } from "vitest";
 import { MinnowDatabaseClient } from "../owner/database-client.js";

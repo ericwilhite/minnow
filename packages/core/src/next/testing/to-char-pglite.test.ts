@@ -64,7 +64,7 @@ const numbers = fc
   );
 
 const VALUES = ["i", "b", "n", "m", "f", "r"];
-/** An instant as both engines read it: ISO 8601 writes 1 BC as year 0000, and 2 BC as -000001. */
+/** An instant as Minnow and PostgreSQL read it: ISO 8601 writes 1 BC as year 0000, and 2 BC as -000001. */
 function instantText(milliseconds: number): string {
   const date = new Date(milliseconds),
     year = date.getUTCFullYear(),

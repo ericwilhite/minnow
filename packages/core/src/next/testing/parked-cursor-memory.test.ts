@@ -171,7 +171,7 @@ it("leaves the window at 64 MB to the first cursor that can use it", async () =>
 });
 
 it("lets every write through beside six cursors at 64 MB", async () => {
-  // Each cursor with a window of 1 MiB leaves the writes 1 of 8 (the review of a4ac15aca).
+  // Each cursor with a 1 MiB window leaves room for writes at 64 MB.
   const owner = await publicOwner({ capBytes: 64 * MIB });
   const { governor } = owner.core.harness;
   try {

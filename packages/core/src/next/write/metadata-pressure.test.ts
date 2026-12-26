@@ -161,7 +161,7 @@ for (const backend of ["memory", "indexeddb"] as const)
                 await (
                   await tx.commit(null)
                 ).durable;
-                // The reviewer's second commit forces the first commit's frozen prefix to flush.
+                // The second commit forces the first commit's frozen prefix to flush.
                 const id = next++;
                 await autocommit(path, (st) => st.table(table).insert(batch(ints([id])), null));
                 expected.push([id]);

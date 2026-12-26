@@ -1,6 +1,6 @@
 /**
- * A replay whose steps run at once on their coarse bound (write/engine.ts `#replayRows`, #70 round
- * 16) admits, waits and is served exactly as the precise-bound engine does, under generated
+ * A replay whose steps run at once on their coarse bound (write/engine.ts `#replayRows`)
+ * admits, waits and is served exactly as the precise-bound engine does, under generated
  * concurrent schedules of competing admissions.
  *
  * Law: the governor contract (memory/governor.ts rules 2/4/5/7): replay admits a step before it

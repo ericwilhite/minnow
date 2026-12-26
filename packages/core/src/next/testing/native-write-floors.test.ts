@@ -99,7 +99,7 @@ async function history(
         `CREATE OR REPLACE FUNCTION f_${body.name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ${body.sql}; RETURN ${body.ret}; END $$; CREATE TRIGGER ${body.name} AFTER ${body.event} ON t FOR EACH ROW EXECUTE FUNCTION f_${body.name}()`,
       );
     }
-    // Wide text is bound as a parameter: the same statement and value for both engines.
+    // Wide text is bound as a parameter: the same statement and value for Minnow and PostgreSQL.
     const statements: Array<{ kind: string; sql: string; params: string[] }> = [
       {
         kind: "native insert",

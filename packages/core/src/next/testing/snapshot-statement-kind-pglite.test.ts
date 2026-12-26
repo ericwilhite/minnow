@@ -2,24 +2,24 @@
  * A statement takes its transaction's snapshot exactly when PostgreSQL's would, except where
  * PostgreSQL rejects the text before taking one (divergence `syntax-error-snapshot`).
  *
- * The law next/ follows (lead ruling 2026-11-23, after Neon's review of #59):
+ * The law Minnow follows:
  * - A statement that lowers: its planned kind decides (owner/compose.ts `#guard`).
- * - A statement that fails to lower: next/'s parser reads a subset of PostgreSQL's grammar, so its
+ * - A statement that fails to lower: Minnow's parser reads a subset of PostgreSQL's grammar, so its
  *   failure says nothing about PostgreSQL's raw parse. It counts as raw-parsed, and takes the
  *   snapshot unless its first word starts a statement that takes none (lower/snapshot-rule.ts):
  *   whitespace, leading semicolons and both comment forms (a `--` comment ends at `\n` or `\r`)
  *   skipped first.
- * - So a raw syntax error, or several statements in one request, takes the snapshot in next/ and
+ * - So a raw syntax error, or several statements in one request, takes the snapshot in Minnow and
  *   none in PostgreSQL, unless its first word takes none.
  *
  * Law: PostgreSQL 18 takes the transaction snapshot once a statement's raw parse succeeds:
  * `analyze_requires_snapshot` for queries and data statements, before analysis; utility
  * statements when they run, unless `PlannedStmtRequiresSnapshot` (utility.c) refuses them
  * (transaction control, LOCK, SET, RESET, SHOW, SET CONSTRAINTS, FETCH, MOVE, LISTEN, NOTIFY,
- * UNLISTEN, CHECKPOINT). Observed in PGlite and in next/ the same way: after `BEGIN ISOLATION
+ * UNLISTEN, CHECKPOINT). Observed in PGlite and in Minnow the same way: after `BEGIN ISOLATION
  * LEVEL REPEATABLE READ READ ONLY; SAVEPOINT s; <statement>; ROLLBACK TO s; RELEASE s`, changing
  * the isolation level is refused with 25001 exactly when the statement took the snapshot.
- * `pg.query` is PostgreSQL's extended protocol, as next/'s requests are: one statement each.
+ * `pg.query` is PostgreSQL's extended protocol, as Minnow's requests are: one statement each.
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
@@ -39,11 +39,11 @@ const SETUP = [
 ];
 
 /**
- * Statements by kind; each kind's snapshot is PostgreSQL's (probed), and next/'s follows it
+ * Statements by kind; each kind's snapshot is PostgreSQL's (probed), and Minnow's follows it
  * except for `syntax` and `several`, the divergence.
  */
 const STATEMENTS = {
-  // PostgreSQL's raw parse fails; the first word takes a snapshot: next/ takes one.
+  // PostgreSQL's raw parse fails; the first word takes a snapshot: Minnow takes one.
   syntax: [
     "SELEC 1",
     "SELECT FROM WHERE",
@@ -65,7 +65,7 @@ const STATEMENTS = {
     "ſelect 1",
   ],
   // Several statements: PostgreSQL's extended protocol refuses them before any snapshot (42601,
-  // "cannot insert multiple commands into a prepared statement"); next/ refuses them too, and
+  // "cannot insert multiple commands into a prepared statement"); Minnow refuses them too, and
   // the first word decides.
   several: ["SELECT 1; SELECT 2", "SELECT 1; SELEC 2", "VALUES (1); SET search_path = public"],
   // PostgreSQL's raw parse fails, and the first word takes none: neither takes one.
@@ -84,9 +84,8 @@ const STATEMENTS = {
     "CALL no_such()",
     "DROP TABLE missing_table",
   ],
-  // Parsed and run by PostgreSQL; refused by next/ after it read them, or before (it does not
-  // read them): both take one. Neon's review of #59 lists the second group: valid PostgreSQL
-  // that #59's token rules claimed PostgreSQL rejects.
+  // Parsed and run by PostgreSQL; refused by Minnow after it read them, or before (valid
+  // PostgreSQL forms outside Minnow's grammar): both take a snapshot.
   valid: [
     "SELECT id FROM t WHERE id IN (SELECT t.id FROM u)",
     "SELECT EXISTS (VALUES (1))",
@@ -146,7 +145,7 @@ type Kind = keyof typeof STATEMENTS;
 
 /** Kinds where PostgreSQL takes the snapshot. */
 const POSTGRES_TAKES: ReadonlySet<Kind> = new Set<Kind>(["analysis", "valid"]);
-/** Kinds where next/ takes it although PostgreSQL does not (divergence syntax-error-snapshot). */
+/** Kinds where Minnow takes it although PostgreSQL does not (divergence syntax-error-snapshot). */
 const DIVERGES: ReadonlySet<Kind> = new Set<Kind>(["syntax", "several"]);
 
 /** Text before the statement that PostgreSQL's scanner skips. */
@@ -261,7 +260,7 @@ it("takes no snapshot for PREPARE TRANSACTION (PostgreSQL's ends the transaction
   // PostgreSQL ends the transaction (55000, then 25P01), so its probe cannot see this one:
   // `PlannedStmtRequiresSnapshot` refuses TransactionStmt (utility.c) is the authority.
   expect((await tookSnapshot(next, "PREPARE TRANSACTION 'x'")).took).toBe(false);
-  // Neon's re-check of #59 (4d9e0a44): a dollar-quoted identifier with an astral tag is a string.
+  // A dollar-quoted identifier with an astral tag is a string.
   expect((await tookSnapshot(next, "PREPARE TRANSACTION $𝕏$x$𝕏$")).took).toBe(false);
   expect((await tookSnapshot(next, "PREPARE p AS SELECT 1")).took).toBe(true);
 });

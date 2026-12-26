@@ -1,16 +1,13 @@
 /**
- * A queued writer's listener goes when the slot is handed to it (#84 round 3 review, P2: a
- * successful hand-off left it on the caller's signal, which kept every closed write path
- * reachable while the signal lived: 32 paths and 256 listeners on one caller). Law: the
+ * A queued writer's listener goes when the slot is handed to it (otherwise it stays on the
+ * caller's signal and keeps closed write paths reachable while the signal lives). Law: the
  * listener's lifetime is the wait's (write/engine.ts `#takeSlot`).
  *
- * Round 4 (#84 round 4 review): every way out of the wait removes it, a close's rejection too
- * (eight closes with eight queued writers each left 56 listeners and all eight closed paths
- * reachable), and a write path whose open fails after it registered its commit listener removes
- * it from the signal it was added to (eight failed opens left eight on the caller's follower).
+ * Every way out of the wait removes it, including a close's rejection, and a write path whose
+ * open fails after registering its commit listener removes it from the signal it was added to.
  *
- * #122 round 3: a Harness open joins its caller's signal (`Harness.signal`) with its own abort, and
- * releases that join when the open is refused and when its engine closes.
+ * A Harness open joins its caller's signal (`Harness.signal`) with its own abort, and releases
+ * that join when the open is refused and when its engine closes.
  */
 // eslint-disable-next-line no-restricted-imports -- Test-only listener count.
 import { getEventListeners } from "node:events";

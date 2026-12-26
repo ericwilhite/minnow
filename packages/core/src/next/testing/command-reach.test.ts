@@ -203,7 +203,7 @@ for (const seed of seedsFor("next-native-command-fk-reach", [0xb681, 0xb682]))
             ]);
             // The checks also read what they only look up (ri_triggers.c): a NO ACTION or
             // RESTRICT child of a deleted or moved key (`ri_restrict`), and nothing else here,
-            // since c's parent p is written and log and q reference nothing (#97 review P3-2).
+            // since c's parent p is written and log and q reference nothing.
             expect(prepared.checkTables.map((id) => catalog.table(id)?.name)).toEqual([
               "p",
               ...(mutates

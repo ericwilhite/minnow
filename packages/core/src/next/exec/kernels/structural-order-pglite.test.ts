@@ -138,7 +138,7 @@ describe("JSONB against PostgreSQL", () => {
       expect(accepts(text), JSON.stringify(text)).toBe(await postgresAccepts(text));
   });
 
-  it("accepts exactly PostgreSQL's NUMERIC range (review A1-4 follow-up)", async () => {
+  it("accepts exactly PostgreSQL's NUMERIC range", async () => {
     const nines = (count: number) => "9".repeat(count);
     for (const text of [
       "1e131072",

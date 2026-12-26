@@ -306,7 +306,7 @@ describe("corruption is refused, never decoded", () => {
     expect(decoded).toBeGreaterThan(1000);
   }, 120_000);
 
-  it("with the checksum bypassed, select and refine see a dictionary page only once its codes are in the dictionary (review B2-p2d #1)", async () => {
+  it("with the checksum bypassed, select and refine see a dictionary page only once its codes are in the dictionary", async () => {
     const bytes = written.space.bytes;
     const problems: string[] = [];
     let accepted = 0;

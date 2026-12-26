@@ -1,4 +1,4 @@
-/** R23.5: optional rescaling shares the task clock, including immediately resolved I/O. */
+/** Optional rescaling shares the task clock, including immediately resolved I/O. */
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import {

@@ -220,7 +220,7 @@ export interface CellObservation {
   readonly workload: string;
   readonly cell: string;
   readonly reference: EngineId;
-  /** Rebuild analytics cannot calibrate an execution that returned no answer. */
+  /** Analytics calibration requires an execution that returned an answer. */
   readonly requireAnswer?: true;
   readonly minnow: EngineOutcome & {
     /** The store would not reopen after this cell failed. */
@@ -274,7 +274,7 @@ export function ratioRange(
 }
 
 /**
- * Headroom for a recorded threshold. The spread of both engines' samples picks the margin and
+ * Headroom for a recorded threshold. The spread of Minnow and reference samples picks the margin and
  * the bounds keep it honest: never tighter than 1.5× (one browser run on a shared runner moves
  * further than nine Node samples do), never looser than 3×. A once-only measurement has no
  * spread to read and gets the ceiling.

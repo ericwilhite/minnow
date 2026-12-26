@@ -1,4 +1,4 @@
-/** R8: whole-generation replacement consumes the old root's immutable disk inventory,
+/** Whole-generation replacement consumes the old root's immutable disk inventory,
  * not a caller array proportional to the number of old allocations. */
 import fc from "fast-check";
 import { expect, it } from "vitest";

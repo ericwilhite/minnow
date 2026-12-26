@@ -73,7 +73,7 @@ function groupsOf(ids: Iterable<number>): number {
 }
 
 /**
- * Compares both engines' rows (including order when requested) and counts group roots and
+ * Compares Minnow and PostgreSQL rows (including order when requested) and counts group roots and
  * execution column-reader opens. Sizing may read a root in a different reader than the fetch.
  */
 async function run(sql: string, params: readonly number[] = []) {

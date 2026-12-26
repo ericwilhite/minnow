@@ -1,5 +1,5 @@
 /**
- * A published memtable's reads through the reader memo (#84 review): a one-entry memo alternating
+ * A published memtable's reads through the reader memo: a one-entry memo alternating
  * between two segments reopens per read and composes no signal for it; a cancelled read, with and
  * without the memo, ends with the caller's own reason, frees its budget and leaves no listener.
  */
@@ -153,7 +153,7 @@ it("a one-entry memo thrashes between two published segments", async () => {
         expect(await readRow(need(segments[i % 2]), columns, 0, context)).toEqual(
           row((i % 2) * ROWS, i % 2 ? "b" : "a"),
         );
-      // A one-entry memo reopens on every switch: 64 entries for 64 reads (#84 review). Each
+      // A one-entry memo reopens on every switch: 64 entries for 64 reads. Each
       // entry's signal is its own controller, not a composite (write/memory-read.ts); its listener
       // is on the memo signal's owned signal, made once (next/signals.ts `ownedSignal`).
       expect(memo.opens).toBe(64);
@@ -225,9 +225,9 @@ it.each([true, false])("cancel a real published memtable read (memo %s)", async 
 
 for (const memoized of [true, false])
   it(`a cancelled published memtable read ends its I/O with the caller's reason when the caller's listener stops the event (memo: ${String(memoized)})`, async () => {
-    // #84 round 2 review, P1: the read forwarded the abort through an ordinary listener on the
-    // caller's signal; an earlier listener there that stopped the event kept the I/O's signal live
-    // and its budget held (2,623,240 B), and an I/O that then failed surfaced its own error.
+    // Forwarding abort through an ordinary listener on the caller's signal fails when an earlier
+    // listener stops the event, leaving the I/O's signal live and its budget held (2,623,240 B)
+    // and surfacing the I/O error instead of the caller's reason.
     const { h, id, columns, insert } = await fixture();
     let pin: Snapshot | null = null;
     const caller = new AbortController(),
