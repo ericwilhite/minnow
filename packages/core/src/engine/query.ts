@@ -10504,7 +10504,6 @@ class Parser {
         if (bucketExpression.kind !== "literal")
           throw new TypeError("NTILE supports only a constant bucket count");
         if (
-          bucketExpression.kind !== "literal" ||
           typeof bucketExpression.value !== "number" ||
           !Number.isInteger(bucketExpression.value) ||
           bucketExpression.value < 1
@@ -10534,12 +10533,7 @@ class Parser {
           const nth = this.#expression();
           if (nth.kind !== "literal")
             throw new TypeError("NTH_VALUE supports only a constant position");
-          if (
-            nth.kind !== "literal" ||
-            typeof nth.value !== "number" ||
-            !Number.isInteger(nth.value) ||
-            nth.value < 1
-          ) {
+          if (typeof nth.value !== "number" || !Number.isInteger(nth.value) || nth.value < 1) {
             throw new TypeError("NTH_VALUE requires a positive integer position");
           }
           position = nth.value;
