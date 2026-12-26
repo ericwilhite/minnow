@@ -1,6 +1,7 @@
 /**
- * Statements that a review of eric/sql-details found wrong, against PostgreSQL: its rows, and the
- * tables after a write, are the authority. What is still `it.fails` is a known limit, said beside it.
+ * SQL alias shadowing, join scoping, collation conflict, subquery grouping, view column lists,
+ * timestamp rounding, and trigger-table qualification against PostgreSQL. Any `it.fails` marks a
+ * documented limitation beside it.
  */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -94,7 +95,7 @@ it("a LATERAL reads the outer entry when a later entry repeats its alias", async
   await compare("SELECT e.id, (SELECT max(x.c) FROM q, LATERAL (SELECT e.k AS c) x, p e) FROM e");
 });
 
-describe("other statements that worked before the branch", () => {
+describe("self-joins, correlated subqueries, and alias scoping", () => {
   it.each([
     // It was 42000: only the select list of the EXISTS reads the outer row.
     "SELECT y.k FROM (SELECT 1) y(k) LEFT JOIN e ON EXISTS (SELECT y.k FROM p n (a, b, c))",
@@ -105,7 +106,7 @@ describe("other statements that worked before the branch", () => {
   ])("%s", compare, 60_000);
 });
 
-describe("older wrong rows beside the changed code", () => {
+describe("join scoping and expression edge cases", () => {
   it.each([
     // The series' own step read its column without a qualifier, and found the outer one.
     "SELECT id FROM e WHERE k IN (SELECT k FROM generate_series(1, 2) AS n(k))",

@@ -1,10 +1,10 @@
 /**
- * Regression tests for Lane 1 per-query & point-lookup overhead optimizations:
- * - `transferFor` selective/cloned transfer for wide tiny-buffer frames (owner/frame.ts)
- * - Buffered single-message `done` coalescing & ad-hoc `knownColumnsVersion` (owner/server.ts, client.ts)
- * - `boundSource` warm cached-directory/dictionary equivalence & zero-read path (page/read-bounds.ts)
+ * Per-query and point-lookup frame overhead invariants:
+ * - `transferFor` selective/cloned transfer for wide tiny-buffer frames (`owner/frame.ts`)
+ * - Buffered single-message `done` coalescing & ad-hoc `knownColumnsVersion` (`owner/server.ts`, `client.ts`)
+ * - `boundSource` warm cached-directory/dictionary equivalence & zero-read path (`page/read-bounds.ts`)
  * - `RunRangeInput` warm block caching, binary seek, bounded cache cap, and `skipFixedPages`
- * - `NativeResult` lazy dictionary initialization across multi-frame sequences (owner/result.ts)
+ * - `NativeResult` lazy dictionary initialization across multi-frame sequences (`owner/result.ts`)
  */
 import { describe, expect, it, vi } from "vitest";
 import { directChunkReads } from "../exec/scan.js";
@@ -33,7 +33,7 @@ async function openClientServer(core: StorageCore) {
     spill: core.spill,
     reads: directChunkReads,
   });
-  const server = new OwnerServer(engine, { ownerId: "lane1-test", epoch: 1, build: "test" });
+  const server = new OwnerServer(engine, { ownerId: "point-overhead-test", epoch: 1, build: "test" });
   const { port1, port2 } = new MessageChannel();
   const posted: Array<{ message: OwnerMessage; transfer: ArrayBuffer[] }> = [];
   const rawPost = port1.postMessage.bind(port1);
@@ -60,7 +60,7 @@ async function openClientServer(core: StorageCore) {
   };
 }
 
-describe("Lane 1 per-query & point-lookup overhead regressions", () => {
+describe("per-query and point-lookup frame overhead invariants", () => {
   it("clones wide tiny-buffer frames and selectively transfers only large buffers", () => {
     expect(TRANSFER_MIN_BYTES).toBe(1024);
     expect(TRANSFER_MIN_AVG_BYTES).toBe(256);

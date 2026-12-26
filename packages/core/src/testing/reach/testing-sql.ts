@@ -6196,7 +6196,7 @@ export const CORRELATED_KEY_REACH = [
   "an UPDATE to the answer",
 ] as const;
 
-/** next/testing/planning-fixes-review-pglite.test.ts: entries that hide the LATERAL steps. */
+/** next/testing/lateral-alias-shadowing-pglite.test.ts: entries that hide the LATERAL steps. */
 export const HIDDEN_ALIAS_REACH = [
   "aggregate step",
   "first row step",

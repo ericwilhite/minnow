@@ -1,5 +1,5 @@
 /**
- * NF2 regression & correctness tests:
+ * Temporal truncation, fused calendar month extraction, and primitive distinct fast paths:
  * 1. `DATE_TRUNC('month')` combining safe-int64 widening (`widenSafeInt64`), adaptive
  *    ordered-vs-scattered probing, and the 1-array `MONTH_START_MICROS` lookup table across
  *    dense, scattered, selected, nullable, `BigInt64Array` (safe + unsafe overflow), 1900–2100,
@@ -105,7 +105,7 @@ function microsOfCivil(astroYear: number, month: number, day: number, withinDay 
   return BigInt(daysFromCivil(astroYear, month, day)) * MICROS_PER_DAY_BIG + withinDay;
 }
 
-describe("NF2: DATE_TRUNC('month') safe-int64 + MONTH_START_MICROS + adaptive scattered path", () => {
+describe("DATE_TRUNC('month') safe-int64 + MONTH_START_MICROS + adaptive scattered path", () => {
   const truncExpr = (tsType: PhysicalType = TS): ScalarExpr =>
     call("date_trunc", tsType, lit(texts(["month"])), col(0, tsType));
 
@@ -244,7 +244,7 @@ describe("NF2: DATE_TRUNC('month') safe-int64 + MONTH_START_MICROS + adaptive sc
   });
 });
 
-describe("NF2: TemporalExtract safe-int64 + fused CalendarMonthIndex", () => {
+describe("TemporalExtract safe-int64 + fused CalendarMonthIndex", () => {
   const litText = (s: string): ScalarExpr => lit(texts([s]));
   const extractExpr = (fn: "extract" | "date_part", unit: string, input: ScalarExpr): ScalarExpr =>
     call(fn, fn === "extract" ? DEC : F64, litText(unit), input);
@@ -630,7 +630,7 @@ describe("NF2: TemporalExtract safe-int64 + fused CalendarMonthIndex", () => {
   });
 });
 
-describe("NF2: PrimitiveDistinct boundedResizeBytes + nullable f64/i32 bitset & governor bounds", () => {
+describe("PrimitiveDistinct boundedResizeBytes + nullable f64/i32 bitset & governor bounds", () => {
   it("boundedResizeBytes equals the exact record-sort upper bound across randomized inputs", () => {
     const reference = (
       slacks: readonly number[],
@@ -679,7 +679,7 @@ describe("NF2: PrimitiveDistinct boundedResizeBytes + nullable f64/i32 bitset & 
       for (const scalar of [true, false]) {
         const gov = new Governor(32 << 20);
         const grant = await gov.admit({
-          label: `nf2-distinct-${kind}-${String(scalar)}`,
+          label: `primitive-distinct-${kind}-${String(scalar)}`,
           minimumBytes: 4096,
           spillable: true,
         });

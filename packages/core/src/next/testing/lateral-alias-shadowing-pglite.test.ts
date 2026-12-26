@@ -1,7 +1,7 @@
 /**
- * Found while reviewing the fixes to shared LATERAL prefixes and correlated keys
- * (engine/optimizer.ts, engine/lateral-probes.ts), against PostgreSQL. The names in these
- * statements hide one another: a subquery has a FROM entry with the alias of a LATERAL around it.
+ * Shared LATERAL prefixes and correlated keys with shadowed aliases against PostgreSQL
+ * (`engine/optimizer.ts`, `engine/lateral-probes.ts`): a subquery has a FROM entry with the alias
+ * of a LATERAL around it.
  *
  * PostgreSQL's rows are the authority. Runs with the default memory limit, so a chain that repeats
  * its prefix fails as it does for a user.
@@ -100,7 +100,7 @@ describe("the whole row of an entry that hides a LATERAL aggregate of the same a
   });
 });
 
-describe("a statement that the release before the shared prefixes answers", () => {
+describe("chained LATERAL keys over expressions, casts, and USING", () => {
   it("runs a chain whose key is the text of an earlier column", async () => {
     await matches(
       chain(8, (of) => `SELECT max(e.a) AS a, min(e.k) AS k FROM q e WHERE e.s = ${of}.k::text`),

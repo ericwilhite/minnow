@@ -1,19 +1,17 @@
-/** PG authority for lowered DDL/DML; native write/read and checkpoint cover persistence.
- * Main's executor still refuses modify IR, so DML is evaluated by the existing IR interpreter.
- */
+/** PostgreSQL authority for lowered SQL catalog DDL persistence and semantics across checkpoints. */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
-import { createReach, CATALOG_STAGE2_DDL_REACH } from "../../testing/reach.js";
+import { createReach, CATALOG_DDL_PERSISTENCE_REACH } from "../../testing/reach.js";
 import { StorageCore } from "./storage-core.js";
 import { LoweredDatabase } from "./lowering-harness.js";
 import { oracleRows } from "./differential-adapter.js";
 const quote = (name: string) => `"${name.replaceAll('"', '""')}"`;
-for (const seed of seedsFor("next-catalog-stage2-ddl", [0xb780, 0xb781]))
+for (const seed of seedsFor("next-catalog-ddl-persistence", [0xb780, 0xb781]))
   it(`persists exact SQL catalog definitions and their semantics seed ${String(seed)}`, async () => {
     const pg = new PGlite();
-    const reach = createReach("stage2 SQL catalog", CATALOG_STAGE2_DDL_REACH);
+    const reach = createReach("SQL catalog DDL persistence", CATALOG_DDL_PERSISTENCE_REACH);
     try {
       await fc.assert(
         fc.asyncProperty(

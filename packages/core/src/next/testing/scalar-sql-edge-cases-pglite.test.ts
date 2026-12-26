@@ -1,8 +1,8 @@
 /**
- * Ported PostgreSQL scalar & SQL audit regressions (from 0.x scalar-audit-regressions and
- * audit-sql): exact NUMERIC DIV/TO_CHAR/QUOTE_LITERAL, FORMAT, MAKE_TIMESTAMP, QUOTE_IDENT
- * across PostgreSQL's full pg_get_keywords() catalog, TEXT vs INTEGER refusal, CAST/EXTRACT,
- * lazy NEXTVAL demand, and single-member / excluded window float precision.
+ * Scalar and SQL edge cases against PostgreSQL: exact NUMERIC DIV/TO_CHAR/QUOTE_LITERAL, FORMAT,
+ * MAKE_TIMESTAMP, QUOTE_IDENT across PostgreSQL's full `pg_get_keywords()` catalog, TEXT vs
+ * INTEGER refusal, CAST/EXTRACT, lazy NEXTVAL demand, and single-member / excluded window float
+ * precision.
  */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -35,7 +35,7 @@ function normalizePg(rows: ReadonlyArray<Record<string, unknown>>): Array<Record
   );
 }
 
-describe("scalar & SQL audit regressions against PostgreSQL", () => {
+describe("scalar and SQL edge cases against PostgreSQL", () => {
   it.each([
     "SELECT DIV(9007199254740993::NUMERIC, 1) AS v",
     "SELECT DIV(9007199254740993.0001::NUMERIC, 1::NUMERIC) AS v",

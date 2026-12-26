@@ -1,8 +1,8 @@
 /**
- * Regressions found while reviewing shared LATERAL prefixes and equality decorrelation
- * (engine/lateral-probes.ts, engine/optimizer.ts), against PostgreSQL. PostgreSQL's rows and
- * sequence values are the authority. Runs on the public database with its default memory limit, so
- * a chain that stops sharing its prefix fails with 53200 as it does for a user.
+ * Shared LATERAL prefixes and equality decorrelation (`engine/lateral-probes.ts`,
+ * `engine/optimizer.ts`) against PostgreSQL. PostgreSQL's rows and sequence values are the
+ * authority. Runs on the public database with its default memory limit, so a chain that stops
+ * sharing its prefix fails with 53200 as it does for a user.
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";

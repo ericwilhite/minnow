@@ -392,7 +392,7 @@ export const CATALOG_OWNED_NAMES_REACH = [
   "quoted names",
 ] as const;
 
-export const CATALOG_STAGE2_DDL_REACH = [
+export const CATALOG_DDL_PERSISTENCE_REACH = [
   "index descending",
   "index ascending",
   "self FK enforcement",

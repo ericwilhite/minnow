@@ -1,7 +1,8 @@
 /**
- * Review B6-p2b findings against PostgreSQL (PGlite), on the review's own fixture. Each case runs
- * in PGlite and through lowering + the IR reference interpreter (pglite-oracle.ts): rows, result
- * types and errors must match, and every executed plan is type-checked (ir-check.ts).
+ * Lowering init-plan evaluation, set-operation typing, non-equi FULL JOIN, aggregate signature
+ * resolution, and window frame semantics against PostgreSQL (PGlite). Each case runs in PGlite
+ * and through lowering + the IR reference interpreter (`pglite-oracle.ts`), and every executed
+ * plan is type-checked (`ir-check.ts`).
  */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -35,7 +36,7 @@ const REVIEW = [
   "INSERT INTO c VALUES (1, 7), (4, 8)",
 ];
 
-describe("init plans run on the first read of their slot (R24.1)", () => {
+describe("init plans run on the first read of their slot", () => {
   it("never runs an init plan whose value no row needs, nor raises its errors", async () => {
     await check(REVIEW, [
       // b has four rows: reading the scalar subquery would raise 21000.
@@ -90,13 +91,11 @@ describe("set operations resolve unknown-typed constants against the other side"
 });
 
 /**
- * R24.2: a FULL JOIN with no hash- or merge-joinable condition is an intended extension.
- * PostgreSQL refuses it (0A000) for an implementation reason; its result is still defined, and is
- * what PostgreSQL returns for the equivalent rewrite: the LEFT JOIN, UNION ALL the right side's
- * rows that match no left row, NULL-extended. Registered as an R21 divergence once the registry
- * (next/testing/divergences.ts, on rebuild/write-p2a) is on main.
+ * A FULL JOIN with no hash- or merge-joinable condition is a documented extension
+ * (`testing/divergences.ts`): PostgreSQL refuses it (0A000), while its result is defined as the
+ * LEFT JOIN UNION ALL unmatched right rows, NULL-extended.
  */
-describe("FULL JOIN without a joinable condition (R24.2)", () => {
+describe("FULL JOIN without a joinable condition", () => {
   it("matches PostgreSQL's LEFT JOIN UNION ALL anti-join rewrite", async () => {
     const next = await check(REVIEW, []);
     const shapes: ReadonlyArray<{ on: string; order: string }> = [
@@ -126,7 +125,7 @@ const FRAMES = [
 // The moving float-average probes deliberately use double precision: the moving
 // averages average a double precision column. A constant non-positive ntile / nth_value argument
 // is refused by the front end before execution (no 22014 / 22016 to compare).
-describe("window frames and functions against PostgreSQL (review B6-p2b finding 6)", () => {
+describe("window frames and functions against PostgreSQL", () => {
   it("ROWS frames: moving averages and sums, empty frames", async () => {
     await check(FRAMES, [
       {
@@ -201,7 +200,6 @@ describe("window frames and functions against PostgreSQL (review B6-p2b finding 
       },
       { sql: "SELECT id, nth_value(x, 3) OVER (ORDER BY id) AS n FROM w ORDER BY id" },
     ]);
-    // The review's probes, on its fixture.
     await check(REVIEW, [
       { sql: "SELECT id, ntile(2) OVER (ORDER BY v) AS n FROM b ORDER BY v NULLS LAST" },
       { sql: "SELECT id, percent_rank() OVER (ORDER BY v) AS n FROM b ORDER BY v NULLS LAST" },
@@ -223,7 +221,7 @@ describe("window frames and functions against PostgreSQL (review B6-p2b finding 
   });
 });
 
-describe("RANGE offsets at NULL boundaries and past 2^53 (review B6-p2b-2 finding 3)", () => {
+describe("RANGE offsets at NULL boundaries and past 2^53", () => {
   it("matches PostgreSQL over every placement, bound pair and exclusion", async () => {
     const tables = [
       {
@@ -265,7 +263,7 @@ describe("RANGE offsets at NULL boundaries and past 2^53 (review B6-p2b-2 findin
   });
 });
 
-describe("RANGE offsets over NUMERIC, float and temporal keys (review B6-p2b-3 finding 1)", () => {
+describe("RANGE offsets over NUMERIC, float and temporal keys", () => {
   // Authority: PostgreSQL's window frames (sql-expressions.html#SYNTAX-WINDOW-FUNCTIONS) and its
   // in_range support functions: exact numeric bounds, NaN above every value and peer of NaN,
   // ±Infinity peers of themselves, an infinite key beyond every finite bound.
@@ -279,7 +277,7 @@ describe("RANGE offsets over NUMERIC, float and temporal keys (review B6-p2b-3 f
       name: "rn",
       setup: [
         "CREATE TABLE rn (id integer PRIMARY KEY, k numeric)",
-        // The review's keys: distinct exact decimals one apart past 2^53.
+        // Distinct exact decimals one apart past 2^53.
         "INSERT INTO rn VALUES (1, 9007199254740992), (2, 9007199254740993), (3, 9007199254740994), (4, NULL), (5, 1.25), (6, 1.5), (7, -0.5), (8, 1.50)",
       ],
       offsets: ["0", "1", "0.25", "0.5"],
@@ -298,7 +296,7 @@ describe("RANGE offsets over NUMERIC, float and temporal keys (review B6-p2b-3 f
       name: "rf",
       setup: [
         "CREATE TABLE rf (id integer PRIMARY KEY, k double precision)",
-        // The review's keys, and NaN peers.
+        // Finite bounds, infinities, and NaN peers.
         "INSERT INTO rf VALUES (1, 'Infinity'), (2, 'Infinity'), (3, '-Infinity'), (4, 0), (5, 1), (6, NULL), (7, 'NaN'), (8, 'NaN'), (9, 1.5)",
       ],
       offsets: ["0", "1", "0.5"],
@@ -361,7 +359,7 @@ describe("RANGE offsets over NUMERIC, float and temporal keys (review B6-p2b-3 f
   });
 });
 
-describe("aggregate signatures against PostgreSQL (review B6-p2b-3 finding 2)", () => {
+describe("aggregate signatures against PostgreSQL", () => {
   // Authority: PostgreSQL's aggregate overloads (pg_typeof, 42883).
   const COLUMNS: ReadonlyArray<readonly [column: string, type: string]> = [
     ["c_bool", "boolean"],
@@ -437,7 +435,7 @@ describe("aggregate signatures against PostgreSQL (review B6-p2b-3 finding 2)", 
   });
 });
 
-describe("NULL keys in RANGE offset frames (the B7 report)", () => {
+describe("NULL keys in RANGE offset frames", () => {
   // Authority: PostgreSQL's nodeWindowAgg: for a non-NULL current row an offset bound compares
   // only non-NULL keys, and NULLs sort below every key (NULLS FIRST) or above (NULLS LAST), so a
   // frame that runs to that end of the partition (UNBOUNDED, or an offset past every key)
