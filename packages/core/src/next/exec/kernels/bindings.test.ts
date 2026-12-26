@@ -164,7 +164,7 @@ const ENTRIES = Object.entries(FUNCTIONS).flatMap(([fn, overloads]) =>
   overloads.map((overload) => [`${fn}(${overloadKey(overload)})`, fn, overload] as const),
 );
 
-describe("kernel bindings onto ir/functions.ts (R19)", () => {
+describe("kernel bindings onto ir/functions.ts", () => {
   it("binds every function and overload of the table, and nothing else", () => {
     const unbound = ENTRIES.filter(([, fn, overload]) => bindingOf(fn, overload) === undefined);
     expect(unbound.map(([name]) => name)).toEqual([]);

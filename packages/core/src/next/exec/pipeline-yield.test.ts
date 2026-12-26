@@ -178,7 +178,7 @@ describe("on Node, a yield resumes after the timers and messages due before it",
     });
 });
 
-describe("a sliced job resumed from a resolved promise keeps its deadline (R23.4)", () => {
+describe("a sliced job resumed from a resolved promise keeps its deadline", () => {
   const spin = (ms: number) => {
     const start = performance.now();
     while (performance.now() - start < ms);

@@ -14,8 +14,8 @@ const SEEDS = seedsFor("next-semantic-compare", [0x5e3a]);
 const sameBytes = (a: Uint8Array, b: Uint8Array) =>
   a.length === b.length && a.every((value, index) => value === b[index]);
 
-describe("JSONB semantic order and equality (review A1-2 finding 3)", () => {
-  it("compares numbers numerically and exactly (review probe: 2 vs 10, 1 vs 1.0)", () => {
+describe("JSONB semantic order and equality", () => {
+  it("compares numbers numerically and exactly (2 vs 10, 1 vs 1.0)", () => {
     expect(compareStored(j("2"), j("10"))).toBe(-1);
     expect(compareStored(j("1"), j("1.0"))).toBe(0);
     expect(sameBytes(keyOf(j("1")), keyOf(j("1.0")))).toBe(true);
@@ -98,7 +98,7 @@ describe("SQL array semantic order and equality", () => {
     lowerBounds = [1],
   ): StoredValue => sqlArray(int, { dimensions, lowerBounds, elements });
 
-  it("compares elements before metadata, as array_cmp does (review probe)", () => {
+  it("compares elements before metadata, as array_cmp does", () => {
     expect(compareStored(arr([2]), arr([1, 9, 9]))).toBe(1);
     expect(compareStored(arr([1, 2]), arr([1, 2, 3]))).toBe(-1);
     expect(compareStored(arr([1, null]), arr([1, 5]))).toBe(1);
@@ -133,7 +133,7 @@ describe("SQL array semantic order and equality", () => {
   });
 });
 
-describe("equal arrays stored in different bytes (review A1-3 finding 1)", () => {
+describe("equal arrays stored in different bytes", () => {
   const decimal: PhysicalType = { kind: "decimal", precision: null, scale: null };
   const one = (element: PhysicalType, value: unknown): StoredValue =>
     sqlArray(element, {

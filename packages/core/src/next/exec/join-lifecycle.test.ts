@@ -197,7 +197,7 @@ async function servicedDuring(phase: () => unknown): Promise<boolean> {
 const sparse = (n: number): Row[] =>
   Array.from({ length: n }, (_, i): Row => [(i * 1_000_003) % 2_000_000_011, i]);
 
-describe("R23.2/R23.3: join phases run in task-yielding slices", () => {
+describe("join phases run in task-yielding slices", () => {
   const builds: Array<{ name: string; s: HashJoinSpec; rows: () => Row[] }> = [
     { name: "hash table (int keys)", s: spec("inner", [INT, INT]), rows: () => sparse(400_000) },
     {
@@ -264,7 +264,7 @@ describe("R23.2/R23.3: join phases run in task-yielding slices", () => {
     expect(sink.rows).toBe(2000 * 2048);
   }, 60_000);
 
-  it("a zero-delay timer runs before finishProbe completes: unmatched build rows, downstream blocked with a resolved ready (R23.4)", async () => {
+  it("a zero-delay timer runs before finishProbe completes: unmatched build rows, downstream blocked with a resolved ready", async () => {
     const s = spec("right", [INT, INT]);
     const { join } = await setup(s);
     await pushAll(join.build, s.buildTypes, sparse(400_000));
@@ -275,7 +275,7 @@ describe("R23.2/R23.3: join phases run in task-yielding slices", () => {
     expect(sink.rows).toBe(400_000);
   }, 60_000);
 
-  it("many short probe pushes, each blocked with a resolved ready, still yield a task (R23.4)", async () => {
+  it("many short probe pushes, each blocked with a resolved ready, still yield a task", async () => {
     // Each push is far shorter than a slice; a slice restarted at every push never comes due.
     const s = spec("inner", [INT, INT]);
     const { join } = await setup(s);
@@ -303,7 +303,7 @@ describe("R23.2/R23.3: join phases run in task-yielding slices", () => {
     await probe.finish();
   }, 60_000);
 
-  it("a zero-delay timer runs during a probe whose every output blocks with a resolved ready (R23.4)", async () => {
+  it("a zero-delay timer runs during a probe whose every output blocks with a resolved ready", async () => {
     const s = spec("inner", [INT, INT]);
     const { join } = await setup(s);
     const rows = Array.from({ length: 2048 }, (_, i): Row => [i % 4, i]);
@@ -356,7 +356,7 @@ describe("R23.2/R23.3: join phases run in task-yielding slices", () => {
     }, 60_000);
 });
 
-describe("R23.2/R23.3: the join checks the abort signal", () => {
+describe("the join checks the abort signal", () => {
   it("an abort before finishBuild rejects", async () => {
     const controller = new AbortController();
     const s = spec("inner", [INT, INT]);
@@ -445,7 +445,7 @@ describe("R23.2/R23.3: the join checks the abort signal", () => {
   });
 });
 
-describe("R23.2: the join's sliced jobs yield per store chunk", () => {
+describe("the join's sliced jobs yield per store chunk", () => {
   // A slice that is always due: a job yields at every check, so the yields count the checks.
   const count = <T>(
     job: Generator<Promise<void> | void, T, void>,
@@ -553,7 +553,7 @@ describe("R23.2: the join's sliced jobs yield per store chunk", () => {
   });
 });
 
-describe("review B7-p2c-1 #3: join work is bounded by key bytes", () => {
+describe("join work is bounded by key bytes", () => {
   // Two alternating 65,537-byte keys: each 2,048-row chunk holds ~128 MiB of key bytes.
   const wide = (i: number) => "x".repeat(65_536) + String(i % 2);
   const rows: Row[] = Array.from({ length: 2048 }, (_, i): Row => [wide(i), i]);
@@ -652,7 +652,7 @@ describe("review B7-p2c-1 #3: join work is bounded by key bytes", () => {
   }, 60_000);
 });
 
-describe("review B7-p2c-2: every byte of key work is in a step", () => {
+describe("every byte of key work is in a step", () => {
   const types2 = [TEXT, INT];
   /** An always-due slice; the runners below reset it at each yield, as `runSliced` does. */
   // Always due, on a private task clock the runners below begin a task on at each yield.
@@ -674,7 +674,7 @@ describe("review B7-p2c-2: every byte of key work is in a step", () => {
   // A step may end up to one chunk (4 KiB) past the budget, and a hash step spends two seeds.
   const BOUND = KEY_STEP_BYTES + 2 * 4096;
 
-  it("forced collisions: build and lookup stay within the budget per step (review probe)", () => {
+  it("forced collisions: build and lookup stay within the budget per step", () => {
     // Every key hashes to 42 with both seeds: 64 distinct 64 KiB keys, one chain.
     const one = vi.spyOn(hashing, "xxHash32").mockReturnValue(42);
     const digest = vi.spyOn(XxHash32Stream.prototype, "digest").mockReturnValue(42);
@@ -782,7 +782,7 @@ describe("review B7-p2c-2: every byte of key work is in a step", () => {
     store.close();
   }, 60_000);
 
-  it("a dictionary probe batch hashes each entry once through the operator (review probe)", async () => {
+  it("a dictionary probe batch hashes each entry once through the operator", async () => {
     const x = "x".repeat(65_536);
     const keyRows: Row[] = Array.from({ length: 64 }, (_, i): Row => [x + String(i % 2), i]);
     const s = spec("semi", types2);
@@ -807,7 +807,7 @@ describe("review B7-p2c-2: every byte of key work is in a step", () => {
   }, 60_000);
 });
 
-describe("review B7-p2c-3: no key work past a due step", () => {
+describe("no key work past a due step", () => {
   // Always due, on a private task clock the runners below begin a task on at each yield.
   const due = new Slice(0, new TaskClock(() => performance.now()));
   /** The most key work any one step of `job` did (a runner resetting `due` at each yield). */
@@ -892,7 +892,7 @@ describe("review B7-p2c-3: no key work past a due step", () => {
   }, 120_000);
 });
 
-describe("review B7-p2c-3 #2: mark joins hash and compare in steps", () => {
+describe("mark joins hash and compare in steps", () => {
   const types3 = [TEXT, INT, INT];
   // The reviewer's operator probes: a 10 MiB text key and a nullable int key, build (x, NULL),
   // probe (x, 1): the mark is NULL. No one-shot hash may cover more than a step's bytes.
@@ -982,7 +982,7 @@ describe("review B7-p2c-3 #2: mark joins hash and compare in steps", () => {
   }, 60_000);
 });
 
-describe("review B7-p2c-3 #4: encoded join keys copy text once, in steps", () => {
+describe("encoded join keys copy text once, in steps", () => {
   const types2 = [TEXT, INT];
   // Always due, on a private task clock the runners below begin a task on at each yield.
   const due = new Slice(0, new TaskClock(() => performance.now()));
