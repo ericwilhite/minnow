@@ -507,6 +507,7 @@ function lowerStatementText(text: string, context: LoweringContext): LoweredStat
   const noData = ctasData?.noData ?? false;
   const nativeDdl = ctasData === null ? tryLowerNativeDdl(source, context.catalog) : null;
   if (nativeDdl !== null) {
+    protectTriggerChange(nativeDdl.change, context.catalog);
     return {
       rowLocking: "none" as const,
       text,
