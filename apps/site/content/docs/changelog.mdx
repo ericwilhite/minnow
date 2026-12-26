@@ -407,6 +407,9 @@ for the semver and stored-format compatibility policy.
   key. When memory is short for a moment, they keep their last result and run again; the error shows
   only after five seconds. After a tab gave up on a hung owner, its live queries stayed on old data
   until the next request; they now follow again by themselves when an owner answers.
+- **Errors in your listeners (`@minnowdb/core`).** An error thrown by a `liveQuery()` subscriber or an
+  `onStatusChange()` listener was dropped without a word. It is now reported with `reportError()`, as the
+  browser does for event listeners. The other listeners still run.
 - **Tabs and connections (`@minnowdb/core`).** Safari recovers from a frozen database worker and no
   longer stalls when tabs reload. A hung owner is also found when the computer's clock is set back;
   before, requests could wait for as long as the clock had moved. A write whose connection ended with
