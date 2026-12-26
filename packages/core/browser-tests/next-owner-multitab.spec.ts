@@ -443,10 +443,18 @@ test("F14 a tab closed mid CREATE UNIQUE INDEX leaves the index to the next tab,
   await call(a, "execute", "INSERT INTO t SELECT g, g FROM generate_series(2, 200000) AS s(g)");
   const b = await tab(await context.newPage());
   await call(b, "open", name, { store, broker: true });
-  await call(a, "send", "index", "CREATE UNIQUE INDEX t_n ON t (n)");
-  await call(b, "send", "index", "CREATE UNIQUE INDEX IF NOT EXISTS t_n ON t (n)");
-  await b.waitForTimeout(20);
-  const built = await call(a, "settled", "index");
+  let built = true;
+  // On a busy machine the build can be over before the tab is looked at: then it builds again.
+  for (let attempt = 0; built && attempt < 5; attempt++) {
+    if (attempt > 0) {
+      await call(b, "settle", "index");
+      await call(b, "execute", "DROP INDEX t_n");
+    }
+    await call(a, "send", "index", "CREATE UNIQUE INDEX t_n ON t (n)");
+    await call(b, "send", "index", "CREATE UNIQUE INDEX IF NOT EXISTS t_n ON t (n)");
+    await b.waitForTimeout(20);
+    built = await call(a, "settled", "index");
+  }
   const closedAt = Date.now();
   await a.close();
   const index = await call(b, "settle", "index");
