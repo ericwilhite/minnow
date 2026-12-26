@@ -1807,42 +1807,6 @@ export const DIFFERENTIAL_REACH = [
   "refusal",
 ] as const;
 
-/** Required boundary states for the integer arithmetic/aggregate campaign. */
-export const INTEGER_EXACTNESS_STATES = ["positive overflow", "negative overflow", "safe"] as const;
-
-export const INTEGER_MUTATION_EXACTNESS_STATES = [
-  ...INTEGER_EXACTNESS_STATES,
-  "integer trigger source",
-  "float trigger source",
-  "date-derived safe",
-  "date-derived overflow",
-  "sequence safe",
-  "sequence overflow",
-] as const;
-
-export const INTEGER_ARITHMETIC_EXACTNESS_STATES = [
-  ...INTEGER_EXACTNESS_STATES,
-  "fractional parameter",
-  "dictionary aggregate",
-  "integer text safe",
-  "integer text refusal",
-  "fractional text refusal",
-  "filtered raw aggregate",
-] as const;
-
-/** DOUBLE aggregates retain float arithmetic regardless of whole-valued contributions. */
-export const DOUBLE_AGGREGATE_STATES = [
-  "positive whole safe inputs",
-  "negative whole safe inputs",
-  "positive whole unsafe inputs",
-  "negative whole unsafe inputs",
-  "fractional inputs",
-  "dictionary",
-  "window",
-  "unknown inputs",
-  "filtered raw aggregate",
-] as const;
-
 /**
  * The client's statement classifier against the front end (next/testing/owner-statement-kind
  * .test.ts): every kind the front end compiles, multi-statement text, text it refuses, and text it
@@ -2140,131 +2104,8 @@ export const WRITE_DIFFERENTIAL_CLOCK_STATES = [
   "every seventh check",
 ] as const;
 
-/**
- * SQL conformance (engine/sql-conformance.test.ts): the generator dimensions of the qualified
- * ORDER BY, correlated aggregate, EXISTS-over-aggregate and DISTINCT ON fixes. A state counts when
- * a case carrying it agreed with every oracle in a corpus run.
- */
-const JOIN_KINDS = ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"] as const;
-export const QUALIFIED_ORDER_STATES = [
-  ...JOIN_KINDS.flatMap((kind) => [`${kind} ON`, `${kind} USING`]),
-  ...JOIN_KINDS.filter((kind) => kind !== "FULL JOIN").flatMap((kind) => [
-    `${kind} ON window`,
-    `${kind} USING window`,
-  ]),
-  "single table",
-  "derived FULL JOIN",
-] as const;
-
-export const CORRELATED_AGGREGATE_STATES = [
-  "bound LIMIT 1",
-  "bound LIMIT 0",
-  "bound LIMIT 1 OFFSET 1",
-  "bound OFFSET 0",
-  "bound OFFSET 1",
-  "bound ORDER BY 1 DESC LIMIT 1",
-  "equality correlation",
-  "range correlation",
-  "select list",
-  "where",
-] as const;
-
-export const EXISTS_AGGREGATE_STATES = [
-  "exists COUNT(*)",
-  "exists MAX(d.amount)",
-  "exists unbounded",
-  "exists LIMIT 0",
-  "exists OFFSET 1",
-  "where exists",
-  "where not exists",
-  "selected exists",
-] as const;
-
-export const DISTINCT_ON_STATES = [
-  "ordinal key",
-  "ordinal sort",
-  "qualified expression key",
-] as const;
-
 /** A generated refusal campaign: both outcomes, compared against PostgreSQL. */
 export const REFUSAL_STATES = ["refused", "accepted"] as const;
-
-/** Outer locking target shapes compared with PostgreSQL in the read-only campaign. */
-export const ROW_LOCK_TARGET_STATES = [
-  "unused CTE",
-  "constant derived",
-  "CTE",
-  "table derived",
-  "OF constant",
-  "OF table",
-  "series",
-  "empty table",
-] as const;
-
-/** A view remains a relation lock target even when its body has no table. */
-export const ROW_LOCK_VIEW_STATES = ["read only refused", "read write allowed"] as const;
-
-/** Real IndexedDB events count even when no per-request adapter promise is waiting for them. */
-export const INDEXEDDB_NATIVE_PROGRESS_STATES = [
-  "get",
-  "getKey",
-  "count",
-  "cursor",
-  "cursor continuation",
-  "prevented request error",
-  "transaction abort",
-  "same connection",
-  "other connection",
-  "one waiter",
-  "several waiters",
-  "small budget",
-  "large budget",
-  "continuous native progress",
-  "silence still bounded",
-  "shared failure",
-] as const;
-
-/** Admission follows PG; the strength-free SELECT diagnostic never describes a syntax-only lock. */
-export const ROW_LOCK_DIAGNOSTIC_STATES = [
-  "read only refused",
-  "read only allowed",
-  "read write allowed",
-  "early",
-  "expanded view",
-  "unlocked view",
-  "retained cte",
-  "nested",
-  "point read",
-  "weaker outer",
-  "stronger outer",
-  "cte boundary",
-  "unused cte",
-  "strongest KEY SHARE",
-  "strongest SHARE",
-  "strongest NO KEY UPDATE",
-  "strongest UPDATE",
-  "execute",
-  "query",
-  "typed",
-  "cloned",
-  "serialized",
-  "cursor",
-] as const;
-
-/** Ordered transaction-mode coverage against PostgreSQL or the lossless lowering contract. */
-export const TRANSACTION_MODE_ORDER_STATES = [
-  "top level",
-  "savepoint",
-  "after query",
-  "already read only",
-  "begin read only",
-  "begin read write",
-  "execute",
-  "compiled",
-  "accepted",
-  "refused",
-  "duplicates",
-] as const;
 
 /** PostgreSQL CTE refcounts count unused referrers, but respect the enclosing query scope. */
 export const ROW_LOCK_GRAPH_STATES = [
@@ -2295,35 +2136,6 @@ export const ROW_LOCK_GRAPH_STATES = [
   "dead expression",
   "nested scope counted",
   "nested scope discarded",
-] as const;
-
-/** PostgreSQL variable.c admission guards are per attribute and preserve idempotent isolation. */
-export const TRANSACTION_ATTRIBUTE_STATES = [
-  "begin modes",
-  "set modes",
-  "before query",
-  "after query",
-  "top level",
-  "savepoint",
-  "release",
-  "rollback to",
-  "same isolation",
-  "changed isolation",
-  "same deferrable",
-  "changed deferrable",
-  "same access",
-  "changed access",
-  "earlier write",
-  "execute",
-  "compiled",
-  "accepted",
-  "refused",
-  "duplicate item",
-  "mixed attributes",
-  "isolation query refusal",
-  "isolation savepoint refusal",
-  "deferrable query refusal",
-  "deferrable savepoint refusal",
 ] as const;
 
 /**
@@ -2882,15 +2694,6 @@ export const STORAGE_PHASE_CONTROLLER_REACH = [
   "short-request-phase-parked",
   "no-request-occurrence-advanced",
   "parked-prefix-drained-before-teardown",
-] as const;
-
-/** Discard-only benchmark receiver: columns end at consume, dictionaries at stream close. */
-export const DISCARD_RECEIVER_REACH = [
-  "disposed columns",
-  "live dictionary",
-  "sparse",
-  "all valid",
-  "empty frame",
 ] as const;
 
 /** Larger direct terminal batches keep exact values and the existing owner credit bound. */
@@ -4661,16 +4464,6 @@ export const JSON_SCAN_BUDGET_REACH = [
   "empty-string negative index",
   "empty-string positive index",
   "shared clock",
-] as const;
-
-/** Narrow lexical normalization witness against the shipped engine and two PG queries. */
-export const JSON_CURRENT_LEXICAL_REACH = [
-  "zero",
-  "negative",
-  "positive",
-  "exact PG result",
-  "canonical PG witness",
-  "wrong value rejected",
 ] as const;
 
 /** Wide JSON projections resume the suspended column instead of replaying completed columns. */
@@ -11965,61 +11758,6 @@ export const REPLAY_MAPPING_MEMORY_REACH = [
   "catalog invalidation",
   "row ownership outlives cache",
   "zero retained",
-] as const;
-
-export const SQL_REGEX_MATCH_MODES_REACH = [
-  "astral input",
-  "newline input",
-  "start anchor",
-  "end anchor",
-  "captured substring",
-  "boolean match",
-  "boolean rejection",
-  "zero-width match",
-] as const;
-
-export const SQL_REGEX_WORK_REACH = [
-  "nested repetition",
-  "ambiguous alternation",
-  "repeated wildcards",
-  "nullable end match",
-  "anchored empty cycles",
-] as const;
-
-export const SQL_REGEX_FLAGS_REACH = [
-  "newline mode",
-  "case-sensitive mode",
-  "case-insensitive mode",
-] as const;
-
-export const SQL_REGEX_ACCEPTANCE_REACH = [
-  "long literal match",
-  "long literal alternative",
-  "failed-start cache rollover",
-] as const;
-
-export const SQL_REGEX_GENERATED_REACH = [
-  "nullable",
-  "nested",
-  "alternative",
-  "optional",
-  "sequence",
-  "~",
-  "~*",
-  "!~",
-  "!~*",
-  "start anchor",
-  "end anchor",
-  "Unicode",
-  "astral input",
-  "newline input",
-  "boolean true",
-  "boolean false",
-  "captures compared",
-  "PostgreSQL captures compared",
-  "unmatched capture",
-  "empty match",
-  "typed limit distinct from result",
 ] as const;
 
 export const PROTOTYPE_RUN_LIFETIME_REACH = [

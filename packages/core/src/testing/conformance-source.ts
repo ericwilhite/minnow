@@ -34,11 +34,6 @@ function notedFor(id: number): Date | null {
   return id % 5 === 0 ? null : new Date(NOTED_START + id * 3_601_250);
 }
 
-/** PostgreSQL's input text for a TIMESTAMP holding the same UTC wall clock as `value`. */
-export function wallClockText(value: Date | null): string | null {
-  return value === null ? null : value.toISOString().slice(0, 23).replace("T", " ");
-}
-
 export function buildFixture(seed: number): FixtureRow[] {
   const rng = mulberry32(seed);
   const rows: FixtureRow[] = [];
