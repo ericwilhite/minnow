@@ -374,6 +374,11 @@ for the semver and stored-format compatibility policy.
   the list. They return the whole row now, with the names of the table.
 - **`NATURAL JOIN` (`@minnowdb/core`).** A subquery without `FROM` and a `LATERAL` query may use the shared
   column of a `NATURAL JOIN`: `SELECT (SELECT id) FROM a NATURAL JOIN b`. It failed with `42702`.
+- **Windows over `ROLLUP`, `CUBE`, and `GROUPING SETS` (`@minnowdb/core`).** A window function in such a
+  query was computed for each grouping set alone, so `SUM(COUNT(*)) OVER ()` and `RANK()` gave wrong
+  values. It reads all the groups now, as in PostgreSQL. `SELECT DISTINCT`, `DISTINCT ON`, and `HAVING`
+  over a `GROUP BY` column or `GROUPING(...)` work in these queries too, and `GROUPING(...)` works with a
+  plain `GROUP BY`.
 - **More PostgreSQL spellings (`@minnowdb/core`).** `TRIM(LEADING 'x')`, `TRIM(BOTH a, 'xy')`, and
   `TRIM(FROM a)`; `CURRENT_TIMESTAMP(3)` and any greater precision; a `RETURNING` label without `AS`
   (`RETURNING id key`); `[[]]` as an array parameter, which is the empty array; and a subquery in `FROM`

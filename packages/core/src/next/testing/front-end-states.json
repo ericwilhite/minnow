@@ -1116,6 +1116,11 @@
   },
   {
     "file": "query.ts",
+    "message": "Correlated subqueries over rolled-up GROUPING SETS columns are not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
     "message": "ORDER BY \"X\" is ambiguous",
     "state": "42702"
   },
@@ -1123,11 +1128,6 @@
     "file": "query.ts",
     "message": "GROUPING arguments must appear in the GROUP BY clause",
     "state": "42803"
-  },
-  {
-    "file": "query.ts",
-    "message": "Correlated subqueries over rolled-up GROUPING SETS columns are not supported",
-    "state": "0A000"
   },
   {
     "file": "query.ts",

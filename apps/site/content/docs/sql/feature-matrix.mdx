@@ -32,6 +32,8 @@ fails with an error that has a `sqlState`.
   columns instead of using their positions.
 - `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, and `NTILE` need an `ORDER BY` inside `OVER (...)`, and the
   number that `NTH_VALUE` and `NTILE` take is a constant.
+- `CUBE` takes at most 5 expressions. In a query with `ROLLUP`, `CUBE`, or `GROUPING SETS`, a subquery
+  cannot use a column of the outer `GROUP BY`.
 - The JSON aggregates (`JSON_AGG`, `JSONB_AGG`, `JSON_ARRAYAGG`, `JSON_OBJECTAGG`) do not work with
   `OVER (...)`.
 - A row inside a row, as in `(a, (b, c)) = (1, (2, 3))`, is refused.

@@ -18146,6 +18146,209 @@ interface SelectBlockParts {
   orderByOrdinalsResolved?: true;
 }
 
+/** Whether a subquery in `expression` reads a column of the enclosing query that `isKey` accepts. */
+function subqueryReadsKey(
+  expression: Expression,
+  isKey: (column: Expression) => boolean,
+  lookupCols: (tableName: string) => readonly string[] | undefined,
+): boolean {
+  const checkBlock = (
+    sub: CompiledQuery,
+    innerAliases: ReadonlySet<string>,
+    innerCols: ReadonlySet<string>,
+  ): boolean => {
+    const subSources = [sub.base, ...sub.joins];
+    const localAliases = new Set([...innerAliases, ...subSources.map((s) => s.alias)]);
+    const localCols = new Set(innerCols);
+    for (const s of subSources) {
+      const cols = s.columnAliases ?? sourceWildcardColumns(s, lookupCols);
+      if (cols !== undefined) {
+        for (const c of cols) localCols.add(c);
+      }
+    }
+    const subOutputAliases = new Set(sub.select.map((item) => item.alias));
+    const checkExpr = (node: Expression, allowOutputAlias = false): boolean => {
+      if (node.kind === "column") {
+        if (allowOutputAlias && isResolvedOrderTarget(node)) return false;
+        const colParts = columnExprParts(node);
+        if (colParts?.qualifier !== undefined) {
+          if (localAliases.has(colParts.qualifier)) return false;
+        } else if (colParts !== undefined) {
+          if (localCols.has(colParts.column)) return false;
+          if (allowOutputAlias && subOutputAliases.has(colParts.column)) return false;
+        }
+        return isKey(node);
+      }
+      if (node.kind === "subquery" || node.kind === "exists") {
+        return checkBlock(node.block, localAliases, localCols);
+      }
+      return childExpressions(node).some((child) => checkExpr(child, false));
+    };
+    for (const item of sub.select) if (checkExpr(item.expression)) return true;
+    for (const p of sub.predicates) if (checkExpr(p.left) || checkExpr(p.right)) return true;
+    for (const p of sub.having) if (checkExpr(p.left) || checkExpr(p.right)) return true;
+    for (const g of sub.groupBy) if (checkExpr(g)) return true;
+    for (const o of sub.orderBy) if (checkExpr(o.expression, true)) return true;
+    for (const j of sub.joins) {
+      if (checkExpr(j.left) || checkExpr(j.right) || (j.on !== undefined && checkExpr(j.on)))
+        return true;
+    }
+    for (const s of subSources) {
+      if (s.derived !== undefined && checkBlock(s.derived, innerAliases, innerCols)) return true;
+      if (s.union?.blocks.some((m) => checkBlock(m, innerAliases, innerCols)) === true) return true;
+      if (s.windowed !== undefined && checkBlock(s.windowed.block, innerAliases, innerCols))
+        return true;
+      if (
+        s.recursive !== undefined &&
+        (checkBlock(s.recursive.base, innerAliases, innerCols) ||
+          checkBlock(s.recursive.step, innerAliases, innerCols))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const visit = (node: Expression): boolean => {
+    if (node.kind === "subquery" || node.kind === "exists") {
+      return checkBlock(node.block, new Set(), new Set());
+    }
+    return childExpressions(node).some(visit);
+  };
+  return visit(expression);
+}
+
+/** Whether an expression of a grouped query reads a GROUP BY key itself, not through an aggregate. */
+function readsGroupColumn(expression: Expression): boolean {
+  if (isAggregateCall(expression) || isArrayAggregate(expression)) return false;
+  if (expression.kind === "column") return true;
+  return childExpressions(expression).some(readsGroupColumn);
+}
+
+const conditionReadsGroupColumns = ({ left, right }: Predicate): boolean =>
+  readsGroupColumn(left) || readsGroupColumn(right);
+
+/**
+ * Whether a query with grouping sets needs all its groups in one place: a window and DISTINCT see
+ * the groups of every set together, and HAVING, or an item that mixes an aggregate with a GROUP BY
+ * key, reads a key that some sets leave out (NULL there).
+ */
+function readsAllGroups(parts: SelectBlockParts): boolean {
+  if (parts.having.some(conditionReadsGroupColumns)) return true;
+  if ((parts.groupingSets?.length ?? 0) < 2) return false;
+  return (
+    parts.distinct ||
+    parts.orderBy.some((order) => containsWindow(order.expression)) ||
+    parts.select.some(
+      ({ expression }) =>
+        containsWindow(expression) || (hasAggregate(expression) && readsGroupColumn(expression)),
+    )
+  );
+}
+
+/**
+ * A query with grouping sets as a plain query over a derived table of its groups: one column for
+ * each GROUP BY key, aggregate and GROUPING call it reads. HAVING becomes WHERE.
+ */
+function stageGroupingSets(
+  parts: SelectBlockParts,
+  sets: readonly Expression[][],
+  normalize: (expression: Expression) => Expression,
+  selectAliases: ReadonlySet<string>,
+  nextSequence: () => number,
+  columnsOf: ((tableName: string) => readonly string[] | undefined) | undefined,
+  columnTypeOf: MergedJoinColumnTypeLookup | undefined,
+): SelectBlockParts {
+  const lookupCols = columnsOf ?? ((): undefined => undefined);
+  const alias = mint("grouping sets", nextSequence());
+  const outputs: SelectItem[] = [];
+  const names = new Map<string, string>();
+  const output = (expression: Expression): Expression => {
+    const identity = encodeQueryIdentity(normalize(expression));
+    let name = names.get(identity);
+    if (name === undefined) {
+      name = mint("group output", outputs.length);
+      names.set(identity, name);
+      outputs.push({ alias: name, expression });
+    }
+    const column: Expression = { kind: "column", reference: `${alias}.${name}` };
+    rememberIdentifierSource(column, [alias, name], [true, true]);
+    return column;
+  };
+  const keys = new Set(sets.flat().map((key) => encodeQueryIdentity(normalize(key))));
+  const isLocalKey = (expression: Expression): boolean =>
+    keys.has(encodeQueryIdentity(normalize(expression)));
+  const overGroups = (expression: Expression): Expression => {
+    if (
+      isLocalKey(expression) ||
+      isAggregateCall(expression) ||
+      isArrayAggregate(expression) ||
+      (expression.kind === "call" && expression.name === "GROUPING")
+    )
+      return output(expression);
+    if (expression.kind === "subquery" || expression.kind === "exists") {
+      if (subqueryReadsKey(expression, isLocalKey, lookupCols))
+        throw new TypeError(
+          "Correlated subqueries over rolled-up GROUPING SETS columns are not supported",
+        );
+      return expression;
+    }
+    if (expression.kind === "window") return mapWindowExpression(expression, overGroups);
+    return mapChildExpressions(expression, overGroups);
+  };
+  const isOutputName = (expression: Expression): boolean =>
+    expression.kind === "column" &&
+    (isResolvedOrderTarget(expression) ||
+      (columnExprParts(expression)?.qualifier === undefined &&
+        selectAliases.has(columnExprParts(expression)?.column ?? "")));
+  const select = parts.select.map((item) =>
+    rowSelectItem(item, { expression: overGroups(item.expression) }),
+  );
+  const predicates = parts.having.map((predicate) => ({
+    ...predicate,
+    left: overGroups(predicate.left),
+    right: overGroups(predicate.right),
+  }));
+  const orderBy = parts.orderBy.map((order) =>
+    isOutputName(order.expression) ? order : { ...order, expression: overGroups(order.expression) },
+  );
+  const groups = lowerSelectBlock(
+    {
+      sql: "(groups)",
+      base: parts.base,
+      joins: parts.joins,
+      select: outputs,
+      distinct: false,
+      predicates: parts.predicates,
+      groupBy: [],
+      groupingSets: sets.map((set) => [...set]),
+      having: [],
+      orderBy: [],
+      groupByResolved: true,
+    },
+    nextSequence,
+    columnsOf,
+    columnTypeOf,
+  );
+  // A union's columns by name: `*` leaves out the names the engine makes.
+  if (groups.select.some((item) => item.expression.kind === "wildcard"))
+    groups.select = outputs.map(({ alias: name }) => ({
+      alias: name,
+      expression: { kind: "column", reference: name },
+    }));
+  const rest = { ...parts };
+  delete rest.groupingSets;
+  return {
+    ...rest,
+    base: derivedTableSource(groups, alias, nextSequence),
+    joins: [],
+    select,
+    predicates,
+    groupBy: [],
+    having: [],
+    orderBy,
+  };
+}
+
 /**
  * GROUPING SETS desugar: one grouped block per set, combined with UNION ALL. A grouped column
  * absent from a member's set projects as NULLIF(expr, expr) — always NULL, but carrying the
@@ -18160,17 +18363,11 @@ function desugarGroupingSets(
 ): CompiledQuery {
   const { groupingSets, limit, offset, limitParameter, offsetParameter, ...blockParts } = parts;
   const sets = groupingSets ?? [];
-  if (parts.distinct) {
+  if (parts.distinct && !recordDeclaredTypes) {
     throw new TypeError("GROUPING SETS cannot be combined with SELECT DISTINCT");
   }
-  for (const predicate of parts.having) {
-    for (const side of [predicate.left, predicate.right]) {
-      if (!hasAggregate(side) && expressionColumns(side).length > 0) {
-        throw new TypeError(
-          "HAVING with GROUPING SETS supports aggregate and literal conditions only",
-        );
-      }
-    }
+  if (!recordDeclaredTypes && parts.having.some(conditionReadsGroupColumns)) {
+    throw new TypeError("HAVING with GROUPING SETS supports aggregate and literal conditions only");
   }
   const signatureOf = (expression: Expression): string => encodeQueryIdentity(expression);
   if (copyMeterActive()) {
@@ -18201,76 +18398,6 @@ function desugarGroupingSets(
     }
   }
   const lookupCols = columnsOf ?? ((): undefined => undefined);
-  const subqueryReferencesRolledUp = (
-    expression: Expression,
-    setNorm: ReadonlySet<string>,
-  ): boolean => {
-    const checkBlock = (
-      sub: CompiledQuery,
-      innerAliases: ReadonlySet<string>,
-      innerCols: ReadonlySet<string>,
-    ): boolean => {
-      const subSources = [sub.base, ...sub.joins];
-      const localAliases = new Set([...innerAliases, ...subSources.map((s) => s.alias)]);
-      const localCols = new Set(innerCols);
-      for (const s of subSources) {
-        const cols = s.columnAliases ?? sourceWildcardColumns(s, lookupCols);
-        if (cols !== undefined) {
-          for (const c of cols) localCols.add(c);
-        }
-      }
-      const subOutputAliases = new Set(sub.select.map((item) => item.alias));
-      const checkExpr = (node: Expression, allowOutputAlias = false): boolean => {
-        if (node.kind === "column") {
-          if (allowOutputAlias && isResolvedOrderTarget(node)) return false;
-          const colParts = columnExprParts(node);
-          if (colParts?.qualifier !== undefined) {
-            if (localAliases.has(colParts.qualifier)) return false;
-          } else if (colParts !== undefined) {
-            if (localCols.has(colParts.column)) return false;
-            if (allowOutputAlias && subOutputAliases.has(colParts.column)) return false;
-          }
-          const sig = sigOfNormalized(node);
-          return universeNormalized.has(sig) && !setNorm.has(sig);
-        }
-        if (node.kind === "subquery" || node.kind === "exists") {
-          return checkBlock(node.block, localAliases, localCols);
-        }
-        return childExpressions(node).some((child) => checkExpr(child, false));
-      };
-      for (const item of sub.select) if (checkExpr(item.expression)) return true;
-      for (const p of sub.predicates) if (checkExpr(p.left) || checkExpr(p.right)) return true;
-      for (const p of sub.having) if (checkExpr(p.left) || checkExpr(p.right)) return true;
-      for (const g of sub.groupBy) if (checkExpr(g)) return true;
-      for (const o of sub.orderBy) if (checkExpr(o.expression, true)) return true;
-      for (const j of sub.joins) {
-        if (checkExpr(j.left) || checkExpr(j.right) || (j.on !== undefined && checkExpr(j.on)))
-          return true;
-      }
-      for (const s of subSources) {
-        if (s.derived !== undefined && checkBlock(s.derived, innerAliases, innerCols)) return true;
-        if (s.union?.blocks.some((m) => checkBlock(m, innerAliases, innerCols)) === true)
-          return true;
-        if (s.windowed !== undefined && checkBlock(s.windowed.block, innerAliases, innerCols))
-          return true;
-        if (
-          s.recursive !== undefined &&
-          (checkBlock(s.recursive.base, innerAliases, innerCols) ||
-            checkBlock(s.recursive.step, innerAliases, innerCols))
-        ) {
-          return true;
-        }
-      }
-      return false;
-    };
-    const visit = (node: Expression): boolean => {
-      if (node.kind === "subquery" || node.kind === "exists") {
-        return checkBlock(node.block, new Set(), new Set());
-      }
-      return childExpressions(node).some(visit);
-    };
-    return visit(expression);
-  };
   const baseAliasOf = (alias: string): string => {
     const sep = alias.indexOf(NUL);
     return sep > 0 ? alias.slice(0, sep) : alias;
@@ -18507,6 +18634,7 @@ function desugarGroupingSets(
         groupingMaskLiterals.add(literal);
         return literal;
       }
+      if (expression.kind === "window") return mapWindowExpression(expression, resolveGrouping);
       return mapChildExpressions(expression, resolveGrouping);
     };
     const select = memberSelectTemplate
@@ -18514,7 +18642,14 @@ function desugarGroupingSets(
         const cloned = copyLowered(item.expression);
         if (
           setNormalized.size < universeNormalized.size &&
-          subqueryReferencesRolledUp(cloned, setNormalized)
+          subqueryReadsKey(
+            cloned,
+            (column) => {
+              const signature = sigOfNormalized(column);
+              return universeNormalized.has(signature) && !setNormalized.has(signature);
+            },
+            lookupCols,
+          )
         ) {
           throw new TypeError(
             "Correlated subqueries over rolled-up GROUPING SETS columns are not supported",
@@ -19578,6 +19713,17 @@ function lowerSelectBlock(
   };
   if (
     recordDeclaredTypes &&
+    parts.groupingSets === undefined &&
+    [
+      ...parts.select.map((item) => item.expression),
+      ...parts.having.flatMap(({ left, right }) => [left, right]),
+      ...parts.orderBy.map((order) => order.expression),
+    ].some(containsGrouping)
+  )
+    // GROUPING over a plain GROUP BY: one set, which leaves no key out.
+    parts = { ...parts, groupingSets: [parts.groupBy], groupBy: [] };
+  if (
+    recordDeclaredTypes &&
     columnsOf === undefined &&
     parts.groupingSets !== undefined &&
     parts.groupingSets.length > 0 &&
@@ -19611,7 +19757,8 @@ function lowerSelectBlock(
         }),
     );
     const lookupCols = columnsOf ?? ((): undefined => undefined);
-    if (columnsOf === undefined && parts.groupingSets.length > 1) {
+    const allGroups = recordDeclaredTypes && readsAllGroups(parts);
+    if (columnsOf === undefined && (allGroups || parts.groupingSets.length > 1)) {
       const subBlockNeedsSchema = (sub: CompiledQuery): boolean => {
         for (const s of [sub.base, ...sub.joins]) {
           if (s.columnAliases === undefined && sourceWildcardColumns(s, lookupCols) === undefined) {
@@ -19635,7 +19782,13 @@ function lowerSelectBlock(
         }
         return childExpressions(expr).some(exprNeedsSubquerySchema);
       };
-      if (parts.select.some((item) => exprNeedsSubquerySchema(item.expression))) {
+      if (
+        parts.select.some((item) => exprNeedsSubquerySchema(item.expression)) ||
+        (allGroups &&
+          parts.having.some(
+            ({ left, right }) => exprNeedsSubquerySchema(left) || exprNeedsSubquerySchema(right),
+          ))
+      ) {
         return pendingSelectBlock(parts);
       }
     }
@@ -19668,7 +19821,7 @@ function lowerSelectBlock(
         );
       }
     }
-    const checkOrderExpr = (expr: Expression, isTopLevel: boolean): "ok" | "defer" => {
+    const checkGroupExpr = (expr: Expression, isTopLevel: boolean): "ok" | "defer" => {
       if (isAggregateCall(expr)) return "ok";
       if (
         universe.has(encodeQueryIdentity(expr)) ||
@@ -19687,7 +19840,7 @@ function lowerSelectBlock(
           if (isTopLevel && selectAliases.has(colParts.column)) return "ok";
           const coerced = ownership?.mergedExprOf(colParts.column);
           if (coerced !== undefined) {
-            return checkOrderExpr(coerced, false);
+            return checkGroupExpr(coerced, false);
           }
           if (ownership !== undefined) {
             if (ownership.ambiguous.has(colParts.column)) {
@@ -19736,14 +19889,32 @@ function lowerSelectBlock(
       }
       if (expr.kind === "subquery" || expr.kind === "exists") return "ok";
       for (const child of childExpressions(expr)) {
-        if (checkOrderExpr(child, false) === "defer") return "defer";
+        if (checkGroupExpr(child, false) === "defer") return "defer";
       }
       return "ok";
     };
     for (const order of parts.orderBy) {
-      if (checkOrderExpr(order.expression, true) === "defer") {
+      if (checkGroupExpr(order.expression, true) === "defer") {
         return pendingSelectBlock(parts);
       }
+    }
+    if (allGroups) {
+      const read = [
+        ...parts.select.map((item) => item.expression),
+        ...parts.having.flatMap(({ left, right }) => [left, right]),
+      ];
+      if (read.some((expression) => checkGroupExpr(expression, false) === "defer"))
+        return pendingSelectBlock(parts);
+      const staged = stageGroupingSets(
+        parts,
+        parts.groupingSets,
+        (expression) => normalizeBlockGroupingExpr(expression, ownership, sourceAliases),
+        selectAliases,
+        nextSequence,
+        columnsOf,
+        columnTypeOf,
+      );
+      return lowerSelectBlock(staged, nextSequence, columnsOf, columnTypeOf);
     }
     return desugarGroupingSets(parts, nextSequence, columnsOf, columnTypeOf);
   }
