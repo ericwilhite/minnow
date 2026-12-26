@@ -1,4 +1,4 @@
-/** Page-safe snapshot errors. Native codecs re-export these exact classes. */
+/** Snapshot error classes shared across the client and owner. */
 import { MinnowError } from "../minnow-error.js";
 
 export class SnapshotFormatError extends MinnowError {

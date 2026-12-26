@@ -2,7 +2,7 @@
  * The SQLLogicTest corpus, executed where the engine ships: a real browser, the published module
  * worker, and a real IndexedDB or OPFS database behind it.
  *
- * The Node runner (`scripts/sql-logic-test.mts`) proves the SQL semantics over MemoryBlockStore
+ * The Node runner (`scripts/sql-logic-test.mts`) proves the SQL semantics over MemoryBackend
  * under V8. This runs the same recorded corpus through everything Node cannot exercise: the
  * browser's own JavaScript engine (JavaScriptCore and SpiderMonkey differ from V8 in Date
  * parsing, regular expressions, number formatting, and sort behaviour), the worker RPC layer and

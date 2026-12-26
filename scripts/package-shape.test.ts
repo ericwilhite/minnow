@@ -235,9 +235,7 @@ describe("published core tarball", () => {
       expect(report?.files.map(({ path }) => path)).not.toContain(
         "dist/testing/semantic-corpus.js",
       );
-      expect(report?.files.map(({ path }) => path)).not.toContain(
-        "dist/testing/maintenance-diagnostics.js",
-      );
+      expect(report?.files.map(({ path }) => path)).not.toContain("dist/testing/next-driver.js");
       expect(report?.files.map(({ path }) => path)).toContain("dist/next/owner/entries/index.d.ts");
       expect(report?.files.filter(({ path }) => path.startsWith("dist/next/testing/"))).toEqual([]);
       expect(report?.files.filter(({ path }) => path.includes(".test-support."))).toEqual([]);

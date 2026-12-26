@@ -7,7 +7,6 @@ import type {
   IntegrityReport,
   InvalidIndexReport,
   ReindexReport,
-  WritePathStats,
 } from "../access/write-path.js";
 import type { AnyTable, AnyView, SchemaDefinition } from "../../engine/schema.js";
 import type { WireMigrationStep } from "../../engine/schema-wire.js";
@@ -36,7 +35,6 @@ export type {
   SnapshotSummary,
   WireMigrationPlan,
   WireMigrationStep,
-  WritePathStats,
 };
 /** The client facade. ProtocolClient remains the sole sequence/retry/outcome dispatcher. */
 import type {

@@ -1,5 +1,18 @@
-import type { CreateTableInput, DatabaseRow } from "../engine/database.js";
 import type { QueryParameter } from "../engine/query.js";
+
+export interface SchemaColumnInput {
+  readonly name: string;
+  readonly type: "number" | "string" | "boolean" | "datetime";
+  readonly nullable?: boolean;
+}
+
+export interface SchemaDefinitionInput {
+  readonly name: string;
+  readonly uniqueKey?: string;
+  readonly columns: readonly SchemaColumnInput[];
+}
+
+export type DifferentialRow = Record<string, string | number | boolean | Date | null>;
 
 /**
  * Rebuild differential contract (version 1).
@@ -25,8 +38,8 @@ import type { QueryParameter } from "../engine/query.js";
 export type StoreKind = "memory" | "indexeddb" | "opfs";
 export type Operation =
   | { kind: "sql"; sql: string; params?: readonly QueryParameter[]; totalOrder?: string }
-  | { kind: "schema"; schema: CreateTableInput }
-  | { kind: "insertBatch" | "upsertBatch"; table: string; rows: DatabaseRow[] }
+  | { kind: "schema"; schema: SchemaDefinitionInput }
+  | { kind: "insertBatch" | "upsertBatch"; table: string; rows: DifferentialRow[] }
   | { kind: "deleteBatch"; table: string; keys: Array<string | number> }
   | { kind: "reopen" };
 export interface Workload {

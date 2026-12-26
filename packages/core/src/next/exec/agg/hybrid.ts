@@ -42,7 +42,7 @@ import { FANOUT, HashPartitions } from "./hash-partitions.js";
 import { TapeDirectory, HashTape } from "./hash-tape.js";
 
 type AggregateRel = Extract<Rel, { op: "aggregate" }>;
-export interface HybridContext {
+interface HybridContext {
   readonly grant: Grant;
   readonly extras: readonly Grant[];
   readonly hashMinimum: number;
@@ -95,9 +95,6 @@ const FREEZE_BYTES = 32 << 10;
 /** How a pass hashes: ordinary accumulators, which say what their next batch needs. */
 const HASH_OPTIONS = {
   targetBytes: OUTPUT_TARGET_BYTES,
-  typedLayout: false,
-  packedAverages: false,
-  packedIntegers: false,
 } as const satisfies AggregateOptions;
 
 /**
@@ -965,7 +962,7 @@ export class HybridAggregateOperator implements Operator {
       for await (const batch of this.#output.read(outputTypes)) {
         // A task yield once the slice is due, before and after each push: over an in-memory spill
         // service every read settles in a microtask, so neither the reads nor a downstream ready
-        // at once would ever yield, and a slow consumer's push spends the same slice (#84 review).
+        // at once would ever yield, and a slow consumer's push spends the same slice.
         const before = this.#pace();
         if (before) await before;
         if (this.downstream.push(batch) === "blocked") await this.downstream.ready();

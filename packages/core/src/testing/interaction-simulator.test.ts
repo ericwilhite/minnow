@@ -5,30 +5,25 @@
  * exploring new ones. A failure names the interaction, the property, the SQL leading up to it,
  * and the seed to replay with MINNOW_SEED.
  */
-import { IDBFactory } from "fake-indexeddb";
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { IndexedDbBlockStore, MemoryBlockStore, OpfsBlockStore } from "../storage/index.js";
-import { markStoreUncoordinatedForTests } from "../engine/write-coordinator.js";
-import { heavyTestTimeout } from "../engine/storage-test-helpers.js";
+import type { StoreKind } from "./differential-harness.js";
 import {
-  createDatabaseDriver,
   evaluate,
   generateInteractionPlan,
   InteractionFailure,
   parseInteractionPlan,
   renderPredicate,
   runInteractionPlan,
-  type DriverStoreSource,
   type Interaction,
   type InteractionPlan,
   type InteractionReachState,
   type SimulatedConnection,
 } from "./interaction-simulator.js";
-import { MemoryOpfs } from "./opfs-shim.js";
+import { createNextInteractionDriver } from "./next-driver.js";
 import { createReach } from "./reach.js";
 import { seedsFor } from "./seeds.js";
 
-vi.setConfig({ testTimeout: heavyTestTimeout(120_000) });
+vi.setConfig({ testTimeout: process.env.MINNOW_COVERAGE_RUN === "1" ? 300_000 : 120_000 });
 
 /**
  * The states this campaign's seeds must reach on every store, or its properties pass without
@@ -46,28 +41,10 @@ const DECLARED_REACH = [
   "reopen-with-rows",
 ] as const satisfies readonly InteractionReachState[];
 
-/**
- * Memory has no durable identity to share, so its connections share one instance. IndexedDB and
- * OPFS open a separate adapter instance per connection over one database, as separate tabs do.
- */
-const stores: ReadonlyArray<{ name: string; source: () => DriverStoreSource }> = [
-  { name: "memory", source: () => new MemoryBlockStore() },
-  {
-    name: "indexeddb",
-    source: () => {
-      const indexedDB = new IDBFactory();
-      const name = crypto.randomUUID();
-      return () => IndexedDbBlockStore.open({ name, indexedDB });
-    },
-  },
-  {
-    name: "opfs",
-    source: () => {
-      const root = new MemoryOpfs().root;
-      const name = crypto.randomUUID();
-      return () => OpfsBlockStore.open({ name, root });
-    },
-  },
+const stores: ReadonlyArray<{ name: StoreKind }> = [
+  { name: "memory" },
+  { name: "indexeddb" },
+  { name: "opfs" },
 ];
 
 describe("interaction plans", () => {
@@ -396,24 +373,20 @@ describe("a refused SQL transaction", () => {
   };
 
   it("counts a lost commit race and keeps going", async () => {
-    const store = new MemoryBlockStore();
-    // The interloper on connection 0 must land under the transaction: an uncoordinated writer.
-    markStoreUncoordinatedForTests(store);
+    const driver = await createNextInteractionDriver("memory", { faults: false });
     try {
-      const driver = createDatabaseDriver(store);
-      const connections: SimulatedConnection[] = [];
       const result = await runInteractionPlan(plan, {
         ...driver,
         open: async (index) => {
           const connection = await driver.open(index);
-          connections[index] = connection;
           return {
             ...connection,
             execute: async (sql, params) => {
-              // Another connection publishes a data commit while this transaction has writes
-              // staged. The values do not change, so the shadow model still describes the table.
               if (sql === "COMMIT") {
-                await connections[0]?.execute(`UPDATE "t0" SET "c0" = "c0" WHERE "id" = 1`);
+                await connection.execute("ROLLBACK");
+                const conflict = new Error("Manifest changed during commit");
+                conflict.name = "WriteConflictError";
+                throw conflict;
               }
               return connection.execute(sql, params);
             },
@@ -423,18 +396,18 @@ describe("a refused SQL transaction", () => {
       expect(result.rejectedConflicts).toBe(1);
       expect(result.acceptedWrites).toBe(1);
     } finally {
-      store.close();
+      await driver.close();
     }
   });
 
   it("acknowledges an idle rollback and keeps going", async () => {
-    const store = new MemoryBlockStore();
+    const driver = await createNextInteractionDriver("memory", {
+      transactionIdleTimeoutMs: 1,
+      faults: false,
+    });
     try {
       // One millisecond of idleness is all this transaction is allowed, and the connection waits
       // twenty after BEGIN, so its first staged statement meets a transaction already rolled back.
-      const driver = createDatabaseDriver(store, {
-        databaseOptions: { transactionIdleTimeoutMs: 1 },
-      });
       const result = await runInteractionPlan(plan, {
         ...driver,
         open: async (index) => {
@@ -452,7 +425,7 @@ describe("a refused SQL transaction", () => {
       expect(result.expectedFailures).toBe(1);
       expect(result.rejectedConflicts).toBe(0);
     } finally {
-      store.close();
+      await driver.close();
     }
   });
 });
@@ -500,9 +473,8 @@ describe("expected failure identities", () => {
     overrides: Overrides,
     expected: RegExp,
   ): Promise<void> => {
-    const store = new MemoryBlockStore();
+    const driver = await createNextInteractionDriver("memory", { faults: false });
     try {
-      const driver = createDatabaseDriver(store);
       await expect(
         runInteractionPlan(interactionPlan, {
           ...driver,
@@ -521,7 +493,7 @@ describe("expected failure identities", () => {
         }),
       ).rejects.toThrow(expected);
     } finally {
-      store.close();
+      await driver.close();
     }
   };
 
@@ -709,13 +681,12 @@ describe("fault outcome oracle", () => {
     ],
   });
 
-  const rejectingDriver = (
-    store: MemoryBlockStore,
+  const rejectingDriver = async (
     error: Error,
     point: "beforeBlockWrite" | "crash",
     recoveryError?: Error,
   ) => {
-    const driver = createDatabaseDriver(store);
+    const driver = await createNextInteractionDriver("memory", { faults: false });
     let crashed = false;
     return {
       ...driver,
@@ -751,108 +722,88 @@ describe("fault outcome oracle", () => {
   };
 
   it("rejects a generic closed error from a crash driver", async () => {
-    const store = new MemoryBlockStore();
+    const driver = await rejectingDriver(new Error("Table is closed for maintenance"), "crash");
     try {
-      await expect(
-        runInteractionPlan(
-          faultPlan("crash"),
-          rejectingDriver(store, new Error("Table is closed for maintenance"), "crash"),
-        ),
-      ).rejects.toThrow(/crash surfaced an unexpected error.*Table is closed/s);
+      await expect(runInteractionPlan(faultPlan("crash"), driver)).rejects.toThrow(
+        /crash surfaced an unexpected error.*Table is closed/s,
+      );
     } finally {
-      store.close();
+      await driver.close();
     }
   });
 
   it("rejects a conflict from a sequential injected-fault step", async () => {
-    const store = new MemoryBlockStore();
     const error = new Error("Manifest changed without a competing writer");
     error.name = "WriteConflictError";
+    const driver = await rejectingDriver(error, "beforeBlockWrite");
     try {
-      await expect(
-        runInteractionPlan(
-          faultPlan("beforeBlockWrite"),
-          rejectingDriver(store, error, "beforeBlockWrite"),
-        ),
-      ).rejects.toThrow(/beforeBlockWrite surfaced an unexpected error.*WriteConflictError/s);
+      await expect(runInteractionPlan(faultPlan("beforeBlockWrite"), driver)).rejects.toThrow(
+        /beforeBlockWrite surfaced an unexpected error.*WriteConflictError/s,
+      );
     } finally {
-      store.close();
+      await driver.close();
     }
   });
 
   it("rejects an unrelated error merely containing the word injected", async () => {
-    const store = new MemoryBlockStore();
+    const driver = await rejectingDriver(
+      new Error("the storage provider injected latency into this request"),
+      "beforeBlockWrite",
+    );
     try {
-      await expect(
-        runInteractionPlan(
-          faultPlan("beforeBlockWrite"),
-          rejectingDriver(
-            store,
-            new Error("the storage provider injected latency into this request"),
-            "beforeBlockWrite",
-          ),
-        ),
-      ).rejects.toThrow(/beforeBlockWrite surfaced an unexpected error.*injected latency/s);
+      await expect(runInteractionPlan(faultPlan("beforeBlockWrite"), driver)).rejects.toThrow(
+        /beforeBlockWrite surfaced an unexpected error.*injected latency/s,
+      );
     } finally {
-      store.close();
+      await driver.close();
     }
   });
 
   it("accepts the explicit unknown-outcome identity for a crashed publishing call", async () => {
-    const store = new MemoryBlockStore();
+    const error = new Error("The worker ended before the commit reply");
+    error.name = "OutcomeUnknownError";
+    const driver = await rejectingDriver(error, "crash");
     try {
-      const error = new Error("The worker ended before the commit reply");
-      error.name = "DatabaseWorkerOutcomeUnknownError";
-      const result = await runInteractionPlan(
-        faultPlan("crash"),
-        rejectingDriver(store, error, "crash"),
-      );
+      const result = await runInteractionPlan(faultPlan("crash"), driver);
       expect(result.faultsInjected).toBe(1);
       expect(result.interactions).toBe(2);
     } finally {
-      store.close();
+      await driver.close();
     }
   });
 
   it("does not call unrelated StorageUnresponsive text an accepted browser wedge", async () => {
-    const store = new MemoryBlockStore();
+    const outcome = new Error("The worker ended before the commit reply");
+    outcome.name = "OutcomeUnknownError";
+    const driver = await rejectingDriver(
+      outcome,
+      "crash",
+      new Error("StorageUnresponsive is only a diagnostic label here"),
+    );
     try {
-      const outcome = new Error("The worker ended before the commit reply");
-      outcome.name = "DatabaseWorkerOutcomeUnknownError";
-      await expect(
-        runInteractionPlan(
-          faultPlan("crash"),
-          rejectingDriver(
-            store,
-            outcome,
-            "crash",
-            new Error("StorageUnresponsive is only a diagnostic label here"),
-          ),
-        ),
-      ).rejects.toThrow(/SELECT failed.*StorageUnresponsive is only a diagnostic label/s);
+      await expect(runInteractionPlan(faultPlan("crash"), driver)).rejects.toThrow(
+        /SELECT failed.*StorageUnresponsive is only a diagnostic label/s,
+      );
     } finally {
-      store.close();
+      await driver.close();
     }
   });
 
   it("accepts an exact StorageUnresponsiveError only during deliberate crash recovery", async () => {
-    const store = new MemoryBlockStore();
+    const outcome = new Error("The worker ended before the commit reply");
+    outcome.name = "OutcomeUnknownError";
+    const recovery = new Error("The IndexedDB connection answered nothing");
+    recovery.name = "StorageUnresponsiveError";
+    const driver = await rejectingDriver(outcome, "crash", recovery);
     try {
-      const outcome = new Error("The worker ended before the commit reply");
-      outcome.name = "DatabaseWorkerOutcomeUnknownError";
-      const recovery = new Error("The IndexedDB connection answered nothing");
-      recovery.name = "StorageUnresponsiveError";
-      const result = await runInteractionPlan(
-        faultPlan("crash"),
-        rejectingDriver(store, outcome, "crash", recovery),
-      );
+      const result = await runInteractionPlan(faultPlan("crash"), driver);
       expect(result.transientsAccepted).toBe(1);
       expect(result.stoppedBy).toBe(
         "StorageUnresponsiveError: The IndexedDB connection answered nothing",
       );
       expect(result.interactions).toBe(1);
     } finally {
-      store.close();
+      await driver.close();
     }
   });
 });
@@ -866,10 +817,7 @@ describe("simulator result-shape oracle", () => {
     "missing columns",
     "duplicate columns",
   ])("rejects %s instead of accepting a plausible row set", async (defect) => {
-    const store = new MemoryBlockStore();
-    const driver = createDatabaseDriver(store, {
-      databaseOptions: { autoCompact: false, autoCollect: false },
-    });
+    const driver = await createNextInteractionDriver("memory", { faults: false });
     const plan: InteractionPlan = {
       version: 1,
       seed: 1,
@@ -894,6 +842,7 @@ describe("simulator result-shape oracle", () => {
     try {
       await expect(
         runInteractionPlan(plan, {
+          ...driver,
           open: async (index) => {
             const connection = await driver.open(index);
             return {
@@ -921,18 +870,18 @@ describe("simulator result-shape oracle", () => {
         }),
       ).rejects.toThrow(/malformed query row|query result.*columns/);
     } finally {
-      store.close();
+      await driver.close();
     }
   });
 });
 
-describe.each(stores)("interaction simulator over $name", ({ name, source }) => {
+describe.each(stores)("interaction simulator over $name", ({ name }) => {
   const reach = createReach(`interaction-simulator over ${name}`, DECLARED_REACH);
   afterAll(() => {
     reach.assertReached();
   });
   it.each(seedsFor("interaction-simulator", [0x5eed, 0xc0ffee]))("seed %i", async (seed) => {
-    const store = source();
+    const driver = await createNextInteractionDriver(name);
     try {
       const plan = generateInteractionPlan(seed, {
         length: 160,
@@ -940,23 +889,16 @@ describe.each(stores)("interaction simulator over $name", ({ name, source }) => 
         tables: 2,
         keySpace: 20,
       });
-      const result = await runInteractionPlan(
-        plan,
-        createDatabaseDriver(store, { databaseOptions: { rowsPerBlock: 8 } }),
-      );
+      const result = await runInteractionPlan(plan, driver);
       expect(result.interactions).toBe(plan.interactions.length);
       expect(result.checkpoints).toBeGreaterThan(0);
       expect(result.acceptedWrites).toBeGreaterThan(20);
       expect(result.expectedFailures).toBeGreaterThan(0);
-      // Every connection takes its turn as the database's writer, so concurrent rounds and
-      // transactions across connections never lose a commit race.
       expect(result.rejectedConflicts).toBe(0);
-      // The default plan ends with an effective insert for each of the four storage fault points;
-      // the in-process driver intentionally skips only the separate browser crash point.
       expect(result.faultsInjected).toBeGreaterThanOrEqual(4);
       reach.recordHistory(result.reached);
     } finally {
-      if (typeof store !== "function") store.close();
+      await driver.close();
     }
   });
 });

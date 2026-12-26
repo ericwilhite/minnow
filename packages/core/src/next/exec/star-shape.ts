@@ -12,7 +12,7 @@ interface Origin {
   readonly scan: Scan;
   readonly index: number;
 }
-export interface StarBookShape {
+interface StarBookShape {
   readonly sources: readonly Origin[];
 }
 export interface StarDictionaryShape {

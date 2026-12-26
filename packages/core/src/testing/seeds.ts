@@ -19,7 +19,7 @@
  *
  * Set `MINNOW_SEED` to replay one specific seed:
  *
- *     MINNOW_SEED=123456 npx vitest run packages/core/src/engine/sql-conformance.test.ts
+ *     MINNOW_SEED=123456 pnpm exec vitest run packages/core/src/testing/interaction-simulator.test.ts
  */
 import regressions from "../../regression-seeds.json" with { type: "json" };
 

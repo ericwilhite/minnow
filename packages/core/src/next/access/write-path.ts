@@ -459,6 +459,7 @@ export interface ColumnSummary {
   readonly averageWidth: number;
 }
 
+/** Storage and write-path accounting, as `storageStats()` returns it. */
 export interface WritePathStats {
   readonly appliedLsn: number;
   readonly durableLsn: number;
@@ -478,9 +479,9 @@ export interface WritePathStats {
   readonly oldestPin: { readonly label: string; readonly ageMs: number } | null;
   /** True while any debt is over its bound (writers are being slowed). */
   readonly backpressure: boolean;
-  /** Space's retained metadata/map/root/pin bytes (optional for legacy test doubles). */
+  /** Memory held for storage metadata: the free-space map, roots and pins. */
   readonly retainedBytes?: number;
-  /** Space's resident encoded-blob cache bytes (optional for legacy test doubles). */
+  /** Bytes of stored pages held in the read cache. */
   readonly cacheResidentBytes?: number;
 }
 

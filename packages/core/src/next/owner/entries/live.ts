@@ -1,4 +1,4 @@
-/** Internal 1.0 live-store barrel: page-safe live stores, reconciliation, and diagnostics. */
+/** Page-safe live query stores, keyed row reconciliation types, and live memory errors. */
 export { LiveStore } from "../live-store.js";
 export type {
   KeyedLiveStore,
@@ -6,9 +6,7 @@ export type {
   LiveStoreOptions,
   LiveStoreSnapshot,
 } from "../live-store.js";
-export { LiveState } from "../../live/state.js";
 export type { LiveSnapshot } from "../../live/state.js";
-export { LiveRows, liveValueBytes, sameLiveValue } from "../../live/rows.js";
 export type {
   KeyChange,
   LiveKey,
@@ -17,11 +15,4 @@ export type {
   RowsPatch,
   RowsSnapshot,
 } from "../../live/rows.js";
-export { prepareLiveError } from "../../live/errors.js";
-export {
-  LIVE_ERROR_MAX_BYTES,
-  LIVE_ERROR_SCRATCH_BYTES,
-  LIVE_UNACKED_DROP_MS,
-} from "../../live/constants.js";
-export type { LiveDelivery, LiveHandle } from "../../live/runtime.js";
 export { MemoryAdmissionError } from "../../memory-values.js";

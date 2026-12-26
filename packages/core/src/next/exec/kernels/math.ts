@@ -29,14 +29,15 @@ import {
 } from "../../../numeric-math.js";
 import { MAX_SAFE } from "../../vector/int64.js";
 import type { Batch, FlatVector, Int64Values, Selection, Vector } from "../../vector/vector.js";
-import { bigintBytes } from "../../memory/governor.js";
 import { DivisionByZeroError, ExecutionError, NumericOutOfRangeError } from "../errors.js";
 import type { VarianceFn } from "../../ir/ir.js";
 import { numericVariance } from "./decimal-div.js";
 import {
+  DecimalOutputBuffer,
   bigAt,
   checkNumericRange,
   coefficientAt,
+  rint,
   scaleAt,
   specialAt,
   type DecimalData,
@@ -54,12 +55,6 @@ import {
 const SAFE_BIG = BigInt(MAX_SAFE);
 const SCRATCH_BYTES = 256 * 1024;
 const RADIANS_PER_DEGREE = 0.017453292519943295;
-
-/** Round half to even (C's rint, PostgreSQL's float8 round). */
-function rint(x: number): number {
-  const r = Math.round(x);
-  return r - x === 0.5 && r % 2 !== 0 ? r - 1 : r;
-}
 
 function invalidArg(message: string, state: "2201E" | "2201F" | "2201G" | "22023"): never {
   throw new ExecutionError(message, "MINNOW_INVALID_ARGUMENT", state);
@@ -312,45 +307,14 @@ class FloatMathNode implements Compiled {
 }
 
 class NumericMathNode implements Compiled {
-  readonly #safe: Float64Array;
-  readonly #wide: bigint[];
-  readonly #wideSlots: Uint8Array;
-  readonly #scales: Uint16Array;
-  readonly #specials: Uint8Array;
-  readonly #validity: Uint32Array;
-  readonly #outputs: readonly FlatVector[];
-  #retained = 0;
-  #wideDirty = false;
+  readonly #out: DecimalOutputBuffer;
   constructor(
     readonly fn: string,
     readonly type: PhysicalType,
     readonly args: readonly Compiled[],
     readonly arena: OutputArena,
   ) {
-    const n = arena.capacity;
-    arena.take(SCRATCH_BYTES + n * (8 + 32 + 1 + 2 + 1));
-    this.#safe = new Float64Array(n);
-    this.#wide = new Array<bigint>(n).fill(0n);
-    this.#wideSlots = new Uint8Array(n);
-    this.#scales = new Uint16Array(n);
-    this.#specials = new Uint8Array(n);
-    this.#validity = arena.validity();
-    this.#outputs = [
-      { repr: "safe", values: this.#safe } as const,
-      { repr: "wide", values: this.#wide } as const,
-    ].map((coefficients): FlatVector => ({
-      form: "flat",
-      type,
-      length: 0,
-      validity: this.#validity,
-      data: {
-        layout: "decimal",
-        scale: null,
-        scales: this.#scales,
-        coefficients,
-        specials: this.#specials,
-      },
-    }));
+    this.#out = new DecimalOutputBuffer(type, arena, SCRATCH_BYTES);
   }
   evaluate(batch: Batch, rows: Selection | null): Vector {
     const a = this.args[0]?.evaluate(batch, rows);
@@ -360,22 +324,17 @@ class NumericMathNode implements Compiled {
     const ad = flatOf(a).data as DecimalData;
     const bd = b === undefined ? null : (flatOf(b).data as DecimalData);
     const cd = c === undefined ? null : (flatOf(c).data as DecimalData);
-    if (this.#wideDirty) {
-      this.#wide.fill(0n);
-      this.#wideSlots.fill(0);
-      this.#wideDirty = false;
-    }
-    if (this.#retained > 0) this.arena.give(this.#retained);
-    this.#retained = 0;
-    this.#validity.fill(0);
+    const out = this.#out;
+    out.beginBatch();
+    out.validity.fill(0);
     const active = rowsIn(rows);
     const count = countIn(rows, batch.length);
     let anyWide = false;
     for (let k = 0; k < count; k++) {
       const row = active[k] ?? 0;
-      this.#safe[row] = 0;
-      this.#scales[row] = 0;
-      this.#specials[row] = 0;
+      out.safe[row] = 0;
+      out.scales[row] = 0;
+      out.specials[row] = 0;
       if (!isValidSlot(a, row) || (b !== undefined && !isValidSlot(b, row))) continue;
       if (c !== undefined && !isValidSlot(c, row)) continue;
       const ai = slotIndex(a, row);
@@ -406,39 +365,15 @@ class NumericMathNode implements Compiled {
       } else {
         res = this.#evalUnary(ac, as, asp);
       }
-      this.#validity[row >>> 5] = (this.#validity[row >>> 5] ?? 0) | (1 << (row & 31));
+      out.validity[row >>> 5] = (out.validity[row >>> 5] ?? 0) | (1 << (row & 31));
       if (res.special !== 0) {
-        this.#specials[row] = res.special;
+        out.specials[row] = res.special;
         continue;
       }
-      this.#scales[row] = res.scale;
-      if (res.coefficient >= -SAFE_BIG && res.coefficient <= SAFE_BIG) {
-        this.#safe[row] = Number(res.coefficient);
-      } else {
-        const bytes = bigintBytes(res.coefficient);
-        this.arena.take(bytes);
-        this.#retained += bytes;
-        this.#wide[row] = res.coefficient;
-        this.#wideSlots[row] = 1;
-        anyWide = true;
-      }
+      out.scales[row] = res.scale;
+      if (out.writeCoefficient(row, res.coefficient)) anyWide = true;
     }
-    if (anyWide) {
-      this.#wideDirty = true;
-      for (let k = 0; k < count; k++) {
-        const row = active[k] ?? 0;
-        if (
-          this.#wideSlots[row] === 0 &&
-          ((this.#validity[row >>> 5] ?? 0) & (1 << (row & 31))) !== 0
-        )
-          this.#wide[row] = BigInt(this.#safe[row] ?? 0);
-      }
-    }
-    const out = this.#outputs[anyWide ? 1 : 0];
-    if (out === undefined) throw new TypeError("Missing numeric math output tier");
-    out.length = batch.length;
-    out.validity = this.#validity;
-    return out;
+    return out.finish(batch.length, active, count, anyWide);
   }
   #evalUnary(c: bigint, s: number, sp: number): DecimalResult {
     switch (this.fn) {

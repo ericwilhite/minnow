@@ -24,7 +24,8 @@ export function workloadHash(sql: unknown, dataset: unknown): string {
   return createHash("sha256").update(JSON.stringify({ sql, dataset })).digest("hex");
 }
 
-export function browserWorkload(cellId: string, variant: MinnowVariant = "legacy"): string {
+export function browserWorkload(cellId: string, variant: MinnowVariant = "next-opfs"): string {
+  void variant;
   const [id, name] = cellId.split("/");
   if (id === "point") {
     if (!POINT_CELLS.some((cell) => cell === name)) throw new Error(`Unknown workload ${cellId}`);
@@ -56,8 +57,8 @@ export function browserWorkload(cellId: string, variant: MinnowVariant = "legacy
     {
       ...dataset,
       generator: GENERATOR_VERSION,
-      budgetBytes: cell.budget?.bytes ?? (variant === "legacy" ? null : NEXT_MEMORY_LIMIT_BYTES),
-      ...(variant === "legacy" ? {} : { duckdbQuery: "typed-lazy-v1-byte-caps" }),
+      budgetBytes: cell.budget?.bytes ?? NEXT_MEMORY_LIMIT_BYTES,
+      duckdbQuery: "typed-lazy-v1-byte-caps",
     },
   );
 }
@@ -82,8 +83,9 @@ export function calibrationProvenance(cellId: string, env: NodeJS.ProcessEnv) {
 /** A targeted correction must record a measured, verified success, never normalize a failure. */
 export function requireMeasuredCalibration(
   observation: import("./browser-perf-baseline.mts").CellObservation,
-  variant: MinnowVariant,
+  variant: MinnowVariant = "next-opfs",
 ): void {
+  void variant;
   if (!observation.cell.endsWith("/S_q7")) return;
   const check = observation.minnow.check;
   if (
@@ -91,7 +93,7 @@ export function requireMeasuredCalibration(
     observation.referenceOutcome?.ok !== true ||
     observation.minnow.timing === undefined ||
     observation.referenceOutcome.timing === undefined ||
-    (check !== "match" && !(variant === "legacy" && (check === "tolerance" || check === "ties")))
+    check !== "match"
   )
     throw new Error(
       "S_q7 recalibration requires successful, result-verified measurements from both engines",

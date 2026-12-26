@@ -46,7 +46,6 @@ import {
   clockFor,
   yieldTask,
   type Operator,
-  type PushResult,
   type TaskClock,
 } from "../pipeline.js";
 import { DistinctSet } from "./distinct.js";
@@ -60,9 +59,6 @@ import {
 } from "./group-top-n.js";
 import { GroupTable } from "./groups.js";
 import type { StateRow, StateReader } from "./state-row.js";
-import { PackedAverages } from "./packed-averages.js";
-import { TypedLayout, typedLayoutCalls } from "./typed-layout.js";
-import { PackedIntegers, packedIntegerCalls } from "./packed-integers.js";
 import type { PageColumnMap, ScanPageColumn } from "../page-consumer.js";
 import {
   accumulatorFor,
@@ -148,7 +144,7 @@ export interface AggregateOptions {
   /** The output batch byte target (default `BATCH_TARGET_BYTES`). */
   readonly targetBytes?: number;
   /**
-   * The execution's cancellation (R23.2): checked at every output slice and after downstream
+   * The execution's cancellation: checked at every output slice and after downstream
    * backpressure; once aborted, `finish` rejects with its reason.
    */
   readonly signal?: AbortSignal;
@@ -162,13 +158,8 @@ export interface AggregateOptions {
   readonly scalarByteDistinct?: boolean;
   /** False retains separate grouped update loops (benchmark control). */
   readonly groupedUpdateFusion?: boolean;
-  /** Enable five adjacent direct-column AVG(float8)s in packed state. */
-  readonly packedAverages?: boolean;
   /** Reduce dictionary MIN/MAX to one candidate per group/batch. */
   readonly batchDictionaryMinMax?: boolean;
-  readonly packedIntegers?: boolean;
-  /** False retains the former separate numeric banks (benchmark control). */
-  readonly typedLayout?: boolean;
   /** Aggregate indices whose float64 AVG input is certified safe (N <= 2^26, |v| <= 1e120). */
   readonly safeFloatAvgs?: ReadonlySet<number>;
 }
@@ -219,11 +210,6 @@ function isContiguousRows(rows: Uint16Array, count: number, r0: number, rEnd: nu
 }
 
 export class AggregateOperator implements Operator {
-  #layout: TypedLayout | null = null;
-  readonly #layoutMembers = new Set<number>();
-  #packedIntegers: PackedIntegers | null = null;
-  readonly #packedIntegerMembers = new Set<number>();
-  readonly #packed = new Map<number, { bank: PackedAverages; columns: readonly number[] }>();
   readonly #keys: readonly number[];
   readonly #groups: GroupTable | null = null;
   readonly #aggregates: CompiledAggregate[] = [];
@@ -245,7 +231,7 @@ export class AggregateOperator implements Operator {
   readonly #charge: ByteCharge;
   readonly #outputCharge: ByteCharge;
   readonly #interval: number;
-  /** The worker's task clock, or a test's (R23.5): no slice start of its own. */
+  /** The worker's task clock, or a test's: no slice start of its own. */
   readonly #clock: TaskClock;
   readonly #target: number;
   /** Bytes the operator took from the arena (gids, selections), returned on a failed build. */
@@ -309,57 +295,6 @@ export class AggregateOperator implements Operator {
         ),
       );
       const shared = new Map<string, CompiledAggregate>();
-      const packedMembers = new Map<number, Accumulator>();
-      if (options.typedLayout !== false && rel.groupBy.length > 0) {
-        const calls = typedLayoutCalls(rel.aggregates, context.input);
-        if (calls !== null) {
-          this.#layout = new TypedLayout(calls, context.input, charge);
-          for (const member of this.#layout.members) {
-            packedMembers.set(member.index, member.accumulator);
-            this.#layoutMembers.add(member.index);
-          }
-        }
-      }
-      if (this.#layout === null && options.packedIntegers === true && rel.groupBy.length > 0) {
-        const calls = packedIntegerCalls(rel.aggregates, context.input);
-        if (calls !== null) {
-          this.#packedIntegers = new PackedIntegers(calls, context.input, charge);
-          for (const member of this.#packedIntegers.members) {
-            packedMembers.set(member.index, member.accumulator);
-            this.#packedIntegerMembers.add(member.index);
-          }
-        }
-      }
-      if (this.#layout === null && options.packedAverages === true && rel.groupBy.length > 0) {
-        for (let k = 0; k + 4 < rel.aggregates.length; k++) {
-          const calls = rel.aggregates.slice(k, k + 5);
-          if (
-            !calls.every(
-              (call) =>
-                call.fn === "avg" &&
-                call.type.kind === "float64" &&
-                !call.distinct &&
-                call.orderBy.length === 0 &&
-                call.filter === null &&
-                call.args.length === 1 &&
-                call.args[0]?.op === "column" &&
-                context.input[call.args[0].index]?.kind === "float64",
-            )
-          )
-            continue;
-          const first = calls[0];
-          if (first === undefined) throw new Error("Packed AVG group is empty");
-          const bank = new PackedAverages(first.type, charge);
-          const columns = calls.map((call) => {
-            const arg = call.args[0];
-            if (arg?.op !== "column") throw new Error("Packed AVG requires columns");
-            return arg.index;
-          });
-          this.#packed.set(k, { bank, columns });
-          bank.members.forEach((member, offset) => packedMembers.set(k + offset, member));
-          k += 4;
-        }
-      }
       rel.aggregates.forEach((call, k) => {
         const key = keys[k] ?? null;
         const sharing = key !== null && both.has(key);
@@ -381,7 +316,6 @@ export class AggregateOperator implements Operator {
           sharing,
           rel.groupBy.length > 0 && options.groupedDistinctBitmap !== false,
           rel.groupBy.length === 0 && options.scalarByteDistinct !== false,
-          packedMembers.get(k),
           options.batchDictionaryMinMax === true,
           options.safeFloatAvgs?.has(k) === true,
         );
@@ -450,7 +384,6 @@ export class AggregateOperator implements Operator {
     sharedState: boolean,
     groupedBitmap: boolean,
     scalarBytes: boolean,
-    packed?: Accumulator,
     batchDictionaryMinMax = false,
     safeAverage = false,
   ): CompiledAggregate {
@@ -458,15 +391,13 @@ export class AggregateOperator implements Operator {
     const argument =
       call.fn === "count_star" || arg === undefined ? null : compileExpr(arg, context);
     // A shared state is built as AVG's (it also counts) and read as either.
-    const accumulator =
-      packed ??
-      accumulatorFor(
-        sharedState ? "avg" : call.fn,
-        call.type,
-        argument?.type ?? null,
-        this.#charge,
-        { batchDictionaryMinMax, safeAverage },
-      );
+    const accumulator = accumulatorFor(
+      sharedState ? "avg" : call.fn,
+      call.type,
+      argument?.type ?? null,
+      this.#charge,
+      { batchDictionaryMinMax, safeAverage },
+    );
     let distinct: DistinctSet | ScalarByteDistinct | PrimitiveDistinct | null = null;
     let filter: Predicate | null;
     let selection: Selection;
@@ -596,7 +527,7 @@ export class AggregateOperator implements Operator {
     }
     return this.#gids;
   }
-  /** Initial S1 recipe: direct scalar columns, no independent FILTER/DISTINCT or fused exact
+  /** Encoded page-scan recipe: direct scalar columns, no independent FILTER/DISTINCT or fused exact
    * pass. Its ordinary path remains available for every unsupported unconsumed step.
    */
   get pageConsumer(): this | undefined {
@@ -796,13 +727,14 @@ export class AggregateOperator implements Operator {
     }
   }
 
-  push(batch: Batch): PushResult {
+  /** Never blocks: a batch is folded in before it returns, so no caller waits or keeps it. */
+  push(batch: Batch): "ready" {
     this.#probePendingInitPlans(batch);
     this.assignGroups(batch);
     return this.pushPrepared(batch, this.#gids, this.groupCount);
   }
   /** All active rows have resident IDs and funded state growth. No key insertion. */
-  pushPrepared(batch: Batch, gids: Int32Array, admitted: number): PushResult {
+  pushPrepared(batch: Batch, gids: Int32Array, admitted: number): "ready" {
     this.#probePendingInitPlans(batch);
     const length = batch.length,
       groups = this.#groups,
@@ -818,36 +750,10 @@ export class AggregateOperator implements Operator {
       groups.groupCount > SORT_MIN_GROUPS
         ? this.#sortByGroup(gids, batch.selection, length, groups.groupCount)
         : null;
-    const integerRows = sorted ?? batch.selection;
-    const layoutFused =
-      this.#layout?.tryUpdate(batch, gids, rowsIn(integerRows), countIn(integerRows, length)) ??
-      false;
-    const integerFused =
-      this.#packedIntegers?.tryUpdate(
-        batch,
-        gids,
-        rowsIn(integerRows),
-        countIn(integerRows, length),
-      ) ?? false;
     for (let index = 0; index < this.#aggregates.length; index++) {
       const aggregate = this.#aggregates[index];
       if (aggregate === undefined || !aggregate.updates || (scalar && aggregate.fusable)) continue;
-      if (layoutFused && this.#layoutMembers.has(index)) continue;
-      if (integerFused && this.#packedIntegerMembers.has(index)) continue;
       const next = this.#aggregates[index + 1];
-      const packed = this.#packed.get(index);
-      if (packed !== undefined) {
-        const selection = sorted ?? batch.selection;
-        packed.bank.updateBatch(
-          batch,
-          packed.columns,
-          gids,
-          rowsIn(selection),
-          countIn(selection, length),
-        );
-        index += 4;
-        continue;
-      }
       const third = this.#aggregates[index + 2];
       if (
         !scalar &&
@@ -959,9 +865,6 @@ export class AggregateOperator implements Operator {
     }));
   }
 
-  saveGroup(group: number, row: StateRow): void {
-    for (const call of this.stateCalls) this.saveCall(call, group, row);
-  }
   /** Checkpoint lanes have one schema per transition owner. Shared SUM/AVG saves once. */
   get stateCalls(): readonly number[] {
     return this.#aggregates.flatMap((a, call) => (a.updates ? [call] : []));
@@ -997,9 +900,6 @@ export class AggregateOperator implements Operator {
     );
     return this.#gids[row] ?? 0;
   }
-  restoreGroup(group: number, row: StateReader): void {
-    for (const call of this.stateCalls) this.restoreCall(call, group, row);
-  }
   /** Registry values include NULL IDs that have no membership. Save original first-seen
    * order separately: bitmap widths and byte-arena capacities depend on those IDs. */
   *distinctValues(): Generator<{ call: number; id: number }, void, void> {
@@ -1012,11 +912,6 @@ export class AggregateOperator implements Operator {
     const d = this.#aggregates[call]?.distinct;
     if (!(d instanceof DistinctSet)) throw new Error("Missing DISTINCT value registry");
     d.restoreValue(vector, row);
-  }
-  /** Layout metadata is part of the exact checkpoint, not a fresh strategy decision. */
-  distinctMode(call: number): number | null {
-    const d = this.#aggregates[call]?.distinct;
-    return d instanceof DistinctSet ? d.checkpointMode : null;
   }
   *distinctMembers(): Generator<
     { call: number; group: number; id: number } | undefined,
@@ -1052,21 +947,6 @@ export class AggregateOperator implements Operator {
       this.#groups === null,
       a.selection,
     );
-  }
-
-  /** Internal diagnostic proving that a component/differential actually took the packed kernel. */
-  get packedAverageRows(): number {
-    let rows = 0;
-    for (const { bank } of this.#packed.values()) rows += bank.fusedRows;
-    return rows;
-  }
-
-  get typedLayoutRows(): number {
-    return this.#layout?.fusedRows ?? 0;
-  }
-
-  get packedIntegerRows(): number {
-    return this.#packedIntegers?.fusedRows ?? 0;
   }
 
   /**
@@ -1260,7 +1140,7 @@ export class AggregateOperator implements Operator {
       this.#selected = true;
     }
     const total = top === null ? groupsTotal : top.size;
-    // The task's deadline (R23.5): neither `finish` nor a resolved `ready()` starts a slice.
+    // The task's deadline: neither `finish` nor a resolved `ready()` starts a slice.
     const expired = (): boolean => this.#closed || this.#clock.due(this.#interval);
     const batchWinners =
       top !== null &&

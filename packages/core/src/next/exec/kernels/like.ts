@@ -44,7 +44,7 @@ function point(b: Uint8Array, i: number): number {
   );
 }
 /** Last-percent retry is equivalent to ordered LIKE search; fixed cursors own all state. */
-export function matchLike(
+function matchLike(
   t: Uint8Array,
   from: number,
   end: number,

@@ -1,5 +1,5 @@
 /**
- * Streaming evaluation of one window partition too large to hold (ruling on review B7-p2d):
+ * Streaming evaluation of one window partition too large to hold:
  * memory is bounded by the frame, not the partition.
  *
  * The partition's rows are a spilled run, in order. A first pass (only when a function needs
@@ -68,9 +68,9 @@ import {
 } from "./window-frames.js";
 
 /** nth_value's largest n a stream serves from its copy of the partition's first rows. */
-export const NTH_LIMIT = 4096;
+const NTH_LIMIT = 4096;
 
-export interface StreamFunction {
+interface StreamFunction {
   readonly offsetValue?: (batch: Batch) => Vector;
   readonly defaultValue?: (batch: Batch) => Vector;
   readonly fn: string;
@@ -163,9 +163,9 @@ interface CallState {
   nullValue?: Vector;
   readonly frame: Frame;
   readonly exact: boolean;
-  /** SUM / AVG keep cumulative sums; COUNT only counts (review B7-p2d-1 #1). */
+  /** SUM / AVG keep cumulative sums; COUNT only counts. */
   readonly sums: boolean;
-  /** MIN / MAX keep extremes, exactly (bigints) once an int64 value passes 2^53 (#2). */
+  /** MIN / MAX keep extremes, exactly (bigints) once an int64 value passes 2^53. */
   readonly extremes: boolean;
   /** Exact argument values and running extremes by ring row, once a value passes 2^53. */
   vBig: bigint[] | null;
@@ -661,7 +661,7 @@ export class PartitionStream {
     const capacity = Math.max(1024, this.#capacity * 2);
     const bytes = capacity * this.#perRow() + this.#bigArrays * BIGINT_BYTES;
     // The new arrays are charged in full while the old ones are still live (governor rule 4:
-    // the overlap), and the old charge goes once they are copied (review B7-p2d-1 #5).
+    // the overlap), and the old charge goes once they are copied.
     if (!this.host.charge.allocate(bytes)) {
       if (drop === 0) throw noRoom("window", bytes, "the rows of a frame");
       this.#slide(drop);
@@ -848,7 +848,7 @@ export class PartitionStream {
       this.#key[at] = key.value;
       this.#keyOk[at] = key.ok ? 1 : 0;
       if (this.#temporal !== null) this.#setTargets(at, key);
-      // A RANGE key past 2^53 keeps its exact value (review B7-p2d-1 #3).
+      // A RANGE key past 2^53 keeps its exact value.
       else if (this.#keyBig === null && key.ok && wide(key)) {
         this.#keyBig = this.#newBigArray();
         for (let k = 0; k < at; k++) this.#keyBig[k] = BigInt(this.#key[k] ?? 0);
@@ -1111,7 +1111,7 @@ export class PartitionStream {
 
   /**
    * `#rangeBound` over exact int64 keys (a key passed 2^53): the same walks, in bigints, the
-   * offset applied exactly (review B7-p2d-1 #3). NULL keys are below or above every value.
+   * offset applied exactly. NULL keys are below or above every value.
    */
   #rangeBoundExact(i: number, delta: number, end: boolean): number | null {
     const keys = this.#keyBig;
@@ -1221,7 +1221,7 @@ export class PartitionStream {
       const fn = s.call.fn;
       if (fn === "lag" || fn === "lead") {
         // The target row, whichever way it lies (a negative offset reverses the direction:
-        // lead(x, −k) looks back, review B7-p2d-1 #4).
+        // lead(x, −k) looks back).
         const k = typeof s.call.amount === "number" ? s.call.amount : 1;
         keep = Math.min(keep, fn === "lag" ? i - k : i + k);
         continue;

@@ -1,10 +1,8 @@
 /** PostgreSQL numeric_round/numeric_trunc: exact decimal rounding/truncation and display scale. */
 import type { PhysicalType } from "../../types.js";
-import type { Batch, FlatVector, Selection, Vector } from "../../vector/vector.js";
-import { MAX_SAFE } from "../../vector/int64.js";
-import { bigintBytes } from "../../memory/governor.js";
+import type { Batch, Selection, Vector } from "../../vector/vector.js";
 import { NumericOutOfRangeError } from "../errors.js";
-import { coefficientAt, scaleAt, specialAt } from "./numeric.js";
+import { DecimalOutputBuffer, coefficientAt, scaleAt, specialAt } from "./numeric.js";
 import {
   countIn,
   flatOf,
@@ -21,7 +19,6 @@ const MAX_SCALE = 16383;
 const MIN_ROUND_SCALE = -131073;
 // One maximum-sized numeric operation's decimal/hex strings, coefficients, divisor and overlap.
 const SCRATCH_BYTES = 2 * 1024 * 1024;
-const SAFE_BIG = BigInt(MAX_SAFE);
 
 function digitsOf(value: bigint): number {
   return value.toString().length - (value < 0n ? 1 : 0);
@@ -48,15 +45,7 @@ function safeRound(value: number, from: number, to: number, trunc: boolean): num
 }
 
 class NumericRound implements Compiled {
-  readonly #safe: Float64Array;
-  readonly #wide: bigint[];
-  readonly #wideSlots: Uint8Array;
-  readonly #scales: Uint16Array;
-  readonly #specials: Uint8Array;
-  readonly #validity: Uint32Array;
-  readonly #outputs: readonly FlatVector[];
-  #retained = 0;
-  #wideDirty = false;
+  readonly #out: DecimalOutputBuffer;
   #specialsDirty = false;
   constructor(
     readonly type: PhysicalType,
@@ -65,32 +54,7 @@ class NumericRound implements Compiled {
     readonly arena: OutputArena,
     readonly trunc: boolean,
   ) {
-    const n = arena.capacity;
-    // The wide array's references and small BigInts are fixed; larger coefficients charge
-    // their size before computation and remain charged until the next evaluation or close.
-    arena.take(SCRATCH_BYTES + n * (8 + 32 + 1 + 2 + 1));
-    this.#safe = new Float64Array(n);
-    this.#wide = new Array<bigint>(n).fill(0n);
-    this.#wideSlots = new Uint8Array(n);
-    this.#scales = new Uint16Array(n);
-    this.#specials = new Uint8Array(n);
-    this.#validity = arena.validity();
-    this.#outputs = [
-      { repr: "safe", values: this.#safe } as const,
-      { repr: "wide", values: this.#wide } as const,
-    ].map((coefficients): FlatVector => ({
-      form: "flat",
-      type,
-      length: 0,
-      validity: this.#validity,
-      data: {
-        layout: "decimal",
-        scale: null,
-        scales: this.#scales,
-        coefficients,
-        specials: this.#specials,
-      },
-    }));
+    this.#out = new DecimalOutputBuffer(type, arena, SCRATCH_BYTES);
   }
   evaluate(batch: Batch, selection: Selection | null): Vector {
     const input = this.input.evaluate(batch, selection),
@@ -99,13 +63,8 @@ class NumericRound implements Compiled {
       scales = digits === null ? null : flatOf(digits).data;
     if (values.layout !== "decimal" || (scales !== null && scales.layout !== "i32"))
       throw new TypeError("ROUND/TRUNC needs numeric and optional int4");
-    if (this.#wideDirty) {
-      this.#wide.fill(0n);
-      this.#wideSlots.fill(0);
-      this.#wideDirty = false;
-    }
-    if (this.#retained > 0) this.arena.give(this.#retained);
-    this.#retained = 0;
+    const out = this.#out;
+    out.beginBatch();
     const len = batch.length;
     // Dense non-null safe decimal input with constant non-null scale (e.g. ROUND(CAST(x AS NUMERIC), 4)).
     if (
@@ -119,7 +78,7 @@ class NumericRound implements Compiled {
           (digits.value.validity === null || ((digits.value.validity[0] ?? 0) & 1) !== 0)))
     ) {
       if (this.#specialsDirty) {
-        this.#specials.fill(0);
+        out.specials.fill(0);
         this.#specialsDirty = false;
       }
       const rawScale = scales === null ? 0 : (scales.values[0] ?? 0);
@@ -128,8 +87,8 @@ class NumericRound implements Compiled {
       const inVals = values.coefficients.values;
       const uniform = values.scale;
       const inScales = values.scales;
-      const outSafe = this.#safe;
-      const outScales = this.#scales;
+      const outSafe = out.safe;
+      const outScales = out.scales;
       let allSafe = true;
       for (let row = 0; row < len; row++) {
         const from = uniform ?? inScales?.[row] ?? 0;
@@ -142,30 +101,24 @@ class NumericRound implements Compiled {
         outSafe[row] = result;
         outScales[row] = display;
       }
-      if (allSafe) {
-        const out = this.#outputs[0];
-        if (out === undefined) throw new TypeError("Missing ROUND output tier");
-        out.length = len;
-        out.validity = null;
-        return out;
-      }
+      if (allSafe) return out.finishDenseSafe(len);
     }
-    this.#validity.fill(0);
+    out.validity.fill(0);
     const active = rowsIn(selection),
       count = countIn(selection, len);
     let anyWide = false;
     for (let k = 0; k < count; k++) {
       const row = active[k] ?? 0;
-      this.#safe[row] = 0;
-      this.#scales[row] = 0;
-      this.#specials[row] = 0;
+      out.safe[row] = 0;
+      out.scales[row] = 0;
+      out.specials[row] = 0;
       if (!isValidSlot(input, row) || (digits !== null && !isValidSlot(digits, row))) continue;
-      this.#validity[row >>> 5] = (this.#validity[row >>> 5] ?? 0) | (1 << (row & 31));
+      out.validity[row >>> 5] = (out.validity[row >>> 5] ?? 0) | (1 << (row & 31));
       const index = slotIndex(input, row),
         scaleIndex = digits === null ? 0 : slotIndex(digits, row);
       const special = specialAt(values, index);
       if (special !== 0) {
-        this.#specials[row] = special;
+        out.specials[row] = special;
         this.#specialsDirty = true;
         continue;
       }
@@ -174,11 +127,11 @@ class NumericRound implements Compiled {
       const rawScale = scales === null ? 0 : (scales.values[scaleIndex] ?? 0);
       const to = Math.max(MIN_ROUND_SCALE, Math.min(MAX_SCALE, rawScale));
       const display = Math.max(0, to);
-      this.#scales[row] = display;
+      out.scales[row] = display;
       if (values.coefficients.repr === "safe") {
         const result = safeRound(values.coefficients.values[index] ?? 0, from, to, this.trunc);
         if (result !== null) {
-          this.#safe[row] = result;
+          out.safe[row] = result;
           continue;
         }
       }
@@ -213,34 +166,9 @@ class NumericRound implements Compiled {
         this.arena.give(bound);
         throw new NumericOutOfRangeError("value overflows numeric format");
       }
-      if (result >= -SAFE_BIG && result <= SAFE_BIG) {
-        this.#safe[row] = Number(result);
-        this.arena.give(bound);
-      } else {
-        const bytes = bigintBytes(result);
-        this.arena.give(bound - bytes);
-        this.#retained += bytes;
-        this.#wide[row] = result;
-        this.#wideSlots[row] = 1;
-        anyWide = true;
-      }
+      if (out.writeCoefficient(row, result, bound)) anyWide = true;
     }
-    if (anyWide) {
-      this.#wideDirty = true;
-      for (let k = 0; k < count; k++) {
-        const row = active[k] ?? 0;
-        if (
-          this.#wideSlots[row] === 0 &&
-          ((this.#validity[row >>> 5] ?? 0) & (1 << (row & 31))) !== 0
-        )
-          this.#wide[row] = BigInt(this.#safe[row] ?? 0);
-      }
-    }
-    const out = this.#outputs[anyWide ? 1 : 0];
-    if (out === undefined) throw new TypeError("Missing ROUND output tier");
-    out.length = batch.length;
-    out.validity = this.#validity;
-    return out;
+    return out.finish(len, active, count, anyWide);
   }
 }
 

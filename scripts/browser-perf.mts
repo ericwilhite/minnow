@@ -9,15 +9,12 @@
  *   npm run benchmark:browser -- --update                     # recalibrate this profile
  *
  * Options:
- *   --suite=point|analytics|all     default all
- *   --minnow=legacy|next-opfs|next-idb
- *                                   which Minnow: the published 0.x (default), or the 1.0
- *                                   rebuild on OPFS or IndexedDB; each has its own profile
+ *   --suite=point|analytics|all     default analytics
+ *   --minnow=next-opfs|next-idb     which Minnow 1.0 storage backend (default next-opfs)
  *   --scale=default|large|all|<ids> analytics datasets; default W1M,W500,S1; large W5M,S5
  *   --only=<cells>                  comma-separated cell ids, query ids, or point cell names
- *   --with-sqlite                   add SQLite-Wasm to legacy analytics (W1M, S1, W50K, S01)
- *   --with-competitors              add SQLite-Wasm and PGlite to rebuild analytics (W50K, S01,
- *                                   T5K); *                                   timed and answer-checked, excluded from baseline verdicts
+ *   --with-competitors              add SQLite-Wasm and PGlite to analytics (W50K, S01,
+ *                                   T5K); timed and answer-checked, excluded from baseline verdicts
  *   --warm=<n>                      warm runs per cell (default and minimum 5)
  *   --timeout-ms=<ms>               per-run deadline in the page (default 120000)
  *   --reload                        ignore cached databases and load again
@@ -46,14 +43,12 @@ import path from "node:path";
 import {
   NEXT_MEMORY_LIMIT_BYTES,
   SMOKE_DATASETS,
-  SQLITE_ANALYTICS_DATASETS,
   analyticsCells,
   analyticsDataset,
   type AnalyticsDataset,
   type EngineId,
   type PointCellName,
 } from "./browser-perf/catalogue.ts";
-import legacySpillAnswers from "./browser-perf/legacy-spill-answers.json" with { type: "json" };
 import {
   browserPerfProfile,
   calibrate,
@@ -75,7 +70,7 @@ import {
 } from "./lib/browser-perf-workload.mts";
 import { evaluateLimit, isPending } from "./lib/browser-perf-limits.mts";
 import { LANE_DIR_ENV, PROC_AVAILABLE, laneDirectory } from "./lib/browser-perf-host.mts";
-import { compareLegacyResults, type ResultCheck } from "./lib/browser-perf-comparison.mts";
+import { type ResultCheck } from "./lib/browser-perf-comparison.mts";
 import { laneOptions } from "./lib/browser-perf-options.mts";
 import {
   knownReferenceFailures,
@@ -129,7 +124,6 @@ const checkedSamples = (record: CellRecord): boolean =>
   record.referenceDigests?.length === warm + 1 &&
   record.referenceDigests.every((hash) => /^[0-9a-f]{64}$/.test(hash));
 
-const spillAnswers = new Map(Object.entries(legacySpillAnswers));
 // Full first lines from DuckDB v1.4.3 StandardBufferManager::EvictBlocksOrThrow.
 // The separate max_temp_directory_size error also reports an OOM with a usage denominator.
 const memorySize = String.raw`\d+(?:\.\d+)? (?:bytes?|[KMGTP]iB)`;
@@ -140,9 +134,7 @@ const bufferRefusal = new RegExp(
 const analyticsEngines = (dataset: AnalyticsDataset): EngineId[] =>
   flag("with-competitors") && SMOKE_DATASETS.includes(dataset.id)
     ? ["minnow", "duckdb", "sqlite", "pglite"]
-    : flag("with-sqlite") && SQLITE_ANALYTICS_DATASETS.includes(dataset.id)
-      ? ["minnow", "duckdb", "sqlite"]
-      : ["minnow", "duckdb"];
+    : ["minnow", "duckdb"];
 const POINT_ENGINES: EngineId[] = ["minnow", "sqlite"];
 
 // ------------------------------------------------------------------------------------------------
@@ -171,8 +163,8 @@ const baseline: BrowserPerfBaseline | undefined = existsSync(BASELINE_PATH)
 const limits = useLimits ? baseline?.limits[minnowVariant] : undefined;
 
 const versions: Record<EngineId, string> = {
-  // A next/ variant's version is its owner-worker bundle's hash, set once the page is built.
-  minnow: minnowVariant === "legacy" ? packageVersion("@minnowdb/core") : minnowVariant,
+  // Minnow 1.0's version is its owner-worker bundle's hash, set once the page is built.
+  minnow: minnowVariant,
   duckdb: packageVersion("@duckdb/duckdb-wasm"),
   sqlite: packageVersion("@sqlite.org/sqlite-wasm"),
   pglite: packageVersion("@electric-sql/pglite"),
@@ -186,17 +178,14 @@ if (versions.duckdb !== "1.32.0") {
 const NEXT_PROFILE_NOTE = `next/ through its cutover worker entry. Cells without a cap use an owner governor limit of ${String(NEXT_MEMORY_LIMIT_BYTES / 2 ** 20)} MiB, PROVISIONAL until next/ has a reviewed default; recalibrate when it does. This is not a whole-owner or renderer memory limit.`;
 
 function minnowLabel(): string {
-  if (minnowVariant === "legacy")
-    return `Minnow ${versions.minnow} (default options unless a cell names a cap)`;
-  return `Minnow next/ ${versions.minnow} (owner governor limit ${String(NEXT_MEMORY_LIMIT_BYTES / 2 ** 20)} MiB, PROVISIONAL, unless a cell names a cap)`;
+  return `Minnow ${versions.minnow} (owner governor limit ${String(NEXT_MEMORY_LIMIT_BYTES / 2 ** 20)} MiB, PROVISIONAL, unless a cell names a cap)`;
 }
 
 async function withBrowser<T>(body: (browser: LaneBrowser) => Promise<T>): Promise<T> {
   const browser = new LaneBrowser({ laneDirectory: lane, port, log, minnowVariant });
   try {
     await browser.start();
-    if (minnowVariant !== "legacy")
-      versions.minnow = `${minnowVariant} ${browser.bundleHash("next-worker.js").slice(0, 16)}`;
+    versions.minnow = `${minnowVariant} ${browser.bundleHash("next-worker.js").slice(0, 16)}`;
     return await body(browser);
   } finally {
     await browser.stop();
@@ -320,20 +309,16 @@ function judge(
     const others = records.filter(
       (r) => r.cell === cell && r.engine !== "minnow" && r !== reference,
     );
-    // The rebuild comparison arms fail only their own cells; the 0.x SQLite arm stays fatal.
+    // Comparison arms fail only their own cells.
     const comparisonArm = (record: CellRecord) =>
-      minnowVariant !== "legacy" && (record.engine === "sqlite" || record.engine === "pglite");
+      record.engine === "sqlite" || record.engine === "pglite";
     if (others.some((record) => !comparisonArm(record) && record.failure?.stage === "transport"))
       throw new Error(`${cell}: an optional engine lost its page or worker`);
     const analytics = analyticsCellFor(cell);
     let check: ResultCheck | undefined;
     if (reference?.failure?.class === "wrong-result") check = "mismatch";
     else if (analytics !== undefined && minnow.ok && reference?.ok === true) {
-      if (minnowVariant === "legacy") {
-        check = compareLegacyResults(reference, minnow, analytics.query.ordered === true);
-      } else {
-        check = [minnow, reference].every(checkedSamples) ? "match" : "mismatch-unverifiable";
-      }
+      check = [minnow, reference].every(checkedSamples) ? "match" : "mismatch-unverifiable";
     }
     const minnowOutcome = outcome(minnow) ?? { ok: false };
     const referenceOutcome = outcome(reference);
@@ -343,51 +328,27 @@ function judge(
     const budget = analytics?.budget?.bytes;
     const exceededCap =
       ref.engine === "duckdb" &&
-      (minnowVariant === "legacy" || !useRatios) &&
+      !useRatios &&
       budget !== undefined &&
       typeof cap === "number" &&
-      cap === (minnowVariant === "legacy" ? (budget / 2 ** 20) * 1_000_000 : budget) &&
+      cap === budget &&
       capDisplay === `${(cap / 2 ** 20).toFixed(1)} MiB` &&
       refusal?.class === "out-of-memory" &&
       (refusal.stage === "cold" || refusal.stage === "warm") &&
       bufferRefusal.exec(refusal.message.split(/\r?\n/, 1)[0] ?? "")?.[1] === capDisplay;
     const workload = browserWorkload(cell, minnowVariant);
-    const failure = minnow.failure;
-    const observedCapFailure =
-      exceededCap &&
-      minnowVariant === "legacy" &&
-      minnow.reopen?.ok === true &&
-      (failure?.stage === "cold" || failure?.stage === "warm") &&
-      ((failure.class === "spill-limit" && failure.name === "StorageResourceLimitError") ||
-        (failure.class === "budget" && failure.name === "QueryMemoryBudgetError") ||
-        failure.pageDeadline === true);
     if (exceededCap && (minnow.ok || minnow.hash !== undefined)) {
-      if (minnowVariant !== "legacy") {
-        if (checkedSamples(minnow)) check = "match";
-      } else if (refusal.stage === "warm" && reference !== undefined) {
-        check = compareLegacyResults(reference, minnow, analytics?.query.ordered === true);
-      } else {
-        const expected = spillAnswers.get(workload);
-        check =
-          expected === undefined
-            ? "mismatch-unverifiable"
-            : minnow.hash === expected.hash &&
-                minnow.rows === expected.rows &&
-                minnow.columns === expected.columns
-              ? "match"
-              : "mismatch";
-      }
+      if (checkedSamples(minnow)) check = "match";
     }
     const observation: CellObservation = {
       cell,
       workload,
       reference: ref.engine,
-      ...(analytics !== undefined && minnowVariant !== "legacy" ? { requireAnswer: true } : {}),
+      ...(analytics !== undefined ? { requireAnswer: true } : {}),
       minnow: {
         ...minnowOutcome,
         ...(minnow.reopen?.ok === false ? { reopenFailed: true } : {}),
         ...(check === undefined ? {} : { check }),
-        ...(observedCapFailure && { observedCapFailure }),
       },
       ...(referenceOutcome === undefined ? {} : { referenceOutcome }),
       ...(exceededCap && { referenceExceededCapBytes: cap }),
@@ -400,8 +361,7 @@ function judge(
         ).filter((verdict) => useRatios || verdict.kind !== "uncalibrated");
     if (useLimits && minnow.ok && !verdicts.some((verdict) => verdict.fatal))
       verdicts.push(...evaluateLimit(observation, minnow.coldMs, limits?.cells[cell]));
-    const known =
-      !update && minnowVariant !== "legacy" ? knownReferenceFailures.get(cell) : undefined;
+    const known = !update ? knownReferenceFailures.get(cell) : undefined;
     if (known !== undefined && reference?.ok === true && checkedSamples(reference)) {
       if (minnow.reopen?.ok === true && minnow.failure?.knownIssue === known.issue) {
         verdicts = [
@@ -604,7 +564,7 @@ async function main(): Promise<number> {
   if (update) for (const cell of selected) calibrationProvenance(cell, process.env);
   const started = Date.now();
   const first = await withBrowser(async (browser) => {
-    profile = `${browserPerfProfile(browser.browserVersion)}${minnowVariant === "legacy" ? "" : `-${minnowVariant}`}`;
+    profile = `${browserPerfProfile(browser.browserVersion)}-${minnowVariant}`;
     emit({
       type: "run",
       run,
@@ -727,7 +687,7 @@ async function main(): Promise<number> {
         ? true
         : (previous?.provisional ?? true);
     const host = `${String(os.cpus().length)} threads, ${String(Math.round(os.totalmem() / 2 ** 30))} GiB`;
-    const note = previous?.note ?? (minnowVariant === "legacy" ? undefined : NEXT_PROFILE_NOTE);
+    const note = previous?.note ?? NEXT_PROFILE_NOTE;
     writeFileSync(
       BASELINE_PATH,
       `${JSON.stringify(updatedBaseline(baseline, profile, calibrated, { provisional, recorded: `${new Date().toISOString().slice(0, 10)} on ${host}`, ...(note === undefined ? {} : { note }) }), null, 2)}\n`,

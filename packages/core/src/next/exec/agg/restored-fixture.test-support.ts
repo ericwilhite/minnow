@@ -100,7 +100,6 @@ export async function withRestoredAggregate(options: RestoredFixtureOptions): Pr
     { arena, input: [...input], params: { slots: [] } },
     oldGrant,
     control,
-    { typedLayout: false },
   );
   const staging = new ColumnStore([...input], pool, { chunkRows: 16, targetBytes: 65536 });
   let retired = false;

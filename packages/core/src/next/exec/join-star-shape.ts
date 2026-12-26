@@ -12,7 +12,7 @@ interface Origin {
   scan: number;
   column: number;
 }
-export interface StarLookupDimension {
+interface StarLookupDimension {
   readonly scan: Scan;
   readonly key: number;
   readonly group: number;
