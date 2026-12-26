@@ -316,6 +316,8 @@ for the semver and stored-format compatibility policy.
   `OR` of equalities no longer compare every pair of rows. This includes `UPDATE ... FROM` and
   `DELETE ... USING`. A join of wide rows that does not fit in memory no longer copies the rows of its
   other side again for each part of the result.
+  A `GROUP BY` over four to eight joins on text primary keys takes about half the time when the joined
+  tables have more than about 500 rows.
 - **Filters and subqueries (`@minnowdb/core`).** A filter on a `GROUP BY` or `PARTITION BY` column reaches
   the table inside a subquery. A CTE, view, or subquery used several times is computed once. Planning
   nested `EXISTS` no longer doubles with each level.

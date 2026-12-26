@@ -2643,6 +2643,16 @@ export class Governor implements MemoryGovernor {
 
   readonly #workWaits = new Set<WorkWait>();
 
+  /**
+   * Who was waiting when the watch last refused one of them: the last request in line, and the
+   * waits for work. While one of these waits, a request that came later is not refused before it:
+   * a client that asks again after every refusal would be refused for ever, and they never.
+   */
+  #stuck: { readonly last: number; readonly works: ReadonlySet<WorkWait> } = {
+    last: 0,
+    works: new Set(),
+  };
+
   /** `MemoryGovernor.waitForWork`. */
   waitForWork(wait: WorkWait): () => void {
     this.#workWaits.add(wait);
@@ -2741,15 +2751,31 @@ export class Governor implements MemoryGovernor {
       // behind is refused, so one that lacks room goes first.
       const lacksRoom = (request: Request) =>
         this.#missing(request.bytes, request.includesProgress) > 0;
-      let youngest: Request | null = null;
-      for (const request of waiting) {
+      const candidates = waiting.filter((request) => {
         if (request.chain !== undefined && !request.statementWaits && request.holdings === null)
-          continue;
-        if (!holdsTurn(request) && callersTransaction) continue;
+          return false;
+        if (!holdsTurn(request) && callersTransaction) return false;
         // The drain asks the reclaim when it reaches a statement, which it never does while a read
         // step or growth waits ahead of it. Those wait for memory nothing frees, and the statement
         // for them: only refusing it unties them.
-        if (!request.reclaimTried && this.#reads.length === 0 && ahead === undefined) continue;
+        return request.reclaimTried || this.#reads.length > 0 || ahead !== undefined;
+      });
+      const before = this.#stuck;
+      const earlier = candidates.filter((request) => request.seq <= before.last);
+      const stillWorks = works.filter((wait) => before.works.has(wait));
+      const newRound = earlier.length === 0 && stillWorks.length === 0;
+      const round = newRound
+        ? {
+            last: waiting.reduce((most, request) => Math.max(most, request.seq), 0),
+            works: new Set(works),
+          }
+        : before;
+      const refuses = (refuse: () => void) => () => {
+        this.#stuck = round;
+        refuse();
+      };
+      let youngest: Request | null = null;
+      for (const request of newRound ? candidates : earlier) {
         const short = lacksRoom(request);
         if (
           youngest === null ||
@@ -2760,14 +2786,14 @@ export class Governor implements MemoryGovernor {
       const lent = writer.lent === undefined ? {} : { lent: writer.lent };
       if (youngest === null) {
         // A wait that asks for nothing goes last: refusing a request may be all it waits for.
-        const wait = works.at(-1);
+        const wait = (newRound ? works : stillWorks).at(-1);
         if (wait === undefined) return null;
-        return () => {
+        return refuses(() => {
           wait.refuse(this.#quietRefusal(wait.label, wait.bytes(), writer));
-        };
+        });
       }
       const request = youngest;
-      return () => {
+      return refuses(() => {
         const queue = this.#queueOf(request);
         if (queue === null) return;
         // What the statement with the turn keeps comes back when it ends, for any other.
@@ -2780,7 +2806,7 @@ export class Governor implements MemoryGovernor {
           request,
           this.#quietRefusal(request.label, request.bytes, holdings, request.includesProgress),
         );
-      };
+      });
     } catch {
       return null;
     }
