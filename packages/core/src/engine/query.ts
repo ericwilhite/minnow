@@ -9386,12 +9386,7 @@ class Parser {
           column = this.#identifier();
           this.#expectPunctuation(")");
         }
-        return generateSeriesSource(
-          args,
-          this.#entryName(alias),
-          column,
-          this.nextDerivedSequence,
-        );
+        return generateSeriesSource(args, this.#entryName(alias), column, this.nextDerivedSequence);
       }
       if (upper === "JSON_TABLE") {
         this.#expectPunctuation("(");

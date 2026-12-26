@@ -18,12 +18,7 @@ import {
   requireTypeAnalysis,
 } from "./catalog-ddl-sources.js";
 import { encodeQueryIdentity } from "./query-identity.js";
-import {
-  civilFromDays,
-  dateMilliseconds,
-  daysFromCivil,
-  epochDays,
-} from "../date-value.js";
+import { civilFromDays, dateMilliseconds, daysFromCivil, epochDays } from "../date-value.js";
 import type { SharedCte } from "../plan/model.js";
 import { crossJoinPlan, DUAL_TABLE } from "../plan/model.js";
 import {

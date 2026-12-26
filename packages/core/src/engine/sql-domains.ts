@@ -674,4 +674,3 @@ export function externalSqlDomainValue(value: unknown): unknown {
   }
   return value;
 }
-
