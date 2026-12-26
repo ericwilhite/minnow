@@ -3,7 +3,8 @@ import { expect, it, vi } from "vitest";
 import * as pipeline from "../exec/pipeline.js";
 import { createReach } from "../../testing/reach.js";
 import { DEFAULT_MERGE_POLICY, mergeRuns } from "./merge.js";
-import { encodeRun, RunEncoder, RunReader, runRef } from "./runs.js";
+import { RunEncoder, RunReader, runRef } from "./runs.js";
+import { encodeRun } from "./test-support.js";
 import { Harness } from "./test-support.js";
 
 const FREE = { allocate: () => true, free: () => undefined };

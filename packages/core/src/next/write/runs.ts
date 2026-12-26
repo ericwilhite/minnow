@@ -1,7 +1,7 @@
 /**
  * Persisted key-index runs (format/manifest.ts `RunRef`; access/key-index.ts "Structure"):
  * sorted `(key, rowId, put | tombstone)` entries, written once, read through the extent space's
- * verified cache. Runs carry no seq: a run is visible to every view that pins its root (ruling).
+ * verified cache. Runs carry no seq: a run is visible to every view that pins its root.
  *
  * ## Stored form (one extent per run, parts back to back from its start, every blob ≤ 1 MiB)
  * - **Blocks** of about `BLOCK_BYTES`: `u16 count`, `u16 offsets[count]` (each entry's start in the
@@ -272,7 +272,7 @@ const entrySize = (keyLength: number): number => 5 + keyLength + 7;
  * Parts are placed back to back from offset 0 of the run's own extent, in emit order: blocks,
  * each partition's Bloom filter after its last block, then the block index, fences and Bloom
  * directory. Scratch (the pending entry, the last key, the block) belongs to the instance: two
- * encoders never share it (R23). Emitted parts never alias scratch; their charge remains with
+ * encoders never share it. Emitted parts never alias scratch; their charge remains with
  * the consumer until append settles. Finished boundary keys stay charged until publication.
  */
 export class RunEncoder {
@@ -389,7 +389,7 @@ export class RunEncoder {
   /**
    * Whether the run may end before the entry `(bytes[start … end), rowId)`: true unless it is the
    * pending entry's put or tombstone (they must meet to cancel). A run may end inside a key's
-   * entries (review B3-p2b-1 #3): one popular key with many row ids then spans several runs of one
+   * entries: one popular key with many row ids then spans several runs of one
    * merge, which are probed together (their key ranges share that key).
    */
   canEndBefore(bytes: Uint8Array, start: number, end: number, rowId: number): boolean {
@@ -1274,14 +1274,6 @@ export class RunBuilder {
   }
 }
 
-/** Encodes sorted keys (byte order; entries per key in row-id order) as a run, or null. */
-export function encodeRun(keys: readonly SortedKey[]): EncodedRun | null {
-  const builder = new RunBuilder();
-  for (const { key, entries } of keys)
-    for (const entry of entries) builder.add(key, entry.rowId, entry.tombstone);
-  return builder.finish();
-}
-
 /** The `RunRef` of an encoded run once `ExtentWriter.write(run.parts)` returned its blobs. */
 export function runRef(run: RunSummary, blobs: readonly BlobRef[], level = 0): RunRef {
   const count = blobs.length;
@@ -2002,7 +1994,7 @@ export class RunReader {
 
 /**
  * Entry k's key range in a block, written into `located` (no allocation per probe step). Module
- * scratch, allowed by ruling R23 only because every use is inside one synchronous call
+ * scratch, safe only because every use is inside one synchronous call
  * (`searchBlock`, `forEachEntry` and its visitor) that never suspends.
  */
 const located = { keyStart: 0, keyEnd: 0 };

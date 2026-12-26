@@ -1,8 +1,9 @@
 /**
- * Owner-private page chains for R8 descriptors, saved roots and reclaim worklists. Nothing here
- * is a recovery authority: a new owner resets MetadataStore and reconstructs from durable roots.
- * Callers serialize workspace use BEFORE acquiring the ownership-transition barrier. Every
- * operation then uses prepaid frames; it never asks the governor for memory or awaits a loan.
+ * Owner-private page chains for two-generation reclaim descriptors, saved roots and reclaim
+ * worklists. Nothing here is a recovery authority: a new owner resets MetadataStore and
+ * reconstructs from durable roots. Callers serialize workspace use BEFORE acquiring the
+ * ownership-transition barrier. Every operation then uses prepaid frames; it never asks the
+ * governor for memory or awaits a loan.
  */
 import { xxHash32 } from "../hash/xxhash32.js";
 import { quotaRefusal } from "../storage-errors.js";
@@ -26,8 +27,6 @@ import {
 const METADATA_PAGE_BYTES = SHARED_METADATA_PAGE_BYTES;
 
 export const METADATA_WORKSPACE_BYTES = 512 * 1024;
-/** Eight direct-mapped compact control pages, including buffer/view/header allowance. */
-export const METADATA_CONTROL_CACHE_BYTES = 2752;
 const MAGIC = 0x504d4e4d; // MNMP; private to this owner, not a supported database encoding.
 const HEADER = 24;
 const CHECKSUM = METADATA_PAGE_BYTES - 4;

@@ -375,7 +375,7 @@ async function* combinedReleases(
 const byOffset = (a: ExtentRef, b: ExtentRef) => a.offset - b.offset;
 
 /**
- * The storage track's `ExtentDeltaSink` (access/write-path.ts): keeps the committed list and turns
+ * Storage's `ExtentDeltaSink` (access/write-path.ts): keeps the committed list and turns
  * each publication's delta into the next one (see the module comment).
  */
 export class ExtentListKeeper {
@@ -776,15 +776,6 @@ export class ExtentListKeeper {
       }
     }
   }
-}
-
-/** Extents holding pages of `before` that no page of `after` lives in. */
-export function retiredPageExtents(before: ExtentList, after: ExtentList): ExtentRef[] {
-  const kept = new Set(after.map((page) => page.blob.extent.offset));
-  const out = new Map<number, ExtentRef>();
-  for (const page of before)
-    if (!kept.has(page.blob.extent.offset)) out.set(page.blob.extent.offset, page.blob.extent);
-  return [...out.values()];
 }
 
 async function retiredInSlices(

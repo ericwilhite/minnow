@@ -430,7 +430,7 @@ export interface StoreSession {
   close(): Promise<void>;
 }
 
-/** Error names a sync-handle open throws while another context holds the file (probe 2026-11-05). */
+/** Error names a sync-handle open throws while another context holds the file. */
 export function isBusyError(error: unknown): boolean {
   return (
     typeof error === "object" &&

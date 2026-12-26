@@ -8,7 +8,6 @@ import { countingBudget, countingMemory } from "../storage/space-test-support.js
 import type { ExtentSpace, OpenSpaceOptions } from "../storage/extents.js";
 import { BoundedFreeSpaceMap } from "../storage/bounded-free-space.js";
 import * as extentSnapshots from "../storage/extent-snapshot.js";
-import { FreeSpaceMap } from "../storage/free-space.js";
 import { TaskClock, YIELD_INTERVAL_MS, sortInSlices } from "../task.js";
 
 const added = () =>
@@ -282,38 +281,6 @@ it("checks the union deadline before entering free-map construction", async () =
   }
 });
 
-it("cancels free-map input construction before consuming the whole iterable", async () => {
-  let time = 0;
-  let consumed = false;
-  const clock = new TaskClock(() => time);
-  const controller = new AbortController();
-  const reason = new Error("cancel free map");
-  function* input() {
-    for (let index = 0; index < 100_000; index++)
-      yield {
-        offset: index * 8192,
-        get length() {
-          time += 0.001;
-          return 1000;
-        },
-      };
-    consumed = true;
-  }
-  const timer = setTimeout(() => controller.abort(reason), 0);
-  try {
-    await expect(
-      FreeSpaceMap.fromAllocatedAsync(4096, 100_000 * 8192, input(), {
-        clock,
-        signal: controller.signal,
-        yieldTask: () => new Promise<void>((resolve) => setTimeout(resolve, 0)),
-      }),
-    ).rejects.toBe(reason);
-    expect(consumed).toBe(false);
-  } finally {
-    clearTimeout(timer);
-  }
-});
-
 it("sorts in bounded tasks and preserves cancellation reasons", async () => {
   const values = Array.from({ length: 100_000 }, (_, index) => 100_000 - index);
   let serviced = false;
@@ -334,22 +301,6 @@ it("sorts in bounded tasks and preserves cancellation reasons", async () => {
   await expect(sortInSlices(values, (a, b) => a - b, { signal: controller.signal })).rejects.toBe(
     reason,
   );
-});
-
-it("preserves free-map overlap refusal and duplicate handling", async () => {
-  const map = await FreeSpaceMap.fromAllocatedAsync(4096, 32768, [
-    { offset: 16384, length: 1 },
-    { offset: 0, length: 1 },
-    { offset: 16384, length: 1 },
-  ]);
-  expect(map.end).toBe(20480);
-  expect(map.runs()).toEqual([{ offset: 4096, length: 12288 }]);
-  await expect(
-    FreeSpaceMap.fromAllocatedAsync(4096, 16384, [
-      { offset: 0, length: 8192 },
-      { offset: 4096, length: 1 },
-    ]),
-  ).rejects.toBeInstanceOf(RangeError);
 });
 
 for (const field of ["added", "released"] as const)

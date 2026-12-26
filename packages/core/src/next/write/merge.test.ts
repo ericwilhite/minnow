@@ -24,7 +24,8 @@ import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { need } from "./bytes.js";
 import type { WritePathImpl } from "./engine.js";
 import { levelZero, mergeRuns, planMerge, sortedRuns, yieldTask } from "./merge.js";
-import { encodeRun, RunReader, runRef, type RunEntry } from "./runs.js";
+import { RunReader, runRef, type RunEntry } from "./runs.js";
+import { encodeRun } from "./test-support.js";
 import {
   autocommit,
   batch,

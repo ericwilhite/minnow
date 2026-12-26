@@ -1,6 +1,6 @@
 /**
- * The manifest root and the metadata it reaches, at the type level. Byte codecs belong to the
- * format track; these shapes and invariants are fixed.
+ * The manifest root and the metadata it reaches, at the type level. Byte codecs live in
+ * `manifest-codec.ts`; these shapes and invariants are fixed.
  *
  * ## Shape
  *   ManifestRoot ─┬─ catalog (BlobRef), sequences, request ledger   ← global state at `globalLsn`
@@ -42,10 +42,11 @@
  *   old chunk extents unchanged; several roots and groups may reference one extent.
  * - **Reclaim (two generations).** An extent is reusable only when neither the current durable root,
  *   nor the previous durable root (the other root slot), nor any pinned snapshot's root reaches
- *   it (storage/extents.ts, storage/reclaim.ts). Keeping the previous generation means a lost flush that rolls back to the previous root
- *   slot finds its extents intact instead of overwritten. At startup the owner reads both roots'
- *   extent lists (`extentList`; crash orphans are simply unlisted: no job records)
- *   and maintains free space in memory after. Freed space is reused in place; only a free tail is ever released to the platform.
+ *   it (storage/extents.ts, storage/space.ts). Keeping the previous generation means a lost flush
+ *   that rolls back to the previous root slot finds its extents intact instead of overwritten. At
+ *   startup the owner reads both roots' extent lists (`extentList`; crash orphans are simply
+ *   unlisted: no job records) and maintains free space in memory after. Freed space is reused in
+ *   place; only a free tail is ever released to the platform.
  * - **Startup order** (one log scan): acquire the fence → open the store session → open the extent
  *   space (read the current and previous roots' extent lists from the store's root slots) → open the write path
  *   (a single log scan and replay, `publishedRows` staging included) → spill sweep → ready.
@@ -191,8 +192,8 @@ export interface TableRoot {
   readonly secondaryIndexes: readonly IndexRoot[];
   /**
    * → `TableStatistics`: the table's planning statistics aggregated over every group in `groups`,
-   * maintained at each publish, so an open reads one blob per table instead of every group root
-   * (Gate A reopen). Null exactly when the table has no groups.
+   * maintained at each publish, so an open reads one blob per table instead of every group root.
+   * Null exactly when the table has no groups.
    */
   readonly statistics: BlobRef | null;
 }

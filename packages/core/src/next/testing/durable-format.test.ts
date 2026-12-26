@@ -116,7 +116,8 @@ import { encodeBody, decodeBody } from "../write/body.js";
 import { encodeColumn, decodeColumn } from "../write/columns.js";
 import { Catalog, decodeLogged, encodeLogged } from "../write/catalog.js";
 import { ByteReader } from "../write/bytes.js";
-import { encodeRun, runRef, RunReader, blockEntries } from "../write/runs.js";
+import { runRef, RunReader, blockEntries } from "../write/runs.js";
+import { encodeRun } from "../write/test-support.js";
 import { encodeArrayValue, decodeArrayValue } from "../vector/array-value.js";
 import type { FlatVector } from "../vector/vector.js";
 

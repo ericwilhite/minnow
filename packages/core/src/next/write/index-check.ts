@@ -43,6 +43,7 @@ import { retryGuard } from "../memory/retry-guard.js";
 import { MemoryAdmissionError } from "../memory-values.js";
 import { StoreQuotaError } from "../storage-errors.js";
 import type { StoreSession } from "../storage/contract.js";
+import { isNullAt } from "./columns.js";
 import { ReadDeniedError } from "../storage/extents.js";
 import { withDeadline } from "../storage/fence.js";
 import { linkSignals, ownedController } from "../signals.js";
@@ -1007,14 +1008,4 @@ async function compareRows(
     await breathe(signal);
   }
   return result(expected, valid, orphans + scan.orphans);
-}
-
-function isNullAt(vector: Vector, row: number): boolean {
-  if (vector.form === "constant") return !bit(vector.value.validity, 0);
-  if (!bit(vector.validity, row)) return true;
-  return vector.form === "dictionary" && !bit(vector.dictionary.validity, vector.codes[row] ?? 0);
-}
-
-function bit(validity: Uint32Array | null, at: number): boolean {
-  return validity === null || (((validity[at >>> 5] ?? 0) >>> (at & 31)) & 1) === 1;
 }

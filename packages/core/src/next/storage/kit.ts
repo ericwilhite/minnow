@@ -1,13 +1,13 @@
 /**
  * The storage kit: what a backend must pass, as one call. Conformance alone is not durability
- * evidence (review A1-2: a store that never flushed its data or its log passed every conformance
- * case), so the kit runs the conformance cases **and** a physical durability sweep, and
- * `kit.test.ts` proves the sweep rejects both wrong stores.
+ * evidence (a store that never flushed its data or its log still passes conformance), so the kit
+ * runs the conformance cases **and** a physical durability sweep, and `kit.test.ts` proves the
+ * sweep rejects both wrong stores.
  *
  * The sweep needs a crash model, so a backend enters the kit built over the simulated platform
  * (`createOverDisk(disk)`): the file store over `SimDisk` handles (what OPFS runs, with real
  * handles in browsers); an IndexedDB backend over a simulated IndexedDB with the same physical
- * step and power-loss hooks (storage track). Each crash point is followed by a fresh backend over
+ * step and power-loss hooks. Each crash point is followed by a fresh backend over
  * the same disk, as a new process would be. A second sweep kills the process at every step instead,
  * lets a new one read the store, and cuts the power then (guarantee 8).
  */

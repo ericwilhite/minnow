@@ -1,5 +1,5 @@
 /**
- * Byte codecs of the manifest (ruling R15.3): the root, the paged group directory and the group
+ * Byte codecs of the manifest: the root, the paged group directory and the group
  * root. Shapes are format/manifest.ts: the current manifest version; other blob grammars version1.
  *
  * ## Common rules
@@ -30,7 +30,7 @@
  * with no groups has a zero-length `groups` reference. The index is still rewritten on every
  * flush, O(pages); a two-level index can bound it if tables reach thousands of pages.
  *
- * ## Canonical decoding (review B2-p2a #7)
+ * ## Canonical decoding
  * One value has one encoding, and decoders refuse every other: extent and type tables hold no
  * duplicate, every entry is used, and entries are first used in table order; integers and
  * bigints are minimal; ledger counts are in key order (`<` on UTF-16 code units). A blob over
@@ -113,7 +113,7 @@ function charged<T>(
   parse: (reader: ByteReader) => T,
   cap: number = MAX_BLOB_BYTES,
 ): Parsed<T> {
-  // Over its cap, a blob is refused before anything is charged or parsed (review B2-p2a #5).
+  // Over its cap, a blob is refused before anything is charged or parsed.
   if (bytes.length > cap)
     throw new ManifestCorruptionError(
       `A manifest blob of ${String(bytes.length)} bytes passes its ${String(cap)}-byte cap`,
@@ -196,7 +196,7 @@ class RefWriter {
 }
 
 /**
- * Reads the extent table and references against it. Canonical (review B2-p2a #7): the table has
+ * Reads the extent table and references against it. Canonical: the table has
  * no duplicate extents, its entries are first referenced in table order (what `RefWriter`
  * writes), and every entry is referenced (`end`).
  */
@@ -1216,7 +1216,7 @@ function readClient(reader: ByteReader): ClientLedgerEntry {
     const sequence = reader.uint();
     const lsn = reader.uint();
     const countCount = reader.count(9);
-    // A null-prototype map: "__proto__" is a key like any other (review B2-p2a #4).
+    // A null-prototype map: "__proto__" is a key like any other.
     const counts = Object.create(null) as Record<string, number>;
     let previous: string | null = null;
     for (let c = 0; c < countCount; c++) {

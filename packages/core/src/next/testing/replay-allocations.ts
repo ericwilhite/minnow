@@ -100,7 +100,7 @@ function framesOf(): string[] {
 }
 
 /** With MINNOW_REPLAY_SITES=1, every allocation's site and bytes across this process's watches
- * (`replaySites`): the inventory's evidence (next/README.md). */
+ * (`replaySites`; next/README.md, "Bounded work"). */
 const SITES = process.env.MINNOW_REPLAY_SITES === undefined ? undefined : new Map<string, number>();
 
 /** "account | step, read or outside | frames" → bytes, when MINNOW_REPLAY_SITES is set. */

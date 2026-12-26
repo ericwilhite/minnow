@@ -1,9 +1,9 @@
 /**
  * Reads the manifest's metadata blobs through the extent space, decoded once and shared:
  * group roots, group directory pages and directory indexes (manifest-codec.ts), each with an
- * optional `BlobCache` (blob-cache.ts; ruling R15.7 extended to the metadata a snapshot reads).
+ * optional `BlobCache` (blob-cache.ts; extended to the metadata a snapshot reads).
  *
- * - **Synchronous when cached (R6).** A call returns its value, not a Promise, when the decoded
+ * - **Synchronous when cached.** A call returns its value, not a Promise, when the decoded
  *   value is in its cache, or when the blob is resident in the space (`peek`) and only needs a
  *   parse; otherwise it reads (a lease, verified by the space) and parses.
  * - **Held, charged, released.** Every result is a `Held` value: its parse charge (or, on a cache

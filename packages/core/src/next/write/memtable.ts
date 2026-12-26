@@ -13,7 +13,7 @@ import type { StagedExtents } from "./staged-extents.js";
  * ## Lifecycle
  * `live` (the table's newest memtable takes appends) → `frozen` (full; awaits its flush) →
  * `published` (its flush is in a durable root). Publishing frees the rows and deltas: readers still
- * on it are re-pointed (ruling R16.3) to the published group and runs, which `published` names,
+ * on it are re-pointed to the published group and runs, which `published` names,
  * protected by an extent-space pin the flush took during publication.
  *
  * ## Staged (a large transaction: format/replay.ts "Large transactions")
@@ -197,8 +197,8 @@ export class ArenaPool {
 }
 
 /**
- * A group root read only when first needed (review B3-p2c-1 #2): a staged group recovered at open
- * names its root but does not read it, so an open walks no group root (R25).
+ * A group root read only when first needed: a staged group recovered at open
+ * names its root but does not read it, so an open walks no group root.
  */
 export class LazyGroupRoot {
   #value: GroupRoot | null = null;
@@ -265,8 +265,7 @@ export class Memtable {
   readonly deltas: Map<number, KeyDelta>;
   /**
    * Deleted positions of this memtable's rows → seq of the delete, charged to the write path's
-   * grant as they grow (not to `bytes`: marks do not make a memtable full). #70 round 12 review,
-   * P1: a `Map` of them was never charged, 29.6 MB beside 1,048,576 replayed deletes.
+   * grant as they grow (not to `bytes`: marks do not make a memtable full).
    */
   readonly deletions: MarkTable;
   /**
@@ -760,7 +759,7 @@ export class Memtable {
   /**
    * Frees the rows once published: re-pointed readers read them from the group. The key deltas
    * stay (sequence-qualified, cancelled pairs intact) for readers older than the publication,
-   * until `dropDeltas` (ruling 2), and so do the sizing summaries.
+   * until `dropDeltas`, and so do the sizing summaries.
    */
   release(): void {
     const chunkCount = this.chunks[0]?.length ?? 0;

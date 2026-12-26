@@ -1,6 +1,6 @@
 /**
  * The conformance cases every `StorageBackend` must pass (simulated here with both fences; OPFS
- * and IndexedDB in the storage track, in Node and in real browsers). Plain assertions, no test
+ * and IndexedDB in Node and in real browsers). Plain assertions, no test
  * framework, so browser suites can run them. Conformance alone is not durability evidence: the
  * storage kit (kit.ts) runs these cases together with a physical crash sweep, and a backend is
  * accepted only by the kit.
