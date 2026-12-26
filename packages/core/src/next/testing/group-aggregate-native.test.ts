@@ -155,7 +155,7 @@ for (const seed of seedsFor("next-group-aggregate-native", [0xb2e7, 0xb2e8]))
                 grant.close();
               }
               await core.harness.space.audit();
-              reach.reach("R25 inventory");
+              reach.reach("extent inventory audit");
               const before = await client.execute("SELECT k,n FROM t ORDER BY k");
               if (!("batches" in before)) throw new Error("Expected wide SELECT batches");
               // All nonzero inputs exceed the safe-number range; the oracle adapter

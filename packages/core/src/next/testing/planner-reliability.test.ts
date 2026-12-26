@@ -1,5 +1,5 @@
 /**
- * Workstream D regression & performance tests:
+ * Planner correctness and planning cost:
  * - Reliability: bool_and/bool_or/every NULL semantics, FULL OUTER JOIN pushdown,
  *   ungrouped aggregate/HAVING/window pushdown, volatile/sequence pushdown & join RHS ON,
  *   calendar equality bounds (2-digit years, INTERVAL, nonexistent columns, DATE/TIMESTAMP indexes),
@@ -622,8 +622,8 @@ describe("Performance 4-6: single-pass placeholders, lowerParameterized, columns
   });
 });
 
-describe("Council regressions (B2, B3, B4)", () => {
-  it("B2: ILIKE with lowercase ASCII ESCAPE treats escape case-sensitively like PostgreSQL", async () => {
+describe("ILIKE escapes, long operator chains, and volatile boolean aggregates", () => {
+  it("ILIKE with lowercase ASCII ESCAPE treats escape case-sensitively like PostgreSQL", async () => {
     const core = new StorageCore();
     await core.open();
     try {
@@ -648,7 +648,7 @@ describe("Council regressions (B2, B3, B4)", () => {
     }
   });
 
-  it("B3: flat left-associative OR / + / || chains past 512 terms parse and execute", async () => {
+  it("flat left-associative OR / + / || chains past 512 terms parse and execute", async () => {
     const core = new StorageCore();
     await core.open();
     try {
@@ -673,7 +673,7 @@ describe("Council regressions (B2, B3, B4)", () => {
     }
   });
 
-  it("B4: bool_and / bool_or / every evaluate volatile arguments once per row (no spurious NULLs)", async () => {
+  it("bool_and / bool_or / every evaluate volatile arguments once per row (no spurious NULLs)", async () => {
     const core = new StorageCore();
     await core.open();
     try {
@@ -710,7 +710,7 @@ describe("Council regressions (B2, B3, B4)", () => {
     }
   });
 
-  it("Round 2 Blocker 1: NATURAL JOIN and USING over derived tables / CTEs never prune join keys", async () => {
+  it("NATURAL JOIN and USING over derived tables / CTEs never prune join keys", async () => {
     const core = new StorageCore();
     await core.open();
     try {
@@ -769,7 +769,7 @@ describe("Council regressions (B2, B3, B4)", () => {
     }
   });
 
-  it("Round 3 Blocker: NATURAL JOIN in DML VALUES, RETURNING, and CREATE TABLE AS VALUES subqueries", async () => {
+  it("NATURAL JOIN in DML VALUES, RETURNING, and CREATE TABLE AS VALUES subqueries", async () => {
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     try {
       await db.execute("CREATE TABLE a (id integer PRIMARY KEY, k integer)");
@@ -865,7 +865,7 @@ describe("Council regressions (B2, B3, B4)", () => {
     );
   });
 
-  it("Round 4 Blockers 1-3: correlated EXISTS NATURAL JOIN, MERGE subqueries, and aliased inner table scoping", async () => {
+  it("correlated EXISTS NATURAL JOIN, MERGE subqueries, and aliased inner table scoping", async () => {
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     try {
       await db.execute("CREATE TABLE a (id integer PRIMARY KEY, k integer)");
@@ -959,7 +959,7 @@ describe("Council regressions (B2, B3, B4)", () => {
   });
 });
 
-describe("Workstream 2 regressions: combineDerivedLimit, UUID constantExprKey, PlanCopier & CTE token", () => {
+describe("combineDerivedLimit, UUID constantExprKey, PlanCopier & CTE token", () => {
   it("combineDerivedLimit never truncates views/derived tables under aggregates, DISTINCT, or windows", async () => {
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     try {

@@ -242,8 +242,8 @@ function unsafePrefix(sum: number): boolean {
   return sum >= SAFE_PREFIX || sum <= -SAFE_PREFIX;
 }
 
-/** Charged bytes of one bigint ring slot (the array slot and a heap BigInt). */
-const BIGINT_BYTES = 48;
+/** Charged bytes of one retained int64-derived bigint (up to 128 bits) and its array slot. */
+export const BIGINT_BYTES = 48;
 
 /** An int64 value past 2^53 (its double rounds: only its bigint is exact). */
 function wide(x: { value: number; big: bigint | null }): boolean {

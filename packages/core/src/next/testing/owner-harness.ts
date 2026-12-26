@@ -4,6 +4,7 @@
  * hand-driven raw connections.
  */
 import { afterEach } from "vitest";
+import { sleep } from "../async.test-support.js";
 import type { ChunkReads } from "../exec/scan.js";
 import { Governor } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
@@ -195,7 +196,7 @@ export function raw(server: OwnerServer, clientId = "0".repeat(31) + "1", genera
 }
 
 export const flushTasks = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
-export const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+export { sleep };
 
 /**
  * Flushes the write path until `promise` settles: a request that reaches the write path after one

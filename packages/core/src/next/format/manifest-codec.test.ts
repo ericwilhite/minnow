@@ -8,6 +8,7 @@ import { createReach } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { DATA_ALIGN } from "../storage/contract.js";
 import type { BlobRef, ByteBudget, ExtentRef } from "../storage/extents.js";
+import { trackedBudget } from "../storage/space-test-support.js";
 import type { ColumnStatistics, PhysicalType, StatValue } from "../types.js";
 import { ByteWriter, ManifestCorruptionError } from "./bytes.js";
 import { UnsupportedEncodingError } from "./encoding.js";
@@ -46,19 +47,6 @@ import type {
 const SEEDS = seedsFor("next-manifest-codecs", [0x3a9e, 0x77]);
 const RUNS = 60;
 
-function tracked(): ByteBudget & { held: number } {
-  return {
-    held: 0,
-    allocate(bytes: number): boolean {
-      this.held += bytes;
-      return true;
-    },
-    free(bytes: number): void {
-      this.held -= bytes;
-    },
-  };
-}
-
 // ── Arbitraries ────────────────────────────────────────────────────────────────────────────────
 
 const extent: fc.Arbitrary<ExtentRef> = fc
@@ -68,7 +56,7 @@ const extent: fc.Arbitrary<ExtentRef> = fc
 /** A pool of extents per value, so references share them (the extent table). */
 const extents = fc.array(extent, { minLength: 1, maxLength: 6 });
 
-/** A root's extent list (ruling R25): pages in strictly increasing first-offset order. */
+/** A root's extent list: pages in strictly increasing first-offset order. */
 function extentListIn(pool: readonly ExtentRef[]): fc.Arbitrary<ManifestRoot["extentList"]> {
   return fc.uniqueArray(fc.nat({ max: 2 ** 40 }), { maxLength: 6 }).chain((firsts) =>
     fc.tuple(
@@ -374,11 +362,10 @@ function tableRoot(pool: readonly ExtentRef[], tableId: number): fc.Arbitrary<Ta
 }
 
 /**
- * Strings a decoder must keep byte for byte (review B2-p2a #3, #4): a leading byte-order mark,
- * which a default TextDecoder strips, and keys that name Object.prototype members. And each
- * outcome's RETURNING flag in both states and its command tag (#121 review P3-11): a nonempty tag,
- * and two outcomes of one root whose tags differ, so a codec that dropped, fixed or shared the tag
- * would not round-trip.
+ * Strings a decoder must keep byte for byte: a leading byte-order mark, which a default TextDecoder
+ * strips, and keys that name Object.prototype members. And each outcome's RETURNING flag in both
+ * states and its command tag: a nonempty tag, and two outcomes of one root whose tags differ, so a
+ * codec that dropped, fixed or shared the tag would not round-trip.
  */
 const BOM = "\ufeff";
 const ledgerReach = createReach("next-manifest-codecs ledger strings", [
@@ -481,7 +468,7 @@ function roundTrip<T>(
   decode: (bytes: Uint8Array, budget: ByteBudget) => { value: T; charge: number },
 ): void {
   const bytes = encode(value);
-  const budget = tracked();
+  const budget = trackedBudget();
   const parsed = decode(bytes, budget);
   expect(parsed.value).toEqual(value);
   expect(parsed.charge).toBe(parseCharge(bytes.length));
@@ -496,7 +483,7 @@ describe.each(SEEDS)("manifest codecs round-trip (seed %i)", (seed) => {
       fc.property(groupRoot, (root) => {
         roundTrip(root, encodeGroupRoot, decodeGroupRoot);
         const bytes = encodeGroupRoot(root),
-          budget = tracked();
+          budget = trackedBudget();
         const lazy = tryDecodeGroupRootView(bytes, budget);
         if (lazy === null) throw new Error("unbounded test budget refused a validated view");
         expect(lazy.value).toEqual(root);
@@ -589,7 +576,7 @@ describe.each(SEEDS)("manifest codecs round-trip (seed %i)", (seed) => {
             const damaged = bytes.slice();
             damaged[at] = (damaged[at] ?? 0) ^ (1 + Math.floor(random() * 255));
             for (const candidate of [damaged, bytes.subarray(0, at)]) {
-              const budget = tracked();
+              const budget = trackedBudget();
               for (const decode of [
                 decodeGroupRoot,
                 decodeValidatedGroupRoot,
@@ -637,7 +624,7 @@ describe("table statistics codec", () => {
     ).toThrow(RangeError);
   });
   it("refuses the same at decode, and a trailing byte", () => {
-    const budget = tracked();
+    const budget = trackedBudget();
     const good = encodeTableStatistics({ groupCount: 1, columns: [column] });
     // Hand-written: a bounded column with values but no bounds (tags 0, 0 for min and max).
     const out = new ByteWriter();
@@ -678,7 +665,7 @@ describe("manifest codec rules", () => {
         aggregateSummary: null,
       })),
     };
-    const parsed = decodeGroupRoot(encodeGroupRoot(root), tracked()).value;
+    const parsed = decodeGroupRoot(encodeGroupRoot(root), trackedBudget()).value;
     const shared = parsed.columns[0]?.data.extent;
     for (const chunk of parsed.columns) {
       expect(chunk.data.extent).toBe(shared);
@@ -784,10 +771,10 @@ describe("manifest codec rules", () => {
     out.u32(1);
     out.u8(0);
     const bytes = out.finish();
-    expect(() => decodeGroupPage(bytes, tracked())).toThrow(ManifestCorruptionError);
+    expect(() => decodeGroupPage(bytes, trackedBudget())).toThrow(ManifestCorruptionError);
     // The same page with a 5-byte root decodes.
     bytes[bytes.length - 6] = 5;
-    expect(decodeGroupPage(bytes, tracked()).value[0]?.root.length).toBe(5);
+    expect(decodeGroupPage(bytes, trackedBudget()).value[0]?.root.length).toBe(5);
   });
 
   it("charges before it parses: a refused budget is ParseBudgetError and builds nothing", () => {
@@ -797,7 +784,7 @@ describe("manifest codec rules", () => {
     expect(() => decodeGroupRoot(bytes, refusing)).toThrow(ParseBudgetError);
     // Even a blob that would not parse is refused for budget first: nothing was built.
     expect(() => decodeGroupRoot(new Uint8Array([1, 2, 3]), refusing)).toThrow(ParseBudgetError);
-    const budget = tracked();
+    const budget = trackedBudget();
     const damaged = bytes.slice();
     damaged[0] = 0;
     expect(() => decodeGroupRoot(damaged, budget)).toThrow(ManifestCorruptionError);
@@ -822,7 +809,7 @@ describe("manifest codec rules", () => {
       clients: [],
       extentList: [],
     };
-    const budget = tracked();
+    const budget = trackedBudget();
     expect(() => decodeManifestRoot(encodeManifestRoot(root), budget)).toThrow(
       expect.objectContaining({
         code: "MINNOW_UNSUPPORTED_ENCODING",
@@ -834,8 +821,8 @@ describe("manifest codec rules", () => {
     expect(budget.held).toBe(0);
   });
 
-  it("refuses the frozen unpublished R25 development root without upgrading", () => {
-    const budget = tracked();
+  it("refuses the frozen unpublished development root without upgrading", () => {
+    const budget = trackedBudget();
     expect(() =>
       decodeManifestRoot(Uint8Array.from(Buffer.from(frozenR25.rootHex, "hex")), budget),
     ).toThrow(
@@ -849,7 +836,7 @@ describe("manifest codec rules", () => {
     expect(budget.held).toBe(0);
   });
 
-  it("refuses a root of format 1, written before extent lists (ruling R25)", () => {
+  it("refuses a root of format 1, written before extent lists", () => {
     const root: ManifestRoot = {
       formatVersion: 1,
       databaseId: 1n,
@@ -866,7 +853,7 @@ describe("manifest codec rules", () => {
       clients: [],
       extentList: [],
     };
-    const budget = tracked();
+    const budget = trackedBudget();
     expect(() => decodeManifestRoot(encodeManifestRoot(root), budget)).toThrow(
       expect.objectContaining({
         code: "MINNOW_UNSUPPORTED_ENCODING",
@@ -897,7 +884,7 @@ describe("manifest codec rules", () => {
       extentList,
     });
     const ok = rootWith([page(0, 1), page(4096, 4096)]);
-    expect(decodeManifestRoot(encodeManifestRoot(ok), tracked()).value.extentList).toEqual(
+    expect(decodeManifestRoot(encodeManifestRoot(ok), trackedBudget()).value.extentList).toEqual(
       ok.extentList,
     );
     for (const bad of [
@@ -906,7 +893,7 @@ describe("manifest codec rules", () => {
       [page(0, 0)],
       [page(0, 4097)],
     ])
-      expect(() => decodeManifestRoot(encodeManifestRoot(rootWith(bad)), tracked())).toThrow(
+      expect(() => decodeManifestRoot(encodeManifestRoot(rootWith(bad)), trackedBudget())).toThrow(
         ManifestCorruptionError,
       );
   });

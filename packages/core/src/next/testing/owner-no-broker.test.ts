@@ -7,6 +7,7 @@
  * the grant (OPFS_OWNER_OPEN_UNREACHABLE owns that budget).
  */
 import { afterEach, expect, it } from "vitest";
+import { sleep } from "../async.test-support.js";
 import { ProtocolClient } from "../owner/client.js";
 import { OwnerConnector, type OwnerHandle } from "../owner/connector.js";
 import { hostLockName } from "../owner/election.js";
@@ -17,7 +18,6 @@ const cleanups: Array<() => void> = [];
 afterEach(() => {
   for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 });
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 function connector(
   registry: FakeLockRegistry,

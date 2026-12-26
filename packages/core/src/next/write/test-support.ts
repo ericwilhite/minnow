@@ -203,7 +203,7 @@ export class Harness {
   #release: (() => Promise<void>) | null = null;
   space!: ExtentSpace;
   path!: WritePathImpl;
-  /** The R25 extent-delta sink passed to every open (access/write-path.ts `ExtentDeltaSink`). */
+  /** The extent-delta sink passed to every open (access/write-path.ts `ExtentDeltaSink`). */
   extentDeltas: ExtentDeltaSink | null = null;
   /** Permanent owner grants passed to every open (`EngineInput.ownerHoldings`). */
   ownerHoldings: (() => number) | null = null;
@@ -272,8 +272,8 @@ export class Harness {
       // As the native owner's (owner/native-boot.ts): the space's budget returns its idle credit.
       returnIdleOnReclaim(startup);
       const started = performance.now();
-      // Ruling R25: startup reads the roots' extent lists; every open (and audit) cross-checks
-      // them against the full walk.
+      // Startup reads the roots' extent lists; every open and audit cross-checks them against the
+      // full walk.
       space = this.space = await openExtentSpace(session, {
         reachable: listedRootExtents(),
         walk: reachableExtents(),

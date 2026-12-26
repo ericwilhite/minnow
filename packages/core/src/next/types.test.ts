@@ -98,7 +98,7 @@ describe("SQL → physical type mapping", () => {
   });
 });
 
-describe("text widths (ruling R17.4)", () => {
+describe("text widths", () => {
   it("keeps VARCHAR(n) and CHAR(n) widths and compares them", () => {
     const varchar = physicalTypeOf({
       type: "string",

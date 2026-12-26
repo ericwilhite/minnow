@@ -3,6 +3,7 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, FTS_STORAGE_REACH } from "../../testing/reach.js";
+import { deferred } from "../async.test-support.js";
 import { MemoryExtentSpace } from "../page/memory-extents.js";
 import type { ByteBudget, BlobRef, ExtentReader, ExtentWriter } from "../storage/extents.js";
 import { ftsSemantics } from "../fts-config.js";
@@ -32,13 +33,6 @@ function budget() {
       expect(this.held).toBeGreaterThanOrEqual(0);
     },
   };
-}
-function deferred() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((r) => {
-    resolve = r;
-  });
-  return { promise, resolve };
 }
 function withWrite(writer: ExtentWriter, write: ExtentWriter["write"]): ExtentWriter {
   return {

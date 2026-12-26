@@ -3,15 +3,9 @@ import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, PUBLIC_FACADE_OUTCOME_REACH } from "../../testing/reach.js";
+import { deferred } from "../async.test-support.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
-function deferred() {
-  let resolve: () => void = () => undefined;
-  const promise = new Promise<void>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}
 for (const seed of seedsFor("next-public-facade-outcomes", [0xb73c, 0xb73d]))
   it(`keeps terminal authority over abort, lost replies and cursor cancellation (${String(seed)})`, async () => {
     const reach = createReach("public facade outcomes", PUBLIC_FACADE_OUTCOME_REACH);

@@ -10,6 +10,7 @@
  *    `StoreQuotaError` / `SpaceFailedError` without wedging `ping`.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { deferred } from "../async.test-support.js";
 import { DurableFormatError } from "../durable-format.js";
 import { ManifestCorruptionError } from "../format/bytes.js";
 import { LogCorruptionError } from "../format/log-frame.js";
@@ -46,17 +47,6 @@ import { SpaceFailedError } from "../storage/extents.js";
 import { LegacyDataError } from "../storage/legacy-data.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { FakeLockRegistry } from "./fake-locks.js";
-
-function deferred<T>() {
-  let resolve: (value: T) => void = () => undefined;
-  let reject: (reason: unknown) => void = () => undefined;
-  const promise = new Promise<T>((yes, no) => {
-    resolve = yes;
-    reject = no;
-  });
-  promise.catch(() => undefined);
-  return { promise, resolve, reject };
-}
 
 const pageContext = (): HostContext => ({
   kind: "page",

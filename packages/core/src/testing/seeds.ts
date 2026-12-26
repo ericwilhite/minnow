@@ -27,8 +27,8 @@ const registry = regressions as { readonly suites: Record<string, readonly numbe
 
 /**
  * The seeded RNG every generative suite draws from. One implementation, so a seed recorded by one
- * suite replays the same stream anywhere. Published modules cannot import this file — it is
- * excluded from the tarball — so `testing/simulator.ts` carries its own stream-identical copy.
+ * suite replays the same stream anywhere. Browser-bundled `testing/interaction-simulator.ts`
+ * carries a stream-identical copy so it does not import Node/JSON seed files.
  */
 export function mulberry32(seed: number): () => number {
   let state = seed >>> 0;

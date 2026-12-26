@@ -997,7 +997,7 @@ async function handle(request: NextStorageRequest): Promise<unknown> {
     case "chaos": {
       const port = chaosPort;
       if (port === null) throw new Error("no chaos channel");
-      // Claim each numbered message atomically BEFORE posting it (review B1-p2h-4).
+      // Claim each numbered message atomically BEFORE posting it.
       // A kill between postMessage and the next instruction cannot hide a posted ack.
       const gate =
         killControl === null ? null : new ChaosRequestGate(killControl, store === "indexeddb");

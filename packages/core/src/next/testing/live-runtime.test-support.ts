@@ -1,4 +1,5 @@
 /** Real native owner/client fixture shared by the live runtime history campaigns. */
+import { until as pollUntil } from "../async.test-support.js";
 import { createLowerer } from "../lower/create.js";
 import { chunkReads } from "../exec/scan.js";
 import { composeEngine } from "../owner/compose.js";
@@ -12,13 +13,7 @@ import { Harness } from "../write/test-support.js";
  * interpreting a momentarily idle runtime as completion of the just-committed invalidation. */
 export const publicationTurn = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
-export async function until(check: () => boolean): Promise<void> {
-  const deadline = Date.now() + 10000;
-  while (!check()) {
-    if (Date.now() > deadline) throw new Error("Live result did not settle");
-    await new Promise((resolve) => setTimeout(resolve, 2));
-  }
-}
+export const until = (check: () => boolean): Promise<void> => pollUntil(check, 10_000, 2);
 export async function setup(
   cap?: number,
   configure?: (engine: ReturnType<typeof composeEngine>, governor: Governor) => void,

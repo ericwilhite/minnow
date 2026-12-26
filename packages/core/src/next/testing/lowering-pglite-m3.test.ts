@@ -138,7 +138,7 @@ describe("lowering agrees with PostgreSQL on subqueries", () => {
     ]);
   });
 
-  it("R20.5: a correlated WHERE decides participation, not the mark", async () => {
+  it("a correlated WHERE decides participation, not the mark", async () => {
     const setup = [
       "CREATE TABLE p (x integer, w integer)",
       "CREATE TABLE b (y integer, z integer)",

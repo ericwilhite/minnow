@@ -1,10 +1,10 @@
 /**
- * Review B1-p2d findings 1–3 on IndexedDB byte spaces (idb-bytes.ts, indexeddb.ts): reads select
- * their records inside their own fenced transaction, the stored index is validated at open and
- * each record at read (corruption is refused, never read as zeros), and clears are iterative.
- * Finding 4 (the index's structure and charge, log append runs) is idb-index.test.ts.
+ * IndexedDB byte spaces (idb-bytes.ts, indexeddb.ts): reads select their records inside their own
+ * fenced transaction, the stored index is validated at open and each record at read (corruption is
+ * refused, never read as zeros), and clears are iterative. The index's structure and charge, and
+ * log append runs, are in idb-index.test.ts.
  *
- * The reviewer's probes run over fake-indexeddb (the platform's semantics in Node: real request
+ * The integrity cases run over fake-indexeddb (the platform's semantics in Node: real request
  * scheduling, real key ranges); the bulk cases over the simulated IndexedDB.
  */
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
@@ -51,7 +51,7 @@ function forge(
   });
 }
 
-describe("reads select inside their transaction (finding 1)", () => {
+describe("reads select inside their transaction", () => {
   it("a byte space's read selects from the stored index in its own transaction, with no epoch get before it", async () => {
     // Two byte spaces over one database: `stale` keeps the index it loaded, `fresh` rearranges
     // the records. A read through `stale`, in a bare transaction (no epoch get, nothing else
@@ -184,7 +184,7 @@ describe("reads select inside their transaction (finding 1)", () => {
   });
 });
 
-describe("the stored index is validated (finding 2)", () => {
+describe("the stored index is validated", () => {
   const entry = (offset: number, length: number) => ({ offset, length });
   const FIXTURES: ReadonlyArray<{
     readonly name: string;
@@ -254,7 +254,7 @@ describe("the stored index is validated (finding 2)", () => {
         const lease = await backend.acquire();
         try {
           // Lazy open may already reject a malformed last-entry boundary. Otherwise the full
-          // checks are mandatory in both explicit audit and the test-build open (R25.5).
+          // checks are mandatory in both explicit audit and the test-build open.
           const opened = await backend.open(lease).then(
             (session) => ({ session, error: null }),
             (error: unknown) => ({ session: null, error }),
@@ -339,8 +339,8 @@ describe("the stored index is validated (finding 2)", () => {
   });
 });
 
-describe("clears are iterative (finding 3)", () => {
-  it("the reviewer's 12,000-record clear completes on fake-indexeddb", async () => {
+describe("clears are iterative", () => {
+  it("a 12,000-record clear completes on fake-indexeddb", async () => {
     const db = await fakeDb();
     await forge(
       db,

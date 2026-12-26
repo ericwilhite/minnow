@@ -8,7 +8,7 @@
  * checksummed slot is not an empty/torn slot. Reserved masks enumerate every permitted bit;
  * writers emit zero for the remainder, readers refuse it. Scratch/transport are not durable.
  *
- * PC2: compatibility belongs to the outer gates, not lazy nested decoders. A writer adding a
+ * Compatibility belongs to the outer gates, not lazy nested decoders. A writer adding a
  * nested tag/encoding must raise minimum reader, and minimum writer if an older writer cannot
  * fully rewrite it, durably BEFORE feature bytes enter WAL/data. Under supported gates an
  * unknown nested tag is corruption: refuse before consuming it or publishing derived state.
@@ -22,7 +22,7 @@ export const METADATA_ENVELOPE_VERSION = 1;
 export const DURABLE_READER_VERSION = 16;
 export const MANIFEST_FORMAT_VERSION = 19;
 export const ROOT_SLOT_HEADER_BYTES = 16;
-/** Profile8 escape: two independently checked u32 capability selectors precede the manifest. */
+/** Two independently checked u32 capability selectors precede the manifest. */
 export const DURABLE_WRITER_VERSION = 16;
 export const ROOT_SLOT_CAPABILITY_BYTES = 8;
 export const ROOT_SLOT_EXTENSION_TAG = 7;

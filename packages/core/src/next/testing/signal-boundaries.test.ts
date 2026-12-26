@@ -1,22 +1,19 @@
 /**
  * Signals that cross to code outside the engine stay that code's, and what the engine registers
- * on them goes when its work does (#84 round 6 review, P2s). Law: next/signals.ts (no engine
- * listener on a signal code outside the engine holds; one target per consumer; work releases its
- * links when it ends) and the bounded-lifetime rule.
+ * on them goes when its work does. Law: `next/signals.ts` (no engine listener on a signal code
+ * outside the engine holds; one target per consumer; work releases its links when it ends) and
+ * the bounded-lifetime rule.
  *
  * - A query bound to a live decoder's signal inside `decode`, and still waiting when decode
- *   returns, follows that signal as it behaves (24 were cancelled while it stayed live), and its
- *   listener goes from where it was added (24 were left behind).
+ *   returns, follows that signal as it behaves, and its listener is removed when done.
  * - Sibling readers of one stored group each get their own target: one reader's stopping listener
  *   cannot hide the next one's cancellation.
  * - The storage layer's Web Locks adapter, and the leases every backend hands out, give their
  *   callers plain signals the engine does not listen on directly.
- * - A handshake superseded before its welcome settles, and its client can be collected, also while
- *   the caller keeps the rejection (#84 round 7 review, P2: its unformatted stack kept the client).
- * - A released I/O target keeps no reference to its former parent or that parent's later reason
- *   (#84 round 7 review, P2: 64 released targets kept 64 parents and their 64 KiB reasons).
- * - A disconnected client lets go of every cancelled request's signal and body, open or closed
- *   (#84 round 7 review, P2: the outbox kept all 64 after close).
+ * - A handshake superseded before its welcome settles, and its client can be collected, even while
+ *   the caller keeps the rejection.
+ * - A released I/O target keeps no reference to its former parent or that parent's later reason.
+ * - A disconnected client lets go of every cancelled request's signal and body, open or closed.
  */
 // eslint-disable-next-line no-restricted-imports -- Test-only listener count.
 import { getEventListeners } from "node:events";
@@ -25,6 +22,7 @@ import { setFlagsFromString } from "node:v8";
 // eslint-disable-next-line no-restricted-imports -- Test-only GC access for the lifetime check.
 import { runInNewContext } from "node:vm";
 import { expect, it } from "vitest";
+import { deferred } from "../async.test-support.js";
 import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { ChunkReader } from "../page/reader.js";
@@ -42,14 +40,6 @@ import { StorageCore } from "./storage-core.js";
 setFlagsFromString("--expose-gc");
 const gc = runInNewContext("gc") as () => void;
 const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
-
-function deferred(): { promise: Promise<void>; resolve: () => void } {
-  let resolve: () => void = () => undefined;
-  const promise = new Promise<void>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}
 
 it.each(["unsubscribe", "complete"] as const)(
   "queries bound inside decode and outliving it follow the decoder's signal (%s)",

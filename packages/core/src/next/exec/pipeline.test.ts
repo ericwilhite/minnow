@@ -372,7 +372,7 @@ describe("pipeline push protocol", () => {
   });
 });
 
-describe("pipeline driver memory (review probe)", () => {
+describe("pipeline driver memory", () => {
   it("retains nothing per batch over a long stream, with or without a signal", async () => {
     setFlagsFromString("--expose-gc");
     const gc = runInNewContext("gc") as () => void;
@@ -413,14 +413,14 @@ describe("pipeline driver memory (review probe)", () => {
         sink,
         withSignal ? controller.signal : undefined,
       );
-      // The reviewer measured +25.6 MB live heap for 100k batches before the fix.
+      // Keeping something per batch shows here: 256 bytes each would be +25.6 MB for 100k batches.
       expect(growth, `signal: ${String(withSignal)}`).toBeLessThan(2 * 1024 * 1024);
       expect(listeners).toBe(0);
     }
   });
 });
 
-describe("driver: synchronous progress and task-level yields (R16.4)", () => {
+describe("driver: synchronous progress and task-level yields", () => {
   const vector = allocateFlat(INT, 2048);
   /** A fully cached scan: every `next()` returns a value, never a Promise. */
   function cachedScan(batches: number): BatchSource & { pulled: number } {

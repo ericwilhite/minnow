@@ -28,7 +28,7 @@ import { outputCapacity } from "../../../packages/core/src/next/exec/return-pool
 import { traceReturnPool } from "./return-pool-trace.js";
 import { benchSnapshotOf } from "./scan-fixture.js";
 
-/** R3: last frames may be inline in done, including an empty terminal message. */
+/** Last frames may be inline in done, including an empty terminal message. */
 export function carriedFrames(message: OwnerMessage): readonly FramePayload[] {
   return message.t === "rows" || message.t === "done" ? message.frames : [];
 }

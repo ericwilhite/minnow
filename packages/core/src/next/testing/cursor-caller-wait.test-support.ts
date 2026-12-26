@@ -14,7 +14,7 @@ import { MemoryBackend } from "../storage/memory-store.js";
 
 export const COVERAGE = process.env.MINNOW_COVERAGE_RUN === "1";
 export const MiB = 1 << 20;
-/** One statement settles within this (the sweep it used to wait for is 30 s). */
+/** One statement settles within this bound without waiting for the 30 s sweep. */
 export const QUICK_MS = COVERAGE ? 15_000 : 5_000;
 /** Hang guard for one statement: it fails a stall without waiting for the test timeout. */
 export const STATEMENT_MS = COVERAGE ? 300_000 : 40_000;

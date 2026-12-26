@@ -31,12 +31,11 @@ export function at<T>(items: readonly T[], index: number): T {
   return item;
 }
 
-/** Byte equality, fast on large arrays (the matcher's `toEqual` diffs element by element). */
 /**
  * The first offset where `actual` and `expected` differ (the shorter length when one is a prefix
  * of the other), or -1 when they are equal. Four bytes a step where both views are aligned: a
- * deep `toEqual` walks byte arrays element by element (14.2 s for the extent-space interleaving
- * test, B2), and coverage counts every loop iteration.
+ * deep `toEqual` walks byte arrays element by element, which cost the extent-space interleaving
+ * test 14 s, and under coverage every loop iteration is counted.
  */
 export function firstDifference(actual: Uint8Array, expected: Uint8Array): number {
   const length = Math.min(actual.length, expected.length);
@@ -103,6 +102,29 @@ export const jsonReachable: ReachableExtents = function* (root) {
   yield* parsed.blobs ?? [];
   yield* parsed.extents ?? [];
 };
+
+export interface TrackedBudget extends ByteBudget {
+  held: number;
+  peak: number;
+}
+
+/** A byte budget (unlimited by default) that records current (`held`) and high-water (`peak`) allocations. */
+export function trackedBudget(limit = Number.POSITIVE_INFINITY): TrackedBudget {
+  const budget: TrackedBudget = {
+    held: 0,
+    peak: 0,
+    allocate(bytes: number) {
+      if (budget.held + bytes > limit) return false;
+      budget.held += bytes;
+      budget.peak = Math.max(budget.peak, budget.held);
+      return true;
+    },
+    free(bytes: number) {
+      budget.held -= bytes;
+    },
+  };
+  return budget;
+}
 
 export interface CountingBudget extends ByteBudget {
   used: number;

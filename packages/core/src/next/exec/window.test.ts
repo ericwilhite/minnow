@@ -1317,7 +1317,7 @@ describe("window: the grouped sort against the oracle (window-sort.ts)", () => {
   });
 });
 
-// --- exact int64, wide floats, long offsets (review B7-p2d-1; the generator ruling) --------
+// --- exact int64, wide floats, long offsets --------------------------------------------
 
 const TWO53 = 9007199254740992n;
 const BIG_VALUES = [
@@ -1843,7 +1843,7 @@ describe("window: exact int64, wide floats and long offsets against the oracle",
       }, 600_000);
 });
 
-describe("window: growth charges the overlap (review B7-p2d-1 #5, governor rule 4)", () => {
+describe("window: growth charges the overlap (governor rule 4)", () => {
   // A growing array is charged in full while the old one is still live, then the old charge is
   // freed: the charge calls must include each new size whole (not its difference).
   async function allocations(
@@ -2317,7 +2317,7 @@ describe("window: errors with PostgreSQL's SQLSTATE", () => {
     });
 });
 
-describe("window: R23 slices and the abort signal", () => {
+describe("window: slices and the abort signal", () => {
   const spec = (streamRows?: number): WindowSpec => ({
     types: TYPES,
     partitionBy: [P],
@@ -2385,7 +2385,7 @@ describe("window: R23 slices and the abort signal", () => {
       }, 120_000);
 
   for (const path of ["grouped", "sort"] as const)
-    it(`a zero-delay timer runs before finish completes, downstream blocked with a resolved ready (R23.4, ${path})`, async () => {
+    it(`a zero-delay timer runs before finish completes, downstream blocked with a resolved ready (${path})`, async () => {
       const sink = new ResolvedBlockSink();
       const { op } = await operator({ ...spec(), sortPath: path }, sink);
       await pushAll(op, generateRows(mulberry32(7), 150_000, 3));
@@ -2585,8 +2585,8 @@ describe("window: R23 slices and the abort signal", () => {
     },
   );
 
-  // Adversarial review of #108: no abort or error path may refund or detach a buffer that the
-  // grouped fallback, the sort or the grouped job still uses.
+  // No abort or error path may refund or detach a buffer that the grouped fallback, the sort or the
+  // grouped job still uses.
   it.each(
     // A checkpointable fallback needs room for its ordinal sort, which this grant gave away.
     [

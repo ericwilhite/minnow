@@ -1,12 +1,12 @@
 /**
- * One huge window partition under a 64 MiB grant, for each frame class (ruling on review
- * B7-p2d): ROWS frames and running aggregates; RANGE / GROUPS frames (peers plus the frame
- * extent); whole-partition frames (two passes, the count first). The partition streams
- * (window-stream.ts): memory is bounded by the frame, not by the partition's 10 M rows. A
- * checking sink compares every row with values computed on the fly, so the test holds no rows.
+ * One huge window partition under a 64 MiB grant, for each frame class: ROWS frames and running
+ * aggregates; RANGE / GROUPS frames (peers plus the frame extent); whole-partition frames (two
+ * passes, the count first). The partition streams (window-stream.ts): memory is bounded by the
+ * frame, not by the partition's 10 M rows. A checking sink compares every row with values
+ * computed on the fly, so the test holds no rows.
  *
  * Shared by window-large-rows, -range and -whole.test.ts, one frame class per file so parallel
- * runners can run them side by side; each case is the one the single file ran.
+ * runners can run them side by side.
  */
 import { expect } from "vitest";
 import { Governor } from "../memory/governor.js";

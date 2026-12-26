@@ -64,7 +64,7 @@ const shapes = fc.oneof(
     .map(([a, b]) => ({ dimensions: [a, b], lowerBounds: [1, 0] })),
 );
 
-describe("array stored values (review A1-3 finding 1)", () => {
+describe("array stored values", () => {
   it.each(SEEDS)("round-trips every supported element type exactly (seed %i)", (seed) => {
     const reach = createReach(`array visitor ${String(seed)}`, ARRAY_VISITOR_REACH);
     for (const [type, element] of ELEMENTS)
@@ -350,10 +350,9 @@ describe("array validation before writing (review A1-4 follow-up)", () => {
     expect(decodeArrayValue(int, encodeArrayValue(int, empty))).toEqual(empty);
   });
 
-  it("validates what it decodes (review A1-5 probe: SMALLINT 40000, upper bound past int32)", () => {
+  it("validates what it decodes (SMALLINT 40000, upper bound past int32)", () => {
     const smallint: PhysicalType = { kind: "int32", bits: 16 };
-    // The reviewer's bytes: one SMALLINT at lower bound 2147483647, rewritten to two elements
-    // 40000 and 40001.
+    // One SMALLINT at lower bound 2147483647, rewritten to two elements 40000 and 40001.
     const bytes = encodeArrayValue(smallint, {
       dimensions: [1],
       lowerBounds: [2_147_483_647],

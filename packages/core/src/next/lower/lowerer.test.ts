@@ -131,7 +131,7 @@ describe("DDL", () => {
     });
   });
 
-  it("lowers owned identity and named enum declarations (R17.7)", () => {
+  it("lowers owned identity and named enum declarations", () => {
     const { catalog } = database(
       "CREATE TYPE mood AS ENUM ('sad', 'ok')",
       "CREATE TABLE t (id SERIAL PRIMARY KEY, state mood)",
@@ -215,7 +215,7 @@ describe("SELECT", () => {
     expect(lowered.columns.map((column) => column.name)).toEqual(["name"]);
   });
 
-  it("groups, aggregates and renders int8 by ruling R17.1", () => {
+  it("groups, aggregates, and renders int8 with declared render hints", () => {
     const { run } = database(...RETAIL);
     const lowered = query(
       run(
@@ -424,8 +424,8 @@ describe("DML", () => {
     const orders = catalog.view.tableByName("orders");
     const id = (name: string) => orders?.columns.find((column) => column.name === name)?.id;
     expect(root.kind).toBe("update");
-    // Assigned columns in statement order, then generated placeholders filled in the bound row-rule scope, placed in
-    // a second projection from the materialized qty (review finding 3).
+    // Assigned columns in statement order, then generated placeholders filled in the bound row-rule
+    // scope, placed in a second projection from the materialized qty.
     expect(root.assigned).toEqual([id("qty"), id("note"), id("total")]);
     expect(chain(root)).toEqual(["modify", "project", "project", "keyLookup"]);
     const lookup = find(root, "keyLookup");
@@ -474,7 +474,7 @@ describe("other statements", () => {
     expect(run("SHOW server_version")).toMatchObject({ kind: "utility", show: { value: "16.0" } });
   });
 
-  it("prepares deeply nested JOIN ON EXISTS in linear O(N) catalog reads (R20)", () => {
+  it("prepares deeply nested JOIN ON EXISTS in linear O(N) catalog reads", () => {
     const { catalog } = database(
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER)",
       "CREATE TABLE u2 (id INTEGER PRIMARY KEY, key2 INTEGER)",

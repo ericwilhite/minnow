@@ -139,7 +139,7 @@ for (const seed of seedsFor("next-group-aggregate-native-int", [0xb2f6, 0xb2f7])
                 grant.close();
               }
               await core.harness.space.audit();
-              reach.reach("R25 inventory");
+              reach.reach("extent inventory audit");
               const before = await core.execute("SELECT k,n FROM t ORDER BY k");
               if (!("batches" in before)) throw new Error("Missing source rows");
               const expectedRows = values.slice(1).map((n, row) => ({ k: row + 1, n }));

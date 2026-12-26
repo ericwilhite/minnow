@@ -5,7 +5,7 @@ import { Replayer } from "./replay.js";
 const empty = () => new Replayer({ globalLsn: 0, nextTableId: 1, tables: new Map() });
 
 describe("replay decisions", () => {
-  it("replays rows of a table created in the same transaction (review probe)", () => {
+  it("replays rows of a table created in the same transaction", () => {
     expect(
       empty().next(1, [
         { kind: "createTable", tableId: 1 },
@@ -61,7 +61,7 @@ describe("replay decisions", () => {
   });
 });
 
-describe("large transactions committed through a staged root (Phase B ruling)", () => {
+describe("large transactions committed through a staged root", () => {
   const staged = (flushedThroughLsn: number, rootSequence = 9) =>
     new Replayer({
       rootSequence,
@@ -104,7 +104,7 @@ describe("large transactions committed through a staged root (Phase B ruling)", 
   });
 });
 
-describe("published rows of a dropped table (review A1-4 finding 1)", () => {
+describe("published rows of a dropped table", () => {
   const published = {
     kind: "publishedRows",
     tableId: 1,
@@ -114,7 +114,7 @@ describe("published rows of a dropped table (review A1-4 finding 1)", () => {
     indexIds: [1],
   } as const;
 
-  it("skips them like ordinary rows when a checkpointed drop removed the table (review probe)", () => {
+  it("skips them like ordinary rows when a checkpointed drop removed the table", () => {
     for (const effect of [published, { kind: "rows", tableId: 1, schemaVersion: 1 } as const]) {
       const replayer = new Replayer({
         rootSequence: 10,
@@ -140,7 +140,7 @@ describe("published rows of a dropped table (review A1-4 finding 1)", () => {
   });
 });
 
-describe("staged index runs travel with staged rows (ruling R13)", () => {
+describe("staged index runs travel with staged rows", () => {
   const checkpoint = (indexIds: number[]) =>
     new Replayer({
       rootSequence: 9,

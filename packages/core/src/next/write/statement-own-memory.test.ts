@@ -9,6 +9,7 @@
  * testing/sequence-memory-pglite.test.ts.)
  */
 import { expect, it } from "vitest";
+import { sleep } from "../async.test-support.js";
 import {
   createReach,
   BLIND_FIGURE_REACH,
@@ -75,7 +76,6 @@ interface Case {
   readonly blind?: true;
 }
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 /**
  * `work`, or an error when it waits or goes round without end. Sixteen cases share this thread, so
  * the quiet watch may be put off while another one computes (`taskClock.resumed`): not still yet.

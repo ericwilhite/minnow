@@ -16,7 +16,7 @@ function makeMap() {
   return BoundedFreeSpaceMap.create(A, MIN_RUN_ARENA_BYTES, countingBudget(MIN_RUN_ARENA_BYTES));
 }
 
-describe("builder reservation (ExtentBuilder.extend, ruling R15.2)", () => {
+describe("builder reservation (ExtentBuilder.extend)", () => {
   it("grows in place when the space after it is free, and seals with no move", () => {
     const map = makeMap();
     try {

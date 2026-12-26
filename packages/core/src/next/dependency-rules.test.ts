@@ -28,14 +28,13 @@ const ALLOWED: Readonly<Record<string, readonly string[]>> = {
   memory: [".", "vector"],
   keys: [".", "hash", "vector", "memory"],
   ir: [".", "vector"],
-  // Storage access contracts (track B3): the write path implements them; the executor, lowering
+  // Storage access contracts: the write path implements them; the executor, lowering
   // and the owner consume them.
   access: [".", "vector", "keys", "storage", "format", "memory"],
-  // Tracks — their layer, fixed now (write and lower are not written yet):
   exec: [".", "hash", "vector", "keys", "ir", "memory", "spill", "access", "page"],
   write: [".", "hash", "vector", "keys", "storage", "format", "memory", "access", "page"],
   lower: [".", "ir", "vector", "access"],
-  // B8 is an owner-adjacent consumer; owner references here are contracts only.
+  // Live queries are an owner-adjacent consumer; owner references here are contracts only.
   live: [".", "access", "memory", "storage", "owner"],
   owner: [
     "live",
@@ -160,9 +159,9 @@ describe("next/ dependency rules", () => {
         if (target === module) continue;
         if (module === "live" && target === "owner")
           expect(edge.typeOnly, "live may depend only on owner contracts").toBe(true);
-        // R23.5 owns the worker scheduler here. The write path also raises the executor's
-        // `ExecutionError` (exec/errors.ts imports nothing of next/): a value past the stored
-        // limit is refused as 54000 (write/columns.ts `valueTooLarge`). No other write -> exec edge.
+        // The write path yields on the shared cooperative scheduler (`exec/pipeline.js`) and
+        // raises the executor's `ExecutionError` (`exec/errors.js`, which imports nothing of
+        // next/): a value past the stored limit is refused as 54000 (`write/columns.ts`).
         if (
           module === "write" &&
           (edge.target === join(NEXT, "exec/pipeline.js") ||

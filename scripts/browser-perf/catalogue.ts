@@ -267,7 +267,7 @@ export const WIDE_QUERIES: readonly AnalyticsQuery[] = [
     ordered: true,
     sql: "SELECT id, d00, f09 FROM events_wide ORDER BY id LIMIT 100 OFFSET ${R90}",
   },
-  // Primary-key lookups: a point read and a 100-key range (#29 sizes them over named groups).
+  // Primary-key lookups: a point read and a 100-key range.
   {
     id: "lookup_point_pk",
     family: "scan",

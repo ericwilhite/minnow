@@ -52,8 +52,6 @@ type ColumnView =
 
 When a timestamp column holds an infinity, its view is `repr: "int64"`.
 
-Replaced 0.x `Date` rows, which truncated microseconds to milliseconds.
-
 ## D2. BIGINT values: always `bigint`
 
 - BIGINT/INT8 columns and int64 results are always `bigint`, with no `number | bigint` union.
@@ -89,7 +87,7 @@ Replaced 0.x `Date` rows, which truncated microseconds to milliseconds.
 | C12 | Arbitrary-version reads (`options.version`) are dropped. A read pins one root plus that moment's memtable views for one query or read transaction. Pins live in memory, and a client's pins drop when its Web Lock is released. Space is reusable only when neither the current nor the previous durable root reaches it and no pin does (two generations).                                                                                                                                                                                                                                                                                                                                                                                         | `format/manifest.ts`                                                  |
 | C13 | Exactly-once request handling uses a bounded request ledger rather than a single last-sequence watermark.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | `format/ledger.ts`                                                    |
 
-## R25. Startup reads the roots' extent lists, not the group roots
+## Startup reads the roots' extent lists, not the group roots
 
 - **What.** Each published root references a paged, offset-sorted list of the exact extents it
   reaches (`storage/extent-list.ts`): pages of up to 4,096 extents, each a blob, named in the
@@ -145,7 +143,7 @@ Replaced 0.x `Date` rows, which truncated microseconds to milliseconds.
   - **Storage that stops answering.** WebKit's IndexedDB sometimes gives no event any more, for one
     transaction or for the rest of the browser session. The IndexedDB backend gives its connection
     up after 30 s in which operations were pending and none showed a sign of life
-    (`storage/silence.ts`). Each event restarts the count, and so does a pause of the worker.
+    (`silence.ts`). Each event restarts the count, and so does a pause of the worker.
     Everything that waited fails with `StorageUnresponsiveError`, and the lease is released.
     - 30 s is far above the slowest commit on a busy disk, and a person still waits that long.
     - A transaction that ends later cannot do harm: a write that overlaps it waits for it, and the

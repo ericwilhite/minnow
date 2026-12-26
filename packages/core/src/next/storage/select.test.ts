@@ -157,7 +157,7 @@ describe("backend choice", () => {
     expect(noSyncHandles).toMatchObject({ kind: "indexeddb", opfsRefused: "unsupported" });
   });
 
-  it("propagates quota and unexpected OPFS errors instead of opening an empty store (finding 2)", async () => {
+  it("propagates quota and unexpected OPFS errors instead of opening an empty store", async () => {
     for (const failure of ["QuotaExceededError", "InvalidStateError", "TypeError"])
       await expect(
         chooseBackend(
@@ -178,7 +178,7 @@ describe("backend choice", () => {
     );
   });
 
-  it("refuses the pre-reset engine's data, in OPFS or IndexedDB, before creating anything (finding 3)", async () => {
+  it("refuses the pre-reset engine's data, in OPFS or IndexedDB, before creating anything", async () => {
     const name = "orders é/1";
     const encodedLegacyName = "orders%20%C3%A9%2F1";
     const root = directory();
@@ -208,7 +208,7 @@ describe("backend choice", () => {
     );
   });
 
-  it("never opens OPFS over this database's IndexedDB store (finding 2)", async () => {
+  it("never opens OPFS over this database's IndexedDB store", async () => {
     const databases = new Map([["minnow-core:db", ["meta", "roots", "data", "log", "spill"]]]);
     await expect(
       chooseBackend("db", withOpfs(directory(), databases), new SimLocks()),
@@ -454,8 +454,8 @@ describe("backend choice", () => {
   });
 
   it("encodes legacy names using the frozen 0.x OPFS path encoding", () => {
-    // Frozen vectors of the 0.x path encoding: `[A-Za-z0-9_-]` and
-    // non-leading `.` pass through, empty string encodes as `%`, everything else as uppercase UTF-8 `%XX`.
+    // Frozen 0.x OPFS path encoding vectors: `[A-Za-z0-9_-]` and non-leading `.` pass through,
+    // empty string encodes as `%`, everything else as uppercase UTF-8 `%XX`.
     const vectors: ReadonlyArray<readonly [string, string]> = [
       ["", "%"],
       ["db", "db"],

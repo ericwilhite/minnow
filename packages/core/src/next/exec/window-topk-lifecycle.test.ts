@@ -2,6 +2,7 @@
 import { afterAll, expect, it } from "vitest";
 import { createReach, WINDOW_TOPK_LIFECYCLE_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
+import { deferred } from "../async.test-support.js";
 import { Governor, ValueTooLargeError } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import { INT, DBL, TEXT, BIG, CollectSink, batchesOf, type Row } from "./join-fixtures.js";
@@ -9,13 +10,6 @@ import type { Operator } from "./pipeline.js";
 import { WindowOperator, windowMinimumBytes } from "./window.js";
 const reach = createReach("bounded ranking borrowers", WINDOW_TOPK_LIFECYCLE_REACH);
 afterAll(() => reach.assertReached());
-function deferred() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}
 for (const seed of seedsFor("next-window-topk-borrow", [0xb730, 0xb731]))
   for (const mode of ["append", "read", "consumer"] as const)
     it(`ranking drains ${mode} on cancellation (${String(seed)})`, async () => {

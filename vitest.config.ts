@@ -208,6 +208,8 @@ export default defineConfig({
         "packages/core/src/next/exec/agg/restored-fixture.test-support.ts",
         "packages/core/src/next/exec/agg/operator.test-support.ts",
         "packages/core/src/next/testing/json-pressure.test-support.ts",
+        "packages/core/src/next/async.test-support.ts",
+        "packages/core/src/next/testing/sql-assert.test-support.ts",
         "packages/core/src/next/testing/progress-pressure.test-support.ts",
         "packages/react/src/worker-fixture.test.fixture.ts",
       ],

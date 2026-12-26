@@ -104,8 +104,8 @@ const json: fc.Arbitrary<string> = fc.letrec((tie) => ({
 })).node;
 const padded = fc.tuple(space, json, space).map(([a, v, b]) => a + v + b);
 
-describe("JSONB against PostgreSQL (review A1-3 finding 5)", () => {
-  it("matches PostgreSQL on the review's probes", async () => {
+describe("JSONB against PostgreSQL", () => {
+  it("matches PostgreSQL on edge-case JSONB values", async () => {
     for (const [a, b] of [
       ['{"b":0}', '{"aa":0}'],
       ["[[]]", "[null]"],
@@ -212,7 +212,7 @@ describe("JSONB against PostgreSQL (review A1-3 finding 5)", () => {
     60_000,
   );
 
-  it("compares a zero with a huge exponent at once, in bounded memory (review A1-5 finding 1)", async () => {
+  it("compares a zero with a huge exponent at once, in bounded memory", async () => {
     const started = performance.now();
     for (const [a, b] of [
       ["0e1073741823", "0"],

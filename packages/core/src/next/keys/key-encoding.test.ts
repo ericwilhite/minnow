@@ -355,7 +355,7 @@ describe("key encoding consistency (generated)", () => {
   });
 });
 
-describe("what may be a persisted key (lead ruling, review A1-2 finding 3)", () => {
+describe("what may be a persisted key", () => {
   it("refuses arrays and JSON at DDL and makes enum indexes equality-only", () => {
     expect(() => indexKeyKind({ kind: "array", element: { kind: "int32", bits: 32 } })).toThrow(
       UnindexableTypeError,
@@ -653,7 +653,7 @@ describe("batched key encoding", () => {
   });
 });
 
-describe("batched key memory (review A1-3 finding 4)", () => {
+describe("batched key memory", () => {
   const MiB = 1 << 20;
   const textVector = (values: Uint8Array[]): FlatVector => {
     const builder = new VarlenBuilder(values.length, unlimited);
@@ -780,9 +780,8 @@ describe("key batch construction (review A1-4 follow-up)", () => {
 });
 
 /**
- * A charged key writer builds no buffer before its charge has admitted it (#124 review P3-1: each
- * writer built a 32-byte digit buffer first, so a refused one still made it). Decimal digits now
- * use one shared buffer, or a bigint's own text.
+ * A charged key writer builds no buffer before its charge has admitted it: decimal
+ * digits use one shared buffer, or a bigint's own text, not a new digit buffer for each writer.
  */
 it("builds no buffer before its charge refuses it", () => {
   const events: string[] = [];

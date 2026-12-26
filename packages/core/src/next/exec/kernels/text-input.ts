@@ -13,6 +13,7 @@ import {
   DATE_MIN,
   DatetimeSyntaxError,
   MICROS_PER_DAY_BIG,
+  PG_EPOCH_UNIX_DAYS,
   TIMESTAMP_END,
   TIMESTAMP_MIN,
   TIMESTAMP_NEG_INFINITY,
@@ -194,8 +195,6 @@ function parseFlexibleDatePrefix(source: string): {
   }
   return null;
 }
-
-const PG_EPOCH_UNIX_DAYS = 10_957;
 
 function checkedDateDays(
   rawYear: number,

@@ -112,7 +112,7 @@ export class LoweredDatabase {
   ): ResultRow[] {
     const plan = lowered.plan;
     // Every slot: placeholders, then the clock (a fixed instant); init plans run lazily, on the
-    // first read of their slot (R24.1).
+    // first read of their slot.
     const slots: Value[] = plan.parameters.map((type, index) =>
       index < plan.placeholderCount ? bindValue(params[index], type) : null,
     );

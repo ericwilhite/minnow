@@ -887,12 +887,12 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   }, 60_000);
 
-  it("matches PostgreSQL for R7–R18 derived pull-up, predicate cost ordering, and constant folding", async () => {
+  it("matches PostgreSQL for derived pull-up, predicate cost ordering, and constant folding", async () => {
     const schema = PARAMETERIZED_DIFF_SCHEMA;
     const harness = createParameterizedDiffHarness();
     const runParameterizedDiff = harness.run;
     try {
-      // 8. R7 & R8 regressions: plain derived pull-up (filtering/computed/fallible projections and
+      // 8. Plain derived pull-up (filtering/computed/fallible projections and
       //    aggregates), typed CASE/WHERE arithmetic never mirrored across differing key types or
       //    unmatched zero keys, and short-circuited COALESCE(v, CASE WHEN ...) / CASE guards
       for (const colType of ["double precision", "real", "numeric"] as const) {
@@ -957,7 +957,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = COALESCE(v, CASE WHEN (SELECT x FROM u) > 1 THEN (SELECT x FROM u WHERE k = t.id LIMIT 1) ELSE 0 END) RETURNING id, v",
         [],
       );
-      // R9 regressions: preserve derived ORDER BY, never hoist fallible CASE guards ahead of joins,
+      // Preserve derived ORDER BY, never hoist fallible CASE guards ahead of joins,
       // keep pure-projection predicate lifting fallback for joins/alias-shadowing, and support
       // skipped CASE aggregates & computed derived WHERE predicates
       await runParameterizedDiff(
@@ -1004,7 +1004,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT a.val FROM (SELECT k, 600 / (x - 100) AS val FROM u WHERE x <> 100) a WHERE a.k = t.id AND a.val > 0 ORDER BY a.val LIMIT 1) RETURNING id, v",
         [],
       );
-      // R10 regressions: preserve pulled-up derived ORDER BY through correlation joins and defer
+      // Preserve pulled-up derived ORDER BY through correlation joins and defer
       // fallible ORDER BY expressions, isolate fallible CASE probe guards above IN/EXISTS/NOT IN/
       // FROM joins, and preserve derived WHERE before fallible join ON and enclosing predicates
       await runParameterizedDiff(
@@ -1047,9 +1047,9 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u t WHERE x <> 100) a WHERE a.k = t.id AND 10000 / (a.x - 100) > 0) RETURNING id, v",
         [],
       );
-      // R11 regressions: preserve derived ORDER BY errors when unwindowed or aggregated, lift
-      // fallible derived predicates past arithmetic join ONs while keeping protective filters,
-      // order fallible-free predicates ahead of fallible ones, and pull up shadowed-alias ORDER BY
+      // Preserve derived ORDER BY errors when unwindowed or aggregated, lift fallible derived
+      // predicates past arithmetic join ONs while keeping protective filters, order fallible-free
+      // predicates ahead of fallible ones, and pull up shadowed-alias ORDER BY
       await runParameterizedDiff(
         "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY 1 / (x - 400)) a WHERE a.k = t.id) WHERE id = 2 RETURNING id, v",
         [],
@@ -1086,9 +1086,9 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u t ORDER BY x DESC) a WHERE a.k = t.id LIMIT $1) RETURNING id, v",
         [1],
       );
-      // R12 regressions: push correlation probes beneath derived bases via SEMI JOIN without
-      // lifting predicates past joins, preserve evaluation boundaries for protective filters and
-      // derived ORDER BY on unmatched keys, and order pulled-up predicates by cost (not safe-first)
+      // Push correlation probes beneath derived bases via SEMI JOIN without lifting predicates past
+      // joins, preserve evaluation boundaries for protective filters and derived ORDER BY on
+      // unmatched keys, and order pulled-up predicates by cost (not safe-first)
       await runParameterizedDiff(
         "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x / 2 WHERE a.k = t.id) WHERE id = 1 RETURNING id, v",
         [],
@@ -1189,7 +1189,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT a.x FROM u z JOIN (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a ON z.x = a.x WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
         [],
       );
-      // R13 regressions: cost-order predicates pushed into joined derived tables, match PostgreSQL's
+      // Cost-order predicates pushed into joined derived tables, match PostgreSQL's
       // hashed IN-list (9+ constants) and 3-clause OR/CASE cost boundaries, sort predicates for
       // unfiltered derived sources, and handle partial columnAliases
       await runParameterizedDiff(
@@ -1232,7 +1232,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT a.xx FROM (SELECT k, x FROM u WHERE x IN (400, 401, 402, 403, 404, 405, 406)) AS a(kk, xx) JOIN u z ON z.x = a.xx WHERE a.kk = t.id AND 1 / (a.xx - 100) = 0) WHERE id = 1 RETURNING id, v",
         [],
       );
-      // R14 regressions: preserve predicate eval costs through synthetic CASE guards and OR-to-IN
+      // Preserve predicate eval costs through synthetic CASE guards and OR-to-IN
       // coalescing (both directions across joined derived tables), and recognize foldable constants
       // (-1, casts, constant arithmetic, bound $1) in IN/NOT IN lists
       await runParameterizedDiff(
@@ -1303,9 +1303,9 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x NOT IN (100, 200, 300, 400, 500, 600, 700, 800, 900) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
         [],
       );
-      // R15 regressions: prioritize constant-expression errors ahead of row filters, support
-      // foldable non-literal divisors (10/(1+1), 10/(2::int)) in hashed IN lists, and apply PG OR
-      // simplifications (dropping NULL/FALSE/1=2 branches and collapsing all-identical equalities)
+      // Prioritize constant-expression errors ahead of row filters, support foldable non-literal
+      // divisors (10/(1+1), 10/(2::int)) in hashed IN lists, and apply PG OR simplifications
+      // (dropping NULL/FALSE/1=2 branches and collapsing all-identical equalities)
       await runParameterizedDiff(
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 1 / 0 AND x IN (-1, 400, 401)) WHERE id = 1 RETURNING id, v",
         [],
@@ -1362,7 +1362,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 401 OR a.x = 402 OR a.x = 400)) WHERE id = 1 RETURNING id, v",
         [],
       );
-      // R16 regressions: BigInt-safe OR parameterization, short-circuiting COALESCE/CASE in constant
+      // BigInt-safe OR parameterization, short-circuiting COALESCE/CASE in constant
       // error detection, preserving mixed-orientation OR equalities, int32 CAST/MOD/DIV folding
       await runParameterizedDiff(
         "SELECT id FROM t WHERE id + 9007199254740992 = 9007199254740993 OR id = 2 ORDER BY id",
@@ -1404,9 +1404,9 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x IN (10 / mod(5, 3), 2, 3, 4, 5, 6, 7, 8, 9) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
         [],
       );
-      // R17 regressions: carry SQL types in folded OR keys, round (not truncate) float/numeric->int
-      // casts, type DIV as numeric, exclude NULL branches from OR orientation tracking, and evaluate
-      // constant CASE values inside constant arithmetic
+      // Carry SQL types in folded OR keys, round (not truncate) float/numeric->int casts, type DIV
+      // as numeric, exclude NULL branches from OR orientation tracking, and evaluate constant CASE
+      // values inside constant arithmetic
       await runParameterizedDiff(
         "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 400::bigint)) WHERE id = 1 RETURNING id, v",
         [],
@@ -1439,9 +1439,9 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x IN (CASE WHEN true THEN 1 ELSE 1 / 0 END, 2, 3, 4, 5, 6, 7, 8, 9) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
         [],
       );
-      // R18 regressions: CASE/COALESCE resolved result type across all branches, REAL binary32
-      // rounding via Math.fround, exact NUMERIC literal rounding via exactText, and O(N) memoized
-      // nested CASE evaluation
+      // CASE/COALESCE resolved result type across all branches, REAL binary32 rounding via
+      // Math.fround, exact NUMERIC literal rounding via exactText, and O(N) memoized nested CASE
+      // evaluation
       await runParameterizedDiff(
         "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = CASE WHEN true THEN 400 ELSE 0::bigint END)) WHERE id = 1 RETURNING id, v",
         [],
@@ -1479,11 +1479,11 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   }, 60_000);
 
-  it("matches PostgreSQL for R19–R37 numeric/float/cast folding and error ordering", async () => {
+  it("matches PostgreSQL for numeric/float/cast folding and error ordering", async () => {
     const harness = createParameterizedDiffHarness();
     const runParameterizedDiff = harness.run;
     try {
-      // R19: mixed real arithmetic promotes to float8; float4/float8 underflow raises 22003;
+      // Mixed real arithmetic promotes to float8; float4/float8 underflow raises 22003;
       // exact BigInt/Decimal comparisons, bigint overflow, and OR dedup preserve precision;
       // single-rounding strtof for decimal -> real; COALESCE/CASE with ::numeric; explicit
       // ::numeric and ::numeric(p, s) (including negative scale) typmod casts.
@@ -1506,9 +1506,10 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 405::numeric(5, -1)::int)) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 404::numeric(5, -1)::int)) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 100000000000000000000 OR a.x = 100000000000000000000 OR a.x = 100000000000000000000 OR a.x = 100000000000000000001)) WHERE id = 1 RETURNING id, v",
-        // R20: mixed float comparisons convert exact operands to float8; float4/float8 -> numeric
-        // uses PG 6/15 significant digits; OR dedup preserves numeric typmods and signed zero;
-        // CASE/COALESCE handle `1 + NULL`, untyped string literals, and implicit float overflow/underflow.
+        // Mixed float comparisons convert exact operands to float8; float4/float8 -> numeric uses
+        // PG 6/15 significant digits; OR dedup preserves numeric typmods and signed zero;
+        // CASE/COALESCE handle `1 + NULL`, untyped string literals, and implicit float
+        // overflow/underflow.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 0.1::double precision = 0.1 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 9007199254740993::bigint = 9007199254740992::double precision THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 0.1::real::numeric = 0.1 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
@@ -1528,7 +1529,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = COALESCE(1e-400, 0::double precision)) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = '-0'::real OR a.x = '-0'::real OR a.x = '-0'::real OR a.x = 0::real)) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = '-0'::double precision OR a.x = '-0'::double precision OR a.x = '-0'::double precision OR a.x = 0::double precision)) WHERE id = 1 RETURNING id, v",
-        // R21: ABS(unknown|untyped NULL) resolves to float8; typed NULL comparisons coerce
+        // ABS(unknown|untyped NULL) resolves to float8; typed NULL comparisons coerce
         // non-null constants; negated out-of-cap literals (-1e4000) and reachable non-constant
         // CASE branches detect implicit float overflow/underflow.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(1, ABS('1')) / 2 > 0 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
@@ -1538,7 +1539,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1e400 = NULL::double precision THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = COALESCE(-1e4000, 0::real)) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN x = 200 THEN 1e40 ELSE 0::real END) WHERE id = 1 RETURNING id, v",
-        // R22: (-0.0)::real/float8 stays positive zero; PG16+ integer text input ('1_0', '0x1',
+        // (-0.0)::real/float8 stays positive zero; PG16+ integer text input ('1_0', '0x1',
         // '0o17', '0b10', long leading zeros) does not trigger false error ordering; ABS preserves
         // computed typed NULLs from MOD/DIV/SQRT instead of defaulting them to float8.
         "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = '-0'::real OR a.x = '-0'::real OR a.x = '-0'::real OR a.x = (-0.0)::real)) WHERE id = 1 RETURNING id, v",
@@ -1553,7 +1554,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ABS(MOD(NULL::integer, 2)) = 1e400 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ABS(DIV(NULL::integer, 2)) = 1e400 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ABS(SQRT(NULL::numeric)) = 1e400 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R23: 2-arg LOG returns numeric (not float8); PG16+ numeric radix text ('0x1', '0o17',
+        // 2-arg LOG returns numeric (not float8); PG16+ numeric radix text ('0x1', '0o17',
         // '0b10') is accepted without false error ordering; COALESCE/CASE raw-literal fallback
         // normalizes numeric -0e4000 to positive +0.0 consistently with CAST.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ABS(LOG(NULL::integer, 2)) = 1e400 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
@@ -1562,7 +1563,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ABS(DIV(NULL::integer, 2)) = '0b10' THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = (-0.0)::real OR a.x = (-0.0)::real OR a.x = (-0.0)::real OR a.x = COALESCE(-0e4000, 0::real))) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = (-0.0)::double precision OR a.x = (-0.0)::double precision OR a.x = (-0.0)::double precision OR a.x = CASE WHEN true THEN -0e4000 ELSE 0::double precision END)) WHERE id = 1 RETURNING id, v",
-        // R24: nested 2-arg LOG preserves constant domain errors when the other arg is non-foldable
+        // Nested 2-arg LOG preserves constant domain errors when the other arg is non-foldable
         // (and handles quoted unknown operands); C-locale ASCII whitespace trimming rejects Unicode
         // NBSP (\u00a0) in numeric/float/bool text casts.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, LOG(2, 8)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
@@ -1571,7 +1572,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CAST(E'\\u00a00x1'::text AS numeric) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CAST(E'\\u00a01'::text AS real) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CAST(E'\\u00a01'::text AS integer) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R25: unreachable CASE/COALESCE column branches do not suppress folded LOG domain errors;
+        // Unreachable CASE/COALESCE column branches do not suppress folded LOG domain errors;
         // non-foldable NULL/NaN/Infinity siblings do not trigger false LOG errors; O(N) ASCII trim.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, COALESCE(2, x::int)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(CASE WHEN false THEN x::numeric ELSE 1 END, 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
@@ -1581,7 +1582,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG('0', 'NaN') = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG('1', 'Infinity') = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         `UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CAST('1${" ".repeat(32000)}2'::text AS real) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v`,
-        // R26: 2-arg LOG preserves domain errors with finite function siblings (NULLIF, ROUND,
+        // 2-arg LOG preserves domain errors with finite function siblings (NULLIF, ROUND,
         // FLOOR, CEIL, TRUNC, POWER, GREATEST, LEAST, LENGTH) and ±Infinity siblings while
         // keeping LOG(1, Infinity) and LOG(..., NaN) non-erroring.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, NULLIF(2, 1)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
@@ -1598,7 +1599,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, '-Infinity') = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, 'Infinity'::numeric) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(1, 'Infinity'::numeric) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R27: strict NULL propagation in 2-arg LOG never suppresses constant errors inside
+        // Strict NULL propagation in 2-arg LOG never suppresses constant errors inside
         // argument subtrees (ROUND/TRUNC/POWER(..., 1/0 | overflow)); NULLIF applies PostgreSQL's
         // `=` left-operand type promotion (numeric, int4, unknown -> typed).
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, ROUND(NULL::numeric, 1 / 0)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
@@ -1609,7 +1610,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (NULLIF(1, 2.0) / 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(NULLIF('2', 1), 3) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, NULLIF('2', 1)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R28: strict LOG NULL does not visit dead COALESCE/CASE branches; COALESCE short-circuits
+        // Strict LOG NULL does not visit dead COALESCE/CASE branches; COALESCE short-circuits
         // on proven non-null calls like LENGTH('a'); NULLIF with unknown/unfolded right operand
         // does not suppress enclosing zero-divisor or LOG domain errors.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, COALESCE(LENGTH('a'), 2147483647 + 1)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
@@ -1620,7 +1621,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (CASE WHEN TRUE THEN 0 ELSE NULLIF(1, LENGTH('a')) END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, COALESCE(2, x)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(CASE WHEN false THEN x ELSE 1 END, 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R29: direct NULL in LOG still visits non-foldable sibling error subtrees; COALESCE does
+        // Direct NULL in LOG still visits non-foldable sibling error subtrees; COALESCE does
         // not treat strict(NaN, unknown) as non-NULL; untyped 'NaN' / 0 does not trigger false
         // zero-divisor errors; nested COALESCE and ROUND/LENGTH constant folding.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, ROUND(2.0, 1 / 0)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
@@ -1632,9 +1633,9 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / COALESCE(COALESCE(0, x), 1) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, COALESCE(COALESCE(2, x), 1)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, ROUND(NULL::numeric, CASE WHEN LENGTH('a') > 0 THEN 2 ELSE 1 / 0 END)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R30: VARCHAR(n) cast truncates by code points (CHAR(n) stays unfolded); LOG(NULL, ...)
-        // checks only unconditional sibling errors (never descending into unfolded CASE branches);
-        // strict text-to-text calls like UPPER('a') stay classified as non-NULL inside LENGTH/COALESCE.
+        // VARCHAR(n) cast truncates by code points (CHAR(n) stays unfolded); LOG(NULL, ...) checks
+        // only unconditional sibling errors (never descending into unfolded CASE branches); strict
+        // text-to-text calls like UPPER('a') stay classified as non-NULL inside LENGTH/COALESCE.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (CASE WHEN LENGTH('abc'::varchar(1)) > 1 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (CASE WHEN LENGTH('😀b'::varchar(1)) > 1 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN FLOOR(2.0) > 0 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
@@ -1643,7 +1644,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN SQRT(4.0) > 0 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(ROUND('NaN'::numeric, LENGTH(UPPER('a'))), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LOG('NaN', LENGTH(UPPER('a'))), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R31: constant-fold FLOOR/CEIL/TRUNC/SIGN/SQRT and SUBSTR/SUBSTRING; use full
+        // Constant-fold FLOOR/CEIL/TRUNC/SIGN/SQRT and SUBSTR/SUBSTRING; use full
         // hasConstantErrorCandidate on LOG(NULL, ...) matching PostgreSQL eval_const_expressions;
         // exclude STABLE CONCAT and fallible text/power functions from constant non-NULL claims.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN FLOOR(2.0) < 0 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
@@ -1663,8 +1664,9 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(0, -1), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, SQRT('-Infinity'::numeric)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LN('-Infinity'::numeric) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R32: fold immutable text functions (UPPER/LOWER/INITCAP/REVERSE/TRIM/REPLACE/LEFT/RIGHT/
-        // REPEAT/LPAD/RPAD/OCTET_LENGTH/ASCII) and use exact PG domain/overflow rules for POWER/EXP.
+        // Fold immutable text functions (UPPER/LOWER/INITCAP/REVERSE/TRIM/REPLACE/LEFT/RIGHT/
+        // REPEAT/LPAD/RPAD/OCTET_LENGTH/ASCII) and use exact PG domain/overflow rules for
+        // POWER/EXP.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, LENGTH(REPEAT('a', 2))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, POWER(10.0, 101)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LENGTH(LEFT('abc', 1)), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
@@ -1678,7 +1680,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LENGTH(RPAD('a', 3, 'x')), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(EXP(710), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(-2, 0.5), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R33: mixed numeric+float POWER selects float8; exact PG 6000 ln / 131072 digit numeric
+        // Mixed numeric+float POWER selects float8; exact PG 6000 ln / 131072 digit numeric
         // overflow, underflow-to-0, and (-1)^2 = 1 classification; Unicode code-point text compare.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(-2::float8, 2.0000000000000001) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(10.0, 400::float8), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
@@ -1691,7 +1693,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LOG(POWER(-1.0, 2), 2), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN REVERSE('😀') < 'Ｚ' THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN REVERSE('😀') > 'Ｚ' THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R34: separate proven non-NULL finiteness (`non_null_finite`) from exact 0/1 uncertainty;
+        // Separate proven non-NULL finiteness (`non_null_finite`) from exact 0/1 uncertainty;
         // align `power_var_int` INT4_MAX fast-path gate with math.ts:455; coerce float8 POWER
         // operands before strict NULL shortcut.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(EXP(1e-16), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
@@ -1707,7 +1709,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(0.9999, -2400000000), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(NULL::float4, 1e400) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(1e400, NULL::float8) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R35: signed INT4_MIN in power_var_int (math.ts & optimizer); exact-near-1 ln(a) without
+        // Signed INT4_MIN in power_var_int (math.ts & optimizer); exact-near-1 ln(a) without
         // 15-digit cancellation; safe underflow-to-0 band; unfolded EXP/POWER float conversion
         // overflow/underflow in COALESCE; non_null_finite for nested ROUND/TRUNC/LN/LOG/SQRT;
         // unwrap ::numeric in rawNumericLiteralText.
@@ -1721,9 +1723,10 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LN(TRUNC(EXP(-1e-16))), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LN(LN(EXP(-1e-16))), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(NULL::float8, 1e4000::numeric) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R36: split positive interval into (0, 1) (`unit_open`) vs (1, +inf) (`gt_one`) for nested
-        // LN/LOG/SQRT/ROUND/FLOOR/CEIL/TRUNC; tighten rounding band to 0.3009..0.3011; use Math.log1p
-        // near 1; exact IEEE 754 float4/float8 and int2/int4/int8 overflow/underflow thresholds.
+        // Split positive interval into (0, 1) (`unit_open`) vs (1, +inf) (`gt_one`) for nested
+        // LN/LOG/SQRT/ROUND/FLOOR/CEIL/TRUNC; tighten rounding band to 0.3009..0.3011; use
+        // Math.log1p near 1; exact IEEE 754 float4/float8 and int2/int4/int8 overflow/underflow
+        // thresholds.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LN(LN(10.0)), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, LN(LN(10.0))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(1, LN(LN(10.0))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
@@ -1745,9 +1748,10 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN EXP(21.49)::int4 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN EXP(43.67)::int8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(EXP(1000.0), 1)::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R37: exact GREATEST/LEAST interval lattice; full-precision IEEE 754 float4/float8 bounds;
+        // Exact GREATEST/LEAST interval lattice; full-precision IEEE 754 float4/float8 bounds;
         // exclude negative-scale ROUND/TRUNC from unrounded magnitude propagation; evaluate nested
-        // rounding before EXP/POWER shortcut; log-space POWER estLn for 1+1e-301; signed int bounds.
+        // rounding before EXP/POWER shortcut; log-space POWER estLn for 1+1e-301; signed int
+        // bounds.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LN(LEAST(EXP(1.0), 0.5)), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, LN(LEAST(EXP(1.0), 0.5))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(1, LN(GREATEST(EXP(-1.0), 1))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
@@ -1783,14 +1787,15 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   }, 60_000);
 
-  it("matches PostgreSQL for R38–R55 high-scale numeric math folding", async () => {
+  it("matches PostgreSQL for high-scale numeric math folding", async () => {
     const harness = createParameterizedDiffHarness();
     const runParameterizedDiff = harness.run;
     try {
       for (const sql of [
-        // R38: exact BigInt numeric-math folding across EXP/LN/LOG10/LOG/POWER/SQRT eliminates
-        // float-approximation drift on nested rounding, IEEE 754 subnormal boundaries, negative-scale
-        // TRUNC, nested LOG/LOG10/SQRT, underflowing near-1 POWER, and numeric(p,s)/large-SQRT casts.
+        // Exact BigInt numeric-math folding across EXP/LN/LOG10/LOG/POWER/SQRT eliminates
+        // float-approximation drift on nested rounding, IEEE 754 subnormal boundaries,
+        // negative-scale TRUNC, nested LOG/LOG10/SQRT, underflowing near-1 POWER, and
+        // numeric(p,s)/large-SQRT casts.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN FLOOR(EXP(10.3972))::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(EXP(10.3972))::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(EXP(10.3972), 0)::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
@@ -1817,9 +1822,10 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(1.0 + 1e-301, 5999.999e301) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 100000)::numeric(10, 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN SQRT(EXP(5999.9) * EXP(5999.9))::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R39: exact POWER log10 display scale (no *LN10/LN10 loss, -Infinity -> 1000), near-1 LOG
+        // Exact POWER log10 display scale (no *LN10/LN10 loss, -Infinity -> 1000), near-1 LOG
         // precision guard (`LOG(1+1e-21,1+2e-21)` & `LOG(1+1e-1021,2)`), SQRT display scale cap at
-        // 1000 (`SQRT(1e-2001)`), and budgeted folding + NUMERIC_MAX_INTEGER_DIGITS overflow on `*`.
+        // 1000 (`SQRT(1e-2001)`), and budgeted folding + NUMERIC_MAX_INTEGER_DIGITS overflow on
+        // `*`.
         "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = (398 + FLOOR(LOG(1 + 1e-21, 1 + 2e-21)))::int)) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = (399 + SIGN(SQRT(1e-2001)))::int)) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = (400 + SIGN(EXP(1 + POWER(10.0, -1e301)) - 2.7182818284590452))::int)) WHERE id = 1 RETURNING id, v",
@@ -1830,9 +1836,10 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         `UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ${Array.from({ length: 40 }, () => "EXP(5999.9)").join("*")} = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v`,
         `UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ${Array.from({ length: 51 }, () => "EXP(5999.9)").join("*")} = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v`,
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, EXP(5999.9) * EXP(5999.9)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R40: no arbitrary product cap (`1e1500*1e1501`), budget-exhausted POWER magnitude fallback
-        // across `*`, `+`, `/` and exact 131072 overflow boundary, PG `div_var(rscale+8)` + `round_var`
-        // in `numericLogBase`, PG 2-NBASE-digit POWER display scale, and near-1 `POWER(1+1e-31, 0.5)`.
+        // No arbitrary product cap (`1e1500*1e1501`), budget-exhausted POWER magnitude fallback
+        // across `*`, `+`, `/` and exact 131072 overflow boundary, PG `div_var(rscale+8)` +
+        // `round_var` in `numericLogBase`, PG 2-NBASE-digit POWER display scale, and near-1
+        // `POWER(1+1e-31, 0.5)`.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (1e1500 * 1e1501 % 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = (399 + SIGN(1e1500 * 1e1501))::int)) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 2397) * POWER(10.0, 2398) * POWER(10.0, 2399) * POWER(10.0, 2400) * POWER(10.0, 2402))::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
@@ -1847,10 +1854,11 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) * 10.001 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / 0.01 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) + 9 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R41: 4-NBASE-digit POWER display scale (`POWER(3.16228, -2)`, `POWER(1.23459, -10.9262446)`),
-        // `localScale = rscale + 12` in `numericLogBase` (`LOG(1-1e-8, 1+1e-8)`), scientific-notation
-        // `(exp10, mantissa)` magnitude tracking avoiding false 131072 overflow, zero-operand guard in
-        // magnitude fallback, and division-underflow / zero-divisor / opposite-sign subtraction checks.
+        // 4-NBASE-digit POWER display scale (`POWER(3.16228, -2)`, `POWER(1.23459, -10.9262446)`),
+        // `localScale = rscale + 12` in `numericLogBase` (`LOG(1-1e-8, 1+1e-8)`),
+        // scientific-notation `(exp10, mantissa)` magnitude tracking avoiding false 131072
+        // overflow, zero-operand guard in magnitude fallback, and division-underflow / zero-divisor
+        // / opposite-sign subtraction checks.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(3.16228, -2) - 0.09999985201621899) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(1.23459, -10.9262446) - 0.09999999844470438) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (LOG(1 - 1e-8, 1 + 1e-8) - (-0.99999999)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
@@ -1863,13 +1871,14 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) - (-9 * POWER(10.0, 131071)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / 0 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(1 / POWER(10.0, 3000), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R42: verbatim PostgreSQL 18 `power_var_int`/`power_var`/`log_var` scale & precision
-        // (`POWER(0.464158883361278, 3)`, `POWER(1.23456789, -10.92717314)`, `LOG(1+4e-13, 1+1e-14)`),
-        // exact rational mantissa in unfolded magnitude tracking (`* 1.2 * 3 / 0.36`, `- (-8.999...9)`,
-        // `* 9.999...9`, non-terminating `(POWER / 3) * 30`), exact half-away-from-zero division
-        // underflow to zero (`LOG(1e1999/POWER(10.0,3000),2)`, `1/(1/POWER(10.0,3000))`, `ABS(...)`,
-        // `4.999999999999999e1999` vs `5e1999`), finite*0 zero-divisor (`(POWER(10.0,3000)*0)/0`),
-        // and O(1)-guarded `exactPowerOfTenExponent` (`16 x 1e2900`).
+        // Verbatim PostgreSQL 18 `power_var_int`/`power_var`/`log_var` scale & precision
+        // (`POWER(0.464158883361278, 3)`, `POWER(1.23456789, -10.92717314)`, `LOG(1+4e-13,
+        // 1+1e-14)`), exact rational mantissa in unfolded magnitude tracking (`* 1.2 * 3 / 0.36`,
+        // `- (-8.999...9)`, `* 9.999...9`, non-terminating `(POWER / 3) * 30`), exact
+        // half-away-from-zero division underflow to zero (`LOG(1e1999/POWER(10.0,3000),2)`,
+        // `1/(1/POWER(10.0,3000))`, `ABS(...)`, `4.999999999999999e1999` vs `5e1999`), finite*0
+        // zero-divisor (`(POWER(10.0,3000)*0)/0`), and O(1)-guarded `exactPowerOfTenExponent` (`16
+        // x 1e2900`).
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(0.464158883361278, 3) - 0.10000000000000007) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(1.23456789, -10.92717314) - 0.0999999999005824) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (LOG(1 + 4e-13, 1 + 1e-14) - 0.02500000000000488) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
@@ -1886,7 +1895,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (5e1999 / POWER(10.0, 3000)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 3000) * 0) / 0 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         `UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(${Array(16).fill("1e2900").join("*")}, 2) * 1 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v`,
-        // R43: 0.5-ULP `libm`-exact `log10(f)` in `pgPowerIntDisplayScale`, PG 18 `div_var`
+        // 0.5-ULP `libm`-exact `log10(f)` in `pgPowerIntDisplayScale`, PG 18 `div_var`
         // `var2ndigits <= 12` exact/approx threshold in `numericLogBase`, O(log N) trailing-zero
         // stripping for folded `POWER`/`SQRT`/`1e19`, PG `select_div_scale` cap at 1000, exact
         // modular division rounding direction (`/6*60` vs `/3*30` vs `/7*70`), exact rounded
@@ -1906,9 +1915,10 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / SQRT(1 / POWER(10.0, 3000)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (0 / POWER(10.0, 3000)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (1e-1001 * POWER(10.0, 3000) / POWER(10.0, 3000)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R44: IEEE-754 fdlibm/musl `log10(double)` in `pgPowerIntDisplayScale`, exact rational offset
-        // tracking across chained `/`, `*`, `+`, `FLOOR`/`TRUNC`/`CEIL`/`ROUND`, weight-aware unfolded
-        // `SQRT` display scale, and `'NaN'`/`'Infinity'::numeric` zero-division classification.
+        // IEEE-754 fdlibm/musl `log10(double)` in `pgPowerIntDisplayScale`, exact rational offset
+        // tracking across chained `/`, `*`, `+`, `FLOOR`/`TRUNC`/`CEIL`/`ROUND`, weight-aware
+        // unfolded `SQRT` display scale, and `'NaN'`/`'Infinity'::numeric` zero-division
+        // classification.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(0.9120108393559097, 25) - 0.09999999999999988) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(0.9120108393559097, 25) - 0.0999999999999999) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / ((POWER(0.0218416636182868, 56) - 1e-93) * 1e110 - 160) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
@@ -1922,9 +1932,10 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(POWER(10.0, 3000) * 0 / 'NaN', 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 3000) * 0 / 'Infinity'::numeric) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(POWER(10.0, 3000) * 0 / 'Infinity'::numeric, 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R45: TwoSum compensation in `fdlibmLog10`, untyped negative/zero text divisors in
-        // `isUnfoldedZeroConstant`/`isZeroConstantValue`, exact `shift >= 0` & monotonic/large-scale
-        // rounding fallback, opposing exact offset cancellation, dominant large `+`, and `SQRT(10^(2k)+off)`.
+        // TwoSum compensation in `fdlibmLog10`, untyped negative/zero text divisors in
+        // `isUnfoldedZeroConstant`/`isZeroConstantValue`, exact `shift >= 0` &
+        // monotonic/large-scale rounding fallback, opposing exact offset cancellation, dominant
+        // large `+`, and `SQRT(10^(2k)+off)`.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(0.3593813663804633, 9) - 0.00010000000000000143) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(0.3593813663804633, 9) - 0.0001000000000000014) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 3000) * 0 / '-2') = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
@@ -1941,7 +1952,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 131071) / 3 + POWER(10.0, 131071) / 6) * 20 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 131071) / 3 - (-POWER(10.0, 131071) / 6)) * 20 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 131071) / 3 * 30 + 1e101) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R46: `DIV('NaN','0')` / `MOD('NaN','0')` NaN numerator before zero-divisor error, and exact
+        // `DIV('NaN','0')` / `MOD('NaN','0')` NaN numerator before zero-divisor error, and exact
         // small-digit materialization for large negative rounding scales (`shift <= 118`) plus
         // `shift > 118` guard on monotonic/sign-only rounding.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN DIV('NaN', '0') = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
@@ -1949,17 +1960,17 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3, -131058) * 30.0000000000001 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(POWER(10.0, 131071) / 3, -131058) * 30.0000000000001 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3, -131058) * 30.0000000000004 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R47: bounded prior rounding error (`roundErrExp10`) enables exact `shift <= 118`
+        // Bounded prior rounding error (`roundErrExp10`) enables exact `shift <= 118`
         // materialization after high-scale division or nested `TRUNC`/`ROUND`.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3::numeric(102, 101), -131050) * 30.00000000001 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(TRUNC(POWER(10.0, 131071) / 3, -130951), -130952) * 30.00000000001 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3::numeric(102, 101), -131058) * 30.0000000000001 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3::numeric(102, 101), -130951) * 30.00000000001 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R48: preserve non-zero `roundDir` as non-exact when `roundErrExp10` is absent, and
+        // Preserve non-zero `roundDir` as non-exact when `roundErrExp10` is absent, and
         // propagate conservative `roundErrExp10` across multiplication and same-sign addition.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 130970) / 3 * 3e101, -131050) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3::numeric(102, 101) + POWER(10.0, 131071) / 3::numeric(102, 101) * 2, -131050) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R49: tight scientific `roundErr = (mant, exp10)` avoids 10x power-of-10 inflation across
+        // Tight scientific `roundErr = (mant, exp10)` avoids 10x power-of-10 inflation across
         // chained `TRUNC`/`ROUND` + addition/multiplication at adjacent negative scales, including
         // `shift > 118` bounded-error grid resolution.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(POWER(10.0, 131071) / 3, -130951) + TRUNC(POWER(10.0, 131071) / 3, -130951), -130952) * 15 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
@@ -1970,37 +1981,37 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(POWER(10.0, 131071) / 3, -130800) * 3, -130801) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL(POWER(10.0, 131071) / 3::numeric(102, 101) * 3) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(POWER(10.0, 131071) / 6, -130800), -130801) * 60 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R50: exact BigInt comparison against rational distance to rounding boundaries avoids fixed
+        // Exact BigInt comparison against rational distance to rounding boundaries avoids fixed
         // 1e-9 absolute-margin loss when `eps` and boundary distance are both < 1e-9.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(POWER(10.0, 131071) / 6666666666, -130941), -130951) * 66666666660 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(-POWER(10.0, 131071) / 6666666666, -130941), -130951) * 66666666660 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(ROUND(POWER(10.0, 131071) / 9090909091, -130940), -130950) * 90909090910 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(POWER(10.0, 131071) / 6666666666, -130931), -130941) * 66666666660 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R51: when `exact.num > exact.den` at `exp10 = 131072` with a negative rounding error
+        // When `exact.num > exact.den` at `exp10 = 131072` with a negative rounding error
         // (`roundDir < 0`), only report overflow when `roundErr < ((num - den) / den) * 10^131072`
         // (`10 + 1e-119` fits, while `10 + 2e-119` overflows with `22003`).
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(ROUND(POWER(10.0, 131071) / 4000000000.4, -130931) * 0.2, -130941) * 20000000002 * (10 + 1e-119) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(ROUND(POWER(10.0, 131071) / 4000000000.4, -130931) * 0.2, -130941) * 20000000002 * (10 + 2e-119) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R52: scaled `ExactRationalOffset` (`(num / den) * 10^exp10`) preserves exact rounding
+        // Scaled `ExactRationalOffset` (`(num / den) * 10^exp10`) preserves exact rounding
         // corrections across arbitrary scales, repeated idempotent TRUNC, exact offset cancellation
         // (`TRUNC(10^131071/3,-130951)*30 + 10^130952 = 10^131072`), and positive-offset overflow.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3, -130951) * 30 + POWER(10.0, 130952) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3, -130951) * 30 + POWER(10.0, 130952) * 1.1 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(TRUNC(POWER(10.0, 131071) / 3, -130951), -130951) * 3 * (10 + 2e-119) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(POWER(10.0, 131071) / 6, -130951) * 6 * (10 - 1e-119) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R53: keep significant main-term addends in `hi.exact` (only fold into `hi.offset` when
-        // `lo.exp10 <= hi.offset.exp10 + 2` or `diff > 125`), and check `effectiveRoundDir(mag) >= 0`
-        // on the `exactExp10` overflow fallback so negative offsets are never ignored.
+        // Keep significant main-term addends in `hi.exact` (only fold into `hi.offset` when
+        // `lo.exp10 <= hi.offset.exp10 + 2` or `diff > 125`), and check `effectiveRoundDir(mag) >=
+        // 0` on the `exactExp10` overflow fallback so negative offsets are never ignored.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (TRUNC(POWER(10.0, 131071) / 3, -130951) + POWER(10.0, 131066)) / 3 * 90 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (TRUNC(POWER(10.0, 131071) / 3, -130951) + POWER(10.0, 131066)) * 29.9999 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3, -130951) * 30 + POWER(10.0, 130949) * (1 + 1e-119) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R54: compute `exactOverflow` from full normalized `(rawNum, rawDen)` before discarding
+        // Compute `exactOverflow` from full normalized `(rawNum, rawDen)` before discarding
         // rationals over the 100-hex cap, and fold `lo` into `hi.offset` when `hi.exact + lo.exact`
         // exceeds the cap (`10^121 + 1`).
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3, -130947) * 30 + POWER(10.0, 130951) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (TRUNC(POWER(10.0, 131071) / 3, -130947) * 3 + POWER(10.0, 130950)) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (TRUNC(POWER(10.0, 131071) / 3, -130831) + POWER(10.0, 130971)) * 3 * (10 - 1e-100) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R55: never fold addends within float64 mantissa precision (`diff <= 16`) into `hi.offset`,
+        // Never fold addends within float64 mantissa precision (`diff <= 16`) into `hi.offset`,
         // preserving exact float64 mantissa for downstream approximate multiplication and division.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 131071) + POWER(10.0, 131068) * (1 + 1e-119)) * 9.999 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) * 1.0001 / ((POWER(10.0, 5000) + POWER(10.0, 4997) * (1 + 1e-118)) / POWER(10.0, 5001)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
@@ -2012,13 +2023,13 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   }, 60_000);
 
-  it("matches PostgreSQL for R56–R79 numeric offsets, constant barriers, and JSON LIMIT deferral", async () => {
+  it("matches PostgreSQL for numeric offsets, constant barriers, and JSON LIMIT deferral", async () => {
     const schema = PARAMETERIZED_DIFF_SCHEMA;
     const harness = createParameterizedDiffHarness();
     const runParameterizedDiff = harness.run;
     try {
       for (const sql of [
-        // R56: absorb compact offsets back into `exact`, recenter carry/borrow offsets across 10/1,
+        // Absorb compact offsets back into `exact`, recenter carry/borrow offsets across 10/1,
         // and keep `mantissa` accurate to float64 precision for `diff <= 16` offsets so both exact
         // (`* 10`, `/ 0.1`, `TRUNC`) and approximate (`* 9.999`, `/ 0.100013`) follow-ups match PG.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 131071) + POWER(10.0, 131055) * (1 + 1e-118)) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
@@ -2029,102 +2040,104 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) + POWER(10.0, 4997) * (1 + 1e-115)) * 9.999 * 1.0001 * POWER(10.0, 126071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) + POWER(10.0, 4985) * (1 + 1e-115)) * 9.999999999999999 * POWER(10.0, 126071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 5000) / 3, -4996) * 3 / 0.9999 * POWER(10.0, 126072) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R57: keep division rounding offsets separate (absorb lazily only for divisors) so subsequent
-        // multiplications with high-precision factors do not overflow the 100-hex exact rational cap.
+        // Keep division rounding offsets separate (absorb lazily only for divisors) so subsequent
+        // multiplications with high-precision factors do not overflow the 100-hex exact rational
+        // cap.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (6 + 1e-101) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ((POWER(10.0, 5000) / (POWER(10.0, 5000) * 3)) * (3 + 1e-101) + 1e-20) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R58: lazily absorb compact offsets when both multiplication operands carry offsets so
-        // products of rounded quotients preserve overflow (22003) and division-by-zero (22012) errors.
+        // Lazily absorb compact offsets when both multiplication operands carry offsets so products
+        // of rounded quotients preserve overflow (22003) and division-by-zero (22012) errors.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) / (POWER(10.0, 5000) * 3)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * 180 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / ((POWER(10.0, 5000) / (POWER(10.0, 5000) * 3)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 3)) * 0.9) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / ((POWER(10.0, 5000) / (POWER(10.0, 5000) * 3)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 3)) * 9 * POWER(10.0, 4000) / (POWER(10.0, 5000) * 2)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R59: retain a compact positive lowerBound alongside absorbed dual-offset products so later
+        // Retain a compact positive lowerBound alongside absorbed dual-offset products so later
         // high-precision multiplications that exceed 100 hex digits still prove 22003 overflow.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (36 + 1e-101) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6.00000000000000000000000000000000000000000000000000000)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6.0000000000000000000000000000000000000000000000000000000000000000000000000000000)) * (36 + 1e-101) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6.0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (36 + 1e-101) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R60: never overwrite primary magnitude with lowerBound (keep primary for float64 magnitude
-        // and division denominators; consult lowerBound only to independently prove 22003 overflow).
+        // Never overwrite primary magnitude with lowerBound (keep primary for float64 magnitude and
+        // division denominators; consult lowerBound only to independently prove 22003 overflow).
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) + POWER(10.0, 4997) * (1 + 1e-119)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (59.99 + 1e-101) * POWER(10.0, 126071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (((POWER(10.0, 5000) + POWER(10.0, 4997) * (1 + 1e-119)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * 6) + (POWER(10.0, 5000) / (1 + 1e-101))) * 4.999 * POWER(10.0, 126071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * 0.5001 / ((POWER(10.0, 5000) + POWER(10.0, 4997) * (1 + 1e-119)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (6 + 1e-101))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R61: propagate proven rounded lowerBounds through ROUND/TRUNC/FLOOR/CEIL (keeping primary
+        // Propagate proven rounded lowerBounds through ROUND/TRUNC/FLOOR/CEIL (keeping primary
         // independent) and restrict the hi-only addition fallback to diff > 125 && !hiNearOff.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND((POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (36 + 1e-101), 0) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC((POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (36 + 1e-101), 0) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) / 6 * 12 + (POWER(10.0, 5000) + POWER(10.0, 4997) * (1 + 1e-119))) * 4 * POWER(10.0, 126071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R62: never round an approximate float64 mantissa across integer/half-integer boundaries;
-        // use the interval-proven exact rounded result from lowerBound across small and large shifts.
+        // Never round an approximate float64 mantissa across integer/half-integer boundaries; use
+        // the interval-proven exact rounded result from lowerBound across small and large shifts.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND((POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (54 - 1e-16 + 1e-101)) * 6 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * 0.75 / (TRUNC((POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (72 - 1e-16 + 1e-101), 0) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4012) * 0.99999999999975 / (FLOOR(((POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (72 - 1e-16 + 1e-101)) * POWER(10.0, 12)) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4013) * 0.999999999999975 / (CEIL(((POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (72 - 1e-16 + 1e-101)) * POWER(10.0, 13)) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R63: compute exact base-10000 (weight, firstDigit) across arbitrarily distant offsets
+        // Compute exact base-10000 (weight, firstDigit) across arbitrarily distant offsets
         // (including borrows across 10000^k) so pgSelectDivScale matches PG 18.3 select_div_scale.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * (1.0 - 1e-18) / (TRUNC(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * ((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * (1.7672 + 1e-101)) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * (1.5 - 1e-18) / (FLOOR(-(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * ((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * (1.7672 + 1e-101))) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * (2 - 1e-18) / (CEIL((ABS(-(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * ((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * (1.7672 + 1e-101))) + 1)) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4012) * (1.0000000000005 - 1e-18) / (CEIL(((((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * ((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * (1.7672 + 1e-101)) * POWER(10.0, 12))) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * (1.0 - 1e-18) / (TRUNC(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 3) / 9.4e19) * ((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 3) / 9.4e19) * (1.7672 + 1e-101)) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R64: retain signed compactBound for dual negative offsets (`roundDir = -1`, upper-anchored
+        // Retain signed compactBound for dual negative offsets (`roundDir = -1`, upper-anchored
         // interval `[exact - roundErr, exact)`) so subsequent high-precision rounding preserves
         // 22003 overflow and 22012 division-by-zero errors without false positives.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * ((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * (1 + 1e-101)) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4012) * (1 - 1e-18) / (TRUNC(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * ((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * (1.76720000000000001 + 1e-101) * 1e12) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R65: derive exact net offset direction for opposite-sign dual-offset products via
+        // Derive exact net offset direction for opposite-sign dual-offset products via
         // comparePositiveScaledRatios so mixed-offset products retain sound compactBounds.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC((POWER(10.0, 5000) / (POWER(10.0, 4980) * 6) * 60 / 9.4e20) * (POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30 / 9.4e20) * (1.7672 + 1e-101) * 1e12) * 5 * POWER(10.0, 131059) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * 1000000000000.25 / (CEIL((POWER(10.0, 5000) / (POWER(10.0, 4980) * 6) * 60 / 9.4e20) * (POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30 / 9.4e20) * (1.7672 + 1e-101) * 1e12) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R66: preserve a 110-decimal-digit sound directional compactBound when a normalized exact
+        // Preserve a 110-decimal-digit sound directional compactBound when a normalized exact
         // rational exceeds MAX_EXACT_RATIONAL_HEX and retain the tighter compactBound across
         // multiplication/addition so CEIL/FLOOR/TRUNC/ROUND near integer boundaries match PG 18.3.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 6) * 60.00000000000000000000 / 91e19) * (POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30 / 97e19) * (1.7654 + 1e-101) * 1e12)) * 5 * POWER(10.0, 131059) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * 999999999999.99 / (CEIL(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 6) * 60.00000000000000000000 / 91e19) * (POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30 / 97e19) * (1.7654 + 1e-101) * 1e12)) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R67: use round-to-nearest directional truncation and opposite-direction bound intersection
+        // Use round-to-nearest directional truncation and opposite-direction bound intersection
         // so balanced cancellation products near integers retain upper/lower rounding proofs, and
         // recognize strict upper-bounded quotients at 0.5 ULP as division underflow to zero.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL(POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 11)) * 33 * (1 + 1e-62) + (1 - 1e-62)) * 5 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (9e-1001 / CEIL(POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 11)) * 33 * (1 + 1e-62) + (1 - 1e-62))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * (1 + 2e-61) / (2 * POWER(10.0, 5000) * (1 + 1e-61) * (1 + 1e-61))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R68: use tight rational truncation error (rem/rawDen or (rawDen-rem)/rawDen) in
+        // Use tight rational truncation error (rem/rawDen or (rawDen-rem)/rawDen) in
         // makeTruncatedCompactBound instead of a full ULP so retruncating upper/lower bounds
         // preserves integer-boundary proofs for FLOOR/CEIL/TRUNC/ROUND.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN FLOOR((POWER(10.0, 5000) / POWER(10.0, 5000)) * (2 + 1e-111) * (1 + 2e-111) * (1 - 1e-11) + (8 + 2e-11)) * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (49e-1001 / FLOOR((POWER(10.0, 5000) / POWER(10.0, 5000)) * (2 + 1e-111) * (1 + 2e-111) * (1 - 1e-11) + (8 + 2e-11))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R69: promote a sound exact rounded compactBound in roundUnfoldedMagnitude when primary
+        // Promote a sound exact rounded compactBound in roundUnfoldedMagnitude when primary
         // cannot prove the rounding boundary (e.g. partial-absorbed 1/13 * 1/7 * 13 * 7 + 1).
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 13)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 7)) * 13 * 7 + 1) * 5 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (9e-1001 / CEIL((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 13)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 7)) * 13 * 7 + 1)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R70/R71: retain both strict interval endpoints (compactBound lower + compactBoundHi upper)
-        // through downstream arithmetic and rounding so both sides of a rounding boundary stay proven.
+        // Retain both strict interval endpoints (compactBound lower + compactBoundHi upper) through
+        // downstream arithmetic and rounding so both sides of a rounding boundary stay proven.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 73)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 31)) * 73 * (1 - 1e-111) * 31 + (1 + 1e-111)) * 5 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (9e-1001 / CEIL((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 73)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 31)) * 73 * (1 - 1e-111) * 31 + (1 + 1e-111))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 73)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 31)) * 73 * (1 - 1e-111) * 31 + (1 + 2e-111)) * 4 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 73)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 41)) * 73 * (1 - 1e-111) * 41 + (1 + 18e-112)) * 4 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R72: subtract floored anchor gap during same-direction intersection (`e_other - (U_other - U_best)`)
-        // and handle opposite-sign directional operand pairs (`lDir > 0, rDir < 0` and `lDir < 0, rDir > 0`)
-        // in divideUnfoldedMagnitudes(forDirectCheck=true).
+        // Subtract floored anchor gap during same-direction intersection (`e_other - (U_other -
+        // U_best)`) and handle opposite-sign directional operand pairs (`lDir > 0, rDir < 0` and
+        // `lDir < 0, rDir > 0`) in divideUnfoldedMagnitudes(forDirectCheck=true).
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 73)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 61)) * 73 * (1 - 1e-111) * 61 + (1 + 2e-111)) * 4 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (11e-1001 / CEIL((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 73)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 61)) * 73 * (1 - 1e-111) * 61 + (1 + 2e-111))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / ((((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 - 1e-65)) * 5e-1001) / ((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 + 1e-65))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / ((((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 + 1e-65)) * 5e-1001) / ((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 - 1e-65))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 + 1e-65)) * POWER(10.0, 131071)) / (((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 - 1e-65)) * 0.1) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 - 1e-65)) * POWER(10.0, 131071)) / (((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 + 1e-65)) * 0.1) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R73: retain compact endpoints alongside exact/absorbed-offset primaries in
-        // divideUnfoldedMagnitudes(forDirectCheck=true) so mixed-offset/truncated quotients match PG.
+        // Retain compact endpoints alongside exact/absorbed-offset primaries in
+        // divideUnfoldedMagnitudes(forDirectCheck=true) so mixed-offset/truncated quotients match
+        // PG.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * 9 * 5e-1001) / ((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 + 1e-65))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * 9 * POWER(10.0, 131071)) / ((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 + 1e-65) * 0.1) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 + 1e-65) * 5e-1001) / ((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * 9)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 + 1e-65) * POWER(10.0, 131071)) / ((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * 9 * 0.1) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R74: exact cross-product sign `(L_off * R_main - L_main * R_off)` in direct division
-        // resolves same-direction offsets and exact cancellation at arbitrary `offDiff` (22012, 22003,
-        // OK controls, and exact offset cancellation 22003).
+        // Exact cross-product sign `(L_off * R_main - L_main * R_off)` in direct division resolves
+        // same-direction offsets and exact cancellation at arbitrary `offDiff` (22012, 22003, OK
+        // controls, and exact offset cancellation 22003).
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / ((POWER(10.0, 3000) / 3e2900 * 5e-1000) / (POWER(10.0, 3000) / 3e2899)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / 3 / (POWER(10.0, 3000) / 3e2900 * 1e-101) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / ((POWER(10.0, 3000) / 3e2899 * 5e-1002) / (POWER(10.0, 3000) / 3e2900)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / 3 / (POWER(10.0, 3000) / 6e2900 * 2e-101) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ((POWER(10.0, 5000) * 1e-100 / (POWER(10.0, 4900) * 3)) * 3 * POWER(10.0, 131071)) / ((POWER(10.0, 5000) * 1e-100 / (POWER(10.0, 4900) * 3)) * 3 * 0.1) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-        // R75: exact 4-term threshold comparison `(L_main + L_off) - K * (R_main + R_off)` for
+        // Exact 4-term threshold comparison `(L_main + L_off) - K * (R_main + R_off)` for
         // near-threshold perturbations (22003, 22012, and OK controls — both correlated and
         // uncorrelated), plus left-to-right constant-FALSE AND short-circuiting.
         "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = POWER(10.0, 131071) / 3 * (1 - 1e-102) / (POWER(10.0, 3000) / 3e2900 * 1e-101)) WHERE id = 1 RETURNING id, v",
@@ -2143,7 +2156,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT x FROM u WHERE FALSE AND x = 1 / (POWER(10.0, 3000) / 3e2900 * 5e-1000 / (POWER(10.0, 3000) / 3e2899))) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE x = POWER(10.0, 131071) / 3 / (POWER(10.0, 3000) / 3e2900 * 1e-101) AND FALSE) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT x FROM u WHERE x = 1 / (POWER(10.0, 3000) / 3e2900 * 5e-1000 / (POWER(10.0, 3000) / 3e2899)) AND FALSE) WHERE id = 1 RETURNING id, v",
-        // R76: correlated joins with base filters + constant errors / FALSE, casted FALSE,
+        // Correlated joins with base filters + constant errors / FALSE, casted FALSE,
         // IS FALSE, 1=2, 0::boolean, 'false'::boolean, and NULL::boolean controls.
         "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE b.id = t.id AND b.v = 4 AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT b.v FROM t b LEFT JOIN t c ON b.id = c.id WHERE b.id = t.id AND b.v = 4 AND NULL::boolean AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
@@ -2156,7 +2169,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT v FROM t WHERE 1 IS DISTINCT FROM 1 AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT v FROM t WHERE 'false'::boolean AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT b.x FROM (SELECT k, x FROM u) b JOIN t c ON c.id = b.k WHERE FALSE AND c.v = 1 / 0) WHERE id = 1 RETURNING id, v",
-        // R77: derivedjoin error-before-FALSE, PG boolean prefixes, 3VL logicals, boolean
+        // Derived join error-before-FALSE, PG boolean prefixes, 3VL logicals, boolean
         // comparisons, UTF-8/BOM text comparisons, and decimal literal comparisons.
         "UPDATE t SET v = (SELECT b.v FROM (SELECT id, v FROM t) b JOIN t c ON b.id = c.id WHERE b.v = 4 AND 1 / 0 = 0 AND FALSE) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE b.id = t.id AND b.v = 4 AND 'fa'::text::bool AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
@@ -2166,7 +2179,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT v FROM t WHERE '😀' < 'Ｚ' AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT v FROM t WHERE 'x' = '\uFEFFx' AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT v FROM t WHERE 1.0 = 2.0 AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
-        // R78: constant-comparison auto-parameterization guard, decimal zero comparison at large
+        // Constant-comparison auto-parameterization guard, decimal zero comparison at large
         // scale, left-to-right zeroSourceMayError in OR, and open-conjunct join error barrier.
         "UPDATE t SET v = (SELECT v FROM t WHERE 1 / 2 = 1 AND v = 4 AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT v FROM t WHERE ABS(1) = 2 AND v = 4 AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
@@ -2174,7 +2187,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = (SELECT v FROM t WHERE 1e-1002 < 0.0 AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT v FROM t WHERE (1 / 0 = 0 OR TRUE) AND v = 4) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE 1 / 0 = 0 AND b.v + c.v = 4) WHERE id = 1 RETURNING id, v",
-        // R79: zero-column uncertain/CASE/COALESCE constant-FALSE short-circuiting before later
+        // Zero-column uncertain/CASE/COALESCE constant-FALSE short-circuiting before later
         // constant errors, plus equijoin hash-join preservation under zero-source predicates.
         "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE 'x' LIKE 'y' AND b.id = c.v AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
         "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE 2 IN (1, 3) AND b.id = c.v AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
@@ -2224,9 +2237,9 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   }, 60_000);
 
-  it("matches PostgreSQL for R80/R81 zero-source constant barriers, FULL JOIN WHERE FALSE, and nullable IN ordering", async () => {
+  it("matches PostgreSQL for zero-source constant barriers, FULL JOIN WHERE FALSE, and nullable IN ordering", async () => {
     const cases = [
-      // R80: true uncertain constants still reach later errors ahead of row filters, and
+      // True uncertain constants still reach later errors ahead of row filters, and
       // leading zero-source errors run on ready[0] before nonmatching equijoins.
       "UPDATE t SET v = (SELECT v FROM t WHERE 'x' LIKE 'x' AND v = 4 AND 1 / 0 = 0) RETURNING v",
       "UPDATE t SET v = (SELECT v FROM t WHERE 2 IN (1, 2) AND v = 4 AND 1 / 0 = 0) RETURNING v",
@@ -2238,7 +2251,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE b.id = t.id AND 'x' LIKE 'x' AND b.v = c.id AND 1 / 0 = 0) RETURNING v",
       "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.v WHERE b.id = t.id AND 'x' LIKE 'y' AND b.v = 4 AND 1 / 0 = 0) RETURNING v",
       "UPDATE t SET v = (SELECT b.v FROM t b LEFT JOIN t c ON b.id = c.id WHERE b.v = 4 AND 1 / 0 = 0) RETURNING v",
-      // R81: FULL JOIN WHERE FALSE, unattached FALSE/LIKE/NULL barriers, nullable IN, and
+      // FULL JOIN WHERE FALSE, unattached FALSE/LIKE/NULL barriers, nullable IN, and
       // preserving earlier fallible predicates ahead of later zero-source constants.
       "UPDATE t SET v = (SELECT d.id FROM t b CROSS JOIN t c FULL JOIN t d ON c.id = d.id WHERE FALSE) RETURNING v",
       "UPDATE t SET v = (SELECT b.id FROM t b, t c WHERE b.id = c.id AND FALSE AND b.v = 1 / 0) RETURNING v",
@@ -2253,7 +2266,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT b.v FROM (SELECT * FROM t) b JOIN t c ON b.id = c.id WHERE 1 / (b.id - 1) = 1 AND 2 IN (1, 3)) RETURNING v",
       "UPDATE t SET v = (SELECT b.v FROM (SELECT * FROM t) b JOIN t c ON b.id = c.id WHERE FALSE AND 1 / (c.id - 1) = 1) RETURNING v",
       "UPDATE t SET v = (SELECT c.id FROM t b JOIN t c ON NULL::boolean WHERE (SELECT 1 / (id - 1) FROM t) = 1) RETURNING v",
-      // R82: derived join error preservation, mixed-type NOT IN, init-plan/zero-source ordering,
+      // Derived join error preservation, mixed-type NOT IN, init-plan/zero-source ordering,
       // and trailing LIKE escape error preservation.
       "UPDATE t SET v = (SELECT b.id FROM (SELECT * FROM t) b JOIN t c ON c.id = 1 / 0 WHERE 2 IN (3, 4)) RETURNING v",
       "UPDATE t SET v = (SELECT b.id FROM (SELECT * FROM t) b FULL JOIN t c ON b.id = c.id WHERE c.id = 1 / 0 AND 2 IN (3, 4)) RETURNING v",
@@ -2274,8 +2287,8 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT b.id FROM t b WHERE FALSE NOT IN (NULL, TRUE) AND 1 / 0 = 0) RETURNING v",
       "UPDATE t SET v = (SELECT b.id FROM t b WHERE 1 NOT IN (2, NULL) AND 1 / 0 = 0) RETURNING v",
       "UPDATE t SET v = (SELECT b.id FROM t b WHERE 1 NOT IN (1, NULL) AND 1 / 0 = 0) RETURNING v",
-      // R83 cases: 3-table initPlan nested memory admission, numeric(p,s) / OR constant errors,
-      // multi-guard accumulation, right-side ON constant error with initPlan, and build-side equivalence.
+      // 3-table initPlan nested memory admission, numeric(p,s) / OR constant errors, multi-guard
+      // accumulation, right-side ON constant error with initPlan, and build-side equivalence.
       "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON b.id = c.id JOIN t d ON c.id = d.id WHERE (SELECT TRUE) AND b.id + 0 = 1) RETURNING v",
       "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON b.id = c.id JOIN t d ON c.id = d.v WHERE (SELECT TRUE) AND 1 / (b.id - 1) = 1) RETURNING v",
       "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON b.id = c.id AND b.id = c.v WHERE c.v = 100::numeric(1, 0)) RETURNING v",
@@ -2289,7 +2302,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON b.id = c.id AND b.id = c.v WHERE 2 IN (1, 2) AND 1 / (b.id - 1) = 1) RETURNING v",
       "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON b.id = c.id AND b.id = c.v WHERE 1 / 2 = 0 AND 1 / (b.id - 1) = 1) RETURNING v",
       "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON b.id = c.id AND b.id = c.v WHERE div(4, 2) = 2 AND 1 / (b.id - 1) = 1) RETURNING v",
-      // R84 cases: skipEmptyProbe must not hide constant/initPlan errors in hash join probe keys,
+      // `skipEmptyProbe` must not hide constant/initPlan errors in hash join probe keys,
       // while still skipping safe row-dependent probe key errors on empty builds.
       "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id + 1 / 0 = c.id WHERE c.v = 999) RETURNING v",
       "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id + 100::numeric(1, 0) = c.id WHERE c.v = 999) RETURNING v",
@@ -2297,7 +2310,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id + 1 / (b.id - 1) = c.id WHERE c.v = 999) RETURNING v",
       "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE c.v = 999 AND ABS(-32768::smallint) = 0) RETURNING v",
       "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE c.v = 999 AND (-32768::smallint / -1::smallint) = 0) RETURNING v",
-      // R85 cases: smallint overflow in hash keys, harmless probe key subexprs (initPlan, numeric(p,s),
+      // Smallint overflow in hash keys, harmless probe key subexprs (initPlan, numeric(p,s),
       // length, ABS(1.0)), CASE/COALESCE/subquery constant folding on skipped empty-build probes.
       "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id::smallint + ABS((-32768)::smallint) = c.id::smallint WHERE c.v = 999) RETURNING v",
       "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id::smallint + ((-32768)::smallint / (-1)::smallint) = c.id::smallint WHERE c.v = 999) RETURNING v",
@@ -2309,7 +2322,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id + CASE WHEN FALSE THEN 1 / 0 ELSE 0 END = c.id WHERE c.v = 999) RETURNING v",
       "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON COALESCE(b.id, 1 / 0) = c.id WHERE c.v = 999) RETURNING v",
       "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id + (SELECT 1 / 0 FROM t WHERE FALSE) = c.id WHERE c.v = 999) RETURNING v",
-      // R86 cases: partial constant folding (COALESCE/CASE/AND), nested initPlan keyLookup sizing,
+      // Partial constant folding (COALESCE/CASE/AND), nested initPlan keyLookup sizing,
       // and >1 MiB pure-constant probe keys without scratch fallback.
       "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id + 1 / COALESCE(0, (SELECT 1)) = c.id WHERE c.v = 999) RETURNING v",
       "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id + 1 / COALESCE(0, b.id) = c.id WHERE c.v = 999) RETURNING v",
@@ -2318,39 +2331,39 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON CASE WHEN b.id = 2 AND FALSE THEN 1 / 0 ELSE b.id END = c.id WHERE c.v = 999) RETURNING v",
       "UPDATE t SET v = (SELECT b.id FROM t b WHERE b.id = (SELECT 1)) RETURNING v",
       "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON 1 / (b.id - length(repeat('x', 1048577)) + 1048576) = c.id WHERE c.v = 999) RETURNING v",
-      // R87 cases: >32 MiB pure-constant probe keys must not fall back to scanning the probe.
+      // >32 MiB pure-constant probe keys must not fall back to scanning the probe.
       "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON 1 / (b.id - length(repeat('x', 33554433)) + 33554432) = c.id WHERE c.v = 999) RETURNING v",
-      // R88 cases: nested keyLookup and generate_series inside skipped empty-build probe keys.
+      // Nested keyLookup and generate_series inside skipped empty-build probe keys.
       "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id + (SELECT 1 FROM t WHERE id = (SELECT 1 / 0)) = c.id WHERE c.v = 999) RETURNING v",
       "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id + (SELECT 1 FROM generate_series(1, 1 / 0)) = c.id WHERE c.v = 999) RETURNING v",
-      // R89 case: join residual constant error on skipped empty-build hash join.
+      // Join residual constant error on skipped empty-build hash join.
       "SELECT COUNT(*) AS c FROM t b JOIN t c ON b.id = c.id AND b.id + c.id = 1 / 0 WHERE c.v = 999",
-      // R90 cases: preserve name resolution, type checking, and literal parsing after FALSE in
+      // Preserve name resolution, type checking, and literal parsing after FALSE in
       // decorrelated subqueries.
       "UPDATE t a SET v = (SELECT b.v FROM t b WHERE b.id = a.id AND FALSE AND b.nope = 1) RETURNING v",
       "UPDATE t a SET v = (SELECT b.v FROM t b WHERE b.id = a.id AND FALSE AND b.v = TRUE) RETURNING v",
       "UPDATE t a SET v = (SELECT b.v FROM t b WHERE b.id = a.id AND FALSE AND b.v = 'oops') RETURNING v",
-      // R91 cases: foldable FALSE predicates in decorrelated subqueries and runtime errors in
+      // Foldable FALSE predicates in decorrelated subqueries and runtime errors in
       // empty CROSS JOIN probes.
       "UPDATE t a SET v = (SELECT b.v FROM t b WHERE b.id = a.id AND 1 = 2 AND b.v = 1 / 0) RETURNING v",
       "UPDATE t a SET v = (SELECT b.v FROM t b WHERE b.id = a.id AND NOT TRUE AND b.v = 1 / 0) RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v = (SELECT id FROM t) AND c.v = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE 1 / (b.id - 1) = 1 AND c.v = 999) WHERE id = 1 RETURNING v",
-      // R92 cases: indexed point-lookup build side skips non-unique-key CROSS JOIN probes.
+      // Indexed point-lookup build side skips non-unique-key CROSS JOIN probes.
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v = (SELECT id FROM t) AND c.id = 999) WHERE id = 1 RETURNING v",
-      // R93 cases: multi-key IN lookup and multi-conjunct scan do not suppress runtime errors.
+      // Multi-key IN lookup and multi-conjunct scan do not suppress runtime errors.
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE 1 / (b.id - 1) = 1 AND c.id IN (998, 999)) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v = 10 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t c CROSS JOIN t b WHERE b.v = 10 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
-      // R94 cases: range predicates do not count as selective equalities against single-key lookup.
+      // Range predicates do not count as selective equalities against single-key lookup.
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
-      // R95 cases: PG selfuncs.h range-pair / BETWEEN / IN(k) selectivity vs single-key lookup.
+      // PG selfuncs.h range-pair / BETWEEN / IN(k) selectivity vs single-key lookup.
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND b.v < 20 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t c CROSS JOIN t b WHERE b.v > 0 AND b.v < 20 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v BETWEEN 0 AND 20 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v IN (10, 11) AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
-      // R96 cases: redundant same-direction bounds, NOT IN, IS NOT NULL, and negated ranges.
+      // Redundant same-direction bounds, NOT IN, IS NOT NULL, and negated ranges.
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND b.v > 1 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v < 20 AND b.v < 30 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v NOT IN (3, 4) AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
@@ -2359,15 +2372,15 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND NOT (b.v >= 20) AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE (b.v > 0 OR b.v < 0) AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND (CASE WHEN b.v > 0 THEN TRUE ELSE FALSE END) AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
-      // R97 cases: PG additive IN selectivity (26 vs 27 elems), PG like_selectivity (%33),
-      // and RangeQuery pseudoconstant/cast separation.
+      // PG additive IN selectivity (26 vs 27 elems), PG like_selectivity (%33), and RangeQuery
+      // pseudoconstant/cast separation.
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v IN (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27) AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v IN (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26) AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v::text NOT LIKE '%33' AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND b.v > b.id + 1 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND b.v::bigint > 1 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v::bigint > 0 AND b.v::bigint > 1 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
-      // R98 cases: IN NULL skipping, multiplicative large NOT IN (200 elems), general expr
+      // IN NULL skipping, multiplicative large NOT IN (200 elems), general expr
       // RangeQuery grouping (abs/add/implicit int4->int8), and case-invariant ILIKE prefix.
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v IN (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,NULL) AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
       `UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v NOT IN (${Array.from({ length: 199 }, (_, i) => i + 11).join(",")}) AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v`,
@@ -2509,9 +2522,9 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       }
     }
 
-    // Volatile zero-source predicate must not attach to one side of a CROSS JOIN (R83 Case 3),
-    // must not duplicate sequence calls on 3-table initPlan joins (R85 Finding 2), and must still
-    // allow safe single-source predicates like c.id = 1 / c.id = 999 to push down (R85 Finding 3).
+    // Volatile zero-source predicate must not attach to one side of a CROSS JOIN, must
+    // not duplicate sequence calls on 3-table initPlan joins, and must still allow safe
+    // single-source predicates like c.id = 1 / c.id = 999 to push down.
     for (const [twoRows, volatileSql] of [
       [
         true,
@@ -2553,7 +2566,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         false,
         "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id + length(repeat('x', 1048577)) + nextval('s') = c.id WHERE c.v = 999) RETURNING v",
       ],
-      // R87 cases: preserve left-to-right volatile operand order, selective initPlan pushdown
+      // Preserve left-to-right volatile operand order, selective initPlan pushdown
       // before/beside volatile predicates, and >32 MiB constant probe key without sequence advance.
       [false, "SELECT nextval('s') = currval('s') AS eq"],
       [false, "SELECT nextval('s') < (SELECT nextval('s')) AS lt"],
@@ -2572,7 +2585,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         false,
         "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id + length(repeat('x', 33554433)) + nextval('s') = c.id WHERE c.v = 999) RETURNING v",
       ],
-      // R88 cases: TableScan DeferredInitPlanError sequenceAttempt preservation, volatile constant
+      // TableScan DeferredInitPlanError sequenceAttempt preservation, volatile constant
       // validation on values/project/scan, and selective initPlan lookup after volatile predicate.
       [
         false,
@@ -2589,9 +2602,9 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         true,
         "UPDATE t SET v = (SELECT COUNT(*) FROM t b JOIN t c ON b.id = c.id WHERE b.id = nextval('s') AND b.id = (SELECT 2)) RETURNING v",
       ],
-      // R89 cases: single-source volatile+initPlan pushdown on CROSS JOIN, cast-wrapped indexed
-      // initPlan eq, row-at-a-time nextval in TableScan (initPlan + LIMIT 1), and volatile LIMIT 0 /
-      // values constant validation.
+      // Single-source volatile+initPlan pushdown on CROSS JOIN, cast-wrapped indexed initPlan eq,
+      // row-at-a-time nextval in TableScan (initPlan + LIMIT 1), and volatile LIMIT 0 / values
+      // constant validation.
       [
         true,
         "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.id + (SELECT 0) = nextval('s')) RETURNING v",
@@ -2608,7 +2621,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       [true, "SELECT id FROM t WHERE id + nextval('s') = (SELECT 2) LIMIT 1"],
       [false, "SELECT (SELECT nextval('s')) AS n, 1 / 0 AS x"],
       [false, "SELECT nextval('s') = 1 / 0 AS x FROM t LIMIT 0"],
-      // R90 cases: non-volatile empty build side skips probing volatile side (CROSS & INNER JOIN),
+      // Non-volatile empty build side skips probing volatile side (CROSS & INNER JOIN),
       // whole-plan pure-constant validation precedes volatile scans/setOps/keyLookup LIMIT 0.
       [
         true,
@@ -2624,7 +2637,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       ],
       [true, "SELECT 1 / 0 AS x FROM t WHERE id = (SELECT nextval('s')::int) LIMIT 0"],
       [false, "VALUES ((SELECT nextval('s'))), (1 / 0)"],
-      // R91 cases: empty CROSS JOIN without initPlan preserves sequence calls, unused EXISTS
+      // Empty CROSS JOIN without initPlan preserves sequence calls, unused EXISTS
       // projection is not folded, and variable text casts work during volatile constant check.
       [
         true,
@@ -2635,7 +2648,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = nextval('s') WHERE EXISTS (SELECT 1 / 0 FROM t t2 WHERE FALSE) RETURNING v",
       ],
       [true, "SELECT nextval('s') AS n FROM t WHERE id::text = (SELECT 2::text)"],
-      // R92 cases: UNION distinct validates all arms, EXISTS DISTINCT/ORDER BY skips unused
+      // UNION distinct validates all arms, EXISTS DISTINCT/ORDER BY skips unused
       // projections, and indexed c.id=999 vs non-unique b.v=nextval vs separate initPlan+PK eq.
       [
         true,
@@ -2657,7 +2670,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         true,
         "UPDATE t SET v = nextval('s') WHERE EXISTS (SELECT 1 / 0 FROM t t2 WHERE FALSE ORDER BY 1) RETURNING v",
       ],
-      // R93 cases: COUNT(*) over DISTINCT/ORDER BY/GROUP BY/OFFSET, EXISTS with OFFSET/GROUP BY,
+      // COUNT(*) over DISTINCT/ORDER BY/GROUP BY/OFFSET, EXISTS with OFFSET/GROUP BY,
       // and reversed FROM order with point lookup.
       [
         true,
@@ -2687,8 +2700,8 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         true,
         "UPDATE t SET v = (SELECT COUNT(*) FROM t c CROSS JOIN t b WHERE b.v = (SELECT 10) AND b.id = nextval('s') AND c.id = 999) + nextval('s') WHERE id = 1 RETURNING v",
       ],
-      // R94 cases: range predicate + volatile/scalar subquery vs c.id=999, two-row 21000 vs
-      // c.id IN (998,999), and NOT EXISTS over derived table with OFFSET/DISTINCT/ORDER BY.
+      // Range predicate + volatile/scalar subquery vs c.id=999, two-row 21000 vs c.id IN (998,999),
+      // and NOT EXISTS over derived table with OFFSET/DISTINCT/ORDER BY.
       [
         true,
         "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND b.v = nextval('s') AND c.id = 999) + nextval('s') WHERE id = 1 RETURNING v",
@@ -2713,7 +2726,8 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         true,
         "UPDATE t SET v = nextval('s') WHERE NOT EXISTS (SELECT 1 FROM (SELECT 1 / 0 AS x FROM t WHERE FALSE ORDER BY 1) u) RETURNING v",
       ],
-      // R95 cases: bounded range / BETWEEN / IN(k) selectivity and passthrough derived-table ORDER BY in EXISTS.
+      // Bounded range / BETWEEN / IN(k) selectivity and passthrough derived-table ORDER BY in
+      // EXISTS.
       [
         true,
         "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND b.v < 20 AND b.v = nextval('s') AND c.id = 999) + nextval('s') WHERE id = 1 RETURNING v",
@@ -2746,7 +2760,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         true,
         "UPDATE t SET v = nextval('s') WHERE EXISTS (SELECT 1 / 0 FROM t WHERE FALSE ORDER BY 1) RETURNING v",
       ],
-      // R96 cases: direct EXISTS hidden ORDER BY expression, derived hidden ORDER BY, and LIMIT 0.
+      // Direct EXISTS hidden ORDER BY expression, derived hidden ORDER BY, and LIMIT 0.
       [
         true,
         "UPDATE t SET v = nextval('s') WHERE NOT EXISTS (SELECT 1 FROM t WHERE FALSE ORDER BY 1 / 0) RETURNING v",
@@ -2775,7 +2789,8 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         true,
         "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND b.v IS NOT NULL AND b.v = nextval('s') AND c.id = 999) + nextval('s') WHERE id = 1 RETURNING v",
       ],
-      // R97 cases: HAVING prevents EXISTS simplification over hidden ORDER BY, volatile non-constant range bound, and 27-element IN.
+      // HAVING prevents EXISTS simplification over hidden ORDER BY, volatile non-constant range
+      // bound, and 27-element IN.
       [
         true,
         "UPDATE t SET v = nextval('s') WHERE NOT EXISTS (SELECT 1 FROM t GROUP BY id HAVING FALSE ORDER BY 1 / 0) RETURNING v",
@@ -2788,7 +2803,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         true,
         "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v IN (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27) AND b.v = nextval('s') AND c.id = 999) + nextval('s') WHERE id = 1 RETURNING v",
       ],
-      // R98 cases: nested derived-table LIMIT 0 / OFFSET 0 / OFFSET 1 inside NOT EXISTS.
+      // Nested derived-table LIMIT 0 / OFFSET 0 / OFFSET 1 inside NOT EXISTS.
       [
         true,
         "UPDATE t SET v = nextval('s') WHERE NOT EXISTS (SELECT * FROM (SELECT 1 / 0 AS x FROM t WHERE FALSE LIMIT 0) u) RETURNING v",
@@ -2893,7 +2908,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         await db.close();
       }
     }
-    // R93: parameterized FTS initPlan preserves remapped ftsParameters.
+    // Parameterized FTS initPlan preserves remapped ftsParameters.
     {
       const ftsDb = await MinnowDatabase.open({ backend: new MemoryBackend() });
       try {
@@ -3347,7 +3362,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await expect(pg.query(ungroupedOrder)).rejects.toMatchObject({ code: "42803" });
       await expect(db.execute(ungroupedOrder)).rejects.toMatchObject({ sqlState: "42803" });
 
-      // P0-2 (R5): aggregate EXISTS keeps its ORDER BY, whose runtime errors PostgreSQL raises.
+      // Aggregate EXISTS keeps its ORDER BY, whose runtime errors PostgreSQL raises.
       for (const sql of [
         "DELETE FROM t WHERE EXISTS (SELECT count(*) FROM u WHERE k = t.id ORDER BY sum(10 / (x - x))) RETURNING id",
         "DELETE FROM t WHERE EXISTS (SELECT count(*) FROM u WHERE k = t.id ORDER BY 10 / (t.id - 2) LIMIT 1) RETURNING id",
@@ -3378,7 +3393,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   });
 
-  it("closes R4 gaps: derived sources in JOIN ON, join.left/right scope, and aggregate EXISTS forms", async () => {
+  it("handles derived sources in JOIN ON, join.left/right scope, and aggregate EXISTS forms", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -3395,7 +3410,8 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         await pg.exec(stmt);
       }
 
-      // P0-1: hidden ORDER BY derived wrapper inside JOIN ON EXISTS referencing mutation target `t` -> 42P01.
+      // Hidden ORDER BY derived wrapper inside JOIN ON EXISTS referencing mutation target `t` ->
+      // 42P01.
       const derivedTargetRef =
         "DELETE FROM t USING u JOIN t b ON u.k = b.id AND EXISTS (SELECT 1 FROM t a WHERE a.id = t.id AND a.id = b.id ORDER BY a.v LIMIT 1) WHERE t.id = u.k RETURNING t.id";
       await expect(pg.query(derivedTargetRef)).rejects.toMatchObject({ code: "42P01" });
@@ -3413,8 +3429,8 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await expect(pg.query(eqForwardRef)).rejects.toMatchObject({ code: "42703" });
       await expect(db.execute(eqForwardRef)).rejects.toMatchObject({ sqlState: "42703" });
 
-      // P0-2, P0-3 and P1: an aggregate EXISTS computes all it selects, once for each outer row
-      // that asks, so its runtime errors are PostgreSQL's.
+      // An aggregate EXISTS computes all it selects, once for each outer row that asks, so its
+      // runtime errors are PostgreSQL's.
       for (const sql of [
         "DELETE FROM t WHERE EXISTS (SELECT count(*), 10 / (t.id - 2) FROM u WHERE k = t.id) RETURNING id",
         "DELETE FROM t WHERE NOT EXISTS (SELECT sum(10 / (x - x)) FROM u WHERE k = t.id OFFSET 1) RETURNING id",
@@ -3424,7 +3440,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         await expect(db.execute(sql), sql).rejects.toMatchObject({ sqlState: "22012" });
       }
 
-      // P0-1 (R5): wildcard `EXISTS (SELECT * ...)` and no-subquery USING joins still enforce
+      // Wildcard `EXISTS (SELECT * ...)` and no-subquery USING joins still enforce
       // mutation-target exclusion (42P01) and forward-ref rejection (42703).
       const wildcardTargetRef =
         "DELETE FROM t USING u JOIN t b ON t.id = b.id WHERE EXISTS (SELECT * FROM t a WHERE a.id = b.id) RETURNING t.id";
@@ -3469,8 +3485,8 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       ["SELECT id, v FROM t ORDER BY id"],
       true,
     );
-    // P1 (R5): unambiguous bare column `v = 10` (`b.v`) inside USING JOIN ON works both with
-    // and without a WHERE EXISTS subquery without colliding with target `t.v` (42702).
+    // Unambiguous bare column `v = 10` (`b.v`) inside USING JOIN ON works both with and without a
+    // WHERE EXISTS subquery without colliding with target `t.v` (42702).
     await runDiff(
       schema,
       "DELETE FROM t USING u JOIN t b ON v = 10 WHERE EXISTS (SELECT 1 FROM t a WHERE a.id = b.id) RETURNING t.id",
@@ -3485,7 +3501,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     );
   });
 
-  it("closes R6 gaps: wildcard derived source ambiguity, parenthesized join ON target exclusion, and comma FROM boundaries", async () => {
+  it("handles wildcard derived source ambiguity, parenthesized join ON target exclusion, and comma FROM boundaries", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -3563,7 +3579,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   });
 
-  it("closes R7 gaps: NATURAL outer ON, parse-time parenthesized/comma join scopes, USING across comma, and USING wildcard output columns", async () => {
+  it("handles NATURAL outer ON, parse-time parenthesized/comma join scopes, USING across comma, and USING wildcard output columns", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -3572,7 +3588,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "INSERT INTO u VALUES (1, 1, 5), (2, 2, 6), (3, 3, 7)",
       "INSERT INTO u2 VALUES (1, 1), (2, 2), (3, 3)",
     ];
-    // P0-1: NATURAL JOIN inside parenthesized join keeps outer `ON 1 = 0` intact (deletes 0 rows).
+    // NATURAL JOIN inside parenthesized join keeps outer `ON 1 = 0` intact (deletes 0 rows).
     await runDiff(
       schema,
       "DELETE FROM t USING (SELECT u.id FROM u JOIN (t b NATURAL JOIN u2 c) ON 1 = 0) s WHERE t.id = s.id RETURNING t.id",
@@ -3609,7 +3625,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       }
 
       for (const [sql, expectedState] of [
-        // P0-2: parenthesized LEFT JOIN outer ON referencing mutation target `t` -> 42P01.
+        // Parenthesized LEFT JOIN outer ON referencing mutation target `t` -> 42P01.
         [
           "DELETE FROM t USING u JOIN (t b LEFT JOIN u2 c ON c.key2 = b.id) ON t.id = b.id RETURNING t.id",
           "42P01",
@@ -3618,7 +3634,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           "UPDATE t SET v = 99 FROM u JOIN (t b LEFT JOIN u2 c ON c.key2 = b.id) ON t.id = b.id RETURNING t.id",
           "42P01",
         ],
-        // P0-3: inner parenthesized JOIN ON referencing outer `u` / bare `k` -> 42P01 / 42703.
+        // Inner parenthesized JOIN ON referencing outer `u` / bare `k` -> 42P01 / 42703.
         [
           "DELETE FROM t USING u JOIN (t b JOIN u2 c ON u.k = b.id) ON u.id = b.id RETURNING t.id",
           "42P01",
@@ -3631,7 +3647,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           "UPDATE t SET v = 99 FROM u JOIN (t b JOIN u2 c ON u.k = b.id) ON u.id = b.id RETURNING t.id",
           "42P01",
         ],
-        // P0-4: derived SELECT inside USING / UPDATE FROM with comma boundary violation -> 42P01 / 42703.
+        // Derived SELECT inside USING / UPDATE FROM with comma boundary violation -> 42P01 / 42703.
         [
           "DELETE FROM t USING (SELECT u.id FROM u, u2 c JOIN t b ON u.k = b.id) s WHERE t.id = s.id RETURNING t.id",
           "42P01",
@@ -3670,7 +3686,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   });
 
-  it("closes R8 gaps: comma-window USING wildcard, parenthesized NATURAL left operand, step-by-step surviving owners, and hoisted bare qualification", async () => {
+  it("handles comma-window USING wildcard, parenthesized NATURAL left operand, step-by-step surviving owners, and hoisted bare qualification", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -3708,7 +3724,8 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       true,
     );
 
-    // P1-2: NATURAL JOIN collapses `u.id` and `c.id` into 1 surviving owner, so bare `id = 1` is unambiguous.
+    // NATURAL JOIN collapses `u.id` and `c.id` into 1 surviving owner, so bare `id = 1` is
+    // unambiguous.
     await runDiff(
       schema,
       "DELETE FROM t USING (SELECT u.id FROM u NATURAL JOIN u2 c JOIN (SELECT v FROM t) b ON id = 1) s WHERE t.id = s.id RETURNING t.id",
@@ -3716,7 +3733,8 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       true,
     );
 
-    // P1-1: unambiguous bare `v = 10` in hoisted parenthesized outer ON qualifies to `b.v = 10` without colliding with `t.v`.
+    // Unambiguous bare `v = 10` in hoisted parenthesized outer ON qualifies to `b.v = 10` without
+    // colliding with `t.v`.
     await runDiff(
       schema,
       "DELETE FROM t USING u JOIN (t b JOIN u2 c ON b.id = c.id) ON v = 10 WHERE t.id = b.id RETURNING t.id",
@@ -3739,7 +3757,8 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       }
 
       for (const [sql, expectedState] of [
-        // P0-1: comma-separated `u, u2 c JOIN t b USING(id)` preserves `u.id` alongside merged `id`, making `s.id` ambiguous (42702).
+        // Comma-separated `u, u2 c JOIN t b USING(id)` preserves `u.id` alongside merged `id`,
+        // making `s.id` ambiguous (42702).
         [
           "DELETE FROM t USING (SELECT * FROM u, u2 c JOIN t b USING (id)) s JOIN t z ON s.id = z.id RETURNING t.id",
           "42702",
@@ -3748,7 +3767,8 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           "UPDATE t SET v = 99 FROM (SELECT * FROM u, u2 c JOIN t b USING (id)) s JOIN t z ON s.id = z.id RETURNING t.id",
           "42702",
         ],
-        // P0-3: merged `id` from `u JOIN u2 c USING(id)` still conflicts with subsequent `JOIN t b ON id = b.id` (42702).
+        // Merged `id` from `u JOIN u2 c USING(id)` still conflicts with subsequent `JOIN t b ON id
+        // = b.id` (42702).
         [
           "DELETE FROM t USING (SELECT u.id FROM u JOIN u2 c USING (id) JOIN t b ON id = b.id) s WHERE t.id = s.id RETURNING t.id",
           "42702",
@@ -3779,7 +3799,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   });
 
-  it("closes R9 gaps: scoped merged-column rewrites, duplicate left-side NATURAL owners, and inner parenthesized ON bare qualification", async () => {
+  it("handles scoped merged-column rewrites, duplicate left-side NATURAL owners, and inner parenthesized ON bare qualification", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -3789,7 +3809,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "INSERT INTO u2 VALUES (1, 1), (2, 2), (3, 3)",
     ];
 
-    // P0-3: comma group 2's `ON id = 1` resolves to `b.id = 1` (NOT comma group 1's merged `u.id = 1`),
+    // Comma group 2's `ON id = 1` resolves to `b.id = 1` (NOT comma group 1's merged `u.id = 1`),
     // so `WHERE b.id = 2` matches 0 rows just like PGlite.
     await runDiff(
       schema,
@@ -3804,7 +3824,8 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       true,
     );
 
-    // P1: inner parenthesized `ON id = 1` qualifies to `b.id = 1` without colliding with outer `u.id` or target `t.id`.
+    // Inner parenthesized `ON id = 1` qualifies to `b.id = 1` without colliding with outer `u.id`
+    // or target `t.id`.
     await runDiff(
       schema,
       "DELETE FROM t USING u JOIN (t b JOIN (SELECT k FROM u) c ON id = 1) ON b.id = 1 WHERE t.id = u.id RETURNING t.id",
@@ -3827,10 +3848,10 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       }
 
       for (const [sql, expectedState] of [
-        // P0-1: `WHERE id = 1` conflicts between target `t.id` and merged `u NATURAL JOIN u2 c` -> 42702.
+        // `WHERE id = 1` conflicts between target `t.id` and merged `u NATURAL JOIN u2 c` -> 42702.
         ["DELETE FROM t USING u NATURAL JOIN u2 c WHERE id = 1 RETURNING t.id", "42702"],
         ["UPDATE t SET v = 99 FROM u NATURAL JOIN u2 c WHERE id = 1 RETURNING t.id", "42702"],
-        // P0-2: duplicate left-side owners (`u.id` and `c.id`) feeding `NATURAL JOIN t b` -> 42702.
+        // Duplicate left-side owners (`u.id` and `c.id`) feeding `NATURAL JOIN t b` -> 42702.
         [
           "DELETE FROM t USING (SELECT u.id FROM u JOIN u2 c ON u.id = c.id NATURAL JOIN t b JOIN (SELECT v FROM t) d ON id = 1) s WHERE t.id = s.id RETURNING t.id",
           "42702",
@@ -3861,7 +3882,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   });
 
-  it("closes R10 regression: FULL JOIN USING merged column qualifies to COALESCE(u.id, c.id) in subsequent JOIN ON", async () => {
+  it("qualifies FULL JOIN USING merged column to COALESCE(u.id, c.id) in subsequent JOIN ON", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -3906,7 +3927,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     );
   });
 
-  it("closes R11 gaps: correlated subquery reads COALESCE(u.id, c.id) from FULL JOIN USING and outerProbePrefix retains FULL JOIN NULL-extended rows", async () => {
+  it("reads COALESCE(u.id, c.id) from FULL JOIN USING in correlated subqueries and retains FULL JOIN NULL-extended rows in outerProbePrefix", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -3982,7 +4003,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     );
   });
 
-  it("closes R12 gaps: refuses right-nested/post-comma FULL or RIGHT JOIN (0A000) and qualifies parenthesized correlated ON subqueries", async () => {
+  it("refuses right-nested/post-comma FULL or RIGHT JOIN (0A000) and qualifies parenthesized correlated ON subqueries", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -3992,7 +4013,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "INSERT INTO u2 VALUES (1, 1), (2, 2), (3, 3)",
     ];
 
-    // P1: parenthesized correlated `ON EXISTS (SELECT 1 WHERE id = 2)` qualifies `id` against
+    // Parenthesized correlated `ON EXISTS (SELECT 1 WHERE id = 2)` qualifies `id` against
     // the parenthesized scope `(u LEFT/INNER JOIN u2 c USING(id) JOIN b)`, excluding outer `e.id`.
     await runDiff(
       schema,
@@ -4028,7 +4049,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         await pg.exec(stmt);
       }
 
-      // P0: right-nested and post-comma FULL / RIGHT JOIN cannot be flattened into a left-deep
+      // Right-nested and post-comma FULL / RIGHT JOIN cannot be flattened into a left-deep
       // spine; refuse cleanly with 0A000 without mutating any rows.
       for (const sql of [
         "DELETE FROM t USING (SELECT c.id FROM (SELECT 1 AS w WHERE FALSE) e CROSS JOIN (u FULL JOIN u2 c ON u.id = c.id) WHERE EXISTS (SELECT 1 WHERE u.id IS NULL)) s WHERE t.id = s.id RETURNING t.id",
@@ -4052,7 +4073,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   });
 
-  it("closes R13 gaps: refuses direct mutation FULL JOIN, FULL JOIN after parenthesized ON and a shadowed USING column in ON (0A000), and reads the outer row past a shadowing alias and in a derived FROM of EXISTS", async () => {
+  it("refuses direct mutation FULL JOIN, FULL JOIN after parenthesized ON, and shadowed USING column in ON (0A000), and reads outer rows past shadowing aliases", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -4123,7 +4144,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   });
 
-  it("closes R14 gaps: preserves inner/derived alias shadowing in probe replacement, takes a correlated LEFT JOIN ON and refuses a FULL JOIN (0A000)", async () => {
+  it("preserves inner/derived alias shadowing in probe replacement, accepts correlated LEFT JOIN ON, and refuses FULL JOIN (0A000)", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -4208,7 +4229,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   });
 
-  it("closes R15 gaps: per-join local-alias visibility and correlated scalar/aggregate FULL JOIN refusal (0A000)", async () => {
+  it("enforces per-join local-alias visibility and refuses correlated scalar/aggregate FULL JOIN (0A000)", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -4277,7 +4298,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   });
 
-  it("closes R16 gaps: scalar MAX(t.id) local shadowing and parse-time parenthesized JOIN ON / hoisted predicate alias scopes", async () => {
+  it("preserves scalar MAX(t.id) local shadowing and parse-time parenthesized JOIN ON / hoisted predicate alias scopes", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -4353,7 +4374,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await runDiff(schema, sql, ["SELECT id, v FROM t ORDER BY id"], true);
   });
 
-  it("closes R17 P1: qualifyCorrelatedReferences honors scopedAliasesOf(join) when preceding alias shares outer table name", async () => {
+  it("qualifyCorrelatedReferences honors scopedAliasesOf(join) when preceding alias shares outer table name", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -4397,7 +4418,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await runDiff(schema, sql, ["SELECT id, v FROM t ORDER BY id"], true);
   });
 
-  it("closes R18 P1: validateBlockScope and validateBlockRecordedScopes honor parse-time scopedAliases in nested JOIN ON and hoisted predicates", async () => {
+  it("validateBlockScope and validateBlockRecordedScopes honor parse-time scopedAliases in nested JOIN ON and hoisted predicates", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",

@@ -4,6 +4,7 @@ import fc from "fast-check";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, JSONB_PRESSURE_REACH } from "../../testing/reach.js";
 import { PGlite } from "@electric-sql/pglite";
+import { deferred } from "../async.test-support.js";
 import { Governor, type Grant } from "../memory/governor.js";
 import type { Execution } from "../exec/executor.js";
 import { spooledCore } from "./storage-core.js";
@@ -16,15 +17,6 @@ beforeAll(async () => {
 afterAll(async () => {
   await pg.close();
 });
-function deferred() {
-  let resolve: () => void = () => {
-    throw new Error("Not initialized");
-  };
-  const promise = new Promise<void>((r) => {
-    resolve = r;
-  });
-  return { promise, resolve };
-}
 it.each(seedsFor("next-jsonb-pressure", [0xb686, 0xb687]))(
   "retires JSON producer before admission wait (seed %i)",
   async (seed) => {

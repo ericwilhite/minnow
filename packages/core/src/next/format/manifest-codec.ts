@@ -65,6 +65,7 @@ import {
   type RunRef,
   type TableRoot,
   type TableStatistics,
+  MAX_GROUP_ROWS,
   type ColumnTotals,
 } from "./manifest.js";
 
@@ -73,8 +74,6 @@ export { ManifestCorruptionError };
 export const MAX_ROOT_BYTES = 1024 * 1024;
 /** Groups per directory page: a page of them stays far below 1 MiB (~40–120 B each). */
 export const GROUPS_PER_PAGE = 4096;
-/** The most rows one group holds (a locator position, vector/locator.ts). */
-const MAX_GROUP_ROWS = 65_536;
 
 const MAGIC = {
   root: DURABLE_FORMATS.manifest.magic,

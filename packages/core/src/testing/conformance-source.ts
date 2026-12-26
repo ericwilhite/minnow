@@ -428,7 +428,7 @@ export const templates: Template[] = [
     sql: `SELECT region, COUNT(DISTINCT amount) AS amounts, COUNT(DISTINCT label) AS labels, COUNT(DISTINCT active) AS flags, COUNT(*) AS rows_seen, SUM(amount) AS total, MIN(DISTINCT amount) AS lowest FROM data GROUP BY region`,
     ordered: false,
   }),
-  // Nested inside arithmetic, which the top-level-only rule used to refuse outright.
+  // DISTINCT aggregates nested inside arithmetic expressions.
   () => ({
     sql: `SELECT region, SUM(amount) / COUNT(DISTINCT label) AS per_label, COUNT(DISTINCT amount) + COUNT(DISTINCT label) AS spread FROM data GROUP BY region`,
     ordered: false,
