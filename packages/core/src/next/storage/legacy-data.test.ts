@@ -1,13 +1,12 @@
 /* eslint-disable no-restricted-imports -- Node-only law reads the released writers' frozen artifacts; never shipped. */
 /** The 1.0 reset refuses 0.x data before creating anything (next/README.md). */
+import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { serialize } from "node:v8";
 import { gunzipSync } from "node:zlib";
 import fc from "fast-check";
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { expect, it } from "vitest";
-import { MinnowDatabase } from "../../engine/database.js";
-import { IndexedDbBlockStore } from "../../storage/indexeddb.js";
 import { MemoryOpfs } from "../../testing/opfs-shim.js";
 import {
   createReach,
@@ -17,12 +16,37 @@ import {
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { openIndexedDb } from "./idb-like.js";
+import {
+  hydrateLegacyIdb,
+  hydrateLegacyOpfs,
+  type LegacyIdbFixture,
+  type LegacyOpfsFixture,
+} from "./legacy-0x-fixtures.test-support.js";
 import { createOpfsBackend } from "./opfs.js";
 import { chooseBackend, encodeLegacySegment, LegacyDataError } from "./select.js";
 import { SimLocks } from "./sim-disk.js";
 
 (globalThis as { IDBKeyRange?: unknown }).IDBKeyRange ??= IDBKeyRange;
 const directory = new URL("../../../format-fixtures/", import.meta.url);
+const legacyDirectory = new URL("../../../format-fixtures/legacy-0x/", import.meta.url);
+const legacyManifest = JSON.parse(
+  readFileSync(new URL("manifest.json", legacyDirectory), "utf8"),
+) as {
+  readonly indexedDbSchemaVersion: number;
+  readonly opfsLayoutFormatVersion: number;
+  readonly files: Readonly<Record<string, { readonly bytes: number; readonly sha256: string }>>;
+};
+const legacyIdbFixture = JSON.parse(
+  readFileSync(new URL("indexeddb-0x.json", legacyDirectory), "utf8"),
+) as LegacyIdbFixture;
+const legacyOpfsFixture = JSON.parse(
+  readFileSync(new URL("opfs-0x.json", legacyDirectory), "utf8"),
+) as LegacyOpfsFixture;
+const legacyIdbSnapshots = JSON.parse(
+  gunzipSync(readFileSync(new URL("indexeddb-0x-snapshots.json.gz", legacyDirectory))).toString(
+    "utf8",
+  ),
+) as Readonly<Record<string, LegacyIdbFixture>>;
 const files = readdirSync(directory);
 const snapshots = files.filter((name) => name.endsWith(".minnow"));
 const frozen = files
@@ -246,14 +270,63 @@ for (const seed of seedsFor("next-legacy-refusal", [0xb201, 0xb202])) {
   });
 }
 
-it("refuses actual shipped I8 databases loaded from every frozen block/snapshot artifact", async () => {
+it("verifies frozen legacy-0x fixture hashes and refuses frozen I8 and O13 databases without mutation", async () => {
+  for (const [fileName, meta] of Object.entries(legacyManifest.files)) {
+    const raw = readFileSync(new URL(fileName, legacyDirectory));
+    expect(raw.byteLength, fileName).toBe(meta.bytes);
+    expect(createHash("sha256").update(raw).digest("hex"), fileName).toBe(meta.sha256);
+  }
+
+  // Real frozen I8 IndexedDB image written by the 0.x engine.
+  {
+    const factory = new IDBFactory();
+    const name = "orders";
+    await hydrateLegacyIdb(factory, name, legacyIdbFixture);
+    const before = await image(factory, name);
+    await refused(() => openNext(name, null, false, factory), "indexeddb");
+    await refused(async () => {
+      const opened = await openIndexedDb(factory, name);
+      opened.close();
+    }, "indexeddb");
+    expect(await image(factory, name)).toEqual(before);
+    expect(await factory.databases()).toEqual([
+      { name, version: legacyManifest.indexedDbSchemaVersion },
+    ]);
+  }
+
+  // Real frozen O13 OPFS image written by the 0.x engine.
+  {
+    const shim = new MemoryOpfs();
+    await hydrateLegacyOpfs(
+      (path, bytes) => shim.writeFileBytes(path, bytes),
+      "orders",
+      legacyOpfsFixture,
+    );
+    const before = await tree(shim.root);
+    let writes = 0;
+    shim.setWriteFault(() => {
+      writes++;
+      throw new Error("refusal must not write");
+    });
+    shim.setDeleteFault(() => {
+      writes++;
+      throw new Error("refusal must not delete");
+    });
+    const factory = new IDBFactory();
+    await refused(() => openNext("orders", shim, true, factory), "opfs");
+    await refused(() => openNext("orders", shim, false, factory), "opfs");
+    expect(await tree(shim.root)).toEqual(before);
+    expect(await factory.databases()).toEqual([]);
+    expect(writes).toBe(0);
+  }
+
+  // Real frozen I8 IndexedDB images imported from every frozen block2-snapshot*.minnow artifact.
   for (const artifact of snapshots) {
+    const fixture = legacyIdbSnapshots[artifact];
+    if (fixture === undefined) throw new Error(`Missing frozen I8 fixture for ${artifact}`);
     const factory = new IDBFactory();
     const name = `frozen-${artifact}`;
-    const store = await IndexedDbBlockStore.open({ name, indexedDB: factory });
-    const old = new MinnowDatabase(store);
-    await old.importSnapshot(new Uint8Array(readFileSync(new URL(artifact, directory))));
-    await old.close();
+    await hydrateLegacyIdb(factory, name, fixture);
     const before = await image(factory, name);
     await refused(() => openNext(name, null, false, factory), "indexeddb");
     expect(await image(factory, name)).toEqual(before);

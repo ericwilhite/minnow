@@ -1,3 +1,5 @@
+/* eslint-disable no-restricted-imports -- Node-only test reads committed 0.x refusal fixtures; never shipped. */
+import { readFileSync, readdirSync } from "node:fs";
 import { build } from "esbuild";
 import { IDBFactory as FakeIdbFactory, IDBKeyRange as FakeIdbKeyRange } from "fake-indexeddb";
 import { describe, expect, it } from "vitest";
@@ -24,6 +26,12 @@ import {
   deleteIndexedDbDatabase,
 } from "../storage/indexeddb.js";
 import { IDB_STORES, openIndexedDb } from "../storage/idb-like.js";
+import {
+  hydrateLegacyIdb,
+  type LegacyIdbFixture,
+} from "../storage/legacy-0x-fixtures.test-support.js";
+import { readSnapshotSummary } from "../format/snapshot.js";
+import { MemoryBackend } from "../storage/memory-store.js";
 import { clientLockName, hostLockName, ownerLockName } from "../owner/election.js";
 import { deleteHostLockName } from "../storage/owner-identity.js";
 import {
@@ -40,8 +48,6 @@ import { MinnowDatabase } from "../owner/database.js";
 import { MemoryOpfs } from "../../testing/opfs-shim.js";
 import { SimLocks } from "../storage/sim-disk.js";
 import { xxHash32 } from "../hash/xxhash32.js";
-import { MinnowDatabase as LegacyMinnowDatabase } from "../../engine/database.js";
-import { IndexedDbBlockStore } from "../../storage/indexeddb.js";
 import { LegacyDataError, StoreCorruptionError } from "../storage-errors.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { DEFAULT_MEMORY_LIMIT_BYTES } from "../owner/native-boot.js";
@@ -756,22 +762,19 @@ async function databaseNames(factory: IDBFactory): Promise<string[]> {
   return (await factory.databases()).map((info) => info.name ?? "").sort();
 }
 
-/** A real Minnow 0.x database written by the shipped 0.x IndexedDB writer, kept open or closed. */
-async function legacyWriter(factory: IDBFactory, name: string) {
-  const store = await IndexedDbBlockStore.open({ name, indexedDB: factory });
-  const db = new LegacyMinnowDatabase(store);
-  await db.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, item TEXT NOT NULL)");
-  await db.execute("INSERT INTO orders (id, item) VALUES (1, 'kettle'), (2, 'grinder')");
-  return db;
-}
+const formatFixturesDir = new URL("../../../format-fixtures/", import.meta.url);
+const legacyFixturesDir = new URL("../../../format-fixtures/legacy-0x/", import.meta.url);
+const frozenLegacyIdb = JSON.parse(
+  readFileSync(new URL("indexeddb-0x.json", legacyFixturesDir), "utf8"),
+) as LegacyIdbFixture;
 
-async function legacyRows(factory: IDBFactory, name: string): Promise<unknown[]> {
-  const db = new LegacyMinnowDatabase(await IndexedDbBlockStore.open({ name, indexedDB: factory }));
-  try {
-    return (await db.query("SELECT id, item FROM orders ORDER BY id")).rows;
-  } finally {
-    await db.close();
-  }
+/** Hydrates the frozen Minnow 0.x IndexedDB fixture (written by the real 0.x I8 writer). */
+async function seedLegacyIdb(
+  factory: IDBFactory,
+  name: string,
+  keepOpen = false,
+): Promise<IDBDatabase | undefined> {
+  return hydrateLegacyIdb(factory, name, frozenLegacyIdb, { keepOpen });
 }
 
 /** A real 1.0 IndexedDB database with a published root, closed. */
@@ -812,7 +815,7 @@ describe("minnow-core:* IndexedDB databases are classified by layout, never by n
   it("lists, refuses to delete, and refuses to open a real 0.x database named minnow-core:orders", async () => {
     const factory: IDBFactory = new FakeIdbFactory();
     // Minnow 0.x accepted any name: this is a 0.x database whose own name is "minnow-core:orders".
-    await (await legacyWriter(factory, "minnow-core:orders")).close();
+    await seedLegacyIdb(factory, "minnow-core:orders");
     await nativeStore(factory, "native");
     await foreignDatabase(factory, "minnow-core:foreign");
     const names = await databaseNames(factory);
@@ -854,14 +857,10 @@ describe("minnow-core:* IndexedDB databases are classified by layout, never by n
       StoreCorruptionError,
     );
 
-    // Nothing changed: same databases, versions, stores and records; the 0.x writer still reads.
+    // Nothing changed: same databases, versions, stores and records.
     expect(await databaseNames(factory)).toEqual(names);
     expect(await idbImage(factory, "minnow-core:orders")).toBe(legacyBefore);
     expect(await idbImage(factory, "minnow-core:foreign")).toBe(foreignBefore);
-    expect(await legacyRows(factory, "minnow-core:orders")).toEqual([
-      { id: 1, item: "kettle" },
-      { id: 2, item: "grinder" },
-    ]);
 
     // The real 1.0 database is deleted; the explicit 0.x API is what removes the 0.x one.
     await deleteDatabase("native", platform);
@@ -905,7 +904,7 @@ describe("minnow-core:* IndexedDB databases are classified by layout, never by n
       const opfsBefore = opfsFiles();
       expect(opfsBefore).not.toMatch(/data:-/u);
       // Beside it, an IndexedDB database of the prefixed name that 1.0 does not own.
-      if (neighbour === "0.x") await (await legacyWriter(factory, "minnow-core:orders")).close();
+      if (neighbour === "0.x") await seedLegacyIdb(factory, "minnow-core:orders");
       else await foreignDatabase(factory, "minnow-core:orders");
       const idbBefore = await idbImage(factory, "minnow-core:orders");
 
@@ -922,11 +921,6 @@ describe("minnow-core:* IndexedDB databases are classified by layout, never by n
       // Both survive whole: the OPFS store's every byte, the IndexedDB database's every record.
       expect(opfsFiles(), neighbour).toBe(opfsBefore);
       expect(await idbImage(factory, "minnow-core:orders"), neighbour).toBe(idbBefore);
-      if (neighbour === "0.x")
-        expect(await legacyRows(factory, "minnow-core:orders")).toEqual([
-          { id: 1, item: "kettle" },
-          { id: 2, item: "grinder" },
-        ]);
       const reopened = await openOpfs();
       try {
         expect((await reopened.query("SELECT id, item FROM orders ORDER BY id")).rows()).toEqual([
@@ -950,10 +944,12 @@ describe("minnow-core:* IndexedDB databases are classified by layout, never by n
       const factory: IDBFactory = new FakeIdbFactory();
       let armed = false;
       let injected = false;
+      let legacyBefore = "";
       const injectLegacy = async (at: typeof when) => {
         if (!armed || injected || at !== when) return;
         injected = true;
-        await (await legacyWriter(factory, "minnow-core:orders")).close();
+        await seedLegacyIdb(factory, "minnow-core:orders");
+        legacyBefore = await idbImage(factory, "minnow-core:orders");
       };
       const opfsPlatform: StoragePlatform = {
         navigator: {
@@ -1038,18 +1034,20 @@ describe("minnow-core:* IndexedDB databases are classified by layout, never by n
         expect(outcome, when).toEqual({ status: "fulfilled" });
         expect(opfsFiles(), when).toBe("log:- data:- root-0:- root-1:- epoch:-");
       }
-      // Either way the 0.x database is untouched and its writer still reads its rows.
+      // Either way the 0.x database is untouched byte-for-byte.
       expect(await databaseNames(factory), when).toEqual(["minnow-core:orders"]);
-      expect(await legacyRows(factory, "minnow-core:orders"), when).toEqual([
-        { id: 1, item: "kettle" },
-        { id: 2, item: "grinder" },
-      ]);
+      expect(await idbImage(factory, "minnow-core:orders"), when).toBe(legacyBefore);
     }
   }, 60_000);
 
-  it("refuses concurrent deletes and lists correctly while the 0.x writer holds its database open", async () => {
+  it("refuses concurrent deletes and lists correctly while a 0.x connection stays open", async () => {
     const factory: IDBFactory = new FakeIdbFactory();
-    const writer = await legacyWriter(factory, "minnow-core:orders");
+    const openLegacy = await seedLegacyIdb(factory, "minnow-core:orders", true);
+    if (openLegacy === undefined) throw new Error("Expected open legacy IDBDatabase");
+    let sawVersionChange = false;
+    openLegacy.onversionchange = () => {
+      sawVersionChange = true;
+    };
     try {
       const before = await idbImage(factory, "minnow-core:orders");
       const platform: StoragePlatform = { indexedDB: factory };
@@ -1075,19 +1073,55 @@ describe("minnow-core:* IndexedDB databases are classified by layout, never by n
         status: "rejected",
         reason: expect.any(LegacyDataError) as unknown,
       });
-      // The open 0.x writer keeps working, and saw no versionchange or deletion.
-      await writer.execute("INSERT INTO orders (id, item) VALUES (3, 'scale')");
+      expect(sawVersionChange).toBe(false);
+      expect(await idbImage(factory, "minnow-core:orders")).toBe(before);
+      // The open 0.x connection keeps working without seeing versionchange or deletion.
+      await new Promise<void>((resolve, reject) => {
+        const tx = openLegacy.transaction("blocks", "readwrite");
+        tx.objectStore("blocks").put(new Uint8Array([9, 8, 7]), "still-writable");
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error ?? new Error("tx aborted"));
+      });
       expect(await idbImage(factory, "minnow-core:orders")).not.toBe(before);
     } finally {
-      await writer.close();
+      openLegacy.close();
     }
-    expect(await legacyRows(factory, "minnow-core:orders")).toEqual([
-      { id: 1, item: "kettle" },
-      { id: 2, item: "grinder" },
-      { id: 3, item: "scale" },
-    ]);
     expect(await databaseNames(factory)).toEqual(["minnow-core:orders"]);
   }, 30_000);
+
+  it("refuses real frozen 0.x snapshot files with LegacySnapshotError without mutating a 1.0 database", async () => {
+    const legacySnapshots: Array<{ name: string; bytes: Uint8Array }> = [
+      {
+        name: "legacy-0x/snapshot-0x.minnow",
+        bytes: new Uint8Array(readFileSync(new URL("snapshot-0x.minnow", legacyFixturesDir))),
+      },
+      ...readdirSync(formatFixturesDir)
+        .filter((name) => name.endsWith(".minnow"))
+        .sort()
+        .map((name) => ({
+          name,
+          bytes: new Uint8Array(readFileSync(new URL(name, formatFixturesDir))),
+        })),
+    ];
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    try {
+      await db.execute("CREATE TABLE keep (id INTEGER PRIMARY KEY, label TEXT NOT NULL)");
+      await db.execute("INSERT INTO keep VALUES (1, 'intact')");
+      for (const snap of legacySnapshots) {
+        expect(() => readSnapshotSummary(snap.bytes), snap.name).toThrow(
+          snapshotErrors.LegacySnapshotError,
+        );
+        await expect(db.importSnapshot(snap.bytes), snap.name).rejects.toBeInstanceOf(
+          snapshotErrors.LegacySnapshotError,
+        );
+      }
+      expect((await db.query("SELECT id, label FROM keep ORDER BY id")).rows()).toEqual([
+        { id: 1, label: "intact" },
+      ]);
+    } finally {
+      await db.close();
+    }
+  });
 });
 
 describe("1.0 owner/entries barrel layer", () => {

@@ -1,0 +1,278 @@
+{
+  "schemaVersion": 8,
+  "stores": {
+    "blocks": [],
+    "catalog": [
+      {
+        "name": "byFtsBuildExpiry",
+        "keyPath": "ftsBuildExpiry",
+        "unique": false,
+        "multiEntry": false
+      },
+      {
+        "name": "byFtsBuildUpdatedAt",
+        "keyPath": "updatedAt",
+        "unique": false,
+        "multiEntry": false
+      },
+      {
+        "name": "byFtsRetirementUpdatedAt",
+        "keyPath": "retirementUpdatedAt",
+        "unique": false,
+        "multiEntry": false
+      },
+      {
+        "name": "byManifestBlockId",
+        "keyPath": "blockId",
+        "unique": true,
+        "multiEntry": false
+      },
+      {
+        "name": "byUniqueKeyBuildActive",
+        "keyPath": "activeBuildState",
+        "unique": false,
+        "multiEntry": false
+      },
+      {
+        "name": "byUniqueKeyBuildExpiry",
+        "keyPath": "activeExpiry",
+        "unique": false,
+        "multiEntry": false
+      }
+    ],
+    "gc": [],
+    "leases": [
+      {
+        "name": "byExpiry",
+        "keyPath": ["expiresAt", "id"],
+        "unique": false,
+        "multiEntry": false
+      }
+    ],
+    "manifests": [],
+    "segments": [
+      {
+        "name": "byTable",
+        "keyPath": "tableId",
+        "unique": false,
+        "multiEntry": false
+      }
+    ],
+    "snapshotHeaders": [],
+    "statistics": [],
+    "temp": [
+      {
+        "name": "byOwnerExpiry",
+        "keyPath": ["expiresAt", "ownerId"],
+        "unique": false,
+        "multiEntry": false
+      }
+    ],
+    "transactionJournal": [],
+    "transactions": [
+      {
+        "name": "byStatus",
+        "keyPath": "status",
+        "unique": false,
+        "multiEntry": false
+      }
+    ]
+  },
+  "records": {
+    "blocks": [
+      [
+        "06f10502-5eec-4fd1-885f-78f4ad001b19",
+        {
+          "$u8": "QlJQS+RKenUBABgAAgAAAKIAAAAsT7zEWgAAAPh2mFcOCo9WSAAAAGdOo8nad1MAQlJEQgIrlAoCACwAAgIAAAIAAAAAAAAAHQAAABEAAAARAAAAM2htDTNobQ17InpvbmVNYXAiOnsibWluIjoxLCJtYXgiOjJ9fQMAAAAAAADwPwAAAAAAAABAQlJEQovstsQCACwAAwMAAAIAAAAAAAAAAgAAABoAAAAaAAAApPSJ3aT0id17fQMAAAAABgAAAA0AAABrZXR0bGVncmluZGVy"
+        }
+      ]
+    ],
+    "catalog": [
+      [
+        "block-metadata/06f10502-5eec-4fd1-885f-78f4ad001b19",
+        {
+          "byteLength": 210,
+          "checksum": 1382258250
+        }
+      ],
+      ["catalog/epoch", 2],
+      ["catalog/schema-epoch", 1],
+      ["manifest/current", 0],
+      [
+        "row-id/db4e9675-9d5f-4209-aef1-f3900cd22fd7",
+        {
+          "$bigint": "3"
+        }
+      ],
+      [
+        "table/id/db4e9675-9d5f-4209-aef1-f3900cd22fd7",
+        {
+          "id": "db4e9675-9d5f-4209-aef1-f3900cd22fd7",
+          "name": "orders",
+          "columns": [
+            {
+              "id": "03e19150-17f0-4956-8960-8a95a125074e",
+              "name": "id",
+              "type": "number",
+              "integer": true,
+              "nullable": false
+            },
+            {
+              "id": "918ecfb9-f99c-417c-97ec-343161e595ec",
+              "name": "item",
+              "type": "string",
+              "nullable": false
+            }
+          ],
+          "revision": 0,
+          "managed": false,
+          "uniqueKeyColumnId": "03e19150-17f0-4956-8960-8a95a125074e",
+          "uniqueKeyLookupReady": true,
+          "createdAt": "2026-12-26T00:25:59.038Z"
+        }
+      ],
+      ["table/name/orders", "db4e9675-9d5f-4209-aef1-f3900cd22fd7"],
+      [
+        ["manifest-block", "06f10502-5eec-4fd1-885f-78f4ad001b19"],
+        {
+          "blockId": "06f10502-5eec-4fd1-885f-78f4ad001b19",
+          "byteLength": 210,
+          "checksum": 1382258250,
+          "addedVersion": 0,
+          "removedVersion": null
+        }
+      ],
+      [
+        ["unique-key-chunk", "db4e9675-9d5f-4209-aef1-f3900cd22fd7", 0, "number:1"],
+        {
+          "addedTokens": ["number:1", "number:2"],
+          "removedTokens": []
+        }
+      ],
+      [
+        ["unique-key-chunk-index", "db4e9675-9d5f-4209-aef1-f3900cd22fd7"],
+        {
+          "versions": [0],
+          "hasBase": false
+        }
+      ]
+    ],
+    "gc": [
+      [
+        "maintenance/quota",
+        {
+          "activeCompactionJobs": 0,
+          "terminalCompactionJobs": 0,
+          "activeGarbageCollectionJobs": 0,
+          "completedGarbageCollectionJobs": 0
+        }
+      ]
+    ],
+    "leases": [],
+    "manifests": [
+      [
+        0,
+        {
+          "version": 0,
+          "previousVersion": null,
+          "createdAt": "2026-12-26T00:25:59.072Z",
+          "liveBlockCount": 1,
+          "liveBlockBytes": 210,
+          "changedTableIds": ["db4e9675-9d5f-4209-aef1-f3900cd22fd7"]
+        }
+      ]
+    ],
+    "segments": [
+      [
+        "06f10502-5eec-4fd1-885f-78f4ad001b19",
+        {
+          "id": "06f10502-5eec-4fd1-885f-78f4ad001b19",
+          "tableId": "db4e9675-9d5f-4209-aef1-f3900cd22fd7",
+          "transactionId": "1b544af1-d99d-4d34-be6a-271a1de1259a",
+          "rowCount": 2,
+          "rowIdStart": {
+            "$bigint": "1"
+          },
+          "rowIdEndExclusive": {
+            "$bigint": "3"
+          },
+          "columnBlockIds": {
+            "03e19150-17f0-4956-8960-8a95a125074e": [
+              "06f10502-5eec-4fd1-885f-78f4ad001b19\u000003e19150-17f0-4956-8960-8a95a125074e"
+            ],
+            "918ecfb9-f99c-417c-97ec-343161e595ec": [
+              "06f10502-5eec-4fd1-885f-78f4ad001b19\u0000918ecfb9-f99c-417c-97ec-343161e595ec"
+            ]
+          },
+          "packedBlockId": "06f10502-5eec-4fd1-885f-78f4ad001b19",
+          "kind": "insert",
+          "keyColumnId": "03e19150-17f0-4956-8960-8a95a125074e",
+          "level": 0,
+          "logicalOrder": 0,
+          "commitOrdinal": 0,
+          "rowIdSpans": [],
+          "createdAt": "2026-12-26T00:25:59.072Z"
+        }
+      ]
+    ],
+    "snapshotHeaders": [],
+    "statistics": [
+      [
+        "resource/catalog",
+        {
+          "recordCount": 1,
+          "retainedBytes": 427,
+          "checksum": 3009069788
+        }
+      ],
+      [
+        "resource/global",
+        {
+          "stagedBlockCount": 0,
+          "stagedSegmentCount": 0,
+          "stagedBytes": 0,
+          "retiredHistoryBytes": 0
+        }
+      ],
+      [
+        "resource/records",
+        {
+          "manifestCount": 1,
+          "manifestBytes": 212,
+          "segmentCount": 1,
+          "segmentBytes": 704,
+          "checksum": 4061045862
+        }
+      ]
+    ],
+    "temp": [],
+    "transactionJournal": [
+      [
+        ["1b544af1-d99d-4d34-be6a-271a1de1259a", 0],
+        {
+          "blockIds": ["06f10502-5eec-4fd1-885f-78f4ad001b19"],
+          "segmentIds": ["06f10502-5eec-4fd1-885f-78f4ad001b19"]
+        }
+      ]
+    ],
+    "transactions": [
+      [
+        "1b544af1-d99d-4d34-be6a-271a1de1259a",
+        {
+          "id": "1b544af1-d99d-4d34-be6a-271a1de1259a",
+          "ownerId": "1b544af1-d99d-4d34-be6a-271a1de1259a/owner",
+          "expiresAt": "2026-12-26T00:26:29.054Z",
+          "snapshotVersion": null,
+          "status": "committed",
+          "revision": 2,
+          "startedAt": "2026-12-26T00:25:59.054Z",
+          "updatedAt": "2026-12-26T00:25:59.072Z",
+          "committedVersion": 0,
+          "journalChunkCount": 1,
+          "pendingBlockCount": 1,
+          "pendingSegmentCount": 1
+        }
+      ]
+    ]
+  }
+}
