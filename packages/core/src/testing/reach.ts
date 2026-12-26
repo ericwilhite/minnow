@@ -18524,6 +18524,7 @@ export const SILENT_STORAGE_REACH = [
   "an import in the page that may be stored",
   "an import in the worker that is not stored",
   "an import in the worker that may be stored",
+  "a page that cannot open again",
 ] as const;
 
 /** A flush that meets the full disk beside a large commit (`full-storage-race-generated`). */

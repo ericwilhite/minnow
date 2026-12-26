@@ -325,6 +325,17 @@ for (const seed of SEEDS.slice(0, 16))
     const began = performance.now();
     const ended = await outcome("an import", db.importSnapshot(snapshot));
     expect(performance.now() - began).toBeLessThan(IMPORT_BOUND_MS);
+    if (ended.state === "failed" && where === "page" && random() < 0.7) {
+      // The page opens the database again by itself. Storage takes the new owner, then stops again.
+      idb.recover();
+      idb.answer = ({ mode, stores }) =>
+        mode === "readonly" && stores === "roots" ? "never" : "now";
+      const asked = performance.now();
+      const read = await outcome("a read while the page reopens", db.query("SELECT 1 AS n"));
+      expect(performance.now() - asked).toBeLessThan(IMPORT_BOUND_MS);
+      expect(read).toMatchObject({ state: "failed", error: { effect: "none" } });
+      reach.reach("a page that cannot open again");
+    }
     await outcome("close()", db.close());
     idb.recover();
     db = await open("page");

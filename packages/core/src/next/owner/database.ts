@@ -6,11 +6,12 @@
  * opened again (`Owner.onReopenDue`). This database does that itself, on the same client: requests
  * made meanwhile wait and go to the new owner. If the disk is too full even to open, requests fail
  * with `StoreQuotaError` and the open is tried again, each time later (`RestartPace`); those made
- * during a try wait for it. After any other error the open is tried again as well, while requests
- * wait, until the tries come as seldom as they get: then requests fail and the tries go on. What
- * would fail the same way each time (startup-errors.ts) ends this database.
+ * during a try wait for it. So it is when storage stopped answering: the try waited long enough.
+ * After any other error the open is tried again as well, while requests wait, until the tries come
+ * as seldom as they get: then requests fail and the tries go on. What would fail the same way each
+ * time (startup-errors.ts) ends this database.
  */
-import { StoreQuotaError, quotaRefusal } from "../storage-errors.js";
+import { StoreQuotaError, quotaRefusal, storageUnresponsive } from "../storage-errors.js";
 import { MinnowDatabaseClient } from "./database-client.js";
 import type { ClientStatus } from "./api.js";
 import { ProtocolClient } from "./client.js";
@@ -117,7 +118,12 @@ export class MinnowDatabase extends MinnowDatabaseClient {
           try {
             return await openOwner(again);
           } catch (error) {
-            if (isTerminalStartupError(error) || quotaRefusal(error) !== null || givesUp())
+            if (
+              isTerminalStartupError(error) ||
+              quotaRefusal(error) !== null ||
+              storageUnresponsive(error) !== null ||
+              givesUp()
+            )
               throw error;
             console.error("Native owner could not open again; trying again", error);
             await new Promise<void>((resolve) => {
