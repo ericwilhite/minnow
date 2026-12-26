@@ -37,7 +37,7 @@
  * - **Scratch** (`ScratchSpace`). The spill service's byte space: never flushed, never named by a
  *   root, emptied on open. OPFS: the `spill` file. IndexedDB: a dedicated `spill` object store.
  *
- * ## Startup order (lead rulings R13/R16.6; the ownership track drives it)
+ * ## Startup order
  * 1. `acquire` the fence (Web Lock, then handles or epoch).
  * 2. `open` the store session.
  * 3. Open the extent space (`extents.ts` `OpenExtentSpace`): read the current and previous roots
@@ -115,7 +115,7 @@
  *   epoch fence checked inside every read-write transaction, ArrayBuffer values (never Blobs) and
  *   byte records keyed by offset; over the platform's IndexedDB in browsers, over `sim-idb.ts` (a
  *   write-ahead log on the simulated disk, same crash model) in the storage kit.
- *   **Platform assumption** (decided 2026-11-05): data, log and spill writes commit `relaxed`;
+ *   **Platform assumption**: data, log and spill writes commit `relaxed`;
  *   `publish` and `flushLog` commit `strict`. Guarantees 1 and 3 then rest on each engine keeping
  *   one write-ahead log per database and committing in order, so that a strict commit makes every
  *   earlier relaxed commit durable too (Chromium's LevelDB log, Firefox's and WebKit's SQLite in
@@ -247,8 +247,8 @@ export interface OwnerLease {
   /**
    * Closes handles and releases the lock. Idempotent. The owner awaits it before terminating its
    * worker (IndexedDB: in-flight transactions finish, bounded, then any left are aborted, and the
-   * connection closes before the lock is released; WebKit can otherwise block IndexedDB for the
-   * session: DECISIONS.md "Step-down"). Backends with transactions to settle report them.
+   * connection closes before the lock is released, so WebKit cannot leave IndexedDB blocked for the
+   * session). Backends with transactions to settle report them.
    *
    * Rejects with `ReleaseUnsettledError` when an aborted transaction never reported its end within
    * a second bound: the lock is released and the connection closed anyway, so a successor can take

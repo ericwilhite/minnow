@@ -13,6 +13,8 @@ Minnow 1.0 stores every database in the same crash-safe extent space and write-a
 | **IndexedDB** (`createIndexedDbBackend`) | Automatic fallback (Firefox / Safari private browsing) | Fast                                  | Yes                     | Yes            |
 | **Memory** (`MemoryBackend`)             | Unit tests, ephemeral analysis, building snapshots     | Fastest (RAM only)                    | No                      | Single context |
 
+If you create the IndexedDB backend yourself, open its connection with `database: () => openIndexedDb(indexedDB, "minnow-core:my-app")`. The `minnow-core:` prefix is how `listDatabases()` and `deleteDatabase()` find the database.
+
 ### Automatic selection (`chooseBackend`)
 
 In your owner worker, use `chooseBackend(database, globalThis)` from `@minnowdb/core/worker/auto`. It picks **OPFS** whenever the browser supports worker sync access handles, falls back to **IndexedDB** when OPFS is unavailable (such as Firefox or Safari private-browsing windows), and falls back to **Memory** when neither persistent store is available (such as Safari Lockdown Mode).

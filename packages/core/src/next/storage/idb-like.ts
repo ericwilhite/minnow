@@ -142,7 +142,10 @@ function keyRange(range: IdbRange | null): IDBKeyRange | null {
 
 const NATIVE_IDB_PREFIX = "minnow-core:";
 
-/** Opens (creating if needed) the database `name` on the platform's IndexedDB. */
+/**
+ * Opens (creating if needed) the IndexedDB database `name`, as the `database` option of
+ * `createIndexedDbBackend` needs it.
+ */
 export async function openIndexedDb(factory: IDBFactory, name: string): Promise<IdbDatabaseLike> {
   // Unversioned inspection precedes the native schema upgrade, including direct callers.
   if (name.startsWith(NATIVE_IDB_PREFIX) && name.length > NATIVE_IDB_PREFIX.length)

@@ -1,4 +1,4 @@
-/** Private decoded external store over the native live protocol. No polling or SQL replay. */
+/** External store for a reactive SQL live query (`useSyncExternalStore`-compatible and async-iterable). */
 import { ioLink, ownedController } from "../signals.js";
 import type { Param, Result, Row } from "./api.js";
 import {

@@ -84,8 +84,8 @@ export function defaultMemoryLimitBytes(
 export interface OwnerBootOptions {
   readonly backend: StorageBackend;
   /**
-   * Optional owner memory cap in bytes. Defaults to `DEFAULT_MEMORY_LIMIT_BYTES` (256 MiB), or less
-   * on a low-memory device (`defaultMemoryLimitBytes`).
+   * Memory cap in bytes. Defaults to 256 MiB, or less on a device that reports little memory:
+   * 128 MiB at 4 GiB or less, 64 MiB at 2 GiB or less.
    */
   readonly memoryLimitBytes?: number;
   readonly durability?: "strict" | "relaxed";

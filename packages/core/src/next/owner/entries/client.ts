@@ -2,7 +2,6 @@
 export { MinnowDatabaseClient } from "../database-client.js";
 export type {
   CheckIntegrityOptions,
-  ClientLifecycle,
   CompactOptions,
   CompactReport,
   CorruptIndexReport,
@@ -13,9 +12,8 @@ export type {
   ReindexReport,
   WireMigrationPlan,
   WireMigrationStep,
-  WritePathStats,
 } from "../database-client.js";
-export { connectClient, subscribeClientStatus } from "../client-connect.js";
+export { connectClient } from "../client-connect.js";
 export type { ClientConnectionOptions } from "../client-connect.js";
 export { classifyError } from "../classify-error.js";
 export type { ErrorClassification, ErrorKind } from "../classify-error.js";
@@ -85,6 +83,8 @@ export {
   timestampFromDate,
   unixMillisFromTimestamp,
 } from "../../temporal.js";
+export type { PhysicalType } from "../../types.js";
+export type { Int128Values, Int64Values, WideCoefficients } from "../../vector/vector.js";
 
 export {
   CancelledError,
