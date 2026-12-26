@@ -146,8 +146,9 @@ A statement that changes many rows pays its fixed costs once for each step, not 
   names the table, a full-text index, or a live query. They are also visited inside an explicit
   transaction, and below `CLEAR_TABLE_ROWS` (8,192) rows.
 - Other deletes read only the columns of the table's indexes.
-- UPDATE and DELETE take up to 2,048 rows in a step, bounded by bytes. A read that the cap refuses is
-  done in halves, down to 256 rows.
+- UPDATE and DELETE take up to 2,048 rows in a step, bounded by bytes. A step whose read or whose
+  write the cap refuses is done in halves, down to 256 rows. Once a write was refused, the statement
+  keeps to the smaller size. A refused step has written nothing, so nothing is undone.
 - Index keys go in as a sorted batch. A flush reads that order and sorts nothing. A refused batch
   adds nothing.
 - An index build is an external sort (`write/index-build.ts`), so its memory does not grow with the
