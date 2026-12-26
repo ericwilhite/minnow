@@ -102,14 +102,8 @@ describe("published package shape", () => {
     const manifest = JSON.parse(
       await readFile(join(repoRoot, "packages", "core", "package.json"), "utf8"),
     ) as { files?: string[] };
-    expect(manifest.files).toContain("!dist/storage/fixture-shape.*");
-    expect(manifest.files).toContain("!dist/engine/storage-test-helpers.*");
     expect(manifest.files).toContain("!dist/testing/**");
     expect(manifest.files).toContain("!dist/next/testing/**");
-    expect(manifest.files).toContain("!dist/engine/client-audit-harness.*");
-    expect(manifest.files).toContain("!dist/storage/indexeddb-audit-helpers.*");
-    expect(manifest.files).toContain("!dist/storage/opfs/power-loss-model.*");
-    expect(manifest.files).toContain("!dist/storage/opfs/leader-test-helpers.*");
   });
 
   it("ships the 1.0 engine (src/next) while keeping its test harnesses out of the tarball", async () => {
@@ -231,7 +225,6 @@ describe("published core tarball", () => {
         unpackedSize: number;
         files: Array<{ path: string }>;
       }>;
-      expect(report?.files.map(({ path }) => path)).not.toContain("dist/engine/query-cache.d.ts");
       expect(report?.files.map(({ path }) => path)).not.toContain(
         "dist/testing/semantic-corpus.js",
       );
@@ -251,7 +244,7 @@ describe("published core tarball", () => {
         );
       reportPhase("inspect JavaScript");
       // Minnow 1.0 published tarball budgets (1.0 engine + shared SQL front end + declarations;
-      // 0.x storage/worker/client runtimes and all test harnesses excluded).
+      // all test harnesses excluded).
       expect(report?.size, "packed bytes").toBeLessThanOrEqual(3_100_000);
       expect(report?.unpackedSize, "unpacked bytes").toBeLessThanOrEqual(13_500_000);
       const emitted = await readFile(join(isolatedCore, "dist", "engine", "optimizer.js"), "utf8");

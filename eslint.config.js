@@ -75,14 +75,6 @@ export default tseslint.config(
       "vitest.config.ts",
       "apps/site/tests/serve-dist.mjs",
       "apps/site/scripts/*.mjs",
-      "packages/core/src/engine/sql-conformance.test.ts",
-      "packages/core/src/engine/sql-mutation-conformance.test.ts",
-      // Neither executor runs a correlated subquery without the rewrite, so the rewrite's
-      // differential tests need node:sqlite as the oracle for the original statement.
-      "packages/core/src/engine/decorrelate.test.ts",
-      "packages/core/src/engine/delta-scan.test.ts",
-      "packages/core/src/engine/scan-kernels.test.ts",
-      "packages/core/src/engine/window-execution.test.ts",
       // Reads the test sources and the soak runner off disk to prove every recorded regression
       // seed is iterated by exactly one suite the soak explores.
       "packages/core/src/testing/seeds.test.ts",
@@ -91,13 +83,7 @@ export default tseslint.config(
       "packages/core/src/testing/reach-union.test.ts",
       // The Playwright runner's shared config and its flaky-test reporter are Node processes.
       "playwright*.mjs",
-      // Reads the checked-in format fixtures off disk; they are the databases earlier builds
-      // wrote, and there is nowhere else to keep them.
-      "packages/core/src/storage/format-compatibility.test.ts",
-      // Reads the package's own sources off disk to assert the layering rules between the
-      // storage contract, the adapter toolkit, and the engine.
-      "packages/core/src/storage/contract-boundaries.test.ts",
-      // The same, for the rebuild core's module layers (next/README.md).
+      // Reads the package's own sources off disk to assert the module layers (next/README.md).
       "packages/core/src/next/dependency-rules.test.ts",
       // Node-only bundle inspection and real worker-thread qualification; never shipped.
       "packages/core/src/next/owner/client-isolation.test.ts",
@@ -171,8 +157,6 @@ export default tseslint.config(
       "packages/core/src/next/exec/agg/fused.test.ts",
       // Bundles the built package with esbuild to prove the storage adapters tree-shake.
       "packages/core/src/tree-shaking.test.ts",
-      // Bundles and imports a temporary minified client to check error identity across RPC.
-      "packages/core/src/engine/worker-boundary-minified.test.ts",
       // Bundles the built Kysely adapter and applies deterministic gzip size ratchets.
       "packages/kysely/src/tree-shaking.test.ts",
       "scripts/**/*.{ts,mts,mjs}",
