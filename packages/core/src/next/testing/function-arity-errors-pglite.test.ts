@@ -32,7 +32,7 @@ const CASES: ReadonlyArray<readonly [sql: string, message: string]> = [
     "SELECT percent_rank(1) OVER () FROM a",
     "WITHIN GROUP is required for ordered-set aggregate percent_rank",
   ],
-  ["SELECT current_timestamp(1) IS NOT NULL AS x", "CURRENT_TIMESTAMP(precision) is not supported"],
+  ["SELECT current_timestamp(1) IS NOT NULL AS x", "CURRENT_TIMESTAMP(1) is not supported"],
 ];
 
 describe("function argument errors", () => {

@@ -88,6 +88,22 @@ const CASES: ReadonlyArray<readonly [sql: string, message: string, source?: "pub
   ["SELECT '[]'::json -> 1.5", "-> array positions are integers"],
   ["SELECT '{}'::json ->> true", "->> keys are member names or array positions"],
   ["SELECT 1 FROM jsonb_array_elements('[1]') AS x(a, b)", 'table "x" has 1 columns available but'],
+  ["SELECT 1 FROM (SELECT 1) AS x(a, b)", 'table "x" has 1 columns available but'],
+  ["SELECT array_agg('x') FROM a", "function array_agg(unknown) is not unique"],
+  ["SELECT any_value('x') FROM a", "could not determine polymorphic type"],
+  ["SELECT is_json('1')", "function is_json does not exist"],
+  [
+    "SELECT * FROM JSON_TABLE('{', '$' COLUMNS (v INT PATH '$')) j",
+    "invalid input syntax for type",
+  ],
+  [
+    `SELECT * FROM JSON_TABLE('"\\u0000"', '$' COLUMNS (v TEXT PATH '$')) j`,
+    "unsupported Unicode escape sequence",
+  ],
+  [
+    "SELECT * FROM JSON_TABLE('{}', '$.a' COLUMNS (v INT PATH '$')) j",
+    "JSON_TABLE row path supports only",
+  ],
   [
     "SELECT 1 FROM a RIGHT JOIN jsonb_array_elements(to_jsonb(a.id)) AS x ON true",
     "invalid reference to FROM-clause entry for table in the arguments of x",

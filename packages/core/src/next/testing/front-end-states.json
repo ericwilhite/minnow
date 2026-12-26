@@ -381,6 +381,31 @@
   },
   {
     "file": "query.ts",
+    "message": "function X(unknown) is not unique",
+    "state": "42725"
+  },
+  {
+    "file": "query.ts",
+    "message": "could not determine polymorphic type because input has type unknown",
+    "state": "42804"
+  },
+  {
+    "file": "query.ts",
+    "message": "unsupported Unicode escape sequence",
+    "state": "22P05"
+  },
+  {
+    "file": "query.ts",
+    "message": "invalid input syntax for type json",
+    "state": "22P02"
+  },
+  {
+    "file": "query.ts",
+    "message": "JSON_TABLE row path supports only $ and $[*]",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
     "message": "SET TIME ZONE X is not supported: every datetime is an instant in UTC",
     "state": "0A000"
   },
@@ -691,6 +716,11 @@
   },
   {
     "file": "query.ts",
+    "message": "X(X) is not supported: the smallest precision is 3 (milliseconds)",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
     "message": "X array positions are integers",
     "state": "42883"
   },
@@ -703,11 +733,6 @@
     "file": "query.ts",
     "message": "NOW takes no arguments",
     "state": "42883"
-  },
-  {
-    "file": "query.ts",
-    "message": "X(precision) is not supported: the engine keeps milliseconds",
-    "state": "0A000"
   },
   {
     "file": "query.ts",
@@ -752,6 +777,11 @@
   {
     "file": "query.ts",
     "message": "X takes no arguments",
+    "state": "42883"
+  },
+  {
+    "file": "query.ts",
+    "message": "function is_json does not exist: write the predicate, x IS JSON",
     "state": "42883"
   },
   {

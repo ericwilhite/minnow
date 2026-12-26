@@ -13506,6 +13506,9 @@ class Parser {
         this.#keyword("AS");
         outputAlias = this.#identifier();
         explicit = true;
+      } else if (this.#bareLabelAhead()) {
+        outputAlias = this.#identifier();
+        explicit = true;
       }
       let column: string | undefined;
       if (expression.kind === "column") {
@@ -15549,6 +15552,22 @@ class Parser {
     return source;
   }
 
+  /**
+   * The precision of `CURRENT_TIMESTAMP(3)`. The clock has milliseconds, so 3 digits and more say
+   * nothing new; fewer would have to round it.
+   */
+  #clockPrecision(name: string): void {
+    const token = this.#peek();
+    const digits =
+      token.kind === "number" ? integerInput(token.numericSource ?? token.text, 32) : 0;
+    if (typeof digits !== "bigint") throw new TypeError("Expected integer precision");
+    this.#index++;
+    if (digits < 3n)
+      throw new TypeError(
+        `${name}(${String(digits)}) is not supported: the smallest precision is 3 (milliseconds)`,
+      );
+  }
+
   /** A column label written without AS: an identifier that no clause or operator can claim. */
   #bareLabelAhead(): boolean {
     const token = this.#peek();
@@ -16615,18 +16634,12 @@ class Parser {
       if (this.#symbolAhead("(")) {
         this.#expectPunctuation("(");
         if (this.parsingTypeModifiers) return this.#modifierFunctionArguments();
-        // NOW has no overload with arguments (PostgreSQL's 42883); CURRENT_TIME,
-        // CURRENT_TIMESTAMP, LOCALTIME and LOCALTIMESTAMP take a precision PostgreSQL accepts and
-        // this engine does not. CURRENT_DATE takes none, a syntax error below.
+        // NOW has no overload with arguments (PostgreSQL's 42883). CURRENT_DATE takes none either,
+        // a syntax error below; the others take a precision.
         if (this.#peek().text !== ")" && upper === "NOW")
           throw new TypeError("NOW takes no arguments");
-        if (
-          this.#peek().text !== ")" &&
-          ["CURRENT_TIME", "CURRENT_TIMESTAMP", "LOCALTIME", "LOCALTIMESTAMP"].includes(upper)
-        )
-          throw new TypeError(
-            `${upper}(precision) is not supported: the engine keeps milliseconds`,
-          );
+        if (/^(?:CURRENT_TIME|LOCALTIME)(?:STAMP)?$/u.test(upper) && this.#peek().text !== ")")
+          this.#clockPrecision(upper);
         this.#expectPunctuation(")");
       }
       this.usesStatementDatetime = true;
@@ -16707,35 +16720,29 @@ class Parser {
       return { kind: "call", name: "OVERLAY", arguments: args };
     }
     if (upper === "TRIM" && this.#peek().text === "(") {
-      // E021-09 and T056: TRIM([[LEADING|TRAILING|BOTH] [characters] FROM] source). The plain
-      // TRIM(x) and TRIM(x, chars) spellings fall through to the ordinary call path.
+      // E021-09 and T056: TRIM([LEADING|TRAILING|BOTH] [characters] FROM source), and PostgreSQL's
+      // TRIM([side] source [, characters]). A plain TRIM falls through to the ordinary call path.
       const restore = this.#index;
       this.#expectPunctuation("(");
-      let side: "LEADING" | "TRAILING" | "BOTH" | undefined;
-      for (const candidate of ["LEADING", "TRAILING", "BOTH"] as const) {
-        if (this.#isKeyword(candidate)) {
-          this.#keyword(candidate);
-          side = candidate;
-          break;
-        }
+      const side = (["LEADING", "TRAILING", "BOTH"] as const).find((word) => this.#isKeyword(word));
+      if (side !== undefined) this.#keyword(side);
+      const name = side === "LEADING" ? "LTRIM" : side === "TRAILING" ? "RTRIM" : "TRIM";
+      const first = this.#isKeyword("FROM") ? undefined : this.#expression();
+      if (this.#isKeyword("FROM")) {
+        this.#keyword("FROM");
+        const source = this.#expression();
+        this.#expectPunctuation(")");
+        return {
+          kind: "call",
+          name,
+          arguments: first === undefined ? [source] : [source, first],
+        };
       }
-      if (side !== undefined || !this.#isKeyword("FROM")) {
-        // Without a side keyword this is only the standard form if a FROM follows the
-        // characters, so parse one expression and check.
-        let characters: Expression | undefined;
-        if (!this.#isKeyword("FROM")) characters = this.#expression();
-        if (this.#isKeyword("FROM")) {
-          this.#keyword("FROM");
-          const source = this.#expression();
-          this.#expectPunctuation(")");
-          const name = side === "LEADING" ? "LTRIM" : side === "TRAILING" ? "RTRIM" : "TRIM";
-          return {
-            kind: "call",
-            name,
-            arguments: characters === undefined ? [source] : [source, characters],
-          };
-        }
-        if (side !== undefined) throw new TypeError(`TRIM ${side} requires FROM`);
+      if (side !== undefined && first !== undefined) {
+        const args = [first];
+        if (this.#punctuation(",")) args.push(this.#expression());
+        this.#expectPunctuation(")");
+        return { kind: "call", name, arguments: args };
       }
       this.#index = restore;
     }
