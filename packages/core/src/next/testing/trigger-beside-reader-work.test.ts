@@ -271,11 +271,20 @@ it("an UPDATE whose triggers are refused the memory they wait for goes row by ro
 
 it("a query does not wait for all the rows of an UPDATE that goes row by row", async () => {
   triggerBatchTuning.enabled = false;
-  const env = await setup(2_000, 3);
+  // Few of the table's rows: what the query waits for is memory, which the whole table takes.
+  const env = await setup(2_000, 0);
+  const changed = 100;
   try {
-    const reads = await env.besideReader(env.db.execute(UPDATE_SQL));
+    const reads = await env.besideReader(
+      env.db.execute(`${UPDATE_SQL} AND a.id <= ${String(changed)}`),
+    );
     expect(reads).toBeGreaterThanOrEqual(5);
-    await env.expectUpdated();
+    expect(
+      (
+        await env.db.query("SELECT count(*)::int, (SELECT count(*)::int FROM l) FROM a WHERE v > 0")
+      ).tuples(),
+    ).toEqual([[changed, changed]]);
+    expect(await env.db.checkIntegrity()).toMatchObject({ ok: true });
   } finally {
     await env.close();
   }

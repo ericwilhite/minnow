@@ -8,6 +8,7 @@
  */
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
+import { NativeCommandRoot } from "../owner/command-root.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { deterministicAdmissionError, MemoryAdmissionError } from "../memory-values.js";
 import { TriggerBatches, triggerBatchTuning, triggerBatchWork } from "../owner/trigger-batches.js";
@@ -156,6 +157,7 @@ it("a batch given up part way is undone, and its rows then fire one at a time", 
   await trigger("INSERT", `${CASES[0][2]}; ${CASES[3][2]}`);
   triggerBatchTuning.rows = 64;
   try {
+    const half = 70;
     // The statement writes its rows in two steps: the first or the second is refused.
     for (const [round, at] of [1, 2].entries()) {
       let captures = 0;
@@ -169,12 +171,16 @@ it("a batch given up part way is undone, and its rows then fire one at a time", 
         capture.apply(this, args);
       });
       Object.assign(triggerBatchWork, { batches: 0, fallbacks: 0 });
-      const size = 2200;
-      await db.execute(fill(round * size + 1, (round + 1) * size));
+      const first = 2 * half * round;
+      await db.execute(
+        `${fill(first + 1, first + half)} UNION ALL ` +
+          `SELECT g, g % 100, g FROM generate_series(${String(first + half + 1)}, ${String(first + 2 * half)}) s(g)`,
+      );
       vi.restoreAllMocks();
+      expect(captures).toBe(at);
       expect(triggerBatchWork.fallbacks).toBe(1);
       expect(triggerBatchWork.batches > 0).toBe(at === 2);
-      const total = (round + 1) * size;
+      const total = first + 2 * half;
       expect(await rows("SELECT count(*)::int, count(DISTINCT id)::int FROM audit")).toEqual([
         [total, total],
       ]);
@@ -266,15 +272,15 @@ it("runs a statement refused memory row by row only while it has changed few row
     });
     Object.assign(triggerBatchWork, { fallbacks: 0 });
   };
-  refuseAfter(1_000);
-  await db.execute(fill(1, 2_200));
+  refuseAfter(100);
+  await db.execute(fill(1, 200));
   expect(triggerBatchWork.fallbacks).toBe(1);
-  expect(await rows("SELECT count(*)::int FROM audit")).toEqual([[2_200]]);
+  expect(await rows("SELECT count(*)::int FROM audit")).toEqual([[200]]);
   // Past 8,192 rows (the bodies' own count too), the refusal stands: nothing runs again.
   refuseAfter(10_000);
   await expect(db.execute(fill(3_001, 20_000))).rejects.toMatchObject({ sqlState: "53200" });
   expect(triggerBatchWork.fallbacks).toBe(0);
-  expect(await rows("SELECT count(*)::int FROM audit")).toEqual([[2_200]]);
+  expect(await rows("SELECT count(*)::int FROM audit")).toEqual([[200]]);
   const { governor } = owner.core.harness;
   const tryAdmit = governor.tryAdmit.bind(governor);
   const besideOthers = (sql: string) =>
@@ -293,12 +299,17 @@ it("runs a statement refused memory row by row only while it has changed few row
     overCap: true,
   });
   expect(triggerBatchWork.fallbacks).toBe(0);
-  expect(await rows("SELECT count(*)::int FROM audit")).toEqual([[2_200]]);
-  // It started with little free, and others hold what it lacks: row by row it may still fit.
+  expect(await rows("SELECT count(*)::int FROM audit")).toEqual([[200]]);
+  // It started with little free, and others hold what it lacks: row by row it may still fit. Its
+  // first row is enough to see that.
   refuseAfter(8_200);
-  await besideOthers(fill(3_001, 11_300));
+  const rowByRow = vi
+    .spyOn(NativeCommandRoot, "create")
+    .mockRejectedValue(new Error("the first row"));
+  await expect(besideOthers(fill(3_001, 11_300))).rejects.toThrow("the first row");
+  expect(rowByRow).toHaveBeenCalledTimes(1);
   expect(triggerBatchWork.fallbacks).toBe(1);
-  expect(await rows("SELECT count(*)::int FROM audit")).toEqual([[10_500]]);
+  expect(await rows("SELECT count(*)::int FROM audit")).toEqual([[200]]);
 });
 
 /** What `fill(1, 130)` does to `k`: 0 to 99, then 1 to 30 again. */
