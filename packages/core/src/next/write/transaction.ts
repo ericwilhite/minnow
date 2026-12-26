@@ -34,7 +34,6 @@ import {
 import type { MaybePromise } from "../access/key-index.js";
 import {
   BatchTooLargeError,
-  CardinalityViolationError,
   CheckViolationError,
   ConflictKind,
   ForeignKeyViolationError,
@@ -53,6 +52,7 @@ import {
   type TableRules,
   type TableWriteOptions,
   type TableWriter,
+  RepeatedTargetError,
 } from "../access/modify.js";
 import {
   type Snapshot,
@@ -5140,7 +5140,7 @@ export class TableWriterImpl implements TableWriter {
         const rowId = base + locator;
         const keep = (seen: boolean) => {
           if (seen) {
-            if (this.#onRepeat === "error") throw new CardinalityViolationError(this.tableId, row);
+            if (this.#onRepeat === "error") throw new RepeatedTargetError(this.tableId, row);
             return;
           }
           touched?.add(rowId);

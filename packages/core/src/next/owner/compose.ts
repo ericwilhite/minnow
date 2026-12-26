@@ -81,7 +81,7 @@ import {
 } from "../../engine/schema-wire.js";
 import { migrateCatalog, type MigrationOptions } from "./catalog-migration.js";
 import { inspectCatalog } from "../lower/catalog-schema.js";
-import type { Statement, TableRules } from "../access/modify.js";
+import { RepeatedTargetError, type Statement, type TableRules } from "../access/modify.js";
 import type { Snapshot } from "../access/snapshot.js";
 import type {
   Savepoint,
@@ -2875,7 +2875,10 @@ class ComposedSession implements EngineSession {
   ): Run {
     const owner = this.#owner();
     const run = this.#write(input, context);
-    const done = this.#abortOnFailure(run.done, owner);
+    const outcome = run.done.catch((error: unknown) => {
+      throw repeatedKeyRefusal(error, input);
+    });
+    const done = this.#abortOnFailure(outcome, owner);
     done.catch(() => undefined);
     return {
       results: run.results,
@@ -3241,6 +3244,16 @@ function resolveBatchConflictWhere(
     collation: null,
     type: { kind: "bool" },
   };
+}
+
+/** A `db.update()` with two rows for one stored row fails as `typedTable().update()` does. */
+function repeatedKeyRefusal(
+  error: unknown,
+  input: Pick<BatchWritePayload, "op" | "table">,
+): unknown {
+  return error instanceof RepeatedTargetError && input.op === "update"
+    ? new TypeError(`Duplicate key in update: two rows address the same row of ${input.table}`)
+    : error;
 }
 
 function batchWriteCommand(raw: unknown): "INSERT" | "UPDATE" | "DELETE" {
@@ -3646,7 +3659,8 @@ function buildKeyedBatchModify(
       deferGenerated: generatedCols.length > 0,
       input: emptyValues,
       assigned: [],
-      onRepeat: "first",
+      // A repeated key: db.delete() deletes the row once, db.update() refuses (`repeatedKeyRefusal`).
+      onRepeat: op === "update" ? "error" : "first",
       uniqueTargets: false,
       onConflict: null,
       returning: returning?.exprs ?? null,
@@ -3858,7 +3872,7 @@ function buildKeyedBatchModify(
     deferGenerated: generatedCols.length > 0,
     input: projectRel,
     assigned: assignedDefs.map((def) => def.id),
-    onRepeat: "first",
+    onRepeat: op === "update" ? "error" : "first",
     uniqueTargets: false,
     onConflict: null,
     returning: returning?.exprs ?? null,

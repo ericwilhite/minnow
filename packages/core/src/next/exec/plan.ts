@@ -1,6 +1,6 @@
 import { compileFastPoint, tryFastPoint } from "./fast-point.js";
 import { resultFrameMetadataBytes } from "./result-sink.js";
-import { MODIFY_TARGET_SET_BYTES, targetSetRoom } from "./modify-target-set.js";
+import { MODIFY_TARGET_SET_BYTES, targetSetRoom, tracksTargets } from "./modify-target-set.js";
 import { BatchInputSource, batchInputMinimumBytes, checkInputTypes } from "./batch-input.js";
 import { NativeTargetGuard } from "./native-target-guard.js";
 import { statementRuleReach } from "./statement-reach.js";
@@ -2186,7 +2186,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           rel.kind === "upsert" ||
           rel.kind === "merge" ||
           rel.usesRules ||
-          (rel.onRepeat === "first" && !rel.uniqueTargets)
+          tracksTargets(rel)
         ) {
           if (
             rel.returning !== null &&

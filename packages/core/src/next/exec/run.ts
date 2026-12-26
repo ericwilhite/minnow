@@ -4,6 +4,7 @@ import type { PhysicalType } from "../types.js";
 import type { NativeInputTargets } from "./native-target-guard.js";
 import type { NativeParameterBinding } from "./native-parameters.js";
 import { ModifySpool, stepSpoolRows, modifySpoolBytes, wideRowStepBytes } from "./modify-spool.js";
+import { tracksTargets } from "./modify-target-set.js";
 import { sourceValueBytes } from "./input-size-plan.js";
 import type { Operator, Transfer } from "./pipeline.js";
 import { ColumnStore } from "./column-store.js";
@@ -691,7 +692,7 @@ export class QueryRuntime {
       this.plan.root.kind !== "merge" &&
       this.plan.root.kind !== "truncate" &&
       !this.plan.root.usesRules &&
-      this.plan.root.onRepeat !== "first" &&
+      !tracksTargets(this.plan.root) &&
       !this.#directBatchInsert()
     );
   }

@@ -539,6 +539,9 @@ export class CardinalityViolationError extends ConstraintError {
   }
 }
 
+/** The input of one UPDATE or DELETE names a row twice (`onRepeat: "error"`). */
+export class RepeatedTargetError extends CardinalityViolationError {}
+
 /**
  * Resolves catalog table/column/constraint names for a constraint violation error so callers and
  * logs see human-readable names alongside the stable numeric IDs.

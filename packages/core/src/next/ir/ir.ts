@@ -663,7 +663,8 @@ export type Rel =
       readonly assigned: readonly number[];
       /**
        * A second update or delete of the same row in this statement: `"error"` raises PostgreSQL's
-       * cardinality violation, SQLSTATE 21000 (MERGE, ON CONFLICT DO UPDATE); `"first"` keeps the
+       * cardinality violation, SQLSTATE 21000 (MERGE, ON CONFLICT DO UPDATE; `db.update()` reports
+       * it as its own `TypeError`); `"first"` keeps the
        * first and skips the repeat (UPDATE … FROM, DELETE … USING, as PostgreSQL does).
        * (access/ `TableWriteOptions.onRepeat`.)
        */

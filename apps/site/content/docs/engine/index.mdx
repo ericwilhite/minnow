@@ -42,6 +42,7 @@ console.log(res.affectedRows, res.rows());
 ### Missing and repeated keys
 
 - **A key that no row has** changes nothing and is not an error: `db.update()` and `db.delete()` return `affectedRows: 0` for it. Check `affectedRows` when the row must exist, or use `db.upsert()`.
+- **A key listed twice** in `db.update()` is refused with a `TypeError` when a row has that key, and nothing changes, because Minnow cannot know which values you want. `typedTable().update()` refuses it too. Keys that SQL compares as equal count as the same key, such as a UUID in upper and lower case. Merge such rows before you call `db.update()`.
 - **A key listed twice** in `db.delete()` deletes its row once.
 
 ## Columnar batch input (fastest bulk loads)

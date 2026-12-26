@@ -15,7 +15,8 @@ for the semver and stored-format compatibility policy.
 
 - **Missing keys.** `db.update()` and `db.delete()` with a key that no row has affect 0 rows. They do not
   fail. See [missing and repeated keys](/docs/engine#missing-and-repeated-keys).
-- **Repeated keys.** `db.delete()` accepts a key listed twice and deletes its row once.
+- **Repeated keys.** `db.delete()` accepts a key listed twice and deletes its row once. `db.update()`
+  refuses it with a `TypeError`.
 - **Errors in a transaction.** After a statement fails inside `db.transaction()`, later statements fail
   with `25P02` and nothing is committed, even if your callback catches the error. Use a savepoint to go on.
 - **Changed primary keys.** The old key no longer finds the row. Replace old keys that your app still
@@ -141,6 +142,9 @@ for the semver and stored-format compatibility policy.
 - **Arguments.** SQL that is not a string, `params` that is not an array, and `SharedArrayBuffer`s (or
   views backed by one) fail at once with `TypeError`. `upsert(..., { conflictWhere })` refuses cyclic or
   very deeply nested arrays.
+- **Repeated keys in `db.update()`.** A key listed twice in one call now fails with a `TypeError`, as in
+  `typedTable().update()`. Before, only the first of its rows was used, without an error. See
+  [missing and repeated keys](/docs/engine#missing-and-repeated-keys).
 - **Statements while a cursor is open.** Inside a transaction, a statement issued while a cursor is
   open is now always refused with a `TypeError` until you finish or close the cursor. Before, it ran if
   the cursor's rows were few enough, so a loop could pass on a small table and fail on real data.
