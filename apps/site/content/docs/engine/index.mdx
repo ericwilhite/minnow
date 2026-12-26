@@ -39,6 +39,11 @@ const res = await db.upsert("products", incomingRows, {
 console.log(res.affectedRows, res.rows());
 ```
 
+### Missing and repeated keys
+
+- **A key that no row has** changes nothing and is not an error: `db.update()` and `db.delete()` return `affectedRows: 0` for it. Check `affectedRows` when the row must exist, or use `db.upsert()`.
+- **A key listed twice** in `db.delete()` deletes its row once.
+
 ## Columnar batch input (fastest bulk loads)
 
 When importing tens of thousands of rows, pass `ColumnarInput` instead of building thousands of row objects:
