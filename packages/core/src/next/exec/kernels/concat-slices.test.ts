@@ -1,4 +1,4 @@
-/** R23.5: a compact NULL array can have millions of elements; bitmap work is sliced. */
+/** A compact NULL array can have millions of elements; bitmap work is sliced. */
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../../testing/seeds.js";

@@ -662,7 +662,7 @@ describe("aggregation against PostgreSQL (PGlite, generated)", () => {
     180_000,
   );
 
-  it("review B4-p2d-1: an int4 minimum beside an overflowing SUM: the 22003 is the SUM's", async () => {
+  it("an int4 minimum beside an overflowing SUM: the 22003 is the SUM's", async () => {
     // Unquoted, −2147483648::int4 failed in PostgreSQL itself (22003, integer out of range), and
     // the suite took that for SUM(f)'s 22003: a false accept. Quoted, the input stands
     // (SUM(i) alone has a value), and SUM(f)'s 22003 is PostgreSQL's answer.
@@ -688,7 +688,7 @@ describe("aggregation against PostgreSQL (PGlite, generated)", () => {
     );
   });
 
-  it("review B4-p2d-2: refuses an invalid unused input even when SUM has the same SQLSTATE", async () => {
+  it("refuses an invalid unused input even when SUM has the same SQLSTATE", async () => {
     const rows: Row[] = [1e308, 1e308].map((f) => ({
       k: 1,
       t: "a",
@@ -719,7 +719,7 @@ describe("aggregation against PostgreSQL (PGlite, generated)", () => {
   });
 
   it.each(SEEDS)(
-    "review B4-p2d-2: a masked group's overflow needs an independent execution (seed %i)",
+    "a masked group's overflow needs an independent execution (seed %i)",
     async (seed) => {
       const reach = createReach("next-aggregate-overflow-masking", [
         "positive earlier overflow",

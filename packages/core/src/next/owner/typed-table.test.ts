@@ -945,10 +945,9 @@ describe("typedTable REAL and NUMERIC key parts in composite keys", () => {
 });
 
 describe("typedTable reads each caller value once", () => {
-  // Astra re-audit #3: a composite key's getter was read by the duplicate check and again by
-  // each predicate (3 times in update, 2 in delete). One returning 1 to the check and the float
-  // midpoint 1.0000001192092896 afterwards passed the check as a distinct key, then bound two
-  // predicates for the same row, and one key's update was silently lost.
+  // A composite key's getter must be read once rather than by the duplicate check and again by
+  // each predicate; otherwise a getter returning 1 then 1.0000001192092896 passes the duplicate
+  // check, binds two predicates to the same row, and silently loses one update.
   let db: MinnowDatabase;
   const readings = table(
     "readings",
@@ -1066,10 +1065,9 @@ describe("typedTable reads each caller value once", () => {
 });
 
 describe("typedTable binds the key values it checked, whatever caller code changes later", () => {
-  // Astra final audit P2: two distinct Date keys passed the duplicate check, then a getter in
-  // `changes` ran `d1.setTime(d2.getTime())` before the predicates bound the caller's Date: both
-  // predicates addressed d2's row and d1's update was silently lost. A Uint8Array key changed in
-  // place did the same. Key parts are private copies now, taken before any caller code runs.
+  // Key parts are private copies taken before any caller code runs, so a getter in `changes`
+  // mutating a Date (`d1.setTime(d2.getTime())`) or a Uint8Array in place after the duplicate
+  // check cannot retarget predicates onto another row and lose an update.
   let db: MinnowDatabase;
   const stamped = table("stamped", { at: column.datetime().unique(), label: column.string() });
   const blobs = table("blobs", { id: column.bytea().unique(), label: column.string() });
@@ -1275,7 +1273,7 @@ describe("typedTable binds the key values it checked, whatever caller code chang
   });
 
   it("snapshots and deduplicates cross-realm Date and Uint8Array keys", async () => {
-    // Astra final audit P2: cross-realm Date and Uint8Array bypassed `instanceof` checks in
+    // Cross-realm Date and Uint8Array must not bypass `instanceof` checks in
     // snapshotKeyPart / keyIdentity / bindTimestamp, allowing getter mutation to lose updates
     // and equal mixed-realm keys to slip past duplicate rejection.
     const foreignDate = (iso: string): Date =>
@@ -1393,8 +1391,8 @@ describe("typedTable binds the key values it checked, whatever caller code chang
   });
 
   it("refuses detached and out-of-bounds Uint8Array keys instead of matching empty bytes", async () => {
-    // Astra audit @ 6770d33e1: an out-of-bounds Uint8Array over a shrunk ResizableArrayBuffer
-    // reports byteLength 0 and previously copied as empty bytes, updating the empty-bytea row.
+    // An out-of-bounds Uint8Array over a shrunk ResizableArrayBuffer reports byteLength 0 and
+    // must be refused rather than copied as empty bytes.
     const blobsHandle = typedTable(db, blobs);
     await blobsHandle.insert([
       { id: new Uint8Array(0), label: "empty" },

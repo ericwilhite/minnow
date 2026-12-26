@@ -206,7 +206,7 @@ describe("fused scalar NUMERIC sums and shared SUM/AVG state against PostgreSQL"
     180_000,
   );
 
-  it("keeps no reference to a fused batch's coefficients once push returns (review B4-p2c-1)", async () => {
+  it("keeps no reference to a fused batch's coefficients once push returns", async () => {
     // A forced collection: the WeakRef clears only if nothing (the operator included) holds it.
     v8.setFlagsFromString("--expose-gc");
     const gc = vm.runInNewContext("gc") as () => void;
@@ -260,7 +260,7 @@ describe("fused scalar NUMERIC sums and shared SUM/AVG state against PostgreSQL"
     await op.finish();
   });
 
-  it("charges every buffer the operator builds, the fused totals included (review B4-p2c-1)", () => {
+  it("charges every buffer the operator builds, the fused totals included", () => {
     const counting = () => {
       const c = {
         held: 0,

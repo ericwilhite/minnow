@@ -2,11 +2,10 @@
  * Every wait of a query's preparation carries what the statement keeps (`besides`), so one that
  * could never be served beside it is refused typed instead of waiting forever.
  *
- * Found by the admission-ordering council (2026-11-24, S3): a preparation admission made while the
- * attempt held nothing (source recipe, parameter sizing, read-step sizing, a dictionary probe)
- * queued without the statement's holdings, so point 5 could not bound it. A statement holding the
- * writer turn in an open transaction, asking for more than fits beside its own rows, waited
- * forever and blocked every admission behind it.
+ * A preparation admission made while the attempt holds nothing (source recipe, parameter sizing,
+ * read-step sizing, a dictionary probe) must still pass the statement's holdings so point 5 bounds
+ * it; otherwise a statement holding the writer turn in an open transaction, asking for more than
+ * fits beside its own rows, waits forever and blocks every admission behind it.
  *
  * Law: GOVERNOR-WAIT-POLICY point 5 (next/memory/README.md): a request whose statement keeps
  * holdings carries them and is refused typed (53200) when it could never be served beside them;
@@ -108,8 +107,8 @@ const turn = () =>
   );
 
 it("keeps a bounded preparation admission in the holder queue it names (holdsCredit)", async () => {
-  // #71 review P2: the bounded path dropped `holdsCredit`, so a holder's follow-up queued as a
-  // new admission behind ordinary admissions its own release had to serve.
+  // The bounded path must preserve `holdsCredit`, or a holder's follow-up queues as a
+  // new admission behind ordinary admissions its own release has to serve.
   const governor = new Governor(16 * MiB);
   const running = await governor.admit({
     label: "running holder",
@@ -151,8 +150,8 @@ it("keeps a bounded preparation admission in the holder queue it names (holdsCre
 });
 
 it("returns a preparation admission cancelled between its service and its adoption", async () => {
-  // #71 review P3: served, then cancelled before the facade adopted it, the 5 MiB grant still went
-  // to the caller that had stopped waiting.
+  // If served and then cancelled before the facade adopts it, the 5 MiB grant must be returned
+  // rather than handed to a caller that has stopped waiting.
   const governor = new Governor(16 * MiB);
   const blocker = await governor.admit({
     label: "blocker",

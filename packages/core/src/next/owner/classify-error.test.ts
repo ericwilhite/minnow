@@ -322,7 +322,7 @@ describe("1.0 classifyError()", () => {
       sqlState: null,
     });
 
-    // StoreLockedError matched by name or code (cross-realm / Lane 2 compatible).
+    // StoreLockedError matched by name or code (cross-realm compatible).
     expect(classifyError({ name: "StoreLockedError", message: "locked" })).toEqual({
       kind: "locked",
       retryable: false,
@@ -625,9 +625,9 @@ describe("1.0 classifyError()", () => {
     // Law (GOVERNOR-WAIT-POLICY point 5; memory-values.ts `overCap`): a refusal that fails the same
     // way on every retry, on an idle database too, is not retryable: a minimum above the cap, or
     // one that cannot fit beside what its own statement keeps or beside memory held for good. Only
-    // a knot of several waiting statements unties once one of them finishes: retryable. The own
-    // and lifetime refusals were reported retryable (Fable High, final triad review): a client
-    // retried a SQL INSERT of a 64 MiB value forever.
+    // a knot of several waiting statements unties once one of them finishes: retryable. Own
+    // and lifetime refusals must not be retryable, or a client would retry a SQL INSERT of a
+    // 64 MiB value forever.
     const MiB = 1 << 20;
     const refusalOf = async (work: Promise<unknown>): Promise<MemoryAdmissionError> => {
       const outcome = await work.then(

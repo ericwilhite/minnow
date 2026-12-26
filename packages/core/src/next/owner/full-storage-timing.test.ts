@@ -1,5 +1,5 @@
 /**
- * Law (the lead's ruling): the first owner that storage fails is replaced at once or nearly so, and
+ * Law: the first owner that storage fails is replaced at once or nearly so, and
  * the wait grows from there to `restartMs`, whoever starts the owners.
  */
 import { afterEach, expect, it, vi } from "vitest";

@@ -236,7 +236,7 @@ it.each(seedsFor("aggregate-hybrid-new-groups", [0xb4b5, 0xb4b6]))(
 );
 
 /**
- * The spilled output loop yields once its slice is due (R23.4; PR #81 review, A-1): over the
+ * The spilled output loop yields once its slice is due: over the
  * in-memory spill service every tape read settles in a microtask, so a loop that checks no deadline
  * emits all its spilled groups in one task whatever its downstream does. The sink's first push
  * Every push of the sink spends a whole slice and queues an immediate; any task yield runs it, so
@@ -244,8 +244,8 @@ it.each(seedsFor("aggregate-hybrid-new-groups", [0xb4b5, 0xb4b6]))(
  */
 /**
  * Its spilled output paces itself: the slice is spent in the downstream push (`push`), or by the
- * decode of an output batch after the tape's directory already paced its page (`decode`: #84 round
- * 2 review, only this one rejects dropping the check before each push).
+ * decode of an output batch after the tape's directory already paced its page (`decode`, which
+ * rejects dropping the deadline check before each push).
  */
 for (const spend of ["push", "decode"] as const)
   it(`its spilled output yields a task once the slice is due (spent in the ${spend})`, async () => {

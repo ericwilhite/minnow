@@ -9,7 +9,7 @@ import {
  * The protocol client: one client's side of protocol.ts over a MessagePort — the handshake,
  * sequencing and the outstanding window (sequence.ts), resendability, frame releases, stream
  * dictionaries, cancellation, idle-timeout and step-down events, and reconnecting with resends.
- * The public API (api.ts) is built on it in increment 3; Node tests drive it over a
+ * The public API (api.ts) is built on it; Node tests drive it over a
  * MessageChannel.
  *
  * ## Releases

@@ -1,5 +1,4 @@
-/** The lead's no-higher-fitting-peak rule. These ceilings were captured from
- * main82e4aa00 on four unequal-width batches, never from candidate output.
+/** No-higher-fitting-peak ceilings captured on four unequal-width batches.
  * They are memory acceptance baselines, not a SQL semantics oracle.
  */
 import fc from "fast-check";

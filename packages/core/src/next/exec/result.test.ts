@@ -77,7 +77,7 @@ class CountingSource implements BatchSource {
 
 /**
  * A toy result sink: copies batches into an exactly sized frame charged to its grant, sealing at
- * `targetRows` or early when the consumer is waiting (`demand`). The real sink (Phase 2) does the
+ * `targetRows` or early when the consumer is waiting (`demand`). The real sink (`ResultSink`) does the
  * same over every vector form, with stream dictionaries.
  */
 class ToySink implements Operator {

@@ -57,7 +57,7 @@ describe("declaredColumnType (DECISIONS.md C5)", () => {
   });
 
   it("refuses a type name the catalog does not have (42704)", () => {
-    // The new catalog has no named types yet (CREATE TYPE is refused, R17.7), so `mood` names
+    // The catalog has no named types yet (CREATE TYPE is refused), so `mood` names
     // nothing, as in PostgreSQL before CREATE TYPE mood.
     const t = columns("CREATE TABLE t (a mood)");
     expect(() => type(t.a)).toThrow(PlanningError);

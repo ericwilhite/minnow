@@ -1,9 +1,8 @@
 /**
- * R23.4 for window emission, by phase order (as sort-lifecycle's resident case does): the first
+ * Yield ordering for window emission (as sort-lifecycle's resident case checks): the first
  * output push takes a whole slice and queues an immediate, and the next push must come after a
  * task yield, which runs it. The downstream answers every push "blocked" with an already-resolved
- * ready() (exec/slices.ts runSliced), and many partitions make emission many pushes. From the
- * independent review of the sliced-job yield fix; it fails on main for both window paths.
+ * ready() (exec/slices.ts runSliced), and many partitions make emission many pushes.
  */
 import { describe, expect, it } from "vitest";
 import { mulberry32 } from "../../testing/seeds.js";

@@ -1218,7 +1218,7 @@ describe("scan lifecycle, budget, and pacing", () => {
         liveRowCount: 0,
         segments,
       };
-      // Pushed on group segments (B2 selects nothing); the whole filter on memory segments.
+      // Pushed on group segments (page pruning selects nothing); the whole filter on memory segments.
       const scan = scanOf(table, space, cmp("=", col(0, I32), lit(numbers(I32, [2]))), {
         columns: [1],
         // 1 ms per reading: every few rejected ranges end a 4 ms slice.

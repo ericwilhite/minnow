@@ -8,7 +8,7 @@
  *   page lifetime: across reconnects and owner changes.
  * - A seq is **resolved** when the client holds its terminal reply, or has failed it locally
  *   without ever sending it. (The public API's early `OutcomeUnknownError { reason:
- *   "unresponsive" }`, api.ts, increment 3, leaves a write unresolved: its reply is still
+ *   "unresponsive" }`, api.ts, leaves a write unresolved: its reply is still
  *   collected.) A read-only cursor is resolved once its frames reach its caller, while it still
  *   streams (client.ts `#releaseWatermark`): it is never resent from then on, and a read records
  *   no outcome, so the owner keeps nothing for it. One open cursor therefore never pins the

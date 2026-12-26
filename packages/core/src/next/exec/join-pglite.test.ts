@@ -47,7 +47,7 @@ afterAll(async () => {
 
 /**
  * (k1 int, k2 text, v int[, pad text]): small domains so keys repeat, NULLs in keys and payload;
- * `pad` bytes of payload make every row wide (review B7-p2a #1).
+ * `pad` bytes of payload make every row wide.
  */
 function table(random: () => number, rows: number, pad = 0): Row[] {
   return Array.from({ length: rows }, (_, i): Row => [
@@ -88,7 +88,7 @@ interface Case {
   readonly nullSafe: readonly boolean[];
   readonly correlated?: number;
   readonly withResidual: boolean;
-  /** Mark only: the subquery's WHERE (ruling R20.5). */
+  /** Mark only: the subquery's WHERE. */
   readonly withFilter?: boolean;
   /** Rows carry the wide pad column. */
   readonly wide?: boolean;
@@ -138,7 +138,7 @@ function sqlFor(c: Case): string {
             : `(${tested.map((t) => `p.${t}`).join(", ")})`;
         return `SELECT p.*, ${left} IN (SELECT ${tested.map((t) => `b.${t}`).join(", ")} ${from}) FROM p`;
       }
-      // Ruling R20.1: the three-valued OR of the whole condition, PostgreSQL's `= ANY`.
+      // Three-valued OR of the whole condition, PostgreSQL's `= ANY`.
       const cond = [...tested.map((t) => `p.${t} = b.${t}`), RESIDUAL_SQL].join(" AND ");
       return `SELECT p.*, true = ANY (SELECT (${cond}) ${from}) FROM p`;
     }
@@ -155,7 +155,7 @@ const filter = (p: Row, b: Row): boolean | null => {
   return x === null || y === null ? null : y > x - 40;
 };
 
-// [] is a join on its residual alone (ruling R24.2; a FULL one is checked against PostgreSQL's
+// [] is a join on its residual alone (a FULL one is checked against PostgreSQL's
 // rewrite, LEFT JOIN UNION ALL the unmatched build rows, since PostgreSQL refuses it: 0A000).
 const KEYS: ReadonlyArray<readonly number[]> = [[0], [1], [0, 1], []];
 
@@ -242,8 +242,8 @@ describe("hash join vs PostgreSQL", () => {
       }
     }, 120_000);
 
-  // Review B7-p2a #1: wide values at the minimum grant spill page by page and row by row, with
-  // loans sized per bounded step (60 × 32 KiB and 180 × 8 KiB build rows were refused before).
+  // Wide values at the minimum grant spill page by page and row by row, with
+  // loans sized per bounded step (including 60 × 32 KiB and 180 × 8 KiB build rows).
   for (const seed of seedsFor("next-hash-join-pglite-wide", [0xb7f00d]))
     for (const [pad, rows] of [
       [32_768, 60],
@@ -255,7 +255,7 @@ describe("hash join vs PostgreSQL", () => {
       }, 300_000);
 });
 
-describe("B9 short text boundaries against PostgreSQL", () => {
+describe("short text boundaries against PostgreSQL", () => {
   const reach = createReach("b9-short-join-sql", JOIN_SHORT_SQL_REACH);
   for (const seed of seedsFor("b9-short-join-sql", [0xb9f75, 0xb9f76]))
     it(`all kinds, dictionary identity and minimum-grant spill seed ${String(seed)}`, async () => {

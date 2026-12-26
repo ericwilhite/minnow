@@ -2,9 +2,9 @@
  * Per-governor state (the phase idle pool) is found through every facade: a preparation facade
  * over a session's wrapper resolves to the governor itself.
  *
- * Found by #68's review (Neon, P3): a wrapper (a Proxy adding options to a session's admissions)
- * under a preparation facade was not unwrapped, so each wrapped query made its own
- * "executor/phase-idle" pool instead of sharing the governor's.
+ * A wrapper (a Proxy adding options to a session's admissions) under a preparation facade must
+ * unwrap to the underlying governor, so each wrapped query shares the governor's
+ * "executor/phase-idle" pool instead of creating its own.
  *
  * Law: exec/phase-pool.ts, "one shared idle account per governor".
  */
