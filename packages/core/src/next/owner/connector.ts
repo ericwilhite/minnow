@@ -713,7 +713,7 @@ export class OwnerConnector {
     const before = this.#released;
     this.#released = ending.then(
       () => before,
-      async (error: unknown) => (await before) ?? error,
+      async (error: unknown) => (await before) ?? (error as Error),
     );
   }
 
@@ -722,10 +722,10 @@ export class OwnerConnector {
    * relaxed commits are lost or may be (`OwnerHandle.stepDown`), else null. An owner that ended
    * before counts until this context connects to another.
    */
-  get released(): Promise<unknown> {
+  get released(): Promise<Error | null> {
     return this.#released;
   }
-  #released: Promise<unknown> = Promise.resolve(null);
+  #released: Promise<Error | null> = Promise.resolve(null);
 
   close(): void {
     if (this.#status === "closed") return;
