@@ -123,7 +123,7 @@ describe("log frame envelope", () => {
 });
 
 describe("multipart transactions", () => {
-  it("drops an incomplete transaction and exposes the last complete boundary (review probe)", () => {
+  it("drops an incomplete transaction and exposes the last complete boundary", () => {
     const frames = transactions([1, 3]);
     const [firstEnd] = ends(frames);
     const scan = scanLog(concat(frames.slice(0, 3).map((f) => f.bytes)), [null, null], INCARNATION);
@@ -210,7 +210,7 @@ describe("log header slots and the acknowledged boundary", () => {
     );
   });
 
-  it("validates the whole boundary tuple (review probes: interior ack, wrong ack LSN, empty)", () => {
+  it("validates the whole boundary tuple (interior ack, wrong ack LSN, empty)", () => {
     const frames = transactions([1, 3]);
     const bytes = concat(frames.map((f) => f.bytes));
     const [firstEnd = 0, secondEnd = 0] = ends(frames);
@@ -249,7 +249,7 @@ describe("log header slots and the acknowledged boundary", () => {
   });
 });
 
-describe("incremental recovery scan (review A1-2 finding 10)", () => {
+describe("incremental recovery scan", () => {
   it("scans a log far larger than its memory cap, one window at a time, with the same result", async () => {
     // The scan's memory is its admitted `RECOVERY_SCAN_BYTES`: one window, never the whole log.
     const CAP = RECOVERY_SCAN_BYTES;
@@ -477,7 +477,7 @@ describe("windowed recovery reads", () => {
   });
 });
 
-describe("recovery memory (review A1-3 finding 7)", () => {
+describe("recovery memory", () => {
   const MiB = 1024 * 1024;
   const reader = (bytes: Uint8Array, reads: number[] = []) => ({
     length: bytes.length,

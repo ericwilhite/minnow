@@ -117,7 +117,7 @@ describe("every transaction of a connection runs through one serialized chain", 
   });
 });
 
-describe("one chain per connection object, across acquisitions and backends (review B1-p2h-2 finding 1)", () => {
+describe("one chain per connection object, across acquisitions and backends", () => {
   it("the reviewer's simulator probe: a steal's fence waits for the predecessor's transaction", async () => {
     const inner = simIndexedDb(new SimDisk());
     let held = false;

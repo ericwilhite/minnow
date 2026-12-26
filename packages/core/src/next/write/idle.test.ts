@@ -34,7 +34,7 @@ async function load(path: WritePathImpl, t: number, from: number, rows: number):
   }
 }
 
-describe("idle publish (ruling R10)", () => {
+describe("idle publish", () => {
   it("publishes one no-change root when merge-retired space waits, then stays quiet", async () => {
     const harness = new Harness("strict", "memory", 8, undefined, {
       merges: { fanIn: 2 },
@@ -149,7 +149,7 @@ describe("level-0 stall", () => {
   });
 });
 
-describe("idle publish and close (review B3-p2b-2 B3)", () => {
+describe("idle publish and close", () => {
   async function gated(sim: boolean) {
     const harness = new Harness("strict", sim ? "sim" : "memory", 8, undefined, {
       merges: { fanIn: 2 },

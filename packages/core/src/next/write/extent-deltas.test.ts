@@ -217,7 +217,7 @@ async function locate(statement: Statement, table: number, id: number): Promise<
   return out.locators[0] ?? 0;
 }
 
-describe("extent deltas (ruling R25)", () => {
+describe("extent deltas", () => {
   const SEEDS = seedsFor("next-write-extent-deltas", [701, 702, 703, 704]);
   for (const seed of SEEDS)
     it(`replaying the deltas gives each root's reachable extents (seed ${String(seed)})`, async () => {
@@ -790,7 +790,7 @@ async function oneTable(path: WritePathImpl): Promise<number> {
   return t;
 }
 
-describe("a sink whose commit or abort throws (review B3-p2b-4 D1)", () => {
+describe("a sink whose commit or abort throws", () => {
   it("a throwing commit after a durable merge: installed, never retried, the path fails (the reviewer's probe)", async () => {
     const harness = new Harness("strict", "memory", 4, undefined, {
       merges: { mode: "manual", fanIn: 2 },
@@ -942,8 +942,8 @@ describe("a sink whose commit or abort throws (review B3-p2b-4 D1)", () => {
       });
 });
 
-describe("root-listed keeper pages (R8/R25)", () => {
-  it("a root-listed page is held under R8: not reused while a pin can reach it", async () => {
+describe("root-listed keeper pages", () => {
+  it("a root-listed page is held while a pin can reach it and not reused", async () => {
     const harness = new Harness("strict", "memory", 4, undefined, { merges: { mode: "off" } });
     let page: { offset: number; length: number } | null = null;
     let retireNow = false;
@@ -1000,7 +1000,7 @@ describe("root-listed keeper pages (R8/R25)", () => {
     await harness.close();
   });
 
-  it("with no pin, a retired page waits for the next publish like a released extent: the previous root stays intact (R8)", async () => {
+  it("with no pin, a retired page waits for the next publish like a released extent: the previous root stays intact", async () => {
     // R8 (storage/extents.ts): space retired by the publish of generation g is reused only once
     // g + 1 is durable; until then the other root slot holds g − 1, the root a reopen may choose,
     // so whatever it reaches must stay readable. Every writer of generation g allocates before

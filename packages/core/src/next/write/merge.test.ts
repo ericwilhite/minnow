@@ -597,7 +597,7 @@ describe("merges in the engine (generated)", () => {
 
 // ── Ruling R23 ──────────────────────────────────────────────────────────────────────────────
 
-describe("merge slices (ruling R23)", () => {
+describe("merge slices", () => {
   async function loaded(rows: number) {
     const harness = new Harness("relaxed", "memory", rows / 8, undefined, {
       merges: { mode: "manual" },

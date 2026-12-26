@@ -15,7 +15,7 @@ const SEEDS = seedsFor("next-idb-index", [0x1d4, 31]);
 
 const filled = (length: number, byte: number) => new Uint8Array(length).fill(byte);
 
-describe("the in-memory index (finding 4)", () => {
+describe("the in-memory index", () => {
   it.each(SEEDS)("matches a naive model through growth, churn and shrinking (seed %i)", (seed) => {
     const random = mulberry32(seed);
     const index = new IntervalIndex();

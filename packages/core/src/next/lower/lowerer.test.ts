@@ -131,7 +131,7 @@ describe("DDL", () => {
     });
   });
 
-  it("lowers owned identity and named enum declarations (R17.7)", () => {
+  it("lowers owned identity and named enum declarations", () => {
     const { catalog } = database(
       "CREATE TYPE mood AS ENUM ('sad', 'ok')",
       "CREATE TABLE t (id SERIAL PRIMARY KEY, state mood)",
@@ -215,7 +215,7 @@ describe("SELECT", () => {
     expect(lowered.columns.map((column) => column.name)).toEqual(["name"]);
   });
 
-  it("groups, aggregates and renders int8 by ruling R17.1", () => {
+  it("groups, aggregates, and renders int8 with declared render hints", () => {
     const { run } = database(...RETAIL);
     const lowered = query(
       run(
@@ -474,7 +474,7 @@ describe("other statements", () => {
     expect(run("SHOW server_version")).toMatchObject({ kind: "utility", show: { value: "16.0" } });
   });
 
-  it("prepares deeply nested JOIN ON EXISTS in linear O(N) catalog reads (R20)", () => {
+  it("prepares deeply nested JOIN ON EXISTS in linear O(N) catalog reads", () => {
     const { catalog } = database(
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER)",
       "CREATE TABLE u2 (id INTEGER PRIMARY KEY, key2 INTEGER)",

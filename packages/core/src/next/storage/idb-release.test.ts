@@ -69,7 +69,7 @@ function instrumentedFactory() {
   return { factory: { open } as unknown as IDBFactory, natives };
 }
 
-describe("a release whose wait runs out aborts, settles, closes, then unlocks (finding 1)", () => {
+describe("a release whose wait runs out aborts, settles, closes, then unlocks", () => {
   it("the reviewer's probe: no native transaction is live when the next owner gets the lock", async () => {
     const { factory, natives } = instrumentedFactory();
     const locks = new SimLocks();
@@ -239,7 +239,7 @@ describe("a release whose wait runs out aborts, settles, closes, then unlocks (f
   });
 });
 
-describe("every acquisition has its own connection (finding 2)", () => {
+describe("every acquisition has its own connection", () => {
   it("the reviewer's probe: releasing a stolen lease leaves its successor's connection open", async () => {
     const disk = new SimDisk();
     const closed: number[] = [];
@@ -389,7 +389,7 @@ function faultyConnection() {
   return { state, database };
 }
 
-describe("a release gives up on aborted transactions that never end (review B1-p2h-2 finding 2)", () => {
+describe("a release gives up on aborted transactions that never end", () => {
   it("rejects with ReleaseUnsettledError after releasing the lock; late events change nothing", async () => {
     const { state, database } = faultyConnection();
     const locks = new SimLocks();

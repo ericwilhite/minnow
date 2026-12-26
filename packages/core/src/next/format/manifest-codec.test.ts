@@ -822,7 +822,7 @@ describe("manifest codec rules", () => {
     expect(budget.held).toBe(0);
   });
 
-  it("refuses the frozen unpublished R25 development root without upgrading", () => {
+  it("refuses the frozen unpublished development root without upgrading", () => {
     const budget = tracked();
     expect(() =>
       decodeManifestRoot(Uint8Array.from(Buffer.from(frozenR25.rootHex, "hex")), budget),

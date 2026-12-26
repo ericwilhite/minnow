@@ -51,7 +51,7 @@ function forge(
   });
 }
 
-describe("reads select inside their transaction (finding 1)", () => {
+describe("reads select inside their transaction", () => {
   it("a byte space's read selects from the stored index in its own transaction, with no epoch get before it", async () => {
     // Two byte spaces over one database: `stale` keeps the index it loaded, `fresh` rearranges
     // the records. A read through `stale`, in a bare transaction (no epoch get, nothing else
@@ -184,7 +184,7 @@ describe("reads select inside their transaction (finding 1)", () => {
   });
 });
 
-describe("the stored index is validated (finding 2)", () => {
+describe("the stored index is validated", () => {
   const entry = (offset: number, length: number) => ({ offset, length });
   const FIXTURES: ReadonlyArray<{
     readonly name: string;
@@ -339,7 +339,7 @@ describe("the stored index is validated (finding 2)", () => {
   });
 });
 
-describe("clears are iterative (finding 3)", () => {
+describe("clears are iterative", () => {
   it("the reviewer's 12,000-record clear completes on fake-indexeddb", async () => {
     const db = await fakeDb();
     await forge(

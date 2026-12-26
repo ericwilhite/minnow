@@ -59,7 +59,7 @@ function gate(): { promise: Promise<void>; open: () => void } {
   return { promise, open };
 }
 
-describe("an extent is released by one publication (ruling R25)", () => {
+describe("an extent is released by one publication", () => {
   it("a rolled-back staging whose table was dropped is not released twice", async () => {
     const WIDTH = 6;
     const flushHeld = gate();

@@ -666,7 +666,7 @@ describe("IdbScratchCache generated batching, read-ahead, and I/O floor laws", (
     }
   });
 
-  it("never overwrites a lower dirty entry or leaks charge during aligned read-ahead (W-1)", async () => {
+  it("never overwrites a lower dirty entry or leaks charge during aligned read-ahead", async () => {
     reach.beginHistory();
     const tracked = makeTrackedBacking();
     const gov = makeGovernor(512 * 1024);
@@ -709,7 +709,7 @@ describe("IdbScratchCache generated batching, read-ahead, and I/O floor laws", (
     ac.abort();
   });
 
-  it("refreshes idbEnd when read-ahead flushes and evicts a dirty tail (W-2)", async () => {
+  it("refreshes idbEnd when read-ahead flushes and evicts a dirty tail", async () => {
     reach.beginHistory();
     const K = 4096;
     const tracked = makeTrackedBacking();

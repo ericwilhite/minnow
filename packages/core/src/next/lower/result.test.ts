@@ -41,7 +41,7 @@ describe("sqlTypeName", () => {
   });
 });
 
-describe("renderOf (DECISIONS.md D2, ruling R17.1)", () => {
+describe("renderOf (DECISIONS.md D2)", () => {
   it("renders bigint-rendered int8 expressions and SUM(bigint) as bigint", () => {
     expect(renderOf(int64, true)).toBe("bigint");
     expect(renderOf(exactSum, true)).toBe("bigint");

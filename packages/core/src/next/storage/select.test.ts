@@ -157,7 +157,7 @@ describe("backend choice", () => {
     expect(noSyncHandles).toMatchObject({ kind: "indexeddb", opfsRefused: "unsupported" });
   });
 
-  it("propagates quota and unexpected OPFS errors instead of opening an empty store (finding 2)", async () => {
+  it("propagates quota and unexpected OPFS errors instead of opening an empty store", async () => {
     for (const failure of ["QuotaExceededError", "InvalidStateError", "TypeError"])
       await expect(
         chooseBackend(
