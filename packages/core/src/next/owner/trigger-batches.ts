@@ -123,13 +123,18 @@ function powerOfTwo(atLeast: number, minimum: number): number {
 
 interface CompiledBody {
   readonly eventFilter: Compiled | null;
-  readonly keys: readonly Compiled[];
+  readonly keyTuples: ReadonlyArray<readonly Compiled[]>;
   readonly filter: Compiled | null;
   readonly values: ReadonlyArray<Compiled | null>;
 }
 
+interface CompiledInsertTuple {
+  readonly eventFilter: Compiled | null;
+  readonly cells: readonly Compiled[];
+}
+
 interface CompiledTarget {
-  readonly tuples: ReadonlyArray<readonly Compiled[]>;
+  readonly tuples: readonly CompiledInsertTuple[];
   readonly bodies: readonly CompiledBody[];
   readonly checks: readonly Compiled[];
   /** Event columns the target's own expressions do not read (nothing copies them). */
@@ -387,13 +392,19 @@ export class TriggerBatches implements TableRowTriggers {
         const optional = <T>(expr: ScalarExpr | null, use: (expr: ScalarExpr) => T): T | null =>
           expr === null ? null : use(expr);
         targets.set(target, {
-          tuples: target.kind === "insert" ? target.tuples.map((cells) => cells.map(compile)) : [],
+          tuples:
+            target.kind === "insert"
+              ? target.tuples.map((tuple) => ({
+                  eventFilter: optional(tuple.eventFilter, compile),
+                  cells: tuple.cells.map(compile),
+                }))
+              : [],
           bodies:
             target.kind === "insert"
               ? []
               : target.bodies.map((body) => ({
                   eventFilter: optional(body.eventFilter, compile),
-                  keys: body.keys.map(compile),
+                  keyTuples: body.keyTuples.map((tuple) => tuple.map(compile)),
                   filter: optional(body.filter, row),
                   values: body.values.map((value) => optional(value, row)),
                 })),
@@ -455,23 +466,49 @@ export class TriggerBatches implements TableRowTriggers {
     const statement = need(this.#statement);
     const batch: Batch = { length: count, selection: null, columns: events };
     const { ordered } = target;
-    const tuples: Vector[][] = [];
-    this.#sequenceAttempt.value++;
-    for (const cells of compiled.tuples) {
-      const columns: Vector[] = [];
-      for (const [at, cell] of cells.entries())
-        if (!ordered.has(at)) columns[at] = await this.#numbered(kernels, cell, batch, null);
-      tuples.push(columns);
-    }
     const writer = statement.table(target.table.id);
-    const write = async (columns: readonly Vector[], length: number): Promise<void> => {
+    const write = async (
+      columns: readonly Vector[],
+      length: number,
+      selection: Selection | null = null,
+    ): Promise<void> => {
       triggerBatchWork.writes++;
-      await writer.insert({ length, selection: null, columns }, null);
+      await writer.insert({ length, selection, columns }, null);
     };
-    const [only] = tuples;
-    if (only !== undefined && tuples.length === 1) {
-      await write(only, count);
+    const [only] = compiled.tuples;
+    if (only !== undefined && compiled.tuples.length === 1) {
+      const active =
+        only.eventFilter === null
+          ? null
+          : await this.#matching(kernels, only.eventFilter, batch, null);
+      if (active !== null && active.count === 0) return;
+      this.#sequenceAttempt.value++;
+      const columns: Vector[] = [];
+      for (const [at, cell] of only.cells.entries())
+        columns[at] = await this.#numbered(kernels, cell, batch, active);
+      await write(columns, count, active);
       return;
+    }
+    const tuples: Vector[][] = [];
+    const masks: Array<Uint8Array | null> = [];
+    this.#sequenceAttempt.value++;
+    for (const tuple of compiled.tuples) {
+      const active =
+        tuple.eventFilter === null
+          ? null
+          : await this.#matching(kernels, tuple.eventFilter, batch, null);
+      let mask: Uint8Array | null = null;
+      if (active !== null) {
+        mask = new Uint8Array(count);
+        for (let i = 0; i < active.count; i++) mask[active.rows[i] ?? 0] = 1;
+      }
+      masks.push(mask);
+      const columns: Vector[] = [];
+      if (active === null || active.count > 0) {
+        for (const [at, cell] of tuple.cells.entries())
+          if (!ordered.has(at)) columns[at] = await this.#numbered(kernels, cell, batch, active);
+      }
+      tuples.push(columns);
     }
     // Several rows per event: event by event, each event's in the order its bodies insert them.
     const rows = new ColumnStore(
@@ -483,10 +520,17 @@ export class TriggerBatches implements TableRowTriggers {
       const one = { rows: new Uint16Array(1), count: 1 };
       for (let row = 0; row < count; row++)
         for (const [k, columns] of tuples.entries()) {
+          const mask = masks[k];
+          if (mask?.[row] === 0) continue;
           one.rows[0] = row;
           if (ordered.size > 0) this.#sequenceAttempt.value++;
           for (const at of ordered)
-            columns[at] = await this.#numbered(kernels, need(compiled.tuples[k]?.[at]), batch, one);
+            columns[at] = await this.#numbered(
+              kernels,
+              need(compiled.tuples[k]?.cells[at]),
+              batch,
+              one,
+            );
           if (rows.append(columns, null, row, 1) !== 1)
             throw new BatchRefusedError("no memory for the inserted rows");
           if (rows.rows < rows.chunkRows) continue;
@@ -793,6 +837,7 @@ export class TriggerBatches implements TableRowTriggers {
     const batch: Batch = { length: count, selection: null, columns: events };
     this.#keys ??= new KeyBatch(this.#memory);
     const keys = this.#keys;
+    let anyMultiTuple = false;
     for (const [at, body] of target.bodies.entries()) {
       const kernel = need(compiled.bodies[at]);
       const active =
@@ -800,48 +845,77 @@ export class TriggerBatches implements TableRowTriggers {
           ? null
           : await this.#matching(kernels, kernel.eventFilter, batch, null);
       if (active?.count === 0) continue;
-      const columns = [];
-      for (const key of kernel.keys)
-        columns.push({
-          vector: await this.#evaluate(kernels, key, batch, active),
-          direction: "asc" as const,
-          nulls: "last" as const,
-        });
       const index = new ViewIndex(body.index, view);
       const total = active?.count ?? count;
-      for (let from = 0; from < total;) {
-        const encoded = encodeKeyBatch(
-          "equality",
-          columns,
-          { length: count, selection: active },
-          keys,
-          from,
-        );
-        if (encoded.encoded === 0) throw new BatchRefusedError("no memory for the keys");
-        let probe = await index.probe(keys, out);
-        for (;;) {
-          for (let m = 0; m < out.count; m++) {
-            const k = from + (out.probes[m] ?? 0);
-            rows.push(active === null ? k : (active.rows[k] ?? 0));
-            bodies.push(at);
-            locators.push(out.locators[m] ?? 0);
+      if (kernel.keyTuples.length > 1) anyMultiTuple = true;
+      for (const tuple of kernel.keyTuples) {
+        const columns = [];
+        for (const key of tuple)
+          columns.push({
+            vector: await this.#evaluate(kernels, key, batch, active),
+            direction: "asc" as const,
+            nulls: "last" as const,
+          });
+        for (let from = 0; from < total;) {
+          const encoded = encodeKeyBatch(
+            "equality",
+            columns,
+            { length: count, selection: active },
+            keys,
+            from,
+          );
+          if (encoded.encoded === 0) throw new BatchRefusedError("no memory for the keys");
+          let probe = await index.probe(keys, out);
+          for (;;) {
+            for (let m = 0; m < out.count; m++) {
+              const k = from + (out.probes[m] ?? 0);
+              rows.push(active === null ? k : (active.rows[k] ?? 0));
+              bodies.push(at);
+              locators.push(out.locators[m] ?? 0);
+            }
+            if (rows.length > MATCH_ROWS) throw new BatchRefusedError("too many target rows");
+            if (probe.done) break;
+            probe = await index.probe(keys, out, probe.resume);
           }
-          if (rows.length > MATCH_ROWS) throw new BatchRefusedError("too many target rows");
-          if (probe.done) break;
-          probe = await index.probe(keys, out, probe.resume);
+          from += encoded.encoded;
+          const pause = pauseIfDue({ signal: this.#options.signal });
+          if (pause !== undefined) await pause;
         }
-        from += encoded.encoded;
-        const pause = pauseIfDue({ signal: this.#options.signal });
-        if (pause !== undefined) await pause;
       }
     }
-    if (target.bodies.length === 1) return { rows, bodies, locators };
+    if (target.bodies.length === 1 && !anyMultiTuple) return { rows, bodies, locators };
     const order = rows.map((_, k) => k);
     order.sort(
-      (a, b) => (rows[a] ?? 0) - (rows[b] ?? 0) || (bodies[a] ?? 0) - (bodies[b] ?? 0) || a - b,
+      (a, b) =>
+        (rows[a] ?? 0) - (rows[b] ?? 0) ||
+        (bodies[a] ?? 0) - (bodies[b] ?? 0) ||
+        (anyMultiTuple ? (locators[a] ?? 0) - (locators[b] ?? 0) : 0) ||
+        a - b,
     );
-    const pick = (values: readonly number[]) => order.map((k) => values[k] ?? 0);
-    return { rows: pick(rows), bodies: pick(bodies), locators: pick(locators) };
+    if (!anyMultiTuple) {
+      const pick = (values: readonly number[]) => order.map((k) => values[k] ?? 0);
+      return { rows: pick(rows), bodies: pick(bodies), locators: pick(locators) };
+    }
+    // Deduplicate identical (eventRow, body, locator) triples from multi-key probes (e.g. IN / OR).
+    const dedupRows: number[] = [];
+    const dedupBodies: number[] = [];
+    const dedupLocators: number[] = [];
+    let prevRow = -1,
+      prevBody = -1,
+      prevLoc = -1;
+    for (const k of order) {
+      const r = rows[k] ?? 0;
+      const b = bodies[k] ?? 0;
+      const l = locators[k] ?? 0;
+      if (r === prevRow && b === prevBody && l === prevLoc) continue;
+      prevRow = r;
+      prevBody = b;
+      prevLoc = l;
+      dedupRows.push(r);
+      dedupBodies.push(b);
+      dedupLocators.push(l);
+    }
+    return { rows: dedupRows, bodies: dedupBodies, locators: dedupLocators };
   }
 }
 

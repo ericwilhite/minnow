@@ -56,18 +56,25 @@ export interface KeyedBody {
   /** The part of WHERE that reads the event alone: it is settled before any target is looked up. */
   readonly eventFilter: ScalarExpr | null;
   readonly index: IndexDef;
-  /** One per index column, over the event columns. */
-  readonly keys: readonly ScalarExpr[];
+  /** One or more key tuples (each one value per index column, over the event columns). */
+  readonly keyTuples: ReadonlyArray<readonly ScalarExpr[]>;
   readonly filter: ScalarExpr | null;
   /** Per `state` column: its new value, or null where this body leaves it. */
   readonly values: ReadonlyArray<ScalarExpr | null>;
 }
 
+export interface InsertTuple {
+  /** Optional WHERE condition over event columns (INSERT ... SELECT ... WHERE ...). */
+  readonly eventFilter: ScalarExpr | null;
+  /** One value per table column. */
+  readonly cells: readonly ScalarExpr[];
+}
+
 export interface InsertTarget {
   readonly kind: "insert";
   readonly table: TableDef;
-  /** One value per table column, for each row the bodies insert per event, in firing order. */
-  readonly tuples: ReadonlyArray<readonly ScalarExpr[]>;
+  /** Rows the bodies insert per event, in firing order. */
+  readonly tuples: readonly InsertTuple[];
   /** Columns some tuple takes from a sequence, where several tuples share the table: their values
    * are asked for one event and tuple at a time. */
   readonly ordered: ReadonlySet<number>;
@@ -474,9 +481,9 @@ function plainNextval(expr: ScalarExpr): boolean {
   return expr.op === "call" && expr.fn === "nextval";
 }
 
-function insertTarget(table: TableDef, tuples: ReadonlyArray<readonly ScalarExpr[]>): InsertTarget {
+function insertTarget(table: TableDef, tuples: readonly InsertTuple[]): InsertTarget {
   const ordered = new Set<number>();
-  for (const cells of tuples) {
+  for (const { cells } of tuples) {
     const used = cells.map((cell) => sequenceCalls(cell).map(({ id }) => id));
     const ids = used.flat();
     // Two calls for one row: which comes first is the row path's to say.
@@ -488,7 +495,7 @@ function insertTarget(table: TableDef, tuples: ReadonlyArray<readonly ScalarExpr
   // batch does once for all its rows: right where the rows bring all their values or none.
   for (const [at, column] of table.columns.entries()) {
     if (column.autoIncrement !== true) continue;
-    const cells = tuples.map((tuple) => tuple[at] ?? rowByRow());
+    const cells = tuples.map((tuple) => tuple.cells[at] ?? rowByRow());
     if (!cells.every(plainNextval) && cells.some((cell) => sequenceCalls(cell).length > 0))
       rowByRow();
   }
@@ -566,26 +573,42 @@ function insertTuples(
   body: TriggerBody,
   plan: PhysicalPlan,
   eventColumn: (binding: TriggerBinding) => ScalarExpr,
-): Array<readonly ScalarExpr[]> {
+): InsertTuple[] {
   const { input } = modifyOf(body, plan);
   const param = parameterOf(body, plan, eventColumn);
   const none = (): never => rowByRow();
-  const values = input.op === "project" ? input.input : input;
-  if (values.op !== "values") rowByRow();
-  return values.rows.map((row) => {
-    const tuple = row.map((expr) => rebind(expr, none, param));
-    // A value read twice would be computed twice.
-    const taken = new Set<number>();
-    const cell = (index: number): ScalarExpr => {
-      const value = tuple[index] ?? rowByRow();
-      if (taken.has(index) && callsVolatile(value)) rowByRow();
-      taken.add(index);
-      return value;
-    };
-    const cells =
-      input.op === "project" ? input.exprs.map((expr) => rebind(expr, cell, param)) : tuple;
+  // Unwrap any stack of `project` and `filter` above `values` (covers VALUES, INSERT ... SELECT,
+  // and conditional INSERT ... SELECT ... WHERE <event predicate>).
+  const stack: Array<Extract<Rel, { op: "project" | "filter" }>> = [];
+  let node: Rel = input;
+  while (node.op === "project" || node.op === "filter") {
+    stack.push(node);
+    node = node.input;
+  }
+  if (node.op !== "values") rowByRow();
+  return node.rows.map((row) => {
+    let cells: ScalarExpr[] = row.map((expr) => rebind(expr, none, param));
+    const filters: ScalarExpr[] = [];
+    for (let s = stack.length - 1; s >= 0; s--) {
+      const step = stack[s] ?? rowByRow();
+      const current = cells;
+      const taken = new Set<number>();
+      const cell = (index: number): ScalarExpr => {
+        const value = current[index] ?? rowByRow();
+        if (taken.has(index) && callsVolatile(value)) rowByRow();
+        taken.add(index);
+        return value;
+      };
+      if (step.op === "filter") {
+        const pred = rebind(step.predicate, cell, param);
+        if (callsVolatile(pred)) rowByRow();
+        filters.push(pred);
+      } else {
+        cells = step.exprs.map((expr) => rebind(expr, cell, param));
+      }
+    }
     if (cells.length !== table.columns.length) rowByRow();
-    return cells;
+    return { eventFilter: conjunction(filters), cells };
   });
 }
 
@@ -615,7 +638,7 @@ function columnsOf(expr: ScalarExpr, out: Set<number>): Set<number> {
 interface Located {
   readonly kind: "update" | "delete";
   readonly index: IndexDef;
-  readonly keys: readonly ScalarExpr[];
+  readonly keyTuples: ReadonlyArray<readonly ScalarExpr[]>;
   readonly filters: readonly ScalarExpr[];
   readonly values: ReadonlyMap<number, ScalarExpr>;
 }
@@ -631,7 +654,7 @@ function equalityLookup(
   table: TableDef,
   conditions: readonly ScalarExpr[],
   width: number,
-): Pick<Located, "index" | "keys" | "filters"> {
+): Pick<Located, "index" | "keyTuples" | "filters"> {
   const byColumn = new Map<number, { readonly key: ScalarExpr; readonly condition: ScalarExpr }>();
   for (const condition of conditions) {
     if (condition.op !== "compare" || condition.cmp !== "=") continue;
@@ -653,7 +676,7 @@ function equalityLookup(
   const used = index.columnIds.map((id) => byColumn.get(id) ?? rowByRow());
   return {
     index,
-    keys: used.map(({ key }) => key),
+    keyTuples: [used.map(({ key }) => key)],
     filters: conditions.filter((part) => !used.some(({ condition }) => condition === part)),
   };
 }
@@ -691,25 +714,26 @@ function locate(
   if (locator?.op !== "column" || locator.index !== read.columns.length) rowByRow();
   if (read.op === "scan" && read.filter !== null) predicates.unshift(read.filter);
   const conditions = predicates.flatMap(conjuncts).map((part) => rebind(part, column, param));
-  const { index, keys, filters } =
+  const { index, keyTuples, filters } =
     read.op === "scan"
       ? equalityLookup(table, conditions, width)
       : {
           index: table.indexes.find(({ id }) => id === read.indexId) ?? rowByRow(),
-          keys: (read.keys[0] ?? rowByRow()).map((key) => rebind(key, none, param)),
+          keyTuples: read.keys.map((tuple) => tuple.map((key) => rebind(key, none, param))),
           filters: conditions,
         };
   if (
-    (read.op === "keyLookup" && (read.keys.length !== 1 || read.arrayKeys !== undefined)) ||
-    index.columnIds.length !== keys.length ||
+    (read.op === "keyLookup" && (read.keys.length === 0 || read.arrayKeys !== undefined)) ||
+    keyTuples.length === 0 ||
+    keyTuples.some((tuple) => tuple.length !== index.columnIds.length) ||
     index.invalid === true ||
-    callsVolatile([keys, filters])
+    callsVolatile([keyTuples, filters])
   )
     rowByRow();
   return {
     kind: root.kind === "delete" ? "delete" : "update",
     index,
-    keys,
+    keyTuples,
     filters,
     values: new Map(
       root.assigned.map((id, k) => [id, rebind(input.exprs[k + 1] ?? rowByRow(), column, param)]),
@@ -795,11 +819,11 @@ function keyedTarget(
     fixed,
     state,
     checks: checks.map(compact),
-    bodies: located.map(({ kind, index, keys, filters, values }) => {
+    bodies: located.map(({ kind, index, keyTuples, filters, values }) => {
       return {
         kind,
         index,
-        keys,
+        keyTuples,
         eventFilter: conjunction(filters.filter((part) => eventOnly(part, width))),
         filter: conjunction(filters.filter((part) => !eventOnly(part, width)).map(compact)),
         values: state.map((id) => {
