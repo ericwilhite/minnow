@@ -2758,6 +2758,15 @@ class ComposedSession implements EngineSession {
           // Releases it and every savepoint after it.
           if (entry.savepoint !== null) this.#tx?.release(entry.savepoint);
           this.#savepoints.length = index;
+          if (entry.modes.readOnly === this.#modes.readOnly) return done(lowered.command);
+          // READ ONLY set below a savepoint ends with it.
+          const restored = this.#applyModes(entry.modes, context.signal).then(() => ({
+            command: lowered.command,
+            rowCount: null,
+            counts: null,
+            lsn: null,
+          }));
+          return { results: emptyStream(), done: restored, reachedCommit: false, commits: false };
         } else {
           // Undoes everything after it; it stays, later ones go; counts as they were then.
           const tx = this.#tx;
@@ -2789,7 +2798,6 @@ class ComposedSession implements EngineSession {
           })();
           return { results: emptyStream(), done: restored, reachedCommit: false, commits: false };
         }
-        return done(lowered.command);
       }
       case "setTransaction": {
         // Outside BEGIN this has no effect (PostgreSQL warns; this wire has no notices).
@@ -2816,7 +2824,7 @@ class ComposedSession implements EngineSession {
     }
   }
 
-  /** Switch resources before publishing modes, including restoration after ROLLBACK TO. */
+  /** Switch resources before publishing modes, including restoration by RELEASE and ROLLBACK TO. */
   async #applyModes(modes: TransactionModes, signal: AbortSignal): Promise<void> {
     const readOnly = modes.readOnly ?? this.#modes.readOnly;
     if (readOnly !== this.#modes.readOnly) {

@@ -372,6 +372,8 @@ for the semver and stored-format compatibility policy.
   others keep their names. `WITH RECURSIVE r ... FROM r q(x)` works, and too many names fail with
   `42P10`. `to_jsonb(q)` and the other JSON functions over `FROM t q(x)` returned only the columns in
   the list. They return the whole row now, with the names of the table.
+- **Savepoints (`@minnowdb/core`).** `SET TRANSACTION READ ONLY` after a `SAVEPOINT` ends with
+  `RELEASE SAVEPOINT`, as in PostgreSQL. The rest of the transaction stayed read-only (`25006`).
 - **`NATURAL JOIN` (`@minnowdb/core`).** A subquery without `FROM` and a `LATERAL` query may use the shared
   column of a `NATURAL JOIN`: `SELECT (SELECT id) FROM a NATURAL JOIN b`. It failed with `42702`.
 - **Windows over `ROLLUP`, `CUBE`, and `GROUPING SETS` (`@minnowdb/core`).** A window function in such a
