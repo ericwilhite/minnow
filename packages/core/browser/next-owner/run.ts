@@ -185,7 +185,7 @@ export function sendPrepared(key: string, id: number, params: WireValue[] = [], 
 /**
  * Starts a connector that must host `name`, closes it once its owner worker was spawned (before
  * it can report ready), and reports how `start()` settled within 2 s: the error's name, or
- * `hung` (review 2, finding 4, over the real `workerOwner`).
+ * `hung`, over the real `workerOwner`.
  */
 export async function closeBeforeReady(name: string): Promise<string> {
   let spawned: () => void = () => undefined;
@@ -376,7 +376,7 @@ export async function brokerRoundTrips(
 }
 
 /**
- * R22.1's measurement: round trips to the broker carrying `bytes` of payload in four buffers,
+ * Measures round trips to the broker carrying `bytes` of payload in four buffers,
  * transferred and cloned, p50 µs per size. The smallest size where transferring wins is the
  * engine's crossover; `TRANSFER_MIN_BYTES` should sit near it.
  */
