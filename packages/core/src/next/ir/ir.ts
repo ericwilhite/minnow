@@ -1,7 +1,7 @@
 /**
- * The typed operator IR the executor consumes. Lowering produces it from
- * the front end's optimized `CompiledQuery` (lower/lowerer.ts); the executor runs it. Nothing
- * else creates or interprets it.
+ * The typed operator IR the executor consumes. Lowering produces it from the front end's
+ * optimized `CompiledQuery` (lower/lowerer.ts); the executor runs it. Nothing else creates or
+ * interprets it.
  *
  * ## Invariants
  * - **Fully typed.** Every scalar expression carries its result `PhysicalType`; every relational
