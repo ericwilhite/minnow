@@ -1,14 +1,14 @@
 /**
- * The #71 r12 review's P3 and nits, through the governor API.
+ * Governor owner-placement and selective credit-move re-evaluation invariants.
  *
  * Law (`NativeGrantGroupOptions.holdings`: a request above its bound is refused 53200, never left
- * waiting; the callback-fault contract, `GovernorCallbackError`; `LentHoldings.retainedIn` and the
- * placement contract, memory/README.md):
- * - a credit move into a grant no waiter's bound reads judges nobody (P3: every move judged every
- *   waiter, 10–25 µs at 100 waiters); one into a grant a waiter keeps still refuses it at once;
- * - an owner whose kept grant holds nothing places nothing: no contract error (its figure can lie
+ * waiting; `GovernorCallbackError`; `LentHoldings.retainedIn` and the placement contract,
+ * `memory/README.md`):
+ * - a credit move into a grant no waiter's bound reads judges nobody; one into a grant a waiter
+ *   keeps refuses it at once;
+ * - an owner whose kept grant holds nothing places nothing (no contract error; its figure can lie
  *   only outside);
- * - a placement that throws refuses the request judged, typed, never counted unplaced.
+ * - a placement callback that throws refuses the request judged, typed, never counted unplaced.
  */
 import { expect, it } from "vitest";
 import { Governor, type Grant, type LentHoldings, type WaitingHoldings } from "./governor.js";
@@ -220,8 +220,7 @@ for (const into of [
 
 // A free is idle credit its owner keeps (`LentHoldings.retained`, as the writer's
 // `retainedWhileOpen` counts its accounts' idle bytes): a waiter lending that owner is judged
-// again at once (#89 r3 review, the alone stall: `Grant.free` woke nothing, and the step waited
-// until the stall detector). A free in a grant no bound reads judges nobody.
+// again at once. A free in a grant no bound reads judges nobody.
 it("refuses a waiter at once when its lent owner frees bytes it keeps idle", async () => {
   const g = new Governor(20 * M),
     stop = new AbortController();

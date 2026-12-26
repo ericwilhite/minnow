@@ -1,8 +1,6 @@
 /**
- * Review B1-p2e (B1-p2e-review-1.md): the spill service's terminal close drains what is in flight
- * before it returns the index charge; long releases are split into bounded transactions with a
- * task between them, which a crash between chunks may leave half done without touching live
- * space; the log tail's buffer is charged. The reviewer's other probes are kept as tests.
+ * IndexedDB spill service close draining, chunked release transactions with task yields,
+ * log-tail buffer charging, and truncation barrier ordering.
  */
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { describe, expect, it } from "vitest";
@@ -61,12 +59,12 @@ const ticks = async (count: number) => {
   for (let at = 0; at < count; at++) await Promise.resolve();
 };
 
-describe("finding 1: the spill service's close drains before it disposes", () => {
+describe("the spill service's close drains before it disposes", () => {
   for (const [name, open] of [
     ["simulated IndexedDB", async () => simIndexedDb(new SimDisk())],
     ["fake-indexeddb", async () => openIndexedDb(new IDBFactory(), "close-race")],
   ] as const)
-    it(`closing during an unbuffered append leaves nothing charged or written (${name}, the reviewer's probe)`, async () => {
+    it(`closing during an unbuffered append leaves nothing charged or written (${name})`, async () => {
       const { memory, service, records } = await spillOver(await open());
       const file = await service.create(1, unbuffered);
       const append = file.append(new Uint8Array(100));
@@ -122,7 +120,7 @@ describe("finding 1: the spill service's close drains before it disposes", () =>
   });
 });
 
-describe("finding 2: long releases are bounded transactions with a task between them", () => {
+describe("long releases are bounded transactions with a task between them", () => {
   it(`releases 12,000 ranges in transactions of at most ${String(RELEASE_CHUNK)}, letting other tasks run`, async () => {
     const inner = simIndexedDb(new SimDisk());
     let releases = 0;
@@ -248,7 +246,7 @@ describe("finding 2: long releases are bounded transactions with a task between 
   }, 120_000);
 });
 
-describe("finding 3: the log tail's buffer is charged", () => {
+describe("the log tail's buffer is charged", () => {
   it("charges 64 KiB while the session holds a tail, and returns it at truncate, reset and close", async () => {
     const memory = holding();
     const backend = createIndexedDbBackend({
@@ -274,7 +272,7 @@ describe("finding 3: the log tail's buffer is charged", () => {
   });
 });
 
-describe("the reviewer's other probes", () => {
+describe("log truncation, ordering, and idempotent dispose", () => {
   it("reopening at exactly 64 KiB, truncating inside and appending keeps every byte", async () => {
     const backend = createIndexedDbBackend({
       database: () => simIndexedDb(new SimDisk()),

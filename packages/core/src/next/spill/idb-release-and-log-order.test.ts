@@ -1,9 +1,7 @@
 /**
- * Review B1-p2d re-review (B1-p2d-review-2.md) on the IndexedDB backend: release lists of any
- * length, the logical log end in call order, the spill index charged over the spill service's
- * lifetime, and log records bounded by log bytes rather than commits. The reviewer's probes are
- * here as tests (fake-indexeddb, the platform's semantics in Node), with the simulated IndexedDB
- * for bulk and crash cases.
+ * IndexedDB backend release-list scaling, call-order logical log end, index-free scratch storage,
+ * and byte-bounded log records (using fake-indexeddb and the simulated IndexedDB for bulk/crash
+ * cases).
  */
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { describe, expect, it } from "vitest";
@@ -28,7 +26,7 @@ import {
 
 let serial = 0;
 const fakeDb = (): Promise<IdbDatabaseLike> =>
-  openIndexedDb(new IDBFactory(), `review-r2-${String(serial++)}`);
+  openIndexedDb(new IDBFactory(), `idb-release-${String(serial++)}`);
 const filled = (length: number, byte: number) => new Uint8Array(length).fill(byte);
 
 async function fakeSession(memory?: {
@@ -38,7 +36,7 @@ async function fakeSession(memory?: {
   const db = await fakeDb();
   const backend = createIndexedDbBackend({
     database: () => db,
-    name: `r2-${String(serial)}`,
+    name: `idb-release-${String(serial)}`,
     locks: new SimLocks(),
     ...(memory === undefined ? {} : { memory }),
   });
@@ -68,8 +66,8 @@ function failingOnce(inner: IdbDatabaseLike, store: string) {
   return { db, state };
 }
 
-describe("finding 1: release lists of any length", () => {
-  it("releases 12,000 ranges in one call (the reviewer's probe)", async () => {
+describe("release lists of any length", () => {
+  it("releases 12,000 ranges in one call", async () => {
     const { db, session } = await fakeSession();
     const ranges: DataRange[] = [];
     for (let index = 0; index < 12_000; index++) {
@@ -185,8 +183,8 @@ describe("finding 1: release lists of any length", () => {
   }, 300_000);
 });
 
-describe("finding 2: the logical log end moves in call order", () => {
-  it("truncate then append: the append lands at the new end (the reviewer's probe)", async () => {
+describe("the logical log end moves in call order", () => {
+  it("truncate then append: the append lands at the new end", async () => {
     const { db, backend, lease, session } = await fakeSession();
     await session.appendLog(filled(100, 1));
     await session.flushLog();
@@ -264,7 +262,7 @@ describe("finding 2: the logical log end moves in call order", () => {
     }
   });
 
-  it("truncating inside a shared record, then appending, survives a reopen (the reviewer's probe)", async () => {
+  it("truncating inside a shared record, then appending, survives a reopen", async () => {
     const { db, backend, lease, session } = await fakeSession();
     for (let index = 0; index < 400; index++) await session.appendLog(filled(200, index % 256));
     await session.flushLog();
@@ -285,7 +283,7 @@ describe("finding 2: the logical log end moves in call order", () => {
   });
 });
 
-describe("finding 3: scratch never keeps a resident record directory", () => {
+describe("scratch never keeps a resident record directory", () => {
   it("keeps the same 3,000-record workloads index-free through release, sweep and close", async () => {
     let used = 0;
     const memory = {
@@ -371,7 +369,7 @@ describe("finding 3: scratch never keeps a resident record directory", () => {
   });
 });
 
-describe("finding 4: log records scale with log bytes, not commits", () => {
+describe("log records scale with log bytes, not commits", () => {
   it("700 small flushed commits make about log bytes / 64 KiB records", async () => {
     const disk = new SimDisk();
     const backend = createIndexedDbBackend({
@@ -395,7 +393,7 @@ describe("finding 4: log records scale with log bytes, not commits", () => {
     await reopened.close();
   }, 120_000);
 
-  it.each(seedsFor("next-idb-review-r2-crash", [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]))(
+  it.each(seedsFor("next-idb-log-order-crash", [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]))(
     "power loss mid-rewrite keeps the previous complete tail (seed %i)",
     async (seed) => {
       const disk = new SimDisk({ seed });
@@ -430,7 +428,7 @@ describe("finding 4: log records scale with log bytes, not commits", () => {
   );
 });
 
-describe("the in-memory index (reviewer's extra probes)", () => {
+describe("in-memory index accounting and concurrent races", () => {
   it("retries a refused charge per mutation and never releases more than it holds", () => {
     let attempts = 0;
     let held = 0;
@@ -459,7 +457,7 @@ describe("the in-memory index (reviewer's extra probes)", () => {
     expect(held).toBe(0);
   });
 
-  it.each(seedsFor("next-idb-review-r2-index", [512, 513, 1024, 431]))(
+  it.each(seedsFor("next-idb-data-index", [512, 513, 1024, 431]))(
     "matches a model across block-split boundaries (seed %i)",
     (seed) => {
       const random = mulberry32(seed);
@@ -518,7 +516,7 @@ describe("the in-memory index (reviewer's extra probes)", () => {
     expect(held).toBe(0);
   });
 
-  it("reads racing releases and publishes keep retained bytes (the reviewer's probe)", async () => {
+  it("reads racing releases and publishes keep retained bytes", async () => {
     const { db, session } = await fakeSession();
     for (let round = 0; round < 30; round++) {
       await session.writeData(0, filled(8192, round + 1));

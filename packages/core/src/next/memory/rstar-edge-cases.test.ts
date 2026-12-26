@@ -1,10 +1,6 @@
 /**
- * The #77 r3 review's minimized governor repros (a8b52af0), each with the law it checks. Cap 20 MiB
- * everywhere: reserve 2.5 MiB, so an ordinary request fits up to 17.5 MiB in use.
- *
- * F-describe-figure is in testing/inspection-shared-pin.test.ts in its identity form (owner
- * inspection now reports by identity); F-shared-account's shape is generated in
- * memory/holder-grants-generated.test.ts (`readerKeeps`) and pinned here.
+ * Focused R* governor ordering, knot-cache, callback-fault, and bounded-fairness edge cases.
+ * Cap 20 MiB everywhere: reserve 2.5 MiB, so an ordinary request fits up to 17.5 MiB in use.
  */
 import { expect, it } from "vitest";
 import {
@@ -33,15 +29,15 @@ const ask = (g: Governor, label: string, mib: number, options: Record<string, un
       },
     );
 
-it("F-stale: refusing a job whose owner figure throws must not also refuse the statement it blocked", async () => {
+it("refusing a job whose owner figure throws must not also refuse the statement it blocked", async () => {
   // Law: governor.ts `GovernorCallbackError` doc: the faulty request is refused, typed, "the drain
   // goes on"; a statement is refused 53200 only when no order serves it (README "Knots").
   const g = new Governor(20 * M);
   const w = await take(g, "owner account", 8);
   const f = await take(g, "finite", 9.5);
   const chain = g.openHolderChain("writer", "writer");
-  // The owner's pin space: a reader's pin by identity lies in its owner (a figure pin of a
-  // statement lending none counts beside every owner since #77 r3, so is read at no owner's pin).
+  // A reader's pin by identity lies in its owner; a figure pin of a statement lending none counts
+  // beside every owner and is read at no owner's pin.
   const space: PinSpace = { union: (sets) => (sets.length > 0 ? M : 0) };
   const job = ask(g, "job", 11, {
     holdsCredit: chain,
@@ -66,9 +62,9 @@ it("F-stale: refusing a job whose owner figure throws must not also refuse the s
   expect(out).toEqual(["XX000", "served"]);
 });
 
-it("F-pins-throw: a `pins` callback that throws is refused typed, never escapes, never leaks", async () => {
-  // Law: governor.ts `GovernorCallbackError` (#71 r4 H2): a callback that throws in the drain
-  // refuses its own request, typed; nothing escapes through whichever release ran the drain.
+it("a `pins` callback that throws is refused typed, never escapes, never leaks", async () => {
+  // Law: governor.ts `GovernorCallbackError`: a callback that throws in the drain refuses its own
+  // request, typed; nothing escapes through whichever release ran the drain.
   const g = new Governor(20 * M);
   const finite = await take(g, "finite", 17);
   const holdings = () => ({
@@ -106,9 +102,9 @@ it("F-pins-throw: a `pins` callback that throws is refused typed, never escapes,
   });
 });
 
-it("F-union-throw: a pin union that throws is never counted as nothing (no larger bound, no stall)", async () => {
-  // Law: README "Holder inventory"/#71 r4 H2 and r6: a throwing figure never gives a larger
-  // bound; the drain refuses that request, typed. On #71 c72d8d00 this request is refused XX000.
+it("a pin union that throws is never counted as nothing (no larger bound, no stall)", async () => {
+  // Law: memory/README.md "Holder inventory": a throwing figure never gives a larger bound; the
+  // drain refuses that request, typed (XX000).
   const g = new Governor(20 * M);
   const backing = await take(g, "pinned backing", 10); // what the statement's pin keeps
   const space = {
@@ -132,7 +128,7 @@ it("F-union-throw: a pin union that throws is never counted as nothing (no large
   expect(out).not.toBe("GovernorStallError");
 });
 
-it("F-cache-overlap: the knot cache misses a change in pin overlap (production: cached 'no knot', a stall)", async () => {
+it("the knot cache invalidates on a change in pin overlap", async () => {
   // Law: README "Knots": the cache's inputs are everything the order reads. The order reads the
   // union of every subset of members it leaves behind; the key holds only the whole union and
   // each member's `pinned`. Verify mode throws KnotCacheInvariantError here; production skips.
@@ -190,7 +186,7 @@ it("F-cache-overlap: the knot cache misses a change in pin overlap (production: 
   expect(stats.misses).toBeGreaterThan(0);
 });
 
-it("F-bypass-pin: the bypass budget counts a pin shared by session waiters once", async () => {
+it("the bypass budget counts a pin shared by session waiters once", async () => {
   // Law: README "Bounded fairness": a new admission that fits beside everything waiting session
   // requests keep goes first after SESSION_BYPASS_LIMIT session grants past it. #needsSession
   // sums each waiter's `pinned`, so one 6 MiB hold kept by two waiters counts 12.
@@ -214,7 +210,7 @@ it("F-bypass-pin: the bypass budget counts a pin shared by session waiters once"
   expect(served.length).toBeLessThanOrEqual(SESSION_BYPASS_LIMIT);
 });
 
-it("F-bypass-tail: the fairness exception serves only the aged head ahead of the session tier", async () => {
+it("the fairness exception serves only the aged head ahead of the session tier", async () => {
   // Law: README "Bounded fairness": "A new admission ... goes first" (the head). The code serves
   // the whole admissions FIFO ahead (`#serve(admissions, …, ahead)`), so 'new' passes 'session'.
   const g = new Governor(20 * M);
@@ -233,7 +229,7 @@ it("F-bypass-tail: the fairness exception serves only the aged head ahead of the
   expect(order.slice(-3)).toEqual(["aged", "session", "new"]);
 });
 
-it("F-session-starve: a large session-tier request is overtaken without bound by small session requests", async () => {
+it("a large session-tier request is not starved by small session requests", async () => {
   // Law (stated goal, README "Bounded fairness"; task: no tier waits forever while others are
   // served): every bypass is bounded. The session tier is scanned with no aging, so a stream of
   // small requests from sessions that keep credit passes a large one indefinitely.
@@ -281,9 +277,9 @@ it("F-session-starve: a large session-tier request is overtaken without bound by
   expect(state.servedWhileBigWaits).toBeLessThanOrEqual(SESSION_BYPASS_LIMIT + 3);
 });
 
-it("F-shared-account: a statement grant also named by maintenance's owner is counted once", async () => {
-  // Law: README "Knots": each object once (a grant kept by a waiting statement and lent through
-  // an owner's figure is one grant). Pre-existing in #71 c72d8d00 (24 of 90 in the earlier sweep).
+it("a statement grant also named by maintenance's owner is counted once", async () => {
+  // Law: memory/README.md "Knots": each object counts once (a grant kept by a waiting statement
+  // and lent through an owner's figure is one grant).
   const g = new Governor(20 * M);
   const chain = g.openHolderChain("worker", "owner");
   const W = await take(g, "shared account", 4);

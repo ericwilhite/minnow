@@ -1,18 +1,16 @@
 /**
- * The #71 r11 review's governor witnesses, through the governor API.
+ * Governor loan-counting, credit-move refusal, and owner grant-list fault invariants.
  *
  * Law (GOVERNOR-WAIT-POLICY point 5; `roomShortfall`: an ordinary request fits when
- * used − loaned + ask ≤ cap − reserve, each loaned byte once; `NativeGrantGroupOptions.holdings`:
- * a request above its bound is refused 53200 wherever it sits, never left waiting; the
- * callback-fault contract, `GovernorCallbackError`):
- * - a reserve loan in a grant the waiting statement keeps, which its lent owner also lists, counts
- *   once (P1: counted as the statement's and again as the owner's, the bound was 1 MiB above what
- *   could come back and an impossible request waited forever);
+ * `used - loaned + ask <= cap - reserve`, counting each loaned byte once;
+ * `NativeGrantGroupOptions.holdings`: a request above its bound is refused 53200 wherever it sits;
+ * `GovernorCallbackError`):
+ * - a reserve loan in a grant kept by a waiting statement and also listed by its lent owner counts
+ *   once;
  * - a waiter whose bound drops below its ask as bytes move into a grant it keeps (a carved or
- *   adopted grant ending, a credit transfer) is refused at once (P2: no drain ran until an
- *   unrelated wake);
- * - a queued holder's owner's grant list is read once per pass, guarded (P3: read again,
- *   unguarded, its throw escaped through an unrelated release).
+ *   adopted grant ending, or a credit transfer) is refused at once;
+ * - a queued holder's owner grant list is read once per pass, guarded so a throw never escapes
+ *   through an unrelated release.
  */
 import fc from "fast-check";
 import { expect, it } from "vitest";
@@ -229,9 +227,9 @@ for (const throws of ["on its second read", "on every read once armed"] as const
     else expect(["pending", "XX000"]).toContain(observed);
   });
 
-// P1, generated (the review's loan-placement, seeded): a shared account with a partial reserve
-// loan, retained input beside it, and owner work queued or not: the bound is what can come back,
-// and once the finite holder has finished, the request above it is refused, never left waiting.
+// Generated loan placement: a shared account with a partial reserve loan, retained input beside
+// it, and owner work queued or not: the bound is what can come back, and once the finite holder
+// has finished, the request above it is refused, never left waiting.
 it("counts a shared account's partial reserve loan once, generated", async () => {
   const over: unknown[] = [],
     pending: unknown[] = [];
