@@ -1205,6 +1205,7 @@ class ComposedSession implements EngineSession {
   #tx: WriteTransaction | null = null;
   #readPin: Snapshot | null = null;
   #startedAtMs: number | null = null;
+  readonly #statementTimes = new WeakMap<RunContext, bigint>();
   #lastCommitLsn: number | null = null;
   /**
    * Savepoints, oldest first. Names may repeat: the newest shadows older ones, and RELEASE or
@@ -1311,8 +1312,15 @@ class ComposedSession implements EngineSession {
     return this.#engine.writePath;
   }
 
-  #statementTime(): bigint {
-    return statementTimeOf(this.#startedAtMs ?? this.#engine.now());
+  /** The time of a run's statement: one for all its attempts and the trigger bodies it fires. */
+  #statementTime(context: RunContext): bigint {
+    if (this.#startedAtMs !== null) return statementTimeOf(this.#startedAtMs);
+    let time = this.#statementTimes.get(context);
+    if (time === undefined) {
+      time = statementTimeOf(this.#engine.now());
+      this.#statementTimes.set(context, time);
+    }
+    return time;
   }
 
   /**
@@ -1400,7 +1408,7 @@ class ComposedSession implements EngineSession {
     const statementTime =
       plan.clockSlot === null && plan.initPlans.length === 0 && plan.ctePlans === undefined
         ? 0n
-        : this.#statementTime();
+        : this.#statementTime(context);
     let execution: Execution | undefined;
     // A read outside the writing transaction: while its nextval() waits for that transaction to
     // end, the transaction must not wait for what the read holds.
@@ -2170,6 +2178,8 @@ class ComposedSession implements EngineSession {
       this.#rules(() => tx.catalog),
     );
     let rowLimit: RowLimit | null = null;
+    /** What stopped the batches. */
+    let stopped: unknown = null;
     if (batches !== null && root.op === "modify") {
       const batched = await this.#executeTriggerBatches(
         lowered,
@@ -2181,7 +2191,9 @@ class ComposedSession implements EngineSession {
         batchInput,
       );
       if (!("stopped" in batched)) return batched;
-      if (batched.stopped !== null) rowLimit = { rows: ROW_BY_ROW_ROWS, refusal: batched.stopped };
+      stopped = batched.stopped;
+      if (stopped instanceof MemoryAdmissionError)
+        rowLimit = { rows: ROW_BY_ROW_ROWS, refusal: stopped };
     }
     if (root.op === "modify" && (root.returning !== null || root.onConflict !== null)) {
       const tables = rowHookTables(tx.catalog, root);
@@ -2226,7 +2238,7 @@ class ComposedSession implements EngineSession {
         reads: options.reads,
         spill: options.spill,
         queryId,
-        statementTime: this.#statementTime(),
+        statementTime: this.#statementTime(context),
         sequences: guardedSequences(
           tx.sequences ?? this.#engine.writePath.sequences,
           () => this.#modes.readOnly,
@@ -2242,7 +2254,11 @@ class ComposedSession implements EngineSession {
     });
     if (result instanceof NativeRefusal) {
       const tables = root.op === "modify" ? rowHookTables(tx.catalog, root) : null;
-      if (root.op !== "modify" || tables === null) throw result;
+      if (root.op !== "modify" || tables === null) {
+        // Only batches can run it: what stopped them is its error, if it is one of SQL.
+        const { sqlState } = (stopped ?? {}) as { readonly sqlState?: unknown };
+        throw typeof sqlState === "string" ? stopped : result;
+      }
       // Only the writer of a table with rules goes row by row.
       const plan = { ...lowered.plan, root: { ...root, usesRules: true } };
       return this.#executeRowHooks(
@@ -2289,7 +2305,7 @@ class ComposedSession implements EngineSession {
       rows,
       governor: this.#engine.options.governor,
       label: `triggers#${String(this.#engine.nextQueryId())}`,
-      statementTime: this.#statementTime(),
+      statementTime: this.#statementTime(context),
       sequences: guardedSequences(this.#sequenceAccess, () => this.#modes.readOnly, context.signal),
       sequenceSession: this.sequences,
       signal: context.signal,
@@ -2385,7 +2401,7 @@ class ComposedSession implements EngineSession {
         context.signal.throwIfAborted();
         if (!(error instanceof MemoryAdmissionError)) {
           triggerBatchWork.fallbacks++;
-          return { stopped: null };
+          return { stopped: error };
         }
         refusal = error;
         changed = Math.max(changed, statement.changedRows);
@@ -2703,7 +2719,7 @@ class ComposedSession implements EngineSession {
                   statement,
                   holderChain: tx.holderChain,
                   governor: this.#engine.options.governor,
-                  statementTime: this.#statementTime(),
+                  statementTime: this.#statementTime(context),
                   signal: context.signal,
                 }),
           );

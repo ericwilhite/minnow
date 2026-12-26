@@ -8,6 +8,7 @@
  *
  * Limit: the bodies' foreign keys are checked with the statement's, at its end. A row that one
  * body leaves without its parent, and a later one supplies, is refused by PostgreSQL only.
+ * Where rows break another rule too, that error comes before the foreign key's.
  */
 import type { CatalogView, TableDef } from "../access/catalog.js";
 import type { Statement } from "../access/modify.js";

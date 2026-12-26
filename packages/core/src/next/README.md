@@ -177,6 +177,9 @@ A statement that changes many rows pays its fixed costs once for each step, not 
      the transaction ends, so row by row would meet the same refusal, minutes later.
 - A statement that goes row by row for the shape of its triggers, or to find the error of its first
   bad row, has no such limit.
+- A subquery that does not depend on the row (`initPlans`) runs in a batch as in any statement. Row by
+  row, only the writer that `RETURNING` uses runs it, which serves no nested triggers: 0A000. A
+  statement that only batches can run ends with what stopped them.
 - A statement of a transaction first flushes the committed rows still in memory, when they hold an
   eighth of the cap (`flushCommittedRows`). Its own rows would share their memtable, which could then
   not leave memory before the transaction ends, and `COMMIT` would lack what they keep.
