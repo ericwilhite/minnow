@@ -16,7 +16,7 @@
  * volatile function hold their session by design (cursor-loop-write.test.ts).
  */
 import { afterAll, expect, it, vi } from "vitest";
-import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { createReach, CURSOR_RECONNECT_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";

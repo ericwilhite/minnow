@@ -18,7 +18,6 @@ import {
   NATIVE_COMMAND_UNDO_REACH,
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
-import { currentEngine } from "../../testing/differential-current.js";
 import { compileTableRules } from "../exec/rules.js";
 import type { BoundTableRules } from "../exec/row-rules.js";
 import { createLowerer } from "../lower/create.js";
@@ -533,8 +532,7 @@ it.each(seedsFor("next-native-primary", [0xb5ed]))(
   "applies native command images atomically without legacy deferred work seed %i",
   async (seed) => {
     const reach = createReach("native command primary", NATIVE_PRIMARY_REACH),
-      pg = new PGlite(),
-      shipped = await currentEngine("memory");
+      pg = new PGlite();
     try {
       await fc.assert(
         fc.asyncProperty(
@@ -558,7 +556,6 @@ it.each(seedsFor("next-native-primary", [0xb5ed]))(
                 `INSERT INTO t VALUES ${Array.from({ length: count }, (_, i) => `(${String(i + 1)},${String(i + 1)},'seed')`).join(",")}`,
               ]) {
                 await pg.exec(sql);
-                await shipped.run({ kind: "sql", sql });
               }
               const rows: Array<{ before: number | null; id: number; n: number | null }> =
                 Array.from({ length: count }, (_, i) => ({
@@ -604,23 +601,12 @@ it.each(seedsFor("next-native-primary", [0xb5ed]))(
                 if (failure === "after") await pg.exec("SELECT CAST('bad' AS INTEGER)");
               });
               await pg.exec(expected ? "ROLLBACK" : "COMMIT");
-              await shipped.run({ kind: "sql", sql: "BEGIN" });
-              let shippedFailed = false;
-              try {
-                await shipped.run({ kind: "sql", sql: mutation });
-                if (failure === "after")
-                  await shipped.run({ kind: "sql", sql: "SELECT CAST('bad' AS INTEGER)" });
-              } catch {
-                shippedFailed = true;
-              }
-              await shipped.run({ kind: "sql", sql: shippedFailed ? "ROLLBACK" : "COMMIT" });
               const actual = await result(async () => {
                 for (const row of rows)
                   await f.write(kind === "rekey" ? "update" : kind, row.before, row.id, row.n);
                 await f.statement.end(f.signal);
               });
               expect(actual).toBe(expected);
-              expect(shippedFailed).toBe(expected !== null);
               await f.settle(actual);
               const native = await f.rows(),
                 reference = (
@@ -672,7 +658,6 @@ it.each(seedsFor("next-native-primary", [0xb5ed]))(
       reach.assertReached();
     } finally {
       await pg.close();
-      await shipped.close();
     }
   },
   120000,
@@ -1378,12 +1363,10 @@ it.each(seedsFor("next-native-boundary-reference", [0xb606]))(
 for (const seed of seedsFor("next-native-primary-fts", [0xb61b, 0xb61c]))
   it(`preserves FTS history through accepted native command primaries ${String(seed)}`, async () => {
     const reach = createReach("native primary FTS", NATIVE_PRIMARY_FTS_REACH),
-      pg = new PGlite(),
-      shipped = await currentEngine("memory");
+      pg = new PGlite();
     await pg.waitReady;
     const reference = async (sql: string) => {
       await pg.exec(sql);
-      await shipped.run({ kind: "sql", sql });
     };
     try {
       await fc.assert(
@@ -1473,7 +1456,6 @@ for (const seed of seedsFor("next-native-primary-fts", [0xb61b, 0xb61c]))
                   const expected = (await pg.query<{ id: number; n: number; payload: string }>(sql))
                     .rows;
                   expect(rows).toEqual(expected.map((row) => [row.id, row.n, row.payload]));
-                  expect((await shipped.run({ kind: "sql", sql })).rows).toEqual(expected);
                 } finally {
                   pin.release();
                 }
@@ -1489,10 +1471,7 @@ for (const seed of seedsFor("next-native-primary-fts", [0xb61b, 0xb61c]))
               reach.reach("reopen");
             } finally {
               spy.mockRestore();
-              await Promise.allSettled([
-                pg.exec("ROLLBACK"),
-                shipped.run({ kind: "sql", sql: "ROLLBACK" }),
-              ]);
+              await Promise.allSettled([pg.exec("ROLLBACK")]);
               await f.close();
             }
             reach.reach("zero ownership");
@@ -1516,7 +1495,6 @@ for (const seed of seedsFor("next-native-primary-fts", [0xb61b, 0xb61c]))
       );
       reach.assertReached();
     } finally {
-      await shipped.close();
       await pg.close();
     }
   }, 120000);

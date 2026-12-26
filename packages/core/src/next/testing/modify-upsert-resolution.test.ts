@@ -4,7 +4,6 @@ import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, MODIFY_UPSERT_RESOLUTION_REACH } from "../../testing/reach.js";
-import { currentEngine } from "../../testing/differential-current.js";
 import { ViewIndex } from "../write/view.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
@@ -12,8 +11,7 @@ import { oracleRows } from "./differential-adapter.js";
 for (const seed of seedsFor("next-upsert-async-resolution", [0xb5d1]))
   it(`consumes each completed arbiter lookup once seed ${String(seed)}`, async () => {
     const reach = createReach("async arbitration", MODIFY_UPSERT_RESOLUTION_REACH),
-      pg = new PGlite(),
-      old = await currentEngine("memory");
+      pg = new PGlite();
     try {
       await fc.assert(
         fc.asyncProperty(
@@ -27,10 +25,8 @@ for (const seed of seedsFor("next-upsert-async-resolution", [0xb5d1]))
               const all = async (sql: string) => {
                 await core.execute(sql);
                 await pg.exec(sql);
-                await old.run({ kind: "sql", sql });
               };
               await pg.exec("DROP TABLE IF EXISTS async_ups");
-              await old.run({ kind: "sql", sql: "DROP TABLE IF EXISTS async_ups" });
               await all(
                 "CREATE TABLE async_ups(id INTEGER PRIMARY KEY,note TEXT UNIQUE,v INTEGER)",
               );
@@ -45,8 +41,7 @@ for (const seed of seedsFor("next-upsert-async-resolution", [0xb5d1]))
                 fresh = kind === "fresh",
                 byPrimary = kind === "primary";
               const sql = `INSERT INTO async_ups VALUES ${Array.from({ length: n }, (_, k) => `(${String(byPrimary ? k + 1 : n + k + 1)},'${fresh ? "fresh" : "n"}${String(k + 1)}',${String(k + 10)})`).join(",")} ON CONFLICT ${targetless ? "" : byPrimary ? "(id)" : "(note)"} ${targetless ? "DO NOTHING" : "DO UPDATE SET v=EXCLUDED.v"} RETURNING id,v`;
-              const expected = (await pg.query(sql)).rows,
-                shipped = await old.run({ kind: "sql", sql });
+              const expected = (await pg.query(sql)).rows;
               // eslint-disable-next-line @typescript-eslint/unbound-method -- Supplied receiver via call below.
               const original = ViewIndex.prototype.resolve;
               let calls = 0;
@@ -68,7 +63,6 @@ for (const seed of seedsFor("next-upsert-async-resolution", [0xb5d1]))
                 const bag = (rows: readonly unknown[]) =>
                   [...rows].sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
                 expect(bag(oracleRows(result.returning))).toEqual(bag(expected));
-                expect(bag(oracleRows(result.returning))).toEqual(bag(shipped.rows ?? []));
                 expect(calls).toBe(maximum);
               } finally {
                 spy.mockRestore();
@@ -77,9 +71,6 @@ for (const seed of seedsFor("next-upsert-async-resolution", [0xb5d1]))
               if (after.kind !== "rows" || !("batches" in after)) throw new Error("rows");
               expect(oracleRows(after)).toEqual(
                 (await pg.query("SELECT * FROM async_ups ORDER BY id")).rows,
-              );
-              expect(oracleRows(after)).toEqual(
-                (await old.run({ kind: "sql", sql: "SELECT * FROM async_ups ORDER BY id" })).rows,
               );
               expect(core.spill.bytesInUse).toBe(0);
               reach.reach(kind);
@@ -106,6 +97,5 @@ for (const seed of seedsFor("next-upsert-async-resolution", [0xb5d1]))
       reach.assertReached();
     } finally {
       await pg.close();
-      await old.close();
     }
   }, 60000);

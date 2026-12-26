@@ -5,7 +5,7 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { createReach, KEYLESS_UNIQUE_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { oracleRows } from "./differential-adapter.js";

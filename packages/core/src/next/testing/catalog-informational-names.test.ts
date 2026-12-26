@@ -1,13 +1,9 @@
 /** Informational FKs retain their declared target after a deliberate parent drop.
- * Authority: CatalogForeignKey's named target and the native informational-drop contract.
- * Current shipped SQL refuses the parent DROP; its pre-drop descriptor is the oracle for
- * labels, not a claim that its current DROP admission matches the native catalog API.
+ * Authority: CatalogForeignKey's named target (engine/catalog.ts) and the native informational-drop contract.
  */
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { MinnowDatabase } from "../../engine/database.js";
 import type { Catalog } from "../../engine/catalog.js";
-import { MemoryBlockStore } from "../../storage/index.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { CATALOG_INFORMATIONAL_NAMES_REACH, createReach } from "../../testing/reach.js";
 import { inspectCatalog } from "../lower/catalog-schema.js";
@@ -37,7 +33,6 @@ for (const seed of seedsFor("next-catalog-informational-names", [0xb7e4, 0xb7e5]
         async (name, count, checkpoint) => {
           reach.beginHistory();
           const core = await new StorageCore(4).open(),
-            old = new MinnowDatabase(new MemoryBlockStore()),
             names = Array.from({ length: count }, (_, i) => `${name}${String(i)}`),
             parent = `parent${name}`,
             parentInput = {
@@ -49,8 +44,17 @@ for (const seed of seedsFor("next-catalog-informational-names", [0xb7e4, 0xb7e5]
               })),
               ...(count === 1 ? { uniqueKey: names[0] ?? "" } : { compositePrimaryKey: names }),
             };
+          const expected = [
+            {
+              name: `fk${name}`,
+              columns: names,
+              parentTable: parent,
+              parentColumns: names,
+              onDelete: "restrict" as const,
+              enforced: false,
+            },
+          ];
           try {
-            await old.createTable(parentInput);
             await core.createTable(parentInput);
             const input = {
               name: "child",
@@ -72,21 +76,13 @@ for (const seed of seedsFor("next-catalog-informational-names", [0xb7e4, 0xb7e5]
                 },
               ],
             };
-            await old.createTable(input);
             await core.createTable(input);
-            expect(target(inspectCatalog(core.harness.path.catalog))).toEqual(
-              target(await old.introspect()),
-            );
+            expect(target(inspectCatalog(core.harness.path.catalog))).toEqual(expected);
             if (checkpoint) {
               await core.harness.path.recycleLog();
               await core.reopen();
             }
-            await expect(old.execute(`DROP TABLE ${quote(parent)}`)).rejects.toThrow(
-              "references it",
-            );
-            const expected = target(await old.introspect());
             await core.execute(`DROP TABLE ${quote(parent)}`);
-            expect(expected?.[0]?.parentTable).toBe(parent);
             expect(target(inspectCatalog(core.harness.path.catalog))).toEqual(expected);
             reach.reach("dropped parent keeps names");
             if (checkpoint) await core.harness.path.recycleLog();
@@ -98,20 +94,16 @@ for (const seed of seedsFor("next-catalog-informational-names", [0xb7e4, 0xb7e5]
               name === "plain" ? "plain" : name === "Case.汉" ? "case dot UTF8" : "quote",
             );
             const row = Object.fromEntries(["id", ...names].map((name) => [name, 17]));
-            await old.insertBatch("child", [row]);
             await core.writeBatch("insertBatch", "child", [row]);
             reach.reach("remains informational");
             for (const sql of [
               "ALTER TABLE child ADD COLUMN extra INTEGER",
               "ALTER TABLE child RENAME COLUMN extra TO suffix",
             ]) {
-              await old.execute(sql);
               await core.execute(sql);
             }
             await core.reopen();
-            expect(target(inspectCatalog(core.harness.path.catalog))).toEqual(
-              target(await old.introspect()),
-            );
+            expect(target(inspectCatalog(core.harness.path.catalog))).toEqual(expected);
             reach.reach("later child ALTER");
             // A newly created table with the same name is not the retired target identity.
             await core.createTable(parentInput);
@@ -120,7 +112,6 @@ for (const seed of seedsFor("next-catalog-informational-names", [0xb7e4, 0xb7e5]
             reach.reach("replacement parent does not retarget");
           } finally {
             await core.close();
-            await old.close();
           }
           expect(core.harness.governor.usedBytes).toBe(0);
           reach.reach("zero resources");

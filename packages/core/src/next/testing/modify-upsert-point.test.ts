@@ -4,7 +4,6 @@ import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, MODIFY_UPSERT_POINT_REACH } from "../../testing/reach.js";
-import { currentEngine } from "../../testing/differential-current.js";
 import type { MaybePromise } from "../access/key-index.js";
 import { MemoryReads } from "../write/memory-read.js";
 import { StorageCore } from "./storage-core.js";
@@ -14,8 +13,7 @@ it.each(seedsFor("next-upsert-point", [0xb5d3]))(
   "bounds conflict reads to the selected physical row seed %i",
   async (seed) => {
     const reach = createReach("upsert point reads", MODIFY_UPSERT_POINT_REACH);
-    const pg = new PGlite(),
-      shipped = await currentEngine("memory");
+    const pg = new PGlite();
     await pg.waitReady;
     try {
       await fc.assert(
@@ -32,10 +30,8 @@ it.each(seedsFor("next-upsert-point", [0xb5d3]))(
               const all = async (sql: string) => {
                 await core.execute(sql);
                 await pg.exec(sql);
-                await shipped.run({ kind: "sql", sql });
               };
               await pg.exec("DROP TABLE IF EXISTS point_ups");
-              await shipped.run({ kind: "sql", sql: "DROP TABLE IF EXISTS point_ups" });
               await all("CREATE TABLE point_ups(id INTEGER PRIMARY KEY,v INTEGER,note TEXT)");
               for (let from = 0; from < n; from += 200) {
                 await all(
@@ -109,9 +105,6 @@ it.each(seedsFor("next-upsert-point", [0xb5d3]))(
                 const actual = await core.execute(sql);
                 if (!("returning" in actual)) throw new Error("returning");
                 expect(oracleRows(actual.returning)).toEqual((await pg.query(sql)).rows);
-                expect(oracleRows(actual.returning)).toEqual(
-                  (await shipped.run({ kind: "sql", sql })).rows,
-                );
                 expect(hints).toBeGreaterThan(0);
                 expect(moved).toBe(published);
               } finally {
@@ -121,10 +114,6 @@ it.each(seedsFor("next-upsert-point", [0xb5d3]))(
               if (after.kind !== "rows" || !("batches" in after)) throw new Error("rows");
               expect(oracleRows(after)).toEqual(
                 (await pg.query("SELECT * FROM point_ups ORDER BY id")).rows,
-              );
-              expect(oracleRows(after)).toEqual(
-                (await shipped.run({ kind: "sql", sql: "SELECT * FROM point_ups ORDER BY id" }))
-                  .rows,
               );
               reach.reach(published ? "publication after capture" : "resident");
               reach.reach(id === 1 ? "first" : id === n ? "last" : "middle");
@@ -153,7 +142,6 @@ it.each(seedsFor("next-upsert-point", [0xb5d3]))(
       reach.assertReached();
     } finally {
       await pg.close();
-      await shipped.close();
     }
   },
   60000,

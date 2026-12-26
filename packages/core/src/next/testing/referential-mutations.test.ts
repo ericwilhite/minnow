@@ -136,76 +136,58 @@ for (const seed of seedsFor("next-native-ri-mutations", [0xb639, 0xb63a]))
 
 for (const seed of seedsFor("next-native-ri-follow", [0xb63b, 0xb63c]))
   it(`preserves original child identities through native follow swaps ${String(seed)}`, async () => {
-    const { currentEngine } = await import("../../testing/differential-current.js"),
-      shipped = await currentEngine("memory"),
-      reach = createReach("native original follow", NATIVE_RI_FOLLOW_REACH);
-    try {
-      await fc.assert(
-        fc.asyncProperty(
-          fc.boolean(),
-          fc.boolean(),
-          fc.integer({ min: 2, max: 12 }),
-          async (published, informational, count) => {
-            reach.beginHistory();
-            const setup = [
-                "CREATE TABLE p(id INT PRIMARY KEY,v INT)",
-                `CREATE TABLE c(id INT PRIMARY KEY,pid INT REFERENCES p(id)${informational ? " NOT ENFORCED" : ""},v INT GENERATED ALWAYS AS(pid+10) STORED CHECK(v>0))`,
-                "INSERT INTO p VALUES(1,1),(2,2)",
-                `INSERT INTO c(id,pid) VALUES ${Array.from({ length: count }, (_, i) => `(${String(i + 1)},${String((i % 2) + 1)})`).join(",")}`,
-              ],
-              f = await referentialFixture(setup, published);
-            try {
-              await shipped.run({ kind: "sql", sql: "DROP TABLE IF EXISTS c" });
-              await shipped.run({ kind: "sql", sql: "DROP TABLE IF EXISTS p" });
-              for (const sql of setup) await shipped.run({ kind: "sql", sql });
-              await shipped.run({ kind: "sql", sql: "UPDATE p SET id=3-id" });
-              const input = await f.capture("p", [0, 1]);
-              for (const [i, row] of input.refs.entries())
-                await f.update(
-                  input.tableId,
-                  row.id,
-                  batch(ints([2 - i]), ints([i + 1])),
-                  row.image,
-                );
-              await f.end();
-              const result = await f.core.execute("SELECT id,pid,v FROM c ORDER BY id");
-              if (!("batches" in result)) throw new Error("missing native children");
-              const native = result.batches.flatMap((batch) =>
-                Array.from({ length: batch.length }, (_, i) =>
-                  batch.columns.map((vector) => valueAt(vector, i)),
-                ),
-              );
-              expect(native).toEqual(
-                Array.from({ length: count }, (_, i) => [i + 1, 2 - (i % 2), 12 - (i % 2)]),
-              );
-              const old = await shipped.run({
-                kind: "sql",
-                sql: "SELECT id,pid,v FROM c ORDER BY id",
-              });
-              expect(native).toEqual(old.rows?.map((row) => [row.id, row.pid, row.v]));
-              reach.reach(informational ? "informational scan" : "indexed follow");
-              reach.reach(published ? "published" : "resident");
-              reach.reach("swapped identities");
-              reach.reach("generated child");
-            } finally {
-              await f.close();
-            }
-            reach.reach("zero ownership");
-          },
-        ),
-        {
-          seed,
-          numRuns: 10,
-          examples: [
-            [false, false, 4],
-            [true, true, 6],
-          ],
+    const reach = createReach("native original follow", NATIVE_RI_FOLLOW_REACH);
+    await fc.assert(
+      fc.asyncProperty(
+        fc.boolean(),
+        fc.boolean(),
+        fc.integer({ min: 2, max: 12 }),
+        async (published, informational, count) => {
+          reach.beginHistory();
+          const setup = [
+              "CREATE TABLE p(id INT PRIMARY KEY,v INT)",
+              `CREATE TABLE c(id INT PRIMARY KEY,pid INT REFERENCES p(id)${informational ? " NOT ENFORCED" : ""},v INT GENERATED ALWAYS AS(pid+10) STORED CHECK(v>0))`,
+              "INSERT INTO p VALUES(1,1),(2,2)",
+              `INSERT INTO c(id,pid) VALUES ${Array.from({ length: count }, (_, i) => `(${String(i + 1)},${String((i % 2) + 1)})`).join(",")}`,
+            ],
+            f = await referentialFixture(setup, published);
+          try {
+            const input = await f.capture("p", [0, 1]);
+            for (const [i, row] of input.refs.entries())
+              await f.update(input.tableId, row.id, batch(ints([2 - i]), ints([i + 1])), row.image);
+            await f.end();
+            const result = await f.core.execute("SELECT id,pid,v FROM c ORDER BY id");
+            if (!("batches" in result)) throw new Error("missing native children");
+            const native = result.batches.flatMap((batch) =>
+              Array.from({ length: batch.length }, (_, i) =>
+                batch.columns.map((vector) => valueAt(vector, i)),
+              ),
+            );
+            // Product authority (engine/rekeying.mdx): swapping parent keys 1 <-> 2 updates
+            // every original child pid in one pass without cascading twice.
+            expect(native).toEqual(
+              Array.from({ length: count }, (_, i) => [i + 1, 2 - (i % 2), 12 - (i % 2)]),
+            );
+            reach.reach(informational ? "informational scan" : "indexed follow");
+            reach.reach(published ? "published" : "resident");
+            reach.reach("swapped identities");
+            reach.reach("generated child");
+          } finally {
+            await f.close();
+          }
+          reach.reach("zero ownership");
         },
-      );
-      reach.assertReached();
-    } finally {
-      await shipped.close();
-    }
+      ),
+      {
+        seed,
+        numRuns: 10,
+        examples: [
+          [false, false, 4],
+          [true, true, 6],
+        ],
+      },
+    );
+    reach.assertReached();
   });
 
 for (const seed of seedsFor("next-native-ri-incremental-unique", [0xb63d, 0xb63e]))

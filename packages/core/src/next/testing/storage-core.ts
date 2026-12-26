@@ -1,5 +1,6 @@
 /** Differential/Node-bench adapter over B3's actual write path and B1's extent storage. */
-import type { CreateTableInput, DatabaseRow } from "../../engine/database.js";
+import type { DatabaseRow } from "../../engine/batch-types.js";
+import type { CreateTableInput } from "../../engine/catalog-mutations.js";
 import type { StoreKind } from "../../testing/differential-harness.js";
 import type { CatalogChange, TableDef } from "../access/catalog.js";
 import type { Statement } from "../access/modify.js";

@@ -1,17 +1,11 @@
 /**
- * Lowering against the current engine (the oracle): the same DDL, rows and statements through
- * `MinnowDatabase` and through lowering + the IR reference interpreter (ir-reference.ts), with
- * identical results required. This checks lowering's semantics (names, types, constants,
- * grouping, ordering, defaults, generated columns, ON CONFLICT, RETURNING) on the milestone M1
- * surface before the executor exists. Values are compared in the oracle's representation:
- * integers as numbers, floats to 12 significant digits. The original IN-subquery case also
- * runs through the real executor against PostgreSQL and the current engine, alongside
- * B6's complete lowering/reference campaign.
+ * Lowering against PostgreSQL (PGlite): the same DDL, rows and statements through PGlite and
+ * through lowering + the IR reference interpreter (ir-reference.ts), with identical results
+ * required. This checks lowering's semantics (names, types, constants, grouping, ordering,
+ * defaults, generated columns, ON CONFLICT, RETURNING) on the milestone M1/M3 surface.
  */
 import { describe, expect, it } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
-import { MinnowDatabase } from "../../engine/database.js";
-import { MemoryBlockStore } from "../../storage/index.js";
 import { ReferenceSqlError } from "./ir-reference.js";
 import { LoweredDatabase } from "./lowering-harness.js";
 import { StorageCore } from "./storage-core.js";
@@ -76,7 +70,7 @@ const QUERIES: readonly Case[] = [
     "SELECT customer_id, sum(qty) AS q, avg(qty) AS a, count(note) AS notes FROM orders GROUP BY customer_id ORDER BY customer_id",
   ],
   [
-    "SELECT customer_id, sum(qty) AS q FROM orders GROUP BY customer_id HAVING sum(qty) > 3 ORDER BY 2 DESC",
+    "SELECT customer_id, sum(qty) AS q FROM orders GROUP BY customer_id HAVING sum(qty) > 3 ORDER BY 2 DESC, customer_id",
   ],
   ["SELECT sum(id) AS s, max(id) AS m FROM orders"],
   ["SELECT DISTINCT region FROM customers ORDER BY region"],
@@ -159,58 +153,78 @@ const RETURNING: readonly string[] = [
 ];
 
 function oracleValue(value: unknown): unknown {
+  if (typeof value === "bigint") return Number(value);
   if (typeof value === "number" && !Number.isInteger(value)) return Number(value.toPrecision(12));
   return value;
 }
 
-async function both(): Promise<{ oracle: MinnowDatabase; next: LoweredDatabase }> {
-  const oracle = new MinnowDatabase(new MemoryBlockStore());
-  const next = new LoweredDatabase();
-  for (const sql of [...SCHEMA, ...SEED]) {
-    await oracle.execute(sql);
-    next.execute(sql);
-  }
-  return { oracle, next };
-}
-
-async function oracleRows(oracle: MinnowDatabase, sql: string, params: readonly unknown[] = []) {
-  const result = await oracle.query(sql, { params: params as never });
-  return result.rows.map((row) =>
+function normalizeRows(rows: ReadonlyArray<Record<string, unknown>>) {
+  return rows.map((row) =>
     Object.fromEntries(Object.entries(row).map(([key, value]) => [key, oracleValue(value)])),
   );
 }
 
-describe("lowering agrees with the current engine (milestone M1 surface)", () => {
+async function both(): Promise<{ pg: PGlite; next: LoweredDatabase }> {
+  const pg = new PGlite();
+  await pg.waitReady;
+  const next = new LoweredDatabase();
+  for (const sql of [...SCHEMA, ...SEED]) {
+    await pg.exec(sql);
+    next.execute(sql);
+  }
+  return { pg, next };
+}
+
+async function pgRows(pg: PGlite, sql: string, params: readonly unknown[] = []) {
+  const result = await pg.query<Record<string, unknown>>(sql, [...params]);
+  return normalizeRows(result.rows);
+}
+
+describe("lowering agrees with PostgreSQL (PGlite)", () => {
   it("answers every query identically", async () => {
-    const { oracle, next } = await both();
-    const unsupported: string[] = [];
-    for (const [sql, params = []] of QUERIES) {
-      let ours: Array<Record<string, unknown>>;
-      try {
-        ours = next.execute(sql, params);
-      } catch (error) {
-        if ((error as { code?: string }).code === "MINNOW_UNSUPPORTED_PLAN") {
-          unsupported.push(sql);
-          continue;
+    const { pg, next } = await both();
+    try {
+      const unsupported: string[] = [];
+      for (const [sql, params = []] of QUERIES) {
+        let ours: Array<Record<string, unknown>>;
+        try {
+          ours = next.execute(sql, params);
+        } catch (error) {
+          if ((error as { code?: string }).code === "MINNOW_UNSUPPORTED_PLAN") {
+            unsupported.push(sql);
+            continue;
+          }
+          throw new Error(`${sql}: ${String(error)}`, { cause: error });
         }
-        throw new Error(`${sql}: ${String(error)}`, { cause: error });
+        const expected = await pgRows(pg, sql, params);
+        // `avg(qty)` is NUMERIC in PG (string) and float in the reference interpreter's number model.
+        const coerced = expected.map((row, idx) =>
+          Object.fromEntries(
+            Object.entries(row).map(([k, v]) => [
+              k,
+              typeof v === "string" && typeof ours[idx]?.[k] === "number"
+                ? oracleValue(Number(v))
+                : v,
+            ]),
+          ),
+        );
+        expect(normalizeRows(ours), sql).toEqual(coerced);
       }
-      expect(ours, sql).toEqual(await oracleRows(oracle, sql, params));
+      // Everything the queries use is lowered.
+      expect(unsupported).toEqual([]);
+    } finally {
+      await pg.close();
     }
-    // Everything the queries use is lowered.
-    expect(unsupported).toEqual([]);
   });
 
-  it("executes the original IN subquery through the real executor against both SQL engines", async () => {
+  it("executes the original IN subquery through the real executor against PostgreSQL", async () => {
     const sql = "SELECT id FROM orders WHERE customer_id IN (SELECT 1) ORDER BY id";
     const core = await new StorageCore().open();
     const pg = new PGlite();
     await pg.waitReady;
-    const current = new MinnowDatabase(new MemoryBlockStore());
     try {
       for (const statement of [...SCHEMA, ...SEED]) {
         await pg.exec(statement);
-        await current.execute(statement);
       }
       // Only these two original columns enter this SELECT. The adapter's trusted
       // fixture omits the unrelated M1 CHECK/generated-column write features.
@@ -229,44 +243,51 @@ describe("lowering agrees with the current engine (milestone M1 surface)", () =>
       const actual = await core.execute(sql);
       if (!("batches" in actual)) throw new Error("query frames expected");
       expect(executionRows(actual)).toEqual(expected);
-      expect(await oracleRows(current, sql)).toEqual(expected);
     } finally {
       await core.close();
       await pg.close();
-      await current.close();
     }
   });
 
   it("writes identically: UPDATE, DELETE, ON CONFLICT, INSERT … SELECT", async () => {
-    const { oracle, next } = await both();
-    for (const [sql, params = []] of MUTATIONS) {
-      await oracle.execute(sql, params as never);
-      next.execute(sql, params);
-      for (const table of ["customers", "orders"]) {
-        const all = `SELECT * FROM ${table} ORDER BY id`;
-        expect(next.execute(all), `${sql} → ${table}`).toEqual(await oracleRows(oracle, all));
+    const { pg, next } = await both();
+    try {
+      for (const [sql, params = []] of MUTATIONS) {
+        await pg.query(sql, [...params]);
+        next.execute(sql, params);
+        for (const table of ["customers", "orders"]) {
+          const all = `SELECT * FROM ${table} ORDER BY id`;
+          expect(normalizeRows(next.execute(all)), `${sql} → ${table}`).toEqual(
+            await pgRows(pg, all),
+          );
+        }
       }
+    } finally {
+      await pg.close();
     }
   });
 
   it("returns identical RETURNING rows", async () => {
-    const { oracle, next } = await both();
-    for (const sql of RETURNING) {
-      const expected = (await oracle.execute(sql)) as {
-        returnedRows?: Array<Record<string, unknown>>;
-      };
-      const rows = (expected.returnedRows ?? []).map((row) =>
-        Object.fromEntries(Object.entries(row).map(([key, value]) => [key, oracleValue(value)])),
-      );
-      expect(next.execute(sql), sql).toEqual(rows);
+    const { pg, next } = await both();
+    try {
+      for (const sql of RETURNING) {
+        const expected = await pgRows(pg, sql);
+        expect(normalizeRows(next.execute(sql)), sql).toEqual(expected);
+      }
+    } finally {
+      await pg.close();
     }
   });
 
   it("refuses the same invalid writes", async () => {
-    const { oracle, next } = await both();
-    for (const sql of FAILURES) {
-      await expect(oracle.execute(sql), sql).rejects.toThrow();
-      expect(() => next.execute(sql), sql).toThrow(ReferenceSqlError);
+    const { pg, next } = await both();
+    try {
+      for (const sql of FAILURES) {
+        await expect(pg.exec(sql), sql).rejects.toThrow();
+        expect(() => next.execute(sql), sql).toThrow(ReferenceSqlError);
+      }
+    } finally {
+      await pg.close();
     }
   });
 });

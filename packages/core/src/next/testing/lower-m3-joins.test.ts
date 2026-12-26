@@ -1,7 +1,6 @@
 /** SQL -> actual storage/executor, independently compared with PostgreSQL and the shipped engine. */
 import { PGlite } from "@electric-sql/pglite";
 import { expect, it } from "vitest";
-import { currentEngine } from "../../testing/differential-current.js";
 import {
   compareEngines,
   type EngineUnderTest,
@@ -236,41 +235,11 @@ for (const seed of seedsFor("next-lower-m3-joins", [0x3a71, 0x3a72]))
       const result = await run(operation);
       return result;
     };
-    const pg = await postgres(),
-      current = await currentEngine("memory");
-    const currentRun = current.run.bind(current);
-    // The shipped parser accepts FULL only as the sole join. Parenthesizing the first join
-    // gives the same SQL bag, including NULL-key misses, through that older execution path.
-    current.run = (operation) => {
-      if (
-        operation.kind === "sql" &&
-        operation.sql.includes("FULL JOIN") &&
-        operation.sql.includes("AS did")
-      ) {
-        const match = /FROM (p_\d+) p FULL JOIN (b_\d+) b USING\(k\) FULL JOIN (d_\d+) d/u.exec(
-          operation.sql,
-        );
-        if (match !== null)
-          return currentRun({
-            ...operation,
-            sql: `SELECT k,t.pid,t.bid,d.id AS did FROM (SELECT k,p.id AS pid,b.id AS bid FROM ${match[1] ?? ""} p FULL JOIN ${match[2] ?? ""} b USING(k)) t FULL JOIN ${match[3] ?? ""} d USING(k) ORDER BY k NULLS FIRST,pid NULLS FIRST,bid NULLS FIRST,did NULLS FIRST`,
-          });
-      }
-      return currentRun(
-        operation.kind === "sql" && operation.sql.includes("NATURAL FULL JOIN")
-          ? {
-              ...operation,
-              sql: operation.sql
-                .replace("NATURAL FULL JOIN", "FULL JOIN")
-                .replace(/ b ORDER BY/u, " b USING(id,k,v,label) ORDER BY"),
-            }
-          : operation,
-      );
-    };
+    const pg = await postgres();
     let checked = 0;
     reach.beginHistory();
     try {
-      await compareEngines(workload, [pg, candidate, current], (outcome) => {
+      await compareEngines(workload, [pg, candidate], (outcome) => {
         if (!outcome.ok) throw new Error("matching refusals do not prove join execution");
         const operation = operations[checked++];
         if (operation === undefined) throw new Error("missing operation");
@@ -294,7 +263,6 @@ for (const seed of seedsFor("next-lower-m3-joins", [0x3a71, 0x3a72]))
       reach.reach("complete");
     } finally {
       await pg.close();
-      await current.close();
       await candidate.close();
     }
   }, 180_000);

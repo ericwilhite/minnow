@@ -1,8 +1,10 @@
 import { expect, it, vi } from "vitest";
-import { MAX_SERIALIZED_CAUSE_DEPTH } from "../../worker-protocol/index.js";
 import { Governor } from "../memory/governor.js";
 import { LIVE_ERROR_MAX_BYTES, LIVE_ERROR_SCRATCH_BYTES } from "./constants.js";
 import { prepareLiveError } from "./errors.js";
+
+/** Wire error serialization contract (next/owner/errors.ts & next/live/errors.ts): max 8 cause hops. */
+const MAX_SERIALIZED_CAUSE_DEPTH = 8;
 
 it("admits diagnostic copies before cloning and preserves owned typed properties", async () => {
   const governor = new Governor(8 * 1024 * 1024);

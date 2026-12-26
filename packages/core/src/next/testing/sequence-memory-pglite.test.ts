@@ -10,7 +10,7 @@
  */
 import fc from "fast-check";
 import { expect, vi } from "vitest";
-import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { createReach, SEQUENCE_MEMORY_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import type { Grant } from "../memory/governor.js";

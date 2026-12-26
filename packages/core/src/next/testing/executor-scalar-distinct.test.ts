@@ -8,7 +8,6 @@ import { PGlite } from "@electric-sql/pglite";
 import { expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach } from "../../testing/reach.js";
-import { currentEngine } from "../../testing/differential-current.js";
 import { HybridAggregateOperator } from "../exec/agg/hybrid.js";
 import { ScalarByteDistinct } from "../exec/agg/scalar-byte-distinct.js";
 import { ExternalAggregateOperator } from "../exec/agg/external.js";
@@ -22,8 +21,7 @@ it.each(seedsFor("next-executor-scalar-distinct", [0xe355, 0xe356]))(
   "matches PostgreSQL/current with bounded DISTINCT and hash-control invariance (seed %i)",
   async (seed) => {
     const core = await new StorageCore(8192).open(),
-      pg = new PGlite(),
-      current = await currentEngine("memory");
+      pg = new PGlite();
     const reach = createReach("SQL scalar byte distinct", [
       "memory",
       "stored",
@@ -123,10 +121,8 @@ it.each(seedsFor("next-executor-scalar-distinct", [0xe355, 0xe356]))(
         const sql = `CREATE TABLE ${name}(t TEXT,u UUID,n NUMERIC(12,2),v DOUBLE PRECISION)`;
         await core.execute(sql);
         await pg.exec(sql);
-        await current.run({ kind: "sql", sql });
         if (name === "e") continue;
         await insert(name, name === "x" ? rows.slice(0, 4096) : rows);
-        await current.run({ kind: "insertBatch", table: name, rows });
         for (let from = 0; from < rows.length; from += 128) {
           const part = rows.slice(from, from + 128);
           await pg.query(
@@ -181,10 +177,7 @@ it.each(seedsFor("next-executor-scalar-distinct", [0xe355, 0xe356]))(
             const select = `COUNT(DISTINCT t) AS nt,COUNT(DISTINCT u) AS nu${filtered ? ",COUNT(DISTINCT t) FILTER (WHERE v>100) AS nf" : ""}${generic ? ",COUNT(DISTINCT n) AS nn,COUNT(DISTINCT v) AS nv,SUM(DISTINCT v) AS sv" : ""}`;
             const sql = `SELECT ${select} FROM ${table}`,
               nextSql = `SELECT ${select} FROM ${state === 0 ? "mem" : table}`;
-            const expected = (await pg.query<Record<string, unknown>>(sql)).rows,
-              old = await current.run({ kind: "sql", sql });
-            expect(old.kind).toBe("rows");
-            expect(old.rows).toEqual(expected);
+            const expected = (await pg.query<Record<string, unknown>>(sql)).rows;
             const externalBefore = external.mock.calls.length,
               hybridBefore = hybrid.mock.calls.length,
               memberBefore = membership.mock.calls.length;
@@ -264,7 +257,6 @@ it.each(seedsFor("next-executor-scalar-distinct", [0xe355, 0xe356]))(
       external.mockRestore();
       hybrid.mockRestore();
       membership.mockRestore();
-      await current.close();
       await pg.close();
       await core.close();
       expect(core.harness.governor.usedBytes).toBe(0);

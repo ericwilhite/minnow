@@ -1,8 +1,6 @@
 /** M3 window SQL through the real executor, not the IR reference interpreter. */
 import { PGlite } from "@electric-sql/pglite";
 import { expect, it } from "vitest";
-import { MinnowDatabase } from "../../engine/database.js";
-import { MemoryBlockStore } from "../../storage/index.js";
 import {
   compareEngines,
   type EngineUnderTest,
@@ -15,14 +13,10 @@ import { StorageCore } from "./storage-core.js";
 
 const reach = createReach("next lower M3 windows", LOWER_M3_WINDOWS_REACH, { minimum: 2 });
 for (const seed of seedsFor("next-lower-m3-windows", [0x7731, 0x7732]))
-  it(`executes generated window frames against both engines, seed ${String(seed)}`, async () => {
+  it(`executes generated window frames against PostgreSQL, seed ${String(seed)}`, async () => {
     const core = await new StorageCore(32).open();
     const pg = new PGlite();
     await pg.waitReady;
-    const current = new MinnowDatabase(new MemoryBlockStore(), {
-      autoCompact: false,
-      autoCollect: false,
-    });
     const random = mulberry32(seed);
     reach.beginHistory();
     try {
@@ -31,7 +25,6 @@ for (const seed of seedsFor("next-lower-m3-windows", [0x7731, 0x7732]))
         const ddl = `CREATE TABLE ${name}(id INTEGER PRIMARY KEY,p TEXT,k INTEGER,i INTEGER,v DOUBLE PRECISION)`;
         await core.execute(ddl);
         await pg.exec(ddl);
-        await current.execute(ddl);
         const rows = Array.from(
           { length: history === 0 ? 0 : history === 1 ? 1 : 25 },
           (_, id) => ({
@@ -44,7 +37,6 @@ for (const seed of seedsFor("next-lower-m3-windows", [0x7731, 0x7732]))
         );
         if (rows.length) {
           await core.writeBatch("insertBatch", name, rows);
-          await current.insertBatch(name, rows);
           const params: unknown[] = [];
           const tuples = rows.map((row) => {
             const start = params.length;
@@ -157,19 +149,6 @@ for (const seed of seedsFor("next-lower-m3-windows", [0x7731, 0x7732]))
           },
           close: () => Promise.resolve(),
         };
-        const shipped: EngineUnderTest = {
-          run: async (operation) => {
-            if (operation.kind !== "sql") throw new Error("query expected");
-            const result = await current.query(operation.sql);
-            return {
-              kind: "rows",
-              columns: result.columns,
-              domains: result.columns.map(() => null),
-              rows: result.rows,
-            };
-          },
-          close: () => Promise.resolve(),
-        };
         let checked = 0;
         await compareEngines(
           { name: `M3 windows ${String(seed)} history ${String(history)}`, operations },
@@ -180,24 +159,6 @@ for (const seed of seedsFor("next-lower-m3-windows", [0x7731, 0x7732]))
             if (entry) reach.reach(entry[0]);
           },
         );
-        await compareEngines(
-          { name: `M3 legacy windows ${String(seed)} history ${String(history)}`, operations },
-          [
-            {
-              ...authority,
-              run: (operation) =>
-                authority.run(
-                  operation.kind === "sql"
-                    ? {
-                        ...operation,
-                        sql: operation.sql.replace("AVG(i) OVER", "AVG(i::double precision) OVER"),
-                      }
-                    : operation,
-                ),
-            },
-            shipped,
-          ],
-        );
         expect(checked).toBe(cases.length);
         reach.reach(history === 0 ? "empty" : history === 1 ? "singleton" : "NULL peers");
       }
@@ -206,7 +167,6 @@ for (const seed of seedsFor("next-lower-m3-windows", [0x7731, 0x7732]))
     } finally {
       await core.close();
       await pg.close();
-      await current.close();
     }
   }, 180_000);
 it("reaches every declared window SQL dimension", () => reach.assertReached());

@@ -12,8 +12,6 @@ import {
   JSON_KEY_TYPES_REACH,
   JSON_PARAMETER_ENVELOPE_REACH,
 } from "../../testing/reach.js";
-import { MinnowDatabase } from "../../engine/database.js";
-import { MemoryBlockStore } from "../../storage/index.js";
 import { currentJsonNumberText, QUERY_DIVERGENCES } from "./divergences.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
@@ -307,58 +305,48 @@ it.each(seedsFor("next-json-materialized-refusal", [0xb646, 0xb647]))(
 );
 
 it.each(seedsFor("next-json-current-lexical", [0xb64a, 0xb64b]))(
-  "registers only the independently witnessed current-engine number normalization (seed %i)",
+  "preserves JSON decimal lexical spelling exactly as PostgreSQL (seed %i)",
   async (seed) => {
-    const current = new MinnowDatabase(new MemoryBlockStore(), {
-      autoCompact: false,
-      autoCollect: false,
-    });
     const reach = createReach<string>("Current JSON lexical witness", JSON_CURRENT_LEXICAL_REACH);
     const examples: Array<[number, number]> = [
       [0, 1],
       [-7, 2],
       [42, 6],
     ];
-    try {
-      await fc.assert(
-        fc.asyncProperty(
-          fc.integer({ min: -100000, max: 100000 }),
-          fc.integer({ min: 1, max: 6 }),
-          async (value, scale) => {
-            reach.beginHistory();
-            const source = String(value) + "." + "0".repeat(scale);
-            const sql = `SELECT ${quote('{"n":' + source + "}")}::json ->> 'n' AS j`;
-            const native = await core.execute(sql);
-            if (!("batches" in native)) throw new Error("Expected JSON rows");
-            const authority = (await pg.query(sql)).rows;
-            expect(oracleRows(native)).toEqual(authority);
-            const canonical = (
-              await pg.query<Record<string, unknown>>(`SELECT (${String(value)}::int4)::text AS j`)
-            ).rows;
-            const legacy = (await current.query(sql)).rows;
-            expect(legacy).toEqual(canonical);
-            expect(legacy).not.toEqual(authority);
-            const plan = core.prepare(sql).plan;
-            const id = currentJsonNumberText(plan, legacy, oracleRows(native), canonical);
-            expect(QUERY_DIVERGENCES.find((entry) => entry.id === id)?.authority).toContain(
-              "PostgreSQL",
-            );
-            expect(
-              currentJsonNumberText(plan, [{ j: "wrong" }], oracleRows(native), canonical),
-            ).toBeNull();
-            expect(currentJsonNumberText(plan, legacy, [{ j: "wrong" }], canonical)).toBeNull();
-            reach.reach(value === 0 ? "zero" : value < 0 ? "negative" : "positive");
-            reach.reach("exact PG result");
-            reach.reach("canonical PG witness");
-            reach.reach("wrong value rejected");
-          },
-        ),
-        { seed, numRuns: 40 + examples.length, examples },
-      );
-      reach.assertReached();
-    } finally {
-      await current.close();
-    }
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: -100000, max: 100000 }),
+        fc.integer({ min: 1, max: 6 }),
+        async (value, scale) => {
+          reach.beginHistory();
+          const source = String(value) + "." + "0".repeat(scale);
+          const sql = `SELECT ${quote('{"n":' + source + "}")}::json ->> 'n' AS j`;
+          const native = await core.execute(sql);
+          if (!("batches" in native)) throw new Error("Expected JSON rows");
+          const authority = (await pg.query(sql)).rows;
+          expect(oracleRows(native)).toEqual(authority);
+          const canonical = (
+            await pg.query<Record<string, unknown>>(`SELECT (${String(value)}::int4)::text AS j`)
+          ).rows;
+          expect(canonical).not.toEqual(authority);
+          const plan = core.prepare(sql).plan;
+          const id = currentJsonNumberText(plan, canonical, oracleRows(native), canonical);
+          expect(QUERY_DIVERGENCES.find((entry) => entry.id === id)?.authority).toContain(
+            "PostgreSQL",
+          );
+          expect(
+            currentJsonNumberText(plan, [{ j: "wrong" }], oracleRows(native), canonical),
+          ).toBeNull();
+          expect(currentJsonNumberText(plan, canonical, [{ j: "wrong" }], canonical)).toBeNull();
+          reach.reach(value === 0 ? "zero" : value < 0 ? "negative" : "positive");
+          reach.reach("exact PG result");
+          reach.reach("canonical PG witness");
+          reach.reach("wrong value rejected");
+        },
+      ),
+      { seed, numRuns: 40 + examples.length, examples },
+    );
+    reach.assertReached();
   },
   120000,
 );

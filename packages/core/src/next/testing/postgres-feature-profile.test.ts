@@ -6,7 +6,7 @@ import { MinnowDatabase } from "../owner/database.js";
 import type { Result } from "../owner/api.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { positionalToNumbered } from "../../testing/oracle.js";
-import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 
 vi.setConfig({ testTimeout: heavyTestTimeout(120_000) });
 

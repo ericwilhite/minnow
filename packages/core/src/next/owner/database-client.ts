@@ -244,6 +244,8 @@ function registerWeakSetCleanup<T extends object>(
 interface Scope {
   active: boolean;
   readonly session: number;
+  /** Its BEGIN, until the owner answers it. */
+  opening: ProtocolTask | null;
   rolledBack: boolean;
   readonly preparations: Set<PreparedStatement>;
   readonly calls: Set<Promise<unknown>>;
@@ -687,6 +689,7 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
     const scope: Scope = {
       active: true,
       session,
+      opening: null,
       rolledBack: false,
       calls: new Set(),
       cursors: new Set(),
@@ -703,7 +706,9 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
           { t: "begin", session, readOnly },
           signal === undefined ? {} : { signal },
         );
+        scope.opening = begin;
         await this.track(callTask(this.shared.protocol, begin, signal));
+        scope.opening = null;
         this.check();
         signal?.throwIfAborted();
         const value = await body(tx);
@@ -745,6 +750,8 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
             /* Preserve terminal cause, including unknown effect. */
           }
         }
+        // close() took the BEGIN back.
+        if (scope.opening !== null && this.shared.closing) throw new ClientClosedError();
         throw error;
       } finally {
         scope.active = false;
@@ -1073,6 +1080,8 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
               scope.rolledBack = true;
               // One that never began ends here. The others follow it out one by one.
               if (this.shared.protocol.withdrawBegin(scope.session)) continue;
+              // One still waiting for its turn at the owner stops waiting: it would run nothing.
+              if (scope.opening !== null) this.shared.protocol.cancel(scope.opening.seq);
               rollbacks.push(
                 this.shared.protocol
                   .send({ t: "rollback", session: scope.session, retire: true })
