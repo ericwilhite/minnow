@@ -1687,68 +1687,33 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
    */
   const joinOutputDemand = new Map<number, ReadonlySet<number>>();
   let jsonRowsRead: ReadonlyMap<number, ReadonlySet<number>> | null = null;
-  /** Whether an inner/cross/left join's demand can narrow what it gathers and what its inputs supply. */
-  const prunable = (join: Extract<Rel, { op: "join" }>): boolean =>
-    (join.kind === "inner" || join.kind === "cross" || join.kind === "left") &&
-    join.residual === null &&
-    (join.filter ?? null) === null;
-  const isExistenceJoin = (kind: Extract<Rel, { op: "join" }>["kind"]): boolean =>
+  /** A semi, anti or mark join: its output is its left input's rows, and a flag. */
+  const existence = ({ kind }: Extract<Rel, { op: "join" }>): boolean =>
     kind === "semi" || kind === "anti" || kind === "mark";
-  const conditionColumns = (join: Extract<Rel, { op: "join" }>): Set<number> | null => {
-    const exprs: ScalarExpr[] = [];
-    if (join.residual !== null) exprs.push(join.residual);
-    if (join.filter !== undefined && join.filter !== null) exprs.push(join.filter);
-    return exprs.length === 0 ? new Set<number>() : columnsRead(exprs);
+  /**
+   * Columns of both inputs (`left ++ right`) a join's condition reads, or null where nothing the
+   * join gathers can be left out: an outer join's, and one with a condition that also emits what
+   * it gathers. An existence join gathers pairs for its condition alone.
+   */
+  const conditionColumns = (join: Extract<Rel, { op: "join" }>): ReadonlySet<number> | null => {
+    const condition = [join.residual, join.filter ?? null].filter((expr) => expr !== null);
+    if (existence(join)) return columnsRead(condition);
+    const narrow = join.kind === "inner" || join.kind === "cross" || join.kind === "left";
+    return narrow && condition.length === 0 ? new Set() : null;
   };
   /**
-   * Build store columns a join need not gather: key-only columns added past the build input,
-   * input columns its consumer never reads (inner/cross/left without residual/filter), and for
-   * semi/anti/mark joins any build column not read by `residual`/`filter` (since build columns
-   * are never emitted). A star rewrite changes column types only, never positions.
+   * Columns of one stored input (`from` in `left ++ right`, `width` columns) that a join need not
+   * gather: key-only columns it added past the input, and those nothing reads. A star rewrite
+   * changes column types only, never positions.
    */
-  const unusedBuildOf = (
-    join: Rel,
-    probeWidth: number,
-    buildWidth: number,
-    storeWidth: number,
-  ): { unusedBuild?: number[] } => {
-    if (join.op !== "join") return {};
-    if (isExistenceJoin(join.kind)) {
-      const cond = conditionColumns(join);
-      if (cond === null) return {};
-      const unused: number[] = [];
-      for (let c = 0; c < storeWidth; c++)
-        if (c >= buildWidth || !cond.has(probeWidth + c)) unused.push(c);
-      return unused.length === 0 ? {} : { unusedBuild: unused };
-    }
-    if (!prunable(join)) return {};
-    const read = joinOutputDemand.get(join.id);
-    const unused: number[] = [];
-    for (let c = 0; c < storeWidth; c++)
-      if (c >= buildWidth || (read !== undefined && !read.has(probeWidth + c))) unused.push(c);
-    return unused.length === 0 ? {} : { unusedBuild: unused };
-  };
-  const unusedProbeOf = (
-    join: Rel,
-    probeWidth: number,
-    storeWidth: number,
-  ): { unusedProbe?: number[] } => {
-    if (join.op !== "join") return {};
-    if (isExistenceJoin(join.kind)) {
-      // Semi/anti/mark joins emit directly from the probe batch (#emitTrailing), never probeOut.
-      // probeOut is only gathered to evaluate residual/filter, so every other probe column is unused.
-      const cond = conditionColumns(join);
-      if (cond === null) return {};
-      const unused: number[] = [];
-      for (let c = 0; c < storeWidth; c++) if (c >= probeWidth || !cond.has(c)) unused.push(c);
-      return unused.length === 0 ? {} : { unusedProbe: unused };
-    }
-    if (!prunable(join)) return {};
-    const read = joinOutputDemand.get(join.id);
-    const unused: number[] = [];
-    for (let c = 0; c < storeWidth; c++)
-      if (c >= probeWidth || (read !== undefined && !read.has(c))) unused.push(c);
-    return unused.length === 0 ? {} : { unusedProbe: unused };
+  const unusedOf = (join: Rel, from: number, width: number, storeWidth: number): number[] => {
+    if (join.op !== "join") return [];
+    const condition = conditionColumns(join);
+    if (condition === null) return [];
+    const read = existence(join) ? condition : joinOutputDemand.get(join.id);
+    return Array.from({ length: storeWidth }, (_, c) => c).filter(
+      (c) => c >= width || (read !== undefined && !read.has(from + c)),
+    );
   };
   const compoundCopies = new Map<number, number>();
   const rowCounters = new WeakMap<QueryRuntime, Map<number, RowCounter>>();
@@ -4502,38 +4467,23 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           throw new UnsupportedPlanError("a keyed nested-loop physical join", {
             construct: "join",
           });
-        // A child join supplies only what this join's demand, condition, and keys read.
+        // A child join supplies only what this join's demand, condition and keys read.
         const read = joinOutputDemand.get(rel.id);
-        if (isExistenceJoin(rel.kind)) {
-          const cond = conditionColumns(rel);
-          if (cond !== null) {
-            const width = rel.left.output.length;
-            if (rel.right.op === "join") {
-              const build = new Set<number>();
-              for (const c of cond) if (c >= width) build.add(c - width);
-              const buildRead = columnsRead(rel.rightKeys, build);
-              if (buildRead !== null) joinOutputDemand.set(rel.right.id, buildRead);
-            }
-            if (rel.left.op === "join" && read !== undefined) {
-              const probe = new Set<number>();
-              for (const c of read) if (c < width) probe.add(c);
-              for (const c of cond) if (c < width) probe.add(c);
-              const probeRead = columnsRead(rel.leftKeys, probe);
-              if (probeRead !== null) joinOutputDemand.set(rel.left.id, probeRead);
-            }
-          }
-        } else if (read !== undefined && prunable(rel)) {
-          const width = rel.left.output.length,
-            probe = new Set<number>(),
-            build = new Set<number>();
-          for (const c of read) (c < width ? probe : build).add(c < width ? c : c - width);
-          // Keys the walker cannot classify leave that child fully demanded.
-          const probeRead = columnsRead(rel.leftKeys, probe),
-            buildRead = columnsRead(rel.rightKeys, build);
-          if (rel.left.op === "join" && probeRead !== null)
-            joinOutputDemand.set(rel.left.id, probeRead);
-          if (rel.right.op === "join" && buildRead !== null)
-            joinOutputDemand.set(rel.right.id, buildRead);
+        const conditioned = conditionColumns(rel);
+        if (conditioned !== null) {
+          const width = rel.left.output.length;
+          const demand = (child: Rel, keys: readonly ScalarExpr[], from: number): void => {
+            const emitted = existence(rel) && from > 0 ? [] : read;
+            if (child.op !== "join" || emitted === undefined) return;
+            const columns = [...emitted, ...conditioned]
+              .filter((c) => c >= from && c < from + child.output.length)
+              .map((c) => c - from);
+            // Keys the walker cannot classify leave that child fully demanded.
+            const all = columnsRead(keys, new Set(columns));
+            if (all !== null) joinOutputDemand.set(child.id, all);
+          };
+          demand(rel.left, rel.leftKeys, 0);
+          demand(rel.right, rel.rightKeys, width);
         }
         const left = prepare(rel.left),
           right = prepare(rel.right),
@@ -4657,8 +4607,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             ),
             // Runtime filters are optional acceleration; scans still evaluate every predicate.
             publishes: [],
-            ...unusedBuildOf(actual, lt.length, rt.length, rk.types.length),
-            ...unusedProbeOf(actual, lt.length, lk.types.length),
+            unusedBuild: unusedOf(actual, lt.length, rt.length, rk.types.length),
+            unusedProbe: unusedOf(actual, 0, lt.length, lk.types.length),
           };
           if (runtime === undefined || grant === null) validateHashJoinSpec(spec);
           const join =

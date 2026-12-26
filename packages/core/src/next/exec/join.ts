@@ -274,13 +274,8 @@ export interface HashJoinContext {
 }
 
 /** Test observation of output demand; null in production (one null check, no allocation). */
-let gatherObserver:
-  | ((
-      relId: number | undefined,
-      gathered: readonly number[],
-      probeGathered?: readonly number[],
-    ) => void)
-  | null = null;
+let gatherObserver: ((relId: number | undefined, gathered: readonly number[]) => void) | null =
+  null;
 
 /**
  * Test-only: reports each join's gathered build columns, by plan id, until reset with null.
@@ -539,7 +534,7 @@ function poolBytes(spec: HashJoinSpec, layout: KeyLayout, correlated: number): n
     (side + STAGING_TARGET_BYTES) +
     outputPoolBytes(spec, layout, correlated) +
     markGroupExtra;
-  return hasVarlen(spec.buildTypes) ? Math.max(needed, VARLEN_BUILD_POOL_FLOOR) : needed;
+  return hasVarlen(liveBuildTypes) ? Math.max(needed, VARLEN_BUILD_POOL_FLOOR) : needed;
 }
 
 /** Shared scratch arrays (charged once). */
@@ -591,18 +586,15 @@ function checkJoinSpec(spec: HashJoinSpec): { layout: KeyLayout; correlated: num
     throw new TypeError(
       `A ${spec.kind} join keeps its probe misses: it cannot publish runtime filters`,
     );
-  const existence = isExistenceJoin(spec.kind);
+  // An existence join gathers pairs for its conditions alone, and the planner knows what they read.
+  const mayOmit =
+    isExistenceJoin(spec.kind) ||
+    ((spec.kind === "inner" || spec.kind === "left") &&
+      spec.residual === null &&
+      (spec.filter ?? null) === null);
   const unused = spec.unusedBuild ?? [];
   if (unused.length > 0) {
-    if (
-      !existence &&
-      ((spec.kind !== "inner" && spec.kind !== "left") ||
-        spec.residual !== null ||
-        (spec.filter ?? null) !== null)
-    )
-      throw new TypeError(
-        "Only an inner or left join without a residual, or a semi/anti/mark join, may omit build columns",
-      );
+    if (!mayOmit) throw new TypeError("A conditioned or outer join may not omit build columns");
     if (
       new Set(unused).size !== unused.length ||
       unused.some((c) => !Number.isSafeInteger(c) || c < 0 || c >= spec.buildTypes.length)
@@ -611,15 +603,7 @@ function checkJoinSpec(spec: HashJoinSpec): { layout: KeyLayout; correlated: num
   }
   const unusedProbe = spec.unusedProbe ?? [];
   if (unusedProbe.length > 0) {
-    if (
-      !existence &&
-      ((spec.kind !== "inner" && spec.kind !== "left") ||
-        spec.residual !== null ||
-        (spec.filter ?? null) !== null)
-    )
-      throw new TypeError(
-        "Only an inner or left join without a residual, or a semi/anti/mark join, may omit probe columns",
-      );
+    if (!mayOmit) throw new TypeError("A conditioned or outer join may not omit probe columns");
     if (
       new Set(unusedProbe).size !== unusedProbe.length ||
       unusedProbe.some((c) => !Number.isSafeInteger(c) || c < 0 || c >= spec.probeTypes.length)
@@ -911,6 +895,7 @@ class Shared {
         }
       }
     }
+    if (gatherObserver !== null) gatherObserver(context.relId, this.gatherColumns);
     const gatherTypes = this.gatherColumns.map((c) => columnOf(spec.buildTypes, c));
     this.buildPart = new ColumnStore(
       gatherTypes,
@@ -931,8 +916,6 @@ class Shared {
     }
     this.unusedProbe = unusedProbe;
     this.probeGatherColumns = spec.probeTypes.map((_, c) => c).filter((c) => !unusedProbe.has(c));
-    if (gatherObserver !== null)
-      gatherObserver(context.relId, this.gatherColumns, this.probeGatherColumns);
     const probeGatherTypes = this.probeGatherColumns.map((c) => columnOf(spec.probeTypes, c));
     this.probeOut = new ColumnStore(probeGatherTypes, this.pool, { targetBytes: outputTarget });
     this.#tightRows = {

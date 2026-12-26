@@ -19043,3 +19043,24 @@ export const FULL_JOIN_PREFIX_REACH = [
   "two steps before",
   "a row added beside a step that removes rows",
 ] as const;
+
+/** next/testing/existence-join-columns-pglite.test.ts: the joins its queries ran as. */
+export const EXISTENCE_JOIN_COLUMNS_REACH = [
+  "semi join",
+  "anti join",
+  "mark join",
+  "semi join with a condition",
+  "anti join with a condition",
+  "mark join with a condition",
+  "no equal keys",
+  "nothing gathered",
+  "a text of the outer rows left out",
+  "a text of the subquery left out",
+  "a text only the condition reads",
+  "a condition over both tables of the outer query",
+  "a join below that is asked for less",
+  "an outer join below that is asked for less",
+  "two existence joins",
+  "a NULL answer",
+  "spilled",
+] as const;

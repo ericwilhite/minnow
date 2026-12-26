@@ -112,13 +112,6 @@ function isTrivialWithSequence(expr: ScalarExpr): boolean {
   );
 }
 
-/** Counters for adaptive step retries/loans (tests assert work, not wall time). */
-export const projectStepWork = {
-  tries: 0,
-  loans: 0,
-  rows: 0,
-};
-
 export interface ExpressionProgress {
   available(): number;
   readonly signal: AbortSignal;
@@ -482,8 +475,6 @@ export class ProjectOperator implements Operator {
   #pending: Promise<void> | null = null;
   #aborted = false;
   #reason: unknown;
-  #lastLoanNeed = 0;
-  #loanFloor = 0;
   readonly #step: ReturnType<typeof projectionStep>;
   readonly #slice = new Slice(YIELD_INTERVAL_MS);
   readonly #exprs: readonly Compiled[];
@@ -795,10 +786,8 @@ export class ProjectOperator implements Operator {
     try {
       arena.borrowVarlen = true;
       arena.exactVarlenGrowth = true;
-      // The whole batch was refused. When no free memory remains, go straight to single-row steps
-      // rather than halving through empty attempts; otherwise take the size that fitted before.
-      let most = progress.available() === 0 ? 1 : Math.max(1, Math.floor(n / 2));
-      let needHint = this.#lastLoanNeed;
+      // The whole batch was refused. Each part takes the size the one before it fitted.
+      let most = Math.max(1, Math.floor(n / 2));
       for (let start = 0; start < n;) {
         this.#check();
         if (this.#context.stopped?.()) return;
@@ -812,31 +801,12 @@ export class ProjectOperator implements Operator {
         let part: Batch;
         let preciseDone = false;
         let loan: Loan | null = null;
-        let grewInRetry = false;
         if (this.#sequenceAttempt !== null) this.#sequenceAttempt.value += 1;
         try {
-          // When stepping one row at a time with insufficient free memory, pre-borrow the
-          // remembered single-row need once up front instead of failing each expression in turn.
-          if (count === 1 && progress.grow && needHint > 0 && progress.available() < needHint) {
-            try {
-              projectStepWork.loans++;
-              const borrowed = await progress.grow(needHint);
-              loan = borrowed ?? null;
-              need = needHint;
-            } catch (error) {
-              if (!(error instanceof MemoryAdmissionError)) throw error;
-              needHint = 0;
-              this.#lastLoanNeed = 0;
-              this.#loanFloor = 0;
-              loan = null;
-              need = 0;
-            }
-          }
           for (;;) {
             this.#check();
             const rows = (batch.selection?.rows ?? IDENTITY).subarray(start, start + count);
             part = { ...batch, selection: { rows, count } };
-            projectStepWork.tries++;
             try {
               if (progress.host && progress.host.nodeCount > 0)
                 await progress.host.evalAsync(() => this.#evaluate(part));
@@ -848,17 +818,11 @@ export class ProjectOperator implements Operator {
                 this.#context.resolveInitPlan !== undefined
               ) {
                 arena.retireVarlen();
-                loan?.repay();
-                loan = null;
-                need = 0;
                 await this.#context.resolveInitPlan(error.slot);
                 continue;
               }
               if (error instanceof PendingSequenceError) {
                 arena.retireVarlen();
-                loan?.repay();
-                loan = null;
-                need = 0;
                 await error.wait;
                 continue;
               }
@@ -876,10 +840,8 @@ export class ProjectOperator implements Operator {
                   const required = Math.max(liveVarlen + error.bytes, denied);
                   need = need === 0 ? required : Math.max(required, need + Math.max(4096, denied));
                   guard.round(need);
-                  projectStepWork.loans++;
                   const borrowed = await progress.grow(need);
                   loan = borrowed ?? null;
-                  grewInRetry = true;
                   continue;
                 }
                 throw new MemoryAdmissionError("projection expression", denied, 0);
@@ -898,26 +860,7 @@ export class ProjectOperator implements Operator {
             // Retire only expired outputs. Otherwise a small pressure arena overlaps a
             // following full batch's replacement, exceeding the normal fitting peak.
             this.#columns.length = 0;
-            const usedVarlen = arena.retireVarlenBytes();
-            if (count === 1 && need > 0) {
-              const hasHost =
-                progress.host !== undefined &&
-                progress.host !== null &&
-                progress.host.nodeCount > 0;
-              if (grewInRetry) {
-                if (needHint > 0 && need > needHint)
-                  this.#loanFloor = Math.max(this.#loanFloor, need);
-                needHint = need;
-                this.#lastLoanNeed = need;
-              } else if (!hasHost && usedVarlen > 0 && needHint > usedVarlen * 4 + 8192) {
-                // Shrink back down after an outlier wide row while respecting any observed floor.
-                const next = Math.max(this.#loanFloor, usedVarlen + 4096);
-                if (next < needHint) {
-                  needHint = next;
-                  this.#lastLoanNeed = next;
-                }
-              }
-            }
+            arena.retireVarlen();
           }
         } finally {
           this.#columns.length = 0;
@@ -925,7 +868,6 @@ export class ProjectOperator implements Operator {
           loan?.repay();
           progress.releaseIdle?.();
         }
-        projectStepWork.rows += count;
         start += count;
         most = count;
         if (!preciseDone && this.#slice.due()) {
