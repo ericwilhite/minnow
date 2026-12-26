@@ -429,4 +429,15 @@ describe("the work of a page over joins", () => {
     await stored.execute(sql);
     expect(outcomeOf(stored, plan)).toBe("tried and kept");
   });
+
+  // The total may overflow, but only for a chat, which the page's own plan totals too.
+  it("tries the first outer rows below a condition on a float total of a subquery", async () => {
+    const sql = `SELECT c.id, c.title FROM c
+      WHERE (SELECT sum(mi.n::float8) FROM mi WHERE mi.chat = c.id) > 100 ORDER BY c.id LIMIT 5`;
+    const { plan } = stored.prepare(sql);
+    const result = await stored.execute(sql);
+    if (!("batches" in result)) throw new Error("no rows");
+    expect(text(oracleRows(result))).toEqual(text(await postgres(sql)));
+    expect(outcomeOf(stored, plan)).toBe("tried and kept");
+  });
 });

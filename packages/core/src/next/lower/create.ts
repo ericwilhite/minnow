@@ -68,6 +68,7 @@ import {
 } from "../../engine/catalog-ddl-sources.js";
 import type { TableSource } from "../../plan/model.js";
 import { pushFilters } from "./filter-pushdown.js";
+import { keepDroppedErrors } from "./kept-errors.js";
 import { markKeyEnds } from "./key-ends.js";
 import { markNearestRows } from "./nearest-rows.js";
 import { placeCtes, SharedCtes } from "./shared-ctes.js";
@@ -232,7 +233,11 @@ function physicalPlan(
   const paged = root.op !== "modify" && !plan.state.volatile && !plan.state.sequences;
   const simplified = (rel: Rel): Rel =>
     optimizePlannerRewrites(
-      pushFilters(rel, { catalog, builder: plan.builder, initSlots }),
+      keepDroppedErrors(
+        pushFilters(rel, { catalog, builder: plan.builder, initSlots }),
+        nextId,
+        initSlots,
+      ),
       catalog,
       nextId,
       initSlots,

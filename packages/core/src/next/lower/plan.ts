@@ -451,10 +451,25 @@ export function mapColumns(expr: ScalarExpr, f: (index: number) => number): Scal
 }
 
 function mapColumnsBody(expr: ScalarExpr, f: (index: number) => number): ScalarExpr {
-  const map = (inner: ScalarExpr): ScalarExpr => mapColumns(inner, f);
+  return expr.op === "column"
+    ? { ...expr, index: f(expr.index) }
+    : mapOperands(expr, (operand) => mapColumns(operand, f));
+}
+
+/** `expr` over `exprs`: each column it reads is the expression at the column's index. */
+export function substitute(expr: ScalarExpr, exprs: readonly ScalarExpr[]): ScalarExpr {
+  return expr.op === "column"
+    ? at(exprs, expr.index)
+    : mapOperands(expr, (operand) => substitute(operand, exprs));
+}
+
+/** `expr` over `map` of each operand (tree.ts `operandsOf`); a column, literal or param as it is. */
+export function mapOperands(
+  expr: ScalarExpr,
+  map: (operand: ScalarExpr) => ScalarExpr,
+): ScalarExpr {
   switch (expr.op) {
     case "column":
-      return { ...expr, index: f(expr.index) };
     case "literal":
     case "param":
       return expr;

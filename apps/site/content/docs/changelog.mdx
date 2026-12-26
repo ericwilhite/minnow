@@ -355,6 +355,11 @@ for the semver and stored-format compatibility policy.
   - A long read transaction, which could count the `NULL`s of newer rows as its own.
 - **Errors past a `LIMIT` (`@minnowdb/core`).** A query that has the rows its `LIMIT` asks for no longer
   fails because of a later row, and `nextval()` no longer runs for rows it does not return.
+- **Errors of rows that a join drops (`@minnowdb/core`).** A query no longer fails because of a row that
+  is not part of its result. A division by zero, an overflow, or a failed cast in a subquery counts
+  only for rows with a match, as in PostgreSQL. For example, the average `100 / quantity` per customer
+  works when an order without a customer has the quantity 0. The same holds for scalar subqueries,
+  `LATERAL`, and `SUM`, `AVG`, `STDDEV`, and `VARIANCE` over a join.
 - **Error code of a repeated key (`@minnowdb/core`).** `jsonb_object_agg_unique()` over rows with both a
   repeated key and a `NULL` key now fails with `22023`, as in PostgreSQL, not `22030`.
 - **SQL that was refused (`@minnowdb/core`).** `INSERT INTO t SELECT ..., NULL` works for a column of any
