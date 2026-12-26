@@ -5,27 +5,10 @@
  * shipped engine judge next/ too. Node only for now: no storage faults, crashes or maintenance.
  */
 import type { SimulatedConnection, SimulationDriver } from "../../testing/interaction-simulator.js";
+import { positionalToNumbered } from "../../testing/oracle.js";
 import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
-
-/** `?` placeholders (the simulator's dialect) as `$1, $2, ...`, outside quoted text. */
-export function numberPlaceholders(sql: string): string {
-  let out = "",
-    n = 0,
-    quote: string | null = null;
-  for (const ch of sql) {
-    if (quote !== null) {
-      if (ch === quote) quote = null;
-      out += ch;
-    } else if (ch === "'" || ch === '"') {
-      quote = ch;
-      out += ch;
-    } else if (ch === "?") out += `$${String(++n)}`;
-    else out += ch;
-  }
-  return out;
-}
 
 export async function createNextDriver(
   options: { capBytes?: number; transactionIdleTimeoutMs?: number } = {},
@@ -66,11 +49,11 @@ export async function createNextDriver(
       let entry = await connect();
       return {
         execute: async (sql, params) => {
-          const result = await entry.db.execute(numberPlaceholders(sql), params ?? []);
+          const result = await entry.db.execute(positionalToNumbered(sql), params ?? []);
           return { kind: result.command.toLowerCase(), rowCount: result.affectedRows ?? 0 };
         },
         query: async (sql, params) => {
-          const result = await entry.db.query(numberPlaceholders(sql), params ?? []);
+          const result = await entry.db.query(positionalToNumbered(sql), params ?? []);
           return { columns: result.columns.map((column) => column.name), rows: result.rows() };
         },
         reopen: async () => {
