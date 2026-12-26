@@ -315,6 +315,44 @@ it("leaves a reader waiting for a live query's rows: closing it frees them", asy
   expect(await after(reader)).toMatchObject(refused);
 });
 
+it.each([
+  ["it would fit without the other", 0, true],
+  ["the live query is in its way too", 2, false],
+])(
+  "refuses the younger of two readers beside a live query when for the older %s",
+  async (...of) => {
+    const [, more, ends] = of;
+    const { governor, ask, hold } = await setup();
+    const cache = governor.registerCache({
+      label: "live queries",
+      evictableBytes: 0,
+      pinnedBytes: 1,
+      evict: () => 0,
+    });
+    expect(cache.charge(1)).toBe(true);
+    const mine = await hold("older reader's rows", 2 * MiB),
+      theirs = await hold("younger reader's rows", MiB);
+    // Beside the idle writer, whose figure says that all it keeps can come back.
+    const free = USABLE - governor.usedBytes;
+    const older = ask("older", free + MiB + more, { holdings: () => ({ grants: [mine] }) });
+    const younger = ask("younger", free + 2 * MiB + more, {
+      holdings: () => ({ grants: [theirs] }),
+    });
+    if (ends) {
+      expect(await after(younger)).toMatchObject({ ...refused, overCap: false });
+      expect(await after(older, 0)).toBe(PENDING);
+      theirs.close();
+      expect(await after(older)).toBe("served");
+    } else {
+      expect(await after(younger)).toBe(PENDING);
+      expect(await after(older, 0)).toBe(PENDING);
+    }
+    mine.close();
+    cache.release(1);
+    cache.unregister();
+  },
+);
+
 it("leaves a reader waiting while an open transaction's own rows go to its caller", async () => {
   const { governor, state, ask, hold } = await setup();
   const rows = await hold("query of the transaction", 1);

@@ -2738,7 +2738,8 @@ export class Governor implements MemoryGovernor {
    * - for the statement that holds the writer's turn, work parked on an outside caller, such as a
    *   cursor whose client has not taken its frames (Astra High P1: an UPDATE inside a same-client
    *   cursor loop waited until the abandoned-stream sweep, 45 s). A statement that holds nothing
-   *   others need goes on waiting for the caller, and for an open transaction's end.
+   *   others need goes on waiting for the caller, and for an open transaction's end. One that
+   *   keeps what another waiting one needs is refused beside a caller too (`#inTheWay`).
    */
   #stuckWait(owner: QuietOwner): (() => void) | null {
     if (this.#loans.length > 0) return null;
@@ -2793,6 +2794,7 @@ export class Governor implements MemoryGovernor {
         if (!request.reclaimTried && this.#reads.length === 0 && ahead === undefined) continue;
         if (youngest === null || request.seq > youngest.seq) youngest = request;
       }
+      youngest ??= this.#inTheWay(waiting);
       const lent = writer.lent === undefined ? {} : { lent: writer.lent };
       if (youngest === null) {
         // A wait that asks for nothing goes last: refusing a request may be all it waits for.
@@ -2816,6 +2818,41 @@ export class Governor implements MemoryGovernor {
     } catch {
       return null;
     }
+  }
+
+  /**
+   * The youngest of `waiting` that keeps memory without which another of them would fit, or null. A
+   * caller that never closes its cursor or live query is not what those wait for: they wait for
+   * each other, a knot the safety order missed by a byte no figure names.
+   */
+  #inTheWay(waiting: readonly Request[]): Request | null {
+    const kept = new Map<Request, GrantImpl[]>();
+    for (const request of waiting) {
+      const grants = (request.holdings?.().grants ?? []).filter(
+        (grant): grant is GrantImpl =>
+          grant instanceof GrantImpl && grant.governor === this && !grant.closed && grant.held > 0,
+      );
+      if (grants.length > 0) kept.set(request, grants);
+    }
+    if (kept.size === 0) return null;
+    for (const request of [...waiting].sort((a, b) => a.seq - b.seq)) {
+      const own = new Set(kept.get(request));
+      const others = [...kept.keys()].filter((other) => other !== request && other.reclaimTried);
+      let used = this.usedBytes,
+        loaned = this.#loaned;
+      for (const grant of new Set(others.flatMap((other) => kept.get(other) ?? []))) {
+        if (own.has(grant)) continue;
+        used -= grant.held;
+        loaned -= grant.loan;
+      }
+      const state = { used, loaned, idle: 0 };
+      if (roomShortfall(this, state, request.bytes, request.includesProgress) <= 0)
+        return others.reduce<Request | null>(
+          (youngest, other) => (youngest === null || other.seq > youngest.seq ? other : youngest),
+          null,
+        );
+    }
+    return null;
   }
 
   /** Transient (`overCap: false`) when closing the open cursors and live queries would make room,

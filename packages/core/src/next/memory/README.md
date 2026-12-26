@@ -186,6 +186,7 @@ runs could free memory, the youngest waiting statement is refused.
   registers the wait (`waitForWork`). It must never wait for something its own query holds.
 - **What is left waiting.** A request without the turn waits for an open cursor, a live query or an
   idle transaction. Those are their callers' to end; the transaction's idle timeout ends the last.
+  When two such requests wait for each other, the youngest that is in another's way is refused.
 - **Repeats must end.** An attempt that is refused metadata starts again from nothing. From its second
   refusal on, `MetadataBudget.retry` also gives it as much ahead as it has grown by so far, when
   that is free. Without this, a flush could start over for every few hundred bytes.
