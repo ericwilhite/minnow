@@ -1847,6 +1847,10 @@ function nativeJsonTableAtPath(member: unknown, path: string): { found: boolean;
   return { found: true, value: current };
 }
 
+/** A JSON value as text: a string's characters, and numbers in every digit. */
+const jsonTableText = (value: unknown): string =>
+  typeof value === "string" ? value : boundedJsonText(value, false);
+
 function nativeJsonTableBlock(
   document: Expression,
   rowPath: string,
@@ -1856,7 +1860,7 @@ function nativeJsonTableBlock(
   const raw = nativeJsonTableDocumentText(document);
   let parsed: unknown;
   try {
-    parsed = parseJson(raw);
+    parsed = parseJsonValue(raw);
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
     throw new TypeError("JSON_TABLE document is invalid JSON", { cause: error });
@@ -1888,32 +1892,33 @@ function nativeJsonTableBlock(
       } else if (column.sqlDomain?.kind === "json" || column.sqlDomain?.kind === "jsonb") {
         literal = {
           kind: "literal",
-          value: tagDomainLiteral(column.sqlDomain.kind, JSON.stringify(rawVal)),
+          value: tagDomainLiteral(column.sqlDomain.kind, jsonTableText(rawVal)),
           internalSqlValue: true,
           sqlDomain: column.sqlDomain,
         };
       } else if (column.sqlDomain !== undefined) {
-        const text = typeof rawVal === "string" ? rawVal : JSON.stringify(rawVal);
-        literal = { kind: "literal", value: text };
+        literal = { kind: "literal", value: jsonTableText(rawVal) };
       } else if (column.type === "string") {
-        literal = {
-          kind: "literal",
-          value: typeof rawVal === "string" ? rawVal : JSON.stringify(rawVal),
-        };
+        literal = { kind: "literal", value: jsonTableText(rawVal) };
       } else if (column.type === "boolean") {
         if (typeof rawVal !== "boolean")
           throw new TypeError("JSON_TABLE boolean column needs a boolean");
         literal = { kind: "literal", value: rawVal };
       } else if (column.type === "number") {
-        const num = typeof rawVal === "number" ? rawVal : Number(rawVal);
-        if (!Number.isFinite(num) || (column.integer === true && !Number.isSafeInteger(num))) {
+        const text = jsonTableText(rawVal);
+        const num = Number(text);
+        if (!Number.isFinite(num) || (column.integer === true && !Number.isInteger(num))) {
           throw new TypeError("JSON_TABLE numeric column has an invalid value");
         }
-        literal = { kind: "literal", value: num };
+        literal = {
+          kind: "literal",
+          value: num,
+          ...(/^-?\d+$/u.test(text) ? { exactText: text } : {}),
+        };
       } else {
         const date =
-          typeof rawVal === "number"
-            ? new Date(rawVal)
+          rawVal instanceof JsonNumber
+            ? new Date(Number(rawVal.text))
             : typeof rawVal === "string"
               ? nativeTimestampLiteral(rawVal)
               : null;

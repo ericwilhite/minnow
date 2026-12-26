@@ -1275,10 +1275,13 @@ export function lowerMerge(written: Merge, builder: PlanBuilder): LoweredWrite {
         },
       };
     }
+    // Values without a column list fill the first columns, as in INSERT.
     const names =
       branch.action.columns.length > 0
         ? branch.action.columns
-        : table.columns.map((def) => def.name);
+        : table.columns.slice(0, branch.action.values.length).map((def) => def.name);
+    if (branch.action.values.length > names.length)
+      throw new PlanningError("INSERT has more expressions than target columns", "42601");
     const supplied = new Map<number, Typed>();
     for (const [index, name] of names.entries()) {
       const def = columnNamed(table, name);

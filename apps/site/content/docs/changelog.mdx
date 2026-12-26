@@ -332,6 +332,9 @@ for the semver and stored-format compatibility policy.
     `random()` or `nextval()`.
   - `NULLIF(a, b)` with a random `a`, which was computed twice.
   - `ORDER BY status::text` on an enum column with a `LIMIT` or a window.
+  - `JSON_TABLE` columns with numbers past `2^53` or with more than 15 digits, which were rounded.
+  - `MERGE ... THEN INSERT VALUES (...)` with too many values, which dropped the last ones, and
+    `FORMAT('%2$s %1$s %s', ...)`, whose plain `%s` now takes the argument after the numbered one.
   - `->` and `->>`, which could return an empty string instead of `NULL` after a very long row.
   - `jsonb_build_object()` and `jsonb_build_array()`, which could return `NULL` when memory was short.
   - A long read transaction, which could count the `NULL`s of newer rows as its own.

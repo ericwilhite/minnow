@@ -513,8 +513,7 @@ function formatPg(template: string, vectors: readonly Vector[], row: number): st
           "22023",
         );
       width = Number(renderAnySlot(wVec, row));
-      if (widthPosStr === undefined) next = wIdx + 1;
-      else next = Math.max(next, wIdx + 1);
+      next = wIdx + 1; // The next bare `%s` or `*` takes the argument after this one.
     } else if (widthSpec !== undefined) {
       width = Number(widthSpec);
     }
@@ -532,8 +531,7 @@ function formatPg(template: string, vectors: readonly Vector[], row: number): st
         "MINNOW_INVALID_PARAMETER",
         "22023",
       );
-    if (posStr === undefined) next = argIndex + 1;
-    else next = Math.max(next, argIndex + 1);
+    next = argIndex + 1;
     const valid = isValidSlot(vec, row);
     let rendered: string;
     if (kind === "s") {
