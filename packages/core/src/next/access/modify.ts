@@ -91,6 +91,8 @@ export interface StatementOptions {
   readonly signal?: AbortSignal;
   /** Fires the row triggers of every table the statement writes, foreign-key actions included. */
   readonly triggers?: TableRowTriggers;
+  /** Runs the foreign-key actions that name a mode too. */
+  readonly actions?: ReferentialActions | null;
 }
 
 /**
@@ -123,14 +125,13 @@ export interface TableRowTriggers {
   run(): Promise<void>;
   /** What the triggers keep held while the statement waits for memory. */
   readonly grants: readonly Grant[];
-  /** Null unless the statement also runs the foreign-key actions that name a mode. */
-  readonly actions: ReferentialActions | null;
 }
 
 /**
- * ON DELETE SET DEFAULT and every explicit ON UPDATE action, run for all parent rows of a
- * statement together. Given only where that ends as PostgreSQL's row by row does, or fails; a
- * statement that fails is run again row by row, so which rule it broke first is not decided here.
+ * ON DELETE SET DEFAULT and every explicit ON UPDATE action. Given only where no row is written by
+ * two of them. With `triggers` they run for all parent rows of the statement together, and what
+ * depends on the rows' order fails: the statement is then run again row by row
+ * (exec/row-hooks.ts), its owner settling each row in its turn.
  */
 export interface ReferentialActions {
   /** Per foreign key with SET DEFAULT: one value (row 0) for each of its columns, in order. */
@@ -167,7 +168,7 @@ export interface Statement {
   changeCatalog(change: CatalogChange): MaybePromise<{ readonly id: number | null }>;
   /** The statement fires its row triggers itself (`StatementOptions.triggers`). */
   readonly firesTriggers?: boolean;
-  /** It runs explicit foreign-key actions itself too (`TableRowTriggers.actions`). */
+  /** It runs explicit foreign-key actions itself too (`StatementOptions.actions`). */
   readonly runsReferentialActions?: boolean;
   /** Whether a change feed is open, so that each row this statement writes is owed to it (a live
    * query's re-keys). Absent: not known, so assume it is. */

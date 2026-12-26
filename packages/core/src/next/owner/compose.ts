@@ -30,7 +30,9 @@ import { StatementRules } from "../exec/statement-rules.js";
 import { UnsupportedPlanError } from "../exec/errors.js";
 import { registerRowHooks, rowHooksFor } from "../exec/row-hooks.js";
 import { startingOver, type StartingOver } from "./starting-over.js";
-import { rowHookTables, rowTriggerHooks } from "./row-trigger-hooks.js";
+import type { ModifyRel } from "../exec/modify-returning.js";
+import { withOldRow } from "./old-row.js";
+import { rowHooksTuning, rowHookTables, rowTriggerHooks } from "./row-trigger-hooks.js";
 import type { FlatVector } from "../vector/vector.js";
 import type { PhysicalType } from "../types.js";
 import { triggersNeedOldRow, type TriggerBody } from "../access/trigger-def.js";
@@ -85,7 +87,12 @@ import {
 } from "../../engine/schema-wire.js";
 import { migrateCatalog, type MigrationOptions } from "./catalog-migration.js";
 import { inspectCatalog } from "../lower/catalog-schema.js";
-import { RepeatedTargetError, type Statement, type TableRules } from "../access/modify.js";
+import {
+  RepeatedTargetError,
+  type ReferentialActions,
+  type Statement,
+  type TableRules,
+} from "../access/modify.js";
 import type { Snapshot } from "../access/snapshot.js";
 import type {
   Savepoint,
@@ -2123,13 +2130,15 @@ class ComposedSession implements EngineSession {
     };
   }
 
-  /** Has MERGE, ON CONFLICT and RETURNING fire the table's row triggers as they write each row. */
+  /** Has the statement fire the table's row triggers as it writes each row. */
   #fireRowTriggers(
     statement: Statement,
     rules: StatementRules,
     plan: PhysicalPlan,
     context: RunContext,
   ): void {
+    if (!(statement instanceof StatementImpl))
+      throw new TypeError("Row triggers need the native statement");
     const { options } = this.#engine;
     registerRowHooks(
       statement,
@@ -2140,6 +2149,13 @@ class ComposedSession implements EngineSession {
         governor: options.governor,
         label: `trigger rows#${String(this.#engine.nextQueryId())}`,
         signal: context.signal,
+        statementTime: this.#statementTime(context),
+        sequences: guardedSequences(
+          this.#sequenceAccess,
+          () => this.#modes.readOnly,
+          context.signal,
+        ),
+        sequenceSession: this.sequences,
         lower: (body) => {
           const lowered = options.planner.lower(body.sql, {
             catalog: statement.catalog,
@@ -2169,10 +2185,11 @@ class ComposedSession implements EngineSession {
 
   /**
    * A statement whose rows fire triggers or explicit foreign-key actions, by the first of these
-   * that takes it: many rows at a time (`#executeTriggerBatches`); one row at a time with RETURNING
-   * or ON CONFLICT (`#executeRowHooks`); one row at a time (native-command.ts); and with the row
-   * hooks again, what that refuses (`NativeRefusal`). Each computes the statement anew, and only
-   * the one that succeeds shows its values: `run.execution` has the rows of RETURNING.
+   * that takes it: many rows at a time (`#executeTriggerBatches`); one row at a time on the ordinary
+   * writer (`#executeRowHooks`), where nothing its bodies and actions write has triggers too; one row
+   * at a time by native-command.ts, which also nests, and keeps on disk what AFTER triggers need.
+   * What that refuses (`NativeRefusal`) goes to the ordinary writer too. Each computes the statement
+   * anew, and only the one that succeeds shows its values: `run.execution` has the rows of RETURNING.
    */
   async #executeNativeOnTx(
     lowered: LoweredModify,
@@ -2206,19 +2223,35 @@ class ComposedSession implements EngineSession {
       if (stopped instanceof MemoryAdmissionError)
         rowLimit = { rows: ROW_BY_ROW_ROWS, refusal: stopped };
     }
-    if (root.op === "modify" && (root.returning !== null || root.onConflict !== null)) {
-      const tables = rowHookTables(tx.catalog, root);
-      if (tables !== null)
-        return this.#executeRowHooks(
-          lowered,
-          params,
-          context,
-          tx,
-          tables,
-          run,
-          rowLimit,
-          batchInput,
-        );
+    // Only the writer of a table with rules goes row by row.
+    const byRow = (tables: readonly number[], modify: ModifyRel, plan = lowered.plan) =>
+      this.#executeRowHooks(
+        { ...lowered, plan: { ...plan, root: { ...modify, usesRules: true } } },
+        params,
+        context,
+        tx,
+        tables,
+        run,
+        { rowLimit, actions: batches?.actions ?? null },
+        batchInput,
+      );
+    const hookTables =
+      root.op === "modify" ? rowHookTables(tx.catalog, root, batches?.actions != null) : null;
+    if (root.op === "modify" && hookTables !== null) {
+      if (root.returning !== null || root.onConflict !== null) return byRow(hookTables, root);
+      const table = tx.catalog.table(root.tableId);
+      const plan = table === undefined ? null : withOldRow(lowered.plan, table);
+      if (plan?.root.op === "modify" && rowHooksTuning.enabled) {
+        try {
+          return await byRow(hookTables, plan.root, plan);
+        } catch (error) {
+          // It keeps what AFTER triggers need in memory; the path below writes it out.
+          context.signal.throwIfAborted();
+          if (!(error instanceof MemoryAdmissionError) || error === rowLimit?.refusal) throw error;
+          await run.execution?.settled?.().catch(() => undefined);
+          run.execution = null;
+        }
+      }
     }
     // RETURNING that only batches can serve: run without it, the statement gives the error that
     // stopped the batches. Should it succeed, it is undone and refused below.
@@ -2264,24 +2297,12 @@ class ComposedSession implements EngineSession {
       throw error;
     });
     if (result instanceof NativeRefusal) {
-      const tables = root.op === "modify" ? rowHookTables(tx.catalog, root) : null;
-      if (root.op !== "modify" || tables === null) {
+      if (root.op !== "modify" || hookTables === null) {
         // Only batches can run it: what stopped them is its error, if it is one of SQL.
         const { sqlState } = (stopped ?? {}) as { readonly sqlState?: unknown };
         throw typeof sqlState === "string" ? stopped : result;
       }
-      // Only the writer of a table with rules goes row by row.
-      const plan = { ...lowered.plan, root: { ...root, usesRules: true } };
-      return this.#executeRowHooks(
-        { ...lowered, plan },
-        params,
-        context,
-        tx,
-        tables,
-        run,
-        rowLimit,
-        batchInput,
-      );
+      return byRow(hookTables, root);
     }
     if (unreturned) throw new UnsupportedPlanError(rowHooksRefusal("RETURNING"));
     return {
@@ -2381,6 +2402,7 @@ class ComposedSession implements EngineSession {
         targets: rowRules.targets,
         signal: context.signal,
         triggers,
+        actions: plan.actions,
       });
       if (!(statement instanceof StatementImpl))
         throw new TypeError("Trigger batches need the native statement");
@@ -2443,7 +2465,7 @@ class ComposedSession implements EngineSession {
     tx: WriteTransaction,
     tables: readonly number[],
     run: NativeRun,
-    rowLimit: RowLimit | null = null,
+    { rowLimit, actions }: { rowLimit: RowLimit | null; actions: ReferentialActions | null },
     batchInput?: BatchInput,
   ) {
     const { root } = lowered.plan;
@@ -2458,6 +2480,7 @@ class ComposedSession implements EngineSession {
       rules: (id) => rowRules.table(id),
       targets: rowRules.targets,
       signal: context.signal,
+      actions,
     });
     let execution: Execution;
     try {

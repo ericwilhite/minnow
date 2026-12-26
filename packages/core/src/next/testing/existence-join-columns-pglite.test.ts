@@ -152,8 +152,10 @@ it.each(seedsFor("next-existence-join-columns", [0xd311, 0xd312, 0xd313, 0xd314]
         const actual = (await (many === "" ? roomy : tight).query(sql)).tuples();
         expect(actual, sql).toEqual(expected);
 
-        const texts = (types: readonly { readonly kind: string }[], columns: readonly number[]) =>
-          columns.filter((c) => types[c]?.kind === "text").length;
+        const texts = (
+          types: ReadonlyArray<{ readonly kind: string }>,
+          columns: readonly number[],
+        ) => columns.filter((c) => types[c]?.kind === "text").length;
         const all = (types: readonly unknown[]) => types.map((_, c) => c);
         const existences = joins.filter(({ spec }) => ["semi", "anti", "mark"].includes(spec.kind));
         for (const { spec, profile } of existences) {

@@ -1,7 +1,8 @@
 /**
  * ON DELETE SET DEFAULT and the actions ON UPDATE names, run for all parent rows of a statement
  * together (write/transaction.ts `#actions`), against PostgreSQL (PGlite) and against the same
- * engine running them parent by parent (owner/referential-mutations.ts).
+ * engine running them parent by parent, on the ordinary writer (owner/row-trigger-hooks.ts) and by
+ * its own commands (owner/referential-mutations.ts).
  *
  * Law: PostgreSQL's rows, row counts and SQLSTATEs. It runs the action of one parent row after the
  * other; the children's own constraints, triggers and references apply to what an action writes,
@@ -23,8 +24,9 @@ import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { createReach, REFERENTIAL_BATCH_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabase } from "../owner/database.js";
-import { triggerBatchTuning, triggerBatchWork } from "../owner/trigger-batches.js";
+import { TriggerBatches, triggerBatchTuning, triggerBatchWork } from "../owner/trigger-batches.js";
 import { MemoryBackend } from "../storage/memory-store.js";
+import { StatementImpl } from "../write/transaction.js";
 
 vi.setConfig({ testTimeout: 240_000 });
 
@@ -47,8 +49,9 @@ interface Runner {
   execute(sql: string): Promise<{ readonly affectedRows?: number | null }>;
   query(sql: string): Promise<{ tuples(): unknown[][] }>;
 }
-interface Pair {
+interface Databases {
   readonly batched: Runner;
+  readonly writer: Runner;
   readonly single: Runner;
 }
 
@@ -58,6 +61,18 @@ async function rowByRow<T>(work: () => Promise<T>): Promise<T> {
     return await work();
   } finally {
     triggerBatchTuning.enabled = true;
+  }
+}
+
+/** The statement's batches stop before its first row. */
+async function onItsWriter<T>(work: () => Promise<T>): Promise<T> {
+  const attach = vi.spyOn(TriggerBatches.prototype, "attach").mockImplementation(() => {
+    throw new Error("no batches");
+  });
+  try {
+    return await work();
+  } finally {
+    attach.mockRestore();
   }
 }
 
@@ -157,12 +172,14 @@ for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03,
       const chosen = CHOSEN[history];
       const backend = new MemoryBackend();
       let batched = await MinnowDatabase.open({ backend });
+      const writer = await MinnowDatabase.open({ backend: new MemoryBackend() });
       const single = await MinnowDatabase.open({ backend: new MemoryBackend() });
-      const outside = (): Pair => ({ batched, single });
+      const outside = (): Databases => ({ batched, writer, single });
       const ran: string[] = [];
-      const all = async (on: Pair, sql: string, pgSql = sql): Promise<void> => {
+      const all = async (on: Databases, sql: string, pgSql = sql): Promise<void> => {
         ran.push(sql);
         await on.batched.execute(sql);
+        await onItsWriter(() => on.writer.execute(sql));
         await rowByRow(() => on.single.execute(sql));
         await pg.exec(pgSql);
       };
@@ -264,7 +281,7 @@ for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03,
 
       const tables = ["p", "a", ...(second ? ["b"] : []), ...(third ? ["g"] : [])];
       const watching = `SELECT id, ${fk.join(", ")}, v FROM a ORDER BY id`;
-      const compare = async (on: Pair, why: string, withPg = true): Promise<void> => {
+      const compare = async (on: Databases, why: string, withPg = true): Promise<void> => {
         for (const sql of [
           ...tables.map((table) => `SELECT * FROM ${table} ORDER BY id`),
           "SELECT * FROM log",
@@ -275,6 +292,7 @@ for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03,
           const native = (await on.batched.query(sql)).tuples();
           const reference = (await on.single.query(sql)).tuples();
           expect(native, context).toEqual(reference);
+          expect((await on.writer.query(sql)).tuples(), `writer: ${context}`).toEqual(reference);
           if (!withPg) continue;
           const { rows } = await pg.query<unknown[]>(sql, [], { rowMode: "array" });
           expect(native, `PostgreSQL: ${context}`).toEqual(rows);
@@ -282,7 +300,7 @@ for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03,
       };
 
       /** Every table filled again, so that rows lie by their ids in all three. */
-      const fill = async (on: Pair): Promise<void> => {
+      const fill = async (on: Databases): Promise<void> => {
         for (const table of [...tables].reverse())
           await all(on, `DELETE FROM ${table}`, `TRUNCATE ${table} CASCADE`);
         await all(on, "DELETE FROM log", "TRUNCATE log");
@@ -315,7 +333,7 @@ for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03,
 
       /** One statement on all three: whether it was done, and whether PostgreSQL agreed to run it. */
       const step = async (
-        on: Pair,
+        on: Databases,
         first: boolean,
         inTransaction = false,
       ): Promise<{ readonly done: boolean; readonly own: boolean }> => {
@@ -364,6 +382,15 @@ for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03,
         const work = { ...triggerBatchWork };
         const reference = await rowByRow(() => outcome(on.single.execute(sql)));
         expect(native, context).toEqual(reference);
+        const settled = vi.spyOn(StatementImpl.prototype, "settled");
+        const written = await onItsWriter(() => outcome(on.writer.execute(sql)));
+        if (settled.mock.calls.length > 0 && !own && statement !== "none") {
+          if (!deletes) reach.reach(`on the ordinary writer, ON UPDATE ${updated}`);
+          else if (deleted === "SET DEFAULT")
+            reach.reach("on the ordinary writer, ON DELETE SET DEFAULT");
+        }
+        settled.mockRestore();
+        expect(written, `writer: ${context}`).toEqual(reference);
         if (!own) expect(native, `PostgreSQL: ${context}`).toEqual(await outcome(pg.query(sql)));
         const done = "count" in native;
         if (own) {
@@ -431,17 +458,20 @@ for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03,
           ran.push("BEGIN");
           await batched
             .transaction((left) =>
-              single.transaction(async (right) => {
-                const on = {
-                  batched: left as unknown as Runner,
-                  single: right as unknown as Runner,
-                };
-                await all(on, "SAVEPOINT s");
-                const { done } = await step(on, round === 0, true);
-                if (!done) await all(on, "ROLLBACK TO SAVEPOINT s");
-                await compare(on, "in its transaction");
-                if (back) throw new Undone();
-              }),
+              writer.transaction((middle) =>
+                single.transaction(async (right) => {
+                  const on = {
+                    batched: left as unknown as Runner,
+                    writer: middle as unknown as Runner,
+                    single: right as unknown as Runner,
+                  };
+                  await all(on, "SAVEPOINT s");
+                  const { done } = await step(on, round === 0, true);
+                  if (!done) await all(on, "ROLLBACK TO SAVEPOINT s");
+                  await compare(on, "in its transaction");
+                  if (back) throw new Undone();
+                }),
+              ),
             )
             .catch((error: unknown) => {
               if (!(error instanceof Undone)) throw error;
@@ -474,6 +504,7 @@ for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03,
         await compare(outside(), "reopened", false);
       }
       await batched.close();
+      await writer.close();
       await single.close();
     }
   });

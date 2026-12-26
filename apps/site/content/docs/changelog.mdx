@@ -345,6 +345,8 @@ for the semver and stored-format compatibility policy.
   nested `EXISTS` no longer doubles with each level.
 - **Large writes (`@minnowdb/core`).** `UPDATE`, `DELETE`, and `MERGE` of many rows are two to three times
   faster. Row triggers and foreign-key actions run for many rows at once, at about 0.01 ms a row.
+  Most triggers that must run row by row take about 0.1 to 0.5 ms a row instead of several
+  milliseconds. The same holds for a statement with triggers that ends in an error.
   Long writes and rollbacks run in short steps, mostly under 8 ms, so other work gets its turn.
   A large upsert can still hold the thread for up to about 30 ms at a time, and undoing a large
   `UPDATE` that failed or was cancelled for up to about 200 ms. See
@@ -396,7 +398,8 @@ for the semver and stored-format compatibility policy.
 - **Foreign keys (`@minnowdb/core`).** With `ON UPDATE CASCADE`, children stay with their own parent when
   an `UPDATE` moves keys between rows. When a `DELETE` reaches a table through two foreign keys, the
   actions run in PostgreSQL's order; before, a `CASCADE` could delete rows that a `RESTRICT` key
-  protects.
+  protects. With `RETURNING`, `ON CONFLICT`, or `MERGE`, the foreign keys of what a trigger body writes
+  are checked when that body ends, not when the statement does.
 - **Schema changes (`@minnowdb/core`).** `ADD COLUMN` with a computed default fills the existing rows.
   When two tabs changed one table at the same time, one change could be lost with its data; both are
   now kept. `migrate()` no longer takes a value from `ADD COLUMN ... DEFAULT` for a backfill and fails.

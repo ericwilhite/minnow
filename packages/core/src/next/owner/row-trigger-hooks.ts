@@ -1,21 +1,23 @@
 /**
- * The row triggers of a statement that MERGE, ON CONFLICT or RETURNING writes one row at a time
- * (exec/row-hooks.ts): which statements they serve, and the bodies they run.
+ * The row triggers of a statement whose own writer writes one row at a time (exec/row-hooks.ts):
+ * which statements they serve, and the bodies they run. MERGE, ON CONFLICT and RETURNING have no
+ * other way where batches cannot serve them; any other statement takes it where it can, for
+ * native-command.ts costs several times as much a row.
  *
- * A body runs as an ordinary query over the statement's own view, whose rows are then written. It
- * fires no triggers itself, so a statement qualifies only where nothing its bodies or its
- * foreign-key actions write has any (`rowHookTables`).
+ * The rows a body writes are computed directly (body-rows.ts) or by an ordinary query over the
+ * statement's own view. A body fires no triggers itself, so a statement qualifies only where
+ * nothing its bodies or its foreign-key actions write has any (`rowHookTables`).
  *
- * Limit: the bodies' foreign keys are checked with the statement's, at its end. A row that one
- * body leaves without its parent, and a later one supplies, is refused by PostgreSQL only.
- * Where rows break another rule too, that error comes before the foreign key's.
+ * A body is a statement of its own: its foreign keys act and are checked as it ends. Those of the
+ * statement's rows wait until every row is written and have their turn among the AFTER triggers,
+ * row by row, by name (`REFERENTIAL_TRIGGER`).
  */
 import type { CatalogView, TableDef } from "../access/catalog.js";
-import type { Statement } from "../access/modify.js";
 import type { Snapshot } from "../access/snapshot.js";
 import type { TriggerBody, TriggerDef, TriggerEvent } from "../access/trigger-def.js";
 import { UnsupportedPlanError } from "../exec/errors.js";
 import type { Execution } from "../exec/executor.js";
+import { bindParameter } from "../exec/parameters.js";
 import {
   copyFixedSlot,
   flatOf,
@@ -32,14 +34,20 @@ import type { PhysicalPlan, Rel } from "../ir/ir.js";
 import { MemoryAdmissionError } from "../memory-values.js";
 import type { Grant, MemoryGovernor } from "../memory/governor.js";
 import type { PhysicalType } from "../types.js";
+import type { ByteCharge } from "../vector/varlen.js";
 import { allocateFlat, type Batch, type FlatVector, type Vector } from "../vector/vector.js";
+import type { StatementImpl, Unchecked } from "../write/transaction.js";
+import { SnapshotImpl } from "../write/view.js";
+import { BodyRowsProgram, bodyRowsTuning, type BodyRowsRequest } from "./body-rows.js";
 import { compareNames } from "./command-reach.js";
 import { resultColumn } from "../lower/result.js";
 import type { ResultFrame } from "../exec/result.js";
 import { StreamDictionaries, type WireDictionary } from "./frame.js";
 import type { WireValue } from "./protocol.js";
 import { scalarValue } from "./result-values.js";
+import { pauseIfDue } from "../task.js";
 import { rowsMeetSequences, SHARED_SEQUENCE } from "./sequence-order.js";
+import { FreeMemory } from "./trigger-batches.js";
 
 type Modify = Extract<Rel, { op: "modify" }>;
 
@@ -48,6 +56,8 @@ interface Write {
   readonly event: TriggerEvent;
   /** The columns an UPDATE assigns; null for every column. */
   readonly assigned: readonly number[] | null;
+  /** A BEFORE trigger leads to it: the statement's own row is not written yet. */
+  readonly early?: boolean | undefined;
 }
 
 /** What the statement itself may do to its table's rows. */
@@ -79,40 +89,22 @@ function ownWrites({ tableId, kind, assigned, onConflict, merge }: Modify): Writ
 /**
  * Every table the statement may write, or null where its triggers cannot run this way: something
  * its bodies or its foreign-key actions write has triggers too, or needs an action that only the
- * row path runs. Null as well where the table has no trigger for the statement.
+ * row path runs (with `actions` the statement runs it itself). Null as well where nothing fires.
  */
-export function rowHookTables(catalog: CatalogView, root: Modify): readonly number[] | null {
+export function rowHookTables(
+  catalog: CatalogView,
+  root: Modify,
+  actions = false,
+): readonly number[] | null {
   const own = ownWrites(root);
   const direct = catalog.triggers.filter(
     (trigger) =>
       trigger.tableId === root.tableId && own.some(({ event }) => event === trigger.event),
   );
-  if (direct.length === 0) return null;
-  // PostgreSQL checks a body's foreign keys as the body ends, before its row is there; this
-  // statement checks them once, at its end.
-  if (
-    direct.some(
-      ({ timing, event, statements }) =>
-        timing === "before" &&
-        event !== "delete" &&
-        statements.some(
-          (body) =>
-            body.kind !== "delete" &&
-            catalog
-              .table(body.targetTableId)
-              ?.foreignKeys.some(
-                ({ enforced, parentTableId, columnIds }) =>
-                  enforced &&
-                  parentTableId === root.tableId &&
-                  (body.kind === "insert" ||
-                    columnIds.some((id) => body.assignedColumnIds.includes(id))),
-              ),
-        ),
-    )
-  )
-    return null;
-  const caused: Write[] = direct.flatMap(({ statements }) =>
+  if (direct.length === 0 && !actions) return null;
+  const caused: Write[] = direct.flatMap(({ timing, statements }) =>
     statements.map((body) => ({
+      early: timing === "before",
       tableId: body.targetTableId,
       event: body.kind,
       assigned: body.kind === "update" ? body.assignedColumnIds : null,
@@ -124,13 +116,16 @@ export function rowHookTables(catalog: CatalogView, root: Modify): readonly numb
   for (let at = 0; at < pending.length; at++) {
     const write = pending[at];
     if (write === undefined) break;
-    const { tableId, event, assigned } = write;
+    const { tableId, event, assigned, early } = write;
     if (
       at >= own.length &&
       catalog.triggers.some((trigger) => trigger.tableId === tableId && trigger.event === event)
     )
       return null;
-    const key = `${String(tableId)}:${event}:${assigned?.join(",") ?? ""}`;
+    // PostgreSQL refuses to write a row that its own BEFORE trigger changed (27000).
+    if (early === true && tableId === root.tableId && own.some((write) => write.event !== "insert"))
+      return null;
+    const key = `${String(early)}:${String(tableId)}:${event}:${assigned?.join(",") ?? ""}`;
     if (seen.has(key)) continue;
     seen.add(key);
     tables.add(tableId);
@@ -144,19 +139,27 @@ export function rowHookTables(catalog: CatalogView, root: Modify): readonly numb
     for (const child of catalog.tables)
       for (const reference of child.foreignKeys) {
         if (reference.parentTableId !== tableId) continue;
+        const assigns = (): void => {
+          pending.push({
+            tableId: child.id,
+            event: "update",
+            assigned: reference.columnIds,
+            early,
+          });
+        };
         if (event === "delete") {
           if (!reference.enforced) continue;
-          if (reference.onDelete === "setDefault") return null;
+          if (reference.onDelete === "setDefault" && !actions) return null;
           if (reference.onDelete === "cascade")
-            pending.push({ tableId: child.id, event: "delete", assigned: null });
-          else if (reference.onDelete === "setNull")
-            pending.push({ tableId: child.id, event: "update", assigned: reference.columnIds });
+            pending.push({ tableId: child.id, event: "delete", assigned: null, early });
+          else if (reference.onDelete === "setNull" || reference.onDelete === "setDefault")
+            assigns();
           continue;
         }
         const index = table.indexes.find(({ id }) => id === reference.parentIndexId);
         if (index?.columnIds.some(moves) === false) continue;
-        if (reference.onUpdate !== "follow" || !reference.enforced) return null;
-        pending.push({ tableId: child.id, event: "update", assigned: reference.columnIds });
+        if ((reference.onUpdate !== "follow" && !actions) || !reference.enforced) return null;
+        if (reference.onUpdate !== "restrict" && reference.onUpdate !== "noAction") assigns();
       }
   }
   return [...tables];
@@ -180,6 +183,12 @@ function readBinding(table: TableDef, row: readonly Vector[] | null, columnId: n
     slot,
   );
 }
+
+/** Tests send plain statements to native-command.ts. */
+export const rowHooksTuning = { enabled: true };
+
+/** PostgreSQL keeps foreign keys with triggers of names that start so, fired in name order. */
+const REFERENTIAL_TRIGGER = "RI_ConstraintTrigger_";
 
 /** A dictionary column of a result frame, written out. */
 function materialize(
@@ -257,9 +266,30 @@ function materialize(
   };
 }
 
-export interface RowTriggerOptions {
+/** The rows of a body's query. */
+function* frameBatches(
+  frames: readonly ResultFrame[],
+  types: readonly PhysicalType[],
+): Generator<Batch> {
+  const dictionaries = new StreamDictionaries();
+  for (const { payload } of frames) {
+    dictionaries.apply(payload);
+    if (payload.rowCount === 0) continue;
+    const columns = payload.columns.map((wire, index): Vector => {
+      const type = types[index];
+      if (!type) throw new TypeError("Missing trigger body input column type");
+      const { form } = wire;
+      if (form === "flat") return { ...wire, type };
+      if (form === "constant") return { ...wire, type, value: { ...wire.value, type } };
+      return materialize(dictionaries, wire, type);
+    });
+    yield { length: payload.rowCount, selection: null, columns };
+  }
+}
+
+export interface RowTriggerOptions extends Omit<BodyRowsRequest, "signal"> {
   readonly plan: PhysicalPlan;
-  readonly statement: Statement;
+  readonly statement: StatementImpl;
   /** The row rules of every table the statement and the bodies write. */
   readonly rules: StatementRules;
   readonly governor: MemoryGovernor;
@@ -276,10 +306,11 @@ export interface RowTriggerOptions {
   ) => Execution;
 }
 
+const NOTHING_UNCHECKED: Unchecked = { suspects: 0, children: 0, parents: 0 };
+
 /** What one noted AFTER body costs beside its values' text. */
 const NOTED_BYTES = 96;
 const NOTED_VALUE_BYTES = 40;
-const NOTED_GROWTH_BYTES = 64 << 10;
 
 function notedBytes(values: readonly WireValue[]): number {
   let bytes = NOTED_BYTES;
@@ -306,9 +337,9 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
   );
   // One row's OLD and NEW views; what AFTER bodies need later is added as it is noted.
   const base = 4096 + 2 * SORT_ROW_VIEW_BYTES * table.columns.length;
-  let grant: Grant | null = governor.tryAdmit({ label, minimumBytes: base, spillable: true });
-  if (grant?.allocate(base) !== true) {
-    grant?.close();
+  const memory = new FreeMemory(governor.tryAdmit({ label, minimumBytes: base, spillable: true }));
+  if (!memory.allocate(base)) {
+    memory.close();
     throw new MemoryAdmissionError(label, base, 0, "found no free memory for the trigger rows");
   }
   // Per statement, per catalog view: the triggers that fire for one event and timing, in firing
@@ -318,11 +349,18 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
   let memoCatalog: CatalogView | null = null;
   const firingMemo = new Map<string, TriggerDef[]>();
   const loweredMemo = new Map<TriggerBody, PhysicalPlan>();
+  /** Bodies whose rows need no query; null for one that does. */
+  const programs = new Map<TriggerBody, BodyRowsProgram | null>();
+  const closePrograms = (): void => {
+    for (const program of programs.values()) program?.close();
+    programs.clear();
+  };
   const memoFor = (): void => {
     if (memoCatalog === statement.catalog) return;
     memoCatalog = statement.catalog;
     firingMemo.clear();
     loweredMemo.clear();
+    closePrograms();
   };
   const triggersFor = (event: TriggerEvent, timing: TriggerDef["timing"]): TriggerDef[] => {
     memoFor();
@@ -348,6 +386,40 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
 
   let running: Execution | null = null;
   let outerGrants: () => readonly Grant[] = () => [];
+  /** The rows of a body's query, or null where only the query can tell. */
+  const rowsOf = async (
+    body: TriggerBody,
+    plan: PhysicalPlan,
+    values: readonly WireValue[],
+    view: Snapshot,
+  ): Promise<readonly Batch[] | null> => {
+    if (!(view instanceof SnapshotImpl) || !bodyRowsTuning.enabled) return null;
+    let program = programs.get(body);
+    if (program === undefined) {
+      program = BodyRowsProgram.compile(body, plan, view, memory, options);
+      programs.set(body, program);
+    }
+    if (program === null) return null;
+    let bound = 0;
+    const charge: ByteCharge = {
+      allocate: (bytes) => memory.allocate(bytes) && ((bound += bytes), true),
+      free: (bytes) => {
+        bound -= bytes;
+        memory.free(bytes);
+      },
+    };
+    try {
+      const slots = plan.parameters
+        .slice(0, values.length)
+        .map((type, slot) => bindParameter(type, values[slot] ?? null, slot, charge));
+      return await program.rows(slots, view);
+    } catch (error) {
+      if (error instanceof MemoryAdmissionError) return null;
+      throw error;
+    } finally {
+      memory.free(bound);
+    }
+  };
   const runBody = async (
     body: TriggerDef["statements"][number],
     values: readonly WireValue[],
@@ -360,30 +432,37 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
       (root.kind !== "insert" && root.kind !== "update" && root.kind !== "delete")
     )
       throw new TypeError("Unsupported trigger body kind");
-    const inputPlan: PhysicalPlan = {
-      root: root.input,
-      columns: root.input.output,
-      parameters: plan.parameters,
-      placeholderCount: plan.placeholderCount,
-      clockSlot: plan.clockSlot,
-      initPlans: plan.initPlans,
-      ...(plan.ctePlans === undefined ? {} : { ctePlans: plan.ctePlans }),
-      catalogVersion: plan.catalogVersion,
-      volatile: plan.volatile,
-    };
+    const unchecked = statement.unchecked();
     const ownView = statement.readOwn();
     const frames: ResultFrame[] = [];
-    const dictionaries = new StreamDictionaries();
     const outer = running;
     try {
-      const exec = execute(inputPlan, values, ownView, () => outerGrants());
-      running = exec;
-      for (;;) {
-        const frame = await exec.results.next();
-        if (frame === null) break;
-        frames.push(frame);
+      const rows = await rowsOf(body, plan, values, ownView);
+      if (rows === null) {
+        const exec = execute(
+          {
+            root: root.input,
+            columns: root.input.output,
+            parameters: plan.parameters,
+            placeholderCount: plan.placeholderCount,
+            clockSlot: plan.clockSlot,
+            initPlans: plan.initPlans,
+            ...(plan.ctePlans === undefined ? {} : { ctePlans: plan.ctePlans }),
+            catalogVersion: plan.catalogVersion,
+            volatile: plan.volatile,
+          },
+          values,
+          ownView,
+          () => outerGrants(),
+        );
+        running = exec;
+        for (;;) {
+          const frame = await exec.results.next();
+          if (frame === null) break;
+          frames.push(frame);
+        }
+        await exec.executed;
       }
-      await exec.executed;
       const writer = statement.table(body.targetTableId, {
         inputView: ownView,
         assigned: root.assigned,
@@ -396,49 +475,14 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
       const generated = root.deferGenerated === true;
       const ruled = kind !== "delete" && (generated || written.checks.length > 0);
       const types = root.input.output.map((c) => c.type);
-      for (const frame of frames) {
+      for (const batch of rows ?? frameBatches(frames, types)) {
         signal.throwIfAborted();
-        dictionaries.apply(frame.payload);
-        if (frame.payload.rowCount === 0) continue;
-        const columns: Vector[] = frame.payload.columns.map((wire, index): Vector => {
-          const type = types[index];
-          if (!type) throw new TypeError("Missing trigger body input column type");
-          if (wire.form === "flat") {
-            return {
-              form: "flat",
-              type,
-              length: wire.length,
-              validity: wire.validity,
-              data: wire.data,
-            };
-          }
-          if (wire.form === "constant") {
-            return {
-              form: "constant",
-              type,
-              length: wire.length,
-              value: {
-                form: "flat",
-                type,
-                length: wire.value.length,
-                validity: wire.value.validity,
-                data: wire.value.data,
-              },
-            };
-          }
-          return materialize(dictionaries, wire, type);
-        });
-        const batch: Batch = {
-          length: frame.payload.rowCount,
-          selection: null,
-          columns,
-        };
         let count = 0;
         if (ruled) {
           const one = { rows: new Uint16Array(1), count: 1 };
-          for (let row = 0; row < batch.length; row++) {
+          for (let k = 0; k < (batch.selection?.count ?? batch.length); k++) {
             signal.throwIfAborted();
-            one.rows[0] = row;
+            one.rows[0] = batch.selection?.rows[k] ?? k;
             const own = { ...batch, selection: one };
             count += await rules.writeOwn(written.id, generated, async (complete) => {
               const { columns } = await completeWrite(shape, own, complete);
@@ -458,8 +502,33 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
       ownView.release();
       running = outer;
     }
+    await statement.settle(unchecked);
   };
-  const noted: Array<{ readonly body: TriggerBody; readonly values: readonly WireValue[] }> = [];
+  /** In turn: the bodies of AFTER triggers, and the foreign keys of the rows between two marks. */
+  const noted: Array<
+    | { readonly body: TriggerBody; readonly values: readonly WireValue[] }
+    | { readonly from: Unchecked; readonly to: Unchecked }
+  > = [];
+  let checked: Unchecked = statement.unchecked();
+  const note = (entry: (typeof noted)[number], bytes: number): void => {
+    if (!memory.allocate(bytes)) {
+      const held = memory.grant?.held ?? 0;
+      throw new MemoryAdmissionError(
+        label,
+        held + bytes,
+        held,
+        "found no free memory for the rows of its AFTER triggers",
+      );
+    }
+    noted.push(entry);
+  };
+  /** The foreign keys of the row just written wait for their turn. */
+  const noteReferences = (): void => {
+    const to = statement.unchecked();
+    if (to.children > checked.children || to.parents > checked.parents)
+      note({ from: checked, to }, NOTED_BYTES);
+    checked = to;
+  };
   let rows = 0;
   return {
     row: () => {
@@ -477,6 +546,8 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
         throw new UnsupportedPlanError(SHARED_SEQUENCE);
     },
     before: async (event, oldRow, newRow) => {
+      const pause = pauseIfDue({ signal });
+      if (pause !== undefined) await pause;
       for (const { statements } of triggersFor(event, "before"))
         for (const body of statements)
           await runBody(
@@ -491,35 +562,45 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
           );
     },
     after: (event, oldRow, newRow) => {
-      for (const { statements } of triggersFor(event, "after"))
+      let references = true;
+      for (const { name, statements } of triggersFor(event, "after")) {
+        if (references && compareNames(name, REFERENTIAL_TRIGGER) > 0) {
+          references = false;
+          noteReferences();
+        }
         for (const body of statements) {
           const values = body.bindings.map(({ source, columnId }) =>
             readBinding(table, source === "old" ? oldRow : newRow, columnId),
           );
-          const bytes = notedBytes(values);
-          if (grant === null) throw new TypeError("Closed trigger rows");
-          if (
-            !grant.allocate(bytes) &&
-            !(
-              (grant.tryGrow(Math.max(bytes, NOTED_GROWTH_BYTES)) || grant.tryGrow(bytes)) &&
-              grant.allocate(bytes)
-            )
-          )
-            throw new MemoryAdmissionError(
-              label,
-              grant.held + bytes,
-              grant.held,
-              "found no free memory for the rows of its AFTER triggers",
-            );
-          noted.push({ body, values });
+          note({ body, values }, notedBytes(values));
         }
+      }
+      if (references) noteReferences();
     },
     flushAfter: async () => {
-      for (const { body, values } of noted) await runBody(body, values);
+      // UNIQUE is not a trigger: every row met it before the first of these runs.
+      const { suspects, children, parents } = statement.unchecked();
+      await statement.settle(NOTHING_UNCHECKED, { ...NOTHING_UNCHECKED, suspects });
+      // A row took a key before another one left it, which PostgreSQL refuses. Row by row, the
+      // children of the first would go along with the second: only together each finds its own.
+      let together = suspects > 0;
+      for (const entry of noted) {
+        const pause = pauseIfDue({ signal });
+        if (pause !== undefined) await pause;
+        if ("body" in entry) await runBody(entry.body, entry.values);
+        else if (suspects === 0)
+          await statement.settle({ ...entry.from, suspects }, { ...entry.to, suspects });
+        else if (together) {
+          together = false;
+          const from = { ...NOTHING_UNCHECKED, suspects };
+          await statement.settle(from, { suspects, children, parents });
+        }
+      }
+      statement.settled();
       noted.length = 0;
     },
     get grants() {
-      return grant === null ? [] : [grant];
+      return memory.grant === null ? [] : [memory.grant];
     },
     within: (keeps) => {
       outerGrants = keeps;
@@ -527,10 +608,8 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
     bodyGrants: () => running?.callerHoldings?.().grants ?? [],
     close: () => {
       noted.length = 0;
-      if (grant === null) return;
-      if (grant.allocated > 0) grant.free(grant.allocated);
-      grant.close();
-      grant = null;
+      closePrograms();
+      memory.close();
     },
   };
 }

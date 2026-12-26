@@ -160,6 +160,10 @@ A statement that changes many rows pays its fixed costs once for each step, not 
 - The bodies of row triggers run for up to 2,048 rows at once when the definitions prove that nothing
   could tell the difference. Otherwise they run row by row, which is the reference. The header of
   `owner/trigger-batch-plan.ts` lists what may run in a batch and what may not.
+- Row by row, the ordinary writer takes one row at a time and fires its triggers between the rows
+  (`owner/row-trigger-hooks.ts`). A body that inserts values, or finds its rows by equality on an
+  index, needs no query (`owner/body-rows.ts`). Nested triggers, and AFTER triggers whose rows do not
+  fit in memory, need `owner/native-command.ts`, which takes several milliseconds a row.
 - What a statement costs is its own, not one plan and one admission for each row.
 - A batch never reports an error but refused memory. When anything else but a cancellation goes
   wrong, the statement is rolled back and run again row by row in the same transaction, and that run
@@ -178,7 +182,7 @@ A statement that changes many rows pays its fixed costs once for each step, not 
 - A statement that goes row by row for the shape of its triggers, or to find the error of its first
   bad row, has no such limit.
 - A subquery that does not depend on the row (`initPlans`) runs in a batch as in any statement. Row by
-  row, only the writer that `RETURNING` uses runs it, which serves no nested triggers: 0A000. A
+  row, only the ordinary writer runs it, which serves no nested triggers: 0A000. A
   statement that only batches can run ends with what stopped them.
 - A statement of a transaction first flushes the committed rows still in memory, when they hold an
   eighth of the cap (`flushCommittedRows`). Its own rows would share their memtable, which could then
@@ -189,7 +193,7 @@ A statement that changes many rows pays its fixed costs once for each step, not 
 - The actions of all changed parent rows run together at the end of the statement when each table they
   write is written through one foreign key only. A table that references itself goes row by row.
 - As with triggers, a batch that meets a broken rule is undone and the row by row run decides the
-  error.
+  error. That run settles each parent row in its turn, on the ordinary writer as well.
 - `NO ACTION` asks whether another row took the key. `RESTRICT` does not.
 
 ### FK action provenance

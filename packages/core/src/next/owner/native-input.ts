@@ -24,6 +24,7 @@ import type { BoundParameters, ExecuteRequest } from "../exec/executor.js";
 import { CardinalityViolationError } from "../access/modify.js";
 import type { NativeInputTargets } from "../exec/native-target-guard.js";
 import type { Operator } from "../exec/pipeline.js";
+import type { Batch } from "../vector/vector.js";
 /** Maximum legal PG NUMERIC (131072 integral + 16383 fractional digits) needs less
  * than 256 KiB for the codec's four BigInt/limb overlap copies. Varlen payloads stream. */
 export const NATIVE_INPUT_CAPTURE_BYTES = 256 * 1024;
@@ -76,6 +77,8 @@ export interface NativeInputRequest {
   readonly execution: Omit<ExecuteRequest, "snapshot" | "parameters" | "statement" | "signal">;
   readonly metadata: ByteCharge;
   readonly targets?: NativeInputTargets;
+  /** The plan's rows without its query, or null where only the query can tell (body-rows.ts). */
+  readonly rows?: () => Promise<readonly Batch[] | null>;
   /** Caller verified `nativePlanCatalogCompatible` after a mid-statement index invalidation. */
   readonly allowInvalidatedCatalog?: boolean;
 }
@@ -118,22 +121,18 @@ export class NativeInputProgram {
     )
       throw new PlanStaleError(this.plan.catalogVersion, request.inputView.catalog.version);
     const charge = this.#charge;
-    let program = this.#program,
-      compiledBytes = 0;
-    if (this.transient) {
+    let compiledBytes = 0;
+    const compiled = (): Program => {
+      if (!this.transient) {
+        if (!this.#program) throw new TypeError("Native input program is not compiled");
+        return this.#program;
+      }
       // The retained handle is already part of the legacy program envelope.
       const bytes = nativeInputProgramBytes(this.plan) - NATIVE_INPUT_HANDLE_BYTES;
       if (!charge.allocate(bytes)) throw new RangeError("Transient input program must be admitted");
-      try {
-        program = compileModificationInput(this.plan);
-      } catch (error) {
-        charge.free(bytes);
-        throw error;
-      }
       compiledBytes = bytes;
-    }
-    if (!program) throw new TypeError("Native input program is not compiled");
-    const input = program;
+      return compileModificationInput(this.plan);
+    };
     // Publish #running before a producer/visitor can synchronously reenter close.
     const work = Promise.resolve().then(async () => {
       let binding: NativeParameterBinding | null = null,
@@ -177,30 +176,39 @@ export class NativeInputProgram {
           suspendBudget: async () => undefined,
           resumeBudget: () => undefined,
         };
-        binding = new NativeParameterBinding(
-          this.plan,
-          request.parameters,
-          request.metadata,
-          request.signal,
-        );
-        runtime = new QueryRuntime(
-          this.plan,
-          {
-            ...request.execution,
-            snapshot: request.inputView,
-            statement: null,
-            parameters: [],
-            signal: request.signal,
-          },
-          request.inputView,
-          request.signal,
-          binding,
-        );
-        runtime.nativeInputTargets = request.targets ?? null;
-        runtime.resultAllocator(deferredResultAllocator(deferred, request.signal));
-        runtime.enablePhases();
-        runtime.atomicResult(deferred, 0);
-        await input(runtime, target);
+        const rows = (await request.rows?.()) ?? null;
+        if (rows !== null) {
+          for (const batch of rows) {
+            void active.push(batch);
+            await active.ready();
+          }
+        } else {
+          const input = compiled();
+          binding = new NativeParameterBinding(
+            this.plan,
+            request.parameters,
+            request.metadata,
+            request.signal,
+          );
+          runtime = new QueryRuntime(
+            this.plan,
+            {
+              ...request.execution,
+              snapshot: request.inputView,
+              statement: null,
+              parameters: [],
+              signal: request.signal,
+            },
+            request.inputView,
+            request.signal,
+            binding,
+          );
+          runtime.nativeInputTargets = request.targets ?? null;
+          runtime.resultAllocator(deferredResultAllocator(deferred, request.signal));
+          runtime.enablePhases();
+          runtime.atomicResult(deferred, 0);
+          await input(runtime, target);
+        }
         request.signal.throwIfAborted();
         if (request.inputView.released) throw new SnapshotReleasedError();
       } catch (error) {

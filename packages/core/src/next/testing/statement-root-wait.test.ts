@@ -14,6 +14,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { type Grant, type NativeGrantGroupOptions } from "../memory/governor.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
+import { rowHooksTuning } from "../owner/row-trigger-hooks.js";
 import { triggerBatchTuning } from "../owner/trigger-batches.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
@@ -26,12 +27,14 @@ const ROWS = 200;
 afterEach(() => {
   vi.restoreAllMocks();
   triggerBatchTuning.enabled = true;
+  rowHooksTuning.enabled = true;
 });
 
 const held = (grants: readonly Grant[]) => grants.reduce((sum, grant) => sum + grant.held, 0);
 
 it("refuses the query that keeps what a trigger's step waits for, beside a client that asks again", async () => {
   triggerBatchTuning.enabled = false;
+  rowHooksTuning.enabled = false;
   const owner = await publicOwner({ capBytes: 24 * MIB });
   const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
   const { governor } = owner.core.harness;

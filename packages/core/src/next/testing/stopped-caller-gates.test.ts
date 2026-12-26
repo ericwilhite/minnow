@@ -17,8 +17,9 @@
  * every such statement committed and the property took that as a pass: with the statement's
  * signal, an abort before the transaction's commit began must roll it back.
  *
- * The gates are the row by row path's: batches (next/README.md, "Row triggers in batches") would
- * serve these statements without them, and their cancellation is trigger-batches-work.test.ts's.
+ * The gates are the native commands': batches and rows that write as they go (next/README.md, "Row
+ * triggers in batches") would serve these statements without them, and their cancellation is
+ * trigger-batches-work.test.ts's.
  */
 import fc from "fast-check";
 import { afterAll, beforeAll, expect, it } from "vitest";
@@ -33,6 +34,7 @@ import { RegistryFollowing } from "../owner/registry-following.js";
 import { RegistryImages } from "../owner/registry-images.js";
 import { NativeWriteSteps } from "../write/native-step.js";
 import { TransactionImpl } from "../write/transaction.js";
+import { rowHooksTuning } from "../owner/row-trigger-hooks.js";
 import { triggerBatchTuning } from "../owner/trigger-batches.js";
 import { NativeCommandExecution } from "../owner/command-execution.js";
 import { NativePrefixImages } from "../owner/prefix-images.js";
@@ -66,9 +68,11 @@ const GATES = [
 const reach = createReach("stopped caller gates", STOPPED_CALLER_GATES_REACH);
 beforeAll(() => {
   triggerBatchTuning.enabled = false;
+  rowHooksTuning.enabled = false;
 });
 afterAll(() => {
   triggerBatchTuning.enabled = true;
+  rowHooksTuning.enabled = true;
   reach.assertReached();
 });
 

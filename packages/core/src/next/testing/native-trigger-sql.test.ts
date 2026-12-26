@@ -2,12 +2,21 @@
  * for row order/statement atomicity; the shipped surface remains FOR EACH ROW only. */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, NATIVE_TRIGGER_SQL_REACH } from "../../testing/reach.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
+import { rowHooksTuning } from "../owner/row-trigger-hooks.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 import { orderingScript, orderingTrace } from "./trigger-ordering.test-support.js";
+
+// The native command path: rows that write as they go (row-trigger-hooks.ts) serve these otherwise.
+beforeAll(() => {
+  rowHooksTuning.enabled = false;
+});
+afterAll(() => {
+  rowHooksTuning.enabled = true;
+});
 
 const queries = [
   "SELECT * FROM p ORDER BY id",

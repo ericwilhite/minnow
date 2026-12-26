@@ -14,6 +14,7 @@ import { expect, it, vi } from "vitest";
 import type { Grant } from "../memory/governor.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { MinnowDatabase } from "../owner/database.js";
+import { bodyRowsTuning } from "../owner/body-rows.js";
 import { TriggerBatches } from "../owner/trigger-batches.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { StatementImpl } from "../write/transaction.js";
@@ -93,9 +94,9 @@ for (const cap of [22, 23])
  * it either: each such statement kept 10 KB until the page closed, and as "other work" that would
  * give memory back it left every later wait without an end.
  *
- * 11,000 rows waited; 32,000 are refused where the rows of the triggers no longer fit.
+ * 11,000 rows waited; 64,000 are refused where the rows of the triggers no longer fit.
  */
-for (const rows of [8_000, 11_000, 14_000, 32_000])
+for (const rows of [8_000, 11_000, 14_000, 32_000, 64_000])
   it(`a MERGE of ${String(rows)} rows with a row trigger ends and gives everything back`, async () => {
     const owner = await publicOwner({ capBytes: 22 * MiB });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
@@ -119,8 +120,8 @@ for (const rows of [8_000, 11_000, 14_000, 32_000])
           { signal: stop.signal },
         ),
       );
-      expect(outcome).toBe(rows === 32_000 ? "53200" : "done");
-      const written = rows === 32_000 ? 0 : rows;
+      expect(outcome).toBe(rows === 64_000 ? "53200" : "done");
+      const written = rows === 64_000 ? 0 : rows;
       expect((await db.query("SELECT count(*)::int, sum(n - o)::int FROM lg")).tuples()[0]).toEqual(
         [written, written === 0 ? null : written],
       );
@@ -141,6 +142,8 @@ for (const rows of [8_000, 11_000, 14_000, 32_000])
  * their memory nothing else can serve the MERGE: 53200, and no row changes. The owner takes back
  * what nobody has read for `ABANDONED_STREAM_MS` (owner/protocol.ts), 30 s, and the MERGE then has
  * the room to finish. A slow machine reaches that limit, so each case here sets its own.
+ *
+ * This body's rows need no query (owner/body-rows.ts); the test asks for one all the same.
  */
 for (const [cap, takenBack] of [
   [22.5, false],
@@ -157,6 +160,7 @@ for (const [cap, takenBack] of [
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     const { governor } = owner.core.harness;
     const stop = new AbortController();
+    bodyRowsTuning.enabled = false;
     try {
       for (const sql of [
         "CREATE TABLE t (id INT PRIMARY KEY, a INT, c TEXT)",
@@ -196,6 +200,7 @@ for (const [cap, takenBack] of [
         ).tuples()[0],
       ).toEqual(takenBack ? [36_001, kept + 20_001, 16_001, 16_000] : [20_000, old, 1, 0]);
     } finally {
+      bodyRowsTuning.enabled = true;
       stop.abort();
       await db.close();
       await owner.close();
