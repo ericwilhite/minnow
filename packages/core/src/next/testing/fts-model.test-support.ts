@@ -21,7 +21,9 @@ export function ftsCorpusStats(
   for (const doc of documents) {
     const tokens: string[] = [];
     for (const member of doc) {
-      if (typeof member === "string") tokens.push(...tokenize(member));
+      if (typeof member === "string") {
+        for (const token of tokenize(member)) tokens.push(token);
+      }
     }
     acc.addDocument(tokens);
   }
