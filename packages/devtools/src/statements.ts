@@ -23,7 +23,7 @@ export type StatementIntent =
             "select" | "insert" | "update" | "delete" | "set" | "show"
           >
         | "native-statement"
-        /** CREATE, ALTER or DROP in a form only the 1.0 engine reads. */
+        /** CREATE, ALTER or DROP in a form `compileStatement` cannot describe. */
         | "schema-change";
       summary: StatementSummary;
       /**

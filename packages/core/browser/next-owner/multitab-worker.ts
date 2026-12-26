@@ -1,6 +1,6 @@
 /**
  * The multi-tab lane's owner worker (browser-tests/next-owner-multitab.spec.ts): the real
- * native owner through the 1.0 cutover entry (`owner/entries/worker/auto`), not the stand-ins.
+ * native owner through the package's worker entry (`owner/entries/worker/auto`), not the stand-ins.
  * `?store=opfs|indexeddb` picks the adapter; the chosen kind is checked.
  */
 import {

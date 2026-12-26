@@ -102,7 +102,7 @@ export interface AnalyticsQuery {
   readonly sqlite?: string;
   /** DuckDB override. */
   readonly duckdb?: string;
-  /** Results have a top-level ORDER BY. The rebuild checks row multiplicity and each reply's order. */
+  /** Results have a top-level ORDER BY. The run checks row multiplicity and each reply's order. */
   readonly ordered?: boolean;
   /** `export` drains the cursor and verifies every streamed value. */
   readonly kind?: "export";

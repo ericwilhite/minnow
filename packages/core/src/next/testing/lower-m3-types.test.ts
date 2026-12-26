@@ -1,4 +1,4 @@
-/** Typed M3 edges beyond the legacy engine's safe-number domain: PostgreSQL remains authority. */
+/** Typed edges beyond the safe-number domain, against PostgreSQL. */
 import { batchesOf } from "../exec/join-fixtures.js";
 import { PGlite } from "@electric-sql/pglite";
 import { expect, it } from "vitest";

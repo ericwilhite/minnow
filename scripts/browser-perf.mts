@@ -175,7 +175,7 @@ if (versions.duckdb !== "1.32.0") {
   );
 }
 
-const NEXT_PROFILE_NOTE = `next/ through its cutover worker entry. Cells without a cap use an owner governor limit of ${String(NEXT_MEMORY_LIMIT_BYTES / 2 ** 20)} MiB, PROVISIONAL until next/ has a reviewed default; recalibrate when it does. This is not a whole-owner or renderer memory limit.`;
+const NEXT_PROFILE_NOTE = `Minnow through its worker entry. Cells without a cap use an owner governor limit of ${String(NEXT_MEMORY_LIMIT_BYTES / 2 ** 20)} MiB, PROVISIONAL until Minnow has a reviewed default; recalibrate when it does. This is not a whole-owner or renderer memory limit.`;
 
 function minnowLabel(): string {
   return `Minnow ${versions.minnow} (owner governor limit ${String(NEXT_MEMORY_LIMIT_BYTES / 2 ** 20)} MiB, PROVISIONAL, unless a cell names a cap)`;

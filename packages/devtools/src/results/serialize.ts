@@ -62,7 +62,7 @@ export function toCsv(
 }
 
 /**
- * Formats any 0.x or 1.0 value as valid pretty-printed RFC 8259 JSON without calling
+ * Formats any value as valid pretty-printed RFC 8259 JSON without calling
  * `JSON.stringify` on raw `bigint` values (which throws `TypeError`). `bigint` keeps its exact
  * decimal integer token (matching PostgreSQL `to_json(bigint)`), `Uint8Array` becomes a `\x...`
  * hex string, and arrays/objects recurse cleanly.

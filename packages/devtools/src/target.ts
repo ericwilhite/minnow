@@ -213,33 +213,32 @@ export interface DevtoolsLiveStore {
 }
 
 /**
- * The slice of the database the devtools drive. 0.x `MinnowDatabase` and `MinnowDatabaseClient`
- * satisfy it as-is, and optional 1.0 diagnostic methods (`describeCatalog`, `memoryStats`,
- * `storageStats`, `checkIntegrity`, `reindex`) are probed structurally so both 0.x and 1.0
- * targets work seamlessly.
+ * What the panel drives. A `MinnowDatabase` or `MinnowDatabaseClient` (`DevtoolsClient`) is adapted
+ * to it, and any object with these methods is taken as it is. The optional diagnostic methods are
+ * probed, and the panel shows only what the target has.
  */
 export interface DevtoolsTarget {
   listTables(): Promise<TableDefinition[]>;
-  /** Rich catalog metadata when the target exposes the 0.x introspection API. */
+  /** The full catalog as schema objects, when the target has it. */
   introspect?(): Promise<Catalog>;
-  /** Detached catalog metadata when the target exposes the 1.0 catalog API. */
+  /** The catalog as a client describes it, when the target has it. */
   describeCatalog?(options?: {
     readonly signal?: AbortSignal;
   }): Promise<DevtoolsCatalogDescription>;
   query(sql: string, options?: QueryOptions): Promise<QueryResult>;
   explain(sql: string): Promise<string>;
-  /** Structured logical plan when the target exposes the 1.0 explain API. */
+  /** The plan as a structured description, when the target has it. */
   explainNative?(sql: string): Promise<DevtoolsExplainDescription>;
   execute(sql: string): Promise<ExecuteResult>;
-  /** Governor and write-path memory accounting snapshot (1.0). */
+  /** Governor and write-path memory accounting snapshot. */
   memoryStats?(options?: { readonly signal?: AbortSignal }): Promise<DevtoolsMemoryStats>;
-  /** Storage and write-path accounting snapshot (0.x or 1.0). */
+  /** Storage and write-path accounting snapshot. */
   storageStats?(options?: { readonly signal?: AbortSignal }): Promise<object>;
-  /** Background maintenance status (0.x). */
+  /** Background maintenance status. */
   maintenanceStatus?(): Promise<object> | object;
-  /** On-demand storage and index integrity audit (1.0). */
+  /** On-demand storage and index integrity audit. */
   checkIntegrityNative?(options?: DevtoolsCheckIntegrityOptions): Promise<DevtoolsIntegrityReport>;
-  /** Rebuild invalid or named standalone secondary indexes (1.0). */
+  /** Rebuild invalid or named standalone secondary indexes. */
   reindex?(
     tableName?: string,
     indexName?: string,
@@ -380,7 +379,7 @@ export function isEditableTarget(target: DevtoolsTarget): target is EditableTarg
   );
 }
 
-/** Whether a value is a 1.0 `ExplainDescription` object rather than a 0.x string. */
+/** Whether a value is an `ExplainDescription` object rather than a plan's text. */
 export function isExplainDescription(value: unknown): value is DevtoolsExplainDescription {
   return (
     typeof value === "object" &&
@@ -389,11 +388,11 @@ export function isExplainDescription(value: unknown): value is DevtoolsExplainDe
   );
 }
 
-/** What the devtools accept: a 0.x or 1.0 database/worker client, or a typed facade over either. */
+/** What the devtools accept: a database, a worker client, or a typed facade over either. */
 export type DevtoolsAttachable = DevtoolsTarget | DevtoolsClient | { readonly driver: unknown };
 
-const requiredLegacyMethods = ["listTables", "query", "explain", "execute"] as const;
-const requiredNativeMethods = ["describeCatalog", "query", "explain", "execute"] as const;
+const requiredTargetMethods = ["listTables", "query", "explain", "execute"] as const;
+const requiredClientMethods = ["describeCatalog", "query", "explain", "execute"] as const;
 
 function missingMethods(value: object, methods: readonly string[]): string[] {
   return methods.filter(
@@ -438,7 +437,7 @@ function quoteIdentifier(name: string): string {
 
 /**
  * Produces unique object-row keys for duplicate SQL output headers (`id`, `id_2`, …) so positional
- * tuple values from 1.0 `Result.tuples()` never overwrite earlier columns.
+ * tuple values from `Result.tuples()` never overwrite earlier columns.
  */
 function disambiguateColumns(rawNames: readonly string[]): string[] {
   const used = new Set<string>();
@@ -518,8 +517,7 @@ function nativeResultToExecuteResult(result: DevtoolsResult): ExecuteResult {
     };
     return payload;
   }
-  // Carry the command tag through as a synthetic ExecuteResult so the console summarizes DDL and
-  // transaction statements accurately without depending on 0.x-specific fields.
+  // The command tag goes through as it is, so the console can summarize DDL and transactions.
   return {
     kind: "native-command",
     command: result.command,
@@ -812,17 +810,17 @@ function adaptNativeTarget(native: DevtoolsClient): DevtoolsTarget {
 }
 
 function tryResolveObject(value: object): DevtoolsTarget | undefined {
-  if (missingMethods(value, requiredLegacyMethods).length === 0) return value as DevtoolsTarget;
-  if (missingMethods(value, requiredNativeMethods).length === 0) {
+  if (missingMethods(value, requiredTargetMethods).length === 0) return value as DevtoolsTarget;
+  if (missingMethods(value, requiredClientMethods).length === 0) {
     return adaptNativeTarget(value as DevtoolsClient);
   }
   return undefined;
 }
 
 /**
- * Resolves whatever the caller passed to a target the panel can drive. Both 0.x (`listTables`)
- * and 1.0 (`describeCatalog`) databases and clients are accepted, and a `Minnow` facade is
- * unwrapped to the driver behind it. Anything still missing a method fails here, naming what is
+ * Resolves whatever the caller passed to a target the panel can drive. A database or client
+ * (`describeCatalog`) is adapted, an object with the target's own methods (`listTables`) is used
+ * as it is, and a `Minnow` facade is unwrapped to the driver behind it. Anything still missing a method fails here, naming what is
  * absent, rather than at the first click inside the panel.
  */
 export function resolveTarget(value: unknown): DevtoolsTarget {
@@ -841,7 +839,7 @@ export function resolveTarget(value: unknown): DevtoolsTarget {
     typeof (value as { describeCatalog?: unknown }).describeCatalog === "function";
   const missing = missingMethods(
     value,
-    looksNative ? requiredNativeMethods : requiredLegacyMethods,
+    looksNative ? requiredClientMethods : requiredTargetMethods,
   );
   throw new TypeError(
     `Minnow devtools cannot use this object; it is missing: ${missing.join(", ")}`,
@@ -850,7 +848,7 @@ export function resolveTarget(value: unknown): DevtoolsTarget {
 
 /**
  * Whether queries run off the main thread. The worker client answers every call over a channel
- * and so carries `ready`; an in-page 0.x `MinnowDatabase` does not. Only the badge depends on
+ * and so carries `ready`; a database in the page does not. Only the badge depends on
  * this — a wrong guess costs a label, never correctness.
  */
 export function runsOffMainThread(target: DevtoolsTarget): boolean {

@@ -1,7 +1,5 @@
 /**
  * SQL/DDL helpers and value canonicalization shared by the engine drivers.
- * Descended from the old engine-comparison module; the monolithic four-engine comparison
- * run is gone, but the portable DDL, row conversion, and checksum machinery survives here.
  */
 import type { EntityDefinition, GeneratedBatchColumns, LogicalType } from "../benchmark";
 

@@ -1,5 +1,5 @@
 /**
- * The 1.0 rebuild's owner worker, built from its cutover entry `owner/entries/worker/auto`: the
+ * The owner worker, built from the package's worker entry `owner/entries/worker/auto`: the
  * shipped backend choice (`chooseBackend`) and worker installation, nothing test-only.
  * `?store=indexeddb` hides OPFS from the choice, so it takes the IndexedDB branch a platform
  * without OPFS takes; `?store=opfs` passes the real platform. Either way the chosen kind is

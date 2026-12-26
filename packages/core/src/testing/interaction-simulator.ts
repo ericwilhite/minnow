@@ -4882,7 +4882,7 @@ function isTableAlreadyExists(error: unknown, table: string): boolean {
     (name, message, sqlState) =>
       (name === "Error" && message === `Table name already exists: ${table}`) ||
       (name === "TypeError" && message === `Table already exists: ${table}`) ||
-      // PostgreSQL's duplicate_table, as the rebuild engine reports it.
+      // PostgreSQL's duplicate_table, as the engine reports it.
       (sqlState === "42P07" && message === `relation "${table}" already exists`),
   );
 }
@@ -4900,7 +4900,7 @@ function isUnknownTable(error: unknown, table: string): boolean {
 }
 
 function isUniqueViolation(error: unknown): boolean {
-  // PostgreSQL's unique_violation (23505), as the rebuild engine reports it.
+  // PostgreSQL's unique_violation (23505), as the engine reports it.
   return errorChainSome(
     error,
     (name, _message, sqlState) => name === "UniqueConstraintError" || sqlState === "23505",
@@ -4914,7 +4914,7 @@ function isMissingParent(error: unknown): boolean {
     (name, message, sqlState, problem) =>
       (name === "TypeError" && /^FOREIGN KEY \S+ has no \S+ row with /u.test(message ?? "")) ||
       // PostgreSQL's foreign_key_violation on the referencing side ("is not present in table"):
-      // the rebuild engine types that side as problem "missingParent".
+      // the engine types that side as problem "missingParent".
       (sqlState === "23503" && problem === "missingParent"),
   );
 }
@@ -4927,7 +4927,7 @@ function isRestricted(error: unknown): boolean {
       (name === "TypeError" &&
         /^FOREIGN KEY \S+ still has \d+ \S+ row\(s\) referencing /u.test(message ?? "")) ||
       // PostgreSQL's foreign_key_violation on the referenced side ("is still referenced from
-      // table"), typed "referenced" by the rebuild engine, or restrict_violation (23001) for an
+      // table"), typed "referenced" by the engine, or restrict_violation (23001) for an
       // explicit RESTRICT.
       (sqlState === "23503" && problem === "referenced") ||
       sqlState === "23001",
@@ -5057,7 +5057,7 @@ function findErrorInChain(
     const name = typeof current.name === "string" ? current.name : undefined;
     const message = typeof current.message === "string" ? current.message : undefined;
     const sqlState = typeof current.sqlState === "string" ? current.sqlState : undefined;
-    // The rebuild engine's typed foreign-key side ("missingParent" | "referenced").
+    // The engine's typed foreign-key side ("missingParent" | "referenced").
     const problem = typeof current.problem === "string" ? current.problem : undefined;
     if (predicate(name, message, sqlState, problem)) return current;
     current = current.cause;

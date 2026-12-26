@@ -1,8 +1,7 @@
 /**
- * The interaction-plan simulator (testing/interaction-simulator.ts) over the rebuild engine:
+ * The interaction-plan simulator (testing/interaction-simulator.ts) over the public owner:
  * every connection is its own client session of one public owner (the owner protocol, the native
- * write path and the executor), so the generated plans, shadow model and seeds that judge the
- * shipped engine judge next/ too. Node only for now: no storage faults, crashes or maintenance.
+ * write path and the executor). Node only: no storage faults, crashes or maintenance.
  */
 import type { SimulatedConnection, SimulationDriver } from "../../testing/interaction-simulator.js";
 import { positionalToNumbered } from "../../testing/oracle.js";
@@ -40,8 +39,7 @@ export async function createNextDriver(
     entry.port.close();
   };
   return {
-    // Decision D14: the 1.0 rebuild keeps no key forwards (testing/divergences.ts
-    // `key-forwarding`); a rekeyed-away key is free at once, as in PostgreSQL.
+    // A rekeyed-away key is free at once, as in PostgreSQL.
     keyForwarding: false,
     // PostgreSQL's DROP COLUMN takes the column's own indexes and constraints (lower/ddl.ts).
     dropColumnTakesOwnObjects: true,

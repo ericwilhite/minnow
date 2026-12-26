@@ -47,7 +47,7 @@ const root = (name) => `file:///node_modules/${name}`;
 
 /**
  * Follows re-exports, imports, and triple-slash references from a package's exported declaration
- * entries, matching `scripts/prepare-package.mjs` so unreachable 0.x, internal, and test
+ * entries, matching `scripts/prepare-package.mjs` so unreachable internal and test
  * declarations never ship to the browser console.
  */
 function reachableDeclarations(packageDir, entryPaths) {

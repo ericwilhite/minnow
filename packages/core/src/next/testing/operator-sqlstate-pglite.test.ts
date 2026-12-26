@@ -178,7 +178,7 @@ function spelled(operand: string, upper: boolean, source: Source): string {
 
 /**
  * `sql` with its predicate under NOT (#63 round 5): the WHERE condition, a join's ON condition or
- * a CHECK. The 0.x negation pass rewrites `NOT (x op y)` into `x op' y` before next/ lowers it;
+ * a CHECK. The front end's negation pass rewrites `NOT (x op y)` into `x op' y` before next/ lowers it;
  * PostgreSQL resolves the operator written, so its errors name that one. Null for a form with no
  * predicate to negate (CASE, NULLIF).
  */
@@ -689,7 +689,7 @@ it("answers every form the round 5 review of #63 (f964d3a1) named, as PostgreSQL
 });
 
 it("keeps ARRAY's 42804 for a condition pushed into a derived table or CTE", async () => {
-  // Round 10 review (P3-a): the derived-table pushdown (0.x `rewriteForInner`) copies the
+  // The derived-table pushdown (`rewriteForInner`) copies the
   // ARRAY constructor's mark; without that copy the condition runs and returns every row.
   for (const sql of [
     "SELECT x.id FROM (SELECT * FROM t) AS x WHERE '1' = ANY (ARRAY[x.i, true]) ORDER BY x.id",
