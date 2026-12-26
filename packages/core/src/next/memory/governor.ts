@@ -2702,10 +2702,11 @@ export class Governor implements MemoryGovernor {
    * - the statement itself and the writer it holds: it waits (`QuietOwner.keeps`);
    * - every other waiting request, and what it keeps: it frees nothing while it waits (so a
    *   reader queued behind a bulk write beside a live query is not counted as running work);
-   * - for the statement that holds the writer's turn, work parked on an outside caller, such as a
-   *   cursor whose client has not taken its frames (so a write inside a same-client cursor loop
-   *   does not wait for the abandoned-stream sweep). A statement that holds nothing
-   *   others need goes on waiting for the caller, and for an open transaction's end.
+   * - what only an outside caller frees: a cursor whose client has not taken its frames
+   *   (`waitForCaller`), and the caches' pinned bytes (live queries).
+   *
+   * One wait is left: a statement without the writer's turn waits for an open transaction whose
+   * caller has the next move, since its idle timeout ends it.
    */
   #stuckWait(owner: QuietOwner): (() => void) | null {
     if (this.#loans.length > 0) return null;
@@ -2727,28 +2728,34 @@ export class Governor implements MemoryGovernor {
         for (const grant of request.holdings?.().grants ?? []) keeps.add(grant);
       }
       const parked = this.#callerGrants();
-      // A caller may go on and free memory: one whose cursor or live query keeps it, or whose
-      // transaction has the writer's turn. Its statement may read (a request) or stream its rows.
-      let callers =
-        this.pinnedCacheBytes > 0 ||
-        owner.idleTransaction() ||
-        writer.grants.some((grant) => parked.has(grant as GrantImpl));
+      // The open transaction's caller has the next move: it runs no statement that writes, or its
+      // cursor waits to be read.
+      const callersTransaction =
+        owner.idleTransaction() || writer.grants.some((grant) => parked.has(grant as GrantImpl));
       for (const grant of this.#grants) {
         if (grant.closed || grant.held === 0) continue;
-        if (keeps.has(grant) || this.#permanentGrants.has(grant)) continue;
-        if (!parked.has(grant)) return null;
-        callers = true;
+        if (!keeps.has(grant) && !this.#permanentGrants.has(grant) && !parked.has(grant))
+          return null;
       }
+      // One that has room waits only for its place in line: it is served once the one it waits
+      // behind is refused, so one that lacks room goes first.
+      const lacksRoom = (request: Request) =>
+        this.#missing(request.bytes, request.includesProgress) > 0;
       let youngest: Request | null = null;
       for (const request of waiting) {
         if (request.chain !== undefined && !request.statementWaits && request.holdings === null)
           continue;
-        if (!holdsTurn(request) && callers) continue;
+        if (!holdsTurn(request) && callersTransaction) continue;
         // The drain asks the reclaim when it reaches a statement, which it never does while a read
         // step or growth waits ahead of it. Those wait for memory nothing frees, and the statement
         // for them: only refusing it unties them.
         if (!request.reclaimTried && this.#reads.length === 0 && ahead === undefined) continue;
-        if (youngest === null || request.seq > youngest.seq) youngest = request;
+        const short = lacksRoom(request);
+        if (
+          youngest === null ||
+          (short === lacksRoom(youngest) ? request.seq > youngest.seq : short)
+        )
+          youngest = request;
       }
       const lent = writer.lent === undefined ? {} : { lent: writer.lent };
       if (youngest === null) {
@@ -2768,7 +2775,11 @@ export class Governor implements MemoryGovernor {
           holdsTurn(request) || !owner.taken()
             ? { ...(request.holdings?.() ?? writer), ...lent }
             : (request.holdings?.() ?? { grants: [] });
-        this.#reject(queue, request, this.#quietRefusal(request.label, request.bytes, holdings));
+        this.#reject(
+          queue,
+          request,
+          this.#quietRefusal(request.label, request.bytes, holdings, request.includesProgress),
+        );
       };
     } catch {
       return null;
@@ -2778,10 +2789,20 @@ export class Governor implements MemoryGovernor {
   /** Transient (`overCap: false`) when closing the open cursors and live queries would make room,
    * or room in a full browser storage would (`#passingBytes`), deterministic (`overCap`)
    * otherwise. */
-  #quietRefusal(label: string, bytes: number, holdings: WaitingHoldings): MemoryAdmissionError {
-    const free = Math.max(0, this.capBytes - this.reserveBytes - this.usedBytes);
-    const otherWork = this.otherWorkHeldBytes(holdings);
-    if (otherWork > 0 && free + otherWork >= bytes)
+  #quietRefusal(
+    label: string,
+    bytes: number,
+    holdings: WaitingHoldings,
+    includesProgress = false,
+  ): MemoryAdmissionError {
+    const room = (freed: number) =>
+      Math.max(
+        0,
+        roomMost(this, { used: this.usedBytes - freed, loaned: 0, idle: 0 }, includesProgress),
+      );
+    const free = room(0);
+    const otherWork = this.otherWorkHeldBytes(holdings) + this.#parkedPinsBeside(holdings);
+    if (otherWork > 0 && room(otherWork) >= bytes)
       return new MemoryAdmissionError(
         label,
         bytes,
@@ -2789,7 +2810,7 @@ export class Governor implements MemoryGovernor {
         "needs memory other active queries, live queries, or open cursors currently hold: retry once they finish or close",
       );
     const passing = this.#passingBytes;
-    return passing > 0 && free + otherWork + passing >= bytes
+    return passing > 0 && room(otherWork + passing) >= bytes
       ? new MemoryAdmissionError(label, bytes, free, STORAGE_FULL_HOLDS)
       : deterministicAdmissionError(
           label,
@@ -2797,6 +2818,17 @@ export class Governor implements MemoryGovernor {
           free,
           "needs memory that nothing running beside it will free: plan smaller batches",
         );
+  }
+
+  /** What the lent owner in `holdings` keeps only for parked works' snapshots: it comes back once
+   * their callers read or close them. */
+  #parkedPinsBeside(holdings: WaitingHoldings): number {
+    const space = holdings.lent?.pins;
+    if (space === undefined || this.#callerWaits.size === 0) return 0;
+    const parked = this.#parkedReads().pins.filter((set) => set.space === space);
+    const own = holdings.pins?.();
+    const kept = own?.space === space ? [own] : [];
+    return Math.max(0, unionValue(space, [...parked, ...kept]) - unionValue(space, kept));
   }
 
   /**
