@@ -1095,6 +1095,24 @@ export class PartitionStream {
     return low >= this.#read ? this.#total() : low;
   }
 
+  /** The first ring row of row j's peers. */
+  #peersFrom(j: number): number {
+    const at = j - this.#base;
+    const group = this.#group[at] ?? 0;
+    // Most groups are one row.
+    if (at === 0 || this.#group[at - 1] !== group) return j;
+    return Math.max(this.#base, this.#groupStart(group));
+  }
+
+  /** The last ring row of row j's peers. */
+  #peersTo(j: number): number {
+    const at = j - this.#base;
+    const group = this.#group[at] ?? 0;
+    if (j + 1 >= this.#read || this.#group[at + 1] !== group) return j;
+    const end = this.#groupEnd(group);
+    return end < 0 ? this.#read - 1 : Math.min(end, this.#read - 1);
+  }
+
   /** RANGE offset bound of row i (keys sorted along the direction; NULLs frame their peers). */
   #rangeBound(i: number, delta: number, end: boolean, ps: number, pe: number): number | null {
     const at = i - this.#base;
@@ -1120,16 +1138,16 @@ export class PartitionStream {
             end,
           );
     // Find either side of i: offsets leave NaN/infinity peers unchanged, so the boundary
-    // need not lie on the side of i suggested by the offset's sign.
+    // need not lie on the side of i suggested by the offset's sign. Peers have one key.
     let j = i;
     if (end) {
-      while (j >= this.#base && !contains(j)) j--;
-      while (j + 1 < this.#read && contains(j + 1)) j++;
+      while (j >= this.#base && !contains(j)) j = this.#peersFrom(j) - 1;
+      while (j + 1 < this.#read && contains(j + 1)) j = this.#peersTo(j + 1);
       if (j + 1 >= this.#read && !this.#ended) return null;
       return j;
     }
-    while (j > this.#base && contains(j - 1)) j--;
-    while (j < this.#read && !contains(j)) j++;
+    while (j > this.#base && contains(j - 1)) j = this.#peersFrom(j - 1);
+    while (j < this.#read && !contains(j)) j = this.#peersTo(j) + 1;
     if (j >= this.#read) return this.#ended ? this.#total() : null;
     return j;
   }
@@ -1152,25 +1170,24 @@ export class PartitionStream {
       const v = (keys[j - this.#base] ?? 0n) * dir;
       return v < target ? -1 : v > target ? 1 : 0;
     };
-    const okAt = (j: number) => j >= this.#base;
     if (end) {
       if (delta >= 0) {
         let j = i;
-        while (j + 1 < this.#read && okAt(j + 1) && cmp(j + 1) <= 0) j++;
+        while (j + 1 < this.#read && cmp(j + 1) <= 0) j = this.#peersTo(j + 1);
         if (j + 1 >= this.#read && !this.#ended) return null;
         return j;
       }
       let j = i;
-      while (j >= this.#base && (!okAt(j) || cmp(j) > 0)) j--;
-      return j < this.#base ? this.#base - 1 : j;
+      while (j >= this.#base && cmp(j) > 0) j = this.#peersFrom(j) - 1;
+      return j;
     }
     if (delta <= 0) {
       let j = i;
-      while (j - 1 >= this.#base && okAt(j - 1) && cmp(j - 1) >= 0) j--;
+      while (j > this.#base && cmp(j - 1) >= 0) j = this.#peersFrom(j - 1);
       return j;
     }
     let j = i;
-    while (j < this.#read && (!okAt(j) || cmp(j) < 0)) j++;
+    while (j < this.#read && cmp(j) < 0) j = this.#peersTo(j) + 1;
     if (j >= this.#read) return this.#ended ? this.#total() : null;
     return j;
   }
