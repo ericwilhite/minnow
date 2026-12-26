@@ -31,7 +31,12 @@ import {
 import { RowExpressionHost } from "../exec/row-expr-host.js";
 import type { ScalarExpr } from "../ir/ir.js";
 import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
-import type { Grant, LentHoldings, MemoryGovernor } from "../memory/governor.js";
+import type {
+  Grant,
+  LentHoldings,
+  MemoryAdmissionError,
+  MemoryGovernor,
+} from "../memory/governor.js";
 import { pauseIfDue } from "../task.js";
 import type { PhysicalType } from "../types.js";
 import type { ByteCharge } from "../vector/varlen.js";
@@ -179,8 +184,8 @@ export class TriggerBatches implements TableRowTriggers {
   /**
    * Null when its memory is not free at once. `anyway` starts with less than `START_BYTES` free:
    * what the statement needs may still fit, a try that runs out takes well under a second, and row
-   * by row takes milliseconds for each row. A refusal then never stands: nothing proved that row
-   * by row meets it too.
+   * by row takes milliseconds for each row. A refusal then stands only when the statement would not
+   * fit alone (`refusalStands`): else nothing proved that row by row meets it too.
    */
   static start(options: TriggerBatchOptions, anyway = false): TriggerBatches | null {
     const { governor, label } = options;
@@ -231,9 +236,12 @@ export class TriggerBatches implements TableRowTriggers {
     triggerBatchWork.statements++;
   }
 
-  /** Whether its statement, refused memory now, stays refused (`ROW_BY_ROW_ROWS`). */
-  get refusalStands(): boolean {
-    return !this.#short && (this.#statement?.changedRows ?? 0) > ROW_BY_ROW_ROWS;
+  /**
+   * Whether its statement, refused memory with `error`, stays refused (`ROW_BY_ROW_ROWS`): what
+   * was free at its start says nothing about a statement that would not fit alone (`overCap`).
+   */
+  refusalStands(error: MemoryAdmissionError): boolean {
+    return (!this.#short || error.overCap) && (this.#statement?.changedRows ?? 0) > ROW_BY_ROW_ROWS;
   }
 
   attach(statement: StatementImpl): void {

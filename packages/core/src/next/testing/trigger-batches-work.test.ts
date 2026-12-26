@@ -9,7 +9,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
-import { MemoryAdmissionError } from "../memory/governor.js";
+import { deterministicAdmissionError, MemoryAdmissionError } from "../memory-values.js";
 import { TriggerBatches, triggerBatchTuning, triggerBatchWork } from "../owner/trigger-batches.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
@@ -253,7 +253,7 @@ it("runs a statement refused memory row by row only while it has changed few row
   await trigger("INSERT", CASES[0][2]);
   // eslint-disable-next-line @typescript-eslint/unbound-method -- forwarded with its receiver
   const capture = TriggerBatches.prototype.capture;
-  const refuseAfter = (rowsBefore: number) => {
+  const refuseAfter = (rowsBefore: number, refusal = new MemoryAdmissionError("a batch", 1, 0)) => {
     // Of each attempt: a refused statement is tried once more after the writer's idle memory went.
     const captured = new WeakMap<TriggerBatches, number>();
     vi.spyOn(TriggerBatches.prototype, "capture").mockImplementation(function (
@@ -261,7 +261,7 @@ it("runs a statement refused memory row by row only while it has changed few row
       ...args: Parameters<typeof capture>
     ) {
       captured.set(this, (captured.get(this) ?? 0) + args[5]);
-      if ((captured.get(this) ?? 0) > rowsBefore) throw new MemoryAdmissionError("a batch", 1, 0);
+      if ((captured.get(this) ?? 0) > rowsBefore) throw refusal;
       capture.apply(this, args);
     });
     Object.assign(triggerBatchWork, { fallbacks: 0 });
@@ -275,18 +275,28 @@ it("runs a statement refused memory row by row only while it has changed few row
   await expect(db.execute(fill(3_001, 20_000))).rejects.toMatchObject({ sqlState: "53200" });
   expect(triggerBatchWork.fallbacks).toBe(0);
   expect(await rows("SELECT count(*)::int FROM audit")).toEqual([[2_200]]);
-  // Unless it started with little free: row by row it may still fit.
-  refuseAfter(8_200);
-  await beside(24 * MiB, async () => {
-    const { governor } = owner.core.harness;
-    const tryAdmit = governor.tryAdmit.bind(governor);
-    vi.spyOn(governor, "tryAdmit").mockImplementation((options) =>
-      options.label.startsWith("triggers#") && options.minimumBytes > 4 * MiB
-        ? null
-        : tryAdmit(options),
-    );
-    await db.execute(fill(3_001, 11_300));
+  const { governor } = owner.core.harness;
+  const tryAdmit = governor.tryAdmit.bind(governor);
+  const besideOthers = (sql: string) =>
+    beside(24 * MiB, async () => {
+      vi.spyOn(governor, "tryAdmit").mockImplementation((options) =>
+        options.label.startsWith("triggers#") && options.minimumBytes > 4 * MiB
+          ? null
+          : tryAdmit(options),
+      );
+      await db.execute(sql);
+    });
+  // It started with little free, and would not fit alone either.
+  refuseAfter(8_200, deterministicAdmissionError("a batch", 1, 0));
+  await expect(besideOthers(fill(3_001, 11_300))).rejects.toMatchObject({
+    sqlState: "53200",
+    overCap: true,
   });
+  expect(triggerBatchWork.fallbacks).toBe(0);
+  expect(await rows("SELECT count(*)::int FROM audit")).toEqual([[2_200]]);
+  // It started with little free, and others hold what it lacks: row by row it may still fit.
+  refuseAfter(8_200);
+  await besideOthers(fill(3_001, 11_300));
   expect(triggerBatchWork.fallbacks).toBe(1);
   expect(await rows("SELECT count(*)::int FROM audit")).toEqual([[10_500]]);
 });

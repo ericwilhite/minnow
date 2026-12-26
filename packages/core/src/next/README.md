@@ -166,6 +166,8 @@ A statement that changes many rows pays its fixed costs once for each step, not 
   it is reclaimed first: before the statement, or after a try that was refused, which is then rolled
   back and made once more. When other statements hold it all, the batches wait until they have what
   they keep from the start, as the row by row path waits for its root.
+- A statement that changed many rows and would not fit alone (`overCap`) is refused. Row by row it
+  would take minutes to reach the same refusal (`TriggerBatches.refusalStands`).
 
 ### Foreign-key actions in batches
 

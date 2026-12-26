@@ -2337,7 +2337,7 @@ class ComposedSession implements EngineSession {
         context.signal.throwIfAborted();
         if (error instanceof MemoryAdmissionError) {
           refused = true;
-          if (standing !== null || triggers.refusalStands) standing = error;
+          if (standing !== null || triggers.refusalStands(error)) standing = error;
         }
       } finally {
         await triggers.close();
