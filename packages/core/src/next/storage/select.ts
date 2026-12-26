@@ -48,6 +48,7 @@ import {
   refuseLegacyIndexedDb,
 } from "./legacy-data.js";
 import { MemoryBackend } from "./memory-store.js";
+import { answered } from "../silence.js";
 import {
   createOpfsBackend,
   OPFS_NAMESPACE,
@@ -176,7 +177,7 @@ async function probeOpfsRoot(
   if (getDirectory === undefined) return { root: null, refused: "unsupported" };
   for (let attempt = 0; ; attempt++) {
     try {
-      const root = (await getDirectory.call(storage)) as DirectoryHandleLike;
+      const root = (await answered(getDirectory.call(storage), "none")) as DirectoryHandleLike;
       return { root, refused: null };
     } catch (error) {
       const name = errorName(error);
@@ -627,7 +628,7 @@ export async function deleteLegacyDatabase(
       signal?.throwIfAborted();
       const segment = encodeLegacySegment(name);
       try {
-        await legacyNamespace.removeEntry(segment, { recursive: true });
+        await answered(legacyNamespace.removeEntry(segment, { recursive: true }), "unknown");
         deleted = true;
       } catch (error) {
         if (errorName(error) !== "NotFoundError") throw error;

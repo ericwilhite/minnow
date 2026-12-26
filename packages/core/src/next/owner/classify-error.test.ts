@@ -56,6 +56,7 @@ import {
   SpaceFailedError,
   SpillQuotaError,
   StatementWithoutResultError,
+  StorageUnresponsiveError,
   StoreConflictError,
   StoreCorruptionError,
   StoreQuotaError,
@@ -179,6 +180,17 @@ describe("1.0 classifyError()", () => {
         },
       ],
       [
+        "StorageUnresponsiveError (effect: unknown)",
+        new StorageUnresponsiveError(30_000),
+        {
+          kind: "unknown-outcome",
+          retryable: false,
+          mayHavePublished: true,
+          connectionUsable: false,
+          sqlState: null,
+        },
+      ],
+      [
         "WritePathFailedError",
         new WritePathFailedError(),
         {
@@ -229,6 +241,10 @@ describe("1.0 classifyError()", () => {
     });
     expect(classifyError(wireRoundTrip(unreachableNone))).toEqual(classifyError(unreachableNone));
 
+    const silentNone = new StorageUnresponsiveError(30_000, "none");
+    expect(classifyError(silentNone)).toEqual(classifyError(unreachableNone));
+    expect(classifyError(wireRoundTrip(silentNone))).toEqual(classifyError(silentNone));
+
     // Real default constructor sets effect: "none"; missing or unexpected effect stays unknown-outcome.
     expect(classifyError(new OwnerUnreachableError("offline"))).toEqual({
       kind: "connection-lost",
@@ -240,6 +256,7 @@ describe("1.0 classifyError()", () => {
     for (const malformed of [
       { name: "OwnerUnreachableError" },
       { code: "MINNOW_OWNER_UNREACHABLE", effect: "unexpected" },
+      { code: "MINNOW_STORAGE_UNRESPONSIVE" },
       { name: "SessionLostError" },
       { code: "MINNOW_SESSION_LOST", effect: "unexpected" },
     ]) {

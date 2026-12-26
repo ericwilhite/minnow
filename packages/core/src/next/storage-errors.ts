@@ -81,6 +81,61 @@ export function writesRefused(refusal: StoreQuotaError): StoreQuotaError {
     : new StoreQuotaError(`${text} (${refusal.message})`);
 }
 
+/**
+ * The browser's storage stopped answering: an operation it had accepted neither ended nor showed a
+ * sign of life for `silentMs` while the owner ran. The owner closes; opening the database again
+ * works once the browser's storage does.
+ */
+export class StorageUnresponsiveError extends MinnowError {
+  readonly code = "MINNOW_STORAGE_UNRESPONSIVE";
+  override readonly name = "StorageUnresponsiveError";
+  readonly silentMs: number;
+  /**
+   * What is known about the request's effect, as `SessionLostError.effect`. `none`: it had not
+   * reached its commit, so nothing of it took effect. `unknown`: its commit may still be stored.
+   */
+  readonly effect: "none" | "unknown";
+  constructor(silentMs: number, effect: "none" | "unknown" = "unknown", options?: ErrorOptions) {
+    super(
+      `The browser's storage has not answered for ${String(Math.round(silentMs / 1_000))} seconds; ` +
+        (effect === "none"
+          ? "nothing of this request took effect. "
+          : "this request may or may not have taken effect: check before you repeat it. ") +
+        "Open the database again; if that fails too, restart the browser",
+      options,
+    );
+    this.silentMs = silentMs;
+    this.effect = effect;
+  }
+}
+
+/**
+ * The `StorageUnresponsiveError` behind `error`: `error` itself, a cause of it, or one of several
+ * errors of a cleanup. Null when silent storage is not the reason.
+ */
+export function storageUnresponsive(error: unknown): StorageUnresponsiveError | null {
+  let current: unknown = error;
+  for (let depth = 0; depth < 8 && typeof current === "object" && current !== null; depth++) {
+    const record = current as { readonly code?: unknown; readonly cause?: unknown };
+    if (record.code === "MINNOW_STORAGE_UNRESPONSIVE") return current as StorageUnresponsiveError;
+    if (current instanceof AggregateError)
+      for (const one of current.errors) {
+        const found = one === current ? null : storageUnresponsive(one);
+        if (found !== null) return found;
+      }
+    current = record.cause;
+  }
+  return null;
+}
+
+/** `error`, said for a request with this `effect` when silent storage is its reason. */
+export function forRequest(error: unknown, effect: "none" | "unknown"): unknown {
+  const silent = storageUnresponsive(error);
+  return silent === null || (silent === error && silent.effect === effect)
+    ? error
+    : new StorageUnresponsiveError(silent.silentMs, effect, { cause: error });
+}
+
 /** The platform refused space for spill. The query fails; the database is unaffected. */
 export class SpillQuotaError extends MinnowError {
   readonly code = "MINNOW_SPILL_QUOTA";

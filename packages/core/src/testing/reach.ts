@@ -18538,6 +18538,45 @@ export const KEYLESS_UNIQUE_REACH = [
   "flushed and compacted",
 ] as const;
 
+/** Storage that stops answering, or is slow, under load (`silent-storage-generated`). */
+export const SILENT_STORAGE_REACH = [
+  "strict",
+  "relaxed",
+  "opened in the page",
+  "opened in the worker",
+  "log append before a request",
+  "log append as it commits",
+  "data write before a request",
+  "data write as it commits",
+  "publish before a request",
+  "publish as it commits",
+  "data read before a request",
+  "data read as it commits",
+  "every operation before a request",
+  "every operation as it commits",
+  "storage that is only slow",
+  "effect none",
+  "effect unknown",
+  "told a live query",
+  "close() reported it",
+  "opened again in the same place",
+  "opened again elsewhere",
+  "recovered under the next owner",
+  "the same client again",
+  "unknown and stored",
+  "unknown and lost",
+  "an import in the page that is not stored",
+  "an import in the page that may be stored",
+  "an import in the worker that is not stored",
+  "an import in the worker that may be stored",
+  "a page that cannot open again",
+  "a tab closed beside the owner",
+  "a strict close does not wait",
+  "close() said that rows may be lost",
+  "closed while the next owner starts",
+  "close() waited until the rows were stored",
+] as const;
+
 /** A flush that meets the full disk beside a large commit (`full-storage-race-generated`). */
 export const FULL_STORAGE_RACE_REACH = [
   "OPFS",

@@ -53,6 +53,7 @@ You don't need to configure manual compaction jobs, garbage collection timers, o
 - **Non-destructive refusal on unrecoverable damage:** If no valid root slot survives (both slots are corrupt, or the only written slot is corrupt while durable WAL/data exists or on atomic IndexedDB storage), or if a published OPFS root is missing its initialized WAL log file, Minnow refuses immediately with `StoreCorruptionError` (`MINNOW_STORE_CORRUPT`) without mutating a single byte, creating files, or advancing the epoch. IndexedDB only initializes a brand-new database (`oldVersion === 0` with no object stores) and refuses unrelated layouts without mutating their schema or version.
 - **0.x legacy store protection:** Opening a 0.x database name with 1.0 refuses immediately with `LegacyDataError` (`MINNOW_LEGACY_DATA`) without touching the old store.
 - **Full storage:** Reads keep working when the browser refuses more space, and writes fail with `StoreQuotaError`. See [When storage is full](#when-storage-is-full).
+- **Storage that stops answering:** When IndexedDB gives no sign of life for 30 seconds, waiting calls fail with `StorageUnresponsiveError` instead of hanging, and the database can be opened again. See [Storage that stops answering](/docs/engine/errors#storage-that-stops-answering). OPFS reads and writes block the worker until they end, so Minnow cannot time them there; a tab that hears nothing from its worker replaces it.
 
 ## When storage is full
 
