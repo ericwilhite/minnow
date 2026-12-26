@@ -20,7 +20,7 @@
  *    referencing zero input columns are NEVER hoisted, preserving lazy subquery execution order,
  *    prepare-time constant folding (`foldExpr`), and auto-parameterization equivalence checks.
  * 4. **Plan-shape preservation.** When an operator has no hoistable repeated subexpression, the IR
- *    node is returned untouched (preserving `starDictionaryShape`, `starLookupShape`, `fast-point`,
+ *    node is returned untouched (preserving `starDictionaryShape`, `fast-point`,
  *    and `joinOutputDemand`). Inside `EXISTS` subqueries, top-level target/HAVING adjacency needed
  *    by `directExistsPreventsSimplify` is preserved.
  */
