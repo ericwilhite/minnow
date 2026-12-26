@@ -10,6 +10,7 @@
  *   without throwing `MemoryAdmissionError` when publication completes mid-execution.
  */
 import { expect, it } from "vitest";
+import { deferred } from "../async.test-support.js";
 import { encodeEqualityKey } from "../keys/key-encoding.js";
 import { Governor } from "../memory/governor.js";
 import { StepLoans } from "../memory/step-loans.js";
@@ -34,14 +35,6 @@ const PAD_2K = "k".repeat(1994);
 const key2k = (id: number): string => String(900_000 - id) + PAD_2K;
 const encodeTextKey = (s: string): Uint8Array =>
   encodeEqualityKey([{ type: TEXT, value: new TextEncoder().encode(s) }]);
-
-function deferred(): { promise: Promise<void>; resolve: () => void } {
-  let resolve!: () => void;
-  const promise = new Promise<void>((r) => {
-    resolve = r;
-  });
-  return { promise, resolve };
-}
 
 it("planIndexRange.minimumBytes is monotonic across a multi-piece 2 KB inline flush", async () => {
   const entered = deferred();

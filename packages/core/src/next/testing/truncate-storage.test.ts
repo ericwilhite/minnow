@@ -15,18 +15,18 @@
  * whose enforced foreign key references the parent, and a lone table), with flushes, reopens and
  * power losses between, and a reader pinned before each unit. Before a unit, an index may be built
  * on another table whose rows have not flushed: until they do, every root's global LSN stays below
- * the build, so roots carry tables truncated after it (#88 r2 review P1: replay truncated such a
- * root's staged rows again, and their commit found no staging). A committing unit may close the
- * write path in its acknowledgment's turn, another table's flush held: with a second transaction's
- * truncate pending too (committed, of the same or other tables, or open over the same ones; #88
- * r4 review P2), and with the power cut at a step of the close (P3). Rows match the model after
- * every unit, for the pinned reader, after a reopen and after a power loss (an unacknowledged
- * commit whole or not at all); storage audits clean and memory returns at close.
+ * the build, so roots carry tables truncated after it (replay must not truncate such a root's
+ * staged rows again). A committing unit may close the write path in its acknowledgment's turn,
+ * another table's flush held, with a second transaction's truncate pending too (committed or open)
+ * and with power cut at a step of the close. Rows match the model after every unit, for the pinned
+ * reader, after a reopen and after a power loss (an unacknowledged commit whole or not at all);
+ * storage audits clean and memory returns at close.
  */
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { createReach, type Reach, TRUNCATE_STORAGE_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
+import { deferred } from "../async.test-support.js";
 import { MAX_LSN } from "../access/snapshot.js";
 import type { WritePathImpl } from "../write/engine.js";
 import type { SimDisk } from "../storage/sim-disk.js";
@@ -281,14 +281,6 @@ function stagedPastGlobal(
       entry.staged.length > 0
     );
   });
-}
-
-function deferred(): { promise: Promise<void>; resolve: () => void } {
-  let resolve!: () => void;
-  const promise = new Promise<void>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
 }
 
 const sorted = (model: Model): Model =>

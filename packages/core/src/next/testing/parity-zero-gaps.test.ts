@@ -20,6 +20,7 @@ import { allocateFlat, type FlatVector } from "../vector/vector.js";
 import { oracleRows } from "./differential-adapter.js";
 import { column, INT, tableInput } from "../write/test-support.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
+import { captureSqlState as sqlStateOf } from "./sql-assert.test-support.js";
 import { StorageCore } from "./storage-core.js";
 
 function normalizeValue(value: unknown): unknown {
@@ -51,19 +52,6 @@ async function execBoth(
   const pgRows = normalizeRecords(pgRes.rows as Array<Record<string, unknown>>);
   expect(nextRows, sql).toEqual(pgRows);
   return { nextRows, pgRows };
-}
-
-async function sqlStateOf(run: () => Promise<unknown>): Promise<string | null> {
-  try {
-    await run();
-    return null;
-  } catch (error) {
-    if (typeof error === "object" && error !== null) {
-      if ("sqlState" in error && typeof error.sqlState === "string") return error.sqlState;
-      if ("code" in error && typeof error.code === "string") return error.code;
-    }
-    throw error;
-  }
 }
 
 let tightQueryId = 10_000;

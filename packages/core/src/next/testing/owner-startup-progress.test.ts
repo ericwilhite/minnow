@@ -10,6 +10,7 @@
  * frame takes a few milliseconds; the open must connect and see every row.
  */
 import { expect, it } from "vitest";
+import { sleep, until } from "../async.test-support.js";
 import { onProgress, yieldTask } from "../task.js";
 import { ProtocolClient } from "../owner/client.js";
 import { OwnerConnector, workerOwner } from "../owner/connector.js";
@@ -36,16 +37,6 @@ const COMMITS = 40;
 const PAYLOAD_BYTES = 400_000;
 const BOUND_MS = 150;
 const READ_DELAY_MS = 100;
-
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
-async function until(condition: () => boolean, ms: number): Promise<void> {
-  const end = Date.now() + ms;
-  while (!condition()) {
-    if (Date.now() > end) throw new Error("condition not reached");
-    await sleep(5);
-  }
-}
 
 /** A crashed store whose log spans ~16 MiB across COMMITS committed transactions (multiple 1 MiB recovery windows). */
 async function crashedStore() {

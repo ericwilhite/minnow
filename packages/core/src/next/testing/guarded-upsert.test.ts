@@ -4,10 +4,7 @@ import { MinnowDatabase } from "../owner/database.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { openOwner } from "../owner/native-boot.js";
 import { MemoryBackend } from "../storage/memory-store.js";
-
-function sqlStateOf(error: unknown): string | undefined {
-  return (error as { sqlState?: string } | null | undefined)?.sqlState;
-}
+import { sqlStateOf } from "./sql-assert.test-support.js";
 
 describe("guarded columnar upsert(..., { conflictWhere })", () => {
   it("guards updates with boolean equality (_synced = true), inserts new rows, skips false/NULL, and matches affectedRows/RETURNING", async () => {

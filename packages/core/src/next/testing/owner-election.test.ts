@@ -16,6 +16,7 @@ import {
   createReach,
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
+import { sleep, until } from "../async.test-support.js";
 import type { ChunkReads } from "../exec/scan.js";
 import { Governor } from "../memory/governor.js";
 import { Broker } from "../owner/broker.js";
@@ -50,16 +51,6 @@ const cleanups: Array<() => void> = [];
 afterEach(() => {
   for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 });
-
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
-async function until(condition: () => boolean, ms = 3_000): Promise<void> {
-  const end = Date.now() + ms;
-  while (!condition()) {
-    if (Date.now() > end) throw new Error("condition not reached");
-    await sleep(2);
-  }
-}
 
 interface World {
   readonly registry: FakeLockRegistry;

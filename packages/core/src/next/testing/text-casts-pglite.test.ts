@@ -10,21 +10,7 @@ import { createReach, NUMBER_TEXT_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MemoryBackend } from "../storage/memory-store.js";
-
-function sqlStateOf(error: unknown): string | null {
-  if (typeof error === "object" && error !== null) {
-    if ("sqlState" in error && typeof error.sqlState === "string") return error.sqlState;
-    if ("code" in error && typeof error.code === "string") return error.code;
-  }
-  return null;
-}
-
-function asText(value: unknown): string {
-  if (typeof value === "string") return value;
-  if (typeof value === "number" || typeof value === "bigint" || typeof value === "boolean")
-    return String(value);
-  return JSON.stringify(value);
-}
+import { asText, sqlStateOf } from "./sql-assert.test-support.js";
 
 describe("1.0 text input casts & timestamp->time vs PGlite", () => {
   let pg: PGlite;

@@ -1,14 +1,14 @@
 /**
  * Code outside the engine gets a signal of its own, never one the engine listens on, and the
- * engine never listens on a signal such code was handed (next/signals.ts: `ioLink`, owned
- * signals). #84 round 4 review: a live decoder, an injected page-provider factory, a read and its
- * fallback (and their tasks), a replayable snapshot's `readInto` and an injected lock manager
- * were given owned signals; an injected lock holder's loss signal was listened on directly; the
- * simulated lock manager granted a request already aborted.
+ * engine never listens on a signal such code was handed (`next/signals.ts`: `ioLink`, owned
+ * signals): live decoders, injected page-provider factories, reads and their fallbacks,
+ * replayable snapshots' `readInto`, and injected lock managers must receive owned signals; lock
+ * loss signals must not be listened on directly; and an already-aborted lock request must fail.
  */
 // eslint-disable-next-line no-restricted-imports -- Test-only listener count.
 import { getEventListeners } from "node:events";
 import { expect, it } from "vitest";
+import { deferred } from "../async.test-support.js";
 import { ownedController, ownedSignal } from "../signals.js";
 import { ReadStep } from "../exec/read-step.js";
 import { pauseIfDue, type TaskWork } from "../task.js";
@@ -27,15 +27,6 @@ import { LiveStore } from "../owner/live-store.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 import { StorageCore } from "./storage-core.js";
 import type { ChunkReads } from "../exec/scan.js";
-
-/** A promise and its resolve (`Promise.withResolvers` is past this build's lib). */
-function deferred(): { promise: Promise<void>; resolve: () => void } {
-  let resolve: () => void = () => undefined;
-  const promise = new Promise<void>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}
 
 /** An engine-owned signal: one the engine may listen on. */
 const owned = (signal: AbortSignal | undefined): boolean =>

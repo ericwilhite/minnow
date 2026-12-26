@@ -7,6 +7,7 @@ import {
   PUBLIC_CONNECT_REACH,
   PUBLIC_CONNECT_CLOSE_REACH,
 } from "../../testing/reach.js";
+import { deferred } from "../async.test-support.js";
 import { connectClient } from "../owner/client-connect.js";
 import type { OwnerHandle, StartOwner } from "../owner/connector.js";
 import type { OwnerHost } from "../owner/host.js";
@@ -16,17 +17,6 @@ import { startNativeOwnerHost } from "../owner/native-boot.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { FakeLockRegistry } from "./fake-locks.js";
 
-function deferred<T>() {
-  let resolve: (value: T) => void = () => undefined,
-    reject: (reason: unknown) => void = () => undefined;
-  const promise = new Promise<T>((yes, no) => {
-    resolve = yes;
-    reject = no;
-  });
-  // Gates may be retired before a test reaches its await.
-  promise.catch(() => undefined);
-  return { promise, resolve, reject };
-}
 function nativeHosts(
   registry: FakeLockRegistry,
   backend: MemoryBackend,

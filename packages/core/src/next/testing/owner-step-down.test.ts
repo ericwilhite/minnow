@@ -1,13 +1,14 @@
 /**
- * The owner's step-down (DECISIONS.md "Step-down", the storage track's protocol): before its
- * worker is terminated, the owner stops starting storage work, lets what is in flight finish,
- * closes its session and awaits the fence's release. WebKit leaves IndexedDB wedged for the rest
- * of the browser session when a worker dies with transactions in flight.
+ * The owner's step-down (DECISIONS.md "Step-down"): before its worker is terminated, the owner
+ * stops starting storage work, lets what is in flight finish, closes its session and awaits the
+ * fence's release. WebKit leaves IndexedDB wedged for the rest of the browser session when a
+ * worker dies with transactions in flight.
  */
 import fc from "fast-check";
 import { OWNER_RELEASE_STATES, createReach } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { describe, expect, it, vi } from "vitest";
+import { deferred } from "../async.test-support.js";
 import { SessionLostError } from "../errors.js";
 import { ProtocolClient } from "../owner/client.js";
 import { rootUnsettled } from "../storage-errors.js";
@@ -399,14 +400,6 @@ describe("the owner releases its fence before it reports stopped", () => {
 });
 
 // The public lease release contract is the dependency; no IndexedDB internals are used here.
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}
 
 async function controlledHost(
   release: () => ReturnType<OwnerEngineFactory<unknown>["closeFence"]>,

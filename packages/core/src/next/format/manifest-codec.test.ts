@@ -7,7 +7,8 @@ import { afterAll, describe, expect, it } from "vitest";
 import { createReach } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { DATA_ALIGN } from "../storage/contract.js";
-import type { BlobRef, ByteBudget, ExtentRef } from "../storage/extents.js";
+import type { BlobRef, ExtentRef } from "../storage/extents.js";
+import { trackedBudget as tracked } from "../storage/space-test-support.js";
 import type { ColumnStatistics, PhysicalType, StatValue } from "../types.js";
 import { ByteWriter, ManifestCorruptionError } from "./bytes.js";
 import { UnsupportedEncodingError } from "./encoding.js";
@@ -46,19 +47,6 @@ import type {
 const SEEDS = seedsFor("next-manifest-codecs", [0x3a9e, 0x77]);
 const RUNS = 60;
 
-function tracked(): ByteBudget & { held: number } {
-  return {
-    held: 0,
-    allocate(bytes: number): boolean {
-      this.held += bytes;
-      return true;
-    },
-    free(bytes: number): void {
-      this.held -= bytes;
-    },
-  };
-}
-
 // ── Arbitraries ────────────────────────────────────────────────────────────────────────────────
 
 const extent: fc.Arbitrary<ExtentRef> = fc
@@ -68,7 +56,7 @@ const extent: fc.Arbitrary<ExtentRef> = fc
 /** A pool of extents per value, so references share them (the extent table). */
 const extents = fc.array(extent, { minLength: 1, maxLength: 6 });
 
-/** A root's extent list (ruling R25): pages in strictly increasing first-offset order. */
+/** A root's extent list: pages in strictly increasing first-offset order. */
 function extentListIn(pool: readonly ExtentRef[]): fc.Arbitrary<ManifestRoot["extentList"]> {
   return fc.uniqueArray(fc.nat({ max: 2 ** 40 }), { maxLength: 6 }).chain((firsts) =>
     fc.tuple(
@@ -849,7 +837,7 @@ describe("manifest codec rules", () => {
     expect(budget.held).toBe(0);
   });
 
-  it("refuses a root of format 1, written before extent lists (ruling R25)", () => {
+  it("refuses a root of format 1, written before extent lists", () => {
     const root: ManifestRoot = {
       formatVersion: 1,
       databaseId: 1n,

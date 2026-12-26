@@ -160,9 +160,9 @@ describe("next/ dependency rules", () => {
         if (target === module) continue;
         if (module === "live" && target === "owner")
           expect(edge.typeOnly, "live may depend only on owner contracts").toBe(true);
-        // R23.5 owns the worker scheduler here. The write path also raises the executor's
-        // `ExecutionError` (exec/errors.ts imports nothing of next/): a value past the stored
-        // limit is refused as 54000 (write/columns.ts `valueTooLarge`). No other write -> exec edge.
+        // The write path yields on the shared cooperative scheduler (`exec/pipeline.js`) and
+        // raises the executor's `ExecutionError` (`exec/errors.js`, which imports nothing of
+        // next/): a value past the stored limit is refused as 54000 (`write/columns.ts`).
         if (
           module === "write" &&
           (edge.target === join(NEXT, "exec/pipeline.js") ||

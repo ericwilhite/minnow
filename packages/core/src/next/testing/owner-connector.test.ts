@@ -6,6 +6,7 @@
  * running and no port open.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { until } from "../async.test-support.js";
 import { ProtocolClient } from "../owner/client.js";
 import { OwnerConnector, workerOwner } from "../owner/connector.js";
 import { BROKER_PROTOCOL, hostLockName, type HostContext } from "../owner/election.js";
@@ -90,14 +91,6 @@ async function failureWithoutDeadline(start: () => Promise<void>) {
 }
 
 /** Polls until `condition()` holds or fails after `timeoutMs` (avoids fixed-sleep flakes). */
-async function until(condition: () => boolean, timeoutMs = 1_000): Promise<void> {
-  const deadline = performance.now() + timeoutMs;
-  while (!condition()) {
-    if (performance.now() >= deadline) throw new Error("Condition did not settle in time");
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-}
-
 /** The discovery bound's own message: a failure carrying it waited for the deadline. */
 const BOUND_MESSAGE = /no database owner was found or reached within/u;
 

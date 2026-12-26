@@ -4,6 +4,7 @@ import fc from "fast-check";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { createReach, SORT_PROGRESS_PRESSURE_REACH } from "../../testing/reach.js";
 import { seededExamples, seedsFor } from "../../testing/seeds.js";
+import { deferred } from "../async.test-support.js";
 import type { Execution, PreparedPlan } from "../exec/executor.js";
 import { SortOperator } from "../exec/sort.js";
 import { Governor } from "../memory/governor.js";
@@ -16,13 +17,6 @@ import type { Batch } from "../vector/vector.js";
 const MiB = 1024 * 1024;
 const names = ["v0", "v1", "v2", "v3", "v4"];
 const columns = names.join(",");
-function deferred() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}
 const reach = createReach("sort progress pressure", SORT_PROGRESS_PRESSURE_REACH);
 let pg: PGlite;
 beforeAll(async () => {

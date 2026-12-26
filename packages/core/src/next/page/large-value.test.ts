@@ -1,10 +1,10 @@
 import { writeTestCatalog } from "../format/catalog-test-support.js";
 import { MANIFEST_FORMAT_VERSION } from "../durable-format.js";
 /**
- * Out-of-line large values (ruling R15.4, large-value.ts): written as ≤ 1 MiB parts through the
- * chunk's extent builder, read back with bounded memory (loaded, charged before the read, in
- * reads of at most `MAX_READ_BYTES`) or streamed one part at a time, verified, inside the
- * chunk's data range (so the reachability walk reaches them and they are reclaimed with it).
+ * Out-of-line large values (large-value.ts): written as ≤ 1 MiB parts through the chunk's extent
+ * builder, read back with bounded memory (loaded, charged before the read, in reads of at most
+ * `MAX_READ_BYTES`) or streamed one part at a time, verified, inside the chunk's data range (so
+ * the reachability walk reaches them and they are reclaimed with it).
  */
 import fc from "fast-check";
 import { afterAll, describe, expect, it } from "vitest";
@@ -21,11 +21,11 @@ import { StoreCorruptionError } from "../storage/contract.js";
 import {
   MAX_READ_BYTES,
   type BlobRef,
-  type ByteBudget,
   type ExtentReader,
   type PeekOptions,
   type ReadOptions,
 } from "../storage/extents.js";
+import { trackedBudget as tracked } from "../storage/space-test-support.js";
 import type { PhysicalType } from "../types.js";
 import { decodeArrayValue, encodeArrayValue, type ArrayValue } from "../vector/array-value.js";
 import { parsePage, ValueNotLoadedError } from "./decode.js";
@@ -73,24 +73,6 @@ function expectSame(actual: readonly TestValue[], expected: readonly TestValue[]
   expect(actual.length).toBe(expected.length);
   const wrong = expected.findIndex((each, row) => !same(actual[row], each));
   expect(wrong, `row ${String(wrong)} differs`).toBe(-1);
-}
-
-/** A budget that tracks what it holds and its peak, refusing past `limit`. */
-function tracked(limit = Number.POSITIVE_INFINITY): ByteBudget & { held: number; peak: number } {
-  const budget = {
-    held: 0,
-    peak: 0,
-    allocate(bytes: number): boolean {
-      if (budget.held + bytes > limit) return false;
-      budget.held += bytes;
-      budget.peak = Math.max(budget.peak, budget.held);
-      return true;
-    },
-    free(bytes: number): void {
-      budget.held -= bytes;
-    },
-  };
-  return budget;
 }
 
 /** An `ExtentReader` that records the bytes of every read. */

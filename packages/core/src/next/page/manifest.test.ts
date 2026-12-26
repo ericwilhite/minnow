@@ -25,7 +25,8 @@ import {
 import type { BlobRef, GroupRef, GroupRoot, ManifestRoot, TableRoot } from "../format/manifest.js";
 import { MetadataReader, manifestReader } from "../format/metadata-reader.js";
 import { reachable, reachableExtents } from "../format/reachable.js";
-import type { ByteBudget, CacheMemory, ExtentRef } from "../storage/extents.js";
+import type { CacheMemory, ExtentRef } from "../storage/extents.js";
+import { trackedBudget as tracked } from "../storage/space-test-support.js";
 import type { ChunkDirectory } from "./directory.js";
 import { PageCorruptionError } from "./format.js";
 import { MemoryExtentSpace, UNLIMITED } from "./memory-extents.js";
@@ -35,19 +36,6 @@ import { defined, readChunk, vectorOf } from "./test-support.js";
 import { GroupWriter } from "./writer.js";
 
 const encoder = new TextEncoder();
-
-function tracked(): ByteBudget & { held: number } {
-  return {
-    held: 0,
-    allocate(bytes: number): boolean {
-      this.held += bytes;
-      return true;
-    },
-    free(bytes: number): void {
-      this.held -= bytes;
-    },
-  };
-}
 
 function cacheMemory(): CacheMemory & { charged: number } {
   return {
