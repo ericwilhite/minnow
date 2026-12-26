@@ -281,6 +281,40 @@ describe("refusals and orderings PostgreSQL decides", () => {
     );
   });
 
+  it("applies the row window of a derived table or CTE before the outer query's conditions", async () => {
+    const windows: ReadonlyArray<readonly [sql: string, ...params: number[]]> = [
+        ["LIMIT 6"],
+        ["OFFSET 4"],
+        ["OFFSET 4 ROWS"],
+        ["OFFSET ?", 4],
+        ["LIMIT ?", 6],
+        ["LIMIT ? OFFSET ?", 6, 3],
+        ["FETCH FIRST ? ROWS ONLY", 5],
+      ],
+      outer: ReadonlyArray<readonly [sql: (source: string) => string, ...params: number[]]> = [
+        [(source) => `SELECT d.id FROM ${source} WHERE d.region = 'west' ORDER BY d.id`],
+        [
+          (source) =>
+            `SELECT d.id, p.label FROM ${source} JOIN data p ON p.id = d.id WHERE d.region = 'west' ORDER BY d.id`,
+        ],
+        [
+          (source) =>
+            `SELECT d.id FROM ${source} WHERE d.region = 'west' ORDER BY d.id DESC LIMIT 2`,
+        ],
+        [(source) => `SELECT d.id FROM ${source} ORDER BY d.id LIMIT 2 OFFSET ?`, 1],
+        [(source) => `SELECT COUNT(*) AS n, MAX(d.id) AS last FROM ${source} WHERE d.id > ?`, 5],
+      ];
+    for (const [window, ...inner] of windows) {
+      const block = `SELECT id, region, label FROM data ORDER BY id ${window}`;
+      for (const [shape, ...rest] of outer)
+        for (const sql of [shape(`(${block}) d`), `WITH d AS (${block}) ${shape("d")}`])
+          expect(
+            await pair.compare(positionalToNumbered(sql), [...inner, ...rest]),
+            sql,
+          ).toBeNull();
+    }
+  });
+
   it("keeps every select item when output names repeat", async () => {
     const failures: string[] = [];
     for (const sql of [
