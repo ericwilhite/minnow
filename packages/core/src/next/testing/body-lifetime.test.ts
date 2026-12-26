@@ -1,24 +1,34 @@
-/** Root close fences a compiled body's borrowed source and copied parameters, including
- * an asynchronous source completion that settles after cancellation. */
+/** Root close fences what a body's rows come from and its copied parameters, including an
+ * asynchronous completion that settles after cancellation: the shared source its query borrows, or
+ * the memory its rows are computed in where it needs no query (owner/body-rows.ts). */
 import fc from "fast-check";
-import { expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, NATIVE_BODY_LIFETIME_REACH } from "../../testing/reach.js";
 import { oracleRows } from "./differential-adapter.js";
 import { yieldTask } from "../task.js";
+import { bodyRowsTuning, bodyRowsWork } from "../owner/body-rows.js";
 import type { BoundParameters } from "../exec/executor.js";
 import { valueAt } from "../exec/kernels/test-support.js";
 import { referentialFixture } from "./referential.test-support.js";
+
+afterEach(() => {
+  bodyRowsTuning.enabled = true;
+});
+
 for (const seed of seedsFor("next-native-body-lifetime", [0xb663, 0xb664]))
-  it(`fences cancelled compiled source before returning root credit seed ${String(seed)}`, async () => {
+  it(`fences a cancelled body's rows before returning root credit seed ${String(seed)}`, async () => {
     const reach = createReach("compiled body lifetime", NATIVE_BODY_LIFETIME_REACH);
     await fc.assert(
       fc.asyncProperty(
         fc.integer({ min: 1, max: 99 }),
         fc.boolean(),
         fc.boolean(),
-        async (n, published, close) => {
+        fc.boolean(),
+        async (n, published, close, computed) => {
           reach.beginHistory();
+          bodyRowsTuning.enabled = computed;
+          const before = bodyRowsWork.computed;
           const f = await referentialFixture(
               [
                 "CREATE TABLE p(id INT PRIMARY KEY,v INT)",
@@ -73,7 +83,10 @@ for (const seed of seedsFor("next-native-body-lifetime", [0xb663, 0xb664]))
           void running.catch(() => undefined);
           try {
             await suspended;
-            expect(f.source.allocated).toBeGreaterThan(0);
+            expect(bodyRowsWork.computed - before).toBe(computed ? 1 : 0);
+            if (computed) expect(f.source.allocated).toBe(0);
+            else expect(f.source.allocated).toBeGreaterThan(0);
+            const held = f.charge.allocated;
             expect(parameters).not.toBe(null);
             const owned = parameters as BoundParameters | null;
             if (!owned) throw new Error("parameters");
@@ -95,6 +108,8 @@ for (const seed of seedsFor("next-native-body-lifetime", [0xb663, 0xb664]))
             await yieldTask();
             expect(finished).toBe(false);
             expect(closed).toBe(false);
+            if (computed) expect(f.charge.allocated).toBe(held);
+            else expect(f.source.allocated).toBeGreaterThan(0);
             expect(valueAt(owned.slots[0], 0)).toBe(n + 1);
             resume();
             await expect(running).rejects.toBeInstanceOf(Error);
@@ -114,6 +129,7 @@ for (const seed of seedsFor("next-native-body-lifetime", [0xb663, 0xb664]))
             }
             reach.reach(close ? "root close" : "caller cancel");
             reach.reach(published ? "published" : "resident");
+            reach.reach(computed ? "computed rows" : "query rows");
             reach.reach("pending producer fence");
             reach.reach("parameter lifetime");
             reach.reach("rollback");
@@ -131,8 +147,10 @@ for (const seed of seedsFor("next-native-body-lifetime", [0xb663, 0xb664]))
         seed,
         numRuns: 8,
         examples: [
-          [1, false, true],
-          [2, true, false],
+          [1, false, true, false],
+          [2, true, false, false],
+          [3, false, false, true],
+          [4, true, true, true],
         ],
       },
     );

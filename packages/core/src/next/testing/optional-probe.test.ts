@@ -21,11 +21,13 @@ import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import type { Governor, Grant } from "../memory/governor.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { PrepaidQueryGovernor } from "../owner/prepaid-query.js";
+import { rowHooksTuning } from "../owner/row-trigger-hooks.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
 vi.setConfig({ testTimeout: 60_000 });
 afterEach(() => {
   vi.restoreAllMocks();
+  rowHooksTuning.enabled = true;
 });
 
 const MiB = 1024 * 1024;
@@ -51,16 +53,27 @@ async function writeOut(path: Awaited<ReturnType<typeof open>>["path"]) {
   await path.quiesce();
 }
 
+interface Step {
+  readonly probe: boolean;
+  readonly bytes: number;
+}
+
+function minimumBytes(parts: ReadonlyArray<{ readonly minimumBytes: number }>): number {
+  return parts.reduce((sum, part) => sum + part.minimumBytes, 0);
+}
+
 /**
  * Follows every `*-domain-planning` admission: the most one asked for, and what became of the
  * memory it read through. `refuse(n, probe)` says whether to refuse the `n`th charge of the reads
- * of the `probe`th probe since `seen.probes` was last set to 0.
+ * of the `probe`th probe since `seen.probes` was last set to 0. `steps` has what every
+ * query asked for, granted or not, in order.
  */
 function watchProbes(
   governor: Governor,
   refuse: (n: number, probe: number) => boolean = () => false,
 ) {
   const seen = { probes: 0, largest: 0, grew: 0, refusedGrowth: 0, mostCharges: 0 };
+  const steps: Step[] = [];
   const follow = (grant: Grant) => {
     let charges = 0;
     const probe = seen.probes;
@@ -75,15 +88,20 @@ function watchProbes(
       return allocated;
     };
   };
+  const step = (label: string, bytes: number) => {
+    if (label.startsWith("query#")) steps.push({ probe: PROBE.test(label), bytes });
+  };
   const asked = (bytes: number) => {
     seen.probes++;
     seen.largest = Math.max(seen.largest, bytes);
   };
   const admitGroup = governor.admitGroup.bind(governor);
   governor.admitGroup = async (options) => {
+    const bytes = minimumBytes(options.grants);
+    step(options.label, bytes);
     const grants = await admitGroup(options);
     if (!PROBE.test(options.label)) return grants;
-    asked(options.grants.reduce((sum, part) => sum + part.minimumBytes, 0));
+    asked(bytes);
     for (const grant of grants) if (grant.label === "reader") follow(grant);
     return grants;
   };
@@ -91,6 +109,7 @@ function watchProbes(
   let splitting = false;
   const tryAdmit = governor.tryAdmit.bind(governor);
   governor.tryAdmit = (options) => {
+    step(options.label, options.minimumBytes);
     const grant = tryAdmit(options);
     if (grant === null) return null;
     if (PROBE.test(options.label)) {
@@ -102,7 +121,7 @@ function watchProbes(
     }
     return grant;
   };
-  return seen;
+  return Object.assign(seen, { steps });
 }
 
 const KINDS = ["aggregate", "percentile"] as const;
@@ -292,36 +311,50 @@ it.each(["recent rows", "dictionary pages", "plain pages"] as const)(
   },
 );
 
-// A trigger body's probe is funded by its command's native root, on the same path as the body's own
-// steps: asking for less than the next of them, it never waits for memory they would not.
+/** `watchProbes` for the queries a native command funds; `refused` ends each of their probes. */
+function watchNativeProbes(refused: () => boolean): { readonly steps: Step[] } {
+  const steps: Step[] = [];
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked with .call(this).
+  const admitGroup = PrepaidQueryGovernor.prototype.admitGroup;
+  vi.spyOn(PrepaidQueryGovernor.prototype, "admitGroup").mockImplementation(async function (
+    this: PrepaidQueryGovernor,
+    options,
+  ) {
+    const probe = PROBE.test(options.label);
+    steps.push({ probe, bytes: minimumBytes(options.grants) });
+    const grants = await admitGroup.call(this, options);
+    if (probe && refused())
+      for (const grant of grants) if (grant.label === "reader") grant.allocate = () => false;
+    return grants;
+  });
+  return { steps };
+}
+
+// A trigger body's query takes its memory from the governor like any other where the ordinary writer
+// runs it, and from the command's root where a native command does. Its probe is funded on the same
+// path as its own steps: asking for less than the next of them, it never waits for memory they
+// would not.
 const BODIES = {
   grouped: "UPDATE w SET c = c + 7 WHERE k IN (SELECT k FROM t GROUP BY k HAVING min(id) <> 3)",
   distinct: "UPDATE w SET c = c + 7 WHERE k <> 'key3' AND k IN (SELECT DISTINCT k FROM t)",
   deleted: "DELETE FROM w WHERE k IN (SELECT k FROM t GROUP BY k HAVING min(id) = 3)",
 } as const;
-it.each([28, 32, 48, 64, 72, 96, 256])(
-  "asks for less than the statement's own next step in a trigger's body (%i MB)",
-  async (cap) => {
+it.each(
+  ([true, false] as const).flatMap((ordinary) =>
+    [28, 32, 48, 64, 72, 96, 256].map(
+      (cap) => [cap, ordinary ? "ordinary writer" : "native command", ordinary] as const,
+    ),
+  ),
+)(
+  "asks for less than the statement's own next step in a trigger's body (%i MB, %s)",
+  async (cap, _, ordinary) => {
     let refused = false;
-    let steps: Array<{ readonly probe: boolean; readonly bytes: number }> = [];
-    // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked with .call(this).
-    const admitGroup = PrepaidQueryGovernor.prototype.admitGroup;
-    vi.spyOn(PrepaidQueryGovernor.prototype, "admitGroup").mockImplementation(async function (
-      this: PrepaidQueryGovernor,
-      options,
-    ) {
-      const probe = PROBE.test(options.label);
-      steps.push({
-        probe,
-        bytes: options.grants.reduce((sum, part) => sum + part.minimumBytes, 0),
-      });
-      const grants = await admitGroup.call(this, options);
-      if (probe && refused)
-        for (const grant of grants) if (grant.label === "reader") grant.allocate = () => false;
-      return grants;
-    });
     const store = await open(cap * MiB);
-    const { db, path } = store;
+    const { db, governor, path } = store;
+    rowHooksTuning.enabled = ordinary;
+    const probes = ordinary
+      ? watchProbes(governor, () => refused)
+      : watchNativeProbes(() => refused);
     try {
       await fill(db, 1500, 20, 0);
       await db.execute("CREATE TABLE w (k TEXT PRIMARY KEY, c INT)");
@@ -339,8 +372,9 @@ it.each([28, 32, 48, 64, 72, 96, 256])(
               await db.execute("UPDATE t SET n = n WHERE id = 1");
               await writeOut(path);
             }
-            steps = [];
+            probes.steps.length = 0;
             await db.execute(`INSERT INTO ${name} VALUES (${String(++id)})`);
+            const steps = [...probes.steps];
             const last = steps.map(({ probe }) => probe).lastIndexOf(true);
             expect(last, `${at}: a probe was made`).toBeGreaterThanOrEqual(0);
             const asked = Math.max(...steps.map(({ probe, bytes }) => (probe ? bytes : 0)));

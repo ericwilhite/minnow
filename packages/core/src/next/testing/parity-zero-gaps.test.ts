@@ -433,13 +433,26 @@ describe("row-site-variable-expression parity", () => {
         // Plain UPDATE without RETURNING exercises TableWriterImpl.#validate directly
         await db.execute("UPDATE c SET v = $1 WHERE id = 1", [fourMb]);
 
-        // UPSERT conflict-update: 1 proposed prepare + 1 SET assignment + 1 update prepare = 3 (not 5+)
-        evalSpy.mockClear();
-        await db.execute(
-          "INSERT INTO c VALUES (1, $1) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
-          [halfMb],
-        );
-        expect(evalSpy.mock.calls.length).toBe(3);
+        // A conflict checks the proposed row and the updated one, each once. SET adds one for all
+        // the rows where it computes a value of unknown size, and none where it copies one.
+        await db.execute("CREATE TABLE many(id INT PRIMARY KEY, v TEXT CHECK (v || 'x' <> ''))");
+        await db.execute("INSERT INTO many SELECT g, 'old' FROM generate_series(1, 8) s(g)");
+        for (const [set, computed] of [
+          ["EXCLUDED.v", 0],
+          ["EXCLUDED.v || ''", 1],
+        ] as const) {
+          evalSpy.mockClear();
+          await db.execute(
+            `INSERT INTO c VALUES (1, $1) ON CONFLICT (id) DO UPDATE SET v = ${set}`,
+            [halfMb],
+          );
+          expect(evalSpy.mock.calls.length, set).toBe(2 + computed);
+          evalSpy.mockClear();
+          await db.execute(
+            `INSERT INTO many SELECT g, 'new' FROM generate_series(1, 8) s(g) ON CONFLICT (id) DO UPDATE SET v = ${set}`,
+          );
+          expect(evalSpy.mock.calls.length, `${set}, 8 rows`).toBe(16 + computed);
+        }
       } finally {
         evalSpy.mockRestore();
       }
