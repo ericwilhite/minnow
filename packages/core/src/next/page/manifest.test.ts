@@ -26,7 +26,7 @@ import type { BlobRef, GroupRef, GroupRoot, ManifestRoot, TableRoot } from "../f
 import { MetadataReader, manifestReader } from "../format/metadata-reader.js";
 import { reachable, reachableExtents } from "../format/reachable.js";
 import type { ByteBudget, CacheMemory, ExtentRef } from "../storage/extents.js";
-import { trackedBudget as tracked } from "../storage/space-test-support.js";
+import { trackedBudget } from "../storage/space-test-support.js";
 import type { ChunkDirectory } from "./directory.js";
 import { PageCorruptionError } from "./format.js";
 import { MemoryExtentSpace, UNLIMITED } from "./memory-extents.js";
@@ -140,7 +140,7 @@ describe("manifest metadata end to end", () => {
       clients: [],
       extentList: [],
     };
-    const budget = tracked();
+    const budget = trackedBudget();
     const yielded = new Set<string>();
     const walk = reachableExtents();
     for await (const ref of walk(encodeManifestRoot(root), space, budget))
@@ -184,7 +184,7 @@ describe("manifest metadata end to end", () => {
     expect(written).toBeLessThan(3 * 4096 + defined(first.pages[2]).ref.length * 2);
     // Reading it back through the metadata reader gives every group in row-id order.
     const reader = new MetadataReader(space);
-    const budget = tracked();
+    const budget = trackedBudget();
     const index = await reader.groupIndex(second.ref, budget);
     const all: GroupRef[] = [];
     for (const page of index.value) {
@@ -233,7 +233,7 @@ describe("manifest metadata end to end", () => {
     const memory = cacheMemory();
     const groupRoots = new BlobCache<GroupRoot>(() => memory);
     const reader = new MetadataReader(space.view({ cache: false }), { groupRoots });
-    const budget = tracked();
+    const budget = trackedBudget();
     const ref = defined(refs[0]).root;
     const cold = reader.groupRoot(ref, budget);
     expect(cold).toBeInstanceOf(Promise);
@@ -282,7 +282,7 @@ describe("the chunk directory cache", () => {
     const memory = cacheMemory();
     const directories = new BlobCache<ChunkDirectory>(() => memory);
     const cold = space.view({ cache: false });
-    const budget = tracked();
+    const budget = trackedBudget();
     const first = await ChunkReader.open(cold, chunk, { budget, directories });
     expect(directories.misses).toBe(1);
     const held = budget.held;
@@ -345,7 +345,7 @@ for (const seed of seedsFor("next-directory-hit-budget", [0xb505, 0xb506]))
             chunk = defined(defined(roots[0]).columns[0]),
             memory = cacheMemory(),
             directories = new BlobCache<ChunkDirectory>(() => memory),
-            funded = tracked();
+            funded = trackedBudget();
           (await ChunkReader.open(space, chunk, { budget: funded, directories })).close();
           const failed = new Error("Directory holder funding rejected");
           let allocations = 0,
@@ -464,7 +464,7 @@ for (const seed of seedsFor("next-directory-payload-budget", [0xb507, 0xb508]))
           }
           const memory = cacheMemory(),
             directories = new BlobCache<ChunkDirectory>(() => memory),
-            holder = tracked(),
+            holder = trackedBudget(),
             parse = vi.spyOn(directoryCode, "parseDirectory");
           let reader: ChunkReader | undefined, error: unknown;
           const budget: ByteBudget =

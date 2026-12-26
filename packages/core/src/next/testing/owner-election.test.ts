@@ -16,7 +16,7 @@ import {
   createReach,
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
-import { sleep, until } from "../async.test-support.js";
+import { sleep, until as pollUntil } from "../async.test-support.js";
 import type { ChunkReads } from "../exec/scan.js";
 import { Governor } from "../memory/governor.js";
 import { Broker } from "../owner/broker.js";
@@ -51,6 +51,10 @@ const cleanups: Array<() => void> = [];
 afterEach(() => {
   for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 });
+
+/** Polled every 2 ms: some states these tests wait for last only a few milliseconds. */
+const until = (condition: () => boolean, timeoutMs = 3_000): Promise<void> =>
+  pollUntil(condition, timeoutMs, 2);
 
 interface World {
   readonly registry: FakeLockRegistry;

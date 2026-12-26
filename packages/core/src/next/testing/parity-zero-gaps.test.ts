@@ -20,7 +20,7 @@ import { allocateFlat, type FlatVector } from "../vector/vector.js";
 import { oracleRows } from "./differential-adapter.js";
 import { column, INT, tableInput } from "../write/test-support.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
-import { captureSqlState as sqlStateOf } from "./sql-assert.test-support.js";
+import { captureSqlState } from "./sql-assert.test-support.js";
 import { StorageCore } from "./storage-core.js";
 
 function normalizeValue(value: unknown): unknown {
@@ -254,25 +254,25 @@ describe("row-site-variable-expression parity", () => {
           (3, 'ok', '{"tag":"ok"}'::JSONB)`,
       );
       expect(
-        await sqlStateOf(() =>
+        await captureSqlState(() =>
           core.execute("INSERT INTO c VALUES (4, 'z', '{\"tag\":\"good\"}'::JSONB)"),
         ),
       ).toBe(
-        await sqlStateOf(() =>
+        await captureSqlState(() =>
           pg.query("INSERT INTO c VALUES (4, 'z', '{\"tag\":\"good\"}'::JSONB)"),
         ),
       );
       expect(
-        await sqlStateOf(() =>
+        await captureSqlState(() =>
           core.execute("INSERT INTO c VALUES (5, 'ok', '{\"tag\":\"bad\"}'::JSONB)"),
         ),
       ).toBe(
-        await sqlStateOf(() =>
+        await captureSqlState(() =>
           pg.query("INSERT INTO c VALUES (5, 'ok', '{\"tag\":\"bad\"}'::JSONB)"),
         ),
       );
-      expect(await sqlStateOf(() => core.execute("UPDATE c SET v = 'z' WHERE id = 1"))).toBe(
-        await sqlStateOf(() => pg.query("UPDATE c SET v = 'z' WHERE id = 1")),
+      expect(await captureSqlState(() => core.execute("UPDATE c SET v = 'z' WHERE id = 1"))).toBe(
+        await captureSqlState(() => pg.query("UPDATE c SET v = 'z' WHERE id = 1")),
       );
       await execBoth(core, pg, "UPDATE c SET v = 'y' WHERE id = 1");
       await execBoth(core, pg, "SELECT id, v, d::TEXT FROM c ORDER BY id");
@@ -461,7 +461,7 @@ describe("row-site-variable-expression parity", () => {
       );
       await db.execute("INSERT INTO f VALUES (1, NULL, 'ok'), (2, 1, 'ok')");
       expect(
-        await sqlStateOf(() => db.execute("UPDATE f SET id = 10 WHERE id = 1 RETURNING id")),
+        await captureSqlState(() => db.execute("UPDATE f SET id = 10 WHERE id = 1 RETURNING id")),
       ).toBe("23514");
       expect((await db.query("SELECT id, parent FROM f ORDER BY id")).rows()).toEqual([
         { id: 1, parent: null },
@@ -806,17 +806,21 @@ describe("trigger-indexed-domain-preflight parity", () => {
 
       // Unique violation on TEXT unique index rolls back trigger side effects atomically!
       expect(
-        await sqlStateOf(() => db.execute("INSERT INTO items VALUES ('k3', 't1', 1.00, 'calm')")),
+        await captureSqlState(() =>
+          db.execute("INSERT INTO items VALUES ('k3', 't1', 1.00, 'calm')"),
+        ),
       ).toBe("23505");
       expect(
-        await sqlStateOf(() => pg.query("INSERT INTO items VALUES ('k3', 't1', 1.00, 'calm')")),
+        await captureSqlState(() =>
+          pg.query("INSERT INTO items VALUES ('k3', 't1', 1.00, 'calm')"),
+        ),
       ).toBe("23505");
 
       // Unique violation on 18-column composite unique index rolls back trigger side effects atomically!
-      expect(await sqlStateOf(() => db.execute(`INSERT INTO wide VALUES (3, ${vals1})`))).toBe(
+      expect(await captureSqlState(() => db.execute(`INSERT INTO wide VALUES (3, ${vals1})`))).toBe(
         "23505",
       );
-      expect(await sqlStateOf(() => pg.query(`INSERT INTO wide VALUES (3, ${vals1})`))).toBe(
+      expect(await captureSqlState(() => pg.query(`INSERT INTO wide VALUES (3, ${vals1})`))).toBe(
         "23505",
       );
 
@@ -967,20 +971,20 @@ describe("trigger-indexed-domain-preflight parity", () => {
           expect(supportInvalid, `expected invalidated support index (${action})`).toBe(true);
 
           // Test UPDATE on parent PK
-          const nextUpdState = await sqlStateOf(() =>
+          const nextUpdState = await captureSqlState(() =>
             db.execute("UPDATE p SET code = $1 WHERE code = $2", [altKey, longKey]),
           );
-          const pgUpdState = await sqlStateOf(() =>
+          const pgUpdState = await captureSqlState(() =>
             pg.query("UPDATE p SET code = $1 WHERE code = $2", [altKey, longKey]),
           );
           expect(nextUpdState, `UPDATE ${action} trigger=${String(withTrigger)}`).toBe(pgUpdState);
 
           // Test DELETE on parent PK (using whichever key currently exists)
           const liveKey = nextUpdState === null ? altKey : longKey;
-          const nextDelState = await sqlStateOf(() =>
+          const nextDelState = await captureSqlState(() =>
             db.execute("DELETE FROM p WHERE code = $1", [liveKey]),
           );
-          const pgDelState = await sqlStateOf(() =>
+          const pgDelState = await captureSqlState(() =>
             pg.query("DELETE FROM p WHERE code = $1", [liveKey]),
           );
           expect(nextDelState, `DELETE ${action} trigger=${String(withTrigger)}`).toBe(pgDelState);
@@ -1118,7 +1122,7 @@ describe("trigger-indexed-domain-preflight parity", () => {
 
       // Duplicate BYTEA on unique index rolls back trigger log atomically
       expect(
-        await sqlStateOf(() =>
+        await captureSqlState(() =>
           db.execute("INSERT INTO blobs VALUES (2, $1, $2)", [small1, small2]),
         ),
       ).toBe("23505");

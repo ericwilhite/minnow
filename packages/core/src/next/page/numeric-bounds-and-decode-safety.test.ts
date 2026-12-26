@@ -10,7 +10,7 @@ import { encodeSortKey } from "../keys/key-encoding.js";
 import type { ColumnChunk, PageEntry } from "../format/manifest.js";
 import { PageEncoding } from "../format/manifest.js";
 import type { BlobRef } from "../storage/extents.js";
-import { trackedBudget as tracked } from "../storage/space-test-support.js";
+import { trackedBudget } from "../storage/space-test-support.js";
 import { compareBytes } from "../vector/varlen.js";
 import type { PhysicalType } from "../types.js";
 import { decodeRange, gatherRows, parsePage } from "./decode.js";
@@ -324,7 +324,7 @@ describe("one cleanup owner per hold, whichever page of a cached load fails", ()
       const cached = defined(cache.peek(blobOf(chunk, entry)) ?? undefined);
       const original = cached[12] ?? 0;
       cached[12] = 1; // the header's reserved field: structurally invalid
-      const budget = tracked();
+      const budget = trackedBudget();
       try {
         const reader = ChunkReader.open(space, chunk, { budget });
         if (reader instanceof Promise) throw new Error("cached directory opens synchronously");
@@ -364,7 +364,7 @@ describe("one cleanup owner per hold, whichever page of a cached load fails", ()
       inflated.unpin(ref);
       const original = bytes[12] ?? 0;
       bytes[12] = 1;
-      const budget = tracked();
+      const budget = trackedBudget();
       try {
         const reader = ChunkReader.open(space, chunk, { budget, inflated });
         if (reader instanceof Promise) throw new Error("cached directory opens synchronously");
@@ -429,7 +429,7 @@ describe("charge before allocating the scratch, and before parsing a directory",
     try {
       const refusing = { allocate: (): boolean => false, free: (): void => undefined };
       expect(() => ChunkReader.open(space, chunk, { budget: refusing })).toThrow(PageBudgetError);
-      const budget = tracked();
+      const budget = trackedBudget();
       expect(() => ChunkReader.open(space, chunk, { budget })).toThrow(PageCorruptionError);
       expect(budget.held).toBe(0);
     } finally {

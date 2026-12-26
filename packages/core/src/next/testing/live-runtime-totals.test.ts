@@ -5,12 +5,12 @@
  */
 import { expect, it } from "vitest";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
-import { until } from "../async.test-support.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { openOwner } from "../owner/native-boot.js";
 import type { LiveHandle } from "../live/runtime.js";
+import { until } from "./live-runtime.test-support.js";
 
 for (const seed of seedsFor("next-live-runtime-totals", [0x7071, 0x7072]))
   it(`running totals equal the scan through subscribe, commit, ack, eviction and close (${String(seed)})`, async () => {

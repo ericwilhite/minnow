@@ -10,7 +10,7 @@ import { seedsFor } from "../../testing/seeds.js";
 import { xxHash32 } from "../hash/xxhash32.js";
 import type { ColumnChunk, PageEntry } from "../format/manifest.js";
 import { StoreCorruptionError } from "../storage/contract.js";
-import { trackedBudget as tracked } from "../storage/space-test-support.js";
+import { trackedBudget } from "../storage/space-test-support.js";
 import { parsePage, ValueNotLoadedError } from "./decode.js";
 import { encodeDirectory, type ChunkDirectory } from "./directory.js";
 import { PageCorruptionError, ValueTag } from "./format.js";
@@ -260,7 +260,7 @@ describe("close ends every stream and releases what it holds", () => {
   it("releases a suspended stream's part at once", async () => {
     const { space, chunk } = await fixture([fill(3 * MiB, 65)]);
     const cold = space.view({ cache: false });
-    const budget = tracked();
+    const budget = trackedBudget();
     const reader = await ChunkReader.open(cold, chunk, { budget });
     await reader.load([0]);
     const stream = reader.valueParts(0);
@@ -276,7 +276,7 @@ describe("close ends every stream and releases what it holds", () => {
   it("ends a stream over a loaded value: nothing after close", async () => {
     const { space, chunk } = await fixture([fill(3 * MiB, 65)]);
     const cold = space.view({ cache: false });
-    const budget = tracked();
+    const budget = trackedBudget();
     const reader = await ChunkReader.open(cold, chunk, { budget });
     await reader.load([0]);
     await reader.loadValues(0, 1);
@@ -290,7 +290,7 @@ describe("close ends every stream and releases what it holds", () => {
   it("refuses a stream whose read completes after close, and one never started", async () => {
     const { space, chunk } = await fixture([fill(3 * MiB, 65)]);
     const cold = space.view({ cache: false });
-    const budget = tracked();
+    const budget = trackedBudget();
     const reader = await ChunkReader.open(cold, chunk, { budget });
     await reader.load([0]);
     const stream = reader.valueParts(0);
@@ -306,7 +306,7 @@ describe("close ends every stream and releases what it holds", () => {
     const value = Uint8Array.from({ length: 3 * MiB }, (_, k) => k % 251);
     const { space, chunk } = await fixture([value]);
     const reader = await ChunkReader.open(space.view({ cache: false }), chunk, {
-      budget: tracked(),
+      budget: trackedBudget(),
     });
     await reader.load([0]);
     await reader.loadValues(0, 1);
@@ -324,7 +324,7 @@ describe("a release during loadValues wins", () => {
   it("does not resurrect a value released while it loads", async () => {
     const { space, chunk } = await fixture([fill(3 * MiB, 65)]);
     const cold = space.view({ cache: false });
-    const budget = tracked();
+    const budget = trackedBudget();
     const reader = await ChunkReader.open(cold, chunk, { budget });
     const directoryCharge = budget.held;
     await reader.load([0]);
@@ -344,7 +344,7 @@ describe("a release during loadValues wins", () => {
     const values = [fill(300 * KiB, 1), fill(300 * KiB, 2), fill(6 * MiB, 3)];
     const { space, chunk } = await fixture(values);
     const cold = space.view({ cache: false });
-    const budget = tracked();
+    const budget = trackedBudget();
     const reader = await ChunkReader.open(cold, chunk, { budget });
     await reader.load(all(reader));
     const pages = budget.held;
@@ -381,7 +381,7 @@ describe("a stream that fails is wholly invalid; decodes verify first", () => {
     const cold = space.view({ cache: false });
     const damaged = chunk.data.extent.offset + chunk.data.offset + region.offset + MiB + 50;
     cold.bytes[damaged] = (cold.bytes[damaged] ?? 0) ^ 1;
-    const budget = tracked();
+    const budget = trackedBudget();
     const reader = await ChunkReader.open(cold, chunk, { budget });
     await reader.load([0]);
     const pages = budget.held;

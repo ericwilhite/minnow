@@ -25,7 +25,7 @@ import {
   type PeekOptions,
   type ReadOptions,
 } from "../storage/extents.js";
-import { trackedBudget as tracked } from "../storage/space-test-support.js";
+import { trackedBudget } from "../storage/space-test-support.js";
 import type { PhysicalType } from "../types.js";
 import { decodeArrayValue, encodeArrayValue, type ArrayValue } from "../vector/array-value.js";
 import { parsePage, ValueNotLoadedError } from "./decode.js";
@@ -311,7 +311,7 @@ describe("out-of-line values", () => {
       { type: { kind: "bytes" }, values: [value(5, 1), huge] },
     ]);
     const chunk = defined(group.columns[0]);
-    const budget = tracked();
+    const budget = trackedBudget();
     const reader = await ChunkReader.open(recording(space.view({ cache: false })), chunk, {
       budget,
     });
@@ -353,12 +353,12 @@ describe("out-of-line values", () => {
     const chunk = defined(group.columns[0]);
     const cold = space.view({ cache: false });
     // A budget with room for the pages but not the values: refused, nothing held.
-    const probe = tracked();
+    const probe = trackedBudget();
     const opened = await ChunkReader.open(cold, chunk, { budget: probe });
     await opened.load(allPages(opened));
     const pages = probe.held;
     opened.close();
-    const budget = tracked(pages + 1 * MiB);
+    const budget = trackedBudget(pages + 1 * MiB);
     const reader = await ChunkReader.open(cold, chunk, { budget });
     await reader.load(allPages(reader));
     const leased = cold.leased; // the pages
@@ -389,7 +389,7 @@ describe("out-of-line values", () => {
     const chunk = defined(group.columns[0]);
     const cold = space.view({ cache: false });
     const reads = recording(cold);
-    const budget = tracked();
+    const budget = trackedBudget();
     const reader = await ChunkReader.open(reads, chunk, { budget });
     await reader.load(allPages(reader));
     const before = reads.reads.length;
@@ -408,7 +408,7 @@ describe("out-of-line values", () => {
     const { space, group } = await writeGroup([{ type: { kind: "bytes" }, values: [huge] }]);
     const chunk = defined(group.columns[0]);
     const cold = space.view({ cache: false });
-    const budget = tracked();
+    const budget = trackedBudget();
     const reader = await ChunkReader.open(cold, chunk, { budget });
     await reader.load([0]);
     const pages = budget.held;
@@ -434,7 +434,7 @@ describe("out-of-line values", () => {
     await warm.load([0]);
     await warm.loadValues(0, 1);
     warm.close();
-    const budget = tracked();
+    const budget = trackedBudget();
     const reader = await ChunkReader.open(space, chunk, { budget });
     await reader.load([0]);
     const pages = budget.held;
@@ -494,7 +494,7 @@ describe("out-of-line values", () => {
     damaged.bytes = space.bytes.slice();
     const at = chunk.data.extent.offset + chunk.data.offset + pointer.offset + 77;
     damaged.bytes[at] = (damaged.bytes[at] ?? 0) ^ 1;
-    const budget = tracked();
+    const budget = trackedBudget();
     const reader = await ChunkReader.open(damaged, chunk, { budget });
     await reader.load([0]);
     const pages = budget.held;

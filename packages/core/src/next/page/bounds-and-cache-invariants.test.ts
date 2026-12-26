@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 import { encodeSortKey } from "../keys/key-encoding.js";
 import { PageEncoding } from "../format/manifest.js";
 import { blobAddress, ReadDeniedError, type CacheMemory } from "../storage/extents.js";
-import { trackedBudget as tracked } from "../storage/space-test-support.js";
+import { trackedBudget } from "../storage/space-test-support.js";
 import type { PhysicalType } from "../types.js";
 import { decodeRange, parsePage } from "./decode.js";
 import { PageCorruptionError } from "./format.js";
@@ -81,7 +81,7 @@ describe("concurrent cold loads share one read; close during a load leaks nothin
   it("two loads of one page lease once and return everything", async () => {
     const w = await writeGroup([{ type: { kind: "int64" }, values: [9_007_199_254_740_993n] }]);
     const chunk = defined(w.group.columns[0]);
-    const budget = tracked();
+    const budget = trackedBudget();
     const space = w.space.view({ cache: false });
     const reader = await ChunkReader.open(space, chunk, { budget });
     const reads = space.reads;
@@ -96,7 +96,7 @@ describe("concurrent cold loads share one read; close during a load leaks nothin
     const values = Array.from({ length: 3000 }, (_, row) => encoder.encode(`k${String(row % 9)}`));
     const w = await writeGroup([{ type: { kind: "text" }, values }]);
     const chunk = defined(w.group.columns[0]);
-    const budget = tracked();
+    const budget = trackedBudget();
     const space = w.space.view({ cache: false });
     const reader = await ChunkReader.open(space, chunk, { budget });
     const reads = space.reads;
@@ -118,7 +118,7 @@ describe("concurrent cold loads share one read; close during a load leaks nothin
     const values = Array.from({ length: 5000 }, (_, row) => BigInt(row) * 977n);
     const w = await writeGroup([{ type: { kind: "int64" }, values }], { rawPageBytes: 2048 });
     const chunk = defined(w.group.columns[0]);
-    const budget = tracked();
+    const budget = trackedBudget();
     const space = w.space.view({ cache: false });
     const reader = await ChunkReader.open(space, chunk, { budget });
     const all = reader.directory.pages.map((_, page) => page);
@@ -210,7 +210,7 @@ describe("gzip pages stay inflated in the cache, charged before allocation", () 
     expect(memory.charged).toBe(inflated.residentBytes);
     expect(memory.charged).toBeGreaterThan(0);
 
-    const budget = tracked();
+    const budget = trackedBudget();
     const second = ChunkReader.open(space, chunk, { budget, inflated });
     if (second instanceof Promise) throw new Error("a cached directory opens synchronously");
     const hits = inflated.hits;
@@ -395,7 +395,7 @@ describe("writer memory is bounded per column and charged before allocation", ()
       columnId: index,
       type: { kind: "text" } as const,
     }));
-    const budget = tracked();
+    const budget = trackedBudget();
     const space = new MemoryExtentSpace({ cache: false });
     const writer = new GroupWriter({ columns, writer: space.beginWrite("wide"), charge: budget });
     const rows = 65_536;
@@ -457,7 +457,7 @@ describe("parsed directories are charged", () => {
       },
     ]);
     const chunk = defined(w.group.columns[0]);
-    const budget = tracked();
+    const budget = trackedBudget();
     const reader = await ChunkReader.open(w.space.view({}), chunk, { budget });
     expect(budget.held).toBeGreaterThan(0);
     reader.close();
