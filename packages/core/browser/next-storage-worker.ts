@@ -1,4 +1,6 @@
 import { ChaosRequestGate, gatedChaosPoster } from "./next-storage-gate.js";
+import { storageImage, writeLegacyDatabase } from "./next-storage-legacy.js";
+import type { ChooseResult } from "./next-storage-run.js";
 import { buildListedReopenSpace, openListedReopen } from "./next-storage-listed-reopen.js";
 let reopenClose: (() => Promise<void>) | null = null;
 /**
@@ -21,7 +23,7 @@ import {
 } from "../src/next/storage/opfs.js";
 import { openIndexedDb, type IdbDatabaseLike } from "../src/next/storage/idb-like.js";
 import { createIndexedDbBackend } from "../src/next/storage/indexeddb.js";
-import { chooseBackend, encodeLegacySegment } from "../src/next/storage/select.js";
+import { chooseBackend } from "../src/next/storage/select.js";
 import { runIdbScenarios } from "../src/next/storage/idb-scenarios.js";
 import { SimDisk } from "../src/next/storage/sim-disk.js";
 import { simIndexedDb } from "../src/next/storage/sim-idb.js";
@@ -62,11 +64,7 @@ export type NextStorageRequest = {
   | { readonly op: "listed-reopen-close" }
   | { readonly op: "conformance"; readonly prefix: string }
   | { readonly op: "choose"; readonly name?: string }
-  | {
-      readonly op: "seed-legacy-opfs";
-      readonly name: string;
-      readonly files: Record<string, string>;
-    }
+  | { readonly op: "refuse-legacy"; readonly name: string; readonly fixture: unknown }
   | { readonly op: "idb-scenarios" }
   | { readonly op: "publish-loop"; readonly dir: string; readonly rounds: number }
   | {
@@ -575,55 +573,32 @@ async function heavySample(count: number): Promise<void> {
   }
 }
 
+async function choose(name: string): Promise<ChooseResult> {
+  try {
+    const chosen = await chooseBackend(name);
+    return { kind: chosen.kind, opfsRefused: chosen.opfsRefused, error: null };
+  } catch (error) {
+    const failure = error as Error & { store?: string; location?: string };
+    return {
+      kind: null,
+      opfsRefused: null,
+      error: { name: failure.name, store: failure.store, location: failure.location },
+    };
+  }
+}
+
 async function handle(request: NextStorageRequest): Promise<unknown> {
   store = request.store ?? "opfs";
   serializeIdb = request.serialize ?? true;
   switch (request.op) {
-    case "seed-legacy-opfs": {
-      const root = await navigator.storage.getDirectory();
-      const legacyNs = await root.getDirectoryHandle("minnowdb", { create: true });
-      const legacyDir = await legacyNs.getDirectoryHandle(encodeLegacySegment(request.name), {
-        create: true,
-      });
-      for (const [filePath, base64] of Object.entries(request.files)) {
-        const relative = filePath.replace(/^minnowdb\/native-fixture\//u, "");
-        const parts = relative.split("/");
-        let dir = legacyDir;
-        for (const segment of parts.slice(0, -1)) {
-          dir = await dir.getDirectoryHandle(segment, { create: true });
-        }
-        const fileName = parts.at(-1);
-        if (fileName === undefined) continue;
-        const binary = atob(base64);
-        const bytes = new Uint8Array(binary.length);
-        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-        const fileHandle = (await dir.getFileHandle(fileName, {
-          create: true,
-        })) as unknown as OpfsFileHandleLike;
-        const sync = await fileHandle.createSyncAccessHandle();
-        try {
-          sync.truncate(0);
-          sync.write(bytes, { at: 0 });
-          sync.flush();
-        } finally {
-          sync.close();
-        }
-      }
-      return { ok: true };
+    case "refuse-legacy": {
+      await writeLegacyDatabase(store, request.name, request.fixture);
+      const before = await storageImage();
+      const result = await choose(request.name);
+      return { result, before, after: await storageImage() };
     }
-    case "choose": {
-      try {
-        const chosen = await chooseBackend(request.name ?? `choose-${String(Date.now())}`);
-        return { kind: chosen.kind, opfsRefused: chosen.opfsRefused, error: null };
-      } catch (error) {
-        const failure = error as Error & { store?: string; location?: string };
-        return {
-          kind: null,
-          opfsRefused: null,
-          error: { name: failure.name, store: failure.store, location: failure.location },
-        };
-      }
-    }
+    case "choose":
+      return choose(request.name ?? `choose-${String(Date.now())}`);
     case "idb-scenarios": {
       // The same scenarios on the platform's IndexedDB and on the simulator: they must agree.
       const name = `next-test:scenarios-${String(Date.now())}-${String(Math.random()).slice(2, 8)}`;
