@@ -1,7 +1,7 @@
 /**
  * IndexedDB that stops answering at a random point of a random kind of operation, under writes, a
- * COMMIT, reads, a cursor, a live query and maintenance, and that comes back early, late or only
- * after the next owner asks (`silent-idb.test-support.ts`).
+ * COMMIT, reads, a cursor, a live query and maintenance, or an import, and that comes back early,
+ * late or only after the next owner asks (`silent-idb.test-support.ts`).
  *
  * Law (docs, engine/errors, "Storage that stops answering"; storage/silence.ts):
  * - everything that waits ends in bounded time, `close()` too, with a typed error;
@@ -16,6 +16,7 @@ import { createReach, SILENT_STORAGE_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { classifyError } from "../owner/classify-error.js";
 import type { MinnowDatabaseClient } from "../owner/database-client.js";
+import { ImportPublishedError } from "../owner/errors.js";
 import { createIndexedDbBackend } from "../storage/indexeddb.js";
 import { StorageUnresponsiveError } from "../storage-errors.js";
 import { silenceTiming } from "../storage/silence.js";
@@ -80,6 +81,25 @@ const ids = async (db: MinnowDatabaseClient): Promise<number[]> =>
 const insert = (from: number, count = 1) =>
   `INSERT INTO t SELECT g, repeat('x', 400) FROM generate_series(${String(from)}, ${String(from + count - 1)}) s(g)`;
 
+/** A browser profile whose IndexedDB a test silences, and databases opened in it. */
+function silentWorld(durability: "strict" | "relaxed") {
+  const idb = new SilentIdb();
+  const world = new FullStorageWorld({ store: "IndexedDB", durability });
+  world.wrap = () =>
+    createIndexedDbBackend({
+      name: "db",
+      locks: world.locks,
+      database: () => idb.open("db"),
+      releaseSettleMs: 40,
+    });
+  const open = async (place: "page" | "worker"): Promise<MinnowDatabaseClient> => {
+    const db = place === "page" ? await world.page() : world.tab().db;
+    await db.ready();
+    return db;
+  };
+  return { idb, open };
+}
+
 for (const seed of SEEDS)
   it(`ends what waits for storage that stops answering, and tells the truth (seed ${String(seed)})`, async () => {
     reach.beginHistory();
@@ -89,20 +109,7 @@ for (const seed of SEEDS)
     const where = random() < 0.6 ? "page" : "worker";
     reach.reach(durability);
     reach.reach(`opened in the ${where}`);
-    const idb = new SilentIdb();
-    const world = new FullStorageWorld({ store: "IndexedDB", durability });
-    world.wrap = () =>
-      createIndexedDbBackend({
-        name: "db",
-        locks: world.locks,
-        database: () => idb.open("db"),
-        releaseSettleMs: 40,
-      });
-    const open = async (place: "page" | "worker"): Promise<MinnowDatabaseClient> => {
-      const db = place === "page" ? await world.page() : world.tab().db;
-      await db.ready();
-      return db;
-    };
+    const { idb, open } = silentWorld(durability);
 
     // Stored rows, and an owner that has read none of them yet.
     let db = await open(where);
@@ -292,5 +299,45 @@ for (const seed of SEEDS)
     await db.close();
     db = await open("page");
     expect(await ids(db)).toEqual([...held].sort((a, b) => a - b));
+    await db.close();
+  });
+
+/** Far above a give-up, and below one try to open silent storage (5 s): an import waits for none. */
+const IMPORT_BOUND_MS = 4_000;
+for (const seed of SEEDS.slice(0, 16))
+  it(`ends an import that storage stops answering, and tells the truth (seed ${String(seed)})`, async () => {
+    reach.beginHistory();
+    const random = mulberry32(seed);
+    const where = random() < 0.5 ? "page" : "worker";
+    const { idb, open } = silentWorld("strict");
+    let db = await open(where);
+    await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, pad TEXT)");
+    await db.execute(insert(1, 5));
+    const snapshot = await db.exportSnapshot();
+    await db.execute(insert(6, 3));
+    let left = Math.floor(random() * 30);
+    const publishes = random() < 0.5;
+    let stopped = false;
+    idb.answer = (step) => {
+      stopped ||= publishes ? KINDS.publish(step) && step.commits : left-- <= 0;
+      return stopped ? "never" : "now";
+    };
+    const began = performance.now();
+    const ended = await outcome("an import", db.importSnapshot(snapshot));
+    expect(performance.now() - began).toBeLessThan(IMPORT_BOUND_MS);
+    await outcome("close()", db.close());
+    idb.recover();
+    db = await open("page");
+    const imported = (await ids(db)).length === 5;
+    if (ended.state === "done") expect(imported).toBe(true);
+    else {
+      const { mayHavePublished } = classifyError(ended.error);
+      if (!mayHavePublished) expect(imported, String(ended.error)).toBe(false);
+      if (ended.error instanceof ImportPublishedError) expect(imported).toBe(true);
+      reach.reach(
+        `an import in the ${where} that ${mayHavePublished ? "may be" : "is not"} stored`,
+      );
+    }
+    expect((await db.checkIntegrity()).ok).toBe(true);
     await db.close();
   });

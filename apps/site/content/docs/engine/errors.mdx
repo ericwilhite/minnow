@@ -124,7 +124,7 @@ A browser's IndexedDB can stop answering while your database is open: a transact
 
 After the error:
 
-- **In a worker,** Minnow stops the worker and the same client starts another one at the next request. `db.close()` ends within a few seconds.
+- **In a worker,** Minnow stops the worker and the same client starts another one at the next request. `db.close()` waits for the calls under way, then ends within a few seconds. It does not reject, even if storage lost the last writes with relaxed durability.
 - **With `MinnowDatabase.open()`,** close the client and open the database again.
 - **If storage is still silent,** opening fails after about 5 seconds. Try again later, or ask the user to restart the browser.
 - **If storage wakes up,** a write from before either is there or is not. It is never stored twice, and it cannot damage the database.

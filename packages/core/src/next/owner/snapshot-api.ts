@@ -2,6 +2,7 @@
  * One acknowledged chunk at a time; owner handles belong to one connection generation.
  */
 import { ownedSignal, ownedOrNone } from "../signals.js";
+import { storageUnresponsive } from "../storage-errors.js";
 import { readSnapshotSummary, type SnapshotSummary } from "../format/snapshot.js";
 import type { WireValue } from "./protocol.js";
 
@@ -286,6 +287,11 @@ export class SnapshotClient implements SnapshotApi {
       await this.call("snapshotImportFinish", [id], signal);
       complete = true;
       onProgress?.({ phase: "done", writtenBytes, totalBytes: writtenBytes });
+    } catch (error) {
+      // The owner ended the import and itself: an abort would only wait for the next owner, which
+      // may find storage still silent.
+      if (storageUnresponsive(error) !== null) aborting ??= Promise.resolve();
+      throw error;
     } finally {
       ownedOrNone(signal)?.removeEventListener("abort", abort);
       try {

@@ -18520,6 +18520,10 @@ export const SILENT_STORAGE_REACH = [
   "the same client again",
   "unknown and stored",
   "unknown and lost",
+  "an import in the page that is not stored",
+  "an import in the page that may be stored",
+  "an import in the worker that is not stored",
+  "an import in the worker that may be stored",
 ] as const;
 
 /** A flush that meets the full disk beside a large commit (`full-storage-race-generated`). */
