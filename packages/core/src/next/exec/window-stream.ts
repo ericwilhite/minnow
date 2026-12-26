@@ -62,6 +62,8 @@ import {
   WINDOW_STEP_ROWS,
   floatRangeContains,
   membersOf,
+  negativeOffset,
+  readsEndFirst,
   WindowError,
   type Frame,
   type FrameBound,
@@ -150,6 +152,8 @@ function needsCount(call: StreamFunction, ordered: boolean): boolean {
 /** One INTERVAL frame bound's targets by ring row (window-interval.ts). */
 interface RowTargets {
   readonly next: IntervalTarget;
+  /** The first row that `next` overflowed at; `values` holds the target before it. */
+  overflowRow: number;
   values: Float64Array;
   /** Exact targets, live with `#keyBig`. */
   big: bigint[] | null;
@@ -162,6 +166,8 @@ interface CallState {
   /** A one-row NULL of the call's type (made once, for the gathers of NULL results). */
   nullValue?: Vector;
   readonly frame: Frame;
+  /** Which bound's error comes first on one row. */
+  readonly endFirst: boolean;
   readonly exact: boolean;
   /** SUM / AVG keep cumulative sums; COUNT only counts. */
   readonly sums: boolean;
@@ -305,6 +311,8 @@ export class PartitionStream {
   readonly #ranged: boolean;
   /** The first key's kind when a frame has an INTERVAL offset: `#key` then holds microseconds. */
   readonly #temporal: TemporalKey | null;
+  /** The first row whose date no timestamp can hold: an INTERVAL frame edge cannot pass it. */
+  #farRow = Number.POSITIVE_INFINITY;
   #defaultRow: WindowOwner<Uint16Array> | null = null;
   /** Bigint ring arrays live (each charged BIGINT_BYTES a ring slot). */
   #bigArrays = 0;
@@ -359,6 +367,7 @@ export class PartitionStream {
         call,
         decimal,
         frame,
+        endFirst: readsEndFirst(spec.functions, frame),
         exact: call.fn === "count" || call.fn === "count_star" || integral(type),
         sums: call.fn === "sum" || isFloat8Final(call.fn),
         extremes: call.fn === "min" || call.fn === "max",
@@ -400,6 +409,7 @@ export class PartitionStream {
                   index === 1,
                   spec.orderBy[0]?.direction === "desc",
                 ),
+                overflowRow: Number.POSITIVE_INFINITY,
                 values: new Float64Array(0),
                 big: null,
               },
@@ -844,7 +854,10 @@ export class PartitionStream {
         columns[this.#orderColumns[0] ?? 0] ?? nullConstant({ kind: "int32", bits: 32 }, 1),
         r,
       );
-      if (this.#temporal !== null) key.value = keyMicros(this.#temporal, key.value, key.big);
+      if (this.#temporal !== null) {
+        key.value = keyMicros(this.#temporal, key.value, key.big);
+        if (key.ok && Number.isNaN(key.value)) this.#farRow = Math.min(this.#farRow, j);
+      }
       this.#key[at] = key.value;
       this.#keyOk[at] = key.ok ? 1 : 0;
       if (this.#temporal !== null) this.#setTargets(at, key);
@@ -915,7 +928,11 @@ export class PartitionStream {
     for (const s of this.#calls)
       for (const target of s.targets) {
         if (target === null) continue;
-        if (key.ok) target.next.next(key.value, key.big);
+        if (key.ok) {
+          target.next.next(key.value, key.big);
+          if (target.next.overflowed)
+            target.overflowRow = Math.min(target.overflowRow, this.#base + at);
+        }
         target.values[at] = key.ok ? target.next.value : 0;
         exact ||= key.ok && pastSafe(target.next.value);
       }
@@ -978,11 +995,11 @@ export class PartitionStream {
       }
       const offset = b.offset;
       if (offset === null) throw new WindowError("frame offset must not be null", "22004");
-      if (
-        (frame.unit !== "range" || this.#keyOk[i - this.#base] === 1) &&
-        (offset < 0 || Number.isNaN(offset))
-      )
-        throw new WindowError("frame offset must not be negative or NaN", "22013");
+      if (frame.unit !== "range" || this.#keyOk[i - this.#base] === 1) {
+        if (b.interval !== undefined && Number.isNaN(this.#key[i - this.#base]))
+          throw targetOverflow();
+        if (offset < 0 || Number.isNaN(offset)) throw negativeOffset();
+      }
       const sign = b.kind === "preceding" ? -1 : 1;
       if (frame.unit === "rows") {
         const at = i + sign * offset;
@@ -1018,13 +1035,16 @@ export class PartitionStream {
 
   /**
    * Frame bounds of row i for a state: [s, e] (e may be n − 1 past the rows read when the
-   * count is known), or null when not known yet.
+   * count is known), or null when not known yet. PostgreSQL has settled the first bound, or
+   * raised its error, before it looks at the second.
    */
   #bounds(s: CallState, i: number): [number, number] | null {
-    const a = this.#bound(s, i, s.frame.start, false);
-    const b = this.#bound(s, i, s.frame.end, true);
-    if (a === null || b === null) return null;
-    return [a, b];
+    const { start, end } = s.frame;
+    const first = this.#bound(s, i, s.endFirst ? end : start, s.endFirst);
+    if (first === null) return null;
+    const second = this.#bound(s, i, s.endFirst ? start : end, !s.endFirst);
+    if (second === null) return null;
+    return s.endFirst ? [second, first] : [first, second];
   }
 
   /** `#rangeBound` for an INTERVAL offset: a search of the sorted keys for row i's own target. */
@@ -1039,8 +1059,10 @@ export class PartitionStream {
     if (this.#keyOk[at] !== 1) return end ? (pe < 0 ? null : pe) : ps;
     const target = targets.values[at] ?? 0;
     if (Number.isNaN(target)) throw targetOverflow();
+    const overflowed = i >= targets.overflowRow;
     // The row's own key: its peers' edge, whatever peers have left the ring.
-    if (target === this.#key[at] && !pastSafe(target)) return end ? (pe < 0 ? null : pe) : ps;
+    if (!overflowed && target === this.#key[at] && !pastSafe(target))
+      return end ? (pe < 0 ? null : pe) : ps;
     const targetBig = targets.big?.[at] ?? 0n;
     const descending = this.spec.orderBy[0]?.direction === "desc";
     const nullLow = this.spec.orderBy[0]?.nulls === "first";
@@ -1058,7 +1080,7 @@ export class PartitionStream {
     };
     // The first ring row past the target (an end) or not before it (a start).
     let low = this.#base;
-    let high = this.#read;
+    let high = Math.min(this.#read, this.#farRow);
     while (low < high) {
       const middle = (low + high) >>> 1;
       const order = cmp(middle);
@@ -1066,6 +1088,9 @@ export class PartitionStream {
       else high = middle;
     }
     if (low >= this.#read && !this.#ended) return null;
+    // PostgreSQL compares row `low`, where the edge stops, with this row's own target.
+    if (low < this.#read && this.#keyOk[low - this.#base] === 1)
+      if (overflowed || low === this.#farRow) throw targetOverflow();
     if (end) return low - 1;
     return low >= this.#read ? this.#total() : low;
   }

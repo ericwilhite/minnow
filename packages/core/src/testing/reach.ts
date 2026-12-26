@@ -17959,6 +17959,19 @@ export const WINDOW_INTERVAL_REACH = [
   "42P20",
 ] as const;
 
+/**
+ * next/exec/window-pglite.test.ts: RANGE frames with offsets PostgreSQL refuses for some rows.
+ * "start first" and "end first": one bound has a negative offset and the other a long one, and
+ * the frame's readers begin at that bound. "overflow": the offset takes a key of the data past
+ * the timestamp range. "late date": a date past it.
+ */
+export const WINDOW_FAULT_REACH = [
+  ...["answered", "22008", "22013"],
+  ...["start first, 22008", "start first, 22013", "end first, 22008", "end first, 22013"],
+  ...["overflow, answered", "overflow, 22008", "overflow, 22013"],
+  ...["late date, 22008"],
+] as const;
+
 /** next/testing/collation-pglite.test.ts: where a derived collation is used, and its refusals. */
 export const COLLATION_REACH = [
   ...["value", "filter", "group", "aggregate", "mode", "string", "window", "order", "union"],

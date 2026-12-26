@@ -60,6 +60,14 @@ const SUITES: Suite[] = [
   { name: "next-to-char", file: "packages/core/src/next/testing/to-char-pglite.test.ts" },
   { name: "next-volatile-cte", file: "packages/core/src/next/testing/volatile-cte-pglite.test.ts" },
   {
+    name: "next-window-faults",
+    file: "packages/core/src/next/exec/window-pglite.test.ts",
+  },
+  {
+    name: "next-window-interval",
+    file: "packages/core/src/next/testing/window-interval-pglite.test.ts",
+  },
+  {
     name: "next-window-numeric",
     file: "packages/core/src/next/testing/window-numeric-pglite.test.ts",
   },
