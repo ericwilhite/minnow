@@ -1,17 +1,14 @@
-/** Independent fixtures + SQL differential: neither expected tokens nor stats use the shared helpers. */
+/**
+ * Independent fixtures + 1.0 SQL verification against an independent pure-ASCII FTS model
+ * (authority: docs/sql/full-text-search.mdx and full-text/semantics.ts). Neither expected tokens
+ * nor corpus stats call the engine's tokenization/scoring helpers.
+ */
 import { expect, it } from "vitest";
 import * as native from "../full-text.js";
-import * as shipped from "../../engine/fts.js";
-import { MinnowDatabase } from "../../engine/database.js";
-import { MemoryBlockStore } from "../../storage/index.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { createReach, FTS_SHARED_REACH } from "../../testing/reach.js";
-import {
-  dateDomainValue,
-  timeDomainValue,
-  intervalDomainValue,
-  protectedSqlTextValue,
-} from "../../engine/sql-domains.js";
+import { StorageCore } from "./storage-core.js";
+import { oracleRows } from "./differential-adapter.js";
 
 it("pins independent v1 tokenizer, renderer and scorer fixtures", () => {
   expect([
@@ -19,9 +16,6 @@ it("pins independent v1 tokenizer, renderer and scorer fixtures", () => {
     native.FTS_RENDER_VERSION,
     native.FTS_SCORER_VERSION,
   ]).toEqual([1, 2, 1]);
-  expect(shipped.FTS_RENDER_VERSION).toBe(1);
-  expect(native.tokenize).toBe(shipped.tokenize);
-  expect(native.bm25Score).toBe(shipped.bm25Score);
   const corpus = new native.FtsStatsAccumulator(native.tokenizeQuery("alpha al*"));
   corpus.addDocument(["alpha", "alpine"]);
   corpus.addDocument([]);
@@ -33,7 +27,6 @@ it("pins independent v1 tokenizer, renderer and scorer fixtures", () => {
     ["!!!", []],
   ] as const) {
     expect(native.tokenize(text)).toEqual(expected);
-    expect(shipped.tokenize(text)).toEqual(expected);
   }
   expect(native.tokenize("a ".repeat(4097))).toHaveLength(4096);
   expect(() => native.tokenize("a".repeat(16385))).toThrow(RangeError);
@@ -57,13 +50,12 @@ it("pins independent v1 tokenizer, renderer and scorer fixtures", () => {
     [null, undefined],
   ] as const)
     expect(native.renderDocumentValue(value)).toBe(expected);
-  for (const [value, text] of [
-    [dateDomainValue("2026-01-02"), "2026-01-02"],
-    [timeDomainValue("10:00:00.500"), "10:00:00.500"],
-    [intervalDomainValue("1 day 2 hours"), "0 mons 1 days 7200000000 usecs"],
-    [protectedSqlTextValue("\0minnow-domain:time:literal"), "\0minnow-domain:time:literal"],
-  ] as const) {
-    expect(shipped.renderDocumentValue(value)).toBe(text);
+  for (const text of [
+    "2026-01-02",
+    "10:00:00.500",
+    "0 mons 1 days 7200000000 usecs",
+    "\0minnow-domain:time:literal",
+  ]) {
     expect(native.renderDocumentValue(text)).toBe(text);
   }
   expect(native.bm25Score(2, 5, 4, 10, 100)).toBe(1.4301086016353546);
@@ -103,20 +95,18 @@ it("does not render or tokenize NULL-only documents", () => {
   expect(native.ftsMatchTruth(terms, [null, undefined, false], renderer)).toBeNull();
   expect(native.ftsBm25Row(terms, [null, undefined, false], stats, renderer)).toBeNull();
   expect(calls).toBe(0);
-  expect(shipped.ftsMatchTruth(terms, [null, null])).toBeNull();
-  expect(shipped.ftsBm25Row(terms, [null, null], stats)).toBeNull();
 });
 
 for (const seed of seedsFor("next-fts-shared", [0xb7f1, 0xb7f2]))
-  it(`matches independent ASCII model and shipped SQL, seed ${String(seed)}`, async () => {
+  it(`matches independent ASCII model and 1.0 SQL, seed ${String(seed)}`, async () => {
     const random = mulberry32(seed),
       reach = createReach(`fts shared ${String(seed)}`, FTS_SHARED_REACH);
-    const db = new MinnowDatabase(new MemoryBlockStore(), { ftsAutoIndexRows: 1_000_000 });
+    const core = await new StorageCore().open();
     const vocab = ["alpha", "alpine", "beta", "gamma"];
     const pick = () => vocab[Math.floor(random() * vocab.length)] ?? "alpha";
     const literal = (value: string | null) => (value === null ? "NULL" : `'${value}'`);
     try {
-      await db.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY,a TEXT,b TEXT)");
+      await core.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY,a TEXT,b TEXT)");
       for (let round = 0; round < 12; round++) {
         reach.beginHistory();
         const rows: Array<[string | null, string | null]> = [
@@ -129,8 +119,8 @@ for (const seed of seedsFor("next-fts-shared", [0xb7f1, 0xb7f2]))
             random() < 0.2 ? null : pick(),
           ]),
         ];
-        await db.execute("DELETE FROM docs");
-        await db.execute(
+        await core.execute("DELETE FROM docs");
+        await core.execute(
           `INSERT INTO docs VALUES ${rows.map((row, id) => `(${String(id)},${literal(row[0])},${literal(row[1])})`).join(",")}`,
         );
         for (const query of ["alpha beta", "al*", "alpha alpha", "", `${pick()} ${pick()}`]) {
@@ -173,20 +163,16 @@ for (const seed of seedsFor("next-fts-shared", [0xb7f1, 0xb7f2]))
               s: present ? score : null,
             };
           });
-          const actual = (
-            await db.query(
-              `SELECT id,MATCH(a,b) AGAINST '${query}' AS m,BM25(a,b) AGAINST '${query}' AS s FROM docs ORDER BY id`,
-              { memoize: false },
-            )
-          ).rows;
-          expect(actual).toEqual(expected);
-          const ranked = (
-            await db.query(
-              `SELECT id,BM25(a,b) AGAINST '${query}' AS s FROM docs WHERE id>=2 ORDER BY s DESC NULLS LAST,id LIMIT 5`,
-              { memoize: false },
-            )
-          ).rows;
-          expect(ranked).toEqual(
+          const actual = await core.execute(
+            `SELECT id,MATCH(a,b) AGAINST '${query}' AS m,BM25(a,b) AGAINST '${query}' AS s FROM docs ORDER BY id`,
+          );
+          if (!("batches" in actual)) throw new Error("Expected query result");
+          expect(oracleRows(actual)).toEqual(expected);
+          const ranked = await core.execute(
+            `SELECT id,BM25(a,b) AGAINST '${query}' AS s FROM docs WHERE id>=2 ORDER BY s DESC NULLS LAST,id LIMIT 5`,
+          );
+          if (!("batches" in ranked)) throw new Error("Expected ranked query result");
+          expect(oracleRows(ranked)).toEqual(
             expected
               .filter((r) => r.id >= 2)
               .map(({ id, s }) => ({ id, s }))
@@ -212,6 +198,6 @@ for (const seed of seedsFor("next-fts-shared", [0xb7f1, 0xb7f2]))
       }
       reach.assertReached();
     } finally {
-      await db.close();
+      await core.close();
     }
   }, 120_000);

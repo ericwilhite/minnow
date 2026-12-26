@@ -1,17 +1,15 @@
-/** Actual SQL scan fallback under all-credit competition, not a synthetic scorer invocation. */
+/** Actual SQL scan fallback under all-credit competition, verified against the FTS spec model. */
 import { expect, it } from "vitest";
 import { seedsFor, mulberry32 } from "../../testing/seeds.js";
 import { createReach, FTS_SQL_PRESSURE_REACH } from "../../testing/reach.js";
-import { MinnowDatabase } from "../../engine/database.js";
-import { MemoryBlockStore } from "../../storage/index.js";
 import { Governor, type Grant } from "../memory/governor.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
+import { evalFtsBm25, evalFtsMatch } from "./fts-model.test-support.js";
 
 for (const seed of seedsFor("next-fts-sql-pressure", [0xb7fb, 0xb7fc]))
   it(`executes and spills with no ordinary credit left (${String(seed)})`, async () => {
-    const core = await new StorageCore(32).open(),
-      db = new MinnowDatabase(new MemoryBlockStore(), { ftsAutoIndexRows: 1_000_000 });
+    const core = await new StorageCore(32).open();
     const governor = new Governor(128 << 20),
       native = governor.admitGroup.bind(governor),
       random = mulberry32(seed);
@@ -52,14 +50,12 @@ for (const seed of seedsFor("next-fts-sql-pressure", [0xb7fb, 0xb7fc]))
     try {
       const ddl = "CREATE TABLE docs(id INTEGER PRIMARY KEY,a TEXT,b TEXT)";
       await core.execute(ddl);
-      await db.execute(ddl);
       const rows = Array.from({ length: 2400 }, (_, id) => ({
         id,
         a: id % 17 === 0 ? null : (random() < 0.5 ? "alpha " : "alpine ") + "x".repeat(4096),
         b: id % 9 === 0 ? "alpha beta" : null,
       }));
       await core.writeBatch("insertBatch", "docs", rows);
-      await db.insertBatch("docs", rows);
       await core.harness.path.recycleLog();
       await core.harness.path.quiesce();
       const prepare = core.executor.prepare.bind(core.executor);
@@ -80,10 +76,25 @@ for (const seed of seedsFor("next-fts-sql-pressure", [0xb7fb, 0xb7fc]))
       };
       const sql =
         "SELECT id,BM25(a,a,b) AGAINST 'al* alpha' s FROM docs WHERE id%4=0 AND MATCH(a,b) AGAINST 'al*' ORDER BY s DESC NULLS LAST,id LIMIT 25";
-      const expected = await db.query(sql, { memoize: false }),
-        actual = await core.execute(sql);
+      const allScores = evalFtsBm25(
+        rows.map((r) => [r.a, r.a, r.b]),
+        "al* alpha",
+      );
+      const expectedRows = rows
+        .map((r, i) => ({ id: r.id, s: allScores[i] ?? null, row: r }))
+        .filter(
+          (entry) => entry.id % 4 === 0 && evalFtsMatch([entry.row.a, entry.row.b], "al*") === true,
+        )
+        .sort((x, y) => {
+          if (x.s === null) return y.s === null ? x.id - y.id : 1;
+          if (y.s === null) return -1;
+          return y.s - x.s || x.id - y.id;
+        })
+        .slice(0, 25)
+        .map(({ id, s }) => ({ id, s }));
+      const actual = await core.execute(sql);
       if (!("batches" in actual)) throw Error("query");
-      expect(oracleRows(actual)).toEqual(expected.rows);
+      expect(oracleRows(actual)).toEqual(expectedRows);
       reach.reach("shipped exact");
       expect(occupied).toBeGreaterThan(0);
       reach.reach("all credit occupied");
@@ -98,28 +109,25 @@ for (const seed of seedsFor("next-fts-sql-pressure", [0xb7fb, 0xb7fc]))
       // A MATCH wrapper must preserve the ordinary projection's pressure fallback.
       // The tokenized document is small; only its reachable TEXT result is wide.
       const payload = seed & 1 ? "x".repeat(710000) : "汉".repeat(230000);
+      // id=0 has b="alpha beta" (MATCH=true -> payload), id=1 has b=null (MATCH=null -> 'k').
+      const expectedProjectionRows = [{ k: payload }, { k: "k" }];
       for (const expression of [
         "CASE WHEN MATCH(b) AGAINST 'alpha' THEN $1::text ELSE 'k'::text END",
         "coalesce(CASE WHEN MATCH(b) AGAINST 'alpha' THEN nullif($1::text,'absent'::text) END,'k'::text)",
       ]) {
-        const projection = `SELECT ${expression} k FROM docs WHERE id<2`;
-        const expectedProjection = await db.query(projection, {
-          params: [payload],
-          memoize: false,
-        });
+        const projection = `SELECT ${expression} k FROM docs WHERE id<2 ORDER BY id`;
         // An unrelated previous execution's pinned holder must leave before the
         // next execution admits its owned bindings; re-pin after atomic preflight.
         blocker?.close();
         blocker = undefined;
         const projected = await core.execute(projection, [payload]);
         if (!("batches" in projected)) throw Error("projection query");
-        expect(oracleRows(projected)).toEqual(expectedProjection.rows);
+        expect(oracleRows(projected)).toEqual(expectedProjectionRows);
       }
       reach.reach("wide FTS projection");
     } finally {
       blocker?.close();
       await core.close();
-      await db.close();
     }
     expect(governor.usedBytes).toBe(0);
     expect(core.spill.bytesInUse).toBe(0);
