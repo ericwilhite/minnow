@@ -790,9 +790,8 @@ const PINNED: Case[] = [
     ],
   },
   // An index build on another unflushed table holds the global LSN below a TRUNCATE; a later
-  // transaction's staged rows of the truncated table are in a durable root and commit. Recovery
-  // truncated them again ("Transaction 1 is not staged"), on a clean reopen and after a power loss
-  // alike.
+  // transaction's staged rows of the truncated table are in a durable root and commit. Recovery must
+  // not truncate them again, on a clean reopen or after a power loss.
   ...(["reopen", "power loss"] as const).map((after): Case => ({
     memtableRows: 4,
     units: [
