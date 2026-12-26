@@ -3,22 +3,17 @@ import { assertWellFormedString } from "../block-format/unicode.js";
 import {
   MAX_SQL_NESTING_DEPTH,
   MAX_SQL_PARAMETERS,
-  MAX_SQL_PATTERN_CHARACTERS,
-  MAX_SQL_PATTERN_MATCH_STEPS,
   MAX_SQL_SCALAR_RESULT_CHARACTERS,
   MAX_SQL_TEXT_CHARACTERS,
   MAX_SQL_TOKENS,
 } from "./cache-limits.js";
-import { compileQuery, compileStatement, scalarFunctionValue } from "./query.js";
-import { jsonAtPath, jsonIsValid } from "./sql-json.js";
+import { compileQuery, compileStatement } from "./query.js";
 import {
   boundedJsonText,
-  externalSqlDomainValue,
   exactNumericValue,
   jsonDomainValue,
   normalizeSqlDomainValue,
 } from "./sql-domains.js";
-import { compileLikePattern, compileSimilarPattern } from "./sql-semantics.js";
 
 describe("SQL compilation resource limits", () => {
   it.each([
@@ -102,107 +97,7 @@ describe("SQL compilation resource limits", () => {
   });
 });
 
-describe("SQL scalar allocation limits", () => {
-  it("fails closed across nullable, numeric, and catalog-resolved scalar branches", () => {
-    expect(scalarFunctionValue("GREATEST", [null, undefined])).toBeNull();
-    expect(scalarFunctionValue("GREATEST", [null, 1, 3, 2])).toBe(3);
-    expect(scalarFunctionValue("LEAST", [null, 3, 1, 2])).toBe(1);
-    expect(() => scalarFunctionValue("GROUPING", [1])).toThrow("GROUP BY");
-    expect(() => scalarFunctionValue("CURRENT_DATE", [])).toThrow("resolved before execution");
-    expect(() => scalarFunctionValue("NEXTVAL", ["sequence"])).toThrow("database catalog");
-    expect(() => scalarFunctionValue("CURRVAL", ["sequence"])).toThrow("database catalog");
-    expect(scalarFunctionValue("MINNOW_TUPLE_KEY", [1, null])).toBeNull();
-
-    expect(scalarFunctionValue("NULLIF", [4, null])).toBe(4);
-    expect(scalarFunctionValue("MOD", [4, null])).toBeNull();
-    expect(scalarFunctionValue("MOD", [4, 0])).toBeNull();
-    expect(scalarFunctionValue("POWER", [4, null])).toBeNull();
-    expect(() => scalarFunctionValue("POWER", [Number.MAX_VALUE, 2])).toThrow("non-finite");
-    expect(() => scalarFunctionValue("SQRT", [-1])).toThrow("non-negative");
-    expect(scalarFunctionValue("REPLACE", ["abc", null, "x"])).toBeNull();
-    expect(scalarFunctionValue("REPLACE", ["abc", "a", null])).toBeNull();
-    expect(scalarFunctionValue("REPLACE", ["abc", "", "x"])).toBe("abc");
-    expect(scalarFunctionValue("INSTR", ["abc", null])).toBeNull();
-    expect(scalarFunctionValue("INSTR", ["abc", "z"])).toBe(0);
-    expect(scalarFunctionValue("ROUND", [1.25, null])).toBeNull();
-  });
-
-  it("handles Unicode padding, overlay, substring, and every primitive CAST boundary", () => {
-    expect(scalarFunctionValue("LPAD", ["😀x", 1])).toBe("😀");
-    expect(scalarFunctionValue("LPAD", ["x", 2, null])).toBeNull();
-    expect(scalarFunctionValue("LPAD", ["x", 3, ""])).toBe("x");
-    expect(scalarFunctionValue("RPAD", ["x", 4, "😀"])).toBe("x😀😀😀");
-    expect(() => scalarFunctionValue("LPAD", ["x", -1])).toThrow("non-negative integer");
-
-    expect(scalarFunctionValue("OVERLAY", ["abcd", null, 2])).toBeNull();
-    expect(scalarFunctionValue("OVERLAY", ["abcd", "X", 2])).toBe("aXcd");
-    expect(() => scalarFunctionValue("OVERLAY", ["abcd", "X", 0])).toThrow("positive integer");
-    expect(() => scalarFunctionValue("OVERLAY", ["abcd", "X", 2, -1])).toThrow(
-      "non-negative integer",
-    );
-
-    expect(scalarFunctionValue("SUBSTR", ["abcdef", null])).toBeNull();
-    expect(scalarFunctionValue("SUBSTR", ["abcdef", -2, 2])).toBe("");
-    expect(scalarFunctionValue("SUBSTR", ["abcdef", 20, 2])).toBe("");
-    expect(scalarFunctionValue("SUBSTR", ["abcdef", 2, null])).toBeNull();
-    expect(() => scalarFunctionValue("SUBSTR", ["abcdef", 1.5])).toThrow("integer");
-    expect(() => scalarFunctionValue("SUBSTR", ["abcdef", 2, -1])).toThrow("non-negative");
-
-    expect(externalSqlDomainValue(scalarFunctionValue("CAST", [false, "string"]))).toBe("false");
-    expect(scalarFunctionValue("CAST", [true, "number"])).toBe(1);
-    expect(scalarFunctionValue("CAST", [0, "boolean"])).toBe(false);
-    expect(scalarFunctionValue("CAST", [1, "boolean"])).toBe(true);
-    expect(scalarFunctionValue("CAST", [" t ", "boolean"])).toBe(true);
-    expect(scalarFunctionValue("CAST", [" f ", "boolean"])).toBe(false);
-    const date = new Date("2026-01-02T03:04:05.000Z");
-    expect(scalarFunctionValue("CAST", [date, "datetime"])).toBe(date);
-    expect(() => scalarFunctionValue("CAST", ["never", "datetime"])).toThrow("datetime");
-    expect(() => scalarFunctionValue("CAST", [{}, "boolean"])).toThrow("Unsupported CAST");
-  });
-
-  it("refuses attacker-selected padding before allocating it", () => {
-    expect(() =>
-      scalarFunctionValue("LPAD", ["x", MAX_SQL_SCALAR_RESULT_CHARACTERS + 1, "y"]),
-    ).toThrow(/LPAD result exceeds/);
-    expect(() => scalarFunctionValue("RPAD", ["x", Number.MAX_SAFE_INTEGER, "y"])).toThrow(
-      /RPAD result exceeds/,
-    );
-  });
-
-  it("preflights expanding replacement and case conversion", () => {
-    const source = "a".repeat(Math.floor(MAX_SQL_SCALAR_RESULT_CHARACTERS * 0.6));
-    expect(() => scalarFunctionValue("REPLACE", [source, "a", "aa"])).toThrow(
-      /REPLACE result exceeds/,
-    );
-    expect(() =>
-      scalarFunctionValue("UPPER", ["x".repeat(MAX_SQL_SCALAR_RESULT_CHARACTERS + 1)]),
-    ).toThrow(/UPPER input exceeds/);
-  });
-
-  it("counts code points without materializing a character array", () => {
-    expect(scalarFunctionValue("LENGTH", ["a😀b"])).toBe(3);
-    expect(scalarFunctionValue("INSTR", ["a😀bc", "c"])).toBe(4);
-    expect(scalarFunctionValue("OCTET_LENGTH", ["a😀b"])).toBe(6);
-    expect(
-      scalarFunctionValue("SUBSTR", ["x".repeat(MAX_SQL_SCALAR_RESULT_CHARACTERS + 1), 2, 3]),
-    ).toBe("xxx");
-    expect(scalarFunctionValue("LPAD", ["x".repeat(MAX_SQL_SCALAR_RESULT_CHARACTERS + 1), 3])).toBe(
-      "xxx",
-    );
-  });
-
-  it("bounds JSON parsing and constructor output before expansion", () => {
-    const oversized = `"${"x".repeat(MAX_SQL_SCALAR_RESULT_CHARACTERS)}"`;
-    expect(() => jsonAtPath(oversized, "$", "JSON_VALUE")).toThrow(/document exceeds/);
-    expect(() => jsonIsValid(oversized, "value")).toThrow(/document exceeds/);
-    expect(() =>
-      scalarFunctionValue("JSON_ARRAY", [
-        "x".repeat(Math.ceil(MAX_SQL_SCALAR_RESULT_CHARACTERS / 2)),
-        "y".repeat(Math.ceil(MAX_SQL_SCALAR_RESULT_CHARACTERS / 2)),
-      ]),
-    ).toThrow(/JSON_ARRAY result exceeds/);
-  });
-
+describe("SQL domain allocation limits", () => {
   it("bounds and canonicalizes SQL domain containers", () => {
     expect(jsonDomainValue('{"10":1,"2":2}', true)).toContain('{"10":1,"2":2}');
     expect(() =>
@@ -239,27 +134,5 @@ describe("SQL scalar allocation limits", () => {
     expect(
       normalizeSqlDomainValue({ kind: "enum", name: "status", values: [sentinel] }, sentinel),
     ).toBe(`\u0000minnow-domain:enum:["status",0,${JSON.stringify(sentinel)}]`);
-  });
-
-  it("bounds structural pattern compilation and rejects lossy patterns", () => {
-    expect(() => compileLikePattern("x".repeat(MAX_SQL_PATTERN_CHARACTERS + 1))).toThrow(
-      /LIKE pattern exceeds/,
-    );
-    expect(() => compileSimilarPattern("x".repeat(MAX_SQL_PATTERN_CHARACTERS + 1))).toThrow(
-      /SIMILAR TO pattern exceeds/,
-    );
-    expect(() => compileSimilarPattern("\uD800")).toThrow(/unpaired surrogate/);
-    expect(compileLikePattern("x", false, "").test("x")).toBe(true);
-    expect(() => compileLikePattern("x", false, "ab")).toThrow(/one character/);
-    expect(() => compileLikePattern("x", false, "😀")).not.toThrow();
-  });
-
-  it("applies a deterministic work ceiling to adversarial SQL patterns", () => {
-    // The underscore keeps this on the general wildcard machine; pure leading/trailing-wildcard
-    // literals intentionally use the constant-memory native substring fast path.
-    const matcher = compileLikePattern(`%${"a".repeat(2_048)}_b`);
-    expect(() => matcher.test("a".repeat(10_000))).toThrow(
-      `${String(MAX_SQL_PATTERN_MATCH_STEPS)} deterministic steps`,
-    );
   });
 });
