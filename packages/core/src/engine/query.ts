@@ -20599,6 +20599,10 @@ export function expandNaturalJoins(
         const owner = preceding.find((source) => columnsFor(source).includes(name));
         if (owner !== undefined) shared.push({ left: owner.alias, name });
       }
+      markMergedJoinColumns(
+        join,
+        shared.map(({ name }) => name),
+      );
       delete join.natural;
       if (shared.length === 0) {
         // No shared column: the standard's degenerate natural join is a cross join.

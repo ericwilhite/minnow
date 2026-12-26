@@ -372,6 +372,8 @@ for the semver and stored-format compatibility policy.
   others keep their names. `WITH RECURSIVE r ... FROM r q(x)` works, and too many names fail with
   `42P10`. `to_jsonb(q)` and the other JSON functions over `FROM t q(x)` returned only the columns in
   the list. They return the whole row now, with the names of the table.
+- **`NATURAL JOIN` (`@minnowdb/core`).** A subquery without `FROM` and a `LATERAL` query may use the shared
+  column of a `NATURAL JOIN`: `SELECT (SELECT id) FROM a NATURAL JOIN b`. It failed with `42702`.
 - **More PostgreSQL spellings (`@minnowdb/core`).** `TRIM(LEADING 'x')`, `TRIM(BOTH a, 'xy')`, and
   `TRIM(FROM a)`; `CURRENT_TIMESTAMP(3)` and any greater precision; a `RETURNING` label without `AS`
   (`RETURNING id key`); and `[[]]` as an array parameter, which is the empty array.
