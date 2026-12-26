@@ -4103,6 +4103,8 @@ export const NATIVE_BODY_RI_REACH = [
 ] as const;
 
 export const NATIVE_BODY_LIFETIME_REACH = [
+  "computed rows",
+  "query rows",
   "root close",
   "caller cancel",
   "published",
