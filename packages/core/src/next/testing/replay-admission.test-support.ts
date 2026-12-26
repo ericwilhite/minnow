@@ -9,7 +9,7 @@
  * a lower bound of what the open needs; never an untyped failure or a livelock. A refused,
  * cancelled or crashed open leaves the log as it was: every committed row opens at a larger cap.
  *
- * Reopens when it fits (review of #70): N is what the open needs, not a multiple of it. An
+ * Reopens when it fits: N is what the open needs, not a multiple of it. An
  * unpressured open at 256 MiB measures the exact peak: N's own sum (`WriteCredits.growTo`) with
  * what replay actually allocates in place of each step's charge. Every refusal's N is at most that
  * peak plus the stated slack (`slackBound`: one step's key batch and leaves) and one prepaid state
@@ -115,7 +115,7 @@ const SHAPES = [
 ] as const;
 type Shape = (typeof SHAPES)[number];
 /** none; a temporary holder that leaves at the replay's first row-growth wait; a queued
- * admission; or (round 8) a temporary holder that leaves on a timer, whatever the open waits for
+ * admission; or a temporary holder that leaves on a timer, whatever the open waits for
  * then (a metadata wait, a flush after the open). */
 type Pressure = "none" | "holder" | "queued" | "timed";
 type Outcome = "complete" | "cancel" | "crash";
@@ -129,46 +129,46 @@ interface Case {
   readonly outcome: Outcome;
   /** The "huge" tail's one value (MiB); 14 when absent. */
   readonly valueMiB?: number;
-  /** The index tails' values (#70 round 5): one per row, few, or one for every row; or
+  /** The index tails' values: one per row, few, or one for every row; or
    * (INDEX_BACKFILL_EXISTING_KEY_RECHARGE) `recurringKeys` of them in turn, so a backfill's later
    * chunks repeat the keys its first chunk stored. */
   readonly values?: "distinct" | "duplicate" | "identical" | "recurring";
   /** How many: up to 1,023, whose 4 KiB keys fill a key arena of up to 4 MiB, more than half (a
    * delta grows its arena by doubling); 511 fill 2 MiB to 2,563 bytes short. */
   readonly recurringKeys?: number;
-  /** The "keys" tail's index (#70 round 5): its column count and type, and NULL keys. "nul" is
+  /** The "keys" tail's index: its column count and type, and NULL keys. "nul" is
    * distinct text keys led by eight 0x00 bytes, which the key encoding escapes to two bytes each
-   * (round 9: a step's upper bound must cover them). */
+   * (a step's upper bound must cover them). */
   readonly keyColumns?: number;
   readonly keyType?: "int" | "bigint" | "text" | "nul";
   readonly nullKeys?: boolean;
-  /** The "timed" pressure's holder: it leaves after this many ms (round 8). */
+  /** The "timed" pressure's holder: it leaves after this many ms. */
   readonly holderMs?: number;
-  /** The "groups" tail's stored groups (#70 round 7): rows per group, and each row's KiB. */
+  /** The "groups" tail's stored groups: rows per group, and each row's KiB. */
   readonly groupRows?: 1 | 8;
   readonly rowKiB?: 16 | 32;
-  /** The "projection" tail (#70 round 9 review): a table of `width` columns still in memory,
+  /** The "projection" tail: a table of `width` columns still in memory,
    * and an index over `projected` of them. */
   readonly width?: 4 | 16 | 32;
   readonly projected?: number;
-  /** The "memtableDeletes" and "markGroups" tails (#70 round 12 review, P1): the fraction of each
+  /** The "memtableDeletes" and "markGroups" tails: the fraction of each
    * memtable's or durable group's rows deleted, plus one (just past a growth point). */
   readonly deleteFraction?: 0.25 | 0.5 | 0.75 | 1;
-  /** The "nullText" tail (#70 round 12 review, P1): one text value of `textBytes` and NULLs in
+  /** The "nullText" tail: one text value of `textBytes` and NULLs in
    * one nullable step, the NULLs first or after it. */
   readonly textBytes?: number;
   readonly nullFirst?: boolean;
-  /** The "tornTail" tail (#70 round 13 review, P1a): the share of one multipart transaction's
+  /** The "tornTail" tail: the share of one multipart transaction's
    * frames durable at the power loss, or null for the whole transaction, committed. */
   readonly tornFraction?: number | null;
   /** That transaction's values (MiB): the uncommitted tail's length is `tornFraction` of it. */
   readonly tornMiB?: 2 | 12 | 36;
-  /** The "intColumns" tail (#70 round 13 review, P1b): BIGINT columns, rows, and how they are
+  /** The "intColumns" tail: BIGINT columns, rows, and how they are
    * stored: safe integers, one value past 2^53 in each column (widened), or a NULL in each. */
   readonly intColumns?: 16 | 128 | 512 | 1024;
   readonly intRows?: 1 | 64 | 2048;
   readonly intRepr?: "safe" | "widened" | "nullable";
-  /** Their type (#70 round 16 review, P1): BIGINT, NUMERIC (NUMERIC(18,0) unless a coefficient
+  /** Their type: BIGINT, NUMERIC (NUMERIC(18,0) unless a coefficient
    * passes 64 bits), or INTERVAL (its micros widen as a BIGINT does). */
   readonly intType?: "bigint" | "numeric" | "interval";
   /** A widened NUMERIC's coefficient tier: past 2^53 (int64) or past 2^64 (128-bit limbs). A
@@ -556,7 +556,7 @@ async function writeTail(c: Case, reach: Reach) {
     model.set(id, new Map());
     return id;
   };
-  // The index tails' values: distinct, seven of them, or one (#70 round 5); or recurring.
+  // The index tails' values: distinct, seven of them, one, or recurring.
   const values = c.shape === "index" || c.shape === "indexRows" ? c.values : "distinct";
   const valueOf = (id: number, bytes: number) =>
     value(
@@ -628,8 +628,7 @@ async function writeTail(c: Case, reach: Reach) {
     }
     case "wide": {
       // Large varlen values in one commit: `projected` rows (1 to 4), one large value alone, or
-      // several just past a power of two in one multi-row step (#70 round 11 review, P1: two
-      // 4 MiB + 8 B values were quoted an 8 MiB arena the dense append never makes).
+      // several just past a power of two in one multi-row step (dense append does not double).
       const t = await create("w");
       holding = true;
       const rows = c.projected ?? 1;
@@ -684,7 +683,7 @@ async function writeTail(c: Case, reach: Reach) {
     case "index":
     case "indexRows": {
       // Rows flushed, then CREATE INDEX in the tail: replay backfills it from the stored rows.
-      // indexRows (#70 round 4): then rows in the same tail. The backfill fills a new, empty
+      // indexRows: then rows in the same tail. The backfill fills a new, empty
       // memtable by its key deltas (past its byte limit when large: 13 MiB of keys), and the rows
       // land in that memtable. Its entry count is a power of two, so its key delta's arrays are
       // exactly full and double for the rows.
@@ -744,7 +743,7 @@ async function writeTail(c: Case, reach: Reach) {
       break;
     }
     case "indexWide": {
-      // #70 round 5's P1: w(id, n INT, v TEXT), 2,048 rows of one wide value, the same for every
+      // w(id, n INT, v TEXT), 2,048 rows of one wide value, the same for every
       // row, flushed and recycled from the log; the tail is CREATE INDEX ON w(n). The backfill's
       // reads are refused by the chunk reader's directory charge (PageBudgetError), which replay
       // retries with its need admitted, as an extent read's refusal (at 64 and 96 MiB it escaped
@@ -797,7 +796,7 @@ async function writeTail(c: Case, reach: Reach) {
       break;
     }
     case "staged": {
-      // #70 round 5: a committed large transaction whose staged groups were never folded (its
+      // A committed large transaction whose staged groups were never folded (its
       // flushes are held): replay makes a staged memtable per group, with a key delta per index.
       const indexes = c.large ? 12 : 4;
       const t = await createWith(
@@ -839,7 +838,7 @@ async function writeTail(c: Case, reach: Reach) {
       break;
     }
     case "keys": {
-      // #70 round 5: a composite index of narrow keys, `keyColumns` columns of one type, each
+      // A composite index of narrow keys, `keyColumns` columns of one type, each
       // value shared by eight rows, with NULL keys when asked.
       const n = c.keyColumns ?? 3;
       const type = c.keyType ?? "int";
@@ -929,7 +928,7 @@ async function writeTail(c: Case, reach: Reach) {
     }
     case "alter":
     case "sharedDeletes": {
-      // Round 6, as SQL over this harness: stored rows, flushed and recycled from the log, then
+      // Stored rows, flushed and recycled from the log, then
       // a tail. alter: ADD COLUMN with a default, rows, an index on the new column, another
       // column and a composite index over both (their backfills), and deletes. sharedDeletes:
       // rows whose indexed value is one of seven wide ones, then deletes of most of them (each
@@ -1004,13 +1003,11 @@ async function writeTail(c: Case, reach: Reach) {
     }
     case "memtableDeletes":
     case "markGroups": {
-      // #70 round 12 review (P1): deletion marks replayed in the tail. memtableDeletes: narrow
-      // rows inserted in the tail too, so their marks go to replayed memtables (a `Map` no grant
-      // saw). markGroups: rows stored in groups of 65,536 first, so their marks go to each
-      // group's table, every group just past the same growth point (priced at 32 B a mark,
-      // 25 MB more than paid for). The fraction of each memtable's or group's rows deleted.
-      // No primary key: only the rows and their marks grow (the review's probes), and frozen
-      // memtables that never publish hold no key deltas.
+      // Deletion marks replayed in the tail. memtableDeletes: narrow rows inserted in the tail too,
+      // so their marks go to replayed memtables. markGroups: rows stored in groups of 65,536 first,
+      // so their marks go to each group's table, every group just past the same growth point.
+      // No primary key: only the rows and their marks grow, and frozen memtables that never publish
+      // hold no key deltas.
       let t = 0;
       await autocommit(path, async (s) => {
         t =
@@ -1076,11 +1073,9 @@ async function writeTail(c: Case, reach: Reach) {
       break;
     }
     case "tornTail": {
-      // #70 round 13 review (P1a): one transaction over four tables in frames of up to 1 MiB,
-      // after an acknowledged row, cut by a power loss once `tornFraction` of its frames are
-      // durable (a prefix with no commit marker) or whole. Round 13 held each frame of the prefix
-      // charged as it arrived, and refused an open the store before the transaction fits (21.9
-      // MiB asked at 24 MiB; main opened). The prefix is discarded and costs nothing to hold: the
+      // One transaction over four tables in frames of up to 1 MiB, after an acknowledged row, cut
+      // by a power loss once `tornFraction` of its frames are durable (a prefix with no commit
+      // marker) or whole. The prefix is discarded and costs nothing to hold: the
       // law after the opens compares it with the store before it (`reference`).
       const tables = [await create("a"), await create("b"), await create("c"), await create("d")];
       await insert(need(tables[0]), [0], 16);
@@ -1114,13 +1109,9 @@ async function writeTail(c: Case, reach: Reach) {
       break;
     }
     case "intColumns": {
-      // #70 round 13 review (P1b): BIGINT columns stored safe, widened past 2^53 (a BigInt in
-      // each column), or with a NULL in each, their count independent of the rows. Round 13
-      // quoted each safe non-null column a NULL bitmap and a widened array it never makes (1,024
-      // columns: 16.25 MiB more than the step allocates; refused at 40 MiB where main opened).
-      // Round 16 review (P1): the same for NUMERIC, at each coefficient tier and with specials,
-      // and INTERVAL. Round 16 quoted a safe NUMERIC column every tier's arrays (512 columns of
-      // NUMERIC(18,0): refused at 32 MiB, needing 37.2, where main opened).
+      // BIGINT, NUMERIC (at each coefficient tier and with specials), and INTERVAL columns stored
+      // safe, widened past 2^53, or with a NULL in each, their count independent of the rows.
+      // Safe non-null columns must not be quoted for unallocated NULL bitmaps or widened tiers.
       const width = c.intColumns ?? 1024,
         rows = c.intRows ?? 1,
         repr = c.intRepr ?? "safe",
@@ -1233,9 +1224,8 @@ async function writeTail(c: Case, reach: Reach) {
       break;
     }
     case "nullText": {
-      // #70 round 12 review (P1): a nullable text step of one value at an arena growth point and
-      // NULLs, in either order. With NULL first and 8 MiB + 16 B, the quote paid for an 8 MiB
-      // arena more than the dense append makes (refused at 32-40 MiB, main opened at 38).
+      // A nullable text step of one value at an arena growth point and NULLs, in either order.
+      // Dense append must not quote an extra arena doubling when NULLs come first.
       let t = 0;
       await autocommit(path, async (s) => {
         t =
@@ -1264,12 +1254,9 @@ async function writeTail(c: Case, reach: Reach) {
       break;
     }
     case "deleteIndexes": {
-      // #70 round 10 review (P1): one DELETE commit of many rows with small keys over one to
-      // eight indexes. Its decoder built an array for each key and a list for each row, 30.5 MB
-      // beyond its charge at 16,384 rows and eight indexes; the heap is sampled as it returns.
-      // Round 11 review (P1): with no index at all, the replay's deletion marks of durable rows
-      // were all that grew, uncharged (29.6 MB for a million): that tail deletes enough durable
-      // rows that uncharged marks would pass the heap allowance (`HEAP_ALLOWANCE`).
+      // One DELETE commit of many rows with small keys over one to eight indexes (heap sampled as
+      // the decoder returns), or with no index at all (so enough durable rows are deleted that
+      // uncharged deletion marks would exceed `HEAP_ALLOWANCE`).
       const core = new StorageCore(undefined, undefined, h);
       const sql = (text: string) => core.execute(text, []);
       const indexes = deleteSecondaries(c);
@@ -1300,9 +1287,9 @@ async function writeTail(c: Case, reach: Reach) {
       break;
     }
     case "groups": {
-      // #70 round 7 (the round-6 review's P1 and P2): incompressible wide rows stored in small
-      // groups (one or eight rows each), flushed and recycled; the tail is CREATE INDEX. Each
-      // backfill read is one group's pages: retried attempts converge, the refusal is a lower
+      // Incompressible wide rows stored in small groups (one or eight rows each), flushed and
+      // recycled; the tail is CREATE INDEX. Each backfill read is one group's pages: retried
+      // attempts converge, the refusal is a lower
       // bound (a read capped at its admission), and the read's need does not vary by attempt.
       const bytes = (c.rowKiB ?? 16) * 1024;
       const rows = c.large ? 2048 : 256;
@@ -1372,9 +1359,9 @@ async function writeTail(c: Case, reach: Reach) {
       break;
     }
     case "projection": {
-      // #70 round 9 review's P1: an index built over rows still in memory, of a table of
-      // `width` columns, `projected` of them indexed. Its read made a placeholder for every
-      // other column of every row (9.9 MB for 512 rows of 32 columns) before its first charge.
+      // An index built over rows still in memory, of a table of `width` columns, `projected` of
+      // them indexed, verifying the read projects only the indexed columns without allocating
+      // uncharged placeholders for the rest.
       const width = c.width ?? 32;
       const projected = Math.min(c.projected ?? 1, width - 2);
       const extra = Array.from({ length: width - 2 }, (_, k) =>
@@ -1422,9 +1409,9 @@ async function writeTail(c: Case, reach: Reach) {
       break;
     }
     case "padIndex": {
-      // #70 round 7 (the round-6 review's compose 10 and 11): stored rows in g (two indexes) and
-      // q (one), a DELETE flushed into g's group bitmaps, recycled; then a tail past the
-      // recovery row floor (wide rows in three other tables) before the backfills: CREATE INDEX
+      // Stored rows in g (two indexes) and q (one), a DELETE flushed into g's group bitmaps,
+      // recycled; then a tail past the recovery row floor (wide rows in three other tables) before
+      // the backfills: CREATE INDEX
       // on g (its bitmaps read, a new memtable for its delta), rows in g, a second index on g
       // (a key delta in the live memtable), and an index on q.
       const core = new StorageCore(undefined, undefined, h);
@@ -1498,9 +1485,9 @@ async function writeTail(c: Case, reach: Reach) {
       break;
     }
     case "kitchen": {
-      // Round 8 (the round-7 review's compose 9): stored rows under four indexes in 64-row
-      // memtables; a tail of wide pad rows past the log's recycle size, so the open recycles and
-      // flushes at once, with index builds still pending; ALTER, more rows, index builds, updates
+      // Stored rows under four indexes in 64-row memtables; a tail of wide pad rows past the log's
+      // recycle size, so the open recycles and flushes at once, with index builds still pending;
+      // ALTER, more rows, index builds, updates
       // and deletes. Beside a holder that leaves on a timer, that first flush's freeze needed
       // metadata the holder had: the flush loop died, and close() threw untyped with 18 MB held.
       const core = new StorageCore(undefined, undefined, h);
@@ -1575,9 +1562,9 @@ async function writeTail(c: Case, reach: Reach) {
         denseMax: kMax + 1,
         get: (id) => (id > 900 && id <= kMax && id % 5 !== 0 ? String(id % 13) + tPad : undefined),
       });
-      // #70 round 16 review (P2): the columns replay changed (w's default and update, z's
-      // update after its ALTER) and selective lookups through the rebuilt secondary indexes,
-      // among them keys the updates and deletes made obsolete: `w = 'dflt'` of an updated row,
+      // Verify the columns replay changed (w's default and update, z's update after its ALTER) and
+      // selective lookups through the rebuilt secondary indexes, among them keys the updates and
+      // deletes made obsolete: `w = 'dflt'` of an updated row,
       // `t` of a deleted one. The model above sees only id and t.
       const ids = (keep: (id: number) => boolean) => live.filter(keep).map((id) => [String(id)]);
       lookups.push(
@@ -1865,7 +1852,7 @@ async function nativeOpen(
     }
     return admitGroup.call(this, options);
   });
-  // The owner's write path, to read the admitted owner's own rows (#70 round 13 review, P2).
+  // The owner's write path, to read the admitted owner's own rows.
   let path: WritePath | null = null;
   // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver below
   const openPath = WritePathImpl.open;
@@ -1941,7 +1928,7 @@ async function exactPeak(h: Harness): Promise<{
   heap: NonNullable<ReturnType<AllocationWatch["heap"]>>;
   readHeap: ReturnType<AllocationWatch["readHeap"]>;
 }> {
-  // With the heap side (round 8): live memory against all the governor holds, at sampled steps.
+  // With the heap side: live memory against all the governor holds, at sampled steps.
   const watch = watchReplayAllocations(RECOVERY_SCAN_BYTES, () => simDiskBytes(h.disk));
   try {
     const opened = await nativeOpen(h, 256, "none", (release) => {
@@ -1949,8 +1936,7 @@ async function exactPeak(h: Harness): Promise<{
     });
     watch.opened();
     await opened.settle();
-    // The open's own error, if it failed (#70 round 8: reported as "a write-path invariant does
-    // not hold" from need()).
+    // Propagate the open's own error if it failed.
     if (opened.error !== null)
       throw opened.error instanceof Error
         ? opened.error
@@ -2098,23 +2084,20 @@ const REPLAY_PIN = pinBytes("current state");
 /**
  * What replay may hold beyond the governor's holdings, live after a full collection: its JS
  * objects (states, catalogs, memtables' bookkeeping), which no account charges by design, plus
- * collector noise. Deletion marks of durable rows are charged (`GroupDeletes`; #70 round 11 review,
- * P1: a million of them were 29.6 MB here). Every buffer the size of the data is charged. Measured on the
- * committed seeds (testing/replay-heap.ts): at most 5.6 MB, an index build over 2,048 one-row
- * groups (its snapshot's segments and parsed group roots, about 2.8 KB a group), and 3.3 MB, an
- * index build over 15 MiB values. Before round 8 a 14 MiB value showed 14.5 MB here (its decoded
- * copies) and 1,000 staged groups with 13 key deltas each 38.7 MB (the deltas' array headers).
+ * collector noise. Deletion marks of durable rows are charged (`GroupDeletes`), and every buffer
+ * the size of the data is charged. Measured on the committed seeds (testing/replay-heap.ts): at
+ * most 5.6 MB for an index build over 2,048 one-row groups (its snapshot's segments and parsed
+ * group roots, about 2.8 KB a group), and 3.3 MB for an index build over 15 MiB values.
  */
 const HEAP_ALLOWANCE = 8 * MiB;
 /**
- * An index build over many small groups holds no per-group object past its group (#70 round 8
- * review: each visited group's root and entry stayed until the build's end, about 2.9 KB a group,
- * 12.6 MB at 4,096 groups; and the page cache charged 64 bytes an entry for about 500 live). The
- * groups tails walk up to 2,048 groups: about 0.5 MB measured, 3.6 MB with the roots kept.
+ * An index build over many small groups holds no per-group object past its group: each group's
+ * root and entry are released before moving on. The groups tails walk up to 2,048 groups (~0.5 MB
+ * measured).
  */
 const GROUP_WALK_ALLOWANCE = MiB;
 /** Inside a read attempt, against what it and the owner's accounts charged meanwhile: the
- * collector's noise (the review's 128 KiB). Coverage's own counters land on this heap the first time
+ * collector's noise (128 KiB). Coverage's own counters land on this heap the first time
  * a read runs a function: at most 12 KB measured without them, 117 KB with them here and 129 KB on
  * CI, so a coverage run allows 512 KiB. Every other run keeps 128 KiB, and both are far below what
  * the check is for (9.9 MB of uncharged workspace). */
@@ -2281,7 +2264,7 @@ const caseFields = {
   // constantFrom's uniform index draw, without spreading the shape list into a call.
   shape: fc.noBias(fc.nat(SHAPES.length - 1)).map((i) => need(SHAPES[i])),
   large: fc.boolean(),
-  // Round 6: any cap from below the owner's minimum to past most peaks, beside the fixed ones.
+  // Any cap from below the owner's minimum to past most peaks, beside the fixed ones.
   capMiB: fc.oneof(
     { weight: 1, arbitrary: fc.constantFrom(32, 48, 96, 256) },
     { weight: 1, arbitrary: fc.integer({ min: 20, max: 288 }) },
@@ -2319,10 +2302,9 @@ const caseFields = {
 const caseArb: fc.Arbitrary<Case> = fc.record(caseFields);
 
 /**
- * The corners the declared reach needs, each drawn once a seed beside its 64 histories (#70 round
- * 13 review, P2: in 64 draws of 26 shapes a seed may never draw a shape, or the one value of a
- * dimension a state needs, and such states were reached only by pinned examples). Every shape at
- * least once, and each shape's reach-bearing values: deletes just past half of each memtable or
+ * The corners the declared reach needs, each drawn once per seed beside its 64 histories so no
+ * shape or reach-bearing dimension depends on a random draw alone. Every shape at least once, and
+ * each shape's reach-bearing values: deletes just past half of each memtable or
  * stored group, a NULL before a value just past an arena growth point, a 36 MiB transaction torn
  * past half its frames and one whole, a thousand BIGINT columns in each representation, one
  * value or several in one step, one of 32 columns indexed, a delete with no index, groups of one
@@ -2409,9 +2391,8 @@ const cornerArb = (corner: (typeof CORNERS)[number]): fc.Arbitrary<Case> =>
 /**
  * The last seed's property, until it ends. A test that times out fails, but its property keeps
  * running its current case; the next test waits for it rather than overlap it, since they share
- * this file's spies and hooks (#70 round 12: after seed 112 timed out under load, seed 113 read
- * another run's governor, 26.5 MB "held after close", and nested the admission spy until the
- * stack overflowed). With the property stopping at its next case (the test's signal), the wait
+ * this file's spies and hooks. With the property stopping at its next case (the test's signal),
+ * the wait
  * is one case at most.
  */
 let running: Promise<unknown> = Promise.resolve();
@@ -2447,10 +2428,9 @@ async function replayCase(c: Case, reach: Reach, signal: AbortSignal): Promise<v
   const exact = measured.peak;
   // The allocation oracle (testing/replay-allocations.ts): every byte the write owner's
   // accounts allocate while replaying was admitted. A step allocates within its charge in
-  // the row account, steps charged 0 and read attempts too (#70 round 7: a backfill's key
-  // delta was made in a step charged 0, refused untyped beside a queued admission), and
-  // within its prepaid state pin in the metadata account; nothing else allocates outside an
-  // admission (the boot minimum's log-scan buffer, a metadata retry).
+  // the row account (including steps charged 0 and read attempts), and within its prepaid state
+  // pin in the metadata account; nothing else allocates outside an admission (the boot minimum's
+  // log-scan buffer, a metadata retry).
   for (const step of measured.steps) {
     expect(
       step.used,
@@ -2465,15 +2445,12 @@ async function replayCase(c: Case, reach: Reach, signal: AbortSignal): Promise<v
   }
   reach.reach("every step within its charge");
   expect(measured.unadmitted, `${c.shape}: allocated without an admission`).toEqual([]);
-  // The heap side (round 8): what replay holds that no account charges, live after a full
-  // collection against everything the governor holds, at sampled steps. The round-7 review
-  // found a logged commit's body held about 3.3 times over, uncharged (46 MiB for one
-  // 15 MiB value), and an index build's every live row id.
+  // The heap side: what replay holds that no account charges, live after a full collection
+  // against everything the governor holds, at sampled steps.
   const { heap } = measured;
   // Sampled to the end, whatever stride the oracle reports: its stride doubles after each 16
   // samples from 64, so one of s is reached after 16(s - 64) steps, and the last sample is
-  // within steps / 16 + 64 of the last step (#70 round 8 review: 64 samples, the last at
-  // step 4,032 of 17,094).
+  // within steps / 16 + 64 of the last step.
   const steps = measured.steps.length;
   if (steps > 0)
     expect(heap.lastSampled, `${c.shape}: heap sampled near the end`).toBeGreaterThanOrEqual(
@@ -2491,8 +2468,8 @@ async function replayCase(c: Case, reach: Reach, signal: AbortSignal): Promise<v
     `${c.shape}: live memory beyond the governor's holdings (${String(heap.live)} live, ${String(heap.charged)} held, at ${heap.at})`,
   ).toBeLessThanOrEqual(c.shape === "groups" ? GROUP_WALK_ALLOWANCE : HEAP_ALLOWANCE);
   if (c.shape === "groups") reach.reach("an index build's heap independent of its groups");
-  // Inside a read (round 9 review): what it builds uncharged stays within its unspent
-  // admission, but for the collector's noise (its workspace is charged before it exists).
+  // Inside a read: what it builds uncharged stays within its unspent admission, except for
+  // collector noise (its workspace is charged before it exists).
   expect(
     measured.readHeap.excess,
     `${c.shape}: live memory inside a read beyond its charges (at ${measured.readHeap.at})`,
@@ -2521,8 +2498,7 @@ async function replayCase(c: Case, reach: Reach, signal: AbortSignal): Promise<v
         step.exact,
       );
   if (measured.steps.some((step) => step.bounded)) reach.reach("a step charged its bound");
-  // The exact fallback as its decision recorded it (#70 round 9 review: every step not
-  // charged a bound was credited, and none had taken it).
+  // The exact fallback as its decision recorded it.
   for (const step of measured.steps)
     if (step.fallback)
       expect(step.charged, `${c.shape}: a fallback charges its exact need`).toBe(step.exact);
@@ -2548,10 +2524,7 @@ async function replayCase(c: Case, reach: Reach, signal: AbortSignal): Promise<v
   );
   expect(slack, `${c.shape}: one step's slack within the stated bound`).toBeLessThanOrEqual(stated);
   // What a step is charged, its cheap bound included, and its exact charge (the one a wait
-  // or a refusal names) are at most a small factor over what it uses, plus the stated slack
-  // (#70 round 11 review, P1: two 4 MiB text rows were quoted 25.2 MB for a step that peaks
-  // at 16.8 MB, refusing caps up to 40 MiB; the lead's ruling: a cheap bound too, as a bound
-  // other work waits behind: a shared-key delete step was bound at 25.5 MB for 334 KB).
+  // or a refusal names) are at most a small factor over what it uses, plus the stated slack.
   for (const step of measured.steps)
     if (!step.read)
       for (const [name, quote] of [
@@ -2603,8 +2576,7 @@ async function replayCase(c: Case, reach: Reach, signal: AbortSignal): Promise<v
   watched.stop();
   // A read attempt that was denied past its admission (its capped budget refused it:
   // write/replay-read-budget.ts) is retried with what it had plus its first refused
-  // request (#70 round 7: this watched the last refusal, the engine adds the first); an
-  // attempt whose own admission was refused is retried cut to less than it asked, and
+  // request; an attempt whose own admission was refused is retried cut to less than it asked, and
   // more than the last denied attempt had (it needs more than that: it could allocate no
   // more). The relation comes from the engine (`ReplayReadBudget.retries`), the numbers
   // from the steps watched: a read may be refused inside and still succeed (a reader that
@@ -2617,7 +2589,7 @@ async function replayCase(c: Case, reach: Reach, signal: AbortSignal): Promise<v
     const previous = stepOf.get(retry.attempt);
     if (previous === undefined) continue;
     if (retry.after === "denied") {
-      // The request that failed it (round 8: not a refusal the reader tolerated).
+      // The request that failed the attempt (not a refusal the reader tolerated).
       const fatal = retry.attempt.fatal;
       expect(fatal, `${c.shape}: a denied read was refused`).toBeGreaterThan(0);
       expect(
@@ -2670,8 +2642,7 @@ async function replayCase(c: Case, reach: Reach, signal: AbortSignal): Promise<v
     await owner.close();
     expect(need(governor).usedBytes, "the closed owner holds nothing").toBe(0);
   } else if (c.outcome === "cancel" && waited) {
-    // With its own reason (round 8: a cancel while it waited on metadata rejected with an
-    // AggregateError of the abort and a MetadataPressure, and leaked 18 MB).
+    // Rejects with the caller's abort reason even when cancelled while waiting on metadata.
     expect(error, "the cancelled open rejects with its reason").toBe(controller.signal.reason);
     expect(crash.backstop, "it rejects while the holder still holds its room").toBe(false);
     expect(error).not.toBeInstanceOf(ReplayMemoryError);
@@ -2711,8 +2682,7 @@ async function replayCase(c: Case, reach: Reach, signal: AbortSignal): Promise<v
     await drained(need(governor));
     expect(need(governor).usedBytes, "the refused open holds nothing").toBe(0);
     // Lower bound: a cap whose ordinary capacity is below N refuses too, without pressure
-    // and beside a temporary holder (#70 round 7, P2: an open refused at 76 MiB opened
-    // there beside a holder, whose loan let the same read need less).
+    // and beside a temporary holder.
     let below = Math.floor((refused.bytes - MiB) / MiB) * MiB;
     while (ordinary(below) >= refused.bytes) below -= MiB;
     if (ordinary(below) > 16 * MiB)
@@ -2722,8 +2692,8 @@ async function replayCase(c: Case, reach: Reach, signal: AbortSignal): Promise<v
         });
         await again.settle();
         if (again.owner !== null) await again.owner.close();
-        // Refused by replay, or (round 6's caps go that low) by the owner's fixed minimum
-        // before replay: either is the typed 53200.
+        // Refused by replay, or at low caps by the owner's fixed minimum before replay:
+        // either is the typed 53200.
         expect(
           again.error,
           `a cap below N (${String(below / MiB)} MiB, ${pressure}) refuses too`,
@@ -2735,9 +2705,9 @@ async function replayCase(c: Case, reach: Reach, signal: AbortSignal): Promise<v
   // Reopens when it fits: at the smallest cap whose ordinary capacity holds the exact peak
   // and at which the owner's fixed minimum is admitted, it opens (a replay refusal there
   // would ask more than the open needs).
-  // Round 6: beside the case's competition too (a holder leaves, and a queued admission is
-  // served, once the replay waits): the fit holds what the open needs, not what it is lent.
-  // Round 7: unpressured and beside a queued admission whatever the case's competition.
+  // Check both unpressured, beside a queued admission, and beside the case's competition (a holder
+  // leaves, and a queued admission is served, once the replay waits): the fit holds what the open
+  // needs, not what it is lent.
   for (const pressure of new Set<Pressure>([c.pressure, "none", "queued"]))
     for (let capMiB = fitCap(exact + slack + REPLAY_PIN); ; capMiB++) {
       const fit = await nativeOpen(h, capMiB, pressure, (release) => {
@@ -2759,9 +2729,9 @@ async function replayCase(c: Case, reach: Reach, signal: AbortSignal): Promise<v
       expect(capMiB, "the owner's minimum is admitted below 64 MiB").toBeLessThan(64);
     }
   if (reference !== null && torn !== null) {
-    // A torn prefix costs nothing to hold (#70 round 13 review, P1a; format/log-frame.ts:
-    // only a complete, validated transaction is committed): wherever the store before the
-    // transaction opens unpressured, the torn store opens. At the case's cap, and at the
+    // A torn prefix costs nothing to hold (format/log-frame.ts: only a complete, validated
+    // transaction is committed): wherever the store before the transaction opens unpressured,
+    // the torn store opens. At the case's cap, and at the
     // smallest cap that store opens at.
     const before = (await exactPeak(forkStore(reference))).peak;
     let smallest = fitCap(before + slack + REPLAY_PIN);
@@ -2777,7 +2747,7 @@ async function replayCase(c: Case, reach: Reach, signal: AbortSignal): Promise<v
       expect(smallest, "the store before the transaction opens below 64 MiB").toBeLessThan(64);
     }
     // A prefix of more frames (each up to 1 MiB) than half the smallest cap: held, it would
-    // not fit there beside the owner's minimum (round 13 refused 28 MiB of frames at 24 MiB).
+    // not fit there beside the owner's minimum.
     if (tornFrames * 2 > smallest) reach.reach("torn prefix past half its smallest cap");
     for (const capMiB of new Set([c.capMiB, smallest])) {
       const before = await nativeOpen(forkStore(reference), capMiB, "none", (release) => {
@@ -2849,10 +2819,10 @@ export function replayAdmissionPart(part: 13 | 14 | 15 | 16): void {
 /**
  * Defines part `which` of seed slot `slot`'s histories in the calling test file, counted in `reach`:
  * the test file's record of its split campaign (testing/reach-union.ts), whose `*.reach.test.ts`
- * file asserts the slot's reach over its six parts' drawn histories alone. A seed's histories were
- * one test (#70 round 14) until it took 1,877 s on a loaded host against its 1,800 s timeout, and its
- * 64 draws alone 1,304 s beside two other campaign files; split, the parts are the same histories.
- * Every quarter of the draws runs the same property (same seed and run count, so a failure's path
+ * file asserts the slot's reach over its six parts' drawn histories alone. Splitting a seed's
+ * histories across six files keeps each file well within its timeout while running the same
+ * histories. Every quarter of the draws runs the same property (same seed and run count, so a
+ * failure's path
  * replays as before) and each replays only its own runs: fast-check draws every run's case from the
  * seed's one stream, so skipping a run's work changes no other run's case.
  */
@@ -2983,7 +2953,7 @@ const PINNED_SLOTS: ReadonlyArray<ReadonlyArray<readonly [number, Case]>> = (() 
   return slots;
 })();
 
-/** Slot `slot` (1 to 4) of the pinned examples: the reviews' reproducers, each a test of its own. */
+/** Slot `slot` (1 to 4) of the pinned examples, each a test of its own. */
 function pinnedTails(slot: number): void {
   const entries = PINNED_SLOTS[slot - 1] ?? [];
   for (const [i, c] of entries) {
@@ -2994,17 +2964,15 @@ function pinnedTails(slot: number): void {
   }
 }
 
-/** Tails pinned with their own checks (the reviews' reproducers). */
+/** Tails pinned with their own checks. */
 function namedTails(): void {
   /**
-   * A replay that fits is not refused (review of #70, P1/P3). One 9 MiB value replays into one
-   * 16 MiB arena (a single row resizes its arena once: write/columns.ts `#putBytes`), and recovery
-   * keeps only the log appender's header of the commit window. It was refused at 28 MiB, asking
-   * 27.9 MiB (a 1-row step charged a doubling overlap it never makes) or 27.8 MiB (the whole 6 MiB
-   * commit window held through recovery). Since #70 round 8 replay also charges the value's copies
-   * (its logged frames, their concatenation, its column blob), which it held uncharged: its decoded
-   * values view the blob, which stays charged beside the arena until the row is stored, so it needs
-   * 29.0 MiB (refused at 33 MiB, which leaves 28.9 MiB for it) and opens at 34 MiB.
+   * A replay that fits is not refused. One 9 MiB value replays into one 16 MiB arena (a single row
+   * resizes its arena once: write/columns.ts `#putBytes`), and recovery keeps only the log
+   * appender's header of the commit window. Replay also charges the value's copies (its logged
+   * frames, their concatenation, its column blob): its decoded values view the blob, which stays
+   * charged beside the arena until the row is stored, so it needs 29.0 MiB (refused at 33 MiB,
+   * which leaves 28.9 MiB for it) and opens at 34 MiB.
    */
   it("replays one 9 MiB value at a 34 MiB cap", async () => {
     // writeTail records its shape; this pinned case asserts no reach.
@@ -3028,14 +2996,11 @@ function namedTails(): void {
   }, 120_000);
 
   /**
-   * The second review of #70: two tails that fit were refused. One 14 MiB value replays into one
-   * 16 MiB arena; it was charged twice the value (28 MiB) for the arena and refused at 32 MiB,
-   * asking 31.9 MiB. Since #70 round 8 its column blob is charged too (held uncharged before), and
-   * its decoded values view it beside the arena: it needs 34.0 MiB, is refused at 38 MiB (which
-   * leaves 33.3 MiB) and opens at 39 MiB.
-   * A one-byte row after an 8 MiB value (a memtable full by bytes, its arena exactly full) was
-   * charged a doubling of that arena, which only a row stored there makes, and refused at 28 MiB,
-   * asking 28 MiB. Both open at those caps, within the cap less its reserve.
+   * One 14 MiB value replays into one 16 MiB arena; its column blob is charged beside the arena
+   * while its decoded values view it, so it needs 34.0 MiB (refused at 38 MiB, which leaves
+   * 33.3 MiB) and opens at 39 MiB. A one-byte row after an 8 MiB value (a memtable full by bytes,
+   * its arena exactly full) does not charge a doubling of the full arena and opens at 28 MiB. Both
+   * open within the cap less its reserve.
    */
   for (const [name, c] of [
     ["one 14 MiB value at a 39 MiB cap", { shape: "huge", large: true, capMiB: 39, valueMiB: 14 }],
@@ -3062,12 +3027,10 @@ function namedTails(): void {
     }, 120_000);
 
   /**
-   * The open's signal reaches the open's own metadata waits (#70 round 4 review, P2): the write
-   * owner's metadata minimum (`#prepareMinimum`), `#load`'s metadata retries, `#rememberIndex` and
-   * the replay's column mappings. Before, they waited on the metadata budget's own growth, which no
-   * signal ends: an open aborted while its minimum waited for a temporary reader rejected only when
-   * the reader left (1.5 s here). A reader holding every free byte makes the open's minimum wait;
-   * the open is aborted at once and must reject before the reader leaves.
+   * The open's signal reaches the open's own metadata waits: the write owner's metadata minimum
+   * (`#prepareMinimum`), `#load`'s metadata retries, `#rememberIndex`, and replay's column
+   * mappings. A reader holding every free byte makes the open's minimum wait; the open is aborted
+   * at once and must reject before the reader leaves.
    */
   it("cancels an open whose metadata minimum waits, through the open's signal", async () => {
     const h = new Harness("relaxed", "sim", 2);
@@ -3152,10 +3115,9 @@ function namedTails(): void {
   }, 60_000);
 
   /**
-   * A metadata wait inside replay ends with the open's signal too (#70 round 5 review, P3): the
-   * state pin a replay step prepays (`#replayStep`'s `prepareMetadata`) waits for a temporary
-   * reader holding every free byte; the open is aborted at once and must reject before the reader
-   * leaves.
+   * A metadata wait inside replay ends with the open's signal too: the state pin a replay step
+   * prepays (`#replayStep`'s `prepareMetadata`) waits for a temporary reader holding every free
+   * byte; the open is aborted at once and must reject before the reader leaves.
    */
   it("cancels an open whose replay step's metadata waits, through the open's signal", async () => {
     const h = new Harness("relaxed", "sim", 2, undefined, {
