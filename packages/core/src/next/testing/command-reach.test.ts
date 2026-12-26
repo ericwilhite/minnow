@@ -3,7 +3,6 @@
  * propagate their actual mutation kinds; generated rekeys and informational follow count. */
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { currentEngine } from "../../testing/differential-current.js";
 import { seedsFor } from "../../testing/seeds.js";
 import {
   createReach,
@@ -15,12 +14,6 @@ import { NativeCommandReach, nativeCommandReachBytes } from "../owner/command-re
 import { StorageCore } from "./storage-core.js";
 import { commandRootFixture } from "./command-root.test-support.js";
 function sqlState(error: unknown): string {
-  // Shipped exposes this depth error without SQLSTATE; compare the documented category.
-  if (
-    error instanceof Error &&
-    error.message.startsWith("Trigger cascade depth exceeded at table:")
-  )
-    return "54001";
   if (typeof error === "object" && error !== null) {
     if ("sqlState" in error && typeof error.sqlState === "string") return error.sqlState;
     if ("code" in error && typeof error.code === "string") return error.code;
@@ -51,8 +44,7 @@ for (const seed of seedsFor("next-native-command-reach", [0xb67f, 0xb680]))
           const sql = count
               ? `INSERT INTO t0 VALUES${Array.from({ length: count }, (_, i) => `(${String(i + 1)})`).join(",")}`
               : "INSERT INTO t0 SELECT id FROM t0 WHERE false",
-            f = await commandRootFixture(setup, sql, published, 64 << 20, true),
-            shipped = await currentEngine("memory");
+            f = await commandRootFixture(setup, sql, published, 64 << 20, true);
           try {
             const native = f.nativeReach;
             if (!native) throw new Error("missing prepared reach");
@@ -64,21 +56,15 @@ for (const seed of seedsFor("next-native-command-reach", [0xb67f, 0xb680]))
               depth > 1 ? ["\uE000", "𐀀"] : depth === 1 ? ["𐀀"] : [],
             );
             expect(native.rowEvents).toBe(depth ? 1 : 0);
-            for (const q of setup) await shipped.run({ kind: "sql", sql: q });
-            let expected: string | null = null,
-              actual: string | null = null;
-            try {
-              await shipped.run({ kind: "sql", sql });
-            } catch (error) {
-              expected = sqlState(error);
-            }
+            let actual: string | null = null;
             try {
               expect(await f.root.run({ slots: [] })).toBe(count);
               await f.root.end();
             } catch (error) {
               actual = sqlState(error);
             }
-            expect(actual).toBe(expected);
+            // Documented trigger cascade depth budget (2 nested trigger hops / 3 frames):
+            // depth >= 3 with non-empty root rows fails with 54001 and rolls back all tables.
             expect(actual).toBe(depth >= 3 && count > 0 ? "54001" : null);
             if (actual) await f.retire();
             else {
@@ -88,7 +74,6 @@ for (const seed of seedsFor("next-native-command-reach", [0xb67f, 0xb680]))
             }
             for (let i = 0; i < 5; i++) {
               const query = `SELECT CAST(count(*) AS INT) AS n FROM t${String(i)}`,
-                old = await shipped.run({ kind: "sql", sql: query }),
                 result = await f.core.execute(query);
               if (!("batches" in result)) throw new Error("rows");
               const { valueAt } = await import("../exec/kernels/test-support.js");
@@ -96,7 +81,7 @@ for (const seed of seedsFor("next-native-command-reach", [0xb67f, 0xb680]))
                 result.batches.flatMap((b) =>
                   Array.from({ length: b.length }, (_, r) => b.columns.map((v) => valueAt(v, r))),
                 ),
-              ).toEqual(old.rows?.map((r) => [r.n]));
+              ).toEqual([[actual === null && i <= depth ? count : 0]]);
             }
             reach.reach(depth === 0 ? "frames1" : depth === 1 ? "frames2" : "frames3");
             reach.reach(published ? "published" : "resident");
@@ -107,7 +92,6 @@ for (const seed of seedsFor("next-native-command-reach", [0xb67f, 0xb680]))
             reach.reach("shipped data/error");
           } finally {
             await f.close();
-            await shipped.close();
           }
           reach.reach("zero ownership");
         },

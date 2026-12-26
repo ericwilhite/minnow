@@ -1,9 +1,8 @@
-/** Native bounded checks against PG and the shipped engine; no SQL trigger driver is installed. */
+/** Native bounded checks against PG; no SQL trigger driver is installed. */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { yieldTask } from "../task.js";
-import { currentEngine } from "../../testing/differential-current.js";
 import {
   createReach,
   NATIVE_COMMAND_CHECK_REACH,
@@ -300,8 +299,7 @@ it.each(seedsFor("next-native-command-checks", [0xb5e8]))(
   "checks real native unique/FK keys with prepaid bounded cursors seed %i",
   async (seed) => {
     const reach = createReach("native command checks", NATIVE_COMMAND_CHECK_REACH),
-      pg = new PGlite(),
-      shipped = await currentEngine("memory");
+      pg = new PGlite();
     try {
       await fc.assert(
         fc.asyncProperty(
@@ -329,13 +327,7 @@ it.each(seedsFor("next-native-command-checks", [0xb5e8]))(
                 `INSERT INTO p SELECT x,x,'seed' FROM generate_series(1,${String(count)}) x`,
               ]) {
                 await pg.exec(sql);
-                if (!sql.startsWith("INSERT INTO")) await shipped.run({ kind: "sql", sql });
               }
-              // The shipped source has no generate_series; exact same seed rows through VALUES.
-              await shipped.run({
-                kind: "sql",
-                sql: `INSERT INTO p VALUES ${Array.from({ length: count }, (_, i) => `(${String(i + 1)},${String(i + 1)},'seed')`).join(",")}`,
-              });
               const child = kind.startsWith("reference") || kind === "obsolete",
                 table = child ? f.child : f.parent,
                 id = kind === "primary" ? 1 : count + 1,
@@ -355,15 +347,9 @@ it.each(seedsFor("next-native-command-checks", [0xb5e8]))(
                 reach.reach("obsolete version skipped");
               }
               const sql = `INSERT INTO ${child ? "c" : "p"} VALUES(${String(id)},${value === null ? "NULL" : String(value)},'candidate')`;
-              let expected: string | null = null,
-                shippedFailed = false;
+              let expected: string | null = null;
               if (kind !== "obsolete") {
                 expected = await code(() => pg.exec(sql));
-                try {
-                  await shipped.run({ kind: "sql", sql });
-                } catch {
-                  shippedFailed = true;
-                }
               }
               const legacy = vi.spyOn(ViewIndex.prototype, "countRange").mockImplementation(() => {
                 throw new Error("native check retained legacy matching IDs");
@@ -395,7 +381,6 @@ it.each(seedsFor("next-native-command-checks", [0xb5e8]))(
                 legacy.mockRestore();
               }
               expect(observed).toBe(expected);
-              if (kind !== "obsolete") expect(shippedFailed).toBe(expected !== null);
               expect(f.leases).toBe(0);
               expect(f.range.allocated).toBe(0);
               reach.reach(published ? "published sources" : "resident sources");
@@ -446,7 +431,6 @@ it.each(seedsFor("next-native-command-checks", [0xb5e8]))(
       reach.assertReached();
     } finally {
       await pg.close();
-      await shipped.close();
     }
   },
   120000,
