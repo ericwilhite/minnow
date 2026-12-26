@@ -455,6 +455,46 @@ it("refuses a statement's wait for work that waits for the statement", async () 
   expect(await after(flush, QUIET_TICK_MS)).toBe(PENDING);
 });
 
+/** Asks again 1 ms after each answer, until the case ends. Counts its refusals. */
+const askingAgain = (ask: () => Promise<Outcome>) => {
+  const client = { on: true, refusals: 0 };
+  opened.push({
+    close: () => {
+      client.on = false;
+    },
+  });
+  void (async () => {
+    while (client.on) {
+      if ((await ask()) !== "served") client.refusals += 1;
+      await pause(1);
+    }
+  })();
+  return client;
+};
+
+it.each([
+  ["has room", 1],
+  ["lacks room", SHORT],
+])("ends a wait for work beside a client that asks again and %s", async (_, bytes) => {
+  const { governor, ask, statement } = await setup();
+  statement([]);
+  void ask("flush", SHORT, { growth: "background" });
+  const wait = work(governor, { bytes: SHORT });
+  const client = askingAgain(() => ask("reader", bytes));
+  await pause();
+  expect(wait.error).toMatchObject(refused);
+  expect(client.refusals).toBeGreaterThan(0);
+});
+
+it("ends a write that lacks room beside a client that asks again and lacks room too", async () => {
+  const { ask, statement } = await setup();
+  statement([]);
+  const commit = ask("commit", SHORT, { growth: "awaited" });
+  const client = askingAgain(() => ask("reader", SHORT));
+  expect(await after(commit)).toMatchObject(refused);
+  expect(client.refusals).toBeGreaterThan(0);
+});
+
 it("refuses a request before a wait for work, which may be all that wait needs", async () => {
   const { governor, ask, statement } = await setup();
   statement([]);

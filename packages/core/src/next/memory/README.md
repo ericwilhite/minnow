@@ -189,6 +189,9 @@ runs could free memory, the youngest waiting statement is refused.
   transaction while that transaction's caller has the next move. Its idle timeout ends the wait.
 - **Who is refused.** The youngest that lacks room. One that has room only waits for its place in
   line, and is served once the one it waits behind has gone.
+- **Newcomers do not go first.** Once the watch has refused one of those in line, a request that came
+  later is refused only when none of them waits any more. Else a client that asks again after every
+  refusal would be refused for ever, and the write it is stuck beside would never end.
 - **Repeats must end.** An attempt that is refused metadata starts again from nothing. From its second
   refusal on, `MetadataBudget.retry` also gives it as much ahead as it has grown by so far, when
   that is free. Without this, a flush could start over for every few hundred bytes.
