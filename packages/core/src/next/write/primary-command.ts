@@ -48,6 +48,7 @@ export class NativePrimaryAdapter {
   #finishing: Promise<void> | null = null;
   #closed = false;
   #closing: Promise<void> | null = null;
+  readonly #writers = new Map<number, TableWriterImpl>();
   constructor(scope: NativePrimaryScope) {
     scope.signal.throwIfAborted();
     for (const id of scope.tables) if (!scope.statement.catalog.table(id)) invalid("table");
@@ -119,8 +120,12 @@ export class NativePrimaryAdapter {
         )
       )
         invalid("row shape");
-      const writer = this.scope.statement.table(tableId),
-        sizing = writer.commandPrimarySizing(this, event, widths),
+      let writer = this.#writers.get(tableId);
+      if (writer?.def !== table) {
+        writer = this.scope.statement.table(tableId);
+        this.#writers.set(tableId, writer);
+      }
+      const sizing = writer.commandPrimarySizing(this, event, widths),
         reserve = this.scope.statement.tx.hooks.reserveCommandRows?.bind(
           this.scope.statement.tx.hooks,
         );
@@ -174,6 +179,52 @@ export class NativePrimaryAdapter {
       }
     });
   }
+  /** Single-step direct write for terminal leaf bodies with no deferred checks or triggers. */
+  writeDirect(
+    tableId: number,
+    event: WriteEvent,
+    oldRowId: number | null,
+    old: Batch | null,
+    next: Batch | null,
+    widths: readonly number[],
+    changed: readonly number[] | null,
+    commandId: number,
+  ): Promise<number | null> {
+    return this.#work(async () => {
+      if (this.#prepared || !this.scope.tables.includes(tableId)) invalid("prepared slot");
+      const table = this.scope.statement.catalog.table(tableId) ?? invalid("table");
+      let writer = this.#writers.get(tableId);
+      if (writer?.def !== table) {
+        writer = this.scope.statement.table(tableId);
+        this.#writers.set(tableId, writer);
+      }
+      const sizing = writer.commandPrimarySizing(this, event, widths),
+        hooks = this.scope.statement.tx.hooks;
+      if (!hooks.reserveCommandRows) invalid("writer reservation capability");
+      const signal = this.#signal ?? invalid("signal");
+      const credit = await hooks.reserveCommandRows(sizing.bytes, sizing.growth, signal);
+      try {
+        this.#check();
+        credit.check();
+        return await writer.commandPrimary(
+          this,
+          event,
+          oldRowId,
+          old,
+          next,
+          widths,
+          changed,
+          signal,
+          () => {
+            this.#check();
+          },
+          commandId,
+        );
+      } finally {
+        credit.release();
+      }
+    });
+  }
   finishRoot(signal?: AbortSignal): Promise<void> {
     this.#check();
     if (this.#pending || this.#prepared || this.#finishing) invalid("unfinished row at end");
@@ -212,6 +263,7 @@ export class NativePrimaryAdapter {
       this.#finishing = null;
       this.#prepared?.credit.release();
       this.#prepared = null;
+      this.#writers.clear();
       this.#pending = null;
       this.#signal = null;
       this.#scope = null;

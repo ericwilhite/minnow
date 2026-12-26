@@ -1,7 +1,7 @@
 /** Native command boundary over the root's paid registries. The action executor owns
  * complete child input capture and writes; this boundary owns incremental checkpoints.
  * This wiring alone neither supplies a compiled body host nor enables SQL firing. */
-import { ownedController, ownedSignal } from "../signals.js";
+import { ownedController, ownedSignal, sharedSignal } from "../signals.js";
 import type {
   CommandToken,
   NativeCommandBoundary,
@@ -78,6 +78,9 @@ function sameEntry(a: ReferentialEntry, b: ReferentialEntry): boolean {
 export class NativeCommandExecution implements NativeCommandBoundary {
   #scope: NativeCommandExecutionScope | null = null;
   #stop: AbortController | null = null;
+  #rootStop: AbortSignal | null = null;
+  #lastSignal: AbortSignal | null = null;
+  #lastCombined: AbortSignal | null = null;
   #jobs: Array<Promise<unknown> | null> = [];
   #actions: number[] = [];
   #failure: { reason: unknown } | null = null;
@@ -91,6 +94,7 @@ export class NativeCommandExecution implements NativeCommandBoundary {
       throw new RangeError("Native execution must be admitted");
     try {
       this.#stop = ownedController();
+      this.#rootStop = sharedSignal([scope.signal, this.#stop.signal]);
       // At most three serial body frames: one action and its incremental check per frame,
       // plus the single image helper. No task/descriptor collection grows with row count.
       this.#jobs = Array.from({ length: 2 * scope.frames + 2 }, () => null);
@@ -100,6 +104,7 @@ export class NativeCommandExecution implements NativeCommandBoundary {
       this.#jobs = [];
       this.#actions = [];
       this.#stop = null;
+      this.#rootStop = null;
       scope.charge.free(this.#bytes);
       throw error;
     }
@@ -117,24 +122,43 @@ export class NativeCommandExecution implements NativeCommandBoundary {
     this.#check(signal);
     const at = this.#jobs.indexOf(null);
     if (at < 0) invalid();
-    const stop = this.#stop ?? invalid(),
-      rootSignal = this.scope.signal,
-      operation = ownedController(),
-      combined = operation.signal;
-    const rootAbort = () => operation.abort(rootSignal.reason as unknown),
-      callerAbort = () => {
-        const reason: unknown = signal.reason;
-        operation.abort(reason);
-        this.scope.abortRoot(reason);
-      },
-      closeAbort = () => operation.abort(stop.signal.reason as unknown);
-    ownedSignal(rootSignal).addEventListener("abort", rootAbort, { once: true });
-    if (signal !== rootSignal)
-      ownedSignal(signal).addEventListener("abort", callerAbort, { once: true });
-    ownedSignal(stop.signal).addEventListener("abort", closeAbort, { once: true });
-    if (rootSignal.aborted) rootAbort();
+    const rootSignal = this.scope.signal;
+    const rootStop = this.#rootStop;
+    const fastStop =
+      rootStop !== null && (signal === rootSignal || signal === rootStop)
+        ? rootStop
+        : signal === this.#lastSignal && this.#lastCombined !== null
+          ? this.#lastCombined
+          : null;
+    if (fastStop !== null) {
+      const work = Promise.resolve()
+        .then(async () => {
+          this.#check(fastStop);
+          const value = await body(fastStop);
+          this.#check(fastStop);
+          return value;
+        })
+        .catch((reason: unknown) => {
+          this.#failure ??= { reason };
+          throw reason;
+        });
+      const pending = work.finally(() => {
+        if (this.#jobs[at] === pending) this.#jobs[at] = null;
+      });
+      this.#jobs[at] = pending;
+      return pending;
+    }
+    const stop = this.#stop ?? invalid();
+    // Cache combined signal for repeated long-lived caller signals (e.g. TriggerController).
+    const combined = sharedSignal([signal, rootSignal, stop.signal]);
+    const callerAbort = () => {
+      this.scope.abortRoot(signal.reason as unknown);
+    };
+    const ownedCaller = ownedSignal(signal);
+    ownedCaller.addEventListener("abort", callerAbort, { once: true });
     if (signal.aborted) callerAbort();
-    if (stop.signal.aborted) closeAbort();
+    this.#lastSignal = signal;
+    this.#lastCombined = combined;
     // Defer entry until its fixed job slot is installed, including synchronous callbacks.
     const work = Promise.resolve()
       .then(async () => {
@@ -148,9 +172,7 @@ export class NativeCommandExecution implements NativeCommandBoundary {
         throw reason;
       });
     const pending = work.finally(() => {
-      ownedSignal(rootSignal).removeEventListener("abort", rootAbort);
-      if (signal !== rootSignal) ownedSignal(signal).removeEventListener("abort", callerAbort);
-      ownedSignal(stop.signal).removeEventListener("abort", closeAbort);
+      ownedCaller.removeEventListener("abort", callerAbort);
       if (this.#jobs[at] === pending) this.#jobs[at] = null;
     });
     this.#jobs[at] = pending;
@@ -204,34 +226,46 @@ export class NativeCommandExecution implements NativeCommandBoundary {
   verifyCommandUnique(command: CommandToken, signal: AbortSignal): Promise<void> {
     return this.#run(signal, async (stop) => {
       const { commands, checks, following } = this.scope;
-      await commands.verify(
-        command,
-        "unique",
-        async (row, s) => {
-          if (!(await this.scope.followUnique?.defer(row, s))) await checks.verifyUnique(row, s);
-        },
-        stop,
-      );
+      if (commands.hasUniqueWork(command)) {
+        await commands.verify(
+          command,
+          "unique",
+          async (row, s) => {
+            if (!(await this.scope.followUnique?.defer(row, s))) await checks.verifyUnique(row, s);
+          },
+          stop,
+        );
+      } else {
+        commands.skipCheckpoint(command, "unique");
+      }
       this.#check(stop);
-      await following.prepare(command, stop);
+      if (commands.hasFollowWork(command)) {
+        await following.prepare(command, stop);
+      } else {
+        commands.skipCheckpoint(command, "followTargets");
+      }
     });
   }
   verifyCommandReferences(command: CommandToken, signal: AbortSignal): Promise<void> {
     return this.#run(signal, async (stop) => {
       const { commands, checks } = this.scope;
-      await commands.verify(
-        command,
-        "references",
-        async (row, s) => {
-          const table = this.scope.catalog.table(row.tableId) ?? invalid();
-          for (const fk of table.foreignKeys) {
-            this.#check(s);
-            if (fk.enforced && (await checks.referenceMustCheck(row, fk.id, s)))
-              await checks.verifyReference(row, fk.id, s);
-          }
-        },
-        stop,
-      );
+      if (commands.hasReferenceWork(command)) {
+        await commands.verify(
+          command,
+          "references",
+          async (row, s) => {
+            const table = this.scope.catalog.table(row.tableId) ?? invalid();
+            for (const fk of table.foreignKeys) {
+              this.#check(s);
+              if (fk.enforced && (await checks.referenceMustCheck(row, fk.id, s)))
+                await checks.verifyReference(row, fk.id, s);
+            }
+          },
+          stop,
+        );
+      } else {
+        commands.skipCheckpoint(command, "references");
+      }
       this.#check(stop);
       commands.retireCommand(command);
     });

@@ -468,7 +468,8 @@ class GroupSegmentImpl implements GroupSegment {
 
 class MemorySegmentImpl implements MemorySegment {
   readonly kind = "memory" as const;
-  readonly rowCount: number;
+  readonly #fixedRowCount: number;
+  readonly #live: boolean;
   /** The chunk index the reader currently borrows (−1: none). */
   borrowed = -1;
   #reads: MemoryReads | null = null;
@@ -641,7 +642,12 @@ class MemorySegmentImpl implements MemorySegment {
     readonly memtable: Memtable,
     readonly view: TableSnapshotImpl,
   ) {
-    this.rowCount = memtable.visibleRows(view.snapshot.bound);
+    this.#fixedRowCount = memtable.visibleRows(view.snapshot.bound);
+    this.#live = view.snapshot.live && memtable.state === "live";
+  }
+
+  get rowCount(): number {
+    return this.#live ? this.memtable.rowCount : this.#fixedRowCount;
   }
 
   get liveRowCount(): number {
@@ -1474,6 +1480,8 @@ export interface SnapshotParts {
   readonly onRelease?: () => void;
   /** Optional phase fence for current-write-prefix pins, never used for locator liveness. */
   readonly checkRead?: () => void;
+  /** When true, live memtable segments reflect rows appended after view construction. */
+  readonly live?: boolean;
 }
 
 export class SnapshotImpl implements Snapshot {
@@ -1484,6 +1492,7 @@ export class SnapshotImpl implements Snapshot {
   readonly shared: Shared;
   readonly state: WriteState;
   readonly pages: Shared["space"];
+  readonly live: boolean;
   readonly #pin: SpacePin;
   readonly #reader: number;
   readonly #statementView: boolean;
@@ -1505,6 +1514,7 @@ export class SnapshotImpl implements Snapshot {
     this.catalog = parts.catalog;
     this.shared = parts.shared;
     this.pages = parts.shared.space;
+    this.live = parts.live === true;
     this.#pin = parts.shared.pinState(parts.state, parts.label);
     this.#reader = parts.shared.readers.open();
     this.#statementView = parts.statementView;

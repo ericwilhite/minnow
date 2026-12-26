@@ -540,18 +540,28 @@ async function executeNativeCommandAttempt(
       funding: {
         metadata: paid.metadata,
         source: paid.source,
-        prepareMetadata: (n, s) => paid.prepareMetadata(n, s),
+        prepareMetadata: (n, s) => {
+          s.throwIfAborted();
+          return paid.metadata.held - paid.metadata.allocated >= n
+            ? Promise.resolve()
+            : paid.prepareMetadata(n, s);
+        },
         prepareSource: (n, s) => paid.prepareSource(n, s),
-        prepareRules: (_table, _image, _phase, s) => paid.protectRules(prepared.ruleBytes, s),
+        prepareRules: (_table, _image, _phase, s) =>
+          paid.rules.held >= prepared.ruleBytes
+            ? Promise.resolve()
+            : paid.protectRules(prepared.ruleBytes, s),
         releaseIdleStep: () => paid.releaseIdleStep(),
         prepareEnd: (s) => paid.prepareEnd(s),
         sourceRoom: () => paid.sourceRoom,
       },
-      checkpoint: async () => {
+      checkpoint: () => {
         signal.throwIfAborted();
         const pause = pauseIfDue({ signal });
-        if (pause) await pause;
-        signal.throwIfAborted();
+        if (pause === undefined) return;
+        return pause.then(() => {
+          signal.throwIfAborted();
+        });
       },
     });
     const rowCount = await root.run({ slots: bound.slots.slice(0, plan.placeholderCount) });

@@ -420,6 +420,8 @@ export class NativeCommandRoot {
           charge,
           signal,
           checks,
+          needsLineage: (command, tableId) =>
+            this.#host?.hasOtherFrameOnTable(command, tableId) ?? true,
           releaseIdleStep: () => this.scope.funding.releaseIdleStep(),
           prepareRules: (table, images, phase, signal) =>
             this.scope.funding.prepareRules(table, images, phase, signal),
@@ -504,6 +506,7 @@ export class NativeCommandRoot {
         prefix,
         rows,
         targets,
+        primary,
         charge,
         signal,
         abortRoot: (r) => this.#abort(r),
@@ -537,9 +540,14 @@ export class NativeCommandRoot {
     );
     this.#check();
   }
-  async #checkpoint() {
+  #checkpoint(): MaybePromise<void> {
     this.signal.throwIfAborted();
-    await this.scope.checkpoint();
+    const pending = this.scope.checkpoint();
+    if (pending instanceof Promise) {
+      return pending.then(() => {
+        this.signal.throwIfAborted();
+      });
+    }
     this.signal.throwIfAborted();
   }
   run(parameters: BoundParameters): Promise<number> {

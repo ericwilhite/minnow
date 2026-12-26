@@ -40,7 +40,10 @@ export class RegistryTargets {
   readonly #stop = ownedController();
   #scope: RegistryTargetScope | null;
   #record: Uint8Array | null = null;
+  #recordView: DataView | null = null;
   #next = 0;
+  readonly #notedTables = new Set<number>();
+  #hasCaptures = false;
   #pending: Promise<unknown> | null = null;
   #closed = false;
   #closing: Promise<void> | null = null;
@@ -57,6 +60,7 @@ export class RegistryTargets {
       throw new RangeError("Target metadata must be admitted");
     try {
       this.#record = new Uint8Array(128);
+      this.#recordView = viewOf(this.#record);
     } catch (error) {
       this.#scope = null;
       scope.charge.free(REGISTRY_TARGET_BYTES);
@@ -82,27 +86,38 @@ export class RegistryTargets {
     this.#pending = pending;
     return pending;
   }
+  get hasCaptures(): boolean {
+    return this.#hasCaptures;
+  }
   async #resolve(tableId: number, id: number): Promise<CapturedRowIdentity | null> {
     rowId(tableId);
     rowId(id);
+    if (!this.#notedTables.has(tableId)) return { tableId, rowId: id, originalId: id };
     const record = this.#record;
-    if (!record) invalid();
+    const view = this.#recordView;
+    if (!record || !view) invalid();
     const found = await this.scope.directory.get(LINEAGE, id, record, tableId);
     this.#check();
     if (!found) return { tableId, rowId: id, originalId: id };
-    const originalId = viewOf(record).getFloat64(0, true);
+    const originalId = view.getFloat64(0, true);
     rowId(originalId);
     if (originalId !== id) {
       if (!(await this.scope.directory.get(LINEAGE, originalId, record, tableId))) corrupt();
       this.#check();
-      if (viewOf(record).getFloat64(0, true) !== originalId) corrupt();
+      if (view.getFloat64(0, true) !== originalId) corrupt();
     }
-    const current = viewOf(record).getFloat64(8, true);
+    const current = view.getFloat64(8, true);
     if (current === -1) return null;
     if (!Number.isSafeInteger(current) || current < originalId) corrupt();
     return { tableId, rowId: current, originalId };
   }
   resolve(tableId: number, id: number): Promise<CapturedRowIdentity | null> {
+    if (!this.#notedTables.has(tableId) && !this.#pending) {
+      this.#check();
+      rowId(tableId);
+      rowId(id);
+      return Promise.resolve({ tableId, rowId: id, originalId: id });
+    }
     return this.#work(() => this.#resolve(tableId, id));
   }
   /** Record AFTER a native accepted update/delete, with actual old/new native IDs. An old
@@ -116,9 +131,10 @@ export class RegistryTargets {
         if (after <= before) invalid();
       }
       const current = await this.#resolve(tableId, before),
-        record = this.#record;
-      if (current?.rowId !== before || !record) invalid();
-      const view = viewOf(record);
+        record = this.#record,
+        view = this.#recordView;
+      if (current?.rowId !== before || !record || !view) invalid();
+      this.#notedTables.add(tableId);
       record.fill(0);
       view.setFloat64(0, current.originalId, true);
       view.setFloat64(8, after ?? -1, true);
@@ -140,6 +156,7 @@ export class RegistryTargets {
   capture(
     source: (signal: AbortSignal) => AsyncIterable<NativeRowIdentity>,
   ): Promise<RowTargetRange> {
+    this.#hasCaptures = true;
     return this.#work(async () => {
       // Linked for this capture (next/signals.ts), not `AbortSignal.any`, so listeners are
       // released when the capture ends; `#check` reads the scope signal and `linked.check()` both.
@@ -237,6 +254,8 @@ export class RegistryTargets {
       this.#stop.abort(new TypeError("Native targets are closed"));
       await this.#pending?.catch(() => undefined);
       this.#record = null;
+      this.#recordView = null;
+      this.#notedTables.clear();
       this.#pending = null;
       this.#failure = null;
       this.scope.charge.free(REGISTRY_TARGET_BYTES);

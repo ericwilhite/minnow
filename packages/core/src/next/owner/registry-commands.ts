@@ -56,6 +56,13 @@ export interface AcceptedCommandRow {
   readonly oldRowId: number | null;
   readonly newRowId: number | null;
 }
+export interface AcceptedCommandHints {
+  readonly unique?: boolean;
+  readonly references?: boolean;
+  readonly follow?: boolean;
+  readonly hasReferential?: boolean;
+}
+const INLINE_TARGET_CAPACITY = 8;
 interface Frame {
   readonly command: CommandToken;
   readonly budget: number;
@@ -69,6 +76,13 @@ interface Frame {
   uniqueCount: number;
   referencesCount: number;
   followTargetsCount: number;
+  inlineTableId: number;
+  readonly inlineTargets: Float64Array;
+  inlineCount: number;
+  spilledTargets: boolean;
+  needsUnique: boolean;
+  needsReferences: boolean;
+  needsFollow: boolean;
 }
 export interface RegistryCommandScope {
   readonly rootId: number;
@@ -151,6 +165,14 @@ export class RegistryCommands {
     this.#pending = pending;
     return pending;
   }
+  /** Allocates a fresh monotonic command ID for a terminal direct body without a frame. */
+  allocateDirectId(): number {
+    this.#check();
+    const id = this.#next + 1;
+    if (!Number.isSafeInteger(id)) throw new RangeError("Native command ID space exhausted");
+    this.#next = id;
+    return id;
+  }
   beginCommand(frameId: number, triggerBudget: number): CommandToken {
     this.#check();
     positive(frameId);
@@ -178,6 +200,13 @@ export class RegistryCommands {
       uniqueCount: 0,
       referencesCount: 0,
       followTargetsCount: 0,
+      inlineTableId: 0,
+      inlineTargets: new Float64Array(INLINE_TARGET_CAPACITY),
+      inlineCount: 0,
+      spilledTargets: false,
+      needsUnique: false,
+      needsReferences: false,
+      needsFollow: false,
     };
     return command;
   }
@@ -185,12 +214,76 @@ export class RegistryCommands {
   budget(command: CommandToken): number {
     return this.#frame(command).budget;
   }
+  hasUniqueWork(command: CommandToken): boolean {
+    const frame = this.#frame(command);
+    return frame.needsUnique && frame.count > frame.uniqueCount;
+  }
+  hasReferenceWork(command: CommandToken): boolean {
+    const frame = this.#frame(command);
+    return frame.needsReferences && frame.count > frame.referencesCount;
+  }
+  hasFollowWork(command: CommandToken): boolean {
+    const frame = this.#frame(command);
+    return frame.needsFollow && frame.count > frame.followTargetsCount;
+  }
+  skipCheckpoint(command: CommandToken, kind: "unique" | "references" | "followTargets"): void {
+    const frame = this.#frame(command);
+    if (frame.checking) invalid();
+    frame[kind] = frame.tail;
+    if (kind === "unique") frame.uniqueCount = frame.count;
+    else if (kind === "references") frame.referencesCount = frame.count;
+    else frame.followTargetsCount = frame.count;
+  }
+  async #putTargetInDirectory(
+    commandId: number,
+    tableId: number,
+    rowId: number,
+    check: () => void,
+  ): Promise<boolean> {
+    const record = this.#record ?? invalid();
+    const present = await this.scope.directory.get(TARGET_NAMESPACE, tableId, record, commandId);
+    check();
+    const header = viewOf(record);
+    let namespace: number;
+    if (present) {
+      namespace = header.getFloat64(0, true);
+      if (
+        !Number.isSafeInteger(namespace) ||
+        namespace < 1 ||
+        header.getFloat64(8, true) !== tableId ||
+        header.getFloat64(16, true) !== commandId
+      )
+        corrupt();
+    } else {
+      positive(this.#nextTargets + 1);
+      namespace = ++this.#nextTargets;
+      record.fill(0);
+      header.setFloat64(0, namespace, true);
+      header.setFloat64(8, tableId, true);
+      header.setFloat64(16, commandId, true);
+      await this.scope.directory.put(TARGET_NAMESPACE, tableId, record, commandId);
+      check();
+    }
+    const block = Math.floor(rowId / 1024),
+      bit = rowId % 1024,
+      byte = Math.floor(bit / 8),
+      mask = 1 << (bit % 8);
+    await this.scope.directory.get(TARGET_BITMAP, block, record, namespace);
+    check();
+    const seen = ((record[byte] ?? 0) & mask) !== 0;
+    if (!seen) {
+      record[byte] = (record[byte] ?? 0) | mask;
+      await this.scope.directory.put(TARGET_BITMAP, block, record, namespace);
+      check();
+    }
+    return seen;
+  }
   /** SQL join/body repeat policy is command-local. RI inputs with proven unique captured
    * targets do not use this tracker: separate actions may legally rewrite the same child.
    * Caller validates the input's statement origin and supplies its original target identity;
    * conflict versions resolve through lineage first, rather than using a rewritten physical ID.
-   * Both namespaces and 1024-row bitmaps use the shared paged directory, never a file/Set
-   * per command. The existing prepaid record is the only bitmap workspace. */
+   * Up to 8 targets of one table stay inline on the active frame; beyond that, namespaces and
+   * 1024-row bitmaps spill into the shared paged directory, never a file/Set per command. */
   testAndSetTarget(
     command: CommandToken,
     tableId: number,
@@ -203,47 +296,47 @@ export class RegistryCommands {
       signal.throwIfAborted();
       input.check();
     };
-    check();
+    const frame = this.#frame(command);
+    signal.throwIfAborted();
+    input.check();
     positive(tableId);
     if (!Number.isSafeInteger(rowId) || rowId < 0) invalid();
+    if (!frame.spilledTargets && !this.#pending) {
+      if (frame.inlineCount === 0) {
+        frame.inlineTableId = tableId;
+        frame.inlineTargets[0] = rowId;
+        frame.inlineCount = 1;
+        return Promise.resolve(false);
+      }
+      if (frame.inlineTableId === tableId) {
+        const targets = frame.inlineTargets;
+        const count = frame.inlineCount;
+        for (let i = 0; i < count; i++) {
+          if (targets[i] === rowId) return Promise.resolve(true);
+        }
+        if (count < INLINE_TARGET_CAPACITY) {
+          targets[count] = rowId;
+          frame.inlineCount = count + 1;
+          return Promise.resolve(false);
+        }
+      }
+    }
     return this.#work(async () => {
-      const record = this.#record ?? invalid();
-      const present = await this.scope.directory.get(TARGET_NAMESPACE, tableId, record, command.id);
-      check();
-      const header = viewOf(record);
-      let namespace: number;
-      if (present) {
-        namespace = header.getFloat64(0, true);
-        if (
-          !Number.isSafeInteger(namespace) ||
-          namespace < 1 ||
-          header.getFloat64(8, true) !== tableId ||
-          header.getFloat64(16, true) !== command.id
-        )
-          corrupt();
-      } else {
-        positive(this.#nextTargets + 1);
-        namespace = ++this.#nextTargets;
-        record.fill(0);
-        header.setFloat64(0, namespace, true);
-        header.setFloat64(8, tableId, true);
-        header.setFloat64(16, command.id, true);
-        await this.scope.directory.put(TARGET_NAMESPACE, tableId, record, command.id);
-        check();
+      if (!frame.spilledTargets) {
+        frame.spilledTargets = true;
+        const prevTable = frame.inlineTableId;
+        const prevCount = frame.inlineCount;
+        frame.inlineCount = 0;
+        for (let i = 0; i < prevCount; i++) {
+          await this.#putTargetInDirectory(
+            command.id,
+            prevTable,
+            frame.inlineTargets[i] ?? 0,
+            check,
+          );
+        }
       }
-      const block = Math.floor(rowId / 1024),
-        bit = rowId % 1024,
-        byte = Math.floor(bit / 8),
-        mask = 1 << (bit % 8);
-      await this.scope.directory.get(TARGET_BITMAP, block, record, namespace);
-      check();
-      const seen = ((record[byte] ?? 0) & mask) !== 0;
-      if (!seen) {
-        record[byte] = (record[byte] ?? 0) | mask;
-        await this.scope.directory.put(TARGET_BITMAP, block, record, namespace);
-        check();
-      }
-      return seen;
+      return this.#putTargetInDirectory(command.id, tableId, rowId, check);
     });
   }
   async #get(kind: number, id: number): Promise<DataView> {
@@ -253,7 +346,7 @@ export class RegistryCommands {
     this.#check();
     return viewOf(record);
   }
-  accept(row: AcceptedCommandRow): Promise<void> {
+  accept(row: AcceptedCommandRow, hints?: AcceptedCommandHints): Promise<void> {
     const frame = this.#frame(row.command);
     positive(row.tableId);
     positive(row.images.row);
@@ -266,6 +359,27 @@ export class RegistryCommands {
       (row.event === "update" && (row.oldRowId === null || row.newRowId === null))
     )
       invalid();
+    // Fast path: when no checkpoint (unique, references, follow) and no referential entry
+    // will ever inspect this accepted row (e.g. a leaf trigger body on an unconstrained table),
+    // skip writing an ACCEPTED record to RegistryDirectory.
+    if (
+      hints?.unique === false &&
+      hints.references === false &&
+      hints.follow === false &&
+      hints.hasReferential === false &&
+      !frame.needsUnique &&
+      !frame.needsReferences &&
+      !frame.needsFollow &&
+      frame.tail === 0 &&
+      !this.#pending
+    ) {
+      positive(frame.count + 1);
+      frame.count++;
+      frame.uniqueCount = frame.count;
+      frame.referencesCount = frame.count;
+      frame.followTargetsCount = frame.count;
+      return Promise.resolve();
+    }
     return this.#work(async () => {
       const record = this.#record;
       if (!record) invalid();
@@ -290,6 +404,15 @@ export class RegistryCommands {
       frame.tail = row.images.row;
       positive(frame.count + 1);
       frame.count++;
+      if (hints === undefined) {
+        frame.needsUnique = true;
+        frame.needsReferences = true;
+        frame.needsFollow = true;
+      } else {
+        if (hints.unique !== false) frame.needsUnique = true;
+        if (hints.references !== false) frame.needsReferences = true;
+        if (hints.follow !== false) frame.needsFollow = true;
+      }
     });
   }
   async #row(

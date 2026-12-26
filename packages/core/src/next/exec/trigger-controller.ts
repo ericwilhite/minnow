@@ -417,11 +417,13 @@ export class TriggerController implements NativeRowHooks {
             invalid("referential entry origin");
           add({ kind: "referential", name: entry.sortName, id: entry.id });
         }
-        await sortInSlices(
-          frame.order,
-          (a, b) => compareNames(a.name, b.name) || a.id - b.id,
-          this.#scope.work,
-        );
+        if (frame.order.length > 1) {
+          await sortInSlices(
+            frame.order,
+            (a, b) => compareNames(a.name, b.name) || a.id - b.id,
+            this.#scope.work,
+          );
+        }
         for (const entry of frame.order) {
           this.#check();
           await frame.queue.append({
@@ -444,6 +446,19 @@ export class TriggerController implements NativeRowHooks {
     this.#check();
     if (budget < 0) depth();
     for (const body of program.bodies) {
+      if (
+        this.#scope.host.tryRunDirectBody !== undefined &&
+        (await this.#scope.host.tryRunDirectBody({
+          ownerTableId: body.ownerTableId,
+          plan: body.plan,
+          body: body.body,
+          images,
+          signal: this.#scope.work.signal,
+        }))
+      ) {
+        this.#check();
+        continue;
+      }
       const frame = await this.#newFrame(budget - 1);
       let failure: { reason: unknown } | null = null;
       try {

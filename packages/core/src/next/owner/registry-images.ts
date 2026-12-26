@@ -11,9 +11,10 @@ import {
   type RowImageRef,
 } from "../access/statement-command.js";
 import { SpillCorruptionError } from "../spill/contract.js";
-import { samePhysicalType } from "../types.js";
+import { layoutOf, samePhysicalType } from "../types.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import type { Batch, Vector } from "../vector/vector.js";
+import { flatOf, isValidSlot, slotIndex } from "../exec/kernels/vectors.js";
 import type { RegistryDirectory } from "./registry-directory.js";
 import type { RegistryFragments } from "./registry-fragments.js";
 import {
@@ -73,6 +74,7 @@ export interface RegistryImageScope {
 }
 const viewOf = (bytes: Uint8Array) =>
   new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+const NOOP = (): void => undefined;
 function state(): never {
   throw new TypeError("Invalid or retired native row image");
 }
@@ -88,9 +90,27 @@ export class RegistryImages {
   readonly #stop = ownedController();
   #signal: AbortSignal | null = null;
   #header: Uint8Array | null = null;
+  #headerView: DataView | null = null;
   #scalar: Uint8Array | null = null;
+  #scalarView: DataView | null = null;
   #nextImage = 0;
   #nextScalar = 0;
+  #transient: {
+    readonly id: number;
+    readonly tableId: number;
+    readonly old: readonly Vector[] | null;
+    readonly next: readonly Vector[] | null;
+    readonly widths: readonly number[];
+  } | null = null;
+  #cacheTargetId = 0;
+  #cached: {
+    readonly id: number;
+    readonly tableId: number;
+    readonly old: readonly Vector[] | null;
+    readonly next: readonly Vector[] | null;
+    readonly widths: readonly number[];
+    readonly bytes: number;
+  } | null = null;
   #pending: Promise<unknown> | null = null;
   #lease: Promise<void> | null = null;
   #closed = false;
@@ -109,9 +129,15 @@ export class RegistryImages {
     try {
       this.#signal = AbortSignal.any([scope.signal, this.#stop.signal]);
       this.#header = new Uint8Array(128);
+      this.#headerView = viewOf(this.#header);
       this.#scalar = new Uint8Array(128);
+      this.#scalarView = viewOf(this.#scalar);
     } catch (error) {
       this.#header = this.#scalar = null;
+      this.#headerView = this.#scalarView = null;
+      this.#transient = null;
+      this.#cacheTargetId = 0;
+      this.#clearCached();
       this.#signal = null;
       scope.charge.free(REGISTRY_IMAGE_BYTES);
       throw error;
@@ -140,6 +166,54 @@ export class RegistryImages {
     if (!Number.isSafeInteger(id) || id < 1 || !(await this.scope.directory.get(kind, id, into)))
       corrupt();
     this.#check();
+  }
+  /**
+   * Registers a single-use in-memory 1-row image for a terminal leaf body (no triggers, FKs,
+   * generated columns, or unique checks on the target). Caller retains the underlying vectors
+   * until `readRowImages` releases its lease (or `clearTransient` is called).
+   */
+  appendTransient(
+    tableId: number,
+    old: readonly Vector[] | null,
+    next: readonly Vector[] | null,
+  ): RowImageRef {
+    this.#check();
+    if (this.#pending || this.#lease || this.#transient !== null) state();
+    const table = this.scope.catalog.table(tableId);
+    if (!table || (!old && !next)) state();
+    const widths = new Array<number>(table.columns.length).fill(0);
+    if (next !== null) {
+      if (next.length !== table.columns.length) state();
+      for (let c = 0; c < table.columns.length; c++) {
+        const col = table.columns[c];
+        const vec = next[c];
+        if (!col || vec?.length !== 1 || !samePhysicalType(vec.type, col.type)) state();
+        if (layoutOf(col.type) === "varlen" && isValidSlot(vec, 0)) {
+          const flat = flatOf(vec);
+          const slot = slotIndex(vec, 0);
+          if (flat.data.layout === "varlen") {
+            widths[c] = Math.max(
+              0,
+              (flat.data.offsets[slot + 1] ?? 0) - (flat.data.offsets[slot] ?? 0),
+            );
+          }
+        }
+      }
+    }
+    if (old !== null) {
+      if (old.length !== table.columns.length) state();
+      for (let c = 0; c < table.columns.length; c++) {
+        const col = table.columns[c];
+        const vec = old[c];
+        if (!col || vec?.length !== 1 || !samePhysicalType(vec.type, col.type)) state();
+      }
+    }
+    const id = (this.#nextImage = nextId(this.#nextImage));
+    this.#transient = { id, tableId: table.id, old, next, widths };
+    return { spoolId: this.scope.rootId, row: id };
+  }
+  clearTransient(ref: RowImageRef | null): void {
+    if (ref !== null && this.#transient?.id === ref.row) this.#transient = null;
   }
   async append(
     tableId: number,
@@ -197,10 +271,11 @@ export class RegistryImages {
             !samePhysicalType(vector.type, column.type)
           )
             state();
-          await this.scope.checkpoint();
+          const cp = this.scope.checkpoint();
+          if (cp instanceof Promise) await cp;
           this.#check();
           const id = (this.#nextScalar = nextId(this.#nextScalar)),
-            view = viewOf(scalar);
+            view = this.#scalarView ?? viewOf(scalar);
           scalar.fill(0);
           view.setFloat64(0, heads[side] ?? 0, true);
           view.setFloat64(8, column.id, true);
@@ -218,7 +293,7 @@ export class RegistryImages {
         }
       }
       const id = (this.#nextImage = nextId(this.#nextImage)),
-        view = viewOf(header);
+        view = this.#headerView ?? viewOf(header);
       header.fill(0);
       view.setFloat64(0, heads[0] ?? 0, true);
       view.setFloat64(8, heads[1] ?? 0, true);
@@ -317,7 +392,7 @@ export class RegistryImages {
       }
       if (cursor !== 0) corrupt();
       const id = (this.#nextImage = nextId(this.#nextImage)),
-        view = viewOf(header);
+        view = this.#headerView ?? viewOf(header);
       header.fill(0);
       view.setFloat64(0, oldHead, true);
       view.setFloat64(8, first, true);
@@ -425,24 +500,205 @@ export class RegistryImages {
     table: RegistryImageTable,
     head: number,
     selected: readonly number[] | null,
-    visit: (position: number, scalar: Uint8Array) => Promise<void>,
+    visit: (position: number, scalar: Uint8Array) => MaybePromise<void>,
     signal: AbortSignal,
   ): Promise<void> {
     const scalar = this.#scalar;
-    if (!scalar) state();
-    for (const [position, column] of table.columns.entries()) {
+    const view = this.#scalarView;
+    if (!scalar || !view) state();
+    for (let position = 0; position < table.columns.length; position++) {
+      const column = table.columns[position];
+      if (!column) corrupt();
       this.#check(signal);
-      await this.scope.checkpoint();
+      const cp = this.scope.checkpoint();
+      if (cp instanceof Promise) await cp;
       this.#check(signal);
       await this.#get(SCALAR, head, scalar);
       this.#check(signal);
-      const view = viewOf(scalar),
-        next = view.getFloat64(0, true);
+      const next = view.getFloat64(0, true);
       if (view.getFloat64(8, true) !== column.id) corrupt();
-      if (selected === null || selected.includes(column.id)) await visit(position, scalar);
+      if (selected === null || selected.includes(column.id)) {
+        const res = visit(position, scalar);
+        if (res instanceof Promise) await res;
+      }
       head = next;
     }
     if (head !== 0) corrupt();
+  }
+  enableRowCache(imageId: number): void {
+    this.#cacheTargetId = imageId;
+    if (this.#cached !== null && this.#cached.id !== imageId) this.#clearCached();
+  }
+  clearRowCache(): void {
+    this.#cacheTargetId = 0;
+    this.#clearCached();
+  }
+  #clearCached(): void {
+    const entry = this.#cached;
+    if (entry === null) return;
+    this.#cached = null;
+    this.#scope?.charge.free(entry.bytes);
+  }
+  /**
+   * Fast non-copying binding lookup for direct trigger bodies. Hits the 1-row resident cache when
+   * available, or reads only the requested scalar columns into a short-lived charged slice without
+   * waiting. Returns null if the row does not fit the small-row budget so the caller falls back.
+   */
+  async readBindingsFast(
+    ref: RowImageRef,
+    tableId: number,
+    bindings: ReadonlyArray<{
+      readonly source: "old" | "new";
+      readonly position: number;
+      readonly columnId: number;
+    }>,
+    signal: AbortSignal,
+  ): Promise<{ readonly vectors: readonly Vector[]; readonly release: () => void } | null> {
+    this.#check(signal);
+    this.#origin(ref);
+    if (bindings.length === 0) return { vectors: [], release: NOOP };
+    const cached = this.#cached;
+    if (cached !== null && cached.id === ref.row) {
+      if (cached.tableId !== tableId) state();
+      const vectors = new Array<Vector>(bindings.length);
+      for (let i = 0; i < bindings.length; i++) {
+        const b = bindings[i];
+        if (b === undefined) state();
+        const side = b.source === "old" ? cached.old : cached.next;
+        const vec = side?.[b.position];
+        if (vec === undefined) state();
+        vectors[i] = vec;
+      }
+      return { vectors, release: NOOP };
+    }
+    if (this.#pending || this.#lease) return null;
+    const populateCache = ref.row === this.#cacheTargetId;
+    return this.#work(async () => {
+      const { table, oldHead, nextHead, hasOld, hasNext } = await this.#info(ref, signal);
+      if (table.id !== tableId) state();
+      if (populateCache) {
+        let scalarBytes = 0;
+        const widths = new Array<number>(table.columns.length).fill(0);
+        const measure = (recordWidth: boolean) => (position: number, scalar: Uint8Array) => {
+          const column = table.columns[position];
+          if (!column) corrupt();
+          scalarBytes += registryScalarBytes(scalar, column.type);
+          if (recordWidth) widths[position] = registryScalarVarlenBytes(scalar, column.type);
+        };
+        if (hasOld) await this.#walk(table, oldHead, null, measure(false), signal);
+        if (hasNext) await this.#walk(table, nextHead, null, measure(true), signal);
+        const bytes = 2 * table.columns.length * 256 + scalarBytes;
+        if (scalarBytes > 4096 || bytes > 16384 || !this.scope.charge.allocate(bytes)) return null;
+        const old = hasOld ? new Array<Vector>(table.columns.length) : null;
+        const next = hasNext ? new Array<Vector>(table.columns.length) : null;
+        let stored = false;
+        try {
+          const load = (target: Vector[]) => async (position: number, scalar: Uint8Array) => {
+            const column = table.columns[position];
+            if (!column) corrupt();
+            target[position] = await loadRegistryScalar(
+              scalar,
+              column.type,
+              this.scope.fragments,
+              this.scope.charge,
+              async () => {
+                const cp = this.scope.checkpoint();
+                if (cp instanceof Promise) await cp;
+                this.#check(signal);
+              },
+              signal,
+            );
+            this.#check(signal);
+          };
+          if (old) await this.#walk(table, oldHead, null, load(old), signal);
+          if (next) await this.#walk(table, nextHead, null, load(next), signal);
+          this.#clearCached();
+          this.#cached = { id: ref.row, tableId: table.id, old, next, widths, bytes };
+          stored = true;
+        } finally {
+          if (!stored) this.scope.charge.free(bytes);
+        }
+        const vectors = new Array<Vector>(bindings.length);
+        for (let i = 0; i < bindings.length; i++) {
+          const b = bindings[i];
+          if (b === undefined) state();
+          const side = b.source === "old" ? old : next;
+          const vec = side?.[b.position];
+          if (vec === undefined) state();
+          vectors[i] = vec;
+        }
+        return { vectors, release: NOOP };
+      }
+      const oldCols: number[] = [];
+      const newCols: number[] = [];
+      for (const b of bindings) {
+        if (b.source === "old") {
+          if (!hasOld) state();
+          if (!oldCols.includes(b.columnId)) oldCols.push(b.columnId);
+        } else {
+          if (!hasNext) state();
+          if (!newCols.includes(b.columnId)) newCols.push(b.columnId);
+        }
+      }
+      let scalarBytes = 0;
+      const measure = (position: number, scalar: Uint8Array) => {
+        const column = table.columns[position];
+        if (!column) corrupt();
+        scalarBytes += registryScalarBytes(scalar, column.type);
+      };
+      if (oldCols.length > 0) await this.#walk(table, oldHead, oldCols, measure, signal);
+      if (newCols.length > 0) await this.#walk(table, nextHead, newCols, measure, signal);
+      const held = (oldCols.length + newCols.length) * 256 + scalarBytes;
+      if (scalarBytes > 4096 || held > 16384 || !this.scope.charge.allocate(held)) return null;
+      const loadedOld =
+        oldCols.length > 0 ? new Array<Vector | undefined>(table.columns.length) : null;
+      const loadedNew =
+        newCols.length > 0 ? new Array<Vector | undefined>(table.columns.length) : null;
+      let handed = false;
+      try {
+        const load =
+          (target: Array<Vector | undefined>) => async (position: number, scalar: Uint8Array) => {
+            const column = table.columns[position];
+            if (!column) corrupt();
+            target[position] = await loadRegistryScalar(
+              scalar,
+              column.type,
+              this.scope.fragments,
+              this.scope.charge,
+              async () => {
+                const cp = this.scope.checkpoint();
+                if (cp instanceof Promise) await cp;
+                this.#check(signal);
+              },
+              signal,
+            );
+            this.#check(signal);
+          };
+        if (loadedOld) await this.#walk(table, oldHead, oldCols, load(loadedOld), signal);
+        if (loadedNew) await this.#walk(table, nextHead, newCols, load(loadedNew), signal);
+        const vectors = new Array<Vector>(bindings.length);
+        for (let i = 0; i < bindings.length; i++) {
+          const b = bindings[i];
+          if (b === undefined) state();
+          const vec = (b.source === "old" ? loadedOld : loadedNew)?.[b.position];
+          if (vec === undefined) state();
+          vectors[i] = vec;
+        }
+        let freed = false;
+        const charge = this.scope.charge;
+        handed = true;
+        return {
+          vectors,
+          release: () => {
+            if (freed) return;
+            freed = true;
+            charge.free(held);
+          },
+        };
+      } finally {
+        if (!handed) this.scope.charge.free(held);
+      }
+    });
   }
   readRowBindings(
     ref: RowImageRef,
@@ -452,6 +708,79 @@ export class RegistryImages {
     return this.#read(ref, projection, signal);
   }
   async readRowImages(ref: RowImageRef, signal: AbortSignal): Promise<RowImageLease> {
+    if (
+      this.#transient !== null &&
+      ref.spoolId === this.scope.rootId &&
+      ref.row === this.#transient.id
+    ) {
+      this.#check(signal);
+      if (this.#pending || this.#lease) state();
+      const entry = this.#transient;
+      const oldBatch: Batch | null =
+        entry.old === null ? null : { length: 1, selection: null, columns: entry.old };
+      const nextBatch: Batch | null =
+        entry.next === null ? null : { length: 1, selection: null, columns: entry.next };
+      let released = false,
+        retire!: () => void;
+      this.#lease = new Promise<void>((resolve) => {
+        retire = resolve;
+      });
+      const check = () => {
+        if (released) state();
+      };
+      return {
+        tableId: entry.tableId,
+        get old() {
+          check();
+          return oldBatch;
+        },
+        get new() {
+          check();
+          return nextBatch;
+        },
+        release: () => {
+          if (released) return;
+          released = true;
+          if (this.#transient === entry) this.#transient = null;
+          this.#lease = null;
+          retire();
+        },
+      };
+    }
+    if (this.#cached !== null && ref.spoolId === this.scope.rootId && ref.row === this.#cached.id) {
+      this.#check(signal);
+      if (this.#pending || this.#lease) state();
+      const entry = this.#cached;
+      const oldBatch: Batch | null =
+        entry.old === null ? null : { length: 1, selection: null, columns: entry.old };
+      const nextBatch: Batch | null =
+        entry.next === null ? null : { length: 1, selection: null, columns: entry.next };
+      let released = false,
+        retire!: () => void;
+      this.#lease = new Promise<void>((resolve) => {
+        retire = resolve;
+      });
+      const check = () => {
+        if (released) state();
+      };
+      return {
+        tableId: entry.tableId,
+        get old() {
+          check();
+          return oldBatch;
+        },
+        get new() {
+          check();
+          return nextBatch;
+        },
+        release: () => {
+          if (released) return;
+          released = true;
+          this.#lease = null;
+          retire();
+        },
+      };
+    }
     const lease = await this.#read(ref, null, signal);
     try {
       const batch = (columns: RowBindingLease["old"]): Batch | null => {
@@ -490,11 +819,11 @@ export class RegistryImages {
   }
   async #info(ref: RowImageRef, signal: AbortSignal) {
     const header = this.#header;
-    if (!header) state();
+    const view = this.#headerView;
+    if (!header || !view) state();
     await this.#get(IMAGE, ref.row, header);
     this.#check(signal);
-    const view = viewOf(header),
-      table = this.scope.catalog.table(view.getFloat64(16, true));
+    const table = this.scope.catalog.table(view.getFloat64(16, true));
     if (
       table?.schemaVersion !== view.getFloat64(24, true) ||
       table.columns.length !== view.getUint32(36, true) ||
@@ -524,6 +853,28 @@ export class RegistryImages {
   describe(ref: RowImageRef, widths: number[], signal: AbortSignal): Promise<NativeImageShape> {
     this.#check(signal);
     this.#origin(ref);
+    if (this.#transient !== null && ref.row === this.#transient.id) {
+      if (this.#pending || this.#lease) state();
+      const entry = this.#transient;
+      if (widths.length !== entry.widths.length) state();
+      for (let i = 0; i < widths.length; i++) widths[i] = entry.widths[i] ?? 0;
+      return Promise.resolve({
+        tableId: entry.tableId,
+        hasOld: entry.old !== null,
+        hasNew: entry.next !== null,
+      });
+    }
+    if (this.#cached !== null && ref.row === this.#cached.id) {
+      if (this.#pending || this.#lease) state();
+      const entry = this.#cached;
+      if (widths.length !== entry.widths.length) state();
+      for (let i = 0; i < widths.length; i++) widths[i] = entry.widths[i] ?? 0;
+      return Promise.resolve({
+        tableId: entry.tableId,
+        hasOld: entry.old !== null,
+        hasNew: entry.next !== null,
+      });
+    }
     return this.#work(async () => {
       const { table, nextHead, hasOld, hasNext } = await this.#info(ref, signal);
       if (widths.length !== table.columns.length) state();
@@ -537,7 +888,6 @@ export class RegistryImages {
             const column = table.columns[position];
             if (!column) corrupt();
             widths[position] = registryScalarVarlenBytes(scalar, column.type);
-            return Promise.resolve();
           },
           signal,
         );
@@ -550,6 +900,12 @@ export class RegistryImages {
     projection: RowBindingProjection | null,
     signal: AbortSignal,
   ): Promise<RowBindingLease> {
+    if (this.#signal !== null && (signal === this.scope.signal || signal === this.#signal)) {
+      const own = this.#signal;
+      this.#check(own);
+      this.#origin(ref);
+      return this.#readWork(ref, projection, own);
+    }
     // Linked for this read only (next/signals.ts), released on every exit including a synchronous
     // throw from `#readWork`; any lease that arrives after a source aborted is released
     // (`withLinkedSignal`).
@@ -584,7 +940,7 @@ export class RegistryImages {
             new: hasNext ? new Array<number>(table.columns.length).fill(0) : null,
           }
         : null;
-      const measure = (side: number[] | null) => async (position: number, scalar: Uint8Array) => {
+      const measure = (side: number[] | null) => (position: number, scalar: Uint8Array) => {
         const column = table.columns[position];
         if (!column) corrupt();
         const retained = registryScalarBytes(scalar, column.type);
@@ -623,6 +979,8 @@ export class RegistryImages {
       // binding copy of each read column (bindingCopyBytes, what BindingScope charges). The lease
       // already holds every decoded payload: counting the payload again would refuse a write
       // whose need fits the cap.
+      // Free any single-row cache before a funding wait so no optional scratch survives a wait.
+      this.#clearCached();
       await this.scope.prepare(bytes + workspace + (copies ? copyBytes : 0), signal);
       this.#check(signal);
       if (!this.scope.charge.allocate(bytes)) throw new RangeError("Image lease must be admitted");
@@ -704,6 +1062,10 @@ export class RegistryImages {
       await this.#pending?.catch(() => undefined);
       await this.#lease;
       this.#header = this.#scalar = null;
+      this.#headerView = this.#scalarView = null;
+      this.#transient = null;
+      this.#cacheTargetId = 0;
+      this.#clearCached();
       this.#signal = null;
       this.#pending = null;
       this.#failure = null;

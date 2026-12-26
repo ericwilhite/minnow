@@ -1907,11 +1907,11 @@ export class StatementImpl implements Statement {
     )
       return this.#current;
     this.#current?.releaseInternal();
-    this.#current = this.#fresh();
+    this.#current = this.#fresh(undefined, undefined, true);
     return this.#current;
   }
 
-  #fresh(onRelease?: () => void, checkRead?: () => void): SnapshotImpl {
+  #fresh(onRelease?: () => void, checkRead?: () => void, live?: boolean): SnapshotImpl {
     const view = new SnapshotImpl({
       state: this.tx.hooks.state(),
       bound: ALL,
@@ -1925,6 +1925,7 @@ export class StatementImpl implements Statement {
       holdings: () => this.waitingHoldings(),
       ...(onRelease === undefined ? {} : { onRelease }),
       ...(checkRead === undefined ? {} : { checkRead }),
+      ...(live === true ? { live: true } : {}),
     });
     return this.#track(view);
   }
@@ -3820,29 +3821,25 @@ export class TableWriterImpl implements TableWriter {
     signal.throwIfAborted();
     const liveStart = this.statement.tx.undo.length;
     if (oldRowId !== null) {
-      const pin = this.statement.readOwn();
-      try {
-        const table = pin.internalTable(this.tableId),
-          locator = table.locator(oldRowId),
-          segment = table.segments[Math.floor(locator / 65536)],
-          position = locator % 65536;
-        const deleted =
-          segment?.kind === "memory"
-            ? (() => {
-                const seq = (segment as unknown as { memtable: Memtable }).memtable.deletions.get(
-                  position,
-                );
-                return seq !== undefined && seq <= pin.bound;
-              })()
-            : (await segment?.deletions())?.isDeleted(position) === true;
-        if (!segment || position >= segment.rowCount || deleted)
-          throw new TransactionStateError("Native primary target changed before continuation");
-        signal.throwIfAborted();
-        checkCommand();
-        await this.#deleteRows(table, [oldRowId], need(old).columns);
-      } finally {
-        pin.release();
-      }
+      const pin = this.statement.current();
+      const table = pin.internalTable(this.tableId),
+        locator = table.locator(oldRowId),
+        segment = table.segments[Math.floor(locator / 65536)],
+        position = locator % 65536;
+      const deleted =
+        segment?.kind === "memory"
+          ? (() => {
+              const seq = (segment as unknown as { memtable: Memtable }).memtable.deletions.get(
+                position,
+              );
+              return seq !== undefined && seq <= pin.bound;
+            })()
+          : (await segment?.deletions())?.isDeleted(position) === true;
+      if (!segment || position >= segment.rowCount || deleted)
+        throw new TransactionStateError("Native primary target changed before continuation");
+      signal.throwIfAborted();
+      checkCommand();
+      await this.#deleteRows(table, [oldRowId], need(old).columns);
     }
     let inserted: number | null = null;
     if (next) {

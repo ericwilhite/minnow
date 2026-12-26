@@ -65,6 +65,7 @@ export function openRootCredits(
 
 export class NativeRootCredits {
   readonly #stop = ownedController();
+  readonly #baseSignal: AbortSignal;
   readonly #base = { metadata: NATIVE_ROOT_CREDIT_BYTES, source: 0, rules: 0, parameters: 0 };
   readonly #wanted = { ...this.#base };
   readonly #grants: Record<Role, Grant>;
@@ -81,6 +82,7 @@ export class NativeRootCredits {
     if (!metadata.allocate(NATIVE_ROOT_CREDIT_BYTES))
       throw new Error("Native root control was not admitted");
     this.#grants = { metadata, source, rules, parameters };
+    this.#baseSignal = AbortSignal.any([scope.signal, this.#stop.signal]);
     for (const grant of grants) grant.onReclaimRequest(() => this.#reclaim());
   }
   static async open(scope: NativeRootCreditScope): Promise<NativeRootCredits> {
@@ -245,16 +247,33 @@ export class NativeRootCredits {
     this.#reclaim();
   }
   #fund(signal: AbortSignal): Promise<void> {
+    this.#check();
+    signal.throwIfAborted();
+    if (this.source.allocated !== 0) {
+      this.#reclaim();
+      let missing = 0;
+      for (const role of ROLES) {
+        const grant = this.#grants[role],
+          target = Math.max(grant.allocated, this.#wanted[role]);
+        missing += Math.max(0, target - grant.held);
+      }
+      if (missing === 0) return Promise.resolve();
+    }
+    const sameSignal = signal === this.scope.signal || signal === this.#baseSignal;
     // Linked for this funding only (next/signals.ts): several per row of a trigger body, on the
     // scope's long-lived signal, where an `AbortSignal.any` each costs Node a cleanup pass over
     // every earlier one.
-    const linked = linkSignals([this.scope.signal, this.#stop.signal, signal]);
-    const stop = linked.signal;
+    const linked = sameSignal ? null : linkSignals([this.scope.signal, this.#stop.signal, signal]);
+    const stop = linked ? linked.signal : this.#baseSignal;
+    const checkLinked = () => {
+      if (linked) linked.check();
+      else this.#baseSignal.throwIfAborted();
+    };
     const work = (async () => {
       const guard = retryGuard("native root funding");
       for (;;) {
         guard.retry();
-        linked.check();
+        checkLinked();
         this.#reclaim();
         let total = 0,
           missing = 0;
@@ -293,7 +312,7 @@ export class NativeRootCredits {
           boundary.check();
           // Check the funding's own source signals directly after the wait: if an earlier caller
           // listener stopped the abort event, the linked composite alone may not have observed it.
-          linked.check();
+          checkLinked();
           if (missing === 0) {
             boundary.check();
             return;
@@ -319,7 +338,7 @@ export class NativeRootCredits {
             signal: (waitLink = linkSignals([stop, boundary.invalidated])).signal,
           });
           boundary.check();
-          linked.check();
+          checkLinked();
           for (const [i, role] of ROLES.entries()) {
             const from = provisional[i],
               amount = delta[i]?.minimumBytes ?? 0;
@@ -328,7 +347,7 @@ export class NativeRootCredits {
             moved[i] = amount;
           }
           boundary.check();
-          linked.check();
+          checkLinked();
           return;
         } catch (error) {
           // No caller buffer can allocate before this promise resolves. Unwind ONLY
@@ -345,7 +364,7 @@ export class NativeRootCredits {
             )
               throw new Error("Native root provisional transfer rollback failed", { cause: error });
           }
-          linked.check();
+          checkLinked();
           if (!changed(error)) throw error;
         } finally {
           waitLink?.release();
@@ -357,11 +376,11 @@ export class NativeRootCredits {
     this.#pending = work;
     void work.then(
       () => {
-        linked.release();
+        linked?.release();
         if (this.#pending === work) this.#pending = null;
       },
       () => {
-        linked.release();
+        linked?.release();
         if (this.#pending === work) this.#pending = null;
       },
     );
