@@ -202,14 +202,16 @@ async function beside(free: number, run: () => Promise<unknown>): Promise<void> 
   }
 }
 
-it("tries a batch with what is free where that is little, and none where there is nothing", async () => {
+it("tries a batch with what is free where that is little, and waits for what it keeps", async () => {
   await trigger("INSERT", CASES[0][2]);
   // Less than the 8 MiB it asks for first. Row by row, these rows took 1,000 times as long.
   await beside(7 * MiB, () => db.execute(fill(1, 20)));
   expect(triggerBatchWork).toMatchObject({ statements: 1, fallbacks: 0 });
-  // Less than the 2 MiB it keeps.
+  // Less than the 2 MiB it keeps: the wait gets it, and nothing goes row by row.
+  const waits = vi.spyOn(TriggerBatches, "startLater");
   await beside(1.5 * MiB, () => db.execute(fill(21, 40)));
-  expect(triggerBatchWork).toMatchObject({ statements: 0, fallbacks: 0 });
+  expect(waits).toHaveBeenCalledTimes(1);
+  expect(triggerBatchWork).toMatchObject({ statements: 1, fallbacks: 0 });
   expect(await rows("SELECT count(*)::int FROM audit")).toEqual([[40]]);
 });
 
