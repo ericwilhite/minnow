@@ -10,7 +10,7 @@ interface DB {
   items: { id: number; amount: string; payload: string };
 }
 
-describe("kysely P1 audit regressions", () => {
+describe("kysely live query, decoding, and lifecycle edge cases", () => {
   it("removes individually closed live stores so live.refresh() succeeds", async () => {
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     const kysely = new Kysely<DB>({ dialect: new MinnowDialect({ driver: db }) });
@@ -22,7 +22,7 @@ describe("kysely P1 audit regressions", () => {
       const s1 = live(kysely.selectFrom("items").selectAll());
       const s2 = live(kysely.selectFrom("items").select("id"));
       await s1.close();
-      // Previously, live.refresh() called s1.refresh() and rejected with "Live store is closed".
+      // Closing s1 removes it from the registry so live.refresh() does not call s1.refresh().
       await expect(live.refresh()).resolves.toBeUndefined();
       await s2.close();
     } finally {

@@ -10,7 +10,7 @@ import { isEditableTarget, resolveTarget } from "./target.js";
 import type { QueryRow } from "./types.js";
 import { formatForInput, parseInput } from "./values.js";
 
-describe("devtools P2 audit regressions", () => {
+describe("devtools editing, pagination, and serialization edge cases", () => {
   it("lazily populates primaryKeys on updateBatch and executes PK edits atomically", async () => {
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     try {

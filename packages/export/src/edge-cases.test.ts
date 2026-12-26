@@ -21,7 +21,7 @@ async function collectText(stream: ReadableStream<Uint8Array>): Promise<string> 
   return new TextDecoder().decode(joined);
 }
 
-describe("export P1 audit regressions", () => {
+describe("export stream edge cases", () => {
   it("emits CSV header on 0-row queries when header is true", async () => {
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     try {
