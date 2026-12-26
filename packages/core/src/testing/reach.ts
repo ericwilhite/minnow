@@ -2179,6 +2179,33 @@ export const DISTINCT_ON_STATES = [
   "qualified expression key",
 ] as const;
 
+/** Generated DML (next/testing/dml-conformance-pglite.test.ts): the forms that ran, and refusals. */
+export const DML_CONFORMANCE_STATES = [
+  "insert",
+  "untyped constants",
+  "DO NOTHING",
+  "DO UPDATE",
+  "UPDATE FROM",
+  "DELETE USING",
+  "UPDATE",
+  "UPDATE RETURNING",
+  "DELETE RETURNING",
+  "row comparison",
+  "MERGE",
+  "no row",
+  "INSERT SELECT",
+  "UNIQUE arbiter",
+  "no arbiter",
+  "row-value SET",
+  "SET DEFAULT",
+  "short VALUES",
+  "number as TEXT",
+  "transaction",
+  "batches",
+  "refused batches",
+  "refused statement",
+] as const;
+
 /** A generated refusal campaign: both outcomes, compared against PostgreSQL. */
 export const REFUSAL_STATES = ["refused", "accepted"] as const;
 
