@@ -356,7 +356,7 @@ export { DUAL_TABLE } from "../plan/model.js";
 
 /**
  * The one-row source of a block with no FROM. Under next/ it is marked `noFrom`, so nothing that
- * walks a parse mistakes a real relation named like it for it (#69 r19 review P2-2).
+ * walks a parse mistakes a real relation named like it for it.
  */
 function noFromSource(): TableSource {
   const name = mint("dual");
@@ -13042,7 +13042,7 @@ function assertDistinctOnLeadsOrder(
   // Two spellings are one target when they are the same expression with each column reference
   // naming the same column: `b.id + 0` and `id + 0` may (names are not bound to sources yet, so
   // a bare name matches any qualifier), but `a.id + 0` and `b.id + 0` never do — they read
-  // different sources even when the column names agree (review B6 stream A 2, finding 4).
+  // different sources even when the column names agree.
   const bareColumns = (expression: Expression): Expression =>
     expression.kind === "column"
       ? { kind: "column", reference: expression.reference.split(".").at(-1) ?? "" }

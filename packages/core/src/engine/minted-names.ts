@@ -1,7 +1,7 @@
 /**
  * The one place the engine makes names for what it builds itself: the source of a query with no
  * FROM, a recursive CTE's work table, derived, set-operation and window sources, hidden sort and
- * window columns, and the optimizer's rewrite columns (#109 r2 ruling).
+ * window columns, and the optimizer's rewrite columns.
  *
  * Under next/ (`compileWithDeclaredTypes`) a minted name is NUL, a label, NUL. No SQL text can spell
  * it: next/'s tokenizer refuses NUL anywhere in a statement, and PostgreSQL has no identifier

@@ -9,8 +9,7 @@
  * (step-charge-docs.test.ts).
  */
 /* eslint-disable @typescript-eslint/prefer-for-of -- Replay charges every step of every commit
-   here: a `for...of` iterator per loop was 4.8 MB of allocation per 25 opens of 2,048 wide rows
-   in commits of 8, and its GC most of their replay's extra CPU (#70 round 13). */
+   here; a `for...of` iterator per loop adds megabytes of per-open allocation and GC pressure. */
 import { orderedSlabBytes } from "./ordered-entries.js";
 import type { TableDef } from "../access/catalog.js";
 import { MAX_LSN } from "../access/snapshot.js";
@@ -2068,8 +2067,7 @@ export function tombstoneBytes(
     | undefined,
   entries: number,
   keyBytes: number,
-  /** Keys the tombstones add: distinct, and not already in `delta` (it shares those: #70 round
-   * 6, deletes of rows that share a key charged each tombstone a key of its own). */
+  /** Keys the tombstones add: distinct, and not already in `delta` (duplicate keys share entries). */
   keys = entries,
 ): number {
   if (entries === 0) return 0;
