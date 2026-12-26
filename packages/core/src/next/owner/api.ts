@@ -241,7 +241,7 @@ export interface SqlExecutor {
   prepare(sql: string, options?: CallOptions): Promise<PreparedStatement>;
   insert(table: string, rows: WriteInput, options?: InsertOptions): Promise<Result>;
   upsert(table: string, rows: WriteInput, options?: UpsertOptions): Promise<Result>;
-  /** Rows carry the primary key plus the columns to set. */
+  /** Rows carry the primary key plus the columns to set. Two rows for one stored row are a `TypeError`. */
   update(table: string, rows: WriteInput, options?: WriteOptions): Promise<Result>;
   /** Rows carry the primary key columns only. */
   delete(table: string, keys: WriteInput, options?: WriteOptions): Promise<Result>;

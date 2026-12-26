@@ -29,6 +29,7 @@ import { allocateSelection } from "../vector/validity.js";
 import { allocateFlat, DecimalSpecial, type Batch, type FlatVector } from "../vector/vector.js";
 import { decodeUtf8, VarlenBuilder } from "../vector/varlen.js";
 import { MEMORY_CHUNK_ROWS } from "./columns.js";
+import { RunBuilder, type EncodedRun, type SortedKey } from "./runs.js";
 import { WritePathImpl, type EngineInput } from "./engine.js";
 import type { StatementImpl } from "./transaction.js";
 import { listedRootExtents, reachableExtents } from "../format/reachable.js";
@@ -740,4 +741,12 @@ export function onGroupWait(
     return admitted;
   };
   return counts;
+}
+
+/** Test helper: encodes sorted keys (byte order; entries per key in row-id order) as a run. */
+export function encodeRun(keys: readonly SortedKey[]): EncodedRun | null {
+  const builder = new RunBuilder();
+  for (const { key, entries } of keys)
+    for (const entry of entries) builder.add(key, entry.rowId, entry.tombstone);
+  return builder.finish();
 }

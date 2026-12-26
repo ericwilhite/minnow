@@ -114,6 +114,13 @@ it.each(seeds)(
               second.filter !== ""
             )
               calls = [first, { ...second, filter: first.filter }];
+            // One error at a time: the squares AVG and the variances keep of 1e300 overflow, and
+            // whether PostgreSQL meets that before the other aggregate's division by zero follows
+            // from the order it sorts for.
+            if (calls.length === 2 && keys.some((k) => k.sql === "10 / i"))
+              calls = calls.map((c) =>
+                c.column === "f" && /^(avg|stddev|var)/u.test(c.fn) ? { ...c, fn: "sum" } : c,
+              );
             const order = [...keys.map((k) => k.sql + direction(k)), "id"].join(", ");
             const selected = calls.map((c) => {
               // DISTINCT orders by its argument alone.

@@ -510,6 +510,15 @@ export const INDEX_ROOT_REACH = [
   "power lost at a storage step",
 ] as const;
 
+/** next/testing/index-replay-values.test.ts: what an index build replayed at open reads. */
+export const INDEX_REPLAY_REACH = [
+  "values stored out of line in a group",
+  "rows in memory beside groups",
+  "rows deleted from a group",
+  "several indexes replayed",
+  "a read refused memory for its values and a part of a large one",
+] as const;
+
 /** next/testing/many-tables-maintenance.test.ts: publications past a writer's resident window. */
 export const MANY_TABLES_REACH = [
   "tables' metadata moved together",
@@ -586,6 +595,11 @@ export const TRIGGER_BATCH_REACH = [
   "batch refused by a foreign key",
   "batch refused by a division by zero",
   "db.insert of rows",
+  "subquery in INSERT",
+  "subquery in UPDATE",
+  "subquery in DELETE",
+  "subquery in a statement refused after all",
+  "generated column of a body's table",
   "savepoint rolled back",
   "transaction rolled back",
   "live query",
@@ -6668,19 +6682,6 @@ export const JSON_AGGREGATE_TYPED_REACH = [
   "ordinary siblings",
   "exact text",
   "DISTINCT typed scalar",
-] as const;
-
-export const JSON_AGGREGATE_ERROR_REACH = [
-  "JSON",
-  "JSONB",
-  "unique",
-  "strict",
-  "NULL key",
-  "value conversion",
-  "descending",
-  "ascending",
-  "PG SQLSTATE",
-  "duplicate omitted NULL values",
 ] as const;
 
 export const JSON_AGGREGATE_GROUP_REACH = [
@@ -17016,6 +17017,7 @@ export const PLANNER_REWRITES_REACH = [
   "dead aggregate pruned",
   "semi/anti/mark distinct eliminated",
   "null and unmatched FK preserved",
+  "float total overflows without a partner",
   "non-unique RHS guarded",
   "non-FD grouped RHS guarded",
   "filtered RHS guarded",
@@ -17023,6 +17025,105 @@ export const PLANNER_REWRITES_REACH = [
   "non-canonical computed FD guarded",
   "not-in duplicates and nulls",
   "empty left or right",
+] as const;
+
+/**
+ * Errors of rows that a later operator drops (next/testing/dropped-row-errors-pglite.test.ts).
+ * Every history has rows without a partner that make each expression and aggregate raise. These
+ * count, and so does a statement form, only where the statement still has a result; the two
+ * "raised" states are statements that PostgreSQL refuses.
+ */
+export const DROPPED_ROW_ERRORS_REACH = [
+  "stored rows",
+  "buffered rows",
+  "columns without NULL",
+  "columns that take NULL",
+  "raised for a kept row",
+  "raised for a dropped row",
+  // What a row without a partner would raise.
+  "integer division",
+  "integer remainder",
+  "numeric division",
+  "float division",
+  "integer overflow",
+  "bigint overflow",
+  "float overflow",
+  "text to integer",
+  "text to date",
+  "float to integer",
+  "date range",
+  "square root",
+  "text position",
+  "guarded division",
+  "coalesced division",
+  "division beside COALESCE",
+  "division by a subquery's value",
+  "field that a date does not have",
+  "float sum",
+  "float average",
+  "real sum",
+  "distinct float sum",
+  "float deviation",
+  "float variance",
+  "filtered float sum",
+  "ordered float sum",
+  "sum of a computed float",
+  "sum of a division",
+  "minimum of a cast",
+  "text of a division",
+  "JSON object with a computed key",
+  "JSON of a division",
+  // Where the statement computes it.
+  "derived table",
+  "derived table, build side",
+  "derived table on the nullable side",
+  "derived table below two joins",
+  "derived table with a filter above",
+  "derived table, aggregated above",
+  "derived table, grouped by it",
+  "condition on both sides",
+  "CTE read once",
+  "unread column on the nullable side",
+  "unread column below two joins",
+  "unread column beside a window",
+  "unread column of UNION ALL",
+  "unread window functions",
+  "select list of EXISTS",
+  "select list of EXISTS with OFFSET",
+  "join condition",
+  "select list",
+  "group key",
+  "order key",
+  "DISTINCT above the join",
+  "scalar subquery",
+  "scalar subquery of one row",
+  "scalar subquery with COALESCE",
+  "condition of a scalar subquery",
+  "FILTER of a scalar subquery",
+  "EXISTS in a scalar subquery",
+  "EXISTS that reads two outer rows",
+  "LATERAL",
+  "LEFT JOIN LATERAL",
+  "LATERAL with GROUP BY",
+  "LATERAL with HAVING",
+  "LATERAL with DISTINCT",
+  "condition of an unread LATERAL",
+  "HAVING of an unread LATERAL",
+  "LATERAL ordered by it, with LIMIT",
+  "LATERAL ordered by it twice, with LIMIT",
+  "aggregate grouped by the partner",
+  "aggregate grouped by both sides",
+  "aggregate grouped by an attribute",
+  "aggregate with HAVING",
+  "aggregate with a semi join",
+  "aggregate with an outer join",
+  "aggregate in a scalar subquery",
+  "aggregate in a condition",
+  "aggregate in a strict condition",
+  "aggregate in LATERAL",
+  "aggregate in the HAVING of LATERAL",
+  "aggregate in the select list of EXISTS",
+  "aggregate unread, in a derived table with GROUP BY",
 ] as const;
 
 /**
@@ -18260,6 +18361,45 @@ export const KEYLESS_UNIQUE_REACH = [
   "set from NULL",
   "NULL rows deleted",
   "flushed and compacted",
+] as const;
+
+/** Storage that stops answering, or is slow, under load (`silent-storage-generated`). */
+export const SILENT_STORAGE_REACH = [
+  "strict",
+  "relaxed",
+  "opened in the page",
+  "opened in the worker",
+  "log append before a request",
+  "log append as it commits",
+  "data write before a request",
+  "data write as it commits",
+  "publish before a request",
+  "publish as it commits",
+  "data read before a request",
+  "data read as it commits",
+  "every operation before a request",
+  "every operation as it commits",
+  "storage that is only slow",
+  "effect none",
+  "effect unknown",
+  "told a live query",
+  "close() reported it",
+  "opened again in the same place",
+  "opened again elsewhere",
+  "recovered under the next owner",
+  "the same client again",
+  "unknown and stored",
+  "unknown and lost",
+  "an import in the page that is not stored",
+  "an import in the page that may be stored",
+  "an import in the worker that is not stored",
+  "an import in the worker that may be stored",
+  "a page that cannot open again",
+  "a tab closed beside the owner",
+  "a strict close does not wait",
+  "close() said that rows may be lost",
+  "closed while the next owner starts",
+  "close() waited until the rows were stored",
 ] as const;
 
 /** A flush that meets the full disk beside a large commit (`full-storage-race-generated`). */

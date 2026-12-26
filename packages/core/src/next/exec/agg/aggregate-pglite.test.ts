@@ -9,7 +9,7 @@
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createReach } from "../../../testing/reach.js";
 import { seedsFor } from "../../../testing/seeds.js";
 import type { AggregateCall, OutputColumn, ScalarExpr } from "../../ir/ir.js";
@@ -46,12 +46,13 @@ function at<T>(xs: readonly T[], i: number): T {
 }
 
 const SEEDS = seedsFor("next-aggregate-pglite", [0xa66, 0x5]);
+/** One for each test: PGlite answers every statement with 54001 after some hundreds it refused. */
 let pg: PGlite;
-beforeAll(async () => {
+beforeEach(async () => {
   pg = new PGlite();
   await pg.waitReady;
 }, 60_000);
-afterAll(async () => {
+afterEach(async () => {
   await pg.close();
 });
 

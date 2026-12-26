@@ -14,12 +14,8 @@ import {
   timestampFromDate,
   unixMillisFromTimestamp,
 } from "../temporal.js";
-import {
-  OPFS_NAMESPACE,
-  deleteOpfsDatabase,
-  webLocks,
-  type OpfsRootDirectoryLike,
-} from "../storage/opfs.js";
+import { OPFS_NAMESPACE, deleteOpfsDatabase, type OpfsRootDirectoryLike } from "../storage/opfs.js";
+import { webLocks } from "../web-locks.js";
 import {
   INDEXEDDB_PREFIX,
   createIndexedDbBackend,

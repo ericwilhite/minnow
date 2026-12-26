@@ -1,6 +1,6 @@
 /**
  * The log: frame envelope, header slots, and the recovery scan. Frame bodies are
- * `CommitFrameBody` (codec: write-path track); replay rules are replay.ts.
+ * `CommitFrameBody` (encoded by write/body.ts); replay rules are replay.ts.
  *
  * ## Envelope (little-endian; every frame a multiple of 8 bytes)
  *   0  u32 magic "MNLF"        4  u32 salt            8  u32 lsn lo     12  u32 lsn hi
@@ -505,7 +505,7 @@ export async function scanLogIncremental(
 }
 
 /**
- * The contents of a commit transaction (codec: write-path track): an ordered list of effects,
+ * The contents of a commit transaction (encoded by write/body.ts): an ordered list of effects,
  * applied in order on commit and on replay (replay.ts).
  */
 export interface CommitFrameBody {

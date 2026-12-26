@@ -47,7 +47,7 @@ import { indexLimitViolation, indexMaximumKeyBytes } from "./index-limits.js";
  *   a transaction that continues into the next memtable is written as a column group (page
  *   format's `GroupWriter`) plus one run per index (in continuation pieces when its fences would
  *   pass one run's index cap), published in a new root through the extent
- *   space, and its readers are re-pointed (ruling R16.3).
+ *   space, and its readers are re-pointed.
  * - **Recovery** (`openWritePath`): the single log scan, truncation and replay of startup step 4.
  */
 import { decodeDeletionBitmap } from "../format/deletion-bitmap.js";
@@ -129,7 +129,7 @@ export type EngineInput = OpenWritePathInput & {
     ) => Promise<void>;
     /** Log bytes past which the log is recycled (default `LOG_RECYCLE_BYTES`). */
     readonly logRecycleBytes?: number;
-    /** Tests: called after each R25 prepare, before the root is encoded; a throw fails there. */
+    /** Tests: called after each extent-list prepare, before the root is encoded (may throw). */
     readonly afterDeltaPrepared?: (kind: PublicationKind, sequence: number) => void;
     /**
      * Tests: a publication began ("started"), its root switch became durable ("switched"), and
@@ -142,7 +142,7 @@ export type EngineInput = OpenWritePathInput & {
     /** Tests: called as a publication funds its post-switch pins, before it charges them; a
      * throw is a refusal of that funding. */
     readonly beforeFundPins?: (kind: PublicationKind) => void;
-    /** The garbage floor of the idle publish (ruling R10; default `IDLE_GARBAGE_BYTES`). */
+    /** The garbage floor of the idle publish (default `IDLE_GARBAGE_BYTES`). */
     readonly idleGarbageBytes?: number;
     /**
      * Tests: called at each step of a staging publication, for part `part` (the memtable's index
@@ -311,7 +311,6 @@ import {
   deltaGrowth,
   keyBytes,
   keyBytesBound,
-  markTablesPeak,
   memtableTakes,
   putKeys,
   replayEntryBytes,
@@ -396,7 +395,6 @@ import { taskClock, yieldTask } from "../task.js";
 import { residentChanged } from "./resident-epoch.js";
 import { VERIFY_CACHED_BYTES } from "../storage/verify-cached.js";
 import { GroupDirectory } from "./groups.js";
-import { MarkTable } from "./mark-table.js";
 import {
   GroupDeletes,
   groupDeletions,
@@ -417,7 +415,12 @@ import {
   type PublishedRows,
   type RowsWait,
 } from "./transaction.js";
-import { SEGMENT_WRAPPER_BYTES, SnapshotImpl, type TableSnapshotImpl } from "./view.js";
+import {
+  quoteTableMarks,
+  SEGMENT_WRAPPER_BYTES,
+  SnapshotImpl,
+  type TableSnapshotImpl,
+} from "./view.js";
 import { charged, need } from "./bytes.js";
 
 /**
@@ -432,7 +435,7 @@ import { charged, need } from "./bytes.js";
 export const LOG_RECYCLE_BYTES = 8 * 1024 * 1024;
 
 /**
- * Ruling R10: on an idle database whose retired space waiting for the next publish passes
+ * On an idle database whose retired space waiting for the next publish passes
  * max(this, 5% of the data space), the write path publishes one no-change root so it becomes
  * reusable.
  */
@@ -466,11 +469,10 @@ const PENDING_INDEX_BYTES = 256;
 const RETIREMENT_ENTRY_BYTES = 160;
 /**
  * The most a replay step's cheap bound may be before its exact charge is used instead. The bound
- * counts every key as new (no hashing); over shared keys it can be far above the step (#70 round
- * 12, the lead's ruling on the review's quote law: a shared-key delete step was bound at 25.5 MB
- * for 334 KB, an index's insert step at 6.5 MB for 2 MB). Below the slack a step may have anyway
- * (one key batch, 1.5 MiB), the bound costs no capacity the exact charge would not. Only keys make
- * them differ, so a table without an index keeps the bound.
+ * counts every key as new (no hashing); over shared keys it can be far above the step
+ * (25.5 MB for a shared-key delete step of 334 KB, 6.5 MB for an index's insert step of 2 MB).
+ * Below the slack a step may have anyway (one key batch, 1.5 MiB), the bound costs no capacity the
+ * exact charge would not. Only keys make them differ, so a table without an index keeps the bound.
  */
 const CHEAP_BOUND_BYTES = 1024 * 1024;
 /** Key bytes, or bound key-delta growth, past which an insert step's cheap bound may be far over
@@ -481,13 +483,13 @@ const KEYED_BOUND_BYTES = CHEAP_BOUND_BYTES / 4;
  * In test builds (`VERIFY_CACHED_BYTES`), every replay step charged its cheap bound is checked
  * against its exact charge: never below it, and at most twice it plus `CHEAP_BOUND_BYTES` (the
  * bound counts every key new and text keys at twice their size, and is kept past 1 MiB only when
- * keys are small). The lead's ruling on #70 round 13: the fast path skips the exact charge, so
- * a bound that fell under it would charge less than replay stores, unseen.
+ * keys are small). The fast path skips the exact charge, so a bound that fell under it would charge
+ * less than replay stores, unseen.
  */
 const CHEAP_BOUND_FACTOR = 2;
 
 /** A replay step's cheap bound was outside its exact charge's range (test builds only). */
-export class ReplayBoundError extends Error {
+class ReplayBoundError extends Error {
   constructor(bound: number, exact: number, precise?: number | null) {
     super(
       precise === undefined
@@ -741,16 +743,6 @@ const RECOVERY_COMMIT_BYTES = LOG_HEADER_BYTES + COMMIT_BUFFER_OVERHEAD;
 const SEQUENCE_WORKSPACE_BYTES = 1024;
 const SEQUENCE_BODY_BYTES = 64;
 
-/**
- * Opening needs more memory than the cap allows for the rows it must replay from the log: they
- * stay in memory until recovery ends. The data is intact; a larger memory cap opens it. A typed
- * memory refusal (53200), with a message that says what to do.
- *
- * `bytes` and `capacity` are the refused admission's (write/credits.ts `growTo`): everything the
- * write path holds through that replay step plus the step, against the capacity it was measured
- * in (the cap less its reserve, or the whole cap for progress). So `bytes > capacity`, and an open
- * at any cap that leaves less than `bytes` for it is refused at the same step.
- */
 /** What a replay read reads (`#replayRead` keeps an estimate per kind). */
 type ReplayReadKind = "deletions" | "directory" | "root" | "rows";
 
@@ -761,13 +753,10 @@ export const REPLAY_ACTIVITY = {
   holding: 0,
   bounded: false,
   /** The step being admitted chose between its bound and its exact charge
-   * (`#replayStepBounded`): with `bounded` false, it took the exact charge (#70 round 9 review:
-   * the generator counted every step not charged a bound as that fallback). */
+   * (`#replayStepBounded`): with `bounded` false, it took the exact charge. */
   considered: false,
   /** Steps that took that exact charge, counted as the decision is made. */
   fallbacks: 0,
-  /** Steps whose cheap bound was checked against their exact charge (test builds). */
-  boundChecks: 0,
   /** Set by the allocation oracle: a bound step also computes its exact charge (`exact`). */
   observing: false,
   exact: 0,
@@ -781,10 +770,20 @@ export const REPLAY_ACTIVITY = {
   /** Tests: called as each replayed insert step begins, before it is admitted. */
   step: null as (() => void) | null,
   /** Set by the heap oracle: called as a logged commit's body is decoded, its encoded copy
-   * dropped (#70 round 10 review: the decoder's working set was sampled only at the next step). */
+   * dropped (the decoder's working set was sampled only at the next step). */
   decoded: null as (() => void) | null,
 };
 
+/**
+ * Opening needs more memory than the cap allows for the rows it must replay from the log: they
+ * stay in memory until recovery ends. The data is intact; a larger memory cap opens it. A typed
+ * memory refusal (53200), with a message that says what to do.
+ *
+ * `bytes` and `capacity` are the refused admission's (write/credits.ts `growTo`): everything the
+ * write path holds through that replay step plus the step, against the capacity it was measured
+ * in (the cap less its reserve, or the whole cap for progress). So `bytes > capacity`, and an open
+ * at any cap that leaves less than `bytes` for it is refused at the same step.
+ */
 export class ReplayMemoryError extends MemoryAdmissionError {
   /**
    * Opens refused by the fallback (`fromEscaped`), counted for tests: replay admits every
@@ -795,8 +794,7 @@ export class ReplayMemoryError extends MemoryAdmissionError {
   /**
    * A budget refusal that escaped replay, typed (53200) for the caller, with the refusal as its
    * `cause`. It names no requirement and advises no larger cap: replay admits every allocation it
-   * makes, so such a refusal is a missing admission, which a larger cap need not cure (#70 round
-   * 8: the round-7 message named the row account's credit as the cap and advised raising it).
+   * makes, so such a refusal is a missing admission, which a larger cap need not cure.
    * It exists so that an admission replay lacks never fails the open untyped.
    */
   static fromEscaped(error: unknown, rows: Grant): ReplayMemoryError | null {
@@ -823,7 +821,7 @@ export class ReplayMemoryError extends MemoryAdmissionError {
   /** `escaped`: the budget refusal a fallback stands for (`fromEscaped`), its `cause`. */
   constructor(bytes: number, capacity: number, escaped?: Error) {
     super("log replay", bytes, capacity);
-    // One decimal, unless the two round alike (#70 round 8 review: 30,352,108 and 30,277,632 bytes
+    // One decimal, unless the two round alike (30,352,108 and 30,277,632 bytes
     // both read 28.9 MiB): then up to three, and the exact bytes if those still agree.
     const MIB = 1024 * 1024;
     let digits = 1;
@@ -954,9 +952,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
   readonly #metadataGrant: Grant;
   readonly #metadataBudget: MetadataBudget;
   /**
-   * Decoded roots and their parse charges, refcounted by the write states that hold them (review
-   * B3-p2a-3 #2): an older root stays charged until the last reader of its generation closes. A
-   * root starts with one reference, owned by its publication until a state installs it.
+   * Decoded roots and their parse charges, refcounted by the write states that hold them: an older
+   * root stays charged until the last reader of its generation closes. A root starts with one
+   * reference, owned by its publication until a state installs it.
    */
   readonly #roots = new Map<ManifestRoot, { refs: number; readonly bytes: number }>();
   /** Group roots, directory pages and indexes: decoded once, cached under the governor. */
@@ -1014,27 +1012,28 @@ export class WritePathImpl implements WritePath, EngineHooks {
   #recycling: Promise<void> | null = null;
   readonly #idleGarbageBytes: number;
   readonly #extentDeltas: ExtentDeltaSink | null;
-  /** Ruling R25: the committed extent list every root this write path publishes carries. */
+  /** The committed extent list every root this write path publishes carries. */
   readonly #lists: ExtentListKeeper;
   readonly #afterDeltaPrepared: ((kind: PublicationKind, sequence: number) => void) | null;
   readonly #publicationSwitch:
     ((phase: "started" | "switched" | "settled", kind: PublicationKind) => void) | null;
   readonly #beforeFundPins: ((kind: PublicationKind) => void) | null;
   readonly #stageFault: NonNullable<EngineInput["tuning"]>["stageFault"] | null;
-  /** R25 attempts so far (the initial root of a new store was attempt 1). */
+  /** Extent-list attempts so far (the initial root of a new store was attempt 1). */
   #attempts = 1;
   /** A sink's commit or abort threw: the write path fails (a durable publication stays installed). */
   readonly #sinkFailed = (error: ExtentSinkError): void => {
     this.#fail(error);
   };
   readonly #nextAttempt = (): number => ++this.#attempts;
-  /** The armed idle-publish check (R10), if any. */
+  /** The armed idle-publish check, if any. */
   #idleTimer: ReturnType<typeof setTimeout> | null = null;
   /** An idle publication the timer started and that has not finished. */
   #idleRun: Promise<void> | null = null;
-  /** Set after an idle publish retires unclaimed staging so one more idle publish releases R8 waitingBytes. */
+  /** Set after an idle publish retires unclaimed staging: one more idle publish then releases the
+   * space that waits a generation (`waitingBytes`). */
   #unclaimedReclaimPending = false;
-  /** `performance.now()` of the last commit (idleness for R10). */
+  /** `performance.now()` of the last commit. */
   #lastCommitAt = 0;
   /** True while maintenance (a log recycle) holds the writer slot. */
   #maintenanceHolds = false;
@@ -1064,7 +1063,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     /** Entries a put and its tombstone cancelled. */
     mergeCancelled: 0,
     mergeBytes: 0,
-    /** Task yields merges took (R23 slices). */
+    /** Task yields merges took (slices). */
     mergeSlices: 0,
     /** Flushes published while a merge was running. */
     flushesDuringMerge: 0,
@@ -1131,7 +1130,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     deferredFrames: 0,
     /** Runs written for memtables without rows (their tombstones). */
     rowlessRuns: 0,
-    /** No-change roots published on an idle database to free waiting space (R10). */
+    /** No-change roots published on an idle database to free waiting space. */
     idlePublishes: 0,
     /** Dead row groups (`liveRowCount === 0`) dropped and retired automatically. */
     groupsDropped: 0,
@@ -1173,8 +1172,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
   ) {
     this.#credits = credits;
     // The owner's queued growth names its holdings by the figure a statement holding the turn
-    // counts them by: one function for what the writer keeps (#71 r3 P1).
+    // counts them by: one function for what the writer keeps.
     credits.bindOwner(() => this.writerHoldings());
+    credits.bindStatementGrants(() => [...this.#keptWhileWaiting().grants]);
     // Per-work release: the owner's work running now beyond what waits in the governor for growth.
     credits.bindRunningWork(() =>
       Math.max(0, this.#flushesWriting + (this.#merging ? 1 : 0) - credits.queuedOwnWork),
@@ -1282,7 +1282,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#signal = input.options.signal;
     ownedOrNone(this.#signal)?.addEventListener("abort", this.#abortCommit, { once: true });
     // One shared composite per open (next/signals.ts `sharedSignal`), never a listened-on
-    // `AbortSignal.any` (#84).
+    // `AbortSignal.any`.
     this.#recoverySignal =
       input.openSignal === undefined || input.openSignal === input.options.signal
         ? input.options.signal
@@ -1366,7 +1366,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           this.#sequenceBody,
         ),
       );
-      // Standalone frames count toward the log bound too (review B3-p2b-1 #5).
+      // Standalone frames count toward the log bound too.
       if (lsn instanceof Promise)
         return lsn.then((value) => {
           this.#wroteInSession = true;
@@ -1498,9 +1498,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
                     : 0,
           },
     );
-    const reclaimWriter = (requestedBytes?: number) => {
+    const reclaimWriter = (requestedBytes?: number, required = false) => {
       if (engine !== null) engine.#arenaPool.clear();
-      if (engine === null || !engine.#canRetireIdleForecasts()) return credits.reclaimRows();
+      if (engine === null || !engine.#canRetireIdleForecasts())
+        // Only a step that fails without it takes the next write's memory. What a statement or a
+        // cursor keeps for longer waits for it: a write from the cursor's loop needs it back.
+        return required && engine?.noWriteNear === true
+          ? credits.reclaimWriteForecasts()
+          : credits.reclaimRows();
       // Retire idle forecasts first; only spill live memtables/unpublished state when idle
       // forecast reclamation alone does not leave enough room for the waiting request.
       // When `released > 0` and the request already fits under `capBytes`, return so the
@@ -1519,7 +1524,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
     grant.onReclaimRequest(reclaimWriter);
     grant.onIdleRequest?.(() => {
       // An open transaction keeps what its commit was promised, between its statements too.
-      if (engine === null || engine.#holder !== null || !engine.#canRetireIdleForecasts()) return;
+      if (engine === null || engine.#holder !== null) return;
+      if (!engine.#canRetireIdleForecasts()) {
+        if (engine.noWriteNear) credits.reclaimWriteForecasts();
+        return;
+      }
       credits.reclaimIdleForecasts();
       // Rows still in memory are written out in the background, for the next statement's growth;
       // a few of them are not worth a flush each time a query meets its limit.
@@ -1655,7 +1664,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         );
         rootCharge = parsed.charge;
         root = parsed.value;
-        // Built from the durable root's list, never from earlier callbacks (ruling R25).
+        // Built from the durable root's list, never from earlier callbacks.
         lists = new ExtentListKeeper(root.extentList, { reader: space, budget: metadataBudget });
         catalog = await metadataBudget.retry(
           async () => {
@@ -1699,14 +1708,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
       await engine.#load();
       // The open's signal reaches every wait recovery makes, the metadata minimum's included.
       await engine.#prepareMinimum(undefined, engine.#recoverySignal);
-      REPLAY_ACTIVITY.replaying++;
+      if (VERIFY_CACHED_BYTES) REPLAY_ACTIVITY.replaying++;
       try {
         await engine.#recover();
       } catch (error) {
         throw ReplayMemoryError.fromEscaped(error, engine.#grant) ?? error;
       } finally {
         engine.#releaseLookup();
-        REPLAY_ACTIVITY.replaying--;
+        if (VERIFY_CACHED_BYTES) REPLAY_ACTIVITY.replaying--;
         // Replay steps keep their state pin prepaid from one to the next (`#replayStep`): the
         // last one's goes now. An open that replayed no step keeps the headroom it prepared
         // (`#prepareMinimum`), as before.
@@ -2033,7 +2042,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const session = this.#session;
     const checkpoint = {
       rootSequence: root.sequence,
-      // Recovery's metadata waits take the open's signal (#70 round 5).
+      // Recovery's metadata waits take the open's signal.
       ftsThroughLsn: await this.#metadataRetry(
         () =>
           ftsReplayCoverage(
@@ -2090,9 +2099,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
           // A commit's body is held from its first frame until it is replayed: each frame's
           // copy, their concatenation, and decodeBody's copies of its blobs are replay steps,
           // charged to the row account before they are made and freed when the commit is done
-          // (#70 round 8: uncharged, a logged 15 MiB value held 46 MiB no account saw).
+          // (uncharged, a logged 15 MiB value held 46 MiB no account saw).
           // Synchronous unless its hold waits: a promise and a turn per frame were a measurable
-          // part of a replay of small commits (#70 round 13).
+          // part of a replay of small commits.
           part: (frame) => {
             if (unfunded !== null) {
               this.#recoverySignal?.throwIfAborted();
@@ -2144,7 +2153,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
               this.#grant.free(held.bytes);
               held.bytes = length;
             }
-            REPLAY_ACTIVITY.decoded?.();
+            if (VERIFY_CACHED_BYTES) REPLAY_ACTIVITY.decoded?.();
             try {
               await this.#replay(replayer, lastLsn, body);
             } finally {
@@ -2184,7 +2193,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const entry = table?.staged.find((staged) => staged.transaction === unclaimed.transaction);
       if (state === undefined || table == null || entry === undefined) continue;
       // Its extents are found by a walk of the entry, done by the first root (after the open,
-      // which reads no group root: review B3-p2c-1 #2).
+      // which reads no group root).
       this.#unclaimedWalks.push({
         ...table,
         groups: EMPTY_DIRECTORY,
@@ -2468,8 +2477,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#catalog = catalog;
     this.#catalogHistory.push({ lsn, catalog });
     if (change.op === "invalidateIndex") this.#replayInvalidationsOwed.delete(change.indexId);
-    // Every state this publishes pins it: a replay step, so the pin is prepaid (#70 round 6:
-    // beside a queued admission an unpaid pin failed the open untyped, MetadataPressure).
+    // Every state this publishes pins it: a replay step, so the pin is prepaid
+    // (beside a queued admission an unpaid pin would fail the open untyped, MetadataPressure).
     if (change.op === "createTable") {
       await this.#replayStep(0, () => {
         this.createTableState(change.table, change.table.id);
@@ -2541,8 +2550,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
   /**
    * Replay of TRUNCATE at `lsn`: the table's rows so far are replaced by an empty state, unless
    * its root entry is that storage or a later one (`TableRoot.truncatedThroughLsn` ≥ `lsn`). The
-   * checkpoint cannot decide it: the new storage's is `lsn` − 1 until it flushes (#88 r2 review
-   * P1: replay truncated a root's staged rows again, and their commit found no staging). The
+   * checkpoint cannot decide it: the new storage's is `lsn` − 1 until it flushes (decided by it,
+   * replay would truncate a root's staged rows again, and their commit would find no staging). The
    * replaced root's extents are retired by the next root, which carries the empty table.
    */
   #replayTruncate(tableId: number, lsn: number): void {
@@ -2571,7 +2580,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
    */
   async #backfill(tableId: number, indexId: number, seq: number): Promise<void> {
     // The index's key delta, and its memtable when one opens; publishing it pins the state. A
-    // step charged both (#70 round 7: charged 0, beside a queued admission the new memtable's
+    // step charged both (charged 0, beside a queued admission the new memtable's
     // key delta was refused untyped, MemtableMemoryError).
     const { memtable } = await this.#replayStep(this.#indexDeltaBytes(tableId, indexId), () =>
       this.addIndexDelta(tableId, indexId),
@@ -2623,7 +2632,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     try {
       const table = snapshot.internalTable(tableId);
       // The snapshot's segment list, built on first use, one wrapper a segment: charged before it
-      // is built, for the build's life (#70 round 8 review: per-group objects, uncharged).
+      // is built, for the build's life (per-group objects, uncharged).
       const listBytes =
         (table.tableView.groups.count + table.tableView.memtables.length) * SEGMENT_WRAPPER_BYTES;
       {
@@ -2643,11 +2652,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
           need(vectors[def.columns.findIndex((column) => column.id === columnId)]),
       };
       // One segment at a time, one chunk of its live row ids at a time: a chunk never crosses a
-      // segment, so each read is one group's pages (#70 round 7), and the ids held are one
-      // chunk's, not the table's (#70 round 8: every live row id was collected before the first
+      // segment, so each read is one group's pages, and the ids held are one
+      // chunk's, not the table's (every live row id was collected before the first
       // step, uncharged, 80 MiB at 10 M rows).
       for (const segment of table.segments) {
-        // Read as replay reads (#70 round 7: read outside any step, beside a queued admission a
+        // Read as replay reads (read outside any step, beside a queued admission a
         // group's deletion bitmap was refused untyped, ReadDeniedError).
         const deletions = await this.#replayRead("deletions", (budget) =>
           segment.deletions(budget),
@@ -2664,7 +2673,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         if (ids.length > 0)
           await this.#backfillChunk(table, def, index, memtable, step, ids, fill, seq);
         // Done with this group: its root and decoded entry go now, not at the snapshot's release,
-        // so the build keeps one group's metadata, not every group's (#70 round 8 review: about
+        // so the build keeps one group's metadata, not every group's (about
         // 2.9 KB a group, unbounded in the group count).
         if (segment.kind === "group" && "dropRoot" in segment)
           (segment as { dropRoot(): void }).dropRoot();
@@ -2687,7 +2696,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     seq: number,
   ): Promise<void> {
     await this.#replayRead("root", (budget) => readRowRoots(table, ids, budget));
-    // Only the index's key columns (#70 round 8: every column's pages and values were read).
+    // Only the index's key columns (every column's pages and values were read).
     const keyColumns = new Set(index.columnIds);
     const read = await this.#replayRead("rows", (budget) =>
       readIndexedRows(table, ids, budget, keyColumns),
@@ -2759,7 +2768,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * index backfill's rows), charged to the write path's row account. Each attempt is a replay
    * step (`#replayStep`) admitted `bytes`, and reads through a budget capped at them
    * (`ReplayReadBudget`): it allocates no more than it was admitted, so a denied attempt needed
-   * more than `bytes` (`floor`), whatever else the account held (#70 round 7: attempts drew on all
+   * more than `bytes` (`floor`), whatever else the account held (attempts drew on all
    * of the account's free credit, so the floor was the size of one refused request while every
    * attempt was a full read, and after 16 attempts the refusal escaped untyped). A read keeps
    * nothing once it settles, so a retry repeats it whole; callers keep a read to one segment so
@@ -2806,10 +2815,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
             error instanceof PageBudgetError ||
             error instanceof ParseBudgetError
           ) ||
-          !budget.refusedRequest(error.bytes)
+          !budget.refusedRequest(error instanceof ReadDeniedError ? error.refused : error.bytes)
         )
           throw error;
-        // The request that failed this attempt (#70 round 8: the first refusal, which the reader
+        // The request that failed this attempt (the first refusal, which the reader
         // may have tolerated, an optional view it decoded without).
         budget.fatal = Math.max(1, error.bytes);
         floor = bytes;
@@ -2826,7 +2835,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   /**
    * The key batch replay's exact charge looks a step's keys up in (`StepTable.lookup`), and the
    * bytes admitted for it (`#holdLookup`): held for the rest of the replay, so pricing a step never
-   * borrows credit the row account could give back between steps (#124 review P2-1: with that
+   * borrows credit the row account could give back between steps (with that
    * credit reclaimed the lookup was refused, every key priced new, and a store that reopens
    * without the reclaim was refused at 19 MiB).
    */
@@ -2864,15 +2873,15 @@ export class WritePathImpl implements WritePath, EngineHooks {
   #replayHold(bytes: number): MaybePromise<void> {
     // Within the credit the row account already holds, the hold is that credit's: allocated at once,
     // with no admission (it publishes no state, so it needs no pin). A step per copy cost replay
-    // about a fifth of its time (#70 round 8 review: 22-28% slower opens). Only a hold that would
+    // about a fifth of its time (22-28% slower opens). Only a hold that would
     // grow the account is a step, admitted as every growth is.
     const grant = this.#grant;
     if (grant.held - grant.allocated - grant.loaned >= bytes) {
-      REPLAY_ACTIVITY.holding++;
+      if (VERIFY_CACHED_BYTES) REPLAY_ACTIVITY.holding++;
       try {
         if (grant.allocate(bytes)) return;
       } finally {
-        REPLAY_ACTIVITY.holding--;
+        if (VERIFY_CACHED_BYTES) REPLAY_ACTIVITY.holding--;
       }
     }
     return this.#replayStep(bytes, () => {
@@ -2882,22 +2891,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   /**
-   * Runs one replay step that stores up to `bytes` more in the write path's row account (rows,
-   * tombstones, index entries, the reads that rebuild them). Replay cannot flush what it replays,
-   * so it admits the step first: from the row account's headroom or the owner's idle forecasts at
-   * once, else by waiting for another holder as the writer's own growth (cancellable through the
-   * open's signal). When the step could never fit beside what the write path holds, the open is
-   * refused (53200, `ReplayMemoryError`); the log is untouched and a larger cap opens it.
-   *
-   * The admitted bytes stay kept from reclaim until the step ends (`holdRowsWhileWaiting`, as
-   * `#waitForRows` keeps a waiting write's): a queued admission's reclaim could otherwise return
-   * them as soon as they are granted, and the growth would ask again forever. The state pin a step
-   * may publish (a new memtable) is prepaid as metadata headroom before it runs.
-   */
-  /**
    * `#replayStep` charged `bound` when the row account can hold it at once, else `exact()`: a
    * step that fits charges its cheap upper bound (`StepTable.bound`), and one that must wait, or
-   * is refused, charges and names what it stores (#70 round 9: computing the exact charge of
+   * is refused, charges and names what it stores (computing the exact charge of
    * every step was about a fifth of a replay's time).
    */
   #replayStepBounded<T>(
@@ -2908,37 +2904,33 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const grant = this.#grant;
     const free = grant.held - grant.allocated - grant.loaned;
     const fits = free >= bound || grant.tryGrow(bound - free);
-    // Test observation: the allocation oracle reads these as the step begins (synchronously),
-    // with the exact charge a refusal would name (computed only when it observes).
-    REPLAY_ACTIVITY.bounded = fits;
-    REPLAY_ACTIVITY.considered = true;
-    if (!fits) REPLAY_ACTIVITY.fallbacks++;
+    // Test builds only: the allocation oracle reads these as the step begins (synchronously),
+    // with the exact charge a refusal would name.
+    if (VERIFY_CACHED_BYTES) {
+      REPLAY_ACTIVITY.bounded = fits;
+      REPLAY_ACTIVITY.considered = true;
+      if (!fits) REPLAY_ACTIVITY.fallbacks++;
+    }
     try {
-      if (fits && (REPLAY_ACTIVITY.observing || VERIFY_CACHED_BYTES)) {
+      if (VERIFY_CACHED_BYTES && fits) {
         const charge = exact();
         REPLAY_ACTIVITY.exact = charge;
-        if (VERIFY_CACHED_BYTES) {
-          REPLAY_ACTIVITY.boundChecks++;
-          if (bound < charge || bound > CHEAP_BOUND_FACTOR * charge + CHEAP_BOUND_BYTES)
-            throw new ReplayBoundError(bound, charge);
-        }
+        if (bound < charge || bound > CHEAP_BOUND_FACTOR * charge + CHEAP_BOUND_BYTES)
+          throw new ReplayBoundError(bound, charge);
       }
       // The fast path: the bound fits the row account's free credit and the state pin is still
-      // prepaid, so the step cannot wait. It holds its bytes as any step does and runs at once,
-      // with no headroom check, pin preparation or extra turn (#70 round 11: a wide-row replay's
-      // per-step admission was about 6 µs a commit).
-      // Run synchronously, no reclaim can come between the admission and the work's end, so a
-      // step that returns at once holds no floor and makes no promise (#70 round 12 review, P2:
-      // the floor and the wrapper cost a wide-row replay 6.4% CPU). One that goes on
-      // asynchronously keeps its bound from then (at least what the floor before it kept).
+      // prepaid, so the step cannot wait. Run synchronously, no reclaim can come between the
+      // admission and the work's end, so a step that returns at once holds no floor and makes no
+      // promise. One that goes on asynchronously keeps its bound from then.
       if (fits && this.#replayPinKept && free >= bound) {
         this.#recoverySignal?.throwIfAborted();
         // Observed (the allocation oracle, testing/replay-allocations.ts), it holds its bound as a
         // step that waits does, so the oracle sees what admitted its allocations; for synchronous
         // work the two are the same, as no reclaim can come between.
-        const observed = REPLAY_ACTIVITY.observing
-          ? this.#credits.holdRowsWhileWaiting(bound)
-          : null;
+        const observed =
+          VERIFY_CACHED_BYTES && REPLAY_ACTIVITY.observing
+            ? this.#credits.holdRowsWhileWaiting(bound)
+            : null;
         let result: MaybePromise<T>;
         try {
           result = work();
@@ -2954,14 +2946,29 @@ export class WritePathImpl implements WritePath, EngineHooks {
       }
       return this.#replayStep(fits ? bound : exact(), work);
     } finally {
-      REPLAY_ACTIVITY.bounded = false;
-      REPLAY_ACTIVITY.considered = false;
+      if (VERIFY_CACHED_BYTES) {
+        REPLAY_ACTIVITY.bounded = false;
+        REPLAY_ACTIVITY.considered = false;
+      }
     }
   }
 
   /** Whether a replay step's state pin is still prepaid (`#replayStep`). */
   #replayPinKept = false;
 
+  /**
+   * Runs one replay step that stores up to `bytes` more in the write path's row account (rows,
+   * tombstones, index entries, the reads that rebuild them). Replay cannot flush what it replays,
+   * so it admits the step first: from the row account's headroom or the owner's idle forecasts at
+   * once, else by waiting for another holder as the writer's own growth (cancellable through the
+   * open's signal). When the step could never fit beside what the write path holds, the open is
+   * refused (53200, `ReplayMemoryError`); the log is untouched and a larger cap opens it.
+   *
+   * The admitted bytes stay kept from reclaim until the step ends (`holdRowsWhileWaiting`, as
+   * `#waitForRows` keeps a waiting write's): a queued admission's reclaim could otherwise return
+   * them as soon as they are granted, and the growth would ask again forever. The state pin a step
+   * may publish (a new memtable) is prepaid as metadata headroom before it runs.
+   */
   async #replayStep<T>(bytes: number, work: () => MaybePromise<T>): Promise<T> {
     const signal = this.#recoverySignal;
     signal?.throwIfAborted();
@@ -2992,7 +2999,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       return await work();
     } finally {
       // The pin stays prepaid for the next step (the open retires it when replay ends):
-      // returning and regrowing it every step cost a wide-row replay about 6% (#70 round 9).
+      // returning and regrowing it every step cost a wide-row replay about 6%.
       keep();
     }
   }
@@ -3012,7 +3019,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const physicalDef = mapping.definition;
       // Decoding copies each column's values (vector/column-codec.ts): at most its blob, a word
       // per row of representation change, and its objects. A replay step charges that first; it
-      // is freed once the rows are stored (#70 round 8: uncharged before). A varlen column's
+      // is freed once the rows are stored (uncharged before). A varlen column's
       // values are not copied but viewed in its logged blob, which stays charged as the body's
       // (`held`) while any view of it lives: its values add nothing here.
       const held = this.#replayHeld;
@@ -3049,7 +3056,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           return vector;
         });
         // Decoded: the logged columns' copies (decodeBody's) are no longer read, so they and their
-        // charge go before the rows are stored (#70 round 8: a 9 MiB value held its logged copy,
+        // charge go before the rows are stored (a 9 MiB value held its logged copy,
         // its decoded vector and its arena at once). A blob a decoded vector views stays live, and
         // so stays charged, until that vector goes (below).
         if (held !== null) {
@@ -3088,61 +3095,55 @@ export class WritePathImpl implements WritePath, EngineHooks {
         let done = 0;
         while (done < inserts.rowCount) {
           const count = Math.min(MEMORY_CHUNK_ROWS, inserts.rowCount - done);
-          REPLAY_ACTIVITY.step?.();
+          if (VERIFY_CACHED_BYTES) REPLAY_ACTIVITY.step?.();
           // A step past a gap in row ids (a rolled-back staging's) opens a new memtable there
           // (`#liveAt`) instead of growing the live one: admit whichever it may do.
           const live = state.view.memtables.at(-1);
           const continues =
             live?.state === "live" && live.firstRowId + live.rowCount === inserts.firstRowId + done;
-          // The coarse fast path (#70 round 16): a step into the live memtable's last chunks whose
-          // coarse bound (`coarseLiveBound`: no scan of its input rows, no allocation) fits the row
-          // account's free credit, with the state pin still prepaid, runs at once. The precise
-          // bound is at most the coarse one, so the precise path would run it at once too, from
-          // the same free credit and with no growth or wait, whatever waits in the governor
-          // (`#replayStepBounded`'s fast path asks no queue): admission order and waits are the
-          // precise engine's. It allocates exactly what that path does; only the bound differs.
-          // It must not yield while it runs on the coarse amount: no other work may see it. It
-          // cannot today: `#replayInsertStep` returns its count synchronously (its type), as do
-          // `liveMemtable`, `#liveAt` and `#putEntries`. A step that may yield takes the precise
-          // path instead.
-          // The `#replayPinKept` test is a guard, not a reachable branch today: a step the coarse
-          // bound prices lands in live chunks that hold rows, which only an earlier replayed step
-          // stored, and every step leaves the pin prepaid (`#replayStep` gives it back only while
-          // its own step waits, and prepares it again before that step's work). Removing the test
-          // changes no generated schedule (#70 round 16 review); it stays so that a later path
-          // that ends the pin cannot run a step on a pin it does not hold.
-          if (continues && this.#replayPinKept && !REPLAY_ACTIVITY.precise) {
+          // The coarse fast path: a step into the live memtable's last chunks whose coarse bound
+          // (`coarseLiveBound`: no scan of its input rows, no allocation) fits the row account's
+          // free credit, with the state pin still prepaid, runs at once. The precise bound is at
+          // most the coarse one, so the precise path would run it at once too, from the same free
+          // credit and with no growth or wait: admission order and waits are the precise path's.
+          // It must not yield while it runs on the coarse amount: no other work may see it.
+          // `#replayInsertStep` returns its count synchronously (its type), as do `liveMemtable`,
+          // `#liveAt` and `#putEntries`. A step that may yield takes the precise path instead.
+          // The `#replayPinKept` test is a guard: a step the coarse bound prices lands in chunks
+          // an earlier replayed step stored, and every step leaves the pin prepaid. It stays so
+          // that a later path that ends the pin cannot run a step on a pin it does not hold.
+          if (
+            continues &&
+            this.#replayPinKept &&
+            !(VERIFY_CACHED_BYTES && REPLAY_ACTIVITY.precise)
+          ) {
             const grant = this.#grant;
             const bound = coarseLiveBound(coarse, live, columns, indexed, done, count);
             if (bound <= grant.held - grant.allocated - grant.loaned) {
               this.#recoverySignal?.throwIfAborted();
-              REPLAY_ACTIVITY.coarse++;
               let observed: (() => void) | null = null;
-              if (REPLAY_ACTIVITY.observing || VERIFY_CACHED_BYTES) {
+              if (VERIFY_CACHED_BYTES) {
                 const plan = { rows: null, from: done, count };
                 const precise = liveStepBound(boundStep, columns, plan);
                 const exact =
                   stepCharge(step, columns, plan) + replayEntryBytes(step, columns, plan);
-                if (VERIFY_CACHED_BYTES) {
-                  REPLAY_ACTIVITY.boundChecks++;
-                  if (precise === null || bound < precise || precise < exact)
-                    throw new ReplayBoundError(bound, exact, precise);
-                }
+                if (precise === null || bound < precise || precise < exact)
+                  throw new ReplayBoundError(bound, exact, precise);
+                REPLAY_ACTIVITY.coarse++;
                 REPLAY_ACTIVITY.bounded = true;
                 REPLAY_ACTIVITY.considered = true;
                 REPLAY_ACTIVITY.exact = exact;
-                // The allocation oracle sees what the precise engine admits the step for (its live
+                // The allocation oracle sees what the precise path admits the step for (its live
                 // bound, or its exact charge where keys make them differ): the coarse amount is
                 // never held or charged, only compared with the free credit.
                 if (REPLAY_ACTIVITY.observing)
                   observed = this.#credits.holdRowsWhileWaiting(
-                    precise === null ||
-                      this.#keyedStep(precise, boundStep, columns, plan, live, continues)
+                    this.#keyedStep(precise, boundStep, columns, plan, live, continues)
                       ? exact
                       : precise,
                   );
+                REPLAY_ACTIVITY.coarseHeld = true;
               }
-              REPLAY_ACTIVITY.coarseHeld = true;
               try {
                 done += this.#replayInsertStep(
                   state,
@@ -3156,10 +3157,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
                   lsn,
                 );
               } finally {
-                REPLAY_ACTIVITY.coarseHeld = false;
-                REPLAY_ACTIVITY.bounded = false;
-                REPLAY_ACTIVITY.considered = false;
-                observed?.();
+                if (VERIFY_CACHED_BYTES) {
+                  REPLAY_ACTIVITY.coarseHeld = false;
+                  REPLAY_ACTIVITY.bounded = false;
+                  REPLAY_ACTIVITY.considered = false;
+                  observed?.();
+                }
               }
               continue;
             }
@@ -3172,7 +3175,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             ) + replayEntryBytes(table, columns, plan);
           // Past `CHEAP_BOUND_BYTES`, the exact charge is the bound when keys can make them differ:
           // the bound counts every row a new key at twice its varlen bytes, and so may resize a
-          // key delta (doubling what it holds) where the exact keys do not (#70 round 12: 2,048
+          // key delta (doubling what it holds) where the exact keys do not (2,048
           // rows beside a 16,384-key backfilled delta were bound at 6.5 MB for 2.3 MB). Key bytes
           // and bound delta growth within a quarter of it cannot; wide values with small keys keep
           // the cheap bound (a key-only test made every wide row's step compute both, +8% replay
@@ -3186,7 +3189,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             );
           const cheap = fused ?? charge(boundStep, boundFresh);
           const keyed = this.#keyedStep(cheap, boundStep, columns, plan, live, continues);
-          // Awaited only when it waits: a step that fits runs at once (#70: an await a step was a
+          // Awaited only when it waits: a step that fits runs at once (an await a step was a
           // turn a commit).
           const stepped = this.#replayStepBounded(
             keyed ? charge(step, fresh) : cheap,
@@ -3230,136 +3233,132 @@ export class WritePathImpl implements WritePath, EngineHooks {
     lsn: number,
     deletes: NonNullable<Extract<BodyEffect, { kind: "rows" }>["deletes"]>,
   ): Promise<void> {
-    {
-      const ids = deletes.indexIds ?? def.indexes.map((index) => index.id);
-      const step: StepTable = {
-        def,
-        invalid: (indexId) => this.#catalog.index(indexId)?.invalid === true,
-        live: () => state.view.memtables.at(-1),
-        memtableRows: this.#memtableRows,
-        replay: true,
-        key: () => {
-          throw new Error("Tombstones carry their keys");
-        },
-      };
-      // Each key of rows `from` … `to - 1`: walked in a decoded body's section, no array per key
-      // (#70 round 10 review), else read from the lists a live write logged.
-      const visit = (
-        from: number,
-        to: number,
-        key: (row: number, index: number, bytes: Uint8Array, start: number, length: number) => void,
-      ): void => {
-        const section = deletes.section;
-        if (section !== undefined) {
-          section.visit(from, to, key);
-          return;
-        }
-        const lists = deletes.keys;
-        for (let k = from; k < to; k++) {
-          const keys = lists[k] ?? [];
-          for (let i = 0; i < keys.length; i++) {
-            const bytes = need(keys[i]);
-            key(k, i, bytes, 0, bytes.length);
-          }
-        }
-      };
-      // Per index: the chunk's entries and their key bytes (the bound's one pass).
-      const entries = new Float64Array(ids.length);
-      const keyBytes = new Float64Array(ids.length);
-      for (let from = 0; from < deletes.rowIds.length; from += MEMORY_CHUNK_ROWS) {
-        const to = Math.min(deletes.rowIds.length, from + MEMORY_CHUNK_ROWS);
-        // Tombstones go to the newest memtable (one opens when none is live): admit each
-        // index's delta growth for this chunk's keys, and the memtable when it opens.
-        // Freeze a delta-heavy live memtable before a single KeyDelta crosses 32,768 entries so
-        // bulk delete replay does not trigger a multi-MiB 262k->524k slot resize spike.
-        let live = state.view.memtables.at(-1);
-        let usable = live?.state === "live" && live.schemaVersion === def.schemaVersion;
-        if (usable && live !== undefined) {
-          let maxDelta = 0;
-          for (const delta of live.deltas.values())
-            if (delta.entryCount > maxDelta) maxDelta = delta.entryCount;
-          if (maxDelta > 0 && maxDelta + (to - from) > 32_768) {
-            live.state = "frozen";
-            live.measure();
-            await this.#replayStep(0, () => {
-              this.#setView(state, { ...state.view });
-            });
-            live = undefined;
-            usable = false;
-          }
-        }
-        // `bound`: every tombstone a new key (`StepTable.bound`, admitted when it fits at once);
-        // else each key counted once (#70 round 6), the charge a wait or a refusal names.
-        // The chunk's deletion marks, charged as their tables grow (`MarkTable`): a memtable's own
-        // and each durable group's (#70 round 11 review, P1: with no index, nothing else in the
-        // charge grew with the deletes; round 12 review, P1: a memtable's marks were uncharged,
-        // and many group maps past a growth point held more than 32 B a mark).
-        const activeLive = usable ? live : undefined;
-        const marks = this.#markQuote(state, deletes.rowIds, from, to, lsn);
-        const charge = (bound: boolean): number => {
-          let bytes = (activeLive !== undefined ? 0 : emptyMemtableBytes(step)) + marks;
-          if (bound) {
-            // One plain pass over the chunk's keys for every index: no hash, no map (#70 round 9:
-            // the per-index closure and map cost about 1% of a replay of updates).
-            entries.fill(0);
-            keyBytes.fill(0);
-            visit(from, to, (_row, i, _bytes, _start, length) => {
-              if (length === 0 || i >= ids.length) return;
-              entries[i] = (entries[i] ?? 0) + 1;
-              keyBytes[i] = (keyBytes[i] ?? 0) + length;
-            });
-            for (let i = 0; i < ids.length; i++) {
-              const delta = activeLive?.deltas.get(need(ids[i]));
-              const count = entries[i] ?? 0;
-              bytes += tombstoneBytes(delta, count, keyBytes[i] ?? 0, count);
-            }
-            return bytes;
-          }
-          ids.forEach((indexId, i) => {
-            // Each tombstone is an entry; its key is new only when no earlier one in this chunk
-            // and no entry the live delta holds has it (KeyDelta.add shares a key).
-            const delta = activeLive?.deltas.get(indexId);
-            const seen = new Map<number, Uint8Array[]>();
-            let entries = 0,
-              keys = 0,
-              keyBytes = 0;
-            visit(from, to, (_row, index, bytes, start, length) => {
-              if (index !== i || length === 0) return;
-              entries++;
-              const key = bytes.subarray(start, start + length);
-              const hash = xxHash32(key, 0, 0, length) | 0;
-              const bucket = seen.get(hash);
-              if (
-                bucket?.some((other) => compareBytes(other, 0, other.length, key, 0, length) === 0)
-              )
-                return;
-              if (bucket === undefined) seen.set(hash, [key]);
-              else bucket.push(key);
-              if (delta !== undefined && delta.find(key, 0, length, hash) >= 0) return;
-              keys++;
-              keyBytes += length;
-            });
-            bytes += tombstoneBytes(delta, entries, keyBytes, keys);
-          });
-          return bytes;
-        };
-        // Past `CHEAP_BOUND_BYTES` the exact charge, each key counted once, is the bound.
-        const cheap = charge(true);
-        const stepped = this.#replayStepBounded(
-          cheap > CHEAP_BOUND_BYTES ? charge(false) : cheap,
-          () => charge(false),
-          () => {
-            const memtable = this.liveMemtable(effect.tableId, 0).memtable;
-            const deltas = ids.map((indexId) => memtable.deltas.get(indexId));
-            visit(from, to, (row, i, bytes, start, length) => {
-              if (length === 0) return;
-              deltas[i]?.add(bytes, start, start + length, need(deletes.rowIds[row]), lsn, true);
-            });
-            for (let k = from; k < to; k++) this.#markDeleted(state, need(deletes.rowIds[k]), lsn);
-          },
-        );
-        if (stepped instanceof Promise) await stepped;
+    const ids = deletes.indexIds ?? def.indexes.map((index) => index.id);
+    const step: StepTable = {
+      def,
+      invalid: (indexId) => this.#catalog.index(indexId)?.invalid === true,
+      live: () => state.view.memtables.at(-1),
+      memtableRows: this.#memtableRows,
+      replay: true,
+      key: () => {
+        throw new Error("Tombstones carry their keys");
+      },
+    };
+    // Each key of rows `from` … `to - 1`: walked in a decoded body's section, no array per key,
+    // else read from the lists a live write logged.
+    const visit = (
+      from: number,
+      to: number,
+      key: (row: number, index: number, bytes: Uint8Array, start: number, length: number) => void,
+    ): void => {
+      const section = deletes.section;
+      if (section !== undefined) {
+        section.visit(from, to, key);
+        return;
       }
+      const lists = deletes.keys;
+      for (let k = from; k < to; k++) {
+        const keys = lists[k] ?? [];
+        for (let i = 0; i < keys.length; i++) {
+          const bytes = need(keys[i]);
+          key(k, i, bytes, 0, bytes.length);
+        }
+      }
+    };
+    // Per index: the chunk's entries and their key bytes (the bound's one pass).
+    const entries = new Float64Array(ids.length);
+    const keyBytes = new Float64Array(ids.length);
+    for (let from = 0; from < deletes.rowIds.length; from += MEMORY_CHUNK_ROWS) {
+      const to = Math.min(deletes.rowIds.length, from + MEMORY_CHUNK_ROWS);
+      // Tombstones go to the newest memtable (one opens when none is live): admit each
+      // index's delta growth for this chunk's keys, and the memtable when it opens.
+      // Freeze a delta-heavy live memtable before a single KeyDelta crosses 32,768 entries so
+      // bulk delete replay does not trigger a multi-MiB 262k->524k slot resize spike.
+      let live = state.view.memtables.at(-1);
+      let usable = live?.state === "live" && live.schemaVersion === def.schemaVersion;
+      if (usable && live !== undefined) {
+        let maxDelta = 0;
+        for (const delta of live.deltas.values())
+          if (delta.entryCount > maxDelta) maxDelta = delta.entryCount;
+        if (maxDelta > 0 && maxDelta + (to - from) > 32_768) {
+          live.state = "frozen";
+          live.measure();
+          await this.#replayStep(0, () => {
+            this.#setView(state, { ...state.view });
+          });
+          live = undefined;
+          usable = false;
+        }
+      }
+      // `bound`: every tombstone a new key (`StepTable.bound`, admitted when it fits at once);
+      // else each key counted once, the charge a wait or a refusal names.
+      // The chunk's deletion marks, charged as their tables grow (`MarkTable`): a memtable's own
+      // and each durable group's (with no index, nothing else in the
+      // charge grew with the deletes; a memtable's marks were uncharged,
+      // and many group maps past a growth point held more than 32 B a mark).
+      const activeLive = usable ? live : undefined;
+      const marks = quoteTableMarks(state.view, deletes.rowIds, from, to, lsn, true);
+      const charge = (bound: boolean): number => {
+        let bytes = (activeLive !== undefined ? 0 : emptyMemtableBytes(step)) + marks;
+        if (bound) {
+          // One plain pass over the chunk's keys for every index: no hash, no map (a closure
+          // and a map per index cost about 1% of a replay of updates).
+          entries.fill(0);
+          keyBytes.fill(0);
+          visit(from, to, (_row, i, _bytes, _start, length) => {
+            if (length === 0 || i >= ids.length) return;
+            entries[i] = (entries[i] ?? 0) + 1;
+            keyBytes[i] = (keyBytes[i] ?? 0) + length;
+          });
+          for (let i = 0; i < ids.length; i++) {
+            const delta = activeLive?.deltas.get(need(ids[i]));
+            const count = entries[i] ?? 0;
+            bytes += tombstoneBytes(delta, count, keyBytes[i] ?? 0, count);
+          }
+          return bytes;
+        }
+        ids.forEach((indexId, i) => {
+          // Each tombstone is an entry; its key is new only when no earlier one in this chunk
+          // and no entry the live delta holds has it (KeyDelta.add shares a key).
+          const delta = activeLive?.deltas.get(indexId);
+          const seen = new Map<number, Uint8Array[]>();
+          let entries = 0,
+            keys = 0,
+            keyBytes = 0;
+          visit(from, to, (_row, index, bytes, start, length) => {
+            if (index !== i || length === 0) return;
+            entries++;
+            const key = bytes.subarray(start, start + length);
+            const hash = xxHash32(key, 0, 0, length) | 0;
+            const bucket = seen.get(hash);
+            if (bucket?.some((other) => compareBytes(other, 0, other.length, key, 0, length) === 0))
+              return;
+            if (bucket === undefined) seen.set(hash, [key]);
+            else bucket.push(key);
+            if (delta !== undefined && delta.find(key, 0, length, hash) >= 0) return;
+            keys++;
+            keyBytes += length;
+          });
+          bytes += tombstoneBytes(delta, entries, keyBytes, keys);
+        });
+        return bytes;
+      };
+      // Past `CHEAP_BOUND_BYTES` the exact charge, each key counted once, is the bound.
+      const cheap = charge(true);
+      const stepped = this.#replayStepBounded(
+        cheap > CHEAP_BOUND_BYTES ? charge(false) : cheap,
+        () => charge(false),
+        () => {
+          const memtable = this.liveMemtable(effect.tableId, 0).memtable;
+          const deltas = ids.map((indexId) => memtable.deltas.get(indexId));
+          visit(from, to, (row, i, bytes, start, length) => {
+            if (length === 0) return;
+            deltas[i]?.add(bytes, start, start + length, need(deletes.rowIds[row]), lsn, true);
+          });
+          for (let k = from; k < to; k++) this.#markDeleted(state, need(deletes.rowIds[k]), lsn);
+        },
+      );
+      if (stepped instanceof Promise) await stepped;
     }
   }
 
@@ -3387,10 +3386,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   /** The tables a replayed insert's steps are charged by (`#replayRows`), built once per table,
    * catalog and stored columns while replay runs: building them, and finding each key column and
-   * invalid index by a search, for every commit was about a twentieth of a replay of small commits
-   * (#70 round 13). Only the commit's key column vectors change. They live on the stored columns'
+   * invalid index by a search, for every commit was about a twentieth of a replay of small commits.
+   * Only the commit's key column vectors change. They live on the stored columns'
    * mapping (`ReplayColumnMapping.steps`), which charged them before they exist and drops them
-   * with itself (#70 round 16 review, P2: a map of its own kept them, uncharged, to the end of
+   * with itself (a map of its own kept them, uncharged, to the end of
    * recovery). */
   #replayStepTables(
     mapping: ReplayColumnMapping<ReplayStepTables>,
@@ -3487,7 +3486,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     memtable.append(columns, null, done, take);
     memtable.mark(lsn);
     // The step's rows are `done … done + take` of the input and the row ids after `before`: a
-    // range, not lists of both (#70 round 16 review, P2: a 2,047-row step held 8 KiB of row ids
+    // range, not lists of both (a 2,047-row step held 8 KiB of row ids
     // and 4 KiB of rows beside its key batch, outside its coarse bound, even with no index).
     this.#putEntries(
       def,
@@ -3579,7 +3578,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (ref.firstRowId < end)
         throw new LogCorruptionError("Staged rows overlap rows replayed before them");
       // Read when first needed (rows read, or the fold's statistics): an open reads no group
-      // root (R25; review B3-p2c-1 #2).
+      // root.
       const groupRoot = new LazyGroupRoot(async (budget = this.#grant) => {
         const held = await this.#metadata.groupRoot(ref.root, budget);
         try {
@@ -3588,7 +3587,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           held.release();
         }
       });
-      // Each group's memtable is a replay step (#70 round 5: a commit of ~1,000 groups with 12
+      // Each group's memtable is a replay step (a commit of ~1,000 groups with 12
       // indexes made 15.5 MiB of memtables and key deltas outside any admitted step): its group's
       // deletions are read first, as a read is (`#replayRead`), then its memtable and key deltas
       // are admitted (`emptyMemtableBytes`) and made, with its state pin prepaid.
@@ -3598,7 +3597,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           : await this.#replayRead("deletions", (budget) =>
               this.#bitmap(need(ref.deletions), ref.rowCount, budget),
             );
-      // And its deletion marks, one per bit set, in a table it makes (#70 round 12 review, P1).
+      // And its deletion marks, one per bit set, in a table it makes.
       let deleted = 0;
       if (bits !== null)
         for (let word = 0; word < Math.ceil(ref.rowCount / 32); word++) {
@@ -3654,7 +3653,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     }
     state.nextRowId = Math.max(state.nextRowId, end);
     // Publishing the view pins its state: a step, so the pin is prepaid (a queued admission's
-    // reclaim took the headroom it would use; #70 round 5's generator, MINNOW_SEED=1).
+    // reclaim took the headroom it would use; a tight-cap replay).
     await this.#replayStep(0, () => {
       this.#setView(state, { ...state.view, memtables: [...memtables, ...staged] });
     });
@@ -3668,65 +3667,6 @@ export class WritePathImpl implements WritePath, EngineHooks {
       directory,
       rootSequence: this.#root.sequence,
     });
-  }
-
-  /**
-   * At most what marking rows `rowIds[from … to)` deleted charges at its peak: each target table's
-   * net growth (`MarkTable.quote`, every row counted new), plus the largest array a resize copies
-   * from, since the tables resize one at a time. The last target's row range is kept, so a run of
-   * rows in one memtable or group costs no search per row.
-   */
-  #markQuote(
-    state: TableState,
-    rowIds: ArrayLike<number>,
-    from: number,
-    to: number,
-    seq?: number,
-  ): number {
-    const view = state.view;
-    const counts = new Map<MarkTable | number, { added: number; maxPos: number }>();
-    let first = 0,
-      end = 0;
-    let target: MarkTable | number | null = null;
-    for (let k = from; k < to; k++) {
-      const rowId = need(rowIds[k]);
-      if (target === null || rowId < first || rowId >= end) {
-        target = null;
-        for (const memtable of view.memtables)
-          if (rowId >= memtable.firstRowId && rowId < memtable.firstRowId + memtable.rowCount) {
-            target = memtable.deletions;
-            first = memtable.firstRowId;
-            end = first + memtable.rowCount;
-            break;
-          }
-        if (target === null) {
-          const at = view.groups.indexOfRow(rowId);
-          // An unknown row fails when it is marked (`#markDeleted`); nothing to quote.
-          if (at < 0) continue;
-          target = view.groups.groupId(at);
-          first = view.groups.firstRowId(at);
-          end = first + view.groups.rowCount(at);
-        }
-      }
-      const pos = rowId - first;
-      const entry = counts.get(target);
-      if (entry === undefined) counts.set(target, { added: 1, maxPos: pos });
-      else {
-        entry.added++;
-        if (pos > entry.maxPos) entry.maxPos = pos;
-      }
-    }
-    const quotes: Array<{ net: number; copied: number }> = [];
-    for (const [table, { added, maxPos }] of counts)
-      quotes.push(
-        MarkTable.quote(
-          typeof table === "number" ? view.groupDeletes.byGroup.get(table) : table,
-          added,
-          seq,
-          maxPos,
-        ),
-      );
-    return markTablesPeak(quotes);
   }
 
   #markDeleted(state: TableState, rowId: number, seq: number): void {
@@ -3796,7 +3736,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const tables = new Map<number, TableView>();
     for (const [id, state] of this.#tables) tables.set(id, state.view);
     const next: WriteState = { root: this.#root, tables };
-    // Funded before it is exposed (review 10): the pin's charge may be refused (the caller's
+    // Funded before it is exposed: the pin's charge may be refused (the caller's
     // metadata retry then grows and publishes again); until it succeeds the previous state, already
     // pinned, stays current, so a concurrent begin() or snapshot never pins an unfunded state.
     const pin = this.#pinState(next, STATE_PIN, budget);
@@ -3807,13 +3747,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#state = next;
     // A step's need was evaluated on the state this one replaces (`growth` reads the live
     // memtable): its record goes with it, so a step whose statement is open never reuses it stale.
-    // The one place a state is published, so by construction (#89 r7 review: the record's state
-    // checks M4 and M6 survived). Reached when staging publishes between `admit`'s record and
-    // `#funded`, where a live step's need was never seen to change; it guards that need against a
-    // background `#freezeBuilds` of the step's table, which no test reaches. A statement rolled back
-    // while its step waited undoes its rows in place, publishing nothing, so that step may reuse a
-    // stale record; it stores nothing (`#current`, then its guard), so the outcome is the same
-    // (#89 r8 review P3-1).
+    // Every state is published here, so no path can leave a stale record. Reached when staging
+    // publishes between `admit`'s record and `#funded`, and guards that need against a background
+    // `#freezeBuilds` of the step's table. A statement rolled back while its step waited undoes its
+    // rows in place, publishing nothing, so that step may reuse a stale record; it stores nothing
+    // (`#current`, then its guard), so the outcome is the same.
     this.#stepNeedAt = null;
     this.#stateBytesVersion++;
     const previous = this.#currentPin;
@@ -3835,7 +3773,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     state.view = view;
     // A TRUNCATE's successor links this state's view for older readers: it follows, so the
     // published state retains the view (and directory) a maintenance install or a finalize gave
-    // the replaced state, and a rollback that restores it finds what it last had (#88 review).
+    // the replaced state, and a rollback that restores it finds what it last had.
     for (let linked = state; linked.successor !== null; linked = linked.successor) {
       const successor = linked.successor;
       const link = successor.view.replaced;
@@ -3924,8 +3862,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#arenaPool,
       definition !== undefined && def.columns !== this.#def(tableId).columns,
       this.#nativeProgress,
-      // Replay's key deltas charge their objects beside their arrays, as a staged group's do (#70
-      // round 10 review: 512 tables of four indexes held 9.2 MB more than charged).
+      // Replay's key deltas charge their objects beside their arrays, as a staged
+      // group's do (9.2 MB for 512 tables of four indexes).
       this.#recovering ? KEY_DELTA_OBJECT_BYTES : 0,
     );
     memtable.firstReader = this.shared.readers.next;
@@ -4105,7 +4043,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         generation,
         groups: GroupDirectory.EMPTY,
         runs: new Map(),
-        // Charged as every state's marks are (#70: a mark is memory the table holds).
+        // Charged as every state's marks are (a mark is memory the table holds).
         groupDeletes: new GroupDeletes(this.#grant),
         foldedThrough: 0,
         groupSources: new Map(),
@@ -4324,7 +4262,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * the published state keeps the link (and the replaced state its memory) until a later one
    * without it is current. A refusal is never an unhandled rejection, and never leaves the
    * truncate pending: a pending one holds every root below it (`#rootLsn`), and so other tables'
-   * flushes (#88 r4 review P2).
+   * flushes.
    */
   #finalizeTruncate(state: TableState): void {
     const predecessor = state.pendingTruncate;
@@ -4337,7 +4275,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     state.flushedThroughLsn = Math.max(state.flushedThroughLsn, lsn - 1);
     // Dropped meanwhile (or by the same commit): its DROP retires what the durable root reached.
     // The chain is cut above, so a DROP whose state work runs later (strict: once it is durable)
-    // no longer reaches the replaced state: it is released here (#88 r5 review P2: it was held
+    // no longer reaches the replaced state: it is released here (it was held
     // until close). Releasing twice is a no-op.
     if (this.#releasedStates.has(state) || this.#catalog.table(state.tableId) === undefined) {
       this.#releaseTableState(predecessor);
@@ -4387,7 +4325,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   /**
-   * CREATE INDEX builds whose entries are still only in a memtable delta (ruling 1): a root's
+   * CREATE INDEX builds whose entries are still only in a memtable delta: a root's
    * global checkpoint stays below their LSN until their table's checkpoint covers them, so a
    * reopen replays the build. A build on a table its own commit made or truncated is not here:
    * its frame replays the table whole (`#replayCoveredBuild`). DROP cancels the current index,
@@ -4524,6 +4462,20 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#retryDeferred();
       if (!this.#closed) this.#credits.notifyReclaimable();
     });
+  }
+
+  /** No transaction is open and no write, commit or staging runs: background work or a log append
+   * at most (`WriteCredits.reclaimWriteForecasts`). A log recycle and a compaction count as
+   * background work although they hold the writer slot: they write through the metadata budget. */
+  get noWriteNear(): boolean {
+    return (
+      !this.#recovering &&
+      this.#holder === null &&
+      !this.#claimed &&
+      this.#minimumRuns.size === 0 &&
+      this.#commitRuns.size === 0 &&
+      this.#stagingRuns.size === 0
+    );
   }
 
   #canRetireIdleForecasts(): boolean {
@@ -4873,7 +4825,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   /** Charged until close and never released on a reclaim request (GOVERNOR-WAIT-POLICY,
    * lifetime holdings): the page cache's fixed slabs, permanent storage, the current state's
    * resident metadata and pin; the deletion marks of durable rows, which only a flush folds into
-   * bitmaps and which an idle writer's spill does not touch (#70 round 12: a table with no
+   * bitmaps and which an idle writer's spill does not touch (a table with no
    * memtable left them, and a request for the whole cap waited on them); the engine's fixed
    * controls on the rows grant; the resident commit
    * writers and the log header on the commit buffers. Only what lives until close, or for as long
@@ -5099,6 +5051,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
     signal: AbortSignal,
   ): Promise<void> {
     const guard = retryGuard("native step stabilization");
+    // The first reader that opened after relief last lowered what this path keeps.
+    let later: number | null = null;
     for (;;) {
       guard.retry();
       this.#checkNativeStep(owner);
@@ -5154,7 +5108,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
       signal.throwIfAborted();
       this.#arenaPool.clear();
       this.#credits.reclaimNativeStep();
-      if (state !== this.#state || this.#grant.allocated < rows) continue;
+      if (state !== this.#state || this.#grant.allocated < rows) {
+        later = null;
+        continue;
+      }
 
       // Relief may have returned the old metadata forecast. Compare the next
       // complete step, not merely the currently funded (smaller) footprint, or
@@ -5162,9 +5119,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const nextBytes = this.#protectedNativeBytes(this.#metadataHeadroom(owner.catalog));
       if (nextBytes + rootBytes <= capacity && !this.#credits.hasLoans) continue;
       const version = this.#nativeSteps.version;
-      // Rows this statement's own reads borrow stay as long as it waits: only others can leave.
+      later ??= this.shared.readers.next;
+      // Rows this statement's own reads borrow stay as long as it waits: only others can leave. A
+      // reader that came later holds nothing that relief replaced: it is not waited for, or a
+      // stream of them would keep this statement, and the memory it holds, for good.
       if (
-        this.shared.readers.count > owner.nativeReaderCount ||
+        this.shared.readers.countBefore(later) > owner.nativeReaderCount ||
         this.#credits.hasActiveMerge ||
         this.#credits.hasLoans ||
         this.#flushing.size > 0 ||
@@ -5194,8 +5154,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
         if (!this.#stepPin(bytes)) {
           // A freeze's pin neither the metadata account nor a step's hold can fund: the typed
           // refusal (53200), as a rollback reserve's (`#chargeRollbackPin`). It escaped as an
-          // untyped ParseBudgetError from a step's freeze (#89 r3 review P2-1), and from UPDATE's
-          // delete half, which freezes before its step's hold (#89 r4 review P2-3).
+          // untyped ParseBudgetError from a step's freeze, and from UPDATE's
+          // delete half, which freezes before its step's hold.
           if (this.#freeze && error instanceof ParseBudgetError)
             throw new MemtableMemoryError(bytes);
           throw error;
@@ -5207,7 +5167,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   /**
    * A transaction's freeze is charging its pins (`reserveRollback`, `liveMemtable`'s publication):
    * refused, the typed 53200, before the freeze's effect; and the only charges `#stepPin` funds,
-   * within a step's hold (#89 r3 review P3-4: any charge of one pin could spend them). Replay's
+   * within a step's hold (any charge of one pin could spend them). Replay's
    * freezes keep the metadata retry's `ParseBudgetError`.
    */
   #freeze = false;
@@ -5235,8 +5195,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#stepPins -= 1;
     this.maintenance.stepPins += 1;
     // The hold keeps its floor less the pin moved: the rows the step has appended are in that floor
-    // already. Its whole need held again counted them twice, above what the row account holds (#89
-    // r3 review P2-2).
+    // already. Its whole need held again counted them twice, above what the row account holds.
     const rows = this.#credits.rows;
     const previous = this.#stepHold;
     this.#stepHold = this.#credits.holdRowsWhileWaiting(
@@ -5253,12 +5212,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * refused for metadata (`MetadataPressure`): the previous state, already pinned, stays current
    * and the drop waits in `#droppedStates`, published by the next state that is (any publication,
    * or `#publishDeferred` on a release). Its release work runs once a state without it is current
-   * (`#finishDrops`). A refusal is never an unhandled rejection (#77 review P1).
+   * (`#finishDrops`). A refusal is never an unhandled rejection.
    */
   #dropTableState(tableId: number): void {
     // Its pending index records go at once: they need no pin, and kept through a deferral they
-    // would hold the root's LSN back (`#rootLsn`) and stop flushes and the log's recycle (#77 r2
-    // review P3).
+    // would hold the root's LSN back (`#rootLsn`) and stop flushes and the log's recycle.
     for (const [indexId, pending] of this.#pendingIndexes)
       if (pending.tableId === tableId) this.#forgetIndex(indexId);
     const state = this.#tables.get(tableId);
@@ -5331,7 +5289,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#droppedStates.clear();
     for (const [tableId, state] of dropped) {
       this.#summaries.delete(tableId);
-      // Older readers may still read its memtables (ruling 5): their memory goes when they close,
+      // Older readers may still read its memtables: their memory goes when they close,
       // and after a flush of the table still writing them (it abandons at its publish). A pending
       // TRUNCATE's replaced states go with it.
       for (let current = state ?? null; current !== null; current = current.pendingTruncate)
@@ -5342,7 +5300,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   /**
    * Removes a dropped table's state once `wait` (the drop's durability) resolves, or now. Never
    * an unhandled rejection: a failure other than the metadata refusal `#dropTableState` defers
-   * fails the path, typed (#77 review P1).
+   * fails the path, typed.
    */
   #dropTableStateLater(tableId: number, wait: Promise<unknown> | null): void {
     const drop = () => {
@@ -5588,8 +5546,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
   #blockedStateBytes(states: Iterable<WriteState>): number {
     const current = this.#state;
     // One state (a view's): memoized while no state is pinned or released and the current state
-    // stays (#71 r8 perf). A directory's and a chunk's charges are fixed once retained.
-    // Read once: the caller may pass any iterable, an iterator included (#71 r9 review P3).
+    // stays. A directory's and a chunk's charges are fixed once retained.
+    // Read once: the caller may pass any iterable, an iterator included.
     const list: readonly WriteState[] = Array.isArray(states)
       ? (states as readonly WriteState[])
       : [...states];
@@ -5675,8 +5633,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   /**
-   * Ensures the write path's grant can take `bytes` more memtable memory before an insert
-   * (ruling 6): grows the grant, and when the governor refuses, freezes the largest live
+   * Ensures the write path's grant can take `bytes` more memtable memory before an insert:
+   * grows the grant, and when the governor refuses, freezes the largest live
    * memtables and flushes committed rows or stages pending rows. Recomputes capacity growth
    * after relief so a small next batch never carries the old arena's resize estimate. Throws
    * `MemtableMemoryError` when nothing more can be freed.
@@ -5696,13 +5654,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
     // `#insertRows` opens at most ceil(rows ÷ `#memtableRows`) memtables, each with the new state's
     // pin, and reserves a rollback pin on a round only once the previous reserve was assigned to a
     // memtable it opened: a first round that continues the transaction's memtable reserves one the
-    // next round then uses. Two per memtable opened, exactly (#89 r3 review P3-1: the `+ 1` held
+    // next round then uses. Two per memtable opened, exactly (the `+ 1` held
     // two spare pins; an instrumented count over 604 steps never exceeded this, and met it in 479).
     this.#stepExecutionPins = rows === undefined ? 0 : 2 * Math.ceil(rows / this.#memtableRows);
     this.#stepPins = this.#stepExecutionPins;
     // The step's rows are held from here to its last allocation (`stepStored`): a growth its
     // relief or its wait is granted lands in the row account, and the drain that granted it may
-    // serve a queued admission whose reclaim would take them back before the append (G1). Until
+    // serve a queued admission whose reclaim would take them back before the append. Until
     // relief has run, only the idle credit already held: the full need would count the rows of a
     // memtable relief is about to flush beside the step's, in the writer's minimum, and refuse
     // the metadata minimum as above the cap.
@@ -5720,7 +5678,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.stepStored();
       throw error;
     }
-    // One continuation for both outcomes, as main's one `catch` (#89 r6 review P3-2: four chained
+    // One continuation for both outcomes, as main's one `catch` (four chained
     // promises per step). Relief could not free enough: with the statement's holdings, wait for
     // the rest in the governor rather than refuse (a finite holder, another connection's read, may
     // hold it). A failure ends the step's hold (a superseded step's ends nothing of the current's).
@@ -5746,7 +5704,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * The step's hold once its asynchronous admission resolves: its need again, as the step will
    * charge it after relief (`growth` is recomputed), unless the turn that funded it held it on the
    * state still published (`#stepNeedAt`, dropped by a publication). A hold that throws is
-   * released with the step (#89 r2 review P3-2: left set, it kept the row account's idle credit
+   * released with the step (left set, it kept the row account's idle credit
    * from reclaim).
    */
   #rearm(bytes: number, growth: (() => number) | undefined, step: object): void {
@@ -5764,7 +5722,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * `stepStored`. A statement rolled back while its step waited (at any await, without an abort:
    * `rollback-at-await.test.ts`) left that step's admission running; once served, it used and
    * replaced the next step's hold and record, read that step's need, and ended its hold in flight,
-   * so the next step was refused 53200 where main writes it (#89 r6 review P2-2). Each continuation
+   * so the next step was refused 53200 where main writes it. Each continuation
    * of a step now checks that it is still the current one (`#current`) before it holds, records or
    * takes credit, and a superseded one fails with its ended statement's error. The caller names
    * the step (`admit`'s `token`): a statement rolled back after its step was admitted, before it
@@ -5779,14 +5737,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
   /**
    * The admitted step's rows, kept from reclaim until it has stored them (`stepStored`): between
    * the admission and the append, a queued admission's reclaim took them back, and the step was
-   * refused part way for rows it had been admitted (R* PR 3a, G1).
+   * refused part way for rows it had been admitted.
    */
   #stepHold: (() => void) | null = null;
 
   /**
    * Pins a step's freezes may still need beyond its metadata step's (`admit`): their credit is
    * held with its rows, and a pin the metadata account cannot grow for beside a queued admission
-   * is moved from it (`#stepPin`; #89 r2 review P2-2, G2: a step crossing memtables was refused
+   * is moved from it (`#stepPin`; a step crossing memtables was refused
    * part way beside a queued request, 346 bytes, although it completes alone).
    */
   #stepPins = 0;
@@ -5804,7 +5762,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       return;
     }
     // Its idle credit, if any, before the need: none idle holds nothing, and `growth` (the step's
-    // columns walked) is not evaluated for it (#89 r4 review P3-1).
+    // columns walked) is not evaluated for it.
     const rows = this.#credits.rows;
     const idle = Math.max(0, rows.held - rows.allocated - rows.loaned);
     if (idle === 0) {
@@ -5822,7 +5780,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * idle-credit hold evaluated, and `admit`'s re-arm is skipped when the turn that funded the step
    * held its full need. `growth` reads only the live memtable, and every freeze,
    * relief and staging publishes a new state, so a step funded at once walks its columns once, as
-   * on main (#89 r4 review P2-1: twice, the SQL 64-row upsert +5% to +8%; #89 r5: the re-arm after
+   * on main (twice, the SQL 64-row upsert +5% to +8%; the re-arm after
    * an asynchronous minimum walked them again for every step, the 1-row write INSERT +4%).
    */
   #stepNeedAt: {
@@ -5843,9 +5801,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * took, and its full need held in the same turn as the headroom check that funds them, once
    * relief has run (`#funded`), so no queued admission is served between the two. Held through
    * relief, the full need counted beside the memtable relief flushes in the writer's minimum, and
-   * a flush whose metadata had to grow was refused as above the cap and failed the write path
-   * (#89 r2 review P1). Held only once `admit` resumes, a queued admission served by relief's last
-   * drain reclaimed the rows first (H7).
+   * a flush whose metadata had to grow was refused as above the cap and failed the write path.
+   * Held only once `admit` resumes, a queued admission served by relief's last drain reclaimed
+   * the rows first.
    */
   #heldRows(bytes: number, growth: (() => number) | undefined, step: object): MaybePromise<void> {
     return this.#admitRows(bytes, growth, undefined, step);
@@ -5855,7 +5813,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * held in the same turn. */
   #funded(bytes: number, growth: (() => number) | undefined, step?: object): boolean {
     if (step !== undefined) this.#current(step);
-    // A step's need is evaluated once for both (#89 r4 review P3-1: `growth` ran for each), and
+    // A step's need is evaluated once for both (`growth` ran for each), and
     // once with `admit`'s hold while nothing was published between (`#stepNeedAt`).
     const known = this.#stepNeedAt;
     this.#stepNeedAt = null;
@@ -5912,7 +5870,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   stepStored(step?: object): void {
-    // A superseded step's end ends nothing of the current step's (#89 r6 review P2-2).
+    // A superseded step's end ends nothing of the current step's.
     if (step !== undefined && this.#step !== step) return;
     this.#step = null;
     const release = this.#stepHold;
@@ -6215,52 +6173,50 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const governor = this.#credits.governor;
     this.maintenance.rowWaits += 1;
     const guard = retryGuard("write path memtable wait");
-    {
-      for (;;) {
-        signal?.throwIfAborted();
+    for (;;) {
+      signal?.throwIfAborted();
+      this.#check();
+      this.#current(step);
+      const need = this.#stepNeed(bytes, growth);
+      if (this.#headroom(need)) {
+        // Held in the turn that found it fits, as `#funded` does (on the first
+        // round only `admit`'s idle-credit hold covered it until the re-arm, microtasks later).
+        this.#holdStep(bytes, growth);
+        return;
+      }
+      // Progress: the free row credit it reached (it rises as the waits are served).
+      guard.round(this.#grant.held - this.#grant.allocated);
+      // The rows it holds stay while it waits, and after, until it stores them (the step's
+      // hold, `admit`): reclaim for this very admission must not return them (it did, and the
+      // step asked again forever), nor a later admission's before the append.
+      this.#holdNeed(need);
+      const free = this.#grant.held - this.#grant.allocated;
+      let credit: Grant | undefined;
+      try {
+        credit = await this.#admitBeside("write path memtable", need - free, holdings, signal);
+      } catch (error) {
+        // Rows a snapshot kept came back while it waited: they are this step's credit now, and
+        // it asks again for what it still lacks.
+        if (
+          error instanceof MemoryAdmissionError &&
+          !this.#closed &&
+          this.#grant.held - this.#grant.allocated > free
+        )
+          continue;
+        throw error;
+      }
+      try {
         this.#check();
+        // Served after its statement ended and a later step began: the credit is closed, and
+        // the later step's hold stays its own.
         this.#current(step);
-        const need = this.#stepNeed(bytes, growth);
-        if (this.#headroom(need)) {
-          // Held in the turn that found it fits, as `#funded` does (#89 r3 review P3-2: on the first
-          // round only `admit`'s idle-credit hold covered it until the re-arm, microtasks later).
-          this.#holdStep(bytes, growth);
-          return;
-        }
-        // Progress: the free row credit it reached (it rises as the waits are served).
-        guard.round(this.#grant.held - this.#grant.allocated);
-        // The rows it holds stay while it waits, and after, until it stores them (the step's
-        // hold, `admit`): reclaim for this very admission must not return them (it did, and the
-        // step asked again forever), nor a later admission's before the append (G1).
-        this.#holdNeed(need);
-        const free = this.#grant.held - this.#grant.allocated;
-        let credit: Grant | undefined;
-        try {
-          credit = await this.#admitBeside("write path memtable", need - free, holdings, signal);
-        } catch (error) {
-          // Rows a snapshot kept came back while it waited: they are this step's credit now, and
-          // it asks again for what it still lacks.
-          if (
-            error instanceof MemoryAdmissionError &&
-            !this.#closed &&
-            this.#grant.held - this.#grant.allocated > free
-          )
-            continue;
-          throw error;
-        }
-        try {
-          this.#check();
-          // Served after its statement ended and a later step began: the credit is closed, and
-          // the later step's hold stays its own.
-          this.#current(step);
-          if (
-            credit === undefined ||
-            !governor.transferCredit(credit, this.#grant, credit.held - credit.allocated)
-          )
-            throw new Error("Admitted memtable credit was not transferred");
-        } finally {
-          credit?.close();
-        }
+        if (
+          credit === undefined ||
+          !governor.transferCredit(credit, this.#grant, credit.held - credit.allocated)
+        )
+          throw new Error("Admitted memtable credit was not transferred");
+      } finally {
+        credit?.close();
       }
     }
   }
@@ -6277,7 +6233,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     // The rows this step is admitted stay out of reclaim until `protectRows` installs its floor:
     // a drain the growth's own close starts may ask the row account to reclaim, and would take
     // back the idle bytes just grown (an untyped "Prepared row progress must already be
-    // admitted", council R3).
+    // admitted").
     const keep = this.#credits.holdRowsWhileWaiting(bytes + WRITE_ROW_STEP_BYTES + growth());
     try {
       try {
@@ -6501,8 +6457,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
     // Past 8 attempts, relief goes on while an attempt froze something; it ends, because each
     // attempt that goes on froze a non-empty live memtable and none gains rows while relief runs
     // (the one writer waits here). Stopped at 8, a step whose relief was spread over more than 16
-    // live memtables waited in the governor for memory relief would free (#89 r8 review P2-1:
-    // 40 of 128 KiB, stalled while the other holder kept its memory; main the same).
+    // live memtables waited in the governor for memory relief would free,
+    // and stalled while the other holder kept its memory.
     let froze = 1;
     for (let attempt = 0; attempt < 8 || froze > 0; attempt++) {
       signal?.throwIfAborted();
@@ -6515,11 +6471,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // A refused pin stops the freezing, not the relief: what was frozen before it is staged and
       // flushed as usual, and the refusal is thrown only when that did not fund the step. Thrown at
       // once, it left the frozen memtable with no flush, and the step waited in the governor for
-      // memory its own flush would free (#89 r6 review P2-1: stalled, then 53200, where it writes
+      // memory its own flush would free (stalled, then 53200, where it writes
       // in 56 ms without the refusal). Thrown only when this attempt froze nothing: when what it
       // froze did not fund the step, the next attempt freezes the rest, the refused memtable
       // first; thrown after one attempt, the step waited in the governor for memory relief would
-      // free (#89 r7 review P2-1: stalled while the other holder kept its memory).
+      // free (stalled while the other holder kept its memory).
       let refused: unknown = null;
       froze = 0;
       for (const memtable of live.slice(0, 2)) {
@@ -6527,7 +6483,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         memtable.state = "frozen";
         // Its pin, as a step's freeze's: funded within a step's hold (`#stepPin`), else the typed
         // refusal (53200) with the memtable live again and the previous state still published. It
-        // escaped as an untyped ParseBudgetError (#89 r4 review P2-2).
+        // escaped as an untyped ParseBudgetError.
         try {
           this.#freezing(() => {
             this.#setView(state, { ...state.view });
@@ -6668,6 +6624,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   get storageFull(): StoreQuotaError | null {
     return this.#full;
+  }
+
+  /** Commits acknowledged under relaxed durability are in memory only. */
+  get owesCommits(): boolean {
+    return this.durability === "relaxed" && this.durableLsn < this.appliedLsn;
   }
 
   get unsavedCommits(): StoreQuotaError | null {
@@ -6831,11 +6792,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   /**
    * After a publication: every table's root is the published one (a root may reconcile a table it
-   * did not otherwise change, review B3-p2b-3 C3), so later publications build on what is durable.
+   * did not otherwise change), so later publications build on what is durable.
    */
   #adoptTableRoots(root: ManifestRoot): void {
     // Each entry goes to the generation the root carried for it, fixed at its cut: never to a
-    // state a TRUNCATE made since (#88 review: a sibling's root reattached retired storage).
+    // state a TRUNCATE made since (a sibling's root reattached retired storage).
     const carried = this.#carriersBy.get(root);
     if (carried === undefined) throw new TypeError("An adopted root must name its carriers");
     for (const table of root.tables) {
@@ -6958,8 +6919,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#checkNotClosing();
       this.#check();
       // Backpressure: frozen memtables awaiting publication past their cap, or memtables across
-      // every table past theirs, make writers wait (ruling 6). None of it needs the slot.
-      // Every round changes state or ends the wait, and yields a task (review B3-p2b-3 C1): a
+      // every table past theirs, make writers wait. None of it needs the slot.
+      // Every round changes state or ends the wait, and yields a task: a
       // commit spanning memtables can only flush whole, so when the boundary is blocked by the
       // live memtable that commit continues into, that (committed) tail is frozen too.
       // At tight caps (<= 24 MiB), when a table with variable-length columns holds committed
@@ -7027,7 +6988,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // Level-0 runs past their stall bound make writers wait for merges (merges never wait on
       // writers, so this cannot deadlock).
       // The wait is on a real signal (one merge step) with a task yield per round, and ends
-      // when no merge is left that could reduce the count (review B3-p2b-2 B2).
+      // when no merge is left that could reduce the count.
       while (this.#mergeMode === "auto" && this.#levelZeroMax() >= this.#stallRuns) {
         if (this.#nextMerge() === null) break;
         this.#scheduleMerge();
@@ -7042,7 +7003,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#claimed = false;
       this.#reclaimable();
       // The turn ends here (cancelled, or refused while it waited for backpressure): reported as
-      // any turn's end is, so the turnstile sees the writer idle (#77 review P2).
+      // any turn's end is, so the turnstile sees the writer idle.
       this.#endTurn();
       throw error;
     }
@@ -7077,7 +7038,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       throw reason instanceof Error ? reason : new Error("Aborted", { cause: reason });
     }
     // The waiter's listener goes on the caller signal's owned signal (next/signals.ts), and is
-    // removed when the slot is handed over (#84 round 3 review, P2: a successful hand-off left it
+    // removed when the slot is handed over (a successful hand-off left it
     // on the caller's signal, which kept every closed write path reachable while the signal
     // lived, 32 paths and 256 listeners on one caller).
     const owned = ownedOrNone(signal);
@@ -7090,8 +7051,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
           reject(reason instanceof Error ? reason : new Error("Aborted", { cause: reason }));
         }
       };
-      // Every way out removes the listener: the hand-off, and a close's rejection (#84 round 4
-      // review: closing with queued writers left 56 listeners and every closed path reachable).
+      // Every way out removes the listener: the hand-off, and a close's rejection (else
+      // closing with queued writers leaves their listeners and every closed path reachable).
       const waiter = {
         resolve: () => {
           owned?.removeEventListener("abort", cancel);
@@ -7112,8 +7073,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * Ends a turn of the writer slot (a writer's, or maintenance's: a log recycle): frees the slot
    * and reports the end to the governor's turnstile (`MemoryGovernor.writerTurnEnded`), idle when
    * nobody waits for the slot it passes on (the next holder is installed only once it resumes).
-   * Every place that frees the slot goes through here, so no end goes unreported (#77 r3 review
-   * P1: a recycle freed it silently, and the turnstile stayed closed behind an unrelated read).
+   * Every place that frees the slot goes through here, so no end goes unreported (freed
+   * silently, the turnstile would stay closed behind an unrelated read).
    */
   #endTurn(): void {
     const idle = this.#queue.length === 0;
@@ -7279,7 +7240,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   /**
-   * The writer's holdings, one object for the engine's life (#71 r10 perf: a statement's memo of
+   * The writer's holdings, one object for the engine's life (a statement's memo of
    * what it keeps, and the governor's walks, compare owners by identity; a query inside a writable
    * transaction got a new object per call and never memoized). Its grants are read live.
    */
@@ -7407,6 +7368,37 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return reclaimed;
   }
 
+  /** `WritePath.flushCommittedRows`. */
+  async flushCommittedRows(signal: AbortSignal): Promise<void> {
+    if (this.#closed || this.#halted) return;
+    const committed: Array<{ readonly state: TableState; readonly memtable: Memtable }> = [];
+    let bytes = 0;
+    for (const state of this.#tables.values()) {
+      for (const memtable of state.view.memtables)
+        if (memtable.visibleRows(MAX_LSN) === memtable.rowCount) bytes += memtable.bytes;
+      const memtable = this.#liveContent(state);
+      if (memtable !== null && memtable.visibleRows(MAX_LSN) === memtable.rowCount)
+        committed.push({ state, memtable });
+    }
+    if (bytes < this.#governorCap / 8) return;
+    for (const { state, memtable } of committed) {
+      memtable.state = "frozen";
+      try {
+        this.#freezing(() => {
+          this.#setView(state, { ...state.view });
+        });
+      } catch {
+        // No memory for its pin: it stays as it was, and those frozen before it are flushed.
+        memtable.state = "live";
+        break;
+      }
+    }
+    this.#scheduleFlush();
+    await this.#commandLogMaintenance.wait(() => this.#appender.flush(), signal);
+    await this.#awaitFlushes(signal);
+    this.#check();
+  }
+
   async #withStatementCommitWait<T>(work: Promise<T>): Promise<T> {
     this.#statementCommitWaits++;
     try {
@@ -7440,8 +7432,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
         // that end decides every bound again: until then, count none (as while it runs alone).
         if (queued.ordinary + queued.progress > 0 && credits.workRunning) return 0;
         if (queued.ordinary + queued.progress === 0)
-          // The marks are lifetime holdings on the row grant too: deducted with its controls (#70
-          // round 12 review, P2: counted in the lifetime and again as retained row credit).
+          // The marks are lifetime holdings on the row grant too: deducted with its
+          // controls, not counted again as retained row credit.
           return credits.retainedWhileOpen(
             this.#rowsLifetimeBytes() + this.#marksLifetimeBytes() + this.#fullHeldRowBytes(),
             Math.max(0, this.#stayingRowBytes() - this.#fullHeldRowBytes()),
@@ -7619,7 +7611,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * waiting beside its holdings is the statement's (`#statementMinimums`), not such work.
    *
    * Work queued behind the turn does not count: it runs only once the statement ends, so it frees
-   * nothing for it (review #51). A recycle or other maintenance counts only once it holds the
+   * nothing for it. A recycle or other maintenance counts only once it holds the
    * writer slot (`#maintenanceHolds`), not while it waits for it (`#recycling`). Flushes and
    * merges never wait for the turn: they count. The idle spill and idle publication count while
    * they run: with a statement holding the turn they re-check and return at once.
@@ -8355,37 +8347,35 @@ export class WritePathImpl implements WritePath, EngineHooks {
           // root must have the table as its state is (its rows' checkpoint, its index builds).
           this.#dropTableStateLater(change.tableId, this.#appender.durable(lsn));
         }
-        {
-          if (change.op === "dropSequence") {
-            // A strict pin, or a root a power loss leaves, can still contain the old definition
-            // until this DROP is durable. Its nontransactional capture must retain the
-            // already-emitted horizon meanwhile.
-            const sequenceId = change.sequenceId;
-            const wait = this.#appender.durable(lsn);
-            if (wait === null) this.sequences.drop(sequenceId);
-            else
-              void wait.then(
-                () => {
-                  if (this.#catalog.sequence(sequenceId) === undefined)
-                    this.sequences.drop(sequenceId);
-                },
-                () => undefined,
-              );
-          }
-          if (
-            change.op === "createIndex" &&
-            this.#catalog
-              .table(change.index.tableId)
-              ?.indexes.some((index) => index.id === change.index.id)
-          ) {
-            const state = this.#tables.get(change.index.tableId);
-            // Made in this commit: its frame replays whole, this build too (`#replayCoveredBuild`).
-            const newlyCreatedEmpty =
-              state?.createdLsn === lsn && state.root === null && state.view.groups.count === 0;
-            if (!newlyCreatedEmpty) this.#rememberIndex(change.index.tableId, change.index.id, lsn);
-          }
-          if (change.op === "dropIndex") this.#dropIndexBuild(change.indexId, lsn);
+        if (change.op === "dropSequence") {
+          // A strict pin, or a root a power loss leaves, can still contain the old definition
+          // until this DROP is durable. Its nontransactional capture must retain the
+          // already-emitted horizon meanwhile.
+          const sequenceId = change.sequenceId;
+          const wait = this.#appender.durable(lsn);
+          if (wait === null) this.sequences.drop(sequenceId);
+          else
+            void wait.then(
+              () => {
+                if (this.#catalog.sequence(sequenceId) === undefined)
+                  this.sequences.drop(sequenceId);
+              },
+              () => undefined,
+            );
         }
+        if (
+          change.op === "createIndex" &&
+          this.#catalog
+            .table(change.index.tableId)
+            ?.indexes.some((index) => index.id === change.index.id)
+        ) {
+          const state = this.#tables.get(change.index.tableId);
+          // Made in this commit: its frame replays whole, this build too (`#replayCoveredBuild`).
+          const newlyCreatedEmpty =
+            state?.createdLsn === lsn && state.root === null && state.view.groups.count === 0;
+          if (!newlyCreatedEmpty) this.#rememberIndex(change.index.tableId, change.index.id, lsn);
+        }
+        if (change.op === "dropIndex") this.#dropIndexBuild(change.indexId, lsn);
       }
     }
     this.sequences.commitTxResets(lsn);
@@ -9288,8 +9278,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     try {
       if (this.#appender.failure === null) await this.#appender.close();
       // Relaxed commits a failed log never stored: their callers were told they had committed.
-      else if (this.durability === "relaxed" && this.durableLsn < this.appliedLsn)
-        throw this.#appender.failure;
+      else if (this.owesCommits) throw this.#appender.failure;
     } finally {
       this.keys.close();
       this.#currentPin?.release();
@@ -9568,7 +9557,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         for (;;) {
           if (this.#halted || this.#closed) return;
           // Choosing the next flush may publish a state (#freezeBuilds), whose pin is metadata:
-          // a refusal there waits for the metadata and chooses again (#70 round 8: outside this
+          // a refusal there waits for the metadata and chooses again (outside this
           // try it rejected the chain without a failure, so the loop never flushed again and
           // close() threw the raw ParseBudgetError with 18 MB still held).
           let work: Promise<void> | null;
@@ -10350,7 +10339,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           published.set(memtable, { group, root: groupRoot, runs });
         }
         // Fold deletions (≤ through) of older groups into their bitmaps: only groups with pending
-        // deletions are visited (review B3-p2a-2 #5), and the first changed one bounds page reuse.
+        // deletions are visited, and the first changed one bounds page reuse.
         // In auto compaction mode, any durable group whose liveRowCount reaches 0 (with no
         // deletions past `through`) is dropped from the directory and its extents retired at once.
         const before = view.groups;
@@ -10402,7 +10391,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         }
         firstChanged = Math.min(firstChanged, before.count);
         // The next generation's directory: unchanged chunks shared, changed ones and the tail
-        // copied, each charged before it is allocated (review B3-p2a-3 #1, #2, #6). This publication
+        // copied, each charged before it is allocated. This publication
         // owns the new chunks' creation references until a state holds them (or it fails).
         const groups = before.with(changes, newGroups, this.#metadataBudget);
         createdList.push(groups);
@@ -10470,7 +10459,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#runningWorkEnded();
       // A table dropped while this flush wrote its groups publishes nothing: the next root
       // retires everything the dropped table reached, and these groups would be reachable from
-      // no root (found by the R25 delta test: extents retired twice). Its memtables go with the
+      // no root (extents retired twice). Its memtables go with the
       // drop.
       // Compaction and tail relocation replace a table's directory, pages and statistics, and
       // retire the old ones, off the flush chain: a flush made from those publishes nothing, or it
@@ -10618,7 +10607,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       );
       const rootBytes = encodeManifestRoot(root);
       // The resident state this publish adds (page index growth, the new root) is charged first.
-      // The pending publication owns both charges across the await (review B3-p2a-3 #3): they
+      // The pending publication owns both charges across the await: they
       // pass to the table state and the new write state when it installs, or are refunded.
       const growths = builtItems.map(({ item }) => {
         const metadataBytes = pageIndexBytes(item.pages.length) + item.statisticsCharge;
@@ -10683,10 +10672,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
           residentChanged();
           this.#summaries.set(state.tableId, item.totals);
         } else this.#chargeMetadata(-positiveGrowth);
-        // Re-point readers in the same step the publish resolves (ruling R16.3).
+        // Re-point readers in the same step the publish resolves.
         const pin: SpacePin = this.#space.pin(repoint, funding.budget);
         const flushed = [...set];
-        // Older readers keep the published group (pin) and the memtables' key deltas (ruling 2).
+        // Older readers keep the published group (pin) and the memtables' key deltas.
         for (const memtable of flushed) this.#published.add(memtable);
         // A published memtable becomes its group's source (below): its marks outlive its rows,
         // since a statement on an older view may still mark it (a later seq the source carries).
@@ -10705,7 +10694,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             () => {
               memtable.releaseAll();
               // Its marks up to `through` are in its group's bitmap: only later ones stay for the
-              // views that read it as a source (#70 round 12 review: an idle writer kept them all).
+              // views that read it as a source (an idle writer kept them all).
               if (memtable.marksOutlive) {
                 memtable.deletions.prune(through);
                 memtable.deletions.pruneAt = null;
@@ -10720,7 +10709,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             "resident",
             memtable.firstReader,
           );
-        // And the published group they are read from there (#82 round 4 review, P1: left out, a
+        // And the published group they are read from there (left out, a
         // phase that could never fit waited on it instead of being refused).
         this.#repointPins++;
         this.#holdRelease(
@@ -11285,7 +11274,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const installs: Array<() => void> = [];
     const releases: Array<() => void> = [];
     const remaps = new Map<KeyDelta, { delta: KeyDelta; entries: Int32Array }>();
-    // What the new parts hold before they are installed (review B3-p2c-1 #1): a failure at any
+    // What the new parts hold before they are installed: a failure at any
     // step, writing any part, gives every pin and residual delta back.
     const owned: Provisional = { pins: [], deltas: [] };
     const outputs: RunSummary[] = [];
@@ -11512,7 +11501,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.maintenance.stages += 1;
       // Rolled back while this publication was in flight: rollback found no staging to drop yet
       // (it is recorded only now), and the slot is another transaction's. Drop it as rollback
-      // would: the next root leaves it out and retires its extents (#86 r3 review: an orphaned
+      // would: the next root leaves it out and retires its extents (an orphaned
       // staging stayed in the root, and its memory was never returned).
       if (tx.state === "rolledBack") {
         this.#txStaging.delete(tx);
@@ -11582,7 +11571,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       pin: {
         generation: base.generation,
         label: base.label,
-        // What releasing it frees, as the pin it wraps says (#82 round 6 review, P1: the wrapper
+        // What releasing it frees, as the pin it wraps says (the wrapper
         // left it out, so a flush's held release did not count it).
         get bytes(): number {
           return base.bytes ?? 0;
@@ -11837,7 +11826,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   /**
    * Drops `id`'s staging after its transaction rolled back (or failed before its frame). A state a
    * pending TRUNCATE replaced is searched too: a stage installs into its cut's committed state, and
-   * a rollback of that truncate would bring the staging back (#88 r3: found by the generator).
+   * a rollback of that truncate would bring the staging back (found by the generator).
    */
   #dropStaging(id: number): void {
     const drops: Array<{ state: TableState; staging: Staging }> = [];
@@ -11866,7 +11855,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             // Publications that ran while this waited for the lock may already have left the entry
             // out of the durable root and retired its extents: a root without the table retires
             // everything the table's previous root reached, staged entries included. Retiring them
-            // again would release extents the extent list no longer names (ruling R25: an extent
+            // again would release extents the extent list no longer names (an extent
             // is released by one publication).
             const listed = this.#root.tables
               .find((table) => table.tableId === state.tableId)
@@ -11935,7 +11924,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     };
   }
 
-  // ── Idle maintenance (ruling R10) ───────────────────────────────────────────────────────
+  // ── Idle maintenance ───────────────────────────────────────────────────────
 
   /** Whether the write path has failed (a call, so a check after an await is not narrowed away). */
   #hasFailed(): boolean {
@@ -11978,7 +11967,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         this.#fail(error);
         return;
       }
-      // Kept, so close() waits for a publication the timer already started (review B3-p2b-2 B3).
+      // Kept, so close() waits for a publication the timer already started.
       const run = this.#metadataAsync(() => this.#idlePublish())
         .catch((error: unknown) => {
           this.#fail(error);
@@ -12027,7 +12016,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   /**
    * Freezes committed LSN-straddling tails blocking frozen memtables on idle, or publishes one
-   * no-change root when idle and garbage is over bound or unclaimed staging awaits cleanup (R10).
+   * no-change root when idle and garbage is over bound or unclaimed staging awaits cleanup.
    */
   async #idlePublish(): Promise<void> {
     if (!this.#idleDue()) return;
@@ -12131,7 +12120,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       .catch((error: unknown) => {
         if (this.#closed) return; // a close refused its wait for the slot
         // Its flushes run here directly, not through the flush loop: classified the same way
-        // (#86 r3 review: a recycle's flush failure reached callers as a bare TypeError).
+        // (a recycle's flush failure reached callers as a bare TypeError).
         this.#fail(error);
       })
       .finally(() => {
@@ -12164,7 +12153,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   /**
-   * Recycles the log (access/write-path.ts "Log recycling", DECISIONS.md difference 4):
+   * Recycles the log (access/write-path.ts "Log recycling", DECISIONS.md, "Storage and
+   * recovery invariants" 4):
    * 1. takes the writer slot (no commit runs meanwhile; sequence frames keep coming);
    * 2. fixes the cut: every later append is deferred by the appender (log.ts "Recycling"), and
    *    everything through the cut is made durable;
@@ -12504,9 +12494,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
             this.#armIdlePublish();
             return;
           }
-          // A merge that fails before its publish leaves its inputs as they are (review B3-p2b-1
-          // #3): it is retried once with a quarter of the split bound, then its inputs are left
-          // alone. Only a failed publish (the space failed) fails the write path.
+          // A merge that fails before its publish leaves its inputs as they are: it is
+          // retried once with a quarter of the split bound, then its inputs are left alone. Only a
+          // failed publish (the space failed) fails the write path.
           let done = false;
           for (const divisor of [1, 4]) {
             try {
@@ -12586,9 +12576,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (def === undefined) continue;
       for (const index of def.indexes) {
         const runs = state.view.runs.get(index.id) ?? [];
-        // Level-0 runs whose merge failed twice are not debt writers can wait out (review
-        // B3-p2b-2 B2): no merge will reduce them until a new flush changes the level, which a
-        // waiting writer would prevent.
+        // Level-0 runs whose merge failed twice are not debt writers can wait out: no merge will
+        // reduce them until a new flush changes the level, which a waiting writer would prevent.
         const first = runs[0];
         if (first?.level === 0 && this.#unmergeable.has(first)) continue;
         most = Math.max(most, levelZero(runs));
@@ -12763,7 +12752,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       };
       const retired: ExtentRef[] = inputs.map(runExtent);
       // The cut is chosen after the awaits above: a DROP TABLE committed meanwhile leaves the
-      // merged run with no table root to own it ("dropped", #86 review), and the cut's catalog
+      // merged run with no table root to own it ("dropped"), and the cut's catalog
       // must still find every index it names in this table root ("cut"). Either way the merge
       // abandons before its list is prepared; a declined cut leaves these inputs until their
       // level changes, so the merge loop does not retry the same declined job at once.
@@ -14663,7 +14652,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * What releasing `memtables` (`Memtable.releaseAll`) returns: their bytes (`releaseBytes`: with
    * their marks unless those outlive them as a source) and each staging pin still held, which a
    * held release reports (`ReaderRegistry.holdUntilOlderClose`). Every held release that frees
-   * memtables counts them here (#82 round 6 review, P1: a flush counted its memtables' bytes but
+   * memtables counts them here (a flush counted its memtables' bytes but
    * not their staging pins, 338 B each, and a restored phase waited on what only its own snapshot
    * kept).
    */
@@ -14680,7 +14669,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   /**
    * Memtables a held release frees whose release no earlier held release has claimed, now claimed
    * by it. An earlier release waits for no more readers than a later one, so it frees them first:
-   * the later one reports them nowhere (#82 round 6 review, P2: a rollback registered each staged
+   * the later one reports them nowhere (a rollback registered each staged
    * memtable's release twice, once from `undoFreeze` and once from `#discardStagedRows`, and an
    * older reader's exclusive bytes counted them twice, 894 B a memtable).
    */
@@ -14896,7 +14885,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const ceiling = Math.max(this.#root.globalLsn, durableLsn);
     // A committed TRUNCATE still pending (not yet the table's committed state: its finalize has
     // not run) is in no root this cut can carry, which holds the storage it replaced: the root
-    // claims below it, so replay applies it. Whatever kept it pending (#88 r3 review P1: close()
+    // claims below it, so replay applies it. Whatever kept it pending (close()
     // suppressed its finalize, and a flush close() waited for claimed its LSN; the rows came back
     // after a clean reopen).
     const truncate = this.#pendingTruncateLsn();
@@ -14909,7 +14898,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * Whether a flush of `state` through `through` can publish now: the root it makes claims an LSN
    * held below other tables' index builds, and its catalog must have this table as it is now (the
    * flushed rows' schema and indexes). A table created, altered or indexed after that LSN waits
-   * for the build to flush (found by the R25 delta test: the root left the table out, and the
+   * for the build to flush (the root left the table out, and the
    * flush's extents were allocated, reported added, and reachable from no root).
    */
   #flushable(
@@ -15043,7 +15032,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const catalog = this.#catalogAt(globalLsn);
     for (const [tableId, root] of changed) {
       // The product's storage generation is the table's committed one (a TRUNCATE committed
-      // since it was made replaced it: the table id and schema version still match, #88 review).
+      // since it was made replaced it: the table id and schema version still match).
       const source = this.#productOf.get(root);
       if (source === undefined)
         throw new TypeError("A changed table root must name the state it was made from");
@@ -15060,8 +15049,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (def.indexes.some((index) => !carried.has(index.id))) return false;
       // An index the cut's catalog no longer has, dropped (the current catalog lacks it too):
       // assembly leaves it out of the root (`#dropped`), which retires the runs the previous root
-      // had for it. Runs this publication made for it would be reachable from no root (#86 r2
-      // review: a merge of a dropped index published them).
+      // had for it. Runs this publication made for it would be reachable from no
+      // root (a merge of a dropped index may publish them).
       const previous = this.#root.tables.find((table) => table.tableId === tableId);
       for (const index of [root.keyIndex, ...root.secondaryIndexes]) {
         if (index === null || !this.#droppedIndex(def, index.indexId)) continue;
@@ -15139,7 +15128,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     // A TRUNCATE the cut's durable LSN covers is the table's committed state at this cut, though
     // its durability waiter may not have run yet (the appender publishes the LSN, then settles
     // waiters): else a root claiming its LSN carries the storage it replaced, and a power loss
-    // brings the rows back (#88 r2 review P1). Before admission, so a product of that storage
+    // brings the rows back. Before admission, so a product of that storage
     // declines.
     this.#finalizeDurableTruncates();
     const globalLsn = this.#rootLsn(changed);
@@ -15149,7 +15138,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     }
     // Each table's generation is fixed in the cut's own observation: the root carries it, its
     // adoption installs into it, and a TRUNCATE finalized during the awaits below is carried
-    // (and the generation it replaced retired) by the next root (#88 review).
+    // (and the generation it replaced retired) by the next root.
     const carriers = new Map<number, TableState>();
     for (const state of this.#tables.values())
       carriers.set(state.tableId, this.#committedState(state));
@@ -15312,7 +15301,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       }
       const settles = settled.get(def.id);
       if (state?.root !== null && state?.root !== undefined) {
-        // Reconciled with this root's catalog (review B3-p2b-3 C3): an index the catalog dropped
+        // Reconciled with this root's catalog: an index the catalog dropped
         // leaves the table root in this publication even when the table itself did not change;
         // the index-drop pass below retires its runs.
         const root = withCatalogIndexes(
@@ -15351,7 +15340,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     }
     // Rollback/recovery retirement also applies to a dropped table retained by an older
     // catalog checkpoint. Its durable stub may still name staging already removed from the
-    // live state. Never carry that staging into a root that retires its directory (R25).
+    // live state. Never carry that staging into a root that retires its directory.
     for (let at = 0; at < tables.length; at++) {
       const table = need(tables[at]);
       const removed = (staged: TableRoot["staged"][number]) =>
@@ -15360,7 +15349,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         tables[at] = { ...table, staged: table.staged.filter((staged) => !removed(staged)) };
     }
     // The root agrees with its catalog (format/manifest.ts "Checkpoints and replay"): every table
-    // root has every index its catalog entry has (review B3-p2b-4 D2).
+    // root has every index its catalog entry has.
     for (const table of tables) {
       const def = catalog.table(table.tableId);
       const has = new Set(
@@ -15373,7 +15362,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     }
     // A table whose generation changed (a TRUNCATE this root is the first to carry): everything
     // the previous root's entry reached goes, derived from that exact installed entry (a flush,
-    // merge or staging installed after the truncate was finalized is in it, #88 review).
+    // merge or staging installed after the truncate was finalized is in it).
     const replacedGenerations = new Set<number>();
     for (const table of tables) {
       const before = this.#root.tables.find((previous) => previous.tableId === table.tableId);
@@ -15384,7 +15373,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       retireOnce(retired, await this.#tableExtents(before, publication));
     }
     // Indexes a table's previous root had and its new root lacks were dropped: their runs go.
-    // (Found by the R25 delta test: they were left allocated and unreachable.)
+    // (they were left allocated and unreachable.)
     for (const table of tables) {
       const before = this.#root.tables.find((previous) => previous.tableId === table.tableId);
       if (before === undefined || before === table || replacedGenerations.has(table.tableId))
@@ -15397,7 +15386,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       for (const index of [before.keyIndex, ...before.secondaryIndexes])
         if (index !== null && !kept.has(index.indexId)) {
           // Once per extent: a merge of this index that cancelled every entry (no output) already
-          // retires these inputs (#86 r3 review: retired twice, the extent sink refused it).
+          // retires these inputs (retired twice, the extent sink refused it).
           retireOnce(retired, index.runs.map(runExtent));
           const runs = index.runs;
           this.#holdRelease(
@@ -15457,7 +15446,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   /**
-   * `root` with the extent list its publication prepared (ruling R25): the list is prepared once
+   * `root` with the extent list its publication prepared: the list is prepared once
    * the root's contents are fixed, and the root is encoded with it. What `#settles` holds for the
    * root moves to the listed one.
    */
@@ -15498,7 +15487,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   /**
    * Every extent one table of the current root reaches (a dropped or truncated table's
    * retirement). The inventory grows with the table's extent count, so each entry is charged to
-   * the metadata budget for the life of `publication` (#88 review: it was uncharged); a refusal is
+   * the metadata budget for the life of `publication` (it was uncharged); a refusal is
    * the publication's metadata retry.
    */
   async #tableExtents(table: TableRoot, publication: DeltaPublication): Promise<ExtentRef[]> {
@@ -15578,7 +15567,7 @@ function withCatalogIndexes(root: TableRoot, def: TableDef, addBuilt = false): T
     secondaryIndexes: root.secondaryIndexes.filter((index) => ids.has(index.indexId)),
   };
   const { keyIndex, secondaryIndexes } = addBuilt ? withEmptyIndexes(kept, def) : kept;
-  // Unchanged only if every index root is the same one (review B3-p2b-4 D2: a drop and a create
+  // Unchanged only if every index root is the same one (a drop and a create
   // of the same count is a change).
   if (
     root.schemaVersion === def.schemaVersion &&
@@ -15688,7 +15677,7 @@ function newestFirst(runs: readonly RunRef[]): RunRef[] {
  * The extents a staged group directory occupies, each named once: its index's, then its pages'.
  * The pages one `writeGroupDirectory` call writes share one extent, so a directory of two or more
  * pages names that extent once per page. A staging's directory is released whole by the next
- * staging or by its fold, and a publication releases each extent once (ruling R25).
+ * staging or by its fold, and a publication releases each extent once.
  */
 function directoryExtents(index: BlobRef, pages: readonly GroupPageEntry[]): ExtentRef[] {
   const out: ExtentRef[] = [index.extent];
@@ -15842,8 +15831,8 @@ function awaitsFlush(memtable: Memtable): boolean {
 }
 
 /**
- * The R25 sink failed (its `prepare` threw, or asked for what this build cannot do): the write
- * path fails rather than publish around storage's reachability record (access/write-path.ts
+ * The extent-list sink failed (its `prepare` threw, or asked for what this build cannot do): the
+ * write path fails rather than publish around storage's reachability record (access/write-path.ts
  * `ExtentDeltaSink`). A merge does not retry it.
  */
 /**
@@ -15864,8 +15853,8 @@ export class WritePathInvariantError extends MinnowError {
  * loop, a log recycle, an idle publish, a spill, a merge): an error that already carries its
  * class (a SQLSTATE or a Minnow code, or a platform DOMException named by its class) is kept as
  * it is; a typed RangeError such as MetadataAllocationTooLargeError (53200) is a refusal, not a
- * bug (#86 r2 review). Anything else is an internal failure: WritePathInvariantError (XX000), the
- * original as its cause (#86 r3 review: a plain Error, a ReferenceError or a string rejection
+ * bug. Anything else is an internal failure: WritePathInvariantError (XX000), the
+ * original as its cause (a plain Error, a ReferenceError or a string rejection
  * passed through unclassified).
  */
 function typedFailure(error: unknown): Error {
@@ -15885,15 +15874,6 @@ export class ExtentSinkError extends Error {
   }
 }
 
-/**
- * One publication attempt's R25 conversation with the sink (access/write-path.ts
- * `ExtentDeltaSink`): `prepare`, then `publish`, then `settle` in the publication's `finally`,
- * after the publisher installed what it published: it commits an attempt whose root is durable
- * and aborts any other (admission, encoding, a refused or rejected publish, close). A durable
- * publication is a fact (review B3-p2b-4 D1): it is installed before the sink hears of it, and
- * a sink that throws from `commit` or `abort` fails the write path (`fail`, with
- * `ExtentSinkError`) without undoing the install, retrying, or skipping the publisher's cleanup.
- */
 /**
  * Labels of the pins a publication both funds before its switch and makes after it: one spelling
  * each, since a pin's charge depends on its label (`pinBytes`) and a mismatch would leave a
@@ -15918,6 +15898,15 @@ interface PinFunding {
   release(): void;
 }
 
+/**
+ * One publication attempt's extent-list conversation with the sink (access/write-path.ts
+ * `ExtentDeltaSink`): `prepare`, then `publish`, then `settle` in the publication's `finally`,
+ * after the publisher installed what it published: it commits an attempt whose root is durable
+ * and aborts any other (admission, encoding, a refused or rejected publish, close). A durable
+ * publication is a fact: it is installed before the sink hears of it, and
+ * a sink that throws from `commit` or `abort` fails the write path (`fail`, with
+ * `ExtentSinkError`) without undoing the install, retrying, or skipping the publisher's cleanup.
+ */
 class DeltaPublication {
   /** Whether a reopen would find this publication's root, however `publish` ended. */
   rootWritten: "no" | "yes" | "unknown" = "no";
@@ -16050,7 +16039,7 @@ class DeltaPublication {
   constructor(
     readonly kind: PublicationKind,
     readonly sink: ExtentDeltaSink | null,
-    /** Ruling R25: the write path's own extent list, carried by every root it publishes. */
+    /** The write path's own extent list, carried by every root it publishes. */
     readonly lists: ExtentListKeeper,
     readonly nextAttempt: () => number,
     readonly afterPrepared: ((kind: PublicationKind, sequence: number) => void) | null,
@@ -16065,18 +16054,10 @@ class DeltaPublication {
    * added to `retired`) and returns it for the root; then tells the sink, if any, the attempt's
    * whole delta (the list pages included, so `added`/`released` stay exact for a full walk).
    */
-  async prepare(
-    sequence: number,
-    writer: ExtentWriter,
-    retired: ExtentRef[],
-    inventory?: RetirementInventory,
-  ): Promise<ExtentList> {
-    if (inventory !== undefined && this.#ftsInventory !== undefined)
-      throw new Error("Publication supplied two retirement inventories");
+  async prepare(sequence: number, writer: ExtentWriter, retired: ExtentRef[]): Promise<ExtentList> {
     // Preserve the existing small-array observer contract with a charged bounded fast path.
     // Larger ownership is always streamed; no extent-sized materialization is permitted.
     if (
-      inventory === undefined &&
       this.#ftsRetireHeads === undefined &&
       this.#ftsInventory !== undefined &&
       this.#ftsInventory.count <= 64
@@ -16100,7 +16081,6 @@ class DeltaPublication {
       }
     }
     if (
-      inventory === undefined &&
       this.#residentStaged === undefined &&
       this.#ftsInventory !== undefined &&
       this.#stagedSources.length > 0 &&
@@ -16124,7 +16104,7 @@ class DeltaPublication {
       this.#ftsInventory = filtered;
       this.#filteredFromInventory = oldInventory;
     }
-    if (this.#residentStaged === undefined) inventory ??= this.#ftsInventory;
+    const inventory = this.#residentStaged === undefined ? this.#ftsInventory : undefined;
     this.#retirementInventory = inventory;
     const attempt = this.nextAttempt();
     this.#attempt = attempt;
@@ -16150,8 +16130,8 @@ class DeltaPublication {
     }
     this.#listPrepared = true;
     this.#preparedList = prepared.list;
-    // Retired by this publication like `released`: held under R8 (both durable roots and every
-    // pin) before the space reuses them.
+    // Retired by this publication like `released`: held while a durable root or a pin
+    // reaches them, before the space reuses them.
     for (const extent of prepared.retire) retired.push(extent);
     if (this.sink !== null) {
       // This allocation still belongs to internal preparation. Retry its pressure only
@@ -16216,7 +16196,6 @@ class DeltaPublication {
     this.#durable = true;
   }
 
-  /** Commits (durable) or aborts the attempt, once. Never throws: a sink failure fails the path. */
   /** Charges held for the life of this publication (a retirement walk's inventory). */
   #held: Array<() => void> = [];
 
@@ -16224,6 +16203,7 @@ class DeltaPublication {
     this.#held.push(release);
   }
 
+  /** Commits (durable) or aborts the attempt, once. Never throws: a sink failure fails the path. */
   async settle(): Promise<void> {
     try {
       this.#settle();

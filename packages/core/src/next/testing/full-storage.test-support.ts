@@ -5,14 +5,13 @@
  */
 import { Broker } from "../owner/broker.js";
 import { connectClient, type ClientConnectionOptions } from "../owner/client-connect.js";
-import type { StartOwner } from "../owner/connector.js";
+import { workerOwner, type StartOwner } from "../owner/connector.js";
 import type { MinnowDatabaseClient } from "../owner/database-client.js";
 import { MinnowDatabase } from "../owner/database.js";
-import { fromWireError, ownerErrorRegistry } from "../owner/errors.js";
-import type { OwnerHost, OwnerHostStatus } from "../owner/host.js";
-import { startNativeOwnerHost, type OwnerBootOptions } from "../owner/native-boot.js";
-import type { StepDown } from "../owner/protocol.js";
-import type { WebLockManager } from "../owner/web-locks.js";
+import type { OwnerHost } from "../owner/host.js";
+import type { OwnerBootOptions } from "../owner/native-boot.js";
+import { installOwnerWorker, type OwnerWorkerScope } from "../owner/native-worker.js";
+import type { WebLockManager } from "../web-locks.js";
 import { StoreQuotaError, type StorageBackend } from "../storage/contract.js";
 import { createIndexedDbBackend } from "../storage/indexeddb.js";
 import { createOpfsBackend } from "../storage/opfs.js";
@@ -59,7 +58,7 @@ export class FullStorageWorld {
   registry = new FakeLockRegistry();
   broker = this.#broker();
   /** Wraps every backend opened from now on. */
-  wrap: (backend: StorageBackend) => StorageBackend = (backend) => backend;
+  wrap: (backend: StorageBackend, terminated: AbortSignal) => StorageBackend = (backend) => backend;
   readonly #options: FullStorageWorldOptions;
 
   constructor(options: FullStorageWorldOptions) {
@@ -81,7 +80,8 @@ export class FullStorageWorld {
     return new Broker({ query: () => Promise.resolve(registry.query()) });
   }
 
-  backend(locks = this.locks): StorageBackend {
+  /** `terminated` aborts when the worker that uses it is. */
+  backend(locks = this.locks, terminated = new AbortController().signal): StorageBackend {
     const disk = () => {
       // A process that lost power reaches nothing any more.
       if (locks !== this.locks) throw new Error("This process lost power");
@@ -103,6 +103,7 @@ export class FullStorageWorld {
             locks,
             database: async () => simIndexedDb(disk()),
           }),
+      terminated,
     );
   }
 
@@ -137,55 +138,45 @@ export class FullStorageWorld {
     return tab;
   }
 
-  /** The page's side of an owner worker (connector.ts `workerOwner`), the host in this process. */
+  /** The page's side of an owner worker, as in a browser; the worker's side in this process. */
   #host(tab: Tab, context: WebLockManager): StartOwner {
-    const locks = this.locks;
+    const start = workerOwner(() => this.#worker(tab, context), { mobile: false });
     return (init) => {
       tab.starts++;
-      const ready = deferred<string>();
-      const stopped = deferred<StepDown["reason"]>();
-      ready.promise.catch(() => undefined);
-      let lost: Error | null = null;
-      const host = startNativeOwnerHost(
-        { ...init, t: "minnow:host" },
-        () => this.backend(locks),
-        this.#settings,
-        {
-          locks: context,
-          post: (status: OwnerHostStatus) => {
-            if (status.t === "minnow:ready") ready.resolve(status.ownerId);
-            else if (status.t === "minnow:stopped") {
-              if (status.commitsLost !== undefined)
-                lost = fromWireError(status.commitsLost, ownerErrorRegistry);
-              stopped.resolve(status.reason);
-            } else if (status.t === "minnow:failed")
-              ready.reject(fromWireError(status.error, ownerErrorRegistry));
-          },
-        },
-      );
-      host.then(
-        (started) => tab.hosts.push(started),
-        (error: unknown) => {
-          ready.reject(error);
-          stopped.resolve("closing"); // As the worker's handle does for a start that failed.
-        },
-      );
-      return {
-        ready: ready.promise,
-        stopped: stopped.promise,
-        lifecycle: () => undefined, // Tests relay events to `Tab.hosts` themselves.
-        attachClient: (port) => void host.then((owner) => owner.server.accept(port)),
-        stepDown: async (reason) => {
-          await host.then(
-            (owner) => owner.stop(reason, true),
-            () => undefined,
-          );
-          if (lost !== null) throw lost;
-        },
-        terminate: () =>
-          void host.then((owner) => owner.stop("closing", false)).catch(() => undefined),
-      };
+      // Tests relay lifecycle events to `Tab.hosts` themselves.
+      return { ...start(init), lifecycle: () => undefined };
     };
+  }
+
+  #worker(tab: Tab, context: WebLockManager): Worker {
+    const locks = this.locks;
+    const life = new AbortController();
+    const later = (deliver: () => void) =>
+      setTimeout(() => {
+        if (!life.signal.aborted) deliver();
+      }, 0);
+    const scope: OwnerWorkerScope = {
+      onmessage: null,
+      postMessage: (status) => later(() => worker.onmessage?.({ data: status })),
+    };
+    const host = installOwnerWorker(scope, () => this.backend(locks, life.signal), this.#settings, {
+      locks: context,
+    }).ready;
+    host.then(
+      (started) => tab.hosts.push(started),
+      () => undefined,
+    );
+    const worker = {
+      onmessage: null as ((event: { readonly data: unknown }) => void) | null,
+      onerror: null,
+      postMessage: (message: unknown) => later(() => scope.onmessage?.({ data: message })),
+      terminate: () => {
+        if (life.signal.aborted) return;
+        life.abort();
+        void host.then((owner) => owner.stop("closing", false)).catch(() => undefined);
+      },
+    };
+    return worker as unknown as Worker;
   }
 
   /** Power is lost: every process of the profile is gone. */

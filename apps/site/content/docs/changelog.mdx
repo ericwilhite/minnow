@@ -11,6 +11,18 @@ for the semver and stored-format compatibility policy.
 
 ### Before you upgrade
 
+**Coming from 0.x (`@minnowdb/core`)**
+
+- **Missing keys.** `db.update()` and `db.delete()` with a key that no row has affect 0 rows. They do not
+  fail. See [missing and repeated keys](/docs/engine#missing-and-repeated-keys).
+- **Repeated keys.** `db.delete()` accepts a key listed twice and deletes its row once. `db.update()`
+  refuses it with a `TypeError`.
+- **Errors in a transaction.** After a statement fails inside `db.transaction()`, later statements fail
+  with `25P02` and nothing is committed, even if your callback catches the error. Use a savepoint to go on.
+- **Changed primary keys.** The old key no longer finds the row. Replace old keys that your app still
+  holds. See [rekeying offline records](/docs/sql/dml#rekeying-offline-records).
+- **No result cache.** Each `db.query()` runs its query again. Use `db.liveQuery()` to keep a result.
+
 **Stored data**
 
 - **New stored format (`@minnowdb/core`).** The stored format is now `16` (manifest `19`). Databases
@@ -130,6 +142,9 @@ for the semver and stored-format compatibility policy.
 - **Arguments.** SQL that is not a string, `params` that is not an array, and `SharedArrayBuffer`s (or
   views backed by one) fail at once with `TypeError`. `upsert(..., { conflictWhere })` refuses cyclic or
   very deeply nested arrays.
+- **Repeated keys in `db.update()`.** A key listed twice in one call now fails with a `TypeError`, as in
+  `typedTable().update()`. Before, only the first of its rows was used, without an error. See
+  [missing and repeated keys](/docs/engine#missing-and-repeated-keys).
 - **Statements while a cursor is open.** Inside a transaction, a statement issued while a cursor is
   open is now always refused with a `TypeError` until you finish or close the cursor. Before, it ran if
   the cursor's rows were few enough, so a loop could pass on a small table and fail on real data.
@@ -149,8 +164,10 @@ for the semver and stored-format compatibility policy.
 - **Lost connections.** A statement from a transaction whose connection ended is now always refused with
   `SessionLostError` when it is retried. Before, it could run outside its transaction.
 - **`close()`.** `db.close()` drops a transaction that has not started yet, also one that waits for
-  another tab's transaction, and its promise rejects. `close()` rejects with `StoreQuotaError` if
-  commits with relaxed durability cannot be stored.
+  another tab's transaction, and its promise rejects. `close()` never succeeds when commits with
+  relaxed durability may be lost: it waits for slow storage, and rejects when storage is full
+  (`StoreQuotaError`), storage stops answering (`StorageUnresponsiveError`) or the worker does
+  (`OutcomeUnknownError`).
 - **Imports that were stored but reported as not stored.** If the imported database was stored but a
   later step failed, `importSnapshot()` now fails with `ImportPublishedError`
   (`MINNOW_IMPORT_PUBLISHED`, SQLSTATE `40003`, `mayHavePublished: true`, `retryable: false`). Before, it
@@ -265,6 +282,8 @@ for the semver and stored-format compatibility policy.
 - **Custom stores (`@minnowdb/core`).** `StoreSession` in `@minnowdb/core/storage/contracts` has two new
   optional methods, `readDataRanges` and `estimateRoom`, and `audit()` gets a second, optional argument,
   `turn`. Existing implementations work without them.
+- **Storage backends find their own locks (`@minnowdb/core`).** `createOpfsBackend()` and
+  `createIndexedDbBackend()` use `navigator.locks` when you leave out `locks`.
 
 ### Changed
 
@@ -361,10 +380,19 @@ for the semver and stored-format compatibility policy.
   - A long read transaction, which could count the `NULL`s of newer rows as its own.
 - **Errors past a `LIMIT` (`@minnowdb/core`).** A query that has the rows its `LIMIT` asks for no longer
   fails because of a later row, and `nextval()` no longer runs for rows it does not return.
+- **Errors of rows that a join drops (`@minnowdb/core`).** A query no longer fails because of a row that
+  is not part of its result. A division by zero, an overflow, or a failed cast in a subquery counts
+  only for rows with a match, as in PostgreSQL. For example, the average `100 / quantity` per customer
+  works when an order without a customer has the quantity 0. The same holds for scalar subqueries,
+  `LATERAL`, and `SUM`, `AVG`, `STDDEV`, and `VARIANCE` over a join. An error in a column of a view or
+  subquery that the query does not use no longer counts either.
+- **Error code of a repeated key (`@minnowdb/core`).** `jsonb_object_agg_unique()` over rows with both a
+  repeated key and a `NULL` key now fails with `22023`, as in PostgreSQL, not `22030`.
 - **SQL that was refused (`@minnowdb/core`).** `INSERT INTO t SELECT ..., NULL` works for a column of any
   type, `NATURAL JOIN` works over subqueries and CTEs, `FETCH FIRST n ROWS WITH TIES` works with an ICU
   collation, and quotes and comments work in every definition and default. `QUOTE_LITERAL()` takes a
   value of any type, and an integer constant past `2^53` returns as a `bigint`.
+  `VALUES (NULL), (NULL), (3)` is a column of integers.
 - **Foreign keys (`@minnowdb/core`).** With `ON UPDATE CASCADE`, children stay with their own parent when
   an `UPDATE` moves keys between rows. When a `DELETE` reaches a table through two foreign keys, the
   actions run in PostgreSQL's order; before, a `CASCADE` could delete rows that a `RESTRICT` key
@@ -382,9 +410,16 @@ for the semver and stored-format compatibility policy.
 - **Waits without end under a small memory cap (`@minnowdb/core`).** Large `UPDATE`s, `DELETE`s, and
   upserts, and `COMMIT`, `nextval()`, `CREATE TABLE ... AS`, and `TRUNCATE` beside other statements, could
   wait for memory that would never be freed. They now finish, or fail with `MemoryAdmissionError`
-  (`53200`). Plain `RangeError`s and other internal errors in this case are gone too. One wait remains:
-  do not wait for a large query on a second connection inside a transaction. See
+  (`53200`). A large write that fires triggers or foreign-key actions also fails with it, within
+  seconds, when it does not fit beside an open cursor; before, it could run for minutes. A read with several subqueries
+  right after a large write waits for the merge that follows it, and no longer fails. Plain
+  `RangeError`s and other internal errors in this case are gone too. One wait remains: do not wait for a
+  large query on a second connection inside a transaction. See
   [Memory](/docs/engine/memory).
+- **Queries refused beside background work (`@minnowdb/core`).** A query or cursor over large values, read
+  right after a large write, could fail with `53200` while Minnow merged data in the background and still
+  kept free memory for the next write. It now gets that memory. The message of a refusal names
+  background work too, not only your own queries.
 - **`checkIntegrity()` and `compact()` (`@minnowdb/core`).** The check no longer starts over beside steady
   writes, holds up other requests, or reports damage when a table is dropped or memory is short.
   `compact()` works with a hundred or more tables and with large `NUMERIC` defaults. `db.close()` ends
@@ -400,6 +435,16 @@ for the semver and stored-format compatibility policy.
   key. When memory is short for a moment, they keep their last result and run again; the error shows
   only after five seconds. After a tab gave up on a hung owner, its live queries stayed on old data
   until the next request; they now follow again by themselves when an owner answers.
+- **Errors in your listeners (`@minnowdb/core`).** An error thrown by a `liveQuery()` subscriber or an
+  `onStatusChange()` listener was dropped without a word. It is now reported with `reportError()`, as the
+  browser does for event listeners. The other listeners still run.
+- **Storage that stops answering (`@minnowdb/core`).** When IndexedDB stopped answering while a
+  database was open, as Safari does now and then, writes and `db.close()` waited for ever. After 30
+  seconds without a sign of life they now fail with the new `StorageUnresponsiveError`, whose
+  `effect` says whether the write may be stored, and the database can be opened again. A
+  `db.transaction()` that loses its owner this way fails at once and does not wait for the next one.
+  Slow storage, a paused tab, or a sleeping computer does not cause it. See
+  [Storage that stops answering](/docs/engine/errors#storage-that-stops-answering).
 - **Tabs and connections (`@minnowdb/core`).** Safari recovers from a frozen database worker and no
   longer stalls when tabs reload. A hung owner is also found when the computer's clock is set back;
   before, requests could wait for as long as the clock had moved. A write whose connection ended with

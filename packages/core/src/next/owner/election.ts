@@ -148,14 +148,16 @@ export function brokerMismatchReason(supportedMin: unknown, supportedMax: unknow
  * release its lease) before it terminates the worker anyway. The storage
  * backend drains for up to 500 ms and gives aborted transactions up to 1 s to settle. Allow
  * another 500 ms for owner work/session close and scheduling margin; never cut release short.
+ * `close()` counts it from when no relaxed commit is owed any more (connector.ts `OwnerHandle`).
  */
 export const STEP_DOWN_BOUND_MS = 3_000;
 /**
  * How long a context with no broker waits for a host lock that another context holds before it
  * fails with `OwnerUnreachableError`. Without a broker a context reaches only an owner it starts
  * itself, so the wait helps only while a holder steps down, which takes at most
- * `STEP_DOWN_BOUND_MS` by design; twice that leaves scheduling margin. It bounds the wait for the
- * lock alone, never this context's own owner startup after the grant.
+ * `STEP_DOWN_BOUND_MS` unless slow storage still stores its relaxed commits; twice that leaves
+ * scheduling margin. It bounds the wait for the lock alone, never this context's own owner startup
+ * after the grant.
  */
 export const NO_BROKER_HOST_WAIT_MS = 2 * STEP_DOWN_BOUND_MS;
 /** Maximum wait for owner tasks and engine close before proceeding to lease release. */

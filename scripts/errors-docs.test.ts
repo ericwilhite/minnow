@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
@@ -32,10 +33,13 @@ function specifier(subpath: string): string {
   return subpath === "." ? "@minnowdb/core" : `@minnowdb/core/${subpath.slice(2)}`;
 }
 
-async function exportedErrorClasses(): Promise<Map<string, string[]>> {
+/** Node loads the built files as they are; an `import()` here would transform each one first. */
+const load = createRequire(import.meta.url);
+
+function exportedErrorClasses(): Map<string, string[]> {
   const found = new Map<string, string[]>();
   for (const subpath of subpaths) {
-    const entry = (await import(/* @vite-ignore */ specifier(subpath))) as Record<string, unknown>;
+    const entry = load(specifier(subpath)) as Record<string, unknown>;
     for (const [name, value] of Object.entries(entry)) {
       if (!name.endsWith("Error") || typeof value !== "function") continue;
       if (!(value.prototype instanceof Error)) continue;
@@ -54,9 +58,9 @@ const notExported = new Set([
 ]);
 
 describe("engine/errors.mdx documents every exported error class", () => {
-  it("reads both main entries and finds the classes it must check", async () => {
+  it("reads both main entries and finds the classes it must check", () => {
     expect(subpaths.slice(0, 2)).toEqual([".", "./client"]);
-    const classes = await exportedErrorClasses();
+    const classes = exportedErrorClasses();
     // A walk that found nothing would pass vacuously.
     for (const name of [
       "MinnowError",
@@ -73,8 +77,8 @@ describe("engine/errors.mdx documents every exported error class", () => {
     expect(classes.size).toBeGreaterThan(60);
   });
 
-  it("names each exported *Error class from @minnowdb/core and its subpaths", async () => {
-    const classes = await exportedErrorClasses();
+  it("names each exported *Error class from @minnowdb/core and its subpaths", () => {
+    const classes = exportedErrorClasses();
     const undocumented = [...classes.keys()]
       .filter((name) => !errorsPage.includes(`\`${name}\``))
       .map((name) => `${name} (${(classes.get(name) ?? []).join(", ")})`)
@@ -82,8 +86,8 @@ describe("engine/errors.mdx documents every exported error class", () => {
     expect(undocumented).toEqual([]);
   });
 
-  it("names no error class that core does not export", async () => {
-    const classes = await exportedErrorClasses();
+  it("names no error class that core does not export", () => {
+    const classes = exportedErrorClasses();
     // Subclasses that arrive with their own class (and match their exported base) are allowed
     // only while they are named beside that base.
     const subclasses = new Map([

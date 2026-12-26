@@ -32,8 +32,8 @@ export class GroupDeletes {
   /**
    * Pays for the marks while they live: a group's table charges each resize before it allocates
    * and frees everything when emptied, pruned (folded into the bitmaps every reader uses) or
-   * cleared. #70 round 11 review, P1: a replay of a million deletes kept 29.6 MB the governor never
-   * saw; round 12 review, P1: priced at 32 B a mark, `Map`s just past a growth point held 25 MB
+   * cleared. a replay of a million deletes kept 29.6 MB the governor never
+   * saw; priced at 32 B a mark, `Map`s just past a growth point held 25 MB
    * more than they paid for.
    */
   readonly #charge: Charge;
@@ -235,7 +235,7 @@ interface Hold {
 export class ReaderRegistry {
   #next = 1;
   /** Bumped on every change (a reader opened or closed, a hold added or run): `blockedBytes`'s
-   * memo is valid while it stays (#71 r8 perf: every waiter was re-read on every drain). */
+   * memo is valid while it stays (every waiter was re-read on every drain). */
   #version = 0;
   #memo: { version: number; epoch: number; readonly bytes: Map<string, number> } = {
     version: -1,
@@ -300,12 +300,23 @@ export class ReaderRegistry {
     return this.#live.size;
   }
 
+  /** The live readers that opened before reader `id` (`next`: before now). */
+  countBefore(id: number): number {
+    let count = 0;
+    // Opened in the order of their ids, and a set keeps that order.
+    for (const live of this.#live) {
+      if (live >= id) break;
+      count++;
+    }
+    return count;
+  }
+
   /** Runs `release` once every reader opened before now is closed (at once if there is none).
    * `bytes` is the memory that release returns, as it stands (`blockedBytes`). `figure`:
    * `"resident"` when that figure changes only where the resident epoch moves (a memtable's charge,
    * open run readers, a state's metadata: write/resident-epoch.ts), so `blockedBytes` may keep it;
    * `"live"` (the default) when anything else can change it (a governor grant's held bytes), so it
-   * is read on every call (#71 r10 review P2: a grant grown behind a memoized figure left a request
+   * is read on every call (a grant grown behind a memoized figure left a request
    * waiting for room that could not come back).
    *
    * `since` is the first reader that can hold what is released: a view never changes, so one
@@ -455,7 +466,7 @@ export class ViewPinSpace implements PinSpace {
    */
   #version(): number | null {
     // Three counters that only grow: their sum changes when any does.
-    // A hold whose figure is read live has no version (#71 r10 review P2).
+    // A hold whose figure is read live has no version.
     return this.stateVersion === undefined || this.readers.liveFigures > 0
       ? null
       : this.readers.version + this.stateVersion() + residentEpoch();
@@ -464,10 +475,10 @@ export class ViewPinSpace implements PinSpace {
   /**
    * `PinSpace.version`: changes whenever any union of this space may change: the reader
    * registry's holds and readers, which states are pinned or current, and the resident epoch,
-   * which every resident figure a hold or a state reports moves (write/resident-epoch.ts; #77 r2
-   * review P1: left out, the knot ledger kept a union a grown hold had changed, and a knot went
-   * unrefused). NaN (never equal, so nothing keyed on it is reused) while a hold's figure is read
-   * live (`ReaderRegistry.liveFigures`), or without a state version while states are counted.
+   * which every resident figure a hold or a state reports moves (write/resident-epoch.ts; without
+   * it the knot ledger would keep a union a grown hold had changed, and a knot would go unrefused).
+   * NaN (never equal, so nothing keyed on it is reused) while a hold's figure is read live
+   * (`ReaderRegistry.liveFigures`), or without a state version while states are counted.
    */
   version(): number {
     if (this.readers.liveFigures > 0) return NaN;
@@ -492,7 +503,7 @@ export class ViewPinSpace implements PinSpace {
   union(sets: readonly PinSet[]): number {
     const one = sets.length === 1 ? sets[0] : undefined;
     // One set of this space (a waiting statement's, read on every drain pass): memoized under the
-    // space's version (#71 r9 perf: the governor re-read every waiter's pins on every pass).
+    // space's version (the governor re-read every waiter's pins on every pass).
     if (one instanceof PinsOf && one.space === this) {
       const version = this.#version();
       if (version !== null && one.version === version) {

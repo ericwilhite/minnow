@@ -1,5 +1,9 @@
 import { rememberRowOutputName } from "../../engine/json-call-sources.js";
-import { hasExplicitSourceAlias, syntheticProbeBlockKind } from "../../engine/query.js";
+import {
+  hasExplicitSourceAlias,
+  readsWholeCte,
+  syntheticProbeBlockKind,
+} from "../../engine/query.js";
 import { isPreparedQuery, prepareNestedQuery, type OuterNames } from "./frontend.js";
 import { rememberIdentifierSource } from "../../engine/identifier-sources.js";
 import { isMinted, mint, NUL } from "../../engine/minted-names.js";
@@ -512,8 +516,11 @@ export function lowerFrom(
       const over = jsonRowsOver(rows, { ...input, columns: [], rows: 1 }, document, false, builder);
       return derived(over);
     }
-    if (source.derived !== undefined)
-      return derived(lowerInner(source.derived, builder, options.outer));
+    if (source.derived !== undefined) {
+      const inner = lowerInner(source.derived, builder, options.outer);
+      if (readsWholeCte(source)) builder.whole.add(inner.rel.id);
+      return derived(inner);
+    }
     if (source.union !== undefined)
       return derived(lowerSetOperation(source.union, builder, lowerInner, options.outer));
     if (source.recursive !== undefined)
@@ -4307,6 +4314,30 @@ export function lowerSetOperation(
   if (first === undefined) throw new PlanningError("empty set operation", "XX000");
   let acc: LoweredRel = first;
   const chain = new SetChain(() => builder.id());
+  // PostgreSQL resolves each pair of a set operation: an unknown-typed constant (NULL, a
+  // string literal) of one side takes the other side's type, and two unknowns are text. So an
+  // arm's unknowns are resolved here, against its partner, never settled first.
+  const side = (rel: LoweredRel, position: number): Typed => {
+    const col = at(rel.columns, position);
+    return (
+      rel.pending?.[position] ?? {
+        expr: column(position, col.type),
+        nullable: col.nullable,
+        big: col.big,
+      }
+    );
+  };
+  // The rows of VALUES are typed together instead: unknowns above a typed value take its type.
+  const members = [first, ...rest];
+  const valueTypes =
+    values && rest.every(({ columns }) => columns.length === first.columns.length)
+      ? first.columns.map((_, position) =>
+          commonType(
+            members.map((member) => side(member, position)),
+            "VALUES",
+          ),
+        )
+      : null;
   for (const [index, next] of rest.entries()) {
     const op = union.ops[index] ?? "union";
     if (next.columns.length !== acc.columns.length)
@@ -4314,19 +4345,6 @@ export function lowerSetOperation(
         `each ${op.toUpperCase()} query must have the same number of columns`,
         "42601",
       );
-    // PostgreSQL resolves each pair of a set operation: an unknown-typed constant (NULL, a
-    // string literal) of one side takes the other side's type, and two unknowns are text. So an
-    // arm's unknowns are resolved here, against its partner, never settled first.
-    const side = (rel: LoweredRel, position: number): Typed => {
-      const col = at(rel.columns, position);
-      return (
-        rel.pending?.[position] ?? {
-          expr: column(position, col.type),
-          nullable: col.nullable,
-          big: col.big,
-        }
-      );
-    };
     if (
       op.startsWith("except") &&
       [...acc.columns, ...next.columns].some(
@@ -4335,9 +4353,11 @@ export function lowerSetOperation(
     )
       throw unsupported("setOp", "EXCEPT blank-padded CHAR equality");
     const context = values ? "VALUES" : (op.split(" ")[0] ?? op).toUpperCase();
-    const types = acc.columns.map((_, position) =>
-      commonType([side(acc, position), side(next, position)], context),
-    );
+    const types =
+      valueTypes ??
+      acc.columns.map((_, position) =>
+        commonType([side(acc, position), side(next, position)], context),
+      );
     const conform = (input: LoweredRel): LoweredRel => {
       const casts = input.columns.map((_, position) =>
         coerce(side(input, position), at(types, position), "implicit", builder.parameters),

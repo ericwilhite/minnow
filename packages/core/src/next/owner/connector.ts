@@ -63,6 +63,10 @@ import { validateStoreName } from "../store-name.js";
  * `close()` ends everything this context started, wherever it is: a queued host-lock request is
  * withdrawn, an owner still starting is stepped down before termination and host-lock release,
  * and a liveness grant that arrives later is released at once.
+ *
+ * It reports no success while commits acknowledged under relaxed durability may be lost: the
+ * owner this context hosts gets the time its storage needs for them (`OwnerHandle.stepDown`).
+ * With an owner elsewhere there is nothing to wait for: it goes on without this context.
  */
 import type { HeldLock } from "../storage/fence.js";
 import type { ProtocolClient } from "./client.js";
@@ -88,10 +92,11 @@ import {
   type LifecycleEvent,
   type SkewSignal,
 } from "./election.js";
-import { quotaRefusal } from "../storage-errors.js";
+import { SilenceWatch } from "../silence.js";
 import {
   ClientClosedError,
   ConnectionRefusedError,
+  OutcomeUnknownError,
   OwnerUnreachableError,
   OwnerUnresponsiveError,
   StoreQuotaError,
@@ -109,7 +114,8 @@ import {
   SILENT_PROBES_LIMIT,
   type StepDown,
 } from "./protocol.js";
-import { watchLock, webLocks, type WebLockManager } from "./web-locks.js";
+import { watchLock } from "./web-locks.js";
+import { webLocks, type WebLockManager } from "../web-locks.js";
 
 /** A started owner, as the connector controls it. */
 export interface OwnerHandle {
@@ -136,10 +142,15 @@ export interface OwnerHandle {
    * Steps it down gracefully, then stops it: the owner stops starting
    * storage work, lets what is in flight finish, closes its session and releases its lease; only
    * then is the worker terminated, or after `STEP_DOWN_BOUND_MS` regardless. Without it (an owner
-   * that cannot step down), `terminate`. Rejects with the `StoreQuotaError` if commits it had
-   * acknowledged under relaxed durability were lost, because storage refused them to the end.
+   * that cannot step down), `terminate`.
+   *
+   * With `untilStored` it waits longer while commits acknowledged under relaxed durability may not
+   * be durable: for as long as the worker says that it goes on, and it gives up on silent storage
+   * itself. The bound counts from when nothing is owed any more.
+   *
+   * Rejects if such commits are lost, or may be; also for an owner that has ended already.
    */
-  stepDown?(reason: StepDown["reason"]): Promise<void>;
+  stepDown?(reason: StepDown["reason"], untilStored?: boolean): Promise<void>;
 }
 
 export type StartOwner = (init: Omit<OwnerHostInit, "t">) => OwnerHandle;
@@ -678,48 +689,48 @@ export class OwnerConnector {
   /**
    * Stops a hosted owner: gracefully and bounded where the handle can (WebKit leaves IndexedDB
    * wedged for the browser session when a worker dies with transactions in flight), else at once.
-   * The page's own host lock goes after. Resolves with the refusal if
-   * the owner lost relaxed commits to full storage (`OwnerHandle.stepDown`), which it has reported
-   * itself: nothing is unsettled then, and a reload would bring nothing back.
+   * The page's own host lock goes after.
    */
   #stepDown(
     hosting: { readonly handle: OwnerHandle; readonly lock: HeldLock },
     reason: StepDown["reason"],
   ): void {
-    const stepping = hosting.handle.stepDown?.(reason);
+    const stepping = hosting.handle.stepDown?.(reason, this.#status === "closed");
     if (stepping === undefined) {
       hosting.handle.terminate();
       hosting.lock.release();
       return;
     }
-    this.#released = stepping.then(
-      () => {
-        hosting.lock.release();
-        return null;
-      },
-      (error: unknown) => {
-        const lost = quotaRefusal(error);
-        if (lost === null) console.error("Owner step-down failed; reload this page", error);
+    this.#ends(
+      stepping.finally(() => {
         hosting.handle.terminate();
         hosting.lock.release();
-        return lost;
-      },
+      }),
+    );
+  }
+
+  /** An owner of this context ends, or has: `ending` rejects if it lost commits (`released`). */
+  #ends(ending: Promise<void>): void {
+    const before = this.#released;
+    this.#released = ending.then(
+      () => before,
+      async (error: unknown) => (await before) ?? (error as Error),
     );
   }
 
   /**
-   * After `close()`: resolves once the owner this context hosted has let go, with the refusal if
-   * relaxed commits were lost because storage was still full, else null.
+   * After `close()`: resolves once the owner this context hosted has let go, with the error if
+   * relaxed commits are lost or may be (`OwnerHandle.stepDown`), else null. An owner that ended
+   * before counts until this context connects to another.
    */
-  get released(): Promise<StoreQuotaError | null> {
+  get released(): Promise<Error | null> {
     return this.#released;
   }
-  #released: Promise<StoreQuotaError | null> = Promise.resolve(null);
+  #released: Promise<Error | null> = Promise.resolve(null);
 
   close(): void {
     if (this.#status === "closed") return;
     this.#status = "closed";
-    this.#released = Promise.resolve(null);
     this.#clearAttemptTimer();
     this.#clearLiveRetryTimer();
     this.#attempt?.abort(new ClientClosedError());
@@ -916,6 +927,7 @@ export class OwnerConnector {
         probeAt: null,
       };
       this.#status = "connected";
+      this.#released = Promise.resolve(null);
       this.#notifyState();
       this.#activity();
       return true;
@@ -1112,6 +1124,7 @@ export class OwnerConnector {
     this.#starting = null;
     this.#hosting = { handle, lock };
     void handle.stopped.then((reason) => {
+      this.#ends(handle.stepDown?.(reason) ?? Promise.resolve());
       if (this.#hosting?.handle !== handle) return;
       this.#hosting = null;
       this.#hostingBrokerInstance = null;
@@ -1865,6 +1878,25 @@ export function workerOwner(
     let isReady = false;
     let finished = false;
     let commitsLost: Error | null = null;
+    /** The owner may owe commits: it acknowledged some under relaxed durability, or could have. */
+    let owes = false;
+    /** The worker said whether it owes commits, or has stopped. */
+    let told: () => void = () => undefined;
+    /** Waits until the worker owes nothing or has stopped; `giveUp` once it shows no more life. */
+    const untilPaid = (giveUp: () => void) =>
+      new Promise<void>((resolve) => {
+        const watch = new SilenceWatch(giveUp);
+        watch.start();
+        told = () => {
+          if (owes && !finished) {
+            watch.heard();
+            return;
+          }
+          watch.stop();
+          resolve();
+        };
+        void stopped.then(told);
+      });
     let stepping: Promise<void> | null = null;
     const progressListeners: Array<(phase: string) => void> = [];
     const reattachListeners: Array<(instance: string) => void> = [];
@@ -1873,7 +1905,12 @@ export function workerOwner(
       switch (status.t) {
         case "minnow:ready":
           isReady = true;
+          owes = status.durability !== "strict";
           resolveReady(status.ownerId);
+          break;
+        case "minnow:closing":
+          owes = status.owes;
+          told();
           break;
         case "minnow:progress":
           for (const listener of progressListeners) listener(status.phase);
@@ -1894,6 +1931,7 @@ export function workerOwner(
           finished = true;
           if (status.reloadSuggested)
             console.error("Owner release was unsettled; reload this page");
+          owes = false;
           if (status.commitsLost !== undefined)
             commitsLost = fromWireError(status.commitsLost, ownerErrorRegistry);
           rejectReady(new Error("The owner stopped before it was ready"));
@@ -1966,26 +2004,24 @@ export function workerOwner(
         reattachListeners.push(listener);
       },
       terminate,
-      stepDown: (reason) => {
+      stepDown: (reason, untilStored = false) => {
         if (stepping !== null) return stepping;
-        if (finished) return Promise.resolve();
         stepping = (async () => {
-          // The worker drains, closes, releases and reports `minnow:stopped` (then terminated
-          // above); a worker that does not answer in time is terminated anyway.
-          worker.postMessage({ t: "minnow:stepDown", reason } satisfies OwnerHostCommand);
-          let bound: ReturnType<typeof setTimeout> | undefined;
-          const outcome = await Promise.race([
-            stopped.then(() => "stopped" as const),
-            new Promise<"deadline">((resolve) => {
-              bound = setTimeout(() => resolve("deadline"), STEP_DOWN_BOUND_MS);
-            }),
-          ]);
-          clearTimeout(bound);
-          if (outcome === "deadline") {
-            console.error("Owner step-down did not settle; reload this page");
-            terminate();
+          if (!finished) {
+            // The worker drains, closes, releases and reports `minnow:stopped` (then terminated
+            // above); a worker that does not answer in time is terminated anyway.
+            worker.postMessage({ t: "minnow:stepDown", reason } satisfies OwnerHostCommand);
+            const giveUp = () => {
+              console.error("Owner step-down did not settle; reload this page");
+              terminate();
+            };
+            if (untilStored && owes) await untilPaid(giveUp);
+            const bound = setTimeout(giveUp, STEP_DOWN_BOUND_MS);
+            await stopped;
+            clearTimeout(bound);
           }
           if (commitsLost !== null) throw commitsLost;
+          if (owes) throw new OutcomeUnknownError("unresponsive");
         })();
         return stepping;
       },

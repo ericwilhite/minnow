@@ -237,6 +237,12 @@ export interface AggregateCall {
     readonly unique: boolean;
     readonly record: boolean;
   };
+  /**
+   * SUM, AVG and the variances over floats: a group whose running total passes the type's range
+   * gives NULL instead of 22003. The plan tells it from a group without values by a count, and
+   * raises the error for the groups the statement needs (lower/kept-errors.ts).
+   */
+  readonly overflow?: "null";
 }
 
 export interface WindowFrameBound {
@@ -663,7 +669,8 @@ export type Rel =
       readonly assigned: readonly number[];
       /**
        * A second update or delete of the same row in this statement: `"error"` raises PostgreSQL's
-       * cardinality violation, SQLSTATE 21000 (MERGE, ON CONFLICT DO UPDATE); `"first"` keeps the
+       * cardinality violation, SQLSTATE 21000 (MERGE, ON CONFLICT DO UPDATE; `db.update()` reports
+       * it as its own `TypeError`); `"first"` keeps the
        * first and skips the repeat (UPDATE … FROM, DELETE … USING, as PostgreSQL does).
        * (access/ `TableWriteOptions.onRepeat`.)
        */

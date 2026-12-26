@@ -163,13 +163,15 @@ export class MetadataBudget implements ByteBudget {
       // The credit grown for this attempt is the attempt's from the moment it arrives: reclaim
       // keeps it until the attempt settles. Recorded before the growth, since the growth's own
       // close drains the governor, and a reclaim that drain runs would take it back (and grow and
-      // retry would repeat forever: #77 r2 review P3). An attempt also awaits (a lock, a writer)
+      // retry would repeat forever). An attempt also awaits (a lock, a writer)
       // before it allocates.
       const ahead = first > 0 ? Math.max(0, Math.min(this.capBytes - target, target - first)) : 0;
       const funding: MetadataFunding = { bytes: target, ahead, parked: false };
       this.#funded.add(funding);
       const settle = () => {
         this.#funded.delete(funding);
+        // Idle only now: a reclaim that ran as the attempt ended still kept it.
+        this.changed?.();
       };
       return this.#wait(funding, check, grow).then(
         () => {

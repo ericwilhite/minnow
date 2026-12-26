@@ -13,7 +13,7 @@ import { skewChannelName, type SkewSignal } from "../owner/election.js";
 import type { OwnerHost, OwnerHostInit } from "../owner/host.js";
 import { startNativeOwnerHost } from "../owner/native-boot.js";
 import { MIN_PROTOCOL_VERSION, PROTOCOL_VERSION } from "../owner/protocol.js";
-import { webLocks } from "../owner/web-locks.js";
+import { webLocks } from "../web-locks.js";
 
 vi.mock("../owner/protocol.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../owner/protocol.js")>();

@@ -30,16 +30,22 @@ const sleep = (ms: number) =>
   });
 
 /** A fake Worker: records what the page posts and whether it was terminated. */
-function fakeWorker(answer: "stops" | "silent", ready = true) {
+function fakeWorker(
+  answer: "stops" | "silent",
+  ready = true,
+  durability: "strict" | "relaxed" = "strict",
+) {
   const posted: Array<{ t: string }> = [];
   let terminated = 0;
   const worker = {
     onmessage: null as ((event: { data: unknown }) => void) | null,
-    onerror: null,
+    onerror: null as (() => void) | null,
     postMessage(message: { t: string }) {
       posted.push(message);
       if (message.t === "minnow:host" && ready)
-        queueMicrotask(() => worker.onmessage?.({ data: { t: "minnow:ready", ownerId: "o" } }));
+        queueMicrotask(() =>
+          worker.onmessage?.({ data: { t: "minnow:ready", ownerId: "o", durability } }),
+        );
       if (message.t === "minnow:stepDown" && answer === "stops")
         setTimeout(() => {
           worker.onmessage?.({ data: { t: "minnow:stopped", reason: "pagehide", stepDownMs: 30 } });
@@ -54,6 +60,7 @@ function fakeWorker(answer: "stops" | "silent", ready = true) {
     posted,
     terminated: () => terminated,
     status: (data: unknown) => worker.onmessage?.({ data }),
+    crash: () => worker.onerror?.(),
   };
 }
 
@@ -179,6 +186,102 @@ describe("the page steps its owner worker down before terminating it", () => {
     await handle.stepDown?.("pagehide");
     expect(performance.now() - started).toBeGreaterThanOrEqual(STEP_DOWN_BOUND_MS - 20);
     expect(fake.terminated()).toBe(1);
+  });
+
+  /**
+   * Law (docs, engine/transactions, "Durability"): `close()` that succeeds lost no acknowledged
+   * commit. It waits for a worker that owes some as long as the worker says that it goes on, and
+   * ends about 30 s after its last sign of life.
+   */
+  const life = { t: "minnow:closing", owes: true };
+  const paid = { t: "minnow:closing", owes: false };
+  const stopped = { t: "minnow:stopped", reason: "closing", stepDownMs: 1 };
+  const cases: ReadonlyArray<{
+    readonly what: string;
+    readonly durability?: "strict" | "relaxed";
+    /** It is not `close()` that asks. */
+    readonly short?: true;
+    /** What the worker says, by ms after it was asked; "crash" ends it. */
+    readonly says: ReadonlyArray<readonly [number, object | "crash"]>;
+    readonly endsAt: readonly [number, number];
+    readonly rejects?: true;
+  }> = [
+    {
+      what: "goes on with a slow store until it has stopped",
+      says: [
+        ...Array.from({ length: 90 }, (_, k) => [k * 1_000, life] as const),
+        [90_000, stopped],
+      ],
+      endsAt: [90_000, 90_000],
+    },
+    {
+      what: "counts the short bound from when nothing is owed any more",
+      says: [...Array.from({ length: 10 }, (_, k) => [k * 1_000, life] as const), [10_000, paid]],
+      endsAt: [13_000, 13_000],
+    },
+    { what: "gives a silent worker 30 s", says: [], endsAt: [30_000, 32_000], rejects: true },
+    {
+      what: "gives a worker that falls silent 30 s more",
+      says: [
+        [0, life],
+        [20_000, life],
+      ],
+      endsAt: [50_000, 52_000],
+      rejects: true,
+    },
+    {
+      what: "ends with a worker that crashes",
+      says: [
+        [0, life],
+        [5_000, "crash"],
+      ],
+      endsAt: [5_000, 5_000],
+      rejects: true,
+    },
+    {
+      what: "does not wait with strict durability",
+      durability: "strict",
+      says: [],
+      endsAt: [3_000, 3_000],
+    },
+    {
+      what: "does not wait as the page goes, or to replace the owner",
+      short: true,
+      says: [[0, life]],
+      endsAt: [3_000, 3_000],
+      rejects: true,
+    },
+  ];
+  it.each(cases)("$what", async ({ durability = "relaxed", short, says, endsAt, rejects }) => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    try {
+      const fake = fakeWorker("silent", true, durability);
+      const handle = workerOwner(() => fake.worker, { mobile: false })(init());
+      await handle.ready;
+      const began = performance.now();
+      let ended: { readonly at: number; readonly error: unknown } | null = null;
+      const end = (error: unknown) => {
+        ended = { at: performance.now() - began, error };
+      };
+      handle.stepDown?.("closing", short === undefined).then(() => end(null), end);
+      for (const [at, message] of says)
+        setTimeout(() => {
+          if (message === "crash") fake.crash();
+          else fake.status(message);
+        }, at);
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(ended).toMatchObject({
+        error: rejects === undefined ? null : { name: "OutcomeUnknownError" },
+      });
+      const { at } = ended as unknown as { at: number };
+      expect(at).toBeGreaterThanOrEqual(endsAt[0]);
+      expect(at).toBeLessThanOrEqual(endsAt[1]);
+      expect(fake.terminated()).toBe(1);
+    } finally {
+      vi.useRealTimers();
+      log.mockRestore();
+    }
   });
 });
 

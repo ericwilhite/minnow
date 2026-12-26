@@ -59,6 +59,8 @@ const summary = await db.transaction(
 );
 ```
 
+- When a statement fails, the whole transaction has failed, as in PostgreSQL. If you catch the error and go on, every later statement fails with `InFailedTransactionError` (SQLSTATE `25P02`), and `db.transaction()` rolls back and rejects with the first error, also when your callback returns normally. To go on after an error that you expect, use a savepoint.
+
 ## Savepoints (partial rollback)
 
 Inside a transaction, use SQL `SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, and `RELEASE SAVEPOINT` to recover from an expected constraint error without aborting the whole transaction:
@@ -83,6 +85,16 @@ await db.transaction(async (tx) => {
 - **Strict durability (default):** `COMMIT` resolves only after the WAL record is flushed to OPFS or IndexedDB. Committed rows survive sudden tab kills and browser crashes.
 - **Relaxed durability (`durability: "relaxed"`):** Commits resolve without waiting for each disk flush — faster for rapid small writes when losing the last few milliseconds on a crash is acceptable.
 - **Idle timeout:** Open transactions that sit idle for more than `transactionIdleTimeoutMs` (30 s default) are rolled back automatically with `TransactionIdleTimeoutError` (SQLSTATE `25P03`) so a forgotten transaction can't starve other tabs.
+
+### Closing with relaxed durability
+
+`await db.close()` does not succeed while commits that resolved may still be lost:
+
+- It stores the commits that are not stored yet, and waits as long as that takes on slow storage. It gives up only after about 30 seconds without a sign of life.
+- It rejects if some may be lost. The error says why: [full storage](/docs/storage#when-storage-is-full), [storage that stopped answering](/docs/engine/errors#storage-that-stops-answering), or a worker that stopped answering (`OutcomeUnknownError`). Open the database again and check your last writes.
+- If another tab runs the database, closing this one loses nothing. It does not wait, and that tab goes on storing.
+
+A page that the user closes or reloads cannot wait for `close()`. Minnow starts storing when the page is hidden, but the browser may stop it before it is done. Use strict durability for data you cannot lose: each commit is stored before it resolves.
 
 ## Try it live: single-tab concurrency
 

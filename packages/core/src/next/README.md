@@ -10,20 +10,20 @@ live-query runtime, and multi-tab ownership layer. Public package entry points i
 
 ### Top-level contracts and leaves (`.`)
 
-| File                                          | Responsibility                                                                                                                                                          |
-| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `types.ts`                                    | Physical types (`Type`, SQL → physical mapping, column statistics types)                                                                                                |
-| `errors.ts`                                   | Shared engine/owner/protocol errors (`UnsupportedPlanError`, `SessionLostError`, `OwnerUnresponsiveError`, `RequestExpiredError`, etc.)                                 |
-| `planning-error.ts`                           | `PlanningError` with SQLSTATE                                                                                                                                           |
-| `storage-errors.ts`                           | Zero-dependency storage error classes (`SpaceFailedError`, `StoreQuotaError`, `SpillQuotaError`, `StoreCorruptionError`, `StoreConflictError`, `LegacyDataError`, etc.) |
-| `snapshot-errors.ts`                          | Portable snapshot error classes (`SnapshotFormatError`, `SnapshotVersionError`, `ImportPublishedError`, `ImportNotPublishedError`, `ImportOutcomeUnknownError`, etc.)   |
-| `durable-format.ts`                           | Canonical durable format registry (`DURABLE_WRITER_VERSION = 16`, `DURABLE_READER_VERSION = 16`, `MANIFEST_FORMAT_VERSION = 19`, value and batch ceilings)              |
-| `durable-value-format.ts`                     | Durable value encoding limits and constants                                                                                                                             |
-| `temporal.ts`, `temporal-text.ts`             | `DATE`, `TIMESTAMP`, `TIMESTAMPTZ`, `TIME`, and `INTERVAL` representations (PostgreSQL 2000-01-01 epoch, ±infinity sentinels, ISO formatting)                           |
-| `utf8.ts`, `buffer-brand.ts`, `store-name.ts` | UTF-8 helpers, non-shared buffer checks, and validated database name rules                                                                                              |
-| `memory-values.ts`                            | Pure memory sizing helpers and `MemoryAdmissionError` shared with page-side live stores                                                                                 |
-| `signals.ts`, `task.ts`                       | Composite `AbortSignal` ownership and cooperative worker task yielding (`YIELD_INTERVAL_MS`)                                                                            |
-| `fts-config.ts`, `full-text.ts`               | Shared full-text configuration and query helpers                                                                                                                        |
+| File                                          | Responsibility                                                                                                                                                                                      |
+| --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `types.ts`                                    | Physical types (`Type`, SQL → physical mapping, column statistics types)                                                                                                                            |
+| `errors.ts`                                   | Shared engine/owner/protocol errors (`UnsupportedPlanError`, `SessionLostError`, `OwnerUnresponsiveError`, `RequestExpiredError`, etc.)                                                             |
+| `planning-error.ts`                           | `PlanningError` with SQLSTATE                                                                                                                                                                       |
+| `storage-errors.ts`                           | Zero-dependency storage error classes (`SpaceFailedError`, `StoreQuotaError`, `SpillQuotaError`, `StoreCorruptionError`, `StoreConflictError`, `LegacyDataError`, `StorageUnresponsiveError`, etc.) |
+| `snapshot-errors.ts`                          | Portable snapshot error classes (`SnapshotFormatError`, `SnapshotVersionError`, `ImportPublishedError`, `ImportNotPublishedError`, `ImportOutcomeUnknownError`, etc.)                               |
+| `durable-format.ts`                           | Canonical durable format registry (`DURABLE_WRITER_VERSION = 16`, `DURABLE_READER_VERSION = 16`, `MANIFEST_FORMAT_VERSION = 19`, value and batch ceilings)                                          |
+| `durable-value-format.ts`                     | Durable value encoding limits and constants                                                                                                                                                         |
+| `temporal.ts`, `temporal-text.ts`             | `DATE`, `TIMESTAMP`, `TIMESTAMPTZ`, `TIME`, and `INTERVAL` representations (PostgreSQL 2000-01-01 epoch, ±infinity sentinels, ISO formatting)                                                       |
+| `utf8.ts`, `buffer-brand.ts`, `store-name.ts` | UTF-8 helpers, non-shared buffer checks, and validated database name rules                                                                                                                          |
+| `memory-values.ts`                            | Pure memory sizing helpers and `MemoryAdmissionError` shared with page-side live stores                                                                                                             |
+| `signals.ts`, `task.ts`                       | Composite `AbortSignal` ownership and cooperative worker task yielding (`YIELD_INTERVAL_MS`)                                                                                                        |
+| `fts-config.ts`, `full-text.ts`               | Shared full-text configuration and query helpers                                                                                                                                                    |
 
 ### Subdirectories
 
@@ -146,8 +146,9 @@ A statement that changes many rows pays its fixed costs once for each step, not 
   names the table, a full-text index, or a live query. They are also visited inside an explicit
   transaction, and below `CLEAR_TABLE_ROWS` (8,192) rows.
 - Other deletes read only the columns of the table's indexes.
-- UPDATE and DELETE take up to 2,048 rows in a step, bounded by bytes. A read that the cap refuses is
-  done in halves, down to 256 rows.
+- UPDATE and DELETE take up to 2,048 rows in a step, bounded by bytes. A step whose read or whose
+  write the cap refuses is done in halves, down to 256 rows. Once a write was refused, the statement
+  keeps to the smaller size. A refused step has written nothing, so nothing is undone.
 - Index keys go in as a sorted batch. A flush reads that order and sorts nothing. A refused batch
   adds nothing.
 - An index build is an external sort (`write/index-build.ts`), so its memory does not grow with the
@@ -160,10 +161,28 @@ A statement that changes many rows pays its fixed costs once for each step, not 
   could tell the difference. Otherwise they run row by row, which is the reference. The header of
   `owner/trigger-batch-plan.ts` lists what may run in a batch and what may not.
 - What a statement costs is its own, not one plan and one admission for each row.
-- A batch never reports an error. When anything but a cancellation goes wrong, the statement is
-  rolled back and run again row by row in the same transaction, and that run decides the result.
-- Memory that cannot be had is a reason to go row by row. Memory the writer keeps idle can be had, so
-  it is reclaimed first.
+- A batch never reports an error but refused memory. When anything else but a cancellation goes
+  wrong, the statement is rolled back and run again row by row in the same transaction, and that run
+  decides the result.
+- Memory that cannot be had is no reason to run for minutes. In this order:
+  1. What the writer keeps idle is reclaimed, before the statement or after a try that was refused.
+  2. When other statements hold all the memory, the batches wait until they have what they keep from
+     the start.
+  3. When a batch's own memory was refused, the statement is tried again with a quarter of the rows
+     in a batch, down to 128. Fewer would save nothing: a batch keeps 2 MiB whatever its size.
+  4. A statement that had changed at most 1,024 rows (`ROW_BY_ROW_ROWS`; an update counts twice, and
+     what triggers and actions write counts too) is run row by row, and ends with the refusal that
+     led there once it changes more.
+  5. Any other ends with the refusal. What fills the cap is mostly what every changed row keeps until
+     the transaction ends, so row by row would meet the same refusal, minutes later.
+- A statement that goes row by row for the shape of its triggers, or to find the error of its first
+  bad row, has no such limit.
+- A subquery that does not depend on the row (`initPlans`) runs in a batch as in any statement. Row by
+  row, only the writer that `RETURNING` uses runs it, which serves no nested triggers: 0A000. A
+  statement that only batches can run ends with what stopped them.
+- A statement of a transaction first flushes the committed rows still in memory, when they hold an
+  eighth of the cap (`flushCommittedRows`). Its own rows would share their memtable, which could then
+  not leave memory before the transaction ends, and `COMMIT` would lack what they keep.
 
 ### Foreign-key actions in batches
 

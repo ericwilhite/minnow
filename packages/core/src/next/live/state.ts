@@ -1,6 +1,7 @@
 /** Snapshot transitions only; the live store owns decoder/facade binding, refresh and subscription lifetime. */
 import type { ByteBudget } from "../storage/extents.js";
 import { MemoryAdmissionError } from "../memory-values.js";
+import { reportListenerError } from "../report-error.js";
 
 export type LiveSnapshot<R> =
   | { readonly status: "loading"; readonly rows: readonly R[] }
@@ -26,15 +27,12 @@ export class LiveState<R> {
   #snapshot: LiveSnapshot<R> = LOADING;
   #version: number | null = null;
   #closed = false;
-  static create<R>(budget: ByteBudget, onListenerError?: (error: unknown) => void): LiveState<R> {
+  static create<R>(budget: ByteBudget): LiveState<R> {
     if (!budget.allocate(STATE_BYTES))
       throw new MemoryAdmissionError("live snapshot", STATE_BYTES, 0);
-    return new LiveState<R>(budget, onListenerError);
+    return new LiveState<R>(budget);
   }
-  private constructor(
-    readonly budget: ByteBudget,
-    readonly onListenerError?: (error: unknown) => void,
-  ) {}
+  private constructor(readonly budget: ByteBudget) {}
   readonly getSnapshot = (): LiveSnapshot<R> => this.#snapshot;
   readonly subscribe = (listener: () => void): (() => void) => {
     if (this.#closed) throw new Error("Live state is closed");
@@ -85,11 +83,7 @@ export class LiveState<R> {
       try {
         listener();
       } catch (error) {
-        try {
-          this.onListenerError?.(error);
-        } catch {
-          /* Consumer isolation. */
-        }
+        reportListenerError(error);
       }
     }
   }

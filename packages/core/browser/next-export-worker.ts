@@ -9,7 +9,7 @@ import { Governor, type EvictableCache } from "../src/next/memory/governor.js";
 import type { ChunkDirectory } from "../src/next/page/directory.js";
 import { GroupWriter } from "../src/next/page/writer.js";
 import { MAX_READ_BYTES, type ExtentRef, type ExtentWriter } from "../src/next/storage/extents.js";
-import { createOpfsBackend, webLocks } from "../src/next/storage/opfs.js";
+import { createOpfsBackend } from "../src/next/storage/opfs.js";
 import { openExtentSpace } from "../src/next/storage/space.js";
 import { countingBudget, jsonReachable } from "../src/next/storage/space-test-support.js";
 import { PageCache } from "../src/next/storage/page-cache.js";
@@ -25,6 +25,7 @@ import { installFileStoreFixture } from "../../../scripts/browser-perf/page/opfs
 import { fixtureReviver } from "../../../scripts/browser-perf/page/fixture-json.js";
 import { wideSpec } from "../../../scripts/browser-perf/page/wide-data.js";
 import { typeOf, vectorOf } from "../../../scripts/browser-perf/page/wide-vectors.js";
+import { webLocks } from "../src/next/web-locks.js";
 
 const MiB = 1024 * 1024;
 const GROUP = 65_536;

@@ -102,6 +102,7 @@ export class JsonOrdinaryTransition implements JsonTransition {
       this.call.type,
       this.call.args[0]?.type ?? null,
       this.host.pool,
+      { overflowIsNull: this.call.overflow === "null" },
     );
     state.grow(1);
     return state;

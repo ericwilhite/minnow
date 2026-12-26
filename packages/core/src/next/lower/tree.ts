@@ -114,4 +114,17 @@ export function conjunctsOf(expr: ScalarExpr | null): readonly ScalarExpr[] {
 }
 
 /** Structural identity (literals by value). */
+/** `x IS TRUE` keeps the rows `x` does. */
+export function conditionOf(expr: ScalarExpr): ScalarExpr {
+  if (expr.op !== "distinctFrom" || !expr.negated) return expr;
+  const { right } = expr;
+  return right.op === "literal" &&
+    right.type.kind === "bool" &&
+    right.value.validity === null &&
+    right.value.data.layout === "bool" &&
+    (right.value.data.values[0] ?? 0) % 2 === 1
+    ? expr.left
+    : expr;
+}
+
 export { identity } from "../ir/join-range.js";

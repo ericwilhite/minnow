@@ -342,6 +342,14 @@ export abstract class ConstraintError extends MinnowError {
   }
 }
 
+/** An object in a constraint error's message: its quoted name, else its catalog id. */
+const label = (name: string | undefined, id: number): string =>
+  name === undefined ? String(id) : `"${name}"`;
+
+/** ` on table "t"`, or nothing when the table's name is not known. */
+const ofTable = (preposition: "on" | "of", tableName: string | undefined): string =>
+  tableName === undefined ? "" : ` ${preposition} table "${tableName}"`;
+
 /** The most rows one write batch may carry: row positions and selections are 16-bit. */
 export const MAX_WRITE_BATCH_ROWS = 0x10000;
 
@@ -377,9 +385,9 @@ export class UniqueViolationError extends ConstraintError {
       readonly columnName?: string;
     },
   ) {
-    const indexLabel = names?.indexName !== undefined ? `"${names.indexName}"` : String(indexId);
-    const tableSuffix = names?.tableName !== undefined ? ` on table "${names.tableName}"` : "";
-    super(`Duplicate key in unique index ${indexLabel}${tableSuffix}`, tableId, names?.tableName);
+    const indexLabel = label(names?.indexName, indexId);
+    const table = ofTable("on", names?.tableName);
+    super(`Duplicate key in unique index ${indexLabel}${table}`, tableId, names?.tableName);
     this.name = "UniqueViolationError";
     if (names?.indexName !== undefined) this.indexName = names.indexName;
     const constraint = names?.constraintName ?? names?.indexName;
@@ -408,14 +416,13 @@ export class ForeignKeyViolationError extends ConstraintError {
       readonly childTableName?: string;
     },
   ) {
-    const fkLabel =
-      names?.constraintName !== undefined ? `"${names.constraintName}"` : String(foreignKeyId);
-    const tableSuffix = names?.tableName !== undefined ? ` on table "${names.tableName}"` : "";
+    const fkLabel = label(names?.constraintName, foreignKeyId);
+    const table = ofTable("on", names?.tableName);
     const detail =
       problem === "referenced" && names?.childTableName !== undefined
         ? `referenced by "${names.childTableName}"`
         : problem;
-    super(`Foreign key ${fkLabel}${tableSuffix} violated (${detail})`, tableId, names?.tableName);
+    super(`Foreign key ${fkLabel}${table} violated (${detail})`, tableId, names?.tableName);
     this.name = "ForeignKeyViolationError";
     if (names?.constraintName !== undefined) this.constraintName = names.constraintName;
     if (names?.childTableName !== undefined) this.childTableName = names.childTableName;
@@ -438,14 +445,9 @@ export class RestrictViolationError extends ConstraintError {
       readonly childTableName?: string;
     },
   ) {
-    const fkLabel =
-      names?.constraintName !== undefined ? `"${names.constraintName}"` : String(foreignKeyId);
-    const tableSuffix = names?.tableName !== undefined ? ` on table "${names.tableName}"` : "";
-    super(
-      `Foreign key ${fkLabel} restricts the parent change${tableSuffix}`,
-      tableId,
-      names?.tableName,
-    );
+    const fkLabel = label(names?.constraintName, foreignKeyId);
+    const table = ofTable("on", names?.tableName);
+    super(`Foreign key ${fkLabel} restricts the parent change${table}`, tableId, names?.tableName);
     this.name = "RestrictViolationError";
     if (names?.constraintName !== undefined) this.constraintName = names.constraintName;
     if (names?.childTableName !== undefined) this.childTableName = names.childTableName;
@@ -463,9 +465,9 @@ export class NotNullViolationError extends ConstraintError {
     readonly row: number,
     names?: { readonly tableName?: string; readonly columnName?: string },
   ) {
-    const colLabel = names?.columnName !== undefined ? `"${names.columnName}"` : String(columnId);
-    const tableSuffix = names?.tableName !== undefined ? ` of table "${names.tableName}"` : "";
-    super(`Null value in non-null column ${colLabel}${tableSuffix}`, tableId, names?.tableName);
+    const colLabel = label(names?.columnName, columnId);
+    const table = ofTable("of", names?.tableName);
+    super(`Null value in non-null column ${colLabel}${table}`, tableId, names?.tableName);
     this.name = "NotNullViolationError";
     if (names?.columnName !== undefined) this.columnName = names.columnName;
   }
@@ -482,13 +484,9 @@ export class ClosedSetViolationError extends ConstraintError {
     readonly row: number,
     names?: { readonly tableName?: string; readonly columnName?: string },
   ) {
-    const colLabel = names?.columnName !== undefined ? `"${names.columnName}"` : String(columnId);
-    const tableSuffix = names?.tableName !== undefined ? ` of table "${names.tableName}"` : "";
-    super(
-      `Value outside the closed set of column ${colLabel}${tableSuffix}`,
-      tableId,
-      names?.tableName,
-    );
+    const colLabel = label(names?.columnName, columnId);
+    const table = ofTable("of", names?.tableName);
+    super(`Value outside the closed set of column ${colLabel}${table}`, tableId, names?.tableName);
     this.name = "ClosedSetViolationError";
     if (names?.columnName !== undefined) this.columnName = names.columnName;
   }
@@ -505,10 +503,9 @@ export class CheckViolationError extends ConstraintError {
     readonly row: number,
     names?: { readonly tableName?: string; readonly constraintName?: string },
   ) {
-    const checkLabel =
-      names?.constraintName !== undefined ? `"${names.constraintName}"` : String(checkId);
-    const tableSuffix = names?.tableName !== undefined ? ` on table "${names.tableName}"` : "";
-    super(`Check constraint ${checkLabel}${tableSuffix} violated`, tableId, names?.tableName);
+    const checkLabel = label(names?.constraintName, checkId);
+    const table = ofTable("on", names?.tableName);
+    super(`Check constraint ${checkLabel}${table} violated`, tableId, names?.tableName);
     this.name = "CheckViolationError";
     if (names?.constraintName !== undefined) this.constraintName = names.constraintName;
   }
@@ -538,6 +535,9 @@ export class CardinalityViolationError extends ConstraintError {
     this.name = "CardinalityViolationError";
   }
 }
+
+/** The input of one UPDATE or DELETE names a row twice (`onRepeat: "error"`). */
+export class RepeatedTargetError extends CardinalityViolationError {}
 
 /**
  * Resolves catalog table/column/constraint names for a constraint violation error so callers and

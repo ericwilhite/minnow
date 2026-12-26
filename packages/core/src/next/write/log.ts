@@ -276,7 +276,7 @@ export class LogAppender {
    * Queues one transaction (one or more frames); returns its last LSN, waiting only under
    * bounded-queue pressure. A transaction
    * whose last frame would pass `MAX_LSN` (committed LSNs end there; pending statement seqs lie
-   * above it) is refused with `LogExhaustedError` before anything changes (review B3-p2a-3 #5);
+   * above it) is refused with `LogExhaustedError` before anything changes;
    * so is one too large for the log.
    */
   append(body: Uint8Array, seal?: AppendSeal): MaybePromise<number> {

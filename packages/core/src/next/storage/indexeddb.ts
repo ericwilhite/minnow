@@ -58,6 +58,7 @@
 import { estimatedRoom } from "./persistence.js";
 import { followAbort } from "../signals.js";
 import { validateStoreName } from "../store-name.js";
+import { forRequest } from "../storage-errors.js";
 import { DurableFormatError, ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
 import { checkLogHeaderSlots, inspectEvery } from "./durable-header.js";
 import { upgradeNativeStoreOnOpen } from "./upgrade.js";
@@ -70,6 +71,7 @@ import {
   type ReadDataOptions,
   OwnershipLostError,
   ReleaseUnsettledError,
+  StorageUnresponsiveError,
   StoreClosedError,
   StoreQuotaError,
   StoreCorruptionError,
@@ -87,6 +89,7 @@ import {
   type WriteDataOptions,
 } from "./contract.js";
 import { type PublicationGate, type LockManagerLike } from "./fence.js";
+import { contextLocks, requirePersistentLocks } from "../web-locks.js";
 import { acquireNative, NativeAuthority } from "./native-fence.js";
 import {
   DEFAULT_DELETE_IN_USE_TIMEOUT_MS,
@@ -99,6 +102,7 @@ import {
 } from "./owner-identity.js";
 import { ByteStore, inOrder } from "./idb-bytes.js";
 import { indexedDbStores } from "./legacy-data.js";
+import { SilenceWatch } from "../silence.js";
 import type { ByteBudget, CacheMemory, EvictableCacheLike } from "./extents.js";
 import { IdbMetadataCache, type MetadataCacheBacking } from "./idb-metadata-cache.js";
 import { IdbScratchCache, idbScratchIoFloorBytesFor } from "./idb-scratch-cache.js";
@@ -126,7 +130,8 @@ export interface IndexedDbBackendOptions {
   readonly database: () => Promise<IdbDatabaseLike> | IdbDatabaseLike;
   /** The logical database name; native owner/gate lock names include its durable identity. */
   readonly name: string;
-  readonly locks: LockManagerLike;
+  /** Whose locks keep one owner at a time: `navigator.locks` unless given. */
+  readonly locks?: LockManagerLike;
   /**
    * IndexedDB transaction durability for barrier writes (`publish`, `flushLog`, `truncateLog`,
    * `resetLog`). Defaults to `"strict"`. Non-barrier queued writes and scratch remain `"relaxed"`.
@@ -244,7 +249,7 @@ async function within(work: Promise<unknown>, ms: number): Promise<boolean> {
  * What every tracker over one inner connection object shares: how many use it (it closes when the
  * last one closes) and, when serialized, the connection's one chain. An `options.database` that
  * hands several acquisitions, or several backends, the same object (tests do) still gets one chain
- * on it (review B1-p2h-2 finding 1: a tracker's own chain let a stealing acquisition's fence start
+ * on it (a tracker's own chain let a stealing acquisition's fence start
  * beside its predecessor's transaction, two chains on one connection).
  */
 interface SharedConnection {
@@ -264,10 +269,12 @@ interface Issued {
   giveUp: (error: Error) => void;
   /** Reports the end of the platform transaction to the observer. */
   ended: () => void;
+  /** Tells its owner once that the platform is done with it, or was given up. */
+  nativeSettled: () => void;
 }
 
 /**
- * One acquisition's connection (review B1-p2h-1 finding 2: a stolen lease's release closed the
+ * One acquisition's connection (a stolen lease's release closed the
  * connection its successor shared), tracking every transaction so a release can settle them
  * before closing it (`drainAndClose`).
  *
@@ -276,8 +283,15 @@ interface Issued {
  * such kills in a plain-IndexedDB repro); closing the connection immediately before the kill does
  * not prevent it, letting the in-flight transactions finish first does (0 of 40). So a release
  * waits for them, aborts any still running when the wait runs out and waits for their abort
- * events, then closes: the lock is released only after (review B1-p2h-1 finding 1). The owner
+ * events, then closes: the lock is released only after. The owner
  * awaits `lease.release()` before it terminates its worker.
+ *
+ * WebKit can also stop answering while the database is open: transactions neither complete nor
+ * abort any more. A `SilenceWatch` notices it, and the connection is released as above, except
+ * that everything waiting on it, and every later transaction, fails with
+ * `StorageUnresponsiveError`. A transaction that ends after all is harmless: it was created before
+ * the next owner's epoch, whose read-write transaction the platform runs after it, and its callbacks
+ * do nothing any more.
  *
  * Admission, cancellation and accounting are per tracker (releasing one acquisition never cancels
  * another's work); the chain is per inner connection object (`SharedConnection`).
@@ -287,18 +301,36 @@ class TrackedConnection implements IdbDatabaseLike {
   readonly #shared: SharedConnection;
   readonly #serialize: boolean;
   readonly #observe: StorageObserver | null;
+  readonly #settleMs: number;
   /** Issued and not settled. */
   readonly #inFlight = new Map<Promise<void>, Issued>();
   #closing = false;
   #innerClosed = false;
   #released: Promise<ReleaseReport> | null = null;
   /** Set when a release stopped waiting: transactions still running abort with it. */
-  #stopped: StoreClosedError | null = null;
+  #stopped: Error | null = null;
   /** Transactions that ended with `#stopped` (aborted, or refused before they began). */
   #aborted = 0;
+  /** Why it was released, when storage stopped answering: later transactions fail with it too. */
+  #silent: StorageUnresponsiveError | null = null;
+  readonly #watch = new SilenceWatch((silentMs) => {
+    this.#giveUp(new StorageUnresponsiveError(silentMs));
+  });
+  #reportSilent!: (error: StorageUnresponsiveError) => void;
+  /** Resolves once storage stopped answering and everything that waited for it has failed. */
+  readonly unresponsive = new Promise<StorageUnresponsiveError>((resolve) => {
+    this.#reportSilent = resolve;
+  });
 
-  constructor(inner: IdbDatabaseLike, serialize: boolean, observe: StorageObserver | null = null) {
+  constructor(
+    inner: IdbDatabaseLike,
+    serialize: boolean,
+    observe: StorageObserver | null,
+    /** As `drainAndClose`'s, for the release that silent storage starts. */
+    settleMs: number,
+  ) {
     this.#inner = inner;
+    this.#settleMs = settleMs;
     this.#serialize = serialize;
     this.#observe = observe;
     let entry = shared.get(inner);
@@ -319,20 +351,37 @@ class TrackedConnection implements IdbDatabaseLike {
   ): Promise<void> {
     if (this.#closing) {
       nativeSettled?.();
-      return Promise.reject(new StoreClosedError("The connection is closing"));
+      return Promise.reject(this.#silent ?? new StoreClosedError("The connection is closing"));
     }
-    const issued: Issued = { stores, mode, durability, tx: null, giveUp: settle, ended: settle };
+    const issued: Issued = {
+      stores,
+      mode,
+      durability,
+      tx: null,
+      giveUp: settle,
+      ended: settle,
+      nativeSettled: () => {
+        const settled = nativeSettled;
+        nativeSettled = undefined;
+        settled?.();
+      },
+    };
+    /** The platform got it, so it is watched until it settles or is given up. */
+    let asked = false;
     const start = (): Promise<void> => {
       // Queued behind the chain when the release stopped waiting: never created.
       if (this.#stopped !== null) {
         body = settle;
-        nativeSettled?.();
+        issued.nativeSettled();
         return Promise.reject(this.#stopped);
       }
       let created: Promise<void>;
+      asked = true;
+      this.#watch.start();
       try {
         created = this.#inner.transaction(stores, mode, durability, (tx) => {
           issued.tx = tx;
+          tx.onProgress?.(this.#watch.heard);
           if (this.#observe !== null)
             issued.ended = this.#observe({
               target: stores.filter((store) => store !== "meta").join("+") || "meta",
@@ -343,7 +392,7 @@ class TrackedConnection implements IdbDatabaseLike {
         });
       } catch (error) {
         body = settle;
-        nativeSettled?.();
+        issued.nativeSettled();
         throw error;
       }
       // The platform's own end (complete or abort), even after a release gave up on it.
@@ -352,7 +401,7 @@ class TrackedConnection implements IdbDatabaseLike {
           try {
             issued.ended();
           } finally {
-            nativeSettled?.();
+            issued.nativeSettled();
           }
         };
         created.then(ended, ended);
@@ -367,15 +416,14 @@ class TrackedConnection implements IdbDatabaseLike {
     });
     if (this.#serialize) this.#shared.tail = run.then(settle, settle);
     this.#inFlight.set(run, issued);
-    run.then(
-      () => {
-        this.#inFlight.delete(run);
-      },
-      (error: unknown) => {
-        this.#inFlight.delete(run);
-        if (error !== null && error === this.#stopped) this.#aborted += 1;
-      },
-    );
+    const settled = () => {
+      this.#inFlight.delete(run);
+      if (asked) this.#watch.end();
+    };
+    run.then(settled, (error: unknown) => {
+      settled();
+      if (error !== null && error === this.#stopped) this.#aborted += 1;
+    });
     return run;
   }
 
@@ -383,6 +431,17 @@ class TrackedConnection implements IdbDatabaseLike {
   close(): void {
     this.#closing = true;
     this.#closeInner();
+  }
+
+  /** Storage stopped answering: a release that begins with the abort (one under way goes on). */
+  #giveUp(silent: StorageUnresponsiveError): void {
+    if (this.#released !== null) return;
+    this.#silent = silent;
+    const done = () => {
+      this.#reportSilent(silent);
+    };
+    this.#released = this.#drainAndClose(0, this.#settleMs);
+    this.#released.then(done, done);
   }
 
   /**
@@ -401,30 +460,42 @@ class TrackedConnection implements IdbDatabaseLike {
     this.#closing = true;
     const runs = [...this.#inFlight.keys()];
     const settled = Promise.allSettled(runs);
-    if (!(await within(settled, drainMs))) {
-      this.#stopped = new StoreClosedError(
-        "The lease was released before the transaction finished",
-      );
+    const silent = this.#silent;
+    if (silent !== null || !(await within(settled, drainMs))) {
+      this.#stopped =
+        silent ?? new StoreClosedError("The lease was released before the transaction finished");
       for (const issued of this.#inFlight.values())
         if (issued.tx !== null) issued.tx.abort(this.#stopped);
         // Never created (queued behind the chain, possibly behind a transaction that will not
-        // end): its outcome is known, refused now (review B1-p2h-3). If the platform was asked
-        // for it, its body aborts itself when it runs.
-        else issued.giveUp(this.#stopped);
+        // end): its outcome is known, so refuse it now. If the platform was asked for it, its body
+        // aborts itself when it runs. On silent storage it fails with the others.
+        else if (silent === null) issued.giveUp(this.#stopped);
       // The platform fires a terminal event (complete or abort) for every transaction it created;
       // one that was already committing completes and counts as drained.
       if (!(await within(settled, settleMs))) {
-        // Only created transactions are left: their outcome is unknown.
-        const left = [...this.#inFlight.values()];
-        const error = new ReleaseUnsettledError({
-          drained: runs.length - this.#aborted - left.length,
-          aborted: this.#aborted,
-          unsettled: left.length,
-          transactions: left.map(({ stores, mode, durability }) => ({ stores, mode, durability })),
-          waitedMs: Date.now() - started,
-        });
-        // Outcome unknown: never acknowledged, never reported as aborted.
-        for (const issued of left) issued.giveUp(error);
+        const waiting = [...this.#inFlight.values()];
+        // The outcome of those the platform created is unknown.
+        const left = waiting.filter(({ tx }) => tx !== null);
+        const error = new ReleaseUnsettledError(
+          {
+            drained: runs.length - this.#aborted - waiting.length,
+            aborted: this.#aborted + waiting.length - left.length,
+            unsettled: left.length,
+            transactions: left.map(({ stores, mode, durability }) => ({
+              stores,
+              mode,
+              durability,
+            })),
+            waitedMs: Date.now() - started,
+          },
+          silent === null ? undefined : { cause: silent },
+        );
+        // Never acknowledged, never reported as aborted. Their callbacks do nothing any more, so
+        // the buffers they were to fill are free.
+        for (const issued of waiting) {
+          issued.giveUp(silent ?? error);
+          issued.nativeSettled();
+        }
         this.#closeInner();
         throw error;
       }
@@ -436,6 +507,7 @@ class TrackedConnection implements IdbDatabaseLike {
   #closeInner(): void {
     if (this.#innerClosed) return;
     this.#innerClosed = true;
+    this.#watch.stop();
     this.#shared.users -= 1;
     if (this.#shared.users === 0) {
       shared.delete(this.#inner);
@@ -449,7 +521,7 @@ class IdbLease implements OwnerLease {
   readonly database: TrackedConnection;
   readonly #lock: NativeAuthority;
   /** The lease's loss, handed to the backend's caller (its `signal`): a plain signal, which the
-   * engine follows through its owned signal (#84 round 6 review, P2: an owned one let a
+   * engine follows through its owned signal (an owned one let a
    * forwarding backend's listener and the engine's share a target). */
   readonly #lost = new AbortController();
   /** Removes the lock's loss listener on a voluntary release (`followAbort`). */
@@ -504,6 +576,10 @@ class IdbLease implements OwnerLease {
 
   get signal(): AbortSignal {
     return this.#lost.signal;
+  }
+
+  onUnresponsive(listener: (error: StorageUnresponsiveError) => void): void {
+    void this.database.unresponsive.then(listener);
   }
 
   lose(): void {
@@ -656,7 +732,7 @@ export const IDB_BATCH_OPERATIONS = 256;
 
 /**
  * The session. Relaxed writes (`writeData`, `appendLog`, `writeLogHeader`) are queued and committed
- * together, in call order, in one transaction (review B1-p2c finding 6): at the next macrotask,
+ * together, in call order, in one transaction: at the next macrotask,
  * when the batch reaches `IDB_BATCH_BYTES` or `IDB_BATCH_OPERATIONS` (then the call waits for it:
  * backpressure), before any read, and inside the same transaction as a barrier (`publish`,
  * `flushLog`), so a barrier commits everything queued before it, atomically and in order. A
@@ -1982,6 +2058,7 @@ export function createIndexedDbBackend(options: IndexedDbBackendOptions): Storag
   if (rawDurability !== undefined && rawDurability !== "strict" && rawDurability !== "relaxed")
     throw new TypeError("IndexedDB durability must be strict or relaxed");
   const durability: "strict" | "relaxed" = rawDurability ?? "strict";
+  const locks = requirePersistentLocks(options.locks ?? contextLocks(), "indexeddb");
   const leases = new WeakSet<IdbLease>();
   const serialize = options.serializeTransactions ?? true;
   const drainMs = options.releaseDrainMs ?? IDB_CLOSE_DRAIN_MS;
@@ -1997,7 +2074,7 @@ export function createIndexedDbBackend(options: IndexedDbBackendOptions): Storag
   ): Promise<StoreSession> {
     const owned = own(lease);
     owned.guard();
-    // R25.5: only each byte space's last-record boundary. Persisted range lookup serves
+    // only each byte space's last-record boundary. Persisted range lookup serves
     // reads/writes; full physical index checks run in audit and test-build open.
     const memory = options.memory ?? accounting?.memory ?? null;
     const registerCache = options.registerCache ?? accounting?.registerCache ?? null;
@@ -2045,6 +2122,7 @@ export function createIndexedDbBackend(options: IndexedDbBackendOptions): Storag
             await options.database(),
             serialize,
             options.observe ?? null,
+            settleMs,
           );
           if (abandoned) {
             opened.close();
@@ -2078,7 +2156,7 @@ export function createIndexedDbBackend(options: IndexedDbBackendOptions): Storag
       try {
         let formatState: { readonly root: number; readonly barrier: number } | undefined;
         const { authority, opened } = await acquireNative(
-          options.locks,
+          locks,
           options.name,
           inspect,
           async (expected, next) => {
@@ -2102,6 +2180,8 @@ export function createIndexedDbBackend(options: IndexedDbBackendOptions): Storag
         leases.add(lease);
         accepted = true;
         return lease;
+      } catch (error) {
+        throw forRequest(error, "none");
       } finally {
         abandoned = true;
         if (!accepted && connection !== undefined)
@@ -2152,11 +2232,17 @@ export async function deleteRawIndexedDbUnlocked(
     let settled = false;
     let blockedTimer: ReturnType<typeof setTimeout> | undefined;
     let unwatch: (() => void) | undefined;
+    const watch = new SilenceWatch((silentMs) => {
+      finish(() => {
+        reject(new StorageUnresponsiveError(silentMs));
+      });
+    });
     const finish = (fn: () => void) => {
       if (settled) return;
       settled = true;
       if (blockedTimer !== undefined) clearTimeout(blockedTimer);
       unwatch?.();
+      watch.stop();
       fn();
     };
     if (signal !== undefined) {
@@ -2167,6 +2253,7 @@ export async function deleteRawIndexedDbUnlocked(
         });
       });
     }
+    watch.start();
     const request = factory.deleteDatabase(databaseName);
     request.onsuccess = () => {
       finish(resolve);
@@ -2178,6 +2265,7 @@ export async function deleteRawIndexedDbUnlocked(
     };
     request.onblocked = () => {
       if (settled || blockedTimer !== undefined) return;
+      watch.stop(); // Alive: from here `blockedTimeoutMs` bounds the wait.
       const failBlocked = () => {
         finish(() => {
           reject(

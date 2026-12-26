@@ -9,6 +9,7 @@ import { ExpressionMemoryError } from "./kernels/vectors.js";
 import { DENY_ALL } from "../access/space.js";
 import type { MaybePromise } from "../access/key-index.js";
 import type { Grant, MemoryGovernor } from "../memory/governor.js";
+import type { Rel } from "../ir/ir.js";
 
 const LEVELS = 25,
   NODE_BYTES = 264,
@@ -18,6 +19,11 @@ const LEVELS = 25,
   /** A leaf past the first eight, with its objects and its place in the index. */
   EXTRA_LEAF_BYTES = LEAF_BYTES + 384;
 export const MODIFY_TARGET_SET_BYTES = 16384;
+
+/** Whether the statement's input can name one stored row twice, so its targets are tracked. */
+export function tracksTargets(root: Extract<Rel, { op: "modify" }>): boolean {
+  return (root.kind === "update" || root.kind === "delete") && root.uniqueTargets !== true;
+}
 const MAGIC = 0x4d544152;
 interface Leaf {
   table: number;

@@ -28,6 +28,7 @@ import { aggregateArgument, aggregateResult } from "../ir/functions.js";
 import type { PhysicalType } from "../types.js";
 import {
   discardedExistsOf,
+  isOfExists,
   hasExplicitSourceAlias,
   isAggregateCall,
   hasDeferredDistinctOrderError,
@@ -1228,7 +1229,9 @@ export function lowerBlock(
   const prevSawDecorrelated = state.sawDecorrelated ?? false;
   state.sawDecorrelated = false;
   try {
-    return lowerBlockBody(block, builder, outer, options);
+    const lowered = lowerBlockBody(block, builder, outer, options);
+    if (isOfExists(block)) builder.selected.add(lowered.rel.id);
+    return lowered;
   } finally {
     state.sawDecorrelated = prevSawDecorrelated;
   }

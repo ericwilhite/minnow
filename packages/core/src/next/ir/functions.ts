@@ -300,6 +300,11 @@ export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
   greatest: sig("T>T", { variadic: true }),
   least: sig("T>T", { variadic: true }),
 
+  // Errors as values (see `KEEP_VALUE`).
+  keep_value: sig("T>T"),
+  keep_error: sig("a>t"),
+  raise_kept: sig("T,t>T"),
+
   // Date and time. The unit or field is a text constant, as in PostgreSQL.
   date_trunc: sig("t,ts>ts|t,tz>tz|t,iv>iv"),
   /** EXTRACT(field FROM x): numeric, as PostgreSQL 14+ returns it. */
@@ -323,6 +328,18 @@ export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
   random: sig(">f8"),
   gen_random_uuid: sig(">u"),
 };
+
+/**
+ * What a plan does with the error of a row it computes before it knows whether the statement needs
+ * the row: `keep_value(x)` is x, or NULL where x raises; `keep_error(x)` is that error as text, or
+ * NULL; `raise_kept(x, error)` is x, and raises the error where there is one. Lowering alone makes
+ * the calls (lower/kept-errors.ts).
+ */
+export const KEEP_VALUE = "keep_value";
+export const KEEP_ERROR = "keep_error";
+export const RAISE_KEPT = "raise_kept";
+/** Stands between the code, SQLSTATE and message of an error's text. */
+export const KEPT_ERROR_SEPARATOR = "\u0000";
 
 /**
  * Functions that see NULL arguments: `coalesce` (first non-null), `greatest` / `least` (ignore
@@ -358,6 +375,9 @@ export const NON_STRICT_FUNCTIONS: ReadonlySet<string> = new Set([
   "format",
   "num_nonnulls",
   "num_nulls",
+  KEEP_VALUE,
+  KEEP_ERROR,
+  RAISE_KEPT,
 ]);
 
 /**

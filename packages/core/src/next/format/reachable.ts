@@ -13,12 +13,12 @@
  *   extent, page directory and distinct sketch;
  * - every index run (key index, secondary indexes, staged runs): entries, fences, Bloom filter.
  *
- * Units (ruling R15.1): a `BlobRef` carries the extent it lives in, and so does a chunk's data
+ * Units: a `BlobRef` carries the extent it lives in, and so does a chunk's data
  * range (`ChunkData`, which has no checksum); the space takes the extent and never maps an address
  * back to one. Duplicates are allowed (packed and shared extents); `reachableExtents` drops only a
  * repeat of the extent it yielded last, so its memory stays bounded.
  *
- * The walk checks what it reads against what references it (review B2-p2a #6) and throws
+ * The walk checks what it reads against what references it and throws
  * `ManifestCorruptionError` on a contradiction, since free space computed from a wrong directory
  * frees live data:
  * - a directory index entry against its page: group count, first and last row id, row and live
@@ -403,7 +403,7 @@ export function reachableExtents(
 }
 
 /**
- * Startup's source of what a root reaches (ruling R25), in the shape the extent space opens with:
+ * Startup's source of what a root reaches, in the shape the extent space opens with:
  * the root's extent list, read page by page (storage/extent-list.ts `listedExtents`). No group
  * root is read. `reachableExtents` is the full walk the audit checks it against.
  */

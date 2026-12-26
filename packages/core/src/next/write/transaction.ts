@@ -34,7 +34,6 @@ import {
 import type { MaybePromise } from "../access/key-index.js";
 import {
   BatchTooLargeError,
-  CardinalityViolationError,
   CheckViolationError,
   ConflictKind,
   ForeignKeyViolationError,
@@ -53,6 +52,7 @@ import {
   type TableRules,
   type TableWriteOptions,
   type TableWriter,
+  RepeatedTargetError,
 } from "../access/modify.js";
 import {
   type Snapshot,
@@ -106,7 +106,8 @@ import { KEY_DELTA_INITIAL_BYTES, type KeyDelta } from "./key-hash.js";
 import { missingVector } from "./missing-value.js";
 import type { IndexBuild, IndexFill } from "./index-build.js";
 import type { Memtable } from "./memtable.js";
-import { MarkTable } from "./mark-table.js";
+import type { Held } from "../format/reachable.js";
+import type { MarkTable } from "./mark-table.js";
 import * as stepCharges from "./step-charge.js";
 import { FTS_ROW_UNDO_BYTES, type RowPlan, type StepTable } from "./step-charge.js";
 import { KnownReadBytes, readRowColumns, readRows, scanProjectedSegments } from "./rows.js";
@@ -117,7 +118,7 @@ import {
   SnapshotImpl,
   ViewIndex,
   otherIndexLayersEndBefore,
-  rowLocator,
+  quoteTableMarks,
   segmentEnd,
   type TableSnapshotImpl,
 } from "./view.js";
@@ -131,6 +132,7 @@ import type {
 } from "../memory/governor.js";
 import { NativePrimaryAdapter, type NativePrimaryScope } from "./primary-command.js";
 import { isBudgetRefusal } from "./memory-read.js";
+import { VERIFY_CACHED_BYTES } from "../storage/verify-cached.js";
 import { canBatchSetNull, deleteOrderWork, deletePlan, keysOfParent } from "./referential-order.js";
 import { MemoryAdmissionError } from "../memory-values.js";
 import type { HolderChain } from "../memory/governor.js";
@@ -141,12 +143,21 @@ import type {
 
 /** Rows of the smallest step an UPDATE or DELETE is cut into for memory (`#inSteps`). */
 const SMALL_STEP_ROWS = 256;
+/**
+ * A step of several rows the memory cap refused before it wrote anything: whoever chose its rows
+ * does them in halves (`#readStep`). It does not fail the statement; its cause does, where the
+ * rows cannot be cut further.
+ */
+class StepRefusedError extends Error {
+  constructor(override readonly cause: MemoryAdmissionError) {
+    super("A write step was refused memory", { cause });
+    this.name = "StepRefusedError";
+  }
+}
 
 /** Everything committed and pending (constraint checks see the whole transaction). */
 export const ALL = PENDING_BASE + MAX_STATEMENTS;
-/** Prepaid embedded notification slot; remains owned with row undo, not the statement. */
 
-/** What transactions need from the write path. */
 /** What a write step's memory wait carries: the statement's holdings while it waits (the
  * governor refuses the wait typed when it could never be served beside them) and its signal. */
 export interface RowsWait {
@@ -155,6 +166,7 @@ export interface RowsWait {
   readonly signal?: AbortSignal;
 }
 
+/** What transactions need from the write path. */
 export interface EngineHooks {
   readonly liveRekeys?: boolean;
   prepareNativeStep?(
@@ -246,7 +258,7 @@ export interface EngineHooks {
   ): MaybePromise<void>;
   /** The step `admit` funded has made its last allocation, or failed: its rows' hold ends. Named
    * (`step`), it ends nothing once a later step was admitted: a statement rolled back while its step
-   * was admitted reaches here after the next statement's step began (#89 r6 review P2-2). */
+   * was admitted reaches here after the next statement's step began. */
   stepStored?(step?: object): void;
   /** Holds `bytes` more beside the admitted step, or a native command's prepared row step, when
    * they fit at once; false otherwise (never waits). */
@@ -1370,22 +1382,19 @@ class ActionsTogetherError extends Error {
 /**
  * A statement constraint check's own read refused memory (`#verify`'s lookups; `#deleted`'s and
  * `#follow`'s reads of a parent's key and its children's index): the typed refusal (53200), before
- * the statement's effect is kept. It escaped as an untyped ReadDeniedError once the step beside a
- * queued request completed (#89 r3 review P3-3), and from a parent-side check (#89 r4 review
- * P2-2). Only the check's reads: a cascade's or SET NULL's child write keeps its own answer (#89
- * r6 review P3-3). The read's funding is R* PR 4's.
+ * the statement's effect is kept. Only the check's reads: a cascade's or SET NULL's child write
+ * keeps its own answer.
  */
 function checkRefusal(error: unknown, available: number): never {
   if (isBudgetRefusal(error))
     throw new MemoryAdmissionError(
       "statement constraint check",
       error.bytes,
-      // What the governor had free at the refusal (`EngineHooks.governorFree`); a constant 0, it
-      // claimed a figure it never measured (#89 r8 review P3-2: 13,255,492 B were free).
+      // What the governor had free at the refusal (`EngineHooks.governorFree`), measured, not a
+      // constant.
       available,
-      // Not a batch too large (#89 r4 review P3-5), and not a claim about who holds the memory:
-      // the check cannot know, and alone nothing else may (#89 r7 review P3-2: "other sessions
-      // hold" with no other session).
+      // Not a batch too large, and not a claim about who holds the memory: the check cannot know,
+      // and there may be no other session.
       "was refused memory for its read: retry once memory is free",
     );
   throw error;
@@ -1401,6 +1410,15 @@ function rowReadRefusal(error: unknown, available: number): never {
       "was refused memory for its read: retry once memory is free",
     );
   throw error;
+}
+
+/**
+ * Ends a statement that goes row by row for want of memory: past `rows` changes it is refused with
+ * `refusal`, what stopped it from running in batches.
+ */
+export interface RowLimit {
+  readonly rows: number;
+  readonly refusal: MemoryAdmissionError;
 }
 
 export class StatementImpl implements Statement {
@@ -1419,6 +1437,10 @@ export class StatementImpl implements Statement {
   waitSignal: AbortSignal | null = null;
   /** Rows it inserted and deleted (an update does both), its triggers' and actions' too. */
   changedRows = 0;
+  /** The most rows of a step: fewer once a step was refused memory (`#readStep`). */
+  stepRows = MEMORY_CHUNK_ROWS;
+  /** How many rows it may change before it ends with this refusal (`noteChanged`). */
+  rowLimit: RowLimit | null = null;
   /** The accounts of the native root that runs this statement (owner/native-command.ts). */
   rootGrants: (() => ReadonlyArray<import("../memory/governor.js").Grant>) | null = null;
   readonly #start: number;
@@ -1433,6 +1455,12 @@ export class StatementImpl implements Statement {
   readonly readOnly: boolean;
   /** Row triggers run in batches (access/modify.ts `TableRowTriggers`). */
   readonly triggers: StatementOptions["triggers"];
+
+  noteChanged(rows: number): void {
+    this.changedRows += rows;
+    if (this.rowLimit !== null && this.changedRows > this.rowLimit.rows)
+      throw this.rowLimit.refusal;
+  }
 
   get firesTriggers(): boolean {
     return this.triggers !== undefined;
@@ -1475,8 +1503,8 @@ export class StatementImpl implements Statement {
     const grants = [...new Set([...(query?.grants ?? []), ...this.triggerGrants()])];
     // Every live view of the statement keeps its pin while it waits: its view, its `current()`
     // view (and one it replaced that a cursor still holds), its `readOwn()` prefix pins, and the
-    // executing query's, each held object once (#71 r6 P2: only the statement view counted).
-    // By identity only (`StatementHoldings`, #71 r7): a figure could not say two keep one hold.
+    // executing query's, each held object once (only the statement view counted).
+    // By identity only (`StatementHoldings`): a figure could not say two keep one hold.
     const space = this.tx.hooks.shared.pins;
     const pins = () => this.#joined(space, [query?.pins?.(), ...this.#viewPins()]);
     return { grants, ...(lent === undefined ? {} : { lent }), pins };
@@ -1485,7 +1513,7 @@ export class StatementImpl implements Statement {
   /**
    * The join of `sources`, the same object while they are the same sets (each memoized by its
    * view or query): a waiting member keeps its identity from drain to drain, so the knot ledger
-   * reuses its part (#77 r2 review P3: a new set on every call re-read every transaction member).
+   * reuses its part (a new set on every call re-read every transaction member).
    * Its content is its sources', so an equal list joins to an equal set.
    */
   #joined(space: ViewPinSpace, sources: ReadonlyArray<PinSet | undefined>): PinSet {
@@ -1542,7 +1570,7 @@ export class StatementImpl implements Statement {
   /** How a write step of this statement may wait for memory (`EngineHooks.admit`): what an
    * executing query keeps held meanwhile, and the statement's cancellation. */
   memoryWait(): RowsWait | undefined {
-    // The statement's holdings, its every live view's pins with the query's (#71 r7 P2: the
+    // The statement's holdings, its every live view's pins with the query's (the
     // query's alone left out a prefix view opened before it).
     const holdings = this.waitHoldings === null ? undefined : () => this.waitingHoldings();
     const signal = this.#combinedSignal();
@@ -1800,22 +1828,23 @@ export class StatementImpl implements Statement {
     this.#checkOpen();
     try {
       const result = work();
-      if (result instanceof Promise)
-        return result.catch((error: unknown) => {
-          this.#fail();
-          throw memoryRefusal(error);
-        });
+      if (result instanceof Promise) return result.catch((error: unknown) => this.#failed(error));
       return result;
     } catch (error) {
-      this.#fail();
-      throw memoryRefusal(error);
+      return this.#failed(error);
     }
+  }
+
+  #failed(error: unknown): never {
+    if (error instanceof StepRefusedError) throw error;
+    this.#fail();
+    throw memoryRefusal(error);
   }
 
   /**
    * A failure marks an open statement failed (only rollback is valid after it). One rolled back
    * meanwhile stays ended: its pending write rejecting later must not make a second `rollback()`
-   * undo again from its start, through statements its transaction ran since (#86 r4 review).
+   * undo again from its start, through statements its transaction ran since.
    */
   #fail(): void {
     if (this.#state === "open") this.#state = "failed";
@@ -1826,7 +1855,7 @@ export class StatementImpl implements Statement {
    * once it resolves. The statement or its transaction may have been rolled back during the await,
    * and nothing may be written for it after that (access/modify.ts `Statement.rollback`: "Undoes
    * everything the statement wrote"; access/write-path.ts `rollback`: "Undoes everything"). Every
-   * continuation of the write path that writes after an await goes through here (#86 r4 review: an
+   * continuation of the write path that writes after an await goes through here (an
    * insert appended rows after its unique-key probe, and they became durable).
    */
   after<T, R>(value: MaybePromise<T>, then: (value: T) => MaybePromise<R>): MaybePromise<R> {
@@ -1837,7 +1866,7 @@ export class StatementImpl implements Statement {
 
   /**
    * An ended statement's views were released (`#releaseViews`): one made after it would be released
-   * by nothing and keep what it pins (#86 r5: a foreign-key action resumed after a rollback made a
+   * by nothing and keep what it pins (a foreign-key action resumed after a rollback made a
    * check view, which held the rolled-back memtables past close).
    */
   #checkNotEnded(): void {
@@ -1923,7 +1952,7 @@ export class StatementImpl implements Statement {
       label: `${this.tx.hooks.label()}/checks`,
       statementView: false,
       // Bound to the statement (above every LSN): a range cursor on it waits as the statement's
-      // holder, with its holdings (#71 r5 X2).
+      // holder, with its holdings.
       holdings: () => this.waitingHoldings(),
       ...(onRelease === undefined ? {} : { onRelease }),
       ...(checkRead === undefined ? {} : { checkRead }),
@@ -1990,7 +2019,6 @@ export class StatementImpl implements Statement {
     return this.after(this.tx.hooks.prepareCatalog(catalog), () => {
       this.tx.hooks.reserveRollback?.();
       this.tx.recordCatalogUndo(this.ordinal, before, logged);
-      if (logged.some((change) => change.op === "createTable")) this.tx.hooks.assignRollback?.();
       this.tx.catalog = catalog;
       if (this.#commandMode)
         for (const change of logged)
@@ -2082,7 +2110,7 @@ export class StatementImpl implements Statement {
                 }
                 (this.#truncated ??= new Set()).add(entry.tableId);
                 // The table's rows so far are gone, so their foreign-key checks go too: checks run
-                // against the statement's final rows (access/modify.ts; #88 r2 review P3). Rows
+                // against the statement's final rows (access/modify.ts). Rows
                 // written after the truncate add their own.
                 let kept = 0;
                 for (const check of this.childChecks)
@@ -2378,28 +2406,22 @@ export class StatementImpl implements Statement {
 
   /**
    * Foreign-key actions, run to a fixpoint before the checks (PostgreSQL runs them as the
-   * statement's AFTER triggers): for each key that left a referenced parent and is not live there
-   * again, the children holding it are deleted (ON DELETE CASCADE), have their reference set to
-   * NULL (SET NULL), make the statement fail (RESTRICT), or, when an UPDATE changed the key, have
-   * their reference rewritten to the new key (rekey follow: always, as today's engine does). Rows
-   * these actions write go through the same writers, so their own constraints and actions apply.
-   */
-  /**
-   * Runs the foreign-key actions the statement's parent changes call for, in rounds: each round
-   * takes every check queued so far (an action may queue more: a cascade into a further table).
+   * statement's AFTER triggers), in rounds: each round takes every check queued so far (an action
+   * may queue more: a cascade into a further table). Rows these actions write go through the same
+   * writers, so their own constraints and actions apply.
    * - **Follow (a parent's key changed, ON UPDATE CASCADE).** Children follow their parent row's
-   *   identity (review B3-p2b-1 #1): for each child foreign key, the children of every key that
-   *   changed in the round are found in one view before any of them is updated, so a key another
-   *   parent took meanwhile (a swap, a shift, a rotation) never captures the wrong children.
-   *   PostgreSQL's row-at-a-time cascade gives the same result for every statement it accepts.
+   *   identity: for each child foreign key, the children of every key that changed in the round
+   *   are found in one view before any of them is updated, so a key another parent took meanwhile
+   *   (a swap, a shift, a rotation) never captures the wrong children. PostgreSQL's row-at-a-time
+   *   cascade gives the same result for every statement it accepts.
    * - **Delete (a parent row left).** Nothing happens when the key is live again; else CASCADE,
    *   SET NULL or RESTRICT per child foreign key.
    * - **Modes named by ON UPDATE, and SET DEFAULT** (`TableRowTriggers.actions`) join these two
    *   where the owner proved that no row is written by two of them.
    * Rounds end as PostgreSQL's row by row does unless one action changes what another finds: then
    * the actions run in its order (`#inOrder`; referential-order.ts says which it is).
-   * Every lookup reads the current view (review B3-p2b-1 #2): an action can freeze a memtable or
-   * replace the state, and a later action must see the rows it wrote.
+   * Every lookup reads the current view: an action can freeze a memtable or replace the state, and
+   * a later action must see the rows it wrote.
    */
   async #actions(): Promise<void> {
     const left = this.parentChecks.filter(({ next }) => next === null);
@@ -2412,10 +2434,10 @@ export class StatementImpl implements Statement {
     }
     // Rules that only ask are asked in PostgreSQL's order at no extra cost.
     if (plan.ordered || !plan.writes) {
-      deleteOrderWork.ordered++;
+      if (VERIFY_CACHED_BYTES) deleteOrderWork.ordered++;
       return this.#inOrder(null);
     }
-    deleteOrderWork.together++;
+    if (VERIFY_CACHED_BYTES) deleteOrderWork.together++;
     const checks = this.parentChecks.slice();
     if (plan.asksFirst) {
       // No action changes what these find: they are weighed before the first write.
@@ -2435,9 +2457,10 @@ export class StatementImpl implements Statement {
       this.tx.undoTo(undo);
       this.#state = "open";
       this.parentChecks = checks;
-      deleteOrderWork.again++;
+      if (VERIFY_CACHED_BYTES) deleteOrderWork.again++;
       await this.#inOrder(plan.refusing).catch((first: unknown) => {
-        if ((first as Error).message !== refusal.message) deleteOrderWork.other++;
+        if (VERIFY_CACHED_BYTES && (first as Error).message !== refusal.message)
+          deleteOrderWork.other++;
         throw first;
       });
       throw refusal;
@@ -2542,27 +2565,9 @@ export class StatementImpl implements Statement {
         const check = findRowCheck(left, from, to, key.fk.parentIndexId);
         if (check === undefined) continue;
         const view = this.current();
-        let rows: readonly number[] = [];
-        let release: (() => void) | null = null;
-        if (key.invalid) {
-          const scanned = await scanIndexHolders(
-            view.internalTable(key.child.id),
-            key.fk.columnIds,
-            check.key,
-          ).catch(this.#checkRefusal);
-          rows = scanned.value;
-          release = () => {
-            scanned.release();
-          };
-        } else {
-          const reader = readerOf(key);
-          try {
-            const found = reader.holders(check.key, key.covering);
-            rows = found instanceof Promise ? await found.catch(this.#checkRefusal) : found;
-          } catch (error) {
-            this.#checkRefusal(error);
-          }
-        }
+        const looked = this.#childHolders(key, check.key, view, key.invalid ? null : readerOf(key));
+        const held = looked instanceof Promise ? await looked : looked;
+        const rows = isHeldResult(held) ? held.value : held;
         try {
           if (rows.length === 0) continue;
           if (key.fk.onDelete !== "restrict") {
@@ -2578,7 +2583,7 @@ export class StatementImpl implements Statement {
           await this.#act(key, rows, valuesFor(key, check));
           written();
         } finally {
-          release?.();
+          if (isHeldResult(held)) held.release();
         }
       }
     };
@@ -2762,24 +2767,14 @@ export class StatementImpl implements Statement {
                 }
                 const check = findRowCheck(left, from, to, key.fk.parentIndexId);
                 if (check === undefined) continue;
-                let hasChild = false;
-                if (key.invalid) {
-                  const scanned = await scanIndexHolders(
-                    view.internalTable(key.child.id),
-                    key.fk.columnIds,
-                    check.key,
-                  ).catch(this.#checkRefusal);
-                  hasChild = scanned.value.length > 0;
-                  scanned.release();
+                const looked = this.#childHolders(key, check.key, view, reader);
+                const held = looked instanceof Promise ? await looked : looked;
+                let hasChild: boolean;
+                if (isHeldResult(held)) {
+                  hasChild = held.value.length > 0;
+                  held.release();
                 } else {
-                  try {
-                    const found = need(reader).holders(check.key, key.covering);
-                    const rows =
-                      found instanceof Promise ? await found.catch(this.#checkRefusal) : found;
-                    hasChild = rows.length > 0;
-                  } catch (error) {
-                    this.#checkRefusal(error);
-                  }
+                  hasChild = held.length > 0;
                 }
                 if (!hasChild) continue;
                 if (key.fk.onDelete !== "restrict") {
@@ -2798,7 +2793,7 @@ export class StatementImpl implements Statement {
             }
           }
           if (bestCheck !== null) {
-            deleteOrderWork.askOnlyBatched++;
+            if (VERIFY_CACHED_BYTES) deleteOrderWork.askOnlyBatched++;
             const bestKey = need(keys[bestKeyIndex]);
             if (bestKey.asks) throw this.#refusal(bestKey, bestCheck);
             await runRowDirect(left, bestFrom, bestTo, keys, bestKeyIndex);
@@ -2912,27 +2907,9 @@ export class StatementImpl implements Statement {
                   key.fk.parentIndexId,
                 );
                 if (check === undefined) continue;
-                let foundRows: readonly number[] = [];
-                let release: (() => void) | null = null;
-                if (key.invalid) {
-                  const scanned = await scanIndexHolders(
-                    view.internalTable(key.child.id),
-                    key.fk.columnIds,
-                    check.key,
-                  ).catch(this.#checkRefusal);
-                  foundRows = scanned.value;
-                  release = () => {
-                    scanned.release();
-                  };
-                } else {
-                  try {
-                    const found = need(reader).holders(check.key, key.covering);
-                    foundRows =
-                      found instanceof Promise ? await found.catch(this.#checkRefusal) : found;
-                  } catch (error) {
-                    this.#checkRefusal(error);
-                  }
-                }
+                const looked = this.#childHolders(key, check.key, view, reader);
+                const held = looked instanceof Promise ? await looked : looked;
+                const foundRows = isHeldResult(held) ? held.value : held;
                 try {
                   if (foundRows.length === 0) continue;
                   if (key.fk.onDelete !== "restrict") {
@@ -2957,13 +2934,13 @@ export class StatementImpl implements Statement {
                   // (The first row runs by itself where its own children are too many.)
                   if (keyBuffered + foundRows.length > keyCap) {
                     activeRows = i;
-                    if (i > 0) deleteOrderWork.chunkShrunk++;
+                    if (VERIFY_CACHED_BYTES && i > 0) deleteOrderWork.chunkShrunk++;
                     break;
                   }
                   keyBuffered += foundRows.length;
                   for (const rowId of foundRows) rowsOut.push(rowId);
                 } finally {
-                  release?.();
+                  if (isHeldResult(held)) held.release();
                 }
               }
               offs[activeRows] = rowsOut.length;
@@ -3018,7 +2995,8 @@ export class StatementImpl implements Statement {
                   const rowId = need(rowsOut[k]);
                   if (!delSet.has(rowId)) liveBuf.push(rowId);
                 }
-                if (liveBuf.length < end - start) deleteOrderWork.inChunkFiltered++;
+                if (VERIFY_CACHED_BYTES && liveBuf.length < end - start)
+                  deleteOrderWork.inChunkFiltered++;
               }
               if (liveBuf.length === 0) continue;
 
@@ -3121,7 +3099,7 @@ export class StatementImpl implements Statement {
             for (const [tableId, rowIds] of pendingDeletes) {
               const p = pauseIfDue(signalOpt);
               if (p !== undefined) await p;
-              deleteOrderWork.batchedWrites++;
+              if (VERIFY_CACHED_BYTES) deleteOrderWork.batchedWrites++;
               sortAscendingIfNeeded(rowIds);
               this.#acted++;
               const def = need(this.tx.catalog.table(tableId));
@@ -3131,7 +3109,7 @@ export class StatementImpl implements Statement {
             for (const [key, rowIds] of pendingUpdates) {
               const p = pauseIfDue(signalOpt);
               if (p !== undefined) await p;
-              deleteOrderWork.batchedWrites++;
+              if (VERIFY_CACHED_BYTES) deleteOrderWork.batchedWrites++;
               sortAscendingIfNeeded(rowIds);
               await this.#act(key, rowIds, valuesFor(key, first));
               for (const emitted of this.parentChecks.splice(0)) chunkEmitted.push(emitted);
@@ -3176,7 +3154,7 @@ export class StatementImpl implements Statement {
           }
 
           if (barrier !== null) {
-            deleteOrderWork.barriers++;
+            if (VERIFY_CACHED_BYTES) deleteOrderWork.barriers++;
             await runRowDirect(left, barrierFrom, barrierTo, keys, barrier.j);
           }
           // A chunk that was cut short, by its children or by a barrier, looked up rows in vain:
@@ -3297,7 +3275,7 @@ export class StatementImpl implements Statement {
 
   /**
    * Children of a statement's changed parent keys follow them (see `#actions`). One view serves
-   * every child foreign key of the round (review B3-p2b-2 B1): each child row's new reference
+   * every child foreign key of the round: each child row's new reference
    * values are computed from the parents' original keys before any child is updated, and a row
    * that several foreign keys reach (sharing a column or not) is updated once, with all of them.
    */
@@ -3428,8 +3406,35 @@ export class StatementImpl implements Statement {
   }
 
   /**
+   * Child row ids holding `keyBytes`: probes `reader` synchronously when valid, or scans the child
+   * table when `key.invalid` is true. Valid hits return the array directly (no wrapper allocation).
+   */
+  #childHolders(
+    key: {
+      readonly child: TableDef;
+      readonly fk: ForeignKeyDef;
+      readonly covering: boolean;
+      readonly invalid: boolean;
+    },
+    keyBytes: Uint8Array,
+    view: SnapshotImpl,
+    reader: ViewIndex | null,
+  ): MaybePromise<readonly number[] | Held<readonly number[]>> {
+    if (key.invalid)
+      return scanIndexHolders(view.internalTable(key.child.id), key.fk.columnIds, keyBytes).catch(
+        this.#checkRefusal,
+      );
+    try {
+      const found = need(reader).holders(keyBytes, key.covering);
+      return found instanceof Promise ? found.catch(this.#checkRefusal) : found;
+    } catch (error) {
+      return this.#checkRefusal(error);
+    }
+  }
+
+  /**
    * The rows of `key`'s child table that hold the key that left. A covering supporting index holds
-   * the reference as a key prefix (ruling 4); one still being built is not read.
+   * the reference as a key prefix; one still being built is not read.
    */
   async #children(
     { child, fk, support }: ChildKey,
@@ -3437,26 +3442,17 @@ export class StatementImpl implements Statement {
     view: SnapshotImpl,
     reader: () => ViewIndex,
   ): Promise<{ readonly rows: readonly number[]; readonly release: () => void }> {
-    if (this.tx.catalog.index(support.id)?.invalid === true) {
-      const table = view.internalTable(child.id);
-      const scanned = await scanIndexHolders(table, fk.columnIds, check.key).catch(
-        this.#checkRefusal,
-      );
-      return {
-        rows: scanned.value,
-        release: () => {
-          scanned.release();
-        },
-      };
-    }
-    const covering = support.columnIds.length > fk.columnIds.length;
-    try {
-      const found = reader().holders(check.key, covering);
-      const rows = found instanceof Promise ? await found.catch(this.#checkRefusal) : found;
-      return { rows, release: () => undefined };
-    } catch (error) {
-      return this.#checkRefusal(error);
-    }
+    const invalid = this.tx.catalog.index(support.id)?.invalid === true;
+    const looked = this.#childHolders(
+      { child, fk, covering: support.columnIds.length > fk.columnIds.length, invalid },
+      check.key,
+      view,
+      invalid ? null : reader(),
+    );
+    const held = looked instanceof Promise ? await looked : looked;
+    return isHeldResult(held)
+      ? { rows: held.value, release: () => held.release() }
+      : { rows: held, release: () => undefined };
   }
 
   /** Whether a row of the parent holds the key that left it: another row took it. */
@@ -3557,27 +3553,9 @@ export class StatementImpl implements Statement {
         const { fk } = key;
         const view = this.current();
         // The view is read now: an earlier action may have rewritten these children.
-        let children: readonly number[] = [];
-        let release: (() => void) | null = null;
-        if (key.invalid) {
-          const scanned = await scanIndexHolders(
-            view.internalTable(key.child.id),
-            fk.columnIds,
-            check.key,
-          ).catch(this.#checkRefusal);
-          children = scanned.value;
-          release = () => {
-            scanned.release();
-          };
-        } else {
-          const reader = readerOf(key);
-          try {
-            const found = reader.holders(check.key, key.covering);
-            children = found instanceof Promise ? await found.catch(this.#checkRefusal) : found;
-          } catch (error) {
-            this.#checkRefusal(error);
-          }
-        }
+        const looked = this.#childHolders(key, check.key, view, key.invalid ? null : readerOf(key));
+        const held = looked instanceof Promise ? await looked : looked;
+        const children = isHeldResult(held) ? held.value : held;
         try {
           if (children.length === 0) continue;
           work += children.length;
@@ -3614,7 +3592,7 @@ export class StatementImpl implements Statement {
           if (rows === undefined) waiting.set(key, (rows = new Set()));
           for (const row of children) rows.add(row);
         } finally {
-          release?.();
+          if (isHeldResult(held)) held.release();
         }
       }
       await writeWaiting(MEMORY_CHUNK_ROWS);
@@ -4264,6 +4242,34 @@ export class TableWriterImpl implements TableWriter {
     prefix?: StepPrefix,
     finished?: () => void,
   ): MaybePromise<void> {
+    const runStep = (
+      plan: RowPlan,
+      stepPrefix: StepPrefix | undefined,
+      stepFinished: (() => void) | undefined,
+    ): MaybePromise<void> => {
+      const step = {};
+      return settle(
+        this.#admitStep(columns, plan, step, stepPrefix),
+        // Through the guard: admission may wait (memory relief stages), and a rollback meanwhile
+        // ended the statement. Rows inserted after it would stay pending in the live memtable, and
+        // the next commit there would restamp them as its own.
+        () =>
+          this.#stored(step, () =>
+            this.statement.guard(() => {
+              const prefixed = stepPrefix?.run();
+              const doInsert = () => {
+                const stored = this.#insertRows(columns, plan, false, undefined, 0, sameKeys);
+                return stepFinished === undefined
+                  ? stored
+                  : this.statement.after(stored, stepFinished);
+              };
+              return prefixed instanceof Promise
+                ? prefixed.then(() => this.statement.guard(doInsert))
+                : doInsert();
+            }),
+          ),
+      );
+    };
     if (count <= MEMORY_CHUNK_ROWS) {
       const plan: RowPlan = { rows, from: 0, count },
         bytes = stepCharges.estimate(this.#step, columns, plan);
@@ -4272,27 +4278,7 @@ export class TableWriterImpl implements TableWriter {
         count <= 1 ||
         !stepCharges.wideKeys(this.#step, columns, plan)
       ) {
-        const step = {};
-        return settle(
-          this.#admitStep(columns, plan, step, prefix),
-          // Through the guard, as the wide path: admission may wait (memory relief stages), and a
-          // rollback meanwhile ended the statement. Rows inserted after it would stay pending in
-          // the live memtable, and the next commit there restamps them as its own (#86 r3
-          // review: rolled-back rows became durable with an unrelated commit).
-          () =>
-            this.#stored(step, () =>
-              this.statement.guard(() => {
-                const prefixed = prefix?.run();
-                const doInsert = () => {
-                  const stored = this.#insertRows(columns, plan, false, undefined, 0, sameKeys);
-                  return finished === undefined ? stored : this.statement.after(stored, finished);
-                };
-                return prefixed instanceof Promise
-                  ? prefixed.then(() => this.statement.guard(doInsert))
-                  : doInsert();
-              }),
-            ),
-        );
+        return runStep(plan, prefix, finished);
       }
     }
     // Keep ordinary batches unchanged. Wide borrowed input is admitted and staged in byte
@@ -4316,26 +4302,10 @@ export class TableWriterImpl implements TableWriter {
             bytes = stepCharges.estimate(this.#step, columns, plan);
           }
           offset += plan.count;
-          const step = {};
           // The first slice's step carries the prefix.
           const first = prefix;
           prefix = undefined;
-          const pending = settle(this.#admitStep(columns, plan, step, first), () =>
-            this.#stored(step, () =>
-              this.statement.guard(() => {
-                const prefixed = first?.run();
-                const doInsert = () => {
-                  const stored = this.#insertRows(columns, plan, false, undefined, 0, sameKeys);
-                  return offset !== count || finished === undefined
-                    ? stored
-                    : this.statement.after(stored, finished);
-                };
-                return prefixed instanceof Promise
-                  ? prefixed.then(() => this.statement.guard(doInsert))
-                  : doInsert();
-              }),
-            ),
-          );
+          const pending = runStep(plan, first, offset === count ? finished : undefined);
           if (pending instanceof Promise) return pending.then(next);
           if (offset < count && taskClock.due(WRITE_SLICE_MS)) return yieldTask().then(next);
         }
@@ -4350,7 +4320,7 @@ export class TableWriterImpl implements TableWriter {
     step: object,
     prefix: StepPrefix | undefined,
   ): MaybePromise<void> {
-    return this.statement.tx.hooks.admit(
+    const admitted = this.statement.tx.hooks.admit(
       stepCharges.rowMetadata(this.#step, columns, plan) + (prefix?.bytes ?? 0),
       prefix === undefined
         ? () => stepCharges.stepCharge(this.#step, columns, plan)
@@ -4359,6 +4329,16 @@ export class TableWriterImpl implements TableWriter {
       plan.count,
       step,
     );
+    return prefix === undefined ? admitted : this.#first(admitted, plan.count);
+  }
+
+  /** The admission of the first step for `count` rows whose caller can cut them (`#readStep`). */
+  #first(admitted: MaybePromise<void>, count: number): MaybePromise<void> {
+    if (!(admitted instanceof Promise) || count <= SMALL_STEP_ROWS) return admitted;
+    return admitted.catch((error: unknown) => {
+      const refusal = memoryRefusal(error);
+      throw refusal instanceof MemoryAdmissionError ? new StepRefusedError(refusal) : error;
+    });
   }
 
   /** Runs an admitted step and ends its hold once it has stored its rows or failed
@@ -4397,7 +4377,7 @@ export class TableWriterImpl implements TableWriter {
   ): MaybePromise<void> {
     const tx = this.statement.tx,
       seq = this.statement.seq;
-    this.statement.changedRows += plan.count;
+    this.statement.noteChanged(plan.count);
     const rowIds: number[] | null = !command && this.def.foreignKeys.length > 0 ? [] : null;
     let done = 0;
     const next = (): MaybePromise<void> => {
@@ -5103,7 +5083,7 @@ export class TableWriterImpl implements TableWriter {
     const view = snapshot.internalTable(this.tableId);
     // Locators of a storage generation this statement's TRUNCATE replaced name rows that are gone
     // (row ids continue past them, so none names a row of the new generation): they target
-    // nothing, as a row already removed is skipped (#88 review: a saved locator deleted the
+    // nothing, as a row already removed is skipped (a saved locator deleted the
     // replacement row).
     const gone =
       view.tableView.generation !==
@@ -5140,7 +5120,7 @@ export class TableWriterImpl implements TableWriter {
         const rowId = base + locator;
         const keep = (seen: boolean) => {
           if (seen) {
-            if (this.#onRepeat === "error") throw new CardinalityViolationError(this.tableId, row);
+            if (this.#onRepeat === "error") throw new RepeatedTargetError(this.tableId, row);
             return;
           }
           touched?.add(rowId);
@@ -5260,8 +5240,9 @@ export class TableWriterImpl implements TableWriter {
     generate: boolean,
   ): Promise<void> {
     this.statement.checkLegacyWrite();
-    for (let from = 0; from < rowIds.length; from += MEMORY_CHUNK_ROWS) {
-      const ids = rowIds.slice(from, from + MEMORY_CHUNK_ROWS);
+    for (let from = 0, size: number; from < rowIds.length; from += size) {
+      size = this.statement.stepRows;
+      const ids = rowIds.slice(from, from + size);
       const n = ids.length;
       const identity = new Uint16Array(n);
       for (let i = 0; i < n; i++) identity[i] = i;
@@ -5308,8 +5289,9 @@ export class TableWriterImpl implements TableWriter {
     generate: boolean,
   ): Promise<void> {
     this.statement.checkLegacyWrite();
-    for (let from = 0; from < rowIds.length; from += MEMORY_CHUNK_ROWS) {
-      const ids = rowIds.slice(from, from + MEMORY_CHUNK_ROWS);
+    for (let from = 0, size: number; from < rowIds.length; from += size) {
+      size = this.statement.stepRows;
+      const ids = rowIds.slice(from, from + size);
       const rows = new Uint16Array(ids.length);
       const sources = values.map((value) => {
         rows.fill(value.row);
@@ -5324,8 +5306,9 @@ export class TableWriterImpl implements TableWriter {
   /** A delete a foreign-key action writes (ON DELETE CASCADE). */
   async applyDelete(rowIds: readonly number[]): Promise<void> {
     this.statement.checkLegacyWrite();
-    for (let from = 0; from < rowIds.length; from += MEMORY_CHUNK_ROWS) {
-      const ids = rowIds.slice(from, from + MEMORY_CHUNK_ROWS);
+    for (let from = 0, size: number; from < rowIds.length; from += size) {
+      size = this.statement.stepRows;
+      const ids = rowIds.slice(from, from + size);
       const done = this.statement.guard(() => this.#delete(ids));
       if (done instanceof Promise) await done;
       await this.statement.fireTriggers();
@@ -5580,7 +5563,7 @@ export class TableWriterImpl implements TableWriter {
           bytes === 0
             ? SMALL_STEP_ROWS
             : Math.min(
-                MEMORY_CHUNK_ROWS,
+                this.statement.stepRows,
                 Math.max(SMALL_STEP_ROWS, Math.floor(BATCH_TARGET_BYTES / bytes)),
               );
         const to = Math.min(count, from + rows);
@@ -5604,7 +5587,7 @@ export class TableWriterImpl implements TableWriter {
     count: number,
     read: () => MaybePromise<T>,
     half: (from: number, to: number) => MaybePromise<void>,
-    write: (old: T) => MaybePromise<void>,
+    writeRows: (old: T) => MaybePromise<void>,
   ): MaybePromise<void> {
     const statement = this.statement;
     const use = (old: T): MaybePromise<void> => {
@@ -5617,12 +5600,29 @@ export class TableWriterImpl implements TableWriter {
             vector.data.layout === "varlen" ? (vector.data.offsets[count] ?? 0) : 0,
           );
       this.#oldRowBytes = Math.max(this.#oldRowBytes, 1, bytes / count);
-      return write(old);
+      return writeRows(old);
+    };
+    const halves = (): MaybePromise<void> => {
+      const middle = count >>> 1;
+      return statement.guard(() => statement.after(half(0, middle), () => half(middle, count)));
     };
     const refused = (error: unknown): MaybePromise<void> => {
       if (!(error instanceof MemoryAdmissionError) || count <= SMALL_STEP_ROWS) throw error;
-      const middle = count >>> 1;
-      return statement.guard(() => statement.after(half(0, middle), () => half(middle, count)));
+      return halves();
+    };
+    const unwritten = (error: unknown): MaybePromise<void> => {
+      if (!(error instanceof StepRefusedError)) throw error;
+      statement.stepRows = Math.min(statement.stepRows, Math.max(SMALL_STEP_ROWS, count >>> 1));
+      return halves();
+    };
+    const write = (rows: T): MaybePromise<void> => {
+      let written: MaybePromise<void>;
+      try {
+        written = use(rows);
+      } catch (error) {
+        return unwritten(error);
+      }
+      return written instanceof Promise ? written.catch(unwritten) : written;
     };
     let old: MaybePromise<T>;
     try {
@@ -5630,8 +5630,8 @@ export class TableWriterImpl implements TableWriter {
     } catch (error) {
       return refused(error);
     }
-    if (!(old instanceof Promise)) return use(old);
-    return old.then((rows) => statement.guard(() => use(rows)), refused);
+    if (!(old instanceof Promise)) return write(old);
+    return old.then((rows) => statement.guard(() => write(rows)), refused);
   }
 
   /** The columns of every index's key. */
@@ -5762,16 +5762,17 @@ export class TableWriterImpl implements TableWriter {
           const slice: stepCharges.DeleteStep = { ...removal, plan };
           const ids = rowIds.slice(plan.from, plan.from + plan.count);
           const step = {};
+          const admitted = this.statement.tx.hooks.admit(
+            stepCharges.deleteMetadata(this.#step, slice),
+            () => stepCharges.deleteGrowth(this.#step, slice, this.#markBytes(ids)),
+            this.statement.memoryWait(),
+            // Relief may publish the live memtable, so keep credit for a publication even if
+            // the existing receiver would take the tombstones before admission.
+            1,
+            step,
+          );
           const pending = settle(
-            this.statement.tx.hooks.admit(
-              stepCharges.deleteMetadata(this.#step, slice),
-              () => stepCharges.deleteGrowth(this.#step, slice, this.#markBytes(ids)),
-              this.statement.memoryWait(),
-              // Relief may publish the live memtable, so keep credit for a publication even if
-              // the existing receiver would take the tombstones before admission.
-              1,
-              step,
-            ),
+            at === 0 ? this.#first(admitted, removal.plan.count) : admitted,
             () => this.#stored(step, () => this.statement.guard(() => run(plan, at))),
           );
           if (pending instanceof Promise) return pending.then(next);
@@ -5793,88 +5794,9 @@ export class TableWriterImpl implements TableWriter {
   }
 
   #markBytes(rowIds: readonly number[]): number {
-    const n = rowIds.length;
-    if (n === 0) return 0;
+    if (rowIds.length === 0) return 0;
     const table = need(this.statement.tx.hooks.state().tables.get(this.tableId));
-    const seq = this.statement.seq;
-    // Fast path for 1-row updates/deletes (every ON CONFLICT DO UPDATE row): zero Map/array alloc.
-    if (n === 1) {
-      const rowId = rowIds[0] ?? 0;
-      const locator = rowLocator(table, rowId);
-      const segment = Math.floor(locator / 65_536);
-      const pos = locator % 65_536;
-      const markTable =
-        segment < table.groups.count
-          ? table.groupDeletes.byGroup.get(table.groups.groupId(segment))
-          : need(table.memtables[segment - table.groups.count]).deletions;
-      const q = MarkTable.quote(markTable, 1, seq, pos);
-      return q.net + q.copied;
-    }
-    // Single-segment fast path (nearly all batch updates/deletes): avoid Map/object allocation.
-    const firstRowId = rowIds[0] ?? 0;
-    const firstLocator = rowLocator(table, firstRowId);
-    const firstSegment = Math.floor(firstLocator / 65_536);
-    const firstBase = firstRowId - (firstLocator % 65_536);
-    const firstEnd = segmentEnd(table, firstSegment);
-    let k = 0;
-    let firstMaxPos = 0;
-    while (k < n) {
-      const r = rowIds[k] ?? 0;
-      if (r < firstBase || r >= firstEnd) break;
-      const pos = r - firstBase;
-      if (pos > firstMaxPos) firstMaxPos = pos;
-      k++;
-    }
-    if (k === n) {
-      const markTable =
-        firstSegment < table.groups.count
-          ? table.groupDeletes.byGroup.get(table.groups.groupId(firstSegment))
-          : need(table.memtables[firstSegment - table.groups.count]).deletions;
-      const q = MarkTable.quote(markTable, n, seq, firstMaxPos);
-      return q.net + q.copied;
-    }
-    const counts = new Map<MarkTable | number, { added: number; maxPos: number }>();
-    const firstTarget =
-      firstSegment < table.groups.count
-        ? table.groups.groupId(firstSegment)
-        : need(table.memtables[firstSegment - table.groups.count]).deletions;
-    counts.set(firstTarget, { added: k, maxPos: firstMaxPos });
-    for (; k < n;) {
-      const rowId = rowIds[k] ?? 0;
-      const locator = rowLocator(table, rowId);
-      const segment = Math.floor(locator / 65_536);
-      const target =
-        segment < table.groups.count
-          ? table.groups.groupId(segment)
-          : need(table.memtables[segment - table.groups.count]).deletions;
-      // Rows come in runs of one segment, found by its row ids' bounds.
-      const base = rowId - (locator % 65_536);
-      const end = segmentEnd(table, segment);
-      const from = k;
-      let maxPos = 0;
-      while (k < n && (rowIds[k] ?? 0) >= base && (rowIds[k] ?? 0) < end) {
-        const pos = (rowIds[k] ?? 0) - base;
-        if (pos > maxPos) maxPos = pos;
-        k++;
-      }
-      const entry = counts.get(target);
-      if (entry === undefined) counts.set(target, { added: k - from, maxPos });
-      else {
-        entry.added += k - from;
-        if (maxPos > entry.maxPos) entry.maxPos = maxPos;
-      }
-    }
-    const quotes: Array<{ net: number; copied: number }> = [];
-    for (const [target, { added, maxPos }] of counts)
-      quotes.push(
-        MarkTable.quote(
-          typeof target === "number" ? table.groupDeletes.byGroup.get(target) : target,
-          added,
-          seq,
-          maxPos,
-        ),
-      );
-    return stepCharges.markTablesPeak(quotes);
+    return quoteTableMarks(table, rowIds, 0, rowIds.length, this.statement.seq);
   }
 
   /** For rows whose referenced key changed (an UPDATE), the old key must not be left referenced. */
@@ -5932,7 +5854,7 @@ export class TableWriterImpl implements TableWriter {
   ): MaybePromise<void> {
     const tx = this.statement.tx;
     const ids = from === 0 && count === rowIds.length ? rowIds : rowIds.slice(from, from + count);
-    this.statement.changedRows += count;
+    this.statement.noteChanged(count);
     // A version deleted later in the statement (an update's old row) needs no foreign-key check.
     if (this.statement.childChecks.length > 0) {
       let deleted = this.statement.deleted.get(this.tableId);
@@ -6301,4 +6223,8 @@ function nullVector(type: import("../types.js").PhysicalType): Vector {
   return chunk.view();
 }
 
-export { hexId, CatalogChangeError };
+function isHeldResult<T>(value: readonly T[] | Held<readonly T[]>): value is Held<readonly T[]> {
+  return !Array.isArray(value);
+}
+
+export { hexId };

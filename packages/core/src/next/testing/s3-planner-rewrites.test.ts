@@ -111,6 +111,17 @@ function tableNameOfDdl(ddl: string): string {
   return must(ddl.split(" ")[2], "DDL table name");
 }
 
+/**
+ * The one SUM of a nullable float column below a join: it gives NULL past the float range, and the
+ * count beside it tells that from a group without values.
+ */
+function expectKeptSum(agg: Extract<Rel, { op: "aggregate" }>): void {
+  expect(agg.aggregates.map(({ fn, overflow }) => [fn, overflow])).toEqual([
+    ["sum", "null"],
+    ["count", undefined],
+  ]);
+}
+
 function findInnermostAggregate(rel: Rel): Extract<Rel, { op: "aggregate" }> {
   const aggs = collectNodes(rel, "aggregate");
   const leaf = aggs.find((a) => collectNodes(a.input, "aggregate").length === 0);
@@ -207,7 +218,7 @@ describe("S3 planner rewrites: benchmark plan shapes & guards", () => {
     expect(aggs).toHaveLength(1);
     const agg = must(aggs[0], "q4 aggregate");
     expect(agg.groupBy).toHaveLength(1);
-    expect(agg.aggregates.map((a) => a.fn)).toEqual(["sum"]);
+    expectKeptSum(agg);
     // `customers` must sit ABOVE the aggregate (not inside `agg.input`).
     expect(containsScanTable(agg.input, env.catalog, "customers")).toBe(false);
     expect(containsScanTable(agg.input, env.catalog, "orders")).toBe(true);
@@ -240,7 +251,7 @@ describe("S3 planner rewrites: benchmark plan shapes & guards", () => {
     expect(containsScanTable(innerAgg.input, env.catalog, "orders")).toBe(true);
     expect(containsScanTable(innerAgg.input, env.catalog, "payments")).toBe(true);
     expect(innerAgg.groupBy).toHaveLength(1);
-    expect(innerAgg.aggregates.map((a) => a.fn)).toEqual(["sum"]);
+    expectKeptSum(innerAgg);
   });
 
   it("iteratively pushes 1-key GROUP BY below BOTH regions and customers in q9 via FD propagation", () => {
@@ -254,7 +265,7 @@ describe("S3 planner rewrites: benchmark plan shapes & guards", () => {
     expect(containsScanTable(innerAgg.input, env.catalog, "orders")).toBe(true);
     expect(containsScanTable(innerAgg.input, env.catalog, "payments")).toBe(true);
     expect(innerAgg.groupBy).toHaveLength(1);
-    expect(innerAgg.aggregates.map((a) => a.fn)).toEqual(["sum"]);
+    expectKeptSum(innerAgg);
   });
 
   it("leaves q5, q7, q10, q11 untouched and enforces every soundness guard", () => {
@@ -636,7 +647,8 @@ describe("S3 planner rewrites: seeded fast-check differential against PGlite", (
           fc.array(orderArb, { minLength: 3, maxLength: 14 }),
           fc.boolean(),
           fc.boolean(),
-          async (customers, orders, includeNullReturn, emptyMode) => {
+          fc.boolean(),
+          async (customers, orders, includeNullReturn, emptyMode, overflowing) => {
             reach.beginHistory();
             const tag = `s3p_${String(seed)}_${String(++seq)}`;
             const ddls = [
@@ -705,6 +717,13 @@ describe("S3 planner rewrites: seeded fast-check differential against PGlite", (
                 };
               });
 
+              // A customer of no row, whose captured amounts have no float total.
+              if (overflowing) {
+                const [like] = effectiveOrders;
+                const lost = { ...must(like), customerId: customers.length + 20, denom: 1 };
+                effectiveOrders.push(lost, lost);
+              }
+
               const ordVals = effectiveOrders
                 .map(
                   (o, i) =>
@@ -713,10 +732,12 @@ describe("S3 planner rewrites: seeded fast-check differential against PGlite", (
                 .join(", ");
               await execBoth(`INSERT INTO ${tag}_ord VALUES ${ordVals}`);
 
+              const isLost = ({ customerId }: { customerId: number | null }) =>
+                customerId === customers.length + 20;
               const payVals = effectiveOrders
                 .map(
                   (o, i) =>
-                    `(${String(i + 1)}, ${String(i + 1)}, '${o.status}', ${o.hasNullAmount ? "NULL" : String(o.totalQ * 0.25)})`,
+                    `(${String(i + 1)}, ${String(i + 1)}, '${o.status}', ${isLost(o) ? "1e308" : o.hasNullAmount ? "NULL" : String(o.totalQ * 0.25)})`,
                 )
                 .join(", ");
               await execBoth(`INSERT INTO ${tag}_pay VALUES ${payVals}`);
@@ -751,6 +772,7 @@ describe("S3 planner rewrites: seeded fast-check differential against PGlite", (
               await assertSame(q4);
               reach.reach("single-level aggregate pushdown");
               reach.reach("null and unmatched FK preserved");
+              if (overflowing && !emptyMode) reach.reach("float total overflows without a partner");
               if (emptyMode) reach.reach("empty left or right");
 
               // 2. Dead aggregate pruning + pushdown (q8 shape)
@@ -758,7 +780,7 @@ describe("S3 planner rewrites: seeded fast-check differential against PGlite", (
               const q8Plan = env.lowerQuery(q8);
               const q8InnerAgg = findInnermostAggregate(q8Plan);
               expect(containsScanTable(q8InnerAgg.input, env.catalog, `${tag}_cust`)).toBe(false);
-              expect(q8InnerAgg.aggregates.map((a) => a.fn)).toEqual(["sum"]);
+              expectKeptSum(q8InnerAgg);
               await assertSame(q8);
               reach.reach("dead aggregate pruned");
 

@@ -68,6 +68,7 @@ import type {
 import { samePhysicalType, type PhysicalType } from "../types.js";
 import { accessPath, estimatedDistinct } from "./access-path.js";
 import { atMostOneMatch, isNonThrowingPureExpr } from "./aggregate-pushdown.js";
+import { withoutKept } from "./kept-errors.js";
 import { extractIndexConditions } from "./ordered-page.js";
 import type { Typed } from "./coerce.js";
 import { rowsOf, swapped } from "./nearest-rows.js";
@@ -329,7 +330,8 @@ class PageFirst {
     const crosses: Crossing = (rel) =>
       this.#keepsLeft(rel) ||
       (rel.op === "filter"
-        ? isNonThrowingPureExpr(rel.predicate, this.#initSlots)
+        ? // A kept error is one of an outer row, which the page's own plan tests too.
+          isNonThrowingPureExpr(withoutKept(rel.predicate), this.#initSlots)
         : rel.kind === "left" || (rel.kind === "inner" && rel.leftKeys.length > 0));
     const declared = this.#keySlots.size;
     const narrowed = this.#narrowed({ ...page, input }, crosses, 2, 32);
@@ -542,7 +544,7 @@ class PageFirst {
       const early: number[] = [];
       if (page.offset !== null || page.op === "sort")
         for (const [index, expr] of rel.exprs.entries())
-          if (outer(expr) && !isNonThrowingPureExpr(expr, NO_SLOTS)) early.push(index);
+          if (outer(expr) && !isNonThrowingPureExpr(withoutKept(expr), NO_SLOTS)) early.push(index);
       const pushed = this.#push(rel.input, cut, [
         ...(below as ScalarExpr[]),
         ...early.map((index) => at(rel.exprs, index)),

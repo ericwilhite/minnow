@@ -10,6 +10,10 @@ import { formatSqlInterval, formatSqlTime } from "../temporal-text.js";
 import type { Value } from "./api.js";
 import { ProtocolError, type WireColumnMeta } from "./protocol.js";
 const utf8 = new TextDecoder("utf-8", { ignoreBOM: true });
+
+/** The owner's frame holds fewer values than its own counts say. */
+export const missingField = (): ProtocolError => new ProtocolError("A result field is missing");
+
 export const bigAt = (values: Int64Values, row: number): bigint =>
   values.repr === "safe" ? BigInt(required(values.values[row])) : required(values.values[row]);
 export function decimalText(coefficient: bigint, scale: number): string {
@@ -164,13 +168,13 @@ export function decodeFlat(
 ): void {
   if (length === 0) return;
   if (validity !== null && (length - 1) >>> 5 >= validity.length) {
-    throw new ProtocolError("A result field is missing");
+    throw missingField();
   }
   switch (data.layout) {
     case "f64":
     case "f32": {
       const values = data.values;
-      if (length > values.length) throw new ProtocolError("A result field is missing");
+      if (length > values.length) throw missingField();
       if (validity === null) {
         for (let row = 0; row < length; row++) out[offset + row] = values[row] ?? 0;
       } else {
@@ -183,7 +187,7 @@ export function decodeFlat(
     case "i32":
       if (meta.type.kind !== "date") {
         const values = data.values;
-        if (length > values.length) throw new ProtocolError("A result field is missing");
+        if (length > values.length) throw missingField();
         if (validity === null) {
           for (let row = 0; row < length; row++) out[offset + row] = values[row] ?? 0;
         } else {
@@ -203,7 +207,7 @@ export function decodeFlat(
         meta.render === "number"
       ) {
         const raw = values.values;
-        if (length > raw.length) throw new ProtocolError("A result field is missing");
+        if (length > raw.length) throw missingField();
         if (validity === null) {
           for (let row = 0; row < length; row++) {
             const v = raw[row] ?? 0;
@@ -225,7 +229,7 @@ export function decodeFlat(
     }
     case "bool": {
       const values = data.values;
-      if (length > values.length) throw new ProtocolError("A result field is missing");
+      if (length > values.length) throw missingField();
       if (validity === null) {
         for (let row = 0; row < length; row++) out[offset + row] = values[row] === 1;
       } else {
@@ -238,7 +242,7 @@ export function decodeFlat(
     case "varlen":
       if (meta.type.kind !== "bytes" && meta.type.kind !== "array") {
         const { bytes, offsets } = data;
-        if (length >= offsets.length) throw new ProtocolError("A result field is missing");
+        if (length >= offsets.length) throw missingField();
         // Bulk UTF-8 decode for contiguous 7-bit ASCII varlen columns (both non-null and
         // nullable): one TextDecoder call instead of one subarray + ICU boundary crossing per row.
         if (length >= 4) {
@@ -337,6 +341,6 @@ export function decodeFlat(
 
 /** Missing wire fields are protocol errors; SQL NULL slots are tested before reading. */
 export function required<T>(value: T | null | undefined): T {
-  if (value === null || value === undefined) throw new ProtocolError("A result field is missing");
+  if (value === null || value === undefined) throw missingField();
   return value;
 }

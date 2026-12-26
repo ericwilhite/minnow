@@ -10,9 +10,9 @@
  * after the other, each reading what the one before it left ("waves": the k-th event of every
  * target), and each target is written once, with its last values.
  *
- * Nothing here reports an error to the user. A value a constraint refuses, an expression that
- * fails, memory that is not there: whatever goes wrong, the caller rolls the statement back and
- * runs it row by row, which finds the error PostgreSQL's order gives, or none.
+ * Nothing here reports an error to the user but memory that is not there. A value a constraint
+ * refuses, an expression that fails: whatever else goes wrong, the caller rolls the statement back
+ * and runs it row by row, which finds the error PostgreSQL's order gives, or none.
  */
 import type { SequenceAccess } from "../access/write-path.js";
 import type { SequenceSession } from "../exec/executor.js";
@@ -22,6 +22,7 @@ import { clockParameter } from "../exec/parameters.js";
 import { ColumnStore } from "../exec/column-store.js";
 import { compileExpr, PendingSequenceError, type CompileContext } from "../exec/kernels/compile.js";
 import {
+  ExpressionMemoryError,
   flatOf,
   isValidSlot,
   OutputArena,
@@ -31,7 +32,12 @@ import {
 import { RowExpressionHost } from "../exec/row-expr-host.js";
 import type { ScalarExpr } from "../ir/ir.js";
 import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
-import type { Grant, MemoryGovernor } from "../memory/governor.js";
+import {
+  MemoryAdmissionError,
+  type Grant,
+  type LentHoldings,
+  type MemoryGovernor,
+} from "../memory/governor.js";
 import { pauseIfDue } from "../task.js";
 import type { PhysicalType } from "../types.js";
 import type { ByteCharge } from "../vector/varlen.js";
@@ -47,6 +53,8 @@ import type {
 
 /** Tests run bodies in small batches, or not in batches at all. */
 export const triggerBatchTuning = { enabled: true, rows: BATCH_ROWS };
+/** The fewest rows of a batch that is made smaller for want of memory. */
+export const LEAST_BATCH_ROWS = 128;
 /** Work done in batches since a test last reset it: none of it may grow with the rows. */
 export const triggerBatchWork = { statements: 0, batches: 0, events: 0, writes: 0, fallbacks: 0 };
 
@@ -67,11 +75,11 @@ const START_BYTES = 8 << 20;
  */
 const KEPT_BYTES = 2 << 20;
 /**
- * Rows changed past which a statement the memory cap refused is not run again row by row. One row
- * takes about a millisecond that way, and what fills the cap is mostly what every changed row keeps
- * until the transaction ends, batched or not: 60,000 rows took a minute to reach the same refusal.
+ * Rows a statement may change row by row because batches were refused memory. One row takes
+ * milliseconds that way, and what fills the cap is mostly what every changed row keeps until the
+ * transaction ends, batched or not: 60,000 rows took minutes to reach the same refusal.
  */
-const ROW_BY_ROW_ROWS = 4 * BATCH_ROWS;
+export const ROW_BY_ROW_ROWS = 1_024;
 /** Matches one batch may hold: row positions are 16-bit. */
 const MATCH_ROWS = 32_768;
 
@@ -82,6 +90,19 @@ class BatchRefusedError extends Error {
   }
 }
 
+/** A batch's own memory was not free: a smaller batch needs less. */
+export class BatchMemoryError extends MemoryAdmissionError {
+  constructor(memory: FreeMemory, label: string) {
+    super(
+      label,
+      memory.refused,
+      memory.unused,
+      "needs memory that open cursors, live queries or other queries hold: close them or retry " +
+        "once they finish, or change fewer rows at once",
+    );
+  }
+}
+
 function need<T>(value: T | null | undefined): T {
   if (value == null) throw new TypeError("Missing trigger batch state");
   return value;
@@ -89,13 +110,20 @@ function need<T>(value: T | null | undefined): T {
 
 /** Memory of its own, taken only when free: a refusal means the rows go one by one. */
 class FreeMemory implements ByteCharge {
+  /** What it was refused last, and what it had free then. */
+  refused = 0;
+  unused = 0;
   constructor(public grant: Grant | null) {}
   allocate(bytes: number): boolean {
     const { grant } = this;
     if (grant === null) return false;
-    const missing = bytes - (grant.held - grant.allocated);
-    if (missing > 0 && !grant.tryGrow(Math.max(missing, GROWTH_BYTES)) && !grant.tryGrow(missing))
+    const free = grant.held - grant.allocated;
+    const missing = bytes - free;
+    if (missing > 0 && !grant.tryGrow(Math.max(missing, GROWTH_BYTES)) && !grant.tryGrow(missing)) {
+      this.refused = bytes;
+      this.unused = free;
       return false;
+    }
     return grant.allocate(bytes);
   }
   free(bytes: number): void {
@@ -158,13 +186,13 @@ export interface TriggerBatchOptions {
   /** Whether what little is free will do: no other work holds memory, so the rest is the writer's
    * own and moves as the statement writes, or a flush or a merge will return it. */
   readonly memoryComing: () => boolean;
+  /** Rows of a batch at most: a power of two. */
+  readonly rows: number;
 }
 
 export class TriggerBatches implements TableRowTriggers {
   readonly #options: TriggerBatchOptions;
   readonly #memory: FreeMemory;
-  /** Started with less than `START_BYTES` free. */
-  readonly #short: boolean;
   readonly #captures = new Map<string, Capture>();
   readonly #events = new Map<string, EventBatch>();
   readonly #old = new Map<string, ReadonlySet<number>>();
@@ -179,8 +207,7 @@ export class TriggerBatches implements TableRowTriggers {
   /**
    * Null when its memory is not free at once. `anyway` starts with less than `START_BYTES` free:
    * what the statement needs may still fit, a try that runs out takes well under a second, and row
-   * by row takes milliseconds for each row. A refusal then never stands: nothing proved that row
-   * by row meets it too.
+   * by row takes milliseconds for each row.
    */
   static start(options: TriggerBatchOptions, anyway = false): TriggerBatches | null {
     const { governor, label } = options;
@@ -192,15 +219,34 @@ export class TriggerBatches implements TableRowTriggers {
       });
     const probe = admit(START_BYTES, 8);
     probe?.close();
-    const short = probe === null && !options.memoryComing();
-    if (short && !anyway) return null;
+    if (probe === null && !options.memoryComing() && !anyway) return null;
     const grant = admit(KEPT_BYTES, 32);
-    return grant === null ? null : new TriggerBatches(options, grant, short);
+    return grant === null ? null : new TriggerBatches(options, grant);
   }
 
-  private constructor(options: TriggerBatchOptions, grant: Grant, short: boolean) {
+  /**
+   * As `start` with `anyway`, once other statements leave it what it keeps from the start: the
+   * wait is about as long as one of them, and row by row would wait for its root as well. `lent`
+   * is what the statement's writer holds meanwhile; the statement itself holds nothing yet. A
+   * wait nothing can end is refused (53200).
+   */
+  static async startLater(
+    options: TriggerBatchOptions,
+    lent: () => LentHoldings,
+  ): Promise<TriggerBatches> {
+    const { governor, label, signal } = options;
+    const bytes = Math.min(KEPT_BYTES, Math.floor(governor.capBytes / 32));
+    const [grant] = await governor.admitGroup({
+      label,
+      grants: [{ label, minimumBytes: bytes, spillable: true }],
+      signal,
+      holdings: () => ({ grants: [], lent: lent() }),
+    });
+    return new TriggerBatches(options, need(grant));
+  }
+
+  private constructor(options: TriggerBatchOptions, grant: Grant) {
     this.#options = options;
-    this.#short = short;
     this.#memory = new FreeMemory(grant);
     for (const batch of options.plan.events) {
       const key = `${String(batch.tableId)}:${batch.event}`;
@@ -210,9 +256,8 @@ export class TriggerBatches implements TableRowTriggers {
     triggerBatchWork.statements++;
   }
 
-  /** Whether its statement, refused memory now, stays refused (`ROW_BY_ROW_ROWS`). */
-  get refusalStands(): boolean {
-    return !this.#short && (this.#statement?.changedRows ?? 0) > ROW_BY_ROW_ROWS;
+  #noMemory(): BatchMemoryError {
+    return new BatchMemoryError(this.#memory, this.#options.label);
   }
 
   attach(statement: StatementImpl): void {
@@ -240,7 +285,7 @@ export class TriggerBatches implements TableRowTriggers {
     if (this.#running !== null) return false;
     const most = Math.min(CAPTURE_BYTES, this.#options.governor.capBytes / 64);
     for (const { store } of this.#captures.values())
-      if (store.rows >= triggerBatchTuning.rows || store.retainedBytes > most) return true;
+      if (store.rows >= this.#options.rows || store.retainedBytes > most) return true;
     return false;
   }
 
@@ -261,7 +306,7 @@ export class TriggerBatches implements TableRowTriggers {
       const at = (id: number) => columns.findIndex((column) => column.id === id);
       capture = {
         batch,
-        store: new ColumnStore(batch.types, this.#memory, { chunkRows: triggerBatchTuning.rows }),
+        store: new ColumnStore(batch.types, this.#memory, { chunkRows: this.#options.rows }),
         oldAt: batch.old.map(at),
         nextAt: batch.next.map(at),
       };
@@ -271,8 +316,7 @@ export class TriggerBatches implements TableRowTriggers {
       ...capture.oldAt.map((at) => need(old?.[at])),
       ...capture.nextAt.map((at) => need(next?.[at])),
     ];
-    if (capture.store.append(vectors, rows, 0, count) !== count)
-      throw new BatchRefusedError("no memory for the rows");
+    if (capture.store.append(vectors, rows, 0, count) !== count) throw this.#noMemory();
   }
 
   /** Runs every body for the rows captured so far. */
@@ -283,6 +327,8 @@ export class TriggerBatches implements TableRowTriggers {
     this.#running = running;
     try {
       await running;
+    } catch (error) {
+      throw error instanceof ExpressionMemoryError ? this.#noMemory() : error;
     } finally {
       this.#running = null;
     }
@@ -458,8 +504,7 @@ export class TriggerBatches implements TableRowTriggers {
           if (ordered.size > 0) this.#sequenceAttempt.value++;
           for (const at of ordered)
             columns[at] = await this.#numbered(kernels, need(compiled.tuples[k]?.[at]), batch, one);
-          if (rows.append(columns, null, row, 1) !== 1)
-            throw new BatchRefusedError("no memory for the inserted rows");
+          if (rows.append(columns, null, row, 1) !== 1) throw this.#noMemory();
           if (rows.rows < rows.chunkRows) continue;
           await write(rows.vectors(), rows.rows);
           rows.reset(true);
@@ -501,7 +546,7 @@ export class TriggerBatches implements TableRowTriggers {
       if (found.rows.length === 0) return;
       const matches = found.rows.length;
       // The lists below: at most nine numbers per match.
-      if (!this.#memory.allocate(72 * matches)) throw new BatchRefusedError("no memory to match");
+      if (!this.#memory.allocate(72 * matches)) throw this.#noMemory();
       scratch = 72 * matches;
 
       // Each distinct target row is a slot.
@@ -547,7 +592,7 @@ export class TriggerBatches implements TableRowTriggers {
                 ids.length,
               ) !== ids.length
             )
-              throw new BatchRefusedError("no memory for the target rows");
+              throw this.#noMemory();
         }
       }
 
@@ -606,7 +651,7 @@ export class TriggerBatches implements TableRowTriggers {
         let rows: Selection | null = null;
         let columns: Vector[] = [];
         const load = (store: ColumnStore, taken: number): Vector[] => {
-          if (taken !== length) throw new BatchRefusedError("no memory for a step");
+          if (taken !== length) throw this.#noMemory();
           return store.types.map((_, c) => store.chunkVector(c, 0));
         };
         if (kernelsOf.filter !== null || kind === "update") {
@@ -671,7 +716,7 @@ export class TriggerBatches implements TableRowTriggers {
         }
         const first = state.rows;
         if (state.append(after.slice(base), rows?.rows ?? null, 0, written) !== written)
-          throw new BatchRefusedError("no memory for the new values");
+          throw this.#noMemory();
         for (let k = 0; k < written; k++) {
           const slot = slotIds[row(k)] ?? 0;
           at[slot] = first + k;
@@ -722,7 +767,7 @@ export class TriggerBatches implements TableRowTriggers {
           rows.reset(true);
           const final = Int32Array.from(part, (slot) => at[slot] ?? 0);
           if (rows.appendFrom(state, stateColumns, final, 0, part.length) !== part.length)
-            throw new BatchRefusedError("no memory for the final rows");
+            throw this.#noMemory();
           triggerBatchWork.writes++;
           await writer.update(
             {
@@ -788,7 +833,7 @@ export class TriggerBatches implements TableRowTriggers {
           keys,
           from,
         );
-        if (encoded.encoded === 0) throw new BatchRefusedError("no memory for the keys");
+        if (encoded.encoded === 0) throw this.#noMemory();
         let probe = await index.probe(keys, out);
         for (;;) {
           for (let m = 0; m < out.count; m++) {

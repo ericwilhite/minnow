@@ -82,11 +82,11 @@ export interface StepTable {
   readonly replay?: boolean;
   /**
    * An index backfill (write/engine.ts `#backfill`): its entries go into `live()` whether it is
-   * full or not, so their leaves split among that memtable's entries (#70 round 5).
+   * full or not, so their leaves split among that memtable's entries.
    */
   readonly backfill?: boolean;
   /**
-   * Replay's cheap upper bound of a step (#70 round 9): every entry a new key, and a varlen key's
+   * Replay's cheap upper bound of a step: every entry a new key, and a varlen key's
    * bytes twice its input (as if every byte were 0x00), counted in O(1) a column. Admitted when the
    * row account can be grown by it at once (write/engine.ts `#replayStepBounded`); otherwise the
    * exact charge is computed and admitted, so a refusal names the exact need. Counting distinct
@@ -96,7 +96,7 @@ export interface StepTable {
   /** Replay's exact charge: what a step's keys are found in the live key delta with
    * (`deltaKeys`, `KeyLookup`). Write/engine.ts holds it admitted for the whole replay, as wide as
    * the longest key the table's indexes accept (`lookupWidth`), so pricing never depends on credit
-   * the row account may give back (#124 review P2-1). Absent, or a key too long for it: the key
+   * the row account may give back. Absent, or a key too long for it: the key
    * counts as new. */
   readonly lookup?: () => KeyLookup | undefined;
   /** The input vector of a key column. */
@@ -136,7 +136,7 @@ export function inputBytes(vector: Vector, plan: RowPlan): number {
  * Whether the newest memtable takes `rows` new rows of `schemaVersion`: the one rule
  * `liveMemtable` (write/engine.ts) decides by and every charge here sizes by. A live memtable of
  * the schema takes them when it holds no rows (even full by bytes: an index backfill fills an
- * empty one by its key deltas, #70 round 4), or when it is not full and either has room for the
+ * empty one by its key deltas), or when it is not full and either has room for the
  * step or still holds rows a reader cannot see. Otherwise every row goes to a new memtable, and
  * the live one's arenas, key deltas and leaves grow by nothing.
  */
@@ -298,7 +298,7 @@ function openingParts(
   // A new chunk at its peak. A live insert sums its columns'. Replay follows `Memtable.append`,
   // which makes and fills a new chunk's columns in order: a column's arena peaks (a replaced half
   // beside each resize) beside the earlier columns at their final sizes, before any later
-  // column's arrays exist (#70 round 18 gate: a text arena's replaced half was summed with the
+  // column's arrays exist (a text arena's replaced half was summed with the
   // arrays of the INT columns after it).
   let chunkSet = 0,
     settled = 0,
@@ -320,7 +320,7 @@ function openingParts(
     // and the replaced half beside it (as in `#growth`), beyond the `2 × input` the estimate
     // already counts for these bytes. One row resizes it once, to the size it needs
     // (`ColumnChunk.#putBytes`): no replaced half then. Replay charges exactly that peak here
-    // for several rows (its `stepCharge` counts no `2 × input` for them; #70 round 4: a
+    // for several rows (its `stepCharge` counts no `2 × input` for them; a
     // 2,048-row step of 2 KiB values was charged 8 MiB for an arena that peaks at 6 MiB), and its
     // one-row resize in `stepCharge`.
     // A dense append (`denseAppend`; a fresh chunk has no nulls) resizes once: no half.
@@ -334,7 +334,7 @@ function openingParts(
         t.replay === true
           ? plan.count > 1
             ? // Replay's exact charge follows the arena as its values arrive, one resize at a
-              // time, the replaced arena beside the new one (#70 round 12 review, P1: a NULL
+              // time, the replaced arena beside the new one (a NULL
               // and one 8 MiB value were quoted a replaced 8 MiB half that never exists, and the
               // open was refused up to 40 MiB where main opened at 38). The bound too: it is a
               // quote other work waits behind.
@@ -388,9 +388,8 @@ function openingParts(
       filled += settled * opened;
     }
     // Rows that fill the live memtable's partial last chunk may allocate its lazy arrays there
-    // (a first NULL's bitmap, a widening), as `stepCharge` prices a step that stays in it (#70
-    // round 16 review, P2: 32 columns' first bitmaps were left out when the step crossed into a
-    // new chunk).
+    // (a first NULL's bitmap, a widening), as `stepCharge` prices a step that stays in it,
+    // also when the step crosses into a new chunk.
     if (first < existing)
       for (let c = 0; c < columns.length; c++) {
         const chunk = live.chunks[c]?.[first];
@@ -471,7 +470,7 @@ export function stepCharge(t: StepTable, columns: readonly Vector[], plan: RowPl
     // fills the live memtable's last chunk and opens the next (`Memtable.append` splits it there)
     // peaks at the old arenas' peak (a replaced half beside each resize), or at their final sizes
     // beside the new chunk at its peak (its arrays and arenas), whichever is larger. Not their
-    // sum (#70 round 17 gate, P2 residual; round 18 gate: the new chunk's arrays too): the old
+    // sum (the new chunk's arrays too): the old
     // arenas' replaced halves are gone before a new chunk exists. A step with no new chunk
     // (`open.chunks` 0) is charged the old arenas' peak, as before. Its keys are put after its
     // rows (`REPLAY_DUP_TEXT_INDEX_SLACK`), so the key deltas' growth (the live memtable's, and a
@@ -880,7 +879,7 @@ export function keyInputBytes(vector: Vector, plan: RowPlan): number {
 /**
  * Each index's key bytes for the step's rows. A live insert: a fixed room of 32 bytes per key and
  * column plus twice its varlen bytes. Replay, as keys/key-encoding.ts `encodeKeyBatch` writes them
- * (#70 round 5: 32 bytes for a 5-byte int key made a composite all-int key's arenas look 6x their
+ * (32 bytes for a 5-byte int key made a composite all-int key's arenas look 6x their
  * size): per key and column its marker byte, then its value's width (`keyValueBytes`), and for a
  * varlen value its bytes as escaped (`keyInputBytes`). A NULL is the marker alone.
  *
@@ -1002,7 +1001,7 @@ function deltaCharge(
       }
     }
     // A live step's ordered-entry growth, as its order now stands, or from none for a memtable
-    // the step opens (#70 round 10 review: a sparse index's slab was allocated outside any
+    // the step opens (a sparse index's slab was allocated outside any
     // admission, refused where main's smaller leaf still fitted).
     if (t.replay !== true)
       bytes +=
@@ -1014,7 +1013,7 @@ function deltaCharge(
 /**
  * What a step adds to one index's key delta (`KeyDelta.appendBytes`'s keys, entries and key
  * bytes). A live insert: a key and an entry per row, `keyBytes`. Replay, as `#putEntries` adds
- * them (#70 round 5): a row with a NULL in a key column adds nothing, and rows with equal keys
+ * them: a row with a NULL in a key column adds nothing, and rows with equal keys
  * share one key and its bytes (an index over one value for every row was charged 25 MiB of key
  * arena it never made). Equal is compared on the values: fixed-width and varlen columns; a
  * decimal, interval or uuid key counts as distinct (a bound).
@@ -1025,8 +1024,8 @@ function deltaCharge(
  * all counted new, would grow the delta's key arrays or arena, and only until no find can change
  * the charge (`storedKeys`): one key at a time, encoded in the batch `t.lookup` holds (refused: the
  * key counts as new). The slots it finds are recorded there for the step's put (`KeyLookup`). A key's counted bytes are its
- * encoded length (a decimal's too, `decimalKeyBytes`: #124 review P2-2, 33 bytes for NUMERIC 0's
- * two doubled a key arena), so a key found takes back exactly what it counted.
+ * encoded length (including decimals via `decimalKeyBytes`), so a key found takes back exactly
+ * what it counted.
  */
 export function deltaKeys(
   t: StepTable,
@@ -1043,7 +1042,7 @@ export function deltaKeys(
   const pass = distinctKeys(vectors, plan);
   const { keys, entries, buckets, repeats } = pass;
   let bytes = pass.bytes;
-  // A decimal key's bytes are its value's (#124 review P2-2), not the bound the pass counted.
+  // A decimal key's bytes are its value's, not the bound the pass counted.
   if (vectors.some((vector) => layoutOf(vector.type) === "decimal")) {
     const slot: { flat: FlatVector | null; index: number } = { flat: null, index: -1 };
     for (const distinct of buckets.values())
@@ -1072,7 +1071,7 @@ export function deltaKeys(
  * distinct keys and their bytes (a decimal's at `keyValueBytes`' bound), its distinct rows by
  * hash, and the rows that repeat an earlier one's key, each beside that row. Its own function and
  * no more than this: every replay step runs its byte loop, and in a larger function V8 compiled
- * that loop a third slower (#124 r3). Merged back into `deltaKeys` with no other change, replay
+ * that loop a third slower. Merged back into `deltaKeys` with no other change, replay
  * of the boundary and slack shapes was 3.0% and 9.0% slower over 36 opens each. Before changing
  * this function's shape, re-time the boundary, slack and narrow replay shapes against main.
  */
@@ -1150,7 +1149,7 @@ function storedKeys(
     bytes = 0;
   // The keys not looked up yet, all counted new. `appendBytes` is monotone in keys and key bytes,
   // so once the charge with every one of them found equals the charge with none found, no lookup
-  // can change it: the rest stay counted new and the charge is still exact (#124 r2 gate P2-1: an
+  // can change it: the rest stay counted new and the charge is still exact (an
   // ordinary narrow-key log looked up 53,248 keys on reopen and found none).
   let pendingKeys = counted,
     pendingBytes = countedBytes,
@@ -1160,12 +1159,12 @@ function storedKeys(
     direction: "asc" as const,
     nulls: "first" as const,
   }));
-  // The keys it finds, for the step's put to add without encoding them again (#124 r2 ruling:
-  // a key was encoded, hashed and compared twice, once to price it and once to store it).
+  // The keys it finds, for the step's put to add without encoding, hashing and
+  // comparing them again.
   const held = plan.rows === null ? new Map<number, number>() : undefined;
   if (held !== undefined) found.begin(stored, vectors, plan.from, plan.from + plan.count);
   // One key a call: the batch's writer is as wide as any key its indexes accept, so it is never
-  // regrown or shrunk between keys (#124 review P2-3).
+  // regrown or shrunk between keys.
   lookups: for (const distinct of buckets.values())
     for (let k = 0; k < distinct.length; k++) {
       if (
@@ -1200,7 +1199,7 @@ function storedKeys(
     }
   // Recorded by row, ascending, as the put adds them: a held key's row and each row repeating it
   // (`repeats` is ascending). Recording in the buckets' order made the put's sort quadratic when a
-  // held key's repeats came before later held keys (#124 r3 gate: 1.9 ms a 2,048-row step).
+  // held key's repeats came before later held keys (1.9 ms a 2,048-row step).
   if (held !== undefined && held.size > 0)
     for (let row = plan.from, r = 0; row < plan.from + plan.count; row++) {
       let first = row;
@@ -1219,9 +1218,9 @@ function storedKeys(
  * key encoded in `keys` and added to `delta` at `seq`, row `at` as row id `rowIds[at]`, or
  * `firstId + at` when `rowIds` is null. Returns how many it added.
  *
- * A row with a NULL in a key column has no entry, and its key is never encoded (#124 review P1-1:
- * such a tuple was encoded whole and then skipped, so a 2 MiB text beside a NULL grew the key batch
- * past the catalog key limit that prices it, `replayEntryBytes`). The writer stores that tuple at
+ * A row with a NULL in a key column has no entry, and its key is never encoded:
+ * encoded whole and then skipped, a 2 MiB text beside a NULL would grow the key batch past the
+ * catalog key limit that prices it (`replayEntryBytes`). The writer stores that tuple at
  * any size, since it has no entry; only tuples without a NULL are held to the limit. Rows are
  * encoded one run of NULL-free rows at a time, so each keeps its position.
  */
@@ -1282,8 +1281,7 @@ export function putKeys(
   return added;
 }
 
-/** Whether row `row` has a NULL in a key column (a loop, not `some`: no closure per row, #70
- * round 13). */
+/** Whether row `row` has a NULL in a key column (a loop, not `some`: no closure per row). */
 function nullKey(columns: readonly KeyColumn[], row: number): boolean {
   for (let c = 0; c < columns.length; c++) if (isNullAt(need(columns[c]).vector, row)) return true;
   return false;
@@ -1445,7 +1443,7 @@ export class KeyLookup {
 
   /** Drops what pricing recorded: a record lives one step, so one its put never took (a put into
    * another memtable's delta past a row-id gap, an index skipped over its key limit) keeps no
-   * commit's key vectors and no count that stops later steps' records (#124 r3 gate P2-1). */
+   * commit's key vectors and no count that stops later steps' records. */
   forget(): void {
     this.#segments.length = 0;
     this.#count = 0;
@@ -1482,8 +1480,8 @@ export class LookupBytes implements ByteCharge {
 const HASHED = new Float64Array(1);
 const HASHED_WORDS = new Uint32Array(HASHED.buffer);
 
-/** Both 32-bit halves of a 64-bit value, mixed (every bit counts: #70 round 6, keys a power of
- * two apart, or floats past 2^53, shared one bucket when only the low bits or a product did). */
+/** Both 32-bit halves of a 64-bit value, mixed so every bit affects the bucket (keys a power of
+ * two apart, or floats past 2^53, would otherwise collide). */
 const halves = (low: number, high: number): number =>
   Math.imul(low ^ Math.imul(high, 0x9e3779b1), 0x85ebca6b) ^ high;
 
@@ -1694,7 +1692,7 @@ export function leafBytes(entries: number, existing = 0): number {
 export function replayEntryBytes(t: StepTable, columns: readonly Vector[], plan: RowPlan): number {
   let batch = 0,
     leaves = 0;
-  // The live memtable's entries count once per step, not per index (#70 round 13: the charge of a
+  // The live memtable's entries count once per step, not per index (the charge of a
   // small commit's step was about 4% of its replay).
   const live = t.live();
   const takes = t.backfill === true || takesRows(t, live, plan.count);
@@ -1724,7 +1722,7 @@ export function replayEntryBytes(t: StepTable, columns: readonly Vector[], plan:
  * once. Null for any other step, which the two functions price. Test builds check it equals them
  * (write/engine.ts `#replayRows`).
  *
- * #70 round 15: pricing a small commit's step through the general functions was the whole of a
+ * pricing a small commit's step through the general functions was the whole of a
  * wide-row replay's regression against main (wide8: +5.1% with it, −3.8% with the bound stubbed).
  */
 export function liveStepBound(
@@ -1859,7 +1857,7 @@ function flatVarlenBytes(vector: Vector | undefined, from: number, count: number
 }
 
 /**
- * A replayed step's coarse bound (#70 round 16): an upper bound of `liveStepBound` for a step of
+ * A replayed step's coarse bound: an upper bound of `liveStepBound` for a step of
  * the rows `from` … `from + count - 1` that lands in `live`'s last chunks (`intoLiveChunks`),
  * without reading its input rows (only text columns' end offsets) and with no allocation. Its
  * work grows with the table's columns and indexes, not with the step's rows or values. Infinity for any other step, or input it does
@@ -1995,7 +1993,7 @@ export interface MarkTableState {
  * parts: `net`, what the table holds more once the marks are in, and `copied`, the old array its
  * last resize frees after the new one is charged (`MarkTable.#resize`). `table` undefined: a table
  * not made yet. Tombstones an insert could reuse are counted as unusable, so this never quotes too
- * little; and an assumed shrink is never counted as headroom (#70 round 13 review, P2: 768 marks
+ * little; and an assumed shrink is never counted as headroom (768 marks
  * pruned to one then 32 new ones were quoted −14,592 B and grew 384 B).
  */
 export function markQuote(
@@ -2049,8 +2047,8 @@ export function markTablesPeak(quotes: Iterable<{ net: number; copied: number }>
 
 /**
  * What a staged group's memtable is admitted for when replay makes it (write/engine.ts): its empty
- * memtable, its key deltas' objects included (`freshDeltaBytes`, once: #70 round 13 review, P2,
- * asked them twice), and the marks of its `deleted` rows in a table it makes.
+ * memtable, including its key deltas' objects (`freshDeltaBytes`), and the marks of its `deleted`
+ * rows in a table it makes.
  */
 export function stagedGroupBytes(
   t: Pick<StepTable, "def" | "memtableRows" | "replay">,

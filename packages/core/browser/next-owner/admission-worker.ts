@@ -4,7 +4,7 @@ import {
   type OwnerWorkerScope,
 } from "../../dist/next/owner/entries/worker/opfs.js";
 import { Governor, type NativeGrantGroupOptions } from "../../dist/next/memory/governor.js";
-import { webLocks } from "../../dist/next/storage/opfs.js";
+import { webLocks } from "../../dist/next/web-locks.js";
 
 // Let the second tab send after the first reaches its metadata request. Do not delay or
 // change admission: main must remain stalled, and the fix must be free to refuse at once.

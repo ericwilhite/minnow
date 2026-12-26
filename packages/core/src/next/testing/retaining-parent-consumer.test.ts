@@ -140,7 +140,8 @@ it.each(seedsFor("next-retaining-consumer", [0xb6a0, 0xb6a1]))(
         fc.boolean(),
         async (kind, build) => {
           reach.beginHistory();
-          const producer = "(SELECT k,doc::jsonb AS j,x FROM t)";
+          // OFFSET 0: the cast can raise, and is computed below the join only where PostgreSQL does.
+          const producer = "(SELECT k,doc::jsonb AS j,x FROM t OFFSET 0)";
           const descendant = kind.startsWith("descendant");
           const sql =
             kind === "descendant window"
@@ -289,7 +290,7 @@ it.each(seedsFor("next-retaining-aggregate-consumer", [0xb6a2, 0xb6a3]))(
           const mixed = shape.startsWith("mixed");
           const build = shape.endsWith("build");
           const window = shape.endsWith("window");
-          const json = "(SELECT k,doc::jsonb j FROM t)";
+          const json = "(SELECT k,doc::jsonb j FROM t OFFSET 0)";
           const windowInput =
             shape === "except window"
               ? "(SELECT k,0::bigint n FROM u EXCEPT SELECT k,count(DISTINCT v) n FROM agg GROUP BY k)"

@@ -28,6 +28,7 @@
     "semantic-cleanup.test.ts",
     "next-owner/admission-worker.ts",
     "next-owner/full-storage-worker.ts",
+    "next-owner/silent-storage-worker.ts",
     "next-owner/run.ts",
     "next-owner/owner-worker.ts",
     "next-owner/broker-worker.ts",

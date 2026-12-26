@@ -169,6 +169,13 @@ const VERIFY_OWNER_FIGURES =
 export const BEHIND_OWN_WORK =
   "waits behind a flush or merge that waits for memory: retry once open transactions end and open cursors close";
 
+/** A request that has the room, refused because it queues behind such work, which waits. */
+export class BehindOwnWorkError extends MemoryAdmissionError {
+  constructor(label: string, bytes: number, capacity: number) {
+    super(label, bytes, capacity, BEHIND_OWN_WORK);
+  }
+}
+
 /** An owner's figure above what its grants hold (test builds only): `LentHoldings.retained`. */
 export class OwnerFigureContractError extends Error {
   readonly code = "MINNOW_OWNER_FIGURE_CONTRACT";
@@ -292,9 +299,11 @@ export interface Grant {
   readonly lendable?: number | undefined;
   /**
    * Rule 7. Memory that comes back later is awaited only through the promise `callback` returns.
-   * What it has not released when it returns anything else counts as kept.
+   * What it has not released when it returns anything else counts as kept. `required`: a running
+   * statement fails without it (`reclaimRoom`), so it may also take what the holder keeps ready
+   * for later work.
    */
-  onReclaimRequest(callback: (bytes: number) => unknown): void;
+  onReclaimRequest(callback: (bytes: number, required?: boolean) => unknown): void;
   /**
    * Memory the holder keeps while it does nothing (the write path between statements): asked for
    * whenever the growth (`tryGrow`) of a grant that `takesIdle` is refused, as the caches are, so
@@ -1443,7 +1452,7 @@ class GrantImpl implements Grant {
   loan = 0;
   loanPending = false;
   closed = false;
-  reclaim: ((bytes: number) => unknown) | null = null;
+  reclaim: ((bytes: number, required?: boolean) => unknown) | null = null;
   reclaiming: Promise<void> | null = null;
   idleRequest: ((bytes: number) => void) | null = null;
   takesIdle = false;
@@ -1583,7 +1592,7 @@ class GrantImpl implements Grant {
     );
   }
 
-  onReclaimRequest(callback: (bytes: number) => unknown): void {
+  onReclaimRequest(callback: (bytes: number, required?: boolean) => unknown): void {
     this.reclaim = callback;
   }
 
@@ -1708,6 +1717,10 @@ export const QUIET_TICK_MS = 100;
 /** Ticks in a row without progress before a wait is refused. They give an outside release already
  * under way (a live result's acknowledgement crossing the port) time to land. */
 export const QUIET_TICKS = 3;
+
+/** The refusal's reason when other work holds the memory: it may be the database's own. */
+export const OTHER_WORK_HOLDS =
+  "needs memory that other queries, live queries, open cursors or background work hold: retry once they finish or close";
 
 /** The way out of a shortage that lasts while the browser's storage is full. */
 export const STORAGE_FULL_HOLDS =
@@ -2829,12 +2842,7 @@ export class Governor implements MemoryGovernor {
     const free = room(0);
     const otherWork = this.otherWorkHeldBytes(holdings) + this.#parkedPinsBeside(holdings);
     if (otherWork > 0 && room(otherWork) >= bytes)
-      return new MemoryAdmissionError(
-        label,
-        bytes,
-        free,
-        "needs memory other active queries, live queries, or open cursors currently hold: retry once they finish or close",
-      );
+      return new MemoryAdmissionError(label, bytes, free, OTHER_WORK_HOLDS);
     const passing = this.#passingBytes;
     return passing > 0 && room(otherWork + passing) >= bytes
       ? new MemoryAdmissionError(label, bytes, free, STORAGE_FULL_HOLDS)
@@ -3493,6 +3501,10 @@ export class Governor implements MemoryGovernor {
         return refused;
       }
       this.#noKnotAt = null;
+      if (this.#refuseHopelessGrowth(blocked)) {
+        refused = true;
+        continue;
+      }
       const core = this.#knotCore(members, blocked);
       const request = core[0]?.request;
       if (request === null || request === undefined) return refused;
@@ -3538,6 +3550,37 @@ export class Governor implements MemoryGovernor {
       );
       refused = true;
     }
+  }
+
+  /**
+   * Growth a statement awaits that could not be served with every waiting statement gone either:
+   * those behind it are bystanders, so it is refused, not they. (Refused at once, they ask again,
+   * so the quiet watch never saw a quiet tick, and the statement kept its memory for good.) Not
+   * while the owner's storage is at work, which may give something back.
+   */
+  #refuseHopelessGrowth(blocked: readonly Member[]): boolean {
+    const candidate = (request: Request) =>
+      request.statementWaits === true &&
+      request.holdings === null &&
+      request.pending.size === 0 &&
+      request.reclaimTried;
+    if (!this.#holders.some(candidate)) return false;
+    if (blocked.some((member) => member.tier === TIER_MAINTENANCE)) return false;
+    const progress = this.#progress;
+    if (this.#quietOwner?.still() === false) return false;
+    const { state, left } = this.#bank([], false);
+    const job = left.find(candidate);
+    if (job === undefined || this.#progress !== progress) return false;
+    const room = roomMost(this, state, job.includesProgress);
+    // It is left for want of room, not only because it names nothing it holds.
+    if (job.bytes <= room) return false;
+    const cause = job.bytes <= room + this.permanentBytes ? "lifetime" : "own";
+    this.#reject(
+      this.#holders,
+      job,
+      this.#refusal(job.label, job.bytes, job.includesProgress, Math.max(0, room), cause),
+    );
+    return true;
   }
 
   #findOutsideBlocked(
@@ -3747,8 +3790,7 @@ export class Governor implements MemoryGovernor {
         capacity,
         "needs memory other waiting statements keep: retry once they finish",
       );
-    if (cause === "behind")
-      return new MemoryAdmissionError(label, bytes, capacity, BEHIND_OWN_WORK);
+    if (cause === "behind") return new BehindOwnWorkError(label, bytes, capacity);
     if (cause === "external") {
       // Who keeps it: open live queries (a cache's pinned bytes), open cursors waiting for their
       // caller (`waitForCaller`), or both.
@@ -3904,9 +3946,9 @@ export class Governor implements MemoryGovernor {
   }
 
   /** Reclaim is serialized per holder; two readers must never spill the same store concurrently. */
-  #ask(grant: GrantImpl, bytes: number): void | Promise<void> {
+  #ask(grant: GrantImpl, bytes: number, required = false): void | Promise<void> {
     if (grant.reclaiming !== null) return grant.reclaiming;
-    const work = grant.reclaim?.(bytes);
+    const work = grant.reclaim?.(bytes, required);
     if (!(work instanceof Promise)) return;
     const pending = work.then(
       () => {
@@ -3945,7 +3987,7 @@ export class Governor implements MemoryGovernor {
     if (grow()) return true;
     for (const holder of [...this.#grants]) {
       if (holder === grant || holder.closed || !holder.spillable) continue;
-      const work = this.#ask(holder, grant.allocated + bytes - grant.held);
+      const work = this.#ask(holder, grant.allocated + bytes - grant.held, required);
       if (work !== undefined) {
         // Reclaim owns its buffers until it drains; cancellation stops this caller's
         // wait without pretending the other holder's outstanding operation finished.
@@ -4158,7 +4200,8 @@ export class Governor implements MemoryGovernor {
    * `SESSION_BYPASS_LIMIT` times while that head does not need the session tier's credit (it fits
    * beside everything waiting session requests keep), the head goes first: served when it fits,
    * and until then nothing of the session tier is (bounded fairness; no knot, since the head
-   * waits only for finite holders).
+   * waits only for finite holders). A holder whose figure leaves out a byte it keeps would make
+   * that wait endless: the quiet watch then refuses the head, which lacks room (`#stuckWait`).
    */
   #serveStatements(): void {
     for (const request of [...this.#admissions]) {
