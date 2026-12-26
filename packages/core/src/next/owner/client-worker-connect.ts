@@ -10,6 +10,7 @@ export interface WorkerClientOptions extends Omit<ClientConnectionOptions, "star
   readonly platform: HostContext["platform"];
 }
 
+/** Connects a page to a database whose owner runs in a Web Worker that one of the tabs starts. */
 export function connectWorkerClient(options: WorkerClientOptions): MinnowDatabaseClient {
   const { createOwnerWorker, platform, ...connection } = options;
   // Capture before asynchronous election. Callers cannot retarget lifecycle policy mid-start.

@@ -137,19 +137,18 @@ export interface IndexedDbBackendOptions {
   /**
    * Run every transaction of the connection through one serialized chain (the default).
    * WebKit can leave IndexedDB blocked for the browser session when a worker dies with two
-   * independent chains of transactions in flight on its connection;
-   * one chain never did (0 of 45 kills in the plain repro, against 3 of 45 with two). False runs
-   * independent transactions concurrently (benchmarks).
+   * independent chains of transactions in flight; one chain avoids that. False runs independent
+   * transactions concurrently (benchmarks).
    */
   readonly serializeTransactions?: boolean;
   /**
    * How long a lease release waits for in-flight transactions before aborting them. Default
-   * `IDB_CLOSE_DRAIN_MS` (500 ms).
+   * 500 ms.
    */
   readonly releaseDrainMs?: number;
   /**
    * How long a release then waits for the transactions it aborted to end before giving up with
-   * `ReleaseUnsettledError`. Default `IDB_ABORT_SETTLE_MS` (1 s).
+   * `ReleaseUnsettledError`. Default 1 second.
    */
   readonly releaseSettleMs?: number;
   /** Told about every transaction once created, and when it ends (test instrumentation). */
@@ -2133,11 +2132,11 @@ export interface DeleteIndexedDbDatabaseOptions {
   readonly indexedDB?: IDBFactory;
   /** Web Locks manager used to serialize deletions and refuse while an owner lock is held. */
   readonly locks?: DeleteLockManagerLike;
-  /** How long to wait for a closing owner before refusing (default: `DEFAULT_DELETE_IN_USE_TIMEOUT_MS`). */
+  /** How long to wait for a closing owner before refusing (default: 1 second). */
   readonly inUseTimeoutMs?: number;
   /** Optional abort signal checked before platform access and while deletion is pending. */
   readonly signal?: AbortSignal;
-  /** How long to wait after `onblocked` before failing (default: `DEFAULT_IDB_DELETE_BLOCKED_MS`). */
+  /** How long to wait after `onblocked` before failing (default: 5 seconds). */
   readonly blockedTimeoutMs?: number;
 }
 

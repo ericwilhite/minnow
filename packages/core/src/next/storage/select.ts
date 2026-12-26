@@ -435,7 +435,7 @@ export interface ListDatabasesOptions {
  *
  * Gracefully skips OPFS when refused or unsupported, skips IndexedDB enumeration when
  * `indexedDB.databases()` is unavailable, and skips any IndexedDB database whose read-only layout
- * probe fails or exceeds `options.probeTimeoutMs` (default `DEFAULT_IDB_PROBE_TIMEOUT_MS`). Results merge
+ * probe fails or exceeds `options.probeTimeoutMs` (default 1 second). Results merge
  * OPFS + IndexedDB flags per `(name, legacy)` entry and are sorted deterministically by `name`
  * then `legacy` (`false` before `true`).
  */

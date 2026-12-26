@@ -18,7 +18,10 @@ export interface ClientConnectionOptions extends Omit<ConnectorOptions, "client"
   readonly lifecycleTarget?: Parameters<typeof relayPageLifecycle>[1] | null;
 }
 
-/** Connects a `MinnowDatabaseClient` to an owner worker using the single protocol/election state machine. */
+/**
+ * Connects a page to a database through your own `startOwner` and broker. For an owner in a Web
+ * Worker, use `connectWorkerClient`.
+ */
 export function connectClient(options: ClientConnectionOptions): MinnowDatabaseClient {
   const { protocolOptions, onOwnerError, onStatusChange, lifecycleTarget, ...input } = options;
   const settings = input.settings === undefined ? undefined : structuredClone(input.settings);
