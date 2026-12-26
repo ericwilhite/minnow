@@ -3,9 +3,12 @@ import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
-import { createReach, STAR_SQL_REACH } from "../../testing/reach.js";
+import { createReach, STAR_JOIN_COUNT_REACH, STAR_SQL_REACH } from "../../testing/reach.js";
 import { StarDictionaryBooks } from "../exec/star-dictionary.js";
 import { createExecutor } from "../exec/create.js";
+import { QueryCancelledError } from "../exec/errors.js";
+import { Governor } from "../memory/governor.js";
+import { MemoryAdmissionError } from "../memory-values.js";
 import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
 
@@ -31,6 +34,18 @@ const modes = [
   "wide",
   "computed",
   "zero",
+] as const;
+const joinCountModes = [
+  "ordered",
+  "ties",
+  "row order",
+  "filtered",
+  "parameter",
+  "overflow",
+  "division by zero",
+  "cast error",
+  "small cap",
+  "cancel",
 ] as const;
 const canonical = (rows: ReadonlyArray<Record<string, unknown>>) =>
   rows.map((r) => ({
@@ -345,66 +360,173 @@ it("preserves exact float bits, BOM UTF-8 bytes, LIMIT ties, and unordered order
   }
 }, 60000);
 
-it("encodes 4-dimension star joins and matches PGlite and generic control", async () => {
-  const core = await new StorageCore(8192).open();
-  const pg = new PGlite();
-  await pg.waitReady;
-  try {
-    const ddlFact = "CREATE TABLE f4(k1 TEXT,k2 TEXT,k3 TEXT,k4 TEXT,v DOUBLE PRECISION)";
-    await core.execute(ddlFact);
-    await pg.exec(ddlFact);
-    for (const name of ["d1", "d2", "d3", "d4"]) {
-      const ddl = `CREATE TABLE ${name}(k TEXT PRIMARY KEY,t TEXT,active BOOLEAN)`;
-      await core.execute(ddl);
-      await pg.exec(ddl);
-      const rows = Array.from({ length: 6 }, (_, i) => ({
-        k: `k${String(i)}`,
-        t: i % 4 === 0 ? null : `t${String(i % 3)}`,
-        active: i % 5 !== 0,
-      }));
-      await core.writeBatch("insertBatch", name, rows);
-      await pg.exec(
-        `INSERT INTO ${name} VALUES ${rows.map((r) => `(${literal(r.k)},${literal(r.t)},${literal(r.active)})`).join(",")}`,
+/** PostgreSQL owns the groups and errors; the ordinary recipe owns row order and float bits. */
+it.each(seedsFor("next-executor-star-join-count", [0xb76d, 0xb76e]))(
+  "joins one to eight dimensions exactly as PGlite and the ordinary recipe (seed %i)",
+  async (seed) => {
+    const core = await new StorageCore(8192).open(),
+      pg = new PGlite();
+    const reach = createReach("star join count", STAR_JOIN_COUNT_REACH);
+    const candidate = createExecutor(),
+      control = createExecutor({ starDictionary: false });
+    const dimensions = Array.from({ length: 8 }, (_, d) => d);
+    const bits = (rows: ReturnType<typeof oracleRows>) =>
+      rows.map((row) =>
+        Object.values(row).map((v) =>
+          typeof v === "number" ? Buffer.from(new Float64Array([v]).buffer).toString("hex") : v,
+        ),
       );
+    const run = async (
+      star: boolean,
+      sql: string,
+      params: string[],
+      signal?: AbortSignal,
+      capMiB = 256,
+    ) => {
+      core.executor.prepare = (star ? candidate : control).prepare.bind(star ? candidate : control);
+      const governor = new Governor(capMiB << 20);
+      try {
+        const result = await core.execute(sql, params, signal, governor);
+        if (!("batches" in result)) throw new Error("Missing star rows");
+        return { rows: oracleRows(result), code: null };
+      } catch (error) {
+        return { rows: [], code: String((error as { sqlState?: string }).sqlState), error };
+      } finally {
+        expect(governor.usedBytes).toBe(0);
+      }
+    };
+    try {
+      await pg.waitReady;
+      const both = async (sql: string) => {
+        await core.execute(sql);
+        await pg.exec(sql);
+      };
+      await both(
+        `CREATE TABLE f(${dimensions.map((d) => `k${String(d)} TEXT`).join(",")},v DOUBLE PRECISION,w DOUBLE PRECISION,big DOUBLE PRECISION,z INTEGER)`,
+      );
+      for (const d of dimensions) {
+        await both(
+          `CREATE TABLE d${String(d)}(k TEXT PRIMARY KEY,t TEXT,active BOOLEAN,z INTEGER)`,
+        );
+        await both(
+          `INSERT INTO d${String(d)} VALUES ${Array.from({ length: 6 }, (_, i) => `('k${String(i)}',${literal([null, "", "t1"][(i + d) % 3] ?? null)},${String((i + d) % 5 !== 0)},${String(i)})`).join(",")}`,
+        );
+      }
+      // Key k6 has no dimension row; the last batch is short.
+      const facts = Array.from({ length: 2300 }, (_, i) => [
+        ...dimensions.map((d) =>
+          (i + d) % 23 === 0 ? null : `k${String(Math.floor(i / (d + 1)) % (d % 2 === 0 ? 7 : 6))}`,
+        ),
+        i % 29 === 0 ? null : ((i % 64) - 31) / 4,
+        ((i * 7919) % 1000) / 7 - 60,
+        1e308,
+        i % 3,
+      ]);
+      await both(
+        `INSERT INTO f VALUES ${facts.map((r) => `(${r.map(literal).join(",")})`).join(",")}`,
+      );
+      await core.harness.path.recycleLog();
+      await core.harness.path.quiesce();
+      await fc.assert(
+        fc.asyncProperty(
+          fc.integer({ min: 1, max: 8 }),
+          fc.constantFrom(...joinCountModes),
+          fc.integer({ min: 1, max: 40 }),
+          fc.integer({ min: 0, max: 5 }),
+          async (joins, mode, limit, at) => {
+            reach.beginHistory();
+            const used = dimensions.slice(0, joins).map(String);
+            const keys = used.map((d) => `d${d}.t`).join(",");
+            const order = used.map((_, i) => String(i + 1)).join(",");
+            const filter = {
+              filtered: `d${String(at % joins)}.active`,
+              parameter: `d${String(at % joins)}.t=$1`,
+              "division by zero": `1/d${String(at % joins)}.z>=0`,
+              "cast error": `CAST(d${String(at % joins)}.k AS INTEGER)>0`,
+            }[mode as string];
+            const sql = `SELECT ${used.map((d) => `d${d}.t AS t${d}`).join(",")},COUNT(*) AS n,SUM(f.v) AS s${mode === "row order" || mode === "small cap" ? ",SUM(f.w) AS w,AVG(f.w) AS a" : ""}${mode === "overflow" ? ",SUM(f.big) AS b" : ""} FROM f ${used
+              .map((d) => `JOIN d${d} ON d${d}.k=f.k${d}`)
+              .join(
+                " ",
+              )} ${filter === undefined ? "" : `WHERE ${filter} `}GROUP BY ${keys}${mode === "row order" || mode === "small cap" ? "" : ` ORDER BY n DESC${mode === "ties" ? "" : `,${order}`} LIMIT ${String(limit)}`}`;
+            const params = mode === "parameter" ? [["", "t1", "none"][at % 3] ?? ""] : [];
+            const spy = vi.spyOn(StarDictionaryBooks.prototype, "encode");
+            try {
+              const native = await run(false, sql, params);
+              expect(spy).not.toHaveBeenCalled();
+              if (mode === "cancel") {
+                const stop = new AbortController();
+                let calls = 0;
+                spy.mockRestore();
+                // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked with .call(this).
+                const encode = StarDictionaryBooks.prototype.encode;
+                const stopping = vi
+                  .spyOn(StarDictionaryBooks.prototype, "encode")
+                  .mockImplementation(function (this: StarDictionaryBooks, scan, batch) {
+                    if (calls++ === at % (joins + 1)) stop.abort();
+                    return encode.call(this, scan, batch);
+                  });
+                try {
+                  const { error } = await run(true, sql, params, stop.signal);
+                  expect(error).toBeInstanceOf(QueryCancelledError);
+                } finally {
+                  stopping.mockRestore();
+                }
+              } else if (mode === "small cap") {
+                const small = await run(true, sql, params, undefined, limit);
+                if (small.code === null) expect(bits(small.rows)).toEqual(bits(native.rows));
+                else expect(small.error).toBeInstanceOf(MemoryAdmissionError);
+                reach.reach(small.code === null ? "answered under a cap" : "refused under a cap");
+              } else {
+                const star = await run(true, sql, params);
+                const encoded = spy.mock.calls.length > 0;
+                // A dimension without a matching row ends the statement before any encoding.
+                if (params[0] !== "none")
+                  expect(encoded).toBe(!["division by zero", "cast error"].includes(mode));
+                expect(star.code).toBe(native.code);
+                expect(bits(star.rows)).toEqual(bits(native.rows));
+                if (mode !== "row order") {
+                  const reference = await pg.query<Record<string, unknown>>(sql, params).then(
+                    ({ rows }) => ({ rows, code: null }),
+                    (error: unknown) => ({ rows: [], code: (error as { code: string }).code }),
+                  );
+                  expect(star.code).toBe(reference.code);
+                  const plain = (rows: ReadonlyArray<Record<string, unknown>>) =>
+                    rows.map((r) =>
+                      mode === "ties"
+                        ? Number(r.n)
+                        : { ...r, n: Number(r.n), s: r.s === null ? null : Number(r.s) },
+                    );
+                  expect(plain(star.rows)).toEqual(plain(reference.rows));
+                }
+                if (star.code !== null)
+                  reach.reach(`error ${star.code}` as (typeof STAR_JOIN_COUNT_REACH)[number]);
+              }
+              reach.reach(mode);
+              reach.reach(`${joins < 4 ? "one to three" : "four to eight"} joins`);
+            } finally {
+              spy.mockRestore();
+            }
+          },
+        ),
+        {
+          seed,
+          numRuns: 40,
+          examples: joinCountModes.flatMap(
+            (mode, i): Array<[number, typeof mode, number, number]> => [
+              [1 + (i % 5), mode, 25, i % 6],
+              [8 - (i % 5), mode, 2, 1],
+            ],
+          ),
+        },
+      );
+      reach.assertReached();
+    } finally {
+      await core.close();
+      await pg.close();
+      expect(core.harness.governor.usedBytes).toBe(0);
+      expect(core.spill.bytesInUse).toBe(0);
     }
-    const facts = Array.from({ length: 200 }, (_, i) => ({
-      k1: i % 13 === 0 ? null : `k${String(i % 6)}`,
-      k2: `k${String(Math.floor(i / 2) % 6)}`,
-      k3: `k${String(Math.floor(i / 3) % 6)}`,
-      k4: `k${String(Math.floor(i / 5) % 6)}`,
-      v: (i - 50) / 4,
-    }));
-    await core.writeBatch("insertBatch", "f4", facts);
-    await pg.exec(
-      `INSERT INTO f4 VALUES ${facts.map((r) => `(${literal(r.k1)},${literal(r.k2)},${literal(r.k3)},${literal(r.k4)},${literal(r.v)})`).join(",")}`,
-    );
-    await core.harness.path.recycleLog();
-    await core.harness.path.quiesce();
-    const sql =
-      "SELECT d1.t AS a,d2.t AS b,d3.t AS c,d4.t AS d,COUNT(*) AS n,SUM(f.v) AS s FROM f4 f JOIN d1 ON d1.k=f.k1 JOIN d2 ON d2.k=f.k2 JOIN d3 ON d3.k=f.k3 JOIN d4 ON d4.k=f.k4 WHERE d1.active AND d4.active GROUP BY d1.t,d2.t,d3.t,d4.t ORDER BY s DESC,a NULLS FIRST,b NULLS FIRST,c NULLS FIRST,d NULLS FIRST LIMIT 25";
-    const encode = vi.spyOn(StarDictionaryBooks.prototype, "encode");
-    const result = await core.execute(sql);
-    if (result.kind !== "rows" || !("batches" in result)) throw new Error("Missing 4-dim rows");
-    expect(encode.mock.calls.length).toBeGreaterThan(0);
-    encode.mockRestore();
-    const actual = oracleRows(result).map((r) => ({ ...r, n: Number(r.n), s: Number(r.s) }));
-    const control = createExecutor({ starDictionary: false });
-    core.executor.prepare = control.prepare.bind(control);
-    const generic = await core.execute(sql);
-    if (generic.kind !== "rows" || !("batches" in generic)) throw new Error("Missing control rows");
-    expect(actual).toEqual(
-      oracleRows(generic).map((r) => ({ ...r, n: Number(r.n), s: Number(r.s) })),
-    );
-    const expected = ((await pg.query(sql)).rows as Array<Record<string, unknown>>).map((r) => ({
-      ...r,
-      n: Number(r.n),
-      s: Number(r.s),
-    }));
-    expect(actual).toEqual(expected);
-  } finally {
-    await core.close();
-    await pg.close();
-    expect(core.harness.governor.usedBytes).toBe(0);
-    expect(core.spill.bytesInUse).toBe(0);
-  }
-}, 60000);
+  },
+  180000,
+);

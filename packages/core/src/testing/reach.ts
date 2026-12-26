@@ -6551,6 +6551,27 @@ export const STAR_SQL_REACH = [
   "lexical top-N",
 ] as const;
 
+/** One to eight dimension joins, each with the statement forms that can change its answer. */
+export const STAR_JOIN_COUNT_REACH = [
+  "ordered",
+  "ties",
+  "row order",
+  "filtered",
+  "parameter",
+  "overflow",
+  "division by zero",
+  "cast error",
+  "small cap",
+  "cancel",
+  "one to three joins",
+  "four to eight joins",
+  "error 22003",
+  "error 22012",
+  "error 22P02",
+  "answered under a cap",
+  "refused under a cap",
+] as const;
+
 export const STAR_EDGE_REACH = ["ready", "blocked", "cancel", "map-error", "push-error"] as const;
 
 export const STAR_PRESSURE_REACH = [
