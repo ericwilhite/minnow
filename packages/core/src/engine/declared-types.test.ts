@@ -7,8 +7,8 @@
 import { describe, expect, it } from "vitest";
 import type { Expression } from "../plan/model.js";
 import {
-  compileCheckExpression,
-  compileDefaultExpression,
+  compileNativeCheckExpression,
+  compileNativeDefaultExpression,
   compileQuery,
   compileStatement,
   compileWithDeclaredTypes,
@@ -155,10 +155,10 @@ describe("declared numeric type names for lowering", () => {
       });
       const any = compileQuery("SELECT a FROM t WHERE a = ANY($1::int2[])");
       expect(JSON.stringify(any)).toContain('"declaredTypeName":"smallint"');
-      expect(JSON.stringify(compileCheckExpression("a::int2 > 0", "c"))).toContain(
+      expect(JSON.stringify(compileNativeCheckExpression("a::int2 > 0", "c"))).toContain(
         '"declaredTypeName":"smallint"',
       );
-      expect(JSON.stringify(compileDefaultExpression("CAST(1 AS BIGINT)"))).toContain(
+      expect(JSON.stringify(compileNativeDefaultExpression("CAST(1 AS BIGINT)"))).toContain(
         '"declaredTypeName":"bigint"',
       );
     });
@@ -239,7 +239,7 @@ describe("the current engine compiles exactly what it did", () => {
     for (const text of texts)
       expect(JSON.stringify(compileStatement(text)), text).not.toContain("declaredTypeName");
     expect(JSON.stringify(compileQuery(texts[2] ?? ""))).not.toContain("declaredTypeName");
-    expect(JSON.stringify(compileCheckExpression("a::int2 > 0", "c"))).not.toContain(
+    expect(JSON.stringify(compileNativeCheckExpression("a::int2 > 0", "c"))).not.toContain(
       "declaredTypeName",
     );
   });

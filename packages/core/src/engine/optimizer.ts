@@ -20,7 +20,6 @@ import {
 import { encodeQueryIdentity } from "./query-identity.js";
 import {
   civilFromDays,
-  dateIsoString,
   dateMilliseconds,
   daysFromCivil,
   epochDays,
@@ -108,7 +107,6 @@ import {
   splitGroups,
 } from "./subquery-places.js";
 import { isNextFunction } from "./next-functions.js";
-import { foldBlockConstants } from "./optimizer-fold.js";
 
 /** Controls optional LATERAL prefix-sharing and equality-decorrelation shortcut rewrites. */
 export interface LateralRewriteMode {
@@ -188,24 +186,16 @@ export function recordLateralEqualityDecorrelated(): void {
 }
 
 /**
- * Deterministic plan-to-plan rewrites over the shared compiled representation. Every rule
- * preserves result semantics exactly; rules that cannot prove safety leave the plan unchanged.
- * The optimizer runs before subquery resolution, so subquery blocks optimize recursively and
- * predicates containing subqueries stay self-contained when they move.
- */
-export function optimizePlan(plan: CompiledQuery, options: OptimizeOptions = {}): CompiledQuery {
-  return runOptimizePlan(plan, options, foldBlockConstants);
-}
-
-/**
- * Structural plan-to-plan rewrites for the 1.0 native front end (no 0.x constant folding, so
- * 1.0 bundles tree-shake `optimizer-fold.ts` and the 0.x scalar runtime completely).
+ * Deterministic structural plan-to-plan rewrites over the shared compiled representation. Every
+ * rule preserves result semantics exactly; rules that cannot prove safety leave the plan
+ * unchanged. The optimizer runs before subquery resolution, so subquery blocks optimize
+ * recursively and predicates containing subqueries stay self-contained when they move.
  */
 export function optimizeNativePlan(
   plan: CompiledQuery,
   options: OptimizeOptions = {},
 ): CompiledQuery {
-  return runOptimizePlan(plan, options, undefined);
+  return runOptimizePlan(plan, options);
 }
 
 let activeTableColumns: ReadonlyMap<string, readonly string[]> | undefined;
@@ -217,11 +207,7 @@ export function columnSpelling(block: CompiledQuery, reference: Expression): Spe
   return activeSpelling?.(block, reference);
 }
 
-function runOptimizePlan(
-  plan: CompiledQuery,
-  options: OptimizeOptions,
-  foldConstants: ((block: CompiledQuery) => void) | undefined,
-): CompiledQuery {
+function runOptimizePlan(plan: CompiledQuery, options: OptimizeOptions): CompiledQuery {
   const optimized = options.owned === true ? plan : clonePlanRoot(plan);
   const aliases = new Set<string>();
   const invalidCast = collectPlanAliases(optimized, aliases, declaredTypesActive());
@@ -236,7 +222,6 @@ function runOptimizePlan(
       optimized,
       correlationAliasFactory(aliases, options.resolvedNames === true, options.tableColumns),
       !invalidCast,
-      foldConstants,
       options.nested !== true,
     );
   } finally {
@@ -1404,42 +1389,10 @@ function collectPlanAliases(block: CompiledQuery, aliases: Set<string>, native: 
   return invalidCast;
 }
 
-/**
- * Cost-based build-side selection using prepared or catalog-derived row counts. A single inner
- * equi-join probes from the base into an index over the joined table, so a joined input more than
- * twice the base size swaps sides and builds over the smaller input. Asymmetric and observable
- * source-order shapes stay unchanged.
- */
-export function chooseJoinOrder(
-  plan: CompiledQuery,
-  inputs: ReadonlyMap<string, { readonly rowCount: number }>,
-): CompiledQuery {
-  const join = plan.joins[0];
-  if (
-    plan.joins.length !== 1 ||
-    join?.kind !== "inner" ||
-    join.on !== undefined ||
-    plan.select[0]?.expression.kind === "wildcard"
-  ) {
-    return plan;
-  }
-  const baseRows = inputs.get(plan.base.table)?.rowCount ?? 0;
-  const joinRows = inputs.get(join.table)?.rowCount ?? 0;
-  if (joinRows <= baseRows * 2) return plan;
-  const { kind, left, right, ...joinSource } = join;
-  void kind;
-  return {
-    ...plan,
-    base: joinSource,
-    joins: [{ ...plan.base, kind: "inner", left, right }],
-  };
-}
-
 function optimizeBlock(
   block: CompiledQuery,
   nextCorrelationAlias: NextAlias,
   rewriteProjections: boolean,
-  foldConstants: ((block: CompiledQuery) => void) | undefined,
   isTopLevel: boolean,
 ): void {
   if (!rewriteProjections) requireTypeAnalysis(block);
@@ -1459,7 +1412,6 @@ function optimizeBlock(
       nested,
       nextCorrelationAlias,
       rewriteProjections,
-      foldConstants,
       isTopLevel && nested === transparentChild,
     );
   });
@@ -1469,13 +1421,7 @@ function optimizeBlock(
       if (deferUnresolvedQuotedDotted(expression.block, nextCorrelationAlias)) return;
       const outside = nextCorrelationAlias.inSubquery ?? false;
       nextCorrelationAlias.inSubquery = true;
-      optimizeBlock(
-        expression.block,
-        nextCorrelationAlias,
-        rewriteProjections,
-        foldConstants,
-        false,
-      );
+      optimizeBlock(expression.block, nextCorrelationAlias, rewriteProjections, false);
       nextCorrelationAlias.inSubquery = outside;
       return;
     }
@@ -1485,8 +1431,6 @@ function optimizeBlock(
   // Binding needs the original FROM, target list, and predicates in their SQL scopes. For
   // example, pushing a WHERE predicate into a derived table can make it mask a later FROM error.
   if (!rewriteProjections) return;
-  // Lowering's compilation keeps constants typed; it folds after overload resolution.
-  if (foldConstants !== undefined && !declaredTypesActive()) foldConstants(block);
   extractJoinKeys(block, nextCorrelationAlias.resolvedNames);
   normalizeBooleanPredicates(block);
   coalesceOrEqualityLists(block);
@@ -11772,134 +11716,4 @@ export function optimizeDerivedAfterBinding(block: CompiledQuery, columnRefsOnly
     forEachChildExpression(expression, visit);
   };
   forEachBlockExpression(block, visit);
-}
-
-// --- Plan rendering -----------------------------------------------------------------------------
-
-/** Renders a stable, human-readable plan for snapshot tests and explain(). */
-export function renderPlan(plan: CompiledQuery): string {
-  const lines: string[] = [];
-  renderBlock(plan, 0, lines);
-  return lines.join("\n");
-}
-
-function renderBlock(block: CompiledQuery, depth: number, lines: string[]): void {
-  const pad = "  ".repeat(depth);
-  lines.push(
-    `${pad}select ${block.select
-      .map((item) => `${item.alias}: ${renderExpression(item.expression)}`)
-      .join(", ")}`,
-  );
-  renderSource(block.base, "from", depth, lines);
-  for (const join of block.joins) {
-    renderSource(
-      join,
-      `${join.kind} join on ${renderExpression(join.left)} = ${renderExpression(join.right)}`,
-      depth,
-      lines,
-    );
-  }
-  for (const predicate of block.predicates) {
-    lines.push(`${pad}  where ${renderPredicate(predicate)}`);
-  }
-  if (block.groupBy.length > 0) {
-    lines.push(`${pad}  group by ${block.groupBy.map(renderExpression).join(", ")}`);
-  }
-  for (const predicate of block.having) {
-    lines.push(`${pad}  having ${renderPredicate(predicate)}`);
-  }
-  if (block.orderBy.length > 0) {
-    lines.push(
-      `${pad}  order by ${block.orderBy
-        .map((order) => `${renderExpression(order.expression)} ${order.direction}`)
-        .join(", ")}`,
-    );
-  }
-  if (block.limit !== undefined) lines.push(`${pad}  limit ${String(block.limit)}`);
-  if (block.offset !== undefined) lines.push(`${pad}  offset ${String(block.offset)}`);
-}
-
-function renderSource(source: TableSource, label: string, depth: number, lines: string[]): void {
-  const pad = "  ".repeat(depth);
-  if (source.union !== undefined) {
-    lines.push(`${pad}  ${label} union [${source.alias}]`);
-    source.union.blocks.forEach((member, index) => {
-      if (index > 0) {
-        lines.push(`${pad}    ${source.union?.ops[index - 1] ?? "union"}`);
-      }
-      renderBlock(member, depth + 2, lines);
-    });
-    return;
-  }
-  if (source.windowed !== undefined) {
-    lines.push(
-      `${pad}  ${label} window [${source.windowed.windows
-        .map((window) => `${window.alias}: ${window.name}`)
-        .join(", ")}]`,
-    );
-    renderBlock(source.windowed.block, depth + 2, lines);
-    return;
-  }
-  if (source.recursive !== undefined) {
-    lines.push(
-      `${pad}  ${label} recursive [${source.alias}] ${source.recursive.all ? "union all" : "union"}`,
-    );
-    renderBlock(source.recursive.base, depth + 2, lines);
-    lines.push(`${pad}    step`);
-    renderBlock(source.recursive.step, depth + 2, lines);
-    return;
-  }
-  if (source.derived !== undefined) {
-    lines.push(`${pad}  ${label} derived [${source.alias}]`);
-    renderBlock(source.derived, depth + 2, lines);
-    return;
-  }
-  lines.push(
-    `${pad}  ${label} table ${source.table}${source.alias === source.table ? "" : ` as ${source.alias}`}`,
-  );
-}
-
-function renderPredicate(predicate: Predicate): string {
-  return `${renderExpression(predicate.left)} ${predicate.operator} ${renderExpression(predicate.right)}`;
-}
-
-function renderExpression(expression: Expression): string {
-  if (expression.kind === "literal") {
-    const value = expression.value;
-    if (value === null) return "null";
-    if (value instanceof Date) return `date ${dateIsoString(value)}`;
-    if (typeof value === "string") return `'${value}'`;
-    return String(value);
-  }
-  if (expression.kind === "parameter") return `$${String(expression.index + 1)}`;
-  if (expression.kind === "column") return expression.reference;
-  if (expression.kind === "wildcard") return "*";
-  if (expression.kind === "binary") {
-    return `(${renderExpression(expression.left)} ${expression.operator} ${renderExpression(expression.right)})`;
-  }
-  if (expression.kind === "call") {
-    return `${expression.name}(${expression.arguments.map(renderExpression).join(", ")})`;
-  }
-  if (expression.kind === "list") {
-    return `(${expression.items.map(renderExpression).join(", ")})`;
-  }
-  if (expression.kind === "subquery") return "(subquery)";
-  if (expression.kind === "condition") {
-    return `(${renderExpression(expression.left)} ${expression.operator} ${renderExpression(expression.right)})`;
-  }
-  if (expression.kind === "logical") {
-    return `(${renderExpression(expression.left)} ${expression.operator} ${renderExpression(expression.right)})`;
-  }
-  if (expression.kind === "not") return `(not ${renderExpression(expression.operand)})`;
-  if (expression.kind === "exists") return "exists (subquery)";
-  if (expression.kind === "case") {
-    return `case [${String(expression.branches.length)} branches]`;
-  }
-  if (expression.kind === "fts") {
-    const columns =
-      expression.columns === "*" ? "*" : expression.columns.map(renderExpression).join(", ");
-    const name = expression.op === "match" ? "match" : "bm25";
-    return `${name}(${columns}) against '${expression.query}'`;
-  }
-  return `${expression.name}(...) over (...)`;
 }
