@@ -1,4 +1,4 @@
-/** Internal, read-only owner descriptions. These are DTOs, never native catalog records or IR. */
+/** Detached, read-only catalog and query-plan descriptions returned by `describeCatalog()` and `explain()`. */
 export interface CatalogColumnDescription {
   readonly id: number;
   readonly name: string;

@@ -105,7 +105,7 @@ export interface ColumnDef {
   readonly id: number;
   readonly name: string;
   readonly type: PhysicalType;
-  /** The declared SQL type, kept for the front end (DECISIONS.md C5: widths are mandatory). */
+  /** The declared SQL type, kept for the SQL front end (declared widths are preserved). */
   readonly declared: SqlTypeDescriptor;
   readonly nullable: boolean;
   /** Default expression (SQL text), or null. Applied by lowering, never by the write path. */

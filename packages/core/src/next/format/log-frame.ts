@@ -592,8 +592,7 @@ export interface TableChange {
     readonly keys: ReadonlyArray<readonly Uint8Array[]>;
     /**
      * A decoded body's keys, unparsed: one copy of the section's bytes, walked in place
-     * (write/body.ts `DeleteKeySection`). `keys` then builds its arrays only when read (#70 round
-     * 10 review: a view and a buffer per key, 31.4 MB for 131,072 keys behind a 934 KB charge).
+     * (`DeleteKeySection`), so `keys` builds its arrays lazily only when read.
      */
     readonly section?: DeleteKeyWalk;
   } | null;

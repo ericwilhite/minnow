@@ -1,9 +1,9 @@
 import { StoreConflictError } from "../storage-errors.js";
 import { validateStoreName, encodeStoreName } from "../store-name.js";
 /**
- * Which backend a database gets (the ownership track calls this in the owner worker).
+ * Which backend a database gets (called in the owner worker).
  *
- * ## Order (review B1-p2c findings 2 and 3)
+ * ## Order
  * 1. **Probe OPFS.** `navigator.storage.getDirectory()`, even without sync access handles.
  *    Only the refusals the private modes produce mean "no OPFS here" (`REFUSALS`: Firefox private
  *    browsing `SecurityError`, Safari private browsing `UnknownError`, `NotSupportedError`), as does
@@ -14,7 +14,7 @@ import { validateStoreName, encodeStoreName } from "../store-name.js";
  *    that persists is taken as the private mode's refusal.
  *    Anything else (quota, an I/O error, a bug) propagates: falling back
  *    would open an empty IndexedDB store over a database that exists in OPFS.
- * 2. **Refuse pre-reset data** (PROPOSAL "Refuse old data cleanly"), before anything is created:
+ * 2. **Refuse 0.x data**, before anything is created:
  *    the old engine's OPFS directory `minnowdb/<name>` (its own segment encoding), or an IndexedDB
  *    database under the bare name holding the old engine's object stores. Either is a
  *    `LegacyDataError` naming what was found; the owner surfaces it, and deleting old data is an
@@ -435,7 +435,7 @@ export interface ListDatabasesOptions {
  *
  * Gracefully skips OPFS when refused or unsupported, skips IndexedDB enumeration when
  * `indexedDB.databases()` is unavailable, and skips any IndexedDB database whose read-only layout
- * probe fails or exceeds `options.probeTimeoutMs` (default `DEFAULT_IDB_PROBE_TIMEOUT_MS`). Results merge
+ * probe fails or exceeds `options.probeTimeoutMs` (default 1 second). Results merge
  * OPFS + IndexedDB flags per `(name, legacy)` entry and are sorted deterministically by `name`
  * then `legacy` (`false` before `true`).
  */

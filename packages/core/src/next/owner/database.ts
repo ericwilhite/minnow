@@ -1,9 +1,9 @@
 /**
- * Local, no-broker facade over the real native owner. Published default switch is held.
+ * In-process database client backed by a local owner.
  *
  * ## Full storage
  * An owner that storage refused space answers reads and refuses writes until it is closed and
- * opened again (`Owner.onReopenDue`). This facade does that itself, on the same client: requests
+ * opened again (`Owner.onReopenDue`). This database does that itself, on the same client: requests
  * made meanwhile wait and go to the new owner. If the disk is too full even to open, requests fail
  * with `StoreQuotaError` and the open is tried again, each time later (`RestartPace`); those made
  * during a try wait for it. After any other error the open is tried again as well, while requests

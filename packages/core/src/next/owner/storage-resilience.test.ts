@@ -9,7 +9,7 @@ import { createOpfsBackend, type OpfsDirectoryLike } from "../storage/opfs.js";
 import { installOwnerWorker, type OwnerWorkerScope } from "./native-worker.js";
 import type { ClientStatus } from "./api.js";
 import { ProtocolClient } from "./client.js";
-import { connectClient, subscribeClientStatus } from "./client-connect.js";
+import { connectClient } from "./client-connect.js";
 import { OwnerConnector, workerOwner, type OwnerHandle, type StartOwner } from "./connector.js";
 import {
   OwnerUnreachableError,
@@ -313,7 +313,7 @@ describe("startNativeOwnerHost indexeddb durability option", () => {
   });
 });
 
-describe("client status subscription (onStatusChange & subscribeClientStatus)", () => {
+describe("client status subscription (onStatusChange)", () => {
   function inProcessStartOwner(locks: WebLockManager, hosts: OwnerHost[]): StartOwner {
     // One shared backend across restarts so the successor opens the same durable databaseId.
     const sharedBackend = new MemoryBackend({ locks: webLocks(locks), name: "mem:status-shared" });
@@ -378,13 +378,13 @@ describe("client status subscription (onStatusChange & subscribeClientStatus)", 
     });
 
     // Bad listener that always throws must never disrupt other listeners or the client.
-    subscribeClientStatus(client, () => {
+    client.onStatusChange(() => {
       throw new Error("boom in subscriber");
     });
-    subscribeClientStatus(client, (next) => {
+    client.onStatusChange((next) => {
       subEvents.push(next);
     });
-    const unsubscribe = subscribeClientStatus(client, (next) => {
+    const unsubscribe = client.onStatusChange((next) => {
       unsubEvents.push(next);
     });
 

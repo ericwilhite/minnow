@@ -1,5 +1,5 @@
 /**
- * Physical types of the new core: the one type system storage pages, log frames, spill pages,
+ * Physical types of the SQL engine: the one type system storage pages, log frames, spill pages,
  * vectors and executor IR share.
  *
  * Contract:
@@ -35,7 +35,7 @@ export interface Float64Type {
   readonly kind: "float64";
 }
 /**
- * REAL (C6): stored as Float32Array; kernels compute in f64 and round with `Math.fround` at every
+ * REAL: stored as Float32Array; kernels compute in f64 and round with `Math.fround` at every
  * point a value takes the REAL type (storage, casts, REAL-typed results).
  */
 export interface Float32Type {
@@ -427,9 +427,9 @@ const INT32_NAMES = new Set(["INTEGER", "INT", "INT4"]);
 const FLOAT32_NAMES = new Set(["REAL", "FLOAT4"]);
 
 /**
- * C5: integer and floating widths must be declared before lowering. Throws for a numeric
+ * Integer and floating widths must be declared before lowering. Throws for a numeric
  * descriptor without `declaredTypeName`, so a collapsed front-end type can never silently
- * become int64 or float64 in the new core.
+ * become int64 or float64.
  */
 export function requireDeclaredWidths(descriptor: SqlTypeDescriptor, context: string): void {
   if (
