@@ -477,7 +477,7 @@ it.each(
 );
 
 // A statement view's cursor (writer-chain holder growth) waits at admission; a read snapshot's
-// never queues (reviews of #41; testing/read-cursor-admission.test.ts).
+// never queues (testing/read-cursor-admission.test.ts).
 it.each([false, true])("waits at admission and can close the wait (%s)", async (cancel) => {
   const h = new Harness("strict", "memory"),
     p = await h.open();
@@ -836,8 +836,7 @@ for (const seed of seedsFor("next-write-stream-order-accounting", [0xb3cd]))
           }
           delta.add(low, 0, width, 2, 1, false);
           // One native array, paid first: the first leaf's slab, held alone with no leaf list of
-          // its own (#70 round 11 review, P2: the first slab, its list and the directory cost
-          // about 1 KB an order; round 9: leaves share slabs).
+          // its own (leaves share slabs, avoiding ~1 KB per order for a standalone slab and list).
           expect(constructed).toBe(1);
           orderReach.reach("funded retry");
           expect(delta.entryCount).toBe(2);
@@ -997,7 +996,7 @@ for (const seed of seedsFor("next-write-stream-memory-cancel", [0xb3cf]))
   }, 120_000);
 
 /**
- * #71 r5 review X2: `readOwn()` and `current()` views are bound to their statement (above every
+ * `readOwn()` and `current()` views are bound to their statement (above every
  * LSN) as its `view` is. An unfunded cursor on one that is not granted at once waits as the
  * statement's holder, with its holdings, and is served once pressure releases; never an
  * invariant error (XX000).

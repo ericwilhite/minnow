@@ -1,4 +1,4 @@
-/** R23/R25: cached dependencies do not replace task yields or cancellation checks. */
+/** Cached dependencies do not replace task yields or cancellation checks. */
 import { expect, it, vi } from "vitest";
 import { MemoryExtentSpace } from "../page/memory-extents.js";
 import { ExtentListKeeper, listedExtents } from "../storage/extent-list.js";

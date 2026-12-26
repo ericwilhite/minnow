@@ -1,4 +1,4 @@
-/** R25.5: normal startup is lazy; full native index integrity remains in audit/test open. */
+/** Normal startup is lazy; full native index integrity remains in audit/test open. */
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { expect, it } from "vitest";
 import { createIndexedDbBackend } from "../storage/indexeddb.js";

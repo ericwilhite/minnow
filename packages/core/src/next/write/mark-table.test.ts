@@ -3,15 +3,14 @@
  *
  * Law (memtable rule 2, write/memtable.ts): every buffer is charged before it exists and given
  * back with it; a deletion mark's table is explicitly sized, so what it holds is what it charged
- * (#70 round 12 review, P1: `Map`s of marks held up to 25 MB more than 32 B a mark paid for, and a
- * memtable's were not charged at all). A quote (`MarkTable.growth`) is never below the peak a
+ * (charging both durable and memtable marks rather than uncounted JS `Map`s). A quote (`MarkTable.growth`) is never below the peak a
  * batch of new marks charges, and a refused resize changes nothing.
  *
  * Generated: sequences of marks (new and restamped), unmarks, prunes and clears over a position
  * range that makes tables resize up and down, with a budget that refuses past a random limit; and
  * a table filled past a growth point, pruned of all but a few marks, then given a quoted batch
- * (#70 round 13 review, P2: tombstones a batch may reuse before its first resize, where the quote
- * had counted an assumed shrink as headroom and quoted −14,592 B for a batch that grew 384 B).
+ * (reusing tombstones before the first resize must not count an assumed shrink as headroom and
+ * under-quote a growing batch).
  */
 import fc from "fast-check";
 import { afterAll, expect, it } from "vitest";

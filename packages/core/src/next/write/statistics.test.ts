@@ -1,5 +1,5 @@
 /**
- * Persisted planning statistics (`TableRoot.statistics`, ruling on Gate A reopen): an open reads
+ * Persisted planning statistics (`TableRoot.statistics`): an open reads
  * one statistics blob per table and no group root, and the planning summary after a reopen is the
  * one maintained before it, across generated flushes of int and text columns with NULLs.
  */

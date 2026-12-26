@@ -602,8 +602,7 @@ async function history(h: History, withR = true, released?: () => void): Promise
         });
       }
       // The flushes and merges those writes scheduled end first: one still running when the step
-      // began decided by timing whether it waited (the H2 pin was written, or waited and
-      // was refused, run to run, on r2 and here). Only the H7 pins keep it running.
+      // began would decide by timing whether it waited. Only the H7 pins keep it running.
       if (h.flushRunning !== true) await path.quiesce();
       if (h.spilled === true) {
         spillFlush = new Promise((resolve) => {
@@ -919,7 +918,7 @@ it("keeps a step's idle row credit while its metadata step waits", async () => {
 // writer's commit and merge credit is in use; once the step waits on it, that credit is freed (the
 // harness's `undo`) and lies idle in the writer's own accounts. It funds the growth: the step is
 // written. Without the re-check on a free, the growth waited beside it for memory only the other
-// holder's release gives, here never: the governor's stall detector ended it (3/3 on main).
+// holder's release gives, here never, and the governor's stall detector ends it.
 it("funds a relief flush's growth from the writer's own credit freed while it waits, beside a holder kept for good", async () => {
   const outcome = await history(
     {
@@ -1395,9 +1394,9 @@ const typed = (answer: string) =>
 /**
  * Refused before the step's admission: an UPDATE's delete half grows its memtable's key delta
  * (`#deleteRows` → `KeyDelta.add`, 96 bytes), and reads the old versions' pages, before `admit`,
- * with no hold and no wait, and R queued first takes what they would grow into. Pre-existing on
- * main: the delta growth is typed (53200) and the step's exact charge funds it (pinned below); the
- * read is untyped (`ReadDeniedError`), the write path's unfunded reads (R* PR 4). Not this law's:
+ * with no hold and no wait, and R queued first takes what they would grow into. The delta growth
+ * is typed (53200) and the step's exact charge funds it (pinned below); the read is untyped
+ * (`ReadDeniedError`) because the write path's target reads are unfunded. Not this law's:
  * the hold starts at `admit`.
  */
 const deleteHalf = (h: History, outcome: Outcome) =>
@@ -1438,7 +1437,7 @@ function lawsOf(h: History, beside: Outcome, alone: Outcome | null): string[] {
       !typed(outcome.ended)
     )
       wrong.push("the statement's end typed");
-    // A pin moved mid-step holds the rest, never more than the row account holds (P2-2).
+    // A pin moved mid-step holds the rest, never more than the row account holds.
     if (outcome.floorAbove > 0) wrong.push("the row floor within the row account");
   }
   if (beside.r !== "none" && beside.r !== "served" && !beside.r.includes(" 53200 "))
@@ -2293,7 +2292,7 @@ const CANCEL_SHAPES: fc.Arbitrary<Cancelled> = fc
     late: fc.boolean(),
   })
   .map((o) =>
-    // The review's 32: 4 × 1 MiB untight (memtables of 2 or the default), or 6 or 8 × 512 KiB tight.
+    // 4 × 1 MiB untight (memtables of 2 or the default), or 6 or 8 × 512 KiB tight.
     o.bRows === 4 ? { ...o, bWidth: MiB, tight: false } : { ...o, memtableRows: 2, tight: true },
   );
 const CANCEL_WIDER: fc.Arbitrary<Cancelled> = fc
@@ -2310,7 +2309,7 @@ const CANCEL_WIDER: fc.Arbitrary<Cancelled> = fc
     leftKiB: fc.constantFrom(1024, 2048),
     late: fc.boolean(),
   })
-  // A up to the review's 4 MiB: B's next transaction begins beside the other holder, and its begin's
+  // A up to 4 MiB: B's next transaction begins beside the other holder, and its begin's
   // metadata must fit in what is left (a holder that never lets go would stall it by construction).
   .filter((o) => o.bRows * o.bWidth <= 6 * MiB);
 
@@ -2526,8 +2525,7 @@ for (const [holder, shape] of RELIEF)
 // A statement that deletes a parent's row runs the parent-side check at its end (`#actions`:
 // `#deleted` or `#inOrder` reads the children's index for the key); its refused read is inside the
 // check's mapping: 53200, typed, not the untyped ReadDeniedError, before the statement's effect is
-// kept. Forced: the children's index read refuses only under those two, alone and beside R. The
-// read's funding is R* PR 4's.
+// kept. Forced: the children's index read refuses only under those two, alone and beside R.
 it("refuses a parent-side foreign-key check's read at the statement's end, typed", async () => {
   const index = ViewIndex.prototype;
   // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (call)
@@ -2601,7 +2599,7 @@ it("refuses a parent-side foreign-key check's read at the statement's end, typed
 // The 53200 mapping covers the check's own reads only. Around all of `#actions`, a cascade's or SET
 // NULL's child write refused memory would be answered "statement constraint check … other sessions
 // hold", alone too. Forced: the child write (`#deleted`'s `applyDelete` or `applyUpdate`) is
-// refused as its old rows' read is, untyped until R* PR 4 funds it. Alone, the statement's end
+// refused as its old rows' read is (untyped). Alone, the statement's end
 // answers that refusal as it is, with its own type and text.
 it("keeps a cascade's or SET NULL's own refusal at the statement's end, not the check's", async () => {
   const writer = TableWriterImpl.prototype;

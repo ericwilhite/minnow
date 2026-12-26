@@ -184,7 +184,7 @@ describe("foreign-key actions", () => {
     await harness.close();
   });
 
-  describe("cycles end, as PostgreSQL's (review B3-p2a-2 follow-up: can the action loop hang?)", () => {
+  describe("cycles end, as PostgreSQL's", () => {
     // The loop ends because each round consumes one parent check, and new checks come only from a
     // live row deleted or a referenced key changed. A row is changed at most once per statement
     // by the actions (onRepeat "first"), and deleted rows are not live. Each case here would

@@ -1,4 +1,4 @@
-/** B4's bounded provider contract: one logical prefix survives publication without new outputs. */
+/** Bounded provider contract: one logical prefix survives publication without new outputs. */
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
@@ -1496,7 +1496,7 @@ for (const seed of seedsFor("next-bounded-memory-destination", [0xb04e]))
                       start + capacity === s.n ? null : capacity < hint.rowCount ? "need" : "full",
                     );
                     if (wide && maxRows === 1 && start === 0) {
-                      // Review P2: an int128 coefficient fits a prepared one-slot wide output.
+                      // An int128 coefficient fits a prepared one-slot wide output.
                       expect(result.reason).toBe("full");
                       expect(values(out.flat)).toEqual([expected[0]]);
                       reach.reach(

@@ -96,8 +96,8 @@ import {
  * The reads a statement makes of stored rows and index pages, marked where they are entered: the
  * target rows' read (write/rows.ts `readRows`), an index's holders scanned (write/index-scan.ts
  * `scanIndexHolders`), and the view's index readers (`ViewIndex`: arbiter resolution, foreign-key
- * and unique checks). They grow the row account on demand, outside any step; their funding is R*
- * PR 4's (LIVE_WRITE_TARGET_READS_UNADMITTED). `watchSteps` counts what grows while one runs as
+ * and unique checks). They grow the row account on demand, outside any step
+ * (LIVE_WRITE_TARGET_READS_UNADMITTED). `watchSteps` counts what grows while one runs as
  * its own tally, and any other growth outside a step as a failure.
  */
 const reads = vi.hoisted(() => {
@@ -1857,8 +1857,8 @@ it("reaches the live key batch states it checks", () => {
 
 it("reaches the live delete, update and arbiter step states it checks", () => {
   writerSteps.assertReached();
-  // The marked reads' growth outside any step is measured, not judged (R* PR 4 funds it,
-  // LIVE_WRITE_TARGET_READS_UNADMITTED): still seen, so its measure has not gone dark.
+  // The marked reads' growth outside any step is measured, not judged
+  // (LIVE_WRITE_TARGET_READS_UNADMITTED): still seen, so its measure has not gone dark.
   process.stderr.write(
     `live write target reads: ${String(readTally.statements)} statements grew the row account outside a step, at most ${String(readTally.largest)} B (${readTally.kind})\n`,
   );

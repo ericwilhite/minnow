@@ -3,7 +3,7 @@
  * the writer turn is bounded beside it (`servableNow`, `NativeGrantGroupOptions.returns` and
  * `onLeave`). Real concurrent `growTo` calls, observed through the drain.
  *
- * Law (memory/README.md, GOVERNOR-WAIT-POLICY point 5; lead ruling 2026-11-24 on #71's review):
+ * Law (memory/README.md, GOVERNOR-WAIT-POLICY point 5):
  * each queued job returns the credit its own completion returns, and an account several jobs name
  * is credited once. A job withdrawn leaves the owner's record before the drain its withdrawal
  * starts, as a served one does in the drain that serves it.
@@ -149,8 +149,8 @@ it("drops a withdrawn growth's record before the drain its withdrawal starts", a
   expect(governor.usedBytes).toBe(0);
 });
 
-it("bounds a statement without the writer turn by what the writer's queued growth holds (r2 N1b)", async () => {
-  // #71 r2 P2 with the real owner: the writer holds 8 MiB of rows and queues 5 of metadata growth
+it("bounds a statement without the writer turn by what the writer's queued growth holds", async () => {
+  // With the real owner: the writer holds 8 MiB of rows and queues 5 of metadata growth
   // (its own work: it names its accounts); a statement that does not hold the turn keeps 8 and
   // asks 1. The growth never fits beside the statement (8 + 8 + 5 > 20), and the writer cannot
   // release its rows before it is served: refused at once, never a stall.
@@ -197,7 +197,7 @@ it("bounds a statement without the writer turn by what the writer's queued growt
 });
 
 it("counts the writer's holdings finite while its other work runs, and decides again when it ends", async () => {
-  // Per-work release (R* PR 2, lead ruling 2026-11-24): as N1b, but another job of the writer is
+  // Per-work release under R*: as above, but another job of the writer is
   // running (served, not queued). It returns what the writer holds when it ends, and that end
   // wakes the queue: until then the statement's step waits; then it is decided exactly (here
   // 8 + 8 + 5 > 20: refused).
@@ -249,7 +249,7 @@ it("counts the writer's holdings finite while its other work runs, and decides a
   }
 });
 
-it("leaves nothing listed when the growth throws before its wait (#131 gate P3-3)", async () => {
+it("leaves nothing listed when the growth throws before its wait", async () => {
   const { governor, credits, statement, finite, extra } = await setting();
   // A queued-growth listener that throws: the growth was listed (its record, its watched frees)
   // before the wait it never reaches.

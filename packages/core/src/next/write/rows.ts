@@ -113,8 +113,8 @@ export function readRowColumns(
  * a stored page some of whose rows are not requested), so the total is never too large.
  *
  * A bulk UPDATE whose rows read at once exceed what the cap admits can never be served, whatever
- * else is released (Astra High P2: 60 rows of 5 MiB beside a live query were refused as transient,
- * the read judged one 1 MiB page at a time).
+ * else is released (judging one 1 MiB page at a time would misclassify an oversized read as
+ * transient beside a live query).
  */
 export class KnownReadBytes {
   readonly #bytes = new Map<string, number>();

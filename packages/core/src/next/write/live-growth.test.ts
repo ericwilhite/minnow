@@ -157,7 +157,7 @@ for (const seed of seedsFor("next-write-live-growth", [47301, 47302]))
         seed,
         numRuns: 16,
         examples: [
-          // The reviewed scenario: 16 MiB cap, two owners, about 6 MiB rows and 5 MiB steps.
+          // 16 MiB cap, two owners, about 6 MiB rows and 5 MiB steps.
           [16, 2, 43, 36],
           [16, 4, 38, 25],
           [32, 3, 45, 40],
@@ -245,7 +245,7 @@ for (const seed of seedsFor("next-write-retained-merge", [47303, 47304]))
         seed,
         numRuns: 24,
         examples: [
-          // The reviewed scenario: 1 MiB required metadata and an 8 MiB merge at an 8 MiB cap.
+          // 1 MiB required metadata and an 8 MiB merge at an 8 MiB cap.
           [8, 2, 16],
           [8, 2, 14],
           [16, 4, 12],

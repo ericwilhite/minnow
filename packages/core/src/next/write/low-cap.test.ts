@@ -247,7 +247,7 @@ for (const backend of ["memory", "indexeddb"] as const)
               }
               const expected: unknown[][] = [];
               for (let cycle = 0; cycle < s.cycles; cycle++) {
-                // A genuine estimate reservation, like the wide-batch estimate in B1's W5M repro.
+                // A genuine estimate reservation, like a wide-batch estimate.
                 // Leave too little ordinary room for metadata growth or the next merge minimum.
                 const growth = governor.capBytes - governor.reserveBytes - governor.usedBytes - 1;
                 if (growth > 0)

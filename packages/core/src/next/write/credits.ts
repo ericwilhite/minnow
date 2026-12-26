@@ -1199,8 +1199,8 @@ export class WriteCredits {
           holdsCredit: this.holderChain,
           // Growth a statement waits for (a commit's preparation, a statement's metadata, rows
           // or catalog step): refused, transient, rather than left waiting for a cursor's caller
-          // or a live query's close (Fable P1: a statement's metadata minimum waited 29-45 s, or
-          // forever under a liveness lock, beside parked cursors).
+          // or a live query's close (otherwise a statement's metadata minimum can stall beside
+          // parked cursors).
           ...(funding === "commit" || statementWaits ? { statementWaits: true as const } : {}),
           grants: parts,
           ...(holdings === undefined ? {} : { holdings }),

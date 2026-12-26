@@ -128,7 +128,7 @@ describe("paged group directory", () => {
     await harness.close();
     const started = performance.now();
     path = await harness.open();
-    // Gate A tracks reopen time against directory size (target: ≤ 500 ms at 5M rows).
+    // Reopen time against directory size (target: ≤ 500 ms at 5M rows).
     console.info(
       `reopen with ${String(groups + 1)} groups: ${(performance.now() - started).toFixed(0)} ms, resident metadata ${String(path.residentMetadataBytes)} B`,
     );
@@ -145,7 +145,7 @@ describe("paged group directory", () => {
   }, 300_000);
 });
 
-describe("resident directory memory (review B3-p2a-2 #1)", () => {
+describe("resident directory memory", () => {
   it("charges the directory a table keeps resident, and an open that does not fit waits for a temporary holder", async () => {
     const harness = new Harness("relaxed", "memory", ROWS_PER_GROUP);
     // Every cache registered with the governor, so evictable bytes can be told from the rest.

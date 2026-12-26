@@ -1,6 +1,6 @@
 /**
- * Review B3-p2b-1 #3: a popular long key, and merges that fail.
- * - The reviewer's probe: eight runs of 800 row ids under one 1,000-byte key merge into pieces
+ * A popular long key, and merges that fail:
+ * - Eight runs of 800 row ids under one 1,000-byte key merge into pieces
  *   whose fences stay under the 1 MiB blob cap, and every entry is found.
  * - In the engine: eight flushes of 800 rows sharing one 1,000-byte secondary key merge, and the
  *   index still returns every row.
@@ -31,7 +31,7 @@ import {
 const FREE = { allocate: () => true, free: () => undefined };
 const MiB = 1024 * 1024;
 
-it("eight runs of 800 row ids under one 1,000-byte key merge within the fence bound (the reviewer's probe)", async () => {
+it("eight runs of 800 row ids under one 1,000-byte key merge within the fence bound", async () => {
   const harness = new Harness("strict", "memory");
   await harness.open();
   const writer = harness.space.beginWrite("probe inputs");
@@ -204,7 +204,7 @@ it("a merge that fails before its publish keeps its inputs and the write path he
   await harness.close();
 }, 120_000);
 
-it("independent merges of one popular key climb levels (review B3-p2b-2 B4, the reviewer's probe)", async () => {
+it("independent merges of one popular key climb levels", async () => {
   const harness = new Harness("strict", "memory", 4, undefined, { merges: { fanIn: 2 } });
   const path = await harness.open();
   let t = 0;

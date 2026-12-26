@@ -1,8 +1,8 @@
 /**
  * A transaction that stages more than `GROUPS_PER_PAGE` memtables of one table: its staged
  * directory spans two pages, which one write places in one extent. The next staging and the fold
- * at commit each release that directory, and must name the shared extent once (ruling R25:
- * storage/extent-list.ts refuses a release the list does not name). The generated histories in
+ * at commit each release that directory, and must name the shared extent once
+ * (storage/extent-list.ts refuses a release the list does not name). The generated histories in
  * staged-generated.test.ts cover the same release paths with small directory pages; this case
  * runs at the real page size, without that tuning.
  */

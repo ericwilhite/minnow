@@ -10,7 +10,7 @@ import {
   batch,
   rules,
 } from "./test-support.js";
-it("review: unclaimed staging walk gives timers a turn", async () => {
+it("unclaimed staging walk gives timers a turn", async () => {
   const h = new Harness("strict", "sim", 8, undefined, { merges: { mode: "off" } });
   const p = await h.open();
   let t = 0;

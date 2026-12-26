@@ -1,5 +1,5 @@
 /**
- * The resident group directory (groups.ts; ruling on review B3-p2a-3 findings 1, 2, 6): every
+ * The resident group directory (groups.ts): every
  * field round-trips through the typed columns (any address, checksum, null or present deletion
  * bitmap), a generation shares every chunk it does not change, every byte is charged before it
  * is allocated and returned by the last release, and the lookups agree with a plain array.

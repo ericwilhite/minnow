@@ -1,11 +1,11 @@
 /**
- * Review B3-p2c-1 #1: a staging publication that fails at any step (a part's group, its runs, the
+ * A staging publication that fails at any step (a part's group, its runs, the
  * staged directory, the root's encoding, its metadata charge, a write) gives back everything it
  * held before installation: the parts' space pins and their residual key deltas. Generated
  * (fast-check, `seedsFor`): the step, the part index (k > 0 included), the stage publication it
  * hits and how many times it happens. After every failure and rollback the pin count and the
  * write path's grant equal those of a fault-free rollback of the same transaction; afterwards
- * the path keeps staging and committing, and retired space is reclaimed (R8): no pin holds it.
+ * the path keeps staging and committing, and retired space is reclaimed: no pin holds it.
  */
 import fc from "fast-check";
 import { watchGrants } from "./test-support.js";
@@ -197,7 +197,7 @@ async function run(fault: Fault): Promise<void> {
     );
     if (trial > 0) reach.reach("repeated failures");
   }
-  // The path goes on: a large commit stages and folds; later publications reclaim (R8).
+  // The path goes on: a large commit stages and folds; later publications reclaim retired space.
   const { tx } = await large(3);
   await (
     await tx.commit(null)
@@ -217,7 +217,7 @@ async function run(fault: Fault): Promise<void> {
   await harness.close();
 }
 
-describe("a failed staging publication gives back what it held (review B3-p2c-1 #1)", () => {
+describe("a failed staging publication gives back what it held", () => {
   const SEEDS = seedsFor("next-write-staged-failure", [0x5a6e, 0x5a6f]);
   for (const seed of SEEDS)
     it(`generated failures at every step and part (seed ${String(seed)})`, async () => {
@@ -236,7 +236,7 @@ describe("a failed staging publication gives back what it held (review B3-p2c-1 
       );
     }, 600_000);
 
-  it("three failed stage publications leave the pin count at its baseline (the reviewer's probe)", async () => {
+  it("three failed stage publications leave the pin count at its baseline", async () => {
     let fail = false;
     const harness = new Harness("strict", "memory", 8, undefined, {
       merges: { mode: "off" },

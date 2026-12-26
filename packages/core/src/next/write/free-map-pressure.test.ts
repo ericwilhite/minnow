@@ -1,8 +1,8 @@
 /**
- * PROPOSAL "One memory governor", governor rules4/5 and extents.ts "Free space":
+ * Governor rules 4/5 and extents.ts "Free space":
  * freeing an owned range must complete while unused ordinary holdings fill the cap.
- * Replay review B3-p2d-5's seed598 shapes through the real write path and both stores.
- * Pressure is scoped to allocator mutation: B3's separate metadata/merge admission
+ * Replays fragmented free-space shapes through the real write path and both stores.
+ * Pressure is scoped to allocator mutation: separate metadata/merge admission
  * policy is intentionally not substituted into the production write path here.
  */
 import fc from "fast-check";

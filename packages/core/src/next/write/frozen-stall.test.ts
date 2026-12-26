@@ -1,5 +1,5 @@
 /**
- * Review B3-p2b-3 C1: a commit spanning memtables can only flush whole. When frozen memtables pass
+ * A commit spanning memtables can only flush whole. When frozen memtables pass
  * their cap and their commit continues into the live memtable, begin() freezes that committed
  * tail so the commit flushes, instead of waiting on a flush that can never run. The wait yields a
  * task each round and stops if a round changes nothing.
@@ -70,7 +70,7 @@ async function table(path: WritePathImpl): Promise<number> {
 
 describe("frozen memtables whose commit continues into the live one", () => {
   for (const logRecycleBytes of [8 * 1024 * 1024, 64 * 1024 * 1024])
-    it(`one 1,500-row commit over 1-row memtables (log bound ${String(logRecycleBytes >> 20)} MiB; the reviewer's probe)`, async () => {
+    it(`one 1,500-row commit over 1-row memtables (log bound ${String(logRecycleBytes >> 20)} MiB)`, async () => {
       const harness = new Harness("strict", "memory", 1, undefined, { logRecycleBytes });
       const path = await harness.open();
       const t = await table(path);
@@ -92,9 +92,9 @@ describe("frozen memtables whose commit continues into the live one", () => {
       await harness.close();
     }, 300_000);
 
-  // The reviewer's probe used 1 MiB values. 1,000,000-byte values keep its shape (a commit over
-  // many memtables past the frozen cap); the flush stores them out of line (page/large-value.ts).
-  it("21 values of 1,000,000 bytes over 4-row memtables in one commit (the reviewer's second probe)", async () => {
+  // 1,000,000-byte values span many memtables past the frozen cap; the flush stores them out of
+  // line (page/large-value.ts).
+  it("21 values of 1,000,000 bytes over 4-row memtables in one commit", async () => {
     const harness = new Harness("strict", "memory", 4, undefined, {
       logRecycleBytes: 256 * 1024 * 1024,
     });

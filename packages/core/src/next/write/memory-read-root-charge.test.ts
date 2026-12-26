@@ -1,6 +1,6 @@
 /**
  * A memory read through the owner's metadata caches needs no more than the same read without
- * them (review of #61, P1).
+ * them.
  *
  * Law: a cache may make a read cheaper, never make it need more (format/manifest-codec.ts
  * `OptionalParseBudget`: "Optional probes must not increase a sizing pass's mandatory admission
@@ -11,7 +11,7 @@
  * minimum plus 1 KiB was refused (`required` above the uncached one).
  *
  * The baseline is the same read with the caches out of reach: its pages are a wrapper the owner's
- * caches do not resolve (as before #61). The cached read runs warm (its root view admitted by an
+ * caches do not resolve. The cached read runs warm (its root view admitted by an
  * earlier read), on a wide table, so the view's overhead is well above the 1 KiB margin.
  */
 import { expect, it } from "vitest";

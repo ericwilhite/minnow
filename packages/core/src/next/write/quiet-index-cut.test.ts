@@ -1,4 +1,4 @@
-/** Ruling 1 / format/manifest.ts: a root's catalog only names covered index builds.
+/** format/manifest.ts: a root's catalog only names covered index builds.
  * Quiet-build eligibility and the chosen cut are one observation. Writes after it stay
  * in their ordinary indexed memtables/WAL, even while root assembly awaits storage.
  */

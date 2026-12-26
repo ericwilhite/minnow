@@ -193,7 +193,7 @@ export function tableInput(
 
 /**
  * A write path that can be reopened over the same store: the simulated disk by default (crash
- * model), or the memory backend (`"memory"`) for benchmarks. The data space is B1's extent space
+ * model), or the memory backend (`"memory"`) for benchmarks. The data space is the extent space
  * (`openExtentSpace`) with format's reachability walk over the write path's manifest codecs.
  */
 export class Harness {

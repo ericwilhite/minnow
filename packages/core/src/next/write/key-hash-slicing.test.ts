@@ -2,11 +2,9 @@
  * A sorted key-delta traversal (`KeyDelta.forEachSorted`) checks its cancellation and the task
  * clock at a bounded interval of entries, whatever the keys' fan-out.
  *
- * Law: ruling R23.2/R23.5 (exec/slices.ts, task.ts) — long loops check the deadline per chunk of
- * work; `check` (the traversal's cancellation) runs at every checkpoint. The traversal walked 128
- * keys between its outer checkpoints and counted entries per key, so keys of up to 127 entries
- * never reached the per-key interval: 128 keys × 127 entries (16,256 visits) ran between two
- * checks (Astra 1.0 review, P3). The count now carries across keys.
+ * Law (exec/slices.ts, task.ts): long loops check the deadline per chunk of
+ * work; `check` (the traversal's cancellation) runs at every checkpoint. Counting entries per key
+ * lets 128 keys × 127 entries (16,256 visits) run between checks, so the count carries across keys.
  *
  * Generated: deltas of many keys with a fan-out from 3 to 127 entries (in row order, reverse or
  * shuffled); every entry is visited once in (key, row) order, and at most 256 visits fall

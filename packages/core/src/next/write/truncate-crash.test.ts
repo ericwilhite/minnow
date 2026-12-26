@@ -7,7 +7,7 @@
  *
  * Law: PostgreSQL TRUNCATE is transactional (it commits and rolls back atomically); the write
  * path's durability contract (access/write-path.ts: an acknowledged commit survives a crash);
- * R25 (every root reaches what its extent list names, checked by the audit in `verify`).
+ * and extent-list reachability (every root reaches what its extent list names, checked by `verify`).
  */
 import { it, vi } from "vitest";
 import type { SimDisk } from "../storage/sim-disk.js";

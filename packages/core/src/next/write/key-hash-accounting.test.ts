@@ -113,7 +113,7 @@ it("pays the initial arrays before field constructors run", async () => {
 });
 
 it("charges a delta's objects beside its arrays when asked (replay's staged memtables)", () => {
-  // #70 round 8: twelve arrays' headers and the delta, freed with the rest.
+  // Twelve arrays' headers and the delta, freed with the rest.
   const paid = ledger();
   const plain = ledger();
   const delta = new KeyDelta(paid.charge, KEY_DELTA_OBJECT_BYTES);

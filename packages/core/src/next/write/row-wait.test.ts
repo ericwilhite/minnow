@@ -2,8 +2,8 @@
  * A write step that relief cannot fund waits in the governor beside its statement's holdings
  * (`#waitForRows`), and is served once another holder releases: never refused part way.
  *
- * Before (#56 at 9ddbec1be) the memtable charge refused here ("write path memtable needs a
- * minimum above the cap … 0 available"), though the step fits once the other holder releases.
+ * The memtable charge must wait rather than refuse while another holder temporarily fills the cap,
+ * because the step fits once that holder releases.
  * Through SQL the shape needs a statement admitted beside another connection's read whose
  * memory then runs out under its rows (multi-row-beside-read.test.ts keeps that law); here the
  * pressure is placed directly: the writer's idle credit is allocated, and another holder takes
