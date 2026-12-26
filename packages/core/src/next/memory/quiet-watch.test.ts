@@ -17,6 +17,7 @@ import {
   QUIET_TICKS,
   type QuietOwner,
   reserveFor,
+  SESSION_BYPASS_LIMIT,
   type WaitingHoldings,
 } from "./governor.js";
 
@@ -411,6 +412,76 @@ it("leaves a wait for another client's open transaction alone", async () => {
   const wait = work(governor, { applies: false });
   await pause();
   expect(wait.error).toBeNull();
+});
+
+/**
+ * A request that was passed twice goes first, and waits: a byte that no figure names is in its way.
+ * The statement with the turn comes behind it, beside a live query's rows.
+ */
+async function heldBack(first: "keeps memory" | "keeps nothing", bytes: number) {
+  const test = await setup();
+  const { governor, hold, ask, statement } = test;
+  // Of its two bytes one is the live query's; the other is for a page that a reader pins.
+  const cache = governor.registerCache({
+    label: "cache",
+    evictableBytes: 0,
+    pinnedBytes: 1,
+    evict: () => 0,
+  });
+  expect(cache.charge(2)).toBe(true);
+  opened.push({
+    close: () => {
+      cache.release(2);
+      cache.unregister();
+    },
+  });
+  const own = await hold("statement", 1),
+    others = await hold("others", 1),
+    rows = first === "keeps memory" ? await hold("rows", 1) : null;
+  const turn = statement([own]);
+  const kept = USABLE - governor.usedBytes;
+  // It fits beside all that is named, and not beside the byte that is not. `others` ends.
+  const passed = ask(
+    "passed",
+    kept + 2,
+    rows === null ? {} : { holdings: () => ({ grants: [rows] }) },
+  );
+  for (let i = 0; i < SESSION_BYPASS_LIMIT; i++)
+    expect(await after(ask("other", 1, { holdings: () => ({ grants: [others] }) }))).toBe("served");
+  const behind = ask("query#1/buffers", bytes, turn);
+  return { ...test, passed, behind, others };
+}
+
+it.each(["keeps memory", "keeps nothing"] as const)(
+  "lets those behind a request that goes first have their turn once nothing runs: it %s",
+  async (first) => {
+    const { governor, passed, behind, others } = await heldBack(first, MiB);
+    // While another query runs, its end may serve the one that was passed: the order stands.
+    expect(await after(behind)).toBe(PENDING);
+    others.close();
+    expect(await after(behind)).toBe("served");
+    expect(await after(passed, 0)).toBe(PENDING);
+    expect(governor.queueLengths.session + governor.queueLengths.admissions).toBe(1);
+  },
+);
+
+it.each(["keeps memory", "keeps nothing"] as const)(
+  "refuses the statement with the turn behind a request that goes first when it does not fit: it %s",
+  async (first) => {
+    const { behind, others } = await heldBack(first, SHORT);
+    others.close();
+    expect(await after(behind)).toMatchObject(refused);
+  },
+);
+
+it("refuses the statement with the turn behind a request that goes first, though a read waits", async () => {
+  const { governor, behind, others } = await heldBack("keeps memory", SHORT);
+  // Reads come before statements, so the queues of these are not looked at while it waits.
+  const read = settled(others.makeRoom?.(CAP - WRITER) ?? Promise.resolve());
+  expect(governor.queueLengths.reads).toBe(1);
+  expect(await after(behind)).toMatchObject(refused);
+  others.close();
+  expect(await read).not.toBe("served");
 });
 
 it("watches nothing once the writer has closed", async () => {

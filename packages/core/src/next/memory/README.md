@@ -133,6 +133,8 @@ everything the waiting session requests keep. One that needs their memory waits 
   writers that keep nothing wait at the turnstile (`Governor.turnstile`), so the writer goes idle and
   can return memory. The turnstile opens when that request is served, or when the writer goes idle
   and the request still cannot be served. A writer that keeps memory while it waits skips it.
+- A request that goes first holds back those behind it only while something runs that could serve it.
+  When nothing does, the backstop ends its precedence and looks at those behind it again.
 - Every place that frees the writer's slot reports the end of the turn, a cancelled `begin` and
   maintenance too. One that did not would leave new writers at the turnstile.
 

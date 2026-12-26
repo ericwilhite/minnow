@@ -2670,6 +2670,9 @@ export class Governor implements MemoryGovernor {
     };
   }
 
+  /** The passed request that waits while the last pass held those behind it back. */
+  #goesFirst: Request | null = null;
+
   readonly #workWaits = new Set<WorkWait>();
 
   /** `MemoryGovernor.waitForWork`. */
@@ -2769,6 +2772,16 @@ export class Governor implements MemoryGovernor {
         if (!parked.has(grant)) return null;
         callers = true;
       }
+      // Nothing runs, so what the request that goes first waits for does not come. Those it holds
+      // back may fit, or keep what it needs: they are looked at again, and none is refused yet.
+      const first = this.#goesFirst;
+      if (first !== null && ahead === undefined && waiting.length > 1 && waiting.includes(first))
+        return () => {
+          // Once: a waiting read or growth keeps the drain from judging it again.
+          this.#goesFirst = null;
+          first.bypassed = first.passed = 0;
+          this.#drain();
+        };
       let youngest: Request | null = null;
       for (const request of waiting) {
         if (request.chain !== undefined && !request.statementWaits && request.holdings === null)
@@ -4128,9 +4141,11 @@ export class Governor implements MemoryGovernor {
    * `SESSION_BYPASS_LIMIT` times while that head does not need the session tier's credit (it fits
    * beside everything waiting session requests keep), the head goes first: served when it fits,
    * and until then nothing of the session tier is (bounded fairness; no knot, since the head
-   * waits only for finite holders).
+   * waits only for finite holders). A holder whose figure leaves out a byte it keeps would make
+   * that wait endless: the quiet watch then ends the head's precedence (`#stuckWait`).
    */
   #serveStatements(): void {
+    this.#goesFirst = null;
     for (const request of [...this.#admissions]) {
       if (request.holdings === null) continue;
       const raw = this.#holdingsOf(request);
@@ -4156,7 +4171,10 @@ export class Governor implements MemoryGovernor {
     ) {
       // The head alone, not the admissions behind it (#77 r3 review finding 9).
       this.#serve(this.#admissions, false, false, true, head);
-      if (this.#admissions[0] === head) return;
+      if (this.#admissions[0] === head) {
+        this.#goesFirst = head;
+        return;
+      }
     }
     // Aging within the session tier (#77 r3 review finding 4): its oldest request, once younger
     // ones have been served past it `SESSION_BYPASS_LIMIT` times, goes first while it does not need
@@ -4169,7 +4187,10 @@ export class Governor implements MemoryGovernor {
       !this.#needsSession(oldest)
     ) {
       this.#serve(this.#session, false, false, false, oldest);
-      if (this.#session[0] === oldest) return;
+      if (this.#session[0] === oldest) {
+        this.#goesFirst = oldest;
+        return;
+      }
     }
     const before = this.#progress;
     const waiting = [...this.#session];
