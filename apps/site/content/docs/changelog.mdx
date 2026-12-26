@@ -342,7 +342,8 @@ for the semver and stored-format compatibility policy.
   fails because of a later row, and `nextval()` no longer runs for rows it does not return.
 - **SQL that was refused (`@minnowdb/core`).** `INSERT INTO t SELECT ..., NULL` works for a column of any
   type, `NATURAL JOIN` works over subqueries and CTEs, `FETCH FIRST n ROWS WITH TIES` works with an ICU
-  collation, and quotes and comments work in every definition and default.
+  collation, and quotes and comments work in every definition and default. `QUOTE_LITERAL()` takes a
+  value of any type, and an integer constant past `2^53` returns as a `bigint`.
 - **Foreign keys (`@minnowdb/core`).** With `ON UPDATE CASCADE`, children stay with their own parent when
   an `UPDATE` moves keys between rows. When a `DELETE` reaches a table through two foreign keys, the
   actions run in PostgreSQL's order; before, a `CASCADE` could delete rows that a `RESTRICT` key

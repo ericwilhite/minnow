@@ -47,6 +47,9 @@ describe("lowering's errors carry PostgreSQL's SQLSTATE", () => {
       { sql: "INSERT INTO a VALUES (1, 2" },
       { sql: "CREATE TABLE (id int)" },
       { sql: "SELECT id FROM a UNION SELECT id, v FROM b" },
+      { sql: "BEGIN QUICKLY" },
+      { sql: "START WORK" },
+      { sql: "COMMIT QUICKLY" },
     ]);
   });
 
@@ -79,6 +82,9 @@ describe("lowering's errors carry PostgreSQL's SQLSTATE", () => {
       { sql: "SELECT nofunc(1)" },
       { sql: "SELECT abs('x', 1)" },
       { sql: "SELECT length(1, 2, 3)" },
+      // The names the parser gives to operators are no functions.
+      { sql: "SELECT MINNOW_JSON_GET('{}', 'a')" },
+      { sql: "SELECT MINNOW_JSON_GET_TEXT('{}', 'a')" },
       { sql: "SELECT sum(id, id) FROM a" },
       { sql: "SELECT CAST(1 AS notatype)" },
       { sql: "SELECT 1::notatype" },
@@ -96,6 +102,12 @@ describe("lowering's errors carry PostgreSQL's SQLSTATE", () => {
       { sql: "SELECT id FROM a GROUP BY v" },
       { sql: "SELECT sum(sum(id)) FROM a" },
       { sql: "SELECT id FROM a WHERE sum(id) > 1" },
+      { sql: "SELECT v FROM a HAVING v > 1" },
+      { sql: "SELECT id, count(*) FROM a GROUP BY id HAVING v > 1" },
+      { sql: "SELECT id FROM a WHERE row_number() OVER () > 1" },
+      { sql: "SELECT sum(v) OVER (GROUPS UNBOUNDED PRECEDING) FROM a" },
+      { sql: "UPDATE a SET v = 1 FROM a WHERE a.id = 1" },
+      { sql: "DELETE FROM a USING a WHERE a.id = 1" },
       { sql: "SELECT 'x'::integer" },
       { sql: "SELECT id FROM a WHERE id = 'x'" },
     ]);
