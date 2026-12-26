@@ -49,33 +49,29 @@ for the semver and stored-format compatibility policy.
 - **Renamed field (`@minnowdb/core`).** The result of `classifyError()` now has `sqlState` instead of
   `sqlstate`, to match the errors.
 - **Removed exports (`@minnowdb/core`, `@minnowdb/devtools`, `@minnowdb/kysely`).**
-  - The deprecated `LiveQuery` type is gone (use `LiveStore`), and so are the unused `ClientOptions`
-    and `RelayLifecycle` types.
-  - `@minnowdb/core/schema` now exports only the schema DSL, its row types, and `typedTable`; use
-    `db.migrate()` instead of the migration planner functions. The internal `@minnowdb/core/schema-wire`
-    subpath is removed (use `db.migrate()`).
-  - The `@minnowdb/core/worker/*` entries no longer export page helpers such as `deleteDatabase` and
-    `listDatabases`; import them from `@minnowdb/core/storage/*`.
-  - Root and `@minnowdb/core/client` internals are removed: `openOwner` / `Owner` (use
-    `MinnowDatabase.open()` or `installOwnerWorker()`), `DEFAULT_MEMORY_LIMIT_BYTES` (omit
-    `memoryLimitBytes` for the device-aware default), `subscribeClientStatus` (use
-    `db.onStatusChange()`), `ClientLifecycle`, `WritePathStats` (use `StorageStats`), and the
-    internal PostgreSQL-epoch helpers (`formatDate`, `formatTimestamp`, `parseDate`,
-    `parseTimestamp`, `timestampFromDate`, `unixMillisFromTimestamp`; query results already return
-    ISO 8601 strings and `Date` is accepted on input).
-  - `@minnowdb/core/live` internals are removed: `LiveState`, `LiveRows`, `liveValueBytes`,
-    `sameLiveValue`, `prepareLiveError`, `LIVE_ERROR_MAX_BYTES`, `LIVE_ERROR_SCRATCH_BYTES`,
-    `LIVE_UNACKED_DROP_MS`, `LiveDelivery`, and `LiveHandle` (use `db.liveQuery()` and `LiveStore`).
-  - `@minnowdb/core/json` no longer exports `parsePortableJson` (use `parseJson`).
-  - `@minnowdb/core/snapshots` no longer exports `SNAPSHOT_TRANSFER_BYTES`.
-  - `@minnowdb/core/storage/*` no longer exports internal layout and timeout constants
-    (`OPFS_NAMESPACE`, `INDEXEDDB_PREFIX`, `DEFAULT_DELETE_IN_USE_TIMEOUT_MS`,
-    `DEFAULT_IDB_PROBE_TIMEOUT_MS`, `DEFAULT_IDB_DELETE_BLOCKED_MS`; use `listDatabases()` and
-    `deleteDatabase()`).
-  - `@minnowdb/devtools` no longer exports `DevtoolsTarget` (use `DevtoolsAttachable` or
-    `DevtoolsClient`) or `elementName` (use `defineMinnowDevtools()`).
-  - `@minnowdb/kysely` no longer exports `MinnowKyselyDriver`, `MinnowKyselyIntrospector`, or
-    `MinnowQueryCompiler` (use `createKysely()` or `MinnowDialect`).
+  These names were internal. Use the replacement:
+  - `openNativeOwner`, `NativeOwner` → `MinnowDatabase.open()`, or `installOwnerWorker()` in a worker.
+  - `subscribeClientStatus(client, listener)` → `client.onStatusChange(listener)`.
+  - `DEFAULT_MEMORY_LIMIT_BYTES` → leave out `memoryLimitBytes`.
+  - `WritePathStats` → `StorageStats`. `LiveQuery` → `LiveStore`.
+  - `ClientLifecycle`, `ClientOptions`, `RelayLifecycle` → no replacement.
+  - `@minnowdb/core/schema-wire` and the migration planner functions of `@minnowdb/core/schema` →
+    `db.migrate()`. `@minnowdb/core/schema` now has only the schema DSL, its row types, and
+    `typedTable()`.
+  - `@minnowdb/core/live`: `NativeLiveState`, `LiveRows`, `LiveDelivery`, `LiveHandle`,
+    `liveValueBytes`, `sameLiveValue`, `prepareLiveError`, and the `LIVE_*` constants →
+    `db.liveQuery()`.
+  - `@minnowdb/core/snapshots`: `SnapshotClient`, `SnapshotOp`, `SnapshotRpc`, and
+    `SNAPSHOT_TRANSFER_BYTES` → `db.exportSnapshot()`, `db.importSnapshot()`, and their stream forms.
+  - `@minnowdb/core/json`: `parsePortableJson` → `parseJson`.
+  - `@minnowdb/core/storage/*`: `OPFS_NAMESPACE`, `INDEXEDDB_PREFIX`, and the `DEFAULT_*_MS` timeouts →
+    `listDatabases()`, `deleteDatabase()`, and their options.
+  - `@minnowdb/core/worker/*`: page helpers such as `deleteDatabase` and `listDatabases` → import them
+    from `@minnowdb/core/storage/*`.
+  - `@minnowdb/devtools`: `DevtoolsTarget` → `DevtoolsAttachable`. `elementName` → the text
+    `"minnow-devtools"`.
+  - `@minnowdb/kysely`: `MinnowKyselyDriver`, `MinnowKyselyIntrospector`, `MinnowQueryCompiler` →
+    `createKysely()` or `MinnowDialect`.
 - **`typedTable()` reads (`@minnowdb/core`).** `rows()` is replaced by `get(key)` and
   `all({ where, orderBy, limit })`. `update()` and `delete()` refuse duplicate keys.
 - **Core is a peer dependency (`@minnowdb/kysely`, `@minnowdb/react`, `@minnowdb/export`,
