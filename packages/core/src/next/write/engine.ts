@@ -1174,6 +1174,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     // The owner's queued growth names its holdings by the figure a statement holding the turn
     // counts them by: one function for what the writer keeps.
     credits.bindOwner(() => this.writerHoldings());
+    credits.bindStatementGrants(() => [...this.#keptWhileWaiting().grants]);
     // Per-work release: the owner's work running now beyond what waits in the governor for growth.
     credits.bindRunningWork(() =>
       Math.max(0, this.#flushesWriting + (this.#merging ? 1 : 0) - credits.queuedOwnWork),
@@ -1497,9 +1498,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
                     : 0,
           },
     );
-    const reclaimWriter = (requestedBytes?: number) => {
+    const reclaimWriter = (requestedBytes?: number, required = false) => {
       if (engine !== null) engine.#arenaPool.clear();
-      if (engine === null || !engine.#canRetireIdleForecasts()) return credits.reclaimRows();
+      if (engine === null || !engine.#canRetireIdleForecasts())
+        // Only a step that fails without it takes the next write's memory. What a statement or a
+        // cursor keeps for longer waits for it: a write from the cursor's loop needs it back.
+        return required && engine?.noWriteNear === true
+          ? credits.reclaimWriteForecasts()
+          : credits.reclaimRows();
       // Retire idle forecasts first; only spill live memtables/unpublished state when idle
       // forecast reclamation alone does not leave enough room for the waiting request.
       // When `released > 0` and the request already fits under `capBytes`, return so the
@@ -1518,7 +1524,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
     grant.onReclaimRequest(reclaimWriter);
     grant.onIdleRequest?.(() => {
       // An open transaction keeps what its commit was promised, between its statements too.
-      if (engine === null || engine.#holder !== null || !engine.#canRetireIdleForecasts()) return;
+      if (engine === null || engine.#holder !== null) return;
+      if (!engine.#canRetireIdleForecasts()) {
+        if (engine.noWriteNear) credits.reclaimWriteForecasts();
+        return;
+      }
       credits.reclaimIdleForecasts();
       // Rows still in memory are written out in the background, for the next statement's growth;
       // a few of them are not worth a flush each time a query meets its limit.
@@ -4454,6 +4464,20 @@ export class WritePathImpl implements WritePath, EngineHooks {
     });
   }
 
+  /** No transaction is open and no write, commit or staging runs: background work or a log append
+   * at most (`WriteCredits.reclaimWriteForecasts`). A log recycle and a compaction count as
+   * background work although they hold the writer slot: they write through the metadata budget. */
+  get noWriteNear(): boolean {
+    return (
+      !this.#recovering &&
+      this.#holder === null &&
+      !this.#claimed &&
+      this.#minimumRuns.size === 0 &&
+      this.#commitRuns.size === 0 &&
+      this.#stagingRuns.size === 0
+    );
+  }
+
   #canRetireIdleForecasts(): boolean {
     // This is a phase boundary, not a guess that a pending writer will soon finish.
     // A queued/retrying preparation must either recheck its own admission or keep
@@ -5027,6 +5051,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
     signal: AbortSignal,
   ): Promise<void> {
     const guard = retryGuard("native step stabilization");
+    // The first reader that opened after relief last lowered what this path keeps.
+    let later: number | null = null;
     for (;;) {
       guard.retry();
       this.#checkNativeStep(owner);
@@ -5082,7 +5108,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
       signal.throwIfAborted();
       this.#arenaPool.clear();
       this.#credits.reclaimNativeStep();
-      if (state !== this.#state || this.#grant.allocated < rows) continue;
+      if (state !== this.#state || this.#grant.allocated < rows) {
+        later = null;
+        continue;
+      }
 
       // Relief may have returned the old metadata forecast. Compare the next
       // complete step, not merely the currently funded (smaller) footprint, or
@@ -5090,9 +5119,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const nextBytes = this.#protectedNativeBytes(this.#metadataHeadroom(owner.catalog));
       if (nextBytes + rootBytes <= capacity && !this.#credits.hasLoans) continue;
       const version = this.#nativeSteps.version;
-      // Rows this statement's own reads borrow stay as long as it waits: only others can leave.
+      later ??= this.shared.readers.next;
+      // Rows this statement's own reads borrow stay as long as it waits: only others can leave. A
+      // reader that came later holds nothing that relief replaced: it is not waited for, or a
+      // stream of them would keep this statement, and the memory it holds, for good.
       if (
-        this.shared.readers.count > owner.nativeReaderCount ||
+        this.shared.readers.countBefore(later) > owner.nativeReaderCount ||
         this.#credits.hasActiveMerge ||
         this.#credits.hasLoans ||
         this.#flushing.size > 0 ||
@@ -7329,6 +7361,37 @@ export class WritePathImpl implements WritePath, EngineHooks {
       reclaimed = true;
     }
     return reclaimed;
+  }
+
+  /** `WritePath.flushCommittedRows`. */
+  async flushCommittedRows(signal: AbortSignal): Promise<void> {
+    if (this.#closed || this.#halted) return;
+    const committed: Array<{ readonly state: TableState; readonly memtable: Memtable }> = [];
+    let bytes = 0;
+    for (const state of this.#tables.values()) {
+      for (const memtable of state.view.memtables)
+        if (memtable.visibleRows(MAX_LSN) === memtable.rowCount) bytes += memtable.bytes;
+      const memtable = this.#liveContent(state);
+      if (memtable !== null && memtable.visibleRows(MAX_LSN) === memtable.rowCount)
+        committed.push({ state, memtable });
+    }
+    if (bytes < this.#governorCap / 8) return;
+    for (const { state, memtable } of committed) {
+      memtable.state = "frozen";
+      try {
+        this.#freezing(() => {
+          this.#setView(state, { ...state.view });
+        });
+      } catch {
+        // No memory for its pin: it stays as it was, and those frozen before it are flushed.
+        memtable.state = "live";
+        break;
+      }
+    }
+    this.#scheduleFlush();
+    await this.#commandLogMaintenance.wait(() => this.#appender.flush(), signal);
+    await this.#awaitFlushes(signal);
+    this.#check();
   }
 
   async #withStatementCommitWait<T>(work: Promise<T>): Promise<T> {

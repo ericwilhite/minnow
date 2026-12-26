@@ -10,6 +10,7 @@
  * wait, until the tries come as seldom as they get: then requests fail and the tries go on. What
  * would fail the same way each time (startup-errors.ts) ends this database.
  */
+import { reportListenerError } from "../report-error.js";
 import { StoreQuotaError, quotaRefusal } from "../storage-errors.js";
 import { MinnowDatabaseClient } from "./database-client.js";
 import type { ClientStatus } from "./api.js";
@@ -52,8 +53,8 @@ export class MinnowDatabase extends MinnowDatabaseClient {
       for (const listener of [...statusListeners]) {
         try {
           listener(next);
-        } catch {
-          /* Status listeners do not interrupt lifecycle transitions. */
+        } catch (error) {
+          reportListenerError(error);
         }
       }
     };

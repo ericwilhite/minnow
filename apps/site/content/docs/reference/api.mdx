@@ -57,17 +57,17 @@ description: Clean overview of Minnow 1.0 package entry points, client methods, 
 
 ### SQL & batch operations
 
-| Method                                                              | Description                                                                                |
-| ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| `db.query<TRow>(sql, params?, options?)`                            | Runs a read-only `SELECT` lock-free in parallel; returns `Promise<Result<TRow>>`.          |
-| `db.execute<TRow>(sql, params?, options?)`                          | Runs DML or DDL; returns `Promise<Result<TRow>>`.                                          |
-| `db.cursor<TRow>(sql, params?, options?)`                           | Streams `SELECT` results frame-by-frame (`AsyncIterable<Result<TRow>>`).                   |
-| `db.prepare(sql, options?)`                                         | Compiles a statement once for repeated `.query()` / `.execute()` / `.cursor()` calls.      |
-| `db.transaction(body, { readOnly?, signal? })`                      | Runs `body(tx)` atomically on a dedicated session; commits on return, rolls back on throw. |
-| `db.insert(table, rows, { ignoreConflicts?, returning?, signal? })` | Typed batch insert (`Record<string, Param>[]` or `ColumnarInput`).                         |
-| `db.upsert(table, rows, { conflictWhere?, returning?, signal? })`   | Typed batch upsert by primary key (rows or `ColumnarInput`); optional `conflictWhere`.     |
-| `db.update(table, rows, { returning?, signal? })`                   | Typed partial update by primary key (rows or `ColumnarInput`: key plus columns to set).    |
-| `db.delete(table, rows, { returning?, signal? })`                   | Typed batch delete by primary key (rows or `ColumnarInput` holding only the key).          |
+| Method                                                              | Description                                                                                                         |
+| ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `db.query<TRow>(sql, params?, options?)`                            | Runs a read-only `SELECT` lock-free in parallel; returns `Promise<Result<TRow>>`.                                   |
+| `db.execute<TRow>(sql, params?, options?)`                          | Runs DML or DDL; returns `Promise<Result<TRow>>`.                                                                   |
+| `db.cursor<TRow>(sql, params?, options?)`                           | Streams `SELECT` results frame-by-frame (`AsyncIterable<Result<TRow>>`).                                            |
+| `db.prepare(sql, options?)`                                         | Compiles a statement once for repeated `.query()` / `.execute()` / `.cursor()` calls.                               |
+| `db.transaction(body, { readOnly?, signal? })`                      | Runs `body(tx)` atomically on a dedicated session; commits on return, rolls back on throw.                          |
+| `db.insert(table, rows, { ignoreConflicts?, returning?, signal? })` | Typed batch insert (`Record<string, Param>[]` or `ColumnarInput`).                                                  |
+| `db.upsert(table, rows, { conflictWhere?, returning?, signal? })`   | Typed batch upsert by primary key (rows or `ColumnarInput`); optional `conflictWhere`.                              |
+| `db.update(table, rows, { returning?, signal? })`                   | Typed partial update by primary key (rows or `ColumnarInput`: key plus columns to set). Refuses a key listed twice. |
+| `db.delete(table, rows, { returning?, signal? })`                   | Typed batch delete by primary key (rows or `ColumnarInput` holding only the key).                                   |
 
 ### Live queries, schemas, diagnostics & snapshots
 

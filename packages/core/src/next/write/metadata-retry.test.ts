@@ -6,6 +6,8 @@
  *   between the growth and the attempt's allocation cannot take it back;
  * - credit the attempt itself moves out before refusing (a page read's charge handed to the cache)
  *   is funded again on the next target, so the retry does not fall short by the same bytes forever.
+ * A third keeps others from waiting for good: once the attempt is over, that credit is idle, and a
+ * request that waits for it is told so (memory/governor.ts: an idle owner's credit is finite).
  * Each history is bounded: at most three attempts, and the target never exceeds what the attempt
  * needs plus what it moved out.
  */
@@ -70,5 +72,70 @@ it("holds funded credit through the attempt and refunds what the attempt moved o
     handle.release(moved);
     handle.unregister();
   }
+  expect(governor.usedBytes).toBe(0);
+});
+
+it("wakes a waiting request once a funded attempt is over", async () => {
+  const governor = new Governor(32 << 20);
+  const grant = await governor.admit({ label: "metadata", minimumBytes: READ, spillable: true });
+  // As the write engine does: a change wakes the queue a microtask later, and a reclaim returns
+  // what is idle above the funded floor.
+  let open = true;
+  const wake = () => {
+    queueMicrotask(() => {
+      if (open) grant.release(0);
+    });
+  };
+  const budget = new MetadataBudget(
+    grant,
+    () => 0,
+    governor.capBytes,
+    async (wanted) => {
+      expect(grant.tryGrow(wanted - grant.held)).toBe(true);
+    },
+    wake,
+  );
+  grant.onReclaimRequest(() => {
+    const keep = Math.max(grant.allocated, budget.fundedBytes);
+    if (grant.held > keep) grant.release(grant.held - keep);
+  });
+  let attempts = 0,
+    served = false;
+  const stop = new AbortController();
+  const waiting: { ended: Promise<void> | null } = { ended: null };
+  await budget.retry(
+    async () => {
+      attempts++;
+      await Promise.resolve();
+      if (grant.held - grant.allocated < NEED)
+        throw new MetadataPressure(NEED, grant.allocated + NEED);
+      expect(grant.allocate(NEED)).toBe(true);
+      // Queued while the attempt runs: it fits once the attempt's credit comes back.
+      waiting.ended = governor
+        .admit({
+          label: "a query",
+          minimumBytes: governor.capBytes - governor.reserveBytes - READ,
+          spillable: false,
+          signal: stop.signal,
+        })
+        .then(
+          (query) => {
+            served = true;
+            query.close();
+          },
+          () => undefined,
+        );
+      budget.free(NEED);
+    },
+    () => undefined,
+  );
+  expect(attempts).toBe(2);
+  // Nothing else happens in the database from here on.
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(served, "the request was served").toBe(true);
+  stop.abort();
+  await waiting.ended;
+  open = false;
+  grant.close();
   expect(governor.usedBytes).toBe(0);
 });

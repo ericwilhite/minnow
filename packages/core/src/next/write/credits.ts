@@ -335,6 +335,17 @@ export class WriteCredits {
     this.holderChain.holdings = owner;
   }
 
+  #statementGrants: () => readonly Grant[] = () => [];
+
+  /**
+   * The grants the open statement keeps while it waits (the engine's `#keptWhileWaiting`: a native
+   * root's among them). Growth it waits for that carries no holdings of its own names them: they
+   * free nothing before that growth is served.
+   */
+  bindStatementGrants(grants: () => readonly Grant[]): void {
+    this.#statementGrants = grants;
+  }
+
   /** The bound permanent owner holdings, now (observation). */
   get ownerHoldingsBytes(): number {
     return this.#ownerHoldings();
@@ -673,6 +684,17 @@ export class WriteCredits {
   /** Return idle estimates only; live buffers, public loans and the row working minimum stay. */
   reclaimRows(): number {
     const released = releaseIdle(this.rows, Math.max(this.#rowMinimum, this.#rowsKept));
+    if (released) this.#changed?.();
+    return released;
+  }
+
+  /** Return what is kept for the next write's rows and its commit window. The owner's flushes and
+   * merges use neither, so it may be asked for while they run; the next write asks for it again.
+   * Rows and buffers that are live, and a window whose frames are not logged yet, stay. */
+  reclaimWriteForecasts(): number {
+    const released =
+      releaseIdle(this.rows, Math.max(this.#rowsKept, this.#workingMinimum().rows ?? 0)) +
+      releaseIdle(this.commits, this.#commitFloor());
     if (released) this.#changed?.();
     return released;
   }
@@ -1198,14 +1220,20 @@ export class WriteCredits {
           ...(holdings === undefined
             ? {
                 ...(this.#owner === null ? {} : { owner: this.#owner() }),
-                // While other work of the owner runs, what it holds is finite (`bindRunningWork`).
-                returns: () =>
-                  this.workRunning
+                returns: () => [
+                  // While other work of the owner runs, what it holds is finite
+                  // (`bindRunningWork`).
+                  ...(this.workRunning
                     ? []
                     : accounts.map((account, i) => ({
                         grant: account,
                         bytes: Math.max(0, account.held - (floors[i] ?? 0)),
-                      })),
+                      }))),
+                  // The statement that waits for this growth keeps its own grants until then.
+                  ...(awaited
+                    ? this.#statementGrants().map((kept) => ({ grant: kept, bytes: 0 }))
+                    : []),
+                ],
               }
             : {}),
           onLeave: leave,

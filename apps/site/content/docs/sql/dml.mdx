@@ -147,6 +147,8 @@ WHERE order_id = 'tmp:42'
 
 If child tables declare `FOREIGN KEY (order_id) REFERENCES orders (order_id) ON UPDATE CASCADE`, Minnow updates the parent and all referencing child rows atomically in the same statement. The same happens if you leave `ON UPDATE` out, also for a `NOT ENFORCED` foreign key. A `NOT ENFORCED` key that names an action does not run it, as in PostgreSQL. If the server already sent a copy of the permanent row, merge the child rows and delete the temporary parent inside one `db.transaction()` block.
 
+After the `UPDATE`, only the new key finds the row. A later `UPDATE`, `DELETE`, `db.update()`, or `db.delete()` that still uses the old key matches no row: it affects 0 rows and is not an error. So when your app keeps a queue of changes made with temporary IDs, replace the IDs in the queue too.
+
 ## Bulk writes without SQL parsing
 
 When you're loading or syncing hundreds or thousands of rows from JavaScript, skip SQL parsing and use the typed batch methods directly:
@@ -158,7 +160,7 @@ await db.update("products", [{ product_id: 1001, unit_price: 29.0 }]);
 await db.delete("products", [{ product_id: 1001 }]);
 ```
 
-All four methods take the same two input shapes: an array of row objects, or columns of equal length as `{ columns: { ... } }`. Every row object names the same columns (otherwise the call fails with `ParameterBindError`, SQLSTATE `08P01`); leave a column out of all rows to use its default. When a key appears twice in one call, `insert()` fails with SQLSTATE `23505` and `upsert()` with `21000`, while `update()` and `delete()` use its first row. The columnar form skips building one object per row, and plain arrays and typed arrays (`Float64Array`, `Int32Array`, `BigInt64Array`) both work:
+All four methods take the same two input shapes: an array of row objects, or columns of equal length as `{ columns: { ... } }`. Every row object names the same columns (otherwise the call fails with `ParameterBindError`, SQLSTATE `08P01`); leave a column out of all rows to use its default. When a key appears twice in one call, `insert()` fails with SQLSTATE `23505` and `upsert()` with `21000`, and `update()` throws a `TypeError`; `delete()` deletes that row once. The columnar form skips building one object per row, and plain arrays and typed arrays (`Float64Array`, `Int32Array`, `BigInt64Array`) both work:
 
 ```ts
 await db.update("products", {
@@ -166,4 +168,4 @@ await db.update("products", {
 });
 ```
 
-Batch writes honor every constraint, default, generated column, trigger, and full-text index. A few [triggers](/docs/sql/triggers#writing-to-a-table-that-has-a-trigger) do not work with `db.upsert()` yet. See [Batch writes & options](/docs/engine).
+Batch writes honor every constraint, default, generated column, trigger, and full-text index. A few [triggers](/docs/sql/triggers#writing-to-a-table-that-has-a-trigger) do not work with `db.upsert()` yet. See [Batch writes & options](/docs/engine), also for what happens with a key that is missing or listed twice.
