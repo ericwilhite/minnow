@@ -1,6 +1,6 @@
 /**
- * Review B3-p2a-2 probes for the write path (the catalog and divergence probes live with their
- * modules: lower/memory-catalog.test.ts, testing/divergences.test.ts).
+ * Review B3-p2a-2 probes for the write path (the catalog probes live with their module:
+ * lower/memory-catalog.test.ts).
  */
 import { describe, expect, it } from "vitest";
 import { autocommit, batch, column, Harness, INT, ints, tableInput } from "./test-support.js";

@@ -2,7 +2,6 @@ import { PGlite } from "@electric-sql/pglite";
 import { describe, expect, it } from "vitest";
 import type { SequenceAccess } from "../access/write-path.js";
 import { SequenceExhaustedError } from "../access/write-path.js";
-import { compileStatement } from "../../engine/query.js";
 import { createExecutor } from "../exec/create.js";
 import { EXECUTOR_COSTS } from "../exec/executor.js";
 import { chunkReads } from "../exec/scan.js";
@@ -806,16 +805,6 @@ describe("1.0 sequences against PGlite 18.3", () => {
         "ALTER TABLE t2 ADD COLUMN g INT GENERATED ALWAYS AS IDENTITY DEFAULT 5",
         "42601",
       );
-
-      // Shared compiler front end keeps ADD COLUMN SERIAL parsing intact.
-      const parsedStmt = compileStatement("ALTER TABLE Empty0 ADD COLUMN Ser SERIAL");
-      expect(parsedStmt.kind).toBe("add-column");
-      if (parsedStmt.kind === "add-column") {
-        expect(parsedStmt.table).toBe("Empty0");
-        expect(parsedStmt.column.name).toBe("Ser");
-        expect(parsedStmt.column.nullable).toBe(true);
-        expect(parsedStmt.column.defaultValue).toBeUndefined();
-      }
 
       // Non-empty table: adding SERIAL/IDENTITY requires rewriting existing rows -> 0A000 (never silent NULL).
       await pair.minnow.execute("CREATE TABLE nonempty (a TEXT)");

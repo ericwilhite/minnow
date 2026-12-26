@@ -1,4 +1,5 @@
-/** Lead ruling 2026-11-13: renderer2 uses PG TIME/ARRAY output, not original lexical spelling. */
+/** Full text of TIME, ARRAY and JSON values is PostgreSQL's output text; of others, what
+ * docs/sql/full-text-search.mdx says. */
 import { FTS_RENDERING_AUTHORITY } from "./divergences.js";
 import { PGlite } from "@electric-sql/pglite";
 import { expect, it } from "vitest";
@@ -11,7 +12,7 @@ import type { FlatVector } from "../vector/vector.js";
 import type { PhysicalType } from "../types.js";
 
 for (const seed of seedsFor("next-fts-render", [0xb7f7, 0xb7f8]))
-  it(`pins PostgreSQL canonical text and deliberate v1 differences (${String(seed)})`, async () => {
+  it(`renders values as PostgreSQL prints them, and the documented exceptions (${String(seed)})`, async () => {
     const pg = new PGlite(),
       random = mulberry32(seed),
       reach = createReach(`FTS renderer2 ${String(seed)}`, FTS_RENDER_REACH);

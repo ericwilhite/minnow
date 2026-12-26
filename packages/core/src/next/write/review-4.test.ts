@@ -1,8 +1,7 @@
 /**
  * Review B3-p2a-4 finding 3: a pending publication keeps the chunks its new directory shares with
  * the installed generation charged while it awaits, even if a drop meanwhile releases every
- * installed generation (the reviewer's probe). Findings 1 and 2 are in
- * testing/divergences.test.ts (write/ may not import testing/).
+ * installed generation (the reviewer's probe).
  */
 import { watchGrants } from "./test-support.js";
 import { expect, it } from "vitest";

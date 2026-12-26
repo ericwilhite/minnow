@@ -344,6 +344,27 @@ export class StatementRules {
     }
   }
 
+  /**
+   * Writes the row of `batch` for a trigger body: `work` gets it with its generated columns
+   * computed and its rules checked, in the memory of the statement (`bind`).
+   */
+  async writeOwn<T>(
+    id: number,
+    generated: boolean,
+    work: (complete: (row: Batch) => Promise<readonly Vector[]>) => Promise<T>,
+  ): Promise<T> {
+    const retry = this.#retry;
+    if (!retry) throw new TypeError("Trigger bodies need the statement's bound row rules");
+    const { pool, grant, signal } = retry;
+    try {
+      return await work((row) => this.prepare(id, row, generated, pool, grant, signal));
+    } finally {
+      this.retire(id);
+      pool.trimStep();
+      releaseIdle(grant);
+    }
+  }
+
   close(): void | Promise<void> {
     if (this.#closing) return this.#closing;
     for (const bound of this.#bound.values()) bound.close();

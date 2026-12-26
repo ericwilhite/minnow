@@ -45,25 +45,6 @@ describe("exact JSON numbers", () => {
     }
   });
 
-  // FINDING (1.0 bug): JSON_TABLE rounds JSONB numbers through IEEE-754 float64 when extracting
-  // into NUMERIC(35,16), returning "1.0000000000000000" and "9007199254740994.0000000000000000".
-  // Authority: PostgreSQL JSON_TABLE returns exact decimal values:
-  // [{ n: "1.0000000000000001" }, { n: "9007199254740993.0001000000000000" }].
-  it.fails("keeps JSON_TABLE NUMERIC extraction exact past 2^53", async () => {
-    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
-    try {
-      expect(
-        (
-          await database.query(`SELECT n FROM JSON_TABLE(
-            '[{"n":9007199254740993.0001},{"n":1.0000000000000001}]', '$[*]'
-            COLUMNS (n NUMERIC(35,16) PATH '$.n')) AS j ORDER BY n`)
-        ).rows(),
-      ).toEqual([{ n: "1.0000000000000001" }, { n: "9007199254740993.0001000000000000" }]);
-    } finally {
-      await database.close();
-    }
-  });
-
   for (const kind of ["indexeddb", "sim-disk"] as const) {
     it(`${kind}: preserves distinct values across reopen, grouping and ordered comparison`, async () => {
       const indexedDB = new IDBFactory();

@@ -23,8 +23,10 @@ import {
   slotIndex,
   validAt,
 } from "../exec/kernels/vectors.js";
+import { completeWrite, writeShape } from "../exec/modify-returning.js";
 import type { RowTriggerHooks } from "../exec/row-hooks.js";
 import { SORT_ROW_VIEW_BYTES } from "../exec/sort-row.js";
+import type { StatementRules } from "../exec/statement-rules.js";
 import type { PhysicalPlan, Rel } from "../ir/ir.js";
 import { MemoryAdmissionError } from "../memory-values.js";
 import type { Grant, MemoryGovernor } from "../memory/governor.js";
@@ -257,6 +259,8 @@ function materialize(
 export interface RowTriggerOptions {
   readonly plan: PhysicalPlan;
   readonly statement: Statement;
+  /** The row rules of every table the statement and the bodies write. */
+  readonly rules: StatementRules;
   readonly governor: MemoryGovernor;
   readonly label: string;
   readonly signal: AbortSignal;
@@ -290,7 +294,7 @@ function notedBytes(values: readonly WireValue[]): number {
 }
 
 export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
-  const { plan: statementPlan, statement, governor, label, signal, execute } = options;
+  const { plan: statementPlan, statement, rules, governor, label, signal, execute } = options;
   const { root: target } = statementPlan;
   if (target.op !== "modify") throw new TypeError("Row triggers need a modification");
   const { tableId } = target;
@@ -384,6 +388,12 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
         assigned: root.assigned,
         onRepeat: root.onRepeat,
       });
+      const { kind } = root;
+      const written = statement.catalog.table(body.targetTableId);
+      if (!written) throw new TypeError("Missing trigger body table");
+      const shape = writeShape(root, written);
+      const generated = root.deferGenerated === true;
+      const ruled = kind !== "delete" && (generated || written.checks.length > 0);
       const types = root.input.output.map((c) => c.type);
       for (const frame of frames) {
         signal.throwIfAborted();
@@ -422,9 +432,25 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
           selection: null,
           columns,
         };
-        const count = await writer[root.kind](batch, null);
-        if (count > 0 && root.kind !== "insert")
-          statement.noteFtsMutation(body.targetTableId, root.kind);
+        let count = 0;
+        if (ruled) {
+          const one = { rows: new Uint16Array(1), count: 1 };
+          for (let row = 0; row < batch.length; row++) {
+            signal.throwIfAborted();
+            one.rows[0] = row;
+            const own = { ...batch, selection: one };
+            count += await rules.writeOwn(written.id, generated, async (complete) => {
+              const { columns } = await completeWrite(shape, own, complete);
+              return rules.withPrevalidated(written.id, async () =>
+                writer[kind]({ ...own, columns }, null),
+              );
+            });
+          }
+        } else {
+          const { columns } = await completeWrite(shape, batch, null);
+          count = await writer[kind]({ ...batch, columns }, null);
+        }
+        if (count > 0 && kind !== "insert") statement.noteFtsMutation(written.id, kind);
       }
     } finally {
       for (const frame of frames) frame.release();

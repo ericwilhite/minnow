@@ -33,7 +33,9 @@ describe("renames and drops refuse dependent catalog objects", () => {
       );
       await expect(db.migrate(schema([updated]))).rejects.toThrow(/CHECK|pos|depend/i);
       expect((await db.query("SELECT * FROM t")).columns.map((c) => c.name)).toEqual(["id", "qty"]);
-      await expect(db.execute("INSERT INTO t VALUES (2, -1)")).rejects.toThrow();
+      await expect(db.execute("INSERT INTO t VALUES (2, -1)")).rejects.toMatchObject({
+        sqlState: "23514",
+      });
     } finally {
       await db.close();
     }
@@ -62,7 +64,9 @@ describe("renames and drops refuse dependent catalog objects", () => {
         pid: column.integer().references("p", "id", { onDelete: "cascade" }),
         qty: column.integer(),
       });
-      await expect(db.migrate(schema([p, renamedA], { views: [v] }))).rejects.toThrow();
+      await expect(db.migrate(schema([p, renamedA], { views: [v] }))).rejects.toThrow(
+        /prevents renaming t\.a/u,
+      );
       const renamedPid = table("t", {
         id: column.integer().unique(),
         a: column.integer(),
@@ -70,7 +74,9 @@ describe("renames and drops refuse dependent catalog objects", () => {
         parent: column.integer().renamedFrom("pid").references("p", "id", { onDelete: "cascade" }),
         qty: column.integer(),
       });
-      await expect(db.migrate(schema([p, renamedPid], { views: [v] }))).rejects.toThrow();
+      await expect(db.migrate(schema([p, renamedPid], { views: [v] }))).rejects.toThrow(
+        /prevents renaming t\.pid/u,
+      );
       const renamedQty = table("t", {
         id: column.integer().unique(),
         a: column.integer(),
@@ -78,7 +84,9 @@ describe("renames and drops refuse dependent catalog objects", () => {
         pid: column.integer().references("p", "id", { onDelete: "cascade" }),
         quantity: column.integer().renamedFrom("qty"),
       });
-      await expect(db.migrate(schema([p, renamedQty], { views: [v] }))).rejects.toThrow();
+      await expect(db.migrate(schema([p, renamedQty], { views: [v] }))).rejects.toMatchObject({
+        sqlState: "2BP01",
+      });
       expect((await db.query("SELECT * FROM t")).columns.map((c) => c.name)).toEqual([
         "id",
         "a",
@@ -115,7 +123,7 @@ describe("renames and drops refuse dependent catalog objects", () => {
         "DROP TABLE p",
         "DROP TABLE audit",
       ]) {
-        await expect(db.execute(sql), sql).rejects.toThrow();
+        await expect(db.execute(sql), sql).rejects.toMatchObject({ sqlState: "2BP01" });
       }
       // Like PostgreSQL, renaming a column bound by a foreign key succeeds by column identity and
       // keeps the foreign key enforced; unreferenced columns also rename cleanly.
@@ -165,7 +173,9 @@ describe("renames and drops refuse dependent catalog objects", () => {
         sql: "SELECT id, nonexistent FROM orders",
         columns: { id: column.integer(), nonexistent: column.string() },
       });
-      await expect(db.migrate(schema([v3], { views: [summary, badView] }))).rejects.toThrow();
+      await expect(db.migrate(schema([v3], { views: [summary, badView] }))).rejects.toMatchObject({
+        sqlState: "42703",
+      });
       expect((await db.query("SELECT * FROM orders")).columns.map((c) => c.name)).toEqual([
         "id",
         "total",

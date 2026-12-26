@@ -1,16 +1,8 @@
 /**
- * The generated differential for the write path (review B3-p2a-1): seeded random workloads of the
- * statements the write path supports today, run on the write path, PostgreSQL (PGlite: the law) and
- * the current engine (`MinnowDatabase`) side by side. After every step the write path must agree
- * with PostgreSQL on each table's rows, on which statements failed and why (unique / foreign key),
- * and on what the indexes return; and the current engine must agree with PostgreSQL too, unless the
- * difference is a registered intended divergence (ruling R21, `divergences.ts`).
- *
- * The current engine runs each step inside a transaction and commits only when its outcome and
- * rows match PostgreSQL's. Otherwise it rolls back, the difference must match a registered
- * divergence, and the harness moves the engine's clock past the key-forwarding window (the only
- * entry so far) and runs the step again, which must then match exactly. So the comparison with the
- * current engine continues through every step of every seed.
+ * The generated differential for the write path: seeded random workloads of the statements it
+ * supports, run on the write path and on PostgreSQL (PGlite: the law) side by side. After every
+ * step both must agree on each table's rows, on which statements failed and why (unique / foreign
+ * key), and on what the indexes return.
  *
  * Statements: multi-row INSERT (duplicate keys, in the batch and against stored rows; NULLs in a
  * UNIQUE column), UPDATE by primary key (of a UNIQUE and an indexed column, and of the key itself,
@@ -21,10 +13,6 @@
  * middle of every run. Every seed runs under the real task clock and under clocks that force
  * a genuine task yield at every third or seventh deadline check. This exposes publication
  * interleavings without depending on CPU contention; no seed or workload step is omitted.
- *
- * The current engine always runs a step inside BEGIN … COMMIT / ROLLBACK (so it can be undone when
- * it differs); its autocommit behaviour for single statements is not compared. The write path and
- * PostgreSQL run single statements as autocommit.
  *
  * Limits: multi-level cascades, self references and composite keys are not generated (fk-actions
  * tests pin them), nor statements the write path does not take yet (ALTER TABLE, staged large
@@ -59,7 +47,6 @@ import {
   type Value,
 } from "../write/test-support.js";
 import { need } from "../write/bytes.js";
-import type { StatementFacts } from "./divergences.js";
 
 const SEEDS = seedsFor("next-write-differential", [0xd1ff, 7, 4242, 90210, 31337, 2718]);
 const CASES = SEEDS.flatMap((seed) => [0, 3, 7].map((clockEvery) => ({ seed, clockEvery })));
@@ -95,9 +82,8 @@ function classifyNext(error: unknown): Outcome {
   throw error;
 }
 
-/** A SQL engine the write path is compared with: PostgreSQL (the law) or the current engine. */
+/** The SQL engine the write path is compared with. */
 interface Oracle {
-  readonly name: string;
   execute(text: string): Promise<void>;
   rows(text: string): Promise<Array<Record<string, unknown>>>;
   /** The constraint a failed statement broke; anything else is a harness error. */
@@ -108,7 +94,6 @@ interface Oracle {
 async function postgres(): Promise<Oracle> {
   const pg = await PGlite.create();
   return {
-    name: "PostgreSQL",
     execute: async (text) => {
       await pg.exec(text);
     },
@@ -129,18 +114,18 @@ async function runOn(
   oracle: Oracle,
   sqls: readonly string[],
   rollback: boolean,
-): Promise<{ outcome: Outcome; message: string | null; statement: number | null }> {
+): Promise<{ outcome: Outcome; message: string | null }> {
   const transaction = sqls.length > 1;
   if (transaction) await oracle.execute("BEGIN");
-  for (const [at, text] of sqls.entries())
+  for (const text of sqls)
     try {
       await oracle.execute(text);
     } catch (error) {
       if (transaction) await oracle.execute("ROLLBACK");
-      return { outcome: oracle.classify(error), message: errorText(error), statement: at };
+      return { outcome: oracle.classify(error), message: errorText(error) };
     }
   if (transaction) await oracle.execute(rollback ? "ROLLBACK" : "COMMIT");
-  return { outcome: "ok", message: null, statement: null };
+  return { outcome: "ok", message: null };
 }
 
 /** An error's message, with PostgreSQL's DETAIL appended (`message: detail`) when it has one. */
@@ -153,20 +138,31 @@ function errorText(error: unknown): string {
 const sql = (value: number | string | null) =>
   value === null ? "NULL" : typeof value === "number" ? String(value) : `'${value}'`;
 
-/** One generated operation: its SQL for the oracles and its write-path form. */
+interface StatementFacts {
+  readonly kind: "insert" | "update" | "delete" | "rekey";
+  /** The table it writes. */
+  readonly table: string;
+  /** Primary keys it writes: inserted rows' keys, a rekey's target. */
+  readonly newKeys: readonly number[];
+  /** Primary keys it finds rows by, a rekey's source included. */
+  readonly matchedKeys: readonly number[];
+  /** Keys of t it writes as references. */
+  readonly references: readonly number[];
+}
+
+/** One generated operation: its SQL for the oracle and its write-path form. */
 interface Op {
   readonly sql: string;
-  /** What it does, for the divergence registry (divergences.ts `StatementFacts`, without sql). */
-  readonly facts: Omit<StatementFacts, "sql">;
+  /** What it does, for the reach counters. */
+  readonly facts: StatementFacts;
   /** A parent delete or rekey: the key it removes from t (for the reach counters). */
   readonly removes?: number;
   readonly run: (statement: Statement, ids: Ids, step: StepLog) => Promise<unknown>;
 }
 
-/** What a step's write-path run did that the divergence facts need. */
 interface StepLog {
-  /** Keys of t a rekey moved a row away from, and where each moved. */
-  readonly moved: Array<readonly [from: number, to: number]>;
+  /** Keys of t a rekey moved a row away from. */
+  readonly moved: number[];
 }
 
 /** The child tables: each references t(id) and follows a rekey; they differ ON DELETE. */
@@ -328,7 +324,6 @@ class Workload {
           newKeys: [],
           matchedKeys: [id],
           references: [],
-          assigned: [1, 2], // t(id, u, v, s): u and v
         },
         sql: `UPDATE t SET u = ${sql(u)}, v = ${sql(v)} WHERE id = ${String(id)}`,
         run: async (statement, ids) => {
@@ -341,7 +336,7 @@ class Workload {
       };
     }
     if (kind < 56) {
-      // A rekey: references follow it (ON UPDATE CASCADE; the current engine always does).
+      // A rekey: references follow it (ON UPDATE CASCADE).
       const id = pick();
       const next = this.chance(0.3) ? pick() : this.int(80);
       return {
@@ -355,7 +350,7 @@ class Workload {
           await statement
             .table(ids.t, { assigned: [def?.columns[0]?.id ?? 0] })
             .update(batch(locators([at], ids.t), ints([next])), null);
-          if (next !== id) step.moved.push([id, next]);
+          if (next !== id) step.moved.push(id);
         },
       };
     }
@@ -382,7 +377,7 @@ class Workload {
           table: child,
           newKeys: [id],
           matchedKeys: [],
-          references: pid === null ? [] : [{ table: "t", value: pid }],
+          references: pid === null ? [] : [pid],
         },
         sql: `INSERT INTO ${child} VALUES (${String(id)}, ${sql(pid)})`,
         run: (statement, ids) =>
@@ -477,7 +472,7 @@ async function setUp(path: WritePathImpl): Promise<Ids> {
 
 /**
  * Runs statements in one write-path transaction that commits (or, with `rollback`, rolls back);
- * the first failure rolls the whole of it back, as the oracles' ROLLBACK does.
+ * the first failure rolls the whole of it back, as the oracle's ROLLBACK does.
  */
 async function transaction(
   path: WritePathImpl,
@@ -505,10 +500,10 @@ async function transaction(
   return "ok";
 }
 
-/** The write path's rows and index answers, checked against each oracle's rows. */
+/** The write path's rows and index answers, checked against the oracle's rows. */
 async function compare(
   path: WritePathImpl,
-  oracles: readonly Oracle[],
+  oracle: Oracle,
   ids: Ids,
   workload: Workload,
   step: string,
@@ -516,16 +511,12 @@ async function compare(
   const view = path.pin();
   try {
     const parents = byId(await rowsOf(view, ids.t));
-    for (const oracle of oracles) {
-      expect(parents, `t after ${step} (${oracle.name})`).toEqual(
-        await oracleRows(oracle, "t", "id, u, v, s"),
-      );
-      for (const child of CHILDREN)
-        expect(
-          byId(await rowsOf(view, ids.children[child.name])),
-          `${child.name} after ${step} (${oracle.name})`,
-        ).toEqual(await oracleRows(oracle, child.name, "id, pid"));
-    }
+    expect(parents, `t after ${step}`).toEqual(await oracleRows(oracle, "t", "id, u, v, s"));
+    for (const child of CHILDREN)
+      expect(
+        byId(await rowsOf(view, ids.children[child.name])),
+        `${child.name} after ${step}`,
+      ).toEqual(await oracleRows(oracle, child.name, "id, pid"));
     // The indexes agree with the rows: the primary key, the UNIQUE column, the secondary index.
     const def = path.catalog.table(ids.t);
     const keys = parents.map((row) => Number(row[0]));
@@ -591,11 +582,10 @@ describe("write path vs PostgreSQL (generated)", () => {
       const outcomes = new Map<Outcome, number>();
       try {
         for (let step = 0; step < STEPS; step++) {
-          const oracles = [pg];
           const roll = workload.int(100);
           if (roll < 4) {
             path = workload.chance(0.5) ? await harness.reopen() : await harness.crash();
-            parents = await compare(path, oracles, ids, workload, `reopen at ${String(step)}`);
+            parents = await compare(path, pg, ids, workload, `reopen at ${String(step)}`);
             continue;
           }
           const count = roll < 20 ? 2 + workload.int(2) : 1;
@@ -627,21 +617,20 @@ describe("write path vs PostgreSQL (generated)", () => {
             expected.outcome,
           );
           outcomes.set(actual, (outcomes.get(actual) ?? 0) + 1);
-          for (const [from] of log.moved) {
+          for (const from of log.moved) {
             const first = ops.findIndex((op) => op.facts.kind === "rekey" && op.removes === from);
             const again = ops.slice(first + 1).some(({ facts }) => {
               const parentKeys = facts.table === "t" ? [facts.newKeys, facts.matchedKeys] : [];
-              const references = facts.references.map(({ value }) => value);
-              return [...parentKeys, references].flat().includes(from);
+              return [...parentKeys, facts.references].flat().includes(from);
             });
             if (again) reach.set("moved key again", (reach.get("moved key again") ?? 0) + 1);
           }
           compared += 1;
-          parents = await compare(path, oracles, ids, workload, label);
+          parents = await compare(path, pg, ids, workload, label);
         }
         await path.quiesce();
         path = await harness.reopen();
-        await compare(path, [pg], ids, workload, "the final reopen");
+        await compare(path, pg, ids, workload, "the final reopen");
         await harness.space.audit();
         // The workload reached every outcome, so the comparison is not vacuous.
         expect(outcomes.get("ok") ?? 0).toBeGreaterThan(STEPS / 4);

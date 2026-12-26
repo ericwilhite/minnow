@@ -388,7 +388,9 @@ function numberLiteral(value: number, exactText: string | undefined, decimal: bo
     const expr =
       integerLiteral(whole, { kind: "int32", bits: 32 }) ??
       integerLiteral(whole, { kind: "int64" });
-    if (expr !== null) return { expr, nullable: false, big: false };
+    // A constant that no JavaScript number holds is a bigint in the result.
+    const big = !Number.isSafeInteger(Number(whole));
+    if (expr !== null) return { expr, nullable: false, big };
   }
   const parsed = parseDecimalText(text);
   if (parsed === null) throw new PlanningError(`invalid numeric constant ${text}`, "22P02");
@@ -1764,6 +1766,13 @@ function lowerCall(
       }
     }
   }
+  if (fn === "quote_literal" && lowered[0] !== undefined && lowered.length === 1)
+    // PostgreSQL's quote_literal(anyelement) is quote_literal($1::text).
+    return callFunction(
+      fn,
+      [coerce(lowered[0], { kind: "text" }, "explicit", state.parameters)],
+      state,
+    );
   if (fn === "concat" || fn === "num_nonnulls" || fn === "num_nulls")
     return callFunction(fn, lowered, state, false);
   if (fn === "regexp_substr" || fn === "json_value" || fn === "json_query")

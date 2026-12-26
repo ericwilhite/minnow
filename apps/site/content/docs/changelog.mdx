@@ -253,7 +253,9 @@ for the semver and stored-format compatibility policy.
   `NOTNULL`, any text expression after `ESCAPE`, `LIMIT NULL`, `OFFSET NULL`, `OFFSET` before `LIMIT`, and
   row counts above 100,000.
 - **Triggers (`@minnowdb/core`).** `RETURNING`, `ON CONFLICT`, `db.upsert()`, identity columns,
-  `nextval()`, and random defaults now work on tables with triggers. See
+  `nextval()`, and random defaults now work on tables with triggers. So do `MATCH` and subqueries such
+  as `(SELECT MAX(id) FROM notes)`, in the statement and in trigger bodies, and tables whose `CHECK`s
+  or generated columns build text, `NUMERIC`, or JSON values. See
   [what is still refused](/docs/sql/triggers#writing-to-a-table-that-has-a-trigger).
 - **Kysely (`@minnowdb/kysely`).** `fn.jsonAgg()`, `fn.toJson()`, `json_build_object`, the JSON helpers in
   `kysely/helpers/postgres`, `alterColumn()` for defaults and `NOT NULL`, `dropType()`,
@@ -351,6 +353,9 @@ for the semver and stored-format compatibility policy.
     `random()` or `nextval()`.
   - `NULLIF(a, b)` with a random `a`, which was computed twice.
   - `ORDER BY status::text` on an enum column with a `LIMIT` or a window.
+  - `JSON_TABLE` columns with numbers past `2^53` or with more than 15 digits, which were rounded.
+  - `MERGE ... THEN INSERT VALUES (...)` with too many values, which dropped the last ones, and
+    `FORMAT('%2$s %1$s %s', ...)`, whose plain `%s` now takes the argument after the numbered one.
   - `->` and `->>`, which could return an empty string instead of `NULL` after a very long row.
   - `jsonb_build_object()` and `jsonb_build_array()`, which could return `NULL` when memory was short.
   - A long read transaction, which could count the `NULL`s of newer rows as its own.
@@ -358,7 +363,8 @@ for the semver and stored-format compatibility policy.
   fails because of a later row, and `nextval()` no longer runs for rows it does not return.
 - **SQL that was refused (`@minnowdb/core`).** `INSERT INTO t SELECT ..., NULL` works for a column of any
   type, `NATURAL JOIN` works over subqueries and CTEs, `FETCH FIRST n ROWS WITH TIES` works with an ICU
-  collation, and quotes and comments work in every definition and default.
+  collation, and quotes and comments work in every definition and default. `QUOTE_LITERAL()` takes a
+  value of any type, and an integer constant past `2^53` returns as a `bigint`.
 - **Foreign keys (`@minnowdb/core`).** With `ON UPDATE CASCADE`, children stay with their own parent when
   an `UPDATE` moves keys between rows. When a `DELETE` reaches a table through two foreign keys, the
   actions run in PostgreSQL's order; before, a `CASCADE` could delete rows that a `RESTRICT` key

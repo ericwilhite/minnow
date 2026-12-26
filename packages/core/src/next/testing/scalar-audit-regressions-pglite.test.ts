@@ -27,7 +27,10 @@ afterAll(async () => {
 function normalizePg(rows: ReadonlyArray<Record<string, unknown>>): Array<Record<string, unknown>> {
   return rows.map((row) =>
     Object.fromEntries(
-      Object.entries(row).map(([k, v]) => [k, typeof v === "bigint" ? Number(v) : v]),
+      Object.entries(row).map(([k, v]) => [
+        k,
+        typeof v === "bigint" && Number.isSafeInteger(Number(v)) ? Number(v) : v,
+      ]),
     ),
   );
 }
@@ -71,24 +74,24 @@ describe("scalar & SQL audit regressions against PostgreSQL", () => {
     "SELECT '[9]'::JSONB < '[1,2]'::JSONB AS v",
     'SELECT \'{"b":1,"aa":0}\'::JSONB > \'{"a":9,"bb":0}\'::JSONB AS v',
     "SELECT '[]'::JSONB < 'null'::JSONB AS v, 'true'::JSONB > '100'::JSONB AS w",
-  ])("matches PostgreSQL: %s", async (sql) => {
-    expect((await database.query(sql)).rows()).toEqual(
-      normalizePg((await postgres.query<Record<string, unknown>>(sql)).rows),
-    );
-  });
-
-  // FINDINGS (1.0 bugs vs PostgreSQL):
-  // 1) QUOTE_LITERAL(anyelement): PostgreSQL defines quote_literal(anyelement) -> text for DATE,
-  //    NUMERIC, BOOLEAN, etc. 1.0 only registers quote_literal(text) and throws PlanningError.
-  // 2) FORMAT('%3$s %1$s %s', 'a', 'b', 'c'): PostgreSQL resets the next sequential argument
-  //    to position+1 after '%1$s' (returning 'c a b'); 1.0 throws ExecutionError("too few arguments").
-  it.fails.each([
     "SELECT QUOTE_LITERAL(DATE '2026-01-01') AS v",
     "SELECT QUOTE_LITERAL(9007199254740993::NUMERIC) AS v",
-    "SELECT QUOTE_LITERAL(TRUE) AS v",
-    "SELECT QUOTE_LITERAL('1.20'::NUMERIC(10,2)) AS v",
+    "SELECT QUOTE_LITERAL(TRUE) AS v, QUOTE_LITERAL(1) AS i, QUOTE_LITERAL(NULL) AS n",
+    "SELECT QUOTE_LITERAL('1.20'::NUMERIC(10,2)) AS v, QUOTE_LITERAL(1.5::REAL) AS r",
+    "SELECT QUOTE_LITERAL(ARRAY['a''b', 'c']) AS v, QUOTE_LITERAL('{\"a\":1}'::JSONB) AS j",
+    "SELECT QUOTE_LITERAL(E'a\\\\b''c') AS v",
+    "SELECT v FROM (VALUES ('100%'), ('100x')) t(v) WHERE v LIKE '100!%' ESCAPE lower('!')",
+    // A constant past 2^53 is exact.
+    "SELECT 9007199254740993 AS a, -9007199254740993 AS b, 9007199254740991 AS c, 0x20000000000001 AS d",
+    "SELECT 9223372036854775807 AS a, -9223372036854775808 AS b, 9223372036854775808 AS c",
+    "SELECT COUNT(*) + 9007199254740993 AS a, (SELECT 9007199254740993) AS b",
+    "SELECT x FROM (VALUES (9007199254740993), (9007199254740992)) v(x) ORDER BY x",
+    // After a numbered argument, the next bare one follows it.
     "SELECT FORMAT('%3$s %1$s %s', 'a', 'b', 'c') AS v",
-  ])("matches PostgreSQL (known 1.0 gap): %s", async (sql) => {
+    "SELECT FORMAT('%1$s %s %s', 'a', 'b', 'c') AS v, FORMAT('%s %1$s %s', 'a', 'b') AS w",
+    "SELECT FORMAT('%s|%*1$s|%s', 5, 'b', 'c') AS v, FORMAT('%2$s|%1$*3$s|%s', 'a', 'b', 4, 'd') AS w",
+    "SELECT FORMAT('%s|%s|%*1$s', 3, 'b', 'c') AS v",
+  ])("matches PostgreSQL: %s", async (sql) => {
     expect((await database.query(sql)).rows()).toEqual(
       normalizePg((await postgres.query<Record<string, unknown>>(sql)).rows),
     );
@@ -99,6 +102,7 @@ describe("scalar & SQL audit regressions against PostgreSQL", () => {
     "SELECT FORMAT('%0$s', 'a')",
     "SELECT FORMAT('%', 'a')",
     "SELECT FORMAT('%2$s%s', 'a', 'b')",
+    "SELECT QUOTE_LITERAL(1, 2)",
     "SELECT DIV(1::NUMERIC, 0::NUMERIC)",
     "SELECT MAKE_TIMESTAMP(2026,1,1,0,61,0)",
     "SELECT MAKE_TIMESTAMP(2026,1,1,0,0,61)",
@@ -152,6 +156,16 @@ describe("scalar & SQL audit regressions against PostgreSQL", () => {
         v: BigInt(row.v as number | bigint),
       }));
       expect(actual, sql).toEqual(expected);
+    }
+  });
+
+  // The docs type every integer but BIGINT as a JavaScript number, so one that has none is refused.
+  it("refuses an integer result no JavaScript number holds, unless it is a BIGINT", async () => {
+    for (const value of ["9007199254740990 + 5", "3000000000 * 3000000000"]) {
+      const result = await database.query(`SELECT ${value} AS v`);
+      expect(() => result.rows()).toThrow(expect.objectContaining({ sqlState: "22003" }));
+      const sql = `SELECT (${value})::BIGINT AS v`;
+      expect((await database.query(sql)).rows()).toEqual((await postgres.query(sql)).rows);
     }
   });
 
