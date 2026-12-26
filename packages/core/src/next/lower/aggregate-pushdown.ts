@@ -30,7 +30,8 @@
  * - **Error & volatility preservation:** Pushed aggregates and pruned dead aggregates must be pure
  *   and non-throwing (no volatile/sequence calls, no lazy `initPlan` slots, no division/casts/
  *   potentially-overflowing arithmetic; `sum`/`avg` pushdown restricted to `float64`, alongside
- *   `count_star`, `count`, `min`, `max`).
+ *   `count_star`, `count`, `min`, `max`). A float total itself can overflow, for a group that the
+ *   join drops: it keeps that error, which is raised above the join (float-totals.ts).
  * - **Star & EXISTS preservation:** Never alters `EXISTS` subtrees needed by
  *   `directExistsPreventsSimplify`, never alters `keyLookup` point-read shapes, and skips
  *   aggregate pushdown on `starDictionaryShape` candidates (all-text keys & groups).
@@ -41,8 +42,9 @@ import { VOLATILE_OR_SEQUENCE_FUNCTIONS } from "../ir/functions.js";
 import type { AggregateCall, OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
 import { samePhysicalType, type PhysicalType } from "../types.js";
 import { groupDistinctArguments } from "./distinct-aggregates.js";
+import { keepOverflow } from "./float-totals.js";
 import { integerLiteralValue } from "./literals.js";
-import { column, columnsIn, mapColumns } from "./plan.js";
+import { column, columnsIn, mapColumns, substitute } from "./plan.js";
 import { conjunctsOf } from "./tree.js";
 
 type JoinRel = Extract<Rel, { op: "join" }>;
@@ -237,6 +239,7 @@ function isStarDictionaryCandidate(rel: AggregateRel): boolean {
     !rel.aggregates.every(
       (a) =>
         !a.distinct &&
+        a.overflow === undefined &&
         a.filter === null &&
         a.orderBy.length === 0 &&
         ((a.fn === "count_star" && a.args.length === 0) ||
@@ -1583,12 +1586,7 @@ function tryPushAggregate(
   initSlots: ReadonlySet<number>,
   factsCache: WeakMap<Rel, RelFacts>,
 ): Rel {
-  if (
-    agg.groupingSets !== null ||
-    agg.groupBy.length === 0 ||
-    agg.aggregates.length === 0 ||
-    isStarDictionaryCandidate(agg)
-  ) {
+  if (agg.groupingSets !== null || agg.groupBy.length === 0 || agg.aggregates.length === 0) {
     return agg;
   }
 
@@ -1716,8 +1714,20 @@ export function optimizePlannerRewrites(
         const input = walk(node.input, false);
         const updated: AggregateRel = input === node.input ? node : { ...node, input };
         if (preserveExists) return updated;
-        const pushed = tryPushAggregate(updated, catalog, nextId, initSlots, factsCache);
-        return pushed === updated ? groupDistinctArguments(updated, nextId) : pushed;
+        if (!isStarDictionaryCandidate(updated)) {
+          const kept = keepOverflow(updated);
+          const agg = kept?.agg ?? updated;
+          const pushed = tryPushAggregate(agg, catalog, nextId, initSlots, factsCache);
+          if (pushed.op === "project")
+            return kept === null
+              ? pushed
+              : {
+                  ...pushed,
+                  exprs: kept.exprs.map((expr) => substitute(expr, pushed.exprs)),
+                  output: updated.output,
+                };
+        }
+        return groupDistinctArguments(updated, nextId);
       }
       case "join": {
         const left = walk(node.left, false);

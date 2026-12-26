@@ -1,6 +1,12 @@
 import { onProgress } from "../task.js";
 import { followAbort } from "../signals.js";
-import { failedForSpace, quotaRefusal, type StoreQuotaError } from "../storage-errors.js";
+import {
+  failedForSpace,
+  forRequest,
+  quotaRefusal,
+  type StoreQuotaError,
+} from "../storage-errors.js";
+import { silenceTiming } from "../silence.js";
 import { validateStoreName } from "../store-name.js";
 /**
  * The owner runtime: what runs inside the owner worker (a dedicated worker a page started, or a
@@ -37,6 +43,11 @@ import { validateStoreName } from "../store-name.js";
  * with a reload suggestion. A stolen fence forces release immediately. Hidden on desktop only
  * flushes. Abrupt page destruction can still kill the worker before this protocol finishes.
  *
+ * Relaxed durability: commits acknowledged and not yet durable are flushed as the engine closes,
+ * for as long as storage takes; storage that stops answering ends the flush (silence.ts).
+ * Meanwhile `minnow:closing` tells the page that this owner goes on, and when nothing is owed any
+ * more. An owner that ends owing commits says so (`commitsLost`).
+ *
  * Full storage: commits acknowledged under relaxed durability may then be in this owner's memory
  * only. Its last act is one more try to store them; if storage still refuses, they are lost, which
  * is reported as such (`COMMITS_LOST_CONTEXT`, `commitsLost`), without a reload suggestion: the
@@ -71,7 +82,8 @@ import {
   type StepDown,
 } from "./protocol.js";
 import { OwnerServer } from "./server.js";
-import { watchLock, webLocks, type WebLockManager } from "./web-locks.js";
+import { watchLock } from "./web-locks.js";
+import { webLocks, type WebLockManager } from "../web-locks.js";
 
 /** The first message a page posts to the owner worker. */
 export interface OwnerHostInit {
@@ -96,12 +108,21 @@ export interface StorageFullWatch {
 
 /** Messages the host posts to its page. */
 export type OwnerHostStatus =
-  | { readonly t: "minnow:ready"; readonly ownerId: string }
+  | {
+      readonly t: "minnow:ready";
+      readonly ownerId: string;
+      readonly durability: OwnerEngine["durability"];
+    }
   /** Startup reached `phase`: the page bounds startup by progress, not by its total time. */
   | { readonly t: "minnow:progress"; readonly phase: string }
   /** Requests a fresh broker port from the host page after a SharedWorker replacement (WebKit 26.6). */
   | { readonly t: "minnow:reattachBroker"; readonly instance: string }
   | { readonly t: "minnow:failed"; readonly error: ReturnType<typeof toWireError> }
+  /**
+   * This owner steps down and goes on doing so. Repeated until `owes` is false: from then on,
+   * nothing it acknowledged can be lost.
+   */
+  | { readonly t: "minnow:closing"; readonly owes: boolean }
   | {
       readonly t: "minnow:stopped";
       readonly reason: StepDown["reason"];
@@ -109,7 +130,7 @@ export type OwnerHostStatus =
       readonly stepDownMs: number;
       /** Release did not settle cleanly: the page should reload before continuing. */
       readonly reloadSuggested?: boolean;
-      /** Relaxed commits were lost: storage refused them until the owner had to stop. */
+      /** Relaxed commits were lost, or may be: storage did not take them before the owner ended. */
       readonly commitsLost?: ReturnType<typeof toWireError>;
     };
 
@@ -166,6 +187,8 @@ export interface OwnerEngineFactory<F> {
    * its last try to store them finds room.
    */
   unsavedCommits?(fence: F): StoreQuotaError | null;
+  /** Whether commits acknowledged under relaxed durability are not durable, for any reason. */
+  owesCommits?(fence: F): boolean;
 }
 
 export interface OwnerHost {
@@ -309,7 +332,7 @@ async function startHost<F>(
     }
     lock.release();
     hostLock?.release();
-    deps.post({ t: "minnow:failed", error: toWireError(error) });
+    deps.post({ t: "minnow:failed", error: toWireError(forRequest(error, "none")) });
     throw error;
   };
   deps.progress?.("opening the database");
@@ -573,6 +596,15 @@ async function startHost<F>(
       if (lost !== null) server.broadcastDiagnostic("maintenance", COMMITS_LOST_CONTEXT, lost);
       server.stepDown(reason);
     }
+    const owes = () => factory.owesCommits?.(fence) ?? false;
+    let telling: ReturnType<typeof setTimeout> | undefined;
+    /** Only once no request can commit any more: `owes` stays false from then on. */
+    const tellPage = () => {
+      clearTimeout(telling);
+      const owing = owes();
+      deps.post({ t: "minnow:closing", owes: owing });
+      if (owing) telling = setTimeout(tellPage, silenceTiming.tickMs);
+    };
     stopped = (async () => {
       let failure: unknown;
       if (quiescence !== null) {
@@ -583,6 +615,7 @@ async function startHost<F>(
             // continuation must not start another storage flush on that released lease.
             quiescence.drained.then(async () => {
               if (isReleasing()) return;
+              tellPage();
               try {
                 await engine.close();
               } catch (error) {
@@ -600,6 +633,7 @@ async function startHost<F>(
           ]);
         } catch (error) {
           failure = error;
+          tellPage();
         } finally {
           clearTimeout(timer);
         }
@@ -622,7 +656,16 @@ async function startHost<F>(
       } catch (error) {
         failure = error;
       }
-      const lost = quotaRefusal(failure);
+      clearTimeout(telling);
+      const refused = quotaRefusal(failure);
+      const lost =
+        refused ??
+        (owes()
+          ? forRequest(
+              factory.healthError?.(fence) ?? failure ?? new OwnershipLostError(epoch),
+              "unknown",
+            )
+          : null);
       if (failure !== undefined) reportRelease("Owner release failed; reload this page", failure);
       if (fatal) {
         // Let queued error and maintenance diagnostic frames on client MessagePorts deliver before
@@ -658,11 +701,8 @@ async function startHost<F>(
         t: "minnow:stopped",
         reason,
         stepDownMs: Math.round(performance.now() - started),
-        ...(failure === undefined
-          ? {}
-          : lost !== null
-            ? { commitsLost: toWireError(lost) }
-            : { reloadSuggested: true }),
+        ...(lost === null ? {} : { commitsLost: toWireError(lost) }),
+        ...(failure === undefined || refused !== null ? {} : { reloadSuggested: true }),
       });
     })();
     return stopped;
@@ -789,7 +829,7 @@ async function startHost<F>(
     },
     stop,
   };
-  deps.post({ t: "minnow:ready", ownerId });
+  deps.post({ t: "minnow:ready", ownerId, durability: engine.durability });
   return host;
 }
 

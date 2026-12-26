@@ -12,7 +12,7 @@
 import { ReleaseUnsettledError } from "../../dist/next/storage/contract.js";
 import { composeEngine } from "../../dist/next/owner/compose.js";
 import { serveOwnerWorker, type OwnerEngineFactory } from "../../dist/next/owner/host.js";
-import type { WebLockManager } from "../../dist/next/owner/web-locks.js";
+
 import { Governor } from "../../dist/next/memory/governor.js";
 import { MemorySpillService } from "../../dist/next/spill/memory-spill.js";
 import { createLowerer } from "../../dist/next/lower/create.js";
@@ -22,6 +22,7 @@ import {
   withTestStatements,
 } from "../../dist/next/testing/owner-standins.js";
 import type { ChunkReads } from "../../dist/next/exec/scan.js";
+import type { WebLockManager } from "../../dist/next/web-locks.js";
 
 let durabilityCheckpoint:
   (() => Promise<{ appliedLsn: number; durableLsn: number; flushes: number }>) | null = null;

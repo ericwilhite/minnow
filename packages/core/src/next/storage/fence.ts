@@ -5,6 +5,7 @@
  * before the handle of a dead owner, and a lock steal does not free a live owner's handle.
  */
 import { ownedOrNone } from "../signals.js";
+import type { HeldLock, LockManagerLike } from "../web-locks.js";
 import {
   OwnerUnresponsiveError,
   OwnershipLostError,
@@ -12,23 +13,7 @@ import {
   isBusyError,
 } from "./contract.js";
 
-/** The slice of the Web Locks API ownership needs (`navigator.locks` adapts to it). */
-export interface LockManagerLike {
-  /** Snapshot of held names, for native OPFS platforms that deny Blob reads of held files. */
-  query?(): Promise<readonly string[]>;
-  /**
-   * Resolves when `name` is held. With `steal`, takes it from the current holder, whose `lost`
-   * signal aborts (the platform's AbortError on its request). `signal` cancels a wait.
-   */
-  request(name: string, options: { steal?: boolean; signal?: AbortSignal }): Promise<HeldLock>;
-}
-
-export interface HeldLock {
-  /** Aborted when another context steals the lock. */
-  readonly lost: AbortSignal;
-  /** Releases the lock if still held. Idempotent. */
-  release(): void;
-}
+export type { HeldLock, LockManagerLike };
 
 export const DEFAULT_ACQUIRE_TIMEOUT_MS = 5_000;
 const FIRST_RETRY_MS = 1;

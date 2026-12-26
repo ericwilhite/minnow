@@ -23,7 +23,7 @@ import {
 import { openOwner } from "../owner/native-boot.js";
 import { PROTOCOL_VERSION, type StepDown } from "../owner/protocol.js";
 import { isResendable } from "../owner/sequence.js";
-import type { WebLockManager } from "../owner/web-locks.js";
+import type { WebLockManager } from "../web-locks.js";
 import { FakeLockRegistry } from "./fake-locks.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 

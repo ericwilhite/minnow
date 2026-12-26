@@ -16,7 +16,8 @@ import { setFlagsFromString } from "node:v8";
 // eslint-disable-next-line no-restricted-imports -- Test-only GC access for the lifetime check.
 import { runInNewContext } from "node:vm";
 import { expect, it } from "vitest";
-import { watchLock, webLocks, type WebLockManager } from "../owner/web-locks.js";
+import { watchLock } from "../owner/web-locks.js";
+import { webLocks, type WebLockManager } from "../web-locks.js";
 import { ownedSignal, sharedSignal } from "../signals.js";
 import type { HeldLock, LockManagerLike } from "../storage/fence.js";
 import { MemoryBackend } from "../storage/memory-store.js";

@@ -36,6 +36,7 @@ export function starDictionaryShape(rel: Aggregate, volatile: boolean): StarDict
     !rel.aggregates.every(
       (a) =>
         !a.distinct &&
+        a.overflow === undefined &&
         a.filter === null &&
         a.orderBy.length === 0 &&
         ((a.fn === "count_star" && a.args.length === 0) ||

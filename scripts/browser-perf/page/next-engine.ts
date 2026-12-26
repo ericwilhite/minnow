@@ -11,7 +11,7 @@ import {
   type Result,
 } from "../../../packages/core/src/next/owner/entries/client.ts";
 import { deleteDatabase } from "../../../packages/core/src/next/owner/entries/storage/auto.ts";
-import type { WebLockManager } from "../../../packages/core/src/next/owner/web-locks.ts";
+import type { WebLockManager } from "../../../packages/core/src/next/web-locks.ts";
 import { NEXT_MEMORY_LIMIT_BYTES, type MinnowVariant } from "../catalogue.ts";
 import type { OpenRequest } from "../protocol.ts";
 import type { Engine } from "./app.ts";

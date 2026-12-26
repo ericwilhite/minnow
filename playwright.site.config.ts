@@ -9,6 +9,8 @@ const prebuilt = process.env.MINNOW_SITE_PREBUILT === "1";
 
 export default defineConfig({
   ...runnerDefaults,
+  // Its own folder: a runner empties it as it starts, and the live browser profiles are in it.
+  outputDir: "test-results/site",
   testDir: "./apps/site/tests",
   workers: 1,
   // Generating a dataset and running a benchmark suite in a real browser takes minutes, not
