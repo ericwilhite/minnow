@@ -417,3 +417,16 @@ it("reads an array of empty arrays as the empty array, at any depth", async () =
       expect(actual, `${sql} ${written}`).toBe(expected);
     }
 });
+
+it("refuses a full-text query that is no string with 22023, as it refuses other values", async () => {
+  await db.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)");
+  await db.execute("INSERT INTO notes VALUES (1, 'red moss')");
+  for (const sql of [
+    "SELECT id FROM notes WHERE MATCH(body) AGAINST $1",
+    "SELECT id FROM notes ORDER BY BM25(body) AGAINST $1",
+  ]) {
+    expect((await db.execute(sql, ["moss"])).tuples()).toEqual([[1]]);
+    for (const value of [5, true, null])
+      await expect(db.execute(sql, [value]), sql).rejects.toMatchObject({ sqlState: "22023" });
+  }
+});

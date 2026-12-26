@@ -57,6 +57,9 @@ export function unsupported(construct: UnsupportedConstruct, detail: string): Un
   return new UnsupportedPlanError(detail, { stage: "lower", construct });
 }
 
+/** Minnow's own limits on the size of a statement, raised as RangeErrors. */
+const SIZE_LIMIT = /^(?:A SQL statement|SQL text) cannot exceed /u;
+
 /**
  * PostgreSQL's SQLSTATE for a front-end failure, by what its message says (the front end's
  * errors carry none). The front end checks some conditions in its own order, so a statement
@@ -121,7 +124,10 @@ export const FRONT_END_STATES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^MERGE source and target need distinct names$/u, "42712"],
   [/^CREATE TABLE has two PRIMARY KEYs$/u, "42P16"],
   [/^FOREIGN KEY and REFERENCES must name the same number of columns$/u, "42830"],
-  [/^CHECK .+ cannot take a parameter$|^Parameter numbers start at /u, "42P02"],
+  [
+    /^(?:CHECK .+|A generated column) cannot take a parameter$|^Parameter numbers start at /u,
+    "42P02",
+  ],
   [/^table name ".+" specified more than once$/u, "42712"],
   [/must appear in (?:the )?GROUP BY|uses ungrouped column/u, "42803"],
   [/^HAVING conditions must use aggregates, literals, or GROUP BY expressions$/u, "42803"],
@@ -134,6 +140,12 @@ export const FRONT_END_STATES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^column reference \S+ is ambiguous$/u, "42702"],
   [/^common column name \S+ appears more than once in /u, "42702"],
   [/^SQL (?:nesting cannot exceed|plan exceeds maximum AST size) /u, "54001"],
+  [SIZE_LIMIT, "54000"],
+  // SQL that PostgreSQL runs.
+  [
+    /^Row constructors cannot nest$|^A row constructor is only allowed in |^CUBE supports at most | positions cannot be used with SELECT \*|^GENERATE_SERIES arguments cannot refer to table rows$|^ON CONFLICT DO UPDATE cannot reassign the conflict key$/u,
+    "0A000",
+  ],
   [/^number of columns does not match number of values$/u, "42601"],
   [/^non-integer constant in (?:GROUP BY|ORDER BY|DISTINCT ON)$/u, "42601"],
   [/^SELECT DISTINCT orders by selected columns or output aliases only$/u, "42P10"],
@@ -184,7 +196,11 @@ export function frontEndSqlState(message: string, positioned: boolean): string {
 
 /** A front-end failure as a `PlanningError` (see FRONT_END_STATES); others are returned as is. */
 export function frontEndError(error: unknown): unknown {
-  if (!(error instanceof TypeError)) return stackDepthError(error) ?? error;
+  if (!(
+    error instanceof TypeError ||
+    (error instanceof RangeError && SIZE_LIMIT.test(error.message))
+  ))
+    return stackDepthError(error) ?? error;
   const message = error.message;
   if (message === "TIMESTAMP precision other than 6 is not supported")
     return unsupported("columnType", message);

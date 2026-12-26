@@ -12671,8 +12671,12 @@ class Parser {
     const close = this.#peek();
     this.#expectPunctuation(")");
     this.#keyword("STORED");
-    if (hasAggregate(expression) || containsWindow(expression) || containsParameter(expression)) {
-      throw new TypeError("Generated columns take an immutable row expression");
+    if (containsParameter(expression))
+      throw new TypeError("A generated column cannot take a parameter");
+    if (hasAggregate(expression) || containsWindow(expression)) {
+      throw new TypeError(
+        `${containsWindow(expression) ? "window" : "aggregate"} functions are not allowed in column generation expressions`,
+      );
     }
     return { kind: "stored", sql: this.text.slice(open.start + 1, close.start).trim() };
   }

@@ -36,6 +36,11 @@
   },
   {
     "file": "database.ts",
+    "message": "ON CONFLICT DO UPDATE cannot reassign the conflict key",
+    "state": "0A000"
+  },
+  {
+    "file": "database.ts",
     "message": "Unsupported column type: X",
     "state": "0A000"
   },
@@ -516,6 +521,11 @@
   },
   {
     "file": "query.ts",
+    "message": "GENERATE_SERIES arguments cannot refer to table rows",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
     "message": "GENERATE_SERIES over timestamps takes an INTERVAL step",
     "state": "42883"
   },
@@ -636,6 +646,11 @@
   },
   {
     "file": "query.ts",
+    "message": "A generated column cannot take a parameter",
+    "state": "42P02"
+  },
+  {
+    "file": "query.ts",
     "message": "DROP TABLE CASCADE is not supported; drop dependents explicitly",
     "state": "0A000"
   },
@@ -687,6 +702,11 @@
   {
     "file": "query.ts",
     "message": "ON CONFLICT ON CONSTRAINT is not supported; name the constraint's columns: ON CONFLICT (column, …)",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "ON CONFLICT DO UPDATE cannot reassign the conflict key",
     "state": "0A000"
   },
   {
@@ -771,6 +791,16 @@
   },
   {
     "file": "query.ts",
+    "message": "X positions cannot be used with SELECT *; name the columns",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "CUBE supports at most 5 expressions (32 grouping sets)",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
     "message": "Right-nested FULL or RIGHT JOIN is not supported",
     "state": "0A000"
   },
@@ -796,6 +826,11 @@
   },
   {
     "file": "query.ts",
+    "message": "A row constructor is only allowed in a comparison or IN list",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
     "message": "Unknown function: X",
     "state": "42883"
   },
@@ -817,6 +852,11 @@
   {
     "file": "query.ts",
     "message": "X(X) is not supported: the smallest precision is 3 (milliseconds)",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "Row constructors cannot nest",
     "state": "0A000"
   },
   {
@@ -1208,6 +1248,11 @@
     "file": "query.ts",
     "message": "Unsupported SQL character: U+0000",
     "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "A SQL statement cannot exceed X tokens",
+    "state": "54000"
   },
   {
     "file": "query.ts",

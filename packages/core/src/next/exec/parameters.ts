@@ -376,7 +376,10 @@ export function prepareParameters(
     )
       throw new ParameterBindError("Invalid FTS parameter copy", mapping.slot);
     if (typeof values[mapping.source] !== "string")
-      throw new TypeError("A full-text search query parameter must be a string");
+      throw new ParameterBindError(
+        "A full-text search query parameter must be a string",
+        mapping.source,
+      );
   }
   const slice = new Slice(YIELD_INTERVAL_MS);
   function* size(): SlicedJob<ParameterBinding> {

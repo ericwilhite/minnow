@@ -13,6 +13,11 @@ import { PGlite } from "@electric-sql/pglite";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  MAX_SQL_PARAMETERS,
+  MAX_SQL_TEXT_CHARACTERS,
+  MAX_SQL_TOKENS,
+} from "../../engine/cache-limits.js";
 import { compileQuery } from "../../engine/query.js";
 import {
   FRONT_END_STATES,
@@ -64,7 +69,11 @@ afterAll(async () => {
   await pg.close();
 });
 
-const SETUP = ["CREATE TABLE a (id integer, v integer)", "CREATE TABLE b (id integer, v integer)"];
+const SETUP = [
+  "CREATE TABLE a (id integer, v integer)",
+  "CREATE TABLE b (id integer, v integer)",
+  "CREATE TABLE k (id integer PRIMARY KEY)",
+];
 
 /**
  * One row per pattern (several where a pattern covers distinct messages): the SQL, and the
@@ -385,7 +394,31 @@ const CASES: ReadonlyArray<readonly [sql: string, message: string, source?: "pub
     "SELECT v, rank() OVER (ORDER BY id) FROM a GROUP BY v",
     "must use aggregates or GROUP BY expressions in a grouped query: ",
   ],
+  [
+    "CREATE TABLE t (a int, b int GENERATED ALWAYS AS (sum(a)) STORED)",
+    "aggregate functions are not allowed in column generation expressions",
+  ],
+  [
+    "CREATE TABLE t (a int, b bigint GENERATED ALWAYS AS (rank() OVER ()) STORED)",
+    "window functions are not allowed in column generation expressions",
+  ],
+  [
+    "CREATE TABLE t (a int, b int GENERATED ALWAYS AS (a + $1) STORED)",
+    "A generated column cannot take a parameter",
+  ],
   // Refusals of SQL PostgreSQL runs.
+  ["SELECT id FROM a WHERE (id, (v, id)) = (1, (2, 3))", "Row constructors cannot nest"],
+  ["SELECT (1, 2) AS r", "A row constructor is only allowed in "],
+  ["SELECT 1 FROM a GROUP BY CUBE (id, v, id+1, id+2, id+3, id+4)", "CUBE supports at most "],
+  ["SELECT DISTINCT ON (1) * FROM a", "DISTINCT ON positions cannot be used with SELECT *"],
+  [
+    "SELECT n FROM a, generate_series(1, a.id) AS n",
+    "GENERATE_SERIES arguments cannot refer to table rows",
+  ],
+  [
+    "INSERT INTO k VALUES (1) ON CONFLICT (id) DO UPDATE SET id = 2",
+    "ON CONFLICT DO UPDATE cannot reassign the conflict key",
+  ],
   [
     "SELECT id FROM a GROUP BY id HAVING max(v) > (SELECT max(v) FROM b WHERE b.id = a.id)",
     "Correlated subqueries are supported only as top-level WHERE conditions",
@@ -451,7 +484,23 @@ describe("every pattern's code against PostgreSQL", () => {
     ).toEqual([
       String.raw`^Unknown table alias: `,
       String.raw`^SQL (?:nesting cannot exceed|plan exceeds maximum AST size) `,
+      String.raw`^(?:A SQL statement|SQL text) cannot exceed `,
       String.raw`^Ambiguous or missing column: `,
     ]);
+  });
+
+  it("gives 54000 to a statement past a limit on its size", () => {
+    const next = new LoweredDatabase();
+    for (const [sql, message] of [
+      [`SELECT ${"1,".repeat(MAX_SQL_TOKENS / 2)}1`, "A SQL statement cannot exceed "],
+      [`SELECT $${String(MAX_SQL_PARAMETERS + 1)}`, "A SQL statement cannot exceed "],
+      [`SELECT '${"x".repeat(MAX_SQL_TEXT_CHARACTERS)}'`, "SQL text cannot exceed "],
+    ] as const) {
+      const failure = expect.objectContaining({
+        sqlState: "54000",
+        message: expect.stringContaining(message) as string,
+      }) as unknown;
+      expect(() => next.lower(sql)).toThrow(failure);
+    }
   });
 });
