@@ -17344,6 +17344,7 @@ export const DROPPED_ROW_ERRORS_REACH = [
   "condition of an unread LATERAL",
   "HAVING of an unread LATERAL",
   "LATERAL ordered by it, with LIMIT",
+  "LATERAL ordered by it twice, with LIMIT",
   "aggregate grouped by the partner",
   "aggregate grouped by both sides",
   "aggregate grouped by an attribute",

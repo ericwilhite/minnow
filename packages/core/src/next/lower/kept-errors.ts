@@ -440,7 +440,7 @@ class Lifting {
     );
     const exprs = input.exprs ?? identityOf(input.rel);
     let rows = input.rel;
-    const errors = [...input.errors];
+    let errors = [...input.errors];
     if (rows.op === "project") {
       const { rows: read, condition } = this.#withoutRaising(rows.input);
       if (condition !== null) {
@@ -463,7 +463,7 @@ class Lifting {
       neverNull(lead.expr, rows);
     const orderBy = order.map((key): SortKey => {
       const { expr } = key;
-      if (expr.op === "column") return key;
+      if (expr.op === "column") return { ...key, expr };
       if (!raising.includes(key)) return { ...key, expr: add(expr) };
       const value = add(keepValue(expr));
       const failed: ScalarExpr = {
@@ -483,7 +483,7 @@ class Lifting {
       };
     if (errors.length > 0 && !alone) {
       const error = add(anyOf(errors));
-      errors.splice(0, errors.length, error);
+      errors = [error];
       orderBy.unshift({ expr: error, direction: "asc", nulls: "last", collation: null });
     }
     if (added.length > 0)

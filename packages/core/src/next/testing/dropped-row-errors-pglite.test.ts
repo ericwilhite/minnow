@@ -124,6 +124,9 @@ const EXPRESSION_FORMS: Readonly<Record<string, (q: string) => string>> = {
   "LATERAL ordered by it, with LIMIT": (q) =>
     `SELECT d.k, l.q FROM d CROSS JOIN LATERAL
      (SELECT f.id AS q FROM f WHERE f.p = d.k ORDER BY ${q}, f.id LIMIT 1) l ORDER BY 1, 2`,
+  "LATERAL ordered by it twice, with LIMIT": (q) =>
+    `SELECT d.k, l.q, l.r FROM d CROSS JOIN LATERAL (SELECT f.id AS q, (${q})::text AS r FROM f
+     WHERE f.p = d.k ORDER BY (${q}) IS NULL, f.v DESC, (${q})::text COLLATE "C", f.id LIMIT 2) l ORDER BY 1, 2`,
 };
 
 /** Statements over an aggregate `a`. */
