@@ -3,11 +3,10 @@
  *
  * Law: GOVERNOR-WAIT-POLICY point 5 (`packages/core/src/next/memory/README.md`): a request is
  * refused (53200) only when it could never be served beside what its statement keeps, and never
- * left waiting; each byte is counted once by the one figure its owner gives. `LentHoldings.retained`
- * (`governor.ts`): `pinned` is the statement's `WaitingHoldings.pinned`, which these grants hold too:
- * retired rows and run readers kept for its snapshots"; engine.ts writerHoldings: "What the
- * statement's snapshots pin (retired memtables, run readers, superseded state) is charged to these
- * grants too".
+ * left waiting; each byte is counted once by the one figure its owner gives.
+ * `LentHoldings.retained` (`governor.ts`): `pinned` is the statement's `WaitingHoldings.pinned`,
+ * which these grants hold too: what its snapshots keep (retired memtables, run readers, superseded
+ * state) is charged to the writer's accounts (write/engine.ts `writerHoldings`).
  */
 import { afterEach, expect, it } from "vitest";
 import {
@@ -18,9 +17,6 @@ import {
   type WaitingHoldings,
 } from "../memory/governor.js";
 
-const out = (...parts: unknown[]): void => {
-  void parts;
-};
 const M = 1024 * 1024;
 type Failure = Error & { sqlState?: string };
 const reason = (e: unknown) => (e as Failure).sqlState ?? `${(e as Failure).name}(no sqlState)`;
@@ -35,15 +31,15 @@ afterEach(() => {
 });
 
 /**
- * X1: a queued writer-chain holder (a range cursor of T, the turn holder) reports its statement's
+ * A queued writer-chain holder (a range cursor of T, the turn holder) reports its statement's
  * holdings: the writer lent and its view's pin. By the contract that pin lies inside the writer's
- * grants. A turn-less reader R beside it counts the writer by `retained(R's pin)` (which leaves
- * T's pin in) and then T's pin again (`keeps.pinned`): T's pin is counted twice.
+ * grants. A turn-less reader R beside it counts the writer by `retained(R's pin)`, which leaves
+ * T's pin in, so it must not count T's pin (`keeps.pinned`) again.
  *
  * Cap 20 (ordinary 17.5). W 8 (of which T's pin 4), R own 2, F (finite, another read) 5. T's cursor
  * asks 6: waits for F (8+2+5+6 = 21), then fits (8+2+6 = 16). R asks 1: fits after the cursor
- * (17 ≤ 17.5), even before T ends. So R must be served; the walk says the cursor never fits
- * (8 + 4 + 2 + 6 = 20 > 17.5) and refuses R.
+ * (17 ≤ 17.5), even before T ends. So R must be served. Counted twice, the cursor never fits
+ * (8 + 4 + 2 + 6 = 20 > 17.5) and R would be refused.
  */
 async function x1(bounded: boolean, pinInside: boolean) {
   const g = new Governor(20 * M);
@@ -125,14 +121,13 @@ it("a queued cursor's statement pin is not double-counted beside a turn-less rea
     "pin inside W (the contract): bounded": await x1(true, true),
     "pin inside W: unbounded": await x1(false, true),
   };
-  out("X1", JSON.stringify(result));
   // The law: with the pin inside W (as the contract and the engine say), waiting serves R.
   expect(result["pin inside W: unbounded"].final).toBe("served");
   expect(result["pin inside W (the contract): bounded"].final).toBe("served");
 });
 
 /**
- * S: a pairwise sweep of the engine's holder kinds, pure governor, each run twice: R bounded (its
+ * A pairwise sweep of the engine's holder kinds, pure governor, each run twice: R bounded (its
  * holdings) and R unbounded (none; no stall guard). Holders keep their reports in both runs.
  *
  * Kinds (as the engine builds them):
@@ -345,16 +340,12 @@ it("pairwise sweep of holder kinds beside a turn-less reader: bounded vs unbound
   const counts: Record<string, number> = {};
   const examples: Record<string, unknown[]> = {};
   let leaked = 0;
-  const byKinds: Record<string, number> = {};
   const note = (key: string, c: Case, detail: unknown) => {
     counts[key] = (counts[key] ?? 0) + 1;
-    if (key !== "ok")
-      byKinds[`${key} ${c.kinds.join("")}`] = (byKinds[`${key} ${c.kinds.join("")}`] ?? 0) + 1;
-    const at = key === "ok" ? key : `${key} ${c.kinds.join("")}`;
-    const list = (examples[at] ??= []);
+    if (key === "ok") return;
+    const list = (examples[`${key} ${c.kinds.join("")}`] ??= []);
     if (list.length < 2) list.push({ ...c, detail });
   };
-  let total = 0;
   for (const kinds of pairs)
     for (const w of [2, 6])
       for (const ask of [2, 5, 9])
@@ -374,7 +365,6 @@ it("pairwise sweep of holder kinds beside a turn-less reader: bounded vs unbound
                     (kinds.includes("N") ? 3 : 0) +
                     (kinds.includes("J") || kinds.includes("C") || kinds.includes("P") ? 1 : 0);
                   if (setup > 17) continue;
-                  total++;
                   const b = await sweepCase(c, true);
                   const u = await sweepCase(c, false);
                   if (b.used !== 0 || u.used !== 0) leaked++;
@@ -396,20 +386,16 @@ it("pairwise sweep of holder kinds beside a turn-less reader: bounded vs unbound
                     else if (state !== "served" && state !== "53200")
                       note(`holder other:${state}`, c, b);
                 }
-  out("S", JSON.stringify({ total, leaked, counts, byKinds }));
-  for (const [key, list] of Object.entries(examples))
-    if (key !== "ok") out("S example", key, JSON.stringify(list.slice(0, 3)));
   expect(leaked).toBe(0);
-  expect(counts.stall ?? 0).toBe(0);
-  expect(counts.false53200 ?? 0).toBe(0);
+  expect(counts.stall ?? 0, JSON.stringify(examples)).toBe(0);
+  expect(counts.false53200 ?? 0, JSON.stringify(examples)).toBe(0);
 }, 600_000);
 
 /**
- * X5: README "in `servableNow` (which has no side effects) a holder whose callback throws counts
- * as one that named nothing". A holder whose own `holdings` (or its `pinned`) throws is not
- * counted as naming nothing there (`nameless` tests `request.holdings === null`): its statement's
- * grants count for nothing, so the bound is too large. The drain itself refuses that holder
- * (typed), so this is the side-effect-free API only.
+ * README: "in `servableNow` (which has no side effects) a holder whose callback throws counts as
+ * one that named nothing". That holds for its own `holdings` and their `pinned` too: counting its
+ * statement's grants for nothing would make the bound too large. The drain refuses that holder,
+ * typed.
  */
 it("servableNow beside a holder whose holdings or pinned throws", async () => {
   const results: Record<string, unknown> = {};
@@ -456,7 +442,6 @@ it("servableNow beside a holder whose holdings or pinned throws", async () => {
     chain.close();
     results[which] = { cursorFirst, cursorEnd, bound, used: g.usedBytes };
   }
-  out("X5", JSON.stringify(results));
   // The cursor can never fit beside what T keeps. Under R* it is a maintenance-tier member whose
   // knot with the reader the knot check breaks, so `servableNow` reports the order's state beside
   // it. A holder whose callback throws counts as naming nothing (never a larger bound).
@@ -467,8 +452,11 @@ it("servableNow beside a holder whose holdings or pinned throws", async () => {
 
 /**
  * Attribution beside two owners: a turn-less reader's pin (4) lies in A. Beside two owners no
- * figure can say which holds it, so neither subtracts it; the reader behind an unservable job
- * must be refused, never left waiting.
+ * figure can say which holds it, so neither subtracts it: taken from the wrong one, the pin's bytes
+ * in A are lost once A's last job is served and its figure goes. Cap 20 (17.5). A 6 (pin 4 inside),
+ * B 8, S 2, F 1. Jobs: B0 (1, owner B), A (1, owner A; its work leaves A only the pin), B (4, owner
+ * B). Once F goes, B0 and A are served; job B needs 4 beside A's 4, B 8 and S 2 = 18 > 17.5: never.
+ * The reader behind it must be refused, never left waiting.
  */
 async function e3b(bounded: boolean) {
   Governor.stallAfterMs = null;
@@ -549,7 +537,6 @@ async function e3b(bounded: boolean) {
 it("a pin beside two owners leaves neither figure, whichever queued first", async () => {
   const bounded = await e3b(true);
   const unbounded = await e3b(false);
-  out("E3b", JSON.stringify({ bounded, unbounded }));
   expect(unbounded.final, "never served unbounded").toBe("still waiting");
   expect(bounded.used).toBe(0);
   expect(bounded.final, "so the law requires 53200").toBe("53200");
@@ -561,6 +548,9 @@ it("a pin beside two owners leaves neither figure, whichever queued first", asyn
  * A holder's kept bytes (a snapshot load's retained input) lie in no owner's accounts, so no
  * figure subtracts them; only a waiting statement's pin lies in the one owner. The load and the
  * reader form a knot: refusing the load releases its input, and the writer job and reader finish.
+ * Cap 20 (17.5). The writer W 8, the load's input K 4, the reader's S 2, finite F 2. The writer's
+ * job J and the load each ask 6 beside 8 + 4 + 2: 20 > 17.5. Taking K out of W's figure would serve
+ * J (4 + 4 + 2 + 6 = 16) on paper, refuse nothing and leave the reader waiting.
  */
 async function k2(bounded: boolean) {
   Governor.stallAfterMs = null;
@@ -633,7 +623,6 @@ async function k2(bounded: boolean) {
 it("a load's kept bytes lie in no owner, beside the writer's own work", async () => {
   // The load is bounded in either run (it carries holdings), so only the bounded reader is told.
   const bounded = await k2(true);
-  out("K2", JSON.stringify({ bounded }));
   expect(bounded.used).toBe(0);
   // R*: the load, a knot member, is refused; then the reader is served, never left waiting.
   expect(bounded.load).toBe("53200");

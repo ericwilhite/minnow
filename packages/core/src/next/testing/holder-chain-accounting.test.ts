@@ -17,9 +17,6 @@ import {
 } from "../memory/governor.js";
 import { WriteCredits } from "../write/credits.js";
 
-const out = (...a: unknown[]) => {
-  void a;
-};
 const M = 1024 * 1024;
 type Failure = Error & { sqlState?: string };
 const reason = (e: unknown) => (e as Failure).sqlState ?? `${(e as Failure).name}(no sqlState)`;
@@ -45,7 +42,9 @@ afterEach(() => {
 /**
  * A writer-chain holder that names nothing itself (`admit({ holdsCredit })`) holds its own
  * statement's grants while it waits. When the engine binds the writer's figure to the chain, the
- * walk counts only the writer's figure unless the holder reports its statement's grants.
+ * walk counts only the writer's figure unless the holder reports its statement's grants. Here the
+ * cursor can never be served (T 6 + writer 4 + S 4 + its 5 = 19 > 17.5, a 20 MiB cap less the
+ * reserve), so the reader behind it must be refused.
  */
 async function e1(bounded: boolean, wiring: "pure" | "credits", chainBound: boolean) {
   // The stall guard watches only the reader's step (armed just before it queues).
@@ -68,7 +67,7 @@ async function e1(bounded: boolean, wiring: "pure" | "credits", chainBound: bool
   } else {
     const credits = await WriteCredits.open(g, { rows: 4 * M, metadata: 0, commits: 0, merge: 0 });
     expect(credits.rows.allocate(4 * M)).toBe(true);
-    // As engine.ts:765 binds `writerHoldings` (with growth queued: held − lifetime − pinned).
+    // As write/engine.ts binds `writerHoldings` (with growth queued: held − lifetime − pinned).
     if (chainBound)
       credits.bindOwner(() => ({
         grants: credits.grants(),
@@ -133,7 +132,7 @@ async function e1(bounded: boolean, wiring: "pure" | "credits", chainBound: bool
   return { cursorFirst, bound, first, final, cursorThen, cursorFinal, used: g.usedBytes };
 }
 
-it("range-cursor-shaped holder in the engine-bound writer chain: reader left waiting", async () => {
+it("refuses a reader behind a range cursor of the writer chain that can never be served", async () => {
   const results: Record<string, unknown> = {};
   for (const wiring of ["pure", "credits"] as const)
     for (const chainBound of [false, true]) {
@@ -141,7 +140,6 @@ it("range-cursor-shaped holder in the engine-bound writer chain: reader left wai
       const unbounded = await e1(false, wiring, chainBound);
       results[`${wiring}/${chainBound ? "bound chain" : "unbound chain"}`] = { bounded, unbounded };
     }
-  out("E1", JSON.stringify(results));
   for (const value of Object.values(results)) {
     const { bounded, unbounded } = value as {
       bounded: Awaited<ReturnType<typeof e1>>;
@@ -158,8 +156,10 @@ it("range-cursor-shaped holder in the engine-bound writer chain: reader left wai
 
 /**
  * A nameless holder's credit is held while it waits, so a named holder ahead of it needs room
- * beside that credit too. Under R*, the maintenance tier is work-conserving, so a nameless H2
- * that fits now is served at once; H2 asks 6 here (12 + 6 > 17.5) so it stays queued beside H1.
+ * beside that credit too. H1 asks 9 beside GA 2, GB 6 (which H2's owner keeps until H2 is served)
+ * and S 4: 21 > 17.5, never. H2 waits behind it, so S's reader is never served. Under R*, the
+ * maintenance tier is work-conserving, so a nameless H2 that fits now is served at once; H2 asks 6
+ * here (12 + 6 > 17.5) so it stays queued beside H1.
  */
 async function e2(bounded: boolean) {
   // The stall guard watches only the reader's step (armed just before it queues).
@@ -212,21 +212,20 @@ async function e2(bounded: boolean) {
   return { queued, bound, first, final, used: g.usedBytes };
 }
 
-it("a named holder ahead of a nameless holder's credit: reader left waiting", async () => {
+it("refuses a reader behind a named holder that cannot fit beside a nameless holder's credit", async () => {
   const bounded = await e2(true);
   const unbounded = await e2(false);
-  out("E2", JSON.stringify({ bounded, unbounded }));
   expect(unbounded.final, "never served unbounded").toBe("still waiting");
   expect(bounded.used).toBe(0);
   expect(bounded.final, "so the law requires 53200").toBe("53200");
 });
 
 /**
- * F1: the conservative default refuses a reader that waiting serves. A snapshot-load-shaped owner
+ * The conservative default refuses a reader that waiting serves. A snapshot-load-shaped owner
  * chain holder that holds nothing of its own (an owner chain is opened only when it retains
  * input; here 1 MiB), asking 6, behind an independent finite holder F 8: 1 + 4 + 8 + 6 = 19 >
  * 17.5 now; once F releases, 1 + 4 + 6 = 11 fits. The reader (asks 1) is served unbounded.
- * Bounded: refused at once (the acknowledged cost of the default). Recorded, not a defect claim.
+ * Bounded: refused at once, the known cost of the default.
  */
 async function f1(bounded: boolean) {
   Governor.stallAfterMs = bounded ? 1_500 : null;
@@ -263,7 +262,6 @@ async function f1(bounded: boolean) {
 it("the conservative default: a reader behind a nameless holder that waiting would serve", async () => {
   const bounded = await f1(true);
   const unbounded = await f1(false);
-  out("F1", JSON.stringify({ bounded, unbounded }));
   expect(unbounded.final).toBe("served");
   expect(bounded.used).toBe(0);
   // The default's documented cost: refused, never left waiting.
@@ -272,7 +270,9 @@ it("the conservative default: a reader behind a nameless holder that waiting wou
 
 /**
  * Beside what is held now, a statement's own spillable grant whose reclaim has not yet been
- * requested counts nothing: the reclaim its wait requests returns it.
+ * requested counts nothing: the reclaim its wait requests returns it. The statement's spillable X 4
+ * and another statement's F 8 are held, and a nameless holder asks 6: 8 + 6 = 14 fits, but with X
+ * 18 > 17.5 does not. X returns a little later, so the step is checked while X is still held.
  */
 it("a waiting statement's own unasked spillable grant counts nothing beside what is held now", async () => {
   Governor.stallAfterMs = 1_500;
@@ -301,7 +301,7 @@ it("a waiting statement's own unasked spillable grant counts nothing beside what
   X.close();
   load.close();
   await turn();
-  out("F1b", JSON.stringify({ queued, first, final, holder: h, asked, used: g.usedBytes }));
+  expect(queued, "the nameless holder waits").toBe("pending");
   expect(first).not.toBe("53200");
   expect(final).toBe("served");
   expect(h).toBe("served");
@@ -310,11 +310,12 @@ it("a waiting statement's own unasked spillable grant counts nothing beside what
 });
 
 /**
- * G1: lent and queued at once, engine-shaped: the statement holds the turn (lent = writerHoldings
- * object L1), the writer's growth names a separate figure object L2 (credits.ts:816 calls
- * `this.#owner()` once per growth), and a nameless chain holder gets a third (chain.holdings()).
+ * Lent and queued at once, engine-shaped: the statement holds the turn (lent = writerHoldings
+ * object L1), the writer's growth names a separate figure object L2 (write/credits.ts calls
+ * `this.#owner()` once per growth), and a nameless chain holder gets a third (`chain.holdings()`).
  * One figure must count once. Writer accounts 6 (lifetime 2 in rows, pin 1 in rows), S 2 + pin 1,
- * F 5. Growth 4 queued behind F; a chain holder (cursor) 1 queued too.
+ * F 5, F2 2. Growth 4 queued behind F; a chain holder (cursor) 3 queued too (15 + 3 = 18 > 17.5;
+ * one that fits is served at once, R*).
  * The figure: 6 − 2 − 1 = 3; walk used = lifetime 2 + pin 1 + 3 + S 2 = 8. Growth: 8 + 4 = 12 fits;
  * it returns rows above its floor (capped at the figure: 3), cursor fits; bound 17.5 − 5 = 12.5.
  * Double counted it would be 9.5 or less.
@@ -340,13 +341,13 @@ it("lent + queued + a chain holder carrying its statement's holdings: the writer
     () => "served",
     (e: unknown) => reason(e),
   );
-  const growthFirst = await Promise.race([grew, turn()]);
+  expect(await Promise.race([grew, turn()]), "the growth waits").toBe("pending");
   const stopCursor = new AbortController();
   // As the engine opens a write statement's range cursor, it carries its statement's holdings.
   const cursor = g
     .admitGroup({
       label: "write index range",
-      grants: [{ label: "write index range", minimumBytes: 1 * M, spillable: false }],
+      grants: [{ label: "write index range", minimumBytes: 3 * M, spillable: false }],
       holdsCredit: credits.holderChain,
       holdings: () => ({ grants: [S], lent: figure() }),
       signal: stopCursor.signal,
@@ -358,20 +359,10 @@ it("lent + queued + a chain holder carrying its statement's holdings: the writer
       },
       (e: unknown) => reason(e),
     );
-  const cursorFirst = await Promise.race([cursor, turn()]);
+  expect(await Promise.race([cursor, turn()]), "the cursor waits").toBe("pending");
   const holdings = (): WaitingHoldings => ({ grants: [S], lent: figure(), pinned: () => 1 * M });
   const turnHolder = g.servableNow(holdings()) / M;
   const turnless = g.servableNow({ grants: [S], pinned: () => 1 * M }) / M;
-  out(
-    "G1",
-    JSON.stringify({
-      growthFirst,
-      cursorFirst,
-      turnHolder,
-      turnless,
-      queued: credits.queuedGrowth,
-    }),
-  );
   stop.abort(new Error("stop"));
   stopCursor.abort(new Error("stop"));
   await Promise.all([grew, cursor]);
@@ -390,7 +381,7 @@ it("lent + queued + a chain holder carrying its statement's holdings: the writer
   expect(turnless).toBe(12.5);
 });
 
-/** H1: callbacks that throw: servableNow refuses nothing; the drain refuses only the holder, typed. */
+/** Callbacks that throw: servableNow refuses nothing; the drain refuses only the holder, typed. */
 it("a throwing owner.retained / chain.holdings: servableNow side-effect free, drain typed", async () => {
   const g = new Governor(20 * M);
   const chain = g.openHolderChain("write engine", "writer");
@@ -436,7 +427,7 @@ it("a throwing owner.retained / chain.holdings: servableNow side-effect free, dr
     );
   expect(await Promise.race([named, turn()])).toBe("pending");
   throwing = true;
-  const bound = g.servableNow({ grants: [] });
+  g.servableNow({ grants: [] });
   const still = [await Promise.race([named, turn()]), await Promise.race([nameless, turn()])];
   // A drain with a waiter carrying holdings reads the snapshot with refusal on.
   const step = outcome(
@@ -449,7 +440,6 @@ it("a throwing owner.retained / chain.holdings: servableNow side-effect free, dr
   W.close();
   chain.close();
   await turn();
-  out("H1", JSON.stringify({ bound, still, results, stepFinal, used: g.usedBytes }));
   expect(still).toEqual(["pending", "pending"]);
   expect(results[0]).toMatch(/^GovernorCallbackError\/XX000/u);
   expect(results[1]).toMatch(/^GovernorCallbackError\/XX000/u);
@@ -458,9 +448,9 @@ it("a throwing owner.retained / chain.holdings: servableNow side-effect free, dr
 });
 
 /**
- * C2: cancellation around the new paths: the last named holder of an owner withdrawn while a
- * reader waits; the reader's own step withdrawn behind a nameless-chain holder; a growth
- * cancelled from inside owner.retained. usedBytes and queuedGrowth back to 0.
+ * Cancellation: the last named holder of an owner withdrawn while a reader waits; the reader's own
+ * step withdrawn behind a nameless-chain holder; a growth cancelled from inside owner.retained.
+ * usedBytes and queuedGrowth back to 0.
  */
 it("cancellations: last owner holder withdrawn, step withdrawn, abort inside retained", async () => {
   Governor.stallAfterMs = 1_500;
@@ -486,7 +476,7 @@ it("cancellations: last owner holder withdrawn, step withdrawn, abort inside ret
     () => "served",
     (e: unknown) => (e as Error).message,
   );
-  const g1 = await Promise.race([grew, turn()]);
+  expect(await Promise.race([grew, turn()]), "the growth waits").toBe("pending");
   // Reader step A (withdrawn while waiting).
   const stopA = new AbortController();
   const a = outcome(
@@ -496,43 +486,29 @@ it("cancellations: last owner holder withdrawn, step withdrawn, abort inside ret
       holdings: () => ({ grants: [S] }),
     }),
   );
-  const aFirst = await Promise.race([a, turn()]);
+  expect(await Promise.race([a, turn()]), "step A waits").toBe("pending");
   stopA.abort(new Error("A withdrawn"));
-  const aResult = await a;
+  expect(await a, "step A withdrawn").toBe("Error(no sqlState)");
   // Reader step B; then the growth is cancelled from inside the owner's figure during a drain.
   abortInside = true;
   const b = outcome(g.admitGroup({ ...group("step B", 1 * M), holdings: () => ({ grants: [S] }) }));
-  const bFirst = await Promise.race([b, turn()]);
-  const growthResult = await grew;
+  await Promise.race([b, turn()]);
+  expect(await grew, "the growth ends with its cancellation").toBe("cancelled inside retained");
   F.close();
   const bFinal = await Promise.race([b, after(1_000)]);
   S.close();
   credits.rows.free(6 * M);
   credits.close();
   await turn();
-  out(
-    "C2",
-    JSON.stringify({
-      g1,
-      aFirst,
-      aResult,
-      bFirst,
-      growthResult,
-      bFinal,
-      queued: credits.queuedGrowth,
-      used: g.usedBytes,
-    }),
-  );
   expect(g.usedBytes).toBe(0);
   expect(credits.queuedGrowth).toEqual({ ordinary: 0, progress: 0 });
   expect(bFinal).toBe("served");
 });
 
 /**
- * H2: the callbacks inside a waiter's `WaitingHoldings` (`pinned`, `lent.retained`) are called by
- * `#servable` unguarded (governor.ts:949, :1025): one that throws escapes the drain into whatever
- * released memory, untyped, instead of refusing its own request (README: "A holdings, returns,
- * owner or onLeave callback that throws refuses only its own request, typed").
+ * A callback inside a waiter's `WaitingHoldings` (`pinned`, `lent.retained`) that throws must not
+ * escape the drain into whatever released memory (README: "A holdings, returns, owner or onLeave
+ * callback that throws refuses only its own request, typed").
  */
 it("a throwing pinned / lent.retained inside a waiter's holdings", async () => {
   const results: Record<string, unknown> = {};
@@ -569,7 +545,6 @@ it("a throwing pinned / lent.retained inside a waiter's holdings", async () => {
     await turn();
     results[which] = { first, releaseThrew, stepNow, stepFinal, used: g.usedBytes };
   }
-  out("H2", JSON.stringify(results));
   for (const value of Object.values(results)) {
     const r = value as { releaseThrew: string | null; stepNow: string };
     expect(r.releaseThrew, "nothing escapes through the release").toBeNull();
@@ -578,11 +553,11 @@ it("a throwing pinned / lent.retained inside a waiter's holdings", async () => {
 });
 
 /**
- * E3 (design note): `retained(pinned)` receives the statement's whole pin for every owner. With two
- * owners (no second one exists in the engine today), the pin inside A is subtracted from B too.
- * Cap 20 (17.5). A 6 (S's pin 4 inside), B 8, S 2 + pin 4, F 1. Job A (1, owner A) then job B (4,
- * owner B). Job A fits once F goes; A's work then frees A beyond the pin; job B needs 4 beside pin 4
- * + B 8 + S 2 = 18 > 17.5: never. Walk: B counted 8 − 4 = 4: fits, bound 11.5, the reader waits.
+ * `retained(pinned)` receives the statement's whole pin for every owner. With two owners (no second
+ * one exists in the engine today), the pin inside A is subtracted from B too. Cap 20 (17.5). A 6
+ * (S's pin 4 inside), B 8, S 2 + pin 4, F 1. Job A (1, owner A) then job B (4, owner B). Job A fits
+ * once F goes; A's work then frees A beyond the pin; job B needs 4 beside pin 4 + B 8 + S 2 = 18 >
+ * 17.5: never. Walk: B counted 8 − 4 = 4: fits, bound 11.5, the reader waits.
  */
 async function e3(bounded: boolean) {
   // The stall guard watches only the reader's step (armed just before it queues).
@@ -654,7 +629,6 @@ async function e3(bounded: boolean) {
 it("a pin passed whole to two owners' figures", async () => {
   const bounded = await e3(true);
   const unbounded = await e3(false);
-  out("E3", JSON.stringify({ bounded, unbounded }));
   expect(unbounded.final).toBe("still waiting");
   expect(bounded.final).toBe("53200");
 });
