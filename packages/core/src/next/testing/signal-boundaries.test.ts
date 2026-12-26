@@ -33,7 +33,7 @@ import type { ChunkReads } from "../exec/scan.js";
 import type { Snapshot } from "../access/snapshot.js";
 import { NativeAuthority } from "../storage/native-fence.js";
 import { EMPTY_IDENTITY, nextIdentity } from "../storage/owner-identity.js";
-import { webLocks } from "../storage/opfs.js";
+import { webLocks } from "../web-locks.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { SimBackend, SimDisk } from "../storage/sim-disk.js";
 import { publicOwner } from "./public-owner.test.fixture.js";

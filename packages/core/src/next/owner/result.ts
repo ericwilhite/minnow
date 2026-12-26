@@ -9,7 +9,7 @@ import {
   type WireColumnMeta,
   type StatementSummary,
 } from "./protocol.js";
-import { decodeFlat, scalarValue, required } from "./result-values.js";
+import { decodeFlat, missingField, scalarValue, required } from "./result-values.js";
 import { columnView, concatFlatColumns, materialize, valid, type Slot } from "./result-columns.js";
 /** Cached public `ResultColumn` projection per shared `WireColumnMeta[]` (e.g. client column cache). */
 const cachedColumns = new WeakMap<readonly WireColumnMeta[], readonly ResultColumn[]>();
@@ -374,7 +374,7 @@ class NativeResult<TRow> implements Result<TRow> {
         const codes = vector.codes;
         const validity = vector.validity;
         if (n > codes.length || (validity !== null && (n - 1) >>> 5 >= validity.length)) {
-          throw new ProtocolError("A result field is missing");
+          throw missingField();
         }
         const entryMap = (this.#entries ??= new Map<
           number,

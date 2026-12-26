@@ -76,12 +76,7 @@ import type { CacheMemory, EvictableCacheLike } from "./extents.js";
 import { IdbMetadataCache } from "./idb-metadata-cache.js";
 import { IdbScratchCache } from "./idb-scratch-cache.js";
 import { registerAccountingOpener, type StorageSessionAccounting } from "./session-accounting.js";
-import {
-  DEFAULT_ACQUIRE_TIMEOUT_MS,
-  type HeldLock,
-  type LockManagerLike,
-  type PublicationGate,
-} from "./fence.js";
+import { DEFAULT_ACQUIRE_TIMEOUT_MS, type LockManagerLike, type PublicationGate } from "./fence.js";
 import { acquireNative, NativeAuthority } from "./native-fence.js";
 import {
   DEFAULT_DELETE_IN_USE_TIMEOUT_MS,
@@ -99,6 +94,7 @@ import {
 import { LegacyDataError, scanOpfsEntries } from "./legacy-data.js";
 import { FileScratch, FileStoreSession, type FileSet } from "./file-store.js";
 import { estimatedRoom } from "./persistence.js";
+import { contextLocks, requirePersistentLocks } from "../web-locks.js";
 import { answered } from "../silence.js";
 
 /** `FileSystemFileHandle`, as far as the backend uses it. */
@@ -120,7 +116,8 @@ export interface OpfsBackendOptions {
   readonly directory: OpfsDirectoryLike;
   /** The logical database name; native owner/gate lock names include its durable identity. */
   readonly name: string;
-  readonly locks: LockManagerLike;
+  /** Whose locks keep one owner at a time: `navigator.locks` unless given. */
+  readonly locks?: LockManagerLike;
   /** Told about every sync call the sessions make (test instrumentation). */
   readonly observe?: StorageObserver;
 }
@@ -1131,6 +1128,7 @@ class OpfsScratch implements ScratchSpace {
 
 /** The OPFS `StorageBackend`: handle fence, scratch file, quota errors mapped by name. */
 export function createOpfsBackend(options: OpfsBackendOptions): StorageBackend {
+  const locks = requirePersistentLocks(options.locks ?? contextLocks(), "opfs");
   const leases = new WeakSet<OpfsLease>();
   const own = (lease: OwnerLease): OpfsLease => {
     if (!(lease instanceof OpfsLease) || !leases.has(lease))
@@ -1208,7 +1206,7 @@ export function createOpfsBackend(options: OpfsBackendOptions): StorageBackend {
             lastBusyError = error;
             // Some engines deny even read-only Blob snapshots while a SAH is held. A names
             // snapshot supplies only the immutable target hint; owned handles still do the CAS.
-            const held = await options.locks.query?.();
+            const held = await locks.query?.();
             const hinted = identityFromNames(options.name, held ?? []);
             if (hinted !== undefined) {
               lastBusyError = null;
@@ -1230,7 +1228,7 @@ export function createOpfsBackend(options: OpfsBackendOptions): StorageBackend {
       let opened: OpenFiles;
       try {
         ({ authority, opened } = await acquireNative(
-          options.locks,
+          locks,
           options.name,
           inspect,
           async (expected, next, deadline) => {
@@ -1289,7 +1287,7 @@ export function createOpfsBackend(options: OpfsBackendOptions): StorageBackend {
           lastBusyError !== null &&
           acquire.steal !== true
         ) {
-          const held = await options.locks.query?.();
+          const held = await locks.query?.();
           if (held !== undefined && identityFromNames(options.name, held) === undefined) {
             throw new StoreLockedError(options.name, timeoutMs, { cause: lastBusyError });
           }
@@ -1402,59 +1400,4 @@ export async function deleteOpfsDatabase(
       await removeOpfsDatabaseUnlocked(encoded, root, options.signal);
     },
   );
-}
-
-/** The slice of `navigator.locks` the adapter uses. */
-export interface WebLocksLike {
-  query?(): Promise<{ held?: ReadonlyArray<{ name?: string }> }>;
-  request(
-    name: string,
-    options: { steal?: boolean; signal?: AbortSignal },
-    callback: (lock: unknown) => Promise<void>,
-  ): Promise<unknown>;
-}
-
-/**
- * `navigator.locks` as a `LockManagerLike`. The lock is held while the request's callback
- * promise is pending; `release` settles it. A steal makes the holder's request reject with
- * `AbortError` after the grant, which aborts `lost`. (`steal` and `signal` cannot be combined in
- * the platform API, so a stealing request is not cancellable; it is granted at once anyway.)
- */
-export function webLocks(locks: WebLocksLike): LockManagerLike {
-  return {
-    ...(locks.query === undefined
-      ? {}
-      : {
-          query: async () =>
-            (await locks.query?.())?.held?.flatMap(({ name }) =>
-              name === undefined ? [] : [name],
-            ) ?? [],
-        }),
-    request(name, { steal, signal }) {
-      return new Promise<HeldLock>((resolve, reject) => {
-        // Handed to the lock's holder: a plain controller, followed by the engine through its
-        // owned signal (this adapter still handed out an owned one).
-        const lost = new AbortController();
-        let granted = false;
-        let release!: () => void;
-        const held = new Promise<void>((done) => {
-          release = done;
-        });
-        locks
-          .request(
-            name,
-            steal === true ? { steal: true } : signal === undefined ? {} : { signal },
-            () => {
-              granted = true;
-              resolve({ lost: lost.signal, release });
-              return held;
-            },
-          )
-          .catch((error: unknown) => {
-            if (granted) lost.abort(error);
-            else reject(error instanceof Error ? error : new Error(String(error)));
-          });
-      });
-    },
-  };
 }

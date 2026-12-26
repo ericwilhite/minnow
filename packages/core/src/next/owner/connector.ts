@@ -114,7 +114,8 @@ import {
   SILENT_PROBES_LIMIT,
   type StepDown,
 } from "./protocol.js";
-import { watchLock, webLocks, type WebLockManager } from "./web-locks.js";
+import { watchLock } from "./web-locks.js";
+import { webLocks, type WebLockManager } from "../web-locks.js";
 
 /** A started owner, as the connector controls it. */
 export interface OwnerHandle {

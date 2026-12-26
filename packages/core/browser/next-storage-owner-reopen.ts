@@ -10,7 +10,7 @@
  * Native reads count returned OPFS bytes / IndexedDB cloned byte payloads; IndexedDB's physical
  * disk I/O is opaque. Index/meta numeric values and keys are reported separately (8 B each).
  */
-import { createOpfsBackend, webLocks, type OpfsDirectoryLike } from "../src/next/storage/opfs.js";
+import { createOpfsBackend, type OpfsDirectoryLike } from "../src/next/storage/opfs.js";
 import { createIndexedDbBackend } from "../src/next/storage/indexeddb.js";
 import { openIndexedDb, type IdbDatabaseLike } from "../src/next/storage/idb-like.js";
 import type { StorageBackend } from "../src/next/storage/contract.js";
@@ -28,6 +28,7 @@ import { createLowerer } from "../src/next/lower/create.js";
 import { StandinExecutor } from "../src/next/testing/owner-standins.js";
 import type { PhysicalPlan } from "../src/next/ir/ir.js";
 import type { ChunkReads } from "../src/next/exec/scan.js";
+import { webLocks } from "../src/next/web-locks.js";
 
 export type OwnerReopenStore = "opfs" | "indexeddb";
 export type OwnerReopenPhase = "backend" | "space" | "recovery" | "host" | "countSetup" | "count";

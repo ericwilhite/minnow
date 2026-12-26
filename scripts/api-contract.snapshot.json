@@ -3196,7 +3196,7 @@
               "name": "IndexedDbBackendOptions",
               "kind": "type",
               "declarations": [
-                "export interface IndexedDbBackendOptions {\n    readonly database: () => Promise<IdbDatabaseLike> | IdbDatabaseLike;\n    readonly name: string;\n    readonly locks: LockManagerLike;\n    readonly durability?: \"strict\" | \"relaxed\";\n    readonly batching?: boolean;\n    readonly serializeTransactions?: boolean;\n    readonly releaseDrainMs?: number;\n    readonly releaseSettleMs?: number;\n    readonly observe?: StorageObserver;\n    readonly memory?: CacheMemory;\n    readonly registerCache?: (cache: EvictableCacheLike) => CacheMemory;\n}"
+                "export interface IndexedDbBackendOptions {\n    readonly database: () => Promise<IdbDatabaseLike> | IdbDatabaseLike;\n    readonly name: string;\n    readonly locks?: LockManagerLike;\n    readonly durability?: \"strict\" | \"relaxed\";\n    readonly batching?: boolean;\n    readonly serializeTransactions?: boolean;\n    readonly releaseDrainMs?: number;\n    readonly releaseSettleMs?: number;\n    readonly observe?: StorageObserver;\n    readonly memory?: CacheMemory;\n    readonly registerCache?: (cache: EvictableCacheLike) => CacheMemory;\n}"
               ]
             },
             {
@@ -3257,7 +3257,7 @@
               "name": "OpfsBackendOptions",
               "kind": "type",
               "declarations": [
-                "export interface OpfsBackendOptions {\n    readonly directory: OpfsDirectoryLike;\n    readonly name: string;\n    readonly locks: LockManagerLike;\n    readonly observe?: StorageObserver;\n}"
+                "export interface OpfsBackendOptions {\n    readonly directory: OpfsDirectoryLike;\n    readonly name: string;\n    readonly locks?: LockManagerLike;\n    readonly observe?: StorageObserver;\n}"
               ]
             },
             {
@@ -3422,7 +3422,7 @@
               "name": "IndexedDbBackendOptions",
               "kind": "type",
               "declarations": [
-                "export interface IndexedDbBackendOptions {\n    readonly database: () => Promise<IdbDatabaseLike> | IdbDatabaseLike;\n    readonly name: string;\n    readonly locks: LockManagerLike;\n    readonly durability?: \"strict\" | \"relaxed\";\n    readonly batching?: boolean;\n    readonly serializeTransactions?: boolean;\n    readonly releaseDrainMs?: number;\n    readonly releaseSettleMs?: number;\n    readonly observe?: StorageObserver;\n    readonly memory?: CacheMemory;\n    readonly registerCache?: (cache: EvictableCacheLike) => CacheMemory;\n}"
+                "export interface IndexedDbBackendOptions {\n    readonly database: () => Promise<IdbDatabaseLike> | IdbDatabaseLike;\n    readonly name: string;\n    readonly locks?: LockManagerLike;\n    readonly durability?: \"strict\" | \"relaxed\";\n    readonly batching?: boolean;\n    readonly serializeTransactions?: boolean;\n    readonly releaseDrainMs?: number;\n    readonly releaseSettleMs?: number;\n    readonly observe?: StorageObserver;\n    readonly memory?: CacheMemory;\n    readonly registerCache?: (cache: EvictableCacheLike) => CacheMemory;\n}"
               ]
             },
             {
@@ -3518,7 +3518,7 @@
               "name": "OpfsBackendOptions",
               "kind": "type",
               "declarations": [
-                "export interface OpfsBackendOptions {\n    readonly directory: OpfsDirectoryLike;\n    readonly name: string;\n    readonly locks: LockManagerLike;\n    readonly observe?: StorageObserver;\n}"
+                "export interface OpfsBackendOptions {\n    readonly directory: OpfsDirectoryLike;\n    readonly name: string;\n    readonly locks?: LockManagerLike;\n    readonly observe?: StorageObserver;\n}"
               ]
             },
             {

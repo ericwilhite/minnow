@@ -11,7 +11,7 @@ import { MinnowDatabase } from "../owner/database.js";
 import type { OwnerHost } from "../owner/host.js";
 import type { OwnerBootOptions } from "../owner/native-boot.js";
 import { installOwnerWorker, type OwnerWorkerScope } from "../owner/native-worker.js";
-import type { WebLockManager } from "../owner/web-locks.js";
+import type { WebLockManager } from "../web-locks.js";
 import { StoreQuotaError, type StorageBackend } from "../storage/contract.js";
 import { createIndexedDbBackend } from "../storage/indexeddb.js";
 import { createOpfsBackend } from "../storage/opfs.js";

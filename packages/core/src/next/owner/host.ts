@@ -82,7 +82,8 @@ import {
   type StepDown,
 } from "./protocol.js";
 import { OwnerServer } from "./server.js";
-import { watchLock, webLocks, type WebLockManager } from "./web-locks.js";
+import { watchLock } from "./web-locks.js";
+import { webLocks, type WebLockManager } from "../web-locks.js";
 
 /** The first message a page posts to the owner worker. */
 export interface OwnerHostInit {

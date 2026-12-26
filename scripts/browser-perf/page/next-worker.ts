@@ -11,7 +11,7 @@ import {
   type OwnerWorkerScope,
   type StoragePlatform,
 } from "../../../packages/core/src/next/owner/entries/worker/auto.ts";
-import type { WebLockManager } from "../../../packages/core/src/next/owner/web-locks.ts";
+import type { WebLockManager } from "../../../packages/core/src/next/web-locks.ts";
 import { NEXT_MEMORY_LIMIT_BYTES } from "../catalogue.ts";
 
 const store = new URL(self.location.href).searchParams.get("store");

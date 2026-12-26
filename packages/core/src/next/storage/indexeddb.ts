@@ -89,6 +89,7 @@ import {
   type WriteDataOptions,
 } from "./contract.js";
 import { type PublicationGate, type LockManagerLike } from "./fence.js";
+import { contextLocks, requirePersistentLocks } from "../web-locks.js";
 import { acquireNative, NativeAuthority } from "./native-fence.js";
 import {
   DEFAULT_DELETE_IN_USE_TIMEOUT_MS,
@@ -129,7 +130,8 @@ export interface IndexedDbBackendOptions {
   readonly database: () => Promise<IdbDatabaseLike> | IdbDatabaseLike;
   /** The logical database name; native owner/gate lock names include its durable identity. */
   readonly name: string;
-  readonly locks: LockManagerLike;
+  /** Whose locks keep one owner at a time: `navigator.locks` unless given. */
+  readonly locks?: LockManagerLike;
   /**
    * IndexedDB transaction durability for barrier writes (`publish`, `flushLog`, `truncateLog`,
    * `resetLog`). Defaults to `"strict"`. Non-barrier queued writes and scratch remain `"relaxed"`.
@@ -2056,6 +2058,7 @@ export function createIndexedDbBackend(options: IndexedDbBackendOptions): Storag
   if (rawDurability !== undefined && rawDurability !== "strict" && rawDurability !== "relaxed")
     throw new TypeError("IndexedDB durability must be strict or relaxed");
   const durability: "strict" | "relaxed" = rawDurability ?? "strict";
+  const locks = requirePersistentLocks(options.locks ?? contextLocks(), "indexeddb");
   const leases = new WeakSet<IdbLease>();
   const serialize = options.serializeTransactions ?? true;
   const drainMs = options.releaseDrainMs ?? IDB_CLOSE_DRAIN_MS;
@@ -2153,7 +2156,7 @@ export function createIndexedDbBackend(options: IndexedDbBackendOptions): Storag
       try {
         let formatState: { readonly root: number; readonly barrier: number } | undefined;
         const { authority, opened } = await acquireNative(
-          options.locks,
+          locks,
           options.name,
           inspect,
           async (expected, next) => {

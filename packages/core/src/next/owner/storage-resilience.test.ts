@@ -22,7 +22,7 @@ import {
 import type { OwnerHost, OwnerHostInit, OwnerHostStatus } from "./host.js";
 import { startNativeOwnerHost } from "./native-boot.js";
 import { PROTOCOL_VERSION, type StepDown } from "./protocol.js";
-import { webLocks, type WebLockManager } from "./web-locks.js";
+import { webLocks, type WebLockManager } from "../web-locks.js";
 
 /** Minimal FIFO WebLockManager with `steal`, `signal`, and `query` for deterministic tests. */
 function makeLocks(): WebLockManager {

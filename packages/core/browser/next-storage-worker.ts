@@ -16,10 +16,8 @@ import type { StorageObserver, SyncFile } from "../src/next/storage/contract.js"
 import {
   createOpfsBackend,
   OPFS_FILE_NAMES,
-  webLocks,
   type OpfsDirectoryLike,
   type OpfsFileHandleLike,
-  type WebLocksLike,
 } from "../src/next/storage/opfs.js";
 import { openIndexedDb, type IdbDatabaseLike } from "../src/next/storage/idb-like.js";
 import { createIndexedDbBackend } from "../src/next/storage/indexeddb.js";
@@ -50,6 +48,7 @@ import {
   measureReopen,
   type ReopenLayout,
 } from "./next-storage-reopen.js";
+import { webLocks, type WebLockManager } from "../src/next/web-locks.js";
 
 /** Which backend an operation runs on (OPFS by default). */
 export type StoreKind = "opfs" | "indexeddb";
@@ -282,7 +281,7 @@ function tracingDirectory(
 
 /** `navigator.locks` with each request traced (requested, granted, released or refused) and each
  * query traced. */
-function tracingLocks(trace: (step: string) => void): WebLocksLike {
+function tracingLocks(trace: (step: string) => void): WebLockManager {
   return {
     query: () => traced(trace, "locks.query", () => navigator.locks.query()),
     request(name, options, callback) {

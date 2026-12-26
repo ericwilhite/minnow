@@ -53,11 +53,10 @@ import {
   createOpfsBackend,
   OPFS_NAMESPACE,
   removeOpfsDatabaseUnlocked,
-  webLocks,
   type OpfsDirectoryLike,
   type OpfsRootDirectoryLike,
-  type WebLocksLike,
 } from "./opfs.js";
+import { requirePersistentLocks, webLocks, type WebLockManager } from "../web-locks.js";
 import { SimLocks } from "./sim-disk.js";
 import {
   DEFAULT_DELETE_IN_USE_TIMEOUT_MS,
@@ -149,13 +148,13 @@ function readIndexedDbFactory(platform: StoragePlatform): IDBFactory | undefined
   }
 }
 
-function readNavigatorLocks(platform: StoragePlatform): WebLocksLike | undefined {
+function readNavigatorLocks(platform: StoragePlatform): WebLockManager | undefined {
   try {
     const raw = platform.navigator?.locks;
     return raw !== null &&
       typeof raw === "object" &&
       typeof (raw as { request?: unknown }).request === "function"
-      ? (raw as WebLocksLike)
+      ? (raw as WebLockManager)
       : undefined;
   } catch (error) {
     if (REFUSALS.has(errorName(error))) return undefined;
@@ -256,16 +255,6 @@ async function opfsStoreHasData(directory: DirectoryHandleLike): Promise<boolean
     if ((await handle.getFile()).size > 0) return true;
   }
   return false;
-}
-
-function requirePersistentLocks(
-  locks: LockManagerLike | undefined,
-  kind: "opfs" | "indexeddb",
-): LockManagerLike {
-  if (locks !== undefined) return locks;
-  throw new Error(
-    `Persistent ${kind} storage requires Web Locks (navigator.locks in a secure context); pass a custom locks manager or use MemoryBackend`,
-  );
 }
 
 /** A directory's child, or null when it does not exist (never created). */

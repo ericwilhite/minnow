@@ -4,7 +4,7 @@
  * mapping, epochs, and the Web Locks adapter. Real browsers run it in
  * browser-tests/next-storage.spec.ts.
  */
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { runStorageKit } from "./kit.js";
 import {
   LOG_HEADER_SLOT_BYTES,
@@ -13,6 +13,7 @@ import {
   StoreCorruptionError,
   StoreLockedError,
   StoreQuotaError,
+  type StorageBackend,
   type SyncFile,
 } from "./contract.js";
 import {
@@ -20,11 +21,11 @@ import {
   OPFS_TRANSIENT_RETRY_DELAYS_MS,
   createOpfsBackend,
   encodeEpochSlot,
-  webLocks,
   type OpfsDirectoryLike,
-  type WebLocksLike,
 } from "./opfs.js";
+import { createIndexedDbBackend } from "./indexeddb.js";
 import { SimDisk, SimLocks, SimulatedCrash } from "./sim-disk.js";
+import { simIndexedDb } from "./sim-idb.js";
 import { MemoryOpfs } from "../../testing/opfs-shim.js";
 import {
   DURABLE_FORMATS,
@@ -40,6 +41,7 @@ import {
   identityOwnerName,
 } from "./owner-identity.js";
 import { encodeRootSlot } from "./root-slot.js";
+import { webLocks, type WebLockManager } from "../web-locks.js";
 
 /** An OPFS directory whose files are the simulated disk's (exclusive opens, crash model). */
 function simDirectory(
@@ -202,7 +204,7 @@ describe("OPFS backend over simulated handles", () => {
 });
 
 /** The Web Locks API as the platform defines it: FIFO, steal rejects the holder with AbortError. */
-function fakeNavigatorLocks(): WebLocksLike {
+function fakeNavigatorLocks(): WebLockManager {
   const queues = new Map<string, Array<() => void>>();
   const holders = new Map<string, { reject: (error: Error) => void } | null>();
   return {
@@ -211,7 +213,7 @@ function fakeNavigatorLocks(): WebLocksLike {
         const run = () => {
           const holder = { reject };
           holders.set(name, holder);
-          void callback(null).then((value) => {
+          void Promise.resolve(callback(null)).then((value) => {
             if (holders.get(name) !== holder) return;
             holders.set(name, null);
             queues.get(name)?.shift()?.();
@@ -261,6 +263,40 @@ describe("Web Locks adapter", () => {
     expect(second.lost.aborted).toBe(true);
     expect(thief.lost.aborted).toBe(false);
     thief.release();
+  });
+});
+
+describe("backends created without locks", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+  const backends: ReadonlyArray<readonly [string, () => StorageBackend]> = [
+    ["opfs", () => createOpfsBackend({ directory: simDirectory(new SimDisk()), name: "db" })],
+    [
+      "indexeddb",
+      () => createIndexedDbBackend({ database: () => simIndexedDb(new SimDisk()), name: "db" }),
+    ],
+  ];
+
+  it.each(backends)("%s takes the context's navigator.locks", async (_, create) => {
+    const locks = fakeNavigatorLocks();
+    const held: string[] = [];
+    vi.stubGlobal("navigator", {
+      locks: {
+        request: (...args: Parameters<WebLockManager["request"]>) => {
+          held.push(args[0]);
+          return locks.request(...args);
+        },
+      },
+    });
+    const lease = await create().acquire();
+    expect(held.some((name) => name.startsWith("minnow-owner:"))).toBe(true);
+    await lease.release();
+  });
+
+  it.each(backends)("%s refuses a context that has no locks", (kind, create) => {
+    vi.stubGlobal("navigator", {});
+    expect(create).toThrow(`Persistent ${kind} storage requires Web Locks`);
   });
 });
 

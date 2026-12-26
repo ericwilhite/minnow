@@ -282,6 +282,8 @@ for the semver and stored-format compatibility policy.
 - **Custom stores (`@minnowdb/core`).** `StoreSession` in `@minnowdb/core/storage/contracts` has two new
   optional methods, `readDataRanges` and `estimateRoom`, and `audit()` gets a second, optional argument,
   `turn`. Existing implementations work without them.
+- **Storage backends find their own locks (`@minnowdb/core`).** `createOpfsBackend()` and
+  `createIndexedDbBackend()` use `navigator.locks` when you leave out `locks`.
 
 ### Changed
 

@@ -5,7 +5,7 @@
  * `AbortError`, abortable waits, `query()`. Each `context()` stands for one tab or worker; killing
  * it releases its locks and drops its waits, as closing a tab does.
  */
-import type { WebLockManager } from "../owner/web-locks.js";
+import type { WebLockManager } from "../web-locks.js";
 
 interface Request {
   readonly context: FakeLockContext;
