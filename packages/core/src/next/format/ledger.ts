@@ -1,5 +1,5 @@
 /**
- * Exactly-once requests: the owner's per-client ledger of terminal outcomes (review finding 5).
+ * Exactly-once requests: the owner's per-client ledger of terminal outcomes.
  *
  * ## Identity
  * - A client has a `clientId` of 16 random bytes for its whole page lifetime. It keeps it across
@@ -48,15 +48,15 @@
  *   (below), recorded once the commit is durable.
  * - **Statement inside an open transaction** (`transaction` scope): it changed the transaction's
  *   state, so running it twice would apply it twice. It records a `statement` (or `failed`)
- *   outcome, in memory only, keyed by its `(clientId, sessionId, generation)` (ruling R16.1). A
+ *   outcome, in memory only, keyed by its `(clientId, sessionId, generation)`. A
  *   duplicate gets it back instead of running again.
  * - **Standalone queries** (reads, including `SELECT nextval(...)`, and anything else that is not
- *   a commit) are **at-least-once** (ruling R16.2): they are `settle`d, which records nothing, so a
+ *   a commit) are **at-least-once**: they are `settle`d, which records nothing, so a
  *   retry runs them again. A `nextval` whose answer was lost is a sequence gap, which PostgreSQL
  *   allows. Only commits are exactly-once.
  * - **Failure**: a `failed` outcome, in memory only.
  *
- * ## Sessions (`endSession`, review A1-5 finding 2)
+ * ## Sessions (`endSession`)
  * `endSession(clientId, sessionId, generation, nowMs)` closes that generation of that session (and any
  * earlier one): when the connection drops, the client's Web Lock is released, or the session is
  * closed. Its open transaction rolls back. Then:
@@ -308,7 +308,7 @@ export class RequestLedger {
   }
 
   /**
-   * Ends an admitted request that records nothing (a standalone query: at-least-once, R16.2), so
+   * Ends an admitted request that records nothing (a standalone at-least-once query), so
    * a retry runs it again. Never for a statement inside an open transaction or a commit.
    */
   settle(clientId: string, sequence: number): void {

@@ -10,7 +10,7 @@
  * Sufficient buffers are reused; the enclosing source closes them only after a pending read
  * drains. The legacy borrow behavior below remains for direct operator fixtures.
  *
- * ## One borrowed chunk at a time (ruling R16.3)
+ * ## One borrowed chunk at a time
  * - A memory segment lends one chunk index at a time: the vectors `chunk()` returned for that
  *   index (every column) stay valid until `chunk()` is called on that segment with another index,
  *   or the snapshot's release (access/snapshot.ts "Borrow"). The scan reads every column of chunk

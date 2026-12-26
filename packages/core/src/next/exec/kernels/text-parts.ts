@@ -37,7 +37,7 @@ import { coefficientAt, scaleAt, type DecimalData } from "./numeric.js";
 import { flatOf, isValidSlot } from "./vectors.js";
 
 /** Formats a bounded finite `NUMERIC(p, s)` (`0 <= s <= p <= 38`) in PostgreSQL decimal notation. */
-export function formatBoundedDecimal(coefficient: bigint, scale: number): string {
+function formatBoundedDecimal(coefficient: bigint, scale: number): string {
   const negative = coefficient < 0n;
   const digits = (negative ? -coefficient : coefficient).toString();
   if (scale === 0) return negative ? `-${digits}` : digits;
@@ -177,7 +177,7 @@ class FormattedPart extends Slots implements JsonPart {
  * `vector`'s values as PostgreSQL's output functions print them, `IS_NULL` for a NULL; null when
  * only the general kernels print them. A cast prints a boolean as a word, `concat` as `t` or `f`.
  */
-export function textPart(
+function textPart(
   vector: Vector,
   rows: Uint16Array,
   count: number,

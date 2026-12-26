@@ -306,37 +306,109 @@ function arraySize(dimensions: readonly number[], lowerBounds: readonly number[]
   return count;
 }
 export function validateArrayValue(element: PhysicalType, value: ArrayValue): void {
-  const tag = arrayElementTag(element);
-  const { dimensions, lowerBounds, elements } = value;
-  const count = arraySize(dimensions, lowerBounds);
-  if (count !== elements.length)
+  checkArrayShape(value);
+  checkElements(element, arrayElementTag(element), value.elements, 0, value.elements.length);
+}
+function checkArrayShape({ dimensions, lowerBounds, elements }: ArrayValue): void {
+  if (arraySize(dimensions, lowerBounds) !== elements.length)
     throw new MalformedArrayError("Dimensions do not match the elements");
-  for (const item of elements) if (item !== null) checkElement(element, tag, item);
+}
+/** Checks the elements `from … to`; whether one of them is null. */
+function checkElements(
+  element: PhysicalType,
+  tag: number,
+  elements: ArrayValue["elements"],
+  from: number,
+  to: number,
+): boolean {
+  let nulls = false;
+  for (let at = from; at < to; at++) {
+    const item = elements[at] as ArrayElement | null;
+    if (item === null) nulls = true;
+    else checkElement(element, tag, item);
+  }
+  return nulls;
 }
 
 export function encodeArrayValue(element: PhysicalType, value: ArrayValue): Uint8Array {
-  validateArrayValue(element, value);
+  checkArrayShape(value);
   const tag = arrayElementTag(element);
-  const { dimensions, lowerBounds, elements } = value;
+  const { elements } = value;
   const count = elements.length;
+  const nulls = checkElements(element, tag, elements, 0, count);
+  const writer = arrayHeader(tag, value, nulls);
+  if (nulls) markNulls(writer, elements, 0, count);
+  writeElements(writer, tag, elements, 0, count);
+  return writer.bytes.slice(0, writer.length);
+}
+
+/**
+ * `encodeArrayValue` in pieces of `pieceLength` elements, for an array of any length: it yields
+ * after each piece, so its caller can end the task when its time is up.
+ */
+export function* encodeArrayValuePieces(
+  element: PhysicalType,
+  value: ArrayValue,
+  pieceLength: number,
+): Generator<void, Uint8Array, void> {
+  checkArrayShape(value);
+  const tag = arrayElementTag(element);
+  const { elements } = value;
+  const count = elements.length;
+  let nulls = false;
+  for (let at = 0; at < count; at += pieceLength) {
+    if (checkElements(element, tag, elements, at, Math.min(count, at + pieceLength))) nulls = true;
+    yield;
+  }
+  const writer = arrayHeader(tag, value, nulls);
+  for (let at = 0; nulls && at < count; at += pieceLength) {
+    markNulls(writer, elements, at, Math.min(count, at + pieceLength));
+    yield;
+  }
+  for (let at = 0; at < count; at += pieceLength) {
+    writeElements(writer, tag, elements, at, Math.min(count, at + pieceLength));
+    yield;
+  }
+  return writer.bytes.slice(0, writer.length);
+}
+
+/** The header, and with `nulls` the null bitmap, all clear (`markNulls` sets its bits). */
+function arrayHeader(tag: number, value: ArrayValue, nulls: boolean): Writer {
+  const { dimensions, lowerBounds, elements } = value;
   const writer = new Writer();
-  const hasNulls = elements.some((item) => item === null);
   writer.u8(VALUE_FORMATS.arrayValue.version);
   writer.u8(tag);
   writer.u8(dimensions.length);
-  writer.u8(hasNulls ? 1 : 0);
+  writer.u8(nulls ? 1 : 0);
   dimensions.forEach((length, index) => {
     writer.i32(length);
     writer.i32(lowerBounds[index] ?? 1);
   });
-  if (hasNulls) {
-    const bitmap = new Uint8Array(Math.ceil(count / 8));
-    elements.forEach((item, index) => {
-      if (item === null) bitmap[index >>> 3] = (bitmap[index >>> 3] ?? 0) | (1 << (index & 7));
-    });
-    writer.raw(bitmap);
+  if (nulls) writer.raw(new Uint8Array(Math.ceil(elements.length / 8)));
+  return writer;
+}
+function markNulls(
+  writer: Writer,
+  elements: ArrayValue["elements"],
+  from: number,
+  to: number,
+): void {
+  const bitmap = writer.length - Math.ceil(elements.length / 8);
+  for (let at = from; at < to; at++) {
+    if (elements[at] !== null) continue;
+    const byte = bitmap + (at >>> 3);
+    writer.bytes[byte] = (writer.bytes[byte] ?? 0) | (1 << (at & 7));
   }
-  for (const item of elements) {
+}
+function writeElements(
+  writer: Writer,
+  tag: number,
+  elements: ArrayValue["elements"],
+  from: number,
+  to: number,
+): void {
+  for (let at = from; at < to; at++) {
+    const item = elements[at] as ArrayElement | null;
     if (item === null) continue;
     switch (tag) {
       case 1:
@@ -400,7 +472,6 @@ export function encodeArrayValue(element: PhysicalType, value: ArrayValue): Uint
       }
     }
   }
-  return writer.bytes.slice(0, writer.length);
 }
 
 /** Element byte views are borrowed for the callback; no decoded element tree is retained.

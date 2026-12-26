@@ -19,7 +19,7 @@ const hex = (c: number): number =>
 export interface JsonBytesSink {
   put(byte: number): void;
 }
-export interface JsonSpan {
+interface JsonSpan {
   readonly start: number;
   readonly end: number;
 }

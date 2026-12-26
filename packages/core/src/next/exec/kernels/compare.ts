@@ -7,7 +7,7 @@
  *   order correctly as int min/max).
  * - Floats: NaN equals NaN and is greater than every other value; −0 = 0.
  * - Decimal: by value across scales (1.50 = 1.5); NaN greatest, then +Infinity; −Infinity least.
- * - Text, bytes, uuid: unsigned byte order (the C collation, DECISIONS.md C8). A dictionary
+ * - Text, bytes, uuid: unsigned byte order (the C collation). A dictionary
  *   operand against a constant is compared once per dictionary entry and then mapped by code; two
  *   operands over the same dictionary compare codes for (in)equality.
  * - Bool: false < true.

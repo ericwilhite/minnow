@@ -7,7 +7,7 @@
 import { safeLikePattern } from "./kernels/like.js";
 import { plainStarText, starParameterTypes } from "./join-star-parameters.js";
 import type { CatalogView } from "../access/catalog.js";
-import { MAX_BLOB_BYTES } from "../access/space.js";
+import { DENY_ALL, MAX_BLOB_BYTES } from "../access/space.js";
 import type { PhysicalPlan, Rel, ScalarExpr } from "../ir/ir.js";
 import { layoutOf, type PhysicalType } from "../types.js";
 import { BATCH_ROWS } from "../vector/vector.js";
@@ -213,10 +213,7 @@ export function starBound(
       residual: null,
       publishes: [],
     };
-    const store = new ColumnStore(spec.buildTypes, {
-      allocate: () => false,
-      free: () => undefined,
-    });
+    const store = new ColumnStore(spec.buildTypes, DENY_ALL);
     const layout = new KeyLayout([{ kind: "int32", bits: 32 }], [false]);
     // The helper covers native scratch/output/I/O. Add the full retained fixed-width store
     // and the larger direct/word table (including next chains), before opening any source.

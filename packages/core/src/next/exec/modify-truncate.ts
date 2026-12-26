@@ -3,7 +3,7 @@
  * savepoints, foreign-key constraints, RESTART IDENTITY sequence resets, and AbortSignal. */
 import type { MaybePromise } from "../access/key-index.js";
 import type { Statement } from "../access/modify.js";
-import type { ByteBudget } from "../access/space.js";
+import { DENY_ALL } from "../access/space.js";
 import type { ModifyRel } from "./modify-returning.js";
 import type { QueryRuntime } from "./run.js";
 
@@ -26,15 +26,12 @@ export const CLEAR_TABLE_ROWS = 8192;
 /** The bound in use; tests lower it, to meet a small table's causes to visit its rows. */
 export const clearTableTuning = { rows: CLEAR_TABLE_ROWS };
 
-/** Counting a table's live rows reads its directory and marks, which the snapshot holds. */
-const NOTHING: ByteBudget = { allocate: () => false, free: () => undefined };
-
 async function clear(
   statement: Statement,
   tableId: number,
   signal: AbortSignal,
 ): Promise<number | null> {
-  const rows = (await statement.view.table(tableId, { budget: NOTHING })).liveRowCount;
+  const rows = (await statement.view.table(tableId, { budget: DENY_ALL })).liveRowCount;
   if (rows < clearTableTuning.rows) return null;
   signal.throwIfAborted();
   await statement.changeCatalog({ kind: "truncateTable", tableId });

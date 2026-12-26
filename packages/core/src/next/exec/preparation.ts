@@ -31,7 +31,6 @@
  */
 import {
   Governor,
-  MemoryAdmissionError,
   type AdmitOptions,
   type EvictableCache,
   type Grant,
@@ -65,8 +64,8 @@ export class PreparationWouldWait extends Error {
  * Whether a request reports what it keeps, so the facade may add the statement's holdings
  * (`besides`) to it: any admission, or holder growth naming `returns`, `owner` or `nameless`.
  * Holder growth that reports nothing goes to the governor as it is, where test builds refuse it
- * (`MINNOW_REQUIRE_HOLDER_REPORTS`, #71 r6 P3: supplied with the query's holdings, the check
- * never saw it).
+ * (`MINNOW_REQUIRE_HOLDER_REPORTS`; supplying the query's holdings would hide it from that
+ * check).
  */
 function reportsItself(options: {
   readonly holdsCredit?: unknown;
@@ -121,6 +120,9 @@ export class PreparationGovernor implements MemoryGovernor {
   }
   get permanentBytes(): number {
     return this.governor.permanentBytes;
+  }
+  get passingBytes(): number {
+    return this.governor.passingBytes;
   }
   get loanedBytes(): number {
     return this.governor.loanedBytes;
@@ -273,7 +275,7 @@ export class PreparationGovernor implements MemoryGovernor {
    */
   tryAdmit(options: Omit<AdmitOptions, "signal">): Grant | null {
     if (!this.#preparing) return this.governor.tryAdmit(options);
-    // Holder growth served from the credit is checked as the governor checks it (#71 r7 P3).
+    // Holder growth served from the credit is checked as the governor checks it.
     this.governor.checkHolderGrowth(options);
     if (this.#credit === null && options.minimumBytes === 0) {
       const grant = this.governor.tryAdmit(options);
@@ -383,7 +385,7 @@ export class PreparationGovernor implements MemoryGovernor {
         }
       }
       const usable = this.usableCapacity(progress);
-      if (total > usable) throw new MemoryAdmissionError(options.label, total, usable);
+      if (total > usable) throw this.governor.refusalFor(options.label, total, progress, usable);
       // All or nothing: from the credit (grown at once by an immediate whole if it is short).
       if (credit !== null) {
         if (this.#growCredit(credit, options.label, total - this.#room()))
@@ -461,7 +463,8 @@ export class PreparationGovernor implements MemoryGovernor {
     this.#peak = 0;
     const progress = wait.includesProgress || this.#progress;
     const usable = this.usableCapacity(progress);
-    if (wait.needed > usable) throw new MemoryAdmissionError(wait.label, wait.needed, usable);
+    if (wait.needed > usable)
+      throw this.governor.refusalFor(wait.label, wait.needed, progress, usable);
     // Double the credit only when that fits now. Waiting for more than the attempt needs could
     // wait for memory only this statement's own holdings keep: wait for the need itself.
     const doubled = Math.max(wait.needed, Math.min(2 * this.#need, usable));
@@ -499,8 +502,8 @@ export class PreparationGovernor implements MemoryGovernor {
   /** The reservation is installed: release the unused credit and pass admissions through. */
   finish(): void {
     this.#preparing = false;
-    // Never read again (a finished facade passes every request through): what it reaches, its
-    // whole execution, must not live as long as whatever still holds the facade (#71 r6 perf).
+    // Never read again (a finished facade passes every request through): drop the reference so
+    // the execution is not retained by whatever still holds the facade.
     this.#beside = null;
     this.#forget();
     this.#credit?.close();

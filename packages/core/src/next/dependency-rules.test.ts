@@ -2,7 +2,8 @@
  * The module rules of the new core (next/README.md, "Dependency rules"), enforced so a stray
  * import fails CI instead of quietly coupling tracks:
  *
- * 1. Nothing outside `next/` imports `next/` until cut-over.
+ * 1. Nothing outside `next/` imports `next/` until cut-over, except the test and tool code of
+ *    `testing/`, which the package does not ship.
  * 2. Inside `next/`, a module imports only the modules its layer allows (`ALLOWED`).
  * 3. Outside `next/`, non-test sources import the old code only as `import type`, except the
  *    modules that are bridges by design: `lower/` (calls the front end), `owner/` (the composition
@@ -143,8 +144,10 @@ function moduleOf(path: string): string {
 const inNext = (path: string) => path.startsWith(NEXT + sep);
 
 describe("next/ dependency rules", () => {
-  it("nothing outside next/ imports it", () => {
-    for (const file of sourceFiles(SRC).filter((path) => !inNext(path)))
+  it("no shipped module outside next/ imports it", () => {
+    const testing = join(SRC, "testing") + sep;
+    const shipped = sourceFiles(SRC).filter((path) => !inNext(path) && !path.startsWith(testing));
+    for (const file of shipped)
       for (const edge of importsOf(file))
         expect(inNext(edge.target), `${relative(SRC, file)} imports next/`).toBe(false);
   });

@@ -149,6 +149,53 @@ describe("projection expression memory classification and warm-cache eviction", 
     }
   });
 
+  it("reports overCap: true on an idle owner when a finished row does not fit beside its evaluated copy", async () => {
+    // Unflushed recent rows in the source make a scan's own need shrink later, never the row's.
+    Governor.stallAfterMs = null;
+    const opened = await productionOwner(64 * MiB);
+    try {
+      await opened.db.migrate(schema([t]));
+      await opened.db.insert("t", [{ id: 1, n: 0, body: "a" }]);
+      for (const mib of [14, 14.5, 15, 20]) {
+        const res = await timed(
+          `${String(mib)} MiB value`,
+          opened.db.query(`SELECT repeat('x', id * ${String(mib * MiB)}) AS r FROM t`),
+        );
+        expect(res.error, `${String(mib)} MiB`).toMatchObject(DETERMINISTIC);
+        expect(classifyError(res.error), `${String(mib)} MiB`).toMatchObject({ retryable: false });
+      }
+    } finally {
+      await opened.close();
+    }
+  });
+
+  it("reports overCap: true on an idle owner for wide JSON beside a recursion that also builds JSON", async () => {
+    // A recursion's own JSON runs inside its levels; it must not take the spooled plan, whose
+    // minimum is known before any row is read, from the rest of the statement.
+    Governor.stallAfterMs = null;
+    const opened = await productionOwner(64 * MiB);
+    try {
+      await opened.db.migrate(schema([t]));
+      for (let id = 1; id <= 4; id++)
+        await opened.db.insert("t", [{ id, n: 0, body: "b".repeat(3 * MiB) }]);
+      const res = await timed(
+        "recursion beside wide JSON",
+        opened.db.query(
+          `WITH RECURSIVE r(n) AS (
+             SELECT 1 UNION ALL
+             SELECT n + 1 FROM r WHERE n < 4 AND length((jsonb_build_object('n', n))::text) > 0
+           )
+           SELECT id, length((jsonb_build_object('a', body))::text) AS l FROM t
+           UNION ALL SELECT n, 0 FROM r`,
+        ),
+      );
+      expect(res.error).toMatchObject(DETERMINISTIC);
+      expect(classifyError(res.error)).toMatchObject({ retryable: false });
+    } finally {
+      await opened.close();
+    }
+  });
+
   it("reports overCap: false under real parked-cursor contention and evicts warm block cache on repeat scans", async () => {
     // Fable P2-A & warm-cache #growthRoom fix: real cursor contention over 24 x 5 MiB must report
     // overCap: false (retryable) and succeed once the cursors close; warm block cache must be

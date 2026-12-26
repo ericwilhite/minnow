@@ -3,7 +3,7 @@
  * `ExtentReader`, `ExtentWriter` and `ExtentBuilder` (storage/extents.ts) over one growable byte
  * array, with the same observable rules, so the page writer and reader are tested against the
  * contract rather than a private allocator. Not a production space: no publish, pins or reclaim
- * generations (storage phase 2 implements those); first-fit allocation; no write slab.
+ * generations (the persistent extent space implements those); first-fit allocation; no write slab.
  *
  * - `open(capacity)` reserves first fit; `extend` grows in place when the space after the
  *   reservation is free (true), else reserves a second segment and relocates at `seal` (false;

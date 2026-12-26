@@ -120,6 +120,104 @@ export interface ExpressionProgress {
   readonly releaseIdle?: () => void;
 }
 
+/** Retries an expression after resolving deferred initPlans or pending sequences (slow path only). */
+async function retryPending<T>(
+  initial: DeferredInitPlanError | PendingSequenceError,
+  arena: CompileContext["arena"],
+  resolve: ((slot: number) => Promise<void>) | undefined,
+  check: () => void,
+  run: () => Promise<T> | T,
+  onRetryError?: (error: DeferredInitPlanError | PendingSequenceError) => void,
+): Promise<T> {
+  let next: DeferredInitPlanError | PendingSequenceError = initial;
+  for (;;) {
+    if (next instanceof DeferredInitPlanError) {
+      if (resolve === undefined) throw next;
+      await resolve(next.slot);
+    } else {
+      await next.wait;
+    }
+    check();
+    try {
+      const result = await run();
+      check();
+      return result;
+    } catch (retryError) {
+      if (
+        (retryError instanceof DeferredInitPlanError && resolve !== undefined) ||
+        retryError instanceof PendingSequenceError
+      ) {
+        if (onRetryError !== undefined) onRetryError(retryError);
+        else arena.retireVarlen();
+        next = retryError;
+        continue;
+      }
+      throw retryError;
+    }
+  }
+}
+
+/** Single-row expression retry loop with deferred initPlans, pending sequences, and progress loans. */
+async function evalRowWithProgress<T>(
+  label: string,
+  context: CompileContext,
+  host: RowExpressionHost | null | undefined,
+  progress: ExpressionProgress | undefined,
+  check: () => void,
+  evaluate: () => T,
+  deliver: (value: T) => Promise<void> | void,
+  cleanup?: () => void,
+): Promise<void> {
+  const arena = context.arena;
+  const guard = progress?.grow ? retryGuard(label) : null;
+  let need = 0;
+  let loan: Loan | null = null;
+  try {
+    let result: T;
+    for (;;) {
+      check();
+      try {
+        result = host && host.nodeCount > 0 ? await host.evalAsync(evaluate) : evaluate();
+        break;
+      } catch (error) {
+        if (error instanceof DeferredInitPlanError && context.resolveInitPlan !== undefined) {
+          arena.retireVarlen();
+          await context.resolveInitPlan(error.slot);
+          continue;
+        }
+        if (error instanceof PendingSequenceError) {
+          arena.retireVarlen();
+          await error.wait;
+          continue;
+        }
+        if (error instanceof ExpressionMemoryError) {
+          const hostDenied = host?.consumeDenied() ?? 0;
+          const denied = Math.max(error.bytes, hostDenied);
+          const liveVarlen = arena.retireVarlenBytes();
+          loan?.repay();
+          loan = null;
+          if (progress?.grow && guard) {
+            const required = Math.max(liveVarlen + error.bytes, denied);
+            need = need === 0 ? required : Math.max(required, need + Math.max(4096, denied));
+            guard.round(need);
+            const borrowed = await progress.grow(need);
+            loan = borrowed ?? null;
+            continue;
+          }
+          throw new MemoryAdmissionError(label, denied, 0);
+        }
+        throw error;
+      }
+    }
+    await deliver(result);
+  } finally {
+    cleanup?.();
+    arena.retireVarlen();
+    loan?.repay();
+    progress?.releaseIdle?.();
+  }
+}
+
 export class FilterOperator implements Operator {
   readonly #predicate: Predicate;
   readonly #slice = new Slice(YIELD_INTERVAL_MS);
@@ -193,82 +291,35 @@ export class FilterOperator implements Operator {
       }
     } catch (error) {
       if (isRowSuspension(error) && host) {
-        const resolve = this.context.resolveInitPlan;
-        this.#pending = (async () => {
-          let sel: Selection;
-          try {
+        this.#pending = this.#finishAsync(
+          batch,
+          transfer,
+          host,
+          async () => {
             try {
-              sel = await host.resumeAsync(error, () => this.#predicate.select(batch));
+              const sel = await host.resumeAsync(error, () => this.#predicate.select(batch));
+              this.#check();
+              return sel;
             } catch (resumeError) {
+              const resolve = this.context.resolveInitPlan;
               if (
                 (resumeError instanceof DeferredInitPlanError && resolve !== undefined) ||
                 resumeError instanceof PendingSequenceError
               ) {
                 this.context.arena.retireVarlen();
-                let next: DeferredInitPlanError | PendingSequenceError = resumeError;
-                for (;;) {
-                  if (next instanceof DeferredInitPlanError) {
-                    if (resolve === undefined) throw next;
-                    await resolve(next.slot);
-                  } else {
-                    await next.wait;
-                  }
-                  if (this.#aborted) throw this.#reason;
-                  try {
-                    sel = await host.continueAsync(() => this.#predicate.select(batch));
-                    break;
-                  } catch (retryError) {
-                    if (
-                      (retryError instanceof DeferredInitPlanError && resolve !== undefined) ||
-                      retryError instanceof PendingSequenceError
-                    ) {
-                      this.context.arena.retireVarlen();
-                      next = retryError;
-                      continue;
-                    }
-                    throw retryError;
-                  }
-                }
-              } else {
-                throw resumeError;
+                return retryPending(
+                  resumeError,
+                  this.context.arena,
+                  resolve,
+                  () => this.#check(),
+                  () => host.continueAsync(() => this.#predicate.select(batch)),
+                );
               }
+              throw resumeError;
             }
-            if (this.#aborted) throw this.#reason;
-          } catch (asyncError) {
-            if (asyncError instanceof ExpressionMemoryError) {
-              const denied = Math.max(asyncError.bytes, host.consumeDenied());
-              if (
-                this.progress?.grow !== undefined ||
-                (batch.selection?.count ?? batch.length) > 1
-              ) {
-                this.context.arena.retireVarlen();
-                try {
-                  await this.#precise(batch);
-                } finally {
-                  transfer?.release();
-                }
-                return;
-              }
-              transfer?.release();
-              throw new MemoryAdmissionError("filter expression", denied, 0);
-            }
-            if (dataError(asyncError)) {
-              this.context.arena.retireVarlen();
-              try {
-                await this.#precise(batch);
-              } finally {
-                transfer?.release();
-              }
-              return;
-            }
-            this.context.arena.retireVarlen();
-            transfer?.release();
-            throw asyncError;
-          }
-          // Deliver outside the evaluation try/catch so a downstream data error never replays #precise.
-          const delivered = this.#deliver(batch, sel, transfer);
-          if (delivered === "blocked") await this.#hold.ready(this.downstream);
-        })();
+          },
+          true,
+        );
         return "blocked";
       }
       if (
@@ -277,69 +328,23 @@ export class FilterOperator implements Operator {
       ) {
         this.context.arena.retireVarlen();
         const resolve = this.context.resolveInitPlan;
-        this.#pending = (async () => {
-          let sel: Selection;
-          let next: DeferredInitPlanError | PendingSequenceError = error;
-          for (;;) {
-            try {
-              if (next instanceof DeferredInitPlanError) {
-                if (resolve === undefined) throw next;
-                await resolve(next.slot);
-              } else {
-                await next.wait;
-              }
-              this.#check();
-              sel =
+        this.#pending = this.#finishAsync(
+          batch,
+          transfer,
+          this.rowHost ?? null,
+          () =>
+            retryPending(
+              error,
+              this.context.arena,
+              resolve,
+              () => this.#check(),
+              () =>
                 host && host.nodeCount > 0
-                  ? await host.continueAsync(() => this.#predicate.select(batch))
-                  : this.#predicate.select(batch);
-              this.#check();
-              break;
-            } catch (retryError) {
-              if (
-                (retryError instanceof DeferredInitPlanError && resolve !== undefined) ||
-                retryError instanceof PendingSequenceError
-              ) {
-                this.context.arena.retireVarlen();
-                next = retryError;
-                continue;
-              }
-              if (retryError instanceof ExpressionMemoryError) {
-                const denied = Math.max(retryError.bytes, this.rowHost?.consumeDenied() ?? 0);
-                if (
-                  this.progress?.grow !== undefined ||
-                  (this.rowHost && (batch.selection?.count ?? batch.length) > 1)
-                ) {
-                  this.context.arena.retireVarlen();
-                  try {
-                    await this.#precise(batch);
-                  } finally {
-                    transfer?.release();
-                  }
-                  return;
-                }
-                this.context.arena.retireVarlen();
-                transfer?.release();
-                throw new MemoryAdmissionError("filter expression", denied, 0);
-              }
-              if (dataError(retryError)) {
-                this.context.arena.retireVarlen();
-                try {
-                  await this.#precise(batch);
-                } finally {
-                  transfer?.release();
-                }
-                return;
-              }
-              this.context.arena.retireVarlen();
-              transfer?.release();
-              throw retryError;
-            }
-          }
-          // Deliver outside the evaluation try/catch so a downstream data error never replays #precise.
-          const delivered = this.#deliver(batch, sel, transfer);
-          if (delivered === "blocked") await this.#hold.ready(this.downstream);
-        })();
+                  ? host.continueAsync(() => this.#predicate.select(batch))
+                  : this.#predicate.select(batch),
+            ),
+          this.rowHost != null,
+        );
         return "blocked";
       }
       if (error instanceof ExpressionMemoryError) {
@@ -361,6 +366,52 @@ export class FilterOperator implements Operator {
     }
     return this.#deliver(batch, selection, transfer);
   }
+  async #finishAsync(
+    batch: Batch,
+    transfer: Transfer | undefined,
+    deniedHost: RowExpressionHost | null,
+    evaluate: () => Promise<Selection>,
+    splitMultiRow: boolean,
+  ): Promise<void> {
+    let sel: Selection;
+    try {
+      sel = await evaluate();
+    } catch (asyncError) {
+      if (asyncError instanceof ExpressionMemoryError) {
+        const denied = Math.max(asyncError.bytes, deniedHost?.consumeDenied() ?? 0);
+        if (
+          this.progress?.grow !== undefined ||
+          (splitMultiRow && (batch.selection?.count ?? batch.length) > 1)
+        ) {
+          this.context.arena.retireVarlen();
+          try {
+            await this.#precise(batch);
+          } finally {
+            transfer?.release();
+          }
+          return;
+        }
+        this.context.arena.retireVarlen();
+        transfer?.release();
+        throw new MemoryAdmissionError("filter expression", denied, 0);
+      }
+      if (dataError(asyncError)) {
+        this.context.arena.retireVarlen();
+        try {
+          await this.#precise(batch);
+        } finally {
+          transfer?.release();
+        }
+        return;
+      }
+      this.context.arena.retireVarlen();
+      transfer?.release();
+      throw asyncError;
+    }
+    // Deliver outside the evaluation try/catch so a downstream data error never replays #precise.
+    const delivered = this.#deliver(batch, sel, transfer);
+    if (delivered === "blocked") await this.#hold.ready(this.downstream);
+  }
   #check(): void {
     if (this.#aborted) throw this.#reason;
   }
@@ -371,7 +422,6 @@ export class FilterOperator implements Operator {
     const exact = arena.exactVarlenGrowth;
     arena.borrowVarlen = true;
     arena.exactVarlenGrowth = true;
-    const progress = this.progress;
     try {
       const rows = batch.selection?.rows ?? IDENTITY;
       for (let k = 0; k < (batch.selection?.count ?? batch.length); k++) {
@@ -379,58 +429,18 @@ export class FilterOperator implements Operator {
         if (this.context.stopped?.()) return;
         const one = { ...batch, selection: { rows: rows.subarray(k, k + 1), count: 1 } };
         if (this.#sequenceAttempt !== null) this.#sequenceAttempt.value += 1;
-        const guard = progress?.grow ? retryGuard("filter expression") : null;
-        let need = 0;
-        let loan: Loan | null = null;
-        let selection: Selection;
-        try {
-          for (;;) {
-            this.#check();
-            try {
-              selection =
-                this.rowHost && this.rowHost.nodeCount > 0
-                  ? await this.rowHost.evalAsync(() => this.#predicate.select(one))
-                  : this.#predicate.select(one);
-              break;
-            } catch (error) {
-              if (
-                error instanceof DeferredInitPlanError &&
-                this.context.resolveInitPlan !== undefined
-              ) {
-                arena.retireVarlen();
-                await this.context.resolveInitPlan(error.slot);
-                continue;
-              }
-              if (error instanceof PendingSequenceError) {
-                arena.retireVarlen();
-                await error.wait;
-                continue;
-              }
-              if (error instanceof ExpressionMemoryError) {
-                const hostDenied = this.rowHost?.consumeDenied() ?? 0;
-                const denied = Math.max(error.bytes, hostDenied);
-                const liveVarlen = arena.retireVarlenBytes();
-                loan?.repay();
-                loan = null;
-                if (progress?.grow && guard) {
-                  const required = Math.max(liveVarlen + error.bytes, denied);
-                  need = need === 0 ? required : Math.max(required, need + Math.max(4096, denied));
-                  guard.round(need);
-                  const borrowed = await progress.grow(need);
-                  loan = borrowed ?? null;
-                  continue;
-                }
-                throw new MemoryAdmissionError("filter expression", denied, 0);
-              }
-              throw error;
-            }
-          }
-          arena.retireVarlen();
-        } finally {
-          arena.retireVarlen();
-          loan?.repay();
-          progress?.releaseIdle?.();
-        }
+        let selection!: Selection;
+        await evalRowWithProgress(
+          "filter expression",
+          this.context,
+          this.rowHost,
+          this.progress,
+          () => this.#check(),
+          () => this.#predicate.select(one),
+          (sel) => {
+            selection = sel;
+          },
+        );
         if (selection.count && this.downstream.push({ ...one, selection }) === "blocked")
           await this.downstream.ready();
         if (this.#slice.due()) {
@@ -587,165 +597,57 @@ export class ProjectOperator implements Operator {
       if (isRowSuspension(error) && host) {
         const suspendAt = this.#evalIndex;
         const resolve = this.#context.resolveInitPlan;
-        this.#pending = (async () => {
+        this.#pending = this.#finishAsync(batch, transfer, async () => {
           try {
-            try {
-              await host.resumeAsync(error, () => this.#evaluate(batch, suspendAt));
-            } catch (resumeError) {
-              if (
-                (resumeError instanceof DeferredInitPlanError && resolve !== undefined) ||
-                resumeError instanceof PendingSequenceError
-              ) {
-                this.#context.arena.retireVarlen();
-                let next: DeferredInitPlanError | PendingSequenceError = resumeError;
-                for (;;) {
-                  if (next instanceof DeferredInitPlanError) {
-                    if (resolve === undefined) throw next;
-                    await resolve(next.slot);
-                  } else {
-                    await next.wait;
-                  }
-                  this.#check();
-                  try {
-                    await host.continueAsync(() => this.#evaluate(batch, 0));
-                    break;
-                  } catch (retryError) {
-                    if (
-                      (retryError instanceof DeferredInitPlanError && resolve !== undefined) ||
-                      retryError instanceof PendingSequenceError
-                    ) {
-                      this.#context.arena.retireVarlen();
-                      next = retryError;
-                      continue;
-                    }
-                    throw retryError;
-                  }
-                }
-              } else {
-                throw resumeError;
-              }
-            }
+            await host.resumeAsync(error, () => this.#evaluate(batch, suspendAt));
             this.#check();
-          } catch (asyncError) {
+          } catch (resumeError) {
             if (
-              asyncError instanceof ExpressionMemoryError &&
-              this.progress &&
-              (this.#step || this.progress.host || this.progress.grow)
+              (resumeError instanceof DeferredInitPlanError && resolve !== undefined) ||
+              resumeError instanceof PendingSequenceError
             ) {
-              this.progress.host?.consumeDenied();
               this.#context.arena.retireVarlen();
-              try {
-                await this.#steps(batch);
-              } finally {
-                transfer?.release();
-              }
+              await retryPending(
+                resumeError,
+                this.#context.arena,
+                resolve,
+                () => this.#check(),
+                () => host.continueAsync(() => this.#evaluate(batch, 0)),
+              );
               return;
             }
-            if (asyncError instanceof ExpressionMemoryError) {
-              this.#context.arena.retireVarlen();
-              transfer?.release();
-              throw new MemoryAdmissionError("projection expression", asyncError.bytes, 0);
-            }
-            if (dataError(asyncError)) {
-              this.#context.arena.retireVarlen();
-              try {
-                await this.#precise(batch);
-              } finally {
-                transfer?.release();
-              }
-              return;
-            }
-            this.#context.arena.retireVarlen();
-            transfer?.release();
-            throw asyncError;
+            throw resumeError;
           }
-          // Deliver outside the evaluation try/catch so a downstream data error never replays #precise.
-          const delivered = this.#deliver(batch, transfer);
-          if (delivered === "blocked") await this.#hold.ready(this.downstream);
-        })();
+        });
         return "blocked";
       }
       if (
         (error instanceof DeferredInitPlanError && this.#context.resolveInitPlan !== undefined) ||
         error instanceof PendingSequenceError
       ) {
-        if (error instanceof DeferredInitPlanError && canResumeFrom(evalStart, this.#evalIndex)) {
-          evalStart = this.#evalIndex;
-        } else {
-          evalStart = 0;
-          this.#context.arena.retireVarlen();
-        }
-        const resolve = this.#context.resolveInitPlan;
-        this.#pending = (async () => {
-          let next: DeferredInitPlanError | PendingSequenceError = error;
-          for (;;) {
-            try {
-              if (next instanceof DeferredInitPlanError) {
-                if (resolve === undefined) throw next;
-                await resolve(next.slot);
-              } else {
-                await next.wait;
-              }
-              this.#check();
-              if (host && host.nodeCount > 0)
-                await host.continueAsync(() => this.#evaluate(batch, evalStart));
-              else this.#evaluate(batch, evalStart);
-              this.#check();
-              break;
-            } catch (retryError) {
-              if (
-                (retryError instanceof DeferredInitPlanError && resolve !== undefined) ||
-                retryError instanceof PendingSequenceError
-              ) {
-                if (
-                  retryError instanceof DeferredInitPlanError &&
-                  canResumeFrom(evalStart, this.#evalIndex)
-                ) {
-                  evalStart = this.#evalIndex;
-                } else {
-                  evalStart = 0;
-                  this.#context.arena.retireVarlen();
-                }
-                next = retryError;
-                continue;
-              }
-              if (
-                retryError instanceof ExpressionMemoryError &&
-                this.progress &&
-                (this.#step || this.progress.host || this.progress.grow)
-              ) {
-                this.progress.host?.consumeDenied();
-                this.#context.arena.retireVarlen();
-                try {
-                  await this.#steps(batch);
-                } finally {
-                  transfer?.release();
-                }
-                return;
-              }
-              if (retryError instanceof ExpressionMemoryError) {
-                this.#context.arena.retireVarlen();
-                transfer?.release();
-                throw new MemoryAdmissionError("projection expression", retryError.bytes, 0);
-              }
-              if (dataError(retryError)) {
-                this.#context.arena.retireVarlen();
-                try {
-                  await this.#precise(batch);
-                } finally {
-                  transfer?.release();
-                }
-                return;
-              }
-              this.#context.arena.retireVarlen();
-              transfer?.release();
-              throw retryError;
-            }
+        const updateStart = (err: DeferredInitPlanError | PendingSequenceError) => {
+          if (err instanceof DeferredInitPlanError && canResumeFrom(evalStart, this.#evalIndex)) {
+            evalStart = this.#evalIndex;
+          } else {
+            evalStart = 0;
+            this.#context.arena.retireVarlen();
           }
-          // Deliver outside the evaluation try/catch so a downstream data error never replays #precise.
-          const delivered = this.#deliver(batch, transfer);
-          if (delivered === "blocked") await this.#hold.ready(this.downstream);
-        })();
+        };
+        updateStart(error);
+        const resolve = this.#context.resolveInitPlan;
+        this.#pending = this.#finishAsync(batch, transfer, () =>
+          retryPending(
+            error,
+            this.#context.arena,
+            resolve,
+            () => this.#check(),
+            () =>
+              host && host.nodeCount > 0
+                ? host.continueAsync(() => this.#evaluate(batch, evalStart))
+                : this.#evaluate(batch, evalStart),
+            updateStart,
+          ),
+        );
       } else if (
         error instanceof ExpressionMemoryError &&
         this.progress &&
@@ -787,6 +689,50 @@ export class ProjectOperator implements Operator {
     }
     return this.#hold.after(result, transfer);
   }
+  async #finishAsync(
+    batch: Batch,
+    transfer: Transfer | undefined,
+    evaluate: () => Promise<void>,
+  ): Promise<void> {
+    try {
+      await evaluate();
+    } catch (asyncError) {
+      if (
+        asyncError instanceof ExpressionMemoryError &&
+        this.progress &&
+        (this.#step || this.progress.host || this.progress.grow)
+      ) {
+        this.progress.host?.consumeDenied();
+        this.#context.arena.retireVarlen();
+        try {
+          await this.#steps(batch);
+        } finally {
+          transfer?.release();
+        }
+        return;
+      }
+      if (asyncError instanceof ExpressionMemoryError) {
+        this.#context.arena.retireVarlen();
+        transfer?.release();
+        throw new MemoryAdmissionError("projection expression", asyncError.bytes, 0);
+      }
+      if (dataError(asyncError)) {
+        this.#context.arena.retireVarlen();
+        try {
+          await this.#precise(batch);
+        } finally {
+          transfer?.release();
+        }
+        return;
+      }
+      this.#context.arena.retireVarlen();
+      transfer?.release();
+      throw asyncError;
+    }
+    // Deliver outside the evaluation try/catch so a downstream data error never replays #precise.
+    const delivered = this.#deliver(batch, transfer);
+    if (delivered === "blocked") await this.#hold.ready(this.downstream);
+  }
   async #precise(batch: Batch): Promise<void> {
     const arena = this.#context.arena;
     arena.retireVarlen();
@@ -802,59 +748,22 @@ export class ProjectOperator implements Operator {
         if (this.#context.stopped?.()) return;
         const one = { ...batch, selection: { rows: rows.subarray(k, k + 1), count: 1 } };
         if (this.#sequenceAttempt !== null) this.#sequenceAttempt.value += 1;
-        const guard = progress?.grow ? retryGuard("projection expression") : null;
-        let need = 0;
-        let loan: Loan | null = null;
-        try {
-          // Row first, then target-list order. A row is offered only after every expression
-          // succeeded, and its borrow expires before evaluating the next row.
-          for (;;) {
-            this.#check();
-            try {
-              if (progress?.host && progress.host.nodeCount > 0)
-                await progress.host.evalAsync(() => this.#evaluate(one));
-              else this.#evaluate(one);
-              break;
-            } catch (error) {
-              if (
-                error instanceof DeferredInitPlanError &&
-                this.#context.resolveInitPlan !== undefined
-              ) {
-                arena.retireVarlen();
-                await this.#context.resolveInitPlan(error.slot);
-                continue;
-              }
-              if (error instanceof PendingSequenceError) {
-                arena.retireVarlen();
-                await error.wait;
-                continue;
-              }
-              if (error instanceof ExpressionMemoryError) {
-                const hostDenied = progress?.host?.consumeDenied() ?? 0;
-                const denied = Math.max(error.bytes, hostDenied);
-                const liveVarlen = arena.retireVarlenBytes();
-                loan?.repay();
-                loan = null;
-                if (progress?.grow && guard) {
-                  const required = Math.max(liveVarlen + error.bytes, denied);
-                  need = need === 0 ? required : Math.max(required, need + Math.max(4096, denied));
-                  guard.round(need);
-                  const borrowed = await progress.grow(need);
-                  loan = borrowed ?? null;
-                  continue;
-                }
-                throw new MemoryAdmissionError("projection expression", denied, 0);
-              }
-              throw error;
-            }
-          }
-          if (this.#deliver(one) === "blocked") await this.#hold.ready(this.downstream);
-        } finally {
-          this.#columns.length = 0;
-          arena.retireVarlen();
-          loan?.repay();
-          progress?.releaseIdle?.();
-        }
+        // Row first, then target-list order. A row is offered only after every expression
+        // succeeded, and its borrow expires before evaluating the next row.
+        await evalRowWithProgress(
+          "projection expression",
+          this.#context,
+          progress?.host,
+          progress,
+          () => this.#check(),
+          () => this.#evaluate(one),
+          async () => {
+            if (this.#deliver(one) === "blocked") await this.#hold.ready(this.downstream);
+          },
+          () => {
+            this.#columns.length = 0;
+          },
+        );
         if (this.#slice.due()) {
           await yieldTask();
           afterYield(this.#slice.clock);

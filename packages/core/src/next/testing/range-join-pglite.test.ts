@@ -5,12 +5,12 @@
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { createReach, NEAREST_ROWS_REACH, RANGE_JOIN_SQL_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
-import { observeRangeJoins } from "../exec/join-range.js";
 import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
+import { spyRangeJoins } from "../exec/join-index.test-support.js";
 
 let pg: PGlite;
 let core: StorageCore;
@@ -20,7 +20,7 @@ beforeAll(async () => {
   await pg.exec("SET TIME ZONE 'UTC'");
 }, 60_000);
 afterEach(async () => {
-  observeRangeJoins(null);
+  vi.restoreAllMocks();
   await core.close();
 });
 afterAll(async () => {
@@ -174,7 +174,7 @@ it.each(seedsFor("next-range-join-sql", [0x7a01, 0x7a02]))(
               : kind === "count per row"
                 ? `SELECT x.id, (SELECT count(*) FROM ${y} y WHERE ${on}) AS n FROM ${x} x ORDER BY 1`
                 : `SELECT x.id, ${pairs} FROM ${x} x ${kind.toUpperCase()} JOIN ${y} y ON ${on} GROUP BY x.id ORDER BY 1`;
-          observeRangeJoins((event) => {
+          const stopSpy = spyRangeJoins((event) => {
             reach.reach(
               event === "built"
                 ? "index built"
@@ -183,8 +183,12 @@ it.each(seedsFor("next-range-join-sql", [0x7a01, 0x7a02]))(
                   : "narrowed runs",
             );
           });
-          const result = await core.execute(sql);
-          observeRangeJoins(null);
+          let result: Awaited<ReturnType<StorageCore["execute"]>>;
+          try {
+            result = await core.execute(sql);
+          } finally {
+            stopSpy();
+          }
           if (!("batches" in result)) throw new Error("Expected rows");
           const text = (rows: ReadonlyArray<Record<string, unknown>>) =>
             rows.map((row) =>
@@ -291,11 +295,15 @@ it.each(seedsFor("next-nearest-rows", [0x7a21, 0x7a22]))(
                             ? ranked("row_number", ", y.id", "", "y.k, x.id")
                             : ranked("row_number", ", y.id");
           const ends = { kept: false };
-          observeRangeJoins((event, range) => {
+          const stopSpy = spyRangeJoins((event, range) => {
             if (event === "exact" && range.nearest !== null) ends.kept = true;
           });
-          const result = await core.execute(sql);
-          observeRangeJoins(null);
+          let result: Awaited<ReturnType<StorageCore["execute"]>>;
+          try {
+            result = await core.execute(sql);
+          } finally {
+            stopSpy();
+          }
           if (!("batches" in result)) throw new Error("Expected rows");
           const expected = (await pg.query<Record<string, unknown>>(sql)).rows;
           expect(texts(oracleRows(result)), sql).toEqual(texts(expected));
@@ -336,11 +344,15 @@ it("keeps every pair where the sorted side makes the groups", async () => {
   const sql =
     "SELECT y.k, min(y.i) AS near FROM few x LEFT JOIN many y ON y.i > x.i GROUP BY y.k ORDER BY 1";
   let located = 0;
-  observeRangeJoins((event) => {
+  const stopSpy = spyRangeJoins((event) => {
     if (event === "exact") located++;
   });
-  const result = await core.execute(sql);
-  observeRangeJoins(null);
+  let result: Awaited<ReturnType<StorageCore["execute"]>>;
+  try {
+    result = await core.execute(sql);
+  } finally {
+    stopSpy();
+  }
   if (!("batches" in result)) throw new Error("Expected rows");
   const expected = (await pg.query<Record<string, unknown>>(sql)).rows;
   expect(texts(oracleRows(result))).toEqual(texts(expected));

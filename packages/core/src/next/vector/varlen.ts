@@ -3,7 +3,7 @@
  * strings, byte comparison for equality and C-collation order, and the one place a stored value
  * becomes a JS string.
  *
- * Contract (DECISIONS.md C8): equality and hashing of text are on bytes, and the default order
+ * Contract: equality and hashing of text are on bytes, and the default order
  * is byte order (PostgreSQL's C collation, = code point order). An explicit ICU collation orders
  * by query-wide ranks computed with `Intl.Collator` (ties broken by bytes), or, when the distinct
  * values do not fit the grant, by an external comparison sort; neither derives sort-key bytes,
@@ -199,17 +199,6 @@ export class VarlenBuilder {
 
 export function valueLength(data: VarlenData, index: number): number {
   return (data.offsets[index + 1] ?? 0) - (data.offsets[index] ?? 0);
-}
-
-/** Byte equality of slot `i` of `left` and slot `j` of `right`. */
-export function varlenEqual(left: VarlenData, i: number, right: VarlenData, j: number): boolean {
-  const leftStart = left.offsets[i] ?? 0;
-  const length = (left.offsets[i + 1] ?? 0) - leftStart;
-  const rightStart = right.offsets[j] ?? 0;
-  if ((right.offsets[j + 1] ?? 0) - rightStart !== length) return false;
-  for (let k = 0; k < length; k++)
-    if (left.bytes[leftStart + k] !== right.bytes[rightStart + k]) return false;
-  return true;
 }
 
 /** Unsigned byte order (= code point order for UTF-8, PostgreSQL's C collation): −1, 0, 1. */

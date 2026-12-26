@@ -77,7 +77,7 @@ export function daysFromCivil(year: number, month: number, day: number): number 
 
 const pad = (value: number, width: number): string => String(value).padStart(width, "0");
 
-/** DATE text as PostgreSQL writes it: `2024-02-29`, `0044-03-15 BC`, `infinity`. */
+/** Days since 2000-01-01 as the DATE text PostgreSQL writes: `2024-02-29`, `0044-03-15 BC`, `infinity`. */
 export function formatDate(days: number): string {
   if (days === DATE_POS_INFINITY) return "infinity";
   if (days === DATE_NEG_INFINITY) return "-infinity";
@@ -101,7 +101,10 @@ export class DatetimeSyntaxError extends RangeError implements MinnowError {
   }
 }
 
-/** Parse canonical PostgreSQL DATE text, including BC and infinities; reject invalid dates. */
+/**
+ * DATE text (`2024-02-29`, `0044-03-15 BC`, `infinity`) as days since 2000-01-01. Throws
+ * `DatetimeSyntaxError` for other text, and `RangeError` for a date that does not exist.
+ */
 export function parseDate(value: string): number {
   if (/^\s*\+?infinity\s*$/iu.test(value)) return DATE_POS_INFINITY;
   if (/^\s*-infinity\s*$/iu.test(value)) return DATE_NEG_INFINITY;
@@ -135,9 +138,9 @@ function isoYear(year: number): string {
 }
 
 /**
- * TIMESTAMP[TZ] as the public value (D1): ISO 8601 with exactly six fraction digits,
- * `2024-01-02T03:04:05.123456Z` for TIMESTAMPTZ (an instant, shown in UTC) and the same without
- * `Z` for TIMESTAMP (a wall-clock time with no zone). Years outside 0000–9999 use ISO's expanded
+ * Microseconds since 2000-01-01T00:00:00Z as ISO 8601 with exactly six fraction digits,
+ * `2024-01-02T03:04:05.123456Z` for `TIMESTAMPTZ` (an instant, shown in UTC) and the same without
+ * `Z` for `TIMESTAMP` (a wall-clock time with no zone). Years outside 0000–9999 use ISO's expanded
  * form (`+012345`, `-000044`); years are astronomical. Infinities are `infinity` / `-infinity`.
  */
 export function formatTimestamp(micros: bigint, zoned: boolean): string {
@@ -188,8 +191,9 @@ const ISO =
   /^([+-]\d{6}|\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(Z|[+-]00(?::?00)?)?$/u;
 
 /**
- * Parses the forms `formatTimestamp` writes, plus a space separator, 1–6 fraction digits, and
- * `+00` / `+00:00` for UTC. Returns null for anything else or an out-of-range value.
+ * Timestamp text as microseconds since 2000-01-01T00:00:00Z: the forms `formatTimestamp` writes,
+ * plus a space separator, 1–6 fraction digits, and `+00` / `+00:00` for UTC. Returns null for
+ * anything else or an out-of-range value.
  */
 export function parseTimestamp(text: string): bigint | null {
   if (text === "infinity") return TIMESTAMP_POS_INFINITY;
@@ -214,14 +218,17 @@ export function parseTimestamp(text: string): bigint | null {
   return micros >= TIMESTAMP_MIN && micros < TIMESTAMP_END ? micros : null;
 }
 
-/** A JS Date (ms since 1970) → stored µs. Exact to the millisecond. */
+/** A `Date` as microseconds since 2000-01-01T00:00:00Z. Throws `RangeError` for an invalid `Date`. */
 export function timestampFromDate(date: Date): bigint {
   const millis = dateMilliseconds(date);
   if (!Number.isFinite(millis)) throw new RangeError("Invalid Date");
   return BigInt(millis) * 1000n - PG_EPOCH_UNIX_MICROS;
 }
 
-/** Stored µs → ms since 1970 (truncated toward −∞), e.g. for `new Date(…)` in helpers. */
+/**
+ * Microseconds since 2000-01-01T00:00:00Z as milliseconds since 1970 (rounded down), for
+ * `new Date(…)`. The infinities have no `Date`: test for them first.
+ */
 export function unixMillisFromTimestamp(micros: bigint): number {
   const unix = micros + PG_EPOCH_UNIX_MICROS;
   const millis = unix / 1000n - (unix % 1000n < 0n ? 1n : 0n);

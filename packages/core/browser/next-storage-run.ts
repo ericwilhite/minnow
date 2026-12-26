@@ -4,8 +4,7 @@ import { OPFS_FILE_NAMES } from "../src/next/storage/opfs.js";
  * Page side of the rebuild core's storage browser suite (browser-tests/next-storage.spec.ts):
  * spawns next-storage-worker.ts workers, kills them mid-publish, and verifies from fresh ones.
  */
-import { column, schema, table } from "../src/index.js";
-import { MinnowDatabaseClient } from "../src/engine/client.js";
+import type { StorageImage } from "./next-storage-legacy.js";
 import type {
   ChaosExpect,
   ChaosInjection,
@@ -486,7 +485,11 @@ export async function runSpill(): Promise<{ pages: number; inUse: number; after:
 export interface ChooseResult {
   readonly kind: string | null;
   readonly opfsRefused: string | null;
-  readonly error: { name: string; store?: string; location?: string } | null;
+  readonly error: {
+    readonly name: string;
+    readonly store: string | undefined;
+    readonly location: string | undefined;
+  } | null;
 }
 
 /** What `chooseBackend` picks in a dedicated worker of this page (for `name`, or a fresh one). */
@@ -501,22 +504,20 @@ export async function runIdbDifferential(): Promise<{ real: unknown; simulated: 
   return withWorker((worker) => worker.call({ op: "idb-scenarios" }));
 }
 
-/**
- * The pre-reset engine creates a database (in OPFS or IndexedDB) and writes a row; then
- * `chooseBackend` for the same name must refuse with `LegacyDataError` and create nothing.
- */
-export async function runLegacyDetection(kind: "opfs" | "indexeddb"): Promise<ChooseResult> {
-  const name = `legacy-${kind}-${crypto.randomUUID()}`;
-  const store =
-    kind === "indexeddb" ? { kind: "indexeddb" as const, name } : { kind: "opfs" as const, name };
-  const client = new MinnowDatabaseClient(
-    new Worker(new URL("./legacy-worker.ts", import.meta.url), { type: "module" }),
-    { store },
-  );
-  await client.migrate(schema([table("notes", { id: column.integer().unique() })]));
-  await client.execute("INSERT INTO notes VALUES (1)");
-  await client.close({ terminateWorker: true });
-  return runChoose(name);
+export interface LegacyRefusal {
+  readonly result: ChooseResult;
+  /** All storage of this origin before and after 1.0 tried to open the 0.x database. */
+  readonly before: StorageImage;
+  readonly after: StorageImage;
+}
+
+/** Opens a frozen database of the last 0.x release (OPFS layout 13, IndexedDB schema 8). */
+export async function runLegacyRefusal(store: "opfs" | "indexeddb"): Promise<LegacyRefusal> {
+  const response = await fetch(`/packages/core/format-fixtures/legacy-0x/${store}-0x.json`);
+  if (!response.ok) throw new Error(`Cannot fetch ${response.url} (${String(response.status)})`);
+  const fixture: unknown = await response.json();
+  const name = `legacy-${store}-${crypto.randomUUID()}`;
+  return withWorker((worker) => worker.call({ op: "refuse-legacy", store, name, fixture }));
 }
 
 /** The multi-GB run's worker: kept across steps, restarted to reopen as a new process would. */

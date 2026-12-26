@@ -95,7 +95,6 @@ it.each(seedsFor("aggregate-compound-checkpoint-bound", [0xb4d7, 0xb4d8]))(
             { arena, input, params: { slots: [] } },
             hashGrant,
             new CollectSink(),
-            { typedLayout: false },
           );
           const values = input.map((_, i) => String.fromCharCode(65 + (i % 26)).repeat(bytes));
           try {

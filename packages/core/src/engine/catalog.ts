@@ -54,8 +54,8 @@ export interface CatalogGenerated extends ColumnGenerated {
   /**
    * The table's columns the expression reads, unqualified, as the engine resolved them. Absent
    * when the engine cannot re-read the stored text, and in catalogs from versions before these
-   * lists were published; `planMigration` then refuses to drop or rename any column of the
-   * table rather than guess.
+   * lists were published; a migration then refuses to drop or rename any column of the table
+   * rather than guess.
    */
   readonly columns?: readonly string[];
 }
@@ -138,6 +138,7 @@ export interface CatalogView {
   readonly managed: boolean;
 }
 
+/** The tables and views of a database, as `catalog()` returns them. */
 export interface Catalog {
   readonly tables: readonly CatalogTable[];
   readonly views: readonly CatalogView[];

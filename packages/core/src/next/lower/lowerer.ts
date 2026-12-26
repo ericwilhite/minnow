@@ -1,5 +1,5 @@
 /**
- * Lowering: the bridge from the existing SQL front end to the new core's typed IR (ir/ir.ts).
+ * Lowering: translates compiled SQL statements into typed physical IR (`ir/ir.ts`).
  * The owner calls it; the executor runs what it returns and compiles `lowerTableRules`' output.
  *
  * ## One call per statement text
@@ -44,7 +44,7 @@
  *   plans is the owner's to bound.
  * - **Errors.** `lower` throws only `PlanningError` (a SQL error with PostgreSQL's SQLSTATE:
  *   42601 syntax, 42P01 relation, 42703 column, 42883 function or operator, 42704 type, …) and
- *   `UnsupportedPlanError` (0A000, a construct the new core does not translate yet). Front-end
+ *   `UnsupportedPlanError` (0A000, a construct Minnow does not translate yet). Front-end
  *   failures are translated (errors.ts `frontEndError`): the original is the `cause`, and a parse
  *   error keeps its `position`. Neither leaves state behind.
  * - **Cancellation.** None: lowering is bounded and synchronous.

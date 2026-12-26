@@ -135,7 +135,7 @@ export class Charged {
   }
 }
 
-/** `hashNumber`'s scratch (one synchronous call; R23). */
+/** `hashNumber`'s scratch (one synchronous call). */
 const F64 = new Float64Array(1);
 const WORDS = new Int32Array(F64.buffer);
 const TWO32 = 4294967296;
@@ -465,7 +465,7 @@ function assignDirectF64Selected(
 
 /**
  * bool, float4, float8 keys: direct-mapped int32 array while flat f64 keys are exact int32s in
- * a compact range (matching S01 DOUBLE PRECISION IDs with one array load and zero hashing),
+ * a compact range (one array load and zero hashing for integer-valued DOUBLE PRECISION IDs),
  * falling back cleanly to f64 open addressing for fractional, NaN, ±Infinity, or wide keys.
  */
 class NumberKeys implements KeyColumn {

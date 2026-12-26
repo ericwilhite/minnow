@@ -13,6 +13,7 @@ import {
   Governor,
   type Grant,
   holderChain,
+  type PinSpace,
   QUIET_TICK_MS,
   QUIET_TICKS,
   type QuietOwner,
@@ -81,7 +82,11 @@ async function setup() {
   const ask = (
     label: string,
     bytes: number,
-    options: { holdings?: () => WaitingHoldings; growth?: "background" | "awaited" } = {},
+    options: {
+      holdings?: () => WaitingHoldings;
+      growth?: "background" | "awaited";
+      includesProgress?: boolean;
+    } = {},
   ) =>
     settled(
       governor
@@ -89,6 +94,7 @@ async function setup() {
           label,
           grants: [{ label: "part", minimumBytes: bytes, spillable: false }],
           signal: stop.signal,
+          includesProgress: options.includesProgress === true,
           ...(options.holdings === undefined ? {} : { holdings: options.holdings }),
           ...(options.growth === undefined
             ? {}
@@ -236,21 +242,123 @@ it.each<[string, (test: Awaited<ReturnType<typeof setup>>) => Promise<() => void
   expect(await after(wait)).toMatchObject(refused);
 });
 
-it("leaves a reader waiting for an open transaction between statements, or for a parked cursor", async () => {
-  const { governor, state, ask, hold } = await setup();
-  const cursor = await hold("cursor", 1);
+it("leaves a reader waiting for an open transaction between statements, until it ends", async () => {
+  const { state, ask, hold } = await setup();
+  const rows = await hold("query of the transaction", 1);
   state.taken = state.idle = true;
-  state.kept = [cursor];
+  state.kept = [rows];
   const reader = ask("reader", SHORT);
   expect(await after(reader)).toBe(PENDING);
-  // The transaction ended; now only a cursor's caller could go on.
-  const unpark = governor.waitForCaller(() => ({ grants: [cursor] }));
   state.taken = state.idle = false;
-  expect(await after(reader)).toBe(PENDING);
-  unpark();
-  cursor.close();
+  rows.close();
   // Only the idle writer keeps memory now, for good: the same read would meet it again.
   expect(await after(reader)).toMatchObject({ ...refused, overCap: true });
+});
+
+/** Memory only an outside caller frees, `bytes` of it: a parked cursor's, or a live query's. */
+const OUTSIDE = {
+  "a parked cursor": async (
+    { governor, hold }: Awaited<ReturnType<typeof setup>>,
+    bytes: number,
+  ) => {
+    const cursor = await hold("cursor", bytes);
+    const unpark = governor.waitForCaller(() => ({ grants: [cursor] }));
+    return () => {
+      unpark();
+      cursor.close();
+    };
+  },
+  "a live query": ({ governor }: Awaited<ReturnType<typeof setup>>, bytes: number) => {
+    const cache = governor.registerCache({
+      label: "live queries",
+      evictableBytes: 0,
+      pinnedBytes: bytes,
+      evict: () => 0,
+    });
+    expect(cache.charge(bytes)).toBe(true);
+    return Promise.resolve(() => {
+      cache.release(bytes);
+      cache.unregister();
+    });
+  },
+};
+
+// The memory guide: a statement that cannot fit beside an open cursor or a live query is refused,
+// `overCap` false when closing them makes room for it. The writer keeps 1 byte more than it says.
+it.each(Object.entries(OUTSIDE))(
+  "refuses a reader beside %s, and says whether closing it helps",
+  async (_, open) => {
+    const test = await setup();
+    const close = await open(test, 4 * MiB);
+    const fits = test.ask("reader", SHORT - 4 * MiB);
+    expect(await after(fits)).toMatchObject({ ...refused, overCap: false });
+    close();
+    expect(await after(test.ask("reader", SHORT - 4 * MiB))).toBe("served");
+    // One byte there is not what this one lacks: it would not fit with it closed either.
+    const closeSmall = await open(test, 1);
+    expect(await after(test.ask("reader", SHORT))).toMatchObject({ ...refused, overCap: true });
+    closeSmall();
+    // A read that may use the reserve is judged with it.
+    const closeLast = await open(test, 4 * MiB);
+    const whole = test.ask("reader", CAP - WRITER, { includesProgress: true });
+    expect(await after(whole)).toMatchObject({ ...refused, overCap: false });
+    closeLast();
+  },
+);
+
+it("counts what a cursor's snapshot keeps in the writer as coming back with the cursor", async () => {
+  const { governor, ask, writer } = await setup();
+  const pinned = 4 * MiB;
+  const space: PinSpace = { union: (sets) => (sets.length === 0 ? 0 : pinned) };
+  const lent = {
+    grants: [writer],
+    pins: space,
+    retained: (pins: number) => Math.max(0, MiB - pins),
+  };
+  governor.waitForCaller(() => ({ grants: [], pins: () => ({ space }) }));
+  const unwatch = governor.watchQuiet({
+    still: () => true,
+    moved: () => 0,
+    taken: () => false,
+    idleTransaction: () => false,
+    keeps: () => ({ grants: [], lent }),
+  });
+  opened.push({ close: unwatch });
+  expect(await after(ask("reader", SHORT))).toMatchObject({ ...refused, overCap: false });
+});
+
+it("refuses the reader that lacks room, not a younger one that waits behind it", async () => {
+  const { governor, ask, hold } = await setup();
+  const cursor = await hold("cursor", 4 * MiB);
+  governor.waitForCaller(() => ({ grants: [cursor] }));
+  const filler = await hold("other query", 4 * MiB);
+  const own = await hold("rows", 1),
+    keeps = { holdings: (): WaitingHoldings => ({ grants: [own] }) };
+  const needsAll = ask("needs all", SHORT - 4 * MiB - 1, keeps),
+    waitsBehind = ask("waits behind", USABLE - WRITER - 8 * MiB, keeps);
+  // Two younger ones served past the oldest: from then on it goes first, and nothing passes it.
+  const past = { label: "past", minimumBytes: 1, spillable: false, ...keeps };
+  for (let k = 0; k < 2; k++) (await governor.admit(past)).close();
+  filler.close();
+  expect(await after(needsAll)).toMatchObject({ ...refused, overCap: false });
+  expect(await after(waitsBehind)).toBe("served");
+});
+
+it("refuses the write that lacks room while a reader keeps coming back behind it", async () => {
+  const { ask, statement } = await setup();
+  statement([]);
+  const commit = ask("commit", SHORT, { growth: "awaited" });
+  const reads: Outcome[] = [];
+  const reading = { on: true };
+  const reader = (async () => {
+    while (reading.on) reads.push(await ask("reader", 1));
+  })();
+  const outcome = await after(commit);
+  reading.on = false;
+  await reader;
+  expect(outcome).toMatchObject(refused);
+  // It had room all along, and only waited for its place in line.
+  expect(new Set(reads)).toEqual(new Set(["served"]));
 });
 
 it("refuses the statement with the writer's turn beside a parked cursor, to be tried again", async () => {
@@ -299,27 +407,11 @@ it("tells a reader that keeps rows of its own that only the writer's memory was 
   expect(await after(wait)).toMatchObject({ ...refused, overCap: true });
 });
 
-it("leaves a reader waiting for a live query's rows: closing it frees them", async () => {
-  const { governor, ask } = await setup();
-  const cache = governor.registerCache({
-    label: "live queries",
-    evictableBytes: 0,
-    pinnedBytes: 1,
-    evict: () => 0,
-  });
-  expect(cache.charge(1)).toBe(true);
-  const reader = ask("reader", SHORT);
-  expect(await after(reader)).toBe(PENDING);
-  cache.release(1);
-  cache.unregister();
-  expect(await after(reader)).toMatchObject(refused);
-});
-
 it.each([
   ["it would fit without the other", 0, true],
-  ["the live query is in its way too", 2, false],
+  ["the live query is in its way too", 1, false],
 ])(
-  "refuses the younger of two readers beside a live query when for the older %s",
+  "refuses the younger of two readers beside a live query first when for the older %s",
   async (...of) => {
     const [, more, ends] = of;
     const { governor, ask, hold } = await setup();
@@ -338,15 +430,11 @@ it.each([
     const younger = ask("younger", free + 2 * MiB + more, {
       holdings: () => ({ grants: [theirs] }),
     });
-    if (ends) {
-      expect(await after(younger)).toMatchObject({ ...refused, overCap: false });
-      expect(await after(older, 0)).toBe(PENDING);
-      theirs.close();
-      expect(await after(older)).toBe("served");
-    } else {
-      expect(await after(younger)).toBe(PENDING);
-      expect(await after(older, 0)).toBe(PENDING);
-    }
+    expect(await after(younger)).toMatchObject({ ...refused, overCap: false });
+    expect(await after(older, 0)).toBe(PENDING);
+    theirs.close();
+    if (ends) expect(await after(older)).toBe("served");
+    else expect(await after(older)).toMatchObject({ ...refused, overCap: false });
     mine.close();
     cache.release(1);
     cache.unregister();
@@ -400,6 +488,46 @@ it("refuses a statement's wait for work that waits for the statement", async () 
   expect(wait.error).toMatchObject(refused);
   // The writer's own work is never refused: it is served once the statement has unwound.
   expect(await after(flush, QUIET_TICK_MS)).toBe(PENDING);
+});
+
+/** Asks again 1 ms after each answer, until the case ends. Counts its refusals. */
+const askingAgain = (ask: () => Promise<Outcome>) => {
+  const client = { on: true, refusals: 0 };
+  opened.push({
+    close: () => {
+      client.on = false;
+    },
+  });
+  void (async () => {
+    while (client.on) {
+      if ((await ask()) !== "served") client.refusals += 1;
+      await pause(1);
+    }
+  })();
+  return client;
+};
+
+it.each([
+  ["has room", 1],
+  ["lacks room", SHORT],
+])("ends a wait for work beside a client that asks again and %s", async (_, bytes) => {
+  const { governor, ask, statement } = await setup();
+  statement([]);
+  void ask("flush", SHORT, { growth: "background" });
+  const wait = work(governor, { bytes: SHORT });
+  const client = askingAgain(() => ask("reader", bytes));
+  await pause();
+  expect(wait.error).toMatchObject(refused);
+  expect(client.refusals).toBeGreaterThan(0);
+});
+
+it("ends a write that lacks room beside a client that asks again and lacks room too", async () => {
+  const { ask, statement } = await setup();
+  statement([]);
+  const commit = ask("commit", SHORT, { growth: "awaited" });
+  const client = askingAgain(() => ask("reader", SHORT));
+  expect(await after(commit)).toMatchObject(refused);
+  expect(client.refusals).toBeGreaterThan(0);
 });
 
 it("refuses a request before a wait for work, which may be all that wait needs", async () => {
@@ -486,20 +614,21 @@ async function heldBack(first: "keeps memory" | "keeps nothing", bytes: number) 
   );
   for (let i = 0; i < SESSION_BYPASS_LIMIT; i++)
     expect(await after(ask("other", 1, { holdings: () => ({ grants: [others] }) }))).toBe("served");
+  // A refused statement gives back what it keeps.
+  void passed.then(() => rows?.close());
   const behind = ask("query#1/buffers", bytes, turn);
   return { ...test, passed, behind, others };
 }
 
 it.each(["keeps memory", "keeps nothing"] as const)(
-  "lets those behind a request that goes first have their turn once nothing runs: it %s",
+  "refuses a request that goes first and lacks room once nothing runs, not those behind it: it %s",
   async (first) => {
-    const { governor, passed, behind, others } = await heldBack(first, MiB);
+    const { passed, behind, others } = await heldBack(first, MiB);
     // While another query runs, its end may serve the one that was passed: the order stands.
     expect(await after(behind)).toBe(PENDING);
     others.close();
+    expect(await after(passed)).toMatchObject(refused);
     expect(await after(behind)).toBe("served");
-    expect(await after(passed, 0)).toBe(PENDING);
-    expect(governor.queueLengths.session + governor.queueLengths.admissions).toBe(1);
   },
 );
 
@@ -508,7 +637,8 @@ it.each(["keeps memory", "keeps nothing"] as const)(
   async (first) => {
     const { behind, others } = await heldBack(first, SHORT);
     others.close();
-    expect(await after(behind)).toMatchObject(refused);
+    // After the one that goes first, if that keeps the line from being looked at.
+    expect(await after(behind, 3 * QUIET_TICKS * QUIET_TICK_MS)).toMatchObject(refused);
   },
 );
 

@@ -777,3 +777,107 @@ it("keeps bounded top-K memory proportional to groups*k, returns from GroupedRow
     await pg.exec("DROP TABLE IF EXISTS wr3; DROP TABLE IF EXISTS wspill");
   }
 }, 60_000);
+
+it("rankingBounds descends into recursive and apply subtrees and respects shared-use guards", async () => {
+  const core = await new StorageCore().open();
+  try {
+    await pg.exec("DROP TABLE IF EXISTS wrec");
+    for (const s of [
+      "CREATE TABLE wrec (id INT PRIMARY KEY, p INT, v INT)",
+      "INSERT INTO wrec VALUES (1, 1, 30), (2, 1, 10), (3, 1, 20), (4, 2, 50), (5, 2, 40)",
+    ]) {
+      await pg.exec(s);
+      await core.execute(s);
+    }
+    const recSql = `WITH RECURSIVE r(id, p, v, depth) AS (
+      SELECT id, p, v, 0 FROM (
+        SELECT id, p, v, row_number() OVER (PARTITION BY p ORDER BY v) AS rn FROM wrec
+      ) s WHERE rn <= 1
+      UNION ALL
+      SELECT w.id, w.p, w.v, r.depth + 1 FROM r JOIN wrec w ON w.p = r.p AND w.v > r.v WHERE r.depth < 1
+    ) SELECT id, p, v, depth FROM r ORDER BY depth, p, v`;
+    const recPlan = core.prepare(recSql).plan.root;
+    expect(rankingBounds(recPlan).size, "recursive base top-K bound discovered").toBe(1);
+    const expected = (await pg.query<Record<string, unknown>>(recSql)).rows.map((r) =>
+      Object.values(r),
+    );
+    const actual = await core.execute(recSql);
+    if (!("batches" in actual)) throw new Error("expected batches");
+    expect(oracleRows(actual).map((r) => Object.values(r))).toEqual(expected);
+
+    // In the recursive term the bound applies again at every level.
+    const stepSql = `WITH RECURSIVE r(id, p, v, depth) AS (
+      SELECT id, p, v, 0 FROM wrec WHERE v < 45
+      UNION ALL
+      SELECT id, p, v, depth FROM (
+        SELECT w.id, w.p, w.v, r.depth + 1 AS depth,
+          row_number() OVER (PARTITION BY w.p ORDER BY w.v DESC, w.id, r.id) AS rn
+        FROM r JOIN wrec w ON w.p = r.p WHERE r.depth < 3
+      ) s WHERE rn <= 2
+    ) SELECT id, p, v, depth FROM r ORDER BY depth, p, v, id`;
+    expect(rankingBounds(core.prepare(stepSql).plan.root).size).toBe(1);
+    const levels = await core.execute(stepSql);
+    if (!("batches" in levels)) throw new Error("expected batches");
+    expect(oracleRows(levels).map((r) => Object.values(r))).toEqual(
+      (await pg.query<Record<string, unknown>>(stepSql)).rows.map((r) => Object.values(r)),
+    );
+
+    // Apply outer & inner subtrees (and shared-use across apply must suppress the bound).
+    const baseFilter = core.prepare(
+      "SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY p ORDER BY v) AS rn FROM wrec) s WHERE rn <= 2",
+    ).plan.root;
+    const findWindow = (r: Rel): Extract<Rel, { op: "window" }> | null => {
+      if (r.op === "window") return r;
+      if ("input" in r) return findWindow(r.input);
+      return null;
+    };
+    const win = findWindow(baseFilter);
+    if (!win) throw new Error("expected window");
+    const leaf: Rel = { op: "values", id: 99990, rows: [], output: baseFilter.output };
+    const applyOuter: Rel = {
+      op: "apply",
+      id: 99991,
+      mode: "exists",
+      outer: baseFilter,
+      inner: leaf,
+      bindings: [],
+      quantified: null,
+      memoize: false,
+      output: [...baseFilter.output, { name: "ok", type: { kind: "bool" }, nullable: false }],
+    };
+    const applyInner: Rel = {
+      op: "apply",
+      id: 99992,
+      mode: "exists",
+      outer: leaf,
+      inner: baseFilter,
+      bindings: [],
+      quantified: null,
+      memoize: false,
+      output: [...leaf.output, { name: "ok", type: { kind: "bool" }, nullable: false }],
+    };
+    const applyShared: Rel = {
+      op: "apply",
+      id: 99993,
+      mode: "exists",
+      outer: baseFilter,
+      inner: win,
+      bindings: [],
+      quantified: null,
+      memoize: false,
+      output: [...baseFilter.output, { name: "ok", type: { kind: "bool" }, nullable: false }],
+    };
+    expect(rankingBounds(applyOuter).get(win.id), "apply.outer bound").toEqual({
+      kind: "const",
+      k: 2,
+    });
+    expect(rankingBounds(applyInner).get(win.id), "apply.inner bound").toEqual({
+      kind: "const",
+      k: 2,
+    });
+    expect(rankingBounds(applyShared).size, "shared window across apply suppressed").toBe(0);
+  } finally {
+    await core.close();
+    await pg.exec("DROP TABLE IF EXISTS wrec");
+  }
+}, 60_000);

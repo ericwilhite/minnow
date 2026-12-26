@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.nodenext.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "outDir": "declarations"
+  },
+  "include": ["src/declarations.ts"]
+}

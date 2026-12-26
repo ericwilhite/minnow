@@ -10,7 +10,6 @@ import type * as Json from "@minnowdb/core/json";
 import type * as Live from "@minnowdb/core/live";
 import type * as Query from "@minnowdb/core/query";
 import type * as Schema from "@minnowdb/core/schema";
-import type * as SchemaWire from "@minnowdb/core/schema-wire";
 import type * as Snapshots from "@minnowdb/core/snapshots";
 import type * as StorageAuto from "@minnowdb/core/storage/auto";
 import type * as StorageContracts from "@minnowdb/core/storage/contracts";
@@ -38,7 +37,6 @@ export type InstalledPublicApis = readonly [
   typeof Live,
   typeof Query,
   typeof Schema,
-  typeof SchemaWire,
   typeof Snapshots,
   typeof StorageAuto,
   typeof StorageContracts,

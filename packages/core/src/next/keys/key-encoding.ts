@@ -182,7 +182,6 @@ function digitAt(text: string | null, index: number): number {
   return text === null ? (SAFE_DIGITS[index] ?? 0) : text.charCodeAt(index) - 48;
 }
 
-/** A reusable key buffer (see "Interfaces"). */
 /** Thrown inside a writer when a key would pass its limit or its grant refuses the bytes. */
 class KeyWriterStop extends Error {
   constructor(
@@ -401,8 +400,7 @@ export class KeyWriter {
   /** A finite decimal: `coefficient` (safe number or bigint) × 10^−scale. */
   decimal(coefficient: number | bigint, scale: number): void {
     // |coefficient|'s digits, most significant first: a safe integer's (at most 16) in the shared
-    // digit buffer, a bigint's read from its decimal text. No buffer per writer or per value (#124
-    // review P3-1: each writer built 32 uncharged bytes before its charge could refuse it).
+    // digit buffer, a bigint's read from its decimal text, avoiding uncharged per-writer buffers.
     let count = 0;
     let text: string | null = null;
     if (typeof coefficient === "number" && Number.isSafeInteger(coefficient)) {
@@ -627,7 +625,6 @@ export interface KeyColumn {
   readonly nulls: "first" | "last";
 }
 
-/** Keys of a batch's active rows: key k is `writer.bytes[offsets[k] … offsets[k + 1])`. */
 /**
  * Keys of a batch's active rows: key k is `writer.bytes[offsets[k] … offsets[k + 1])`. Its bytes
  * (key buffer and offsets) are allocated from `charge`; the key buffer stops at `targetBytes`,

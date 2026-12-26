@@ -189,13 +189,6 @@ vi.mock("./lib/browser-perf-session.mts", async (original) => {
             return { ok: true, fields };
           case "takeMeasuredRows":
             return { ok: true, rows: replies.value === "" ? [] : [[replies.value]] };
-          case "runQuery":
-            replies.trace.push(`query:${String(input.reps)}:${String(input.digest)}`);
-            return {
-              ok: true,
-              times: Array.from({ length: input.reps ?? 1 }, () => 1),
-              hash: "mock-cold-digest",
-            };
           default:
             throw new Error(`Unexpected page call: ${method}`);
         }
@@ -212,52 +205,6 @@ vi.mock("./lib/browser-perf-session.mts", async (original) => {
 });
 
 afterEach(() => vi.unstubAllEnvs());
-
-it("keeps #100's cold digest, warm timings and single close for each legacy cell", async () => {
-  vi.resetModules();
-  replies.fault = "ok";
-  replies.trace.length = 0;
-  const root = path.resolve(".amp/in/orb-backup");
-  mkdirSync(root, { recursive: true });
-  const scratch = mkdtempSync(path.join(root, "legacy-control-"));
-  const baseline = path.join(scratch, "baseline.json");
-  writeFileSync(baseline, '{"schemaVersion":2,"targets":{},"profiles":{}}\n');
-  vi.stubEnv("MINNOW_BROWSER_PERF_BASELINE", baseline);
-  vi.stubEnv("MINNOW_BROWSER_PERF_DIR", scratch);
-  vi.stubEnv("GITHUB_ACTIONS", "false");
-  const oldArgs = process.argv;
-  const oldExit = process.exitCode;
-  process.argv = [
-    ...oldArgs.slice(0, 2),
-    "--suite=analytics",
-    "--scale=S01",
-    "--only=S_semi",
-    "--update",
-    `--out=${scratch}`,
-  ];
-  try {
-    await import("./browser-perf.mts");
-    const calls = replies.trace;
-    for (const engine of ["minnow", "duckdb"]) {
-      const start = calls.findIndex(
-        (call, i) => call === `open:${engine}` && calls[i + 1]?.startsWith("query:"),
-      );
-      expect(calls.slice(start, start + 4)).toEqual([
-        `open:${engine}`,
-        "query:1:true",
-        "query:5:false",
-        "close",
-      ]);
-    }
-    expect(calls.filter((call) => call.startsWith("query:"))).toHaveLength(4);
-    expect(calls).not.toContain("open:duckdb:replay");
-    expect(process.exitCode).toBe(0);
-  } finally {
-    process.argv = oldArgs;
-    process.exitCode = oldExit;
-    rmSync(scratch, { force: true, recursive: true });
-  }
-});
 
 it.each([
   ["known-reproduced", "schedule", "--limits", 0, /expected-failure/],

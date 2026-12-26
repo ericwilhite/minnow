@@ -112,7 +112,7 @@ export function lookupSide(
 export const lookupMinimumBytes = (keys: number): number =>
   2 * KEY_BYTES + 8192 + keys * SORT_ROW_VIEW_BYTES;
 
-export interface JoinLookupContext {
+interface JoinLookupContext {
   readonly join: HashJoin;
   /** Computes the join keys of the side's rows, and builds. */
   readonly build: Operator;

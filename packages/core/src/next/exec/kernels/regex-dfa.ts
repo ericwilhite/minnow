@@ -30,7 +30,7 @@ export interface Program {
   readonly instructions: readonly Instruction[];
   readonly start: number;
 }
-export interface RegexParts {
+interface RegexParts {
   readonly root: Node;
   readonly groupCount: number;
   /** The pattern can only match at the start of the text. */

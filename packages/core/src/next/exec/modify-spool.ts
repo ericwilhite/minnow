@@ -4,6 +4,7 @@ import type { PhysicalType } from "../types.js";
 import type { Batch } from "../vector/vector.js";
 import type { SpillService } from "../spill/contract.js";
 import type { ByteCharge } from "../vector/varlen.js";
+import { releaseIdle } from "./admission.js";
 import { ColumnStore, columnStoreFixedBytes } from "./column-store.js";
 import { ensurePoolRoom } from "./row-expr-host.js";
 import { Charge, Pool, SpillIo } from "./spill-pool.js";
@@ -184,8 +185,7 @@ export class ModifySpool implements Operator {
       async (columns, length) => {
         if (trimBeforePush) {
           this.#pool.trimStep();
-          const idle = this.#grant.held - this.#grant.allocated - this.#grant.loaned;
-          if (idle > 0) this.#grant.release(idle);
+          releaseIdle(this.#grant);
         }
         await pushAndWait(sink, { columns, length, selection: null });
         return true;

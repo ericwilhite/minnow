@@ -4,17 +4,11 @@
 import type { TableDef } from "../access/catalog.js";
 import type { Statement } from "../access/modify.js";
 import type { Grant } from "../memory/governor.js";
-import { retryGuard } from "../memory/retry-guard.js";
 import type { PhysicalType } from "../types.js";
 import type { Batch, Selection, Vector } from "../vector/vector.js";
+import { releaseIdle } from "./admission.js";
 import { ColumnStore } from "./column-store.js";
-import {
-  compileExpr,
-  countSequenceCalls,
-  DeferredInitPlanError,
-  PendingSequenceError,
-  type CompileContext,
-} from "./kernels/compile.js";
+import { compileExpr, countSequenceCalls, type CompileContext } from "./kernels/compile.js";
 import {
   ExpressionMemoryError,
   flatOf,
@@ -24,7 +18,7 @@ import {
 } from "./kernels/vectors.js";
 import type { ModifyRel } from "./modify-returning.js";
 import type { Operator, Transfer } from "./pipeline.js";
-import { ensurePoolRoom, type RowExpressionHost } from "./row-expr-host.js";
+import { ensurePoolRoom, evalPoolWithRetry, type RowExpressionHost } from "./row-expr-host.js";
 import { rowHooksFor, type RowTriggerHooks } from "./row-hooks.js";
 import { sortRowView, SORT_ROW_VIEW_BYTES } from "./sort-row.js";
 import type { Pool } from "./spill-pool.js";
@@ -196,34 +190,25 @@ export class MergeWriter implements Operator {
 
   async #evalCondition(kernel: Compiled, batch: Batch): Promise<boolean> {
     this.#sequenceAttempt.value += 1;
-    const guard = retryGuard("merge condition");
-    let need = 0;
-    for (;;) {
-      this.signal.throwIfAborted();
-      try {
+    return evalPoolWithRetry(
+      {
+        label: "merge condition",
+        signal: this.signal,
+        arena: this.context.arena,
+        pool: this.pool,
+        grant: this.grant,
+        host: this.#rowHost,
+        resolveInitPlan: this.context.resolveInitPlan,
+      },
+      async () => {
         const result = this.#rowHost
           ? await this.#rowHost.evalAsync(() => kernel.evaluate(batch, null))
           : kernel.evaluate(batch, null);
         const data = flatOf(result).data;
         if (data.layout !== "bool") throw new TypeError("MERGE WHEN condition must be boolean");
         return isValidSlot(result, 0) && data.values[slotIndex(result, 0)] === 1;
-      } catch (error) {
-        this.context.arena.retireVarlen();
-        if (error instanceof DeferredInitPlanError && this.context.resolveInitPlan !== undefined) {
-          await this.context.resolveInitPlan(error.slot);
-          continue;
-        }
-        if (error instanceof PendingSequenceError) {
-          await error.wait;
-          continue;
-        }
-        if (!(error instanceof ExpressionMemoryError)) throw error;
-        const denied = Math.max(error.bytes, this.#rowHost?.consumeDenied() ?? 0);
-        need = Math.max(need + Math.max(65536, denied), this.pool.room + denied);
-        guard.round(need);
-        await ensurePoolRoom(this.pool, this.grant, need, this.signal, this.#rowHost?.onRefuse);
-      }
-    }
+      },
+    );
   }
 
   async #evalValues(
@@ -235,34 +220,24 @@ export class MergeWriter implements Operator {
     const values: Vector[] = [...row, ...action.values.map(() => this.#locator.vector)];
     const evalBatch: Batch = { length: 1, selection: null, columns: values };
     this.#sequenceAttempt.value += 1;
-    const guard = retryGuard("merge values");
-    let need = 0;
-    for (;;) {
-      this.signal.throwIfAborted();
-      try {
+    await evalPoolWithRetry(
+      {
+        label: "merge values",
+        signal: this.signal,
+        arena: this.context.arena,
+        pool: this.pool,
+        grant: this.grant,
+        host: this.#rowHost,
+        resolveInitPlan: this.context.resolveInitPlan,
+      },
+      async () => {
         for (const [j, kernel] of action.values.entries()) {
           values[baseWidth + j] = this.#rowHost
             ? await this.#rowHost.evalAsync(() => kernel.evaluate(evalBatch, null))
             : kernel.evaluate(evalBatch, null);
         }
-        break;
-      } catch (error) {
-        this.context.arena.retireVarlen();
-        if (error instanceof DeferredInitPlanError && this.context.resolveInitPlan !== undefined) {
-          await this.context.resolveInitPlan(error.slot);
-          continue;
-        }
-        if (error instanceof PendingSequenceError) {
-          await error.wait;
-          continue;
-        }
-        if (!(error instanceof ExpressionMemoryError)) throw error;
-        const denied = Math.max(error.bytes, this.#rowHost?.consumeDenied() ?? 0);
-        need = Math.max(need + Math.max(65536, denied), this.pool.room + denied);
-        guard.round(need);
-        await ensurePoolRoom(this.pool, this.grant, need, this.signal, this.#rowHost?.onRefuse);
-      }
-    }
+      },
+    );
     let computed = values.slice(baseWidth, baseWidth + action.values.length);
     const store = this.#assignedStores.get(actionIndex);
     if (
@@ -290,8 +265,7 @@ export class MergeWriter implements Operator {
 
   #releaseIdle(): void {
     this.pool.trimStep();
-    const idle = this.grant.held - this.grant.allocated - this.grant.loaned;
-    if (idle > 0) this.grant.release(idle);
+    releaseIdle(this.grant);
   }
 
   /**

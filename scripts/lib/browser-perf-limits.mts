@@ -1,7 +1,7 @@
 /**
  * Absolute time limits for the 1.0 lanes (`limits` in `packages/core/browser-perf-baseline.json`).
  *
- * The legacy lane judges a ratio against DuckDB or SQLite. Here that ratio is no steadier than the
+ * Ratio baselines judge against DuckDB or SQLite. Here that ratio is no steadier than the
  * time itself: over 13 nightly runs, one cell in ten had a night at 2.3 times its median ratio or
  * more, and one in ten had a night at 2.4 times its median time or more. A ratio also needs a
  * profile for every Chromium major, and it never judges the cold run. So each cell has a plain

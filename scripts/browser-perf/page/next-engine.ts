@@ -47,7 +47,7 @@ function nextResultView(result: Pick<Result, "columns" | "values" | "rowCount">)
 }
 
 export async function openNext(
-  variant: Exclude<MinnowVariant, "legacy">,
+  variant: MinnowVariant,
   request: OpenRequest,
   reportWorkerFault: (message: string) => void,
   watchWorker: (worker: Worker) => void,

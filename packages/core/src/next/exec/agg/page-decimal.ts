@@ -8,13 +8,13 @@ import type { PageRows } from "../../page/consume.js";
 import type { PageView } from "../../page/decode.js";
 
 /** Result of summing one dec64 FOR page span: non-null count and exact sum of unsigned deltas. */
-export interface DecimalPageDeltas {
+interface DecimalPageDeltas {
   count: number;
   deltaSum: number;
 }
 
 /** Shared scratch for synchronous page kernels (never live across a suspension point). */
-export const DECIMAL_PAGE_DELTAS: DecimalPageDeltas = { count: 0, deltaSum: 0 };
+const DECIMAL_PAGE_DELTAS: DecimalPageDeltas = { count: 0, deltaSum: 0 };
 
 export function sumDec64For8Page(
   view: PageView,

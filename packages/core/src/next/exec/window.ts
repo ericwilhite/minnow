@@ -1,6 +1,6 @@
 /**
- * The window operator (B7 increment 3): `window` rels with PostgreSQL's frames (ROWS / RANGE /
- * GROUPS with offsets, EXCLUDE), grant-or-spill like the sort and the join, sliced per R23.
+ * The window operator: `window` rels with PostgreSQL's frames (ROWS / RANGE /
+ * GROUPS with offsets, EXCLUDE), grant-or-spill like the sort and the join, with sliced execution.
  *
  * - **Order.** Rows are ordered by (PARTITION BY, ORDER BY): by the grouped sort where it
  *   applies (window-sort.ts: partition ids, normalized key words, radix passes, one gather), else
@@ -17,7 +17,7 @@
  * - **Memory.** Every array is charged: the per-partition scratch grows to the largest
  *   partition and is reused; an argument store that does not fit borrows one progress loan
  *   (rule 5) for its partition.
- * - **Slices (R23).** Arrival, the per-partition kernels and emission are sliced jobs: a task
+ * - **Slices.** Arrival, the per-partition kernels and emission are sliced jobs: a task
  *   yield when the slice is due, the abort check at every resumption and after backpressure.
  *
  * Supported: row_number, rank, dense_rank, percent_rank, cume_dist, ntile; lag, lead (offset a
@@ -31,6 +31,7 @@ import { ownedController } from "../signals.js";
 import { WindowCheckpoint, WINDOW_ORDINAL_BYTES } from "./window-checkpoint.js";
 import { slotOf, isValidSlot } from "./kernels/vectors.js";
 import { NumericOutOfRangeError, noRoom } from "./errors.js";
+import { MemoryAdmissionError } from "../memory-values.js";
 import { isFloat8Final, isVariance, WINDOW_FLOAT_STATE_BYTES } from "./window-float.js";
 import { bigintBytes, type Grant, type Loan } from "../memory/governor.js";
 import { decimalAverages, integerAverages, type DecimalResult } from "./kernels/decimal-div.js";
@@ -144,7 +145,7 @@ export interface WindowSpec {
   readonly sortPath?: "grouped" | "sort";
 }
 
-/** Module-level sync-only scratch for single-row partition batch averages (R23.1). */
+/** Module-level sync-only scratch for single-row partition batch averages. */
 const ONE_DIVISORS = new Int32Array(BATCH_ROWS).fill(1);
 const SINGLE_AVG_SUMS = new Float64Array(BATCH_ROWS);
 const SINGLE_AVG_VALID = new Uint8Array(BATCH_ROWS);
@@ -492,7 +493,7 @@ function deferClose(grant: Grant): Grant {
 }
 
 /** Output demand applies to evaluation, never to the blocking input sort. */
-export interface WindowContext extends SortContext {
+interface WindowContext extends SortContext {
   readonly stopped?: () => boolean;
 }
 
@@ -600,7 +601,8 @@ export class WindowOperator implements Operator {
           new Charge(grant),
           partitionRead(spec),
         );
-      } catch {
+      } catch (error) {
+        if (!(error instanceof MemoryAdmissionError)) throw error;
         this.#groupedTopK = null;
       }
     if (this.#groupedTopK === null && groupedLikelyFits && canGroupedSort)
@@ -612,7 +614,8 @@ export class WindowOperator implements Operator {
           new Charge(grant),
           partitionRead(spec),
         );
-      } catch {
+      } catch (error) {
+        if (!(error instanceof MemoryAdmissionError)) throw error;
         // Its first buffers were refused: the sort operator takes the rows.
         this.#grouped = null;
       }
@@ -803,7 +806,8 @@ export class WindowOperator implements Operator {
             new Charge(this.#context.grant),
             partitionRead(this.spec),
           );
-        } catch {
+        } catch (error) {
+          if (!(error instanceof MemoryAdmissionError)) throw error;
           // Allocation failed; grouped stays null and drains straight to `#sort` below.
         }
         this.#evaluator.checkAborted();
@@ -869,7 +873,8 @@ export class WindowOperator implements Operator {
           new Charge(this.#context.grant),
           partitionRead(this.spec),
         );
-      } catch {
+      } catch (error) {
+        if (!(error instanceof MemoryAdmissionError)) throw error;
         // Allocation failed; grouped stays null and drains straight to `#sort` below.
       }
       const partCol = this.spec.partitionBy[0] ?? -1;
@@ -986,7 +991,8 @@ export class WindowOperator implements Operator {
         new Charge(this.#context.grant),
         partitionRead(this.spec),
       );
-    } catch {
+    } catch (error) {
+      if (!(error instanceof MemoryAdmissionError)) throw error;
       // Allocation failed: drain `grouped` straight to `this.#sort` below.
     }
     const store = grouped.store;
@@ -1197,14 +1203,20 @@ export class WindowOperator implements Operator {
     return;
   }
 
-  #pushTopKNow(batch: Batch, start: bigint, transfer?: Transfer): MaybePromise<void> {
-    const topK = this.#groupedTopK;
-    if (topK === null) {
-      if (this.#sort.push(this.#withOrdinals(batch, start), transfer) === "blocked")
-        return this.#sort.ready();
-      return;
+  #pushTopKNow(
+    topK: GroupedTopK,
+    batch: Batch,
+    start: bigint,
+    transfer?: Transfer,
+  ): MaybePromise<void> {
+    let added: boolean;
+    try {
+      added = topK.add(batch);
+    } catch (error) {
+      transfer?.release();
+      throw error;
     }
-    if (topK.add(batch)) {
+    if (added) {
       transfer?.release();
       if (topK.hasPendingFlushes) {
         const flushed = runSliced(topK.flushPendingJob(this.#pushSlice), this.#pushSlice, () =>
@@ -1215,51 +1227,47 @@ export class WindowOperator implements Operator {
       return this.#postTopKAdd(topK);
     }
     if (topK.canCompact) {
-      return Promise.resolve().then(
-        async () => {
-          try {
-            const compacted = await this.#compactTopK();
-            this.#evaluator.checkAborted();
-            if (compacted && this.#groupedTopK !== null && this.#groupedTopK.add(batch)) {
-              transfer?.release();
-              const tk = this.#groupedTopK;
-              if (tk.hasPendingFlushes) {
-                const flushed = runSliced(
-                  tk.flushPendingJob(this.#pushSlice),
-                  this.#pushSlice,
-                  () => this.#evaluator.checkAborted(),
-                );
-                if (isPromise(flushed)) await flushed;
-              }
-              return;
-            }
-            await this.#fallbackTopK();
-            this.#evaluator.checkAborted();
-            if (this.#sort.push(this.#withOrdinals(batch, start), transfer) === "blocked")
-              return await this.#sort.ready();
-          } catch (error) {
+      return Promise.resolve().then(async () => {
+        let handed = false;
+        try {
+          const compacted = await this.#compactTopK();
+          this.#evaluator.checkAborted();
+          if (compacted && this.#groupedTopK !== null && this.#groupedTopK.add(batch)) {
+            handed = true;
             transfer?.release();
-            throw error;
+            const tk = this.#groupedTopK;
+            if (tk.hasPendingFlushes) {
+              const flushed = runSliced(tk.flushPendingJob(this.#pushSlice), this.#pushSlice, () =>
+                this.#evaluator.checkAborted(),
+              );
+              if (isPromise(flushed)) await flushed;
+            }
+            return;
           }
-        },
-        (error: unknown) => {
-          transfer?.release();
+          await this.#fallbackTopK();
+          this.#evaluator.checkAborted();
+          const input = this.#withOrdinals(batch, start);
+          handed = true;
+          if (this.#sort.push(input, transfer) === "blocked") return await this.#sort.ready();
+        } catch (error) {
+          if (!handed) transfer?.release();
           throw error;
-        },
-      );
+        }
+      });
     }
     return Promise.resolve()
       .then(() => this.#fallbackTopK())
       .then(
         () => {
+          let input: Batch;
           try {
             this.#evaluator.checkAborted();
+            input = this.#withOrdinals(batch, start);
           } catch (error) {
             transfer?.release();
             throw error;
           }
-          if (this.#sort.push(this.#withOrdinals(batch, start), transfer) === "blocked")
-            return this.#sort.ready();
+          if (this.#sort.push(input, transfer) === "blocked") return this.#sort.ready();
         },
         (error: unknown) => {
           transfer?.release();
@@ -1268,14 +1276,20 @@ export class WindowOperator implements Operator {
       );
   }
 
-  #pushGroupedNow(batch: Batch, start: bigint, transfer?: Transfer): MaybePromise<void> {
-    const grouped = this.#grouped;
-    if (grouped === null) {
-      if (this.#sort.push(this.#withOrdinals(batch, start), transfer) === "blocked")
-        return this.#sort.ready();
-      return;
+  #pushGroupedNow(
+    grouped: GroupedRows,
+    batch: Batch,
+    start: bigint,
+    transfer?: Transfer,
+  ): MaybePromise<void> {
+    let added: boolean;
+    try {
+      added = grouped.add(batch);
+    } catch (error) {
+      transfer?.release();
+      throw error;
     }
-    if (grouped.add(batch)) {
+    if (added) {
       transfer?.release();
       if (grouped.rows >= this.#nextGroupedRecheck) {
         this.#nextGroupedRecheck = grouped.rows + 32_768;
@@ -1290,29 +1304,27 @@ export class WindowOperator implements Operator {
         .then(() => this.#switchGroupedToTopK())
         .then(
           async (returned) => {
+            let handed = false;
             try {
               this.#evaluator.checkAborted();
-            } catch (error) {
-              transfer?.release();
-              throw error;
-            }
-            if (returned && this.#groupedTopK !== null) {
-              if (this.#groupedTopK.add(batch)) {
-                transfer?.release();
-                return;
+              if (returned && this.#groupedTopK !== null) {
+                if (this.#groupedTopK.add(batch)) {
+                  handed = true;
+                  transfer?.release();
+                  return;
+                }
+                await this.#fallbackTopK();
+              } else if (this.#grouped !== null) {
+                await this.#fallback();
               }
-              await this.#fallbackTopK();
-            } else if (this.#grouped !== null) {
-              await this.#fallback();
-            }
-            try {
               this.#evaluator.checkAborted();
+              const input = this.#withOrdinals(batch, start);
+              handed = true;
+              if (this.#sort.push(input, transfer) === "blocked") return await this.#sort.ready();
             } catch (error) {
-              transfer?.release();
+              if (!handed) transfer?.release();
               throw error;
             }
-            if (this.#sort.push(this.#withOrdinals(batch, start), transfer) === "blocked")
-              return this.#sort.ready();
           },
           (error: unknown) => {
             transfer?.release();
@@ -1324,14 +1336,15 @@ export class WindowOperator implements Operator {
       .then(() => this.#fallback())
       .then(
         () => {
+          let input: Batch;
           try {
             this.#evaluator.checkAborted();
+            input = this.#withOrdinals(batch, start);
           } catch (error) {
             transfer?.release();
             throw error;
           }
-          if (this.#sort.push(this.#withOrdinals(batch, start), transfer) === "blocked")
-            return this.#sort.ready();
+          if (this.#sort.push(input, transfer) === "blocked") return this.#sort.ready();
         },
         (error: unknown) => {
           transfer?.release();
@@ -1341,17 +1354,21 @@ export class WindowOperator implements Operator {
   }
 
   push(batch: Batch, transfer?: Transfer): PushResult {
-    if (this.#checkpointed || this.#phaseWork || this.#finishing)
+    if (this.#checkpointed || this.#phaseWork || this.#finishing) {
+      transfer?.release();
       throw new TypeError("Window input boundary is sealed");
+    }
     const start = this.#nextOrdinal;
     if (this.spec.checkpointable)
       this.#nextOrdinal += BigInt(batch.selection?.count ?? batch.length);
+    let handed = false;
     try {
       this.#start();
       const topK = this.#groupedTopK;
       if (topK !== null) {
         this.#evaluator.checkAborted();
-        const direct = this.#pushTopKNow(batch, start, transfer);
+        handed = true;
+        const direct = this.#pushTopKNow(topK, batch, start, transfer);
         if (isPromise(direct)) {
           this.#pending = this.#track(direct);
           return "blocked";
@@ -1361,7 +1378,8 @@ export class WindowOperator implements Operator {
       const grouped = this.#grouped;
       if (grouped !== null) {
         this.#evaluator.checkAborted();
-        const direct = this.#pushGroupedNow(batch, start, transfer);
+        handed = true;
+        const direct = this.#pushGroupedNow(grouped, batch, start, transfer);
         if (isPromise(direct)) {
           this.#pending = this.#track(direct);
           return "blocked";
@@ -1369,16 +1387,19 @@ export class WindowOperator implements Operator {
         return "ready";
       }
       // A blocked sort still borrows the batch (and its ordinals) until it is ready.
+      const input = this.#withOrdinals(batch, start);
       this.#pushing = true;
       let result: PushResult;
       try {
-        result = this.#sort.push(this.#withOrdinals(batch, start), transfer);
+        handed = true;
+        result = this.#sort.push(input, transfer);
       } finally {
         this.#pushing = false;
       }
       if (result === "blocked") this.#pending = this.#track(this.#sort.ready());
       return result;
     } catch (error) {
+      if (!handed) transfer?.release();
       this.abort(error);
       throw error;
     }
@@ -1826,7 +1847,20 @@ class Evaluator implements Operator {
     groupedFallbacks: 0,
     singleRowPartitions: 0,
     flagRefusals: 0,
-    sort: undefined as unknown as SortProfile,
+    sort: {
+      mode: "keys",
+      rowsIn: 0,
+      rowsOut: 0,
+      rejected: 0,
+      compactions: 0,
+      runs: 0,
+      mergePasses: 0,
+      spilledBytes: 0,
+      peakHeldBytes: 0,
+      loans: 0,
+      operandBytes: 0,
+      thresholdBytes: 0,
+    },
   };
 
   constructor(
@@ -1992,7 +2026,7 @@ class Evaluator implements Operator {
     this.context.signal?.throwIfAborted();
   }
 
-  /** Runs a job against the worker's task clock (R23.5: nothing here starts a slice). */
+  /** Runs a job against the worker's task clock (nothing here starts a slice). */
   #sliced<T>(job: SlicedJob<T>): MaybePromise<T> {
     // Even the first step can reenter abort through spill I/O or the downstream.
     this.#running = true;
@@ -2032,6 +2066,7 @@ class Evaluator implements Operator {
       }
       result = this.#sliced(this.#take(batch));
     } catch (error) {
+      transfer?.release();
       this.abort(error);
       throw error;
     }
@@ -3248,7 +3283,7 @@ class Evaluator implements Operator {
 
   /**
    * The partition outgrew `streamRows`: its rows so far go to the run, its per-row stores and
-   * arrays are freed, and from now on rows go straight to the run (ruling on review B7-p2d).
+   * arrays are freed, and from now on rows go straight to the run.
    */
   *#startStream(): SlicedJob<void> {
     for (const call of this.spec.functions) {
@@ -3576,8 +3611,7 @@ class Evaluator implements Operator {
     this.#packed = null;
   }
 
-  /** The partition scratch, grown (charged) to `n` rows: reused across partitions. */
-  /** The partition scratch; null when the grant refuses it and the partition can stream. */
+  /** The partition scratch, grown (charged) to `n` rows and reused across partitions; null when the grant refuses it and the partition can stream. */
   *#scratchFor(n: number): SlicedJob<Scratch | null> {
     const current = this.#scratch;
     const previousCapacity = current?.value?.capacity ?? 0;
@@ -3585,7 +3619,7 @@ class Evaluator implements Operator {
     let capacity = Math.max(n, 2 * (previousCapacity || 1024));
     let bytes = Scratch.bytes(capacity, this.spec.functions.length, this.#argColumns.length);
     // The new scratch is charged in full while the old one is live (governor rule 4), then
-    // the old one's charge goes (review B7-p2d-1 #5).
+    // the old one's charge goes.
     let held = this.charge.allocate(bytes);
     if (!held && (yield* this.#releasePacked())) held = this.charge.allocate(bytes);
     if (!held) {

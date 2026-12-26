@@ -842,7 +842,7 @@ describe("DistinctSet & ScalarByteDistinct mixed-input fallback & hysteresis", (
       const batch2 = ["sku-7", "sku-123", "non-numeric-0-x", "sku-999"];
       const vec2 = texts(batch2);
       budget.ceiling = budget.used + set.growthBytes(vec2, batch2.length);
-      const added = set.countNew(vec2, batch2.length, null);
+      const added = set.filter(vec2, gids, batch2.length, null, true, out, true).count;
       expect(added).toBe(1);
       expect(set.count).toBe(83);
     } finally {
@@ -855,25 +855,27 @@ describe("DistinctSet & ScalarByteDistinct mixed-input fallback & hysteresis", (
   it("funds single-row disable/migration under exact growthBytes ceiling", () => {
     const budget = new TrackingBudget();
     const set = new ScalarByteDistinct(TEXT, budget);
+    const out = { rows: new Uint16Array(2048), count: 0 };
+    const gids = new Int32Array(2048);
     try {
       // Seed 1 suffix hit + 63 misses (just below the 64-miss disable threshold).
       const init = ["p-1", ...Array.from({ length: 63 }, (_, i) => `miss-${String(i)}-z`)];
       const vInit = texts(init);
       budget.ceiling = budget.used + set.growthBytes(vInit, init.length);
-      expect(set.countNew(vInit, init.length, null)).toBe(64);
+      expect(set.filter(vInit, gids, init.length, null, true, out, true).count).toBe(64);
       expect(set.bitmapCount).toBe(1);
 
       // 1-row batch that triggers miss #64 and migrates "p-1" into the hash table.
       const trigger = texts(["miss-63-z"]);
       budget.ceiling = budget.used + set.growthBytes(trigger, 1);
-      expect(set.countNew(trigger, 1, null)).toBe(1);
+      expect(set.filter(trigger, gids, 1, null, true, out, true).count).toBe(1);
       expect(set.bitmapCount).toBe(0);
       expect(set.count).toBe(65);
 
       // Re-insert "p-1": already migrated, so count stays 65.
       const check = texts(["p-1"]);
       budget.ceiling = budget.used + set.growthBytes(check, 1);
-      expect(set.countNew(check, 1, null)).toBe(0);
+      expect(set.filter(check, gids, 1, null, true, out, true).count).toBe(0);
       expect(set.count).toBe(65);
     } finally {
       budget.ceiling = Infinity;

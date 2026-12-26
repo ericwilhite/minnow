@@ -1,5 +1,5 @@
 /**
- * The storage kill campaign's worker side (Gate A, "store opens after a killed query"): a seeded
+ * The storage kill campaign's worker side ("store opens after a killed query"): a seeded
  * random workload on one store — builders, publish, retire and reclaim, log append, flush,
  * truncate and reset, spill — run by next-storage-worker.ts until the page kills it, and the
  * recovery a fresh worker runs first: reopen, check the root and every acknowledged log byte,
@@ -454,7 +454,7 @@ export async function runChaos(
     if (inject === "stall-publish-after-go" && intent.step === "publish")
       await new Promise<never>(() => undefined);
     hooks.post({ chaos: "began", sequence });
-    // Review B1-p2g finding 2: one that posted `began` and stops before any storage request.
+    // Inject a stall after posting `began` and before any storage request.
     if (inject === "stall-publish-after-began" && intent.step === "publish")
       await new Promise<never>(() => undefined);
     return full;
@@ -594,7 +594,7 @@ export async function runChaos(
       if (inject === "spill-mismatch" && !injected) {
         injected = true;
         // Posted at once, in this order, so the page knows the failure's message number from the
-        // marker's (review B1-p2g finding 3), then thrown as any failure is.
+        // marker's, then thrown as any failure is.
         const message = "a spill page read back wrong (injected)";
         hooks.post({ chaos: "injecting" });
         hooks.post({ chaos: "failure", message: `ChaosCorruption: ${message}` });

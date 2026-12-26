@@ -3,8 +3,8 @@ import type { StatementHoldings } from "../memory/governor.js";
 import type { ChangeFeed } from "./changes.js";
 /**
  * The write path as the owner composes it: transactions, group commit, durability and delivery,
- * sequences, backpressure, memory, startup (owner: write path, track B3; consumers: the ownership
- * track B5, which maps client requests onto it, and the executor, which runs statements in it).
+ * sequences, backpressure, memory, startup (consumed by the owner, which maps client requests
+ * onto it, and the executor, which runs statements in it).
  *
  * ## One writer at a time
  * `begin()` hands out the writer slot in FIFO order (today's "turns"). A transaction holds it
@@ -13,7 +13,7 @@ import type { ChangeFeed } from "./changes.js";
  * DDL takes it too. Maintenance (memtable flushes, merges) runs beside it and publishes by root
  * swap; it never changes what any view sees. Sequence block frames do not take it either.
  *
- * ## Commit: the irreversible boundary (ruling R9)
+ * ## Commit: the irreversible boundary
  * The `commit()` call is the boundary. Before it, the owner may cancel (it calls `rollback()`);
  * `commit` takes no signal, and once called the transaction commits unless the write path fails,
  * in which case its outcome is unknown until reopen (the client retries; the ledger answers).
@@ -75,16 +75,15 @@ import type { ChangeFeed } from "./changes.js";
  * Retirement of unclaimed staging runs in task slices, checks close and the open signal,
  * and deduplicates extent identities in a set. It runs at the first publication after open.
  * Its conservative task-start bound is retained across tables and publications, advancing only
- * after a real task yield. This is interim integration; R23.5 requires the shared per-worker
- * task clock before merge, without an exception for a per-operation clock.
+ * after a real task yield.
  *
  * Closing cancels in-flight staging at write boundaries and waits for its writer to settle
  * before rolling back or releasing the memtables and grants it uses.
  *
- * ## Ledger (ruling R9)
+ * ## Ledger
  * The owner admits every request (`ledger.admit`), records failures and the session-scoped
  * `statement` outcomes of statements inside an open transaction, and settles requests that changed
- * nothing. Standalone queries, `SELECT nextval(…)` included, are at-least-once (ruling R16.2). The write path records **committed** outcomes (`ledger.record`, with the frame's LSN
+ * nothing. Standalone queries, `SELECT nextval(…)` included, are at-least-once. The write path records **committed** outcomes (`ledger.record`, with the frame's LSN
  * and counts): under strict durability when `receipt.durable` resolves, under relaxed when
  * `commit` resolves. Replay re-records the outcomes of frames past the root's `globalLsn`.
  *
@@ -106,7 +105,7 @@ import type { ChangeFeed } from "./changes.js";
  * returned. Both are ordinary group flushes that never wait on an open transaction, so a
  * statement inside an explicit transaction waits at most one flush, never for COMMIT. `durable`
  * returns null when nothing is pending: the common case costs no await. RETURNING of DML is
- * additionally held by the executor until the owner acknowledges the commit (ruling R2).
+ * additionally held by the executor until the owner acknowledges the commit.
  *
  * ## Failure
  * If a log flush or append, or a publish, fails (`OwnershipLostError`, I/O, the space's
@@ -139,7 +138,7 @@ import type { ChangeFeed } from "./changes.js";
  * recyclable (every table and the global state must be checkpointed past the log's end before the
  * log is recycled, so a cold table with memtable rows is flushed for that), memtable bytes,
  * frozen memtables awaiting flush, level-0 index runs and overlapping groups, and garbage (dead
- * rows; space B1 holds for the next publish or an old pin: `Space.stats.waitingBytes`).
+ * rows; space held for the next publish or an old pin: `Space.stats.waitingBytes`).
  * Maintenance runs only while debt exists, yields to foreground work between batches, and stops
  * when within bounds.
  *
@@ -149,8 +148,8 @@ import type { ChangeFeed } from "./changes.js";
  * log's last LSN and names the new incarnation (format/manifest.ts). Until it resolves, the old
  * log is what recovery replays.
  *
- * ## Idle maintenance (ruling R10)
- * B1 reuses retired space only after the *next* publish, so a quiet database could strand garbage.
+ * ## Idle maintenance
+ * The extent space reuses retired space only after the *next* publish, so a quiet database could strand garbage.
  * When the database is idle (no transaction, no commit for the idle-flush interval, no maintenance
  * due) and `Space.stats.awaitingPublishBytes > max(16 MiB, 5% of stats.dataBytes)`, the write
  * path publishes one no-change root (same content, next sequence, nothing retired) so the waiting
@@ -158,7 +157,7 @@ import type { ChangeFeed } from "./changes.js";
  * until the next commit (zero wakeups when idle). Space an older pin still holds is not counted:
  * no publish frees it, and it is reclaimed when the pin goes.
  *
- * ## Memory (rulings R5, R16.3)
+ * ## Memory
  * Copied input is borrowed only for the synchronous column append. Source scratch must release
  * that reference on success and failure; charged chunks and their retained views own copies,
  * not an uncharged reference to a producer's prior batch (vector/vector.ts ownership rule 1).
@@ -193,14 +192,14 @@ import type { ChangeFeed } from "./changes.js";
  *   non-spillable, up to `FROZEN_MEMTABLE_CAP_BYTES` (writers wait past it). Once the flush
  *   publishes, readers still on that memtable are re-pointed to the published group and the
  *   memtable is freed; each reader keeps at most one borrowed chunk per memory segment, charged to
- *   the write path until the borrow ends (snapshot.ts, ruling R16.3). No pin holds unbounded memory
+ *   the write path until the borrow ends (snapshot.ts). No pin holds unbounded memory
  *   and none blocks a writer.
- * - Durable bytes are read through B1's verified cache only (`Space`), with leases bounded per
+ * - Durable bytes are read through the extent space's verified cache only (`Space`), with leases bounded per
  *   call. Target: ≤ 4 B of resident heap per keyed row (fences + Bloom ≈ 1.4 B/row; the rest is
  *   bounded by the memtable thresholds, ~64k rows or ~8 MB per table).
  *
- * ## Startup order (rulings R13, R16.6; storage/contract.ts and format/manifest.ts)
- * 1. acquire the fence (storage/fence.ts); 2. open the store session; 3. open B1's extent space
+ * ## Startup order (storage/contract.ts and format/manifest.ts)
+ * 1. acquire the fence (storage/fence.ts); 2. open the store session; 3. open the extent space
  * (it walks the two roots it keeps, current and previous, and builds the free map: the write path
  * keeps no free-space map of its own); 4. `openWritePath` performs the **single** log scan
  * (format/log-frame.ts `scanLogIncremental`, under its admitted `RECOVERY_SCAN_BYTES`, validated
@@ -300,8 +299,8 @@ export interface WritePath {
   /** Resolves when every frame with LSN ≤ `lsn` is durable; null if that is already so. */
   durable(lsn: number): Promise<void> | null;
   /**
-   * Starts a log flush now if anything is unflushed (the owner calls it on `hidden` / `pagehide`,
-   * ruling R9's `flushPending`); resolves when what was appended before the call is durable.
+   * Starts a log flush now if anything is unflushed (the owner calls it on `hidden` / `pagehide`);
+   * resolves when what was appended before the call is durable.
    */
   flush(): Promise<void>;
   stats(): WritePathStats;
@@ -328,7 +327,7 @@ export interface WritePath {
    */
   compact?(options?: CompactOptions): Promise<CompactReport>;
   /**
-   * The planning summary of a committed table (ruling R17.7), synchronously, or null for a table
+   * The planning summary of a committed table, synchronously, or null for a table
    * the committed catalog lacks. Maintained at flush (from the chunks' exact statistics) plus the
    * memtables' row counts; lowering's `PlanningStatistics` reads it (lower/statistics.ts).
    */
@@ -395,7 +394,7 @@ export interface CommitReceipt {
 }
 
 /**
- * Sequences, PostgreSQL's CACHE semantics (ruling R4): not transactional, gaps allowed, never
+ * Sequences, PostgreSQL's CACHE semantics: not transactional, gaps allowed, never
  * handed out twice. Values come from in-memory blocks. A block is reserved by a **standalone
  * sequence frame** (a one-effect transaction of its own: format/log-frame.ts `sequence`), appended
  * between other frames, independent of any open transaction (it does not take the writer slot and
@@ -405,7 +404,7 @@ export interface CommitReceipt {
  * rest of the newest block. currval / lastval are the owner's session state, passed to the
  * executor per session.
  *
- * A standalone `SELECT nextval(…)` is **at-least-once** (ruling R16.2): no outcome is recorded, so
+ * A standalone `SELECT nextval(…)` is **at-least-once**: no outcome is recorded, so
  * a retry after a lost reply runs again and draws new values; the lost ones are a gap, which
  * PostgreSQL allows. Only commits are exactly-once.
  */
@@ -460,6 +459,7 @@ export interface ColumnSummary {
   readonly averageWidth: number;
 }
 
+/** Storage and write-path accounting, as `storageStats()` returns it. */
 export interface WritePathStats {
   readonly appliedLsn: number;
   readonly durableLsn: number;
@@ -479,9 +479,9 @@ export interface WritePathStats {
   readonly oldestPin: { readonly label: string; readonly ageMs: number } | null;
   /** True while any debt is over its bound (writers are being slowed). */
   readonly backpressure: boolean;
-  /** Space's retained metadata/map/root/pin bytes (optional for legacy test doubles). */
+  /** Memory held for storage metadata: the free-space map, roots and pins. */
   readonly retainedBytes?: number;
-  /** Space's resident encoded-blob cache bytes (optional for legacy test doubles). */
+  /** Bytes of stored pages held in the read cache. */
   readonly cacheResidentBytes?: number;
 }
 
@@ -582,11 +582,11 @@ export interface WritePathOptions {
 export interface OpenWritePathInput {
   /** The session the owner opened under its fence (step 2): the log is read and cut through it. */
   readonly session: StoreSession;
-  /** B1's extent space over that session (step 3): every data-space read, write and publish. */
+  /** The extent space over that session (step 3): every data-space read, write and publish. */
   readonly space: Space;
   readonly governor: MemoryGovernor;
   readonly options: WritePathOptions;
-  /** Ruling R25: told each publication's extent delta (see `PublishDelta`). */
+  /** Told each publication's extent delta (see `PublishDelta`). */
   readonly extentDeltas?: ExtentDeltaSink;
   /**
    * The open's own cancellation (the owner open's signal): aborting it stops recovery where it
@@ -597,8 +597,8 @@ export interface OpenWritePathInput {
 }
 
 /**
- * One publication attempt's change to the set of extents its root reaches (ruling R25: each root
- * references a paged, offset-sorted list of the extents it reaches, kept by the storage track, so
+ * One publication attempt's change to the set of extents its root reaches (each root
+ * references a paged, offset-sorted list of the extents it reaches, maintained by storage, so
  * startup rebuilds free space from the two roots' lists instead of walking them).
  *
  * Exact by construction: the extents the new root reaches are those the previous root reaches,
@@ -613,7 +613,7 @@ export interface PublishDelta {
   /**
    * Extents the previous root reaches and the new one does not: exactly the publish's `retired`.
    * They leave the new root's list at once, but stay protected by the previous root's list and
-   * older pins (two-generation reclaim, R8): not reusable yet.
+   * older pins (two-generation reclaim): not reusable yet.
    */
   readonly released: readonly ExtentRef[];
   /** Additional exact releases, read through fixed windows; caller retains until settlement. */
@@ -636,7 +636,7 @@ export interface ExtentDeltaResult {
 }
 
 /**
- * The storage track's side of R25 (ruling on review B3-p2b-3 C2), a two-phase protocol per
+ * Storage's side of extent-delta publication, a two-phase protocol per
  * publication attempt, in publish order:
  * 1. `prepare(attempt, delta)`: after the root's contents are fixed, before metadata admission,
  *    encoding and the publish. `attempt` is unique and increasing within one open write path.
@@ -654,14 +654,15 @@ export interface ExtentDeltaResult {
  * that is rejected leaves the space failed (its root may or may not be durable): the owner
  * reopens, and startup rebuilds from the durable roots' own lists, never from the last callback.
  *
- * A durable publication is a fact (review B3-p2b-4 D1): the write path installs its root and runs
+ * A durable publication is a fact: the write path installs its root and runs
  * first, then calls `commit`. If `commit` throws, the publication stays installed, nothing is
  * retried, and the write path fails (`MINNOW_EXTENT_SINK`; reopen to continue). If `abort` throws,
  * the publication's cleanup (its lock, grants, roots) still runs, then the write path fails the
  * same way. Neither callback is called twice for one attempt.
  *
  * `retire` (from `prepare`) is retired by that publication together with `released`: the same
- * R8 hold applies (neither durable root nor any pin reaches it) before the space reuses it.
+ * two-generation hold applies (neither durable root nor any pin reaches it) before the space
+ * reuses it.
  */
 export interface ExtentDeltaSink {
   prepare(

@@ -20,8 +20,9 @@ import {
   runJoin,
   type Row,
 } from "./join-fixtures.js";
-import { joinRangeOf, observeRangeJoins } from "./join-range.js";
+import { joinRangeOf } from "./join-range.js";
 import type { HashJoinKind, HashJoinSpec } from "./join.js";
+import { spyRangeJoins } from "./join-index.test-support.js";
 
 const PROBE = [INT, INT, INT];
 const BUILD = [INT, INT, INT, INT, TEXT];
@@ -152,16 +153,20 @@ it.each(seedsFor("next-range-join-operator", [0x7a11, 0x7a12]))(
             publishes: [],
           };
           let built = 0;
-          observeRangeJoins((event) => {
+          const stopSpy = spyRangeJoins((event) => {
             if (event === "built") built++;
           });
-          const result = await runJoin(spec, build, probe, {
-            rangeIndex: policy,
-            batchRows: 700,
-            blockEvery: 3,
-            ...(tight ? { cap: "tight", slack: 200 * 1024 } : {}),
-          });
-          observeRangeJoins(null);
+          let result: Awaited<ReturnType<typeof runJoin>>;
+          try {
+            result = await runJoin(spec, build, probe, {
+              rangeIndex: policy,
+              batchRows: 700,
+              blockEvery: 3,
+              ...(tight ? { cap: "tight", slack: 200 * 1024 } : {}),
+            });
+          } finally {
+            stopSpy();
+          }
           const expected = oracleJoin(
             {
               kind,

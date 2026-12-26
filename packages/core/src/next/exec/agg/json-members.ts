@@ -28,7 +28,7 @@ const ROWS = 1024;
 const KEY_BYTES = 24576;
 export const MEMBERS_BYTES = KEY_BYTES + 32 * ROWS + 2048;
 /** Six float64 numbers. */
-export const BLOB_REFERENCE_BYTES = 48;
+const BLOB_REFERENCE_BYTES = 48;
 
 export function writeBlobReference(blob: JsonBlob, out: Uint8Array, at: number): number {
   const view = new DataView(out.buffer, out.byteOffset + at, BLOB_REFERENCE_BYTES);

@@ -44,9 +44,9 @@ export const INT32_TEXT = 11;
 export const INT64_TEXT = 20;
 export const FLOAT_TEXT = 25;
 export const TEMPORAL_TEXT = 48;
-export const INTERVAL_TEXT = 128;
+const INTERVAL_TEXT = 128;
 /** Coefficients below 2^53 and scales up to this print from doubles, exactly. */
-export const DOUBLE_SCALE = 15;
+const DOUBLE_SCALE = 15;
 
 /**
  * One column's values as JSON. `write` puts row `row`'s text at `out[at]` and returns the
@@ -562,7 +562,7 @@ class KeyPart implements JsonPart {
     return at + 1;
   }
 }
-export function jsonKeyPart(vector: Vector, rows: Uint16Array, count: number): JsonPart | null {
+function jsonKeyPart(vector: Vector, rows: Uint16Array, count: number): JsonPart | null {
   if (vector.type.kind === "json") return null;
   const part = jsonPart(vector, false, rows, count);
   return part === null ? null : new KeyPart(vector, part, count);

@@ -2,6 +2,7 @@ import fc from "fast-check";
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import {
+  ARRAY_SLICED_BIND_REACH,
   createReach,
   DECIMAL_RUN_BIND_REACH,
   NUMERIC_CLIENT_BIND_REACH,
@@ -22,6 +23,8 @@ import {
   prepareParameters,
 } from "./parameters.js";
 import { taskClock } from "./pipeline.js";
+import { withAlwaysDueClock } from "../task.test-support.js";
+import { decodeArrayValue } from "../vector/array-value.js";
 
 import { Governor, type Grant } from "../memory/governor.js";
 import type { ParameterValue } from "./executor.js";
@@ -760,4 +763,103 @@ it("checks the deadline right after an enum label search", async () => {
   }
   expect(result).toBeInstanceOf(Promise);
   await expect(result).rejects.toMatchObject({ slot: 2, sqlState: "22P02" });
+});
+
+const arrayElement: fc.Arbitrary<{ type: PhysicalType; item: fc.Arbitrary<ParameterValue> }> =
+  fc.constantFrom(
+    { type: { kind: "int32", bits: 32 }, item: fc.integer({ min: -9, max: 9 }) },
+    { type: { kind: "text" }, item: fc.string({ maxLength: 3 }).filter((t) => !t.includes("\0")) },
+    {
+      type: { kind: "decimal", precision: null, scale: null },
+      item: fc.integer({ min: -999, max: 999 }).map((n) => `${String(n)}.5`),
+    },
+  );
+for (const seed of seedsFor("next-exec-bind-array-slices", [0xa11, 0xa12]))
+  it(`binds an array in slices as it does in one piece (${String(seed)})`, async () => {
+    const reach = createReach(`bind array slices ${String(seed)}`, ARRAY_SLICED_BIND_REACH);
+    const arrays = arrayElement.chain(({ type, item }) =>
+      fc.record({
+        type: fc.constant<PhysicalType>({ kind: "array", element: type }),
+        items: fc.array(fc.oneof({ weight: 20, arbitrary: item }, fc.constant(null)), {
+          minLength: 1,
+          maxLength: 300,
+          size: "max",
+        }),
+        // An element no type here accepts, put near the end.
+        broken: fc.integer({ min: 0, max: 4 }).map((n) => n === 0),
+        nested: fc.boolean(),
+      }),
+    );
+    await fc.assert(
+      fc.asyncProperty(arrays, async ({ type, items, broken, nested }) => {
+        reach.beginHistory();
+        const flat: ParameterValue[] = broken ? [...items, true] : items;
+        const value: ParameterValue = nested ? [flat, flat] : flat;
+        let whole: FlatVector | ParameterBindError;
+        try {
+          whole = bindParameter(type, value, 0);
+        } catch (error) {
+          if (!(error instanceof ParameterBindError)) throw error;
+          whole = error;
+        }
+        const grant = new Governor(256 << 20).tryAdmit({
+          label: "test/slices",
+          minimumBytes: 0,
+          spillable: true,
+        });
+        if (grant === null) throw new Error("parameter admission failed");
+        cellGrants.push(grant);
+        const sliced = withAlwaysDueClock(async () =>
+          bindParameters(decimalPlan([type]), [value], grant),
+        );
+        if (whole instanceof ParameterBindError) {
+          await expect(sliced).rejects.toMatchObject({
+            slot: 0,
+            sqlState: whole.sqlState,
+            message: whole.message,
+          });
+          if (items.length > 64) reach.reach("refused past the first piece");
+          return;
+        }
+        const [slot] = (await sliced).slots;
+        expect(slot).toEqual(whole);
+        if (type.kind !== "array" || slot?.data.layout !== "varlen")
+          throw new Error("array expected");
+        const decoded = decodeArrayValue(type.element, slot.data.bytes);
+        expect(decoded.dimensions).toEqual(nested ? [2, flat.length] : [flat.length]);
+        expect(decoded.elements.map((element) => element === null)).toEqual(
+          (nested ? [...flat, ...flat] : flat).map((element) => element === null),
+        );
+        reach.reach("accepted");
+        if (nested) reach.reach("nested");
+        if (items.length > 64) reach.reach("longer than one piece");
+        if (items.includes(null, 64)) reach.reach("null past the first piece");
+      }),
+      { seed, numRuns: 100 },
+    );
+    reach.assertReached();
+  });
+
+it("cancels in the middle of a long array", async () => {
+  const type: PhysicalType = { kind: "array", element: { kind: "int32", bits: 32 } };
+  // The last element is refused, so a bind in one piece would report that instead.
+  const values: ParameterValue[] = [
+    [...Array.from({ length: 200_000 }, (_, index) => index), true],
+  ];
+  const grant = new Governor(256 << 20).tryAdmit({ label: "t", minimumBytes: 0, spillable: true });
+  if (grant === null) throw new Error("parameter admission failed");
+  cellGrants.push(grant);
+  await withAlwaysDueClock(async () => {
+    const early = new AbortController();
+    const sizing = prepareParameters(decimalPlan([type]), values, early.signal);
+    expect(sizing).toBeInstanceOf(Promise);
+    early.abort(new Error("cancelled while sizing"));
+    await expect(sizing).rejects.toThrow("cancelled while sizing");
+    const late = new AbortController();
+    const binding = await prepareParameters(decimalPlan([type]), values, late.signal);
+    const bound = binding.bind(grant);
+    expect(bound).toBeInstanceOf(Promise);
+    late.abort(new Error("cancelled while binding"));
+    await expect(bound).rejects.toThrow("cancelled while binding");
+  });
 });

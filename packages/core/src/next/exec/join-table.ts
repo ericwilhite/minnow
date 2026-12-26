@@ -1,7 +1,7 @@
 /**
- * The hash join's table over the rows of a `ColumnStore` (track B7).
+ * The hash join's table over the rows of a `ColumnStore`.
  *
- * ## Shapes (chosen at build from the exact build size, design-joins-agg-spill.md "Tables")
+ * ## Shapes (chosen at build from the exact build size)
  * - **Direct**: one integer key column (or a null-free double column of certified safe integers)
  *   whose values span at most
  *   `max(1,024, 4 × rows)` (and ≤ 2^26) values: `heads[key − min]`. No hashing, one read.
@@ -381,7 +381,7 @@ export class JoinTable {
   }
 
   /**
-   * `build` as a sliced job (R23.2): it yields when `slice` is due, checked after each store
+   * `build` as a sliced job: it yields when `slice` is due, checked after each store
    * chunk (2,048 rows) of the key scan and the inserts. `scratch` is the operator's.
    */
   static *buildJob(
@@ -757,14 +757,14 @@ export class JoinTable {
     }
     // Steps of at most KEY_STEP_BYTES of key work: each row's key is hashed (or encoded) once,
     // and an insert may compare it once with an equal key, so a step is half the budget in key
-    // bytes (review B7-p2c-1 #3).
+    // bytes.
     for (let k = startChunk; k < store.chunkCount; k++) {
       const count = Math.min(store.chunkRows, store.rows - k * store.chunkRows);
       const keys = chunkKeys(store, this.#keyColumns, k);
       const bytesKeys = this.#layout.family !== "words";
       for (let from = 0; from < count;) {
         // Encoding goes by steps of key bytes; hashing and comparing spend the work budget byte
-        // by byte, resumable within a key and a collision chain (review B7-p2c-2).
+        // by byte, resumable within a key and a collision chain.
         const m =
           this.#layout.family === "raw"
             ? count - from

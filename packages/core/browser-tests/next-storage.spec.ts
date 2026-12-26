@@ -245,19 +245,21 @@ test.describe("rebuild core storage on IndexedDB", () => {
     expect(result.simulated).toEqual(result.real);
   });
 
-  test("refuses the pre-reset engine's data, in OPFS and IndexedDB", async ({ page }) => {
+  test("refuses frozen 0.x data in OPFS and IndexedDB and changes no byte", async ({ page }) => {
     test.setTimeout(120_000);
     await page.goto("/packages/core/browser/");
     await requireWorkerOpfs(page);
     for (const kind of ["opfs", "indexeddb"] as const) {
-      const result = await page.evaluate(
+      const { result, before, after } = await page.evaluate(
         async ([url, store]) => {
-          return ((await import(url)) as Run).runLegacyDetection(store);
+          return ((await import(url)) as Run).runLegacyRefusal(store);
         },
         [RUN, kind] as const,
       );
       expect(result.kind, kind).toBeNull();
       expect(result.error, kind).toMatchObject({ name: "LegacyDataError", store: kind });
+      expect(before.length, kind).toBeGreaterThan(kind === "opfs" ? 5 : 10);
+      expect(after, kind).toEqual(before);
     }
   });
 
