@@ -2641,6 +2641,9 @@ export class Governor implements MemoryGovernor {
     };
   }
 
+  /** The passed request that waits while the last pass held those behind it back. */
+  #goesFirst: Request | null = null;
+
   readonly #workWaits = new Set<WorkWait>();
 
   /** `MemoryGovernor.waitForWork`. */
@@ -2706,7 +2709,8 @@ export class Governor implements MemoryGovernor {
    *   (`waitForCaller`), and the caches' pinned bytes (live queries).
    *
    * One wait is left: a statement without the writer's turn waits for an open transaction whose
-   * caller has the next move, since its idle timeout ends it.
+   * caller has the next move, since its idle timeout ends it. One that keeps what another waiting
+   * one needs is refused there too (`#inTheWay`).
    */
   #stuckWait(owner: QuietOwner): (() => void) | null {
     if (this.#loans.length > 0) return null;
@@ -2737,6 +2741,16 @@ export class Governor implements MemoryGovernor {
         if (!keeps.has(grant) && !this.#permanentGrants.has(grant) && !parked.has(grant))
           return null;
       }
+      // Nothing runs, so what the request that goes first waits for does not come. Those it holds
+      // back may fit, or keep what it needs: they are looked at again, and none is refused yet.
+      const first = this.#goesFirst;
+      if (first !== null && ahead === undefined && waiting.length > 1 && waiting.includes(first))
+        return () => {
+          // Once: a waiting read or growth keeps the drain from judging it again.
+          this.#goesFirst = null;
+          first.bypassed = first.passed = 0;
+          this.#drain();
+        };
       // One that has room waits only for its place in line: it is served once the one it waits
       // behind is refused, so one that lacks room goes first.
       const lacksRoom = (request: Request) =>
@@ -2757,6 +2771,7 @@ export class Governor implements MemoryGovernor {
         )
           youngest = request;
       }
+      youngest ??= this.#inTheWay(waiting);
       const lent = writer.lent === undefined ? {} : { lent: writer.lent };
       if (youngest === null) {
         // A wait that asks for nothing goes last: refusing a request may be all it waits for.
@@ -2784,6 +2799,41 @@ export class Governor implements MemoryGovernor {
     } catch {
       return null;
     }
+  }
+
+  /**
+   * The youngest of `waiting` that keeps memory without which another of them would fit, or null.
+   * Those do not wait for the open transaction's caller: they wait for each other, a knot the
+   * safety order missed by a byte no figure names.
+   */
+  #inTheWay(waiting: readonly Request[]): Request | null {
+    const kept = new Map<Request, GrantImpl[]>();
+    for (const request of waiting) {
+      const grants = (request.holdings?.().grants ?? []).filter(
+        (grant): grant is GrantImpl =>
+          grant instanceof GrantImpl && grant.governor === this && !grant.closed && grant.held > 0,
+      );
+      if (grants.length > 0) kept.set(request, grants);
+    }
+    if (kept.size === 0) return null;
+    for (const request of [...waiting].sort((a, b) => a.seq - b.seq)) {
+      const own = new Set(kept.get(request));
+      const others = [...kept.keys()].filter((other) => other !== request && other.reclaimTried);
+      let used = this.usedBytes,
+        loaned = this.#loaned;
+      for (const grant of new Set(others.flatMap((other) => kept.get(other) ?? []))) {
+        if (own.has(grant)) continue;
+        used -= grant.held;
+        loaned -= grant.loan;
+      }
+      const state = { used, loaned, idle: 0 };
+      if (roomShortfall(this, state, request.bytes, request.includesProgress) <= 0)
+        return others.reduce<Request | null>(
+          (youngest, other) => (youngest === null || other.seq > youngest.seq ? other : youngest),
+          null,
+        );
+    }
+    return null;
   }
 
   /** Transient (`overCap: false`) when closing the open cursors and live queries would make room,
@@ -3467,6 +3517,10 @@ export class Governor implements MemoryGovernor {
         return refused;
       }
       this.#noKnotAt = null;
+      if (this.#refuseHopelessGrowth(blocked)) {
+        refused = true;
+        continue;
+      }
       const core = this.#knotCore(members, blocked);
       const request = core[0]?.request;
       if (request === null || request === undefined) return refused;
@@ -3512,6 +3566,37 @@ export class Governor implements MemoryGovernor {
       );
       refused = true;
     }
+  }
+
+  /**
+   * Growth a statement awaits that could not be served with every waiting statement gone either:
+   * those behind it are bystanders, so it is refused, not they. (Refused at once, they ask again,
+   * so the quiet watch never saw a quiet tick, and the statement kept its memory for good.) Not
+   * while the owner's storage is at work, which may give something back.
+   */
+  #refuseHopelessGrowth(blocked: readonly Member[]): boolean {
+    const candidate = (request: Request) =>
+      request.statementWaits === true &&
+      request.holdings === null &&
+      request.pending.size === 0 &&
+      request.reclaimTried;
+    if (!this.#holders.some(candidate)) return false;
+    if (blocked.some((member) => member.tier === TIER_MAINTENANCE)) return false;
+    const progress = this.#progress;
+    if (this.#quietOwner?.still() === false) return false;
+    const { state, left } = this.#bank([], false);
+    const job = left.find(candidate);
+    if (job === undefined || this.#progress !== progress) return false;
+    const room = roomMost(this, state, job.includesProgress);
+    // It is left for want of room, not only because it names nothing it holds.
+    if (job.bytes <= room) return false;
+    const cause = job.bytes <= room + this.permanentBytes ? "lifetime" : "own";
+    this.#reject(
+      this.#holders,
+      job,
+      this.#refusal(job.label, job.bytes, job.includesProgress, Math.max(0, room), cause),
+    );
+    return true;
   }
 
   #findOutsideBlocked(
@@ -4132,9 +4217,11 @@ export class Governor implements MemoryGovernor {
    * `SESSION_BYPASS_LIMIT` times while that head does not need the session tier's credit (it fits
    * beside everything waiting session requests keep), the head goes first: served when it fits,
    * and until then nothing of the session tier is (bounded fairness; no knot, since the head
-   * waits only for finite holders).
+   * waits only for finite holders). A holder whose figure leaves out a byte it keeps would make
+   * that wait endless: the quiet watch then ends the head's precedence (`#stuckWait`).
    */
   #serveStatements(): void {
+    this.#goesFirst = null;
     for (const request of [...this.#admissions]) {
       if (request.holdings === null) continue;
       const raw = this.#holdingsOf(request);
@@ -4160,7 +4247,10 @@ export class Governor implements MemoryGovernor {
     ) {
       // The head alone, not the admissions behind it.
       this.#serve(this.#admissions, false, false, true, head);
-      if (this.#admissions[0] === head) return;
+      if (this.#admissions[0] === head) {
+        this.#goesFirst = head;
+        return;
+      }
     }
     // Aging within the session tier: its oldest request, once younger
     // ones have been served past it `SESSION_BYPASS_LIMIT` times, goes first while it does not need
@@ -4173,7 +4263,10 @@ export class Governor implements MemoryGovernor {
       !this.#needsSession(oldest)
     ) {
       this.#serve(this.#session, false, false, false, oldest);
-      if (this.#session[0] === oldest) return;
+      if (this.#session[0] === oldest) {
+        this.#goesFirst = oldest;
+        return;
+      }
     }
     const before = this.#progress;
     const waiting = [...this.#session];

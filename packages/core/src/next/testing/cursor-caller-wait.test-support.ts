@@ -19,7 +19,7 @@ export const QUICK_MS = COVERAGE ? 15_000 : 5_000;
 /** Hang guard for one statement: it fails a stall without waiting for the test timeout. */
 export const STATEMENT_MS = COVERAGE ? 300_000 : 40_000;
 /** Hang guard for a whole cursor loop. Generous: a loaded machine runs it several times slower. */
-export const LOOP_MS = 200_000;
+export const LOOP_MS = COVERAGE ? 900_000 : 200_000;
 
 export const t = table(
   "t",

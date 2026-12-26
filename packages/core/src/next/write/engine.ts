@@ -1175,6 +1175,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     // The owner's queued growth names its holdings by the figure a statement holding the turn
     // counts them by: one function for what the writer keeps (#71 r3 P1).
     credits.bindOwner(() => this.writerHoldings());
+    credits.bindStatementGrants(() => [...this.#keptWhileWaiting().grants]);
     // Per-work release: the owner's work running now beyond what waits in the governor for growth.
     credits.bindRunningWork(() =>
       Math.max(0, this.#flushesWriting + (this.#merging ? 1 : 0) - credits.queuedOwnWork),
@@ -5099,6 +5100,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
     signal: AbortSignal,
   ): Promise<void> {
     const guard = retryGuard("native step stabilization");
+    // The first reader that opened after relief last lowered what this path keeps.
+    let later: number | null = null;
     for (;;) {
       guard.retry();
       this.#checkNativeStep(owner);
@@ -5154,7 +5157,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
       signal.throwIfAborted();
       this.#arenaPool.clear();
       this.#credits.reclaimNativeStep();
-      if (state !== this.#state || this.#grant.allocated < rows) continue;
+      if (state !== this.#state || this.#grant.allocated < rows) {
+        later = null;
+        continue;
+      }
 
       // Relief may have returned the old metadata forecast. Compare the next
       // complete step, not merely the currently funded (smaller) footprint, or
@@ -5162,9 +5168,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const nextBytes = this.#protectedNativeBytes(this.#metadataHeadroom(owner.catalog));
       if (nextBytes + rootBytes <= capacity && !this.#credits.hasLoans) continue;
       const version = this.#nativeSteps.version;
-      // Rows this statement's own reads borrow stay as long as it waits: only others can leave.
+      later ??= this.shared.readers.next;
+      // Rows this statement's own reads borrow stay as long as it waits: only others can leave. A
+      // reader that came later holds nothing that relief replaced: it is not waited for, or a
+      // stream of them would keep this statement, and the memory it holds, for good.
       if (
-        this.shared.readers.count > owner.nativeReaderCount ||
+        this.shared.readers.countBefore(later) > owner.nativeReaderCount ||
         this.#credits.hasActiveMerge ||
         this.#credits.hasLoans ||
         this.#flushing.size > 0 ||

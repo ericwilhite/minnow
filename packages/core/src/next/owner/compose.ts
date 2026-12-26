@@ -2260,61 +2260,95 @@ class ComposedSession implements EngineSession {
       },
     };
     // Row by row takes milliseconds for each row, so what the writer keeps idle goes first: its
-    // committed rows not flushed yet, and memory set aside for its next steps.
+    // committed rows not flushed yet, and memory set aside for its next steps. The statement may
+    // start beside those and still be refused later: it is then rolled back and tried once more.
     const { writePath } = this.#engine;
-    let triggers = TriggerBatches.start(options);
-    if (triggers === null) {
-      if (writePath.hasReclaimableIdleState?.() === true) {
-        await writePath.reclaimIdleForRetry?.(context.signal, tx).catch(() => false);
-        context.signal.throwIfAborted();
-      }
-      triggers = TriggerBatches.start(options, true);
-    }
-    if (triggers === null) return null;
-    const rowRules = new StatementRules(
-      tx.catalog,
-      root.tableId,
-      this.#rules(() => tx.catalog),
-      root,
-    );
-    const statement = tx.statement({
-      rules: (id) => rowRules.table(id),
-      targets: rowRules.targets,
-      signal: context.signal,
-      triggers,
-    });
-    let execution: Execution | null = null;
-    try {
-      if (!(statement instanceof StatementImpl))
-        throw new TypeError("Trigger batches need the native statement");
-      triggers.attach(statement);
-      execution = this.#execute(
-        lowered.plan,
-        params,
-        context,
-        { snapshot: null, statement, rowRules },
-        run.returning,
-        batchInput,
-      );
-      run.execution = execution;
-      const summary = await execution.executed;
-      return {
-        command: lowered.command,
-        rowCount: summary.rowCount,
-        counts: countsOf(summary, lowered, tx.catalog),
-        tables: plan.tables,
-      };
-    } catch (error) {
-      run.execution = null;
-      execution?.cancel(error);
-      statement.rollback();
-      await execution?.settled?.().catch(() => undefined);
+    const reclaimIdle = async (): Promise<boolean> => {
+      if (writePath.hasReclaimableIdleState?.() !== true) return false;
+      const freed = await writePath.reclaimIdleForRetry?.(context.signal, tx).catch(() => false);
       context.signal.throwIfAborted();
-      if (error instanceof MemoryAdmissionError && triggers.refusalStands) throw error;
+      return freed === true;
+    };
+    let reclaimed = false,
+      waited = false;
+    /** The refusal of a try that row by row would meet too (`TriggerBatches.refusalStands`). */
+    let standing: MemoryAdmissionError | null = null;
+    for (;;) {
+      let triggers = TriggerBatches.start(options, reclaimed);
+      if (triggers === null && reclaimed && standing === null && !waited) {
+        waited = true;
+        triggers = await TriggerBatches.startLater(options, () => writePath.writerHoldings()).catch(
+          (error: unknown) => {
+            context.signal.throwIfAborted();
+            if (error instanceof MemoryAdmissionError) return null;
+            throw error;
+          },
+        );
+      }
+      if (triggers === null) {
+        if (!reclaimed) {
+          reclaimed = true;
+          await reclaimIdle();
+          continue;
+        }
+        if (standing !== null) throw standing;
+        triggerBatchWork.fallbacks++;
+        return null;
+      }
+      const rowRules = new StatementRules(
+        tx.catalog,
+        root.tableId,
+        this.#rules(() => tx.catalog),
+        root,
+      );
+      const statement = tx.statement({
+        rules: (id) => rowRules.table(id),
+        targets: rowRules.targets,
+        signal: context.signal,
+        triggers,
+      });
+      let execution: Execution | null = null;
+      let refused = false;
+      try {
+        if (!(statement instanceof StatementImpl))
+          throw new TypeError("Trigger batches need the native statement");
+        triggers.attach(statement);
+        execution = this.#execute(
+          lowered.plan,
+          params,
+          context,
+          { snapshot: null, statement, rowRules },
+          run.returning,
+          batchInput,
+        );
+        run.execution = execution;
+        const summary = await execution.executed;
+        return {
+          command: lowered.command,
+          rowCount: summary.rowCount,
+          counts: countsOf(summary, lowered, tx.catalog),
+          tables: plan.tables,
+        };
+      } catch (error) {
+        run.execution = null;
+        execution?.cancel(error);
+        statement.rollback();
+        await execution?.settled?.().catch(() => undefined);
+        context.signal.throwIfAborted();
+        if (error instanceof MemoryAdmissionError) {
+          refused = true;
+          if (standing !== null || triggers.refusalStands) standing = error;
+        }
+      } finally {
+        await triggers.close();
+      }
+      if (refused && !reclaimed) {
+        reclaimed = true;
+        if (await reclaimIdle()) continue;
+      }
+      if (refused && standing !== null) throw standing;
       triggerBatchWork.fallbacks++;
       return null;
-    } finally {
-      await triggers.close();
     }
   }
 

@@ -300,6 +300,17 @@ export class ReaderRegistry {
     return this.#live.size;
   }
 
+  /** The live readers that opened before reader `id` (`next`: before now). */
+  countBefore(id: number): number {
+    let count = 0;
+    // Opened in the order of their ids, and a set keeps that order.
+    for (const live of this.#live) {
+      if (live >= id) break;
+      count++;
+    }
+    return count;
+  }
+
   /** Runs `release` once every reader opened before now is closed (at once if there is none).
    * `bytes` is the memory that release returns, as it stands (`blockedBytes`). `figure`:
    * `"resident"` when that figure changes only where the resident epoch moves (a memtable's charge,
