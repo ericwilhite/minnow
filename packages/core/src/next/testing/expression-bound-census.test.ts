@@ -4,9 +4,8 @@
  *
  * Law (the contract of `columnInputBytes`/`expressionInputBytes`: "per-value admission
  * provenance"): a bound is an upper bound on the bytes of every value the expression produces.
- * A bound below a real value lets a statement reserve less than its rows need (a refusal part
- * way, the class #53 and #56 fixed). Before, a cast to text had no bound at all: its column fell
- * back to the source and parameter envelope.
+ * A bound below a real value lets a statement reserve less than its rows need (causing a mid-step
+ * refusal). Without a cast-to-text bound, the column falls back to the source and parameter envelope.
  * - Fixed-width types: every value's text, through the formatters the cast kernel uses, at the
  *   extremes of each type's stored domain (wider than its SQL literals), is within the bound.
  * - NUMERIC with a declared precision and scale: generated through SQL, at full precision.
@@ -143,7 +142,7 @@ for (const seed of seedsFor("next-expression-bound-census", [0x6001, 0x6002]))
             [[5, 5, [1, 2, 3, 4, 5], true]],
             [[38, 10, Array.from({ length: 38 }, () => 9), true]],
             [[1, 0, [0], false]],
-            // Astra's case (review of #58): 7 bytes, bounded at 8.
+            // 7 bytes, bounded at 8.
             [[2, 5, [9, 9], true]],
           ],
         },

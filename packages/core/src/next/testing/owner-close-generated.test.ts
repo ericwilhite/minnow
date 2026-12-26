@@ -1,8 +1,7 @@
 /**
  * Generated close and replacement histories through the real `OwnerServer` and `ProtocolClient`
- * over `MessageChannel`s (#93). Rounds 2 to 5 of #93 each found a new way for an owner close or a
- * snapshot import to hang or to finish while a statement still read, each in a shape no pinned
- * case had; this property draws the shapes instead.
+ * over `MessageChannel`s: draws shapes where an owner close or snapshot import overlaps live
+ * statements, reconnects, and cancellations.
  *
  * A history starts on three clients. Clients 0 and 1 each hold two read-only transactions:
  * session 1 took its snapshot before the table's 1 MiB value was published (its reads stream the
@@ -34,7 +33,7 @@
  * The snapshot operations are stubs that record when the native import would replace the store,
  * so nothing is ever replaced.
  *
- * Law (owner/server.ts `isDrained` and `reserveReplacement`, the lead's rulings on #93):
+ * Law (owner/server.ts `isDrained` and `reserveReplacement`):
  * - once its holds are released, every request a client made answers within a deadline, with a
  *   typed error when it fails (an `Error` with a string `code`), and the owner's close resolves
  *   within the deadline, after which the governor holds 0 B;
@@ -49,8 +48,8 @@
  *   history settles: every client the history did not end answers `SELECT 1`, an
  *   `INSERT … RETURNING` with its rows, a read-write transaction and a prepared statement, after
  *   one reconnect only when it was greeted before an import ended (that import's end resets it);
- *   and a new client is served and a new import admitted (the lead's ruling on #93 round 7: a
- *   typed answer alone does not satisfy this);
+ *   and a new client is served and a new import admitted (a typed answer alone does not satisfy
+ *   this);
  * - no request answers SQLSTATE 57014 (the query was cancelled) unless its caller cancelled it,
  *   with two filed exemptions (see the check);
  * - an error inside a transaction aborts it, as in PostgreSQL ("When an error occurs within a
@@ -226,14 +225,14 @@ interface History {
   readonly blockers: readonly Blocker[];
   /** Before the steps, a new client sends an autocommit write and an import opens on another
    * client behind it; then the writer reconnects, so it resends the write while the import waits
-   * for it or runs (#93 round 7 review, F1: a write that may have committed must not be answered
-   * as taking no effect). `held`: the write is held past its commit point (in its log append)
+   * for it or runs (a write that may have committed must not be answered as taking no effect).
+   * `held`: the write is held past its commit point (in its log append)
    * and the import waits for it, until the write is released before the steps; `racing`: the
    * writer reconnects at once, so its answer may be lost after it committed. */
   readonly resend: "none" | "held" | "racing" | "alone" | "waiting";
   /** After `resend`, a new writer whose first connection loses the owner's answers (a relay drops
    * them: the answer was posted, then the connection ended before the client read it), so its
-   * resends meet an outcome the ledger already recorded (#93 round 8 review, findings 1 and 2).
+   * resends meet an outcome the ledger already recorded.
    * A read R and an autocommit write W are pipelined on session 0.
    * - `ackAdvance`: R's answer arrives, W commits and its answer is lost; the writer reconnects, and
    *   W's resend acknowledges through R, past what its first send acknowledged: the ledger keeps
@@ -396,7 +395,7 @@ const SESSION_GONE = new Set([
   "MINNOW_OUTCOME_UNKNOWN",
   // Cancelled by its caller: it may never have reached its session, so the law stops there too
   // (a cancel that reached a running statement aborts its block as in PostgreSQL, 57014 then
-  // 25P02; pinned by the #93 round 6 review's probe, not checked here).
+  // 25P02; not checked here).
   "TEST_CANCELLED",
 ]);
 
@@ -415,7 +414,7 @@ const NO_EFFECT = new Set([
 ]);
 
 /**
- * The effect law (#93 round 7 review, F2): every answer's stated effect matches the database.
+ * The effect law: every answer's stated effect matches the database.
  * Reopens the closed store and reads the tables writes insert into. A write answered as committed
  * (ok, or `CommittedWithoutResultError`) is there exactly once; a write whose answer says it took
  * no effect (effect `none`, a recorded failure, a cancellation, a refusal) is not there; no write is
@@ -881,7 +880,7 @@ async function run(
     });
     /** Clients whose connection was accepted before an import began and greeted only once that
      * import's client had ended or it was aborted: its hello was read after the import's
-     * reservation and end (#93 round 6 review, P1). */
+     * reservation and end. */
     const lateGreeted = new Set<number>();
     const greeted = (next: { importsBefore: number }, index: number) => {
       if (importers.length > 0) reach.reach("a connection greeted after an import began");
@@ -1303,15 +1302,14 @@ async function run(
     // statement whose result failed with the error that failed it (the rest of its result is
     // cancelled by the owner as a consequence, not by anyone's request). The law tests the
     // SQLSTATE, so `CancelledError` (MINNOW_CANCELLED) is held to it as well as
-    // MINNOW_QUERY_CANCELLED (#93 round 7 review, F3). Two filed exemptions, each its exact shape:
-    // - RESEND_AFTER_LOST_RUN_ANSWERS_57014 (fixed in #91, not merged): an autocommit write its
+    // MINNOW_QUERY_CANCELLED. Two known exemptions, each its exact shape:
+    // - RESEND_AFTER_LOST_RUN_ANSWERS_57014: an autocommit write its
     //   client resent after a reconnect, whose old connection's end aborted it before its commit
     //   point, answers the ledger's recorded failure (`RecordedFailureError` with the run's own
     //   57014);
-    // - DRAIN_ANSWERS_QUEUED_57014 (fixed in #91 round 8, `fix-drain-queued-lost`, not merged): a
-    //   request queued when a replacement drained its connection (`drainForReplacement` marks it
-    //   cancelled) answers `CancelledError` once an import has opened. #93 drops this exemption
-    //   when #91's fix is on main.
+    // - DRAIN_ANSWERS_QUEUED_57014: a request queued when a replacement drained its connection
+    //   (`drainForReplacement` marks it cancelled) answers `CancelledError` once an import has
+    //   opened.
     // Nothing else is exempt.
     const cancelled = requests
       .filter((r) => {
@@ -1372,8 +1370,8 @@ async function run(
     expect(imports, "imports admitted while a read or commit was in flight").toEqual(
       imports.map(() => ({ holdings: {}, holding: false })),
     );
-    // The database serves its remaining clients again (#93 round 6 review, P1: a typed answer
-    // alone does not satisfy this; a late client answered SessionLostError for everything). With
+    // The database serves its remaining clients again (a typed answer alone does not satisfy this;
+    // a late client must not answer SessionLostError for everything). With
     // no owner close and the device intact: every import still open is aborted, then every client
     // the history did not end answers SELECT 1. A client a replacement's end reset (unreachable)
     // reconnects once and must then be served. A new client is served and a new import admitted.
@@ -1388,8 +1386,8 @@ async function run(
       let servedKey = 100_000;
       /** Whether client `c` is served: `SELECT 1` (its failure answers the
        * error's code), then an `INSERT … RETURNING` with its rows, a read-write transaction and a
-       * prepared statement (#93 round 7 review, F2: a late client served `SELECT 1` and none of
-       * its prepared statements passed a `SELECT 1` law). "ok", the failure, or "no answer". */
+       * prepared statement (a `SELECT 1` check alone would miss a late client whose prepared
+       * statements fail). "ok", the failure, or "no answer". */
       const serve = (c: number): Promise<string> => {
         const at = clientAt(c);
         const k = servedKey++;
@@ -1435,8 +1433,8 @@ async function run(
       for (let c = 0; c < clients.length; c++) {
         if (ended.has(c)) continue;
         let answer = await serve(c);
-        // Only a connection greeted before an import ended may have been reset by its end (#93
-        // round 7 review, F2: a connection the replacement skipped must be served as it is).
+        // Only a connection greeted before an import ended may have been reset by its end (a
+        // connection the replacement skipped must be served as it is).
         const at = connectedAt.get(c) ?? { imports: 0, inImport: false };
         if (
           (answer === "MINNOW_OWNER_UNREACHABLE" || answer === "MINNOW_CONNECTION_REFUSED") &&

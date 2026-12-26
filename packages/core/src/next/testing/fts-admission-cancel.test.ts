@@ -1,6 +1,6 @@
 /** Statement signal cancels newly required FTS metadata admission, not only row/input waits. The
  * table has a full-text index: without one no FTS publication can follow a keyed write, so the
- * statement end reserves no FTS step and there is nothing to cancel (#11, 9fe1d8fd). */
+ * statement end reserves no FTS step and there is nothing to cancel. */
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";

@@ -1,5 +1,5 @@
 /**
- * The memtable charge bounds what an insert step allocates (statement-sizing review, PR 2).
+ * The memtable charge bounds what an insert step allocates.
  *
  * Law (memory governor contract, next/memory/README.md): every byte a write step allocates is
  * charged before it is allocated, within what the write path admitted for that step. An insert
@@ -340,7 +340,7 @@ it("bounds one dense write-path batch that resizes a fresh arena once", async ()
   }
 }, 60_000);
 
-it("charges a fresh chunk's integer and decimal widening (Astra, review of #56)", async () => {
+it("charges a fresh chunk's integer and decimal widening", async () => {
   // BIGINT beyond 2^53 and a 30-digit NUMERIC into a table with no key: the fresh chunk widens in
   // the step (was admitted 16,692 / 20,788 bytes, peaked at 32,800 / 53,280).
   const reach = createReach("memtable census fresh widening", [
@@ -387,7 +387,7 @@ for (const seed of seedsFor("next-memtable-charge-census", [0x5d01, 0x5d02]))
         seed,
         numRuns: 24,
         examples: [
-          // Astra's review of #56: a fresh chunk widens (no key masks it).
+          // A fresh chunk widens (no key masks it).
           [[{ kind: "insert", rows: 1, width: 8, columns: 1, wide: true }], false, false],
           [[{ kind: "insert", rows: 300, width: 1024, columns: 1 }], false, true],
           // A later row's integer beyond 2^53 widens the live chunk's integers (16 KiB).

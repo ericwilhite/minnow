@@ -94,7 +94,7 @@ it("refuses an unsafe integer number for a bigint slot", async () => {
 });
 
 // numeric_in reads a 0x, 0o or 0b integer up to NUMERIC_WEIGHT_MAX (131,072 decimal digits before
-// the point), the limit of its decimal text too (#94 r2 review P3-1). Recorded on PostgreSQL 18.3
+// the point), the limit of its decimal text too. Recorded on PostgreSQL 18.3
 // as the cases above, kept here because the texts are 109 KB each: the hex of 10^131072 is 22003
 // "value overflows numeric format", as a parameter and as a cast; the hex of 10^131072 - 1 is
 // 131,072 nines.

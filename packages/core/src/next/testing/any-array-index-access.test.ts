@@ -1,5 +1,5 @@
 /**
- * Lane 1: Dynamic index lookup for `col = ANY($1)` (and `= ANY(array_expr)`).
+ * Dynamic index lookup for `col = ANY($1)` (and `= ANY(array_expr)`).
  *
  * Verifies:
  * - EXPLAIN / IR plan selection (`keyLookup` with `arrayKeys`, NOT `scan`) for SELECT, UPDATE, DELETE

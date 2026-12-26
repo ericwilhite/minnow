@@ -1044,7 +1044,7 @@ it("preserves PostgreSQL results when chained LATERALs meet USING, NATURAL, wild
 }, 60_000);
 
 it.each(seedsFor("next-lateral-unqualified", [0x7e11, 0x7e12]))(
-  "matches PostgreSQL across generated unqualified, USING/NATURAL, wildcard, ordinal, alias, FULL JOIN, and fallible WHERE chained LATERALs (R2, R5, seed %i)",
+  "matches PostgreSQL across generated unqualified, USING/NATURAL, wildcard, ordinal, alias, FULL JOIN, and fallible WHERE chained LATERALs (seed %i)",
   async (seed) => {
     core = await new StorageCore().open();
     const reach = createReach<string>("lateral unqualified", LATERAL_UNQUALIFIED_REACH);
@@ -1111,7 +1111,7 @@ it.each(seedsFor("next-lateral-unqualified", [0x7e11, 0x7e12]))(
         state: "wildcard",
         sql: `SELECT *, x + coalesce(y, 0) AS s ${baseChain} ORDER BY 1`,
       },
-      // R5: WHERE must NOT move past a FULL JOIN (row id=7 in lp_p2 has NULL p.id after FULL JOIN).
+      // WHERE must NOT move past a FULL JOIN (row id=7 in lp_p2 has NULL p.id after FULL JOIN).
       {
         state: "full join guard",
         sql:
@@ -1120,7 +1120,7 @@ it.each(seedsFor("next-lateral-unqualified", [0x7e11, 0x7e12]))(
           "LEFT JOIN LATERAL (SELECT min(c.v) AS y FROM lp_e c WHERE c.v > l.x) l2 ON true " +
           "FULL JOIN lp_p2 r ON r.id = p.id WHERE p.id IS NULL ORDER BY r.id",
       },
-      // R5: fallible WHERE predicate (100 / p.a > 0) must NOT move into the shared prefix ahead of
+      // Fallible WHERE predicate (100 / p.a > 0) must NOT move into the shared prefix ahead of
       // an earlier false predicate ((SELECT count(*) FROM lp_e) > 999): PostgreSQL returns 0 rows,
       // while moving 100 / p.a into the CTE raises 22012 on the p.a = 0 row.
       {
@@ -1183,7 +1183,7 @@ it.each(seedsFor("next-lateral-unqualified", [0x7e11, 0x7e12]))(
 );
 
 it.each(seedsFor("next-lateral-exists-agg", [0x7e21, 0x7e22]))(
-  "matches PostgreSQL for EXISTS beside chained LATERALs, empty-group aggregate chains, alias shadowing, nested unqualified outer refs, and quoted-alias 3-step memory (P1-2, P1-4, P2-2, P3b, seed %i)",
+  "matches PostgreSQL for EXISTS beside chained LATERALs, empty-group aggregate chains, alias shadowing, nested unqualified outer refs, and quoted-alias 3-step memory (seed %i)",
   async (seed) => {
     core = await new StorageCore().open();
     const reach = createReach<string>("lateral exists and agg", LATERAL_EXISTS_AGG_REACH);
@@ -1217,7 +1217,7 @@ it.each(seedsFor("next-lateral-exists-agg", [0x7e21, 0x7e22]))(
       "INSERT INTO le_e VALUES (1,1,5,1),(2,2,15,NULL),(3,3,25,2),(4,1,35,3),(5,2,45,4),(6,3,20,1)",
     );
 
-    // P1-2: EXISTS / NOT EXISTS in SELECT, WHERE, OR, CASE, ORDER BY beside both CROSS JOIN LATERAL
+    // EXISTS / NOT EXISTS in SELECT, WHERE, OR, CASE, ORDER BY beside both CROSS JOIN LATERAL
     // and comma `, LATERAL` chains (including invalid column 42703 inside discarded EXISTS).
     const existsGen = fc.record({
       joinStyle: fc.constantFrom("cross", "comma"),
@@ -1266,7 +1266,7 @@ it.each(seedsFor("next-lateral-exists-agg", [0x7e21, 0x7e22]))(
         "WHERE EXISTS (SELECT 1 FROM le_e q WHERE q.k = p.no_such_col) ORDER BY 1",
     );
 
-    // P1-4: empty-group aggregates (count(*), count(x), count(distinct x), coalesce(sum(x), 0),
+    // Empty-group aggregates (count(*), count(x), count(distinct x), coalesce(sum(x), 0),
     // and expressions over them) read by later LATERALs, SELECT, WHERE, and ORDER BY (1-3 steps).
     const aggGen = fc.record({
       aggKind: fc.constantFrom("count*", "countx", "countdist", "coalesce-sum", "expr"),
@@ -1324,7 +1324,7 @@ it.each(seedsFor("next-lateral-exists-agg", [0x7e21, 0x7e22]))(
         "LATERAL (SELECT min(c.v) AS y FROM le_e c WHERE c.v > l.n) l2 ORDER BY 1",
     );
 
-    // P2-2 #6 (kills alias-shadow-ignored): ORDER BY output alias shadowing a table column
+    // ORDER BY output alias shadowing a table column
     // (must assert exact row order, not sorted set equality!).
     reach.beginHistory();
     await matchesOrdered(
@@ -1339,7 +1339,7 @@ it.each(seedsFor("next-lateral-exists-agg", [0x7e21, 0x7e22]))(
     );
     reach.reach("order by alias shadows column");
 
-    // P2-2 (kills nested-refs-not-checked): nested scalar subquery reading unqualified outer cols.
+    // Nested scalar subquery reading unqualified outer cols.
     reach.beginHistory();
     await matchesOrdered(
       "SELECT p.id, (SELECT count(*) FROM le_e WHERE k = tag) AS z FROM le_p p " +
@@ -1378,7 +1378,7 @@ it.each(seedsFor("next-lateral-exists-agg", [0x7e21, 0x7e22]))(
 );
 
 it.each(seedsFor("lateral-rewrite-fallback", [32301, 32302]))(
-  "matches PostgreSQL with rewrites on vs off, shares duplicate derived columns by position, and falls back when a rewrite refuses (A, B2, seed %i)",
+  "matches PostgreSQL with rewrites on vs off, shares duplicate derived columns by position, and falls back when a rewrite refuses (seed %i)",
   async (seed) => {
     core = await new StorageCore().open();
     const reach = createReach("lateral-rewrite-fallback", LATERAL_REWRITE_FALLBACK_REACH);
@@ -1497,7 +1497,7 @@ it.each(seedsFor("lateral-rewrite-fallback", [32301, 32302]))(
       });
       reach.reach("fast chain zero fallbacks");
 
-      // B2: duplicate column names in a derived table with `SELECT *` share the prefix by position
+      // Duplicate column names in a derived table with `SELECT *` share the prefix by position
       // with zero fallback and match PostgreSQL's exact 4 rows.
       reach.beginHistory();
       const dupSql =
@@ -1571,7 +1571,7 @@ it.each(seedsFor("lateral-rewrite-fallback", [32301, 32302]))(
   90_000,
 );
 
-it("matches PostgreSQL for chained count(*) LATERALs without false mixed-key refusal or fallback (B1)", async () => {
+it("matches PostgreSQL for chained count(*) LATERALs without false mixed-key refusal or fallback", async () => {
   core = await new StorageCore().open();
   await both("CREATE TABLE b1_p(id INT PRIMARY KEY, a INT, k INT)");
   await both("CREATE TABLE b1_e(id INT PRIMARY KEY, k INT, v INT, y INT)");
@@ -1610,7 +1610,7 @@ it("matches PostgreSQL for chained count(*) LATERALs without false mixed-key ref
   }
 }, 60_000);
 
-it("matches PostgreSQL for quoted dotted columns inside EXISTS, WHERE EXISTS, IN, and scalar subqueries beside chained LATERALs (B3)", async () => {
+it("matches PostgreSQL for quoted dotted columns inside EXISTS, WHERE EXISTS, IN, and scalar subqueries beside chained LATERALs", async () => {
   core = await new StorageCore().open();
   await both('CREATE TABLE b3_p(id INT PRIMARY KEY, a INT, "a.b" INT)');
   await both("CREATE TABLE b3_e(id INT PRIMARY KEY, k INT, v INT)");
@@ -1650,7 +1650,7 @@ it("matches PostgreSQL for quoted dotted columns inside EXISTS, WHERE EXISTS, IN
   }
 }, 60_000);
 
-it("follows SQL FROM scoping when shadowing an outer empty-group LATERAL and covers UNION, window, and recursive blocks (B4, D2, D3)", async () => {
+it("follows SQL FROM scoping when shadowing an outer empty-group LATERAL and covers UNION, window, and recursive blocks", async () => {
   core = await new StorageCore().open();
   await both("CREATE TABLE b4_p(id INT PRIMARY KEY, a INT, k INT)");
   await both("CREATE TABLE b4_e(id INT PRIMARY KEY, k INT, v INT)");
@@ -1660,7 +1660,7 @@ it("follows SQL FROM scoping when shadowing an outer empty-group LATERAL and cov
     );
     await both("INSERT INTO b4_e VALUES (1,1,5),(2,1,15),(3,2,25)");
     resetLateralRewriteFallbackCounts();
-    // B4: non-lateral derived table aliased `l` still reads outer `l.n` (0 when empty -> y=5).
+    // Non-lateral derived table aliased `l` still reads outer `l.n` (0 when empty -> y=5).
     await matches(
       "SELECT p.id, l2.y FROM b4_p p, " +
         "LATERAL (SELECT count(*) AS n FROM b4_e b WHERE b.k = p.k) l, " +
@@ -1702,7 +1702,7 @@ it("follows SQL FROM scoping when shadowing an outer empty-group LATERAL and cov
   }
 }, 60_000);
 
-it("infers expression types through shared LATERAL prefix CTEs without unknown-type refusal or fallback (B5)", async () => {
+it("infers expression types through shared LATERAL prefix CTEs without unknown-type refusal or fallback", async () => {
   core = await new StorageCore().open();
   await both("CREATE TABLE b5_p(id INT PRIMARY KEY, a INT, d NUMERIC, f DOUBLE PRECISION)");
   try {
@@ -2545,7 +2545,7 @@ it("kills volatile-prefix, work-table, mutation-base, volatile-predicate, unchec
   }
 }, 90_000);
 
-it("handles wide row-value IN/NOT IN lists (balanced OR), views, 130 chained CTEs, and 127 nested jsonb_build_array without false 54001 (P2-1)", async () => {
+it("handles wide row-value IN/NOT IN lists (balanced OR), views, 130 chained CTEs, and 127 nested jsonb_build_array without false 54001", async () => {
   core = await new StorageCore().open();
   await both("CREATE TABLE p21_p(id INT PRIMARY KEY, k INT, a INT)");
   await both("CREATE TABLE p21_w(id INT PRIMARY KEY, a INT)");
@@ -2640,7 +2640,7 @@ it("handles wide row-value IN/NOT IN lists (balanced OR), views, 130 chained CTE
   }
 }, 90_000);
 
-it("scopes the rewrite clone budget so bulk VALUES CTEs, MERGE, and INSERT VALUES succeed while exponential rewrites still cap with 54001 (P2-2)", async () => {
+it("scopes the rewrite clone budget so bulk VALUES CTEs, MERGE, and INSERT VALUES succeed while exponential rewrites still cap with 54001", async () => {
   core = await new StorageCore().open();
   await both("CREATE TABLE p22_w(id INT PRIMARY KEY, a INT, b TEXT)");
   try {
@@ -2688,7 +2688,7 @@ it("scopes the rewrite clone budget so bulk VALUES CTEs, MERGE, and INSERT VALUE
   }
 }, 90_000);
 
-it("moves prefix-only volatile WHERE predicates with prefix column refs into the shared prefix CTE matching PostgreSQL rows and sequence counts (P2-3)", async () => {
+it("moves prefix-only volatile WHERE predicates with prefix column refs into the shared prefix CTE matching PostgreSQL rows and sequence counts", async () => {
   core = await new StorageCore().open();
   const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
   try {
@@ -2877,7 +2877,7 @@ it("moves prefix-only volatile WHERE predicates with prefix column refs into the
   }
 }, 90_000);
 
-it("keeps non-volatile WHERE guards after volatile predicates protecting fallible JOIN ON conditions while tagging inner ON (P2-4, B2 mutants)", async () => {
+it("keeps non-volatile WHERE guards after volatile predicates protecting fallible JOIN ON conditions while tagging inner ON", async () => {
   core = await new StorageCore().open();
   const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
   try {
@@ -2909,7 +2909,7 @@ it("keeps non-volatile WHERE guards after volatile predicates protecting fallibl
       expect(Number(resultCell(mRes, 0, 0)), sql).toBe(pgCount);
     }
 
-    // 2. Kills `B2 ON not tagged`: fallible JOIN ON without an unused non-volatile guard still
+    // 2. Fallible JOIN ON without an unused non-volatile guard still
     // joins BEFORE volatile WHERE (`nextval` runs once per joined row, not per Cartesian pair,
     // and `random() < 0` still raises 22P02 on the unguarded JOIN ON like PostgreSQL).
     const onTaggedSql =
@@ -2935,7 +2935,7 @@ it("keeps non-volatile WHERE guards after volatile predicates protecting fallibl
     }
     expect((unguardedErr as { sqlState?: string } | undefined)?.sqlState).toBe("22P02");
 
-    // 3. Kills `B2 ignore proven false/nonvolatile error`: `WHERE false` short-circuits a fallible
+    // 3. `WHERE false` short-circuits a fallible
     // JOIN ON, and a non-volatile zero-source error (`1 / 0 = 1`) surfaces 22012 before 22P02.
     const falseRes = await db.execute(
       "SELECT count(*) AS c FROM p24_p p JOIN p24_e e ON 100 / p.a = e.k WHERE false AND random() < 0",
@@ -2957,7 +2957,7 @@ it("keeps non-volatile WHERE guards after volatile predicates protecting fallibl
   }
 }, 90_000);
 
-it("reports exact SQLSTATEs (42703/42P01/42702/42883) without exponential work on 10- and 20-step LATERAL chain typos (P2-5)", async () => {
+it("reports exact SQLSTATEs (42703/42P01/42702/42883) without exponential work on 10- and 20-step LATERAL chain typos", async () => {
   core = await new StorageCore().open();
   await core.execute("CREATE TABLE p25_p(id INT PRIMARY KEY, a INT, k INT)");
   await core.execute("CREATE TABLE p25_e(id INT PRIMARY KEY, k INT, v INT)");
@@ -3008,7 +3008,7 @@ it("reports exact SQLSTATEs (42703/42P01/42702/42883) without exponential work o
   }
 }, 60_000);
 
-it("deterministically kills B-1 sharedPlans count, S-1 ordinal/wildcard spelling, and S-4 volatile outer key mutants (P2-6..8)", async () => {
+it("checks sharedPlans count, ordinal/wildcard spelling, and volatile outer key handling", async () => {
   core = await new StorageCore().open();
   await both("CREATE TABLE p26_ord(id INT PRIMARY KEY, n NUMERIC, k INT)");
   await both("CREATE TABLE p26_e(id INT PRIMARY KEY, k INT, v INT)");
@@ -3121,7 +3121,7 @@ it("deterministically kills B-1 sharedPlans count, S-1 ordinal/wildcard spelling
     }
     expect((volKeyErr as { sqlState?: string } | undefined)?.sqlState).toBe("0A000");
 
-    // 3. Kills `B1 sharedPlans not counted` deterministically (no timing dependency):
+    // 3. Shared-plan reference counting (no timing dependency):
     // a CTE scanned once in `root` and once in `sharedPlans` has 2 readers and MUST be placed in
     // `ctePlans` instead of duplicated in both plans.
     const baseLowered = core.lowerer.lower("SELECT id FROM p26_ord", core.context());

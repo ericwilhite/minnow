@@ -265,8 +265,8 @@ it("sees a row committed between BEGIN READ ONLY and the first SELECT", async ()
 }, 30_000);
 
 it("keeps the snapshot a first statement took although its analysis failed", async () => {
-  // Astra's repro (review of #59): BEGIN READ ONLY; SAVEPOINT s; SELECT missing_column FROM t
-  // (42703); another connection commits; ROLLBACK TO s; SELECT count(*) sees 1, as in PostgreSQL.
+  // BEGIN READ ONLY; SAVEPOINT s; SELECT missing_column FROM t (42703); another connection
+  // commits; ROLLBACK TO s; SELECT count(*) sees 1, as in PostgreSQL.
   const { connect, close } = await open();
   try {
     const a = await connect();
@@ -292,8 +292,8 @@ it("keeps the snapshot a first statement took although its analysis failed", asy
 
 for (const statement of ["SELECT *", "/* c */ SELECT no_such_function(1)", "-- c\nSELECT *"])
   it(`keeps the snapshot ${JSON.stringify(statement)} took, though it failed after parsing`, async () => {
-    // Astra's re-check of #59: `SELECT *` without FROM is 42601 from analysis, after PostgreSQL
-    // took the snapshot; a leading comment must not hide that a SELECT was read.
+    // `SELECT *` without FROM is 42601 from analysis, after PostgreSQL took the snapshot;
+    // a leading comment must not hide that a SELECT was read.
     const { connect, close } = await open();
     try {
       const a = await connect();
@@ -357,7 +357,7 @@ for (const seed of seedsFor("next-read-only-snapshot-timing", [0x6101, 0x6102]))
         seed,
         numRuns: 40,
         examples: [
-          // Astra's review of #59: the failed first statement fixed the snapshot.
+          // Failed first statement fixed the snapshot.
           [
             "begin read only",
             ["savepoint"],

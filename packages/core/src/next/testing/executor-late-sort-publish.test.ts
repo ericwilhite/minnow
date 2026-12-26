@@ -1,4 +1,4 @@
-/** Snapshot/locator authority: access/snapshot.ts R16.3 and vector/locator.ts lifetime. */
+/** Snapshot/locator authority: access/snapshot.ts and vector/locator.ts lifetime. */
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";

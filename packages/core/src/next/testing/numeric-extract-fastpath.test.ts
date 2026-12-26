@@ -1,5 +1,5 @@
 /**
- * Regression and property tests for P0-1 / P1-1 / P2 kernel fast paths:
+ * Regression and property tests for kernel fast paths:
  * - Integer EXTRACT emitting `repr: "safe"` (uniform scale 0) for finite safe dates/timestamps
  * - `#tiered` decimal arithmetic emitting `repr: "safe"` when results fit ±(2^53 − 1)
  * - Word-level int64 decimal comparison parity across safe/int64/int128 tiers
@@ -255,7 +255,7 @@ describe("NUMERIC safe/int64/int128 tier parity (generated)", () => {
   );
 });
 
-describe("P0-1 fast-path representation contracts", () => {
+describe("fast-path representation contracts", () => {
   function compileAndRunRaw(
     expr: Parameters<typeof compileFor>[0],
     columns: Parameters<typeof batchOf>[0],

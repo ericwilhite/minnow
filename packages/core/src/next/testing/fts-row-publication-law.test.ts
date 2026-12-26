@@ -4,9 +4,7 @@ import { decodeBody } from "../write/body.js";
 import { scanLog } from "../format/log-frame.js";
 import type { StoreSession } from "../storage/contract.js";
 /** Law: accepted rows and their accelerator claim have one WAL commit point; preparation
- * is durably protected first. Authority: B7-fts-1.0-design and the approved write seam.
- * Uses only parent APIs so the identical generated law runs RED before integration.
- */
+ * is durably protected first. */
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";

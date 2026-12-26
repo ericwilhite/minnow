@@ -365,7 +365,7 @@ const literal = fc.oneof(
   },
 );
 
-/** A statement both engines run, or one next/ runs where PostgreSQL runs `pg`, in order. */
+/** A statement both Minnow and PostgreSQL run, or one Minnow runs where PostgreSQL runs `pg`, in order. */
 type Step = string | { readonly next: string; readonly pg: readonly string[] };
 /** Where a history uses its literal `l`: the statements, the cleanup, then the reach state. */
 const CONTEXTS: Record<

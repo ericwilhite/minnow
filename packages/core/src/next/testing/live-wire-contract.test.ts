@@ -1,4 +1,4 @@
-/** Uses only the pre-B8 wire protocol: the parent rejects a promised subscribe request. */
+/** Live-query wire protocol contract for subscribe requests. */
 import { expect, it } from "vitest";
 import { createLowerer } from "../lower/create.js";
 import { chunkReads } from "../exec/scan.js";

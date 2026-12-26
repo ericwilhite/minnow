@@ -1,7 +1,7 @@
 /**
  * Cancelling a range cursor while its index read is still pending fails the cursor with the
  * caller's reason and leaves its output untouched, whether or not an earlier listener stops the
- * abort event (#84 round 3 review).
+ * abort event.
  */
 import { expect, it, vi } from "vitest";
 import { Governor } from "../memory/governor.js";

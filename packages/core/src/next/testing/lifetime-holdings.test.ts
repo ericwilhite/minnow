@@ -1,5 +1,5 @@
 /**
- * The write engine's lifetime holdings (GOVERNOR-WAIT-POLICY, rule 4, reviews 8 and 9). Generated
+ * The write engine's lifetime holdings (GOVERNOR-WAIT-POLICY, rule 4). Generated
  * write histories (indexed and unindexed tables, secondary indexes, inserts, deletions of memtable
  * and published rows, spills, drops, snapshots held across them) end idle, and then:
  * - a request sized to the usable cap settles (served, or 53200 when a publication it caused
@@ -99,9 +99,9 @@ for (const seed of seedsFor("next-governor-lifetime-holdings", [50901, 50902]))
           ),
           fc.constantFrom(16, 1 << 16),
           fc.boolean(),
-          // Review 10: the change feed (created lazily; a listener subscribed and later removed).
+          // The change feed (created lazily; a listener subscribed and later removed).
           fc.constantFrom("none", "created", "listened"),
-          // Review 10: a transaction begun while the idle reclaim's spill publishes.
+          // A transaction begun while the idle reclaim's spill publishes.
           fc.boolean(),
           async (tables, memtableRows, holdSnapshot, feed, beginDuringReclaim) => {
             reach.beginHistory();
@@ -307,7 +307,7 @@ for (const seed of seedsFor("next-governor-lifetime-holdings", [50901, 50902]))
           seed,
           numRuns: 16,
           examples: [
-            // Review 9: deletion-only memtable over published, indexed rows.
+            // Deletion-only memtable over published, indexed rows.
             [
               [
                 {
@@ -324,7 +324,7 @@ for (const seed of seedsFor("next-governor-lifetime-holdings", [50901, 50902]))
               "none",
               false,
             ],
-            // Review 9: retired run readers kept only by a snapshot.
+            // Retired run readers kept only by a snapshot.
             [
               [
                 {
@@ -358,7 +358,7 @@ for (const seed of seedsFor("next-governor-lifetime-holdings", [50901, 50902]))
               "none",
               false,
             ],
-            // Review 10: a racing begin() and a change feed with a listener, over published rows.
+            // A racing begin() and a change feed with a listener, over published rows.
             [
               [
                 {

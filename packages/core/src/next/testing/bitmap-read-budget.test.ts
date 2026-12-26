@@ -151,7 +151,7 @@ it("bounds a scan's bitmap read and reads it through the scan's own budget", asy
               return new Proxy(real, {
                 get(t, k) {
                   if (k === "segments") return t.segments.map(hideBitmap);
-                  // Sizing reaches segments one at a time too (`segmentAt`, #82 round 6).
+                  // Sizing reaches segments one at a time too (`segmentAt`).
                   if (k === "segmentAt")
                     return (index: number) => {
                       const segment = t.segmentAt(index);

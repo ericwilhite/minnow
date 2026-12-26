@@ -1,6 +1,5 @@
 /**
- * Regression tests for fast-point execution (P0-2, P0-3, P0-4, P1-2, P1-3)
- * and bounded memory-scan predicate evaluation (P1-4).
+ * Regression tests for fast-point execution and bounded memory-scan predicate evaluation.
  */
 import { describe, expect, it } from "vitest";
 import { compileFastPoint } from "../exec/fast-point.js";
@@ -77,7 +76,7 @@ async function collectRowsWithWindow(
 }
 
 describe("fast-point regressions", () => {
-  it("P0-2: does not retain a single-chunk point recipe across truncated indexRange LIMIT/OFFSET fallback", async () => {
+  it("does not retain a single-chunk point recipe across truncated indexRange LIMIT/OFFSET fallback", async () => {
     // Keep all 2500 rows in a single resident multi-chunk memtable (> 2048 rows).
     const core = await new StorageCore(4096).open();
     try {
@@ -110,7 +109,7 @@ describe("fast-point regressions", () => {
     }
   });
 
-  it("P0-3: falls back cleanly before installing result grant when rows exceed small resultWindowBytes", async () => {
+  it("falls back cleanly before installing result grant when rows exceed small resultWindowBytes", async () => {
     const core = await new StorageCore(1024).open();
     try {
       await core.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, payload TEXT)");
@@ -145,7 +144,7 @@ describe("fast-point regressions", () => {
     }
   });
 
-  it("P0-4: honors GROUP BY GROUPING SETS ((), ()) and GROUPING SETS () on keyed COUNT(*)", async () => {
+  it("honors GROUP BY GROUPING SETS ((), ()) and GROUPING SETS () on keyed COUNT(*)", async () => {
     const core = await new StorageCore(1024).open();
     try {
       await core.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
@@ -187,7 +186,7 @@ describe("fast-point regressions", () => {
     }
   });
 
-  it("P1-4: does not evaluate division-by-zero past LIMIT 1 on a resident memtable", async () => {
+  it("does not evaluate division-by-zero past LIMIT 1 on a resident memtable", async () => {
     const core = await new StorageCore(4096).open();
     try {
       await core.execute("CREATE TABLE t (id INTEGER, x INTEGER)");
@@ -204,7 +203,7 @@ describe("fast-point regressions", () => {
     }
   });
 
-  it("P0-5: computes exact MIN/MAX across NUMERIC(10, -1), NUMERIC(10, -2), and NUMERIC(10, 2)", async () => {
+  it("computes exact MIN/MAX across NUMERIC(10, -1), NUMERIC(10, -2), and NUMERIC(10, 2)", async () => {
     const core = await new StorageCore(4).open();
     try {
       await core.execute("CREATE TABLE t1 (g INTEGER, v NUMERIC(10, -1))");

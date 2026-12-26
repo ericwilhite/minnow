@@ -30,7 +30,7 @@ it.each(seedsFor("next-json-aggregate-small-cap", [0xb72c, 0xb72d]))(
         async (mib, mode, value, empty) => {
           reach.beginHistory();
           // JSONB object key deduplication has an independent shared-sort recipe.
-          // Retain that family at 8..10 MiB; the other three anchor the reviewed
+          // Retain that family at 8..10 MiB; the other three anchor the
           // 4 MiB fixed-workspace regression. This does not prove a smaller sort minimum.
           const core = await new StorageCore().open(),
             governor = new Governor((mode === 4 ? mib + 8 : mode === 3 ? mib + 4 : mib) << 20);

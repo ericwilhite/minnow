@@ -202,8 +202,7 @@ const midpoint = fc
     fc.integer({ min: 1, max: 30 }),
   )
   .map(([f, side, depth]) => midpointValue(f, side, depth));
-/** Always checked: the midpoints next to zero, ±2^-150, and just past each (#94 r2 review P3-2:
- * a float next to zero of the wrong sign passed every suite). */
+/** Always checked: the midpoints next to zero, ±2^-150, and just past each (verifies sign near zero). */
 const NEAR_ZERO = [-(2 ** -149), 0].flatMap((f) =>
   (["exact", "above", "below", "number"] as const).map((side) => midpointValue(f, side, 20)),
 );

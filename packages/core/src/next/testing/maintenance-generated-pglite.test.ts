@@ -443,7 +443,7 @@ for (const seed of SEEDS)
         );
       }
     };
-    /** One query both engines answer. */
+    /** One query Minnow and PostgreSQL answer. */
     const agree = async (reader: Reader, sql: string, params: unknown[] = []) => {
       let actual: Rows;
       try {
@@ -980,7 +980,7 @@ for (const seed of SEEDS)
           finish: async () => {
             release();
             await work.catch((error: unknown) => {
-              // A statement both engines refuse ends the transaction.
+              // A statement Minnow and PostgreSQL refuse ends the transaction.
               if (asked.some(({ rows }) => rows === null) && !String(error).includes("seed "))
                 return;
               throw error;

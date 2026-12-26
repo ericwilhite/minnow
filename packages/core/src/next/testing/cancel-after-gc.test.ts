@@ -1,6 +1,6 @@
 /**
- * A cancellation issued after a garbage collection still reaches the work (#84 round 9 review,
- * P3). A follower aborts only while its controller lives (signals.ts `controllers`): the
+ * A cancellation issued after a garbage collection still reaches the work.
+ * A follower aborts only while its controller lives (signals.ts `controllers`): the
  * composite's listener reaches it through a `WeakRef`. Each case starts work under a caller's
  * signal the caller keeps, forces collections, then aborts. Without `controllers` an unsent
  * request stayed pending, and a running join was still running 20 s after its transaction's

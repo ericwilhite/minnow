@@ -1,11 +1,11 @@
 /**
  * What readers keep from release changes the queue's answer at once, whatever the writer is doing.
  *
- * Found by #71's review (P2, P3): the wake a reader's close or a new hold sent the governor was
- * gated on the writer's idleness, so while a flush was busy a released pin left a servable request
- * pending, and a new hold left an impossible request pending instead of refusing it, until some
- * unrelated release came. And `blockedBytes` on a pin of the current state built identity sets over
- * the whole directory before finding that the current state keeps nothing a reader returns.
+ * The wake a reader's close or a new hold sends the governor must not be gated on the writer's
+ * idleness; otherwise while a flush is busy a released pin leaves a servable request pending, and
+ * a new hold leaves an impossible request pending instead of refusing it until an unrelated release
+ * comes. `blockedBytes` on a pin of the current state should short-circuit before walking the
+ * directory, since the current state keeps nothing a reader returns.
  *
  * Law: GOVERNOR-WAIT-POLICY point 5 (next/memory/README.md): a request is served once it fits and
  * refused (53200) once it could never be served beside what its statement keeps; it is never left
@@ -206,7 +206,7 @@ it("reads no directory for a pin of the current state", async () => {
   expect(harness.governor.usedBytes).toBe(0);
 });
 
-it("adds no wake for a reader's close that runs no hold (r2 nit)", async () => {
+it("adds no wake for a reader's close that runs no hold", async () => {
   // A long-lived older reader keeps a hold; 1,000 short readers open and close after it. None of
   // their closes runs the hold, so none changes what a waiting request's bound sees: no wake each.
   const governor = new Governor(64 * MiB);

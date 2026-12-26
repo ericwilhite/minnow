@@ -21,7 +21,7 @@ import { ProtocolClient } from "../owner/client.js";
 import { PROTOCOL_VERSION, RELEASE_DELAY_MS } from "../owner/protocol.js";
 import { harness, sleep } from "./owner-harness.js";
 
-/** Whether lowering reports BEGIN READ ONLY's access mode yet (B6's fix). */
+/** Whether lowering reports BEGIN READ ONLY's access mode. */
 const LOWERING_READS_ACCESS_MODE = (() => {
   const lowered = createLowerer().lower("BEGIN READ ONLY", {
     catalog: new MemoryCatalog().view,
@@ -43,7 +43,7 @@ describe("SQL BEGIN READ ONLY never opens a writable transaction", () => {
       await client.query("CREATE TABLE t (id INT PRIMARY KEY)");
       const begin = client.query(text, [], { session });
       if (LOWERING_READS_ACCESS_MODE) {
-        // B6's fix landed: the transaction is read-only, and pins a snapshot, not the writer.
+        // The transaction is read-only, and pins a snapshot, not the writer.
         await begin;
         await expect(
           client.query("INSERT INTO t VALUES (1)", [], { session }),

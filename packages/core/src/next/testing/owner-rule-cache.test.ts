@@ -1,6 +1,6 @@
 /**
  * owner/rule-cache.ts on its own: the bound, the governor charge, cooperative reclaim, and the
- * identity key through a transaction's cache (B5-p2c-review-1, findings 2 and 3).
+ * identity key through a transaction's cache.
  */
 import { describe, expect, it } from "vitest";
 import type { CatalogView } from "../access/catalog.js";

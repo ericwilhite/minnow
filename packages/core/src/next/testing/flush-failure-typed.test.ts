@@ -1,9 +1,9 @@
 /**
  * What still fails a flush fails the write path typed (write/engine.ts `typedFailure`): an
  * invariant's bare TypeError or RangeError arrives as `WritePathInvariantError` (SQLSTATE XX000,
- * the original as its cause); a store's own error is kept as it is. #86 review: the flush loop
- * kept a bare TypeError as the write path's failure, and every later write failed with it, untyped
- * (owner/errors.ts serializes it without a SQLSTATE). A cut that no longer fits no longer throws
+ * the original as its cause); a store's own error is kept as it is. The flush loop must never
+ * keep a bare TypeError as the write path's failure (owner/errors.ts serializes bare errors
+ * without a SQLSTATE). A cut that no longer fits no longer throws
  * at all (maintenance-cut-ddl.test.ts).
  *
  * Law: memory/governor.ts and owner/errors.ts (every error a client sees carries its class); the
@@ -12,8 +12,8 @@
  *
  * Generated: the error a flush meets after preparing its root (an invariant TypeError or
  * RangeError, a plain Error or a string rejection, a store's typed error, a classified RangeError)
- * × who ran the flush (the flush loop, or a log recycle flushing a table the loop left alone: #86
- * r3 review, a recycle's flush failure arrived bare) × rows per write × writes before it.
+ * × who ran the flush (the flush loop, or a log recycle flushing a table the loop left alone)
+ * × rows per write × writes before it.
  */
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
@@ -83,7 +83,7 @@ for (const seed of seedsFor("next-flush-failure-typed", [0x86d, 0x86e]))
             throw store;
           },
         });
-        // A RangeError that carries its own class (53200): kept, not wrapped (#86 r2 review).
+        // A RangeError that carries its own class (53200): kept, not wrapped.
         const typedRange = new MetadataAllocationTooLargeError(512 << 20, 256 << 20);
         let path = await h.open();
         const model: number[] = [];
@@ -174,7 +174,7 @@ for (const seed of seedsFor("next-flush-failure-typed", [0x86d, 0x86e]))
           [{ error: "typed RangeError", entry: "flush loop", rows: 5, writes: 3 }],
           [{ error: "plain Error", entry: "flush loop", rows: 5, writes: 3 }],
           [{ error: "string rejection", entry: "flush loop", rows: 5, writes: 3 }],
-          // #86 r3 review: a recycle's own flush, and an unclassified error there.
+          // A recycle's own flush, and an unclassified error there.
           [{ error: "TypeError", entry: "recycle", rows: 5, writes: 3 }],
           [{ error: "plain Error", entry: "recycle", rows: 5, writes: 3 }],
         ],

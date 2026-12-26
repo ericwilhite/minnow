@@ -14,7 +14,7 @@
  * Each case runs on PGlite and on next/: the same SQLSTATE, or the same result type and text.
  *
  * The pinned grids below cover operand × cast × form in a plain select list. The property at the
- * end adds the statement context as a generator dimension (#99 r1 review): the front end rewrites
+ * end adds the statement context as a generator dimension: the front end rewrites
  * a select list beside a window function (`desugarWindows` computes each window-free subtree as a
  * hidden column) and tokenizes a statement with a placeholder a second time
  * (`namedPlaceholders`), and either can lose the minus's reading.
@@ -195,7 +195,7 @@ describe("prefix minus and casts", () => {
 
   it("keeps the operand's type beside a window function", async () => {
     // The front end computes a window's select item over hidden columns of an inner block; the
-    // minus stays outside them (#99 r1 review: these served integer or double precision).
+    // minus stays outside them (preserving smallint instead of widening to integer/double).
     const cases: Case[] = [
       ["-min(si) OVER ()::smallint", [], 2],
       ["-sum(i) OVER ()::smallint", []],

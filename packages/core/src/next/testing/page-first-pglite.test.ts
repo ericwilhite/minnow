@@ -1221,7 +1221,7 @@ describe("the work of a page", () => {
     },
   );
 
-  it("streams multi-batch fallbackRange safely without grant RangeError or duplicate rows (R1, R5)", async () => {
+  it("streams multi-batch fallbackRange safely without grant RangeError or duplicate rows", async () => {
     const local = await new StorageCore().open();
     const tables = ["pfb_u", "pfb_o"];
     try {
@@ -1467,7 +1467,7 @@ describe("the work of a page", () => {
   }, 60_000);
 
   it.each(seedsFor("next-page-first-refusal", [0x9ac1, 0x9ac2]))(
-    "preserves prefixed keys and avoids skewed full-key re-reads under grant refusals (P1-1, P1-3, seed %i)",
+    "preserves prefixed keys and avoids skewed full-key re-reads under grant refusals (seed %i)",
     { timeout: 120_000 },
     async (seed) => {
       const reach = createReach<string>("page first refusal", PAGE_FIRST_REFUSAL_REACH);
@@ -1628,7 +1628,7 @@ describe("the work of a page", () => {
                 );
                 const rowsOut =
                   local.lastProfile?.operators.find((op) => op.relId === lk.id)?.rowsOut ?? 0;
-                // P1-3 + D1: when skewed st='m' (20% = 2,400 rows) exceeds bounded fallbackRangeLimit
+                // When skewed st='m' (20% = 2,400 rows) exceeds bounded fallbackRangeLimit
                 // (12,000/16 = 750) AND scan() is refused, fallbackRange must stream all 2,400 st='m'
                 // rows (> 1 batch of 2,048) instead of re-reading all 9,000 skewed uk=1 rows.
                 if (shape === "skewed" && refusal === "keyLookup-filter" && seen.scan) {

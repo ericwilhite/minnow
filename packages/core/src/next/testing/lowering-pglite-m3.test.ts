@@ -1,5 +1,5 @@
 /**
- * Lowering's milestone M3 surface against PostgreSQL (PGlite): joins and their order, subqueries
+ * Lowering against PostgreSQL (PGlite): joins and their order, subqueries
  * (decorrelated joins, mark joins, apply, init plans), windows, set operations, recursion, index
  * ranges, UPDATE … FROM, DELETE … USING and MERGE. Each statement runs in PGlite and through
  * lowering + the IR reference interpreter; the rows (ordered queries), result types and errors

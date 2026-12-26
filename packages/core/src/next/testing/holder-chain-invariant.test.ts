@@ -3,7 +3,7 @@
  * outside the writer chain grows while a writing transaction is open. The governor enforces it
  * (`HolderChain`, `HolderChainInvariantError`), raising before anything queues.
  *
- * Boundary pinned here, from the review of writer floors steps 2-3: a native INSERT with an AFTER
+ * Boundary pinned here: a native INSERT with an AFTER
  * trigger reaches its commit, and a foreign holder then asks for growth that fits only once the
  * writer's rows are released. Under FIFO among holders, a commit funding its window queued behind
  * that request, which waited for the writer's rows, and neither moved until cancellation. No real
@@ -73,7 +73,7 @@ it.each([
       let armed = !multi;
       prepareCommit.mockImplementation(function (this: WriteCredits, signal) {
         if (armed && foreign === null && chain !== null) {
-          // The review's request: fits beside the foreign holder's own 1 MiB only once the
+          // Fits beside the foreign holder's own 1 MiB only once the
           // writer's rows (counted, not releasable before the commit) are released.
           const want = governor.usableCapacity() - (idle?.held ?? 0) - 1024;
           foreign = governor

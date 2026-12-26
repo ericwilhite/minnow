@@ -190,8 +190,8 @@ describe("statements end to end", () => {
       code: "MINNOW_DIVISION_BY_ZERO",
       sqlState: "22012",
     });
-    // The front end's syntax error, as lowering reports every failure: PostgreSQL's SQLSTATE
-    // (B6 56be7aea), the parser's error and position kept as its cause.
+    // The front end's syntax error, as lowering reports every failure: PostgreSQL's SQLSTATE,
+    // with the parser's error and position kept as its cause.
     await expect(client.query("SELEKT 1")).rejects.toMatchObject({
       name: "PlanningError",
       sqlState: "42601",
@@ -542,7 +542,7 @@ describe("result windows and releases", () => {
     client.close();
     await sleep(10);
     expect(server.stats.outstandingFrames).toBe(0);
-    // The executor's result grants got every frame back (B4's accounting, not only the server's).
+    // The executor's result grants got every frame back (executor accounting, not only the server's).
     expect(executor.outstandingBytes).toBe(0);
     expect(server.stats.connections).toBe(0);
   });

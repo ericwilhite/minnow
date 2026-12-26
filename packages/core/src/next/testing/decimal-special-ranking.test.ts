@@ -494,7 +494,7 @@ describe("compareDecimals and sort-keys special-value total order", () => {
 });
 
 describe("NUMERIC special-value ranking and sorting vs PostgreSQL (PGlite)", () => {
-  it("matches PostgreSQL on the exact adversarial review repro (DESC & ASC)", async () => {
+  it("matches PostgreSQL on adversarial special NUMERIC values (DESC & ASC)", async () => {
     const core = await new StorageCore().open();
     const ddl = "CREATE TABLE t_repro (id integer primary key, d numeric)";
     const insert = `INSERT INTO t_repro VALUES

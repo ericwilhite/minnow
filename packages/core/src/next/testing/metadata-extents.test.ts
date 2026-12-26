@@ -1,4 +1,4 @@
-/** External sorting and R8 pair operations must use bounded frames even above 2^40. */
+/** External sorting and extent-pair operations must use bounded frames even above 2^40. */
 import { afterAll, expect, it } from "vitest";
 import {
   createReach,

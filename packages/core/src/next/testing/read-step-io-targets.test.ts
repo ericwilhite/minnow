@@ -1,8 +1,7 @@
 /**
  * Two read steps under one statement signal, each with its own operation signal: when the
  * statement is cancelled and the first reader's I/O listener stops the abort event, the sibling
- * reader still drains, so both reads fail with the reason and no budget stays held (#84 round 3
- * review).
+ * reader still drains, so both reads fail with the reason and no budget stays held.
  */
 import { expect, it } from "vitest";
 import { ReadStep } from "../exec/read-step.js";

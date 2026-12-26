@@ -1,9 +1,9 @@
 /**
- * One answer for every fault after the root write was called (#71 r10 review, Astra xhigh, P1 1,
- * P1 2, P2 ×2), through the real owner protocol, on both native adapters. A fresh open reads which
- * database is live: the old one holds -1, the import 1.
+ * One answer for every fault after the root write was called, through the real owner protocol,
+ * on both native adapters. A fresh open reads which database is live: the old one holds -1, the
+ * import 1.
  *
- * Law (lead rulings 2026-11-30; storage/contract.ts guarantee 1, `publish`; next/README.md "Import
+ * Law (storage/contract.ts guarantee 1, `publish`; next/README.md "Import
  * replaces the target"):
  * - one function decides the answer (`importAnswer`), and every fault after the root write was
  *   called reaches it, the cleanup's among them: a bare storage error escapes only when the store
@@ -287,11 +287,11 @@ for (const store of STORES)
         });
     });
 
-// P2 (#71 r11 review): a publish attempted, and the store shows nothing published (it refused the
+// A publish attempted, and the store shows nothing published (it refused the
 // write, or the write tore the slot it wrote and the reply was lost). Uncancelled: typed, the
-// store's fault as its cause, never bare (lead ruling 2026-12-01); cancelled: the caller's reason.
+// store's fault as its cause, never bare; cancelled: the caller's reason.
 // When the reopen of the old database is refused too, the store's fault stays the cause and the
-// reopen's refusal is beside it (#71 r12 review P3: it took the cause's place, and its SQLSTATE).
+// reopen's refusal is beside it (not replacing the cause or its SQLSTATE).
 for (const store of STORES)
   for (const shape of ["refused", "torn new slot"] as const)
     for (const reopen of ["opens", "refused for memory"] as const)

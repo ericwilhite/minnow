@@ -84,7 +84,7 @@ it.each(seedsFor("next-agg-admission-peak", [0xb793, 0xb794]))(
               try {
                 // Exact peak/cap comparisons require the same cooperative batching schedule.
                 // One logical millisecond per check keeps real task yields (never disabled),
-                // independent of GC/host pauses. Other pressure/reviewer replays use real time.
+                // independent of GC/host pauses. Other pressure replays use real time.
                 let tick = 0;
                 const tickStep = YIELD_INTERVAL_MS / 4;
                 mocks.push(

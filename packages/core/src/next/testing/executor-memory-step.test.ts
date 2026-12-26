@@ -1,4 +1,4 @@
-/** Production executor memory reads must use B3's admitted, caller-owned prefix API. */
+/** Production executor memory reads must use the write path's admitted, caller-owned prefix API. */
 import fc from "fast-check";
 import { afterAll, expect, it } from "vitest";
 import { createReach } from "../../testing/reach.js";

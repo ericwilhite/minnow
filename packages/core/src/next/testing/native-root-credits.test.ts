@@ -20,8 +20,8 @@ for (const seed of seedsFor("next-native-root-credits", [46972, 46973]))
         fc.boolean(),
         fc.boolean(),
         fc.integer({ min: 1, max: 16384 }),
-        // An earlier listener of the caller's signal stops the abort event (#84 round 2 review,
-        // P1: the queued admission then waited for the foreign holder to leave).
+        // An earlier listener of the caller's signal stops the abort event (the queued admission
+        // must still abort instead of waiting for the foreign holder to leave).
         fc.boolean(),
         async (cap, progress, invalidate, cancel, width, stopped) => {
           reach.beginHistory();

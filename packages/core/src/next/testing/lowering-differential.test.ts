@@ -2,7 +2,7 @@
  * Lowering against PostgreSQL (PGlite): the same DDL, rows and statements through PGlite and
  * through lowering + the IR reference interpreter (ir-reference.ts), with identical results
  * required. This checks lowering's semantics (names, types, constants, grouping, ordering,
- * defaults, generated columns, ON CONFLICT, RETURNING) on the milestone M1/M3 surface.
+ * defaults, generated columns, ON CONFLICT, RETURNING) across the SQL surface.
  */
 import { describe, expect, it } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
@@ -81,7 +81,7 @@ const QUERIES: readonly Case[] = [
   ["SELECT 1 + 2 AS three, 'x' AS t, TRUE AS b"],
   ["SELECT max(qty) AS m FROM orders WHERE customer_id = 99"],
   ["SELECT id FROM orders WHERE customer_id IN (SELECT 1) ORDER BY id"],
-  // Milestone M3: joins, subqueries, windows, set operations, recursion.
+  // Joins, subqueries, windows, set operations, recursion.
   [
     "SELECT c.name, o.id, o.qty FROM customers c JOIN orders o ON o.customer_id = c.id ORDER BY o.id",
   ],

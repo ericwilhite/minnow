@@ -181,7 +181,7 @@ for (const seed of seedsFor("next-native-command-root", [0xb675, 0xb676]))
   }, 120000);
 
 // A root's setup bytes cover its constraint checks over every table they read, not just the
-// written ones (#97 review P2-2): the checks' size follows the widest index key of their tables,
+// written ones: the checks' size follows the widest index key of their tables,
 // and a read-only child's foreign-key support index is wider than its parent's int key. The
 // fixture asserts that the install fits the declared setup bytes.
 it("charges the checks' setup for a child the statement only reads", async () => {

@@ -7,8 +7,8 @@
  * `#publishableEntries`: a flush is found whenever one exists).
  *
  * testing/mixed-load-pressure.test.ts keeps one load of four sessions. This one mixes every kind of
- * statement, and each case has transactions that replace indexes twice: the review of 2026-12-23
- * found that rows of such tables were never flushed, and that a plain query then hung.
+ * statement, and each case has transactions that replace indexes twice so rows of such tables must
+ * still flush and plain queries never hang.
  */
 import { afterAll, expect, it, vi } from "vitest";
 import { createReach, MIXED_CROWD_REACH } from "../../testing/reach.js";

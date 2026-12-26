@@ -1,7 +1,6 @@
 /**
  * A cancelled import that cannot reopen before publication steps the owner down: the
- * application's next call reconnects to a new owner over the old database (#71 r8 lead condition,
- * #71 r8 review P3).
+ * application's next call reconnects to a new owner over the old database.
  *
  * Law (next/README.md "Portable snapshots through the owner"): the owner steps down and releases its
  * lease; the client reconnects by itself, so its next call starts a new owner over whichever

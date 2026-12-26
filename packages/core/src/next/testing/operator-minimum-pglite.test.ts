@@ -35,7 +35,7 @@ const reach = createReach<(typeof OPERATOR_MINIMUM_REACH)[number]>(
 );
 afterAll(() => reach.assertReached());
 
-/** Each column: its type, its value for the key `$k`, and what shows it alike in both engines. */
+/** Each column: its type, its value for the key `$k`, and what shows it alike in Minnow and PostgreSQL. */
 const COLUMNS = {
   b: ["BOOLEAN", "$k%2=0", "$c"],
   i: ["INTEGER", "$k", "$c"],

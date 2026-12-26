@@ -350,8 +350,8 @@ describe("plan-cache gate: one lowering per normalized text", () => {
     expect(next.runPlan(lowered, parameters, [])).toEqual([{ name: "It's", tier: 1 }]);
   });
 
-  // Review B6-p2c finding 1: a refused family once cached the first text's own plan under the
-  // key, so `id = '2'` ran the `'1'` plan and returned customer 1.
+  // A refused family must not cache the first text's own plan under the
+  // key, or `id = '2'` would run the `'1'` plan and return customer 1.
   it("never runs one text's literals for another text of a refused family", () => {
     const next = database();
     const cache = planCache(next.lowerer, () => next.context());
@@ -389,7 +389,7 @@ describe("plan-cache gate: one lowering per normalized text", () => {
 });
 
 describe("a lifted slot has exactly the type the original literal gets", () => {
-  // Review B6-p2c finding 2: a candidate slot must match original lowering. PostgreSQL's
+  // A candidate slot must match original lowering. PostgreSQL's
   // signed minima are int4/int8; round-sql.test.ts judges both lowering and this scanner by PG.
   const BOUNDARIES = [
     "0",

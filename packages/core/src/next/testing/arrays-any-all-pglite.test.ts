@@ -1,5 +1,5 @@
 /**
- * PGlite 18.3 differential tests for Wave 10 Lane 2:
+ * PGlite 18.3 differential tests for arrays and quantified comparisons:
  * - ARRAY[...] constructors (1D, multi-dimensional, mixed-type nested, NULL sub-arrays, ragged 2202E)
  * - 1-based array subscripting (arr[i], assignment-casted indices, out-of-bounds/0/negative -> NULL, chained arr[i][j] -> 0A000)
  * - Quantified array comparisons (= ANY, <> ANY, < ANY, <= ANY, > ANY, >= ANY, ALL, timestamp vs date[], 2D ANY, array literals)

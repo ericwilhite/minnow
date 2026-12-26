@@ -1,10 +1,9 @@
 /**
  * A lock's loss signal belongs to the lock's provider and holder, code outside the engine: the
  * built-in adapters hand out plain signals the engine follows through their owned signals, and an
- * engine holder that lets its lock go removes its loss listener (#84 round 5 review, P2: the
- * simulated and Web Locks adapters handed out owned loss signals, so a provider wrapper's
- * listener and the engine's shared a target; the connector's host watch gave the Web Locks
- * service an owned signal; and 24 voluntary releases of a memory lease or a native authority left
+ * engine holder that lets its lock go removes its loss listener (otherwise a provider wrapper's
+ * listener and the engine's share a target, and voluntary releases of a memory lease or a native
+ * authority leak listeners).
  * 24 listeners on a provider's still-live loss signal and 24 closed holders reachable). Law:
  * next/signals.ts (no engine listener on a signal code outside the engine holds; work releases its
  * links when it ends) and storage/fence.ts `HeldLock`.
@@ -124,10 +123,10 @@ it.each(HOLDERS)("a %s let go voluntarily leaves its provider's loss signal", as
 });
 
 it.each(HOLDERS)("a %s abandoned without a release is collected", async (holder) => {
-  // #84 round 8 review, P1: a holder follows its lock's loss signal (`followAbort`), and its
-  // listener reaches that signal (the holder keeps its lock). On a native composite Node kept
-  // such a listener for good (`gcPersistentSignals`), and with it every holder abandoned at a
-  // simulated power loss: `crash-sweep-native` reached 3.16 GB (main 0.3 GB). Each lock's loss
+  // A holder follows its lock's loss signal (`followAbort`), and its listener reaches that
+  // signal (the holder keeps its lock). On a native composite Node keeps such a listener
+  // (`gcPersistentSignals`), which would retain abandoned holders across simulated power losses.
+  // Each lock's loss
   // signal here is one only its holder keeps, as an abandoned owner's is.
   const locks = {
     request: () =>
@@ -161,10 +160,10 @@ it.each(HOLDERS)("a %s abandoned without a release is collected", async (holder)
 it.each(["owned", "shared"] as const)(
   "a follower (%s) whose source aborts with a reason that reaches the source is collected",
   async (kind) => {
-    // #84 round 9: the registry that removes a collected follower's listener held its composite
-    // strongly, and an aborted composite holds its reason. A write path's signal ends with a
+    // The registry that removes a collected follower's listener must not hold its composite
+    // strongly: an aborted composite holds its reason, and a write path's signal ends with a
     // `WritePathClosedError` that reaches the path, its session and lease, and the cached
-    // follower of that signal, so the follower was never collected and every closed database
+    // follower of that signal, which would prevent collection of closed databases.
     // stayed (`rstar-sessions-generated` past 5.9 GB). Each reason here reaches its source.
     const refs: Array<WeakRef<object>> = [];
     // In a function of its own, so the test's suspended frame keeps no case alive.

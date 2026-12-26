@@ -1,8 +1,8 @@
 /**
  * An ordered order's memory is charged what it keeps, and a refused add keeps nothing it made,
- * measured on the heap over 8,192 orders (#70 round 11 review: one-leaf orders kept 2.6 MB more
- * than their charge, the directory and its arrays; a leaf list granted before a refused slab
- * stayed charged, 2.2 MB, and a thrown refusal also left the directory, 3.3 MB). Law: memtable
+ * measured on the heap over 8,192 orders (one-leaf orders must not keep uncharged directory
+ * arrays, a leaf list granted before a refused slab must not stay charged, and a thrown refusal
+ * must not leak the directory). Law: memtable
  * rule 2 (every buffer is charged before it exists, and given back with it) and the contract on
  * write/ordered-entries.ts `OrderedEntries` (a refused add changes nothing).
  */
@@ -37,9 +37,8 @@ const ORDERS = 8192;
 const NOISE = 128 * 1024;
 
 it("an order's first and second leaves are charged what they keep", () => {
-  // #70 round 11 review, P2: 8,192 one-leaf orders kept 2.6 MB more than their charge (the
-  // directory and its arrays), and the first slab, its leaf list and the directory cost about
-  // 1 KB an order.
+  // 8,192 one-leaf orders must charge their full footprint rather than leaving directory arrays
+  // uncharged (~2.6 MB over 8,192 orders).
   const { state, host } = account({ site: null, mode: "return" });
   const orders = Array.from({ length: ORDERS }, () => new OrderedEntries(host));
   let before = liveBytes();
@@ -71,14 +70,14 @@ it.each([
   ["list", "return"],
   ["list", "throw"],
 ] as const)("a refused %s (%s) keeps nothing the add made", (site, mode) => {
-  // #70 round 11 review, P3: a leaf list granted before a refused slab stayed charged (2.2 MB
-  // over 8,192 orders), and a thrown refusal also left the directory (3.3 MB).
+  // A leaf list granted before a refused slab must not stay charged (2.2 MB over 8,192 orders),
+  // and a thrown refusal must not leave the directory behind (3.3 MB).
   const refuse: { site: OrderSite | null; mode: "return" | "throw" } = { site: null, mode };
   const { state, host } = account(refuse);
   const orders = Array.from({ length: ORDERS }, () => new OrderedEntries(host));
   // Each order is one add short of the allocation refused: none for the solo leaf, a full solo
   // leaf for the rest (its second leaf makes the directory, then a slab, then the leaf list, in
-  // that order: the list refused after the slab was granted is the review's case).
+  // that order, covering a list refused after the slab was granted).
   const ready = site === "solo" ? 0 : 64;
   for (const order of orders) for (let entry = 0; entry < ready; entry++) order.add(entry);
   refuse.site = site;

@@ -3,7 +3,7 @@
  * After a bulk load flushes and the writer turn is free, dormant multi-MiB row/commit/merge
  * credit above the owner's fixed floors returns promptly to the governor so hot page caches
  * are not evicted ahead of idle writer holdings, while keeping the commit and merge floors
- * intact (review #51) and never reclaiming while a writer turn is held.
+ * intact and never reclaiming while a writer turn is held.
  */
 import { afterEach, describe, expect, it } from "vitest";
 import { Governor, type Grant } from "../memory/governor.js";
@@ -91,7 +91,7 @@ describe("post-flush idle writer credit reclamation", () => {
       expect(c.rows.held).toBeLessThanOrEqual(c.rowMinimum);
       expect(heldByLabel.get("write path") ?? 0).toBeLessThanOrEqual(c.rowMinimum);
 
-      // Commit and merge floors remain intact (review #51).
+      // Commit and merge floors remain intact.
       expect(c.commits.held).toBeGreaterThanOrEqual(COMMIT_MINIMUM_BYTES);
       expect(c.merge.held).toBeGreaterThanOrEqual(c.minimum.merge);
       expect(h.governor.usedBytes).toBeLessThan(peakWritePathHeld + COMMIT_MINIMUM_BYTES);

@@ -1,13 +1,13 @@
 /**
  * Client request delivery. A prepared handle's release follows the requests issued before it that
- * use the handle (#84 round 7 review, P2: posted at once, it overtook an execution, which failed
- * with "Prepared statement 1 does not exist"). Law: next/README.md (a client's statements are a
+ * use the handle (posting it immediately would overtake an execution and fail with
+ * "Prepared statement 1 does not exist"). Law: next/README.md (a client's statements are a
  * sequence, delivered in issue order).
  *
  * A request is registered before its options are read, so caller code in an option getter (a
- * release, a close) sees it pending (#84 round 8 review, P3).
+ * release, a close) sees it pending.
  *
- * Gaps closed here for #84b:
+ * Delivery edge cases covered here:
  * - An INSERT cancelled before (or during) a replacement connection's welcome never commits there
  *   (the client marks retried cancelled requests `cancelled: true`, and the owner consults the
  *   ledger first so an already-committed write still replays exactly once while an uncommitted one
@@ -19,10 +19,9 @@
  * Remaining pinned gaps (`it.fails`):
  * - #84b: A request issued while an earlier numbered request binds its options is stored second:
  *   the row stores 21, where issue order gives 12 (the port receives [2, 1]).
- * - #84c: the facade copies a call's parameters before the client numbers the call, so a call that
- *   a parameter getter issues is numbered first, and stores 21 where issue order gives 12 (#84
- *   round 8 review, P2; numbering at entry needs a reserved seq that the release deferral and
- *   every refusal path honour).
+ * - Parameter copying happens before the client numbers the call, so a call that a parameter
+ *   getter issues is numbered first and stores 21 where issue order gives 12 (numbering at entry
+ *   needs a reserved seq that the release deferral and every refusal path honour).
  */
 import { expect, it } from "vitest";
 import { ProtocolClient } from "../owner/client.js";

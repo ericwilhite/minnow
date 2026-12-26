@@ -7,7 +7,7 @@
  * streaming cursor larger than its result window cannot finish until the caller takes its next
  * frame, so a later request on its session that waited for it would wait for the caller, who
  * waits for that request: a deadlock the abandoned-stream sweep ended 30 s later by failing the
- * cursor with SessionLostError (Fable High, P2).
+ * cursor with SessionLostError.
  *
  * A cursor outside a transaction therefore releases its session once it has started, and it
  * does not hold the client's outstanding-request window either (owner/sequence.ts "Rules"): a loop
@@ -406,7 +406,7 @@ it("breaking out of a transaction's cursor ends its statement before the next on
   expect(await v7(db)).toBe(1);
 });
 
-// ---- The outstanding-request window (Fable High, P2) ----
+// ---- The outstanding-request window ----
 
 /** Frames of 150 rows: 50,000 rows (about 11 MB, past the 2 MiB window) make 334 of them. */
 const SMALL_FRAMES = 150;
@@ -463,7 +463,7 @@ it("a loop runs a query in each of 334 frames, and the window still bounds concu
     });
 });
 
-// ---- Closing a cursor early inside a transaction (Fable High, P2) ----
+// ---- Closing a cursor early inside a transaction ----
 
 it("break out of a transaction's cursor, then write and commit: the transaction stays open", async () => {
   const { db } = await setup();
@@ -601,7 +601,7 @@ it("an AbortSignal cancel of a transaction's cursor still aborts the transaction
   expect(await v7(db)).toBe(0);
 });
 
-// ---- Refusal while a transaction's cursor is open (Fable High, P3) ----
+// ---- Refusal while a transaction's cursor is open ----
 
 it("a 4-row and a 50,000-row transaction cursor refuse a statement in the loop alike, then commit", async () => {
   for (const rows of [4, ROWS]) {
@@ -669,7 +669,7 @@ it("ROLLBACK is never refused behind an open transaction cursor", async () => {
   ).toBe(0);
 });
 
-// ---- Volatile cursors (Astra High, P3; Fable High, P3) ----
+// ---- Volatile cursors ----
 
 it("a cursor calling random() holds its session: the refusal says why", async () => {
   const { db } = await setup();
@@ -701,7 +701,7 @@ it("a cursor cannot call nextval(): a cursor is a read (25006)", async () => {
   expect((await db.execute("SELECT nextval('s') AS n")).rows()).toEqual([{ n: 1n }]);
 });
 
-// ---- ROLLBACK and the end of a transaction release its cursors (Neon P2-1, P2-2; Fable P2) ----
+// ---- ROLLBACK and the end of a transaction release its cursors ----
 
 /** What a test reads of a message the client posts to the owner. */
 interface WireMessage {
@@ -859,7 +859,7 @@ it("an older client's ROLLBACK behind a 50,000-row cursor it never closed: the o
   await sessionClean(db, "after the older client's ROLLBACKs");
 });
 
-// ---- A close after an AbortSignal cancel never undoes the abort (Neon P3-2) ----
+// ---- A close after an AbortSignal cancel never undoes the abort ----
 
 /**
  * Inside a transaction, aborts a running cursor with its AbortSignal and closes it at once
@@ -956,8 +956,8 @@ it("after an abort the client sends no close; the owner ignores one that follows
 });
 
 it("abort followed by close releases owner frame records with liveness held (no outstandingFrames leak)", async () => {
-  // Astra P2 @ 8ab2442e4: suppressing close after abort left posted frame records retained
-  // indefinitely on the owner (16 -> 32 -> 48 -> 64 -> 80) when liveness was held.
+  // Suppressing close after abort must not leave posted frame records retained
+  // indefinitely on the owner when liveness is held.
   const { db, owner, port } = await setup();
   port.postMessage({ t: "liveness", held: true });
   for (let i = 0; i < 5; i++) {
@@ -972,8 +972,8 @@ it("abort followed by close releases owner frame records with liveness held (no 
 });
 
 it("automatic ROLLBACK retires public cursor wrappers (no db.shared.cursors leak)", async () => {
-  // Astra P2 @ 8ab2442e4: repeating BEGIN -> cursor.next() -> ROLLBACK 25 times left 25 cursor
-  // wrappers registered because queue.close() did not invoke clientCursor's retirement callback.
+  // Repeating BEGIN -> cursor.next() -> ROLLBACK 25 times must retire cursor wrappers via
+  // clientCursor's retirement callback when queue.close() runs.
   const { db } = await setup(4);
   const shared = (db as unknown as { shared: { cursors: Set<unknown> } }).shared;
   for (let i = 0; i < 25; i++) {
@@ -988,7 +988,7 @@ it("automatic ROLLBACK retires public cursor wrappers (no db.shared.cursors leak
 });
 
 it("un-awaited multi-statement text in autocommit does not falsely hold session 0", async () => {
-  // Fable P3-3 @ 8ab2442e4: multi-statement text is rejected with 42601 by the planner and can
+  // Multi-statement text is rejected with 42601 by the planner and can
   // never open a transaction, so it must not cause a same-tick cursor to refuse an autocommit write.
   const { db } = await setup(4);
   const bad = db.execute("SELECT 1; SELECT 2").catch((error: unknown) => error);
@@ -1001,10 +1001,9 @@ it("un-awaited multi-statement text in autocommit does not falsely hold session 
 });
 
 it("terminal abort followed by ROLLBACK without draining or cursor.close() releases owner frame records", async () => {
-  // Astra P2 @ 7d70d4d41 & Fable P3-A @ ac8d5b7e3: aborting a streaming transaction cursor while
-  // unread frames sit in the owner's window, never calling iter.next() again to drain them, and
-  // issuing ROLLBACK without cursor.close() leaked stream.posted records (16 -> 32 -> 48 -> 64 -> 80)
-  // when liveness was held.
+  // Aborting a streaming transaction cursor while unread frames sit in the owner's window,
+  // never calling iter.next() again to drain them, and issuing ROLLBACK without cursor.close()
+  // must release stream.posted records even when liveness is held.
   const { db, owner, port } = await setup();
   const shared = (db as unknown as { shared: { cursors: Set<unknown> } }).shared;
   port.postMessage({ t: "liveness", held: true });
@@ -1054,7 +1053,7 @@ it("terminal abort followed by ROLLBACK without draining or cursor.close() relea
 });
 
 it("server releases cancelled-stream posted frames even when client release messages are suppressed", async () => {
-  // Fable P3 @ 9e2825fff: pin server.ts cancelled-stream release independently of client.ts #fail
+  // Pin server.ts cancelled-stream release independently of client.ts #fail
   // by dropping outgoing client "release" messages on the port after frames are buffered.
   const { db, owner, port } = await setup();
   port.postMessage({ t: "liveness", held: true });
@@ -1104,7 +1103,7 @@ it("server releases cancelled-stream posted frames even when client release mess
 });
 
 it("a raw queryOnly ROLLBACK behind a full-window cursor is refused without closing the holder", async () => {
-  // Fable P3-C / Neon P3-2: an older/raw wire client sending queryOnly: true ROLLBACK must not
+  // A raw wire client sending queryOnly: true ROLLBACK must not
   // trigger #endHolderForRollback before the server refuses the statement.
   const { db, owner, port } = await setup();
   const post = port.postMessage.bind(port);

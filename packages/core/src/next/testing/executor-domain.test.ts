@@ -271,9 +271,9 @@ it("keeps a sparse domain's direct plan when the general plan does not fit the q
 });
 
 it("keeps the direct plan where the native owner's admission bound refuses the general plan", async () => {
-  // Review of PR #159: four UNION ALL copies of the sparse top-10 over 64 folded keys five apart.
+  // Four UNION ALL copies of the sparse top-10 over 64 folded keys five apart.
   // At 27 MiB the general plans fit the nominal cap but not what admission can grant beside the
-  // owner's lifetime holdings (`servableNow`); main answered with direct plans there.
+  // owner's lifetime holdings (`servableNow`), so the direct plans must be kept.
   const paths: WritePathImpl[] = [];
   // eslint-disable-next-line @typescript-eslint/unbound-method -- Called on the captured path below.
   const maintain = WritePathImpl.prototype.startInitialMaintenance;

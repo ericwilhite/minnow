@@ -1334,7 +1334,7 @@ describe("failover and session isolation during owner handoff", () => {
     await until(() => broker.heldPorts === 0);
   });
 
-  it("1: a lost session's in-flight requests all go back to the ledger, none resendable (review 3)", async () => {
+  it("1: a lost session's in-flight requests all go back to the ledger, none resendable", async () => {
     const sent: Array<Record<string, unknown>> = [];
     const fake = () => {
       const port = {
@@ -1830,7 +1830,7 @@ describe("after a reconnect, a session's state is the resolution of its whole un
               steps.some((step) => step.session === session && step.op === "begin");
             if (expectLost[session]) {
               entered.add(fresh.ran ? "ran while lost" : "refused while lost");
-              // The review's case: a confirmed end, then a later BEGIN lost again.
+              // Confirmed end, then a later BEGIN lost again.
               if (confirmedThenLost[session]) entered.add("lost again after a confirmed end");
               expect(fresh).toEqual({ ran: false, transaction: "SessionLostError:none" });
               // The explicit end: a ROLLBACK the owner confirms makes the session usable again.
@@ -2052,7 +2052,7 @@ describe("announcements are hints, checked before anything is torn down", () => 
 
 describe("a silent connection is probed, backed off, and eventually replaced", () => {
   /**
-   * The review's probe: a hosts; b connects through an owner whose posts to b's ports (old and
+   * a hosts; b connects through an owner whose posts to b's ports (old and
    * new) can be dropped, while the owner and its locks live. `hide()` makes `locks.query` absent,
    * as on a platform that hides lock holders.
    */

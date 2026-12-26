@@ -1,7 +1,6 @@
 /**
  * A reader hold whose figure is read live (a governor grant's held bytes) moves a waiting
- * statement's bound at once, in either direction (#71 r10 review P2; the r9 partial-release
- * probe). Its figure changes with nothing the resident epoch or the registry's version sees, so
+ * statement's bound at once, in either direction. Its figure changes with nothing the resident epoch or the registry's version sees, so
  * it is never memoized; a hold the engine registers says its figure is resident (it moves only
  * with the resident epoch) and keeps the memo.
  *

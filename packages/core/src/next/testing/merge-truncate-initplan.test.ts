@@ -506,7 +506,7 @@ describe("initPlan scalar subqueries, WITH ... DML, and Upsert", () => {
     );
     expect(keyOnlyReplaced.rows()).toEqual([{ id: 1 }]);
 
-    // Qualified ON CONFLICT DO UPDATE matches PGlite; unqualified stays 42702 (PG law / R21)
+    // Qualified ON CONFLICT DO UPDATE matches PGlite; unqualified stays 42702 (PG law).
     await shared.execBoth(
       "INSERT INTO keyed (name, score) VALUES ('x', 2) ON CONFLICT (name) DO UPDATE SET score = keyed.score + EXCLUDED.score",
     );

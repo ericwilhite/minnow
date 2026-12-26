@@ -7,7 +7,7 @@
  *   once there is room, without opening the database again.
  * - Docs, snapshots: `importSnapshot()` replaces the database or leaves it as it was, and says which.
  * - owner/api.ts: a request resolves or rejects; `ready` settles.
- * - owner/full-storage-timing.ts `RestartPace`, the lead's ruling: owners that storage fails are
+ * - owner/full-storage-timing.ts `RestartPace`: owners that storage fails are
  *   replaced at once at first, then each time later, in the page as in a worker.
  */
 import { afterEach, beforeEach, expect, it, vi } from "vitest";

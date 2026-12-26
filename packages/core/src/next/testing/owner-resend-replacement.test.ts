@@ -1,6 +1,6 @@
 /**
  * A resent request whose first send may have taken effect, around a snapshot import and a
- * caller's cancel (#93 round 8 review, findings 1 and 2; the lead's round 9 rulings). The law: a
+ * caller's cancel. The law: a
  * request that may already have taken effect is never answered "cancelled before it took effect"
  * or effect `none`; its resend answers the ledger's first answer when the ledger holds it, else
  * `SessionLostError` with effect `unknown`; and no write commits twice.
@@ -398,8 +398,8 @@ for (const { shape, returning } of cases)
   });
 
 /**
- * A request delivered twice on one connection with `retry: false` after it committed (#93 round 9
- * review). `ProtocolClient` never does this, but the owner's contract is the ledger's, not the
+ * A request delivered twice on one connection with `retry: false` after it committed.
+ * `ProtocolClient` never does this, but the owner's contract is the ledger's, not the
  * sender's flag: a duplicate whose outcome the ledger holds took effect, so the replacement gate
  * and the queued-cancel gate must not answer it "nothing took effect" (SnapshotHandleError,
  * CancelledError). Shapes: control (no gate), replacement (an import is open when the duplicate
@@ -577,7 +577,7 @@ it.each(["control", "replacement", "queuedCancel"] as const)(
 
 /**
  * A committed RETURNING write whose duplicate no longer plans: another client renamed the
- * returned column before the duplicate arrived (#93 round 9 review). The law (owner/protocol.ts
+ * returned column before the duplicate arrived. The law (owner/protocol.ts
  * "Exactly-once", next/README.md): a committed replay whose caller asked for RETURNING rows gets
  * `CommittedWithoutResultError`, never a result with no rows. Whether rows were returned is the
  * commit's own fact, kept with its outcome; it does not depend on the duplicate still planning.
@@ -717,7 +717,7 @@ it.each(renamed)(
 
 /**
  * A resend that meets the replacement gate with its outcome recorded is answered from the ledger
- * record alone (the lead's ruling on #93 round 9 review): the new connection has no session, so
+ * record alone: the new connection has no session, so
  * nothing plans, and none is needed. A plain write gets `done` with its recorded counts (replayed);
  * a write that returned rows gets `CommittedWithoutResultError`; a recorded failure gets
  * `RecordedFailureError`. Shapes: W is a plain INSERT, an INSERT … RETURNING, or an INSERT whose

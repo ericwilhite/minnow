@@ -1,9 +1,8 @@
 /**
- * What a snapshot import answers when its reopen ends early, by how far publication got (#71 r9
- * review: P1 1, P1 2, P1 3, and the P2s on an acknowledged publish and a cancel before any publish).
+ * What a snapshot import answers when its reopen ends early, by how far publication got.
  * Both store adapters; each case ends with a fresh open that reads which database is live.
  *
- * Law (lead rulings 2026-11-30; memory/README.md "Holder inventory"; storage/contract.ts guarantee
+ * Law (memory/README.md "Holder inventory"; storage/contract.ts guarantee
  * 1, a resolved publish is durable): the answer is decided from how far publication got, never from
  * a bare storage error when the outcome is unknown or published:
  * - never attempted: the old database stands; the caller's reason when it cancelled, read from
@@ -73,7 +72,7 @@ for (const store of STORES)
         expect(seen.failedReads).toBeGreaterThan(0);
         if (result === "ok") throw new Error("the import succeeded");
         expect(result).toMatchObject({ name: "ImportOutcomeUnknownError", sqlState: "40003" });
-        // What prevented the decision, even when the reopen failed too (#71 r10 review).
+        // What prevented the decision, even when the reopen failed too.
         expect((result.cause as Error | undefined)?.message).toContain("slots unavailable");
       });
 
@@ -118,8 +117,7 @@ for (const store of STORES)
         expect((result.cause as Error | undefined)?.message).toContain("root read failed");
       } else {
         // Attempted, and the store shows nothing published: typed, the fault that stopped the
-        // publish its cause (lead ruling 2026-12-01, #71 r11 review P2), the reopen's beside it
-        // (#71 r12 review P3: the reopen's took the cause's place).
+        // publish is its cause, with the reopen's error beside it rather than replacing the cause.
         expect(result.name).toBe("ImportNotPublishedError");
         expect(result.sqlState).toBe("58030");
         expect((result.cause as Error | undefined)?.message).toBe("the publish reply was lost");
@@ -270,7 +268,7 @@ for (const store of STORES)
         } = {
           acknowledged: false,
         };
-        // The check's grants: released on the acknowledgement (lead ruling 2026-11-30).
+        // The check's grants: released on the acknowledgement.
         const checks: Grant[] = [];
         // Read again at the cleanup's first scratch truncate after the acknowledgement: the
         // reserve is gone by then, not only by the reopen.
@@ -478,7 +476,7 @@ for (const store of STORES)
     expect(seen.reads, "slot reads after a pre-publish cancellation").toBe(0);
   }, 180_000);
 
-// P2 (lead ruling 2026-11-30, torn slot): the slot an interrupted publish tore has no decoded root
+// Torn slot: the slot an interrupted publish tore has no decoded root
 // to size from; the check reserves the most a slot holds (`ROOT_SLOT_MAX_BYTES`) for every slot
 // read: the baseline before the load, and the deciding read after a lost acknowledgement. Every
 // read happens while the check holds at least what it returns.
@@ -578,7 +576,7 @@ for (const store of STORES)
     expect(lifetime).toEqual({ atLoad: 0, atReopen: 0 });
   });
 
-// Lead ruling 2026-11-30: the reserve is charged beside the import's funding, so an import whose
+// The reserve is charged beside the import's funding, so an import whose
 // cap cannot hold it there is refused before it starts, typed, and the old database stays.
 for (const store of STORES)
   it(`refuses an import whose cap cannot hold the check's reserve, up front (${store})`, async () => {

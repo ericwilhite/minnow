@@ -1,4 +1,4 @@
-/** SQL order and pinned index cursor lifetime: indexRange R17.5 / access/key-index.ts. */
+/** SQL order and pinned index cursor lifetime: indexRange / access/key-index.ts. */
 import fc from "fast-check";
 import { PGlite } from "@electric-sql/pglite";
 import { expect, it } from "vitest";
@@ -327,8 +327,8 @@ it.each(seedsFor("next-executor-key-order", [0xe101, 0xe102]))(
                 expect(stats.opens).toBe(0);
                 reach.reach("zero");
               } else {
-                // Lead design decision under the governor law (size before admission, release,
-                // then admit): a lowered window of 1..2048 rows is sized first by its own cursor.
+                // Governor rule (size before admission, release, then admit): a lowered window of
+                // 1..2048 rows is sized first by its own cursor.
                 const sized = !explicit && typeof limit === "number" && limit >= 1 && limit <= 2048;
                 expect(stats.executionOpens).toBe(1);
                 expect(stats.sizingOpens).toBe(sized ? 1 : 0);

@@ -2391,7 +2391,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND b.v > 1.5 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v::text ILIKE '1%' AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v::text ILIKE 'a%' AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
-      // R99/R100 cases: decimal literal keys, distinct LIKE ESCAPE keys, and equivalent folded LIKE/ILIKE ESCAPE keys.
+      // Decimal literal keys, distinct LIKE ESCAPE keys, and equivalent folded LIKE/ILIKE ESCAPE keys.
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v + 1.1 > 0 AND b.v + 2.2 < 20 AND 1 / (b.id - 1) IN (1, 2) AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE (b.v::text LIKE '1!%' ESCAPE '!') >= FALSE AND (b.v::text LIKE '1!%' ESCAPE '#') <= TRUE AND 1 / (b.id - 1) IN (1, 2) AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE (b.v::text LIKE '1%' ESCAPE '!') >= FALSE AND (b.v::text LIKE '1%' ESCAPE '#') <= TRUE AND 1 / (b.id - 1) IN (1, 2) AND c.id = 999) WHERE id = 1 RETURNING v",
@@ -2868,7 +2868,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         await db.close();
       }
     }
-    // R92 parameterized sort LIMIT/OFFSET initPlan remapping cases.
+    // Parameterized sort LIMIT/OFFSET initPlan remapping cases.
     for (const [paramSql, params] of [
       [
         "UPDATE t SET v = (SELECT id FROM t WHERE id > $2 ORDER BY v LIMIT 1 OFFSET $1) WHERE id = 1 RETURNING v",
@@ -3417,13 +3417,13 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await expect(pg.query(derivedTargetRef)).rejects.toMatchObject({ code: "42P01" });
       await expect(db.execute(derivedTargetRef)).rejects.toMatchObject({ sqlState: "42P01" });
 
-      // P0-4 Repro A: equality JOIN ON (`join.left`/`join.right`) referencing mutation target `t` -> 42P01.
+      // Equality JOIN ON (`join.left`/`join.right`) referencing mutation target `t` -> 42P01.
       const eqTargetRef =
         "DELETE FROM t USING u JOIN t b ON t.id = b.id WHERE EXISTS (SELECT 1 FROM t a WHERE a.id = b.id) RETURNING t.id";
       await expect(pg.query(eqTargetRef)).rejects.toMatchObject({ code: "42P01" });
       await expect(db.execute(eqTargetRef)).rejects.toMatchObject({ sqlState: "42P01" });
 
-      // P0-4 Repro B: equality JOIN ON (`join.left`/`join.right`) with unqualified forward ref `key2` -> 42703.
+      // Equality JOIN ON (`join.left`/`join.right`) with unqualified forward ref `key2` -> 42703.
       const eqForwardRef =
         "DELETE FROM t USING u JOIN t b ON key2 = b.id JOIN u2 c ON c.key2 = b.id WHERE EXISTS (SELECT 1 FROM t a WHERE a.id = b.id) RETURNING t.id";
       await expect(pg.query(eqForwardRef)).rejects.toMatchObject({ code: "42703" });
@@ -3696,7 +3696,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "INSERT INTO u2 VALUES (1, 1), (2, 2), (3, 3)",
     ];
 
-    // P0-2 Repro A: parenthesized NATURAL JOIN pairs `c` ONLY with `b` (not `u`), so b.id=2 AND c.id=1 matches 0 rows.
+    // Parenthesized NATURAL JOIN pairs `c` ONLY with `b` (not `u`), so b.id=2 AND c.id=1 matches 0 rows.
     await runDiff(
       schema,
       "DELETE FROM t USING (SELECT u.id FROM u JOIN (t b NATURAL JOIN u2 c) ON b.id = 2 AND c.id = 1) s WHERE t.id = s.id RETURNING t.id",
@@ -3710,7 +3710,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       true,
     );
 
-    // P0-2 Repro B: direct mutation USING with parenthesized NATURAL JOIN expands NATURAL cleanly against `b` only.
+    // Direct mutation USING with parenthesized NATURAL JOIN expands NATURAL cleanly against `b` only.
     await runDiff(
       schema,
       "DELETE FROM t USING u JOIN (t b NATURAL JOIN u2 c) ON b.id = 2 AND c.id = 1 WHERE t.id = u.id RETURNING t.id",

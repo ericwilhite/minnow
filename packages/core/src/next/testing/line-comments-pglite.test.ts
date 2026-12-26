@@ -31,7 +31,7 @@ const SCRIPTS: ReadonlyArray<readonly string[]> = [
   ["SELECT 1 -- a /* b\r AS x"],
   ["SELECT 1 /* a -- b */ AS x"],
   ["SELECT '-- c\r' AS x"],
-  // The review of #96's stored shapes (P2-B), as next/ stores and reads them.
+  // Stored DDL/view/trigger shapes as Minnow stores and reads them.
   [
     "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)",
     "INSERT INTO t VALUES (1, 1), (2, 2)",

@@ -1,4 +1,4 @@
-/** Uses only the pre-B8 owner API, so this semantic RED runs on the parent unchanged. */
+/** Live-query commit visibility oracle over the owner API. */
 import { expect, it } from "vitest";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { createLowerer } from "../lower/create.js";

@@ -1,8 +1,8 @@
 /**
- * A store in an earlier development layout is refused, typed, and left as it was (AGENTS.md: the
- * 1.0 rebuild's unreleased development formats are not supported predecessors; a refusal must not
- * mutate). The store is main's layout before #121 (manifest 16, commit body 9), written by main's
- * own code and frozen (`MAIN_LAYOUT_STORE`); this build writes manifest 17 and body 10. It is opened
+ * A store in an earlier development layout is refused, typed, and left as it was (AGENTS.md:
+ * unreleased pre-1.0 development formats are not supported predecessors; a refusal must not
+ * mutate). The frozen store (`MAIN_LAYOUT_STORE`) uses manifest 16 and commit body 9; this build
+ * writes manifest 17 and body 10. It is opened
  * through the ordinary write-path open over the simulated disk.
  *
  * The refusal comes from the extent space (`openExtentSpace`), before the write path opens. It

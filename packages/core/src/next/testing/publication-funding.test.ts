@@ -385,10 +385,10 @@ for (const seed of seedsFor("next-publication-pressure", [0x9b11, 0x9b12]))
   }, 600_000);
 
 /**
- * Astra's reproducer (#50 review): a flush's page-index growth was charged before its pin
- * funding, so a refused funding left that growth charged. After the workload, with or without
- * the flush's first funding refused, the write path's metadata charge must be exactly what its
- * state holds (write/engine.ts `residentMetadataBytes`: the root, the tables' directories and
+ * A flush's page-index growth must not be left charged if its pin funding is refused. After the
+ * workload, with or without the flush's first funding refused, the write path's metadata charge
+ * must be exactly what its state holds (write/engine.ts `residentMetadataBytes`: the root, the
+ * tables' directories and
  * page indexes, the runs' resident parts) plus its one remaining pin, the current state's
  * (storage/root-pins.ts `pinBytes`), as testing/native-write-pressure.test.ts checks its root
  * funding. A charge the refusal left behind is the difference.

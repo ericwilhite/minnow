@@ -1,8 +1,7 @@
 /**
- * The inputs of the pin memos follow every figure a view's pin reports (#71 r9 review P1 4 and its
- * N17 witness): what live readers keep (`ReaderRegistry.blockedBytes`) and a pin set's union
- * (`ViewPinSpace`) are kept under the reader registry's version, the engine's state-pin version and
- * the resident epoch (write/resident-epoch.ts).
+ * The inputs of the pin memos follow every figure a view's pin reports: what live readers keep
+ * (`ReaderRegistry.blockedBytes`) and a pin set's union (`ViewPinSpace`) are kept under the reader
+ * registry's version, the engine's state-pin version and the resident epoch (write/resident-epoch.ts).
  *
  * Law (memory/README.md "Execution admission", the memo list): a memo may only save reading an
  * unchanged figure again. Each case changes one figure without a reader opening, closing or
@@ -12,9 +11,8 @@
  * - a cold lookup through a dropped table's index runs opens run readers and grows one;
  * - a log recycle on an empty table supersedes a live view's root (the state-pin version).
  *
- * The reviewer's reductions. Before this, the first kept 18,778 B for a view holding 2,394 B and
- * lowered the governor's admission bound by 16,384 B; a real join then failed with XX000
- * (`StalePinFigureError`, preparation-credit seed 40014).
+ * Minimal reductions: a stale memo keeping 18,778 B for a view holding 2,394 B would lower the
+ * governor's admission bound by 16,384 B and fail a join with `StalePinFigureError` (XX000).
  */
 import { expect, it } from "vitest";
 import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
@@ -143,8 +141,7 @@ it("a log recycle on an empty table changes a live view's root without registeri
   }
 });
 
-// The #71 r9 review's P3: `blockedStateBytes` takes any iterable of states, and its one-state fast
-// path looked at the first two before reading them all again, so an iterator reported nothing.
+// `blockedStateBytes` takes any iterable of states and must consume an iterator only once.
 it("reads the states it is given once, whatever iterable carries them", async () => {
   const db = await new StorageCore().open();
   const path = db.harness.path;

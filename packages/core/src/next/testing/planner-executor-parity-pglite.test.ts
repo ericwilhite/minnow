@@ -1,5 +1,5 @@
 /**
- * PGlite 18.3 differential tests for Wave 10 Lane 3:
+ * PGlite 18.3 differential tests for planner/executor parity:
  * - GROUPING SETS / ROLLUP / CUBE over non-min-able types (bool, uuid) + wrappers + empty tables
  * - INSERT VALUES / SELECT without explicit column list (fewer values filled with DEFAULT/NULL, 42601 checks)
  * - Runtime values: CURRENT_TIMESTAMP -> TIMESTAMP assignment, RANDOM(), GEN_RANDOM_UUID()

@@ -762,7 +762,7 @@ it("yields cooperatively on wide JSON and array @>, hashes linear arrays, and ho
   }
 }, 60_000);
 
-it("enforces PostgreSQL @> top-level vs nested array-scalar containment rules across small, wide, constant, and dynamic inputs (R5)", async () => {
+it("enforces PostgreSQL @> top-level vs nested array-scalar containment rules across small, wide, constant, and dynamic inputs", async () => {
   await pair.run("DROP TABLE IF EXISTS j_nested_scalar");
   await pair.run(
     "CREATE TABLE j_nested_scalar (id INT PRIMARY KEY, a JSONB NOT NULL, b JSONB NOT NULL)",
@@ -800,7 +800,7 @@ it("enforces PostgreSQL @> top-level vs nested array-scalar containment rules ac
   await pair.run("DROP TABLE j_nested_scalar");
 }, 60_000);
 
-it("preserves full last validity word on 32-aligned non-null @> batches and matches PostgreSQL on single-scalar array containment (P2-2 #4, P3a)", async () => {
+it("preserves full last validity word on 32-aligned non-null @> batches and matches PostgreSQL on single-scalar array containment", async () => {
   // Open with default `memtableRows` (not `16`, which caps every row-group batch at 16 rows and
   // never hits `count % 32 === 0`). Both memtable and stored scans emit 2,048-row and 64-row
   // `flat`, `validity === null` batches that exercise `rem === 0` at `json-inspect.ts:1782` & `:1870`.

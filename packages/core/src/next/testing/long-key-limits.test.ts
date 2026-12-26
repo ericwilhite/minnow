@@ -1168,7 +1168,8 @@ function indexState(core: StorageCore, table = "t", name = "iw"): IndexState {
  * or invalid, as the writer left it, and the rows after the truncate must answer by index.
  * The truncate replaces only its own table's storage: a build on another table earlier in the
  * same body that met an oversized key without logging its invalidation is still refused
- * (RULINGS #112 r2: do not clear debts on truncate), unless that table is truncated later too.
+ * (truncate must not clear another table's pending invalidation debt), unless that table is
+ * truncated later too.
  */
 for (const seed of seedsFor("next-truncate-replaces-build", [0xb520, 0xb521]))
   it(`replays a build that a later truncate replaces (seed ${String(seed)})`, async () => {

@@ -2,11 +2,11 @@
  * A merge waiting in the governor for its credit, beside a statement that holds the writer turn
  * and the memory the merge waits for, never leaves the statement's requests waiting forever.
  *
- * The memtable now funds rows from the writer's idle commit and merge credit (statement-sizing
- * PR 2), so a merge that starts during a statement may have to grow its credit again. Its growth
- * is holder growth, served before every admission: the statement's next request waited behind a
- * merge that could only be served once the statement ended (a `GovernorStallError` here). While
- * it waits for its credit the merge is not yet running (`#merging` is set once it holds it), so
+ * The memtable funds rows from the writer's idle commit and merge credit, so a merge that starts
+ * during a statement may have to grow its credit again. Its growth is holder growth, served
+ * before every admission: the statement's next request would wait behind a merge that can only
+ * be served once the statement ends (a `GovernorStallError` here). While it waits for its credit
+ * the merge is not yet running (`#merging` is set once it holds it), so
  * the writer's holdings already count.
  *
  * Law (GOVERNOR-WAIT-POLICY point 5, next/memory/README.md): a request that could never be served
@@ -55,7 +55,7 @@ async function history(second: "free" | "reclaim", pin = false): Promise<readonl
   const h = new Harness("strict", "memory", 2, undefined, { merges: { mode: "manual", fanIn: 2 } });
   const governor = new Governor(32 * MiB);
   Object.defineProperty(h, "governor", { value: governor });
-  // The owners the writer's queued growth names (#71 r3 P1: the engine's one figure).
+  // The owners the writer's queued growth names (the engine's single figure).
   const owners: LentHoldings[] = [];
   const admitGroup = governor.admitGroup.bind(governor);
   governor.admitGroup = (options) => {
@@ -139,7 +139,7 @@ async function history(second: "free" | "reclaim", pin = false): Promise<readonl
       expect(named?.retained(0)).toBe(path.writerHoldings().retained(0));
       expect(await within(merge, 200), "the merge waits for its credit").toBe(PENDING);
       if (view !== null) {
-        // #71 review P1: what the reader pins lies inside the writer's grants, which the writer
+        // What the reader pins lies inside the writer's grants, which the writer
         // keeps whole while its growth is queued. The statement counts the pin and what the
         // writer keeps beyond it (`LentHoldings.retained(pinned)`): together, each byte once.
         const pinned = view.blockedBytes();

@@ -1,20 +1,20 @@
 /**
  * Explicit protocol fixtures, so the owner's composition
  * (owner/compose.ts) and protocol server (owner/server.ts) run end to end over **real lowering**
- * (lower/, B6, on main):
+ * (`lower/`):
  *
- * - `StandinWritePath` implements B3's `WritePath`: one writer slot (FIFO), transactions over a
+ * - `StandinWritePath` implements `WritePath`: one writer slot (FIFO), transactions over a
  *   copied state, savepoints, group commit with a controllable flush, strict/relaxed visibility,
  *   the request ledger (committed outcomes recorded once durable / applied), sequences, and a
- *   durable state through a persistence port (OPFS or IndexedDB in the browser lane). Its catalog is
+ *   durable state through a persistence port (OPFS or IndexedDB in the browser suite). Its catalog is
  *   lowering's `MemoryCatalog`, replayed from the catalog changes lowering produced.
- * - `StandinExecutor` implements B4's `Executor` by interpreting the plans lowering produces, for
+ * - `StandinExecutor` implements `Executor` by interpreting the plans lowering produces, for
  *   the subset the owner's tests use: `values`, `scan`, `keyLookup`, `project`, `filter`, and
  *   `modify` insert/update/delete with RETURNING; comparisons, DISTINCT FROM, lazy CASE,
  *   AND/OR/NOT, IS NULL, casts,
  *   arithmetic with PostgreSQL's errors, `nextval`/`currval`/`lastval`. Anything else is
- *   `UnsupportedPlanError`. Frames go through B4's real `ResultChannel` (window, releases,
- *   cancellation), with the RETURNING spool and the result grant as B4's contract states.
+ *   `UnsupportedPlanError`. Frames go through the real `ResultChannel` (window, releases,
+ *   cancellation), with the RETURNING spool and the result grant as the executor contract states.
  * - `withTestStatements` adds `SELECT spin($1)`, the latency lane's analytic load.
  *
  * They honour the contracts the composition depends on; they are not models of the real engines
@@ -332,7 +332,7 @@ export class StandinWritePath implements WritePath {
   readonly durability: "strict" | "relaxed";
   /**
    * Called with each statement's options as it opens (tests): the stand-in enforces no rules, so a
-   * test calls `options.rules(tableId)` as B3's write path would.
+   * test calls `options.rules(tableId)` as the real write path would.
    */
   onStatement: ((options: StatementOptions, catalog: CatalogView) => void) | null = null;
   ledger: RequestLedger;
@@ -748,7 +748,7 @@ const profile = (synchronous: boolean): ExecutionSummary["profile"] => ({
 });
 
 /**
- * One execution, following B4's contract (exec/executor.ts, exec/result.ts) where the owner can
+ * One execution, following the executor contract (exec/executor.ts, exec/result.ts) where the owner can
  * observe it:
  * - frames carry the run's `requiresLsn` (the view's observed LSN and every sequence block it drew
  *   from), so the owner's delivery rule waits for them under strict durability;
@@ -823,7 +823,7 @@ class StandinExecution implements Execution {
         this.cancel(signal.reason);
       };
       signal.addEventListener("abort", onAbort, { once: true });
-      // The listener lives only as long as the run (B4 removes its listeners the same way).
+      // The listener lives only as long as the run (the executor removes its listeners the same way).
       void this.delivered
         .catch(() => undefined)
         .finally(() => {
@@ -875,7 +875,7 @@ class StandinExecution implements Execution {
     if (this.#cancelled) return;
     this.#requiresLsn = Math.max(result.requiresLsn, view.observedLsn);
     const by = this.program.streamBy;
-    // Results larger than a frame stream asynchronously under the window, as B4's do.
+    // Results larger than a frame stream asynchronously under the window, as the real executor does.
     const streams = by !== null && result.rows.length > by;
     const summary: ExecutionSummary = {
       rowCount: this.program.kind === "modify" ? result.affected : result.rows.length,
@@ -891,7 +891,7 @@ class StandinExecution implements Execution {
         this.#charge(bytes);
         this.#spool = { rows: result.rows, bytes };
       }
-      // B4 ends the statement before `executed` (deferred checks): asynchronous.
+      // The executor ends the statement before `executed` (deferred checks): asynchronous.
       void statement.end().then(() => {
         if (this.#cancelled) return;
         if (!spool) void this.#emit(result.rows, null);
@@ -1052,7 +1052,7 @@ export class StandinExecutor implements Executor {
   /** Observe immutable rule programs without borrowing a native statement evaluator. */
   onExecute: ((request: ExecuteRequest) => void) | null = null;
 
-  /** Frame bytes still charged across every execution (B4's accounting). */
+  /** Frame bytes still charged across every execution (executor accounting). */
   get outstandingBytes(): number {
     let bytes = 0;
     for (const channel of this.channels) bytes += channel.outstandingBytes;
