@@ -13,13 +13,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { compileQuery } from "../../engine/query.js";
-import {
-  FRONT_END_STATES,
-  frontEndError,
-  frontEndSqlState,
-  PlanningError,
-} from "../lower/errors.js";
+import { FRONT_END_STATES, frontEndSqlState, PlanningError } from "../lower/errors.js";
 import { LoweredDatabase } from "./lowering-harness.js";
 import { pgOutcome } from "./pglite-oracle.js";
 
@@ -71,7 +65,7 @@ const SETUP = ["CREATE TABLE a (id integer, v integer)", "CREATE TABLE b (id int
  * front-end message prefix it must fail with. The code is PGlite's, except "accepted": a
  * refusal of SQL PostgreSQL runs (0A000).
  */
-const CASES: ReadonlyArray<readonly [sql: string, message: string, source?: "published"]> = [
+const CASES: ReadonlyArray<readonly [sql: string, message: string]> = [
   ["UPDATE a SET v = 1 RETURNING count(*)", "RETURNING cannot use aggregate functions"],
   [
     "CREATE TABLE t (a int, b int GENERATED ALWAYS AS (a + 1) STORED, c int GENERATED ALWAYS AS (b + 1) STORED)",
@@ -131,7 +125,6 @@ const CASES: ReadonlyArray<readonly [sql: string, message: string, source?: "pub
   ["SELECT sum() FROM a", "SUM requires exactly one argument"],
   ["SELECT substring()", "SUBSTRING requires a string argument"],
   ["SELECT date_trunc('month')", "DATE_TRUNC requires a unit and a datetime argument"],
-  ["SELECT CAST(1 AS notatype)", "Unsupported CAST target: ", "published"],
   [
     "CREATE TABLE identity_mode_missing(id INTEGER GENERATED AS IDENTITY)",
     "IDENTITY requires ALWAYS or BY DEFAULT",
@@ -196,26 +189,6 @@ const CASES: ReadonlyArray<readonly [sql: string, message: string, source?: "pub
   [
     "SELECT count(*) OVER (ORDER BY id ROWS BETWEEN INTERVAL '1 day' PRECEDING AND CURRENT ROW) FROM a",
     "argument of ROWS must be type bigint, not type interval",
-  ],
-  [
-    "SELECT count(*) OVER (ORDER BY id ROWS BETWEEN -1 PRECEDING AND CURRENT ROW) FROM a",
-    "frame starting offset must not be negative",
-    "published",
-  ],
-  [
-    "SELECT count(*) OVER (ORDER BY id GROUPS BETWEEN CURRENT ROW AND -2 FOLLOWING) FROM a",
-    "frame ending offset must not be negative",
-    "published",
-  ],
-  [
-    "SELECT count(*) OVER (ORDER BY id RANGE BETWEEN NULL PRECEDING AND CURRENT ROW) FROM a",
-    "frame starting offset must not be null",
-    "published",
-  ],
-  [
-    "SELECT count(*) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND NULL FOLLOWING) FROM a",
-    "frame ending offset must not be null",
-    "published",
   ],
   [
     "SELECT count(*) OVER (ORDER BY id ROWS BETWEEN 1e400 PRECEDING AND CURRENT ROW) FROM a",
@@ -297,25 +270,10 @@ const CASES: ReadonlyArray<readonly [sql: string, message: string, source?: "pub
   ["SELECT id FROM a GROUP BY 2", "GROUP BY position 2 is not in select list"],
   // Refusals of SQL PostgreSQL runs.
   [
-    "SELECT id FROM a GROUP BY id HAVING max(v) > (SELECT max(v) FROM b WHERE b.id = a.id)",
-    "Correlated subqueries are supported only as top-level WHERE conditions",
-    "published",
-  ],
-  [
-    "SELECT id FROM a WHERE id IN (SELECT a.id FROM b)",
-    "Correlated IN subqueries support only",
-    "published",
-  ],
-  [
     "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
     "SET SESSION CHARACTERISTICS AS TRANSACTION is not supported",
   ],
   ["BEGIN ISOLATION LEVEL SERIALIZABLE", "BEGIN ISOLATION LEVEL SERIALIZABLE is not supported"],
-  [
-    "SELECT count(*) OVER (ORDER BY id RANGE BETWEEN '1' PRECEDING AND CURRENT ROW) FROM a",
-    "Window frame offsets other than numeric literals are not supported",
-    "published",
-  ],
 ];
 
 describe("every pattern's code against PostgreSQL", () => {
@@ -326,17 +284,13 @@ describe("every pattern's code against PostgreSQL", () => {
       await pg.exec(sql);
     }
     const reached = new Set<string>();
-    for (const [sql, message, source] of CASES) {
+    for (const [sql, message] of CASES) {
       let failure: PlanningError | null = null;
       try {
-        // The published compiler retains these refusals; typed lowering defers offset
-        // validation to execution and supports the formerly refused FULL join shape.
-        if (source === "published") compileQuery(sql);
-        else next.lower(sql);
+        next.lower(sql);
       } catch (error) {
-        const mapped = source === "published" ? frontEndError(error) : error;
-        if (!(mapped instanceof PlanningError)) throw mapped;
-        failure = mapped;
+        if (!(error instanceof PlanningError)) throw error;
+        failure = error;
       }
       if (failure === null) throw new Error(`${sql} lowered`);
       const cause = failure.cause instanceof Error ? failure.cause.message : failure.message;

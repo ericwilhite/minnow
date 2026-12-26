@@ -1,5 +1,5 @@
 /**
- * Subqueries joined to a float column (next/ only).
+ * Subqueries joined to a float column.
  *
  * The rewrites of a correlated subquery, and of an IN, join the subquery's rows grouped by the
  * columns they are joined by, so a row finds one group at most. Comparing a BIGINT or a NUMERIC

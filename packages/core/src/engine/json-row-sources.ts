@@ -1,5 +1,5 @@
 /**
- * The set-returning JSON functions in FROM (next/ only): how the plan spells
+ * The set-returning JSON functions in FROM: how the plan spells
  * `FROM p, jsonb_array_elements(p.doc) AS x`.
  *
  * - The source is a recursive source whose `rows` names the function, as GENERATE_SERIES is one
@@ -21,7 +21,7 @@ import type {
 } from "../plan/model.js";
 import { mint } from "./minted-names.js";
 
-export interface JsonRowsFunction {
+interface JsonRowsFunction {
   readonly binary: boolean;
   readonly rows: "elements" | "members" | "keys";
   readonly text: boolean;

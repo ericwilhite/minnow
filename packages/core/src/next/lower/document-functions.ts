@@ -1,5 +1,5 @@
 /**
- * The JSON operators and functions only next/ has (engine/next-functions.ts), typed as PostgreSQL
+ * The JSON operators (engine/json-operators.ts) and functions, typed as PostgreSQL
  * types them: an operand of unknown type takes the type the operator's other operand asks for.
  */
 import type { PhysicalType } from "../types.js";

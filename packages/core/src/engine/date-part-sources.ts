@@ -1,4 +1,4 @@
-/** Preserve native DATE_PART identity without changing the shipped EXTRACT alias or public DTO. */
+/** The EXTRACT calls written as DATE_PART, whose result is a float8. */
 const sources = new WeakSet();
 let present = false;
 export function isDatePart(value: object): boolean {

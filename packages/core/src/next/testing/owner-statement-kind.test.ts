@@ -1,7 +1,6 @@
 /**
  * The client's statement classifier (owner/sequence.ts `classifyStatementText`) against its
- * authority, the front end itself as next/ compiles (engine/query.ts `compileStatement` under
- * `compileWithDeclaredTypes`), on generated spellings:
+ * authority, the front end itself (engine/query.ts `compileStatement`), on generated spellings:
  * every transaction-control form the front end accepts, savepoints, reads and writes whose
  * literals hide `;` and keywords, in random letter case, with quoted keywords, comments (a line
  * comment ended by a carriage return; bracketed comments nested, as the front end nests them, one
@@ -14,7 +13,7 @@
  */
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { compileStatement, compileWithDeclaredTypes } from "../../engine/query.js";
+import { compileStatement } from "../../engine/query.js";
 import { STATEMENT_KIND_STATES, createReach } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { classifyStatementText, type StatementKind } from "../owner/sequence.js";
@@ -134,8 +133,7 @@ const text = fc
 function authority(sql: string): StatementKind | "error" {
   let compiled: ReturnType<typeof compileStatement>;
   try {
-    // As next/ compiles it: a `--` comment ends at a carriage return there (0.x: a line feed).
-    compiled = compileWithDeclaredTypes(() => compileStatement(sql));
+    compiled = compileStatement(sql);
   } catch {
     return "error";
   }

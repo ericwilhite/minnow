@@ -4,15 +4,12 @@
  * Law (PostgreSQL 18, sql-syntax-lexical "Operator Precedence" and gram.y; numeric_in):
  * - `::` binds tighter than prefix `-`: `-'1.5'::numeric` is -('1.5'::numeric), `-1.5::int` is
  *   -(1.5::int) = -2, `-2::text` is - applied to text (42883), and `-9223372036854775808::int8`
- *   casts 9223372036854775808 first (22003). Before, the shared front end read `(-x)::t`, so the
- *   minus met an untyped literal or parameter as an integer (22P02 "type integer: 1.5").
+ *   casts 9223372036854775808 first (22003).
  * - Prefix `-` keeps its operand's type (`-` is a unary operator per type): `-c` of a smallint is
  *   a smallint, and 22003 for -32768; of a real, a real. An operand of unknown type (`-'1'`,
  *   `-$1`, `-NULL`) has no single operator: 42725.
  * - A constant with a point and no digits after it adds no fraction digit: `5.` is the numeric 5,
  *   `5.e1` is 50, `1_000.` is 1000.
- * The 0.x engine keeps its own reading (it shares the parser; the change runs only under
- * `compileWithDeclaredTypes`, which only next/ uses).
  *
  * Each case runs on PGlite and on next/: the same SQLSTATE, or the same result type and text.
  *

@@ -1,13 +1,13 @@
 /**
- * Names the engine makes are made in one place, `minted-names.ts`, and under next/ no SQL text
- * can spell them (#109 r2 ruling): no other source file in the shared front end or next/ writes an
- * engine name's spelling, or a NUL, itself.
+ * Names the engine makes are made in one place, `minted-names.ts`, and no SQL text can spell them:
+ * no other source file in the front end or next/ writes an engine name's spelling, or a NUL,
+ * itself.
  */
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { describe, expect, it } from "vitest";
 import { displayNames, isMinted, mint, qualifiedOutput } from "../../engine/minted-names.js";
-import { compileQuery, compileWithDeclaredTypes } from "../../engine/query.js";
+import { compileQuery } from "../../engine/query.js";
 
 const SRC = join(import.meta.dirname, "..", "..");
 
@@ -21,8 +21,8 @@ function sources(dir: string): string[] {
   });
 }
 
-/** The old spellings of engine-made names, as a string or template literal opens them. */
-const OLD_SPELLINGS =
+/** Labels in parentheses that would stand for a source or column, as a literal opens them. */
+const READABLE_NAMES =
   /["'`](?:\((?:dual|distinct|ordered|bound view|merge source|locator|mark|bm25|exists row|subquery catalog|full row|series stop|series step)\)|\((?:window|order|recursive|derived|union|group|argument|aggregate|old|passthrough|returning parameter|full marker|full column|full result|json table|window column|window visible|order visible) ?\$\{|\((?:window|order) \d+\)|__catalog_cte|__view_source|corr_\$\{|\$\{\w+\}_\$\{String\()/u;
 
 /**
@@ -51,21 +51,19 @@ describe("engine-made names", () => {
   it("are spelled only in minted-names.ts", () => {
     // A block's `sql` text label (\`#queryExpression("(merge source)")\`) describes; it names nothing.
     const label = /(#queryExpression|#selectBlock|#setTerm|#unionMember|\bsql:)\s*\(?\s*"\(/u;
-    expect(lines(files, (line) => OLD_SPELLINGS.test(line) && !label.test(line))).toEqual([]);
+    expect(lines(files, (line) => READABLE_NAMES.test(line) && !label.test(line))).toEqual([]);
   });
 
   it("are never joined from parts with an underscore outside PostgreSQL's own default names", () => {
-    // #109 r4 sweep: a template that joins a name and a suffix (`${base}_${n}`, `corr_${n}`)
-    // made a name SQL text could spell. The only joins left are names PostgreSQL itself makes
-    // in the user's namespace (constraint, key and sequence names, the RI trigger sort name),
-    // and benchmark data.
-    // Each template is matched whole against the exact list: a suffix such as `_key` or a second
-    // template on the line must not let another join through (#109 r4 gate). It reads each line
-    // on its own, so it does not see a join written with `+`, `.join` or another separator, a
-    // template split over lines, one nested in another template's `${}`, or one after a stray
-    // backtick on its line (in a string, regex or comment); and an allowed template's text passes
-    // wherever it appears (#109 r5 gate). The guard for F7 is the NUL unit test below; this check
-    // is a tripwire for the plain form.
+    // A template that joins a name and a suffix (`${base}_${n}`, `corr_${n}`) makes a name SQL
+    // text can spell. The only joins allowed are names PostgreSQL itself makes in the user's
+    // namespace (constraint, key and sequence names, the RI trigger sort name), and benchmark
+    // data. Each template is matched whole against the exact list: a suffix such as `_key` or a
+    // second template on the line must not let another join through. It reads each line on its
+    // own, so it does not see a join written with `+`, `.join` or another separator, a template
+    // split over lines, one nested in another template's `${}`, or one after a stray backtick on
+    // its line; and an allowed template's text passes wherever it appears. The NUL test below is
+    // the guard; this check is a tripwire for the plain form.
     const joined = /(?:\$\{[^}]+\}_|_\$\{)/u;
     const postgres = new Set([
       '`${table}_${names.join("_")}_fkey`',
@@ -101,31 +99,24 @@ describe("engine-made names", () => {
     );
   });
 
-  it("cannot be spelled in next/'s SQL, and keep the 0.x spellings", () => {
-    const native = compileWithDeclaredTypes(() => mint("window column", 0));
-    expect(native).toContain("\u0000");
-    expect(isMinted(native)).toBe(true);
-    expect(mint("window column", 0)).toBe("(window column 0)");
-    expect(mint("dual")).toBe("(dual)");
-    expect(displayNames(`column "${native}" does not exist`)).toBe(
+  it("cannot be spelled in SQL", () => {
+    const name = mint("window column", 0);
+    expect(name).toContain("\u0000");
+    expect(isMinted(name)).toBe(true);
+    expect(displayNames(`column "${name}" does not exist`)).toBe(
       'column "(window column 0)" does not exist',
     );
-    expect(() => compileWithDeclaredTypes(() => compileQuery(`SELECT 1 AS "${native}"`))).toThrow(
+    expect(() => compileQuery(`SELECT 1 AS "${name}"`)).toThrow(
       "Unsupported SQL character: U+0000",
     );
-    expect(compileQuery(`SELECT 1 AS "a\u0000b"`).select[0]?.alias).toBe("a\u0000b");
   });
 
-  it("number a repeated output so SQL cannot spell it, and keep 0.x's c_2", () => {
-    // #109 r4 gate: the property draws only c_2 and c_3, so `c2` or `c-2` would pass it.
-    const aliases = (sql: string) => compileQuery(sql).select.map((item) => item.alias);
-    const sql = "SELECT 1 AS c, 2 AS c, 3 AS c";
-    const native = compileWithDeclaredTypes(() => aliases(sql));
-    expect(native[0]).toBe("c");
-    expect(new Set(native).size).toBe(3);
-    for (const alias of native.slice(1)) expect(alias).toContain("\u0000");
-    expect(aliases(sql)).toEqual(["c", "c_2", "c_3"]);
+  it("number a repeated output so SQL cannot spell it", () => {
+    const aliases = compileQuery("SELECT 1 AS c, 2 AS c, 3 AS c").select.map((item) => item.alias);
+    expect(aliases[0]).toBe("c");
+    expect(new Set(aliases).size).toBe(3);
+    for (const alias of aliases.slice(1)) expect(alias).toContain("\u0000");
     // A wildcard key never takes a numbered twin's form, whatever the alias (`FROM t "2", t y`).
-    expect(compileWithDeclaredTypes(() => qualifiedOutput("2", "c"))).not.toBe(native[1]);
+    expect(qualifiedOutput("2", "c")).not.toBe(aliases[1]);
   });
 });

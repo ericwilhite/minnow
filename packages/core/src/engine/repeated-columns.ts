@@ -2,7 +2,7 @@
  * `SELECT x FROM (SELECT 1 AS x, 2 AS x) q`: a derived table, a CTE or a set operation may return
  * two columns of one name. `*` returns both, and a reference to the name is ambiguous. The engine
  * numbers the repeated columns (`numbered`, `qualifiedOutput`), so after this check the name alone
- * is the first of them (next/ only).
+ * is the first of them.
  */
 import type { CompiledQuery, Expression, JoinPlan, TableSource } from "../plan/model.js";
 import { nestedBlocks } from "./lateral-probes.js";

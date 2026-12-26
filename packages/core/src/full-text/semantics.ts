@@ -373,10 +373,7 @@ export function ftsMatchTruth(
  * Per-term frequencies of the query's terms in one token list, aligned with the term order.
  * A document matches when every slot is non-zero.
  */
-export function termFrequencies(
-  tokens: readonly string[],
-  terms: readonly FtsQueryTerm[],
-): number[] {
+function termFrequencies(tokens: readonly string[], terms: readonly FtsQueryTerm[]): number[] {
   const frequencies = new Array<number>(terms.length).fill(0);
   for (const token of tokens) {
     for (let index = 0; index < terms.length; index += 1) {

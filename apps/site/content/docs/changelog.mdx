@@ -84,6 +84,13 @@ for the semver and stored-format compatibility policy.
     `"minnow-devtools"`.
   - `@minnowdb/kysely`: `MinnowKyselyDriver`, `MinnowKyselyIntrospector`, `MinnowQueryCompiler` →
     `createKysely()` or `MinnowDialect`.
+- **The parser reads the engine's SQL (`@minnowdb/core`, `@minnowdb/devtools`).** `compileQuery()` and
+  `compileStatement()` from `@minnowdb/core/query` read an older dialect: they refused SQL the
+  database runs, such as `LAG` with a computed offset or a correlated subquery in `HAVING`, and the
+  devtools editor marked it as an error. They now read the same SQL as the database. The syntax trees
+  they return also say more, such as the declared width of a number. `compileStatement()` still
+  refuses a few forms that its result cannot describe. See
+  [inspecting schemas and SQL capabilities](/docs/reference/extending#inspecting-schemas--sql-capabilities).
 - **`typedTable()` reads (`@minnowdb/core`).** `rows()` is replaced by `get(key)` and
   `all({ where, orderBy, limit })`. `update()` and `delete()` refuse duplicate keys.
 - **Core is a peer dependency (`@minnowdb/kysely`, `@minnowdb/react`, `@minnowdb/export`,

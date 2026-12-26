@@ -15,7 +15,7 @@ const INT16_MAX = 32_767;
 const INT64_MIN = -(2n ** 63n);
 const INT64_MAX = 2n ** 63n - 1n;
 
-export type ColumnStateInput = Pick<AnyColumn, "type" | "isNullable" | "isUnique"> &
+type ColumnStateInput = Pick<AnyColumn, "type" | "isNullable" | "isUnique"> &
   Partial<
     Pick<
       AnyColumn,

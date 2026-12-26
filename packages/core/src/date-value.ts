@@ -6,7 +6,7 @@ const intrinsicDateGetTime = Date.prototype.getTime;
 // eslint-disable-next-line @typescript-eslint/unbound-method -- See the getTime capture above.
 const intrinsicDateToISOString = Date.prototype.toISOString;
 
-/** Rebuild parser provenance only. Weak keys follow literal lifetime; no Date or published type changes. */
+/** The text of a TIMESTAMP literal, by the Date the parser made of it. */
 export const timestampLiteralSources = new WeakMap<Date, string>();
 
 /** Whether `value` is a `Date` of any realm, by its internal `[[DateValue]]` slot. */
@@ -33,13 +33,6 @@ export function copyDate(value: Date): Date {
 /** Formats a Date's internal value without invoking an instance override. */
 export function dateIsoString(value: Date): string {
   return intrinsicDateToISOString.call(value);
-}
-
-const MS_PER_DAY = 86_400_000;
-
-/** Whole days since 1970-01-01 for an epoch-millisecond value (floored, so negatives work). */
-export function epochDays(milliseconds: number): number {
-  return Math.floor(milliseconds / MS_PER_DAY);
 }
 
 /**

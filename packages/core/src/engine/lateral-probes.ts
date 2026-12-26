@@ -65,7 +65,6 @@ import {
   blockHasRowWindow,
   childExpressions,
   clonePlanTree,
-  declaredTypesActive,
   decorrelatedOriginOf,
   discardedExistsOf,
   expressionAliases,
@@ -174,7 +173,7 @@ function valueReferences(block: CompiledQuery): ReadonlySet<string> {
 }
 
 /** An outer column the subquery reads. The probe source has one column for each. */
-export interface OuterColumn {
+interface OuterColumn {
   readonly ref: StructuredOuterRef;
   /** The probe column's value: the outer column, or its text. */
   readonly value: Expression;
@@ -1438,7 +1437,7 @@ export function shareLateralPrefix(
   nextAlias: () => string,
   isTopLevel = false,
 ): number {
-  if (!declaredTypesActive() || !isLateralPrefixSharingEnabled()) return index;
+  if (!isLateralPrefixSharingEnabled()) return index;
   const isMutationBlock = mutationBaseExcludedJoinCount(block) > 0;
   // In the block of an UPDATE ... FROM or DELETE ... USING, `block.base` is the target and lowering
   // keeps only the joins, so the prefix is the FROM list alone: `joins[0 .. index - 1]`.

@@ -15,7 +15,7 @@ export interface SchemaDefinitionInput {
 export type DifferentialRow = Record<string, string | number | boolean | Date | null>;
 
 /**
- * Rebuild differential contract (version 1).
+ * The differential contract (version 1).
  *
  * Identity compares column names in projection order, statement kind, affected counts,
  * RETURNING rows, and values. Rows are a duplicate-preserving multiset unless the workload

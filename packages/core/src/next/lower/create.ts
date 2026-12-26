@@ -10,7 +10,6 @@ import type {
 } from "../access/catalog.js";
 import type { CreateTableInput } from "../../engine/catalog-mutations.js";
 import {
-  compileWithDeclaredTypes,
   compileWithVolatileRelations,
   namedPlaceholders,
   parsedNamedPlaceholders,
@@ -120,7 +119,7 @@ import { integerLiteralValue } from "./literals.js";
 import { createTriggerChange, protectTriggerChange } from "./triggers.js";
 import { rowOutputName } from "../../engine/json-call-sources.js";
 
-/** PostgreSQL settings SHOW answers with the current engine's fixed values. */
+/** PostgreSQL settings SHOW answers with, all fixed. */
 const SETTINGS: Readonly<Record<string, string>> = {
   search_path: "public",
   server_version: "16.0",
@@ -157,7 +156,7 @@ function resolveNamedPlaceholders(
     if (cached !== undefined) return cached;
   }
   if (!text?.includes("$")) return null;
-  return compileWithDeclaredTypes(() => namedPlaceholders(text));
+  return namedPlaceholders(text);
 }
 
 /** `text`: the statement's, whose `$n` decide which placeholders it names (42P18). */
@@ -532,8 +531,8 @@ function lowerStatementText(text: string, context: LoweringContext): LoweredStat
   const parsed = /^\s*WITH\b/iu.test(source)
     ? { statement: parseStatement(source) }
     : parseAny(source);
-  // Candidate matching deliberately preserves the legacy header grammar. Only the
-  // parsed statement kind distinguishes CTAS from AS inside ordinary DDL names/defaults.
+  // The clause scan does not read the header: only the parsed statement kind tells CTAS from an AS
+  // inside a name or a default.
   if (ctasData !== null && ("query" in parsed || parsed.statement.kind !== "create-table-as"))
     throw new PlanningError("WITH [NO] DATA requires CREATE TABLE AS", "42601");
   if ("query" in parsed) return lowerSelect(text, parsed.query, context);

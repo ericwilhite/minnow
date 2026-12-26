@@ -2521,14 +2521,14 @@
               "name": "compileQuery",
               "kind": "value",
               "declarations": [
-                "export declare function compileNativeQuery(sql: string, options?: CompileQueryOptions): CompiledQuery;"
+                "export declare function compileQuery(sql: string, options?: CompileQueryOptions): CompiledQuery;"
               ]
             },
             {
               "name": "compileStatement",
               "kind": "value",
               "declarations": [
-                "export declare function compileNativeStatement(sql: string): CompiledStatement;"
+                "export declare function compileStatement(sql: string): CompiledStatement;"
               ]
             },
             {

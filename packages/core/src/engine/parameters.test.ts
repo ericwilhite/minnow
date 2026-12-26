@@ -36,9 +36,8 @@ describe("parameter compilation", () => {
     expect(compileStatement("DELETE FROM people WHERE name = ?").parameterCount).toBe(1);
   });
 
-  it("rejects placeholders nested inside INSERT value expressions", () => {
-    expect(() => compileStatement("INSERT INTO people (score) VALUES (? + 1)")).toThrow(
-      "bare ? placeholder",
-    );
+  it("counts a placeholder inside an INSERT value expression", () => {
+    const insert = compileStatement("INSERT INTO people (score) VALUES (? + 1), (abs(?))");
+    expect(insert.parameterCount).toBe(2);
   });
 });

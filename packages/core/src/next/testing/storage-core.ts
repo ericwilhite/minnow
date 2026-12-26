@@ -1,5 +1,4 @@
 /** Differential/Node-bench adapter over B3's actual write path and B1's extent storage. */
-import type { DatabaseRow } from "../../engine/batch-types.js";
 import type { CreateTableInput } from "../../engine/catalog-mutations.js";
 import type { StoreKind } from "../../testing/differential-harness.js";
 import type { CatalogChange, TableDef } from "../access/catalog.js";
@@ -29,7 +28,12 @@ import type { Governor } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import { BATCH_ROWS, type Batch, type FlatVector } from "../vector/vector.js";
 import { Harness } from "../write/test-support.js";
-import type { NextCore, NextRows, NextStatementResult } from "./differential-adapter.js";
+import type {
+  DatabaseRow,
+  NextCore,
+  NextRows,
+  NextStatementResult,
+} from "./differential-adapter.js";
 
 export class StorageCore implements NextCore {
   lastProfile: ExecutionProfile | null = null;

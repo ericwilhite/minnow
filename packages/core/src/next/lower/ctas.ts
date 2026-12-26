@@ -1,7 +1,5 @@
-/** A legacy-compatible CTAS suffix candidate, not a SQL statement classifier.
- * The caller must validate the parsed CTAS kind: AS may occur inside a name/literal.
- * Unbounded lookbehind made Node 22 rescan the whole prefix at every position.
- */
+/** A statement that may end in a CTAS data clause. The caller checks that it parses as CREATE TABLE
+ * AS: an AS may stand inside a name or a literal. */
 const START = /^\s*CREATE\s+TABLE\b/iu;
 
 export interface CtasDataClause {
@@ -11,9 +9,8 @@ export interface CtasDataClause {
 
 /** One anchored prefix, disjoint backward whitespace runs and one bounded AS search.
  * Work is O(statement length), with no repeated regex searches/backtracking over prefixes.
- * No header grammar is duplicated here: qualified names, column lists and comments retain
- * the legacy candidate decision. Prefix/suffix separators remain whitespace-only, with an
- * optional terminal semicolon, then whitespace, just as before.
+ * The parser, not this scan, reads the header. The clause's words are separated by whitespace
+ * only, and one semicolon may follow, then whitespace.
  */
 export function ctasDataClause(text: string): CtasDataClause | null {
   const start = START.exec(text);

@@ -74,7 +74,7 @@ export interface TableIndex<TColumnName extends string = string> {
 }
 
 /** Normalized column specification inside a planned secondary-index migration step. */
-export interface NormalizedTableIndexColumn {
+interface NormalizedTableIndexColumn {
   readonly name: string;
   readonly direction: "asc" | "desc";
   readonly nulls?: "first" | "last";
@@ -101,7 +101,7 @@ export interface TableForeignKey<TColumnName extends string = string> {
  * The constraint name `migrate()` gives a declared relation. It matches the name the SQL parser
  * derives for an unnamed inline REFERENCES, so a table built either way has the same catalog.
  */
-export function foreignKeyName(tableName: string, columnName: string): string {
+function foreignKeyName(tableName: string, columnName: string): string {
   return `${tableName}_${columnName}_fkey`;
 }
 
@@ -153,14 +153,14 @@ export interface ColumnBuilder<
    * apart: AVG over an integer is NUMERIC.
    */
   readonly integer: TInteger;
-  /** Exact 1.0 SQL column width/type when narrowed beyond the 0.x base family. */
+  /** The SQL type's exact name, when `type` alone does not give it. */
   readonly declaredTypeName?: SchemaDeclaredType;
   /** Logical SQL semantics layered over the stable string storage encoding. */
   readonly sqlDomain?: SqlDomain;
   /** Present on `column.timestamp()`: a datetime whose SQL text carries no time zone. */
   readonly withoutTimeZone?: true;
   readonly defaultSpec?: ColumnDefault;
-  /** Literal default for 1.0 native value types (`bigint`, `bytea`) that 0.x `ColumnDefault` cannot hold. */
+  /** A literal default of a type `ColumnDefault` cannot hold (`bigint`, `bytea`). */
   readonly nativeDefaultValue?: bigint | Uint8Array;
   readonly generatedSpec?: { readonly kind: "stored"; readonly sql: string };
   /** Present on `column.enum()` builders: the closed set of values writes must draw from. */
@@ -633,7 +633,7 @@ export const column = {
       integer: true,
       declaredTypeName: "smallint",
     }),
-  /** Exact 32-bit SQL `INTEGER` / `INT4` (0.x safe-integer semantics). */
+  /** Exact 32-bit SQL `INTEGER` / `INT4`. */
   integer: () =>
     createColumn<"number", number, number, undefined, false, true>("number", { integer: true }),
   /**
@@ -1343,7 +1343,7 @@ export function isDestructiveStep(
  * the catalog still points at it. Each of these would leave a constraint or key referring to a
  * column no longer there, so the drop is refused rather than silently invalidating them.
  */
-export function assertColumnDroppable(record: CatalogTable, column: CatalogColumn): void {
+function assertColumnDroppable(record: CatalogTable, column: CatalogColumn): void {
   const where = `${record.name}.${column.name}`;
   if (
     record.uniqueKeyColumnId === column.id ||
@@ -1475,10 +1475,10 @@ function planConstraintChanges(
   }): string =>
     `${key.columns.join(",")} -> ${key.parentTable}.` +
     `${key.parentColumns.join(",")} ON DELETE ${key.onDelete}` +
-    // Legacy DSL declarations omit ON UPDATE and keep row-identity follow. A native
-    // explicit action must not silently look identical to that managed declaration.
+    // A declaration without ON UPDATE follows its parent's rekey. An explicit action must not
+    // look the same as that.
     (key.onUpdate === undefined || key.onUpdate === "follow" ? "" : ` ON UPDATE ${key.onUpdate}`);
-  // The legacy schema DSL calls its blocking default RESTRICT. Preserve an existing
+  // The schema DSL calls its blocking default RESTRICT. Preserve an existing
   // SQL NO ACTION constraint rather than rewriting it just to change that alias.
   const comparableKey = (key: Parameters<typeof describeKey>[0]): string =>
     describeKey(key.onDelete === "no action" ? { ...key, onDelete: "restrict" } : key);

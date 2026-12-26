@@ -1,4 +1,3 @@
-import { installWindowInputs } from "./window-inputs.js";
 import { isMinted, mint, NUL } from "../../engine/minted-names.js";
 import {
   entryName,
@@ -11,14 +10,11 @@ import { PlanningError } from "./errors.js";
 import { catalogDrop } from "../../engine/catalog-ddl-sources.js";
 import type { NativeStatement } from "./statements.js";
 /**
- * The front end's passes, run over the new catalog (lower/lowerer.ts steps 1–3): what
- * `MinnowDatabase.#applyCatalogRewrites` and `createPreparedColumnarQuery` run today, with each
- * catalog fact read from access/'s `CatalogView`.
+ * The front end's passes (lower/lowerer.ts steps 1–3), with each catalog fact read from access/'s
+ * `CatalogView`.
  *
- * Passes that only shape the current engine's execution are not run: key forwarding,
- * domain-literal normalization (lowering types constants by context), the timestamp-text and
- * integer-division annotations (types decide both), statement-clock substitution and WITH TIES
- * expansion (the IR has `clockSlot` and `sort.withTies`).
+ * No pass types a constant (lowering does, by context) or substitutes the statement clock or WITH
+ * TIES: the IR has `clockSlot` and `sort.withTies`.
  */
 import { expandedRowLock, strongestRowLock } from "../../engine/row-locking.js";
 import type { CatalogView } from "../access/catalog.js";
@@ -29,9 +25,8 @@ import {
   bindNativePendingSelectShapes,
   childExpressions,
   forEachNestedBlock,
-  compileNativeQuery,
-  compileNativeStatement,
-  compileWithDeclaredTypes,
+  compileQuery,
+  compileStatement,
   decorrelatedOriginOf,
   discardedExistsOf,
   expandNaturalJoins,
@@ -62,7 +57,7 @@ import { rejectRepeatedColumnReferences } from "../../engine/repeated-columns.js
 import {
   blockReferencesOutside,
   optimizeDerivedAfterBinding,
-  optimizeNativePlan,
+  optimizePlan,
   qualifyCorrelatedReferences,
   validateRecordedJoinScopes,
 } from "../../engine/optimizer.js";
@@ -265,8 +260,7 @@ export function frontEndCatalog(catalog: CatalogView): FrontEndCatalog {
 
 /** Parses one statement with declared widths. */
 export function parseStatement(text: string): NativeStatement {
-  installWindowInputs();
-  const parsed = compileWithDeclaredTypes(() => compileNativeStatement(text));
+  const parsed = compileStatement(text);
   const drop = catalogDrop(parsed);
   return parsed.kind === "drop-table" && drop
     ? {
@@ -292,18 +286,15 @@ export function parseAny(
 
 /** Parses a SELECT with declared widths. */
 export function parseQuery(text: string, options?: { readonly nested?: boolean }): CompiledQuery {
-  installWindowInputs();
   if (options?.nested === true) {
-    return compileWithDeclaredTypes(() => {
-      const parsed = compileNativeQuery(text, { optimize: false });
-      if (parsed.preserveUnoptimizedShape === true) {
-        delete parsed.preserveUnoptimizedShape;
-        return parsed;
-      }
-      return optimizeNativePlan(parsed, { nested: true });
-    });
+    const parsed = compileQuery(text, { optimize: false });
+    if (parsed.preserveUnoptimizedShape === true) {
+      delete parsed.preserveUnoptimizedShape;
+      return parsed;
+    }
+    return optimizePlan(parsed, { nested: true });
   }
-  return compileWithDeclaredTypes(() => compileNativeQuery(text));
+  return compileQuery(text);
 }
 
 const preparedQueries = new WeakSet<CompiledQuery>();
@@ -350,15 +341,15 @@ function markPreparedQuery(root: CompiledQuery): void {
 }
 
 /**
- * Runs the catalog and shape passes over a parsed query, in the current engine's order; the
- * shape passes repeat the wildcard binding as `createPreparedColumnarQuery` does (a no-op then).
+ * Runs the catalog and shape passes over a parsed query. The shape passes repeat the wildcard
+ * binding, which is then a no-op.
  */
 export function prepareQuery(
   parsed: CompiledQuery,
   catalog: CatalogView,
   options?: PrepareOptions,
 ): CompiledQuery {
-  return compileWithDeclaredTypes(() => prepareTypedQuery(parsed, catalog, options));
+  return prepareTypedQuery(parsed, catalog, options);
 }
 
 interface PrepareOptions {
@@ -399,18 +390,16 @@ export function prepareNestedQuery(
   ctes?: StatementCtes,
   outer?: OuterNames,
 ): CompiledQuery {
-  return compileWithDeclaredTypes(() => {
-    declareCtes(parsed, ctes);
-    const front = statementCatalog(catalog, ctes);
-    const columnsOf = (name: string): readonly string[] | undefined => front.columns.get(name);
-    const viewBody = createViewBodyResolver(catalog, front, columnsOf, ctes);
-    const prepared = prepareNestedBlock(parsed, front, columnsOf, viewBody, namedBy(outer));
-    markPreparedQuery(prepared);
-    return prepared;
-  });
+  declareCtes(parsed, ctes);
+  const front = statementCatalog(catalog, ctes);
+  const columnsOf = (name: string): readonly string[] | undefined => front.columns.get(name);
+  const viewBody = createViewBodyResolver(catalog, front, columnsOf, ctes);
+  const prepared = prepareNestedBlock(parsed, front, columnsOf, viewBody, namedBy(outer));
+  markPreparedQuery(prepared);
+  return prepared;
 }
 
-/** Bind quoted names by their original parts before legacy string-based qualification. */
+/** Bind quoted names by their original parts before string-based qualification. */
 function bindQuotedIdentifiers(
   plan: CompiledQuery,
   columnsOf: (name: string) => readonly string[] | undefined,
@@ -735,7 +724,7 @@ function prepareTypedQuery(
   if (blockHasSubqueries(plan)) {
     plan = separateAliases(plan, columnsOf);
     // A plan with a subquery comes back from the first step as a copy.
-    plan = optimizeNativePlan(qualifyCorrelatedReferences(plan, front.columns), {
+    plan = optimizePlan(qualifyCorrelatedReferences(plan, front.columns), {
       owned: true,
       resolvedNames: true,
       tableColumns: front.columns,
@@ -821,7 +810,7 @@ function withoutLateral(
 ): CompiledQuery {
   try {
     const separate = separateAliases(block, columnsOf);
-    return optimizeNativePlan(qualifyCorrelatedReferences(separate, front.columns, named), {
+    return optimizePlan(qualifyCorrelatedReferences(separate, front.columns, named), {
       resolvedNames: true,
       tableColumns: front.columns,
       spelling: columnSpellings(front.physicalTypes, typeOf),
@@ -893,7 +882,7 @@ function prepareNestedBlock(
   b = expandSourceColumnAliases(b, columnsOf);
   b = expandNaturalJoins(b, columnsOf);
   // `b` may contain inner subqueries correlated to a grandparent scope that is not visible in
-  // `b`'s FROM list, so optimizeNativePlan does not run on it: `from.ts:applySubquery` lowers any
+  // `b`'s FROM list, so optimizePlan does not run on it: `from.ts:applySubquery` lowers any
   // remaining correlated subqueries with the full outer scope chain. A LATERAL source has no
   // lowering of its own, so a query with one is rewritten here.
   if (blockHasLateral(b)) b = withoutLateral(b, front, columnsOf, typeOf, named);

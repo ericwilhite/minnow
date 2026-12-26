@@ -31,7 +31,7 @@ export type UnsupportedConstruct =
   | "correlatedSubquery"
   /** A function or operator overload with no kernel signature yet. */
   | "function"
-  /** A column type the new core's catalog cannot declare yet (an array of an unknown element). */
+  /** A column type the catalog cannot declare yet (an array of an unknown element). */
   | "columnType"
   /** An ALTER TABLE form beyond ADD / RENAME / DROP COLUMN. */
   | "alterTable"
@@ -89,7 +89,6 @@ export const FRONT_END_STATES: ReadonlyArray<readonly [RegExp, string]> = [
   ],
   // An argument type no overload takes: "UPPER requires a string argument".
   [/^\S+ (requires an? [\w ]+ argument|takes [\w ]+ arguments)$/u, "42883"],
-  [/^Unsupported CAST target: /u, "42704"],
   [/^IDENTITY sequence options /u, "0A000"],
   [/^IDENTITY requires ALWAYS or BY DEFAULT$/u, "42601"],
   [/^Conflicting identity declarations for column /u, "42601"],
@@ -111,8 +110,6 @@ export const FRONT_END_STATES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^ORDER BY .+ is ambiguous$/u, "42702"],
   [/^missing FROM-clause entry for table /u, "42P01"],
   [/^argument of (ROWS|GROUPS) must be type bigint, not type \S+$/u, "42804"],
-  [/^frame (starting|ending) offset must not be negative$/u, "22013"],
-  [/^frame (starting|ending) offset must not be null$/u, "22004"],
   [/^bigint out of range$/u, "22003"],
   [/^(LIMIT must not be negative|row count cannot be null in FETCH FIRST)/u, "2201W"],
   [/^OFFSET must not be negative$/u, "2201X"],

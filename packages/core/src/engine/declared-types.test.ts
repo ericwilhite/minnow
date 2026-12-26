@@ -1,23 +1,16 @@
 /**
- * Under `compileWithDeclaredTypes` the parser records each numeric type's declared width
- * (`declaredTypeName`) for lowering. Outside it (plain compilation via `@minnowdb/core/query`),
- * no extra field is emitted.
+ * The parser records what a declared type says beyond its base type: the PostgreSQL name of a
+ * numeric type (`declaredTypeName`) and a character type's length (`declaredLength`).
  */
 import { describe, expect, it } from "vitest";
 import type { Expression } from "../plan/model.js";
 import {
-  compileNativeCheckExpression,
-  compileNativeDefaultExpression,
+  compileCheckExpression,
+  compileDefaultExpression,
   compileQuery,
   compileStatement,
-  compileWithDeclaredTypes,
 } from "./query.js";
 import { encodeQueryIdentity } from "./query-identity.js";
-
-const WIDTHS_TABLE =
-  "CREATE TABLE t (a SMALLINT, b INT2, c INTEGER, d INT, e INT4, f BIGINT, g INT8, " +
-  "h REAL, i FLOAT4, j DOUBLE PRECISION, k FLOAT8, l FLOAT, m FLOAT(24), n FLOAT(25), " +
-  "o SERIAL, p BIGSERIAL, q SMALLSERIAL, r TEXT, s NUMERIC(10, 2), t TIMESTAMP, u INT[])";
 
 function createdColumns(sql: string) {
   const statement = compileStatement(sql);
@@ -34,16 +27,13 @@ function castTarget(sql: string): Extract<Expression, { kind: "literal" }> {
   return target;
 }
 
-describe("declared numeric type names for lowering", () => {
-  it("keeps native relation markers out of plain plans", () => {
-    const values = compileQuery("VALUES (1), (2)").base.union;
-    expect(values).toBeDefined();
-    expect(values).not.toHaveProperty("values");
-    expect(compileQuery("SELECT 1").base).not.toHaveProperty("noFrom");
-  });
-
+describe("declared type names", () => {
   it("records PostgreSQL's canonical name on every numeric column spelling", () => {
-    const columns = compileWithDeclaredTypes(() => createdColumns(WIDTHS_TABLE));
+    const columns = createdColumns(
+      "CREATE TABLE t (a SMALLINT, b INT2, c INTEGER, d INT, e INT4, f BIGINT, g INT8, " +
+        "h REAL, i FLOAT4, j DOUBLE PRECISION, k FLOAT8, l FLOAT, m FLOAT(24), n FLOAT(25), " +
+        "o SERIAL, p BIGSERIAL, q SMALLSERIAL, r TEXT, s NUMERIC(10, 2), t TIMESTAMP, u INT[])",
+    );
     const names = Object.fromEntries(
       Object.entries(columns).map(([name, column]) => [name, column.declaredTypeName]),
     );
@@ -70,18 +60,12 @@ describe("declared numeric type names for lowering", () => {
       t: undefined,
       u: undefined,
     });
-    // Every other field matches plain compilation.
-    const plain = createdColumns(WIDTHS_TABLE);
-    for (const [name, column] of Object.entries(columns))
-      expect({ ...column, declaredTypeName: undefined }, name).toEqual(plain[name]);
   });
 
-  it("records VARCHAR(n) and CHAR(n) widths (R17.4)", () => {
-    const columns = compileWithDeclaredTypes(() =>
-      createdColumns(
-        "CREATE TABLE w (a VARCHAR(20), b CHARACTER VARYING(5), c CHAR(3), d CHAR, e CHARACTER, " +
-          "f VARCHAR, g TEXT)",
-      ),
+  it("records VARCHAR(n) and CHAR(n) widths", () => {
+    const columns = createdColumns(
+      "CREATE TABLE w (a VARCHAR(20), b CHARACTER VARYING(5), c CHAR(3), d CHAR, e CHARACTER, " +
+        "f VARCHAR, g TEXT)",
     );
     expect(Object.values(columns).map((column) => column.declaredLength)).toEqual([
       { length: 20, fixed: false },
@@ -92,25 +76,15 @@ describe("declared numeric type names for lowering", () => {
       undefined,
       undefined,
     ]);
-    const plain = createdColumns("CREATE TABLE w (a VARCHAR(20), c CHAR(3))");
-    expect(plain.a).toEqual({ name: "a", type: "string", nullable: true });
-    compileWithDeclaredTypes(() => {
-      expect(castTarget("SELECT CAST(a AS VARCHAR(4)) FROM t")).toEqual({
-        kind: "literal",
-        value: "string",
-        declaredLength: { length: 4, fixed: false },
-      });
-    });
     expect(castTarget("SELECT CAST(a AS VARCHAR(4)) FROM t")).toEqual({
       kind: "literal",
       value: "string",
+      declaredLength: { length: 4, fixed: false },
     });
   });
 
-  it("records it on ADD COLUMN and JSON_TABLE columns", () => {
-    const statement = compileWithDeclaredTypes(() =>
-      compileStatement("ALTER TABLE t ADD COLUMN n INT2"),
-    );
+  it("records it on ADD COLUMN", () => {
+    const statement = compileStatement("ALTER TABLE t ADD COLUMN n INT2");
     if (statement.kind !== "add-column") throw new Error("Expected ADD COLUMN");
     expect(statement.column).toEqual({
       name: "n",
@@ -119,53 +93,42 @@ describe("declared numeric type names for lowering", () => {
       declaredTypeName: "smallint",
       nullable: true,
     });
-    const jsonTable = compileWithDeclaredTypes(() =>
-      compileQuery(
-        "SELECT x FROM JSON_TABLE('[{\"x\": 4}]', '$[*]' COLUMNS (x INT8 PATH '$.x')) AS j",
-      ),
-    );
-    expect(jsonTable).toBeDefined();
   });
 
   it("records it on CAST and :: targets, an ANY placeholder's array cast, and rule text", () => {
-    compileWithDeclaredTypes(() => {
-      expect(castTarget("SELECT CAST(a AS SMALLINT) FROM t")).toEqual({
-        kind: "literal",
-        value: "number-integer",
-        declaredTypeName: "smallint",
-      });
-      expect(castTarget("SELECT a::int8 FROM t")).toEqual({
-        kind: "literal",
-        value: "number-integer",
-        declaredTypeName: "bigint",
-      });
-      expect(castTarget("SELECT a::real FROM t").declaredTypeName).toBe("real");
-      expect(castTarget("SELECT CAST(a AS DOUBLE PRECISION) FROM t").declaredTypeName).toBe(
-        "double precision",
-      );
-      expect(castTarget("SELECT CAST(a AS FLOAT(10)) FROM t").declaredTypeName).toBe("real");
-      expect(castTarget("SELECT CAST(a AS TEXT) FROM t")).toEqual({
-        kind: "literal",
-        value: "string",
-      });
-      expect(castTarget("SELECT CAST(a AS NUMERIC(5, 1)) FROM t")).toEqual({
-        kind: "literal",
-        value: "numeric:5:1",
-      });
-      const any = compileQuery("SELECT a FROM t WHERE a = ANY($1::int2[])");
-      expect(JSON.stringify(any)).toContain('"declaredTypeName":"smallint"');
-      expect(JSON.stringify(compileNativeCheckExpression("a::int2 > 0", "c"))).toContain(
-        '"declaredTypeName":"smallint"',
-      );
-      expect(JSON.stringify(compileNativeDefaultExpression("CAST(1 AS BIGINT)"))).toContain(
-        '"declaredTypeName":"bigint"',
-      );
+    expect(castTarget("SELECT CAST(a AS SMALLINT) FROM t")).toEqual({
+      kind: "literal",
+      value: "number-integer",
+      declaredTypeName: "smallint",
     });
+    expect(castTarget("SELECT a::int8 FROM t")).toEqual({
+      kind: "literal",
+      value: "number-integer",
+      declaredTypeName: "bigint",
+    });
+    expect(castTarget("SELECT a::real FROM t").declaredTypeName).toBe("real");
+    expect(castTarget("SELECT CAST(a AS DOUBLE PRECISION) FROM t").declaredTypeName).toBe(
+      "double precision",
+    );
+    expect(castTarget("SELECT CAST(a AS FLOAT(10)) FROM t").declaredTypeName).toBe("real");
+    expect(castTarget("SELECT CAST(a AS TEXT) FROM t")).toEqual({
+      kind: "literal",
+      value: "string",
+    });
+    expect(castTarget("SELECT CAST(a AS NUMERIC(5, 1)) FROM t")).toEqual({
+      kind: "literal",
+      value: "numeric:5:1",
+    });
+    for (const [parsed, name] of [
+      [compileQuery("SELECT a FROM t WHERE a = ANY($1::int2[])"), "smallint"],
+      [compileCheckExpression("a::int2 > 0", "c"), "smallint"],
+      [compileDefaultExpression("CAST(1 AS BIGINT)"), "bigint"],
+    ] as const)
+      expect(JSON.stringify(parsed)).toContain(`"declaredTypeName":"${name}"`);
   });
 
   it("keeps widths apart in query identity, as PostgreSQL keeps them apart", () => {
-    const identity = (sql: string) =>
-      encodeQueryIdentity(compileWithDeclaredTypes(() => compileQuery(sql)).select[0]?.expression);
+    const identity = (sql: string) => encodeQueryIdentity(compileQuery(sql).select[0]?.expression);
     expect(identity("SELECT CAST(a AS SMALLINT) FROM t")).not.toBe(
       identity("SELECT CAST(a AS BIGINT) FROM t"),
     );
@@ -173,68 +136,26 @@ describe("declared numeric type names for lowering", () => {
       identity("SELECT CAST(a AS INTEGER) FROM t"),
     );
   });
-
-  it("restores the default after the scope, also when compilation throws", () => {
-    expect(() => compileWithDeclaredTypes(() => compileStatement("CREATE TABLE ("))).toThrow();
-    expect(createdColumns("CREATE TABLE t (a INT2)").a).not.toHaveProperty("declaredTypeName");
-    const nested = compileWithDeclaredTypes(() => {
-      compileWithDeclaredTypes(() => compileStatement("SELECT 1"));
-      return createdColumns("CREATE TABLE t (a INT2)");
-    });
-    expect(nested.a?.declaredTypeName).toBe("smallint");
-  });
 });
 
-describe("constants and statements stay typed under the scope", () => {
-  const scoped = (sql: string) =>
-    compileWithDeclaredTypes(() => compileQuery(sql)).select[0]?.expression;
-
-  it("keeps constant expressions typed inside the scope", () => {
-    expect(scoped("SELECT 1 + 2")).toMatchObject({ kind: "binary", operator: "+" });
-    expect(scoped("SELECT 32768::smallint")).toMatchObject({ kind: "call", name: "CAST" });
+describe("what the parser leaves to lowering", () => {
+  it("keeps constant expressions, whose types decide their value", () => {
+    const expression = (sql: string) => compileQuery(sql).select[0]?.expression;
+    expect(expression("SELECT 1 + 2")).toMatchObject({ kind: "binary", operator: "+" });
+    expect(expression("SELECT 32768::smallint")).toMatchObject({ kind: "call", name: "CAST" });
+    const insert = compileStatement("INSERT INTO t (a) VALUES (2147483647 + 1)");
+    if (insert.kind !== "insert") throw new Error("Expected INSERT");
+    expect(insert.rows[0]?.[0]).toMatchObject({ expression: { kind: "binary" } });
   });
 
-  it("keeps INSERT value expressions inside the scope", () => {
-    const sql = "INSERT INTO t (a) VALUES (2147483647 + 1)";
-    const typed = compileWithDeclaredTypes(() => compileStatement(sql));
-    if (typed.kind !== "insert") throw new Error("Expected INSERT");
-    expect(typed.rows[0]?.[0]).toMatchObject({ expression: { kind: "binary" } });
-  });
-
-  it("marks TRUNCATE and leaves bare ON CONFLICT names to lowering only inside the scope", () => {
-    expect(compileStatement("TRUNCATE t")).toEqual({ kind: "delete", table: "t", predicates: [] });
-    expect(compileWithDeclaredTypes(() => compileStatement("TRUNCATE t"))).toMatchObject({
-      truncate: true,
-    });
-    const sql = "INSERT INTO t (id, x) VALUES (1, 3) ON CONFLICT (id) DO UPDATE SET x = x + 1";
-    const plain = compileStatement(sql);
-    const typed = compileWithDeclaredTypes(() => compileStatement(sql));
-    if (plain.kind !== "insert" || typed.kind !== "insert") throw new Error("Expected INSERT");
-    expect(plain.onConflict?.assignments?.[0]?.expression).toMatchObject({
-      left: { kind: "column", reference: "t.x" },
-    });
-    expect(typed.onConflict?.assignments?.[0]?.expression).toMatchObject({
+  it("marks TRUNCATE, and keeps a bare name of ON CONFLICT as written", () => {
+    expect(compileStatement("TRUNCATE t")).toMatchObject({ kind: "delete", truncate: true });
+    const upsert = compileStatement(
+      "INSERT INTO t (id, x) VALUES (1, 3) ON CONFLICT (id) DO UPDATE SET x = x + 1",
+    );
+    if (upsert.kind !== "insert") throw new Error("Expected INSERT");
+    expect(upsert.onConflict?.assignments?.[0]?.expression).toMatchObject({
       left: { kind: "column", reference: "x" },
     });
-  });
-});
-
-describe("plain compilation stays free of declaredTypeName", () => {
-  it("adds no field outside the scope", () => {
-    const texts = [
-      WIDTHS_TABLE,
-      "ALTER TABLE t ADD COLUMN n INT2",
-      "SELECT CAST(a AS SMALLINT), a::int8, a::real, CAST(a AS FLOAT(3)) FROM t",
-      "SELECT a FROM t WHERE a = ANY($1::int2[])",
-      "SELECT x FROM JSON_TABLE('[{\"x\": 4}]', '$[*]' COLUMNS (x INT8 PATH '$.x')) AS j",
-      "INSERT INTO t (a) VALUES (CAST(1 AS INT2))",
-      "UPDATE t SET a = b::int4 WHERE c::float8 > 0",
-    ];
-    for (const text of texts)
-      expect(JSON.stringify(compileStatement(text)), text).not.toContain("declaredTypeName");
-    expect(JSON.stringify(compileQuery(texts[2] ?? ""))).not.toContain("declaredTypeName");
-    expect(JSON.stringify(compileNativeCheckExpression("a::int2 > 0", "c"))).not.toContain(
-      "declaredTypeName",
-    );
   });
 });

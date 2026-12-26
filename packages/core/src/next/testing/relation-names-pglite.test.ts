@@ -22,7 +22,6 @@ import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { mint, type MintKind } from "../../engine/minted-names.js";
-import { compileWithDeclaredTypes } from "../../engine/query.js";
 import { column, schema, table, type AnyTable, type TableOptions } from "../../engine/schema.js";
 import {
   createReach,
@@ -277,7 +276,7 @@ for (const seed of seedsFor("next-relation-names", [0xd0a1, 0xd0a2]))
 
 // The names the engine makes (#109 r2): each history draws one spelling and puts it in one role ×
 // clause where the engine builds a name of its own, beside a table `t (z, y)`. The spellings are
-// the engine's old ones (the 0.x spellings, which next/ made too), near misses of them, ordinary
+// printable ones an engine could have used for such names, near misses of them, ordinary
 // names (controls), and spellings that would hold NUL, raw or through U&"\0000": PostgreSQL has no
 // identifier holding NUL (08P01 for a raw one, 42601 for the escape), and next/ refuses either with
 // 0A000 (it reads no U& identifier at all), so no SQL text spells what `mint` makes.
@@ -664,12 +663,11 @@ for (const seed of seedsFor("next-relation-names", [0xd0a1, 0xd0a2]))
             const catalog = owner.core.harness.path.catalog;
             const view = catalog.views.find((v) => v.name === "sv");
             const source = catalog.tableByName("src");
-            const name = compileWithDeclaredTypes(() =>
+            const name =
               role !== "a stored view's source binding" &&
               role !== "a SQL table spelled like that binding without NUL"
                 ? mint(kind, ...parts)
-                : mint("view binding", view?.id ?? -1, "table", source?.id ?? -1),
-            );
+                : mint("view binding", view?.id ?? -1, "table", source?.id ?? -1);
             if (role === "a SQL table spelled like that binding without NUL") {
               stripped = quoteName(name.replaceAll("\u0000", ""));
               const q = stripped;

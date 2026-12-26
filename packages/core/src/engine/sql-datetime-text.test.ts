@@ -12,11 +12,16 @@ import {
   postgresIntervalText,
   postgresTimeText,
   postgresTimestampJsonText,
-  postgresTimestampText,
 } from "./sql-datetime-text.js";
-import { intervalDomainParts, intervalDomainValue, timeDomainValue } from "./sql-domains.js";
+import { intervalDomainValue, timeDomainValue } from "./sql-domains.js";
 
 const DAY = 86_400_000;
+
+/** The [months, days, microseconds] a tagged INTERVAL value carries. */
+function intervalParts(value: string | null): [number, number, number] {
+  if (value === null) throw new Error("the interval reads as NULL");
+  return JSON.parse(value.slice(value.indexOf("["))) as [number, number, number];
+}
 
 /** Instants across PostgreSQL's range: BC years, years below 1000, past 9999, every fraction. */
 function sampleInstants(): number[] {
@@ -92,14 +97,12 @@ describe("datetime text against PostgreSQL", () => {
         // Whole days plus the milliseconds into the day: exact, where to_timestamp's float8
         // seconds would round a far-future instant's fraction.
         const days = Math.floor(instant / DAY);
-        const result = await pg.query<{ zoned: string; local: string; zj: string; lj: string }>(
-          `SELECT t::text AS zoned, (t AT TIME ZONE 'UTC')::text AS local, to_json(t)::text AS zj, to_json(t AT TIME ZONE 'UTC')::text AS lj FROM (SELECT TIMESTAMPTZ 'epoch' + make_interval(days => $1::int) + $2::int * INTERVAL '1 millisecond' AS t) s`,
+        const result = await pg.query<{ zj: string; lj: string }>(
+          `SELECT to_json(t)::text AS zj, to_json(t AT TIME ZONE 'UTC')::text AS lj FROM (SELECT TIMESTAMPTZ 'epoch' + make_interval(days => $1::int) + $2::int * INTERVAL '1 millisecond' AS t) s`,
           [days, instant - days * DAY],
         );
         const row = result.rows[0];
         const ours = {
-          zoned: postgresTimestampText(instant, true),
-          local: postgresTimestampText(instant, false),
           zj: JSON.stringify(postgresTimestampJsonText(instant, true)),
           lj: JSON.stringify(postgresTimestampJsonText(instant, false)),
         };
@@ -131,7 +134,7 @@ describe("datetime text against PostgreSQL", () => {
             `${JSON.stringify([months, days, microseconds])}: ${ours} vs ${String(expected)}`,
           );
         }
-        const read = intervalDomainParts(intervalDomainValue(ours));
+        const read = intervalParts(intervalDomainValue(ours));
         if (JSON.stringify(read) !== JSON.stringify([months, days, microseconds])) {
           mismatches.push(`${ours} reads back as ${JSON.stringify(read)}`);
         }
@@ -168,9 +171,7 @@ describe("datetime text against PostgreSQL", () => {
         const result = await pg.query<{ text: string }>("SELECT $1::interval::text AS text", [
           spelling,
         ]);
-        const parts = intervalDomainParts(intervalDomainValue(spelling));
-        expect(parts, spelling).toBeDefined();
-        const [months = 0, days = 0, microseconds = 0] = parts ?? [];
+        const [months, days, microseconds] = intervalParts(intervalDomainValue(spelling));
         expect(postgresIntervalText(months, days, microseconds), spelling).toBe(
           result.rows[0]?.text,
         );

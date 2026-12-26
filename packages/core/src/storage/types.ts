@@ -21,8 +21,7 @@ function clonePlainValue(value: unknown): unknown {
   return copy;
 }
 
-export const simpleDataTypes = ["boolean", "number", "string", "datetime"] as const;
-export type SimpleDataType = (typeof simpleDataTypes)[number];
+export type SimpleDataType = "boolean" | "number" | "string" | "datetime";
 
 /** PostgreSQL logical domains layered over the four stable physical block encodings. */
 export type SqlDomain =

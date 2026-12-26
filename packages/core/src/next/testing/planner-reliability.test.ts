@@ -9,13 +9,8 @@
  *   lexer, lowerParameterized direct literal classification, and zero-alloc columnsIn.
  */
 import { describe, expect, it } from "vitest";
-import {
-  compileQuery,
-  compileWithDeclaredTypes,
-  parsedNamedPlaceholders,
-} from "../../engine/query.js";
+import { compileQuery, parsedNamedPlaceholders } from "../../engine/query.js";
 import { SqlCompileError } from "../../engine/errors.js";
-import { optimizeNativePlan } from "../../engine/optimizer.js";
 import type { Rel, ScalarExpr } from "../ir/ir.js";
 import { columnsIn, PlanBuilder } from "../lower/plan.js";
 import { lowerFrom } from "../lower/from.js";
@@ -350,22 +345,6 @@ describe("Reliability 5: calendar equality rewrites", () => {
       await core.close();
     }
   });
-
-  it("maps 2-digit years accurately in optimizer.ts", () => {
-    const plan = optimizeNativePlan(
-      compileQuery("SELECT id FROM events WHERE EXTRACT(YEAR FROM at) = 50"),
-    );
-    expect(plan.predicates[0]?.operator).toBe(">=");
-    expect(plan.predicates[1]?.operator).toBe("<");
-    const start = plan.predicates[0]?.right;
-    const end = plan.predicates[1]?.right;
-    expect(
-      start?.kind === "literal" && start.value instanceof Date && start.value.getUTCFullYear(),
-    ).toBe(50);
-    expect(end?.kind === "literal" && end.value instanceof Date && end.value.getUTCFullYear()).toBe(
-      51,
-    );
-  });
 });
 
 describe("Reliability 6: quoted identifier provenance in optimizer rewrites", () => {
@@ -589,14 +568,14 @@ describe("Performance 3: transitive & LEFT JOIN constant propagation", () => {
 
 describe("Performance 4-6: single-pass placeholders, lowerParameterized, columnsIn", () => {
   it("captures namedPlaceholders on parsed plans in a single pass", () => {
-    const plan = compileWithDeclaredTypes(() =>
-      compileQuery("SELECT $2 AS b, $1 AS a, 'it''s $99' AS s, $tag$hello $88$tag$ AS d"),
+    const plan = compileQuery(
+      "SELECT $2 AS b, $1 AS a, 'it''s $99' AS s, $tag$hello $88$tag$ AS d",
     );
     const named = parsedNamedPlaceholders(plan);
     expect(named).toBeInstanceOf(Set);
     expect([...(named ?? [])].sort((a, b) => a - b)).toEqual([0, 1]);
 
-    const positional = compileWithDeclaredTypes(() => compileQuery("SELECT ? AS a, ? AS b"));
+    const positional = compileQuery("SELECT ? AS a, ? AS b");
     expect(parsedNamedPlaceholders(positional)).toBeNull();
   });
 
@@ -862,9 +841,7 @@ describe("Council regressions (B2, B3, B4)", () => {
     const ldb = new LoweredDatabase();
     ldb.execute("CREATE TABLE a (id integer PRIMARY KEY, k integer)");
     ldb.execute("CREATE TABLE o (id integer PRIMARY KEY, k integer)");
-    const raw = compileWithDeclaredTypes(() =>
-      compileQuery("SELECT count(*) FROM a NATURAL JOIN o"),
-    );
+    const raw = compileQuery("SELECT count(*) FROM a NATURAL JOIN o");
     const builder = new PlanBuilder(
       ldb.catalog.view,
       {

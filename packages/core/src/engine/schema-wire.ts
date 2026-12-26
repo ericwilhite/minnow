@@ -22,7 +22,7 @@ import { wireColumnFromState, wireTable } from "./schema-table-core.js";
  * fields `planMigration` reads, and the worker host rebuilds real builders from them.
  */
 
-export interface WireColumn {
+interface WireColumn {
   readonly type: SchemaColumnType;
   readonly isNullable: boolean;
   readonly isUnique: boolean;
@@ -47,7 +47,7 @@ export interface WireColumn {
   readonly nativeBackfillValue?: bigint | Uint8Array;
 }
 
-export interface WireTable {
+interface WireTable {
   readonly name: string;
   readonly columns: Record<string, WireColumn>;
   readonly primaryKey?: readonly string[];
@@ -58,7 +58,7 @@ export interface WireTable {
   readonly indexes?: readonly TableIndex[];
 }
 
-export interface WireView {
+interface WireView {
   readonly name: string;
   readonly sql: string;
   readonly columns: Record<string, WireColumn>;

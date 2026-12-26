@@ -321,7 +321,7 @@ export function jsonDomainValue(value: unknown, binary: boolean): string | null 
   );
 }
 
-export function uuidDomainValue(value: unknown): string | null {
+function uuidDomainValue(value: unknown): string | null {
   if (value === null || value === undefined) return null;
   if (typeof value !== "string") throw new TypeError("UUID accepts a string value");
   assertBoundedDomainString(value, "UUID value");
@@ -335,7 +335,7 @@ export function uuidDomainValue(value: unknown): string | null {
 }
 
 /** Canonical, zoneless SQL DATE value. No JavaScript time zone participates in validation. */
-export function dateDomainValue(value: unknown): string | null {
+function dateDomainValue(value: unknown): string | null {
   if (value === null || value === undefined) return null;
   let source: string;
   if (value instanceof Date) {
@@ -544,14 +544,6 @@ function parsedIntervalText(value: string): [number, number, number] {
   return ago
     ? [months === 0 ? 0 : -months, days === 0 ? 0 : -days, microseconds === 0 ? 0 : -microseconds]
     : [months === 0 ? 0 : months, days === 0 ? 0 : days, microseconds === 0 ? 0 : microseconds];
-}
-
-/** The [months, days, microseconds] fields of a tagged INTERVAL, or undefined for any other value. */
-export function intervalDomainParts(value: unknown): readonly [number, number, number] | undefined {
-  if (typeof value !== "string" || !value.startsWith(INTERVAL_VALUE)) return undefined;
-  const payload = value.slice(INTERVAL_VALUE.length);
-  if (!payload.startsWith("[")) return undefined;
-  return parseJson(payload) as [number, number, number];
 }
 
 function enumDomainValue(value: unknown, name: string, values: readonly string[]): string | null {

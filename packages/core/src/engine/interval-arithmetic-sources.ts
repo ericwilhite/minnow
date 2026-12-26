@@ -1,5 +1,5 @@
-/** Native interval provenance, outside the published logical-plan fields. */
-export interface IntervalArithmeticSource {
+/** The text of an interval in `x + INTERVAL …`, beside the plan node. */
+interface IntervalArithmeticSource {
   readonly text: string;
   readonly subtract: boolean;
 }

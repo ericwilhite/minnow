@@ -1,12 +1,8 @@
-/**
- * Arity and return-kind metadata for table-driven scalar functions, kept separate from the 0.x
- * runtime evaluators in `sql-functions.ts` so the shared SQL parser does not retain 0.x scalar
- * implementations when bundled for the 1.0 engine.
- */
-export type SimpleScalarResult =
+/** The number of arguments and the kind of result of the simple scalar functions. */
+type SimpleScalarResult =
   "string" | "number" | "boolean" | "datetime" | "date" | "interval" | "argument";
 
-export interface SimpleScalarFunctionMeta {
+interface SimpleScalarFunctionMeta {
   readonly minArgs: number;
   readonly maxArgs: number;
   /** The output type; "argument" carries the first argument's type through. */

@@ -21,7 +21,6 @@ export type AggregateName =
   | "COUNT"
   | "SUM"
   | "AVG"
-  /** 1.0 only: the 0.x front end builds these from COUNT and SUM. */
   | "VAR_POP"
   | "VAR_SAMP"
   | "STDDEV_POP"
@@ -83,7 +82,7 @@ export type ScalarFunctionName =
   | "TO_JSON"
   | "IS_JSON"
   | "MINNOW_ARRAY_AT"
-  /** next/ only: a cast to an array type, `[operand, element type]`. */
+  /** A cast to an array type, `[operand, element type]`. */
   | "MINNOW_ARRAY_CAST"
   | "MINNOW_ARRAY_FROM_JSON"
   | "MINNOW_ARRAY_ELEMENT"
@@ -169,7 +168,6 @@ export type ScalarFunctionName =
   | "MAKE_DATE"
   | "MAKE_TIMESTAMP"
   | "AGE"
-  /** next/ only (engine/next-functions.ts). */
   | "JSON_TYPEOF"
   | "JSONB_TYPEOF"
   | "JSON_ARRAY_LENGTH"
@@ -190,11 +188,11 @@ export type ScalarFunctionName =
   | "MINNOW_JSONB_EXISTS_ALL"
   | "MINNOW_JSON_ROWS";
 
-/** PostgreSQL's name of a declared numeric type (engine/query.ts `compileWithDeclaredTypes`). */
+/** PostgreSQL's name of a declared numeric type. */
 export type DeclaredNumericTypeName =
   "smallint" | "integer" | "bigint" | "real" | "double precision";
 
-/** A declared VARCHAR(n) (`fixed` false) or CHAR(n) width (`compileWithDeclaredTypes`). */
+/** A declared VARCHAR(n) (`fixed` false) or CHAR(n) width. */
 export interface DeclaredTextLength {
   length: number;
   fixed: boolean;
@@ -232,7 +230,7 @@ export type Expression =
        * the `+00` a TIMESTAMP constant's text does not carry.
        */
       zoned?: true;
-      /** On a numeric or character CAST target, only under `compileWithDeclaredTypes`. */
+      /** On a numeric or character CAST target. */
       declaredTypeName?: DeclaredNumericTypeName;
       declaredLength?: DeclaredTextLength;
     }
@@ -370,15 +368,15 @@ export interface SelectItem {
 export interface TableSource {
   table: string;
   alias: string;
-  /** The one-row source of a block with no FROM (next/ only), not a relation of that name. */
+  /** The one-row source of a block with no FROM, not a relation of that name. */
   noFrom?: true;
-  /** The self-reference in a recursive step (next/ only). */
+  /** The self-reference in a recursive step. */
   workTable?: true;
-  /** That reference's column names: those of `t AS x(a, b)`, then the CTE's (next/ only). */
+  /** That reference's column names: those of `t AS x(a, b)`, then the CTE's. */
   workColumns?: string[];
   derived?: CompiledQuery;
   /**
-   * A set operation of `blocks`. `values` marks the rows of one VALUES list (next/ only), which
+   * A set operation of `blocks`. `values` marks the rows of one VALUES list, which
    * PostgreSQL's messages name VALUES; a UNION of VALUES lists is a UNION.
    */
   union?: { blocks: CompiledQuery[]; ops: SetOperator[]; values?: true };
@@ -386,7 +384,7 @@ export interface TableSource {
   windowed?: { block: CompiledQuery; windows: WindowSpec[] };
   columnAliases?: string[];
   lateral?: true;
-  /** A CTE whose rows every reference reads, computed once (next/ only). */
+  /** A CTE whose rows every reference reads, computed once. */
   cte?: SharedCte;
 }
 
@@ -460,7 +458,7 @@ export type SetOperator =
   "union" | "union all" | "intersect" | "intersect all" | "except" | "except all";
 
 export interface RecursiveCte {
-  /** Its name in the statement, for messages (next/ only). */
+  /** Its name in the statement, for messages. */
   name?: string;
   reference: string;
   base: CompiledQuery;
@@ -474,7 +472,7 @@ export interface RecursiveCte {
    */
   series?: "integer" | "timestamp";
   /**
-   * Set when this source is a set-returning JSON function (next/ only): `base` only names its
+   * Set when this source is a set-returning JSON function: `base` only names its
    * columns, and nothing recurses (engine/json-row-sources.ts).
    */
   rows?: {

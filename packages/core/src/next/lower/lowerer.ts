@@ -5,19 +5,15 @@
  * ## One call per statement text
  * `lower(text, context)` runs the whole front end and returns a `LoweredStatement`. Steps, all
  * synchronous, all over `context.catalog` (access/catalog.ts, the only catalog contract):
- * 1. **Parse** under `compileWithDeclaredTypes` (engine/query.ts): `compileStatement`. The
- *    parser then records each numeric column's and CAST target's declared width.
- * 2. **Catalog passes** (lower/frontend.ts), in `MinnowDatabase.#applyCatalogRewrites`' order,
- *    each catalog fact read from `CatalogView`: `foldIdentifierCase`, `expandRowReferences`,
+ * 1. **Parse**: `compileStatement` (engine/query.ts), which records each numeric column's and
+ *    CAST target's declared width.
+ * 2. **Catalog passes** (lower/frontend.ts), each catalog fact read from `CatalogView`: `foldIdentifierCase`, `expandRowReferences`,
  *    `expandViewSources` (view bodies parsed under the same scope),
  *    `extendGroupByWithKeyDependents`, `bindPendingSelectShapes`, `mergeJoinColumns`,
  *    `expandSourceColumnAliases`, `expandNaturalJoins`, then `optimizePlan` (with the
- *    decorrelator) over `qualifyCorrelatedReferences`. Not run: key forwarding (gone),
- *    domain-literal normalization and the timestamp-text / integer-division annotations (types
- *    decide them), sequence-name resolution (lowering reads `CatalogView.sequences`).
- * 3. **Shape passes**: `prepareColumnarShape` (engine/query.ts), the passes
- *    `createPreparedColumnarQuery` runs: wildcards, column aliases, grouped references,
- *    `validateGrouping`.
+ *    decorrelator) over `qualifyCorrelatedReferences`.
+ * 3. **Shape passes**: `prepareColumnarShape` (engine/query.ts): wildcards, column aliases,
+ *    grouped references, `validateGrouping`.
  * 4. **Typing.** Every expression gets its `PhysicalType` by PostgreSQL's rules: columns from the
  *    catalog, integer literals int4 → int8 → numeric by magnitude, placeholders from their
  *    position (or `context.parameterTypes`), operator and function overloads resolved against
@@ -28,10 +24,7 @@
  *
  * The front end's semantics are kept, not re-derived: where it rewrote SQL (decorrelation, view
  * expansion, NATURAL/USING, GROUP BY key dependents) lowering receives the rewritten form and
- * never undoes it. What the front end does at execution today (subquery resolution during
- * preparation, `bindPlan`, `chooseJoinOrder`, prepared templates, `resolveStatementDatetimes`,
- * `withTiesPlan`, `annotateAvgArgumentScales`, `inferResultColumnDomains`) is replaced by the IR
- * and is not called.
+ * never undoes it.
  *
  * ## Contract
  * - **Pure and synchronous.** No I/O, no awaits, no clock, no randomness: equal inputs give equal

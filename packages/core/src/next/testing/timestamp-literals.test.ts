@@ -11,12 +11,7 @@ import { seedsFor } from "../../testing/seeds.js";
 import { daysFromCivil, formatDate } from "../temporal.js";
 import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
-import {
-  compileQuery,
-  compileStatement,
-  compileWithDeclaredTypes,
-  clonePlanTree,
-} from "../../engine/query.js";
+import { compileQuery, compileStatement, clonePlanTree } from "../../engine/query.js";
 let pg: PGlite, core: StorageCore;
 beforeAll(async () => {
   pg = new PGlite();
@@ -220,8 +215,7 @@ it("confines source provenance to typed compilation and its plan clones", async 
   expect(() => compileStatement("CREATE TABLE p (v TIMESTAMP(3))")).not.toThrow();
   for (const optimize of [false, true]) {
     const ordinary = compileQuery(sql, { optimize }).select[0]?.expression;
-    const typed = compileWithDeclaredTypes(() => clonePlanTree(compileQuery(sql, { optimize })))
-      .select[0]?.expression;
+    const typed = clonePlanTree(compileQuery(sql, { optimize })).select[0]?.expression;
     if (
       ordinary?.kind !== "literal" ||
       !(ordinary.value instanceof Date) ||

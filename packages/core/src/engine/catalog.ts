@@ -45,7 +45,7 @@ export interface CatalogColumn {
 }
 
 /** A stored generated expression, with the sibling columns it reads. */
-export interface CatalogGenerated extends ColumnGenerated {
+interface CatalogGenerated extends ColumnGenerated {
   /**
    * The table's columns the expression reads, unqualified, as the engine resolved them. Absent
    * when the engine cannot re-read the stored text, and in catalogs from versions before these

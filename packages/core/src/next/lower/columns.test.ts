@@ -1,12 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { compileStatement, compileWithDeclaredTypes } from "../../engine/query.js";
+import { compileStatement } from "../../engine/query.js";
 import { declaredColumnType, type FrontEndColumn } from "./columns.js";
 import { PlanningError } from "./errors.js";
 
-function columns(sql: string, declared = true): Record<string, FrontEndColumn> {
-  const statement = declared
-    ? compileWithDeclaredTypes(() => compileStatement(sql))
-    : compileStatement(sql);
+function columns(sql: string): Record<string, FrontEndColumn> {
+  const statement = compileStatement(sql);
   if (statement.kind !== "create-table") throw new Error("Expected CREATE TABLE");
   return Object.fromEntries(statement.columns.map((column) => [column.name, column]));
 }
@@ -52,9 +50,10 @@ describe("declaredColumnType (DECISIONS.md C5)", () => {
     });
   });
 
-  it("refuses a numeric column compiled without its declared width", () => {
-    const t = columns("CREATE TABLE t (a INTEGER)", false);
-    expect(() => type(t.a)).toThrow("Column t.a has no declared SQL type name");
+  it("refuses a numeric column without its declared width", () => {
+    expect(() => type({ name: "a", type: "number", nullable: true })).toThrow(
+      "Column t.a has no declared SQL type name",
+    );
   });
 
   it("refuses a type name the catalog does not have (42704)", () => {

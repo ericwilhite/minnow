@@ -1,4 +1,4 @@
-/** Native JSON provenance stays outside published plan DTOs and result binding ids. */
+/** How a JSON call was written, beside the plan node. */
 interface RowField {
   readonly qualifier: string;
   readonly ordinal: number;
@@ -11,8 +11,8 @@ interface Provenance {
   readonly rewrite?: RewriteForm;
 }
 /**
- * The PostgreSQL form the front end rewrote a node from, for next/'s lowering (numbers, not
- * names: they ship in the 0.x bundle, whose size is capped; next/lower/expressions.ts names them):
+ * The PostgreSQL form the front end rewrote a node from, for lowering, which names the numbers
+ * (next/lower/expressions.ts):
  * - 1, truth: the boolean of IS [NOT] TRUE|FALSE (written as IS [NOT] DISTINCT FROM it);
  * - 2, array: the list of `= ANY` / `<> ALL` over an ARRAY constructor (written as IN / NOT IN);
  * - 3, negated: a condition the negation pass replaced by its complement (`NOT (x = y)` as
@@ -22,8 +22,8 @@ interface Provenance {
  * - 6, coalescedOr: IN list coalesced from same-column OR equalities (`coalesceOrEqualityLists`);
  * - 7, guardedPredicate: synthetic `CASE WHEN guard THEN pred ELSE FALSE END` (`guardPredicatesWith`);
  * - 8, coalescedOrMixed: like 6, with mixed `col = val` / `val = col` operand orientation.
- * A side table, never a property: the AST's own keys (its query identity, 0.x's plans) stay
- * unchanged.
+ * A side table, never a property: the node's own keys, and so its query identity, stay as they
+ * are.
  */
 export type RewriteForm = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
 const sources = new WeakMap<object, Provenance>();

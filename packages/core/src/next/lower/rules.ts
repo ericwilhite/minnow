@@ -10,9 +10,8 @@ import type { ScalarExpr } from "../ir/ir.js";
 import type { TableRuleExpressions } from "../ir/rules.js";
 import {
   childExpressions,
-  compileNativeCheckExpression,
-  compileNativeDefaultExpression,
-  compileWithDeclaredTypes,
+  compileCheckExpression,
+  compileDefaultExpression,
 } from "../../engine/query.js";
 import type { Expression } from "../../plan/model.js";
 import { withScalarConstEvaluator } from "./active-const-eval.js";
@@ -65,11 +64,7 @@ function parseRule(sql: string, check: string | null): Expression {
   const key = `${check === null ? "e" : "c"}\u0000${sql}`;
   let parsed = parsedRules.get(key);
   if (parsed === undefined) {
-    parsed = compileWithDeclaredTypes(() =>
-      check === null
-        ? compileNativeDefaultExpression(sql)
-        : compileNativeCheckExpression(sql, check),
-    );
+    parsed = check === null ? compileDefaultExpression(sql) : compileCheckExpression(sql, check);
     if (parsedRules.size > 4096) parsedRules.clear();
     parsedRules.set(key, parsed);
   }

@@ -94,8 +94,8 @@ import type {
   WindowFrameExclusion,
   WindowSpec,
 } from "../plan/model.js";
-import { DUAL_TABLE, crossJoinPlan } from "../plan/model.js";
-import { isMinted, mint, NUL, numbered, qualifiedOutput, setNativeNames } from "./minted-names.js";
+import { crossJoinPlan } from "../plan/model.js";
+import { isMinted, mint, NUL, numbered, qualifiedOutput } from "./minted-names.js";
 export type {
   AggregateName,
   BinaryOperator,
@@ -139,7 +139,7 @@ import {
   setRowsDocument,
   takeRowsDocument,
 } from "./json-row-sources.js";
-import { isNextOperator, jsonOperators, nextFunctions } from "./next-functions.js";
+import { isJsonOperatorCall, jsonOperators } from "./json-operators.js";
 import {
   decodeUnicodeString,
   quoteContinuation,
@@ -148,11 +148,7 @@ import {
   scanEscapeString,
 } from "./escape-strings.js";
 import { JsonNumber, parseJsonValue } from "./json-values.js";
-import {
-  blockHasVolatileOrSequenceCall,
-  optimizeNativePlan,
-  type OptimizeOptions,
-} from "./optimizer.js";
+import { blockHasVolatileOrSequenceCall, optimizePlan, type OptimizeOptions } from "./optimizer.js";
 import { separateAliases } from "./alias-scopes.js";
 import { rejectRepeatedColumnReferences, sourceNames } from "./repeated-columns.js";
 import { boundedJsonText } from "./sql-domains.js";
@@ -197,7 +193,18 @@ export const scalarFunctionNames: ReadonlySet<string> = new Set([
   "JSON_ARRAY",
   "TO_JSON",
   "IS_JSON",
+  "JSON_TYPEOF",
+  "JSONB_TYPEOF",
+  "JSON_ARRAY_LENGTH",
+  "JSONB_ARRAY_LENGTH",
+  "JSONB_SET",
   "ARRAY",
+  "CARDINALITY",
+  "ARRAY_NDIMS",
+  "ARRAY_LENGTH",
+  "ARRAY_LOWER",
+  "ARRAY_UPPER",
+  "ARRAY_POSITION",
   "MINNOW_ARRAY_AT",
   "MINNOW_ARRAY_CAST",
   "MINNOW_ARRAY_FROM_JSON",
@@ -230,15 +237,10 @@ export const statementDatetimeNames: ReadonlySet<string> = new Set([
   "LOCALTIME",
 ]);
 
-/**
- * The spellings that reach those three. Every datetime the engine stores is an instant in UTC
- * and there is no session time zone, so LOCALTIMESTAMP and CURRENT_TIMESTAMP name one value,
- * as do LOCALTIME and CURRENT_TIME.
- */
 /** Standard function spellings that share one canonical plan name. */
 const functionSpellings: ReadonlyMap<string, string> = new Map([
   ["SUBSTRING", "SUBSTR"],
-  // Shipped alias; native compilation keeps DATE_PART provenance for its float8 result.
+  // DATE_PART is remembered (date-part-sources.ts): its result is float8, EXTRACT's numeric.
   ["DATE_PART", "EXTRACT"],
   ["CEILING", "CEIL"],
   ["CHAR_LENGTH", "LENGTH"],
@@ -291,7 +293,7 @@ interface Token {
   numericSource?: string;
   /** A `"double-quoted"` identifier: never a keyword, its text taken exactly as written. */
   quoted?: boolean;
-  /** A `U&'…'` string (next/ only) whose `text` is its body, escapes not yet decoded. */
+  /** A `U&'…'` string whose `text` is its body, escapes not yet decoded. */
   unicode?: boolean;
   /**
    * Half-open character span in the tokenized text. String tokens span their quotes even though
@@ -348,29 +350,17 @@ function numericModifierText(tokens: readonly Token[], start: number, end: numbe
 }
 
 /**
- * The 0.x one-row source behind a FROM-less SELECT (`mint("dual")` under 0.x). Its hidden column
- * keeps the row alive through columnar conversion. It is a legal quoted identifier, so only the
- * 0.x engine, which tells the source by it, uses it; next/ marks the source `noFrom`.
- */
-export { DUAL_TABLE } from "../plan/model.js";
-
-/**
- * The one-row source of a block with no FROM. Under next/ it is marked `noFrom`, so nothing that
- * walks a parse mistakes a real relation named like it for it (#69 r19 review P2-2).
+ * The one-row source of a block with no FROM, marked `noFrom` so nothing that walks a parse
+ * mistakes a real relation for it.
  */
 function noFromSource(): TableSource {
   const name = mint("dual");
-  return recordDeclaredTypes
-    ? { table: name, alias: name, noFrom: true }
-    : { table: name, alias: name };
+  return { table: name, alias: name, noFrom: true };
 }
 
-/**
- * Whether `source` is the one-row source of a block with no FROM. next/ tells it by its marker, so
- * a real relation named like it is a relation; the 0.x engine keeps telling it by name.
- */
+/** Whether `source` is the one-row source of a block with no FROM. */
 export function isNoFromSource(source: TableSource): boolean {
-  return recordDeclaredTypes ? source.noFrom === true : source.table === DUAL_TABLE;
+  return source.noFrom === true;
 }
 
 /** `SELECT * FROM source`. */
@@ -424,26 +414,6 @@ const declaredNumericNames = new Map<string, DeclaredNumericTypeName>(
     ] as const
   ).flatMap(([name, words]) => words.split(" ").map((word) => [word, name] as const)),
 );
-let recordDeclaredTypes = false;
-
-/**
- * Runs `compile` with `declaredTypeName` / `declaredLength` on numeric and character column
- * definitions and CAST targets, and with PostgreSQL's end of a `--` comment: a line
- * feed or a carriage return (`tokenize`).
- * For lowering only: outside it, compiled plans are exactly as before.
- */
-export function compileWithDeclaredTypes<T>(compile: () => T): T {
-  const outer = recordDeclaredTypes;
-  recordDeclaredTypes = true;
-  setNativeNames(true);
-  try {
-    return compile();
-  } finally {
-    recordDeclaredTypes = outer;
-    setNativeNames(outer);
-  }
-}
-
 let volatileRelations: ReadonlySet<string> | undefined;
 
 /**
@@ -473,21 +443,11 @@ export function registerSharedCte(label: string, body: CompiledQuery): SharedCte
   return { name: mint("shared cte", ++sharedCtes, label), body };
 }
 
-/**
- * Whether the current compilation runs under `compileWithDeclaredTypes`. There the parser and
- * optimizer keep typed expressions instead of folding them with the current engine's number
- * semantics (lowering folds after overload resolution).
- */
-export function declaredTypesActive(): boolean {
-  return recordDeclaredTypes;
-}
-
 function declaredType(
   word: string,
   width?: number,
   varying?: boolean,
 ): { declaredTypeName?: DeclaredNumericTypeName; declaredLength?: DeclaredTextLength } {
-  if (!recordDeclaredTypes) return {};
   if (width !== undefined && width !== 6 && createTableTypeNames.get(word) === "datetime")
     throw new TypeError("TIMESTAMP precision other than 6 is not supported");
   // VARCHAR(n) and CHARACTER VARYING(n); CHAR and CHARACTER are CHAR(1) without a width.
@@ -629,8 +589,7 @@ const aggregateNames = new Set<AggregateName>([
 ]);
 /**
  * VARIANCE and STDDEV and their explicit forms, by name. Bare VARIANCE and STDDEV are the sample
- * forms, as in PostgreSQL. next/ lowers them as aggregates of their own; the 0.x executors have
- * no accumulator for them, so there the parser builds them from COUNT and SUM.
+ * forms, as in PostgreSQL.
  */
 const statisticalAggregates = new Map<string, AggregateName>([
   ["VAR_POP", "VAR_POP"],
@@ -646,10 +605,6 @@ interface CompileQueryOptions {
   readonly optimize?: boolean;
 }
 
-/**
- * Trims the statement the parser sees while remembering how far that shifted every position, so
- * compile errors report offsets into the caller's own text rather than the trimmed copy.
- */
 /** Single-statement rule for every route except CREATE TRIGGER bodies. */
 function rejectSemicolons(tokens: Token[]): void {
   for (const token of tokens) {
@@ -659,6 +614,10 @@ function rejectSemicolons(tokens: Token[]): void {
   }
 }
 
+/**
+ * Trims the statement the parser sees while remembering how far that shifted every position, so
+ * compile errors report offsets into the caller's own text rather than the trimmed copy.
+ */
 function normalizeSql(sql: string): { text: string; offset: number } {
   const text = sql.trim().replace(/;$/, "").trim();
   return { text: withoutEnd(text), offset: sql.length - sql.trimStart().length };
@@ -666,12 +625,11 @@ function normalizeSql(sql: string): { text: string; offset: number } {
 
 /**
  * `text` without a semicolon that only comments (or more semicolons) follow: as in PostgreSQL, it
- * ends the statement. The texts kept from a statement (a view's query) must not hold it. 0.x
- * refuses it as a second statement.
+ * ends the statement. The texts kept from a statement (a view's query) must not hold it.
  */
 function withoutEnd(text: string): string {
   // One in a constant or a comment looks the same here: the tokens decide.
-  if (!recordDeclaredTypes || !/;\s*(?:;|--|\/\*)/.test(text)) return text;
+  if (!/;\s*(?:;|--|\/\*)/.test(text)) return text;
   let tokens: Token[];
   try {
     tokens = tokenize(text);
@@ -688,26 +646,11 @@ function withoutEnd(text: string): string {
 }
 
 /**
- * `TABLE name` is the standard's spelling of `SELECT * FROM name`. The rewritten text is
- * longer than what was written, so `offset` carries the difference and an error located in the
- * rewritten text lands on the written statement.
- */
-function normalizeQuerySql(sql: string): { text: string; offset: number } {
-  const spelling = "SELECT * FROM ";
-  const table = /^\s*TABLE\s+(?=[A-Za-z_"])/i.exec(sql);
-  // The 1.0 parser reads the form wherever a query may stand (`#expandTable`).
-  if (table === null || recordDeclaredTypes) return normalizeSql(sql);
-  const { text } = normalizeSql(spelling + sql.slice(table[0].length));
-  return { text, offset: table[0].length - spelling.length };
-}
-
-/**
  * Rethrows a compilation failure with a position. Errors that already carry one only shift into
  * the caller's coordinates; anything else takes the parser's current token as its anchor. Non-type
  * errors pass through untouched — they come from execution, not from reading the text.
  */
 function throwLocated(error: unknown, offset: number, span: { start: number; end: number }): never {
-  // A negative offset (the `TABLE name` rewrite lengthens the text) never lands before the start.
   if (error instanceof SqlCompileError) {
     if (offset === 0) throw error;
     const start = Math.max(error.offset + offset, 0);
@@ -1021,16 +964,8 @@ function nativeTimestampLiteral(text: string): Date {
 }
 
 export function compileQuery(sql: string, options: CompileQueryOptions = {}): CompiledQuery {
-  return compileQueryInternal(sql, options);
-}
-
-export function compileNativeQuery(sql: string, options: CompileQueryOptions = {}): CompiledQuery {
-  return compileQueryInternal(sql, options);
-}
-
-function compileQueryInternal(sql: string, options: CompileQueryOptions): CompiledQuery {
   validateSqlSource(sql);
-  const { text, offset } = normalizeQuerySql(sql);
+  const { text, offset } = normalizeSql(sql);
   if (text.length === 0) throw new SqlCompileError("Enter a SELECT query", offset, 0);
   let parser: Parser | undefined;
   let plan: CompiledQuery;
@@ -1038,7 +973,7 @@ function compileQueryInternal(sql: string, options: CompileQueryOptions): Compil
   try {
     tokens = tokenize(text);
     rejectSemicolons(tokens);
-    parser = new Parser(tokens, recordDeclaredTypes ? text : "");
+    parser = new Parser(tokens, text);
     plan = parser.parse(text);
   } catch (error) {
     throwLocated(error, offset, parser?.span ?? { start: 0, end: text.length });
@@ -1048,17 +983,15 @@ function compileQueryInternal(sql: string, options: CompileQueryOptions): Compil
   try {
     // A derived source's alias used as a value (`json_agg(agg)`) expands here, where its
     // columns are already known; a plain table's alias waits for the catalog.
-    if (recordDeclaredTypes) rejectRepeatedColumnReferences(plan, () => undefined);
+    rejectRepeatedColumnReferences(plan, () => undefined);
     plan = expandRowReferences(plan, () => undefined);
     // An alias can only hide one of a query around it.
-    if (recordDeclaredTypes && parser.selectBlocks > 1) plan = separateAliases(plan);
+    if (parser.selectBlocks > 1) plan = separateAliases(plan);
     if (options.optimize === false && planHasPendingSelectShapes(plan)) {
       plan.preserveUnoptimizedShape = true;
     }
     compiled =
-      options.optimize === false || planHasPendingSelectShapes(plan)
-        ? plan
-        : optimizeNativePlan(plan);
+      options.optimize === false || planHasPendingSelectShapes(plan) ? plan : optimizePlan(plan);
   } catch (error) {
     // Compile-time rewrites (for example decorrelation) reject unsupported shapes; those
     // errors locate on the statement like any other compile failure.
@@ -1066,9 +999,7 @@ function compileQueryInternal(sql: string, options: CompileQueryOptions): Compil
   }
   if (parser.parameterCount > 0) {
     compiled.parameterCount = parser.parameterCount;
-    if (recordDeclaredTypes) {
-      rememberNamedPlaceholders(compiled, namedPlaceholdersFromTokens(tokens));
-    }
+    rememberNamedPlaceholders(compiled, namedPlaceholdersFromTokens(tokens));
   }
   // The ORDER-BY-expression desugar wraps the parsed block in a projection, and execution paths
   // run that inner block on its own. The flags have to travel with it, or CURRENT_TIMESTAMP in a
@@ -1080,7 +1011,7 @@ function compileQueryInternal(sql: string, options: CompileQueryOptions): Compil
     if (parser.usesStatementDatetime) block.usesStatementDatetime = true;
     if (parser.usesSequenceCalls) block.usesSequenceCalls = true;
     if (parser.usesVolatileFunctions) block.usesVolatileFunctions = true;
-    if (recordDeclaredTypes) copyCatalogDeclarations(catalogPlan, block);
+    copyCatalogDeclarations(catalogPlan, block);
     withRowLockCtes(block, parser.rowLockingCtes);
     withRowLock(block, parser.rowLocking);
   }
@@ -1120,10 +1051,6 @@ function columnDefaultFor(
     const value = expression.value;
     if (typeof value === "boolean" || typeof value === "number" || typeof value === "string") {
       return { kind: "literal", value };
-    }
-    if (value instanceof Date) {
-      if (recordDeclaredTypes) return { kind: "expression", sql };
-      return { kind: "literal", value: copyDate(value) };
     }
   }
   return { kind: "expression", sql };
@@ -1263,9 +1190,9 @@ export type CompiledStatement =
       predicates: Array<{ left: Expression; operator: PredicateOperator; right: Expression }>;
       /** `DELETE FROM t USING sources WHERE …`: the extra sources the predicates may read. */
       from?: MutationSources;
-      /** TRUNCATE, marked only under `compileWithDeclaredTypes` (it is a DELETE elsewhere). */
+      /** Written as TRUNCATE. */
       truncate?: true;
-      /** TRUNCATE … RESTART IDENTITY, marked only under `compileWithDeclaredTypes`. */
+      /** TRUNCATE … RESTART IDENTITY. */
       restartIdentity?: true;
       returning?: string[] | "*";
       /** `RETURNING *`, which is the columns of `from` too; `target.*` is not. */
@@ -1284,7 +1211,7 @@ export type CompiledStatement =
         sqlDomain?: SqlDomain;
         /** A datetime declared TIMESTAMP (without time zone); absent for TIMESTAMPTZ. */
         withoutTimeZone?: true;
-        /** Only under `compileWithDeclaredTypes`. */
+        /** What the type says beyond `type` (plan/model.ts). */
         declaredTypeName?: DeclaredNumericTypeName;
         declaredLength?: DeclaredTextLength;
         nullable?: boolean;
@@ -1400,7 +1327,7 @@ export type CompiledStatement =
         sqlDomain?: SqlDomain;
         /** A datetime declared TIMESTAMP (without time zone); absent for TIMESTAMPTZ. */
         withoutTimeZone?: true;
-        /** Only under `compileWithDeclaredTypes`. */
+        /** What the type says beyond `type` (plan/model.ts). */
         declaredTypeName?: DeclaredNumericTypeName;
         declaredLength?: DeclaredTextLength;
         nullable?: boolean;
@@ -1570,15 +1497,13 @@ function parseTruncateStatement(tokens: Token[]): CompiledStatement {
   if (index !== words.length) {
     throw new TypeError(`Unexpected input after TRUNCATE: ${words[index]?.text ?? ""}`);
   }
-  return recordDeclaredTypes
-    ? {
-        kind: "delete",
-        table: table.quoted === true ? table.text : table.text.toLowerCase(),
-        predicates: [],
-        truncate: true,
-        ...(restartIdentity ? { restartIdentity: true as const } : {}),
-      }
-    : { kind: "delete", table: table.text, predicates: [] };
+  return {
+    kind: "delete",
+    table: table.quoted === true ? table.text : table.text.toLowerCase(),
+    predicates: [],
+    truncate: true,
+    ...(restartIdentity ? { restartIdentity: true as const } : {}),
+  };
 }
 
 function parseTransactionStatement(keyword: string, tokens: Token[]): CompiledStatement {
@@ -1587,7 +1512,7 @@ function parseTransactionStatement(keyword: string, tokens: Token[]): CompiledSt
     if (token?.kind !== "identifier") {
       throw new TypeError(`Expected savepoint name, found ${token?.text ?? "end of input"}`);
     }
-    return recordDeclaredTypes && token.quoted !== true ? token.text.toLowerCase() : token.text;
+    return token.quoted !== true ? token.text.toLowerCase() : token.text;
   };
   if (keyword === "SAVEPOINT") {
     const name = identifierAt(1);
@@ -1738,16 +1663,12 @@ export function isUpdateDefaultAssignment(expression: Expression): boolean {
   return expression.kind === "column" && expression.reference === UPDATE_DEFAULT_MARKER;
 }
 
-export function compileNativeDefaultExpression(sql: string): Expression {
+export function compileDefaultExpression(sql: string): Expression {
   const parser = new Parser(tokenize(sql), sql);
   return parser.parseExpression();
 }
 
-export function compileNativeCheckExpression(sql: string, name: string): Expression {
-  return compileCheckExpressionInternal(sql, name);
-}
-
-function compileCheckExpressionInternal(sql: string, name: string): Expression {
+export function compileCheckExpression(sql: string, name: string): Expression {
   const parser = new Parser(tokenize(sql), sql);
   const expression = parser.parseExpression();
   if (hasAggregate(expression) || containsWindow(expression) || containsParameter(expression)) {
@@ -1779,10 +1700,10 @@ function parseCreateView(sql: string, tokens: Token[], orReplace: boolean): Comp
   const body = tokens[cursor + 3];
   if (body === undefined || body.kind === "eof")
     throw new TypeError("CREATE VIEW requires a query");
-  const view = recordDeclaredTypes && name.quoted !== true ? name.text.toLowerCase() : name.text;
+  const view = name.quoted !== true ? name.text.toLowerCase() : name.text;
   const text = sql.slice(body.start).trim();
   // Compiling now means a broken view fails where it is written, not on the first read.
-  compileQueryInternal(text, {});
+  compileQuery(text, {});
   return { kind: "create-view", view, sql: text, ...(orReplace ? { orReplace: true } : {}) };
 }
 
@@ -1798,7 +1719,7 @@ function parseCreateTrigger(text: string, tokens: Token[]): CompiledStatement {
     const token = tokens[cursor];
     if (token?.kind !== "identifier") throw new TypeError(`Expected ${what}`);
     cursor += 1;
-    return recordDeclaredTypes && token.quoted !== true ? token.text.toLowerCase() : token.text;
+    return token.quoted !== true ? token.text.toLowerCase() : token.text;
   };
   const name = identifier("a trigger name");
   let timing: "before" | "after";
@@ -1873,7 +1794,7 @@ function parseCreateTrigger(text: string, tokens: Token[]): CompiledStatement {
       if (rewrite === undefined) continue;
       sql = `${sql.slice(0, rewrite.start - sliceStart)}?${sql.slice(rewrite.end - sliceStart)}`;
     }
-    const compiled = compileStatementInternal(sql);
+    const compiled = compileStatement(sql);
     if (compiled.kind !== "insert" && compiled.kind !== "update" && compiled.kind !== "delete") {
       throw new TypeError("Trigger bodies support INSERT, UPDATE, and DELETE statements");
     }
@@ -1903,16 +1824,8 @@ function parseCreateTrigger(text: string, tokens: Token[]): CompiledStatement {
  * leading keyword fails explicitly.
  */
 export function compileStatement(sql: string): CompiledStatement {
-  return compileStatementInternal(sql);
-}
-
-export function compileNativeStatement(sql: string): CompiledStatement {
-  return compileStatementInternal(sql);
-}
-
-function compileStatementInternal(sql: string): CompiledStatement {
   validateSqlSource(sql);
-  const { text, offset } = normalizeQuerySql(sql);
+  const { text, offset } = normalizeSql(sql);
   if (text.length === 0) throw new SqlCompileError("Enter a SQL statement", offset, 0);
   let parser: Parser | undefined;
   try {
@@ -1924,7 +1837,7 @@ function compileStatementInternal(sql: string): CompiledStatement {
       (keyword === "CREATE" || keyword === "DROP") &&
       second?.kind === "identifier" &&
       second.text.toUpperCase() === "TRIGGER";
-    if (recordDeclaredTypes && isTriggerDdl) {
+    if (isTriggerDdl) {
       const name = tokens[2];
       if (name?.kind === "identifier" && name.quoted !== true)
         tokens[2] = { ...name, text: name.text.toLowerCase() };
@@ -1961,9 +1874,7 @@ function compileStatementInternal(sql: string): CompiledStatement {
       const statement = parser.parseMerge();
       if (parser.parameterCount > 0) {
         statement.parameterCount = parser.parameterCount;
-        if (recordDeclaredTypes) {
-          rememberNamedPlaceholders(statement, namedPlaceholdersFromTokens(tokens));
-        }
+        rememberNamedPlaceholders(statement, namedPlaceholdersFromTokens(tokens));
       }
       return statement;
     }
@@ -1972,9 +1883,7 @@ function compileStatementInternal(sql: string): CompiledStatement {
       const statement = parser.parseMutation(keyword);
       if (parser.parameterCount > 0) {
         statement.parameterCount = parser.parameterCount;
-        if (recordDeclaredTypes) {
-          rememberNamedPlaceholders(statement, namedPlaceholdersFromTokens(tokens));
-        }
+        rememberNamedPlaceholders(statement, namedPlaceholdersFromTokens(tokens));
       }
       return statement;
     }
@@ -2017,7 +1926,7 @@ function compileStatementInternal(sql: string): CompiledStatement {
         if (tokens[index + 1]?.kind !== "eof") throw new TypeError("Unexpected input after ENUM");
         return {
           kind: "create-enum",
-          name: recordDeclaredTypes && name.quoted !== true ? name.text.toLowerCase() : name.text,
+          name: name.quoted !== true ? name.text.toLowerCase() : name.text,
           values,
         };
       }
@@ -2029,7 +1938,7 @@ function compileStatementInternal(sql: string): CompiledStatement {
         }
         return {
           kind: "create-sequence",
-          name: recordDeclaredTypes && name.quoted !== true ? name.text.toLowerCase() : name.text,
+          name: name.quoted !== true ? name.text.toLowerCase() : name.text,
         };
       }
       const viewAt = second?.text.toUpperCase() === "OR" ? 3 : 1;
@@ -2046,9 +1955,7 @@ function compileStatementInternal(sql: string): CompiledStatement {
       const statement = parser.parseCreateTable();
       if (parser.parameterCount > 0) {
         statement.parameterCount = parser.parameterCount;
-        if (recordDeclaredTypes) {
-          rememberNamedPlaceholders(statement, namedPlaceholdersFromTokens(tokens));
-        }
+        rememberNamedPlaceholders(statement, namedPlaceholdersFromTokens(tokens));
       }
       return statement;
     }
@@ -2058,11 +1965,10 @@ function compileStatementInternal(sql: string): CompiledStatement {
     }
     if (keyword === "DROP") {
       if (
-        recordDeclaredTypes &&
         second?.kind === "identifier" &&
         (second.text.toUpperCase() === "TYPE" || second.text.toUpperCase() === "SEQUENCE")
       ) {
-        // Reuse the identifier/IF EXISTS/RESTRICT grammar without changing the shipped DTO.
+        // The grammar is DROP TABLE's: a name, IF EXISTS and RESTRICT.
         tokens[1] = { ...second, text: "TABLE" };
         const at = tokens[2]?.text.toUpperCase() === "IF" ? 4 : 2,
           named = tokens[at];
@@ -2097,16 +2003,14 @@ function compileStatementInternal(sql: string): CompiledStatement {
       if (statement !== undefined) {
         if (parser.parameterCount > 0) {
           statement.parameterCount = parser.parameterCount;
-          if (recordDeclaredTypes) {
-            rememberNamedPlaceholders(statement, namedPlaceholdersFromTokens(tokens));
-          }
+          rememberNamedPlaceholders(statement, namedPlaceholdersFromTokens(tokens));
         }
         return statement;
       }
       // Plain WITH ... SELECT: fall through to the ordinary query route below.
       parser = undefined;
     }
-    const plan = compileQueryInternal(text, {});
+    const plan = compileQuery(text, {});
     return plan.parameterCount === undefined
       ? { kind: "select", sql: text }
       : { kind: "select", sql: text, parameterCount: plan.parameterCount };
@@ -2141,7 +2045,7 @@ export function blockHasSubqueries(plan: CompiledQuery): boolean {
 }
 
 /** True when any `?`/`$n` placeholder remains anywhere in the expression tree. */
-export function containsParameter(expression: Expression): boolean {
+function containsParameter(expression: Expression): boolean {
   if (expression.kind === "parameter") return true;
   if (expression.kind === "subquery" || expression.kind === "exists") {
     return blockHasParameters(expression.block);
@@ -2280,9 +2184,9 @@ const discardedExistsByBlock = new WeakMap<object, CompiledQuery[]>();
 const checkedWhole = new WeakSet<CompiledQuery>();
 
 /** Records an EXISTS subquery whose projection or body was rewritten/shortcut by decorrelation
- * so native lowering still binds and typechecks it without executing it. */
+ * so lowering still binds and typechecks it without executing it. */
 export function recordDiscardedExists(owner: CompiledQuery, existsBlock: CompiledQuery): void {
-  if (!recordDeclaredTypes || checkedWhole.has(owner)) return;
+  if (checkedWhole.has(owner)) return;
   const list = discardedExistsByBlock.get(owner);
   if (list === undefined) discardedExistsByBlock.set(owner, [existsBlock]);
   else list.push(existsBlock);
@@ -2326,7 +2230,6 @@ const decorrelatedOriginByExpr = new WeakMap<object, Expression>();
 
 /** Records the original correlated subquery AST on a decorrelated replacement expression. */
 export function rememberDecorrelatedOrigin(expr: object, origin: Expression): void {
-  if (!recordDeclaredTypes) return;
   decorrelatedOriginByExpr.set(expr, origin);
 }
 
@@ -2354,9 +2257,9 @@ export function markExplicitSourceAlias(source: object): void {
   (source as { [EXPLICIT_ALIAS]?: true })[EXPLICIT_ALIAS] = true;
 }
 
-/** The mark for a source as it is parsed. Only next/ reads it. */
+/** The mark for a source as it is parsed. */
 function markWrittenAlias(source: object, alias: string | undefined): void {
-  if (recordDeclaredTypes && alias !== undefined) markExplicitSourceAlias(source);
+  if (alias !== undefined) markExplicitSourceAlias(source);
 }
 
 export function hasExplicitSourceAlias(source: object): boolean {
@@ -2418,7 +2321,7 @@ const commaJoinBoundaries = new WeakSet();
 
 /** Marks a CROSS JOIN that originated from a comma-separated FROM/USING item, which starts a
  * fresh lexical join-tree scope in PostgreSQL (subsequent JOIN ON cannot see earlier items). */
-export function markCommaJoinBoundary(join: JoinPlan): void {
+function markCommaJoinBoundary(join: JoinPlan): void {
   commaJoinBoundaries.add(join);
 }
 
@@ -2435,7 +2338,7 @@ function copyCommaJoinBoundary(source: object, target: object): void {
   if (commaJoinBoundaries.has(source)) commaJoinBoundaries.add(target);
 }
 
-export interface RecordedJoinScope {
+interface RecordedJoinScope {
   readonly expr: Expression;
   readonly visibleAliases: readonly string[];
   readonly hoisted?: true;
@@ -2526,7 +2429,7 @@ const mergedJoinExprsByJoin = new WeakMap<
 /** Preserves the merged column list of a FULL USING/NATURAL join after `mergeJoinColumns`
  * rewrites it into an explicit `ON` condition so later correlation qualification still resolves
  * bare outer references to `COALESCE(left, right)`. */
-export function markMergedJoinColumns(join: JoinPlan, names: readonly string[]): void {
+function markMergedJoinColumns(join: JoinPlan, names: readonly string[]): void {
   if (names.length > 0) mergedJoinColumnsByJoin.set(join, [...names]);
 }
 
@@ -2537,7 +2440,7 @@ export function mergedJoinColumnsOf(join: JoinPlan): readonly string[] | undefin
 /** Records the resolved merged-column owner alias and expression computed by `mergeJoinColumns`
  * so later correlation qualification binds bare outer references to the same widened/coerced
  * expression as the outer query block. */
-export function markMergedJoinExprs(
+function markMergedJoinExprs(
   join: JoinPlan,
   exprs: ReadonlyMap<string, { readonly alias: string; readonly expr: Expression }>,
 ): void {
@@ -2571,7 +2474,7 @@ const explicitOrderDirections = new WeakSet();
 const unboundedVarcharNodes = new WeakSet();
 const orderVisibleAliases = new WeakMap<object, string>();
 
-export type SyntheticProbeBlockKind =
+type SyntheticProbeBlockKind =
   | "correlation-probes"
   | "correlation-probes-filtered"
   | "correlation-probe-filter"
@@ -2653,7 +2556,7 @@ export function clonePlanRoot<T>(value: T): T {
 
 /**
  * One expression copy that is lowered again on its own (an operand repeated by a desugaring).
- * Identical to `clonePlanTree` unless a private-rebuild copy meter is installed, which then
+ * Identical to `clonePlanTree` unless a copy meter is installed, which then
  * charges the copy and the IR it becomes before allocating (engine/copy-meter.ts).
  */
 function copyLowered<T>(value: T): T {
@@ -2690,10 +2593,8 @@ function cloneTreeValue(
     chargeNode(value);
     const copy = copyDate(value);
     memo.set(value, copy);
-    if (recordDeclaredTypes) {
-      const source = timestampLiteralSources.get(value);
-      if (source !== undefined) timestampLiteralSources.set(copy, source);
-    }
+    const source = timestampLiteralSources.get(value);
+    if (source !== undefined) timestampLiteralSources.set(copy, source);
     return copy;
   }
   if (Array.isArray(value)) {
@@ -2724,13 +2625,11 @@ function cloneTreeValue(
   copyExplicitSourceAlias(value, copy);
   markCteReads(copy, cteReadsOf(value));
   if (isOfExists(value)) (copy as { [OF_EXISTS]?: true })[OF_EXISTS] = true;
-  if (recordDeclaredTypes) {
-    copyCatalogDeclarations(value, copy);
-    copyDiscardedExists(value, copy, memo, budget);
-    copyDecorrelatedOrigin(value, copy, memo, budget);
-    copyNamedPlaceholders(value, copy);
-    if (deferredDistinctOrderErrors.has(value)) deferredDistinctOrderErrors.add(copy);
-  }
+  copyCatalogDeclarations(value, copy);
+  copyDiscardedExists(value, copy, memo, budget);
+  copyDecorrelatedOrigin(value, copy, memo, budget);
+  copyNamedPlaceholders(value, copy);
+  if (deferredDistinctOrderErrors.has(value)) deferredDistinctOrderErrors.add(copy);
   copyMutationBaseExcludedJoins(value, copy);
   copyCommaJoinBoundary(value, copy);
   copyRecordedJoinScopes(value, copy, memo);
@@ -2750,7 +2649,7 @@ function cloneTreeValue(
   return copy;
 }
 
-export type SqlColumnType = "boolean" | "number" | "string" | "datetime";
+type SqlColumnType = "boolean" | "number" | "string" | "datetime";
 
 /** A `t.*` argument (`count(t.*)`) names one of the block's sources (PostgreSQL's 42P01). */
 function assertWildcardSources(expression: Expression, aliases: readonly string[]): void {
@@ -2795,7 +2694,7 @@ function assertTopLevelNamesResolve(
     found: Array<Extract<Expression, { kind: "column" }>> = [],
   ): Array<Extract<Expression, { kind: "column" }>> => {
     if (expression.kind === "column") {
-      if (!recordDeclaredTypes || rowFieldSource(expression) === undefined) found.push(expression);
+      if (rowFieldSource(expression) === undefined) found.push(expression);
     } else if (expression.kind !== "subquery" && expression.kind !== "exists") {
       for (const child of childExpressions(expression)) collectColumns(child, found);
     }
@@ -3146,7 +3045,7 @@ function untypedOperand(candidate: Expression): boolean {
  * other datetime, a stored column above all, is an instant: PostgreSQL's `timestamp with time
  * zone` in a UTC session. The difference shows only in text, where a zoned value ends in `+00`.
  */
-export type DatetimeTypeKind = "date" | "interval" | "local";
+type DatetimeTypeKind = "date" | "interval" | "local";
 
 /**
  * PostgreSQL's common type of two datetime kinds, as CASE, COALESCE, and UNION resolve it: the
@@ -3172,8 +3071,8 @@ function unifiedDatetimeKind(
  * Only plain tables and their columns are folded; derived sources expose their aliases as
  * written. Returns the same plan when nothing needed folding, so cached plans stay untouched.
  *
- * next/ reads a name in its folded case, so this is only its fallback, for a name that would else
- * be an error. A name that this query or one around it has is not folded, nor is a quoted one, and
+ * Lowering reads a name in its folded case, so this is only its fallback, for a name that would
+ * else be an error. A name that this query or one around it has is not folded, nor is a quoted one, and
  * only a table's own name is a qualifier in another case: an alias is a quoted name. `named` tells
  * whether a query around `plan` has the name.
  */
@@ -3226,29 +3125,13 @@ export function foldIdentifierCase(
   const sourceColumns = (source: TableSource): readonly string[] => {
     let columns = known.get(source);
     if (columns === undefined) {
-      columns = recordDeclaredTypes
-        ? (sourceNames(source, columnsOf) ?? [])
-        : (source.columnAliases ?? writtenColumns(source));
+      columns = sourceNames(source, columnsOf) ?? [];
       known.set(source, columns);
     }
     return columns;
   };
-  const writtenColumns = (source: TableSource): readonly string[] => {
-    const aliases = (block: CompiledQuery | undefined): string[] =>
-      block?.select.map((item) => item.alias) ?? [];
-    if (source.derived !== undefined) return aliases(source.derived);
-    if (source.union !== undefined) return aliases(source.union.blocks[0]);
-    if (source.windowed !== undefined)
-      return [
-        ...aliases(source.windowed.block),
-        ...source.windowed.windows.map((window) => window.alias),
-      ];
-    if (source.recursive !== undefined) return [];
-    return tables.get(source.table) ?? [];
-  };
   /** Whether a query around this one has the name, which then means that. */
   const namedOutside = (reference: string, outer: Level | undefined): boolean => {
-    if (!recordDeclaredTypes) return false;
     const separator = reference.indexOf(".");
     for (let at = outer; at !== undefined; at = at.outer)
       if (
@@ -3260,11 +3143,10 @@ export function foldIdentifierCase(
     return named(reference);
   };
   const foldsAsQualifier = (source: TableSource): boolean =>
-    !recordDeclaredTypes ||
-    (source.derived === undefined &&
-      source.cte === undefined &&
-      !hasExplicitSourceAlias(source) &&
-      identifierSource(source) === undefined);
+    source.derived === undefined &&
+    source.cte === undefined &&
+    !hasExplicitSourceAlias(source) &&
+    identifierSource(source) === undefined;
   const rewriteBlock = (block: CompiledQuery, outer?: Level): void => {
     if (pass.probing && pass.needed) return;
     const sources = [block.base, ...block.joins];
@@ -3350,9 +3232,8 @@ export function foldIdentifierCase(
         ),
     );
     // So does a GROUP BY name that no source has.
-    if (recordDeclaredTypes)
-      for (const group of block.groupBy)
-        if (group.kind === "column" && aliases.has(group.reference)) orderByAliases.add(group);
+    for (const group of block.groupBy)
+      if (group.kind === "column" && aliases.has(group.reference)) orderByAliases.add(group);
     // A bare column's written spelling, so an implicit output name can follow the fold.
     const writtenNames = block.select.map((item) =>
       item.expression.kind === "column"
@@ -3368,7 +3249,7 @@ export function foldIdentifierCase(
         if (
           orderByAliases.has(expression) ||
           identifierSource(expression) !== undefined ||
-          (recordDeclaredTypes && rowFieldSource(expression) !== undefined)
+          rowFieldSource(expression) !== undefined
         )
           return;
         const folded = foldReference(expression.reference);
@@ -3475,8 +3356,8 @@ export function foldIdentifierCase(
  * row as a JSON object in PostgreSQL. The reference is expanded here, once the catalog is
  * known, into JSON_OBJECT over the source's columns in declaration order, so the aggregate and
  * constructor paths see a scalar document. Only an alias of the same block that names no column
- * expands; a bare name that is also a column stays that column. In next/ that is a column of any
- * query around the block too, and `named` tells whether a query around `plan` has the name.
+ * expands; a bare name that is also a column, of this query or of one around it, stays that
+ * column. `named` tells whether a query around `plan` has the name.
  */
 export function expandRowReferences(
   plan: CompiledQuery,
@@ -3505,8 +3386,7 @@ export function expandRowReferences(
     const sources = [block.base, ...block.joins];
     const outer = enclosing;
     sources.forEach((source, index) => {
-      if (recordDeclaredTypes && source.lateral === true)
-        enclosing = { sources: sources.slice(0, index), outer };
+      if (source.lateral === true) enclosing = { sources: sources.slice(0, index), outer };
       visitNestedSourceBlocks(source, rewriteBlock);
       enclosing = outer;
     });
@@ -3530,9 +3410,8 @@ export function expandRowReferences(
         ),
     );
     // So is a GROUP BY name that no source has a column of.
-    if (recordDeclaredTypes)
-      for (const group of block.groupBy)
-        if (group.kind === "column" && outputNames.has(group.reference)) orderOutputs.add(group);
+    for (const group of block.groupBy)
+      if (group.kind === "column" && outputNames.has(group.reference)) orderOutputs.add(group);
     const rowObject = (reference: string): Expression | undefined => {
       if (reference.includes(".")) return undefined;
       const aliased = (candidate: TableSource): boolean => candidate.alias === reference;
@@ -3550,37 +3429,30 @@ export function expandRowReferences(
         return { kind: "column", reference: `${scalarSource.alias}.${scalar}` };
       }
       if (source === undefined) return undefined;
-      if (recordDeclaredTypes) {
-        // As above: a row whose columns a list gives is known before the tables beside it are.
-        for (let at: Level | undefined = level; at !== undefined; at = at.outer)
-          if (names(at.sources, reference) || !at.sources.every(columnsKnown)) return undefined;
-        if (named(reference)) return undefined;
-      }
+      // As above: a row whose columns a list gives is known before the tables beside it are.
+      for (let at: Level | undefined = level; at !== undefined; at = at.outer)
+        if (names(at.sources, reference) || !at.sources.every(columnsKnown)) return undefined;
+      if (named(reference)) return undefined;
       const columns = sourceColumns(source);
-      if (recordDeclaredTypes && columns.some((name) => name === "*" || name.endsWith(".*")))
-        return undefined;
+      if (columns.some((name) => name === "*" || name.endsWith(".*"))) return undefined;
       if (columns.length === 0 || columns.some((name) => isMinted(name))) return undefined;
       const call: Expression = {
         kind: "call",
         name: "JSON_OBJECT",
         arguments: columns.flatMap((name, ordinal) => {
           const field: Expression = { kind: "column", reference: `${source.alias}.${name}` };
-          if (recordDeclaredTypes) rememberRowField(field, source.alias, ordinal);
+          rememberRowField(field, source.alias, ordinal);
           return [
             {
               kind: "literal",
-              value: recordDeclaredTypes
-                ? (sourceRowOutputNames(source, tableColumns)?.[ordinal] ?? name)
-                : name,
+              value: sourceRowOutputNames(source, tableColumns)?.[ordinal] ?? name,
             },
             field,
           ];
         }),
       };
-      if (recordDeclaredTypes) {
-        rememberJsonCall(call, "ROW_OBJECT");
-        rememberRowObject(call, source.alias);
-      }
+      rememberJsonCall(call, "ROW_OBJECT");
+      rememberRowObject(call, source.alias);
       return call;
     };
     if (pass.probing) {
@@ -3900,8 +3772,8 @@ function quantifiedArrayCondition(
   }
   if (array.kind === "call" && array.name === "ARRAY") {
     const right: Expression = { kind: "list", items: array.arguments };
-    // next/'s lowering keeps PostgreSQL's ARRAY typing for the list (a side table, json-call-sources.ts).
-    if (recordDeclaredTypes) rememberRewrite(2 /* array */, right);
+    // Lowering keeps PostgreSQL's ARRAY typing for the list (json-call-sources.ts).
+    rememberRewrite(2 /* array */, right);
     if (operator === "=" && !all) return { kind: "condition", operator: "IN", left, right };
     if ((operator === "<>" || operator === "!=") && all) {
       return { kind: "condition", operator: "NOT IN", left, right };
@@ -4209,7 +4081,7 @@ function generateSeriesSource(
         {
           table: reference,
           alias: reference,
-          ...(recordDeclaredTypes ? { workTable: true as const } : {}),
+          workTable: true as const,
         },
         [next, carriedStop, carriedStep],
       ),
@@ -4217,7 +4089,7 @@ function generateSeriesSource(
       series: timestamps ? "timestamp" : "integer",
     },
   };
-  if (recordDeclaredTypes && recursive.recursive !== undefined)
+  if (recursive.recursive !== undefined)
     rememberSeriesArgumentCount(recursive.recursive, args.length);
   return derivedTableSource(
     {
@@ -4359,7 +4231,7 @@ function sourceEffectiveColumns(
   return baseCols.map((col, index) => source.columnAliases?.[index] ?? col);
 }
 
-export type MergedJoinTypeTag =
+type MergedJoinTypeTag =
   | "int2"
   | "int4"
   | "int8"
@@ -5419,11 +5291,7 @@ function sourceColumnOwnership(
         known.add(name);
         const leftType = typeByColumn.get(name);
         const rightType = sourceMergedColumnType(join, name, lookupCols, columnTypeOf);
-        if (
-          recordDeclaredTypes &&
-          columnTypeOf === undefined &&
-          (leftType === undefined || rightType === undefined)
-        ) {
+        if (columnTypeOf === undefined && (leftType === undefined || rightType === undefined)) {
           // Defer merged-key ownership until bind time when either side's type depends on
           // catalog column metadata; otherwise parse-time grouping unification could rewrite
           // `a.id` to bare `id` before bind-time type widening discovers `b` owns `id`.
@@ -5583,10 +5451,6 @@ function validateGrouping(plan: CompiledQuery): void {
 }
 
 /** The column references inside one expression; a subquery contributes none (its own scope). */
-export function expressionColumnNames(expression: Expression): string[] {
-  return expressionColumns(expression);
-}
-
 export function expressionColumns(expression: Expression): string[] {
   if (expression.kind === "column") return [expression.reference];
   // A subquery or EXISTS resolves inside its own scope before the enclosing block binds.
@@ -5612,33 +5476,15 @@ export function expressionAliases(expression: Expression): Set<string> {
   return aliases;
 }
 
-/** Gives bare conflict-update columns the target-row meaning SQL assigns them. */
-function rewriteUpsertExpression(
-  expression: Expression,
-  table: string,
-  alias?: string,
-): Expression {
+/**
+ * Checks an ON CONFLICT DO UPDATE expression. Lowering resolves its names: a bare one is ambiguous
+ * between the target and EXCLUDED (42702).
+ */
+function checkUpsertExpression(expression: Expression): Expression {
   if (hasAggregate(expression)) {
     throw new TypeError("ON CONFLICT DO UPDATE expressions cannot contain aggregates");
   }
-  const rewrite = (node: Expression): Expression => {
-    if (node.kind === "column") {
-      // next/'s lowering resolves the names itself (a bare one is ambiguous with EXCLUDED, 42702).
-      if (recordDeclaredTypes) return node;
-      const parts = node.reference.split(".");
-      if (parts.length === 1) return { ...node, reference: `${table}.${node.reference}` };
-      if (parts.length === 2 && parts[0]?.toUpperCase() === "EXCLUDED") {
-        return { ...node, reference: `EXCLUDED.${parts[1] ?? ""}` };
-      }
-      if (
-        parts.length === 2 &&
-        (parts[0]?.toUpperCase() === table.toUpperCase() ||
-          (alias !== undefined && parts[0] === alias))
-      ) {
-        return { ...node, reference: `${table}.${parts[1] ?? ""}` };
-      }
-      return node;
-    }
+  const check = (node: Expression): void => {
     if (
       node.kind === "subquery" ||
       node.kind === "exists" ||
@@ -5650,9 +5496,10 @@ function rewriteUpsertExpression(
         "ON CONFLICT DO UPDATE expressions use target and EXCLUDED scalar values only",
       );
     }
-    return mapChildExpressions(node, rewrite);
+    for (const child of childExpressions(node)) check(child);
   };
-  return rewrite(expression);
+  check(expression);
+  return expression;
 }
 
 /** A recursive CTE whose query is being parsed. */
@@ -5660,7 +5507,7 @@ interface RecursiveCandidate {
   readonly name: string;
   /** Null when a WITH inside the query declared the name again. */
   readonly reference: string | null;
-  /** How often the query named the CTE so far (next/ only). */
+  /** How often the query named the CTE so far. */
   references?: number;
   readonly outer?: RecursiveCandidate | undefined;
 }
@@ -5732,7 +5579,7 @@ class Parser {
   readonly #cteReads = new WeakMap<CompiledQuery, CteReads>();
   readonly #ctes = new Map<string, CompiledQuery>();
   readonly #cteReferences = new WeakSet<CompiledQuery>();
-  /** The volatile CTEs, by the query `#ctes` or `#recursiveCtes` holds (next/ only). */
+  /** The volatile CTEs, by the query `#ctes` or `#recursiveCtes` holds. */
   readonly #sharedCtes = new WeakMap<CompiledQuery, SharedCte>();
   /** Whether the CTE query being parsed called a volatile function so far. */
   #volatileCte = false;
@@ -5740,7 +5587,7 @@ class Parser {
   #namedWindows = new Map<string, { start: number; end: number }>();
   readonly #recursiveCtes = new Map<string, RecursiveCte>();
   readonly #recursiveUses = new Set<string>();
-  /** The recursive CTE whose query is being parsed; `outer` is the one around it (next/ only). */
+  /** The recursive CTE whose query is being parsed; `outer` is the one around it. */
   #recursiveCandidate: RecursiveCandidate | undefined;
   #hasInvalidNumericTarget = false;
   #declarationScopes?: Map<object, readonly CompiledQuery[]>;
@@ -5819,10 +5666,10 @@ class Parser {
         if (columns !== undefined) renameBlockOutputs(block, columns, name);
         this.#recursiveCtes.delete(name);
         this.#ctes.set(name, block);
-        if (recordDeclaredTypes && !inlined) this.#cteReads.set(block, reads);
+        if (!inlined) this.#cteReads.set(block, reads);
       }
       // A WITH inside a recursive CTE's query may declare that CTE's own name again.
-      if (recordDeclaredTypes && this.#recursiveCandidate !== undefined)
+      if (this.#recursiveCandidate !== undefined)
         this.#recursiveCandidate = { name, reference: null, outer: this.#recursiveCandidate };
       const recursiveBody = this.#recursiveCtes.get(name);
       const body = this.#ctes.get(name) ?? recursiveBody?.base;
@@ -5837,7 +5684,7 @@ class Parser {
         withRowLock(body, expandRowLockCteViews(body));
         declarations.push(body);
         // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Parsing the query sets it.
-        if (this.#volatileCte && recordDeclaredTypes)
+        if (this.#volatileCte)
           this.#sharedCtes.set(body, {
             name: mint("shared cte", ++sharedCtes, name),
             body:
@@ -5863,7 +5710,7 @@ class Parser {
   #recordRowLockCtes(declarations: readonly CompiledQuery[], query: CompiledQuery): void {
     for (const body of declarations)
       if ((this.#cteRefCounts.get(body) ?? 0) > 0) this.rowLockingCtes.push(body);
-    if (recordDeclaredTypes && declarations.length > 0) {
+    if (declarations.length > 0) {
       retainCatalogDeclarations(query);
       const scopes = (this.#declarationScopes ??= new Map());
       const inner = scopes.get(query);
@@ -6230,7 +6077,7 @@ class Parser {
         explicitNull = false;
       for (;;) {
         if (this.#isKeyword("DEFAULT")) {
-          if (recordDeclaredTypes && (identityDeclared || serial === true))
+          if (identityDeclared || serial === true)
             throw new TypeError(`Conflicting identity declarations for column ${name}`);
           // PostgreSQL-compatible variable-free scalar expression, retained in the catalog.
           this.#keyword("DEFAULT");
@@ -6240,35 +6087,23 @@ class Parser {
         if (this.#isKeyword("GENERATED")) {
           const identity = this.#identityClause();
           if (identity) {
-            if (
-              recordDeclaredTypes &&
-              (defaultValue !== undefined || generatedValue !== undefined || explicitNull)
-            )
+            if (defaultValue !== undefined || generatedValue !== undefined || explicitNull)
               throw new TypeError(`Conflicting identity declarations for column ${name}`);
             identityDeclared = true;
-            // GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY: PostgreSQL's identity column, the
-            // same auto-increment default a SERIAL column carries.
-            if (
-              !recordDeclaredTypes &&
-              (columnType.type !== "number" || columnType.integer !== true)
-            ) {
-              throw new TypeError(`Identity column ${name} must be an integer type`);
-            }
             defaultValue = { kind: "autoincrement" };
-            if (recordDeclaredTypes && identity.mode === "always")
-              rememberAlwaysIdentity(defaultValue);
-            if (recordDeclaredTypes && identity.optionsText !== undefined)
+            if (identity.mode === "always") rememberAlwaysIdentity(defaultValue);
+            if (identity.optionsText !== undefined)
               rememberIdentityOptionsText(defaultValue, identity.optionsText);
             nullable = false;
             continue;
           }
-          if (recordDeclaredTypes && identityDeclared)
+          if (identityDeclared)
             throw new TypeError(`Conflicting identity declarations for column ${name}`);
           generatedValue = this.#generatedColumn();
           continue;
         }
         if (this.#isKeyword("AUTOINCREMENT")) {
-          if (recordDeclaredTypes && identityDeclared)
+          if (identityDeclared)
             throw new TypeError(`Conflicting identity declarations for column ${name}`);
           // SQLite's spelling, after PRIMARY KEY.
           this.#keyword("AUTOINCREMENT");
@@ -6335,7 +6170,7 @@ class Parser {
         }
         if (this.#isKeyword("NULL")) {
           this.#keyword("NULL");
-          if (recordDeclaredTypes && (identityDeclared || serial === true))
+          if (identityDeclared || serial === true)
             throw new TypeError(`Conflicting identity declarations for column ${name}`);
           explicitNull = true;
           nullable = true;
@@ -6367,9 +6202,7 @@ class Parser {
       if (!declared.has(name)) throw new TypeError(`Constraint column is not declared: ${name}`);
     }
     for (const check of checks) {
-      for (const reference of expressionColumnNames(
-        compileCheckExpressionInternal(check.sql, check.name),
-      )) {
+      for (const reference of expressionColumns(compileCheckExpression(check.sql, check.name))) {
         const column = reference.split(".").at(-1) ?? reference;
         if (!declared.has(column)) {
           throw new TypeError(
@@ -6383,7 +6216,7 @@ class Parser {
         throw new TypeError(`Generated column ${column.name} cannot also have a DEFAULT`);
       }
       if (column.generatedValue === undefined) continue;
-      const expression = compileCheckExpressionInternal(
+      const expression = compileCheckExpression(
         column.generatedValue.sql,
         `generated ${table}.${column.name}`,
       );
@@ -6395,11 +6228,7 @@ class Parser {
                 node.reference,
             ]
           : childExpressions(node).flatMap(exactNames);
-      const references = recordDeclaredTypes
-        ? exactNames(expression)
-        : expressionColumnNames(expression).map(
-            (reference) => reference.split(".").at(-1) ?? reference,
-          );
+      const references = exactNames(expression);
       for (const referencedName of references) {
         const referenced = columns.find(({ name }) => name === referencedName);
         if (referenced === undefined) {
@@ -6416,20 +6245,15 @@ class Parser {
     }
     // With no PRIMARY KEY, the first UNIQUE constraint on one NOT NULL column is the row key; the
     // others remain independently enforced secondary keys. A key takes no NULL, and PostgreSQL's
-    // UNIQUE takes any number, so a nullable column is no key. The 0.x engine keeps its released
-    // behavior: its first UNIQUE constraint, if it has one column, is the key and refuses NULL.
+    // UNIQUE takes any number, so a nullable column is no key.
     const promoted =
       primaryKey !== undefined
         ? -1
-        : recordDeclaredTypes
-          ? uniqueConstraints.findIndex(
-              (constraint) =>
-                constraint.columns.length === 1 &&
-                columns.find(({ name }) => name === constraint.columns[0])?.nullable !== true,
-            )
-          : uniqueConstraints[0]?.columns.length === 1
-            ? 0
-            : -1;
+        : uniqueConstraints.findIndex(
+            (constraint) =>
+              constraint.columns.length === 1 &&
+              columns.find(({ name }) => name === constraint.columns[0])?.nullable !== true,
+          );
     const promotedUnique = promoted < 0 ? undefined : uniqueConstraints.splice(promoted, 1)[0];
     const uniqueKey = primaryKey?.length === 1 ? primaryKey[0] : promotedUnique?.columns[0];
     const primaryNames = new Set(primaryKey ?? []);
@@ -6453,22 +6277,19 @@ class Parser {
       ...(foreignKeys.length === 0 ? {} : { foreignKeys }),
       ...(ifNotExists ? { ifNotExists: true } : {}),
     };
-    if (recordDeclaredTypes) {
-      rememberIdentifierSource(
-        created,
-        [table, ...columns.map((column) => column.name)],
-        [tableQuoted, ...columnQuoted],
-      );
-    }
+    rememberIdentifierSource(
+      created,
+      [table, ...columns.map((column) => column.name)],
+      [tableQuoted, ...columnQuoted],
+    );
     return created;
   }
 
   /**
    * `REFERENCES parent(column) [ON DELETE action] [ON UPDATE CASCADE] [NOT ENFORCED]` (E141-04,
-   * T191). A reference always follows its parent's rekey, so `ON UPDATE CASCADE` states what
-   * happens anyway and every other `ON UPDATE` action is refused on the shipped path.
-   * Native capture retains all explicit actions outside the published DTO, and records
-   * omitted ON UPDATE as the product's follow behavior.
+   * T191). The definition says `ON UPDATE CASCADE` or nothing; the actions as written are kept
+   * beside it (`foreignKeyActions`), where no `ON UPDATE` means that a reference follows its
+   * parent's rekey.
    * `NOT ENFORCED` keeps the relationship without requiring the parent row to exist, the way
    * `enforced: false` does in the schema API.
    */
@@ -6488,12 +6309,10 @@ class Parser {
       throw new TypeError("FOREIGN KEY and REFERENCES must name the same number of columns");
     }
     let onDelete: ForeignKeyDefinition["onDelete"] = "restrict";
-    const nativeActions:
-      | {
-          onDelete: ReferentialSourceAction;
-          onUpdate: ForeignKeyActionSource["onUpdate"];
-        }
-      | undefined = recordDeclaredTypes ? { onDelete: "no action", onUpdate: "follow" } : undefined;
+    const actions: {
+      onDelete: ReferentialSourceAction;
+      onUpdate: ForeignKeyActionSource["onUpdate"];
+    } = { onDelete: "no action", onUpdate: "follow" };
     let seenDelete = false,
       seenUpdate = false;
     let enforced = true;
@@ -6502,25 +6321,14 @@ class Parser {
         this.#keyword("ON");
         const event = this.#isKeyword("DELETE") ? "delete" : "update";
         this.#keyword(event === "delete" ? "DELETE" : "UPDATE");
-        if (recordDeclaredTypes && (event === "delete" ? seenDelete : seenUpdate))
+        if (event === "delete" ? seenDelete : seenUpdate)
           throw new TypeError(`Multiple ON ${event.toUpperCase()} clauses are not allowed`);
         if (event === "delete") seenDelete = true;
         else seenUpdate = true;
-        if (event === "update" && !recordDeclaredTypes) {
-          if (!this.#isKeyword("CASCADE")) {
-            const action = this.#referentialAction();
-            throw new TypeError(
-              `ON UPDATE ${action === "restrict" || action === "no action" ? "RESTRICT / NO ACTION" : action.toUpperCase()} is not supported: a rekey always moves its references (use ON UPDATE CASCADE or omit the clause)`,
-            );
-          }
-          this.#keyword("CASCADE");
-          continue;
-        }
         const action = this.#referentialAction();
-        if (event === "update") {
-          if (nativeActions) nativeActions.onUpdate = action;
-        } else {
-          if (nativeActions) nativeActions.onDelete = action;
+        if (event === "update") actions.onUpdate = action;
+        else {
+          actions.onDelete = action;
           onDelete = action === "no action" || action === "set default" ? "restrict" : action;
         }
         continue;
@@ -6544,12 +6352,7 @@ class Parser {
       }
       break;
     }
-    if (
-      !enforced &&
-      (nativeActions
-        ? nativeActions.onDelete !== "restrict" && nativeActions.onDelete !== "no action"
-        : onDelete !== "restrict")
-    ) {
+    if (!enforced && actions.onDelete !== "restrict" && actions.onDelete !== "no action") {
       throw new TypeError("A NOT ENFORCED foreign key cannot declare an ON DELETE action");
     }
     const key: ForeignKeyDefinition = {
@@ -6561,7 +6364,7 @@ class Parser {
       onDelete,
       ...(enforced ? {} : { enforced: false }),
     };
-    if (nativeActions) rememberForeignKeyActions(key, nativeActions);
+    rememberForeignKeyActions(key, actions);
     return key;
   }
 
@@ -6573,8 +6376,6 @@ class Parser {
     if (this.#isKeyword("SET")) {
       this.#keyword("SET");
       if (this.#isKeyword("DEFAULT")) {
-        if (!recordDeclaredTypes)
-          throw new TypeError("SET DEFAULT is not supported; use SET NULL or CASCADE");
         this.#keyword("DEFAULT");
         return "set default";
       }
@@ -6626,7 +6427,7 @@ class Parser {
     // 1.0 keeps a literal as one only where the column's type holds it as it is written: 7 for an
     // INTEGER, 'x' for a TEXT. Any other constant ('7' for an INTEGER, 5 for a TEXT, DATE
     // '2020-01-01', a BIGINT past 2^53) stays the SQL text it is, to be cast as PostgreSQL does.
-    if (recordDeclaredTypes && expression.kind === "literal") {
+    if (expression.kind === "literal") {
       const { value } = expression;
       const fits =
         expression.internalSqlValue !== true &&
@@ -6635,11 +6436,7 @@ class Parser {
           : typeof value === column.type);
       if (!fits) return { kind: "expression", sql };
     }
-    return columnDefaultFor(
-      expression,
-      sql,
-      recordDeclaredTypes && column.sqlDomain?.kind === "numeric",
-    );
+    return columnDefaultFor(expression, sql, column.sqlDomain?.kind === "numeric");
   }
 
   /** GENERATED [ALWAYS] AS (expression) STORED. */
@@ -6664,10 +6461,9 @@ class Parser {
       this.#keyword("AS");
       if (this.#isKeyword("IDENTITY")) {
         this.#keyword("IDENTITY");
-        if (recordDeclaredTypes && mode === undefined)
-          throw new TypeError("IDENTITY requires ALWAYS or BY DEFAULT");
+        if (mode === undefined) throw new TypeError("IDENTITY requires ALWAYS or BY DEFAULT");
         let optionsText: string | undefined;
-        // Sequence options in parentheses: typed lowering parses START/INCREMENT; 0.x ignores them.
+        // The options keep their text; lowering parses START and INCREMENT.
         if (this.#punctuation("(")) {
           const openStart = this.#peek().start;
           let depth = 1;
@@ -6678,13 +6474,11 @@ class Parser {
             if (token.kind === "punctuation" && token.text === "(") depth += 1;
             if (token.kind === "punctuation" && token.text === ")") depth -= 1;
           }
-          if (recordDeclaredTypes) {
-            const closeStart = this.tokens[this.#index - 1]?.start ?? openStart;
-            optionsText = this.text.slice(openStart, closeStart).trim();
-          }
+          const closeStart = this.tokens[this.#index - 1]?.start ?? openStart;
+          optionsText = this.text.slice(openStart, closeStart).trim();
         }
         return {
-          mode: mode ?? "byDefault",
+          mode,
           ...(optionsText === undefined ? {} : { optionsText }),
         };
       }
@@ -6796,13 +6590,7 @@ class Parser {
     const colQuoted = colToken.quoted === true;
     const name = this.#identifier();
     const parsedType = this.#columnType();
-    const serial = recordDeclaredTypes && parsedType.serial === true;
-    const columnType = recordDeclaredTypes
-      ? (({ serial: _serial, ...rest }) => {
-          void _serial;
-          return rest;
-        })(parsedType)
-      : parsedType;
+    const { serial = false, ...columnType } = parsedType;
     let nullable = !serial;
     let defaultValue: ColumnDefault | undefined = serial ? { kind: "autoincrement" } : undefined;
     let generatedValue: ColumnGenerated | undefined;
@@ -6810,13 +6598,13 @@ class Parser {
     let explicitNull = false;
     for (;;) {
       if (this.#isKeyword("DEFAULT")) {
-        if (recordDeclaredTypes && (identityDeclared || serial))
+        if (identityDeclared || serial)
           throw new TypeError(`Conflicting identity declarations for column ${name}`);
         this.#keyword("DEFAULT");
         defaultValue = this.#columnDefault(columnType);
         continue;
       }
-      if (recordDeclaredTypes && this.#isKeyword("GENERATED")) {
+      if (this.#isKeyword("GENERATED")) {
         const identity = this.#identityClause();
         if (identity) {
           if (defaultValue !== undefined || generatedValue !== undefined || explicitNull)
@@ -6842,7 +6630,7 @@ class Parser {
       }
       if (this.#isKeyword("NULL")) {
         this.#keyword("NULL");
-        if (recordDeclaredTypes && (identityDeclared || serial))
+        if (identityDeclared || serial)
           throw new TypeError(`Conflicting identity declarations for column ${name}`);
         explicitNull = true;
         nullable = true;
@@ -6871,8 +6659,7 @@ class Parser {
       ...(backfill === undefined ? {} : { allowNonNullableWithBackfill: true }),
       ...(ifNotExists ? { ifNotExists: true } : {}),
     };
-    if (recordDeclaredTypes)
-      rememberIdentifierSource(added, [table, name], [tableQuoted, colQuoted]);
+    rememberIdentifierSource(added, [table, name], [tableQuoted, colQuoted]);
     return added;
   }
 
@@ -6893,12 +6680,6 @@ class Parser {
     const domain: Extract<SqlDomain, { kind: "numeric" }> = { kind: "numeric" };
     const start = this.#peek().start;
     if (!this.#punctuation("(")) return domain;
-    if (!recordDeclaredTypes) {
-      const precision = this.#typeWidth();
-      const scale = this.#punctuation(",") ? this.#typeWidth() : 0;
-      this.#expectPunctuation(")");
-      return { ...domain, precision, scale };
-    }
 
     // Parse the whole modifier list before resolving it: IF NOT EXISTS skips type resolution,
     // but never skips SQL syntax. The separate parser keeps placeholders and function flags
@@ -6957,13 +6738,13 @@ class Parser {
 
   /**
    * `operand` cast to the type name that follows: a CAST call, whose target travels as a literal
-   * second argument. next/ also takes PostgreSQL's array types, `T[]` and `T[3]` in any number of
-   * dimensions (it ignores both the size and the number), with the element type as the target.
+   * second argument. PostgreSQL's array types, `T[]` and `T[3]` in any number of dimensions (both
+   * the size and the number are ignored), have a call of their own, with the element type as the target.
    */
   #castTo(operand: Expression): Expression {
     const target = this.#castTargetLiteral();
     let array = false;
-    while (recordDeclaredTypes && this.#peek().text === "[") {
+    while (this.#peek().text === "[") {
       const sized = this.tokens[this.#index + 1]?.kind === "number" ? 1 : 0;
       if (this.tokens[this.#index + 1 + sized]?.text !== "]") break;
       this.#index += 2 + sized;
@@ -6988,12 +6769,10 @@ class Parser {
       return { kind: "literal", value, ...declared };
     if (value === "string") {
       const lit: Extract<Expression, { kind: "literal" }> = { kind: "literal", value };
-      if (recordDeclaredTypes) {
-        const head = this.tokens[start]?.text.toUpperCase();
-        const second = this.tokens[start + 1]?.text.toUpperCase();
-        if (head === "VARCHAR" || (head === "CHARACTER" && second === "VARYING")) {
-          unboundedVarcharNodes.add(lit);
-        }
+      const head = this.tokens[start]?.text.toUpperCase();
+      const second = this.tokens[start + 1]?.text.toUpperCase();
+      if (head === "VARCHAR" || (head === "CHARACTER" && second === "VARYING")) {
+        unboundedVarcharNodes.add(lit);
       }
       return lit;
     }
@@ -7007,8 +6786,8 @@ class Parser {
   }
 
   /**
-   * A CAST target: the SqlColumnType, or "number-integer" for the truncating integer names, and a
-   * numeric target's declared name under `compileWithDeclaredTypes`.
+   * A CAST target: the SqlColumnType, or "number-integer" for the truncating integer names, and the
+   * type's declared name or length.
    */
   #castTarget(): {
     value: string;
@@ -7018,7 +6797,7 @@ class Parser {
     const typeToken = this.#peek();
     const declared = this.#identifier();
     const word = declared.toUpperCase();
-    if (recordDeclaredTypes && typeToken.quoted === true && !builtInCatalogType(declared))
+    if (typeToken.quoted === true && !builtInCatalogType(declared))
       return { value: `enum:${declared}` };
     if (word === "NUMERIC" || word === "DECIMAL") {
       const domain = this.#numericType();
@@ -7038,16 +6817,14 @@ class Parser {
       this.#multiWordTypeTail(word);
       return { value: word.toLowerCase() };
     }
-    if (word === "DOUBLE" && (!recordDeclaredTypes || this.#isKeyword("PRECISION"))) {
+    if (word === "DOUBLE" && this.#isKeyword("PRECISION")) {
       this.#keyword("PRECISION");
       return { value: "number", ...declaredType(word) };
     }
     const mapped = createTableTypeNames.get(word);
     if (mapped === undefined) {
-      // Only the rebuild resolves user-defined names against its immutable catalog.
-      if (recordDeclaredTypes)
-        return { value: `enum:${typeToken.quoted === true ? declared : declared.toLowerCase()}` };
-      throw new TypeError(`Unsupported CAST target: ${word}`);
+      // Lowering looks the name up in the catalog.
+      return { value: `enum:${typeToken.quoted === true ? declared : declared.toLowerCase()}` };
     }
     const multiWord = this.#multiWordTypeTail(word);
     let width: number | undefined;
@@ -7114,7 +6891,7 @@ class Parser {
     const typeToken = this.#peek();
     const declared = this.#identifier();
     const word = declared.toUpperCase();
-    if (recordDeclaredTypes && typeToken.quoted === true && !builtInCatalogType(declared))
+    if (typeToken.quoted === true && !builtInCatalogType(declared))
       return { type: "string", sqlDomain: { kind: "enum", name: declared, values: [] } };
     if (word === "SERIAL" || word === "BIGSERIAL" || word === "SMALLSERIAL") {
       // PostgreSQL's serial pseudo-types: an integer column fed by an auto-increment default.
@@ -7171,8 +6948,7 @@ class Parser {
         type: "string",
         sqlDomain: {
           kind: "enum",
-          name:
-            recordDeclaredTypes && typeToken.quoted !== true ? declared.toLowerCase() : declared,
+          name: typeToken.quoted !== true ? declared.toLowerCase() : declared,
           values: [],
         },
       };
@@ -7244,7 +7020,6 @@ class Parser {
       ...declaredType(word, width, multiWord),
     };
     if (
-      recordDeclaredTypes &&
       mapped === "string" &&
       width === undefined &&
       (word === "VARCHAR" || (word === "CHARACTER" && multiWord))
@@ -7265,7 +7040,7 @@ class Parser {
           ? this.#updateStatement()
           : this.#deleteStatement();
     this.#take("eof");
-    if (recordDeclaredTypes && declarations.length > 0) {
+    if (declarations.length > 0) {
       retainCatalogDeclarations(statement);
       const scopes = (this.#declarationScopes ??= new Map());
       const inner = scopes.get(statement);
@@ -7284,7 +7059,7 @@ class Parser {
     let alias: string | undefined;
     if (this.#isKeyword("AS")) {
       this.#keyword("AS");
-      alias = this.#entryName(this.#identifier());
+      alias = entryName(this.#identifier());
     }
     const aliased = alias === undefined ? {} : { alias };
     const columns: string[] = [];
@@ -7308,7 +7083,7 @@ class Parser {
         rows: [[]],
         defaultValues: true,
         ...aliased,
-        ...this.#onConflictClause(table, alias),
+        ...this.#onConflictClause(),
         ...this.#returningClause(table, alias),
       };
     }
@@ -7316,15 +7091,14 @@ class Parser {
     const values = this.#index;
     const listed = wrapped === 0 && this.#isKeyword("VALUES") ? this.#insertRows(columns) : [];
     // `VALUES (…) UNION SELECT …`: the rows are the first member of a query.
-    const member =
-      recordDeclaredTypes && listed.length > 0 && afterQueryMember.has(this.#wordAt(this.#index));
+    const member = listed.length > 0 && afterQueryMember.has(this.#wordAt(this.#index));
     if (member) this.#index = values;
     if (
       member ||
       this.#isKeyword("SELECT") ||
       this.#isKeyword("WITH") ||
       (listed.length === 0 && wrapped === 0 && this.#peek().text === "(") ||
-      (recordDeclaredTypes && this.#atTable(this.#index))
+      this.#atTable(this.#index)
     ) {
       // Any query expression feeds INSERT: a plain SELECT, a WITH, a set operation, or a
       // parenthesized member; ON CONFLICT then applies to the produced rows as it does to VALUES.
@@ -7332,8 +7106,8 @@ class Parser {
       if (this.#hasInvalidNumericTarget) requireTypeAnalysis(insertSource);
       const query = planHasPendingSelectShapes(insertSource)
         ? insertSource
-        : optimizeNativePlan(insertSource, { nested: true });
-      if (recordDeclaredTypes) copyCatalogDeclarations(insertSource, query);
+        : optimizePlan(insertSource, { nested: true });
+      copyCatalogDeclarations(insertSource, query);
       // A set operation or VALUES source projects `*` over its members until execution; the
       // materialized result is checked against the column list then, like every other source.
       if (
@@ -7351,7 +7125,7 @@ class Parser {
         rows: [],
         query,
         ...aliased,
-        ...this.#onConflictClause(table, alias),
+        ...this.#onConflictClause(),
         ...this.#returningClause(table, alias),
       };
     }
@@ -7364,7 +7138,7 @@ class Parser {
       columns,
       rows,
       ...aliased,
-      ...this.#onConflictClause(table, alias),
+      ...this.#onConflictClause(),
       ...this.#returningClause(table, alias),
     };
   }
@@ -7415,10 +7189,7 @@ class Parser {
     return next === "" || next === "ON" || next === "RETURNING" ? wrapped : 0;
   }
 
-  #onConflictClause(
-    table: string,
-    alias?: string,
-  ): {
+  #onConflictClause(): {
     onConflict?: {
       column: string;
       columns?: string[];
@@ -7480,18 +7251,14 @@ class Parser {
       assigned.add(target);
       assignments.push({
         column: target,
-        expression: rewriteUpsertExpression(
-          recordDeclaredTypes ? this.#updateAssignmentValue() : this.#expression(),
-          table,
-          alias,
-        ),
+        expression: checkUpsertExpression(this.#updateAssignmentValue()),
       });
       if (!this.#punctuation(",")) break;
     }
     let where: Expression | undefined;
     if (this.#isKeyword("WHERE")) {
       this.#keyword("WHERE");
-      where = rewriteUpsertExpression(this.#expression(), table, alias);
+      where = checkUpsertExpression(this.#expression());
     }
     return {
       onConflict: {
@@ -7504,7 +7271,6 @@ class Parser {
     };
   }
 
-  /** RETURNING *, target.*, or [target.]col, ... — execution owns the row semantics. */
   /**
    * RETURNING: `*`, `target.*`, or a list of items. A list of plain (optionally target-qualified)
    * columns keeps the column form; any other item — an expression, a function call, an
@@ -7520,9 +7286,7 @@ class Parser {
     this.#keyword("RETURNING");
     if (this.#symbolAhead("*")) {
       this.#index += 1;
-      return recordDeclaredTypes && from !== undefined
-        ? { returning: "*", returningSources: true }
-        : { returning: "*" };
+      return from !== undefined ? { returning: "*", returningSources: true } : { returning: "*" };
     }
     const items: ReturningItem[] = [];
     let plain = true;
@@ -7530,7 +7294,7 @@ class Parser {
       const start = this.#peek();
       if (start.kind === "identifier" && this.#symbolAhead(".", 1) && this.#symbolAhead("*", 2)) {
         this.#index += 3;
-        if (start.text !== table && this.#entryName(start.text) !== alias) {
+        if (start.text !== table && entryName(start.text) !== alias) {
           throw new TypeError(`RETURNING qualifier must name the target table: ${alias ?? table}`);
         }
         if (items.length > 0 || this.#symbolAhead(",")) {
@@ -7551,7 +7315,7 @@ class Parser {
       if (expression.kind === "column") {
         const parts = identifierSource(expression)?.parts ?? expression.reference.split(".");
         if (parts.length === 1) column = parts[0];
-        else if (parts.length === 2 && (parts[0] === this.#entryName(table) || parts[0] === alias))
+        else if (parts.length === 2 && (parts[0] === entryName(table) || parts[0] === alias))
           column = parts[1];
         else {
           // PostgreSQL's RETURNING may also qualify a column of an UPDATE … FROM or DELETE … USING
@@ -7580,7 +7344,6 @@ class Parser {
     const aliases = new Set<string>();
     for (const item of items) {
       if (aliases.has(item.alias)) {
-        if (!recordDeclaredTypes) throw new TypeError(`Duplicate output column: ${item.alias}`);
         // The number is not part of the name a result shows (minted-names.ts).
         let suffix = 2;
         while (aliases.has(numbered(item.alias, suffix))) suffix += 1;
@@ -7600,7 +7363,7 @@ class Parser {
     this.#keyword("MERGE");
     this.#keyword("INTO");
     const table = this.#identifier();
-    const alias = this.#entryName(this.#sourceAlias() ?? table);
+    const alias = entryName(this.#sourceAlias() ?? table);
     this.#keyword("USING");
     let source: Extract<CompiledStatement, { kind: "merge" }>["source"];
     if (this.#symbolAhead("(")) {
@@ -7618,12 +7381,12 @@ class Parser {
       const sourceAlias = this.#sourceAlias();
       if (sourceAlias === undefined) throw new TypeError("A MERGE source query requires an alias");
       source = {
-        alias: this.#entryName(sourceAlias),
+        alias: entryName(sourceAlias),
         sql: this.text.slice(open.start + 1, close.start).trim(),
       };
     } else {
       const name = this.#identifier();
-      source = { alias: this.#entryName(this.#sourceAlias() ?? name), table: name };
+      source = { alias: entryName(this.#sourceAlias() ?? name), table: name };
     }
     if (this.#punctuation("(")) source.columnAliases = this.#columnAliases();
     if (source.alias === alias) throw new TypeError("MERGE source and target need distinct names");
@@ -7649,7 +7412,7 @@ class Parser {
         condition = this.#expression();
       }
       this.#keyword("THEN");
-      if (recordDeclaredTypes && this.#isKeyword("DO")) {
+      if (this.#isKeyword("DO")) {
         this.#keyword("DO");
         this.#keyword("NOTHING");
         if (matched) {
@@ -7691,9 +7454,7 @@ class Parser {
         for (;;) {
           const column = this.#identifier();
           this.#operator("=");
-          const expression = recordDeclaredTypes
-            ? this.#updateAssignmentValue()
-            : this.#expression();
+          const expression = this.#updateAssignmentValue();
           if (hasAggregate(expression)) {
             throw new TypeError("Aggregate functions are not allowed in MERGE assignments");
           }
@@ -7723,7 +7484,7 @@ class Parser {
       this.#expectPunctuation("(");
       const values: Expression[] = [];
       for (;;) {
-        values.push(recordDeclaredTypes ? this.#updateAssignmentValue() : this.#expression());
+        values.push(this.#updateAssignmentValue());
         if (!this.#punctuation(",")) break;
       }
       this.#expectPunctuation(")");
@@ -7763,7 +7524,7 @@ class Parser {
         this.#operator("=");
         if (this.#isKeyword("ROW")) this.#keyword("ROW");
         this.#expectPunctuation("(");
-        if (recordDeclaredTypes && this.#queryAhead()) {
+        if (this.#queryAhead()) {
           assignments.push(
             ...rowAssignments(columns, this.#subqueryBody(), this.nextDerivedSequence),
           );
@@ -7802,7 +7563,7 @@ class Parser {
     }
     const from = this.#mutationSources("FROM");
     if (from !== undefined)
-      assertDistinctSourceNames([from.base, ...from.joins], alias ?? this.#entryName(table));
+      assertDistinctSourceNames([from.base, ...from.joins], alias ?? entryName(table));
     const predicates = this.#mutationPredicates();
     return {
       kind: "update",
@@ -7856,7 +7617,7 @@ class Parser {
     const alias = this.#mutationAlias("WHERE", "USING", "RETURNING");
     const from = this.#mutationSources("USING");
     if (from !== undefined)
-      assertDistinctSourceNames([from.base, ...from.joins], alias ?? this.#entryName(table));
+      assertDistinctSourceNames([from.base, ...from.joins], alias ?? entryName(table));
     const predicates = this.#mutationPredicates();
     return {
       kind: "delete",
@@ -7875,19 +7636,19 @@ class Parser {
   #mutationAlias(...clauses: string[]): string | undefined {
     if (this.#isKeyword("AS")) {
       this.#keyword("AS");
-      return this.#entryName(this.#identifier());
+      return entryName(this.#identifier());
     }
     const token = this.#peek();
     if (token.kind !== "identifier") return undefined;
     if (token.quoted !== true && clauses.includes(token.text.toUpperCase())) return undefined;
-    return this.#entryName(this.#identifier());
+    return entryName(this.#identifier());
   }
 
   /** An assignment target, optionally qualified by the table or its alias (`SET u.total = …`). */
   #mutationTargetColumn(table: string, alias: string | undefined): string {
     const first = this.#identifier();
     if (!this.#punctuation(".")) return first;
-    if (first !== table && this.#entryName(first) !== alias) {
+    if (first !== table && entryName(first) !== alias) {
       throw new TypeError(`SET qualifier must name the target table: ${alias ?? table}`);
     }
     return this.#identifier();
@@ -7924,21 +7685,14 @@ class Parser {
     // A bare placeholder stays a slot; the batch write binds it later. Placeholders nested in
     // arithmetic would need expression retention through the batch path, so they stay rejected.
     if (expression.kind === "parameter") return { parameter: expression.index };
-    // Lowering types every value itself: nothing is evaluated with the current engine's numbers.
-    if (
-      recordDeclaredTypes &&
-      expressionColumns(expression).length === 0 &&
-      !hasAggregate(expression)
-    ) {
+    if (expressionColumns(expression).length === 0 && !hasAggregate(expression)) {
       return { expression };
     }
-    if (containsParameter(expression)) {
-      throw new TypeError(`${label} take a bare ? placeholder or a constant expression`);
-    }
-    if (hasAggregate(expression) || expressionColumns(expression).length > 0) {
-      throw new TypeError(`${label} must be constant expressions`);
-    }
-    return { expression };
+    throw new TypeError(
+      containsParameter(expression)
+        ? `${label} take a bare ? placeholder or a constant expression`
+        : `${label} must be constant expressions`,
+    );
   }
 
   /** The index of the parenthesis that closes each opening one, by token index. */
@@ -8030,14 +7784,9 @@ class Parser {
     this.#closingParentheses = undefined;
   }
 
-  /** Whether the parenthesis just read opens a subquery. 0.x reads one plain SELECT there. */
-  #atSubquery(): boolean {
-    return recordDeclaredTypes ? this.#queryAhead() : this.#isKeyword("SELECT");
-  }
-
   /** The query of a subquery whose opening parenthesis is read, and its closing parenthesis. */
   #subqueryBody(label = "(subquery)"): CompiledQuery {
-    const block = recordDeclaredTypes ? this.#queryExpression(label) : this.#selectBlock(label);
+    const block = this.#queryExpression(label);
     this.#expectPunctuation(")");
     return block;
   }
@@ -8067,19 +7816,16 @@ class Parser {
     member: boolean,
   ): { block: CompiledQuery; parenthesized: boolean; values?: true } {
     if (this.#peek().kind === "punctuation" && this.#peek().text === "(") {
-      if (recordDeclaredTypes && !member) this.#moveTailInside();
+      if (!member) this.#moveTailInside();
       this.#expectPunctuation("(");
-      const block =
-        !recordDeclaredTypes && this.#isKeyword("VALUES")
-          ? this.#valuesBlock()
-          : this.#queryExpression(sql);
+      const block = this.#queryExpression(sql);
       this.#expectPunctuation(")");
       return { block, parenthesized: true };
     }
     if (this.#isKeyword("VALUES")) {
       return { block: this.#valuesBlock(), parenthesized: false, values: true };
     }
-    if (recordDeclaredTypes && this.#atTable(this.#index)) this.#expandTable();
+    if (this.#atTable(this.#index)) this.#expandTable();
     this.#compoundMember = member;
     return { block: this.#selectBlock(sql), parenthesized: false };
   }
@@ -8133,7 +7879,7 @@ class Parser {
         const parameter = this.#parameterExpression();
         return { limitParameter: parameter.index };
       }
-      const limit = this.#rowCount("LIMIT");
+      const limit = this.#rowCount();
       return limit === null ? {} : { limit };
     }
     return {};
@@ -8141,13 +7887,9 @@ class Parser {
 
   /**
    * The constant row count of a LIMIT, FETCH FIRST or OFFSET. PostgreSQL reads it as a bigint: a
-   * fraction rounds, and NULL is no bound (null here). 0.x takes an integer within its own range.
+   * fraction rounds, and NULL is no bound (null here).
    */
-  #rowCount(clause: "LIMIT" | "OFFSET"): number | null {
-    if (!recordDeclaredTypes) {
-      const count = Number(this.#take("number").text);
-      return clause === "LIMIT" ? validateLimit(count) : validateOffset(count);
-    }
+  #rowCount(): number | null {
     if (this.#isKeyword("NULL")) {
       this.#keyword("NULL");
       return null;
@@ -8175,7 +7917,7 @@ class Parser {
       const parameter = this.#parameterExpression();
       result = { limitParameter: parameter.index };
     } else if (!this.#isKeyword("ROW") && !this.#isKeyword("ROWS")) {
-      const limit = this.#rowCount("LIMIT");
+      const limit = this.#rowCount();
       result = limit === null ? {} : { limit };
     }
     if (this.#isKeyword("ROWS")) this.#keyword("ROWS");
@@ -8200,7 +7942,7 @@ class Parser {
       const parameter = this.#parameterExpression();
       result = { offsetParameter: parameter.index };
     } else {
-      const offset = this.#rowCount("OFFSET");
+      const offset = this.#rowCount();
       result = offset === null ? {} : { offset };
     }
     // The standard allows OFFSET n ROW[S].
@@ -8240,7 +7982,7 @@ class Parser {
       const targets: string[] = [];
       if (this.#isKeyword("OF")) {
         this.#keyword("OF");
-        do targets.push(this.#entryName(this.#identifier()));
+        do targets.push(entryName(this.#identifier()));
         while (this.#punctuation(","));
       }
       // An outer lock propagates through FROM subqueries, but never through CTE references.
@@ -8266,10 +8008,6 @@ class Parser {
 
   /** LIMIT/OFFSET in either dialect order: LIMIT n [OFFSET m], or OFFSET m [FETCH FIRST ...]. */
   #tailClauses(): BlockTail {
-    if (!recordDeclaredTypes)
-      return this.#isKeyword("LIMIT")
-        ? { ...this.#limitClause(), ...this.#offsetClause() }
-        : { ...this.#offsetClause(), ...this.#fetchClause() };
     // PostgreSQL takes the two clauses in either order, each in either spelling.
     const rowLimit = () => (this.#isKeyword("LIMIT") ? this.#limitClause() : this.#fetchClause());
     const tail: BlockTail = this.#isKeyword("OFFSET")
@@ -8286,13 +8024,11 @@ class Parser {
     const enclosingWindows = this.#namedWindows;
     this.#namedWindows = this.#scanNamedWindows();
     try {
-      if (recordDeclaredTypes) {
-        // PostgreSQL also checks the definitions no OVER names, before any OVER that extends one.
-        // A `?` in a definition is numbered where the definition is used.
-        const placeholders = this.#positionalParameters;
-        for (const { start } of this.#namedWindows.values()) this.#windowAt(start);
-        this.#positionalParameters = placeholders;
-      }
+      // PostgreSQL also checks the definitions no OVER names, before any OVER that extends one.
+      // A `?` in a definition is numbered where the definition is used.
+      const placeholders = this.#positionalParameters;
+      for (const { start } of this.#namedWindows.values()) this.#windowAt(start);
+      this.#positionalParameters = placeholders;
       return this.#selectBlockBody(sql);
     } finally {
       this.#namedWindows = enclosingWindows;
@@ -8964,7 +8700,7 @@ class Parser {
     }
     if (first?.kind !== "identifier") return false;
     const keyword = first.quoted === true ? "" : first.text.toUpperCase();
-    const table = recordDeclaredTypes && this.#atTable(cursor);
+    const table = this.#atTable(cursor);
     if (keyword !== "SELECT" && keyword !== "VALUES" && keyword !== "WITH" && !table) return true;
     // A query right inside the parenthesis is a derived table, with or without its alias; only
     // a query one level deeper can be a group's first source.
@@ -8998,18 +8734,16 @@ class Parser {
       } else expression = this.#expression();
       let alias = this.#spelledCallName(start, expression) ?? defaultAlias(expression);
       let quotedLabel =
-        recordDeclaredTypes &&
-        expression.kind === "column" &&
-        (identifierSource(expression)?.quoted.at(-1) ?? false);
+        expression.kind === "column" && (identifierSource(expression)?.quoted.at(-1) ?? false);
       let explicitAlias = false;
       if (this.#isKeyword("AS")) {
         this.#keyword("AS");
-        quotedLabel = recordDeclaredTypes && this.#peek().quoted === true;
+        quotedLabel = this.#peek().quoted === true;
         alias = this.#identifier();
         explicitAlias = true;
       } else if (this.#bareLabelAhead()) {
         // `SELECT amount total`: a label needs no AS, as in PostgreSQL and SQLite.
-        quotedLabel = recordDeclaredTypes && this.#peek().quoted === true;
+        quotedLabel = this.#peek().quoted === true;
         alias = this.#identifier();
         explicitAlias = true;
       }
@@ -9017,11 +8751,9 @@ class Parser {
       if (!explicitAlias && alias === "expression" && expression.kind !== "column") {
         anonymousExpressionItems.add(item);
       }
-      if (recordDeclaredTypes) {
-        const label = quotedLabel ? alias : alias.toLowerCase();
-        rememberRowOutputName(expression, label);
-        rememberRowOutputName(item, label);
-      }
+      const label = quotedLabel ? alias : alias.toLowerCase();
+      rememberRowOutputName(expression, label);
+      rememberRowOutputName(item, label);
       items.push(item);
       if (!this.#punctuation(",")) break;
     }
@@ -9100,65 +8832,11 @@ class Parser {
   }
 
   /**
-   * Parses one WITH RECURSIVE body: `base UNION [ALL] step`, where only the step may reference
-   * the CTE's own name. A body without a self-reference or UNION registers as a plain CTE.
+   * Parses one WITH RECURSIVE body: any query expression, split and checked as PostgreSQL does.
+   * Only the step of `base UNION [ALL] step` may reference the CTE's own name. A body without a
+   * self-reference registers as a plain CTE.
    */
   #recursiveCte(name: string, columns?: readonly string[]): void {
-    if (recordDeclaredTypes) {
-      this.#nativeRecursiveCte(name, columns);
-      return;
-    }
-    const candidate = {
-      name,
-      reference: mint("cte work table", name),
-    };
-    this.#recursiveCandidate = candidate;
-    try {
-      const base = this.#selectBlock("(cte)");
-      // Before the step parses: it reads the working set by the declared names.
-      if (columns !== undefined) renameBlockOutputs(base, columns, name);
-      if (this.#recursiveUses.has(name)) {
-        throw new TypeError("A recursive CTE may only reference itself in its step member");
-      }
-      if (!this.#isKeyword("UNION")) {
-        this.#expectPunctuation(")");
-        this.#ctes.set(name, base);
-        return;
-      }
-      this.#keyword("UNION");
-      let all = false;
-      if (this.#isKeyword("ALL")) {
-        this.#keyword("ALL");
-        all = true;
-      }
-      const step = this.#selectBlock("(cte step)");
-      if (this.#isKeyword("UNION") || this.#isKeyword("INTERSECT") || this.#isKeyword("EXCEPT")) {
-        throw new TypeError("A recursive CTE takes exactly one UNION between base and step");
-      }
-      this.#expectPunctuation(")");
-      if (columns !== undefined) renameBlockOutputs(step, columns, name);
-      if (!this.#recursiveUses.has(name)) {
-        // No self-reference: the body is an ordinary two-member compound.
-        this.#ctes.set(
-          name,
-          compoundSelectBlock(
-            "(cte)",
-            [base, step],
-            [all ? "union all" : "union"],
-            { orderBy: [] },
-            this.nextDerivedSequence,
-          ),
-        );
-        return;
-      }
-      this.#recursiveCtes.set(name, { reference: candidate.reference, base, step, all });
-    } finally {
-      this.#recursiveCandidate = undefined;
-    }
-  }
-
-  /** The same for next/: any query expression, split and checked as PostgreSQL does. */
-  #nativeRecursiveCte(name: string, columns?: readonly string[]): void {
     const outer = this.#recursiveCandidate;
     const reference = mint("cte work table", name, this.nextDerivedSequence());
     const candidate = { name, reference, references: 0, outer };
@@ -9229,7 +8907,7 @@ class Parser {
       { orderBy: [] },
       this.nextDerivedSequence,
     );
-    if (recordDeclaredTypes && list.base.union !== undefined) list.base.union.values = true;
+    if (list.base.union !== undefined) list.base.union.values = true;
     return list;
   }
 
@@ -9289,7 +8967,7 @@ class Parser {
       this.nextDerivedSequence(),
       noFromSource,
     );
-    source.alias = this.#entryName(source.alias);
+    source.alias = entryName(source.alias);
     // A constant or a parameter takes the document's type, as an argument of this function does.
     const document: Expression = untypedOperand(argument)
       ? {
@@ -9306,10 +8984,7 @@ class Parser {
 
   #source(first = false): TableSource {
     if (this.#punctuation("(")) {
-      const derived =
-        !recordDeclaredTypes && this.#isKeyword("VALUES")
-          ? this.#valuesBlock()
-          : this.#queryExpression("(derived)");
+      const derived = this.#queryExpression("(derived)");
       this.#expectPunctuation(")");
       const alias = this.#sourceAlias();
       if (alias === undefined) throw new TypeError("A derived table requires an alias");
@@ -9319,7 +8994,7 @@ class Parser {
     let tableToken = this.#peek();
     let table = this.#identifier();
     let lateral = tableToken.quoted !== true && table.toUpperCase() === "LATERAL";
-    if (lateral && recordDeclaredTypes && jsonRowsFunctions.has(this.#peek().text.toUpperCase())) {
+    if (lateral && jsonRowsFunctions.has(this.#peek().text.toUpperCase())) {
       // A function in FROM may read the sources to its left with or without the word.
       lateral = false;
       tableToken = this.#peek();
@@ -9340,7 +9015,7 @@ class Parser {
       // Two row-producing sources the executors have no operator for; both parse far enough to
       // say so, rather than failing on the punctuation that follows.
       const upper = table.toUpperCase();
-      if (recordDeclaredTypes && tableToken.quoted !== true && jsonRowsFunctions.has(upper))
+      if (tableToken.quoted !== true && jsonRowsFunctions.has(upper))
         return this.#jsonRowsSource(upper, first);
       if (upper === "UNNEST") {
         this.#expectPunctuation("(");
@@ -9423,7 +9098,7 @@ class Parser {
           column = this.#identifier();
           this.#expectPunctuation(")");
         }
-        return generateSeriesSource(args, this.#entryName(alias), column, this.nextDerivedSequence);
+        return generateSeriesSource(args, entryName(alias), column, this.nextDerivedSequence);
       }
       if (upper === "JSON_TABLE") {
         this.#expectPunctuation("(");
@@ -9474,16 +9149,15 @@ class Parser {
       const parsedAlias = this.#sourceAlias();
       const recSource: TableSource = {
         table: candidate.reference,
-        alias: this.#entryName(parsedAlias ?? table),
-        ...(recordDeclaredTypes ? { workTable: true as const } : {}),
+        alias: entryName(parsedAlias ?? table),
+        workTable: true as const,
       };
-      if (recordDeclaredTypes && this.#punctuation("("))
-        recSource.workColumns = this.#columnAliases();
+      if (this.#punctuation("(")) recSource.workColumns = this.#columnAliases();
       markWrittenAlias(recSource, parsedAlias);
       return recSource;
     }
     const parsedAlias = this.#sourceAlias();
-    const alias = this.#entryName(parsedAlias ?? table);
+    const alias = entryName(parsedAlias ?? table);
     const cte = this.#ctes.get(table);
     if (cte !== undefined) {
       this.#cteRefCounts.set(cte, (this.#cteRefCounts.get(cte) ?? 0) + 1);
@@ -9538,15 +9212,13 @@ class Parser {
       const columnAliases = this.#columnAliases();
       if (volatileRelations?.has(table) === true) this.#volatileCte = true;
       const aliasedSource: TableSource = { table, alias, columnAliases };
-      if (recordDeclaredTypes && tableToken.quoted === true)
-        rememberIdentifierSource(aliasedSource, [table], [true]);
+      if (tableToken.quoted === true) rememberIdentifierSource(aliasedSource, [table], [true]);
       markWrittenAlias(aliasedSource, parsedAlias);
       return aliasedSource;
     }
     if (volatileRelations?.has(table) === true) this.#volatileCte = true;
     const plainSource: TableSource = { table, alias };
-    if (recordDeclaredTypes && tableToken.quoted === true)
-      rememberIdentifierSource(plainSource, [table], [true]);
+    if (tableToken.quoted === true) rememberIdentifierSource(plainSource, [table], [true]);
     markWrittenAlias(plainSource, parsedAlias);
     return plainSource;
   }
@@ -9555,7 +9227,7 @@ class Parser {
   #sharedCteSource(cte: SharedCte, name: string, parsedAlias: string | undefined): TableSource {
     const source: TableSource = {
       table: cte.name,
-      alias: this.#entryName(parsedAlias ?? name),
+      alias: entryName(parsedAlias ?? name),
       cte,
     };
     if (this.#punctuation("(")) source.columnAliases = this.#columnAliases();
@@ -9588,7 +9260,7 @@ class Parser {
   }
 
   #derivedSource(derived: CompiledQuery, alias: string): TableSource {
-    return derivedTableSource(derived, this.#entryName(alias), this.nextDerivedSequence);
+    return derivedTableSource(derived, entryName(alias), this.nextDerivedSequence);
   }
 
   #expressionList(): Expression[] {
@@ -9726,7 +9398,7 @@ class Parser {
     if (this.#isKeyword("IN")) {
       this.#keyword("IN");
       this.#expectPunctuation("(");
-      if (recordDeclaredTypes && this.#queryAhead())
+      if (this.#queryAhead())
         return {
           kind: "condition",
           operator: negated ? "NOT IN" : "IN",
@@ -9763,10 +9435,7 @@ class Parser {
       throw new TypeError("A row constructor takes a comparison, IN, or IS NULL");
     }
     const operator = this.#comparison();
-    if (
-      recordDeclaredTypes &&
-      (this.#isKeyword("ANY") || this.#isKeyword("SOME") || this.#isKeyword("ALL"))
-    )
+    if (this.#isKeyword("ANY") || this.#isKeyword("SOME") || this.#isKeyword("ALL"))
       return this.#quantifiedComparison(operator, row);
     const right = this.#additive();
     if (right.kind !== "list") throw new TypeError("A row comparison takes a row on both sides");
@@ -9790,7 +9459,7 @@ class Parser {
         const distinct = this.#isDistinctFrom(left);
         if (distinct !== undefined) return distinct;
         left = this.#isPredicate(left);
-      } else if (recordDeclaredTypes && (this.#isKeyword("ISNULL") || this.#isKeyword("NOTNULL"))) {
+      } else if (this.#isKeyword("ISNULL") || this.#isKeyword("NOTNULL")) {
         const isNull = this.#isKeyword("ISNULL");
         this.#keyword(isNull ? "ISNULL" : "NOTNULL");
         left = {
@@ -9854,8 +9523,8 @@ class Parser {
       const truth = this.#isKeyword("TRUE");
       this.#keyword(truth ? "TRUE" : "FALSE");
       const right: Expression = { kind: "literal", value: truth };
-      // next/'s lowering names PostgreSQL's IS TRUE errors (a side table, json-call-sources.ts).
-      if (recordDeclaredTypes) rememberRewrite(1 /* truth */, right);
+      // Lowering names PostgreSQL's IS TRUE errors by this mark (json-call-sources.ts).
+      rememberRewrite(1 /* truth */, right);
       return {
         kind: "condition",
         operator: negatedIs ? "IS DISTINCT FROM" : "IS NOT DISTINCT FROM",
@@ -9987,7 +9656,7 @@ class Parser {
       this.#keyword("IN");
       const operator: PredicateOperator = negated ? "NOT IN" : "IN";
       this.#expectPunctuation("(");
-      if (this.#atSubquery()) {
+      if (this.#queryAhead()) {
         const block = this.#subqueryBody();
         const items = left.kind === "list" ? undefined : constantValues(block);
         const right: Expression =
@@ -9996,22 +9665,10 @@ class Parser {
       }
       const items = this.#expressionList();
       this.#expectPunctuation(")");
-      if (
-        items.some(
-          (item) => item.kind === "wildcard" || (!recordDeclaredTypes && item.kind === "subquery"),
-        )
-      ) {
+      if (items.some((item) => item.kind === "wildcard")) {
         throw new TypeError("IN lists accept only scalar expressions");
       }
       return { kind: "condition", operator, left, right: { kind: "list", items } };
-    }
-    // 0.x reads PostgreSQL's operator spellings of LIKE here; next/ reads them in `#operators`.
-    const likeSpelling = this.#peek();
-    const likeOperator =
-      likeSpelling.kind === "operator" ? LIKE_OPERATORS.get(likeSpelling.text) : undefined;
-    if (likeOperator !== undefined) {
-      this.#index += 1;
-      return { kind: "condition", operator: likeOperator, left, right: this.#additive() };
     }
     if (this.#isKeyword("LIKE") || this.#isKeyword("ILIKE")) {
       const insensitive = this.#isKeyword("ILIKE");
@@ -10044,61 +9701,18 @@ class Parser {
     this.#keyword(this.#isKeyword("ANY") ? "ANY" : all ? "ALL" : "SOME");
     this.#expectPunctuation("(");
     // Kysely's fn.any(subquery) emits PostgreSQL's valid ANY((SELECT ...)) spelling.
-    const operandStart = this.#index;
-    let wrapped = 0;
-    if (!recordDeclaredTypes) while (this.#punctuation("(")) wrapped += 1;
-    if (!this.#atSubquery()) {
-      this.#index = operandStart;
-      const array = this.#arrayOperand();
+    if (!this.#queryAhead()) {
+      const array = this.#additive();
       this.#expectPunctuation(")");
       return quantifiedArrayCondition(operator, all, left, array);
     }
     const block = this.#subqueryBody("(quantified subquery)");
-    while (wrapped > 0) {
-      this.#expectPunctuation(")");
-      wrapped -= 1;
-    }
     return {
       kind: "condition",
       operator: `${operator} ${all ? "ALL" : "ANY"}`,
       left,
       right: { kind: "subquery", block },
     };
-  }
-
-  /**
-   * The array operand of ANY or ALL: an ordinary expression that evaluates to an array (an ARRAY
-   * constructor, an array column). 0.x has no cast to an array type, so it reads the one form it
-   * binds here, a placeholder's `$1::int[]`, as a cast of each bound member.
-   */
-  #arrayOperand(): Expression {
-    if (
-      !recordDeclaredTypes &&
-      this.#peek().kind === "parameter" &&
-      this.tokens[this.#index + 1]?.text === "::"
-    ) {
-      const parameter = this.#parameterExpression();
-      this.#index += 1;
-      const { value: target, ...declared } = this.#castTarget();
-      if (this.#peek().text !== "[") {
-        throw new TypeError("An ANY/ALL placeholder cast names an array type, as in $1::int[]");
-      }
-      this.#expectPunctuation("[");
-      this.#expectPunctuation("]");
-      return {
-        kind: "call",
-        name: "CAST",
-        arguments: [
-          parameter,
-          {
-            kind: "literal",
-            value: target,
-            ...declared,
-          },
-        ],
-      };
-    }
-    return this.#additive();
   }
 
   #additive(minimumPrecedence = 0): Expression {
@@ -10108,7 +9722,7 @@ class Parser {
   /** The name after COLLATE. PostgreSQL's own collations are in the schema pg_catalog. */
   #collationName(): string {
     const name = this.#identifier();
-    if (!recordDeclaredTypes || !this.#punctuation(".")) return name;
+    if (!this.#punctuation(".")) return name;
     const inSchema = this.#identifier();
     return name.toLowerCase() === "pg_catalog" ? inSchema : `${name}.${inSchema}`;
   }
@@ -10120,7 +9734,7 @@ class Parser {
     let steps = 0;
     for (;;) {
       // COLLATE binds below prefix minus (PostgreSQL's Table 4.2): the operand of `-` (read at
-      // 30, next/ only) leaves it to the caller, so `-x COLLATE c` is (-x) COLLATE c.
+      // 30) leaves it to the caller, so `-x COLLATE c` is (-x) COLLATE c.
       if (minimumPrecedence < 30 && this.#isKeyword("COLLATE")) {
         this.#keyword("COLLATE");
         left = {
@@ -10132,7 +9746,7 @@ class Parser {
       }
       const opToken = this.#peek();
       // No placeholder follows a complete operand, so a `?` here is JSONB's key-exists operator.
-      if (recordDeclaredTypes && opToken.kind === "parameter" && opToken.text === "") {
+      if (opToken.kind === "parameter" && opToken.text === "") {
         opToken.kind = "operator";
         opToken.text = "?";
       }
@@ -10152,10 +9766,7 @@ class Parser {
       const regexOperator =
         operator === "~" || operator === "~*" || operator === "!~" || operator === "!~*";
       // An operator like any other in PostgreSQL's grammar, tighter than the word LIKE.
-      const likeOperator =
-        recordDeclaredTypes && opToken.kind === "operator"
-          ? LIKE_OPERATORS.get(operator)
-          : undefined;
+      const likeOperator = opToken.kind === "operator" ? LIKE_OPERATORS.get(operator) : undefined;
       const precedence =
         operator === "::"
           ? 30
@@ -10237,8 +9848,7 @@ class Parser {
         const { months, milliseconds } = { months: 0, milliseconds: 0 };
         const sign = operator === "-" ? -1 : 1;
         const elapsed: Expression = { kind: "literal", value: sign * milliseconds };
-        if (recordDeclaredTypes)
-          rememberIntervalArithmeticSource(elapsed, { text, subtract: operator === "-" });
+        rememberIntervalArithmeticSource(elapsed, { text, subtract: operator === "-" });
         left = {
           kind: "call",
           name: "DATE_ADD",
@@ -10254,20 +9864,20 @@ class Parser {
       }
       steps = left.kind === "binary" ? steps + 1 : 1;
       left = { kind: "binary", operator: operator as BinaryOperator, left, right };
-      if (recordDeclaredTypes && steps === FLAT_CHAIN_TERMS) left = operatorChain(left, steps);
+      if (steps === FLAT_CHAIN_TERMS) left = operatorChain(left, steps);
     }
     return left;
   }
 
   /**
-   * Whether an INTERVAL constant follows that is the whole operand of `+` or `-`. For next/,
+   * Whether an INTERVAL constant follows that is the whole operand of `+` or `-`:
    * `INTERVAL '1 day' * n` and `INTERVAL '1 day'::interval` are expressions of their own.
    */
   #intervalStep(): boolean {
     if (!this.#isKeyword("INTERVAL") || this.tokens[this.#index + 1]?.kind !== "string")
       return false;
     const after = this.tokens[this.#index + 2]?.text;
-    return !recordDeclaredTypes || after === undefined || !/^(?:[*/%^[]|::)$/u.test(after);
+    return after === undefined || !/^(?:[*/%^[]|::)$/u.test(after);
   }
 
   #parameterExpression(): Extract<Expression, { kind: "parameter" }> {
@@ -10396,8 +10006,8 @@ class Parser {
           operator: "*",
           left: { kind: "literal", value: -1 },
           // In PostgreSQL a postfix `::` (and a subscript) binds tighter than unary minus:
-          // `-'1.5'::numeric` is -('1.5'::numeric). next/ reads it so; 0.x keeps (-x)::t.
-          right: recordDeclaredTypes ? this.#additive(30) : this.#primary(),
+          // `-'1.5'::numeric` is -('1.5'::numeric).
+          right: this.#additive(30),
         };
       } finally {
         this.#expressionDepth -= 1;
@@ -10419,7 +10029,7 @@ class Parser {
       return { kind: "wildcard" };
     }
     if (this.#punctuation("(")) {
-      if (this.#atSubquery()) return { kind: "subquery", block: this.#subqueryBody() };
+      if (this.#queryAhead()) return { kind: "subquery", block: this.#subqueryBody() };
       const expression = this.#expression();
       if (this.#symbolAhead(",")) {
         // F641: a parenthesized list of values is a row constructor. Comparisons against it
@@ -10439,8 +10049,7 @@ class Parser {
       reservedModifierWord.has(token.text.toUpperCase())
     )
       throw new TypeError("Expected expression");
-    if (recordDeclaredTypes && !this.parsingTypeModifiers && this.#atTypedConstant())
-      return this.#typedConstant();
+    if (!this.parsingTypeModifiers && this.#atTypedConstant()) return this.#typedConstant();
     const quotedIdentifier = this.#peek().quoted === true;
     const identifier = this.#identifier();
     const next = this.#peek();
@@ -10473,19 +10082,19 @@ class Parser {
         // E051-07: `"alias".*` selects one source's columns, same as the unquoted form.
         if (this.#peek().kind === "operator" && this.#peek().text === "*") {
           this.#index += 1;
-          const table = this.#entryName(identifier);
+          const table = entryName(identifier);
           const every: Expression = { kind: "wildcard", table };
-          if (recordDeclaredTypes) rememberIdentifierSource(every, [table], quoted);
+          rememberIdentifierSource(every, [table], quoted);
           return every;
         }
         quoted.push(this.#peek().quoted === true);
         const name = this.#identifier();
-        const entry = this.#entryName(identifier);
+        const entry = entryName(identifier);
         parts.splice(0, 1, entry, name);
         reference = `${entry}.${name}`;
       }
       const result: Expression = { kind: "column", reference };
-      if (recordDeclaredTypes) rememberIdentifierSource(result, parts, quoted);
+      rememberIdentifierSource(result, parts, quoted);
       return result;
     }
     const upper = identifier.toUpperCase();
@@ -10542,12 +10151,12 @@ class Parser {
     }
     if (upper === "EXISTS" && this.#peek().text === "(") {
       this.#expectPunctuation("(");
-      if (!this.parsingTypeModifiers && !this.#atSubquery())
+      if (!this.parsingTypeModifiers && !this.#queryAhead())
         throw new TypeError("EXISTS requires a subquery");
       const block = this.#subqueryBody();
       // Existence needs at most one row, so cap the subquery unless it already limits itself.
       block.limit ??= 1;
-      if (recordDeclaredTypes) markOfExists(block);
+      markOfExists(block);
       return { kind: "exists", block, negated: false };
     }
     if (
@@ -10754,8 +10363,7 @@ class Parser {
       let value: Date;
       try {
         value = nativeTimestampLiteral(text);
-      } catch (error) {
-        if (!recordDeclaredTypes) throw error;
+      } catch {
         // The cast reads every spelling the type's input does, and reports the others.
         return {
           kind: "call",
@@ -10766,7 +10374,7 @@ class Parser {
           ],
         };
       }
-      if (recordDeclaredTypes) timestampLiteralSources.set(value, text.trim());
+      timestampLiteralSources.set(value, text.trim());
       return { kind: "literal", value, timestamp: true };
     }
     if (upper === "TIME" && this.#peek().kind === "string") {
@@ -10795,7 +10403,7 @@ class Parser {
       }
       return { kind: "call", name: "ARRAY", arguments: arguments_ };
     }
-    if (recordDeclaredTypes && upper === "ARRAY" && this.#punctuation("(")) {
+    if (upper === "ARRAY" && this.#punctuation("(")) {
       if (!this.#queryAhead()) throw new TypeError("ARRAY takes a list in brackets or a subquery");
       return arraySubquery(this.#subqueryBody(), this.nextDerivedSequence());
     }
@@ -10820,9 +10428,6 @@ class Parser {
         this.#expectPunctuation(")");
         this.#keyword("OVER");
         const { partitionBy, orderBy, frame } = this.#overClause();
-        if (frame !== undefined && !recordDeclaredTypes) {
-          throw new TypeError(`${upper} does not take a window frame`);
-        }
         return {
           kind: "window",
           name: upper,
@@ -10844,8 +10449,6 @@ class Parser {
         }
         this.#keyword("OVER");
         const { partitionBy, orderBy, frame } = this.#overClause();
-        if (frame !== undefined && !recordDeclaredTypes)
-          throw new TypeError("NTILE does not take a window frame");
         if (orderBy.length === 0) {
           throw new TypeError("NTILE requires ORDER BY inside OVER (...)");
         }
@@ -10905,49 +10508,11 @@ class Parser {
             `${upper} takes a value, an optional offset, and an optional default`,
           );
         }
-        if (recordDeclaredTypes) {
-          const typed = typedWindowShift(upper, lagArgs);
-          if (typed !== undefined) {
-            this.#keyword("OVER");
-            return Object.assign(typed, this.#overClause());
-          }
-        }
-        const constant = (_expression: Expression, label: string): QueryValue => {
-          throw new TypeError(`${upper} ${label} must be a constant`);
-        };
-        const offsetExpression = lagArgs[1];
-        let offset = 1;
-        if (offsetExpression !== undefined) {
-          const value = constant(offsetExpression, "offset");
-          if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
-            throw new TypeError(`${upper} offset must be a non-negative integer`);
-          }
-          offset = value;
-        }
-        const fallbackExpression = lagArgs[2];
-        const fallback: QueryValue =
-          fallbackExpression === undefined ? null : constant(fallbackExpression, "default");
+        const shift = typedWindowShift(upper, lagArgs);
         this.#keyword("OVER");
-        const { partitionBy, orderBy, frame } = this.#overClause();
-        if (frame !== undefined) throw new TypeError(`${upper} does not take a window frame`);
-        if (orderBy.length === 0) {
-          throw new TypeError(`${upper} requires ORDER BY inside OVER (...)`);
-        }
-        const argument = lagArgs[0];
-        if (argument === undefined || argument.kind === "wildcard") {
-          throw new TypeError(`${upper} requires a value argument`);
-        }
-        return {
-          kind: "window",
-          name: upper,
-          partitionBy,
-          orderBy,
-          argument,
-          offset,
-          ...(fallback === null ? {} : { fallback }),
-        };
+        return Object.assign(shift, this.#overClause());
       }
-      if (recordDeclaredTypes && upper === "ROW") {
+      if (upper === "ROW") {
         const fields = this.#punctuation(")") ? [] : this.#expressionList();
         if (fields.length > 0) this.#expectPunctuation(")");
         const row: Expression = {
@@ -10982,24 +10547,16 @@ class Parser {
         return this.#orderedSetAggregate(upper);
       }
       const statistical = statisticalAggregates.get(upper);
-      if (statistical !== undefined && !recordDeclaredTypes)
-        return this.#statisticalAggregate(statistical);
-      if (
-        !recordDeclaredTypes &&
-        (upper === "EVERY" || upper === "BOOL_AND" || upper === "BOOL_OR")
-      ) {
-        return this.#booleanAggregate(upper);
-      }
       // SUBSTRING/CEILING/CHAR_LENGTH are standard spellings; SUBSTR/CEIL/LENGTH are the
       // canonical plan names. ANY_VALUE picks an implementation-dependent row of the group
       // (T626); MIN is one such choice and reuses its accumulator exactly. EVERY is SQL's
-      // synonym for BOOL_AND; next/ lowers BOOL_AND/BOOL_OR directly to its BoolAccumulator.
-      const nativeJsonAggregate =
-        recordDeclaredTypes &&
-        /^JSONB?_(?:AGG(?:_STRICT)?|OBJECT_AGG(?:_UNIQUE)?(?:_STRICT)?)$/u.test(upper);
-      const jsonObjectAggregate = nativeJsonAggregate && upper.includes("OBJECT_AGG");
+      // synonym for BOOL_AND.
+      const jsonAggregate = /^JSONB?_(?:AGG(?:_STRICT)?|OBJECT_AGG(?:_UNIQUE)?(?:_STRICT)?)$/u.test(
+        upper,
+      );
+      const jsonObjectAggregate = jsonAggregate && upper.includes("OBJECT_AGG");
       const name = (
-        nativeJsonAggregate
+        jsonAggregate
           ? "JSON_ARRAYAGG"
           : upper === "ANY_VALUE"
             ? "MIN"
@@ -11024,11 +10581,7 @@ class Parser {
       ) {
         throw new TypeError(`Unsupported function: ${identifier}`);
       }
-      if (
-        !aggregateNames.has(name as AggregateName) &&
-        !scalarFunctionNames.has(name) &&
-        !(recordDeclaredTypes && nextFunctions.has(name))
-      )
+      if (!aggregateNames.has(name as AggregateName) && !scalarFunctionNames.has(name))
         throw new TypeError(`Unsupported function: ${identifier}`);
       if (name === "NEXTVAL" || name === "CURRVAL")
         this.usesSequenceCalls = this.#volatileCte = true;
@@ -11062,7 +10615,7 @@ class Parser {
           if (this.#isKeyword("ORDER")) aggregateOrderBy = this.#orderByClause();
         } else {
           args.push(...this.#expressionList());
-          if (recordDeclaredTypes && this.#isKeyword("ORDER") && args[0]?.kind !== "wildcard")
+          if (this.#isKeyword("ORDER") && args[0]?.kind !== "wildcard")
             aggregateOrderBy = this.#ordinaryAggregateOrder(upper, name);
         }
         this.#expectPunctuation(")");
@@ -11091,7 +10644,7 @@ class Parser {
           args.unshift({ kind: "call", name: "CURRENT_DATE", arguments: [] });
         }
         if (
-          !(recordDeclaredTypes && upper === "ROW_TO_JSON") &&
+          upper !== "ROW_TO_JSON" &&
           (args.length < simple.minArgs || args.length > simple.maxArgs)
         ) {
           const range =
@@ -11192,9 +10745,6 @@ class Parser {
         }
       }
       if (aggregateNames.has(name as AggregateName) && this.#isKeyword("FILTER")) {
-        if (name === "JSON_ARRAYAGG" && !recordDeclaredTypes) {
-          throw new TypeError("JSON_ARRAYAGG FILTER is not supported; filter rows in WHERE");
-        }
         // FILTER (WHERE cond) desugars into the aggregate's argument: rows failing the filter
         // contribute NULL, which every aggregate skips — COUNT(*) counts a CASE over 1.
         this.#keyword("FILTER");
@@ -11205,7 +10755,7 @@ class Parser {
         if (hasAggregate(condition)) {
           throw new TypeError("aggregate functions are not allowed in FILTER");
         }
-        if (recordDeclaredTypes && containsWindow(condition))
+        if (containsWindow(condition))
           throw new TypeError("window functions are not allowed in FILTER");
         const counted = (expression: Expression): Expression => ({
           kind: "case",
@@ -11216,8 +10766,7 @@ class Parser {
           argument === undefined || argument.kind === "wildcard"
             ? { kind: "literal", value: 1 }
             : argument;
-        if (name === "JSON_ARRAYAGG" || (name === "STRING_AGG" && recordDeclaredTypes))
-          args.push(condition);
+        if (name === "JSON_ARRAYAGG" || name === "STRING_AGG") args.push(condition);
         else {
           args.splice(0, args.length, counted(kept));
           // A dropped row's key is never computed; DISTINCT orders by the argument itself.
@@ -11252,7 +10801,6 @@ class Parser {
         };
       }
       if (
-        recordDeclaredTypes &&
         aggregateNames.has(name as AggregateName) &&
         [...args, ...(aggregateOrderBy ?? []).map(({ expression }) => expression)].some(
           containsWindow,
@@ -11273,14 +10821,13 @@ class Parser {
         ...(aggregateOrderBy === undefined ? {} : { aggregateOrderBy }),
       };
       if (
-        recordDeclaredTypes &&
-        (upper.startsWith("JSON") ||
-          upper === "TO_JSON" ||
-          upper === "TO_JSONB" ||
-          upper === "ROW_TO_JSON")
+        upper.startsWith("JSON") ||
+        upper === "TO_JSON" ||
+        upper === "TO_JSONB" ||
+        upper === "ROW_TO_JSON"
       )
         rememberJsonCall(call, upper);
-      if (recordDeclaredTypes && upper === "DATE_PART") rememberDatePart(call);
+      if (upper === "DATE_PART") rememberDatePart(call);
       return upper === "ARRAY_AGG"
         ? { kind: "call", name: "MINNOW_ARRAY_FROM_JSON", arguments: [call] }
         : call;
@@ -11300,8 +10847,7 @@ class Parser {
       reference += `.${name}`;
     }
     const result: Expression = { kind: "column", reference };
-    if (recordDeclaredTypes && quoted.some(Boolean))
-      rememberIdentifierSource(result, parts, quoted);
+    if (quoted.some(Boolean)) rememberIdentifierSource(result, parts, quoted);
     return result;
   }
 
@@ -11375,7 +10921,7 @@ class Parser {
     if (hasAggregate(sorted.expression) || containsWindow(sorted.expression)) {
       throw new TypeError(`${name} cannot order by another aggregate`);
     }
-    if (recordDeclaredTypes && this.#isKeyword("FILTER")) {
+    if (this.#isKeyword("FILTER")) {
       this.#keyword("FILTER");
       this.#expectPunctuation("(");
       this.#keyword("WHERE");
@@ -11391,7 +10937,7 @@ class Parser {
         branches: [{ when: condition, then: sorted.expression }],
       };
     }
-    if (recordDeclaredTypes && this.#isKeyword("OVER")) {
+    if (this.#isKeyword("OVER")) {
       // PostgreSQL refuses it once its own parts have types, before it reads the window. A
       // window has no field for the fraction, which takes the place of the keys.
       this.#keyword("OVER");
@@ -11493,124 +11039,19 @@ class Parser {
   }
 
   /**
-   * VAR_POP/VAR_SAMP/STDDEV_POP/STDDEV_SAMP, for 0.x, built from the aggregates the executors already
-   * have: the variance is E(x²) − E(x)², so one pass over SUM(x), SUM(x·x) and COUNT(x) gives
-   * every form. Both executors and the vectorized group state stay untouched, and the NULL
-   * rules fall out — COUNT skips NULLs, and a sample variance of one row divides by zero,
-   * which this engine reads as NULL.
-   */
-  #statisticalAggregate(name: AggregateName): Expression {
-    // The opening parenthesis is already consumed by the call dispatch.
-    const argument = this.#expression();
-    this.#expectPunctuation(")");
-    if (hasAggregate(argument)) {
-      throw new TypeError(`${name} cannot take another aggregate as its argument`);
-    }
-    const aggregate = (fn: AggregateName, operand: Expression): Expression => ({
-      kind: "call",
-      name: fn,
-      arguments: [copyLowered(operand)],
-    });
-    const sampleForm = name !== "VAR_POP" && name !== "STDDEV_POP";
-    const squares = aggregate("SUM", {
-      kind: "binary",
-      operator: "*",
-      left: copyLowered(argument),
-      right: copyLowered(argument),
-    });
-    const total = aggregate("SUM", argument);
-    // COUNT is an integer, and over an integer argument so are both sums: left integer-typed, the
-    // two divisions below would truncate as integer `/` does. PostgreSQL computes these in
-    // NUMERIC, so the count is read through a decimal-typed one, which leaves its value alone.
-    const count: Expression = {
-      kind: "binary",
-      operator: "*",
-      left: aggregate("COUNT", argument),
-      right: { kind: "literal", value: 1, decimal: true },
-    };
-    // sum(x²) − sum(x)² / n
-    const spread: Expression = {
-      kind: "binary",
-      operator: "-",
-      left: squares,
-      right: {
-        kind: "binary",
-        operator: "/",
-        left: {
-          kind: "binary",
-          operator: "*",
-          left: total,
-          right: copyLowered(total),
-        },
-        right: copyLowered(count),
-      },
-    };
-    const divisor: Expression = sampleForm
-      ? {
-          kind: "binary",
-          operator: "-",
-          left: copyLowered(count),
-          right: { kind: "literal", value: 1 },
-        }
-      : copyLowered(count);
-    const variance: Expression = { kind: "binary", operator: "/", left: spread, right: divisor };
-    if (name.startsWith("VAR")) return variance;
-    return { kind: "call", name: "SQRT", arguments: [variance] };
-  }
-
-  /**
-   * EVERY/BOOL_AND and BOOL_OR over a boolean argument: map true -> 1, false -> 0, and leave
-   * NULL as NULL (no ELSE branch), so MIN and MAX skip NULLs and return NULL for all-NULL or
-   * empty groups, matching PostgreSQL's three-valued boolean aggregate semantics.
-   */
-  #booleanAggregate(name: string): Expression {
-    const argument = this.#expression();
-    this.#expectPunctuation(")");
-    if (hasAggregate(argument)) {
-      throw new TypeError(`${name} cannot take another aggregate as its argument`);
-    }
-    // Evaluate `argument` exactly once (preserving volatile arguments such as `random() > 0.5`),
-    // enforce boolean typing via `argument AND true`, and cast to integer (`true -> 1`,
-    // `false -> 0`, `NULL -> NULL`) so MIN/MAX skip NULLs and return NULL for all-NULL groups.
-    const indicator: Expression = {
-      kind: "call",
-      name: "CAST",
-      arguments: [
-        {
-          kind: "logical",
-          operator: "and",
-          left: argument,
-          right: { kind: "literal", value: true },
-        },
-        { kind: "literal", value: "number-integer", declaredTypeName: "integer" },
-      ],
-    };
-    return {
-      kind: "condition",
-      operator: "=",
-      left: {
-        kind: "call",
-        name: name === "BOOL_OR" ? "MAX" : "MIN",
-        arguments: [indicator],
-      },
-      right: { kind: "literal", value: 1 },
-    };
-  }
-
-  /**
    * JSON_OBJECT (T811) in both spellings: the standard's `KEY 'k' VALUE v` (with KEY optional)
    * and the flat `'k', v` pair list. Both become one call whose arguments alternate key and
    * value, so the evaluator has a single shape to read.
    */
   #jsonObject(source: string): Expression {
-    if (recordDeclaredTypes && source !== "JSON_OBJECT") {
+    if (source !== "JSON_OBJECT") {
       const args = this.#punctuation(")") ? [] : this.#expressionList();
       if (args.length > 0) this.#expectPunctuation(")");
       const call: Expression = { kind: "call", name: "JSON_OBJECT", arguments: args };
       rememberJsonCall(call, source);
       return call;
     }
-    let nativeSource = source;
+    let form = source;
     const args: Expression[] = [];
     if (!this.#punctuation(")")) {
       for (;;) {
@@ -11620,7 +11061,7 @@ class Parser {
           this.#keyword("VALUE");
           args.push(this.#expression());
         } else {
-          if (recordDeclaredTypes && source === "JSON_OBJECT") nativeSource = "JSON_OBJECT_ARRAY";
+          form = "JSON_OBJECT_ARRAY";
           this.#expectPunctuation(",");
           args.push(this.#expression());
         }
@@ -11629,7 +11070,7 @@ class Parser {
       this.#expectPunctuation(")");
     }
     const call: Expression = { kind: "call", name: "JSON_OBJECT", arguments: args };
-    if (recordDeclaredTypes) rememberJsonCall(call, nativeSource);
+    rememberJsonCall(call, form);
     return call;
   }
 
@@ -11697,12 +11138,12 @@ class Parser {
       let end: WindowFrameBound;
       if (this.#isKeyword("BETWEEN")) {
         this.#keyword("BETWEEN");
-        start = this.#frameBound(unit, "starting");
+        start = this.#frameBound(unit);
         this.#keyword("AND");
-        end = this.#frameBound(unit, "ending");
+        end = this.#frameBound(unit);
       } else {
         // The single-bound shorthand: the bound is the frame start, the end is the current row.
-        start = this.#frameBound(unit, "starting");
+        start = this.#frameBound(unit);
         end = { kind: "current-row" };
       }
       // Bound kinds are ordered even for an empty input; equal kinds can form an empty frame.
@@ -11752,7 +11193,7 @@ class Parser {
     return { partitionBy, orderBy, ...(frame === undefined ? {} : { frame }) };
   }
 
-  #frameBound(unit: "rows" | "range" | "groups", which: "starting" | "ending"): WindowFrameBound {
+  #frameBound(unit: "rows" | "range" | "groups"): WindowFrameBound {
     if (this.#isKeyword("UNBOUNDED")) {
       this.#keyword("UNBOUNDED");
       if (this.#isKeyword("PRECEDING")) {
@@ -11767,13 +11208,13 @@ class Parser {
       this.#keyword("ROW");
       return { kind: "current-row" };
     }
-    if (recordDeclaredTypes && !this.#plainFrameOffset()) {
+    if (!this.#plainFrameOffset()) {
       const expression = this.#additive();
       const kind = this.#isKeyword("PRECEDING") ? "preceding" : "following";
       this.#keyword(kind.toUpperCase());
       return rememberFrameOffset<WindowFrame["start"]>({ kind, offset: 0 }, { expression });
     }
-    if (recordDeclaredTypes && (this.#peek().kind === "parameter" || this.#isKeyword("NULL"))) {
+    if (this.#peek().kind === "parameter" || this.#isKeyword("NULL")) {
       let metadata;
       if (this.#peek().kind === "parameter")
         metadata = { parameter: this.#parameterExpression().index };
@@ -11785,18 +11226,6 @@ class Parser {
       this.#keyword(kind.toUpperCase());
       return rememberFrameOffset<WindowFrame["start"]>({ kind, offset: 0 }, metadata);
     }
-    // PostgreSQL's frame offset errors (22004, 22013). A negative RANGE offset is raised here,
-    // where PostgreSQL raises it when the first row compares (so not over no rows).
-    if (this.#isKeyword("NULL")) {
-      if (which === "starting") throw new TypeError("frame starting offset must not be null");
-      throw new TypeError("frame ending offset must not be null");
-    }
-    if (this.#isKeyword("INTERVAL") && unit === "rows")
-      throw new TypeError("argument of ROWS must be type bigint, not type interval");
-    if (this.#isKeyword("INTERVAL") && unit === "groups")
-      throw new TypeError("argument of GROUPS must be type bigint, not type interval");
-    if (this.#isKeyword("INTERVAL") || this.#peek().kind === "string")
-      throw new TypeError("Window frame offsets other than numeric literals are not supported");
     // A sign is not a value: `-0` and `-0.0` are zero, which PostgreSQL accepts.
     let negated = false;
     if (
@@ -11823,10 +11252,6 @@ class Parser {
     // PostgreSQL types a decimal literal, or an integer outside int8, as numeric.
     let numeric = decimal;
     if (unit === "range") {
-      if (!recordDeclaredTypes && negated && !digits.zero) {
-        if (which === "starting") throw new TypeError("frame starting offset must not be negative");
-        throw new TypeError("frame ending offset must not be negative");
-      }
       // RANGE keeps the value. One a double cannot hold (it would become 0 or Infinity) is
       // refused rather than changed.
       offset = digits.zero ? 0 : Number(signed);
@@ -11834,11 +11259,7 @@ class Parser {
       // Bound newly admitted exponents to PostgreSQL NUMERIC's representable scale/weight.
       const numericFits =
         digits.exponent >= -16383 && digits.digits.length + digits.exponent <= 131072;
-      if (
-        !digits.zero &&
-        (offset === 0 || !Number.isFinite(offset)) &&
-        (!recordDeclaredTypes || !numericFits)
-      )
+      if (!digits.zero && (offset === 0 || !Number.isFinite(offset)) && !numericFits)
         throw new TypeError("RANGE frame offsets outside double precision are not supported");
       if (!decimal) {
         const value = BigInt(signed);
@@ -11854,10 +11275,6 @@ class Parser {
       const rounded = negated ? -magnitude : magnitude;
       if (rounded > 9223372036854775807n || rounded < -9223372036854775808n)
         throw new TypeError("bigint out of range");
-      if (!recordDeclaredTypes && rounded < 0n) {
-        if (which === "starting") throw new TypeError("frame starting offset must not be negative");
-        throw new TypeError("frame ending offset must not be negative");
-      }
       offset = Number(rounded);
       if (rounded > 9007199254740991n || rounded < -9007199254740991n) exact = rounded;
     }
@@ -11920,7 +11337,7 @@ class Parser {
 
   #identifier(): string {
     const token = this.#take("identifier");
-    return recordDeclaredTypes && token.quoted !== true ? token.text.toLowerCase() : token.text;
+    return token.quoted !== true ? token.text.toLowerCase() : token.text;
   }
 
   #isKeyword(value: string): boolean {
@@ -11958,11 +11375,6 @@ class Parser {
   #symbolAhead(value: string, offset = 0): boolean {
     const token = this.tokens[this.#index + offset];
     return (token?.kind === "punctuation" || token?.kind === "operator") && token.text === value;
-  }
-
-  /** A FROM entry's name, and that name before a column's. */
-  #entryName(name: string): string {
-    return recordDeclaredTypes ? entryName(name) : name;
   }
 
   #punctuation(value: string): boolean {
@@ -12441,7 +11853,7 @@ function desugarGroupingSets(
               name: "NULLIF",
               arguments: [copyLowered(expression), copyLowered(expression)],
             };
-            if (recordDeclaredTypes) rememberRewrite(5, synth);
+            rememberRewrite(5, synth);
             return synth;
           }
           if (expression.kind === "column" && ownership !== undefined) {
@@ -12458,7 +11870,7 @@ function desugarGroupingSets(
         const nullified = nullify(copyLowered(item.expression));
         if (away.count === 0) return item;
         const wrapped: Expression = { kind: "call", name: "MIN", arguments: [nullified] };
-        if (recordDeclaredTypes) rememberRewrite(4, wrapped);
+        rememberRewrite(4, wrapped);
         return {
           alias: item.alias,
           expression: wrapped,
@@ -12539,7 +11951,7 @@ function desugarGroupingSets(
 /**
  * The select-list position a bare constant of GROUP BY, ORDER BY or DISTINCT ON names, or
  * undefined for any other expression. PostgreSQL takes no other constant there: 'x' or NULL would
- * put every row in one group (next/ only).
+ * put every row in one group.
  */
 function selectListPosition(
   expression: Expression,
@@ -12577,7 +11989,6 @@ function resolveOrderByOrdinals(
 ): CompiledQuery["orderBy"] {
   return orderBy.map((order) => {
     if (
-      recordDeclaredTypes &&
       !groupingMaskLiterals.has(order.expression) &&
       !select.some((item) => item.expression.kind === "wildcard")
     )
@@ -12700,7 +12111,7 @@ function resolveGroupByReferences(
 ): Expression[] | undefined {
   const resolved: Expression[] = [];
   for (const expression of groupBy) {
-    if (recordDeclaredTypes && !select.some((item) => item.expression.kind === "wildcard"))
+    if (!select.some((item) => item.expression.kind === "wildcard"))
       selectListPosition(expression, "GROUP BY", select.length);
     if (expression.kind === "literal" && typeof expression.value === "number") {
       const ordinal = expression.value;
@@ -12970,7 +12381,7 @@ function unifyBlockGroupedReferences(
  * The execution-time half of unifyGroupedReferences for a block over several sources: an
  * unqualified name is the column of the one source that has it, which only the schemas know.
  */
-export function unifyPlanGroupedReferences(
+function unifyPlanGroupedReferences(
   plan: CompiledQuery,
   columnsOf: (tableName: string) => readonly string[] | undefined,
   columnTypeOf?: MergedJoinColumnTypeLookup,
@@ -13181,7 +12592,6 @@ function lowerSelectBlock(
     orderBy: resolveOrderQualifiers(parts.orderBy, parts.select, parts.base, parts.joins),
   };
   if (
-    recordDeclaredTypes &&
     columnsOf === undefined &&
     parts.groupingSets !== undefined &&
     parts.groupingSets.length > 0 &&
@@ -13405,19 +12815,10 @@ function lowerSelectBlock(
       groupBy.push(...select.map((item) => item.expression));
     }
   }
-  if (having.length > 0) {
-    // HAVING alone makes the block grouped, one group with no GROUP BY (PostgreSQL). The 0.x
-    // executors group by a GROUP BY or an aggregate only, so they refuse it.
-    const grouped =
-      declaredTypesActive() ||
-      parts.groupBy.length > 0 ||
-      select.some((item) => hasAggregate(item.expression)) ||
-      having.some((predicate) => hasAggregate(predicate.left) || hasAggregate(predicate.right));
-    if (!grouped) throw new TypeError("HAVING requires GROUP BY or aggregate functions");
-    // Whether each HAVING side is grouped is checked with the select list once the catalog
-    // is known (validateGrouping): a primary key in GROUP BY makes its row's other columns
-    // legal there, which the statement alone cannot tell.
-  }
+  // HAVING alone makes the block grouped, one group with no GROUP BY (PostgreSQL). Whether each
+  // HAVING side is grouped is checked with the select list once the catalog is known
+  // (validateGrouping): a primary key in GROUP BY makes its row's other columns legal there, which
+  // the statement alone cannot tell.
   const clauseExpressions = [
     ...predicates.flatMap((predicate) => [predicate.left, predicate.right]),
     ...groupBy,
@@ -13514,17 +12915,14 @@ function expandDistinctWildcard(
  * the parser records the names and this pass — one per execution entry — applies them.
  */
 /** Whether any block of the plan reads a table accepted by the supplied catalog predicate. */
-export function planReadsTable(
+function planReadsTable(
   plan: CompiledQuery,
   matches: (name: string) => boolean,
   includeExpressions = true,
 ): boolean {
   if (
     [plan.base, ...plan.joins].some(
-      (source) =>
-        source.derived === undefined &&
-        (!recordDeclaredTypes || catalogSource(source)) &&
-        matches(source.table),
+      (source) => source.derived === undefined && catalogSource(source) && matches(source.table),
     )
   )
     return true;
@@ -13558,7 +12956,7 @@ function catalogSource(source: TableSource): boolean {
 }
 
 /** Whether any block of the plan reads a table name the catalog answers with a view. */
-export function planReadsViews(
+function planReadsViews(
   plan: CompiledQuery,
   isView: (name: string) => boolean,
   includeExpressions = true,
@@ -13591,7 +12989,7 @@ export function expandViewSources(
     }
     for (const source of [block.base, ...block.joins]) {
       if (source.derived !== undefined || source.union !== undefined) continue;
-      if (recordDeclaredTypes && !catalogSource(source)) continue;
+      if (!catalogSource(source)) continue;
       const body = viewFor(source.table);
       if (body === undefined) continue;
       const expanded = clonePlanTree(body);
@@ -13708,14 +13106,14 @@ export function expandRowLockCteViews(
   return lock;
 }
 
-export function planHasSourceColumnAliases(plan: CompiledQuery): boolean {
+function planHasSourceColumnAliases(plan: CompiledQuery): boolean {
   if ([plan.base, ...plan.joins].some((source) => source.columnAliases !== undefined)) return true;
   let nested = false;
   const visit = (inner: CompiledQuery): void => {
     nested ||= planHasSourceColumnAliases(inner);
   };
   forEachNestedBlock(plan, visit);
-  if (recordDeclaredTypes) forEachSubqueryBlock(plan, visit);
+  forEachSubqueryBlock(plan, visit);
   return nested;
 }
 
@@ -13786,7 +13184,7 @@ function recursiveColumns(recursive: RecursiveCte): string[] | undefined {
   return select.map((item) => item.alias).filter((name) => !isMinted(name));
 }
 
-/** Gives the recursive term's references to the work table the CTE's column names (next/). */
+/** Gives the recursive term's references to the work table the CTE's column names. */
 function nameRecursiveColumns(recursive: RecursiveCte): void {
   const columns = recursiveColumns(recursive);
   if (columns === undefined) return;
@@ -13813,7 +13211,6 @@ function rowSelectItem(
     const originalAlias = orderVisibleAliases.get(item);
     if (originalAlias !== undefined) orderVisibleAliases.set(mapped, originalAlias);
   }
-  if (!recordDeclaredTypes) return mapped;
   const name = renamed ?? rowOutputName(item) ?? rowOutputName(item.expression);
   if (name !== undefined) {
     rememberRowOutputName(mapped, name);
@@ -13853,12 +13250,10 @@ function rowWildcardItem(
   columnsOf: (table: string) => readonly string[] | undefined,
 ): SelectItem {
   const expression: Expression = { kind: "column", reference: `${source.alias}.${name}` };
-  if (recordDeclaredTypes) {
-    rememberRowOutputName(expression, sourceRowOutputNames(source, columnsOf)?.[ordinal] ?? name);
-    rememberRowField(expression, source.alias, ordinal);
-  }
+  rememberRowOutputName(expression, sourceRowOutputNames(source, columnsOf)?.[ordinal] ?? name);
+  rememberRowField(expression, source.alias, ordinal);
   const item = { expression, alias };
-  if (recordDeclaredTypes) rememberRowOutputName(item, rowOutputName(expression) ?? alias);
+  rememberRowOutputName(item, rowOutputName(expression) ?? alias);
   if (source.columnAliases === undefined && source.derived?.pendingOutputAliases === undefined) {
     const srcSelect =
       source.union !== undefined
@@ -13876,7 +13271,7 @@ function rowWildcardItem(
 }
 
 /** Whether any block still needs source schemas before its SELECT shape can be lowered. */
-export function planHasPendingSelectShapes(plan: CompiledQuery): boolean {
+function planHasPendingSelectShapes(plan: CompiledQuery): boolean {
   if (
     plan.pendingSelectShape !== undefined ||
     plan.pendingOutputAliases !== undefined ||
@@ -13905,7 +13300,6 @@ export function planHasPendingSelectShapes(plan: CompiledQuery): boolean {
  * width becomes plan shape: DISTINCT, windows, ORDER BY expressions/ordinals, set operations,
  * CTE/derived column lists, grouping sets, and FULL JOIN therefore cannot disagree about it.
  */
-/** Native 1.0 wildcard-binding entry. */
 export function bindNativePendingSelectShapes(
   plan: CompiledQuery,
   columnsOf: (tableName: string) => readonly string[] | undefined,
@@ -13915,7 +13309,7 @@ export function bindNativePendingSelectShapes(
   return bindPendingSelectShapesInternal(
     plan,
     columnsOf,
-    (next) => optimizeNativePlan(next, options),
+    (next) => optimizePlan(next, options),
     columnTypeOf,
   );
 }
@@ -14041,7 +13435,7 @@ function bindPendingSelectShapesInternal(
   };
 
   const carryPlanFlags = (from: CompiledQuery, to: CompiledQuery): void => {
-    if (recordDeclaredTypes) copyCatalogDeclarations(from, to);
+    copyCatalogDeclarations(from, to);
     copyLateralColumnAliases(from, to);
     for (const key of [
       "parameterCount",
@@ -14112,7 +13506,7 @@ function bindPendingSelectShapesInternal(
 }
 
 /** Whether any block of the plan still carries an unresolved NATURAL join marker. */
-export function planHasNaturalJoins(plan: CompiledQuery): boolean {
+function planHasNaturalJoins(plan: CompiledQuery): boolean {
   if (plan.joins.some((join) => join.natural === true)) return true;
   let nested = false;
   forEachNestedBlock(plan, (inner) => {
@@ -14289,7 +13683,7 @@ export function expandSourceColumnAliases(
   };
   const renameBlock = (block: CompiledQuery): void => {
     forEachNestedBlock(block, renameBlock);
-    if (recordDeclaredTypes) forEachSubqueryBlock(block, renameBlock);
+    forEachSubqueryBlock(block, renameBlock);
     for (const source of [block.base, ...block.joins]) rename(source);
   };
   const expanded = clonePlanRoot(plan);
@@ -14383,7 +13777,7 @@ function mergedWildcardSelect(
           name,
           reference: `${source.alias}.${name}`,
           qualifier: source.alias,
-          ...(recordDeclaredTypes ? { expr: qualifiedColumnExpr(source.alias, name) } : {}),
+          expr: qualifiedColumnExpr(source.alias, name),
         },
       })),
     );
@@ -14399,10 +13793,7 @@ function mergedWildcardSelect(
     const { name, reference, qualifier } = entry.column;
     const expr = "expr" in entry.column ? entry.column.expr : undefined;
     const item: SelectItem = {
-      expression:
-        recordDeclaredTypes && expr !== undefined
-          ? copyLowered(expr)
-          : { kind: "column", reference },
+      expression: expr !== undefined ? copyLowered(expr) : { kind: "column", reference },
       alias:
         (contributed.get(name) ?? 0) > 1
           ? qualifier === undefined
@@ -14410,7 +13801,7 @@ function mergedWildcardSelect(
             : qualifiedOutput(qualifier, name)
           : name,
     };
-    if (recordDeclaredTypes) rememberRowOutputName(item, labelOf(qualifier, name));
+    rememberRowOutputName(item, labelOf(qualifier, name));
     return item;
   });
   numberRepeatedOutputs(items);
@@ -14442,8 +13833,7 @@ const MAX_CONSTANT_VALUES = 64;
  * Only where a list types its items as the column of VALUES does: integers, or casts to one type.
  */
 function constantValues({ base, ...block }: CompiledQuery): Expression[] | undefined {
-  if (!recordDeclaredTypes || (base.union !== undefined && base.union.values !== true))
-    return undefined;
+  if (base.union !== undefined && base.union.values !== true) return undefined;
   const members = base.union === undefined ? [{ base, ...block }] : base.union.blocks;
   if (
     members.length > MAX_CONSTANT_VALUES ||
@@ -14481,7 +13871,7 @@ function constantType(item: Expression): string | undefined {
 const isPlainInteger = (item: Expression): boolean =>
   item.kind === "literal" && Number.isSafeInteger(item.value) && item.decimal !== true;
 
-/** The terms of one level of operators from which an expression is not a left-deep tree (next/). */
+/** The terms of one level of operators from which an expression is not a left-deep tree. */
 const FLAT_CHAIN_TERMS = 64;
 
 /**
@@ -14491,7 +13881,7 @@ const FLAT_CHAIN_TERMS = 64;
 export function joinConditions(operator: "and" | "or", terms: readonly Expression[]): Expression {
   const [first, ...rest] = terms;
   if (first === undefined) return { kind: "literal", value: operator === "and" };
-  if (!recordDeclaredTypes || terms.length <= FLAT_CHAIN_TERMS)
+  if (terms.length <= FLAT_CHAIN_TERMS)
     return rest.reduce((left, right) => ({ kind: "logical", operator, left, right }), first);
   const joined = (start: number, end: number): Expression => {
     const middle = (start + end + 1) >> 1;
@@ -14504,11 +13894,11 @@ export function joinConditions(operator: "and" | "or", terms: readonly Expressio
 
 /**
  * A long chain of arithmetic or `||` as one flat call: its first operand, then each operator (a
- * text literal) and its right operand, applied from left to right (next/ only).
+ * text literal) and its right operand, applied from left to right.
  */
 export const OPERATOR_CHAIN = "MINNOW_OPERATOR_CHAIN";
 
-/** A number as DOUBLE PRECISION, and any other value as it is (engine/float-keys.ts; next/ only). */
+/** A number as DOUBLE PRECISION, and any other value as it is (engine/float-keys.ts). */
 export const FLOAT_KEY = "MINNOW_FLOAT_KEY";
 
 type CallExpression = Extract<Expression, { kind: "call" }>;
@@ -14744,7 +14134,7 @@ function assembleOrderByExpressionBlock(
     if (
       order.expression.kind === "literal" &&
       !groupingMaskLiterals.has(order.expression) &&
-      (!recordDeclaredTypes || selectListPosition(order.expression, "ORDER BY", 0) !== undefined)
+      selectListPosition(order.expression, "ORDER BY", 0) !== undefined
     ) {
       throw new TypeError("ORDER BY position is outside the select list");
     }
@@ -14783,9 +14173,6 @@ function assembleOrderByExpressionBlock(
     return assembleBlock({ ...parts, orderBy: rewrittenOrder }, nextSequence);
   }
   if (parts.distinct) {
-    if (!recordDeclaredTypes) {
-      throw new TypeError("SELECT DISTINCT orders by selected columns or output aliases only");
-    }
     const block = assembleBlock({ ...parts, orderBy: [] }, nextSequence);
     deferredDistinctOrderErrors.add(block);
     return block;
@@ -14929,21 +14316,12 @@ export function transparentProjectionSource(
 }
 
 /** Names a derived (subquery or expanded CTE) source under the shared sequence. */
-export function derivedTableSource(
+function derivedTableSource(
   derived: CompiledQuery,
   alias: string,
   nextSequence: () => number,
 ): TableSource {
   return { table: mint("derived", nextSequence(), alias), alias, derived };
-}
-
-/** The parser's LIMIT range contract, shared with the typed builder. */
-export function validateLimit(limit: number): number {
-  // LIMIT 0 is a legal, empty page: PostgreSQL returns no rows, and clients use it to read a
-  // result's column shape without fetching data.
-  if (!Number.isSafeInteger(limit) || limit < 0 || limit > 100_000)
-    throw new RangeError("LIMIT must be between 0 and 100,000");
-  return limit;
 }
 
 /**
@@ -15062,7 +14440,7 @@ function renameBlockOutputs(block: CompiledQuery, columns: readonly string[], na
     if (name === "derived table") {
       throw new TypeError("Column alias list must match the derived table's column count");
     }
-    if (recordDeclaredTypes && columns.length > block.select.length)
+    if (columns.length > block.select.length)
       throw new TypeError(
         `WITH query "${name}" has ${String(block.select.length)} columns available but ${String(columns.length)} columns specified`,
       );
@@ -15129,14 +14507,8 @@ function roundedFrameOffset(literal: {
   return rounded;
 }
 
-export function validateOffset(offset: number): number {
-  if (!Number.isSafeInteger(offset) || offset < 0 || offset > 100_000_000)
-    throw new RangeError("OFFSET must be between 0 and 100,000,000");
-  return offset;
-}
-
 /**
- * An ordered-set aggregate with OVER (next/ only, refused when it is lowered) reads the rows of
+ * An ordered-set aggregate with OVER (refused when it is lowered) reads the rows of
  * a group, not the groups: there it is typed as the plain aggregate it was written as.
  */
 function orderedSetOverGroups(
@@ -15206,14 +14578,13 @@ function desugarWindows(
   // PostgreSQL computes an item of the select list once for the window clauses that repeat it, or
   // that name it (DISTINCT ON): a second `nextval`, or a second subquery to plan, is not the same.
   const selected = new Map<Expression, string>();
-  if (recordDeclaredTypes)
-    select.forEach(({ expression, alias }, index) => {
-      if (expression.kind === "wildcard" || containsWindow(expression)) return;
-      const internal = internalAliases[index] ?? alias;
-      selected.set(expression, internal);
-      if (containsSubquery(expression) && repeatable(expression))
-        hiddenExpressions.set(expressionSignatureWithIdentifiers(expression), internal);
-    });
+  select.forEach(({ expression, alias }, index) => {
+    if (expression.kind === "wildcard" || containsWindow(expression)) return;
+    const internal = internalAliases[index] ?? alias;
+    selected.set(expression, internal);
+    if (containsSubquery(expression) && repeatable(expression))
+      hiddenExpressions.set(expressionSignatureWithIdentifiers(expression), internal);
+  });
 
   /** A name for one more column the inner block computes for the wrapper to read back. */
   const hide = (expression: Expression): string => {
@@ -15294,9 +14665,9 @@ function desugarWindows(
     if (!containsWindow(expression)) {
       return { kind: "column", reference: hide(expression) };
     }
-    // next/ lowers the parser's unary minus to `neg`, which keeps x's type; a hidden -1 column
+    // The parser's unary minus is lowered to `neg`, which keeps x's type; a hidden -1 column
     // would make it an int4 multiplication.
-    if (recordDeclaredTypes && expression.kind === "binary" && isUnaryMinus(expression)) {
+    if (expression.kind === "binary" && isUnaryMinus(expression)) {
       return { ...expression, right: split(expression.right) };
     }
     if (expression.kind === "call" && expression.name === "CAST") {
@@ -15575,20 +14946,18 @@ function mergedWildcardColumns(
   const own = (source: TableSource): WildcardCol[] =>
     (columnsFor(source) ?? []).map((name) => {
       const reference = `${source.alias}.${name}`;
-      const type = recordDeclaredTypes
-        ? sourceMergedColumnType(source, name, lookupCols, columnTypeOf)
-        : undefined;
+      const type = sourceMergedColumnType(source, name, lookupCols, columnTypeOf);
       return {
         name,
         reference,
         qualifier: source.alias,
-        ...(recordDeclaredTypes ? { expr: qualifiedColumnExpr(source.alias, name) } : {}),
+        expr: qualifiedColumnExpr(source.alias, name),
         ...(type === undefined ? {} : { type }),
       };
     });
   let committed: WildcardCol[] = [];
   let windowCols = own(block.base);
-  const hasFull = recordDeclaredTypes && block.joins.some((item) => item.full === true);
+  const hasFull = block.joins.some((item) => item.full === true);
   block.joins.forEach((join, index) => {
     const right = own(join);
     if (isCommaJoinBoundary(join)) {
@@ -15624,7 +14993,6 @@ function mergedWildcardColumns(
         if (name.includes(".")) rememberIdentifierSource(expr, [name], [true]);
         return [{ name, reference: name, expr }];
       }
-      if (!recordDeclaredTypes) return [column];
       const leftExpr: Expression =
         column.expr ??
         (column.qualifier === undefined
@@ -15727,7 +15095,7 @@ export function mergeJoinColumns(
     forEachBlockExpression(block, nested);
     const sources = [block.base, ...block.joins];
     const excludedBaseJoins = mutationBaseExcludedJoinCount(block);
-    const nativeFull = recordDeclaredTypes && block.joins.some((join) => join.full === true);
+    const nativeFull = block.joins.some((join) => join.full === true);
     interface SurvivingOwner {
       alias: string;
       expr: Expression;
@@ -15947,21 +15315,17 @@ function usingCondition(
  * Numbers every output name that repeats an earlier one: `SELECT a AS c, b AS c` and
  * `SELECT *, total` are valid in PostgreSQL and SQLite, which both return two columns of the same
  * name. A result row is an object keyed by name, so the first keeps the name and each later one
- * becomes `c_2`, `c_3`, … — the rule unnamed expressions (`expression`, `expression_2`) follow.
+ * gets a number no SQL text can write (`numbered`); every one of them still shows as `c`.
  */
 function numberRepeatedOutputs(items: readonly SelectItem[]): void {
-  const explicitBases = recordDeclaredTypes
-    ? new Set(items.filter((item) => !anonymousExpressionItems.has(item)).map((item) => item.alias))
-    : undefined;
+  const explicitBases = new Set(
+    items.filter((item) => !anonymousExpressionItems.has(item)).map((item) => item.alias),
+  );
   const aliases = new Set<string>();
   for (const item of items) {
-    // Native display labels survive collision numbering; the 0.x binding/output ids stay identical.
-    if (recordDeclaredTypes && rowOutputName(item) === undefined)
-      rememberRowOutputName(item, item.alias);
-    const mustDeferAnonymous =
-      explicitBases !== undefined &&
-      anonymousExpressionItems.has(item) &&
-      explicitBases.has(item.alias);
+    // The label a result shows survives the numbering.
+    if (rowOutputName(item) === undefined) rememberRowOutputName(item, item.alias);
+    const mustDeferAnonymous = anonymousExpressionItems.has(item) && explicitBases.has(item.alias);
     if (mustDeferAnonymous || aliases.has(item.alias)) {
       const base = item.alias;
       let suffix = 2;
@@ -16003,11 +15367,9 @@ function defaultAlias(expression: Expression): string {
     if (operand?.kind === "column" || operand?.kind === "call") return defaultAlias(operand);
   }
   if (asOperatorChain(expression) !== undefined) return "expression";
-  if (recordDeclaredTypes) {
-    const label = subqueryLabel(expression);
-    if (label !== undefined) return label;
-  }
-  if (expression.kind === "call" && !isNextOperator(expression.name))
+  const label = subqueryLabel(expression);
+  if (label !== undefined) return label;
+  if (expression.kind === "call" && !isJsonOperatorCall(expression.name))
     return isDatePart(expression)
       ? "date_part"
       : (jsonCallSource(expression) ?? expression.name).toLowerCase();
@@ -16024,9 +15386,7 @@ function defaultAlias(expression: Expression): string {
 function validNumericLiteral(text: string, radix: number): boolean {
   const digits = radix === 16 ? "0-9a-fA-F" : radix === 8 ? "0-7" : radix === 2 ? "01" : "0-9";
   const group = `[${digits}]+(?:_[${digits}]+)*`;
-  const exponent = recordDeclaredTypes ? group : "\\d+";
-  const pattern =
-    radix === 10 ? `^${group}(?:\\.${group})?(?:[eE][+-]?${exponent})?$` : `^${group}$`;
+  const pattern = radix === 10 ? `^${group}(?:\\.${group})?(?:[eE][+-]?${group})?$` : `^${group}$`;
   return new RegExp(pattern).test(text);
 }
 
@@ -16065,14 +15425,6 @@ export function namedPlaceholders(sql: string): ReadonlySet<number> | null {
   return namedPlaceholdersFromTokens(tokenize(sql));
 }
 
-const ESCAPE_STRING_SIMPLE: ReadonlyMap<string, string> = new Map([
-  ["n", "\n"],
-  ["t", "\t"],
-  ["r", "\r"],
-  ["b", "\b"],
-  ["f", "\f"],
-]);
-
 const isAsciiSpace = (c: number): boolean =>
   c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11;
 const isIdentStart = (c: number): boolean =>
@@ -16084,12 +15436,10 @@ const isHexDigitOrUnderscore = (c: number): boolean =>
   (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) || c === 95;
 
 function tokenize(sql: string): Token[] {
-  // next/ refuses NUL anywhere in a statement, a quoted identifier too, as PostgreSQL has no text
-  // that holds one (#109 r2): so no SQL text can spell a name the engine mints (`mint`).
-  if (recordDeclaredTypes) {
-    const nul = sql.indexOf(NUL);
-    if (nul >= 0) throw new SqlCompileError("Unsupported SQL character: U+0000", nul, 1);
-  }
+  // NUL is refused anywhere in a statement, a quoted identifier too, as PostgreSQL has no text that
+  // holds one: so no SQL text can spell a name the engine mints (`mint`).
+  const nul = sql.indexOf(NUL);
+  if (nul >= 0) throw new SqlCompileError("Unsupported SQL character: U+0000", nul, 1);
   const len = sql.length;
   const tokens: Token[] = [];
   let nestingDepth = 0;
@@ -16133,66 +15483,20 @@ function tokenize(sql: string): Token[] {
     if ((code === 69 || code === 101) && sql.charCodeAt(index + 1) === 39) {
       // E'…': a string with C-style backslash escapes.
       const start = index;
-      if (declaredTypesActive()) {
-        const scanned = scanEscapeString(
-          sql,
-          start,
-          index + 1,
-          () => new SqlCompileError("Unterminated string literal", start, len - start),
-        );
-        push({ kind: "string", text: scanned.value, start, end: scanned.end });
-        index = scanned.end;
-        continue;
-      }
-      index += 2;
-      let value = "";
-      let closed = false;
-      while (index < len) {
-        const current = sql[index] ?? "";
-        if (current === "'" && sql.charCodeAt(index + 1) === 39) {
-          value += "'";
-          index += 2;
-        } else if (current === "'") {
-          index += 1;
-          closed = true;
-          break;
-        } else if (current === "\\") {
-          const next = sql[index + 1] ?? "";
-          const escaped = ESCAPE_STRING_SIMPLE.get(next);
-          if (escaped !== undefined) {
-            value += escaped;
-            index += 2;
-          } else if (next === "x" && /[0-9A-Fa-f]/.test(sql[index + 2] ?? "")) {
-            const hex = /^[0-9A-Fa-f]{1,2}/.exec(sql.slice(index + 2, index + 4))?.[0] ?? "";
-            value += String.fromCharCode(Number.parseInt(hex, 16));
-            index += 2 + hex.length;
-          } else if (next === "u" && /^[0-9A-Fa-f]{4}/.test(sql.slice(index + 2, index + 6))) {
-            value += String.fromCharCode(Number.parseInt(sql.slice(index + 2, index + 6), 16));
-            index += 6;
-          } else if (/[0-7]/.test(next)) {
-            const octal = /^[0-7]{1,3}/.exec(sql.slice(index + 1, index + 4))?.[0] ?? "";
-            value += String.fromCharCode(Number.parseInt(octal, 8));
-            index += 1 + octal.length;
-          } else {
-            value += next;
-            index += 2;
-          }
-        } else {
-          value += current;
-          index += 1;
-        }
-      }
-      if (!closed) {
-        throw new SqlCompileError("Unterminated string literal", start, len - start);
-      }
-      push({ kind: "string", text: value, start, end: index });
+      const scanned = scanEscapeString(
+        sql,
+        start,
+        index + 1,
+        () => new SqlCompileError("Unterminated string literal", start, len - start),
+      );
+      push({ kind: "string", text: scanned.value, start, end: scanned.end });
+      index = scanned.end;
       continue;
     }
     if (
       (code === 85 || code === 117) &&
       sql.charCodeAt(index + 1) === 38 &&
-      sql.charCodeAt(index + 2) === 39 &&
-      declaredTypesActive()
+      sql.charCodeAt(index + 2) === 39
     ) {
       // U&'…': a string with Unicode escapes, decoded once its UESCAPE clause, if any, is read.
       const start = index;
@@ -16242,15 +15546,9 @@ function tokenize(sql: string): Token[] {
         index += 2;
         while (index < len && isHexDigitOrUnderscore(sql.charCodeAt(index))) index += 1;
         const spelled = sql.slice(start, index);
-        const digits = sql.slice(
-          start + (recordDeclaredTypes && sql.charCodeAt(start + 2) === 95 ? 3 : 2),
-          index,
-        );
+        const digits = sql.slice(start + (sql.charCodeAt(start + 2) === 95 ? 3 : 2), index);
         const value = Number.parseInt(digits.replaceAll("_", ""), radix);
-        if (
-          !validNumericLiteral(digits, radix) ||
-          (!recordDeclaredTypes && !Number.isSafeInteger(value))
-        ) {
+        if (!validNumericLiteral(digits, radix)) {
           throw new SqlCompileError(`Invalid number: ${spelled}`, start, index - start);
         }
         push({
@@ -16258,7 +15556,7 @@ function tokenize(sql: string): Token[] {
           text: Number.isSafeInteger(value)
             ? String(value)
             : String(BigInt(spelled.replaceAll("_", ""))),
-          ...(recordDeclaredTypes ? { numericSource: spelled } : {}),
+          numericSource: spelled,
           start,
           end: index,
         });
@@ -16296,7 +15594,7 @@ function tokenize(sql: string): Token[] {
             const c = sql.charCodeAt(index);
             if (isDigit(c)) {
               index += 1;
-            } else if (recordDeclaredTypes && c === 95) {
+            } else if (c === 95) {
               hasUnderscore = true;
               index += 1;
             } else {
@@ -16311,17 +15609,14 @@ function tokenize(sql: string): Token[] {
         push({ kind: "number", text: spelled, start, end: index });
         continue;
       }
-      // `.5` is 0.5. The 0.x engine reads `5.` as 5.0. next/ reads it as PostgreSQL's
-      // numeric_in does: a point with no digits after it adds no fraction digit (`5.` is 5,
-      // `5.e1` is 50, `1_000.` is 1000), and the constant stays numeric (`5e0`). Every literal
-      // takes this path, so one pattern test finds the trailing point for both engines.
+      // `.5` is 0.5. `5.` reads as PostgreSQL's numeric_in does: a point with no digits after it
+      // adds no fraction digit (`5.` is 5, `5.e1` is 50, `1_000.` is 1000), and the constant stays
+      // numeric (`5e0`).
       let text = spelled;
       if (code === 46) text = `0${spelled}`;
       else if (/^\d[\d_]*\.(?:[eE][+-]?\d[\d_]*)?$/.test(spelled)) {
         const point = spelled.indexOf(".");
-        if (recordDeclaredTypes)
-          text = `${spelled.slice(0, point)}e${point + 1 === spelled.length ? "0" : spelled.slice(point + 2)}`;
-        else if (!hasUnderscore) text = spelled.replace(".", ".0");
+        text = `${spelled.slice(0, point)}e${point + 1 === spelled.length ? "0" : spelled.slice(point + 2)}`;
       }
       if (!validNumericLiteral(text, 10))
         throw new SqlCompileError(`Invalid number: ${spelled}`, start, index - start);
@@ -16329,7 +15624,7 @@ function tokenize(sql: string): Token[] {
       push({
         kind: "number",
         text,
-        ...(recordDeclaredTypes && text !== spelled ? { numericSource: spelled } : {}),
+        ...(text !== spelled ? { numericSource: spelled } : {}),
         start,
         end: index,
       });
@@ -16340,10 +15635,7 @@ function tokenize(sql: string): Token[] {
       const firstQuote = sql.indexOf("'", index);
       if (firstQuote === -1)
         throw new SqlCompileError("Unterminated string literal", start, len - start);
-      if (
-        sql.charCodeAt(firstQuote + 1) !== 39 &&
-        (!declaredTypesActive() || quoteContinuation(sql, firstQuote + 1) < 0)
-      ) {
+      if (sql.charCodeAt(firstQuote + 1) !== 39 && quoteContinuation(sql, firstQuote + 1) < 0) {
         index = firstQuote + 1;
         push({ kind: "string", text: sql.slice(start + 1, firstQuote), start, end: index });
         continue;
@@ -16356,8 +15648,8 @@ function tokenize(sql: string): Token[] {
           value += "'";
           index += 2;
         } else if (sql.charCodeAt(index) === 39) {
-          // next/ joins constants continued across a newline, as PostgreSQL does; 0.x does not.
-          const continued = declaredTypesActive() ? quoteContinuation(sql, index + 1) : -1;
+          // Constants continued across a newline are one, as in PostgreSQL.
+          const continued = quoteContinuation(sql, index + 1);
           if (continued >= 0) {
             index = continued + 1;
             continue;
@@ -16427,10 +15719,7 @@ function tokenize(sql: string): Token[] {
       // `?|` and `?&` are JSONB operators; `?||` is a placeholder and then `||`. A lone `?` is a
       // placeholder here, and an operator where one cannot stand (`#additive`).
       const next = sql.charCodeAt(index + 1);
-      if (
-        recordDeclaredTypes &&
-        (next === 38 || (next === 124 && sql.charCodeAt(index + 2) !== 124))
-      ) {
+      if (next === 38 || (next === 124 && sql.charCodeAt(index + 2) !== 124)) {
         push({ kind: "operator", text: `?${sql[index + 1] ?? ""}`, start: index, end: index + 2 });
         index += 2;
         continue;
@@ -16476,15 +15765,9 @@ function tokenize(sql: string): Token[] {
         const next = sql.charCodeAt(index + 1);
         if (next === 45) {
           // E161: a simple comment runs to the end of the line. PostgreSQL's scanner ends it at a
-          // line feed or a carriage return (scan.l `newline [\n\r]`); next/ reads it so (it
-          // compiles under `compileWithDeclaredTypes`). 0.x ends it at a line feed only, so the
-          // view, CHECK, generated-column and trigger texts a 0.x database stored read as they did.
+          // line feed or a carriage return (scan.l `newline [\n\r]`).
           index += 2;
-          while (
-            index < len &&
-            sql.charCodeAt(index) !== 10 &&
-            (sql.charCodeAt(index) !== 13 || !recordDeclaredTypes)
-          ) {
+          while (index < len && sql.charCodeAt(index) !== 10 && sql.charCodeAt(index) !== 13) {
             index += 1;
           }
           index += 1;
@@ -16600,7 +15883,7 @@ function tokenize(sql: string): Token[] {
         } else if (next === 62) {
           push({ kind: "operator", text: "<>", start: index, end: index + 2 });
           index += 2;
-        } else if (recordDeclaredTypes && next === 64) {
+        } else if (next === 64) {
           push({ kind: "operator", text: "<@", start: index, end: index + 2 });
           index += 2;
         } else {
@@ -16641,7 +15924,7 @@ function tokenize(sql: string): Token[] {
       case 35: // #> , #>>
       case 64: {
         // @>
-        if (!recordDeclaredTypes || sql.charCodeAt(index + 1) !== 62) break;
+        if (sql.charCodeAt(index + 1) !== 62) break;
         const text = code === 64 ? "@>" : sql.charCodeAt(index + 2) === 62 ? "#>>" : "#>";
         push({ kind: "operator", text, start: index, end: index + text.length });
         index += text.length;
@@ -16696,7 +15979,7 @@ function tokenize(sql: string): Token[] {
 }
 
 /**
- * The tokens with each `U&'…'` string decoded (next/ only): with the character its
+ * The tokens with each `U&'…'` string decoded: with the character its
  * `UESCAPE '…'` clause names, which the clause's two tokens then leave the stream, else `\`.
  */
 function decodeUnicodeStrings(tokens: readonly Token[]): Token[] {

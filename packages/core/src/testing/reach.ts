@@ -2998,7 +2998,7 @@ export const OPERATOR_SQLSTATE_REACH = [
   "untyped right",
   "executed",
   "untyped input refused",
-  // #63 round 5: NOT around a predicate (the 0.x negation pass rewrites it; errors name the
+  // #63 round 5: NOT around a predicate (the front end's negation pass rewrites it; errors name the
   // operator as written).
   "negated",
   "negated refusal",
@@ -12173,7 +12173,7 @@ export const PUBLIC_RESULT_LABEL_REACH = [
   "empty",
   "unquoted",
   "aliasList",
-  "0.x binding identities unchanged",
+  "binding identities",
   "dotted labels",
   "case-sensitive labels",
   "object-property labels",

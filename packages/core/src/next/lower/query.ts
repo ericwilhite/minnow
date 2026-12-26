@@ -453,8 +453,8 @@ function aggregateDraft(
   }
 }
 
-/** The shared front end preserves ARRAY_AGG as its legacy JSON adapter. Recover
- * the original typed aggregate here, without changing the shipped parser/engine. */
+/** The front end spells ARRAY_AGG as a JSON aggregate inside `MINNOW_ARRAY_FROM_JSON`; this
+ * recovers the typed aggregate. */
 function arrayAggregate(expression: Expression): Extract<Expression, { kind: "call" }> | null {
   if (expression.kind !== "call" || expression.name !== "MINNOW_ARRAY_FROM_JSON") return null;
   const call = expression.arguments[0],

@@ -1,11 +1,11 @@
 /**
- * The module rules of the new core (next/README.md, "Dependency rules"), enforced so a stray
+ * The module rules of the engine (next/README.md, "Dependency rules"), enforced so a stray
  * import fails CI instead of quietly coupling tracks:
  *
- * 1. Nothing outside `next/` imports `next/` until cut-over, except the test and tool code of
- *    `testing/`, which the package does not ship.
+ * 1. Nothing outside `next/` imports `next/`, except the test and tool code of `testing/`, which
+ *    the package does not ship.
  * 2. Inside `next/`, a module imports only the modules its layer allows (`ALLOWED`).
- * 3. Outside `next/`, non-test sources import the old code only as `import type`, except the
+ * 3. `next/` sources import code outside `next/` only as `import type`, except the
  *    modules that are bridges by design: `lower/` (calls the front end), `owner/` (the composition
  *    root) and `testing/` (the differential adapter).
  */
@@ -82,17 +82,15 @@ const SHARED_LEAVES = new Set([
   join(SRC, "display-names.js"),
   join(SRC, "numeric-input.js"),
   join(SRC, "numeric-math.js"),
-  // The pattern of LIKE and SIMILAR TO with a computed ESCAPE, the same in both engines.
+  // The pattern of LIKE and SIMILAR TO with a computed ESCAPE.
   join(SRC, "like-escape.js"),
-  // The one seam for engine-made names (#109): it imports only display-names, so next/'s storage
-  // catalog mints the name of a foreign key's support index without loading the SQL front end
-  // (#111).
+  // The one seam for engine-made names: it imports only display-names, so the storage catalog
+  // mints the name of a foreign key's support index without loading the SQL front end.
   join(SRC, "engine", "minted-names.js"),
   ...["semantics.js", "limits.js"].map((name) => join(SRC, "full-text", name)),
 ]);
 
-// What a non-bridge next/ source may import from a shared leaf that exports more: minted-names
-// also exports setNativeNames, the front end's mode switch.
+// What a non-bridge next/ source may import from a shared leaf that exports more than it needs.
 const LEAF_NAMES: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   [join(SRC, "engine", "minted-names.js"), new Set(["mint"])],
 ]);
@@ -185,7 +183,7 @@ describe("next/ dependency rules", () => {
     }
   });
 
-  it("non-bridge next/ sources use the old code only as types", () => {
+  it("non-bridge next/ sources import the front end only as types", () => {
     for (const file of sourceFiles(NEXT)) {
       if (BRIDGES.has(moduleOf(file)) || file.endsWith(".test.ts")) continue;
       for (const edge of importsOf(file).filter(

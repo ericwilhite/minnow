@@ -1,5 +1,5 @@
 /**
- * The array functions only next/ has (engine/next-functions.ts), typed as PostgreSQL types them:
+ * The array functions, typed as PostgreSQL types them:
  * `anyarray` for the shape of an array, `anycompatiblearray` and its element for array_position.
  */
 import type { PhysicalType } from "../types.js";
