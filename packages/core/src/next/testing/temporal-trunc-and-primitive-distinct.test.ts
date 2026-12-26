@@ -14,6 +14,7 @@
  *    and strict memory governor `growthBytes` bounds.
  */
 import { describe, expect, it } from "vitest";
+import { mulberry32 as prng } from "../../testing/seeds.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { Governor } from "../memory/governor.js";
@@ -57,18 +58,6 @@ import type { FlatVector, Selection, Vector } from "../vector/vector.js";
 
 const TSTZ: PhysicalType = { kind: "timestamp", zoned: true };
 const DEC = decimal(null, null);
-
-/** Deterministic PRNG (mulberry32) for reproducible tests. */
-function prng(seed: number): () => number {
-  let state = seed >>> 0;
-  return () => {
-    state = (state + 0x6d2b79f5) >>> 0;
-    let t = state;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 
 function selectionOf(rows: readonly number[]): Selection {
   return { rows: Uint16Array.from(rows), count: rows.length };

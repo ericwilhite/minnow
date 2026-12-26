@@ -27,7 +27,7 @@ import { orderedSlabBytes } from "../write/ordered-entries.js";
 import fc from "fast-check";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createReach, REPLAY_ADMISSION_REACH } from "../../testing/reach.js";
-import { committedSeeds, seedsFor } from "../../testing/seeds.js";
+import { committedSeeds, mulberry32 as simGenerator, seedsFor } from "../../testing/seeds.js";
 import { StorageCore } from "./storage-core.js";
 import {
   replaySites,
@@ -183,18 +183,6 @@ export type Reach = ReturnType<typeof createReach<(typeof REPLAY_ADMISSION_REACH
 
 type SimFileState = SimDisk["files"] extends Map<string, infer S> ? S : never;
 type SimOp = SimFileState["pending"][number];
-
-/** mulberry32, stream-identical to storage/sim-disk.ts `generator`. */
-function simGenerator(seed: number): () => number {
-  let state = seed >>> 0;
-  return () => {
-    state = (state + 0x6d2b79f5) >>> 0;
-    let mixed = state;
-    mixed = Math.imul(mixed ^ (mixed >>> 15), mixed | 1);
-    mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), mixed | 61);
-    return ((mixed ^ (mixed >>> 14)) >>> 0) / 4_294_967_296;
-  };
-}
 
 /**
  * Drop-in honest-flush `SimDisk` avoiding full-file copies (e.g. 1.47 MiB `space-meta`) on every

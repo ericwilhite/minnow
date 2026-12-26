@@ -8,7 +8,7 @@ import fc from "fast-check";
 import { OWNER_RELEASE_STATES, createReach } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { describe, expect, it, vi } from "vitest";
-import { deferred } from "../async.test-support.js";
+import { deferred, sleep } from "../async.test-support.js";
 import { SessionLostError } from "../errors.js";
 import { ProtocolClient } from "../owner/client.js";
 import { rootUnsettled } from "../storage-errors.js";
@@ -24,11 +24,6 @@ import { MemorySpillService } from "../spill/memory-spill.js";
 import { flushUntil, raw } from "./owner-harness.js";
 import { FakeLockRegistry } from "./fake-locks.js";
 import { StandinExecutor, StandinWritePath, withTestStatements } from "./owner-standins.js";
-
-const sleep = (ms: number) =>
-  new Promise<void>((resolve) => {
-    setTimeout(resolve, ms);
-  });
 
 /** A fake Worker: records what the page posts and whether it was terminated. */
 function fakeWorker(

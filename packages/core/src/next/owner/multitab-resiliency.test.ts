@@ -1,8 +1,9 @@
 /**
  * Multi-tab failover, hung-owner recovery, exactly-once DML retention, liveness ordering,
- * and reconnection-storm wakeup tests (Wave 4 Lane 2).
+ * and reconnection-storm wakeup tests.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { sleep } from "../async.test-support.js";
 import { Broker } from "./broker.js";
 import { ProtocolClient } from "./client.js";
 import { callResult } from "./client-call.js";
@@ -32,8 +33,6 @@ const cleanups: Array<() => void> = [];
 afterEach(() => {
   for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 });
-
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 const pageContext = (): HostContext => ({
   kind: "page",

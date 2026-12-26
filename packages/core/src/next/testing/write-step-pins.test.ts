@@ -1,14 +1,14 @@
 /**
- * An INSERT's row growth reports every live view of its statement (#71 r7 review P2). An internal
- * statement opens `readOwn()` (a prefix view), a real flush publishes so that view blocks a
- * release, and the real executor then runs an INSERT on the same statement.
+ * An INSERT's row growth reports every live view of its statement. An internal statement opens
+ * `readOwn()` (a prefix view), a real flush publishes so that view blocks a release, and the real
+ * executor then runs an INSERT on the same statement.
  *
  * Law (memory/README.md "Holder inventory"; `WaitingHoldings.pins`): what a statement's snapshots
  * pin stays held while it waits, so each write step's holdings report the union of every live
- * view's pins, the same as the statement-wide `waitingHoldings()`. Before the fix the row step
- * reported only the primary view (0 B) beside a 1,098 B prefix: the bound was that much too high.
+ * view's pins, the same as the statement-wide `waitingHoldings()`.
  */
 import { expect, it, vi } from "vitest";
+import { deferred } from "../async.test-support.js";
 import { chunkReads } from "../exec/scan.js";
 import { StatementRules } from "../exec/statement-rules.js";
 import type { WaitingHoldings } from "../memory/governor.js";
@@ -17,13 +17,6 @@ import { StatementImpl } from "../write/transaction.js";
 import type { SnapshotImpl } from "../write/view.js";
 import { StorageCore } from "./storage-core.js";
 
-const deferred = () => {
-  let resolve!: () => void;
-  const promise = new Promise<void>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-};
 const pinned = (holdings: WaitingHoldings | undefined): number => {
   const set = holdings?.pins?.();
   return set === undefined ? 0 : set.space.union([set]);

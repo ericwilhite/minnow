@@ -11,13 +11,7 @@ import { createOpfsBackend } from "../storage/opfs.js";
 import { createIndexedDbBackend } from "../storage/indexeddb.js";
 import { IDB_STORES, openIndexedDb } from "../storage/idb-like.js";
 import type { LockManagerLike } from "../storage/fence.js";
-export const deferred = () => {
-  let resolve!: () => void;
-  const promise = new Promise<void>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-};
+export { deferred } from "../async.test-support.js";
 
 export async function fixture(
   kind: "IDB" | "OPFS",

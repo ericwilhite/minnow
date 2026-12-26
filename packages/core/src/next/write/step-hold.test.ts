@@ -1,18 +1,12 @@
 /**
- * A write step keeps the rows it was admitted until it has stored them (R* PR 3a, G1): a request
- * queued behind it, served from what a finite holder frees, never reclaims them first.
+ * A write step keeps the rows it was admitted until it has stored them: a request queued behind
+ * it, served from what a finite holder frees, never reclaims them first. The step's hold runs
+ * from `admit` to its last allocation (`stepStored`); the wait refreshes it, and a hold's release
+ * clears the floor only while it is still the newest (`holdRowsWhileWaiting`, by identity).
  *
- * Before, `#waitForRows` released its floor when the wait was served, and the step appended a
- * turn later. A request R queued behind the step was served by the same drain or the next, and
- * its reclaim took the step's idle rows back: the step was refused part way, 53200 "write path
- * memtable … (2097152 bytes, 0 available)", although it completes alone. The step's hold now
- * runs from `admit` to its last allocation (`stepStored`); the wait refreshes it, and a hold's
- * release clears the floor only while it is still the newest (`holdRowsWhileWaiting`, by
- * identity).
- *
- * Law (GOVERNOR-WAIT-POLICY point 5; design note §7, "hold the step's protection until use"):
- * a step that completes alone completes beside other waiting work; refused only before its
- * effect, typed, when it could never be served. PostgreSQL statement atomicity.
+ * Law (GOVERNOR-WAIT-POLICY point 5): a step that completes alone completes beside other waiting
+ * work; refused only before its effect, typed, when it could never be served. PostgreSQL
+ * statement atomicity.
  *
  * The pressure is placed directly, as in row-wait.test.ts: the writer's idle credit is allocated,
  * and another holder takes all free memory but 64 KiB (the step's metadata) after the statement
@@ -22,6 +16,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import fc from "fast-check";
 import { afterEach, expect, it } from "vitest";
+import { sleep } from "../async.test-support.js";
 import { MAX_LSN, type Snapshot } from "../access/snapshot.js";
 import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
 import { Governor, GovernorStallError, type Grant } from "../memory/governor.js";
@@ -66,10 +61,6 @@ const within = <T>(work: Promise<T>, ms: number) =>
       }, ms);
     }),
   ]);
-const sleep = (ms: number) =>
-  new Promise<void>((resolve) => {
-    setTimeout(resolve, ms);
-  });
 /** The row wait a step's admission makes in the governor (`#waitForRows`, engine.ts). */
 const ROW_WAIT = "write path memtable";
 /** The step a governor request is made for: the work run inside `stepTag.run(tag, …)`. */
