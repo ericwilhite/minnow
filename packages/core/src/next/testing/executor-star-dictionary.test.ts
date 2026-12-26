@@ -220,3 +220,127 @@ it.each(seedsFor("next-executor-star-dictionary", [0xb76b, 0xb76c]))(
   },
   180000,
 );
+
+it("preserves exact float bits, BOM UTF-8 bytes, LIMIT ties, and unordered order on 3-dim star shape", async () => {
+  const pg = new PGlite();
+  await pg.waitReady;
+  const starSql =
+    "SELECT a.tier AS tier_a,b.tier AS tier_b,c.label AS label_c,COUNT(*) AS n,SUM(f.v) AS s FROM sf f JOIN sa a ON a.k=f.a JOIN sb b ON b.k=f.b JOIN sc c ON c.k=f.c WHERE a.active AND b.weight>1 AND c.tier='t1' GROUP BY a.tier,b.tier,c.label ORDER BY s DESC,tier_a,tier_b,label_c LIMIT 50";
+  const unorderedSql = starSql.slice(0, starSql.indexOf(" ORDER BY"));
+  const bits = (rows: ReturnType<typeof oracleRows>) =>
+    rows.map((row) =>
+      Object.entries(row).map(([name, v]) => [
+        name,
+        typeof v === "number" ? Buffer.from(new Float64Array([v]).buffer).toString("hex") : v,
+      ]),
+    );
+  const read = async (core: StorageCore, statement: string) => {
+    const result = await core.execute(statement);
+    if (!("batches" in result)) throw new Error("No star result");
+    return oracleRows(result);
+  };
+  try {
+    for (const reversed of [false, true]) {
+      const core = await new StorageCore(32).open();
+      try {
+        const cardinality = 7;
+        const dimensions = ["sa", "sb", "sc"].map((name, d) => ({
+          name,
+          rows: Array.from({ length: cardinality }, (_, i) => {
+            const id = reversed ? cardinality - 1 - i : i;
+            return {
+              k: `key-${String(id)}`,
+              tier: id % 3 === 0 ? null : id % 2 === 0 ? "t1" : "t0",
+              label: id % 3 === 0 ? null : (["", "λ", "\ufeffx"][id % 3] ?? ""),
+              weight: id % 4,
+              active: d !== 0 || id % 4 !== 0,
+            };
+          }),
+        }));
+        const facts = Array.from({ length: 128 }, (_, id) => ({
+          id,
+          a: id % 17 === 0 ? null : `key-${String(id % (cardinality + 1))}`,
+          b: `key-${String(Math.floor(id / 3) % (cardinality + 1))}`,
+          c: `key-${String(Math.floor(id / 5) % (cardinality + 1))}`,
+          v: id % 11 === 0 ? null : ((id % 31) - 15) / 4,
+        }));
+        await pg.exec("DROP TABLE IF EXISTS sf,sa,sb,sc");
+        const ddl =
+          "CREATE TABLE sf(id INTEGER PRIMARY KEY,a TEXT,b TEXT,c TEXT,v DOUBLE PRECISION)";
+        await core.execute(ddl);
+        await pg.exec(ddl);
+        for (const d of dimensions) {
+          const stmt = `CREATE TABLE ${d.name}(k TEXT PRIMARY KEY,tier TEXT,label TEXT,weight DOUBLE PRECISION,active BOOLEAN)`;
+          await core.execute(stmt);
+          await pg.exec(stmt);
+          await core.writeBatch("insertBatch", d.name, d.rows);
+          await pg.query(
+            `INSERT INTO ${d.name} SELECT * FROM json_to_recordset($1::json) x(k text,tier text,label text,weight double precision,active boolean)`,
+            [JSON.stringify(d.rows)],
+          );
+        }
+        await core.writeBatch("insertBatch", "sf", facts);
+        await pg.query(
+          "INSERT INTO sf SELECT * FROM json_to_recordset($1::json) x(id int,a text,b text,c text,v double precision)",
+          [JSON.stringify(facts)],
+        );
+        await core.harness.path.recycleLog();
+        await core.harness.path.quiesce();
+        const control = createExecutor({ starDictionary: false });
+        const prepare = vi
+          .spyOn(core.executor, "prepare")
+          .mockImplementation((plan) => control.prepare(plan));
+        let before: Awaited<ReturnType<typeof read>>;
+        let unsortedBefore: Awaited<ReturnType<typeof read>>;
+        try {
+          before = await read(core, starSql);
+          unsortedBefore = await read(core, unorderedSql);
+        } finally {
+          prepare.mockRestore();
+        }
+        const encode = vi.spyOn(StarDictionaryBooks.prototype, "encode");
+        let after: Awaited<ReturnType<typeof read>>;
+        try {
+          after = await read(core, starSql);
+          expect(encode.mock.calls.length).toBeGreaterThan(0);
+        } finally {
+          encode.mockRestore();
+        }
+        expect(bits(after)).toEqual(bits(before));
+        expect(bits(await read(core, starSql))).toEqual(bits(after));
+        expect(bits(await read(core, unorderedSql))).toEqual(bits(unsortedBefore));
+        const reference = await pg.query<{
+          tier_a: string | null;
+          tier_b: string | null;
+          label_c: string | null;
+          n: number | string | bigint;
+          s: number | null;
+        }>(`SELECT
+          encode(convert_to(q.tier_a,'UTF8'),'hex') AS tier_a,
+          encode(convert_to(q.tier_b,'UTF8'),'hex') AS tier_b,
+          encode(convert_to(q.label_c,'UTF8'),'hex') AS label_c,q.n,q.s
+          FROM (${starSql}) q ORDER BY q.s DESC,q.tier_a COLLATE "C",
+          q.tier_b COLLATE "C",q.label_c COLLATE "C"`);
+        const decodeHex = (value: unknown) => {
+          if (value === null) return null;
+          if (typeof value !== "string") throw new Error("Missing PostgreSQL byte result");
+          return Buffer.from(value, "hex").toString("utf8");
+        };
+        expect(after).toEqual(
+          reference.rows.map((row) => ({
+            tier_a: decodeHex(row.tier_a),
+            tier_b: decodeHex(row.tier_b),
+            label_c: decodeHex(row.label_c),
+            n: Number(row.n),
+            s: row.s,
+          })),
+        );
+      } finally {
+        await core.close();
+        expect(core.harness.governor.usedBytes).toBe(0);
+      }
+    }
+  } finally {
+    await pg.close();
+  }
+}, 60000);

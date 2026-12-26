@@ -5,18 +5,80 @@
  * TEXT equality classes become integers. No spill partition may reorder float inputs.
  */
 import { safeLikePattern } from "./kernels/like.js";
-import { plainStarText, starParameterTypes } from "./join-star-parameters.js";
 import type { CatalogView } from "../access/catalog.js";
+import type { MaybePromise } from "../access/key-index.js";
 import { DENY_ALL, MAX_BLOB_BYTES } from "../access/space.js";
 import type { PhysicalPlan, Rel, ScalarExpr } from "../ir/ir.js";
+import { MemoryAdmissionError } from "../memory/governor.js";
 import { layoutOf, type PhysicalType } from "../types.js";
 import { BATCH_ROWS } from "../vector/vector.js";
 import type { PartitionBounds } from "./agg/partition-probe.js";
 import { ColumnStore } from "./column-store.js";
+import type { ParameterValue } from "./executor.js";
 import { KeyLayout } from "./join-keys.js";
 import { JoinTable } from "./join-table.js";
 import { hashJoinMinimumBytes, type HashJoinSpec } from "./join.js";
+import { prepareParameters, type ParameterBinding } from "./parameters.js";
 import type { StarDictionaryShape } from "./star-shape.js";
+
+type StarParameterFootprint = Pick<ParameterBinding, "bytes" | "largestSlot" | "slotBytes">;
+const EMPTY_PARAMETER_FOOTPRINT: StarParameterFootprint = {
+  bytes: 0,
+  largestSlot: 0,
+  slotBytes: [],
+};
+
+function plainStarText(type: PhysicalType | undefined): boolean {
+  return type?.kind === "text" && type.maxLength === undefined;
+}
+
+function starParameterTypes(plan: PhysicalPlan): boolean {
+  return (
+    plan.parameters.length <= 4 &&
+    plan.placeholderCount === plan.parameters.length &&
+    plan.clockSlot === null &&
+    plan.initPlans.length === 0 &&
+    (plan.ftsParameters?.length ?? 0) === 0 &&
+    (plan.ftsQueries?.length ?? 0) === 0 &&
+    plan.hasRowLocking !== true &&
+    plan.parameters.every(plainStarText)
+  );
+}
+
+/**
+ * Sizes bounded plain TEXT parameter bindings before optional domain proofs so auto-parameterized
+ * string filters (such as `WHERE c.tier = 't1'`) stay eligible without weakening input errors.
+ */
+export function starParameterFootprint(
+  plan: PhysicalPlan,
+  values: readonly ParameterValue[],
+  nativeBinding: boolean,
+  signal: AbortSignal,
+  capacity: number,
+): MaybePromise<StarParameterFootprint | null> {
+  if (plan.parameters.length === 0) return EMPTY_PARAMETER_FOOTPRINT;
+  if (
+    nativeBinding ||
+    !starParameterTypes(plan) ||
+    values.length !== plan.placeholderCount ||
+    values.some(
+      (value) =>
+        value !== null &&
+        (typeof value !== "string" || value.length > 1024 || value.includes("\0")),
+    )
+  )
+    return null;
+  const failed = (error: unknown): null => {
+    if (error instanceof MemoryAdmissionError) return null;
+    throw error;
+  };
+  try {
+    const sized = prepareParameters(plan, values, signal, capacity);
+    return sized instanceof Promise ? sized.catch(failed) : sized;
+  } catch (error) {
+    return failed(error);
+  }
+}
 
 export interface StarBound {
   readonly books: number;

@@ -196,7 +196,7 @@ it.each(seedsFor("next-star-dictionary", [0xb761, 0xb762]))(
   60000,
 );
 
-it("keeps volatile and non-inner shapes on the original recipe", () => {
+it("keeps volatile, non-inner, and ordered-aggregate shapes on the original recipe", () => {
   expect(starDictionaryShape(aggregate, true)).toBeNull();
   const mutate = (node: Rel): Rel => {
     if (node.op === "join") return { ...node, kind: "left" };
@@ -204,6 +204,25 @@ it("keeps volatile and non-inner shapes on the original recipe", () => {
     return node;
   };
   expect(starDictionaryShape({ ...aggregate, input: mutate(aggregate.input) }, false)).toBeNull();
+  const ordered = {
+    ...aggregate,
+    aggregates: aggregate.aggregates.map((a) =>
+      a.fn === "sum" && a.args[0]
+        ? {
+            ...a,
+            orderBy: [
+              {
+                expr: a.args[0],
+                direction: "asc" as const,
+                nulls: "last" as const,
+                collation: null,
+              },
+            ],
+          }
+        : a,
+    ),
+  };
+  expect(starDictionaryShape(ordered, false)).toBeNull();
 });
 
 it.each(seedsFor("next-star-dictionary-funding", [0xb763, 0xb764]))(
