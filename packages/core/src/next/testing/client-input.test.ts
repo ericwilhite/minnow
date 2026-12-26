@@ -12,6 +12,12 @@ import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { ProtocolClient } from "../owner/client.js";
 import { createLocalChannel } from "../owner/local-port.js";
 
+/** What an input that is no batch of rows is refused with. */
+const MISSHAPEN = expect.objectContaining({
+  name: "ParameterBindError",
+  sqlState: "08P01",
+}) as Error;
+
 describe("writeColumns client-side columnar packing", () => {
   it("packs homogeneous numeric, boolean, bigint, and string columns at >= threshold", () => {
     const n = COLUMNAR_PACK_THRESHOLD + 37; // crosses multiple 32-bit validity words
@@ -187,7 +193,7 @@ describe("writeColumns client-side columnar packing", () => {
     expect(() => writeColumns([{ a: 1 }, { a: 1, b: 2 }])).toThrow("same columns");
     expect(() => writeColumns([{ a: 1, b: 2 }, { a: 1 }])).toThrow("same columns");
     expect(() => writeColumns([{}, { a: 1 }])).toThrow("same columns");
-    expect(() => writeColumns([{}, null as unknown as Record<string, number>])).toThrow(TypeError);
+    expect(() => writeColumns([{}, null as unknown as Record<string, number>])).toThrow(MISSHAPEN);
     // Shape mismatch later in batch still wins over an earlier undefined cell (fused validation parity).
     expect(() =>
       writeColumns(
@@ -214,8 +220,32 @@ describe("writeColumns client-side columnar packing", () => {
         })),
       ),
     ).toThrow("cannot be undefined");
-    expect(() => writeColumns([null as unknown as Record<string, number>])).toThrow(TypeError);
+    expect(() => writeColumns([null as unknown as Record<string, number>])).toThrow(MISSHAPEN);
   });
+
+  it.each([1, 3, COLUMNAR_PACK_THRESHOLD])(
+    "refuses a batch that is no set of rows with 08P01, after %i good rows",
+    (good) => {
+      const rows = Array.from({ length: good }, (_, i) => ({ a: i, b: "x" }));
+      const bad: Array<[Record<string, unknown> | null | undefined, string]> = [
+        [{ a: 1 }, "same columns"],
+        [{ a: 1, b: "x", c: 1 }, "same columns"],
+        [{ a: 1, c: "x" }, "same columns"],
+        [{ a: undefined, b: "x" }, "cannot be undefined"],
+        [null, "must be an object"],
+        [undefined, "must be an object"],
+      ];
+      for (const [row, message] of bad) {
+        const write = () => writeColumns([...rows, row] as never);
+        expect(write, message).toThrow(MISSHAPEN);
+        expect(write).toThrow(message);
+      }
+      const a = rows.map((row) => row.a);
+      const validity = new Uint8Array(0);
+      for (const b of [undefined, null, "x", [...a, 1], { values: new Int32Array(a), validity }])
+        expect(() => writeColumns({ columns: { a, b } } as never)).toThrow(MISSHAPEN);
+    },
+  );
 
   it("round-trips packed columns, leading U+FEFF BOM strings, and all SQL types end-to-end", async () => {
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
@@ -988,12 +1018,12 @@ describe("writeColumns client-side columnar packing", () => {
       ),
     ).toThrow("cannot be undefined");
 
-    // Sparse array hole throws TypeError.
+    // A hole in the array of rows is no row.
     const sparse = new Array<{ a: number; b: number }>(n);
     for (let i = 0; i < n; i++) {
       if (i !== 12) sparse[i] = { a: i, b: i * 2 };
     }
-    expect(() => writeColumns(sparse)).toThrow(TypeError);
+    expect(() => writeColumns(sparse)).toThrow(MISSHAPEN);
 
     // Partially reordered keys with getters read every getter at most once.
     const reads = { a: 0, b: 0, c: 0 };

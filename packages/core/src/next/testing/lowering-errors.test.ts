@@ -82,6 +82,8 @@ describe("lowering's errors carry PostgreSQL's SQLSTATE", () => {
       { sql: "SELECT nofunc(1)" },
       { sql: "SELECT abs('x', 1)" },
       { sql: "SELECT length(1, 2, 3)" },
+      { sql: "SELECT is_json('1')" },
+      { sql: "SELECT is_json(id) FROM a" },
       // The names the parser gives to operators are no functions.
       { sql: "SELECT MINNOW_JSON_GET('{}', 'a')" },
       { sql: "SELECT MINNOW_JSON_GET_TEXT('{}', 'a')" },
@@ -90,6 +92,56 @@ describe("lowering's errors carry PostgreSQL's SQLSTATE", () => {
       { sql: "SELECT 1::notatype" },
       { sql: "CREATE TABLE t (c notatype)" },
     ]);
+  });
+
+  it("an argument without a type is refused where it alone gives the call its type", async () => {
+    const calls: Record<string, (x: string) => string> = {};
+    for (const fn of ["lag", "lead", "first_value", "last_value"])
+      calls[fn] = (x) => `${fn}(${x}) OVER (ORDER BY id)`;
+    for (const fn of ["any_value", "array_agg", "json_agg", "jsonb_agg", "jsonb_agg_strict"])
+      calls[fn] = (x) => `${fn}(${x})`;
+    for (const fn of ["min", "max", "count", "sum", "avg"]) calls[fn] = (x) => `${fn}(${x})`;
+    Object.assign(calls, {
+      "lag, offset": (x: string) => `lag(${x}, 1) OVER (ORDER BY id)`,
+      "lag, default": (x: string) => `lag(${x}, 1, ${x}) OVER (ORDER BY id)`,
+      nth_value: (x: string) => `nth_value(${x}, 1) OVER (ORDER BY id)`,
+      "sum over": (x: string) => `sum(${x}) OVER (ORDER BY id)`,
+      "any_value filter": (x: string) => `any_value(${x}) FILTER (WHERE id > 0)`,
+      mode: (x: string) => `mode() WITHIN GROUP (ORDER BY ${x})`,
+      percentile_disc: (x: string) => `percentile_disc(0.5) WITHIN GROUP (ORDER BY ${x})`,
+    });
+    const next = new LoweredDatabase();
+    for (const sql of SETUP) next.execute(sql);
+    await pg.exec("CREATE TABLE IF NOT EXISTS public.typed (id integer, v integer)");
+    next.execute("CREATE TABLE typed (id integer, v integer)");
+    const untyped = ["'x'", "('x')", "E'x'", "''", "NULL"];
+    const typed = [
+      "'x'::text",
+      "NULL::integer",
+      "v",
+      "1",
+      "1.5",
+      "DATE '2024-01-01'",
+      "'a' || 'b'",
+    ];
+    let refused = 0;
+    for (const [name, call] of Object.entries(calls))
+      for (const argument of [...untyped, ...typed]) {
+        const sql = `SELECT ${call(argument)} FROM typed`;
+        const expected = await pg.query(sql.replace("typed", "public.typed")).then(
+          () => null,
+          (error: unknown) => (error as { code: string }).code,
+        );
+        let actual: string | null = null;
+        try {
+          next.lower(sql);
+        } catch (error) {
+          actual = (error as PlanningError).sqlState;
+        }
+        expect(actual, `${name}: ${sql}`).toBe(expected);
+        if (expected === "42804" || expected === "42725") refused++;
+      }
+    expect(refused).toBeGreaterThan(70);
   });
 
   it("the other compile-error classes", async () => {

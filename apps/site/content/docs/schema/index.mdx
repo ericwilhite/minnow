@@ -134,6 +134,8 @@ await db.migrate(appSchema);
 await db.migrate(appSchema, { allowDestructive: true });
 ```
 
+`migrate()` does not drop or rename a column that a `CHECK`, a foreign key, a generated column, or an index made with SQL still uses. It fails with SQLSTATE `2BP01` and changes nothing, also when the new schema leaves that object out. For a `CHECK` or a foreign key, drop the column with SQL first: `ALTER TABLE t DROP COLUMN c` drops them with it, as in PostgreSQL. Then run `migrate()` with the new schema.
+
 ### Backfilling a new non-null column
 
 When adding a new `NOT NULL` column to an existing table, provide a `.backfill(value)` literal or zero-argument factory `() => value` that runs once at migration time and freezes the fallback value for pre-existing rows without rewriting stored segments:

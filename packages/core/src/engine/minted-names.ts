@@ -123,6 +123,10 @@ type NativeKind =
   | "row assignment"
   /** A column of a grouped query's groups, below its HAVING (engine/subquery-places.ts). */
   | "group output"
+  /** The groups of every grouping set together, for what reads them all (engine/query.ts). */
+  | "grouping sets"
+  /** A query in FROM written without an alias. */
+  | "unnamed source"
   /** A correlation key of a LATERAL subquery whose rows are the inner rows, one for one. */
   | "lateral row key"
   /** The value of a subquery in an outer join's ON, on the side it reads. */
@@ -159,6 +163,12 @@ export function numbered(name: string, n: number): string {
  */
 export function qualifiedOutput(alias: string, name: string): string {
   return declaredTypesActive() ? `${name}${NUL}${alias}${NUL}` : `${alias}.${name}`;
+}
+
+/** The column's own name in a name that `numbered` or `qualifiedOutput` made (next/). */
+export function ownName(name: string): string {
+  const mark = name.indexOf(NUL);
+  return mark > 0 ? name.slice(0, mark) : name;
 }
 
 /** Whether `name` is one the engine made (any NUL-prefixed name, the 0.x hidden ones too). */

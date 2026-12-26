@@ -6,8 +6,8 @@
  * without a row. A constant that is accepted unread must therefore be one its cast reads: the cast
  * is the authority here, and operator-sqlstate-pglite.test.ts compares the cast with PostgreSQL.
  *
- * Generated: texts of each type with their fields in and past their ranges, and one character
- * changed, dropped or added.
+ * Generated: texts of each type with their fields in and past their ranges, one character changed,
+ * dropped or added, and empty texts.
  *
  * Limits: a plain text that is not accepted is no defect, only slower; `accepted` keeps the common
  * spellings. No cast to CHAR(n) is supported.
@@ -89,7 +89,7 @@ it.each(seedsFor("next-plain-input", [0xfc01, 0xfc02]))(
       reach.beginHistory();
       const name = one(Object.keys(TYPES) as Name[]);
       const made = texts[name]();
-      const text = random() < 0.4 ? spoiled(made) : made;
+      const text = n % 200 === 0 ? "" : random() < 0.4 ? spoiled(made) : made;
       const type = TYPES[name];
       if (plainInput(text, type)) {
         reach.reach(`${name}: accepted`);

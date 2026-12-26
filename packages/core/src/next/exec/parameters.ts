@@ -376,7 +376,10 @@ export function prepareParameters(
     )
       throw new ParameterBindError("Invalid FTS parameter copy", mapping.slot);
     if (typeof values[mapping.source] !== "string")
-      throw new TypeError("A full-text search query parameter must be a string");
+      throw new ParameterBindError(
+        "A full-text search query parameter must be a string",
+        mapping.source,
+      );
   }
   const slice = new Slice(YIELD_INTERVAL_MS);
   function* size(): SlicedJob<ParameterBinding> {
@@ -945,12 +948,6 @@ function* encodeArrayParameter(
         "MINNOW_ARRAY_DIMENSIONS",
         "2202E",
       );
-    if (node.length === 0)
-      throw new ExecutionError(
-        "multidimensional arrays must have array expressions with matching dimensions",
-        "MINNOW_ARRAY_DIMENSIONS",
-        "2202E",
-      );
     const firstIsArray = Array.isArray(node[0]);
     for (let i = node.length - 1; i >= 0; i--) {
       const item = node[i];
@@ -965,6 +962,9 @@ function* encodeArrayParameter(
       if ((i & (ELEMENTS_PER_CHECK - 1)) === 0 && slice.due()) yield;
     }
   }
+  // An array of empty arrays is the empty array, whatever its depth ('{{}}'::int[] is '{}').
+  if (dimensions.includes(0))
+    return encodeArrayValue(element, { dimensions: [], lowerBounds: [], elements: [] });
   const elements: Array<ArrayElement | null> = [];
   const convertOne = (item: ParameterValue): ArrayElement | null => {
     if (item === null) return null;

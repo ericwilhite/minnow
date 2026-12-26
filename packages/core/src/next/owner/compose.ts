@@ -29,7 +29,7 @@ import { describeExplain, explainDescriptionBytes } from "./explain-description.
 import { StatementRules } from "../exec/statement-rules.js";
 import { UnsupportedPlanError } from "../exec/errors.js";
 import { registerRowHooks, rowHooksFor } from "../exec/row-hooks.js";
-import { startingOver, type StartingOver } from "./starting-over.js";
+import { RunningReads, startingOver, type StartingOver } from "./starting-over.js";
 import type { ModifyRel } from "../exec/modify-returning.js";
 import { withOldRow } from "./old-row.js";
 import { rowHooksTuning, rowHookTables, rowTriggerHooks } from "./row-trigger-hooks.js";
@@ -544,6 +544,7 @@ class ComposedEngine implements CatalogOwnerEngine {
   readonly #commitListeners = new Set<(tables: readonly number[]) => void>();
   #queryId = 0;
   #sessionId = 0;
+  readonly runningReads = new RunningReads();
 
   constructor(options: ComposeOptions) {
     attachConstEval(options.planner, evalConstScalar);
@@ -1804,9 +1805,12 @@ class ComposedSession implements EngineSession {
       };
     }
     const inReadOnly = this.#state === "open" && this.#modes.readOnly;
-    const pin = inReadOnly ? this.#transactionPin() : this.#writePath().pin(this.#pinOptions());
+    const takePin = () =>
+      inReadOnly ? this.#transactionPin() : this.#writePath().pin(this.#pinOptions());
+    let pin = takePin();
+    let resting = false;
     const releasePin = () => {
-      if (!inReadOnly) pin.release();
+      if (!inReadOnly && !resting) pin.release();
     };
     let execution: Execution | StartingOver;
     let activeLowered = lowered;
@@ -1817,7 +1821,7 @@ class ComposedSession implements EngineSession {
           : { lowered, params };
       activeLowered = active.lowered;
       const { plan } = active.lowered;
-      const start = () =>
+      const run = () =>
         this.#execute(
           plan,
           active.params,
@@ -1825,12 +1829,23 @@ class ComposedSession implements EngineSession {
           { snapshot: pin, statement: null },
           "atExecuted",
         );
-      // Only these ask for memory while they keep some. (A sequence's numbers are not taken twice.)
-      const asksLater = plan.initPlans.length > 0 || plan.ctePlans !== undefined;
-      execution =
-        asksLater && !this.#engine.prepare(plan).usesSequences
-          ? startingOver(start, context.signal)
-          : start();
+      execution = run();
+      // A sequence's numbers are not taken twice.
+      if (execution.state === "running" && !this.#engine.prepare(plan).usesSequences)
+        execution = startingOver(execution, {
+          start: () => {
+            if (resting) pin = takePin();
+            resting = false;
+            return pin.catalog.version === plan.catalogVersion ? run() : null;
+          },
+          rest: () => {
+            releasePin();
+            resting = true;
+          },
+          signal: context.signal,
+          running: this.#engine.runningReads,
+          endsByItself: context.pacedByCaller !== true,
+        });
     } catch (error) {
       releasePin();
       if (inReadOnly) this.#state = "failed";
@@ -2880,6 +2895,15 @@ class ComposedSession implements EngineSession {
           // Releases it and every savepoint after it.
           if (entry.savepoint !== null) this.#tx?.release(entry.savepoint);
           this.#savepoints.length = index;
+          if (entry.modes.readOnly === this.#modes.readOnly) return done(lowered.command);
+          // READ ONLY set below a savepoint ends with it.
+          const restored = this.#applyModes(entry.modes, context.signal).then(() => ({
+            command: lowered.command,
+            rowCount: null,
+            counts: null,
+            lsn: null,
+          }));
+          return { results: emptyStream(), done: restored, reachedCommit: false, commits: false };
         } else {
           // Undoes everything after it; it stays, later ones go; counts as they were then.
           const tx = this.#tx;
@@ -2911,7 +2935,6 @@ class ComposedSession implements EngineSession {
           })();
           return { results: emptyStream(), done: restored, reachedCommit: false, commits: false };
         }
-        return done(lowered.command);
       }
       case "setTransaction": {
         // Outside BEGIN this has no effect (PostgreSQL warns; this wire has no notices).
@@ -2938,7 +2961,7 @@ class ComposedSession implements EngineSession {
     }
   }
 
-  /** Switch resources before publishing modes, including restoration after ROLLBACK TO. */
+  /** Switch resources before publishing modes, including restoration by RELEASE and ROLLBACK TO. */
   async #applyModes(modes: TransactionModes, signal: AbortSignal): Promise<void> {
     const readOnly = modes.readOnly ?? this.#modes.readOnly;
     if (readOnly !== this.#modes.readOnly) {

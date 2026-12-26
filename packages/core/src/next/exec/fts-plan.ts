@@ -16,6 +16,7 @@ import type { CompileContext } from "./kernels/compile.js";
 import type { OutputArena } from "./kernels/vectors.js";
 import type { QueryRuntime, Program, OperatorIdentity } from "./run.js";
 import type { ProgramSink } from "./run.js";
+import { ParameterBindError } from "./errors.js";
 import { validateParameterCount } from "./parameters.js";
 import type { TableScan } from "./table-scan.js";
 import type { ProjectOperator } from "./filter.js";
@@ -288,7 +289,10 @@ export class FtsPlan {
               query.op === "param" &&
               typeof runtime.request.parameters[originalQuerySlot(query.slot)] !== "string"
             )
-              throw new TypeError("A full-text search query parameter must be a string");
+              throw new ParameterBindError(
+                "A full-text search query parameter must be a string",
+                originalQuerySlot(query.slot),
+              );
           let queryBytes = 0;
           for (const query of queries)
             queryBytes = Math.max(

@@ -77,7 +77,7 @@ Errors from planning and running a statement are their own classes, so `instance
 | `ExecutionError` with `code` `MINNOW_VALUE_TOO_LARGE`                                                                                                        | `54000`                                                   | One value is larger than the 64 MiB (67,108,864-byte) single-value limit.                                                                                                                                                                                      |
 | `DatetimeSyntaxError` (`code` `MINNOW_DATETIME_SYNTAX`)                                                                                                      | `22007`                                                   | `parseDate()` got text that is not a date. An invalid SQL cast such as `'x'::timestamp` raises `ExecutionError` with the same `code` and `sqlState`. Bad date text in a parameter or a batch write raises `ParameterBindError` with the same `sqlState`.       |
 | `DivisionByZeroError` / `NumericOutOfRangeError` / `CardinalityError` / `CannotConvertError` / `DatetimeOverflowError`                                       | `22012` / `22003` / `21000` / `0A000` / `22008`           | Division by zero, a value outside its type, a scalar subquery with several rows, … Reading an integer past `2^53` that is not a `BIGINT` throws a `RangeError` with `sqlState` `22003`, since no JavaScript number holds it: cast it, as in `(a * b)::BIGINT`. |
-| `ParameterBindError`                                                                                                                                         | `22xxx`, `08P01`                                          | A parameter does not fit its placeholder, or the parameter count is wrong.                                                                                                                                                                                     |
+| `ParameterBindError`                                                                                                                                         | `22xxx`, `08P01`                                          | A parameter does not fit its placeholder, or the parameter count is wrong. A batch write whose rows do not all name the same columns, or that has an `undefined` cell, is `08P01` too.                                                                         |
 | `QueryCancelledError`                                                                                                                                        | `57014`                                                   | The statement was cancelled while it ran.                                                                                                                                                                                                                      |
 | `UniqueViolationError` / `NotNullViolationError` / `ForeignKeyViolationError` / `RestrictViolationError` / `CheckViolationError` / `ClosedSetViolationError` | `23505` / `23502` / `23503` / `23001` / `23514` / `23514` | A write broke a constraint.                                                                                                                                                                                                                                    |
 | `CardinalityViolationError`                                                                                                                                  | `21000`                                                   | A write touched the same row twice in one statement.                                                                                                                                                                                                           |
@@ -97,17 +97,17 @@ Errors from planning and running a statement are their own classes, so `instance
 
 Constraint violations and SQL errors carry standard PostgreSQL `sqlState` values so you can handle them cleanly:
 
-| SQLSTATE          | Meaning                                                                                           |
-| ----------------- | ------------------------------------------------------------------------------------------------- |
-| `23505`           | `UNIQUE` or `PRIMARY KEY` violation                                                               |
-| `23502`           | `NOT NULL` violation                                                                              |
-| `23503`           | `FOREIGN KEY` violation                                                                           |
-| `23001`           | A `RESTRICT` foreign key blocked the change (`RestrictViolationError`)                            |
-| `23514`           | `CHECK` constraint violation                                                                      |
-| `22P02` / `22003` | Invalid input syntax or numeric out of range                                                      |
-| `54000`           | A size limit was passed: a value, a write batch, an index key, or a [definition](/docs/sql/ddl)   |
-| `25006`           | Write attempted inside a `READ ONLY` transaction                                                  |
-| `2BP01`           | Dependent object refusal (such as attempting to drop or `reindex()` a primary key index directly) |
+| SQLSTATE          | Meaning                                                                                                                                                       |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `23505`           | `UNIQUE` or `PRIMARY KEY` violation                                                                                                                           |
+| `23502`           | `NOT NULL` violation                                                                                                                                          |
+| `23503`           | `FOREIGN KEY` violation                                                                                                                                       |
+| `23001`           | A `RESTRICT` foreign key blocked the change (`RestrictViolationError`)                                                                                        |
+| `23514`           | `CHECK` constraint violation                                                                                                                                  |
+| `22P02` / `22003` | Invalid input syntax or numeric out of range                                                                                                                  |
+| `54000`           | A size limit was passed: a value, a write batch, an index key, a SQL statement, or a [definition](/docs/sql/ddl)                                              |
+| `25006`           | Write attempted inside a `READ ONLY` transaction                                                                                                              |
+| `2BP01`           | Dependent object refusal (such as attempting to drop or `reindex()` a primary key index directly). For a trigger, the message names the trigger and its table |
 
 ## Storage that stops answering
 

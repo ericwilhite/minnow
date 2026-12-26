@@ -252,7 +252,7 @@ it.each(seedsFor("next-json-runtime-validation", [0xb644, 0xb645]))(
 );
 
 it.each(seedsFor("next-json-materialized-refusal", [0xb646, 0xb647]))(
-  "refuses front-end JSON materialization without exact source text (seed %i)",
+  "reads the JSON of a constant JSON_TABLE with the spelling of its numbers, as PG, and refuses a document of a row (seed %i)",
   async (seed) => {
     const reach = createReach<string>("Materialized JSON boundary", JSON_MATERIALIZED_REACH);
     const examples: Array<[number, number, boolean]> = [
@@ -270,25 +270,23 @@ it.each(seedsFor("next-json-materialized-refusal", [0xb646, 0xb647]))(
           reach.beginHistory();
           const number = String(value) + "." + "0".repeat(scale),
             document = '{"n":' + number + "}";
-          const source = `JSON_TABLE(${quote('[{"v":' + document + "}]")},'$[*]' COLUMNS(v JSON PATH '$.v')) q`;
-          const sql = cte
-            ? `WITH src AS (SELECT v FROM ${source}) SELECT v ->> 'n' AS j FROM src`
-            : `SELECT v ->> 'n' AS j FROM ${source}`;
+          const constant = quote('[{"v":' + document + "}]");
+          const from = (table: string): string =>
+            cte
+              ? `WITH src AS (SELECT v FROM ${table}) SELECT v ->> 'n' AS j FROM src`
+              : `SELECT v ->> 'n' AS j FROM ${table}`;
+          const source = (text: string): string =>
+            `JSON_TABLE(${text},'$[*]' COLUMNS(v JSON PATH '$.v')) q`;
+          const sql = from(source(constant));
           expect((await pg.query(sql)).rows).toEqual([{ j: number }]);
-          let refusal: unknown;
-          try {
-            core.prepare(sql);
-          } catch (error) {
-            refusal = error;
-          }
-          expect(refusal).toMatchObject({
-            name: "UnsupportedPlanError",
-            stage: "lower",
-            construct: "function",
-            sqlState: "0A000",
-          });
-          if (!(refusal instanceof Error)) throw new Error("Expected a typed refusal");
-          expect(refusal.message).toContain("source spelling");
+          const result = await core.execute(sql);
+          if (!("batches" in result)) throw new Error("Expected JSON_TABLE rows");
+          expect(oracleRows(result), sql).toEqual([{ j: number }]);
+          const ofRow = from(`(SELECT ${constant}::text AS doc) d, ${source("d.doc")}`);
+          expect((await pg.query(ofRow)).rows).toEqual([{ j: number }]);
+          expect(() => core.prepare(ofRow)).toThrow(
+            expect.objectContaining({ name: "PlanningError", sqlState: "0A000" }) as Error,
+          );
           reach.reach(cte ? "CTE" : "direct");
           reach.reach("typed refusal");
           if (value < 0) reach.reach("negative");

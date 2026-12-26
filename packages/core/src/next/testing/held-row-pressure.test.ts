@@ -1,7 +1,11 @@
 /**
- * Three WITH TIES queries at once over many texts, a few of them large, under a small memory limit.
+ * WITH TIES queries at once over many texts, a few of them large, under a small memory limit.
  * The row each one holds gives its buffer back when memory is owed, and keeps its room while it
- * asks for more: given up, the room goes to another query, and one of the three is refused.
+ * asks for more. A query that finds no room for a large value beside the others waits for them to
+ * end and runs again (`owner/starting-over.ts`).
+ *
+ * Law (docs/engine/memory.mdx, "Large values and the cap"): a statement that needs memory other work
+ * still uses waits for that work, and runs when the memory is free.
  */
 import { expect, it } from "vitest";
 import { MinnowDatabase } from "../owner/database.js";
@@ -20,8 +24,17 @@ const sql =
   `SELECT g, ${texts} FROM generate_series(1, ${String(ROWS)}) s(g) ` +
   `ORDER BY (g * 7919) % 100003 FETCH FIRST ${String(ROWS - 1)} ROWS WITH TIES) q`;
 
-for (const mebibytes of [26, 28, 30])
-  it(`three at once at ${String(mebibytes)} MiB all finish`, async () => {
+for (const [mebibytes, queries] of [
+  [24, 3],
+  [26, 2],
+  [26, 3],
+  [28, 3],
+  [30, 3],
+  [32, 4],
+  [35, 3],
+  [42, 4],
+] as const)
+  it(`${String(queries)} at once at ${String(mebibytes)} MiB all finish`, async () => {
     const db = await MinnowDatabase.open({
       backend: new MemoryBackend(),
       memoryLimitBytes: mebibytes << 20,
@@ -32,7 +45,7 @@ for (const mebibytes of [26, 28, 30])
       .filter((g) => g !== last)
       .reduce((sum, g) => sum + (g % 200 === 0 ? LARGE : (g * 3) % 40), 0);
     try {
-      const results = await Promise.all([db.query(sql), db.query(sql), db.query(sql)]);
+      const results = await Promise.all(Array.from({ length: queries }, () => db.query(sql)));
       for (const result of results) expect(result.rows()).toEqual([{ rows: ROWS - 1, bytes }]);
     } finally {
       await db.close();

@@ -1,4 +1,5 @@
 /** Input shape conversion only. SQL types are bound and validated by the owner. */
+import { ParameterBindError } from "../exec/errors.js";
 import { encodeUtf8Into, utf8Length } from "../utf8.js";
 import type { WriteInput, ColumnarInput, Param, ValidityBytes } from "./api.js";
 import type { WireInputColumn } from "./frame.js";
@@ -10,9 +11,16 @@ export const COLUMNAR_PACK_THRESHOLD = 64;
 const INT64_MIN = -9223372036854775808n;
 const INT64_MAX = 9223372036854775807n;
 const INT32_MAX_BYTES = 0x7fffffff;
-const MISMATCHED_COLUMNS_MSG =
-  "Batch rows must name the same columns; omit a column in every row to use its default";
-const UNDEFINED_CELL_MSG = "An input cell cannot be undefined; use null or omit its column";
+
+/** The rows or columns of a batch write do not have a shape the write can take (08P01). */
+const inputError = (message: string) => new ParameterBindError(message, null);
+const mismatchedColumns = () =>
+  inputError(
+    "Batch rows must name the same columns; omit a column in every row to use its default",
+  );
+const missingRow = () => inputError("A batch row must be an object of column values, not null");
+const undefinedCell = () =>
+  inputError("An input cell cannot be undefined; use null or omit its column");
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
 
@@ -76,7 +84,7 @@ function validateRowShape(
   objProtoHasEnum: boolean,
 ): Readonly<Record<string, Param>> {
   if (rawRow === null || rawRow === undefined) {
-    throw new TypeError("Cannot convert undefined or null to object");
+    throw missingRow();
   }
   const row = rawRow as Readonly<Record<string, Param>>;
   const proto: unknown = Object.getPrototypeOf(row);
@@ -85,7 +93,7 @@ function validateRowShape(
     let inOrder = true;
     if (!objProtoHasEnum) {
       for (const key in row) {
-        if (idx >= colCount) throw new TypeError(MISMATCHED_COLUMNS_MSG);
+        if (idx >= colCount) throw mismatchedColumns();
         if (inOrder && key !== names[idx]) inOrder = false;
         idx++;
       }
@@ -96,11 +104,11 @@ function validateRowShape(
         idx++;
       }
     }
-    if (idx !== colCount) throw new TypeError(MISMATCHED_COLUMNS_MSG);
+    if (idx !== colCount) throw mismatchedColumns();
     if (!inOrder) {
       for (let i = 0; i < colCount; i++) {
         if (!Object.prototype.propertyIsEnumerable.call(row, names[i] ?? "")) {
-          throw new TypeError(MISMATCHED_COLUMNS_MSG);
+          throw mismatchedColumns();
         }
       }
     }
@@ -110,24 +118,24 @@ function validateRowShape(
     let idx = 0;
     let inOrder = true;
     for (const key in row) {
-      if (idx >= colCount) throw new TypeError(MISMATCHED_COLUMNS_MSG);
+      if (idx >= colCount) throw mismatchedColumns();
       if (inOrder && key !== names[idx]) inOrder = false;
       idx++;
     }
-    if (idx !== colCount) throw new TypeError(MISMATCHED_COLUMNS_MSG);
+    if (idx !== colCount) throw mismatchedColumns();
     if (!inOrder) {
       for (let i = 0; i < colCount; i++) {
         if (!Object.prototype.propertyIsEnumerable.call(row, names[i] ?? "")) {
-          throw new TypeError(MISMATCHED_COLUMNS_MSG);
+          throw mismatchedColumns();
         }
       }
     }
     return row;
   }
   const own = Object.keys(row);
-  if (own.length !== colCount) throw new TypeError(MISMATCHED_COLUMNS_MSG);
+  if (own.length !== colCount) throw mismatchedColumns();
   for (let i = 0; i < colCount; i++) {
-    if (!Object.hasOwn(row, names[i] ?? "")) throw new TypeError(MISMATCHED_COLUMNS_MSG);
+    if (!Object.hasOwn(row, names[i] ?? "")) throw mismatchedColumns();
   }
   return row;
 }
@@ -146,7 +154,7 @@ function validateRowShapesFrom(
 
 function readRowCell(row: Readonly<Record<string, Param>> | undefined, name: string): Param {
   const value = row?.[name];
-  if (value === undefined) throw new TypeError(UNDEFINED_CELL_MSG);
+  if (value === undefined) throw undefinedCell();
   return value;
 }
 
@@ -166,7 +174,7 @@ function readValidatedRowCell(
   const value = row?.[name];
   if (value === undefined) {
     validateRowShapesFrom(rows, r + 1, names, objProtoHasEnum);
-    throw new TypeError(UNDEFINED_CELL_MSG);
+    throw undefinedCell();
   }
   return value;
 }
@@ -216,7 +224,7 @@ function packRowNumericColumn(
     if (validateNames === null) {
       for (let r = firstIndex + 1; r < rowCount; r++) {
         const val = rows[r]?.[name];
-        if (val === undefined) throw new TypeError(UNDEFINED_CELL_MSG);
+        if (val === undefined) throw undefinedCell();
         if (val === null) {
           validity ??= allocateValidityPrefix(rowCount, r);
           continue;
@@ -303,7 +311,7 @@ function packRowNumericColumn(
   if (validateNames === null) {
     for (let r = firstIndex + 1; r < rowCount; r++) {
       const val = rows[r]?.[name];
-      if (val === undefined) throw new TypeError(UNDEFINED_CELL_MSG);
+      if (val === undefined) throw undefinedCell();
       if (val === null) {
         validity ??= allocateValidityPrefix(rowCount, r);
         continue;
@@ -1161,7 +1169,7 @@ function packRowsSinglePass(
     const val = first[names[c] ?? ""];
     if (val === undefined) {
       validateRowShapesFrom(rows, 1, names, objProtoHasEnum);
-      throw new TypeError(UNDEFINED_CELL_MSG);
+      throw undefinedCell();
     }
     if (val !== null) {
       initRowColFromFirstValue(col, 0, val, rowCount);
@@ -1171,7 +1179,7 @@ function packRowsSinglePass(
   for (let r = 1; r < rowCount; r++) {
     const rawRow = (rows as readonly unknown[])[r];
     if (rawRow === null || rawRow === undefined) {
-      throw new TypeError("Cannot convert undefined or null to object");
+      throw missingRow();
     }
     const row = rawRow as Readonly<Record<string, Param>>;
     const proto: unknown = Object.getPrototypeOf(row);
@@ -1180,7 +1188,7 @@ function packRowsSinglePass(
       let inOrder = true;
       let hasUndefined = false;
       for (const key in row) {
-        if (idx >= colCount) throw new TypeError(MISMATCHED_COLUMNS_MSG);
+        if (idx >= colCount) throw mismatchedColumns();
         if (key !== names[idx]) {
           inOrder = false;
           break;
@@ -1206,11 +1214,11 @@ function packRowsSinglePass(
           }
         }
       } else if (idx !== colCount) {
-        throw new TypeError(MISMATCHED_COLUMNS_MSG);
+        throw mismatchedColumns();
       }
       if (hasUndefined) {
         validateRowShapesFrom(rows, r + 1, names, objProtoHasEnum);
-        throw new TypeError(UNDEFINED_CELL_MSG);
+        throw undefinedCell();
       }
       continue;
     }
@@ -1228,7 +1236,7 @@ function packRowsSinglePass(
     }
     if (hasUndefined) {
       validateRowShapesFrom(rows, r + 1, names, objProtoHasEnum);
-      throw new TypeError(UNDEFINED_CELL_MSG);
+      throw undefinedCell();
     }
   }
 
@@ -1512,7 +1520,7 @@ export function writeColumns(input: WriteInput): PreparedWriteColumns {
     if (rowCount === 0) return { names: [], columns: [], rowCount: 0, transfer: [] };
     const first: unknown = rows[0];
     if (first === null || first === undefined) {
-      throw new TypeError("Cannot convert undefined or null to object");
+      throw missingRow();
     }
     const names = Object.keys(first);
     const colCount = names.length;
@@ -1577,16 +1585,15 @@ export function writeColumns(input: WriteInput): PreparedWriteColumns {
   let rowCount: number | null = null;
   for (const name of names) {
     const column: unknown = columns[name];
-    if (column === undefined) throw new TypeError("Missing input column");
+    if (column === undefined) throw inputError("Missing input column");
     refuseSharedView(column);
     if (Array.isArray(column)) {
       rowCount ??= column.length;
-      if (rowCount !== column.length) throw new TypeError("Input columns have different lengths");
+      if (rowCount !== column.length) throw inputError("Input columns have different lengths");
       read.push({ array: column as readonly Param[] });
       continue;
     }
-    if (typeof column !== "object" || column === null)
-      throw new TypeError("Unsupported column input");
+    if (typeof column !== "object" || column === null) throw inputError("Unsupported column input");
     const nullable = !ArrayBuffer.isView(column) && "validity" in column;
     const values: unknown = nullable ? (column as { values?: unknown }).values : column;
     const mask: unknown = nullable ? (column as { validity?: unknown }).validity : null;
@@ -1597,13 +1604,13 @@ export function writeColumns(input: WriteInput): PreparedWriteColumns {
       values instanceof Int32Array ||
       values instanceof BigInt64Array
     )) {
-      throw new TypeError("Unsupported column input");
+      throw inputError("Unsupported column input");
     }
     rowCount ??= values.length;
-    if (rowCount !== values.length) throw new TypeError("Input columns have different lengths");
+    if (rowCount !== values.length) throw inputError("Input columns have different lengths");
     const validity = mask as ValidityBytes | null;
     if (validity !== null && validity.length < Math.ceil(values.length / 8)) {
-      throw new TypeError("Input validity is too short");
+      throw inputError("Input validity is too short");
     }
     read.push({ array: null, values, mask: validity });
   }

@@ -644,7 +644,7 @@ function createViewBodyResolver(
       declareCtes(parsed, ctes);
       body = foldIdentifierCase(parsed, front.columns);
       if (view) bindViewSources(body, view, catalog);
-      completeColumnLists(body, columnsOf);
+      completeColumnLists(body, columnsOf, blockOutputColumns);
       if (projection) {
         // Bind before projecting the historical prefix. Alias lists would make later
         // projection pruning look like a schema-width change to the shared front end.
@@ -682,7 +682,7 @@ function prepareTypedQuery(
   declareCtes(parsed, ctes);
   let front = statementCatalog(catalog, ctes);
   let columnsOf = (name: string): readonly string[] | undefined => front.columns.get(name);
-  completeColumnLists(parsed, columnsOf);
+  completeColumnLists(parsed, columnsOf, blockOutputColumns);
   assertNoUnnamedParameterizedLateral(parsed, columnsOf);
   bindQuotedIdentifiers(parsed, columnsOf);
   let plan = foldIdentifierCase(parsed, front.columns);
@@ -841,7 +841,7 @@ function prepareNestedBlock(
   named: Named,
   onPrepared?: (block: CompiledQuery) => void,
 ): CompiledQuery {
-  completeColumnLists(origBlock, columnsOf);
+  completeColumnLists(origBlock, columnsOf, blockOutputColumns);
   bindQuotedIdentifiers(origBlock, columnsOf, [], true);
   let b = foldIdentifierCase(origBlock, front.columns, named);
   b = expandRowReferences(b, columnsOf, named);
@@ -1017,16 +1017,22 @@ function sourceOutputColumns(
     return first === undefined ? undefined : blockOutputColumns(first, columnsOf);
   }
   if (src.windowed !== undefined) return blockOutputColumns(src.windowed.block, columnsOf);
-  if (src.recursive !== undefined) return undefined;
+  if (src.recursive !== undefined) return blockOutputColumns(src.recursive.base, columnsOf);
   if (src.workTable === true) return src.workColumns;
   return columnsOf(src.table);
 }
 
-function blockOutputColumns(
+/** The names of a query's columns; undefined where one of its sources does not know them yet. */
+export function blockOutputColumns(
   block: CompiledQuery,
   columnsOf: (name: string) => readonly string[] | undefined,
 ): readonly string[] | undefined {
-  if (block.pendingOutputAliases !== undefined) return block.pendingOutputAliases.columns;
+  if (block.pendingOutputAliases !== undefined) {
+    const { pendingOutputAliases, ...body } = block;
+    const listed = pendingOutputAliases.columns;
+    // A list may name only the first columns.
+    return [...listed, ...(blockOutputColumns(body, columnsOf) ?? []).slice(listed.length)];
+  }
   const cols: string[] = [];
   for (const item of block.select) {
     if (item.expression.kind === "wildcard") {

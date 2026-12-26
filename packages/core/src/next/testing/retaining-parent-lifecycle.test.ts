@@ -99,7 +99,7 @@ it.each(seedsFor("next-retaining-lifecycle", [0xb6a4, 0xb6a5]))(
           const aggregate = "(SELECT k,count(DISTINCT v) n FROM agg GROUP BY k)";
           const source =
             producer === "json"
-              ? "(SELECT k,doc::jsonb j,x FROM t)"
+              ? "(SELECT k,doc::jsonb j,x FROM t OFFSET 0)"
               : producer === "aggregate"
                 ? aggregate
                 : `(SELECT k,n,'1e12000'::jsonb j FROM ${aggregate} z)`;
