@@ -274,8 +274,13 @@ export interface HashJoinContext {
 }
 
 /** Test observation of output demand; null in production (one null check, no allocation). */
-let gatherObserver: ((relId: number | undefined, gathered: readonly number[]) => void) | null =
-  null;
+let gatherObserver:
+  | ((
+      relId: number | undefined,
+      gathered: readonly number[],
+      probeGathered?: readonly number[],
+    ) => void)
+  | null = null;
 
 /**
  * Test-only: reports each join's gathered build columns, by plan id, until reset with null.
@@ -465,6 +470,10 @@ const VARLEN_BUILD_POOL_FLOOR = (1 << 20) + 192 * 1024;
 
 const NO_COLUMNS: ReadonlySet<number> = new Set();
 
+function isExistenceJoin(kind: HashJoinKind): boolean {
+  return kind === "semi" || kind === "anti" || kind === "mark";
+}
+
 /** Active output chunk bytes actually allocated by `spec` (pruned/unused columns & kinds skipped). */
 function outputPoolBytes(spec: HashJoinSpec, layout: KeyLayout, correlated: number): number {
   const conditioned = spec.residual !== null || (spec.filter ?? null) !== null;
@@ -489,8 +498,7 @@ function outputPoolBytes(spec: HashJoinSpec, layout: KeyLayout, correlated: numb
   for (const c of spec.unusedProbe ?? []) if (!neededByBuild.has(c)) unusedProbe.add(c);
   const probeGatherTypes = spec.probeTypes.filter((_, c) => !unusedProbe.has(c));
 
-  const needsProbeOut =
-    (spec.kind !== "semi" && spec.kind !== "anti" && spec.kind !== "mark") || conditioned;
+  const needsProbeOut = !isExistenceJoin(spec.kind) || conditioned;
   const needsBuildPart = (spec.kind !== "semi" && spec.kind !== "anti") || spec.residual !== null;
   const needsBuildOut = spec.kind === "left" || spec.kind === "right" || spec.kind === "full";
   const liveBuildTypes =
@@ -531,7 +539,7 @@ function poolBytes(spec: HashJoinSpec, layout: KeyLayout, correlated: number): n
     (side + STAGING_TARGET_BYTES) +
     outputPoolBytes(spec, layout, correlated) +
     markGroupExtra;
-  return hasVarlen(liveBuildTypes) ? Math.max(needed, VARLEN_BUILD_POOL_FLOOR) : needed;
+  return hasVarlen(spec.buildTypes) ? Math.max(needed, VARLEN_BUILD_POOL_FLOOR) : needed;
 }
 
 /** Shared scratch arrays (charged once). */
@@ -583,14 +591,18 @@ function checkJoinSpec(spec: HashJoinSpec): { layout: KeyLayout; correlated: num
     throw new TypeError(
       `A ${spec.kind} join keeps its probe misses: it cannot publish runtime filters`,
     );
+  const existence = isExistenceJoin(spec.kind);
   const unused = spec.unusedBuild ?? [];
   if (unused.length > 0) {
     if (
-      (spec.kind !== "inner" && spec.kind !== "left") ||
-      spec.residual !== null ||
-      (spec.filter ?? null) !== null
+      !existence &&
+      ((spec.kind !== "inner" && spec.kind !== "left") ||
+        spec.residual !== null ||
+        (spec.filter ?? null) !== null)
     )
-      throw new TypeError("Only an inner or left join without a residual may omit build columns");
+      throw new TypeError(
+        "Only an inner or left join without a residual, or a semi/anti/mark join, may omit build columns",
+      );
     if (
       new Set(unused).size !== unused.length ||
       unused.some((c) => !Number.isSafeInteger(c) || c < 0 || c >= spec.buildTypes.length)
@@ -600,11 +612,14 @@ function checkJoinSpec(spec: HashJoinSpec): { layout: KeyLayout; correlated: num
   const unusedProbe = spec.unusedProbe ?? [];
   if (unusedProbe.length > 0) {
     if (
-      (spec.kind !== "inner" && spec.kind !== "left") ||
-      spec.residual !== null ||
-      (spec.filter ?? null) !== null
+      !existence &&
+      ((spec.kind !== "inner" && spec.kind !== "left") ||
+        spec.residual !== null ||
+        (spec.filter ?? null) !== null)
     )
-      throw new TypeError("Only an inner or left join without a residual may omit probe columns");
+      throw new TypeError(
+        "Only an inner or left join without a residual, or a semi/anti/mark join, may omit probe columns",
+      );
     if (
       new Set(unusedProbe).size !== unusedProbe.length ||
       unusedProbe.some((c) => !Number.isSafeInteger(c) || c < 0 || c >= spec.probeTypes.length)
@@ -896,7 +911,6 @@ class Shared {
         }
       }
     }
-    if (gatherObserver !== null) gatherObserver(context.relId, this.gatherColumns);
     const gatherTypes = this.gatherColumns.map((c) => columnOf(spec.buildTypes, c));
     this.buildPart = new ColumnStore(
       gatherTypes,
@@ -917,6 +931,8 @@ class Shared {
     }
     this.unusedProbe = unusedProbe;
     this.probeGatherColumns = spec.probeTypes.map((_, c) => c).filter((c) => !unusedProbe.has(c));
+    if (gatherObserver !== null)
+      gatherObserver(context.relId, this.gatherColumns, this.probeGatherColumns);
     const probeGatherTypes = this.probeGatherColumns.map((c) => columnOf(spec.probeTypes, c));
     this.probeOut = new ColumnStore(probeGatherTypes, this.pool, { targetBytes: outputTarget });
     this.#tightRows = {
@@ -5619,7 +5635,14 @@ class Prober {
     }
     let buildCols: Vector[];
     if (borrowBuildFallback) {
-      buildCols = shared.buildColumns.map((c) => level.chunkVector(c, 0));
+      buildCols = shared.buildColumns.map((c) => {
+        if (shared.unused.has(c)) {
+          const nulls = shared.buildNulls[c];
+          if (nulls === undefined) throw new RangeError("Unused build column out of range");
+          return withLength(nulls, taken);
+        }
+        return level.chunkVector(c, 0);
+      });
     } else if (skipBuildAppend) {
       buildCols = shared.buildColumns.map((c) => {
         if (shared.unused.has(c)) {

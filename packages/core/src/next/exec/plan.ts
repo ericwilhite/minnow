@@ -1692,10 +1692,19 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     (join.kind === "inner" || join.kind === "cross" || join.kind === "left") &&
     join.residual === null &&
     (join.filter ?? null) === null;
+  const isExistenceJoin = (kind: Extract<Rel, { op: "join" }>["kind"]): boolean =>
+    kind === "semi" || kind === "anti" || kind === "mark";
+  const conditionColumns = (join: Extract<Rel, { op: "join" }>): Set<number> | null => {
+    const exprs: ScalarExpr[] = [];
+    if (join.residual !== null) exprs.push(join.residual);
+    if (join.filter !== undefined && join.filter !== null) exprs.push(join.filter);
+    return exprs.length === 0 ? new Set<number>() : columnsRead(exprs);
+  };
   /**
-   * Build store columns an inner join need not gather: key-only columns it added past the
-   * build input, and input columns its consumer never reads. Not for a residual, a filter or
-   * an outer/semi/mark join. A star rewrite changes column types only, never positions.
+   * Build store columns a join need not gather: key-only columns added past the build input,
+   * input columns its consumer never reads (inner/cross/left without residual/filter), and for
+   * semi/anti/mark joins any build column not read by `residual`/`filter` (since build columns
+   * are never emitted). A star rewrite changes column types only, never positions.
    */
   const unusedBuildOf = (
     join: Rel,
@@ -1703,7 +1712,16 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     buildWidth: number,
     storeWidth: number,
   ): { unusedBuild?: number[] } => {
-    if (join.op !== "join" || !prunable(join)) return {};
+    if (join.op !== "join") return {};
+    if (isExistenceJoin(join.kind)) {
+      const cond = conditionColumns(join);
+      if (cond === null) return {};
+      const unused: number[] = [];
+      for (let c = 0; c < storeWidth; c++)
+        if (c >= buildWidth || !cond.has(probeWidth + c)) unused.push(c);
+      return unused.length === 0 ? {} : { unusedBuild: unused };
+    }
+    if (!prunable(join)) return {};
     const read = joinOutputDemand.get(join.id);
     const unused: number[] = [];
     for (let c = 0; c < storeWidth; c++)
@@ -1715,7 +1733,17 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     probeWidth: number,
     storeWidth: number,
   ): { unusedProbe?: number[] } => {
-    if (join.op !== "join" || !prunable(join)) return {};
+    if (join.op !== "join") return {};
+    if (isExistenceJoin(join.kind)) {
+      // Semi/anti/mark joins emit directly from the probe batch (#emitTrailing), never probeOut.
+      // probeOut is only gathered to evaluate residual/filter, so every other probe column is unused.
+      const cond = conditionColumns(join);
+      if (cond === null) return {};
+      const unused: number[] = [];
+      for (let c = 0; c < storeWidth; c++) if (c >= probeWidth || !cond.has(c)) unused.push(c);
+      return unused.length === 0 ? {} : { unusedProbe: unused };
+    }
+    if (!prunable(join)) return {};
     const read = joinOutputDemand.get(join.id);
     const unused: number[] = [];
     for (let c = 0; c < storeWidth; c++)
@@ -4474,9 +4502,27 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           throw new UnsupportedPlanError("a keyed nested-loop physical join", {
             construct: "join",
           });
-        // A child join supplies only what this join's demand and keys read.
+        // A child join supplies only what this join's demand, condition, and keys read.
         const read = joinOutputDemand.get(rel.id);
-        if (read !== undefined && prunable(rel)) {
+        if (isExistenceJoin(rel.kind)) {
+          const cond = conditionColumns(rel);
+          if (cond !== null) {
+            const width = rel.left.output.length;
+            if (rel.right.op === "join") {
+              const build = new Set<number>();
+              for (const c of cond) if (c >= width) build.add(c - width);
+              const buildRead = columnsRead(rel.rightKeys, build);
+              if (buildRead !== null) joinOutputDemand.set(rel.right.id, buildRead);
+            }
+            if (rel.left.op === "join" && read !== undefined) {
+              const probe = new Set<number>();
+              for (const c of read) if (c < width) probe.add(c);
+              for (const c of cond) if (c < width) probe.add(c);
+              const probeRead = columnsRead(rel.leftKeys, probe);
+              if (probeRead !== null) joinOutputDemand.set(rel.left.id, probeRead);
+            }
+          }
+        } else if (read !== undefined && prunable(rel)) {
           const width = rel.left.output.length,
             probe = new Set<number>(),
             build = new Set<number>();
