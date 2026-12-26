@@ -13,7 +13,7 @@ export function plainInput(text: string, type: PhysicalType): boolean {
     case "date":
       return text.length === 10 && plainDate(text);
     case "time":
-      return plainTime(text, 0) === text.length;
+      return text !== "" && plainTime(text, 0) === text.length;
     case "timestamp": {
       if (!plainDate(text)) return false;
       if (text.length === 10) return true;

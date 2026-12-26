@@ -114,7 +114,15 @@ import type {
   WindowSpec,
 } from "../plan/model.js";
 import { DUAL_TABLE, crossJoinPlan } from "../plan/model.js";
-import { isMinted, mint, NUL, numbered, qualifiedOutput, setNativeNames } from "./minted-names.js";
+import {
+  isMinted,
+  mint,
+  NUL,
+  numbered,
+  ownName,
+  qualifiedOutput,
+  setNativeNames,
+} from "./minted-names.js";
 export type {
   AggregateName,
   BinaryOperator,
@@ -1340,6 +1348,9 @@ export function declaredTypesActive(): boolean {
   return recordDeclaredTypes;
 }
 
+/** PostgreSQL's longest VARCHAR(n) and CHAR(n) (MaxAttrSize). */
+const MAX_CHARACTER_LENGTH = 10_485_760;
+
 function declaredType(
   word: string,
   width?: number,
@@ -1498,6 +1509,40 @@ const statisticalAggregates = new Map<string, AggregateName>([
   ["STDDEV_SAMP", "STDDEV_SAMP"],
   ["STDDEV", "STDDEV_SAMP"],
 ]);
+
+/** Functions of any type that answer in it, or in JSON of it: PostgreSQL's `anyelement`. */
+const polymorphicFunctions: ReadonlySet<string> = new Set([
+  "FIRST_VALUE",
+  "LAST_VALUE",
+  "NTH_VALUE",
+  "LAG",
+  "LEAD",
+  "ANY_VALUE",
+  "MODE",
+  "PERCENTILE_DISC",
+  "JSON_AGG",
+  "JSON_AGG_STRICT",
+  "JSONB_AGG",
+  "JSONB_AGG_STRICT",
+]);
+
+/**
+ * Refuses a bare `'text'` or NULL as the one argument that gives `written` its type: PostgreSQL has
+ * no type for it there. `'text'::text` has one.
+ */
+function requireTypedArgument(written: string, argument: Expression | undefined): void {
+  if (
+    !recordDeclaredTypes ||
+    argument?.kind !== "literal" ||
+    argument.internalSqlValue === true ||
+    (argument.value !== null && typeof argument.value !== "string")
+  )
+    return;
+  if (written === "ARRAY_AGG" || written === "SUM" || written === "AVG")
+    throw new TypeError(`function ${written.toLowerCase()}(unknown) is not unique`);
+  if (polymorphicFunctions.has(written))
+    throw new TypeError("could not determine polymorphic type because input has type unknown");
+}
 
 interface CompileQueryOptions {
   /** Set false to skip deterministic plan rewrites, for example to snapshot the raw plan. */
@@ -1721,7 +1766,11 @@ function legacyJsonTableBlock(
   return assembleJsonTableDerived(members, blockFor, nextDerivedSequence);
 }
 
-function wrapJsonTableDeclaredCast(literal: Expression, column: JsonTableColumnSpec): Expression {
+function wrapJsonTableDeclaredCast(
+  literal: Expression,
+  column: JsonTableColumnSpec,
+  jsonTable = false,
+): Expression {
   const domain = column.sqlDomain;
   const target: Expression = {
     kind: "literal",
@@ -1732,6 +1781,7 @@ function wrapJsonTableDeclaredCast(literal: Expression, column: JsonTableColumnS
     ...(column.declaredTypeName === undefined ? {} : { declaredTypeName: column.declaredTypeName }),
     ...(column.declaredLength === undefined ? {} : { declaredLength: column.declaredLength }),
     ...(column.withoutTimeZone === true ? { timestamp: true as const } : {}),
+    ...(jsonTable ? { jsonTable: true as const } : {}),
   };
   return { kind: "call", name: "CAST", arguments: [literal, target] };
 }
@@ -1794,26 +1844,41 @@ function nativeJsonTableDocumentText(expression: Expression): string {
   throw new TypeError("JSON_TABLE document must be JSON text");
 }
 
-function nativeJsonTableAtPath(member: unknown, path: string): { found: boolean; value?: unknown } {
+/**
+ * What a column path finds in a row's JSON, or undefined where it finds nothing or several values
+ * (SQL/JSON's `NULL ON EMPTY` and `NULL ON ERROR`). Paths are lax, as PostgreSQL's are by default:
+ * a member step looks into the elements of an array, and any other value is its own element 0.
+ */
+function nativeJsonTableAtPath(member: unknown, path: string): unknown {
   const text = path.trim();
+  const unsupported = () => new TypeError(`JSON_TABLE path is not supported: ${text}`);
+  if (/^(?:lax|strict)\s/iu.test(text)) throw unsupported();
   if (!text.startsWith("$")) throw new TypeError("JSON_TABLE paths start at $");
-  let current: unknown = member;
+  let current: unknown[] = [member];
+  const elements = (value: unknown): readonly unknown[] =>
+    Array.isArray(value) ? (value as unknown[]) : [value];
+  const named = (name: string): unknown[] =>
+    current
+      .flatMap(elements)
+      .flatMap((value) =>
+        value !== null &&
+        typeof value === "object" &&
+        !Array.isArray(value) &&
+        !(value instanceof JsonNumber) &&
+        Object.hasOwn(value, name)
+          ? [(value as Record<string, unknown>)[name]]
+          : [],
+      );
   let cursor = 1;
   while (cursor < text.length) {
     if (text[cursor] === ".") {
       cursor += 1;
       const start = cursor;
       while (cursor < text.length && /[A-Za-z0-9_]/.test(text[cursor] ?? "")) cursor += 1;
-      if (cursor === start) throw new TypeError("JSON_TABLE path expects a member name after .");
-      const name = text.slice(start, cursor);
-      if (
-        current === null ||
-        typeof current !== "object" ||
-        Array.isArray(current) ||
-        !Object.hasOwn(current, name)
-      )
-        return { found: false };
-      current = (current as Record<string, unknown>)[name];
+      if (cursor === text.length && cursor === start)
+        throw new TypeError("JSON_TABLE path expects a member name after .");
+      if (cursor === start) throw unsupported();
+      current = named(text.slice(start, cursor));
       continue;
     }
     if (text[cursor] === "[") {
@@ -1823,33 +1888,41 @@ function nativeJsonTableAtPath(member: unknown, path: string): { found: boolean;
       cursor = close + 1;
       if (/^\d+$/.test(inner)) {
         const index = Number(inner);
-        if (!Array.isArray(current) || index >= current.length) return { found: false };
-        current = current[index];
+        current = current.flatMap((value) => elements(value).slice(index, index + 1));
         continue;
       }
       const quoted = /^'(.*)'$/.exec(inner) ?? /^"(.*)"$/.exec(inner);
       if (quoted?.[1] !== undefined) {
-        const name = quoted[1];
-        if (
-          current === null ||
-          typeof current !== "object" ||
-          Array.isArray(current) ||
-          !Object.hasOwn(current, name)
-        )
-          return { found: false };
-        current = (current as Record<string, unknown>)[name];
+        current = named(quoted[1]);
         continue;
       }
-      throw new TypeError(`JSON_TABLE paths take array indexes and member names, not: ${inner}`);
     }
-    throw new TypeError(`JSON_TABLE path is not understood: ${text}`);
+    throw unsupported();
   }
-  return { found: true, value: current };
+  return current.length === 1 ? current[0] : undefined;
 }
 
-/** A JSON value as text: a string's characters, and numbers in every digit. */
-const jsonTableText = (value: unknown): string =>
-  typeof value === "string" ? value : boundedJsonText(value, false);
+/**
+ * The text a scalar JSON_TABLE column reads, as PostgreSQL's `JSON_VALUE` has it: a string's
+ * characters, a number as JSONB writes it, `t` or `f`. JSON null, an object, and an array have none.
+ */
+function nativeJsonTableScalar(value: unknown): string | null {
+  if (typeof value === "string") return value;
+  if (typeof value === "boolean") return value ? "t" : "f";
+  return value instanceof JsonNumber ? value.text : null;
+}
+
+/** One JSON_TABLE cell: `JSON_VALUE` for a scalar column, `JSON_QUERY` for a JSON or JSONB one. */
+function nativeJsonTableCell(value: unknown, column: JsonTableColumnSpec): Expression {
+  const kind = column.sqlDomain?.kind;
+  const text =
+    value === undefined
+      ? null
+      : kind === "json" || kind === "jsonb"
+        ? boundedJsonText(value, false)
+        : nativeJsonTableScalar(value);
+  return wrapJsonTableDeclaredCast({ kind: "literal", value: text }, column, text !== null);
+}
 
 function nativeJsonTableBlock(
   document: Expression,
@@ -1858,76 +1931,36 @@ function nativeJsonTableBlock(
   nextDerivedSequence: () => number,
 ): CompiledQuery {
   const raw = nativeJsonTableDocumentText(document);
+  // JSONB, which PostgreSQL reads the document as, cannot hold the character U+0000.
+  if (/(?<!\\)(?:\\\\)*\\u0000/u.test(raw))
+    throw new TypeError("unsupported Unicode escape sequence");
   let parsed: unknown;
   try {
-    parsed = parseJsonValue(raw);
+    parsed = parseJsonValue(raw, true);
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
-    throw new TypeError("JSON_TABLE document is invalid JSON", { cause: error });
+    throw new TypeError("invalid input syntax for type json", { cause: error });
   }
   const members =
     rowPath === "$"
       ? [parsed]
-      : rowPath === "$[*]" && Array.isArray(parsed)
-        ? parsed
+      : rowPath === "$[*]"
+        ? Array.isArray(parsed)
+          ? (parsed as unknown[])
+          : [parsed]
         : (() => {
-            throw new TypeError("JSON_TABLE row path supports $ and $[*]");
+            throw new TypeError("JSON_TABLE row path supports only $ and $[*]");
           })();
   const blockFor = (member: unknown, empty = false): CompiledQuery => ({
     sql: "(json table row)",
     base: noFromSource(),
     joins: [],
     select: columns.map((column) => {
-      const selected = empty ? { found: false } : nativeJsonTableAtPath(member, column.path);
-      const rawVal = selected.found ? selected.value : null;
-      let literal: Expression;
-      if (rawVal === null || rawVal === undefined) {
-        literal = {
-          kind: "literal",
-          value: null,
-          ...(column.sqlDomain === undefined
-            ? {}
-            : { internalSqlValue: true as const, sqlDomain: column.sqlDomain }),
-        };
-      } else if (column.sqlDomain?.kind === "json" || column.sqlDomain?.kind === "jsonb") {
-        literal = {
-          kind: "literal",
-          value: tagDomainLiteral(column.sqlDomain.kind, jsonTableText(rawVal)),
-          internalSqlValue: true,
-          sqlDomain: column.sqlDomain,
-        };
-      } else if (column.sqlDomain !== undefined) {
-        literal = { kind: "literal", value: jsonTableText(rawVal) };
-      } else if (column.type === "string") {
-        literal = { kind: "literal", value: jsonTableText(rawVal) };
-      } else if (column.type === "boolean") {
-        if (typeof rawVal !== "boolean")
-          throw new TypeError("JSON_TABLE boolean column needs a boolean");
-        literal = { kind: "literal", value: rawVal };
-      } else if (column.type === "number") {
-        const text = jsonTableText(rawVal);
-        const num = Number(text);
-        if (!Number.isFinite(num) || (column.integer === true && !Number.isInteger(num))) {
-          throw new TypeError("JSON_TABLE numeric column has an invalid value");
-        }
-        literal = {
-          kind: "literal",
-          value: num,
-          ...(/^-?\d+$/u.test(text) ? { exactText: text } : {}),
-        };
-      } else {
-        const date =
-          rawVal instanceof JsonNumber
-            ? new Date(Number(rawVal.text))
-            : typeof rawVal === "string"
-              ? nativeTimestampLiteral(rawVal)
-              : null;
-        if (date === null || !Number.isFinite(dateMilliseconds(date))) {
-          throw new TypeError("JSON_TABLE datetime is invalid");
-        }
-        literal = { kind: "literal", value: date };
-      }
-      return { expression: wrapJsonTableDeclaredCast(literal, column), alias: column.name };
+      const value = nativeJsonTableAtPath(member, column.path);
+      return {
+        expression: nativeJsonTableCell(empty ? undefined : value, column),
+        alias: column.name,
+      };
     }),
     predicates: empty
       ? [
@@ -2033,9 +2066,10 @@ function compileQueryInternal(
   let compiled: CompiledQuery;
   try {
     // A derived source's alias used as a value (`json_agg(agg)`) expands here, where its
-    // columns are already known; a plain table's alias waits for the catalog.
+    // columns are already known; a plain table's alias waits for the catalog. So do all of next/:
+    // a column list may name only the first columns of a `SELECT *`.
     if (recordDeclaredTypes) rejectRepeatedColumnReferences(plan, () => undefined);
-    plan = expandRowReferences(plan, () => undefined);
+    else plan = expandRowReferences(plan, () => undefined);
     if (legacy !== undefined) {
       legacy.annotatePlanTimestampText(plan);
       legacy.annotatePlanIntegerDivision(plan);
@@ -7549,6 +7583,12 @@ export function expandRowReferences(
       if (recordDeclaredTypes && columns.some((name) => name === "*" || name.endsWith(".*")))
         return undefined;
       if (columns.length === 0 || columns.some((name) => isMinted(name))) return undefined;
+      // The row of a table keeps the table's own names (PostgreSQL's composite type).
+      const labels = !recordDeclaredTypes
+        ? undefined
+        : catalogSource(source)
+          ? tableColumns(source.table)
+          : sourceRowOutputNames(source, tableColumns);
       const call: Expression = {
         kind: "call",
         name: "JSON_OBJECT",
@@ -7558,9 +7598,7 @@ export function expandRowReferences(
           return [
             {
               kind: "literal",
-              value: recordDeclaredTypes
-                ? (sourceRowOutputNames(source, tableColumns)?.[ordinal] ?? name)
-                : name,
+              value: labels?.[ordinal] ?? name,
             },
             field,
           ];
@@ -11783,7 +11821,7 @@ class Parser {
         // name resolve to an outer CTE or underlying base table (or fail as unknown relation).
         const block = this.#queryExpression("(cte)");
         this.#expectPunctuation(")");
-        if (columns !== undefined) renameBlockOutputs(block, columns, name);
+        if (columns !== undefined) renameBlockOutputs(block, columns, withQuery(name));
         this.#recursiveCtes.delete(name);
         this.#ctes.set(name, block);
         if (recordDeclaredTypes && !inlined) this.#cteReads.set(block, reads);
@@ -12570,7 +12608,9 @@ class Parser {
     const close = this.#peek();
     this.#expectPunctuation(")");
     if (hasAggregate(expression) || containsWindow(expression)) {
-      throw new TypeError(`CHECK ${fallbackName} takes a row condition, not an aggregate`);
+      throw new TypeError(
+        `${containsWindow(expression) ? "window" : "aggregate"} functions are not allowed in check constraints`,
+      );
     }
     if (containsParameter(expression)) {
       throw new TypeError(`CHECK ${fallbackName} cannot take a parameter`);
@@ -12671,8 +12711,12 @@ class Parser {
     const close = this.#peek();
     this.#expectPunctuation(")");
     this.#keyword("STORED");
-    if (hasAggregate(expression) || containsWindow(expression) || containsParameter(expression)) {
-      throw new TypeError("Generated columns take an immutable row expression");
+    if (containsParameter(expression))
+      throw new TypeError("A generated column cannot take a parameter");
+    if (hasAggregate(expression) || containsWindow(expression)) {
+      throw new TypeError(
+        `${containsWindow(expression) ? "window" : "aggregate"} functions are not allowed in column generation expressions`,
+      );
     }
     return { kind: "stored", sql: this.text.slice(open.start + 1, close.start).trim() };
   }
@@ -13167,19 +13211,33 @@ class Parser {
       }
     }
     if (mapped === "datetime") declaredType(word, width, multiWord);
+    const isVaryingChar = word === "VARCHAR" || (word === "CHARACTER" && multiWord);
+    const isFixedChar = word === "CHAR" || (word === "CHARACTER" && !multiWord);
+    if ((isVaryingChar || isFixedChar) && width !== undefined) {
+      const limit =
+        width < 1
+          ? "must be at least 1"
+          : width > MAX_CHARACTER_LENGTH
+            ? `cannot exceed ${String(MAX_CHARACTER_LENGTH)}`
+            : undefined;
+      if (limit !== undefined)
+        throw new SqlTypeModifierError(
+          `length for type ${isVaryingChar ? "varchar" : "char"} ${limit}`,
+          typeToken.start,
+          0,
+          "22023",
+        );
+    }
+    if (word === "FLOAT" && width !== undefined && (width < 1 || width > 53))
+      throw new SqlTypeModifierError(
+        `precision for type float must be ${width < 1 ? "at least 1 bit" : "less than 54 bits"}`,
+        typeToken.start,
+        0,
+        "22023",
+      );
     if (this.#punctuation("[")) {
       this.#expectPunctuation("]");
-      const isVaryingChar = word === "VARCHAR" || (word === "CHARACTER" && multiWord);
-      const isFixedChar = word === "CHAR" || (word === "CHARACTER" && !multiWord);
       if (isVaryingChar || isFixedChar) {
-        if (width !== undefined && width < 1) {
-          throw new SqlTypeModifierError(
-            `length for type ${isVaryingChar ? "varchar" : "char"} must be at least 1`,
-            typeToken.start,
-            0,
-            "22023",
-          );
-        }
         if (isFixedChar) {
           throw new TypeError(`Fixed-length ${word}[] array types are not supported`);
         }
@@ -13524,6 +13582,9 @@ class Parser {
         this.#keyword("AS");
         outputAlias = this.#identifier();
         explicit = true;
+      } else if (this.#bareLabelAhead()) {
+        outputAlias = this.#identifier();
+        explicit = true;
       }
       let column: string | undefined;
       if (expression.kind === "column") {
@@ -13593,8 +13654,7 @@ class Parser {
       }
       const close = this.#peek();
       this.#expectPunctuation(")");
-      const sourceAlias = this.#sourceAlias();
-      if (sourceAlias === undefined) throw new TypeError("A MERGE source query requires an alias");
+      const sourceAlias = this.#derivedAlias("A MERGE source query");
       source = {
         alias: this.#entryName(sourceAlias),
         sql: this.text.slice(open.start + 1, close.start).trim(),
@@ -13920,7 +13980,20 @@ class Parser {
       throw new TypeError(`${label} take a bare ? placeholder or a constant expression`);
     }
     if (hasAggregate(expression) || expressionColumns(expression).length > 0) {
-      throw new TypeError(`${label} must be constant expressions`);
+      const [column] = expressionColumns(expression);
+      if (recordDeclaredTypes && !hasAggregate(expression) && column !== undefined) {
+        const dot = column.indexOf(".");
+        throw new TypeError(
+          dot === -1
+            ? `column "${column}" does not exist`
+            : `missing FROM-clause entry for table "${column.slice(0, dot)}"`,
+        );
+      }
+      throw new TypeError(
+        recordDeclaredTypes
+          ? "aggregate functions are not allowed in VALUES"
+          : `${label} must be constant expressions`,
+      );
     }
     if (this.legacy === undefined) return { expression };
     // A scalar subquery is a value the statement reads when it runs, like the statement clock.
@@ -15114,7 +15187,7 @@ class Parser {
     try {
       const base = this.#selectBlock("(cte)");
       // Before the step parses: it reads the working set by the declared names.
-      if (columns !== undefined) renameBlockOutputs(base, columns, name);
+      if (columns !== undefined) renameBlockOutputs(base, columns, withQuery(name));
       if (this.#recursiveUses.has(name)) {
         throw new TypeError("A recursive CTE may only reference itself in its step member");
       }
@@ -15134,7 +15207,7 @@ class Parser {
         throw new TypeError("A recursive CTE takes exactly one UNION between base and step");
       }
       this.#expectPunctuation(")");
-      if (columns !== undefined) renameBlockOutputs(step, columns, name);
+      if (columns !== undefined) renameBlockOutputs(step, columns, withQuery(name));
       if (!this.#recursiveUses.has(name)) {
         // No self-reference: the body is an ordinary two-member compound.
         this.#ctes.set(
@@ -15165,7 +15238,7 @@ class Parser {
       const body = this.#queryExpression("(cte)");
       this.#expectPunctuation(")");
       if (candidate.references === 0) {
-        if (columns !== undefined) renameBlockOutputs(body, columns, name);
+        if (columns !== undefined) renameBlockOutputs(body, columns, withQuery(name));
         this.#ctes.set(name, body);
         return;
       }
@@ -15176,7 +15249,7 @@ class Parser {
         candidate.references,
         this.nextDerivedSequence,
       );
-      if (columns !== undefined) renameBlockOutputs(base, columns, name);
+      if (columns !== undefined) renameBlockOutputs(base, columns, withQuery(name));
       const recursive = { name, reference, base, step, all };
       if (!planHasPendingSelectShapes(base)) nameRecursiveColumns(recursive);
       this.#recursiveCtes.set(name, recursive);
@@ -15232,8 +15305,8 @@ class Parser {
   }
 
   /** Renames a derived table's output columns from an AS alias(name, ...) list. */
-  #applyColumnAliases(derived: CompiledQuery): void {
-    renameBlockOutputs(derived, this.#columnAliases(), "derived table");
+  #applyColumnAliases(derived: CompiledQuery, alias: string): void {
+    renameBlockOutputs(derived, this.#columnAliases(), `table "${alias}"`);
   }
 
   /** The column list of `USING (a, b)`. */
@@ -15309,9 +15382,8 @@ class Parser {
           ? this.#valuesBlock()
           : this.#queryExpression("(derived)");
       this.#expectPunctuation(")");
-      const alias = this.#sourceAlias();
-      if (alias === undefined) throw new TypeError("A derived table requires an alias");
-      if (this.#punctuation("(")) this.#applyColumnAliases(derived);
+      const alias = this.#derivedAlias("A derived table");
+      if (this.#punctuation("(")) this.#applyColumnAliases(derived, alias);
       return this.#derivedSource(derived, alias);
     }
     let tableToken = this.#peek();
@@ -15327,10 +15399,9 @@ class Parser {
       this.#expectPunctuation("(");
       const derived = this.#queryExpression("(lateral)");
       this.#expectPunctuation(")");
-      const alias = this.#sourceAlias();
-      if (alias === undefined) throw new TypeError("A LATERAL derived table requires an alias");
+      const alias = this.#derivedAlias("A LATERAL derived table");
       if (this.#punctuation("(")) {
-        this.#applyColumnAliases(derived);
+        this.#applyColumnAliases(derived, alias);
       }
       return { ...this.#derivedSource(derived, alias), lateral: true };
     }
@@ -15408,7 +15479,7 @@ class Parser {
                 this.nextDerivedSequence,
               );
         if (derived === undefined) throw new TypeError("UNNEST requires an ARRAY constructor");
-        if (this.#punctuation("(")) this.#applyColumnAliases(derived);
+        if (this.#punctuation("(")) this.#applyColumnAliases(derived, alias);
         return this.#derivedSource(derived, alias);
       }
       if (upper === "GENERATE_SERIES") {
@@ -15464,7 +15535,7 @@ class Parser {
         }
         this.#expectPunctuation(")");
         this.#expectPunctuation(")");
-        const alias = this.#sourceAlias();
+        const alias = this.#sourceAlias() ?? (this.legacy === undefined ? "json_table" : undefined);
         if (alias === undefined) throw new TypeError("JSON_TABLE requires an alias");
         const derived =
           this.legacy !== undefined
@@ -15506,7 +15577,7 @@ class Parser {
       this.#cteReferences.add(source);
       if (this.#symbolAhead("(")) {
         this.#expectPunctuation("(");
-        this.#applyColumnAliases(source);
+        this.#applyColumnAliases(source, alias);
       }
       const derived = this.#derivedSource(source, alias);
       const reads = this.#cteReads.get(cte);
@@ -15535,6 +15606,8 @@ class Parser {
           Math.max(1, tableToken.end - tableToken.start),
         ),
       };
+      if (recordDeclaredTypes && this.#punctuation("("))
+        recSource.columnAliases = this.#columnAliases();
       markWrittenAlias(recSource, parsedAlias);
       return recSource;
     }
@@ -15570,6 +15643,22 @@ class Parser {
     return source;
   }
 
+  /**
+   * The precision of `CURRENT_TIMESTAMP(3)`. The clock has milliseconds, so 3 digits and more say
+   * nothing new; fewer would have to round it.
+   */
+  #clockPrecision(name: string): void {
+    const token = this.#peek();
+    const digits =
+      token.kind === "number" ? integerInput(token.numericSource ?? token.text, 32) : 0;
+    if (typeof digits !== "bigint") throw new TypeError("Expected integer precision");
+    this.#index++;
+    if (digits < 3n)
+      throw new TypeError(
+        `${name}(${String(digits)}) is not supported: the smallest precision is 3 (milliseconds)`,
+      );
+  }
+
   /** A column label written without AS: an identifier that no clause or operator can claim. */
   #bareLabelAhead(): boolean {
     const token = this.#peek();
@@ -15592,6 +15681,14 @@ class Parser {
       return this.#identifier();
     }
     return undefined;
+  }
+
+  /** The alias of a query in FROM. PostgreSQL lets it be left out: no name reaches it then. */
+  #derivedAlias(source: string): string {
+    const alias = this.#sourceAlias();
+    if (alias !== undefined) return alias;
+    if (!recordDeclaredTypes) throw new TypeError(`${source} requires an alias`);
+    return mint("unnamed source", this.nextDerivedSequence());
   }
 
   #derivedSource(derived: CompiledQuery, alias: string): TableSource {
@@ -16637,18 +16734,12 @@ class Parser {
       if (this.#symbolAhead("(")) {
         this.#expectPunctuation("(");
         if (this.parsingTypeModifiers) return this.#modifierFunctionArguments();
-        // NOW has no overload with arguments (PostgreSQL's 42883); CURRENT_TIME,
-        // CURRENT_TIMESTAMP, LOCALTIME and LOCALTIMESTAMP take a precision PostgreSQL accepts and
-        // this engine does not. CURRENT_DATE takes none, a syntax error below.
+        // NOW has no overload with arguments (PostgreSQL's 42883). CURRENT_DATE takes none either,
+        // a syntax error below; the others take a precision.
         if (this.#peek().text !== ")" && upper === "NOW")
           throw new TypeError("NOW takes no arguments");
-        if (
-          this.#peek().text !== ")" &&
-          ["CURRENT_TIME", "CURRENT_TIMESTAMP", "LOCALTIME", "LOCALTIMESTAMP"].includes(upper)
-        )
-          throw new TypeError(
-            `${upper}(precision) is not supported: the engine keeps milliseconds`,
-          );
+        if (/^(?:CURRENT_TIME|LOCALTIME)(?:STAMP)?$/u.test(upper) && this.#peek().text !== ")")
+          this.#clockPrecision(upper);
         this.#expectPunctuation(")");
       }
       this.usesStatementDatetime = true;
@@ -16729,35 +16820,29 @@ class Parser {
       return { kind: "call", name: "OVERLAY", arguments: args };
     }
     if (upper === "TRIM" && this.#peek().text === "(") {
-      // E021-09 and T056: TRIM([[LEADING|TRAILING|BOTH] [characters] FROM] source). The plain
-      // TRIM(x) and TRIM(x, chars) spellings fall through to the ordinary call path.
+      // E021-09 and T056: TRIM([LEADING|TRAILING|BOTH] [characters] FROM source), and PostgreSQL's
+      // TRIM([side] source [, characters]). A plain TRIM falls through to the ordinary call path.
       const restore = this.#index;
       this.#expectPunctuation("(");
-      let side: "LEADING" | "TRAILING" | "BOTH" | undefined;
-      for (const candidate of ["LEADING", "TRAILING", "BOTH"] as const) {
-        if (this.#isKeyword(candidate)) {
-          this.#keyword(candidate);
-          side = candidate;
-          break;
-        }
+      const side = (["LEADING", "TRAILING", "BOTH"] as const).find((word) => this.#isKeyword(word));
+      if (side !== undefined) this.#keyword(side);
+      const name = side === "LEADING" ? "LTRIM" : side === "TRAILING" ? "RTRIM" : "TRIM";
+      const first = this.#isKeyword("FROM") ? undefined : this.#expression();
+      if (this.#isKeyword("FROM")) {
+        this.#keyword("FROM");
+        const source = this.#expression();
+        this.#expectPunctuation(")");
+        return {
+          kind: "call",
+          name,
+          arguments: first === undefined ? [source] : [source, first],
+        };
       }
-      if (side !== undefined || !this.#isKeyword("FROM")) {
-        // Without a side keyword this is only the standard form if a FROM follows the
-        // characters, so parse one expression and check.
-        let characters: Expression | undefined;
-        if (!this.#isKeyword("FROM")) characters = this.#expression();
-        if (this.#isKeyword("FROM")) {
-          this.#keyword("FROM");
-          const source = this.#expression();
-          this.#expectPunctuation(")");
-          const name = side === "LEADING" ? "LTRIM" : side === "TRAILING" ? "RTRIM" : "TRIM";
-          return {
-            kind: "call",
-            name,
-            arguments: characters === undefined ? [source] : [source, characters],
-          };
-        }
-        if (side !== undefined) throw new TypeError(`TRIM ${side} requires FROM`);
+      if (side !== undefined && first !== undefined) {
+        const args = [first];
+        if (this.#punctuation(",")) args.push(this.#expression());
+        this.#expectPunctuation(")");
+        return { kind: "call", name, arguments: args };
       }
       this.#index = restore;
     }
@@ -16864,6 +16949,8 @@ class Parser {
           );
         }
         this.#expectPunctuation(")");
+        if (recordDeclaredTypes && !this.#isKeyword("OVER") && !this.#isKeyword("FILTER"))
+          throw new TypeError(`window function ${upper.toLowerCase()} requires an OVER clause`);
         this.#keyword("OVER");
         const { partitionBy, orderBy, frame } = this.#overClause();
         if (frame !== undefined && !recordDeclaredTypes) {
@@ -16880,6 +16967,8 @@ class Parser {
       if (upper === "NTILE") {
         const bucketExpression = this.#expression();
         this.#expectPunctuation(")");
+        if (recordDeclaredTypes && bucketExpression.kind !== "literal")
+          throw new TypeError("NTILE supports only a constant bucket count");
         if (
           bucketExpression.kind !== "literal" ||
           typeof bucketExpression.value !== "number" ||
@@ -16911,6 +17000,8 @@ class Parser {
         if (upper === "NTH_VALUE") {
           this.#expectPunctuation(",");
           const nth = this.#expression();
+          if (recordDeclaredTypes && nth.kind !== "literal")
+            throw new TypeError("NTH_VALUE supports only a constant position");
           if (
             nth.kind !== "literal" ||
             typeof nth.value !== "number" ||
@@ -16925,6 +17016,7 @@ class Parser {
         if (argument.kind === "wildcard") {
           throw new TypeError(`${upper} requires a value argument`);
         }
+        requireTypedArgument(upper, argument);
         this.#keyword("OVER");
         const { partitionBy, orderBy, frame } = this.#overClause();
         if (orderBy.length === 0) {
@@ -16951,6 +17043,8 @@ class Parser {
             `${upper} takes a value, an optional offset, and an optional default`,
           );
         }
+        // (A default gives the value its type, or both are text.)
+        if (lagArgs.length < 3) requireTypedArgument(upper, lagArgs[0]);
         if (recordDeclaredTypes) {
           const typed = typedWindowShift(upper, lagArgs);
           if (typed !== undefined) {
@@ -17105,9 +17199,8 @@ class Parser {
       let aggregateOrderBy: CompiledQuery["orderBy"] | undefined;
       if (!this.#punctuation(")")) {
         if (name === "STRING_AGG") {
-          args.push(this.#expression());
-          this.#expectPunctuation(",");
-          args.push(this.#expression());
+          args.push(...this.#expressionList());
+          if (args.length !== 2) throw new TypeError("STRING_AGG requires a value and delimiter");
           if (this.#isKeyword("ORDER")) aggregateOrderBy = this.#orderByClause();
         } else if (name === "JSON_ARRAYAGG") {
           args.push(this.#expression());
@@ -17127,7 +17220,7 @@ class Parser {
       if (distinct && (args.length !== distinctArity || args[0]?.kind === "wildcard")) {
         throw new TypeError(`${name}(DISTINCT) requires exactly one scalar argument`);
       }
-      if (name === "STRING_AGG" && args.length !== 2) {
+      if (name === "STRING_AGG" && args.length === 0) {
         throw new TypeError("STRING_AGG requires a value and delimiter");
       }
       if (
@@ -17139,6 +17232,7 @@ class Parser {
       if (name === "JSON_ARRAYAGG" && args[0]?.kind === "wildcard") {
         throw new TypeError("JSON_ARRAYAGG requires a scalar value expression");
       }
+      requireTypedArgument(upper, args[0]);
       const simple = simpleScalarFunctionMeta.get(name);
       if (simple !== undefined) {
         if (name === "AGE" && args.length === 1) {
@@ -17207,7 +17301,7 @@ class Parser {
         throw new TypeError("JSON_OBJECT takes key and value pairs");
       }
       if (name === "IS_JSON") {
-        throw new TypeError("Use the IS JSON predicate rather than calling IS_JSON");
+        throw new TypeError("function is_json does not exist: write the predicate, x IS JSON");
       }
       // The path is fixed at compile time, so a malformed one fails here rather than per row.
       if (name === "JSON_VALUE" || name === "JSON_QUERY" || name === "JSON_EXISTS") {
@@ -17442,6 +17536,7 @@ class Parser {
     if (hasAggregate(sorted.expression) || containsWindow(sorted.expression)) {
       throw new TypeError(`${name} cannot order by another aggregate`);
     }
+    requireTypedArgument(name, sorted.expression);
     if (recordDeclaredTypes && this.#isKeyword("FILTER")) {
       this.#keyword("FILTER");
       this.#expectPunctuation("(");
@@ -18099,6 +18194,209 @@ interface SelectBlockParts {
   orderByOrdinalsResolved?: true;
 }
 
+/** Whether a subquery in `expression` reads a column of the enclosing query that `isKey` accepts. */
+function subqueryReadsKey(
+  expression: Expression,
+  isKey: (column: Expression) => boolean,
+  lookupCols: (tableName: string) => readonly string[] | undefined,
+): boolean {
+  const checkBlock = (
+    sub: CompiledQuery,
+    innerAliases: ReadonlySet<string>,
+    innerCols: ReadonlySet<string>,
+  ): boolean => {
+    const subSources = [sub.base, ...sub.joins];
+    const localAliases = new Set([...innerAliases, ...subSources.map((s) => s.alias)]);
+    const localCols = new Set(innerCols);
+    for (const s of subSources) {
+      const cols = s.columnAliases ?? sourceWildcardColumns(s, lookupCols);
+      if (cols !== undefined) {
+        for (const c of cols) localCols.add(c);
+      }
+    }
+    const subOutputAliases = new Set(sub.select.map((item) => item.alias));
+    const checkExpr = (node: Expression, allowOutputAlias = false): boolean => {
+      if (node.kind === "column") {
+        if (allowOutputAlias && isResolvedOrderTarget(node)) return false;
+        const colParts = columnExprParts(node);
+        if (colParts?.qualifier !== undefined) {
+          if (localAliases.has(colParts.qualifier)) return false;
+        } else if (colParts !== undefined) {
+          if (localCols.has(colParts.column)) return false;
+          if (allowOutputAlias && subOutputAliases.has(colParts.column)) return false;
+        }
+        return isKey(node);
+      }
+      if (node.kind === "subquery" || node.kind === "exists") {
+        return checkBlock(node.block, localAliases, localCols);
+      }
+      return childExpressions(node).some((child) => checkExpr(child, false));
+    };
+    for (const item of sub.select) if (checkExpr(item.expression)) return true;
+    for (const p of sub.predicates) if (checkExpr(p.left) || checkExpr(p.right)) return true;
+    for (const p of sub.having) if (checkExpr(p.left) || checkExpr(p.right)) return true;
+    for (const g of sub.groupBy) if (checkExpr(g)) return true;
+    for (const o of sub.orderBy) if (checkExpr(o.expression, true)) return true;
+    for (const j of sub.joins) {
+      if (checkExpr(j.left) || checkExpr(j.right) || (j.on !== undefined && checkExpr(j.on)))
+        return true;
+    }
+    for (const s of subSources) {
+      if (s.derived !== undefined && checkBlock(s.derived, innerAliases, innerCols)) return true;
+      if (s.union?.blocks.some((m) => checkBlock(m, innerAliases, innerCols)) === true) return true;
+      if (s.windowed !== undefined && checkBlock(s.windowed.block, innerAliases, innerCols))
+        return true;
+      if (
+        s.recursive !== undefined &&
+        (checkBlock(s.recursive.base, innerAliases, innerCols) ||
+          checkBlock(s.recursive.step, innerAliases, innerCols))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const visit = (node: Expression): boolean => {
+    if (node.kind === "subquery" || node.kind === "exists") {
+      return checkBlock(node.block, new Set(), new Set());
+    }
+    return childExpressions(node).some(visit);
+  };
+  return visit(expression);
+}
+
+/** Whether an expression of a grouped query reads a GROUP BY key itself, not through an aggregate. */
+function readsGroupColumn(expression: Expression): boolean {
+  if (isAggregateCall(expression) || isArrayAggregate(expression)) return false;
+  if (expression.kind === "column") return true;
+  return childExpressions(expression).some(readsGroupColumn);
+}
+
+const conditionReadsGroupColumns = ({ left, right }: Predicate): boolean =>
+  readsGroupColumn(left) || readsGroupColumn(right);
+
+/**
+ * Whether a query with grouping sets needs all its groups in one place: a window and DISTINCT see
+ * the groups of every set together, and HAVING, or an item that mixes an aggregate with a GROUP BY
+ * key, reads a key that some sets leave out (NULL there).
+ */
+function readsAllGroups(parts: SelectBlockParts): boolean {
+  if (parts.having.some(conditionReadsGroupColumns)) return true;
+  if ((parts.groupingSets?.length ?? 0) < 2) return false;
+  return (
+    parts.distinct ||
+    parts.orderBy.some((order) => containsWindow(order.expression)) ||
+    parts.select.some(
+      ({ expression }) =>
+        containsWindow(expression) || (hasAggregate(expression) && readsGroupColumn(expression)),
+    )
+  );
+}
+
+/**
+ * A query with grouping sets as a plain query over a derived table of its groups: one column for
+ * each GROUP BY key, aggregate and GROUPING call it reads. HAVING becomes WHERE.
+ */
+function stageGroupingSets(
+  parts: SelectBlockParts,
+  sets: readonly Expression[][],
+  normalize: (expression: Expression) => Expression,
+  selectAliases: ReadonlySet<string>,
+  nextSequence: () => number,
+  columnsOf: ((tableName: string) => readonly string[] | undefined) | undefined,
+  columnTypeOf: MergedJoinColumnTypeLookup | undefined,
+): SelectBlockParts {
+  const lookupCols = columnsOf ?? ((): undefined => undefined);
+  const alias = mint("grouping sets", nextSequence());
+  const outputs: SelectItem[] = [];
+  const names = new Map<string, string>();
+  const output = (expression: Expression): Expression => {
+    const identity = encodeQueryIdentity(normalize(expression));
+    let name = names.get(identity);
+    if (name === undefined) {
+      name = mint("group output", outputs.length);
+      names.set(identity, name);
+      outputs.push({ alias: name, expression });
+    }
+    const column: Expression = { kind: "column", reference: `${alias}.${name}` };
+    rememberIdentifierSource(column, [alias, name], [true, true]);
+    return column;
+  };
+  const keys = new Set(sets.flat().map((key) => encodeQueryIdentity(normalize(key))));
+  const isLocalKey = (expression: Expression): boolean =>
+    keys.has(encodeQueryIdentity(normalize(expression)));
+  const overGroups = (expression: Expression): Expression => {
+    if (
+      isLocalKey(expression) ||
+      isAggregateCall(expression) ||
+      isArrayAggregate(expression) ||
+      (expression.kind === "call" && expression.name === "GROUPING")
+    )
+      return output(expression);
+    if (expression.kind === "subquery" || expression.kind === "exists") {
+      if (subqueryReadsKey(expression, isLocalKey, lookupCols))
+        throw new TypeError(
+          "Correlated subqueries over rolled-up GROUPING SETS columns are not supported",
+        );
+      return expression;
+    }
+    if (expression.kind === "window") return mapWindowExpression(expression, overGroups);
+    return mapChildExpressions(expression, overGroups);
+  };
+  const isOutputName = (expression: Expression): boolean =>
+    expression.kind === "column" &&
+    (isResolvedOrderTarget(expression) ||
+      (columnExprParts(expression)?.qualifier === undefined &&
+        selectAliases.has(columnExprParts(expression)?.column ?? "")));
+  const select = parts.select.map((item) =>
+    rowSelectItem(item, { expression: overGroups(item.expression) }),
+  );
+  const predicates = parts.having.map((predicate) => ({
+    ...predicate,
+    left: overGroups(predicate.left),
+    right: overGroups(predicate.right),
+  }));
+  const orderBy = parts.orderBy.map((order) =>
+    isOutputName(order.expression) ? order : { ...order, expression: overGroups(order.expression) },
+  );
+  const groups = lowerSelectBlock(
+    {
+      sql: "(groups)",
+      base: parts.base,
+      joins: parts.joins,
+      select: outputs,
+      distinct: false,
+      predicates: parts.predicates,
+      groupBy: [],
+      groupingSets: sets.map((set) => [...set]),
+      having: [],
+      orderBy: [],
+      groupByResolved: true,
+    },
+    nextSequence,
+    columnsOf,
+    columnTypeOf,
+  );
+  // A union's columns by name: `*` leaves out the names the engine makes.
+  if (groups.select.some((item) => item.expression.kind === "wildcard"))
+    groups.select = outputs.map(({ alias: name }) => ({
+      alias: name,
+      expression: { kind: "column", reference: name },
+    }));
+  const rest = { ...parts };
+  delete rest.groupingSets;
+  return {
+    ...rest,
+    base: derivedTableSource(groups, alias, nextSequence),
+    joins: [],
+    select,
+    predicates,
+    groupBy: [],
+    having: [],
+    orderBy,
+  };
+}
+
 /**
  * GROUPING SETS desugar: one grouped block per set, combined with UNION ALL. A grouped column
  * absent from a member's set projects as NULLIF(expr, expr) — always NULL, but carrying the
@@ -18113,17 +18411,11 @@ function desugarGroupingSets(
 ): CompiledQuery {
   const { groupingSets, limit, offset, limitParameter, offsetParameter, ...blockParts } = parts;
   const sets = groupingSets ?? [];
-  if (parts.distinct) {
+  if (parts.distinct && !recordDeclaredTypes) {
     throw new TypeError("GROUPING SETS cannot be combined with SELECT DISTINCT");
   }
-  for (const predicate of parts.having) {
-    for (const side of [predicate.left, predicate.right]) {
-      if (!hasAggregate(side) && expressionColumns(side).length > 0) {
-        throw new TypeError(
-          "HAVING with GROUPING SETS supports aggregate and literal conditions only",
-        );
-      }
-    }
+  if (!recordDeclaredTypes && parts.having.some(conditionReadsGroupColumns)) {
+    throw new TypeError("HAVING with GROUPING SETS supports aggregate and literal conditions only");
   }
   const signatureOf = (expression: Expression): string => encodeQueryIdentity(expression);
   if (copyMeterActive()) {
@@ -18154,76 +18446,6 @@ function desugarGroupingSets(
     }
   }
   const lookupCols = columnsOf ?? ((): undefined => undefined);
-  const subqueryReferencesRolledUp = (
-    expression: Expression,
-    setNorm: ReadonlySet<string>,
-  ): boolean => {
-    const checkBlock = (
-      sub: CompiledQuery,
-      innerAliases: ReadonlySet<string>,
-      innerCols: ReadonlySet<string>,
-    ): boolean => {
-      const subSources = [sub.base, ...sub.joins];
-      const localAliases = new Set([...innerAliases, ...subSources.map((s) => s.alias)]);
-      const localCols = new Set(innerCols);
-      for (const s of subSources) {
-        const cols = s.columnAliases ?? sourceWildcardColumns(s, lookupCols);
-        if (cols !== undefined) {
-          for (const c of cols) localCols.add(c);
-        }
-      }
-      const subOutputAliases = new Set(sub.select.map((item) => item.alias));
-      const checkExpr = (node: Expression, allowOutputAlias = false): boolean => {
-        if (node.kind === "column") {
-          if (allowOutputAlias && isResolvedOrderTarget(node)) return false;
-          const colParts = columnExprParts(node);
-          if (colParts?.qualifier !== undefined) {
-            if (localAliases.has(colParts.qualifier)) return false;
-          } else if (colParts !== undefined) {
-            if (localCols.has(colParts.column)) return false;
-            if (allowOutputAlias && subOutputAliases.has(colParts.column)) return false;
-          }
-          const sig = sigOfNormalized(node);
-          return universeNormalized.has(sig) && !setNorm.has(sig);
-        }
-        if (node.kind === "subquery" || node.kind === "exists") {
-          return checkBlock(node.block, localAliases, localCols);
-        }
-        return childExpressions(node).some((child) => checkExpr(child, false));
-      };
-      for (const item of sub.select) if (checkExpr(item.expression)) return true;
-      for (const p of sub.predicates) if (checkExpr(p.left) || checkExpr(p.right)) return true;
-      for (const p of sub.having) if (checkExpr(p.left) || checkExpr(p.right)) return true;
-      for (const g of sub.groupBy) if (checkExpr(g)) return true;
-      for (const o of sub.orderBy) if (checkExpr(o.expression, true)) return true;
-      for (const j of sub.joins) {
-        if (checkExpr(j.left) || checkExpr(j.right) || (j.on !== undefined && checkExpr(j.on)))
-          return true;
-      }
-      for (const s of subSources) {
-        if (s.derived !== undefined && checkBlock(s.derived, innerAliases, innerCols)) return true;
-        if (s.union?.blocks.some((m) => checkBlock(m, innerAliases, innerCols)) === true)
-          return true;
-        if (s.windowed !== undefined && checkBlock(s.windowed.block, innerAliases, innerCols))
-          return true;
-        if (
-          s.recursive !== undefined &&
-          (checkBlock(s.recursive.base, innerAliases, innerCols) ||
-            checkBlock(s.recursive.step, innerAliases, innerCols))
-        ) {
-          return true;
-        }
-      }
-      return false;
-    };
-    const visit = (node: Expression): boolean => {
-      if (node.kind === "subquery" || node.kind === "exists") {
-        return checkBlock(node.block, new Set(), new Set());
-      }
-      return childExpressions(node).some(visit);
-    };
-    return visit(expression);
-  };
   const baseAliasOf = (alias: string): string => {
     const sep = alias.indexOf(NUL);
     return sep > 0 ? alias.slice(0, sep) : alias;
@@ -18460,6 +18682,7 @@ function desugarGroupingSets(
         groupingMaskLiterals.add(literal);
         return literal;
       }
+      if (expression.kind === "window") return mapWindowExpression(expression, resolveGrouping);
       return mapChildExpressions(expression, resolveGrouping);
     };
     const select = memberSelectTemplate
@@ -18467,7 +18690,14 @@ function desugarGroupingSets(
         const cloned = copyLowered(item.expression);
         if (
           setNormalized.size < universeNormalized.size &&
-          subqueryReferencesRolledUp(cloned, setNormalized)
+          subqueryReadsKey(
+            cloned,
+            (column) => {
+              const signature = sigOfNormalized(column);
+              return universeNormalized.has(signature) && !setNormalized.has(signature);
+            },
+            lookupCols,
+          )
         ) {
           throw new TypeError(
             "Correlated subqueries over rolled-up GROUPING SETS columns are not supported",
@@ -18776,7 +19006,9 @@ function resolveGroupByReferences(
         throw new TypeError(`GROUP BY ordinal is out of range: ${String(ordinal)}`);
       }
       if (hasAggregate(item.expression) || containsWindow(item.expression)) {
-        throw new TypeError("GROUP BY ordinals cannot name an aggregate or window column");
+        throw new TypeError(
+          `${containsWindow(item.expression) ? "window" : "aggregate"} functions are not allowed in GROUP BY`,
+        );
       }
       resolved.push(copyLowered(item.expression));
       continue;
@@ -19529,6 +19761,17 @@ function lowerSelectBlock(
   };
   if (
     recordDeclaredTypes &&
+    parts.groupingSets === undefined &&
+    [
+      ...parts.select.map((item) => item.expression),
+      ...parts.having.flatMap(({ left, right }) => [left, right]),
+      ...parts.orderBy.map((order) => order.expression),
+    ].some(containsGrouping)
+  )
+    // GROUPING over a plain GROUP BY: one set, which leaves no key out.
+    parts = { ...parts, groupingSets: [parts.groupBy], groupBy: [] };
+  if (
+    recordDeclaredTypes &&
     columnsOf === undefined &&
     parts.groupingSets !== undefined &&
     parts.groupingSets.length > 0 &&
@@ -19562,7 +19805,8 @@ function lowerSelectBlock(
         }),
     );
     const lookupCols = columnsOf ?? ((): undefined => undefined);
-    if (columnsOf === undefined && parts.groupingSets.length > 1) {
+    const allGroups = recordDeclaredTypes && readsAllGroups(parts);
+    if (columnsOf === undefined && (allGroups || parts.groupingSets.length > 1)) {
       const subBlockNeedsSchema = (sub: CompiledQuery): boolean => {
         for (const s of [sub.base, ...sub.joins]) {
           if (s.columnAliases === undefined && sourceWildcardColumns(s, lookupCols) === undefined) {
@@ -19586,7 +19830,13 @@ function lowerSelectBlock(
         }
         return childExpressions(expr).some(exprNeedsSubquerySchema);
       };
-      if (parts.select.some((item) => exprNeedsSubquerySchema(item.expression))) {
+      if (
+        parts.select.some((item) => exprNeedsSubquerySchema(item.expression)) ||
+        (allGroups &&
+          parts.having.some(
+            ({ left, right }) => exprNeedsSubquerySchema(left) || exprNeedsSubquerySchema(right),
+          ))
+      ) {
         return pendingSelectBlock(parts);
       }
     }
@@ -19619,7 +19869,7 @@ function lowerSelectBlock(
         );
       }
     }
-    const checkOrderExpr = (expr: Expression, isTopLevel: boolean): "ok" | "defer" => {
+    const checkGroupExpr = (expr: Expression, isTopLevel: boolean): "ok" | "defer" => {
       if (isAggregateCall(expr)) return "ok";
       if (
         universe.has(encodeQueryIdentity(expr)) ||
@@ -19638,7 +19888,7 @@ function lowerSelectBlock(
           if (isTopLevel && selectAliases.has(colParts.column)) return "ok";
           const coerced = ownership?.mergedExprOf(colParts.column);
           if (coerced !== undefined) {
-            return checkOrderExpr(coerced, false);
+            return checkGroupExpr(coerced, false);
           }
           if (ownership !== undefined) {
             if (ownership.ambiguous.has(colParts.column)) {
@@ -19687,14 +19937,32 @@ function lowerSelectBlock(
       }
       if (expr.kind === "subquery" || expr.kind === "exists") return "ok";
       for (const child of childExpressions(expr)) {
-        if (checkOrderExpr(child, false) === "defer") return "defer";
+        if (checkGroupExpr(child, false) === "defer") return "defer";
       }
       return "ok";
     };
     for (const order of parts.orderBy) {
-      if (checkOrderExpr(order.expression, true) === "defer") {
+      if (checkGroupExpr(order.expression, true) === "defer") {
         return pendingSelectBlock(parts);
       }
+    }
+    if (allGroups) {
+      const read = [
+        ...parts.select.map((item) => item.expression),
+        ...parts.having.flatMap(({ left, right }) => [left, right]),
+      ];
+      if (read.some((expression) => checkGroupExpr(expression, false) === "defer"))
+        return pendingSelectBlock(parts);
+      const staged = stageGroupingSets(
+        parts,
+        parts.groupingSets,
+        (expression) => normalizeBlockGroupingExpr(expression, ownership, sourceAliases),
+        selectAliases,
+        nextSequence,
+        columnsOf,
+        columnTypeOf,
+      );
+      return lowerSelectBlock(staged, nextSequence, columnsOf, columnTypeOf);
     }
     return desugarGroupingSets(parts, nextSequence, columnsOf, columnTypeOf);
   }
@@ -20594,6 +20862,10 @@ export function expandNaturalJoins(
         const owner = preceding.find((source) => columnsFor(source).includes(name));
         if (owner !== undefined) shared.push({ left: owner.alias, name });
       }
+      markMergedJoinColumns(
+        join,
+        shared.map(({ name }) => name),
+      );
       delete join.natural;
       if (shared.length === 0) {
         // No shared column: the standard's degenerate natural join is a cross join.
@@ -20626,6 +20898,8 @@ export function expandNaturalJoins(
   return expanded;
 }
 
+type ColumnsOf = (tableName: string) => readonly string[] | undefined;
+
 /** The column list as it was written, by the whole list that `completeColumnLists` made of it. */
 const writtenColumnLists = new WeakMap<readonly string[], readonly string[]>();
 
@@ -20636,23 +20910,34 @@ const writtenColumnLists = new WeakMap<readonly string[], readonly string[]>();
  */
 export function completeColumnLists(
   plan: Pick<CompiledQuery, "base" | "joins"> & Partial<CompiledQuery>,
-  columnsOf: (tableName: string) => readonly string[] | undefined,
+  columnsOf: ColumnsOf,
+  outputsOf: (block: CompiledQuery, columnsOf: ColumnsOf) => readonly string[] | undefined,
 ): void {
+  const complete = (list: readonly string[], columns: readonly string[] | undefined): string[] => {
+    const written = writtenColumnLists.get(list) ?? list;
+    const whole = [...written, ...(columns ?? []).slice(written.length)];
+    if (whole.length > written.length) writtenColumnLists.set(whole, written);
+    return whole;
+  };
   for (const source of [plan.base, ...plan.joins]) {
     if (source.columnAliases === undefined) continue;
-    const written = writtenColumnLists.get(source.columnAliases) ?? source.columnAliases;
-    const columns = sourceWildcardColumns(source, columnsOf);
-    if (columns === undefined || columns.length <= written.length) {
-      source.columnAliases = [...written];
-      continue;
-    }
-    source.columnAliases = [...written, ...columns.slice(written.length)];
-    writtenColumnLists.set(source.columnAliases, written);
+    const body = source.recursive?.base;
+    const columns = body === undefined ? undefined : outputsOf(body, columnsOf);
+    source.columnAliases = complete(
+      source.columnAliases,
+      columns ?? sourceWildcardColumns(source, columnsOf),
+    );
   }
   const visit = (inner: CompiledQuery): void => {
-    completeColumnLists(inner, columnsOf);
+    completeColumnLists(inner, columnsOf, outputsOf);
   };
   if (plan.select === undefined) return;
+  const pending = plan.pendingOutputAliases;
+  if (pending !== undefined) {
+    const { pendingOutputAliases, ...block } = plan as CompiledQuery;
+    void pendingOutputAliases;
+    pending.columns = complete(pending.columns, outputsOf(block, columnsOf));
+  }
   forEachNestedBlock(plan as CompiledQuery, visit);
   forEachSubqueryBlock(plan as CompiledQuery, visit);
 }
@@ -20678,7 +20963,7 @@ export function expandSourceColumnAliases(
     }
     if (columns.length !== names.length) {
       throw new TypeError(
-        `Column alias list must match the table's column count: ${source.table} has ${String(columns.length)}`,
+        `table "${source.alias}" has ${String(columns.length)} columns available but ${String(names.length)} columns specified`,
       );
     }
     // The projection reads from the source exactly as it stands — which for an expanded view is
@@ -21472,13 +21757,29 @@ function namingMember(block: CompiledQuery): CompiledQuery {
     : block;
 }
 
+/** A CTE, as messages name it. */
+const withQuery = (name: string): string => `WITH query "${name}"`;
+
+/**
+ * Names for a select list that is not known yet. `WITH q(a, b) AS (SELECT * …) … FROM q r(c)`: a
+ * second list hides only the names it covers.
+ */
+function addPendingNames(block: CompiledQuery, columns: readonly string[], name: string): void {
+  const before = block.pendingOutputAliases?.columns ?? [];
+  block.pendingOutputAliases = {
+    columns: [...columns, ...before.slice(columns.length)],
+    sourceName: name,
+  };
+}
+
+/** `name` is the relation the names are for, as messages show it. */
 function renameBlockOutputs(block: CompiledQuery, columns: readonly string[], name: string): void {
   // Set-operation output names come from the first member. Its width may itself be pending on a
   // wildcard, so preserve the alias list on the compound until all members have schema-bound.
   if (block.base.union !== undefined && block.select[0]?.expression.kind === "wildcard") {
     const first = block.base.union.blocks[0];
     if (first === undefined || planHasPendingSelectShapes(first)) {
-      block.pendingOutputAliases = { columns: [...columns], sourceName: name };
+      addPendingNames(block, columns, name);
       return;
     }
     const named = namingMember(first);
@@ -21488,7 +21789,7 @@ function renameBlockOutputs(block: CompiledQuery, columns: readonly string[], na
     return;
   }
   if (block.pendingSelectShape !== undefined) {
-    block.pendingOutputAliases = { columns: [...columns], sourceName: name };
+    addPendingNames(block, columns, name);
     return;
   }
   if (block.select.some((item) => item.expression.kind === "wildcard")) {
@@ -21498,21 +21799,17 @@ function renameBlockOutputs(block: CompiledQuery, columns: readonly string[], na
     if (name === ARRAY_SUBQUERY) throw new TypeError("subquery must return only one column");
     if (name === ROW_ASSIGNMENT)
       throw new TypeError("number of columns does not match number of values");
-    if (name === "derived table") {
-      throw new TypeError("Column alias list must match the derived table's column count");
-    }
-    if (recordDeclaredTypes && columns.length > block.select.length)
+    // The list may name only the first columns.
+    if (!recordDeclaredTypes || columns.length > block.select.length)
       throw new TypeError(
-        `WITH query "${name}" has ${String(block.select.length)} columns available but ${String(columns.length)} columns specified`,
+        `${name} has ${String(block.select.length)} columns available but ${String(columns.length)} columns specified`,
       );
-    throw new TypeError(
-      `CTE ${name} declares ${String(columns.length)} columns but selects ${String(block.select.length)}`,
-    );
   }
   const oldSelect = block.select;
   const seenAliases = new Set<string>();
   block.select = oldSelect.map((item, index) => {
-    const base = columns[index] ?? item.alias;
+    // Under a new list a repeated name may stand alone: `p(a, a) … FROM p q(b)` has b and a.
+    const base = columns[index] ?? ownName(item.alias);
     let uniqueAlias = base;
     if (seenAliases.has(uniqueAlias)) {
       let suffix = 2;
@@ -22470,6 +22767,7 @@ function numberRepeatedOutputs(items: readonly SelectItem[]): void {
     ? new Set(items.filter((item) => !anonymousExpressionItems.has(item)).map((item) => item.alias))
     : undefined;
   const aliases = new Set<string>();
+  const nextSuffix = new Map<string, number>();
   for (const item of items) {
     // Native display labels survive collision numbering; the 0.x binding/output ids stay identical.
     if (recordDeclaredTypes && rowOutputName(item) === undefined)
@@ -22480,9 +22778,10 @@ function numberRepeatedOutputs(items: readonly SelectItem[]): void {
       explicitBases.has(item.alias);
     if (mustDeferAnonymous || aliases.has(item.alias)) {
       const base = item.alias;
-      let suffix = 2;
+      let suffix = nextSuffix.get(base) ?? 2;
       while (aliases.has(numbered(base, suffix))) suffix++;
       item.alias = numbered(base, suffix);
+      nextSuffix.set(base, suffix + 1);
     }
     aliases.add(item.alias);
   }

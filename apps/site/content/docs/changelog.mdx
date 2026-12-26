@@ -372,7 +372,9 @@ for the semver and stored-format compatibility policy.
     `random()` or `nextval()`.
   - `NULLIF(a, b)` with a random `a`, which was computed twice.
   - `ORDER BY status::text` on an enum column with a `LIMIT` or a window.
-  - `JSON_TABLE` columns with numbers past `2^53` or with more than 15 digits, which were rounded.
+  - `JSON_TABLE` columns with numbers past `2^53` or with more than 15 digits, which were rounded, and
+    a number in a `TIMESTAMP` column, which became a date. A value that the column's type cannot read
+    is `NULL` now, where many were an error; `1.50` keeps its zero; and `JSON` and `JSONB` columns work.
   - `MERGE ... THEN INSERT VALUES (...)` with too many values, which dropped the last ones, and
     `FORMAT('%2$s %1$s %s', ...)`, whose plain `%s` now takes the argument after the numbered one.
   - `->` and `->>`, which could return an empty string instead of `NULL` after a very long row.
@@ -393,6 +395,43 @@ for the semver and stored-format compatibility policy.
   collation, and quotes and comments work in every definition and default. `QUOTE_LITERAL()` takes a
   value of any type, and an integer constant past `2^53` returns as a `bigint`.
   `VALUES (NULL), (NULL), (3)` is a column of integers.
+- **Column lists after a source name (`@minnowdb/core`).** `FROM (SELECT ...) q(x)`, a `VALUES` list, a
+  `LATERAL` subquery, and `WITH q(x) AS (...)` may name only the first columns, as in PostgreSQL. The
+  others keep their names. `WITH RECURSIVE r ... FROM r q(x)` works, and too many names fail with
+  `42P10`. `to_jsonb(q)` and the other JSON functions over `FROM t q(x)` returned only the columns in
+  the list. They return the whole row now, with the names of the table.
+- **Savepoints (`@minnowdb/core`).** `SET TRANSACTION READ ONLY` after a `SAVEPOINT` ends with
+  `RELEASE SAVEPOINT`, as in PostgreSQL. The rest of the transaction stayed read-only (`25006`).
+- **`NATURAL JOIN` (`@minnowdb/core`).** A subquery without `FROM` and a `LATERAL` query may use the shared
+  column of a `NATURAL JOIN`: `SELECT (SELECT id) FROM a NATURAL JOIN b`. It failed with `42702`.
+- **Windows over `ROLLUP`, `CUBE`, and `GROUPING SETS` (`@minnowdb/core`).** A window function in such a
+  query was computed for each grouping set alone, so `SUM(COUNT(*)) OVER ()` and `RANK()` gave wrong
+  values. It reads all the groups now, as in PostgreSQL. `SELECT DISTINCT`, `DISTINCT ON`, and `HAVING`
+  over a `GROUP BY` column or `GROUPING(...)` work in these queries too, and `GROUPING(...)` works with a
+  plain `GROUP BY`.
+- **More PostgreSQL spellings (`@minnowdb/core`).** `TRIM(LEADING 'x')`, `TRIM(BOTH a, 'xy')`, and
+  `TRIM(FROM a)`; `CURRENT_TIMESTAMP(3)` and any greater precision; a `RETURNING` label without `AS`
+  (`RETURNING id key`); `[[]]` as an array parameter, which is the empty array; and a subquery or
+  `JSON_TABLE` in `FROM` without an alias.
+- **SQL that should fail (`@minnowdb/core`).** `LAG('x')`, `FIRST_VALUE(NULL)`, `ANY_VALUE('x')`,
+  `JSON_AGG('x')`, and `MODE()` or `PERCENTILE_DISC` over `'x'` fail with `42804`, and `ARRAY_AGG('x')`
+  with `42725`, as in PostgreSQL. Give the value a type: `LAG('x'::text)`.
+- **Errors that did not say enough (`@minnowdb/core`).** A batch write whose rows name different columns
+  fails with `ParameterBindError` (`08P01`) instead of a plain `TypeError`. When a trigger needs
+  something that you drop, rename, or change, the error names the trigger and says why, and it always
+  has `2BP01`. So does `migrate()` when it cannot drop or rename a column that a `CHECK`, a foreign key, an
+  index, or a generated column uses. Calling `is_json()` is `42883`.
+- **Error codes (`@minnowdb/core`).** About 40 errors had the general code `42601` (syntax error) or no
+  `sqlState`. They have PostgreSQL's code now: for example `42803` for an aggregate in `UPDATE ... SET`,
+  `42P10` for a `DISTINCT ON` that does not match `ORDER BY`, `42703` for an unknown column in a `CHECK`,
+  `42710` for two constraints with one name, `42804` for a foreign key with another type, and `22023` for
+  `VARCHAR(0)`. A statement on the wrong kind of object, such as `DROP TABLE` with the name of a view,
+  fails with `42809`, also with `IF EXISTS`; before, it said that the object does not exist or did
+  nothing. A write to a view fails with `0A000`, and so does SQL that is correct but that Minnow does
+  not run, such as `CUBE` of six expressions. A SQL statement that is too large fails with `54000`, and
+  a full-text query parameter that is not a string with `22023`.
+- **Wide `SELECT` lists (`@minnowdb/core`).** Planning a list of many expressions without names took time
+  with the square of their number: 1.6 s for 4,000, and 0.06 s now.
 - **Foreign keys (`@minnowdb/core`).** With `ON UPDATE CASCADE`, children stay with their own parent when
   an `UPDATE` moves keys between rows. When a `DELETE` reaches a table through two foreign keys, the
   actions run in PostgreSQL's order; before, a `CASCADE` could delete rows that a `RESTRICT` key

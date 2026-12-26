@@ -243,6 +243,11 @@ export type Expression =
       /** On a numeric or character CAST target, only under `compileWithDeclaredTypes`. */
       declaredTypeName?: DeclaredNumericTypeName;
       declaredLength?: DeclaredTextLength;
+      /**
+       * On a CAST target: this is a JSON_TABLE cell. Text that the type's input refuses (22xxx) is
+       * NULL (`NULL ON ERROR`), and JSON has the spelling JSONB gives it.
+       */
+      jsonTable?: true;
     }
   /** A `?` or `$n` placeholder; `index` is 0-based. Replaced by a literal at bind time. */
   | { kind: "parameter"; index: number }

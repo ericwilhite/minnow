@@ -261,7 +261,7 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
     error:
       "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE is not supported: the engine has one isolation level",
     notes:
-      "Every transaction reads one snapshot and commits atomically, which satisfies READ UNCOMMITTED, READ COMMITTED, and REPEATABLE READ, so those levels are accepted in SET TRANSACTION and BEGIN. SERIALIZABLE promises more than that and is refused rather than silently downgraded.",
+      "Every transaction reads one snapshot and commits atomically, which satisfies READ UNCOMMITTED, READ COMMITTED, and REPEATABLE READ, so those levels are accepted in SET TRANSACTION and BEGIN. The default is REPEATABLE READ, not READ COMMITTED as in PostgreSQL, and another level after the first statement of the transaction fails with 25001. SERIALIZABLE promises more than that and is refused rather than silently downgraded.",
   },
   {
     id: "transaction.lock-table",

@@ -120,7 +120,10 @@ for (const seed of seedsFor("next-trigger-catalog", [0xb7c4, 0xb7c5]))
               "DROP TABLE audit",
             ]) {
               expect(() => native.lowerer.lower(sql, native.context())).toThrow(
-                expect.objectContaining({ sqlState: "2BP01" }),
+                expect.objectContaining({
+                  sqlState: "2BP01",
+                  message: expect.stringContaining('trigger "tr" on table "src"') as string,
+                }),
               );
               expect(await runs(sql), sql).toBe(false);
             }
@@ -257,6 +260,56 @@ it("keeps required trigger INSERT defaults through managed-schema changes", asyn
       }),
     ).rejects.toMatchObject({ code: "MINNOW_CATALOG_CHANGE" });
     expect(native.harness.path.catalog.table(target.id)?.columns[1]?.defaultSql).toBe("17");
+  } finally {
+    await native.close();
+  }
+});
+
+it("says which change a trigger does not allow, which trigger, and what it needs", async () => {
+  const native = await new StorageCore().open();
+  try {
+    for (const sql of [
+      "CREATE TYPE mood AS ENUM ('a', 'b')",
+      "CREATE SEQUENCE ids",
+      "CREATE TABLE src (id INT PRIMARY KEY, n INT, m mood)",
+      "CREATE TABLE named (id INT, n INT NOT NULL DEFAULT 1, spare INT)",
+      "CREATE TABLE bare (id INT, n INT)",
+      "CREATE TRIGGER other AFTER DELETE ON src BEGIN INSERT INTO named (id) VALUES (OLD.id); END",
+      "CREATE TRIGGER t1 AFTER INSERT ON src BEGIN INSERT INTO named (id) VALUES (nextval('ids')); END",
+      "CREATE TRIGGER t2 AFTER UPDATE ON src BEGIN INSERT INTO bare VALUES (NEW.id, 1); END",
+    ])
+      await native.execute(sql);
+    const list =
+      "inserts into the table without a column list, so it needs its columns as they are";
+    const value = "inserts into the table without a value for the column, which has no default";
+    for (const [sql, message] of [
+      ["DROP TABLE named", 'cannot drop table "named": trigger "other" on table "src" uses it'],
+      ["DROP SEQUENCE ids", 'cannot drop sequence "ids": trigger "t1" on table "src" uses it'],
+      [
+        "ALTER TABLE named DROP COLUMN id",
+        'cannot drop column "id" of table "named": trigger "other" on table "src" uses it',
+      ],
+      [
+        "ALTER TABLE src RENAME COLUMN id TO key",
+        'cannot rename column "id" of table "src": trigger "other" on table "src" uses it',
+      ],
+      [
+        "ALTER TABLE named ALTER COLUMN n DROP DEFAULT",
+        `cannot change column "n" of table "named": trigger "other" on table "src" ${value}`,
+      ],
+      [
+        "ALTER TABLE bare ADD COLUMN extra INT",
+        `cannot add column "extra" to table "bare": trigger "t2" on table "src" ${list}`,
+      ],
+      [
+        "ALTER TABLE bare DROP COLUMN n",
+        'cannot drop column "n" of table "bare": trigger "t2" on table "src" uses it',
+      ],
+    ] as const)
+      await expect(native.execute(sql), sql).rejects.toMatchObject({ sqlState: "2BP01", message });
+    // What no trigger uses is free.
+    await native.execute("ALTER TABLE named DROP COLUMN spare");
+    await native.execute("ALTER TABLE src DROP COLUMN n");
   } finally {
     await native.close();
   }

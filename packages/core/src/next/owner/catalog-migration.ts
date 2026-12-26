@@ -1,5 +1,6 @@
 /** Atomic native schema migration. The shipped planner owns proofs and managed-drop policy. */
 import {
+  ColumnInUseError,
   planMigration,
   isDestructiveStep,
   type AnyTable,
@@ -46,7 +47,12 @@ function planCatalog(
       migrationBackfill(name, column, value, catalog),
     [planNativeSchema]: nativeMigrationHooks,
   };
-  return planMigration(inspectCatalog(catalog), definition, planningOptions);
+  try {
+    return planMigration(inspectCatalog(catalog), definition, planningOptions);
+  } catch (error) {
+    if (!(error instanceof ColumnInUseError)) throw error;
+    throw new PlanningError(error.message, "2BP01", { cause: error });
+  }
 }
 
 export async function migrateCatalog(

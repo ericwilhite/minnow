@@ -181,6 +181,19 @@ ORDER BY revenue DESC
 
 As in PostgreSQL, `AVG` over a `SMALLINT`, `INTEGER`, `BIGINT`, or `NUMERIC` column returns an exact `NUMERIC`, which arrives in JavaScript as a string. Cast it when you want a number: `AVG(quantity)::DOUBLE PRECISION`. `AVG` over a float column returns a number.
 
+With `ROLLUP`, `CUBE`, and `GROUPING SETS`, `GROUPING(column)` tells a total from a real `NULL`. Window functions, `DISTINCT`, and `HAVING` read all the groups together, totals included:
+
+```sql
+SELECT p.category,
+       SUM(i.quantity) AS units,
+       RANK() OVER (PARTITION BY GROUPING(p.category) ORDER BY SUM(i.quantity) DESC) AS place
+FROM order_items i
+JOIN products p ON p.product_id = i.product_id
+GROUP BY ROLLUP (p.category)
+HAVING GROUPING(p.category) = 1 OR p.category <> 'Tea'
+ORDER BY GROUPING(p.category), place
+```
+
 Grab the latest row per group with PostgreSQL's `DISTINCT ON`:
 
 ```sql
@@ -295,6 +308,10 @@ FROM JSON_TABLE(
   '$[*]' COLUMNS (sku TEXT PATH '$.sku', qty INTEGER PATH '$.qty')
 ) AS item
 ```
+
+A value that the column's type cannot read is `NULL`, as in PostgreSQL. For example, `"two"` is `NULL`
+in an `INTEGER` column. A `JSON` or `JSONB` column takes the value as it is, objects and arrays
+included. In any other column, an object or an array is `NULL`.
 
 ## Common table expressions (CTEs) & series
 

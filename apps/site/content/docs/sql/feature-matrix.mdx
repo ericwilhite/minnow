@@ -17,3 +17,64 @@ Minnow targets PostgreSQL's SQL dialect and verifies its behavior against Postgr
 
 - **Exact JS types:** `BIGINT` returns `bigint` (`COUNT(*)` returns `number`), `NUMERIC` returns exact `string`, `TIMESTAMP`/`TIMESTAMPTZ` returns microsecond ISO 8601 `string`, `BYTEA` (via `column.bytea()`) returns `Uint8Array`, and arrays return JS arrays.
 - **No server extensions or `pg_*` catalogs:** Use `db.describeCatalog()` to inspect tables, columns, indexes, views, enums, sequences, and triggers instead of querying `pg_catalog`.
+
+## Small differences
+
+PostgreSQL runs this SQL too, but Minnow does not, or not in the same way. SQL that Minnow does not run
+fails with an error that has a `sqlState`.
+
+**Queries**
+
+- `generate_series()` takes integers or timestamps, not decimals (`generate_series(0.5, 2)`), and its
+  arguments cannot use columns of other tables (`FROM t, generate_series(1, t.n)`). It works only in
+  `FROM`. In `generate_series(1, 2) AS q(x)`, `to_jsonb(q)` gives `{"x": 1}`, where PostgreSQL gives `1`.
+- `SELECT DISTINCT ON (2) *` is refused, and so is `SELECT DISTINCT ON (a) * ... ORDER BY 2`. Name the
+  columns instead of using their positions.
+- `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, and `NTILE` need an `ORDER BY` inside `OVER (...)`, and the
+  number that `NTH_VALUE` and `NTILE` take is a constant.
+- `CUBE` takes at most 5 expressions. In a query with `ROLLUP`, `CUBE`, or `GROUPING SETS`, a subquery
+  cannot use a column of the outer `GROUP BY`.
+- The JSON aggregates (`JSON_AGG`, `JSONB_AGG`, `JSON_ARRAYAGG`, `JSON_OBJECTAGG`) do not work with
+  `OVER (...)`.
+- A row inside a row, as in `(a, (b, c)) = (1, (2, 3))`, is refused.
+- A whole row is a value only inside the JSON functions, and only in the query that has the table in its
+  `FROM`: `to_jsonb(t)` works, `SELECT t`, `COUNT(t)`, and `to_jsonb(t.*)` do not.
+- A function name in double quotes (`"upper"('a')`) is refused.
+- A parameter that nothing else gives a type, as in `LAG($1)`, takes the type of its value. PostgreSQL
+  refuses it (`42804`).
+
+**Numbers, dates, and arrays**
+
+- An integer result that is not a `BIGINT` must fit a JavaScript number. `9007199254740990 + 5` fails with
+  `22003`. Write `(9007199254740990 + 5)::bigint` to get a `bigint`.
+- `CURRENT_TIMESTAMP`, `LOCALTIMESTAMP`, `CURRENT_TIME`, and `LOCALTIME` have milliseconds. They take a
+  precision of 3 or more, and refuse a smaller one. They also accept empty parentheses.
+- `TIMESTAMP(p)` takes only a precision of 6, and there is no cast to `CHAR(n)`.
+- `TIME` text has a time only: `'2024-01-02 03:04:05'::time` and `'03:04:05+02'::time` are refused.
+- The words `now`, `today`, `tomorrow`, and `yesterday` are not date text. Use `CURRENT_DATE` and
+  `CURRENT_TIMESTAMP`.
+
+**Statements**
+
+- `MERGE` has no `WHEN NOT MATCHED BY SOURCE`. Run a `DELETE ... WHERE NOT EXISTS (...)` beside it.
+- `ON CONFLICT ... DO UPDATE` cannot set a column of the conflict key. Change the key with an `UPDATE`.
+- A transaction is `REPEATABLE READ` unless you set another level. PostgreSQL starts with
+  `READ COMMITTED`. `SERIALIZABLE` is refused.
+- `DROP TABLE ... CASCADE` and `DROP COLUMN ... CASCADE` are refused. Drop what depends on it first.
+- A trigger body is checked when you create the trigger, so a wrong column or type fails there. PostgreSQL
+  checks a function body when it runs.
+- A generated column can turn a date or a timestamp into text (`'at ' || at`). PostgreSQL refuses it.
+- `CREATE TYPE ... AS ENUM ()` needs at least one value.
+- Views are read-only. An `INSERT`, `UPDATE`, or `DELETE` on a view fails with `0A000`.
+- A foreign key column has exactly the type of the key: an `INTEGER` column cannot reference a `BIGINT`
+  key, and `VARCHAR(10)` cannot reference `TEXT` (`42804`).
+- The name of a `UNIQUE` or `PRIMARY KEY` constraint after a column (`a INT CONSTRAINT x UNIQUE`) is
+  ignored. A `UNIQUE` constraint may have the name of a constraint or an index of another table.
+- `CREATE TABLE t ()` needs at least one column, and `RETURNING *` stands alone (`RETURNING *, id` is
+  refused).
+- `SET name = value` accepts every setting name and ignores it. Only `SET TIME ZONE` and
+  `SET TRANSACTION` do something.
+- Some wrong SQL has a less exact code: `LIMIT 'x'` or `UPPER(a) OVER ()` is a syntax error (`42601`),
+  where PostgreSQL has a code of its own.
+- An `INSERT` in a trigger body without a column list gives a value for every column. See
+  [Triggers](/docs/sql/triggers#supported-syntax-and-rules).
