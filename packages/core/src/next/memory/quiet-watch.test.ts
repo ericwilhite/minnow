@@ -409,15 +409,19 @@ it("tells a reader that keeps rows of its own that only the writer's memory was 
 
 it.each([
   ["it would fit without the other", 0, true],
-  ["the transaction's rows are in its way too", 2, false],
+  ["the live query is in its way too", 1, false],
 ])(
-  "refuses the younger of two readers beside an open transaction when for the older %s",
+  "refuses the younger of two readers beside a live query first when for the older %s",
   async (...of) => {
     const [, more, ends] = of;
-    const { governor, state, ask, hold } = await setup();
-    const rows = await hold("query of the transaction", 1);
-    state.taken = state.idle = true;
-    state.kept = [rows];
+    const { governor, ask, hold } = await setup();
+    const cache = governor.registerCache({
+      label: "live queries",
+      evictableBytes: 0,
+      pinnedBytes: 1,
+      evict: () => 0,
+    });
+    expect(cache.charge(1)).toBe(true);
     const mine = await hold("older reader's rows", 2 * MiB),
       theirs = await hold("younger reader's rows", MiB);
     // Beside the idle writer, whose figure says that all it keeps can come back.
@@ -426,17 +430,14 @@ it.each([
     const younger = ask("younger", free + 2 * MiB + more, {
       holdings: () => ({ grants: [theirs] }),
     });
-    if (ends) {
-      expect(await after(younger)).toMatchObject({ ...refused, overCap: false });
-      expect(await after(older, 0)).toBe(PENDING);
-      theirs.close();
-      expect(await after(older)).toBe("served");
-    } else {
-      expect(await after(younger)).toBe(PENDING);
-      expect(await after(older, 0)).toBe(PENDING);
-    }
+    expect(await after(younger)).toMatchObject({ ...refused, overCap: false });
+    expect(await after(older, 0)).toBe(PENDING);
+    theirs.close();
+    if (ends) expect(await after(older)).toBe("served");
+    else expect(await after(older)).toMatchObject({ ...refused, overCap: false });
     mine.close();
-    rows.close();
+    cache.release(1);
+    cache.unregister();
   },
 );
 
@@ -487,6 +488,46 @@ it("refuses a statement's wait for work that waits for the statement", async () 
   expect(wait.error).toMatchObject(refused);
   // The writer's own work is never refused: it is served once the statement has unwound.
   expect(await after(flush, QUIET_TICK_MS)).toBe(PENDING);
+});
+
+/** Asks again 1 ms after each answer, until the case ends. Counts its refusals. */
+const askingAgain = (ask: () => Promise<Outcome>) => {
+  const client = { on: true, refusals: 0 };
+  opened.push({
+    close: () => {
+      client.on = false;
+    },
+  });
+  void (async () => {
+    while (client.on) {
+      if ((await ask()) !== "served") client.refusals += 1;
+      await pause(1);
+    }
+  })();
+  return client;
+};
+
+it.each([
+  ["has room", 1],
+  ["lacks room", SHORT],
+])("ends a wait for work beside a client that asks again and %s", async (_, bytes) => {
+  const { governor, ask, statement } = await setup();
+  statement([]);
+  void ask("flush", SHORT, { growth: "background" });
+  const wait = work(governor, { bytes: SHORT });
+  const client = askingAgain(() => ask("reader", bytes));
+  await pause();
+  expect(wait.error).toMatchObject(refused);
+  expect(client.refusals).toBeGreaterThan(0);
+});
+
+it("ends a write that lacks room beside a client that asks again and lacks room too", async () => {
+  const { ask, statement } = await setup();
+  statement([]);
+  const commit = ask("commit", SHORT, { growth: "awaited" });
+  const client = askingAgain(() => ask("reader", SHORT));
+  expect(await after(commit)).toMatchObject(refused);
+  expect(client.refusals).toBeGreaterThan(0);
 });
 
 it("refuses a request before a wait for work, which may be all that wait needs", async () => {
@@ -573,20 +614,21 @@ async function heldBack(first: "keeps memory" | "keeps nothing", bytes: number) 
   );
   for (let i = 0; i < SESSION_BYPASS_LIMIT; i++)
     expect(await after(ask("other", 1, { holdings: () => ({ grants: [others] }) }))).toBe("served");
+  // A refused statement gives back what it keeps.
+  void passed.then(() => rows?.close());
   const behind = ask("query#1/buffers", bytes, turn);
   return { ...test, passed, behind, others };
 }
 
 it.each(["keeps memory", "keeps nothing"] as const)(
-  "lets those behind a request that goes first have their turn once nothing runs: it %s",
+  "refuses a request that goes first and lacks room once nothing runs, not those behind it: it %s",
   async (first) => {
-    const { governor, passed, behind, others } = await heldBack(first, MiB);
+    const { passed, behind, others } = await heldBack(first, MiB);
     // While another query runs, its end may serve the one that was passed: the order stands.
     expect(await after(behind)).toBe(PENDING);
     others.close();
+    expect(await after(passed)).toMatchObject(refused);
     expect(await after(behind)).toBe("served");
-    expect(await after(passed, 0)).toBe(PENDING);
-    expect(governor.queueLengths.session + governor.queueLengths.admissions).toBe(1);
   },
 );
 
@@ -595,7 +637,8 @@ it.each(["keeps memory", "keeps nothing"] as const)(
   async (first) => {
     const { behind, others } = await heldBack(first, SHORT);
     others.close();
-    expect(await after(behind)).toMatchObject(refused);
+    // After the one that goes first, if that keeps the line from being looked at.
+    expect(await after(behind, 3 * QUIET_TICKS * QUIET_TICK_MS)).toMatchObject(refused);
   },
 );
 

@@ -143,7 +143,7 @@ everything the waiting session requests keep. One that needs their memory waits 
   can return memory. The turnstile opens when that request is served, or when the writer goes idle
   and the request still cannot be served. A writer that keeps memory while it waits skips it.
 - A request that goes first holds back those behind it only while something runs that could serve it.
-  When nothing does, the backstop ends its precedence and looks at those behind it again.
+  When nothing does, the backstop refuses it, since it lacks room, and those behind it get theirs.
 - Every place that frees the writer's slot reports the end of the turn, a cancelled `begin` and
   maintenance too. One that did not would leave new writers at the turnstile.
 
@@ -198,9 +198,11 @@ runs could free memory, the youngest waiting statement is refused.
   they are read or closed.
 - **What is left waiting.** A request without the turn waits for another connection's open
   transaction while that transaction's caller has the next move. Its idle timeout ends the wait.
-  When two such requests wait for each other, the youngest that is in another's way is refused.
 - **Who is refused.** The youngest that lacks room. One that has room only waits for its place in
   line, and is served once the one it waits behind has gone.
+- **Newcomers do not go first.** Once the watch has refused one of those in line, a request that came
+  later is refused only when none of them waits any more. Else a client that asks again after every
+  refusal would be refused for ever, and the write it is stuck beside would never end.
 - **Repeats must end.** An attempt that is refused metadata starts again from nothing. From its second
   refusal on, `MetadataBudget.retry` also gives it as much ahead as it has grown by so far, when
   that is free. Without this, a flush could start over for every few hundred bytes.
