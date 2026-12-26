@@ -379,3 +379,41 @@ for (const seed of seedsFor("next-parameter-codes", [0x5c01, 0x5c02]))
     expect(wrong).toEqual([]);
     reach.assertReached();
   }, 300_000);
+
+it("reads an array of empty arrays as the empty array, at any depth", async () => {
+  const shapes = [
+    [],
+    [[]],
+    [[], []],
+    [[[]], [[]]],
+    [[[], []]],
+    [[1]],
+    [
+      [1, 2],
+      [3, null],
+    ],
+    [[], [1]],
+    [[1], []],
+    [[], [[]]],
+  ];
+  for (const type of ["integer", "text", "double precision", "date"])
+    for (const value of shapes) {
+      const written = JSON.stringify(value);
+      const sql = `SELECT cardinality($1::${type}[])::integer AS n`;
+      // Dates and texts take the numbers as text.
+      const given = JSON.parse(
+        written.replace(/\d/gu, (digit) =>
+          type === "date" ? `"2024-01-0${digit}"` : type === "text" ? `"${digit}"` : digit,
+        ),
+      ) as never;
+      const expected = await pg.query<{ n: number }>(sql, [given]).then(
+        (result) => result.rows[0]?.n,
+        () => "refused",
+      );
+      const actual = await db.query(sql, [given]).then(
+        (result) => result.tuples()[0]?.[0],
+        () => "refused",
+      );
+      expect(actual, `${sql} ${written}`).toBe(expected);
+    }
+});
