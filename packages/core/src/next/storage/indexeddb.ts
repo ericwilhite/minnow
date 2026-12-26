@@ -1,14 +1,14 @@
 /**
  * The IndexedDB backend: the store contract (contract.ts) for browsers without OPFS (Safari and
- * Firefox private browsing, storage probe 2026-11-05), over an `IdbDatabaseLike` (idb-like.ts):
+ * Firefox private browsing), over an `IdbDatabaseLike` (idb-like.ts):
  * the platform's IndexedDB in browsers, the simulated one (sim-idb.ts) in the storage kit.
  *
  * ## Fence (`epoch`)
  * Acquisition takes the Web Lock, then bumps a durable epoch record in one strict transaction.
  * Every transaction, reads included, reads the epoch first, inside itself, and aborts with
  * `OwnershipLostError` if it moved, so a stale owner that resumes changes nothing, whatever it
- * staged, and reads nothing a newer owner may have rearranged (review B1-p2d finding 1: OPFS
- * closes a fenced owner's handles, so its reads fail the same way). A stolen lock also fails the
+ * staged, and reads nothing a newer owner may have rearranged (matching OPFS, which closes a
+ * fenced owner's handles so its reads fail the same way). A stolen lock also fails the
  * lease at once.
  *
  * ## Layout (one database `minnow-core:<name>`, eight object stores)
@@ -20,7 +20,7 @@
  *   offset, each with an entry in `data-index`, `log-index` or `spill-index` (offset → length).
  *   Data/log open loads only the last index boundary. Reads select records from the persisted
  *   index; writes select at most two boundary records and delete interior ranges in the same
- *   transaction. Full orphan/missing-record validation runs in audit and test-build open (R25.5).
+ *   transaction. Full orphan/missing-record validation runs in audit and test-build open.
  *   Gaps read as zeros. Freed space
  *   is deleted (`releaseData`), which returns it to the platform: unlike OPFS, IndexedDB does give
  *   quota back.
@@ -137,7 +137,7 @@ export interface IndexedDbBackendOptions {
   /**
    * Run every transaction of the connection through one serialized chain (the default).
    * WebKit can leave IndexedDB blocked for the browser session when a worker dies with two
-   * independent chains of transactions in flight on its connection (DECISIONS.md "Step-down");
+   * independent chains of transactions in flight on its connection;
    * one chain never did (0 of 45 kills in the plain repro, against 3 of 45 with two). False runs
    * independent transactions concurrently (benchmarks).
    */
@@ -169,8 +169,7 @@ export const LOG_COALESCE_BYTES = 64 * 1024;
 
 /**
  * A release of more ranges than this is split into transactions of at most this many, with a task
- * between them (review B1-p2e finding 2: one transaction of 12,000 range deletes held the commit
- * chain). Safe to split: released space is free (no durable root, previous root or pin reaches it,
+ * between them so a large release does not monopolize the commit chain. Safe to split: released space is free (no durable root, previous root or pin reaches it,
  * and the caller reuses it only once the release resolves), so a crash between chunks leaves some
  * of it deleted and some not; what remains only occupies free space until it is reused, and never
  * a byte a root names.
@@ -221,7 +220,7 @@ export const IDB_CLOSE_DRAIN_MS = 500;
 
 /**
  * How long a release waits, after aborting, for those transactions to end before giving up with
- * `ReleaseUnsettledError` (review B1-p2h-2 finding 2: a missing terminal event held the lock).
+ * `ReleaseUnsettledError` so a missing terminal event cannot hold the lock indefinitely.
  */
 export const IDB_ABORT_SETTLE_MS = 1_000;
 

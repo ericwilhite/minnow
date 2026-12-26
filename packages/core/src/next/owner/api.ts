@@ -1,5 +1,5 @@
 /**
- * The public client API of the new core: what an app, the Kysely dialect, the React hooks and the
+ * The public client API: what an app, the Kysely dialect, the React hooks and the
  * devtools panel call. Every context uses it, the owner's own tab included; a context that is not
  * the owner loads this and the protocol only (no engine code).
  *

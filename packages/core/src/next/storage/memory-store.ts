@@ -8,7 +8,7 @@
  *   the capacity, so a reused data space does not reallocate.
  * - The fence is the handle fence, as on OPFS: a file has one open handle at a time, and an owner
  *   whose lock is stolen closes its handles at once (`InvalidStateError` afterwards).
- * - There is no scratch space: spill stays in memory (ruling on B1's open questions).
+ * - There is no scratch space: spill stays in memory.
  */
 import { followAbort } from "../signals.js";
 import {

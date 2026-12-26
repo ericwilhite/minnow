@@ -1,4 +1,4 @@
-/** Side-effect-free production worker entry glue. The per-store worker entries call this. */
+/** Side-effect-free owner worker registration helper used by the `@minnowdb/core/worker/*` entries. */
 import type { StorageBackend } from "../storage/contract.js";
 import type {
   OwnerHost,

@@ -1,11 +1,11 @@
-/** Browser-worker adapter over the existing connector. No engine, backend or worker URL default. */
+/** Browser worker client connector. */
 import { connectClient, type ClientConnectionOptions } from "./client-connect.js";
 import { workerOwner } from "./connector.js";
 import type { MinnowDatabaseClient } from "./database-client.js";
 import type { HostContext } from "./election.js";
 
 export interface WorkerClientOptions extends Omit<ClientConnectionOptions, "startOwner"> {
-  /** Application-relative worker wrapper; it explicitly installs one native store recipe. */
+  /** Factory creating the application's dedicated owner Web Worker. */
   readonly createOwnerWorker: () => Worker;
   readonly platform: HostContext["platform"];
 }

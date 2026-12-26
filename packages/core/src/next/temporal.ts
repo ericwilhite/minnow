@@ -135,9 +135,9 @@ function isoYear(year: number): string {
 }
 
 /**
- * TIMESTAMP[TZ] as the public value (D1): ISO 8601 with exactly six fraction digits,
- * `2024-01-02T03:04:05.123456Z` for TIMESTAMPTZ (an instant, shown in UTC) and the same without
- * `Z` for TIMESTAMP (a wall-clock time with no zone). Years outside 0000–9999 use ISO's expanded
+ * Formats a `TIMESTAMP` or `TIMESTAMPTZ` as ISO 8601 with exactly six fraction digits,
+ * `2024-01-02T03:04:05.123456Z` for `TIMESTAMPTZ` (an instant, shown in UTC) and the same without
+ * `Z` for `TIMESTAMP` (a wall-clock time with no zone). Years outside 0000–9999 use ISO's expanded
  * form (`+012345`, `-000044`); years are astronomical. Infinities are `infinity` / `-infinity`.
  */
 export function formatTimestamp(micros: bigint, zoned: boolean): string {

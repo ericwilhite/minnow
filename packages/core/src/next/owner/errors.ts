@@ -196,7 +196,7 @@ function rehydrateWireError(serialized: WireError, registry: ErrorRegistry): Err
   return error;
 }
 
-/** Defined once for every track (next/errors.ts, next/storage-errors.ts); re-exported for the client API. */
+/** Shared error classes re-exported for the client API. */
 export {
   OwnerUnresponsiveError,
   RequestExpiredError,
