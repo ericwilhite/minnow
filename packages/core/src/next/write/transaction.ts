@@ -1414,6 +1414,15 @@ function rowReadRefusal(error: unknown, available: number): never {
   throw error;
 }
 
+/**
+ * Ends a statement that goes row by row for want of memory: past `rows` changes it is refused with
+ * `refusal`, what stopped it from running in batches.
+ */
+export interface RowLimit {
+  readonly rows: number;
+  readonly refusal: MemoryAdmissionError;
+}
+
 export class StatementImpl implements Statement {
   readonly #checkRefusal = (error: unknown): never =>
     checkRefusal(error, this.tx.hooks.governorFree?.() ?? 0);
@@ -1432,6 +1441,8 @@ export class StatementImpl implements Statement {
   changedRows = 0;
   /** The most rows of a step: fewer once a step was refused memory (`#readStep`). */
   stepRows = MEMORY_CHUNK_ROWS;
+  /** How many rows it may change before it ends with this refusal (`noteChanged`). */
+  rowLimit: RowLimit | null = null;
   /** The accounts of the native root that runs this statement (owner/native-command.ts). */
   rootGrants: (() => ReadonlyArray<import("../memory/governor.js").Grant>) | null = null;
   readonly #start: number;
@@ -1446,6 +1457,12 @@ export class StatementImpl implements Statement {
   readonly readOnly: boolean;
   /** Row triggers run in batches (access/modify.ts `TableRowTriggers`). */
   readonly triggers: StatementOptions["triggers"];
+
+  noteChanged(rows: number): void {
+    this.changedRows += rows;
+    if (this.rowLimit !== null && this.changedRows > this.rowLimit.rows)
+      throw this.rowLimit.refusal;
+  }
 
   get firesTriggers(): boolean {
     return this.triggers !== undefined;
@@ -4421,7 +4438,7 @@ export class TableWriterImpl implements TableWriter {
   ): MaybePromise<void> {
     const tx = this.statement.tx,
       seq = this.statement.seq;
-    this.statement.changedRows += plan.count;
+    this.statement.noteChanged(plan.count);
     const rowIds: number[] | null = !command && this.def.foreignKeys.length > 0 ? [] : null;
     let done = 0;
     const next = (): MaybePromise<void> => {
@@ -5977,7 +5994,7 @@ export class TableWriterImpl implements TableWriter {
   ): MaybePromise<void> {
     const tx = this.statement.tx;
     const ids = from === 0 && count === rowIds.length ? rowIds : rowIds.slice(from, from + count);
-    this.statement.changedRows += count;
+    this.statement.noteChanged(count);
     // A version deleted later in the statement (an update's old row) needs no foreign-key check.
     if (this.statement.childChecks.length > 0) {
       let deleted = this.statement.deleted.get(this.tableId);

@@ -14,12 +14,15 @@ import {
 } from "./native-command.js";
 import { triggerBatchPlan, type TriggerBatchPlan } from "./trigger-batch-plan.js";
 import {
+  BatchMemoryError,
+  LEAST_BATCH_ROWS,
+  ROW_BY_ROW_ROWS,
   TriggerBatches,
   type TriggerBatchOptions,
   triggerBatchTuning,
   triggerBatchWork,
 } from "./trigger-batches.js";
-import { StatementImpl } from "../write/transaction.js";
+import { StatementImpl, type RowLimit } from "../write/transaction.js";
 import { inspectReply } from "./admin-reply.js";
 import { describeCatalog, catalogDescriptionBytes } from "./catalog-description.js";
 import { describeExplain, explainDescriptionBytes } from "./explain-description.js";
@@ -1176,6 +1179,9 @@ interface NativeRun {
   readonly returning: "atExecuted" | "atCommit";
   /** The execution that wrote the statement, with its RETURNING rows; null on the row path. */
   execution: Execution | null;
+  /** Batches were refused memory after the writer gave back what it kept idle: running the whole
+   * statement once more would only repeat that. */
+  refused?: boolean;
 }
 
 /** Resolves once the execution that wrote a statement has given back its resources. */
@@ -2095,6 +2101,7 @@ class ComposedSession implements EngineSession {
       settled: () => retiredWith(executed, run),
       holdings: () => run.execution?.waitingHoldings?.() ?? { grants: [] },
       usedSequence: () => run.execution?.usedSequence?.() === true,
+      refused: () => run.refused === true,
     };
   }
 
@@ -2138,10 +2145,10 @@ class ComposedSession implements EngineSession {
 
   /**
    * A statement whose rows fire triggers or explicit foreign-key actions, by the first of these
-   * that takes it: many rows at a time (`#executeTriggerBatches`); one row at a time with RETURNING
-   * or ON CONFLICT (`#executeRowHooks`); one row at a time (native-command.ts). Each computes the
-   * statement anew, and only the one that succeeds shows its values: `run.execution` has the rows
-   * of RETURNING.
+   * that takes it: many rows at a time (`#executeTriggerBatches`); one row at a time with
+   * RETURNING or ON CONFLICT (`#executeRowHooks`); one row at a time
+   * (native-command.ts). Each computes the statement anew, and only the one that succeeds shows its
+   * values: `run.execution` has the rows of RETURNING.
    */
   async #executeNativeOnTx(
     lowered: LoweredModify,
@@ -2157,6 +2164,7 @@ class ComposedSession implements EngineSession {
       tx.catalog,
       this.#rules(() => tx.catalog),
     );
+    let rowLimit: RowLimit | null = null;
     if (batches !== null && root.op === "modify") {
       const batched = await this.#executeTriggerBatches(
         lowered,
@@ -2167,12 +2175,23 @@ class ComposedSession implements EngineSession {
         run,
         batchInput,
       );
-      if (batched !== null) return batched;
+      if (!("stopped" in batched)) return batched;
+      if (batched.stopped !== null)
+        rowLimit = { rows: ROW_BY_ROW_ROWS, refusal: batched.stopped };
     }
     if (root.op === "modify" && (root.returning !== null || root.onConflict !== null)) {
       const tables = rowHookTables(tx.catalog, root);
       if (tables !== null)
-        return this.#executeRowHooks(lowered, params, context, tx, tables, run, batchInput);
+        return this.#executeRowHooks(
+          lowered,
+          params,
+          context,
+          tx,
+          tables,
+          run,
+          rowLimit,
+          batchInput,
+        );
     }
     // RETURNING that only batches can serve: run without it, the statement gives the error that
     // stopped the batches. Should it succeed, it is undone and refused below.
@@ -2198,6 +2217,7 @@ class ComposedSession implements EngineSession {
       },
       governor: options.governor,
       signal: context.signal,
+      rowLimit,
       execution: {
         reads: options.reads,
         spill: options.spill,
@@ -2224,10 +2244,10 @@ class ComposedSession implements EngineSession {
 
   /**
    * The statement on the ordinary write path, with its row triggers run for many rows at a time
-   * (trigger-batches.ts). Null where that is not proven the same, or where anything went wrong: it
-   * left nothing behind, and `#executeNativeOnTx` runs the statement row by row, which is what
-   * decides its result, its error or its refusal. Only a large statement the memory cap refused is
-   * refused at once (`TriggerBatches.refusalStands`).
+   * (trigger-batches.ts), or what stopped it: it left nothing behind, and `#executeNativeOnTx` runs
+   * the statement row by row, which decides its result or its error. Refused memory, it is tried
+   * again without what the writer keeps idle, then in smaller batches; once too many rows were
+   * changed for row by row (`ROW_BY_ROW_ROWS`), the refusal is the result.
    */
   async #executeTriggerBatches(
     lowered: LoweredModify,
@@ -2239,9 +2259,11 @@ class ComposedSession implements EngineSession {
     batchInput?: BatchInput,
   ) {
     const { root } = lowered.plan;
-    if (root.op !== "modify") return null;
-    const options: TriggerBatchOptions = {
+    if (root.op !== "modify") throw new TypeError("Missing modification root");
+    let rows = triggerBatchTuning.rows;
+    const options = (): TriggerBatchOptions => ({
       plan,
+      rows,
       governor: this.#engine.options.governor,
       label: `triggers#${String(this.#engine.nextQueryId())}`,
       statementTime: this.#statementTime(),
@@ -2258,7 +2280,7 @@ class ComposedSession implements EngineSession {
           }) === 0
         );
       },
-    };
+    });
     // Row by row takes milliseconds for each row, so what the writer keeps idle goes first: its
     // committed rows not flushed yet, and memory set aside for its next steps. The statement may
     // start beside those and still be refused later: it is then rolled back and tried once more.
@@ -2275,31 +2297,28 @@ class ComposedSession implements EngineSession {
         context.signal.throwIfAborted();
         if (!(error instanceof MemoryAdmissionError)) throw error;
       });
-    let reclaimed = false,
-      waited = false;
-    /** The refusal of a try that row by row would meet too (`TriggerBatches.refusalStands`). */
-    let standing: MemoryAdmissionError | null = null;
+    let reclaimed = false;
+    /** The last refusal of a try, and the most rows a refused try had changed. */
+    let refusal: MemoryAdmissionError | null = null;
+    let changed = 0;
     for (;;) {
-      let triggers = TriggerBatches.start(options, reclaimed);
-      if (triggers === null && reclaimed && standing === null && !waited) {
-        waited = true;
-        triggers = await TriggerBatches.startLater(options, () => writePath.writerHoldings()).catch(
-          (error: unknown) => {
-            context.signal.throwIfAborted();
-            if (error instanceof MemoryAdmissionError) return null;
-            throw error;
-          },
-        );
+      let triggers = TriggerBatches.start(options(), reclaimed);
+      if (triggers === null && !reclaimed) {
+        reclaimed = true;
+        await reclaimIdle();
+        triggers = TriggerBatches.start(options(), true);
       }
       if (triggers === null) {
-        if (!reclaimed) {
-          reclaimed = true;
-          await reclaimIdle();
-          continue;
+        if (refusal !== null) break;
+        try {
+          triggers = await TriggerBatches.startLater(options(), () => writePath.writerHoldings());
+        } catch (error) {
+          context.signal.throwIfAborted();
+          if (!(error instanceof MemoryAdmissionError)) throw error;
+          refusal = error;
+          run.refused = true;
+          break;
         }
-        if (standing !== null) throw standing;
-        triggerBatchWork.fallbacks++;
-        return null;
       }
       const rowRules = new StatementRules(
         tx.catalog,
@@ -2313,11 +2332,11 @@ class ComposedSession implements EngineSession {
         signal: context.signal,
         triggers,
       });
+      if (!(statement instanceof StatementImpl))
+        throw new TypeError("Trigger batches need the native statement");
       let execution: Execution | null = null;
-      let refused = false;
       try {
-        if (!(statement instanceof StatementImpl))
-          throw new TypeError("Trigger batches need the native statement");
+        statement.stepRows = Math.min(statement.stepRows, rows);
         triggers.attach(statement);
         execution = this.#execute(
           lowered.plan,
@@ -2341,21 +2360,29 @@ class ComposedSession implements EngineSession {
         statement.rollback();
         await execution?.settled?.().catch(() => undefined);
         context.signal.throwIfAborted();
-        if (error instanceof MemoryAdmissionError) {
-          refused = true;
-          if (standing !== null || triggers.refusalStands(error)) standing = error;
+        if (!(error instanceof MemoryAdmissionError)) {
+          triggerBatchWork.fallbacks++;
+          return { stopped: null };
         }
+        refusal = error;
+        changed = Math.max(changed, statement.changedRows);
+        run.refused = true;
       } finally {
         await triggers.close();
       }
-      if (refused && !reclaimed) {
+      if (!reclaimed) {
         reclaimed = true;
         if (await reclaimIdle()) continue;
       }
-      if (refused && standing !== null) throw standing;
-      triggerBatchWork.fallbacks++;
-      return null;
+      if (refusal instanceof BatchMemoryError && rows > LEAST_BATCH_ROWS) {
+        rows = Math.max(LEAST_BATCH_ROWS, rows >>> 2);
+        continue;
+      }
+      break;
     }
+    if (changed > ROW_BY_ROW_ROWS) throw refusal;
+    triggerBatchWork.fallbacks++;
+    return { stopped: refusal };
   }
 
   /** One row at a time on the ordinary write path, its triggers between the rows. */
@@ -2366,6 +2393,7 @@ class ComposedSession implements EngineSession {
     tx: WriteTransaction,
     tables: readonly number[],
     run: NativeRun,
+    rowLimit: RowLimit | null = null,
     batchInput?: BatchInput,
   ) {
     const { root } = lowered.plan;
@@ -2383,6 +2411,7 @@ class ComposedSession implements EngineSession {
     });
     let execution: Execution;
     try {
+      if (statement instanceof StatementImpl) statement.rowLimit = rowLimit;
       this.#fireRowTriggers(statement, lowered.plan, context);
       execution = this.#execute(
         lowered.plan,
@@ -2501,6 +2530,8 @@ class ComposedSession implements EngineSession {
       readonly holdings?: () => StatementHoldings;
       /** True if the execution advanced/observed any non-transactional sequence LSN. */
       readonly usedSequence?: () => boolean;
+      /** `NativeRun.refused`. */
+      readonly refused?: () => boolean;
     },
     context: RunContext,
   ): Run {
@@ -2575,6 +2606,7 @@ class ComposedSession implements EngineSession {
           if (
             attempt === 0 &&
             error instanceof MemoryAdmissionError &&
+            started?.refused?.() !== true &&
             !cancelled() &&
             !touchedSequence &&
             writePath.hasReclaimableIdleState?.() === true
