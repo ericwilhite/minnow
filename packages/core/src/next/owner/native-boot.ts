@@ -22,7 +22,14 @@ import {
 } from "../memory/governor.js";
 import { Governor, holderChain, waitOnly } from "../memory/governor.js";
 import { SpaceFailedError, type CacheMemory, type ExtentSpace } from "../storage/extents.js";
-import { failedForSpace, quotaRefusal, StoreQuotaError } from "../storage-errors.js";
+import {
+  failedForSpace,
+  forRequest,
+  quotaRefusal,
+  storageUnresponsive,
+  StoreQuotaError,
+  type StorageUnresponsiveError,
+} from "../storage-errors.js";
 import { openBackendSession } from "../storage/session-accounting.js";
 import { openExtentSpace } from "../storage/space.js";
 import { listedRootExtents, reachableExtents } from "../format/reachable.js";
@@ -414,6 +421,7 @@ async function openResources(
     engine: CatalogOwnerEngine | null = null,
     storageClosing: Promise<void> | null = null,
     healthTimer: ReturnType<typeof setTimeout> | null = null,
+    silent: StorageUnresponsiveError | null = null,
     importing = false,
     notified = false;
   const failureListeners = new Set<(error: Error) => void>();
@@ -422,7 +430,8 @@ async function openResources(
   const healthError = (): Error | null =>
     importing
       ? null
-      : (path?.failure ??
+      : (silent ??
+        path?.failure ??
         (space?.failed && path?.storageFull == null ? new SpaceFailedError(space.failed) : null));
   const openedAt = performance.now();
   let fullWatch: StorageFullWatch | null = null,
@@ -546,6 +555,11 @@ async function openResources(
       notifyIfFailed();
     }, 0);
   };
+  // Also when only background work, or nobody any more, waited for it.
+  lease.onUnresponsive?.((error) => {
+    silent = error;
+    scheduleHealthCheck();
+  });
   const openSession = async () => {
     const memory = governor.registerCache({
       label: "storage session",
@@ -996,8 +1010,10 @@ export async function openOwner(input: OwnerBootOptions): Promise<Owner> {
   try {
     resources = await openResources(options.backend, lease, resolved);
   } catch (error) {
-    await lease.release();
-    throw error;
+    await lease.release().catch((released: unknown) => {
+      if (storageUnresponsive(error) === null) throw released;
+    });
+    throw forRequest(error, "none");
   }
   let reopenDue: (() => void) | null = null;
   let soonest = 0;
@@ -1043,6 +1059,9 @@ export async function openOwner(input: OwnerBootOptions): Promise<Owner> {
       const drain = server.quiesce("closing");
       try {
         await cleanup([() => drain.drained, () => resources.close(), () => lease.release()]);
+      } catch (error) {
+        // Relaxed commits may be lost, and a commit under way may still be stored.
+        throw forRequest(error, "unknown");
       } finally {
         drain.finish();
       }

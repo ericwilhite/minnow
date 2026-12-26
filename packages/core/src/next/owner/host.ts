@@ -1,6 +1,11 @@
 import { onProgress } from "../task.js";
 import { followAbort } from "../signals.js";
-import { failedForSpace, quotaRefusal, type StoreQuotaError } from "../storage-errors.js";
+import {
+  failedForSpace,
+  forRequest,
+  quotaRefusal,
+  type StoreQuotaError,
+} from "../storage-errors.js";
 import { validateStoreName } from "../store-name.js";
 /**
  * The owner runtime: what runs inside the owner worker (a dedicated worker a page started, or a
@@ -309,7 +314,7 @@ async function startHost<F>(
     }
     lock.release();
     hostLock?.release();
-    deps.post({ t: "minnow:failed", error: toWireError(error) });
+    deps.post({ t: "minnow:failed", error: toWireError(forRequest(error, "none")) });
     throw error;
   };
   deps.progress?.("opening the database");

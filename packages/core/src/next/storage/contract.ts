@@ -129,6 +129,7 @@
  * Every implementation runs `storage/conformance.ts`.
  */
 import { MinnowError } from "../../minnow-error.js";
+import type { StorageUnresponsiveError } from "../storage-errors.js";
 import type { ByteBudget, CacheMemory } from "./extents.js";
 
 /** Data-space extents start at multiples of this. */
@@ -244,6 +245,12 @@ export interface OwnerLease {
   readonly epoch: number;
   /** Aborted when ownership is lost (lock stolen, epoch moved). The session refuses mutations. */
   readonly signal: AbortSignal;
+  /**
+   * Calls `listener` once if the platform's storage stops answering, after the operations that
+   * waited for it failed with `StorageUnresponsiveError`: every later one does too, so the owner
+   * should release the lease. Absent where nothing can wait without an end.
+   */
+  onUnresponsive?(listener: (error: StorageUnresponsiveError) => void): void;
   /**
    * Closes handles and releases the lock. Idempotent. The owner awaits it before terminating its
    * worker (IndexedDB: in-flight transactions finish, bounded, then any left are aborted, and the
@@ -455,6 +462,7 @@ export { OwnerUnresponsiveError } from "../errors.js";
 /** Defined once in next/storage-errors.ts: storage, spill, owner and client share the same classes. */
 export {
   SpillQuotaError,
+  StorageUnresponsiveError,
   StoreCorruptionError,
   StoreLockedError,
   StoreQuotaError,
@@ -499,10 +507,12 @@ export class ReleaseUnsettledError extends Error {
       readonly transactions: readonly UnsettledTransaction[];
       readonly waitedMs: number;
     },
+    options?: ErrorOptions,
   ) {
     super(
       `The lease was released with ${String(report.unsettled)} transaction(s) that never ended ` +
         `after being aborted (${String(report.waitedMs)} ms): their outcome is unknown`,
+      options,
     );
     this.name = "ReleaseUnsettledError";
     this.drained = report.drained;

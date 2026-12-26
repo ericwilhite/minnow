@@ -115,6 +115,7 @@ export {
   SpaceFailedError,
   SpillQuotaError,
   StatementWithoutResultError,
+  StorageUnresponsiveError,
   StoreConflictError,
   StoreCorruptionError,
   StoreLockedError,

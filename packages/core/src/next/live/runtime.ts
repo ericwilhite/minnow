@@ -17,7 +17,7 @@ import {
   isSharedMemory,
   viewedBuffer,
 } from "../buffer-brand.js";
-import { StoreQuotaError } from "../storage-errors.js";
+import { forRequest, StoreQuotaError } from "../storage-errors.js";
 import type { EngineSession, OwnerEngine, PlannedStatement } from "../owner/engine.js";
 import type { FramePayload } from "../owner/frame.js";
 import type { WireColumnMeta, WireValue } from "../owner/protocol.js";
@@ -861,7 +861,7 @@ export class LiveRuntime {
     let bytes = 0;
     try {
       this.#free(previous);
-      const prepared = prepareLiveError(error, (wanted) => {
+      const prepared = prepareLiveError(forRequest(error, "none"), (wanted) => {
         if (entry.closed) return false;
         try {
           this.#charge(wanted);

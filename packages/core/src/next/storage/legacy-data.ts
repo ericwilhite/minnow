@@ -1,5 +1,6 @@
 import { LegacyDataError } from "../storage-errors.js";
 import { StoreCorruptionError } from "./contract.js";
+import { answered } from "./silence.js";
 
 /** Defined once in next/storage-errors.ts: storage, owner and client share the same class. */
 export { LegacyDataError };
@@ -15,7 +16,7 @@ export function indexedDbStores(
   name: string,
   timeoutMs?: number,
 ): Promise<string[] | null> {
-  return new Promise((resolve, reject) => {
+  const probe = new Promise<string[] | null>((resolve, reject) => {
     let missing = false;
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -66,6 +67,7 @@ export function indexedDbStores(
       });
     };
   });
+  return timeoutMs === undefined ? answered(probe, "none") : probe;
 }
 
 export async function refuseLegacyIndexedDb(factory: IDBFactory, name: string): Promise<void> {

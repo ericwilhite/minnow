@@ -10,20 +10,20 @@ live-query runtime, and multi-tab ownership layer. Public package entry points i
 
 ### Top-level contracts and leaves (`.`)
 
-| File                                          | Responsibility                                                                                                                                                          |
-| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `types.ts`                                    | Physical types (`Type`, SQL → physical mapping, column statistics types)                                                                                                |
-| `errors.ts`                                   | Shared engine/owner/protocol errors (`UnsupportedPlanError`, `SessionLostError`, `OwnerUnresponsiveError`, `RequestExpiredError`, etc.)                                 |
-| `planning-error.ts`                           | `PlanningError` with SQLSTATE                                                                                                                                           |
-| `storage-errors.ts`                           | Zero-dependency storage error classes (`SpaceFailedError`, `StoreQuotaError`, `SpillQuotaError`, `StoreCorruptionError`, `StoreConflictError`, `LegacyDataError`, etc.) |
-| `snapshot-errors.ts`                          | Portable snapshot error classes (`SnapshotFormatError`, `SnapshotVersionError`, `ImportPublishedError`, `ImportNotPublishedError`, `ImportOutcomeUnknownError`, etc.)   |
-| `durable-format.ts`                           | Canonical durable format registry (`DURABLE_WRITER_VERSION = 16`, `DURABLE_READER_VERSION = 16`, `MANIFEST_FORMAT_VERSION = 19`, value and batch ceilings)              |
-| `durable-value-format.ts`                     | Durable value encoding limits and constants                                                                                                                             |
-| `temporal.ts`, `temporal-text.ts`             | `DATE`, `TIMESTAMP`, `TIMESTAMPTZ`, `TIME`, and `INTERVAL` representations (PostgreSQL 2000-01-01 epoch, ±infinity sentinels, ISO formatting)                           |
-| `utf8.ts`, `buffer-brand.ts`, `store-name.ts` | UTF-8 helpers, non-shared buffer checks, and validated database name rules                                                                                              |
-| `memory-values.ts`                            | Pure memory sizing helpers and `MemoryAdmissionError` shared with page-side live stores                                                                                 |
-| `signals.ts`, `task.ts`                       | Composite `AbortSignal` ownership and cooperative worker task yielding (`YIELD_INTERVAL_MS`)                                                                            |
-| `fts-config.ts`, `full-text.ts`               | Shared full-text configuration and query helpers                                                                                                                        |
+| File                                          | Responsibility                                                                                                                                                                                      |
+| --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `types.ts`                                    | Physical types (`Type`, SQL → physical mapping, column statistics types)                                                                                                                            |
+| `errors.ts`                                   | Shared engine/owner/protocol errors (`UnsupportedPlanError`, `SessionLostError`, `OwnerUnresponsiveError`, `RequestExpiredError`, etc.)                                                             |
+| `planning-error.ts`                           | `PlanningError` with SQLSTATE                                                                                                                                                                       |
+| `storage-errors.ts`                           | Zero-dependency storage error classes (`SpaceFailedError`, `StoreQuotaError`, `SpillQuotaError`, `StoreCorruptionError`, `StoreConflictError`, `LegacyDataError`, `StorageUnresponsiveError`, etc.) |
+| `snapshot-errors.ts`                          | Portable snapshot error classes (`SnapshotFormatError`, `SnapshotVersionError`, `ImportPublishedError`, `ImportNotPublishedError`, `ImportOutcomeUnknownError`, etc.)                               |
+| `durable-format.ts`                           | Canonical durable format registry (`DURABLE_WRITER_VERSION = 16`, `DURABLE_READER_VERSION = 16`, `MANIFEST_FORMAT_VERSION = 19`, value and batch ceilings)                                          |
+| `durable-value-format.ts`                     | Durable value encoding limits and constants                                                                                                                                                         |
+| `temporal.ts`, `temporal-text.ts`             | `DATE`, `TIMESTAMP`, `TIMESTAMPTZ`, `TIME`, and `INTERVAL` representations (PostgreSQL 2000-01-01 epoch, ±infinity sentinels, ISO formatting)                                                       |
+| `utf8.ts`, `buffer-brand.ts`, `store-name.ts` | UTF-8 helpers, non-shared buffer checks, and validated database name rules                                                                                                                          |
+| `memory-values.ts`                            | Pure memory sizing helpers and `MemoryAdmissionError` shared with page-side live stores                                                                                                             |
+| `signals.ts`, `task.ts`                       | Composite `AbortSignal` ownership and cooperative worker task yielding (`YIELD_INTERVAL_MS`)                                                                                                        |
+| `fts-config.ts`, `full-text.ts`               | Shared full-text configuration and query helpers                                                                                                                                                    |
 
 ### Subdirectories
 

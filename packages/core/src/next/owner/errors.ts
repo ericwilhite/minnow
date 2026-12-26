@@ -57,6 +57,7 @@ import {
   StoreQuotaError,
   SpillQuotaError,
   StoreCorruptionError,
+  StorageUnresponsiveError,
   StoreLockedError,
   LegacyDataError,
   StoreConflictError,
@@ -210,6 +211,7 @@ export {
   StoreQuotaError,
   SpillQuotaError,
   StoreCorruptionError,
+  StorageUnresponsiveError,
   StoreLockedError,
   LegacyDataError,
   StoreConflictError,
@@ -570,7 +572,10 @@ export class RecordedFailureError extends MinnowError {
   }
 }
 
-/** Whether `error` (or its cause chain) is a sticky write-path or extent-space failure. */
+/**
+ * Whether `error` (or its cause chain) ends the owner: a sticky write-path or extent-space failure,
+ * or storage that stopped answering.
+ */
 export function isFatalWriteFailure(error: unknown): boolean {
   let current: unknown = error;
   for (let depth = 0; depth < 8 && typeof current === "object" && current !== null; depth++) {
@@ -578,6 +583,7 @@ export function isFatalWriteFailure(error: unknown): boolean {
     if (
       record.code === "MINNOW_WRITE_PATH_FAILED" ||
       record.code === "MINNOW_SPACE_FAILED" ||
+      record.code === "MINNOW_STORAGE_UNRESPONSIVE" ||
       record.name === "WritePathFailedError" ||
       record.name === "SpaceFailedError"
     )
@@ -627,6 +633,7 @@ export const ownerErrorRegistry: ErrorRegistry = new Map<string, new (...args: n
   ["StoreQuotaError", StoreQuotaError],
   ["SpillQuotaError", SpillQuotaError],
   ["StoreCorruptionError", StoreCorruptionError],
+  ["StorageUnresponsiveError", StorageUnresponsiveError],
   ["StoreLockedError", StoreLockedError],
   ["StoreConflictError", StoreConflictError],
   ["LogCorruptionError", LogCorruptionError],

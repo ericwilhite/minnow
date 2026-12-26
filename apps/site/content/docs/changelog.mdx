@@ -391,6 +391,12 @@ for the semver and stored-format compatibility policy.
   key. When memory is short for a moment, they keep their last result and run again; the error shows
   only after five seconds. After a tab gave up on a hung owner, its live queries stayed on old data
   until the next request; they now follow again by themselves when an owner answers.
+- **Storage that stops answering (`@minnowdb/core`).** When IndexedDB stopped answering while a
+  database was open, as Safari does now and then, writes and `db.close()` waited for ever. After 30
+  seconds without a sign of life they now fail with the new `StorageUnresponsiveError`, whose
+  `effect` says whether the write may be stored, and the database can be opened again. Slow storage,
+  a paused tab, or a sleeping computer does not cause it. See
+  [Storage that stops answering](/docs/engine/errors#storage-that-stops-answering).
 - **Tabs and connections (`@minnowdb/core`).** Safari recovers from a frozen database worker and no
   longer stalls when tabs reload. A hung owner is also found when the computer's clock is set back;
   before, requests could wait for as long as the clock had moved. A write whose connection ended with

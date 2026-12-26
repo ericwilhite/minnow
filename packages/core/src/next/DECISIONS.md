@@ -142,6 +142,16 @@ Replaced 0.x `Date` rows, which truncated microseconds to milliseconds.
     the lock anyway, and rejects with `ReleaseUnsettledError` (and those transactions' operations
     reject with it too, so an unsettled strict commit is never acknowledged); the owner host logs,
     terminates, and surfaces a reload recommendation.
+  - **Storage that stops answering.** WebKit's IndexedDB sometimes gives no event any more, for one
+    transaction or for the rest of the browser session. The IndexedDB backend gives its connection
+    up after 30 s in which operations were pending and none showed a sign of life
+    (`storage/silence.ts`). Each event restarts the count, and so does a pause of the worker.
+    Everything that waited fails with `StorageUnresponsiveError`, and the lease is released.
+    - 30 s is far above the slowest commit on a busy disk, and a person still waits that long.
+    - A transaction that ends later cannot do harm: a write that overlaps it waits for it, and the
+      next owner's epoch refuses every transaction of the old one that starts after it.
+    - OPFS access handle calls block the worker and cannot be watched from inside. The page's own
+      watch on a silent owner covers them.
   - **Abrupt worker kills:** a worker can still die without a step-down (unload, crash, OOM), so
     the IndexedDB backend runs every transaction of its connection through one serialized chain
     (`serializeTransactions`, the default everywhere). In WebKit kill campaigns, a single chain

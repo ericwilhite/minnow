@@ -99,6 +99,7 @@ import {
 import { LegacyDataError, scanOpfsEntries } from "./legacy-data.js";
 import { FileScratch, FileStoreSession, type FileSet } from "./file-store.js";
 import { estimatedRoom } from "./persistence.js";
+import { answered } from "./silence.js";
 
 /** `FileSystemFileHandle`, as far as the backend uses it. */
 export interface OpfsFileHandleLike {
@@ -1363,7 +1364,7 @@ export async function removeOpfsDatabaseUnlocked(
   }
   signal?.throwIfAborted();
   try {
-    await namespace.removeEntry(encoded, { recursive: true });
+    await answered(namespace.removeEntry(encoded, { recursive: true }), "unknown");
   } catch (error) {
     if (errorName(error) === "NotFoundError") return;
     throw error;
@@ -1397,7 +1398,7 @@ export async function deleteOpfsDatabase(
           globalThis as { navigator?: { storage?: { getDirectory?: () => Promise<unknown> } } }
         ).navigator?.storage;
         if (typeof storage?.getDirectory !== "function") return;
-        root = (await storage.getDirectory()) as OpfsRootDirectoryLike;
+        root = (await answered(storage.getDirectory(), "none")) as OpfsRootDirectoryLike;
       }
       await removeOpfsDatabaseUnlocked(encoded, root, options.signal);
     },
