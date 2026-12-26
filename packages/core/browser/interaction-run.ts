@@ -157,9 +157,6 @@ const tab = {
       await connect();
     });
   },
-  hasOwnerWorker(): boolean {
-    return activeOwnerWorker !== undefined;
-  },
   terminateOwnerWorker(): boolean {
     if (activeOwnerWorker === undefined) return false;
     const worker = activeOwnerWorker;

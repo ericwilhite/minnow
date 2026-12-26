@@ -14,7 +14,6 @@ for (const kind of ["indexeddb", "opfs"] as const) {
       return module.runSemanticEquivalence(kind);
     }, kind);
     expect(result.compared).toBe(292);
-    expect(result.failures).toBe(0);
   });
 }
 

@@ -99,7 +99,6 @@ interface Tab {
   execute(sql: string, params?: PlanValue[]): Promise<SimulatedExecuteResult | TabFailure>;
   query(sql: string, params?: PlanValue[]): Promise<SimulatedQueryResult | TabFailure>;
   reopen(): Promise<TabFailure | undefined>;
-  hasOwnerWorker(): boolean;
   terminateOwnerWorker(): boolean;
   crash(): Promise<void>;
   maintain(table: string): Promise<TabFailure | undefined>;
@@ -184,6 +183,7 @@ for (const store of ["indexeddb", "opfs"] as const satisfies readonly StoreKind[
       const name = `interaction-${crypto.randomUUID()}`;
       const pages: Page[] = [];
       const pageDiagnostics: PageDiagnostic[] = [];
+      // A reload wipes the errors a page recorded, so they are collected before each reload.
       const tabErrors: TabError[] = [];
       const driver: SimulationDriver = {
         keyForwarding: false,
@@ -206,6 +206,8 @@ for (const store of ["indexeddb", "opfs"] as const satisfies readonly StoreKind[
           return openTab(page, pages, store, name, (errors) => tabErrors.push(...errors));
         },
       };
+      // Without faults a plan must run to its end with no lost commit race. Crashes are a campaign
+      // of their own, so they cannot stand in for that.
       const seed = campaignSeed(browserName, campaign);
       const generated = generateInteractionPlan(seed, {
         length: conformance ? 800 : 220,
@@ -305,16 +307,10 @@ for (const store of ["indexeddb", "opfs"] as const satisfies readonly StoreKind[
       } else {
         expect(result.faultsInjected).toBeGreaterThan(0);
       }
-      if (result.transientsAccepted > 0) {
-        expect(campaign).toBe("crash");
-        expect(browserName).toBe("webkit");
-        expect(store).toBe("indexeddb");
-        expect(result.stoppedBy).toMatch(/StorageUnresponsive/u);
-      } else {
-        expect(result.interactions).toBe(plan.interactions.length);
-        expect(result.acceptedWrites).toBeGreaterThan(10);
-        expect(result.checkpoints).toBeGreaterThan(0);
-      }
+      expect(result.transientsAccepted).toBe(0);
+      expect(result.interactions).toBe(plan.interactions.length);
+      expect(result.acceptedWrites).toBeGreaterThan(10);
+      expect(result.checkpoints).toBeGreaterThan(0);
       if (campaign === "complete") expect(result.rejectedConflicts).toBe(0);
       expect(pageDiagnostics).toEqual([]);
       expect(tabErrors).toEqual([]);

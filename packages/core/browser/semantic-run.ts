@@ -55,7 +55,7 @@ export async function runSemanticEquivalence(kind: "indexeddb" | "opfs") {
   });
   const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
   let compared = 0;
-  let result: { compared: number; failures: number } | undefined;
+  let result: { compared: number } | undefined;
   const failures: unknown[] = [];
   try {
     await client.ready();
@@ -89,7 +89,7 @@ export async function runSemanticEquivalence(kind: "indexeddb" | "opfs") {
         compared += 1;
       }
     }
-    result = { compared, failures: 0 };
+    result = { compared };
   } catch (error) {
     failures.push(error);
   } finally {
