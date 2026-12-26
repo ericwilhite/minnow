@@ -10,16 +10,19 @@ import type { Batch, FlatVector } from "../vector/vector.js";
 import { FilterOperator, ProjectOperator, conjuncts } from "./filter.js";
 import type { SlicedEvalNode } from "./kernels/json.js";
 import { OutputArena } from "./kernels/vectors.js";
+import { MemoryAdmissionError } from "../memory/governor.js";
 import { ensureRowExpressionHost, isRowSuspension, RowRequest } from "./row-expr-host.js";
 import {
   BOOL,
   I32,
+  TEXT,
   UNCHARGED,
   call,
   cmp,
   col,
   lit,
   numbers,
+  texts,
   valueAt,
 } from "./kernels/test-support.js";
 import {
@@ -183,6 +186,64 @@ describe("filter and project", () => {
     await run;
     expect(transfers.released).toBe(2);
   });
+
+  it.each([
+    [64 << 10, 10_000],
+    [16 << 10, 5_000],
+  ])(
+    "borrows for many rows at once where no memory is free (at most %i bytes)",
+    async (lendable, wide) => {
+      const rows = Array.from({ length: 300 }, (_, k) =>
+        k === 150 ? "w".repeat(wide) : `row ${String(k)} ${"x".repeat(100)}`,
+      );
+      let used = 0;
+      let room = Infinity;
+      const loans: number[] = [];
+      const seen: unknown[] = [];
+      const charge = {
+        allocate: (bytes: number) => used + bytes <= room && ((used += bytes), true),
+        free: (bytes: number) => {
+          used -= bytes;
+        },
+      };
+      const arena = new OutputArena(charge, 512);
+      const project = new ProjectOperator(
+        [call("upper", TEXT, col(0, TEXT)), call("lower", TEXT, col(0, TEXT))],
+        { arena, params: { slots: [] }, input: [TEXT] },
+        {
+          push: ({ columns: [upper, lower], selection, length }) => {
+            for (let k = 0; k < (selection?.count ?? length); k++) {
+              const row = selection?.rows[k] ?? k;
+              if (upper && lower)
+                seen.push(`${String(valueAt(upper, row))}${String(valueAt(lower, row))}`);
+            }
+            return "ready";
+          },
+          ready: () => Promise.resolve(),
+          finish: () => undefined,
+          abort: () => undefined,
+        },
+        {
+          available: () => 0,
+          signal: new AbortController().signal,
+          grow: (bytes) => {
+            if (bytes > lendable) return Promise.reject(new MemoryAdmissionError("rows", bytes, 0));
+            loans.push(bytes);
+            room += bytes;
+            return Promise.resolve({ bytes, repay: () => void (room -= bytes) });
+          },
+        },
+      );
+      // What the expressions keep is theirs; from here on there is only what is borrowed.
+      const kept = (room = used);
+      project.push({ length: rows.length, selection: null, columns: [texts(rows)] });
+      await project.ready();
+      expect(seen).toEqual(rows.map((row) => row.toUpperCase() + row.toLowerCase()));
+      expect({ used, room }).toEqual({ used: kept, room: kept });
+      // Where the large loan is refused, the rows go one by one: two loans each, one an expression.
+      expect(loans.length).toBeLessThanOrEqual(lendable === 64 << 10 ? 40 : 2 * rows.length);
+    },
+  );
 
   it("reads parameters bound after compilation", () => {
     const params = { slots: [numbers(I32, [3])] as FlatVector[] };

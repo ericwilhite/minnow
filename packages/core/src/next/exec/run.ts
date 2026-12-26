@@ -69,7 +69,12 @@ import { RESULT_FRAME_TARGET_BYTES, RESULT_WINDOW_BYTES, ResultChannel } from ".
 import type { ResultAllocator } from "./result-buffer.js";
 import { ResultSink, resultFrameMetadataBytes, resultRowOverheadBytes } from "./result-sink.js";
 import type { ParameterSlots, CallResolver } from "./kernels/compile.js";
-import { releaseIdle, ReservedGrant, returnIdleOnReclaim } from "./admission.js";
+import {
+  releaseIdle,
+  REQUIRED_STEP_LOAN_BYTES,
+  ReservedGrant,
+  returnIdleOnReclaim,
+} from "./admission.js";
 import type { CteRows } from "./cte-rows.js";
 import type { SharedRows } from "./shared-rows.js";
 import { accountsOf, DeferredGrant, deferredResultAllocator } from "./deferred-grant.js";
@@ -95,12 +100,6 @@ function progressCopies(rel: OperatorIdentity): number {
   return rel.op === "join" ? 5 : rel.op === "setOp" || rel.op === "jsonRows" ? 4 : 1;
 }
 
-/**
- * The most a required single-row step borrows from the governor's reserve: an ordinary row's
- * values. A cursor may stop with it, so it stays a small part of the reserve; a step over larger
- * values has its room admitted before the statement starts, or is refused.
- */
-export const REQUIRED_STEP_LOAN_BYTES = 64 * 1024;
 /** Operators that borrow the memory of one row that does not fit their buffers. */
 const STEP_OPERATORS = ["sort", "aggregate", "join", "window", "setOp", "modify", "jsonRows"];
 

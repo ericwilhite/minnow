@@ -7,6 +7,13 @@ import {
 } from "../memory/governor.js";
 import { StepLoans } from "../memory/step-loans.js";
 
+/**
+ * The most a required step borrows from the governor's reserve: an ordinary row's values, or those
+ * of a few small rows. A cursor may stop with it, so it stays a small part of the reserve; a step
+ * over larger values has its room admitted before the statement starts, or is refused.
+ */
+export const REQUIRED_STEP_LOAN_BYTES = 64 * 1024;
+
 /** Releases idle (unallocated, unloaned) credit held by `grant` above `keep`. */
 export function releaseIdle(grant: Grant, keep = 0): void {
   const idle = grant.held - Math.max(keep, grant.allocated) - grant.loaned;
