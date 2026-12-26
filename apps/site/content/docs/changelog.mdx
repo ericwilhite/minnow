@@ -234,7 +234,9 @@ for the semver and stored-format compatibility policy.
   `NOTNULL`, any text expression after `ESCAPE`, `LIMIT NULL`, `OFFSET NULL`, `OFFSET` before `LIMIT`, and
   row counts above 100,000.
 - **Triggers (`@minnowdb/core`).** `RETURNING`, `ON CONFLICT`, `db.upsert()`, identity columns,
-  `nextval()`, and random defaults now work on tables with triggers. See
+  `nextval()`, and random defaults now work on tables with triggers. So do `MATCH` and subqueries such
+  as `(SELECT MAX(id) FROM notes)`, in the statement and in trigger bodies, and tables whose `CHECK`s
+  or generated columns build text, `NUMERIC`, or JSON values. See
   [what is still refused](/docs/sql/triggers#writing-to-a-table-that-has-a-trigger).
 - **Kysely (`@minnowdb/kysely`).** `fn.jsonAgg()`, `fn.toJson()`, `json_build_object`, the JSON helpers in
   `kysely/helpers/postgres`, `alterColumn()` for defaults and `NOT NULL`, `dropType()`,

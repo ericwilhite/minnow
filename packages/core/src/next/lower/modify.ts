@@ -15,6 +15,7 @@ import { mint, NUL } from "../../engine/minted-names.js";
 import { quoteSqlIdentifier } from "../../engine/sql-quote.js";
 import { chargeExactBytes, copyMeterActive, subtreeBytes } from "../../engine/copy-meter.js";
 import type { ColumnDef, IndexDef, TableDef } from "../access/catalog.js";
+import { triggersNeedOldRow } from "../access/trigger-def.js";
 import type { OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
 import {
   blockHasSubqueries,
@@ -831,6 +832,9 @@ function prepareMutationSubqueries(
   };
 }
 
+const hasQueries = ({ initPlans, ftsQueries }: PlanBuilder): boolean =>
+  initPlans.length > 0 || ftsQueries.length > 0;
+
 export function lowerUpdate(statement: Update, builder: PlanBuilder): LoweredWrite {
   builder.catalogDeclarations?.(statement as unknown as CompiledQuery);
   const table = targetTable(statement.table, builder);
@@ -887,7 +891,10 @@ export function lowerUpdate(statement: Update, builder: PlanBuilder): LoweredWri
     prepared.returned,
   );
   const oldRow =
-    returning === null && dependents.length === 0 && table.checks.length === 0
+    returning === null &&
+    dependents.length === 0 &&
+    table.checks.length === 0 &&
+    !triggersNeedOldRow(builder.catalog, table.id, "update", hasQueries(builder))
       ? []
       : table.columns.map((def) => {
           const value = target.scope.column(
@@ -962,9 +969,11 @@ export function lowerUpdate(statement: Update, builder: PlanBuilder): LoweredWri
         id: builder.id(),
         kind: "update",
         tableId: table.id,
-        usesRules: builder.catalog.tables.some(
-          (t) => t.checks.length > 0 || t.columns.some((c) => c.generatedSql !== null),
-        ),
+        usesRules:
+          oldRow.length > 0 ||
+          builder.catalog.tables.some(
+            (t) => t.checks.length > 0 || t.columns.some((c) => c.generatedSql !== null),
+          ),
         deferGenerated: table.columns.some((def) => def.generatedSql !== null),
         input,
         assigned: [...assigned, ...dependents].map((entry) => entry.def.id),
@@ -1014,7 +1023,8 @@ export function lowerDelete(statement: Delete, builder: PlanBuilder): LoweredWri
     prepared.returned,
   );
   const oldRow =
-    returning === null
+    returning === null &&
+    !triggersNeedOldRow(builder.catalog, table.id, "delete", hasQueries(builder))
       ? []
       : table.columns.map((def) => {
           const value = target.scope.column(
@@ -1055,9 +1065,11 @@ export function lowerDelete(statement: Delete, builder: PlanBuilder): LoweredWri
         id: builder.id(),
         kind: "delete",
         tableId: table.id,
-        usesRules: builder.catalog.tables.some(
-          (t) => t.checks.length > 0 || t.columns.some((c) => c.generatedSql !== null),
-        ),
+        usesRules:
+          oldRow.length > 0 ||
+          builder.catalog.tables.some(
+            (t) => t.checks.length > 0 || t.columns.some((c) => c.generatedSql !== null),
+          ),
         deferGenerated: table.columns.some((def) => def.generatedSql !== null),
         input,
         assigned: [],

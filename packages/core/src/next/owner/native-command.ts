@@ -74,18 +74,30 @@ interface Binding {
   readonly minimum: number;
   rules: BoundTableRules | null;
 }
+/**
+ * What this runtime cannot run, found before it writes anything. The row hooks
+ * (row-trigger-hooks.ts) run it where they can.
+ */
+export class NativeRefusal extends UnsupportedPlanError {}
 function refuse(feature: string): never {
-  throw new UnsupportedPlanError(feature, { construct: "native modification" });
+  throw new NativeRefusal(feature, { construct: "native modification" });
+}
+/** What `rowHookTables` (row-trigger-hooks.ts) turns down. */
+export const rowHooksRefusal = (clause: string): string =>
+  `${clause} with cascaded or nested triggers, or with a BEFORE trigger that writes rows referencing the table`;
+
+const GROWING = ["array", "json", "decimal", "text", "bytes", "enum"];
+const growing = (expr: ScalarExpr): boolean => GROWING.includes(expr.type.kind);
+function refuseRule(): never {
+  refuse(rowHooksRefusal("A CHECK or generated column that builds text, NUMERIC or JSON values,"));
 }
 /** Fixed-width kernels are fully probed by tableRuleMinimumBytes. Borrowed varlen
  * leaves may be compared without decoding/copying; growing rule kernels need a
  * separate immutable output bound before an image is borrowed, not a retry under it. */
 function fixedRule(expr: ScalarExpr): void {
-  if (["array", "json", "decimal"].includes(expr.type.kind))
-    refuse("structural or decimal native row-rule workspace");
-  const fixed = !["text", "bytes", "json", "array", "decimal", "enum"].includes(expr.type.kind);
+  if (["array", "json", "decimal"].includes(expr.type.kind)) refuseRule();
   if (expr.op === "column" || expr.op === "literal") return;
-  if (!fixed) refuse("growing native row-rule expression");
+  if (growing(expr)) refuseRule();
   switch (expr.op) {
     case "call":
     case "and":
@@ -98,8 +110,7 @@ function fixedRule(expr: ScalarExpr): void {
       fixedRule(expr.right);
       break;
     case "cast":
-      if (["text", "bytes", "enum"].includes(expr.input.type.kind))
-        refuse("native row-rule variable cast workspace");
+      if (["text", "bytes", "enum"].includes(expr.input.type.kind)) refuseRule();
       fixedRule(expr.input);
       break;
     case "not":
@@ -117,12 +128,9 @@ function fixedRule(expr: ScalarExpr): void {
       }
       if (expr.otherwise) fixedRule(expr.otherwise);
       break;
-    case "like":
-      // Pattern compilation may allocate decoded strings proportional to input.
-      refuse("native row-rule LIKE workspace");
-      break;
+    case "like": // Pattern compilation may allocate decoded strings proportional to input.
     case "param":
-      refuse("parameterized native row rule");
+      refuseRule();
   }
 }
 export function qualify(program: TableRules): void {
@@ -130,8 +138,7 @@ export function qualify(program: TableRules): void {
   if (!p) return;
   for (const check of p.checks) fixedRule(check.condition);
   for (const generated of p.generated) {
-    if (["text", "bytes", "json", "array", "decimal", "enum"].includes(generated.expr.type.kind))
-      refuse("variable-width native generated result");
+    if (growing(generated.expr)) refuseRule();
     fixedRule(generated.expr);
   }
 }
@@ -140,10 +147,6 @@ function minimum(binding: Pick<Binding, "table" | "program">): number {
     ? tableRuleMinimumBytes(binding.program, 1)
     : columnRuleMinimumBytes(binding.table, 1);
 }
-/** What `rowHookTables` (row-trigger-hooks.ts) turns down. */
-export const rowHooksRefusal = (clause: string): string =>
-  `${clause} with cascaded or nested triggers, or with a BEFORE trigger that writes rows referencing the table`;
-
 /** What no row trigger runtime supports: 0A000. Also asked of a body before a batched run. */
 export function checkPlan(plan: PhysicalPlan): void {
   const root = plan.root;
@@ -156,12 +159,9 @@ export function checkPlan(plan: PhysicalPlan): void {
     plan.columns.length
   )
     refuse(rowHooksRefusal("RETURNING or ON CONFLICT"));
-  checkInput(plan);
-}
-/** What a batched run refuses of a statement's own input, as the row path does. */
-export function checkInput(plan: PhysicalPlan): void {
+  // The memory of one query at a time is prepaid.
   if (plan.ftsQueries?.length || plan.initPlans.length)
-    refuse("FTS or init-plan native modification input");
+    refuse(rowHooksRefusal("MATCH, or a subquery that reads no outer column,"));
 }
 interface Want {
   readonly metadata: number;
