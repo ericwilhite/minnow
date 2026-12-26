@@ -1,6 +1,6 @@
 /**
- * One test per finding of review B2-2 (reviews/B2-page-format-review-2.md), each running the
- * reviewer's probe (minnow-review-b2b/tree/review-probes.ts) and rejecting what it found.
+ * Exact NUMERIC sort-key bounds, forged safe-flag detection across int64 layouts, cleanup
+ * ownership on malformed cached loads, and charge-before-allocation invariants.
  */
 import { dataAddress } from "./reader.js";
 import fc from "fast-check";
@@ -10,6 +10,7 @@ import { encodeSortKey } from "../keys/key-encoding.js";
 import type { ColumnChunk, PageEntry } from "../format/manifest.js";
 import { PageEncoding } from "../format/manifest.js";
 import type { BlobRef } from "../storage/extents.js";
+import { trackedBudget as tracked } from "../storage/space-test-support.js";
 import { compareBytes } from "../vector/varlen.js";
 import type { PhysicalType } from "../types.js";
 import { decodeRange, gatherRows, parsePage } from "./decode.js";
@@ -57,21 +58,8 @@ function sortKey(value: DecimalValue): Uint8Array {
 const order = (a: Uint8Array, b: Uint8Array): number =>
   compareBytes(a, 0, a.length, b, 0, b.length);
 
-function tracked(): { held: number; allocate(n: number): boolean; free(n: number): void } {
-  return {
-    held: 0,
-    allocate(bytes: number): boolean {
-      this.held += bytes;
-      return true;
-    },
-    free(bytes: number): void {
-      this.held -= bytes;
-    },
-  };
-}
-
-describe("B2-2 #1: NUMERIC bounds compare the exact sort keys", () => {
-  it("does not swap min and max when 10^309 overflows a double (the review's probe)", async () => {
+describe("NUMERIC bounds compare the exact sort keys", () => {
+  it("does not swap min and max when 10^309 overflows a double", async () => {
     const values: DecimalValue[] = [
       { coefficient: 10n ** 38n, scale: 309, special: 0 },
       { coefficient: 1n, scale: 308, special: 0 },
@@ -139,7 +127,7 @@ describe("B2-2 #1: NUMERIC bounds compare the exact sort keys", () => {
         }),
       },
     );
-    // Whole columns of near-equal values (B2-2 #1): one value plus offsets far below a double's ulp.
+    // Whole columns of near-equal values: one value plus offsets far below a double's ulp.
     const cluster: fc.Arbitrary<DecimalValue[]> = fc
       .tuple(
         // |base × 10^30| < 2^127 (the int128 tier).
@@ -190,7 +178,7 @@ async function forgedPages(
   return out;
 }
 
-describe("B2-2 #2: a forged safe flag is caught for every int64-bearing layout, range and gather", () => {
+describe("a forged safe flag is caught for every int64-bearing layout, range and gather", () => {
   const big = 9_007_199_254_740_993n; // 2^53 + 1
   interface Case {
     name: string;
@@ -227,7 +215,7 @@ describe("B2-2 #2: a forged safe flag is caught for every int64-bearing layout, 
     });
   }
   cases.push({
-    name: "interval constant (the review's probe)",
+    name: "interval constant",
     type: { kind: "interval" },
     values: Array<TestValue>(300).fill({ months: 0, days: 0, micros: big }),
     encoding: PageEncoding.constant,
@@ -305,7 +293,7 @@ describe("B2-2 #2: a forged safe flag is caught for every int64-bearing layout, 
     });
 });
 
-describe("B2-2 #3: one cleanup owner per hold, whichever page of a cached load fails", () => {
+describe("one cleanup owner per hold, whichever page of a cached load fails", () => {
   const blobOf = (
     chunk: ColumnChunk,
     entry: { offset: number; length: number; checksum: number },
@@ -316,7 +304,7 @@ describe("B2-2 #3: one cleanup owner per hold, whichever page of a cached load f
     checksum: entry.checksum,
   });
 
-  it("the space's cache: a malformed cached page at every position (the review's probe)", async () => {
+  it("the space's cache: a malformed cached page at every position", async () => {
     const values = Array.from({ length: 6000 }, (_, i) => encoder.encode(`k${String(i % 40)}`));
     const w = await writeGroup([{ type: { kind: "text" }, values }], { rawPageBytes: 2048 });
     const chunk = defined(w.group.columns[0]);
@@ -396,8 +384,8 @@ describe("B2-2 #3: one cleanup owner per hold, whichever page of a cached load f
   });
 });
 
-describe("B2-2 #4: charge before allocating the scratch, and before parsing a directory", () => {
-  it("allocates no ArrayBuffer before the first refused charge (the review's probe)", () => {
+describe("charge before allocating the scratch, and before parsing a directory", () => {
+  it("allocates no ArrayBuffer before the first refused charge", () => {
     const Native = globalThis.ArrayBuffer;
     let before = 0;
     let refusedAfter = -1;

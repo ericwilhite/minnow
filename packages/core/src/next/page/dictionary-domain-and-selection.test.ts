@@ -1,9 +1,8 @@
 /**
- * Review B2-p2d (rebuild/format-p2d 6936b72): the reviewer's probes as tests that reject the
- * defects. 1: a dictionary page's codes are checked against the chunk's dictionary once, where
- * the page is validated (`checkDictionaryCodes` in `parsePage`), and every consumer relies on it:
- * select and refine no longer drop an out-of-dictionary row that decode refuses. 2: 128-bit
- * selection compares numeric limb bounds prepared once per page, no BigInt work per row.
+ * Dictionary domain validation and 128-bit page selection: dictionary page codes are checked once
+ * at validation (`checkDictionaryCodes` in `parsePage`) so select, refine, and decode agree, and
+ * 128-bit selection compares numeric limb bounds prepared once per page with no per-row BigInt
+ * work.
  */
 import { PGlite } from "@electric-sql/pglite";
 import { describe, expect, it, vi } from "vitest";
@@ -52,12 +51,12 @@ const oneEntry = {
   offsets: new Int32Array([0, 1]),
 };
 
-describe("review B2-p2d #1: one check of the dictionary domain, for every consumer", () => {
+describe("one check of the dictionary domain, for every consumer", () => {
   for (const [label, codes, aux] of [
     ["codes [0, 1]", [0, 1], 1],
     ["width zero, every row code 1", null, 1],
   ] as const) {
-    it(`refuses ${label} against a one-entry dictionary, wherever it is checked (the probe)`, () => {
+    it(`refuses ${label} against a one-entry dictionary, wherever it is checked`, () => {
       const { bytes, entry } = dictionaryPage(codes === null ? null : [...codes], aux);
       // Where the page is validated against its chunk: refused at parse.
       expect(() => parsePage(bytes, entry, ValueTag.varlen, null, 1)).toThrow(PageCorruptionError);
@@ -105,7 +104,7 @@ describe("review B2-p2d #1: one check of the dictionary domain, for every consum
     });
   }
 
-  it("refuses a writer-forged code at load, before select, refine or decode see it (the probe)", async () => {
+  it("refuses a writer-forged code at load, before select, refine or decode see it", async () => {
     const values = Array.from({ length: 100 }, (_, row) =>
       encoder.encode(row % 2 === 1 ? "b" : "a"),
     );
@@ -145,8 +144,8 @@ describe("review B2-p2d #1: one check of the dictionary domain, for every consum
   });
 });
 
-describe("review B2-p2d #2: 128-bit selection does no BigInt work per row", () => {
-  it("prepares limb bounds once per page (the probe, instrumented)", async () => {
+describe("128-bit selection does no BigInt work per row", () => {
+  it("prepares limb bounds once per page", async () => {
     const rows = 3000;
     const values: TestValue[] = Array.from({ length: rows }, (_, row) => ({
       coefficient: (1n << 100n) + BigInt(row),
@@ -192,8 +191,8 @@ describe("review B2-p2d #2: 128-bit selection does no BigInt work per row", () =
   });
 });
 
-describe("review B2-p2d: what the reviewer found sound stays so", () => {
-  it("65,536 positions, FOR bounds outside the domain, float32 widening and PostgreSQL float semantics (the probe)", async () => {
+describe("selection edge cases", () => {
+  it("65,536 positions, FOR bounds outside the domain, float32 widening and PostgreSQL float semantics", async () => {
     const cases: Array<
       [PhysicalType, TestValue[], Parameters<typeof compilePredicate>[2], number]
     > = [

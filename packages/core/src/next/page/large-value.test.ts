@@ -502,7 +502,7 @@ describe("out-of-line values", () => {
     expect(budget.held).toBe(pages);
     reader.close();
 
-    // Pointers that alias or overlap: page/review-p2b.test.ts (generated forgeries).
+    // Pointers that alias or overlap: `page/large-value-isolation.test.ts` (generated forgeries).
   });
 
   it("refuses malformed pointers and a large-value bit on a null row", async () => {

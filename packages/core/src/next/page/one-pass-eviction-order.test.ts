@@ -1,8 +1,7 @@
 /**
- * Review B2-p2h (rebuild/format-p2g 919a6cc, rebuild/format-p2h 1e0c691). #1 is
- * storage/page-cache-policy.test.ts and #2's cache side format/blob-cache-policy.test.ts; here,
- * #2 through the reader: a one-pass reader reuses a parsed directory or an inflated page with a
- * one-pass pin, which leaves their eviction order alone.
+ * A one-pass reader reuses a parsed directory or an inflated page with a one-pass pin, which
+ * leaves their eviction order unchanged (cache-level coverage is in
+ * `storage/page-cache-policy.test.ts` and `format/blob-cache-policy.test.ts`).
  */
 import { describe, expect, it } from "vitest";
 import { BlobCache } from "../format/blob-cache.js";
@@ -16,8 +15,8 @@ import { defined, writeGroup } from "./test-support.js";
 const ints = { kind: "int32", bits: 32 } as const;
 const encoder = new TextEncoder();
 
-describe("review B2-p2h #2: a one-pass reader's cache hits leave eviction order alone", () => {
-  it("reusing a parsed directory (the probe, inverted)", async () => {
+describe("a one-pass reader's cache hits leave eviction order alone", () => {
+  it("reusing a parsed directory", async () => {
     const column = { type: ints, values: Array.from({ length: 4000 }, (_, i) => i) };
     const { space, group } = await writeGroup([column, column]);
     const directories = new BlobCache<ChunkDirectory>(() => ({

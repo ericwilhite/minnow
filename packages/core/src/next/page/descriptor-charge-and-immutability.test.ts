@@ -1,9 +1,8 @@
 /**
- * Review B2-p2e (rebuild/format-p2e acdce88). #1: a parsed descriptor stays charged from the
- * moment it is attached until its cache entry is gone, pinned or not (storage/page-cache.ts):
- * leases pay for blob bytes, the cache for the descriptor. #2: under MINNOW_VERIFY_CACHED_BYTES
- * (set for every suite by vitest.config.ts), a consumer that writes into cached bytes fails at
- * the lease's release or the entry's eviction (storage/verify-cached.ts).
+ * Descriptor charging and cached-byte immutability: a parsed descriptor stays charged from the
+ * moment it is attached until its cache entry is gone, pinned or not (`storage/page-cache.ts`),
+ * and under `MINNOW_VERIFY_CACHED_BYTES`, mutating cached bytes fails at lease release or
+ * eviction (`storage/verify-cached.ts`).
  */
 import { describe, expect, it } from "vitest";
 import type { ColumnChunk } from "../format/manifest.js";
@@ -57,7 +56,7 @@ async function table(memory: CacheMemory & { used: number; cache: unknown }) {
   });
   const writer = new GroupWriter({
     columns: [{ columnId: 1, type }],
-    writer: space.beginWrite("p2e"),
+    writer: space.beginWrite("descriptor"),
     inlineBytes: 0,
   });
   await writer.append([vectorOf(type, values)], values.length);
@@ -75,8 +74,8 @@ async function table(memory: CacheMemory & { used: number; cache: unknown }) {
   return { space, budget, chunk, pages, refs, stored };
 }
 
-describe("review B2-p2e #1: descriptors are charged continuously, pinned or not", () => {
-  it("charges a descriptor attached to a pinned entry at once, and keeps it charged across pins (the probe, inverted)", async () => {
+describe("descriptors are charged continuously, pinned or not", () => {
+  it("charges a descriptor attached to a pinned entry at once, and keeps it charged across pins", async () => {
     const memory = countingMemory(Number.POSITIVE_INFINITY);
     const { space, budget, chunk, pages, refs, stored } = await table(memory);
     const descriptors = pages.length * PAGE_DESCRIPTOR_BYTES;
@@ -86,7 +85,7 @@ describe("review B2-p2e #1: descriptors are charged continuously, pinned or not"
     await reader.load(pages.map((_, page) => page));
     expect(refs.every((ref) => space.parsed?.(ref) != null)).toBe(true);
     // The reader holds its pages (leases: blob bytes) and its parsed directory; the cache, the
-    // descriptors and the entries' headers (#70 round 9 review: kept while pinned).
+    // descriptors and the entries' headers (kept while pinned).
     expect(memory.used + budget.used - before).toBe(
       stored +
         pages.length * ENTRY_OVERHEAD +
@@ -163,7 +162,7 @@ describe("review B2-p2e #1: descriptors are charged continuously, pinned or not"
   });
 });
 
-describe("review B2-p2e #2: a consumer that writes into cached bytes fails loudly in tests", () => {
+describe("a consumer that writes into cached bytes fails loudly in tests", () => {
   it("refuses a written lease at its release, on the space's page cache", async () => {
     const { space, budget, refs } = await table(countingMemory(Number.POSITIVE_INFINITY));
     const lease = await space.read(refs.slice(0, 1), { budget });
@@ -207,8 +206,8 @@ describe("review B2-p2e #2: a consumer that writes into cached bytes fails loudl
   });
 });
 
-describe("review B2-p2e: what the reviewer found sound stays so", () => {
-  it("partial multi-page masks agree with select and keep guard bytes (the probe)", async () => {
+describe("partial multi-page masks", () => {
+  it("partial multi-page masks agree with select and keep guard bytes", async () => {
     const nullable = Array.from({ length: 20_000 }, (_, row) =>
       row % 7 === 0 ? null : (row * 7919) % 100_000,
     );

@@ -1,9 +1,7 @@
 /**
- * Review B2-p2b (rebuild/format-p2b b7383b2): each probe as a test that rejects it, plus
- * generated forgeries. Findings: 1 pointers were checked only against the chunk, so one could
- * alias another value or a page; 2 a `valueParts` stream outlived `close`; 3 a release during
- * `loadValues` was undone when the load completed; 4 a stream may yield verified parts before a
- * later part fails (documented: the whole stream is then invalid).
+ * Out-of-line large value isolation and stream lifecycle: pointer tiling without aliasing
+ * (including generated forgeries), stream termination on `close()`, release winning over an
+ * in-flight `loadValues`, and whole-stream invalidation on damaged parts.
  */
 import fc from "fast-check";
 import { afterAll, describe, expect, it } from "vitest";
@@ -12,7 +10,7 @@ import { seedsFor } from "../../testing/seeds.js";
 import { xxHash32 } from "../hash/xxhash32.js";
 import type { ColumnChunk, PageEntry } from "../format/manifest.js";
 import { StoreCorruptionError } from "../storage/contract.js";
-import type { ByteBudget } from "../storage/extents.js";
+import { trackedBudget as tracked } from "../storage/space-test-support.js";
 import { parsePage, ValueNotLoadedError } from "./decode.js";
 import { encodeDirectory, type ChunkDirectory } from "./directory.js";
 import { PageCorruptionError, ValueTag } from "./format.js";
@@ -23,20 +21,6 @@ import { defined, targetFor, valueAt, writeGroup } from "./test-support.js";
 
 const KiB = 1024;
 const MiB = 1024 * 1024;
-
-function tracked(): ByteBudget & { held: number } {
-  const budget = {
-    held: 0,
-    allocate(bytes: number): boolean {
-      budget.held += bytes;
-      return true;
-    },
-    free(bytes: number): void {
-      budget.held -= bytes;
-    },
-  };
-  return budget;
-}
 
 async function fixture(
   values: ReadonlyArray<Uint8Array | null>,
@@ -106,7 +90,7 @@ async function forge(
 
 const fill = (length: number, byte: number): Uint8Array => new Uint8Array(length).fill(byte);
 
-describe("review B2-p2b #1: pointers tile their page's region, so nothing aliases", () => {
+describe("pointers tile their page's region, so nothing aliases", () => {
   it("records each page's region in its directory entry", async () => {
     const { directory } = await fixture([fill(10, 1), fill(100 * KiB, 2), fill(200 * KiB, 3)]);
     const page = defined(directory.pages[0]);
@@ -114,7 +98,7 @@ describe("review B2-p2b #1: pointers tile their page's region, so nothing aliase
     expect(defined(page.largeRegion).offset + 300 * KiB).toBeLessThanOrEqual(page.offset);
   });
 
-  it("refuses the probe: row 1 holding row 0's pointer", async () => {
+  it("refuses row 1 holding row 0's pointer", async () => {
     const { space, chunk, directory } = await fixture([fill(100_000, 65), fill(100_000, 66)]);
     const entry = defined(directory.pages[0]);
     const { address, raw, rows } = pageOf(space, chunk, entry);
@@ -124,7 +108,7 @@ describe("review B2-p2b #1: pointers tile their page's region, so nothing aliase
     await expect(readEverything(space, forged)).rejects.toThrow(PageCorruptionError);
   });
 
-  it("refuses the probe: a pointer at another page's bytes", async () => {
+  it("refuses a pointer at another page's bytes", async () => {
     const { space, chunk, directory } = await fixture([fill(65_536, 65), fill(100_000, 66)], {
       dictionaryBytes: 0,
     });
@@ -272,8 +256,8 @@ describe("review B2-p2b #1: pointers tile their page's region, so nothing aliase
   );
 });
 
-describe("review B2-p2b #2: close ends every stream and releases what it holds", () => {
-  it("releases a suspended stream's part at once (the probe)", async () => {
+describe("close ends every stream and releases what it holds", () => {
+  it("releases a suspended stream's part at once", async () => {
     const { space, chunk } = await fixture([fill(3 * MiB, 65)]);
     const cold = space.view({ cache: false });
     const budget = tracked();
@@ -289,7 +273,7 @@ describe("review B2-p2b #2: close ends every stream and releases what it holds",
     expect([budget.held, cold.leased]).toEqual([0, 0]);
   });
 
-  it("ends a stream over a loaded value: nothing after close (the probe)", async () => {
+  it("ends a stream over a loaded value: nothing after close", async () => {
     const { space, chunk } = await fixture([fill(3 * MiB, 65)]);
     const cold = space.view({ cache: false });
     const budget = tracked();
@@ -336,8 +320,8 @@ describe("review B2-p2b #2: close ends every stream and releases what it holds",
   });
 });
 
-describe("review B2-p2b #3: a release during loadValues wins", () => {
-  it("does not resurrect a value released while it loads (the probe)", async () => {
+describe("a release during loadValues wins", () => {
+  it("does not resurrect a value released while it loads", async () => {
     const { space, chunk } = await fixture([fill(3 * MiB, 65)]);
     const cold = space.view({ cache: false });
     const budget = tracked();
@@ -390,8 +374,8 @@ describe("review B2-p2b #3: a release during loadValues wins", () => {
   });
 });
 
-describe("review B2-p2b #4: a stream that fails is wholly invalid; decodes verify first", () => {
-  it("yields a verified part, then fails on the damaged one (the probe); loadValues refuses all", async () => {
+describe("a stream that fails is wholly invalid; decodes verify first", () => {
+  it("yields a verified part, then fails on the damaged one; loadValues refuses all", async () => {
     const { space, chunk, directory } = await fixture([fill(3 * MiB, 65)]);
     const region = defined(defined(directory.pages[0]).largeRegion);
     const cold = space.view({ cache: false });

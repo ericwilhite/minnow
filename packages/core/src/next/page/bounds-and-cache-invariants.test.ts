@@ -1,12 +1,13 @@
 /**
- * One test per finding of review B2-1 (reviews/B2-page-format-review-1.md), each running the
- * reviewer's probe (minnow-review-b2/tree/probe.ts) and rejecting the behaviour it found.
+ * Column page bounds, concurrent cold-load sharing, int128 sketches, gzip cache charging,
+ * extent-builder placement, normalized NUMERIC bounds, and safe-flag decoding checks.
  */
 import { dataAddress } from "./reader.js";
 import { describe, expect, it } from "vitest";
 import { encodeSortKey } from "../keys/key-encoding.js";
 import { PageEncoding } from "../format/manifest.js";
 import { blobAddress, ReadDeniedError, type CacheMemory } from "../storage/extents.js";
+import { trackedBudget as tracked } from "../storage/space-test-support.js";
 import type { PhysicalType } from "../types.js";
 import { decodeRange, parsePage } from "./decode.js";
 import { PageCorruptionError } from "./format.js";
@@ -29,26 +30,6 @@ import { GroupWriter } from "./writer.js";
 
 const encoder = new TextEncoder();
 
-function tracked(): {
-  held: number;
-  peak: number;
-  allocate(n: number): boolean;
-  free(n: number): void;
-} {
-  return {
-    held: 0,
-    peak: 0,
-    allocate(bytes: number): boolean {
-      this.held += bytes;
-      this.peak = Math.max(this.peak, this.held);
-      return true;
-    },
-    free(bytes: number): void {
-      this.held -= bytes;
-    },
-  };
-}
-
 async function sketchEstimate(
   space: MemoryExtentSpace,
   ref: Parameters<MemoryExtentSpace["read"]>[0][number],
@@ -59,7 +40,7 @@ async function sketchEstimate(
   return estimate;
 }
 
-describe("B2-1 #2: float bounds track whether any non-NaN value was seen", () => {
+describe("float bounds track whether any non-NaN value was seen", () => {
   for (const kind of ["float64", "float32"] as const) {
     it(`${kind}: page and chunk bounds in PostgreSQL order`, async () => {
       const cases: Array<[number[], number, number]> = [
@@ -96,7 +77,7 @@ describe("B2-1 #2: float bounds track whether any non-NaN value was seen", () =>
   }
 });
 
-describe("B2-1 #3: concurrent cold loads share one read; close during a load leaks nothing", () => {
+describe("concurrent cold loads share one read; close during a load leaks nothing", () => {
   it("two loads of one page lease once and return everything", async () => {
     const w = await writeGroup([{ type: { kind: "int64" }, values: [9_007_199_254_740_993n] }]);
     const chunk = defined(w.group.columns[0]);
@@ -151,8 +132,8 @@ describe("B2-1 #3: concurrent cold loads share one read; close during a load lea
   });
 });
 
-describe("B2-1 #4: int128 NUMERIC sketches hash every significant limb", () => {
-  it("counts 1,000 values that differ only above bit 64 (the review's probe)", async () => {
+describe("int128 NUMERIC sketches hash every significant limb", () => {
+  it("counts 1,000 values that differ only above bit 64", async () => {
     const values = Array.from({ length: 1000 }, (_, i) => ({
       coefficient: BigInt(i + 1) * (1n << 64n) + 1n,
       special: 0,
@@ -192,7 +173,7 @@ describe("B2-1 #4: int128 NUMERIC sketches hash every significant limb", () => {
   });
 });
 
-describe("B2-1 #5 / R15.5: gzip pages stay inflated in the cache, charged before allocation", () => {
+describe("gzip pages stay inflated in the cache, charged before allocation", () => {
   const values = Array.from({ length: 3000 }, (_, row) =>
     encoder.encode(`event ${String(row % 600)} ok`),
   );
@@ -288,7 +269,7 @@ describe("B2-1 #5 / R15.5: gzip pages stay inflated in the cache, charged before
   });
 });
 
-describe("B2-1 #6 / R15.1–R15.2: chunks are written through ExtentBuilders; refs carry extents", () => {
+describe("chunks are written through ExtentBuilders; refs carry extents", () => {
   it("every chunk's directory and sketch name the chunk's extent; small chunks share a pack", async () => {
     const big = Array.from({ length: 20_000 }, (_, row) => Math.imul(row, 2_654_435_761));
     const { space, group } = await writeGroup([
@@ -331,7 +312,7 @@ describe("B2-1 #6 / R15.1–R15.2: chunks are written through ExtentBuilders; re
   });
 });
 
-describe("B2-1 #7 / R15.10: unconstrained NUMERIC bounds are normalized (value order)", () => {
+describe("unconstrained NUMERIC bounds are normalized (value order)", () => {
   const type: PhysicalType = { kind: "decimal", precision: null, scale: null };
   const key = (
     coefficient: bigint,
@@ -386,8 +367,8 @@ describe("B2-1 #7 / R15.10: unconstrained NUMERIC bounds are normalized (value o
   });
 });
 
-describe("ruling: a page flagged safe is rechecked while decoding", () => {
-  it("rejects a forged safe flag instead of rounding 2^53 + 1 (the review's probe)", async () => {
+describe("a page flagged safe is rechecked while decoding", () => {
+  it("rejects a forged safe flag instead of rounding 2^53 + 1", async () => {
     const w = await writeGroup([{ type: { kind: "int64" }, values: [9_007_199_254_740_993n] }]);
     const chunk = defined(w.group.columns[0]);
     const reader = await openChunk(w.space, chunk);
@@ -408,7 +389,7 @@ describe("ruling: a page flagged safe is rechecked while decoding", () => {
   });
 });
 
-describe("ruling: writer memory is bounded per column and charged before allocation", () => {
+describe("writer memory is bounded per column and charged before allocation", () => {
   it("a 200-column text group stays within 16 MiB of working set (dictionaries apart)", async () => {
     const columns = Array.from({ length: 200 }, (_, index) => ({
       columnId: index,

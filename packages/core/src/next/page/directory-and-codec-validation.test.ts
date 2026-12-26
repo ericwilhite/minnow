@@ -1,11 +1,9 @@
 import { writeTestCatalog } from "../format/catalog-test-support.js";
 import { MANIFEST_FORMAT_VERSION } from "../durable-format.js";
 /**
- * Review B2-p2a (rebuild/format-p2a 43686a2): each probe of the review, as a test that rejects
- * it. Findings: 1 cached directories skip the chunk bounds check; 2 the governor kept only its
- * last registered cache; 3 a leading BOM was stripped; 4 a `__proto__` ledger count was lost;
- * 5 decoders did not enforce the blob cap; 6 the walk accepted contradictory directory totals;
- * 7 non-canonical bytes (extent and type tables, bigints) were accepted.
+ * Directory and manifest codec validation: cached directories checked against chunk bounds,
+ * multi-cache governor eviction, exact string/BOM and `__proto__` ledger key decoding, blob cap
+ * enforcement before charging, directory total cross-checks, and canonical byte encoding.
  */
 import { describe, expect, it } from "vitest";
 import { Governor } from "../memory/governor.js";
@@ -82,7 +80,7 @@ const pause = (ms: number): Promise<void> =>
     setTimeout(resolve, ms);
   });
 
-describe("review B2-p2a #1: a cached directory is checked against every chunk that references it", () => {
+describe("a cached directory is checked against every chunk that references it", () => {
   const entry = (offset: number, length: number, encoding: number) => ({
     offset,
     length,
@@ -116,7 +114,7 @@ describe("review B2-p2a #1: a cached directory is checked against every chunk th
     return { space, chunk, directories };
   }
 
-  it("refuses a cached directory whose pages pass a shorter chunk (the probe), and unpins it", async () => {
+  it("refuses a cached directory whose pages pass a shorter chunk, and unpins it", async () => {
     const { space, chunk, directories } = await opened(
       {
         tag: ValueTag.i32,
@@ -169,15 +167,15 @@ describe("review B2-p2a #1: a cached directory is checked against every chunk th
   });
 });
 
-describe("review B2-p2a #2: the governor evicts every registered cache, the entry unused longest first", () => {
-  it("admits after evicting an earlier-registered cache (the probe)", () => {
+describe("the governor evicts every registered cache, the entry unused longest first", () => {
+  it("admits after evicting an earlier-registered cache", () => {
     const governor = new Governor(64 * 1024 * 1024);
     const register = governor.registerCache.bind(governor);
     const a = new BlobCache<string>(register);
     a.admit(ref, "old", 1024);
     a.unpin(ref);
     const request = {
-      label: "review",
+      label: "eviction-test",
       minimumBytes: governor.capBytes - governor.reserveBytes,
       spillable: true,
     };
@@ -274,8 +272,8 @@ describe("review B2-p2a #2: the governor evicts every registered cache, the entr
   });
 });
 
-describe("review B2-p2a #3, #4: strings and ledger keys decode as written", () => {
-  it("keeps a leading byte-order mark (the probe)", () => {
+describe("strings and ledger keys decode as written", () => {
+  it("keeps a leading byte-order mark", () => {
     const withBom = {
       ...root,
       clients: [{ clientId: "﻿client", resolvedThrough: 0, outcomes: [] }],
@@ -287,7 +285,7 @@ describe("review B2-p2a #3, #4: strings and ledger keys decode as written", () =
     expect(new ByteReader(out.finish()).string()).toBe("﻿");
   });
 
-  it("keeps a __proto__ ledger count (the probe) and refuses duplicate or unordered keys", () => {
+  it("keeps a __proto__ ledger count and refuses duplicate or unordered keys", () => {
     const counts = JSON.parse('{"__proto__":7,"inserted":2}') as Record<string, number>;
     const withProto = {
       ...root,
@@ -334,7 +332,7 @@ describe("review B2-p2a #3, #4: strings and ledger keys decode as written", () =
       out.f64(0); // recorded at
       out.u8(returning); // whether it returned rows (manifest 17)
       out.string("INSERT"); // its command tag (manifest 17)
-      out.uint(0); // no extent list pages (ruling R25)
+      out.uint(0); // no extent list pages
       out.u8(0); // no FTS checkpoint (manifest 9)
       out.u8(0); // no staged FTS preparation
       return out.finish();
@@ -357,8 +355,8 @@ describe("review B2-p2a #3, #4: strings and ledger keys decode as written", () =
   });
 });
 
-describe("review B2-p2a #5: every decoder refuses a blob over its cap before charging", () => {
-  it("refuses the probe's 1,048,612-byte root without asking the budget", () => {
+describe("every decoder refuses a blob over its cap before charging", () => {
+  it("refuses a 1,048,612-byte root without asking the budget", () => {
     const out = new ByteWriter();
     out.u32(MAGIC.root);
     out.u8(1);
@@ -390,7 +388,7 @@ describe("review B2-p2a #5: every decoder refuses a blob over its cap before cha
   });
 });
 
-describe("review B2-p2a #6: the walk cross-checks directories against what references them", () => {
+describe("the walk cross-checks directories against what references them", () => {
   async function table(
     shape: {
       groups?: number;
@@ -479,7 +477,7 @@ describe("review B2-p2a #6: the walk cross-checks directories against what refer
     ).toBeGreaterThan(0);
   });
 
-  it("refuses the probe: an index entry whose range and counts the page contradicts", async () => {
+  it("refuses an index entry whose range and counts the page contradicts", async () => {
     const space = new MemoryExtentSpace();
     const writer = space.beginWrite("r");
     const gr = (
@@ -633,7 +631,7 @@ describe("review B2-p2a #6: the walk cross-checks directories against what refer
   });
 });
 
-describe("review B2-p2a #7: decoders accept only canonical bytes", () => {
+describe("decoders accept only canonical bytes", () => {
   /** A directory page of one-row groups; group k references extent table entry `refs[k]`. */
   function page(extents: Array<[number, number]>, refs: number[]): Uint8Array {
     const out = new ByteWriter();
@@ -664,7 +662,7 @@ describe("review B2-p2a #7: decoders accept only canonical bytes", () => {
     expect(encodeGroupPage(decodeGroupPage(bytes, UNLIMITED).value)).toEqual(bytes);
   });
 
-  it("refuses duplicate (the probe), unused and out-of-order extent table entries", () => {
+  it("refuses duplicate, unused and out-of-order extent table entries", () => {
     expect(() =>
       decodeGroupPage(
         page(
@@ -758,7 +756,7 @@ describe("review B2-p2a #7: decoders accept only canonical bytes", () => {
     ).toThrow(/never used/u);
   });
 
-  it("refuses non-minimal bigints (the probe) and varints", () => {
+  it("refuses non-minimal bigints and varints", () => {
     const bigint = (bytes: number[]): bigint => new ByteReader(Uint8Array.from(bytes)).bigint();
     expect(() => bigint([2, 1, 0])).toThrow(/not minimal/u);
     expect(() => bigint([2, 0x80, 0xff])).toThrow(/not minimal/u); // −128 in two bytes

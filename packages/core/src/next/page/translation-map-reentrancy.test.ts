@@ -1,17 +1,9 @@
 /**
- * Review B2-p2g (rebuild/format-p2f 65e7bb4, rebuild/format-p2g 3d8daac). #1: `translationMap`
- * gave a throwing interner's reservation back, but not one whose interner re-entered it (the
- * inner map was overwritten by the outer, its 28 bytes never freed) or closed the reader (the map
- * was then published into a closed reader). Now reentry with the same interner is refused, a
- * close from the interner discards the map, and the reservation goes back whenever no map is
- * recorded. The generated property drives random callback schedules against the budget.
- *
- * #2: a one-pass reader's cache hits went through `peek`, which promoted them, so a scan pushed
- * the hot set out; it now peeks with `once` (no use, no move) for pages, parts and directories.
- * #3: a one-pass miss's private copy could be attached as a descriptor to a concurrent ordinary
- * entry of the same blob (two buffers held, one charged); now a one-pass reader attaches nothing,
- * and the space refuses a descriptor whose bytes are not the resident entry's own (the cache
- * model's foreign-attach dimension, storage/page-cache-model.test.ts). #4 is in once.test.ts.
+ * Translation-map reentrancy and one-pass reader cache behavior:
+ * - Reentry into `translationMap` with the same interner is refused, a `close` from the interner
+ *   discards the map, and any unrecorded reservation is returned.
+ * - A one-pass reader peeks with `once` (no promotion) for pages, parts, and directories.
+ * - A one-pass reader attaches no descriptor to concurrent ordinary cache entries.
  */
 import fc from "fast-check";
 import { afterAll, describe, expect, it, vi } from "vitest";
@@ -49,8 +41,8 @@ async function dictionaryReader(distinct = 7) {
   };
 }
 
-describe("review B2-p2g #1: translation maps survive reentrant and closing interners", () => {
-  it("refuses an interner re-entering with itself; the outer map is kept once (the probe, inverted)", async () => {
+describe("translation maps survive reentrant and closing interners", () => {
+  it("refuses an interner re-entering with itself; the outer map is kept once", async () => {
     const { reader, held, entries } = await dictionaryReader();
     const before = held();
     let refused: unknown = null;
@@ -84,7 +76,7 @@ describe("review B2-p2g #1: translation maps survive reentrant and closing inter
     expect(held()).toBe(0);
   });
 
-  it("a close from the interner discards the map and throws (the probe, inverted)", async () => {
+  it("a close from the interner discards the map and throws", async () => {
     const { reader, held } = await dictionaryReader();
     expect(() =>
       reader.translationMap(() => {
@@ -97,7 +89,7 @@ describe("review B2-p2g #1: translation maps survive reentrant and closing inter
     expect(held()).toBe(0);
   });
 
-  it("an allocation failure gives the reservation back and a retry succeeds (the probe)", async () => {
+  it("an allocation failure gives the reservation back and a retry succeeds", async () => {
     const { reader, held } = await dictionaryReader();
     const before = held();
     const original = globalThis.Int32Array;
@@ -247,7 +239,7 @@ async function onDisk(
   const { space, budget } = await openOver(new MemoryBackend(), { memory });
   const writer = new GroupWriter({
     columns: [{ columnId: 1, type }],
-    writer: space.beginWrite("p2g"),
+    writer: space.beginWrite("reentrancy"),
     inlineBytes: 0,
     pageBytes: 1024,
     rawPageBytes: 1024,
@@ -274,8 +266,8 @@ async function onDisk(
   return { space, budget, memory, cache, chunk, refs, dictionary };
 }
 
-describe("review B2-p2g #2: a one-pass reader's hits promote nothing", () => {
-  it("a scanned probation page goes before the protected hot one (the probe, inverted)", async () => {
+describe("a one-pass reader's hits promote nothing", () => {
+  it("a scanned probation page goes before the protected hot one", async () => {
     const { space, budget, cache, chunk, refs } = await onDisk();
     const [scanned, hot] = [defined(refs[0]), defined(refs[1])];
     (await space.read([hot], { budget })).release();
@@ -304,7 +296,7 @@ describe("review B2-p2g #2: a one-pass reader's hits promote nothing", () => {
   });
 });
 
-describe("review B2-p2g #3: no descriptor of a one-pass reader's private bytes", () => {
+describe("no descriptor of a one-pass reader's private bytes", () => {
   /** Admits an ordinary copy of `target` while the one-pass read of it is in flight. */
   function racing(space: ExtentReader, target: BlobRef, budget: ReadOptions["budget"]) {
     let privateBytes: Uint8Array | undefined;
@@ -324,7 +316,7 @@ describe("review B2-p2g #3: no descriptor of a one-pass reader's private bytes",
     return { reader, privateBytes: () => privateBytes };
   }
 
-  it("a page: the ordinary entry carries no descriptor, and is charged only itself (the probe, inverted)", async () => {
+  it("a page: the ordinary entry carries no descriptor, and is charged only itself", async () => {
     const { space, budget, memory, chunk, refs } = await onDisk();
     const ref = defined(refs[0]);
     const { reader: wrapped, privateBytes } = racing(space, ref, budget);
@@ -337,7 +329,7 @@ describe("review B2-p2g #3: no descriptor of a one-pass reader's private bytes",
     expect(space.parsed?.(ref) ?? null).toBeNull();
     expect(budget.used).toBe(0);
     // The scan's released page buffer may wait in the one-pass pool, charged as the pool's
-    // reservation (increment 10's ruling); nothing else stays.
+    // reservation; nothing else stays.
     expect(memory.used - before - space.stats.cache.poolBytes).toBe(ref.length + ENTRY_OVERHEAD);
   });
 

@@ -1,15 +1,7 @@
 /**
- * Review B2-p2i (rebuild/format-p2i 47ab0bdb).
- * #1: the scaled-float reader refused valid pages near 2^53: it checked base + the largest delta
- * the width could hold, not the deltas stored. Writer and reader now share one rule
- * (format.ts `scaledFloatSafe`) on the stored deltas, and a page whose stored deltas do leave the
- * safe range is still refused.
- * #2: a float page of distinct NaN payloads became one constant (`Object.is` treats all NaNs
- * alike). Constant selection now compares raw bit patterns, and constants are stored and decoded
- * as raw bytes.
- * #3: `loadTogether` with a reader twice (or overlapping page arrays) installed a page twice and
- * leaked its lease. Requests are now merged by reader before any work starts.
- * The generated coverage is in scaled-float.test.ts (#1, #2) and export-path.test.ts (#3).
+ * Scaled-float safe-integer boundaries (`format.ts` `scaledFloatSafe`), bit-exact float64
+ * constant pages (preserving distinct NaN payloads), deduplicating repeated readers in
+ * `loadTogether`, and empty ranges on constant float pages.
  */
 import { describe, expect, it } from "vitest";
 import { PageEncoding } from "../format/manifest.js";
@@ -45,8 +37,8 @@ function roundTrip(values: Float64Array): { encoding: number; bits: BigUint64Arr
   return { encoding: encoded.encoding, bits: new BigUint64Array(out.buffer) };
 }
 
-describe("review B2-p2i #1: scaled-float pages near 2^53", () => {
-  it("round-trip safe integers just below 2^53 (the probe, inverted)", () => {
+describe("scaled-float pages near 2^53", () => {
+  it("round-trip safe integers just below 2^53", () => {
     const values = Float64Array.from({ length: 128 }, (_, i) => Number.MAX_SAFE_INTEGER - (i % 2));
     const { encoding, bits } = roundTrip(values);
     expect(encoding).toBe(PageEncoding.scaledFloat);
@@ -71,8 +63,8 @@ describe("review B2-p2i #1: scaled-float pages near 2^53", () => {
   });
 });
 
-describe("review B2-p2i #2: every float64 bit pattern, constant pages included", () => {
-  it("keeps distinct NaN payloads on an all-NaN page (the probe, inverted)", () => {
+describe("every float64 bit pattern, constant pages included", () => {
+  it("keeps distinct NaN payloads on an all-NaN page", () => {
     const values = new Float64Array(128);
     const raw = new BigUint64Array(values.buffer);
     for (let i = 0; i < 128; i++) raw[i] = 0x7ff8_0000_0000_0001n + BigInt(i);
@@ -96,8 +88,8 @@ describe("review B2-p2i #2: every float64 bit pattern, constant pages included",
   });
 });
 
-describe("review B2-p2i #3: loadTogether with a reader more than once", () => {
-  it("installs each page once and gives every charge back (the probe, inverted)", async () => {
+describe("loadTogether with a reader more than once", () => {
+  it("installs each page once and gives every charge back", async () => {
     const { space, group } = await writeGroup([
       { type: { kind: "float64" }, values: Array.from({ length: 128 }, (_, i) => i / 100) },
     ]);
@@ -118,8 +110,8 @@ describe("review B2-p2i #3: loadTogether with a reader more than once", () => {
   });
 });
 
-describe("review B2-p2i-2 #1: empty ranges of a constant float page", () => {
-  it("empty decode and gather of float constants are no-ops (the reviewer's test)", () => {
+describe("empty ranges of a constant float page", () => {
+  it("empty decode and gather of float constants are no-ops", () => {
     for (const values of [new Float64Array(8).fill(42), new Float32Array(8).fill(42)]) {
       const wide = values instanceof Float64Array;
       const encoded = encodeFloatPage(values, null, 8, new DistinctSketch(), new PageScratch());

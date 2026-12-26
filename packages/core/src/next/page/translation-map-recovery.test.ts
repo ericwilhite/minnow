@@ -1,8 +1,7 @@
 /**
- * Review B2-p2f (rebuild/format-p2f 8988105). #1: `translationMap` reserved its map before the
- * interner ran and recorded it only after every callback succeeded, so a throwing interner leaked
- * the reservation past `close`. Now the reservation is provisional: any exception gives it back,
- * and the map is recorded only on success. The reviewer's other probes are kept as tests.
+ * Translation-map failure recovery and shared dictionary readers: a provisional reservation is
+ * returned if the interner throws, dictionaries serve readers of other types with per-interner
+ * maps, and consecutive partial batches across page boundaries preserve out-of-line values.
  */
 import { describe, expect, it } from "vitest";
 import type { PhysicalType } from "../types.js";
@@ -14,8 +13,8 @@ const values = Array.from({ length: 4000 }, (_, k) =>
   k % 13 === 0 ? null : encoder.encode(`v${String(k % 7)}`),
 );
 
-describe("review B2-p2f #1: a failed translation map gives its reservation back", () => {
-  it("throws at every callback position, retries, closes: nothing outstanding (the probe, inverted)", async () => {
+describe("a failed translation map gives its reservation back", () => {
+  it("throws at every callback position, retries, closes: nothing outstanding", async () => {
     const { space, group } = await writeGroup([{ type: { kind: "text" }, values }]);
     let held = 0;
     const budget = {
@@ -54,8 +53,8 @@ describe("review B2-p2f #1: a failed translation map gives its reservation back"
   });
 });
 
-describe("review B2-p2f: what the reviewer found sound stays so", () => {
-  it("a cached dictionary serves readers of other types; maps are per reader and interner (the probe)", async () => {
+describe("shared dictionaries and page boundaries", () => {
+  it("a cached dictionary serves readers of other types; maps are per reader and interner", async () => {
     const { space, group } = await writeGroup([{ type: { kind: "text" }, values }]);
     const chunk = defined(group.columns[0]);
     const a = await ChunkReader.open(space, chunk, { budget: UNLIMITED });
@@ -81,7 +80,7 @@ describe("review B2-p2f: what the reviewer found sound stays so", () => {
     b.close();
   });
 
-  it("partial consecutive batches across different page boundaries, with an out-of-line value (the probe)", async () => {
+  it("partial consecutive batches across different page boundaries, with an out-of-line value", async () => {
     const n = 6000;
     const columns: Array<{ type: PhysicalType; values: Array<number | Uint8Array | null> }> = [
       {
@@ -126,7 +125,7 @@ describe("review B2-p2f: what the reviewer found sound stays so", () => {
     for (const reader of readers) reader.close();
   }, 60_000);
 
-  it("pruning and selection never need the excluded pages loaded (the probe)", async () => {
+  it("pruning and selection never need the excluded pages loaded", async () => {
     const ints = Array.from({ length: 5000 }, (_, k) => (k % 17 === 0 ? null : k));
     const { space, group } = await writeGroup(
       [{ type: { kind: "int32", bits: 32 }, values: ints }],
