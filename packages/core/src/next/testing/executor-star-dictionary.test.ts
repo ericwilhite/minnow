@@ -344,3 +344,67 @@ it("preserves exact float bits, BOM UTF-8 bytes, LIMIT ties, and unordered order
     await pg.close();
   }
 }, 60000);
+
+it("encodes 4-dimension star joins and matches PGlite and generic control", async () => {
+  const core = await new StorageCore(8192).open();
+  const pg = new PGlite();
+  await pg.waitReady;
+  try {
+    const ddlFact = "CREATE TABLE f4(k1 TEXT,k2 TEXT,k3 TEXT,k4 TEXT,v DOUBLE PRECISION)";
+    await core.execute(ddlFact);
+    await pg.exec(ddlFact);
+    for (const name of ["d1", "d2", "d3", "d4"]) {
+      const ddl = `CREATE TABLE ${name}(k TEXT PRIMARY KEY,t TEXT,active BOOLEAN)`;
+      await core.execute(ddl);
+      await pg.exec(ddl);
+      const rows = Array.from({ length: 6 }, (_, i) => ({
+        k: `k${String(i)}`,
+        t: i % 4 === 0 ? null : `t${String(i % 3)}`,
+        active: i % 5 !== 0,
+      }));
+      await core.writeBatch("insertBatch", name, rows);
+      await pg.exec(
+        `INSERT INTO ${name} VALUES ${rows.map((r) => `(${literal(r.k)},${literal(r.t)},${literal(r.active)})`).join(",")}`,
+      );
+    }
+    const facts = Array.from({ length: 200 }, (_, i) => ({
+      k1: i % 13 === 0 ? null : `k${String(i % 6)}`,
+      k2: `k${String(Math.floor(i / 2) % 6)}`,
+      k3: `k${String(Math.floor(i / 3) % 6)}`,
+      k4: `k${String(Math.floor(i / 5) % 6)}`,
+      v: (i - 50) / 4,
+    }));
+    await core.writeBatch("insertBatch", "f4", facts);
+    await pg.exec(
+      `INSERT INTO f4 VALUES ${facts.map((r) => `(${literal(r.k1)},${literal(r.k2)},${literal(r.k3)},${literal(r.k4)},${literal(r.v)})`).join(",")}`,
+    );
+    await core.harness.path.recycleLog();
+    await core.harness.path.quiesce();
+    const sql =
+      "SELECT d1.t AS a,d2.t AS b,d3.t AS c,d4.t AS d,COUNT(*) AS n,SUM(f.v) AS s FROM f4 f JOIN d1 ON d1.k=f.k1 JOIN d2 ON d2.k=f.k2 JOIN d3 ON d3.k=f.k3 JOIN d4 ON d4.k=f.k4 WHERE d1.active AND d4.active GROUP BY d1.t,d2.t,d3.t,d4.t ORDER BY s DESC,a NULLS FIRST,b NULLS FIRST,c NULLS FIRST,d NULLS FIRST LIMIT 25";
+    const encode = vi.spyOn(StarDictionaryBooks.prototype, "encode");
+    const result = await core.execute(sql);
+    if (result.kind !== "rows" || !("batches" in result)) throw new Error("Missing 4-dim rows");
+    expect(encode.mock.calls.length).toBeGreaterThan(0);
+    encode.mockRestore();
+    const actual = oracleRows(result).map((r) => ({ ...r, n: Number(r.n), s: Number(r.s) }));
+    const control = createExecutor({ starDictionary: false });
+    core.executor.prepare = control.prepare.bind(control);
+    const generic = await core.execute(sql);
+    if (generic.kind !== "rows" || !("batches" in generic)) throw new Error("Missing control rows");
+    expect(actual).toEqual(
+      oracleRows(generic).map((r) => ({ ...r, n: Number(r.n), s: Number(r.s) })),
+    );
+    const expected = ((await pg.query(sql)).rows as Array<Record<string, unknown>>).map((r) => ({
+      ...r,
+      n: Number(r.n),
+      s: Number(r.s),
+    }));
+    expect(actual).toEqual(expected);
+  } finally {
+    await core.close();
+    await pg.close();
+    expect(core.harness.governor.usedBytes).toBe(0);
+    expect(core.spill.bytesInUse).toBe(0);
+  }
+}, 60000);

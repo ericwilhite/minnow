@@ -285,7 +285,7 @@ function isStarDictionaryCandidate(rel: AggregateRel): boolean {
     }
     return false;
   };
-  return visit(rel.input) && joins >= 1 && joins <= 3 && scans === joins + 1;
+  return visit(rel.input) && joins >= 1 && joins <= 8 && scans === joins + 1;
 }
 
 /** Substitutes `column(i)` in `expr` with `subst[i]`. Returns `null` on out-of-bounds index. */
