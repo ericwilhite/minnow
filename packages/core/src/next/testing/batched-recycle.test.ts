@@ -1,5 +1,5 @@
 /**
- * S1 regression tests:
+ * Batched recycle/flush publication, lazy staging, idle-ack deferral, and single-write metadata:
  * 1. Multi-table recycle and `#nextFlush` batch multiple tables into far fewer `publish()` /
  *    `data:flush` / `root:flush` operations over OPFS `SimDisk` + `observe`.
  * 2. Lazy staging keeps multi-memtable transactions resident while funded and below the cap,
@@ -58,7 +58,7 @@ function opfsOver(disk: SimDisk) {
       createSyncAccessHandle: async () => disk.open(name, true),
     }),
   };
-  const backend = createOpfsBackend({ directory, name: "s1-test", locks: new SimLocks(), observe });
+  const backend = createOpfsBackend({ directory, name: "batched-recycle-test", locks: new SimLocks(), observe });
   const count = (key: string) => counts.get(key) ?? 0;
   const rootFlushes = () => count("root-0:flush") + count("root-1:flush");
   return { backend, counts, count, rootFlushes, reset: () => counts.clear() };
@@ -68,7 +68,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe("S1 batched recycle/flush publication, lazy staging, idle-ack deferral & single-write metadata", () => {
+describe("batched recycle/flush publication, lazy staging, idle-ack deferral & single-write metadata", () => {
   it("batches multi-table recycle publications into far fewer data/root flushes and survives crash/reopen", async () => {
     const disk = new SimDisk();
     const opfs = opfsOver(disk);

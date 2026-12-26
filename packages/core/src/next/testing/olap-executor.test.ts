@@ -1,5 +1,5 @@
 /**
- * Regression tests for Workstream S4 shared OLAP executor optimizations:
+ * Shared OLAP executor fast paths and edge cases:
  * - `NumberKeys` standalone direct f64 assignment (clustered & unclustered), widening, and
  *   IEEE-754 edge cases (`-0`, `NaN`, `±Inf`, `2^31` overflow, fractional keys, NULLs, tight grant)
  * - `FloatSumAccumulator` `sumDense` clustered/unclustered/selected parity, `-0` identity,
@@ -104,7 +104,7 @@ async function runJoin(
   const spill = new MemorySpillService();
   const minBytes = hashJoinMinimumBytes(spec);
   const grant = await governor.admit({
-    label: "s4-join",
+    label: "olap-join",
     minimumBytes: minBytes,
     spillable: true,
   });
@@ -146,7 +146,7 @@ async function runJoin(
   return outRows;
 }
 
-describe("S4 OLAP executor optimizations", () => {
+describe("OLAP executor fast paths", () => {
   describe("NumberKeys direct assignment & IEEE-754 edge cases", () => {
     it("handles clustered widening past 4096 keys and unclustered selection accurately", () => {
       const charge = memoryCharge();

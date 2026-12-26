@@ -4969,7 +4969,7 @@ export const LOWERING_CSE_REACH = [
 
 /**
  * Uniqueness/FD aggregate pushdown, dead aggregate pruning, and semi/anti/mark DISTINCT
- * elimination (next/lower/aggregate-pushdown.ts, next/testing/s3-planner-rewrites.test.ts).
+ * elimination (`next/lower/aggregate-pushdown.ts`, `next/testing/planner-rewrites.test.ts`).
  */
 export const PLANNER_REWRITES_REACH = [
   "single-level aggregate pushdown",

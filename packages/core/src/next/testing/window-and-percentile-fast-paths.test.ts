@@ -1,4 +1,4 @@
-/** Wave 3 window & percentile fast-path correctness: PG semantics on NaN, -0, ties, spill, >600 select. */
+/** Window & percentile fast-path correctness: PG semantics on NaN, -0, ties, spill, >600 select. */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
@@ -55,7 +55,7 @@ async function runWindow(spec: WindowSpec, rows: Row[], capBytes = 64 << 20, bat
   const governor = new Governor(capBytes);
   const spill = new MemorySpillService();
   const grant = await governor.admit({
-    label: "wave3-window",
+    label: "window-fast-path",
     minimumBytes: windowMinimumBytes(spec.types, spec.functions.length),
     spillable: true,
   });
@@ -73,7 +73,7 @@ async function runWindow(spec: WindowSpec, rows: Row[], capBytes = 64 << 20, bat
   }
 }
 
-describe("Wave 3 GroupedTopK & GroupedRows fast paths", () => {
+describe("GroupedTopK & GroupedRows fast paths", () => {
   it("GroupedTopK matches PostgreSQL on single-key f64 ASC/DESC with NaN, Inf, -0, NULLs, and ties", async () => {
     const pool: Array<number | null> = [
       null,
@@ -294,7 +294,7 @@ describe("Wave 3 GroupedTopK & GroupedRows fast paths", () => {
   });
 });
 
-describe("Wave 3 floatAggregate safe-path & direct LAG/LEAD correctness", () => {
+describe("floatAggregate safe-path & direct LAG/LEAD correctness", () => {
   it("preserves -0/+0 distinction for AVG vs SUM and defers/raises Sxx overflow on large floats", async () => {
     const types = [INT, DBL];
     const negZeroRows: Row[] = Array.from({ length: 15 }, (_, i) => [i, -0]);
@@ -388,8 +388,8 @@ describe("Wave 3 floatAggregate safe-path & direct LAG/LEAD correctness", () => 
   });
 });
 
-describe("Wave 3 PercentileOperator Floyd-Rivest, NaN, and multi-aggregate correctness", () => {
-  for (const seed of seedsFor("next-wave3-percentile", [0x3c01, 0x3c02]))
+describe("PercentileOperator Floyd-Rivest, NaN, and multi-aggregate correctness", () => {
+  for (const seed of seedsFor("next-percentile-fast-paths", [0x3c01, 0x3c02]))
     it(`matches PostgreSQL on >600-row groups with NaN, Inf, -0, all-equal, and mixed NULLs (seed ${String(seed)})`, async () => {
       const rand = mulberry32(seed);
       const core = await new StorageCore(8192).open();
@@ -491,7 +491,7 @@ describe("Wave 3 PercentileOperator Floyd-Rivest, NaN, and multi-aggregate corre
     }, 60000);
 });
 
-describe("Wave 3 review regressions", () => {
+describe("window direct-shift, spill, and rollback edge cases", () => {
   it("LEAD direct-shift matches PGlite when sibling non-constant default splits the emitted batch", async () => {
     const core = await new StorageCore(8192).open();
     try {

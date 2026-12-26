@@ -1,5 +1,5 @@
 /**
- * Wave 6 Lane 3 correctness, PGlite oracle, memory-accounting, and mutant-killing tests for:
+ * Correctness, PGlite oracle, memory-accounting, and mutant-killing tests for OLAP fast paths:
  * - Bounded `DENSE_RANK() <= k` + `decimal` ORDER BY keys in `GroupedTopK` (including `checkpointable`)
  * - `TupleKeys.dictAndIds2` (`(dict, id)` / `(id, dict)` under `HybridAggregate`), `NumberKeys`
  *   direct-mapped int32 fast path + mid-batch fallback, `ByteKeys.#flat` short-string word compares,
@@ -128,8 +128,8 @@ function makeFlatText(values: readonly string[]): FlatVector {
   };
 }
 
-describe("Wave 6 analytical performance push (PGlite oracle & mutant killers)", () => {
-  it("GroupedTopK DENSE_RANK() <= k with decimal ORDER BY keys matches PGlite on ties, specials, mixed scales, and S_q7 shape", async () => {
+describe("OLAP fast paths (PGlite oracle & mutant killers)", () => {
+  it("GroupedTopK DENSE_RANK() <= k with decimal ORDER BY keys matches PGlite on ties, specials, and mixed scales", async () => {
     const core = await new StorageCore(8192).open();
     const schema = "w6_dense_rank";
     try {
@@ -747,7 +747,7 @@ describe("Wave 6 analytical performance push (PGlite oracle & mutant killers)", 
   });
 
   it("property: DENSE_RANK() <= k over random decimal scales, NULLs, and ties matches exact reference", async () => {
-    for (const seed of seedsFor("wave6-dense-rank-decimal", [47101, 47102])) {
+    for (const seed of seedsFor("dense-rank-decimal", [47101, 47102])) {
       await fc.assert(
         fc.asyncProperty(
           fc.integer({ min: 1, max: 4 }),

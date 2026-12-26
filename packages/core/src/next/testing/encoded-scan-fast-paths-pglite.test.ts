@@ -1,5 +1,6 @@
 /**
- * Wave 5 Lane 4 correctness, oracle, memory-accounting, and edge-case coverage for:
+ * Correctness, PGlite oracle, memory-accounting, and edge-case coverage for encoded-scan and
+ * grouped-aggregate fast paths:
  * - EncodedTableScan synchronous cached dense consumption & contiguous page reduction
  * - ByteKeys low-cardinality flat matcher (`#flatSmall`), 2-key dictionary tuple lookup
  *   (`dictionaries2`), `#translatedCount` O(1) dictionary translation, and Int32Keys single-pass
@@ -95,8 +96,8 @@ function formatDecValue(val: unknown): string {
   return String(val);
 }
 
-describe("Wave 5 S01 & EncodedTableScan correctness (PGlite oracle)", () => {
-  it("EncodedTableScan consumes multi-page NUMERIC(12,2) synchronously without decoding targets and respects R23 pacing", async () => {
+describe("EncodedTableScan and grouped-aggregate fast-path correctness (PGlite oracle)", () => {
+  it("EncodedTableScan consumes multi-page NUMERIC(12,2) synchronously without decoding targets and respects cooperative pacing", async () => {
     const N12 = decimal(18, 2);
     const rowCount = 6500;
     const n0: Array<{ coefficient: bigint; scale: number; special: number } | null> = [];
@@ -350,7 +351,7 @@ describe("Wave 5 S01 & EncodedTableScan correctness (PGlite oracle)", () => {
     expect(budget.used).toBe(0);
   });
 
-  it.each(seedsFor("wave5-s01-cast-round", [0x5101, 0x5102]))(
+  it.each(seedsFor("encoded-scan-cast-round", [0x5101, 0x5102]))(
     "CAST(float8 AS NUMERIC) and ROUND match PostgreSQL bit-for-bit across ties, boundaries, specials, and wide scale (seed %i)",
     async (seed) => {
       const budget = new TrackingBudget();
@@ -518,7 +519,7 @@ describe("Wave 5 S01 & EncodedTableScan correctness (PGlite oracle)", () => {
     },
   );
 
-  it("matches PostgreSQL on all S01 query shapes (both unflushed MemorySegments and flushed GroupSegments) including edge cases", async () => {
+  it("matches PostgreSQL on encoded-scan query shapes (both unflushed MemorySegments and flushed GroupSegments) including edge cases", async () => {
     for (const flush of [false, true]) {
       const core = await new StorageCore(65536).open();
       try {
@@ -743,7 +744,7 @@ describe("Wave 5 S01 & EncodedTableScan correctness (PGlite oracle)", () => {
     }
   });
 
-  it("protects every Wave 5 fast path against planted word-compare, rounding, dictionary-reset, unroll-tail, and validity-clearing mutations", async () => {
+  it("protects every encoded-scan fast path against planted word-compare, rounding, dictionary-reset, unroll-tail, and validity-clearing mutations", async () => {
     const core = await new StorageCore(1024).open();
     try {
       // 1 & 7. #flatSmall (9–12-byte keys sharing first & last 4 bytes) and 2-key small path

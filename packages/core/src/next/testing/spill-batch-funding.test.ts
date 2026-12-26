@@ -1,8 +1,7 @@
 /**
- * Workstream S2 regressions:
- * - Bounded modify grant spill-batch funding (`plan.ts`, `modify-spool.ts`)
- * - Stepped batch fallback and deferred batch-0 allocation (`scratch-spill.ts`)
- * - Governed OPFS writeback scratch cache (`storage/opfs.ts`)
+ * Bounded modify grant spill-batch funding (`plan.ts`, `modify-spool.ts`),
+ * stepped batch fallback and deferred batch-0 allocation (`scratch-spill.ts`),
+ * and governed OPFS writeback scratch cache (`storage/opfs.ts`).
  */
 import { describe, expect, it } from "vitest";
 import { MinnowDatabase } from "../owner/entries/index.js";
@@ -123,11 +122,11 @@ function openObservedOpfsDb(name: string, memoryLimitBytes?: number) {
   };
 }
 
-describe("S2 spill batch funding and bounded OPFS scratch cache", () => {
+describe("spill batch funding and bounded OPFS scratch cache", () => {
   it("eliminates OPFS spill syscalls on Update 1/100/10k and Upsert 1/100/10k with exact read-back", async () => {
     for (const kind of ["update", "upsert"] as const) {
       for (const rows of [1, 100, 10_000]) {
-        const harness = openObservedOpfsDb(`s2-${kind}-${String(rows)}`);
+        const harness = openObservedOpfsDb(`spill-batch-${kind}-${String(rows)}`);
         const db = await harness.open();
         try {
           await db.execute(
@@ -318,7 +317,7 @@ describe("S2 spill batch funding and bounded OPFS scratch cache", () => {
     }
     expectBytes(await fileB.read(bRef), bPage);
 
-    // Now close File B so offset 0..12 KiB becomes free!
+    // Close File B so offset 0..12 KiB becomes free.
     await fileB.close();
 
     // Continue appending to File A (crossing multiple batches). Subsequent extents must never
@@ -514,7 +513,7 @@ describe("S2 spill batch funding and bounded OPFS scratch cache", () => {
       expect(drained[0]).toBe(0);
       expect(drained[totalRows - 1]).toBe(totalRows - 1);
       // With stepped batch funding (64 KiB from pool surplus), 4096 i32 rows (~20 KB) stay in
-      // deferred batch 0 -> 0 disk writes (vs dozens of unbatched writes previously).
+      // deferred batch 0 -> 0 disk writes.
       expect(dataWrites).toBe(0);
     } finally {
       await spool.close();
@@ -527,7 +526,7 @@ describe("S2 spill batch funding and bounded OPFS scratch cache", () => {
   it("evicts dirty OPFS scratch cache entries cleanly on multi-MiB spill under tight cap", async () => {
     // 48 MiB cap gives a 4 MiB OPFS scratch cache; upserting ~6 MiB of text forces cache eviction
     // onto the real OPFS `spill` SyncFile and verifies exact read-back + reclamation.
-    const harness = openObservedOpfsDb("s2-eviction", 48 * 1024 * 1024);
+    const harness = openObservedOpfsDb("spill-eviction", 48 * 1024 * 1024);
     const db = await harness.open();
     try {
       await db.execute("CREATE TABLE big (k INTEGER PRIMARY KEY, payload TEXT NOT NULL)");
@@ -572,7 +571,7 @@ describe("S2 spill batch funding and bounded OPFS scratch cache", () => {
   }, 60_000);
 
   it("preserves rollback, RETURNING, and Halloween self-update semantics over OPFS", async () => {
-    const harness = openObservedOpfsDb("s2-semantics");
+    const harness = openObservedOpfsDb("spill-semantics");
     const db = await harness.open();
     try {
       await db.execute(

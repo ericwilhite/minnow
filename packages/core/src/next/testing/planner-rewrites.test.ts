@@ -210,7 +210,7 @@ const Q8_SQL =
 const Q9_SQL =
   "WITH per_customer AS (SELECT r.name AS region, c.segment AS segment, c.customer_id AS customer_id, SUM(p.captured_amount) AS revenue FROM regions r JOIN customers c ON c.region_id = r.region_id JOIN orders o ON o.customer_id = c.customer_id JOIN payments p ON p.order_id = o.order_id WHERE p.status = 'captured' GROUP BY r.name, c.segment, c.customer_id) SELECT region, segment, COUNT(*) AS customers, SUM(revenue) AS revenue FROM per_customer GROUP BY region, segment ORDER BY region, segment";
 
-describe("S3 planner rewrites: benchmark plan shapes & guards", () => {
+describe("planner rewrites: benchmark plan shapes & guards", () => {
   it("pushes 1-key GROUP BY customer_id below customers in q4", () => {
     const env = planCatalog(BENCH_DDL, BENCH_STATS);
     const root = env.lowerQuery(Q4_SQL);
@@ -447,7 +447,7 @@ describe("S3 planner rewrites: benchmark plan shapes & guards", () => {
   });
 });
 
-describe("S3 planner rewrites: edge-case correctness against PGlite", () => {
+describe("planner rewrites: edge-case correctness against PGlite", () => {
   it("matches PGlite on NULL/unmatched FKs, throwing unmatched exprs, empty inputs, duplicates+NULLs NOT IN, composite PKs, and scalar dead aggregates", async () => {
     const db = await MinnowDatabase.open({ backend: new MemoryBackend(), durability: "relaxed" });
     const ddls = [
@@ -616,10 +616,10 @@ describe("S3 planner rewrites: edge-case correctness against PGlite", () => {
   });
 });
 
-describe("S3 planner rewrites: seeded fast-check differential against PGlite", () => {
-  for (const seed of seedsFor("next-lower-s3-planner-rewrites", [0x5301, 0x5302])) {
+describe("planner rewrites: seeded fast-check differential against PGlite", () => {
+  for (const seed of seedsFor("next-lower-planner-rewrites", [0x5301, 0x5302])) {
     it(`matches PGlite across all rewrites, guards, NULLs, duplicates, and empty tables seed=${String(seed)}`, async () => {
-      const reach = createReach("S3 planner rewrites", PLANNER_REWRITES_REACH);
+      const reach = createReach("planner rewrites", PLANNER_REWRITES_REACH);
       let seq = 0;
 
       const customerArb = fc.record({
