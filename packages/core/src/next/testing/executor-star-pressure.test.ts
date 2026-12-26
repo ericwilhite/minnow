@@ -356,6 +356,50 @@ it.each(seedsFor("next-star-pressure", [0xb76f, 0xb770]))(
   180000,
 );
 
+it("reserves every join's complete table before the statement starts, so none can spill", async () => {
+  const core = await new StorageCore(8192).open();
+  try {
+    await core.execute("CREATE TABLE f(ka TEXT,kb TEXT,v DOUBLE PRECISION)");
+    await core.execute("INSERT INTO f VALUES ('k0','k1',1),('k1','k0',2)");
+    const joinMinima: number[][] = [];
+    const add = async (from: number, rows: number) => {
+      for (const name of ["a", "b"])
+        await core.writeBatch(
+          "insertBatch",
+          name,
+          Array.from({ length: rows }, (_, i) => ({ k: `k${String(from + i)}`, t: "x" })),
+        );
+      await core.harness.path.recycleLog();
+      await core.harness.path.quiesce();
+      const spy = vi.spyOn(QueryRuntime.prototype, "reserve").mockImplementation(function (
+        this: QueryRuntime,
+        entries,
+      ) {
+        joinMinima.push(entries.filter((e) => e.rel.op === "join").map((e) => e.minimum));
+        return reserve.call(this, entries);
+      });
+      try {
+        await core.execute(
+          "SELECT a.t AS x,b.t AS y,SUM(f.v) AS s FROM f JOIN a ON a.k=f.ka JOIN b ON b.k=f.kb GROUP BY a.t,b.t",
+        );
+      } finally {
+        spy.mockRestore();
+      }
+    };
+    for (const name of ["a", "b"])
+      await core.execute(`CREATE TABLE ${name}(k TEXT PRIMARY KEY,t TEXT)`);
+    await add(0, 2);
+    await add(2, 2000);
+    const [small = [], large = []] = joinMinima;
+    expect(small).toHaveLength(2);
+    // Every added build row needs at least its int32 key and its int32 chain entry.
+    for (const [join, bytes] of large.entries())
+      expect(bytes - (small[join] ?? 0)).toBeGreaterThanOrEqual(2000 * 8);
+  } finally {
+    await core.close();
+  }
+}, 60000);
+
 it("32 MiB retains the native cancellable minimum with no query holding while waiting", async () => {
   const core = new StorageCore(8192),
     governor = new Governor(32 << 20);
