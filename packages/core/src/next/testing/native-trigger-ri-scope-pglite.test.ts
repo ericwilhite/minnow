@@ -18,11 +18,20 @@
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, NATIVE_TRIGGER_RI_SCOPE_REACH } from "../../testing/reach.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
+import { rowHooksTuning } from "../owner/row-trigger-hooks.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
+
+// The native command path: rows that write as they go (row-trigger-hooks.ts) serve these otherwise.
+beforeAll(() => {
+  rowHooksTuning.enabled = false;
+});
+afterAll(() => {
+  rowHooksTuning.enabled = true;
+});
 
 /** Each statement, the table it writes, its trigger event, and whether it writes the parent. */
 const STATEMENTS = {

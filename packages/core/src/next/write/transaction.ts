@@ -46,7 +46,8 @@ import {
   foreignKeyViolationNames,
   uniqueViolationNames,
   type ConflictOutput,
-  type PrefetchedRow,
+  type PrefetchedRows,
+  type ReferentialActions,
   type Statement,
   type StatementOptions,
   type TableRules,
@@ -1267,6 +1268,19 @@ function nonUnique(def: IndexDef): IndexDef {
 
 // ── Statements ─────────────────────────────────────────────────────────────────────────────────
 
+interface Suspect {
+  readonly tableId: number;
+  readonly indexId: number;
+  readonly key: Uint8Array;
+}
+
+/** How many checks of each kind waited at some moment of a statement. */
+export interface Unchecked {
+  readonly suspects: number;
+  readonly children: number;
+  readonly parents: number;
+}
+
 interface FkCheck {
   readonly childTableId: number;
   /** The child row version the check is for: skipped if the statement deleted it since. */
@@ -1455,6 +1469,8 @@ export class StatementImpl implements Statement {
   readonly readOnly: boolean;
   /** Row triggers run in batches (access/modify.ts `TableRowTriggers`). */
   readonly triggers: StatementOptions["triggers"];
+  /** Foreign-key actions that name a mode; null where they are the owner's to run. */
+  readonly actions: ReferentialActions | null;
 
   noteChanged(rows: number): void {
     this.changedRows += rows;
@@ -1467,7 +1483,7 @@ export class StatementImpl implements Statement {
   }
 
   get runsReferentialActions(): boolean {
-    return this.triggers?.actions != null;
+    return this.actions !== null;
   }
 
   /** Between two writes: runs the triggers of the rows so far once there are enough of them. */
@@ -1690,7 +1706,7 @@ export class StatementImpl implements Statement {
     // No accepted row in this statement (including DO NOTHING): no history or allocation.
   }
 
-  readonly suspects: Array<{ tableId: number; indexId: number; key: Uint8Array }> = [];
+  readonly suspects: Suspect[] = [];
   readonly childChecks: FkCheck[] = [];
   /** Row ids this statement deleted, per table, while child checks were pending. */
   readonly deleted = new Map<number, Set<number>>();
@@ -1705,6 +1721,7 @@ export class StatementImpl implements Statement {
     this.targets = options.targets;
     this.readOnly = options.readOnly === true;
     this.triggers = options.triggers;
+    this.actions = options.actions ?? null;
     this.#start = tx.undo.length;
     this.#startCatalog = tx.catalog;
   }
@@ -2367,8 +2384,63 @@ export class StatementImpl implements Statement {
     this.#current = null;
   }
 
-  async #verify(): Promise<void> {
-    if (this.suspects.length === 0 && this.childChecks.length === 0) return;
+  /** What waits to be checked: marks for `settle`. */
+  unchecked(): Unchecked {
+    return {
+      suspects: this.suspects.length,
+      children: this.childChecks.length,
+      parents: this.parentChecks.length,
+    };
+  }
+
+  /**
+   * Acts on the foreign keys of the rows written between two marks, and checks them and those
+   * rows' unique keys, as at the end of a statement: a trigger body is one, and PostgreSQL checks
+   * the statement's own rows among its AFTER triggers. Without `to` the rows are all since `from`,
+   * and forgotten.
+   */
+  settle(from: Unchecked, to?: Unchecked): MaybePromise<void> {
+    const { suspects, childChecks, parentChecks } = this;
+    const end = this.unchecked();
+    const until = to ?? end;
+    if (
+      from.suspects === until.suspects &&
+      from.children === until.children &&
+      from.parents === until.parents
+    )
+      return undefined;
+    return this.guard(async () => {
+      this.beginMutation();
+      this.parentChecks = parentChecks.slice(from.parents, until.parents);
+      try {
+        await this.#actions();
+        await this.#verify(
+          [...suspects.slice(from.suspects, until.suspects), ...suspects.slice(end.suspects)],
+          [...childChecks.slice(from.children, until.children), ...childChecks.slice(end.children)],
+        ).catch(this.#checkRefusal);
+      } finally {
+        this.parentChecks = parentChecks;
+      }
+      this.#forget(to === undefined ? from : end);
+    });
+  }
+
+  #forget({ suspects, children, parents }: Unchecked): void {
+    this.suspects.length = suspects;
+    this.childChecks.length = children;
+    this.parentChecks.length = parents;
+  }
+
+  /** Every row the statement wrote is settled. */
+  settled(): void {
+    this.#forget({ suspects: 0, children: 0, parents: 0 });
+  }
+
+  async #verify(
+    suspects: readonly Suspect[] = this.suspects,
+    childChecks: readonly FkCheck[] = this.childChecks,
+  ): Promise<void> {
+    if (suspects.length === 0 && childChecks.length === 0) return;
     const current = this.current();
     const lookup = async (tableId: number, indexId: number, key: Uint8Array): Promise<number> => {
       const table = current.internalTable(tableId);
@@ -2377,7 +2449,7 @@ export class StatementImpl implements Statement {
       return new ViewIndex(nonUnique(def), table).countRange(key, 0, key.length);
     };
     let checked = 0;
-    for (const suspect of this.suspects) {
+    for (const suspect of suspects) {
       if ((++checked & 63) === 0 && taskClock.due()) await yieldTask();
       if ((await lookup(suspect.tableId, suspect.indexId, suspect.key)) > 1)
         throw new UniqueViolationError(
@@ -2387,7 +2459,7 @@ export class StatementImpl implements Statement {
           uniqueViolationNames(this.catalog, suspect.tableId, suspect.indexId),
         );
     }
-    for (const check of this.childChecks) {
+    for (const check of childChecks) {
       if ((++checked & 63) === 0 && taskClock.due()) await yieldTask();
       if (
         this.deleted.get(check.childTableId)?.has(check.rowId) !== true &&
@@ -2416,7 +2488,7 @@ export class StatementImpl implements Statement {
    *   cascade gives the same result for every statement it accepts.
    * - **Delete (a parent row left).** Nothing happens when the key is live again; else CASCADE,
    *   SET NULL or RESTRICT per child foreign key.
-   * - **Modes named by ON UPDATE, and SET DEFAULT** (`TableRowTriggers.actions`) join these two
+   * - **Modes named by ON UPDATE, and SET DEFAULT** (`StatementOptions.actions`) join these two
    *   where the owner proved that no row is written by two of them.
    * Rounds end as PostgreSQL's row by row does unless one action changes what another finds: then
    * the actions run in its order (`#inOrder`; referential-order.ts says which it is).
@@ -3262,13 +3334,29 @@ export class StatementImpl implements Statement {
       await writer.applyDelete(rows);
       return;
     }
+    const { suspects } = this.unchecked();
     await writer.applyUpdate(rows, fk.columnIds, need(values), true);
+    await this.#uniqueAtOnce(suspects);
+  }
+
+  /**
+   * The unique keys an action wrote since the mark. With SET DEFAULT two children may get one key,
+   * which PostgreSQL refuses before it asks what the children's own rows call for.
+   */
+  async #uniqueAtOnce(from: number): Promise<void> {
+    if (!this.runsReferentialActions || this.triggers !== undefined) return;
+    if (this.suspects.length > from)
+      await this.#verify(this.suspects.slice(from), []).catch(this.#checkRefusal);
   }
 
   /** The refusal of RESTRICT (23001) or NO ACTION (23503): children still hold the key. */
-  #refusal({ fk }: ChildKey, { parentTableId, key }: ParentCheck): Error {
+  #refusal(
+    { fk }: Pick<ChildKey, "fk">,
+    { parentTableId, key }: ParentCheck,
+    mode: ForeignKeyDef["onUpdate"] = fk.onDelete,
+  ): Error {
     const names = foreignKeyViolationNames(this.catalog, parentTableId, fk.id);
-    return fk.onDelete === "restrict"
+    return mode === "restrict"
       ? new RestrictViolationError(parentTableId, fk.id, key, names)
       : new ForeignKeyViolationError(parentTableId, fk.id, "referenced", key, names);
   }
@@ -3309,7 +3397,9 @@ export class StatementImpl implements Statement {
             if (mode === "restrict" || mode === "noAction") {
               // NO ACTION asks whether another row took the key; RESTRICT does not.
               if (mode === "noAction" && (await this.#keyIsLive(check, view))) continue;
-              throw new ActionsTogetherError("a changed key is still referenced");
+              throw this.triggers === undefined
+                ? this.#refusal({ fk }, check, mode)
+                : new ActionsTogetherError("a changed key is still referenced");
             }
             const parent = need(this.tx.catalog.table(check.parentTableId));
             const parentMeta = tableDefMeta(parent);
@@ -3370,9 +3460,11 @@ export class StatementImpl implements Statement {
         }
       }
       this.#acted++;
+      const { suspects } = this.unchecked();
       for (const group of groups.values()) {
         await writer.applyFollowBatch(group.rowIds, group.columnIds, group.cols, true);
       }
+      await this.#uniqueAtOnce(suspects);
     }
   }
 
@@ -3389,7 +3481,8 @@ export class StatementImpl implements Statement {
         row: 0,
       }));
     if (mode !== "setDefault") return null;
-    const values = need(this.triggers?.actions?.defaults.get(fk.id));
+    const values = need(this.actions?.defaults.get(fk.id));
+    if (this.triggers === undefined) return values.map((vector) => ({ vector, row: 0 }));
     const encoded = encodeKeyBatch(
       "equality",
       values.map((vector) => ({ vector, direction: "asc", nulls: "first" })),
@@ -3398,7 +3491,8 @@ export class StatementImpl implements Statement {
       0,
     );
     if (encoded.encoded !== 1) throw new ActionsTogetherError("no memory for a default's key");
-    // Children moved to a key that leaves too meet the action again, or are refused.
+    // Children moved to a key that leaves too meet the action again, or are refused: which of
+    // them depends on the order of the parent rows.
     const key = byteString(this.tx.hooks.keys.key(0));
     if (checks.some((check) => byteString(check.key) === key))
       throw new ActionsTogetherError("the default is a key that leaves");
@@ -5140,10 +5234,18 @@ export class TableWriterImpl implements TableWriter {
     return settle(visit(0), () => ({ rows: Uint16Array.from(kept), rowIds }));
   }
 
+  read(locators: readonly number[]): MaybePromise<FlatVector[]> {
+    const table = (this.#inputView ?? this.statement.view).internalTable(this.tableId);
+    return this.statement.readRows(
+      table,
+      locators.map((locator) => table.rowId(locator)),
+    );
+  }
+
   update(
     batch: Batch,
     written: Selection | null,
-    prefetched?: PrefetchedRow,
+    prefetched?: PrefetchedRows,
   ): MaybePromise<number> {
     checkBatchRows(batch);
     checkBatchValues(batch, 1, (k) => {
@@ -5167,7 +5269,7 @@ export class TableWriterImpl implements TableWriter {
         const old = this.#prefetchedOld(batch, rows, prefetched);
         const update = (from: number, to: number) =>
           to - from === rowIds.length
-            ? this.#update(rowIds, this.#assigned, sources, false, old)
+            ? this.#update(rowIds, this.#assigned, sources, false)
             : this.#update(
                 rowIds.slice(from, to),
                 this.#assigned,
@@ -5179,7 +5281,10 @@ export class TableWriterImpl implements TableWriter {
           this.#writeSliceDue(rowIds.length)
             ? yieldTask().then(() => rowIds.length)
             : rowIds.length;
-        const pending = this.#inSteps(rowIds.length, this.def.columns, update);
+        const pending =
+          old === undefined
+            ? this.#inSteps(rowIds.length, this.def.columns, update)
+            : this.#update(rowIds, this.#assigned, sources, false, old);
         if (triggers === undefined) return settle(pending, finish);
         return this.statement.after(pending, () =>
           this.statement.after(this.statement.fireTriggers(), finish),
@@ -5189,41 +5294,50 @@ export class TableWriterImpl implements TableWriter {
   }
 
   /**
-   * The caller's read of the one row this update targets (`PrefetchedRow`), used as the old
-   * version an update tombstones, compares and keeps unassigned values from, as `readRows` would
-   * return it. Undefined, so the row is read, unless the batch
-   * targets exactly the prefetched locator (the view the locators come from, `#targets`, is the one
-   * it was read in; a row this statement already rewrote is a repeat, refused there) and the
-   * values are this table's columns in catalog order. The caller's vectors must stay unchanged until
-   * the update settles; they are copied only when the table has referenced keys (below).
+   * The caller's read of the rows this update targets (`PrefetchedRows`), used as the old versions
+   * an update tombstones, compares and keeps unassigned values from, as `readRows` would return
+   * them. Undefined, so the rows are read, unless every target is among them (the view the
+   * locators come from, `#targets`, is the one they were read in; a row this statement already
+   * rewrote is a repeat, refused there) and the values are this table's columns in catalog order.
+   * The caller's vectors must stay unchanged until the update settles; they are copied where only
+   * some rows are targets, and where the table has referenced keys (below).
    */
   #prefetchedOld(
     batch: Batch,
     rows: Uint16Array,
-    prefetched: PrefetchedRow | undefined,
+    prefetched: PrefetchedRows | undefined,
   ): FlatVector[] | undefined {
-    if (prefetched === undefined || rows.length !== 1) return undefined;
+    if (prefetched === undefined) return undefined;
     const locators = batch.columns[0];
     if (locators?.form !== "flat" || locators.data.layout !== "f64") return undefined;
-    if (locators.data.values[rows[0] ?? 0] !== prefetched.locator) return undefined;
-    const columns = this.def.columns;
+    const { columns } = this.def;
+    const { columnIds, values } = prefetched;
     if (
-      prefetched.columnIds.length !== columns.length ||
-      prefetched.values.length !== columns.length ||
-      columns.some((column, c) => prefetched.columnIds[c] !== column.id)
+      columnIds.length !== columns.length ||
+      values.length !== columns.length ||
+      columns.some((column, c) => columnIds[c] !== column.id)
     )
       return undefined;
-    // Nothing keeps the old row past the step unless a referenced key changes: then parent-key
-    // checks keep the new row's vectors (`#parentChecksForChange`), which reuse unassigned old
+    const found = new Uint16Array(rows.length);
+    let at = -1;
+    for (const [k, row] of rows.entries()) {
+      at = prefetched.locators.indexOf(locators.data.values[row] ?? -1, at + 1);
+      if (at < 0) return undefined;
+      found[k] = at;
+    }
+    // Nothing keeps the old rows past the step unless a referenced key changes: then parent-key
+    // checks keep the new rows' vectors (`#parentChecksForChange`), which reuse unassigned old
     // ones, until the statement ends. Borrow otherwise; the caller's buffers live until the
     // update settles.
-    const values = prefetched.values;
-    if (this.#referenced.size === 0 && values.every((vector) => vector.form === "flat"))
+    if (
+      this.#referenced.size === 0 &&
+      found.length === prefetched.locators.length &&
+      values.every((vector) => vector.form === "flat")
+    )
       return values as FlatVector[];
-    const one = new Uint16Array(1);
     return columns.map((column, c) => {
       const chunk = new ColumnChunk(column.type);
-      chunk.append(need(values[c]), one, 0, 1);
+      chunk.append(need(values[c]), found, 0, found.length);
       return chunk.view();
     });
   }

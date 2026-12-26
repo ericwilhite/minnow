@@ -9,7 +9,8 @@
  *
  * Generated: the kind of key, one or two foreign keys of the child (over the same column or not), a
  * table that references itself, a grandchild, triggers, which rows change and how, and whether the
- * actions run for all parent rows together or parent by parent.
+ * actions run for all parent rows together or parent by parent, on the ordinary writer or as native
+ * commands.
  *
  * The second generated test lets the keys change at random, beside other actions, and its first law is
  * PostgreSQL itself: a statement it accepts gives the same rows. Only what it refuses for its order
@@ -26,7 +27,7 @@ import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { createReach, KEY_SHIFT_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabase } from "../owner/database.js";
-import { triggerBatchTuning, triggerBatchWork } from "../owner/trigger-batches.js";
+import { TriggerBatches, triggerBatchTuning, triggerBatchWork } from "../owner/trigger-batches.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 
 vi.setConfig({ testTimeout: 120_000 });
@@ -43,6 +44,7 @@ beforeAll(async () => {
 afterAll(() => pg.close());
 afterEach(() => {
   triggerBatchTuning.enabled = true;
+  vi.restoreAllMocks();
 });
 
 /** Far from every key: PostgreSQL's first step moves the rows there. */
@@ -136,8 +138,14 @@ it.each(seedsFor("key-shift-pglite", [4401, 4402, 4403, 4404]))(
         );
       const tables = self ? ["p"] : grandchild ? ["p", "c", "g"] : ["p", "c"];
 
-      const together = chance(0.5);
-      triggerBatchTuning.enabled = together;
+      const way = pick(["together", "together", "ordinary writer", "native commands"] as const);
+      const together = way === "together";
+      triggerBatchTuning.enabled = way !== "native commands";
+      vi.restoreAllMocks();
+      if (way === "ordinary writer")
+        vi.spyOn(TriggerBatches.prototype, "attach").mockImplementation(() => {
+          throw new Error("no batches");
+        });
       const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
       await pg.exec("DROP TABLE IF EXISTS g; DROP TABLE IF EXISTS c; DROP TABLE IF EXISTS p");
       // A key without the clause moves its children in Minnow alone (docs, sql/dml.mdx).
@@ -151,7 +159,7 @@ it.each(seedsFor("key-shift-pglite", [4401, 4402, 4403, 4404]))(
       }
       const ran: string[] = [];
       const label = (): string =>
-        `seed ${String(seed)}, history ${String(history)}, ${together ? "together" : "one by one"}\n${[...ddl, ...minnowOnly, ...fill, ...ran].join(";\n")}`;
+        `seed ${String(seed)}, history ${String(history)}, ${way}\n${[...ddl, ...minnowOnly, ...fill, ...ran].join(";\n")}`;
       for (let round = 0; round < 3; round++) {
         const n = String(rows);
         const changed = composite && chance(0.4) ? "t" : "k";
@@ -166,7 +174,12 @@ it.each(seedsFor("key-shift-pglite", [4401, 4402, 4403, 4404]))(
                 ["part of the rows", "k + 1", `k >= ${String(1 + below(rows))}`],
                 ["part of the rows", "k + 1", `k <= ${String(1 + below(rows))}`],
               ] as const);
-        const sql = `UPDATE p SET ${changed} = ${next} WHERE ${where}`;
+        // (Named actions, and actions that fire triggers, refuse it: docs, sql/triggers.mdx.)
+        const returning =
+          trigger === "p" && !self && round > 0 && !ddl.some((table) => table.includes("ON UPDATE"))
+            ? " RETURNING id"
+            : "";
+        const sql = `UPDATE p SET ${changed} = ${next} WHERE ${where}${returning}`;
         ran.push(sql);
         const after = `CASE WHEN ${where} THEN ${next} ELSE ${changed} END`;
         const collides = await pg.query<{ c: boolean }>(
@@ -199,7 +212,9 @@ it.each(seedsFor("key-shift-pglite", [4401, 4402, 4403, 4404]))(
         }
         reach.reach(kind);
         reach.reach(together ? "all parents together" : "parent by parent");
-        expect(triggerBatchWork.fallbacks, label()).toBe(fallbacks);
+        if (returning !== "") reach.reach("RETURNING");
+        if (way === "ordinary writer") reach.reach("parent by parent on the ordinary writer");
+        else expect(triggerBatchWork.fallbacks, label()).toBe(fallbacks);
         if (self) reach.reach("a table that references itself");
         if (composite) reach.reach("a composite key");
         if (second === "a") reach.reach("two foreign keys over one column");

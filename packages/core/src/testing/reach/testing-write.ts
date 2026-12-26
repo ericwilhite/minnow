@@ -909,6 +909,20 @@ export const UPSERT_REPEAT_REACH = [
   "accepted",
 ] as const;
 
+/** next/testing/upsert-together-pglite.test.ts: where the old rows are, and how statements end. */
+export const UPSERT_TOGETHER_REACH = [
+  "computed together, rows in flushed groups",
+  "computed together, rows in memory",
+  "computed together, rows in both",
+  "cut into halves",
+  "two rows that fail in different ways",
+  "ends with 21000",
+  "ends with 22012",
+  "ends with 23502",
+  "ends with 23505",
+  "ends with 23514",
+] as const;
+
 export const MODIFY_UPSERT_REACH = [
   "without RETURNING",
   "proposed NOT NULL before conflict",

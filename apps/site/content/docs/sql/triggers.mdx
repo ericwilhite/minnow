@@ -66,9 +66,9 @@ INSERT INTO notes (body) VALUES ('a'), ('b') RETURNING id;
 A few forms are not supported yet and fail with SQLSTATE `0A000`:
 
 - `RETURNING`, `ON CONFLICT`, or `db.upsert()` when a trigger body fires another trigger, when a
-  foreign-key action writes a table with triggers, or when a `BEFORE` trigger writes rows that
-  reference the table itself. The same can happen with an `ON DELETE SET DEFAULT` or `ON UPDATE`
-  action. Leave the clause out, and read the rows with a `SELECT` in the same transaction.
+  foreign-key action writes a table with triggers, or when a write of a `BEFORE` trigger changes the
+  statement's own table through a foreign key. The same can happen with an `ON DELETE SET DEFAULT` or
+  `ON UPDATE` action. Leave the clause out, and read the rows with a `SELECT` in the same transaction.
 - `MATCH`, or a subquery that reads no column of the rows around it (such as
   `(SELECT MAX(id) FROM notes)`), in the statement or in a trigger body, in the same cases: when a
   trigger body fires another trigger, and so on. Run the subquery first and pass its value.
@@ -103,15 +103,20 @@ to:
 - `UPDATE` and `DELETE` bodies whose `WHERE` compares every column of an index with `=`, such as a
   primary key. Other conditions beside the key are fine.
 
-Other bodies run once per row and cost a millisecond or more each. The common causes are:
+Other bodies run once per row. Each run costs about 0.1 to 0.5 ms when the body is an
+`INSERT ... VALUES` or finds its rows with an index, and a millisecond or more when it needs a query.
+The common causes are:
 
-- No index matches the body's `WHERE`.
-- The table the body writes has a trigger of its own for that event, or generated columns.
+- No index matches the body's `WHERE` (this one also needs a query).
+- The table the body writes has generated columns.
 - A `BEFORE` and an `AFTER` trigger write the same table.
 - The body changes a key, or deletes rows that another table references.
 - The body uses `random()` or `gen_random_uuid()` in a `WHERE`.
 - The statement and a trigger body use the same sequence, or two bodies that write different tables do.
 - A statement with `ON CONFLICT` fires a `BEFORE INSERT` trigger.
+
+The slowest case is a body that fires another trigger, or a foreign-key action that does: each row
+then takes several milliseconds.
 
 A statement that fails also runs its triggers row by row, to report the error of the first row that
 fails.

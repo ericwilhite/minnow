@@ -12,7 +12,7 @@ import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, NATIVE_PREPARATION_BOUND_REACH } from "../../testing/reach.js";
 import { compileTableRules } from "../exec/rules.js";
@@ -28,7 +28,16 @@ import { lowerBodyMetered } from "../owner/native-command.js";
 import { withCopyMeter, type CopyMeter } from "../../engine/copy-meter.js";
 import { StorageCore } from "./storage-core.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
+import { rowHooksTuning } from "../owner/row-trigger-hooks.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
+
+// The native command path: rows that write as they go (row-trigger-hooks.ts) serve these otherwise.
+beforeAll(() => {
+  rowHooksTuning.enabled = false;
+});
+afterAll(() => {
+  rowHooksTuning.enabled = true;
+});
 
 const shape = fc.record({
   kind: fc.constantFrom("insert" as const, "update" as const, "delete" as const),

@@ -1,7 +1,7 @@
 /**
- * Row triggers around the writers that go one row at a time: MERGE, ON CONFLICT and RETURNING
- * (the owner runs the bodies). A statement with hooks computes, fires, writes and returns one row
- * before it looks at the next, as PostgreSQL does.
+ * Row triggers around the writers that go one row at a time (the owner runs the bodies). A
+ * statement with hooks computes, fires, writes and returns one row before it looks at the next, as
+ * PostgreSQL does.
  */
 import type { Statement } from "../access/modify.js";
 import type { Grant } from "../memory/governor.js";

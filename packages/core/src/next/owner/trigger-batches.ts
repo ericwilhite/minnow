@@ -16,20 +16,17 @@
  */
 import type { SequenceAccess } from "../access/write-path.js";
 import type { SequenceSession } from "../exec/executor.js";
-import type { ReferentialActions, TableRowTriggers } from "../access/modify.js";
+import type { TableRowTriggers } from "../access/modify.js";
 import type { TriggerEvent } from "../access/trigger-def.js";
 import { clockParameter } from "../exec/parameters.js";
 import { ColumnStore } from "../exec/column-store.js";
-import { compileExpr, PendingSequenceError, type CompileContext } from "../exec/kernels/compile.js";
 import {
   ExpressionMemoryError,
   flatOf,
   isValidSlot,
-  OutputArena,
   slotIndex,
   type Compiled,
 } from "../exec/kernels/vectors.js";
-import { RowExpressionHost } from "../exec/row-expr-host.js";
 import type { ScalarExpr } from "../ir/ir.js";
 import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
 import {
@@ -44,6 +41,7 @@ import type { ByteCharge } from "../vector/varlen.js";
 import { BATCH_ROWS, type Batch, type Selection, type Vector } from "../vector/vector.js";
 import type { StatementImpl } from "../write/transaction.js";
 import { ViewIndex } from "../write/view.js";
+import { locatorVector, RowKernels, trueRows } from "./row-kernels.js";
 import type {
   EventBatch,
   InsertTarget,
@@ -108,8 +106,8 @@ function need<T>(value: T | null | undefined): T {
   return value;
 }
 
-/** Memory of its own, taken only when free: a refusal means the rows go one by one. */
-class FreeMemory implements ByteCharge {
+/** A grant that grows only by what is free: it never waits. */
+export class FreeMemory implements ByteCharge {
   /** What it was refused last, and what it had free then. */
   refused = 0;
   unused = 0;
@@ -146,7 +144,7 @@ function powerOfTwo(atLeast: number, minimum: number): number {
 
 interface CompiledBody {
   readonly eventFilter: Compiled | null;
-  readonly keys: readonly Compiled[];
+  readonly keys: ReadonlyArray<readonly Compiled[]>;
   readonly filter: Compiled | null;
   readonly values: ReadonlyArray<Compiled | null>;
 }
@@ -161,9 +159,7 @@ interface CompiledTarget {
 
 /** Expressions compiled for batches of `capacity` rows, with their output buffers. */
 interface Kernels {
-  readonly capacity: number;
-  readonly arena: OutputArena;
-  readonly host: RowExpressionHost;
+  readonly rows: RowKernels;
   readonly targets: ReadonlyMap<InsertTarget | KeyedTarget, CompiledTarget>;
 }
 
@@ -200,9 +196,6 @@ export class TriggerBatches implements TableRowTriggers {
   #kernels: Kernels | null = null;
   #keys: KeyBatch | null = null;
   #running: Promise<void> | null = null;
-  /** Raised for each batch of rows a sequence numbers: asked again with the same value, a kernel
-   * answers what it answered. */
-  readonly #sequenceAttempt = { value: 0 };
 
   /**
    * Null when its memory is not free at once. `anyway` starts with less than `START_BYTES` free:
@@ -270,10 +263,6 @@ export class TriggerBatches implements TableRowTriggers {
 
   oldColumns(tableId: number, event: TriggerEvent): ReadonlySet<number> | null {
     return this.#old.get(`${String(tableId)}:${event}`) ?? null;
-  }
-
-  get actions(): ReferentialActions | null {
-    return this.#options.plan.actions;
   }
 
   get pending(): boolean {
@@ -348,7 +337,7 @@ export class TriggerBatches implements TableRowTriggers {
           if (target.kind === "insert")
             await this.#insert(target, compiled, kernels, events, count);
           else await this.#keyed(target, compiled, kernels, batch, events, count);
-          kernels.arena.retireVarlen();
+          kernels.rows.retire();
         }
       }
       store.reset(true);
@@ -362,22 +351,23 @@ export class TriggerBatches implements TableRowTriggers {
     this.#captures.clear();
     this.#keys?.close();
     this.#keys = null;
-    this.#kernels?.arena.close();
+    this.#kernels?.rows.close();
     this.#kernels = null;
     this.#memory.close();
     this.#statement = null;
   }
 
   #compile(rows: number): Kernels {
-    if (this.#kernels !== null && rows <= this.#kernels.capacity) return this.#kernels;
-    this.#kernels?.arena.close();
+    if (this.#kernels !== null && rows <= this.#kernels.rows.capacity) return this.#kernels;
+    this.#kernels?.rows.close();
     this.#kernels = null;
-    const capacity = powerOfTwo(rows, 16);
-    const arena = new OutputArena(this.#memory, capacity);
-    const host = new RowExpressionHost(arena, { signal: this.#options.signal });
-    const params = {
-      slots: [clockParameter({ kind: "timestamp", zoned: true }, this.#options.statementTime)],
-    };
+    const { statementTime, sequences, sequenceSession, signal } = this.#options;
+    const rowKernels = new RowKernels(this.#memory, powerOfTwo(rows, 16), {
+      slots: [clockParameter({ kind: "timestamp", zoned: true }, statementTime)],
+      sequences,
+      sequenceSession,
+      signal,
+    });
     const targets = new Map<InsertTarget | KeyedTarget, CompiledTarget>();
     for (const batch of this.#options.plan.events)
       for (const target of batch.targets) {
@@ -388,15 +378,7 @@ export class TriggerBatches implements TableRowTriggers {
             ? batch.types
             : [...batch.types, ...target.fixed.map(typeOf), ...target.state.map(typeOf)];
         const used = new Set<number>();
-        const context: CompileContext = {
-          arena,
-          params,
-          input,
-          sequences: this.#options.sequences,
-          sequenceSession: this.#options.sequenceSession,
-          sequenceAttempt: this.#sequenceAttempt,
-        };
-        const compile = (expr: ScalarExpr): Compiled => compileExpr(expr, context);
+        const compile = (expr: ScalarExpr): Compiled => rowKernels.compile(expr, input);
         const row = (expr: ScalarExpr): Compiled => {
           eventColumns(expr, batch.types.length, used);
           return compile(expr);
@@ -410,7 +392,7 @@ export class TriggerBatches implements TableRowTriggers {
               ? []
               : target.bodies.map((body) => ({
                   eventFilter: optional(body.eventFilter, compile),
-                  keys: body.keys.map(compile),
+                  keys: body.keys.map((key) => key.map(compile)),
                   filter: optional(body.filter, row),
                   values: body.values.map((value) => optional(value, row)),
                 })),
@@ -418,48 +400,8 @@ export class TriggerBatches implements TableRowTriggers {
           unused: new Set(batch.types.map((_, c) => c).filter((c) => !used.has(c))),
         });
       }
-    this.#kernels = { capacity, arena, host, targets };
+    this.#kernels = { rows: rowKernels, targets };
     return this.#kernels;
-  }
-
-  /** Synchronous unless an expression needs the cooperative host (JSON, concatenation). */
-  #evaluate(
-    kernels: Kernels,
-    kernel: Compiled,
-    batch: Batch,
-    rows: Selection | null,
-  ): Vector | Promise<Vector> {
-    return kernels.host.nodeCount === 0
-      ? kernel.evaluate(batch, rows)
-      : kernels.host.evalAsync(() => kernel.evaluate(batch, rows));
-  }
-
-  /** `#evaluate`, waiting where a sequence must first store that its values are taken. */
-  async #numbered(
-    kernels: Kernels,
-    kernel: Compiled,
-    batch: Batch,
-    rows: Selection | null,
-  ): Promise<Vector> {
-    for (;;) {
-      this.#options.signal.throwIfAborted();
-      try {
-        return await this.#evaluate(kernels, kernel, batch, rows);
-      } catch (error) {
-        if (!(error instanceof PendingSequenceError)) throw error;
-        await error.wait;
-      }
-    }
-  }
-
-  /** The rows of `batch` (within `rows`) where `kernel` is true. */
-  async #matching(
-    kernels: Kernels,
-    kernel: Compiled,
-    batch: Batch,
-    rows: Selection | null,
-  ): Promise<Selection> {
-    return trueRows(await this.#evaluate(kernels, kernel, batch, rows), batch.length, rows);
   }
 
   async #insert(
@@ -473,11 +415,11 @@ export class TriggerBatches implements TableRowTriggers {
     const batch: Batch = { length: count, selection: null, columns: events };
     const { ordered } = target;
     const tuples: Vector[][] = [];
-    this.#sequenceAttempt.value++;
+    kernels.rows.nextNumbers();
     for (const cells of compiled.tuples) {
       const columns: Vector[] = [];
       for (const [at, cell] of cells.entries())
-        if (!ordered.has(at)) columns[at] = await this.#numbered(kernels, cell, batch, null);
+        if (!ordered.has(at)) columns[at] = await kernels.rows.numbered(cell, batch, null);
       tuples.push(columns);
     }
     const writer = statement.table(target.table.id);
@@ -501,9 +443,9 @@ export class TriggerBatches implements TableRowTriggers {
       for (let row = 0; row < count; row++)
         for (const [k, columns] of tuples.entries()) {
           one.rows[0] = row;
-          if (ordered.size > 0) this.#sequenceAttempt.value++;
+          if (ordered.size > 0) kernels.rows.nextNumbers();
           for (const at of ordered)
-            columns[at] = await this.#numbered(kernels, need(compiled.tuples[k]?.[at]), batch, one);
+            columns[at] = await kernels.rows.numbered(need(compiled.tuples[k]?.[at]), batch, one);
           if (rows.append(columns, null, row, 1) !== 1) throw this.#noMemory();
           if (rows.rows < rows.chunkRows) continue;
           await write(rows.vectors(), rows.rows);
@@ -622,7 +564,7 @@ export class TriggerBatches implements TableRowTriggers {
       }
 
       const capacity = Math.min(
-        kernels.capacity,
+        kernels.rows.capacity,
         powerOfTwo(
           waves.reduce((most, size) => Math.max(most, size), 0),
           16,
@@ -677,7 +619,7 @@ export class TriggerBatches implements TableRowTriggers {
         }
         const input: Batch = { length, selection: null, columns };
         if (kernelsOf.filter !== null) {
-          const result = this.#evaluate(kernels, kernelsOf.filter, input, null);
+          const result = kernels.rows.evaluate(kernelsOf.filter, input, null);
           rows = trueRows(result instanceof Promise ? await result : result, length, null);
           if (rows.count === 0) return;
         }
@@ -695,7 +637,7 @@ export class TriggerBatches implements TableRowTriggers {
         const after = columns.slice();
         for (const [c, kernel] of kernelsOf.values.entries()) {
           if (kernel === null) continue;
-          const value = this.#evaluate(kernels, kernel, input, rows);
+          const value = kernels.rows.evaluate(kernel, input, rows);
           const vector = value instanceof Promise ? await value : value;
           after[base + c] = vector;
           const column = need(target.table.columns.find(({ id }) => id === target.state[c]));
@@ -704,8 +646,7 @@ export class TriggerBatches implements TableRowTriggers {
               if (!isValidSlot(vector, row(k))) throw new BatchRefusedError("a null value");
         }
         for (const check of compiled.checks) {
-          const value = this.#evaluate(
-            kernels,
+          const value = kernels.rows.evaluate(
             check,
             { length, selection: null, columns: after },
             rows,
@@ -741,7 +682,7 @@ export class TriggerBatches implements TableRowTriggers {
           }
           if (length > 0) await apply(body, length);
         }
-        if (kernels.host.nodeCount > 0) kernels.arena.retireVarlen();
+        kernels.rows.retire();
         const pause = pauseIfDue({ signal });
         if (pause !== undefined) await pause;
       }
@@ -752,13 +693,11 @@ export class TriggerBatches implements TableRowTriggers {
       const updated = touched.filter((slot) => gone[slot] === 0);
       const deleted = touched.filter((slot) => gone[slot] === 1);
       const options = { inputView: pin, uniqueTargets: true };
-      const locatorsOf = (part: readonly number[]): Vector => ({
-        form: "flat",
-        type: { kind: "locator", tableId: target.table.id },
-        length: part.length,
-        validity: null,
-        data: { layout: "f64", values: Float64Array.from(part, (slot) => locators[slot] ?? 0) },
-      });
+      const locatorsOf = (part: readonly number[]): Vector =>
+        locatorVector(
+          target.table.id,
+          part.map((slot) => locators[slot] ?? 0),
+        );
       if (updated.length > 0) {
         const writer = statement.table(target.table.id, { ...options, assigned: target.state });
         const rows = storeOf(stateTypes, Math.min(BATCH_ROWS, updated.length));
@@ -814,49 +753,55 @@ export class TriggerBatches implements TableRowTriggers {
       const active =
         kernel.eventFilter === null
           ? null
-          : await this.#matching(kernels, kernel.eventFilter, batch, null);
+          : await kernels.rows.matching(kernel.eventFilter, batch, null);
       if (active?.count === 0) continue;
-      const columns = [];
-      for (const key of kernel.keys)
-        columns.push({
-          vector: await this.#evaluate(kernels, key, batch, active),
-          direction: "asc" as const,
-          nulls: "last" as const,
-        });
       const index = new ViewIndex(body.index, view);
       const total = active?.count ?? count;
-      for (let from = 0; from < total;) {
-        const encoded = encodeKeyBatch(
-          "equality",
-          columns,
-          { length: count, selection: active },
-          keys,
-          from,
-        );
-        if (encoded.encoded === 0) throw this.#noMemory();
-        let probe = await index.probe(keys, out);
-        for (;;) {
-          for (let m = 0; m < out.count; m++) {
-            const k = from + (out.probes[m] ?? 0);
-            rows.push(active === null ? k : (active.rows[k] ?? 0));
-            bodies.push(at);
-            locators.push(out.locators[m] ?? 0);
+      for (const key of kernel.keys) {
+        const columns = [];
+        for (const part of key)
+          columns.push({
+            vector: await kernels.rows.evaluate(part, batch, active),
+            direction: "asc" as const,
+            nulls: "last" as const,
+          });
+        for (let from = 0; from < total;) {
+          const encoded = encodeKeyBatch(
+            "equality",
+            columns,
+            { length: count, selection: active },
+            keys,
+            from,
+          );
+          if (encoded.encoded === 0) throw this.#noMemory();
+          let probe = await index.probe(keys, out);
+          for (;;) {
+            for (let m = 0; m < out.count; m++) {
+              const k = from + (out.probes[m] ?? 0);
+              rows.push(active === null ? k : (active.rows[k] ?? 0));
+              bodies.push(at);
+              locators.push(out.locators[m] ?? 0);
+            }
+            if (rows.length > MATCH_ROWS) throw new BatchRefusedError("too many target rows");
+            if (probe.done) break;
+            probe = await index.probe(keys, out, probe.resume);
           }
-          if (rows.length > MATCH_ROWS) throw new BatchRefusedError("too many target rows");
-          if (probe.done) break;
-          probe = await index.probe(keys, out, probe.resume);
+          from += encoded.encoded;
+          const pause = pauseIfDue({ signal: this.#options.signal });
+          if (pause !== undefined) await pause;
         }
-        from += encoded.encoded;
-        const pause = pauseIfDue({ signal: this.#options.signal });
-        if (pause !== undefined) await pause;
       }
     }
-    if (target.bodies.length === 1) return { rows, bodies, locators };
-    const order = rows.map((_, k) => k);
-    order.sort(
-      (a, b) => (rows[a] ?? 0) - (rows[b] ?? 0) || (bodies[a] ?? 0) - (bodies[b] ?? 0) || a - b,
-    );
-    const pick = (values: readonly number[]) => order.map((k) => values[k] ?? 0);
+    if (target.bodies.length === 1 && target.bodies[0]?.keys.length === 1)
+      return { rows, bodies, locators };
+    const compare = (a: number, b: number): number =>
+      (rows[a] ?? 0) - (rows[b] ?? 0) ||
+      (bodies[a] ?? 0) - (bodies[b] ?? 0) ||
+      (locators[a] ?? 0) - (locators[b] ?? 0);
+    const order = rows.map((_, k) => k).sort(compare);
+    // Two keys of one body may be equal.
+    const once = order.filter((k, at) => at === 0 || compare(order[at - 1] ?? 0, k) !== 0);
+    const pick = (values: readonly number[]) => once.map((k) => values[k] ?? 0);
     return { rows: pick(rows), bodies: pick(bodies), locators: pick(locators) };
   }
 }
@@ -887,16 +832,4 @@ function isFalse(vector: Vector, row: number): boolean {
   const { data } = flatOf(vector);
   if (data.layout !== "bool") throw new TypeError("A condition is not BOOLEAN");
   return data.values[slotIndex(vector, row)] === 0;
-}
-
-function trueRows(vector: Vector, length: number, rows: Selection | null): Selection {
-  const { data } = flatOf(vector);
-  if (data.layout !== "bool") throw new TypeError("A condition is not BOOLEAN");
-  const kept = new Uint16Array(rows?.count ?? length);
-  let count = 0;
-  for (let k = 0; k < kept.length; k++) {
-    const row = rows === null ? k : (rows.rows[k] ?? 0);
-    if (isValidSlot(vector, row) && data.values[slotIndex(vector, row)] === 1) kept[count++] = row;
-  }
-  return { rows: kept, count };
 }

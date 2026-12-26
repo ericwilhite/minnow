@@ -487,7 +487,7 @@ export class MergeWriter implements Operator {
                 updateWriter.update(
                   { length: 1, selection: null, columns: [locatorVector, ...writes] },
                   null,
-                  { locator, columnIds: this.#columnIds, values: oldRow },
+                  { locators: [locator], columnIds: this.#columnIds, values: oldRow },
                 ),
               );
             const updated = this.scope

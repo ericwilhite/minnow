@@ -7,7 +7,7 @@ import { ModifyTargetSet, MODIFY_TARGET_SET_BYTES, targetSetRoom } from "./modif
 import type { TableRules } from "../access/modify.js";
 import type { MaybePromise } from "../access/key-index.js";
 import type { ByteCharge } from "../vector/varlen.js";
-import { BATCH_ROWS, type Batch, type Vector } from "../vector/vector.js";
+import { allocateFlat, BATCH_ROWS, type Batch, type Vector } from "../vector/vector.js";
 import { UnsupportedPlanError } from "./errors.js";
 import {
   bindColumnRules,
@@ -308,7 +308,11 @@ export class StatementRules {
       try {
         const columns = generated
           ? batch.columns.map((vector, c) =>
-              table.columns[c]?.generatedSql !== null ? { ...vector } : vector,
+              table.columns[c]?.generatedSql === null
+                ? vector
+                : vector.form === "flat"
+                  ? { ...vector }
+                  : { ...allocateFlat(vector.type, batch.length), length: batch.length },
             )
           : batch.columns;
         this.#denied = 0;

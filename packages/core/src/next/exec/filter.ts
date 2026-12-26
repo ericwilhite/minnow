@@ -29,6 +29,7 @@ import {
   type CompileContext,
 } from "./kernels/compile.js";
 import type { Compiled } from "./kernels/vectors.js";
+import { REQUIRED_STEP_LOAN_BYTES } from "./admission.js";
 import { projectionStep } from "./projection-step.js";
 import { ExpressionMemoryError, IDENTITY } from "./kernels/vectors.js";
 import { expressionDataError as dataError } from "./expression-errors.js";
@@ -475,6 +476,8 @@ export class ProjectOperator implements Operator {
   #pending: Promise<void> | null = null;
   #aborted = false;
   #reason: unknown;
+  /** What the last row that had to borrow took; 0 where rows fit, or are large. */
+  #rowNeed = 0;
   readonly #step: ReturnType<typeof projectionStep>;
   readonly #slice = new Slice(YIELD_INTERVAL_MS);
   readonly #exprs: readonly Compiled[];
@@ -803,6 +806,20 @@ export class ProjectOperator implements Operator {
         let loan: Loan | null = null;
         if (this.#sequenceAttempt !== null) this.#sequenceAttempt.value += 1;
         try {
+          // The rows after one that had to borrow need about as much: they borrow together.
+          if (progress.grow && this.#rowNeed > 0 && progress.available() < this.#rowNeed) {
+            const several = Math.min(
+              n - start,
+              Math.floor(REQUIRED_STEP_LOAN_BYTES / this.#rowNeed),
+            );
+            try {
+              loan = await progress.grow(several * this.#rowNeed);
+              count = several;
+            } catch (error) {
+              if (!(error instanceof MemoryAdmissionError)) throw error;
+              this.#rowNeed = 0;
+            }
+          }
           for (;;) {
             this.#check();
             const rows = (batch.selection?.rows ?? IDENTITY).subarray(start, start + count);
@@ -818,11 +835,15 @@ export class ProjectOperator implements Operator {
                 this.#context.resolveInitPlan !== undefined
               ) {
                 arena.retireVarlen();
+                loan?.repay();
+                loan = null;
                 await this.#context.resolveInitPlan(error.slot);
                 continue;
               }
               if (error instanceof PendingSequenceError) {
                 arena.retireVarlen();
+                loan?.repay();
+                loan = null;
                 await error.wait;
                 continue;
               }
@@ -868,6 +889,7 @@ export class ProjectOperator implements Operator {
           loan?.repay();
           progress.releaseIdle?.();
         }
+        if (need > 0) this.#rowNeed = need <= REQUIRED_STEP_LOAN_BYTES ? need : 0;
         start += count;
         most = count;
         if (!preciseDone && this.#slice.due()) {

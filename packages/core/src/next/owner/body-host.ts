@@ -396,7 +396,13 @@ export class NativeBodyHost implements TriggerBodyHost {
                     visit: (v: Vector, row: number) => this.#target(frame, v, row),
                   },
                 }
-              : {}),
+              : {
+                  rows: () =>
+                    this.scope.programs.rows(program, request.parameters.slots, pin, {
+                      ...this.scope.execution,
+                      signal: request.signal,
+                    }),
+                }),
           },
           (capture) => {
             let pending: Promise<void> | null = null;

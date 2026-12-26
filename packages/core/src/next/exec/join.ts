@@ -465,6 +465,10 @@ const VARLEN_BUILD_POOL_FLOOR = (1 << 20) + 192 * 1024;
 
 const NO_COLUMNS: ReadonlySet<number> = new Set();
 
+function isExistenceJoin(kind: HashJoinKind): boolean {
+  return kind === "semi" || kind === "anti" || kind === "mark";
+}
+
 /** Active output chunk bytes actually allocated by `spec` (pruned/unused columns & kinds skipped). */
 function outputPoolBytes(spec: HashJoinSpec, layout: KeyLayout, correlated: number): number {
   const conditioned = spec.residual !== null || (spec.filter ?? null) !== null;
@@ -489,8 +493,7 @@ function outputPoolBytes(spec: HashJoinSpec, layout: KeyLayout, correlated: numb
   for (const c of spec.unusedProbe ?? []) if (!neededByBuild.has(c)) unusedProbe.add(c);
   const probeGatherTypes = spec.probeTypes.filter((_, c) => !unusedProbe.has(c));
 
-  const needsProbeOut =
-    (spec.kind !== "semi" && spec.kind !== "anti" && spec.kind !== "mark") || conditioned;
+  const needsProbeOut = !isExistenceJoin(spec.kind) || conditioned;
   const needsBuildPart = (spec.kind !== "semi" && spec.kind !== "anti") || spec.residual !== null;
   const needsBuildOut = spec.kind === "left" || spec.kind === "right" || spec.kind === "full";
   const liveBuildTypes =
@@ -583,14 +586,15 @@ function checkJoinSpec(spec: HashJoinSpec): { layout: KeyLayout; correlated: num
     throw new TypeError(
       `A ${spec.kind} join keeps its probe misses: it cannot publish runtime filters`,
     );
+  // An existence join gathers pairs for its conditions alone, and the planner knows what they read.
+  const mayOmit =
+    isExistenceJoin(spec.kind) ||
+    ((spec.kind === "inner" || spec.kind === "left") &&
+      spec.residual === null &&
+      (spec.filter ?? null) === null);
   const unused = spec.unusedBuild ?? [];
   if (unused.length > 0) {
-    if (
-      (spec.kind !== "inner" && spec.kind !== "left") ||
-      spec.residual !== null ||
-      (spec.filter ?? null) !== null
-    )
-      throw new TypeError("Only an inner or left join without a residual may omit build columns");
+    if (!mayOmit) throw new TypeError("A conditioned or outer join may not omit build columns");
     if (
       new Set(unused).size !== unused.length ||
       unused.some((c) => !Number.isSafeInteger(c) || c < 0 || c >= spec.buildTypes.length)
@@ -599,12 +603,7 @@ function checkJoinSpec(spec: HashJoinSpec): { layout: KeyLayout; correlated: num
   }
   const unusedProbe = spec.unusedProbe ?? [];
   if (unusedProbe.length > 0) {
-    if (
-      (spec.kind !== "inner" && spec.kind !== "left") ||
-      spec.residual !== null ||
-      (spec.filter ?? null) !== null
-    )
-      throw new TypeError("Only an inner or left join without a residual may omit probe columns");
+    if (!mayOmit) throw new TypeError("A conditioned or outer join may not omit probe columns");
     if (
       new Set(unusedProbe).size !== unusedProbe.length ||
       unusedProbe.some((c) => !Number.isSafeInteger(c) || c < 0 || c >= spec.probeTypes.length)
@@ -5619,7 +5618,14 @@ class Prober {
     }
     let buildCols: Vector[];
     if (borrowBuildFallback) {
-      buildCols = shared.buildColumns.map((c) => level.chunkVector(c, 0));
+      buildCols = shared.buildColumns.map((c) => {
+        if (shared.unused.has(c)) {
+          const nulls = shared.buildNulls[c];
+          if (nulls === undefined) throw new RangeError("Unused build column out of range");
+          return withLength(nulls, taken);
+        }
+        return level.chunkVector(c, 0);
+      });
     } else if (skipBuildAppend) {
       buildCols = shared.buildColumns.map((c) => {
         if (shared.unused.has(c)) {

@@ -19,6 +19,7 @@ import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { ProtocolClient } from "../owner/client.js";
 import { NativeCommandRoot } from "../owner/command-root.js";
 import { MinnowDatabaseClient as DatabaseClient } from "../owner/database-client.js";
+import { rowHooksTuning } from "../owner/row-trigger-hooks.js";
 import {
   ROW_BY_ROW_ROWS,
   TriggerBatches,
@@ -40,6 +41,7 @@ const UPDATE_SQL =
 afterEach(() => {
   vi.restoreAllMocks();
   triggerBatchTuning.enabled = true;
+  rowHooksTuning.enabled = true;
 });
 
 /** The tables `a` (with the trigger) and `b`, `otherTables` more, and two clients. */
@@ -144,6 +146,7 @@ it.each([
 );
 
 it("a large UPDATE that memory refused twice does not go row by row", async () => {
+  rowHooksTuning.enabled = false;
   const env = await setup(12_000, 0);
   try {
     // Rows that are not flushed yet: idle state to reclaim, so there is a second try.
@@ -199,6 +202,7 @@ it("a large UPDATE that memory refused twice does not go row by row", async () =
 it.each(["ends", "goes on until the UPDATE is cancelled"] as const)(
   "an UPDATE whose triggers find no memory free waits while another query %s",
   async (query) => {
+    rowHooksTuning.enabled = false;
     const env = await setup(1_500, 0);
     const stop = new AbortController();
     let other: Grant | null = null;
@@ -273,23 +277,29 @@ it("an UPDATE whose triggers are refused the memory they wait for goes row by ro
   }
 });
 
-it("a query does not wait for all the rows of an UPDATE that goes row by row", async () => {
-  triggerBatchTuning.enabled = false;
-  // Few of the table's rows: what the query waits for is memory, which the whole table takes.
-  const env = await setup(2_000, 0);
-  const changed = 100;
-  try {
-    const reads = await env.besideReader(
-      env.db.execute(`${UPDATE_SQL} AND a.id <= ${String(changed)}`),
-    );
-    expect(reads).toBeGreaterThanOrEqual(5);
-    expect(
-      (
-        await env.db.query("SELECT count(*)::int, (SELECT count(*)::int FROM l) FROM a WHERE v > 0")
-      ).tuples(),
-    ).toEqual([[changed, changed]]);
-    expect(await env.db.checkIntegrity()).toMatchObject({ ok: true });
-  } finally {
-    await env.close();
-  }
-});
+it.each(["the ordinary writer", "native commands"])(
+  "a query does not wait for all the rows of an UPDATE that goes row by row on %s",
+  async (path) => {
+    triggerBatchTuning.enabled = false;
+    rowHooksTuning.enabled = path === "the ordinary writer";
+    // Few of the table's rows: what the query waits for is memory, which the whole table takes.
+    const env = await setup(2_000, 0);
+    const changed = 100;
+    try {
+      const reads = await env.besideReader(
+        env.db.execute(`${UPDATE_SQL} AND a.id <= ${String(changed)}`),
+      );
+      expect(reads).toBeGreaterThanOrEqual(5);
+      expect(
+        (
+          await env.db.query(
+            "SELECT count(*)::int, (SELECT count(*)::int FROM l) FROM a WHERE v > 0",
+          )
+        ).tuples(),
+      ).toEqual([[changed, changed]]);
+      expect(await env.db.checkIntegrity()).toMatchObject({ ok: true });
+    } finally {
+      await env.close();
+    }
+  },
+);

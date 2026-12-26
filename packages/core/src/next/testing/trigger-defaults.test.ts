@@ -189,10 +189,8 @@ for (const batches of [true, false])
         "CREATE TABLE c (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, p INT REFERENCES p (id))",
         "CREATE TRIGGER t BEFORE INSERT ON p FOR EACH ROW BEGIN INSERT INTO c (p) VALUES (NEW.id); END",
       );
-      await refused("INSERT INTO p (v) VALUES (1)", "23503");
-      // PostgreSQL's is 23503 here too.
-      for (const more of ["RETURNING id", "ON CONFLICT DO NOTHING"])
-        await refused(`INSERT INTO p (v) VALUES (1) ${more}`, "0A000");
+      for (const more of ["", "RETURNING id", "ON CONFLICT DO NOTHING"])
+        await refused(`INSERT INTO p (v) VALUES (1) ${more}`, "23503");
       expect(await rows("SELECT * FROM p")).toEqual([]);
       expect(await rows("SELECT * FROM c")).toEqual([]);
     });

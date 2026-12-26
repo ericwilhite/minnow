@@ -228,6 +228,34 @@ describe("vectorized bulk upsert", () => {
     expect(owner.core.harness.governor.usedBytes).toBe(0);
   }, 60_000);
 
+  it("updates rows whose old or new values do not fit beside each other", async () => {
+    // Law: docs, engine/transactions.mdx: a statement is refused where its own work cannot fit, not
+    // where a smaller step would. 512 rows of 20,000 characters are 10 MB, of 140,000 are 72 MB.
+    const owner = await publicOwner({ capBytes: 24 << 20 });
+    const { client } = owner;
+    try {
+      await client.query("CREATE TABLE wide (id INTEGER PRIMARY KEY, v INTEGER, pad TEXT)");
+      for (let from = 1; from < 512; from += 64)
+        await client.query(
+          `INSERT INTO wide SELECT i, i, repeat('ab', 10000) FROM generate_series(${String(from)}, ${String(from + 63)}) s(i)`,
+        );
+      const upsert = (set: string) =>
+        client.query(
+          `INSERT INTO wide SELECT i, 1, 'q' FROM generate_series(1, 512) s(i) ON CONFLICT (id) DO UPDATE SET ${set}`,
+        );
+      await upsert("v = wide.v + excluded.v");
+      await upsert("pad = wide.pad || excluded.pad");
+      const read =
+        "SELECT count(*)::int, sum(v)::int, min(length(pad)), max(length(pad)) FROM wide";
+      expect((await client.query(read)).rows()).toEqual([[512, 131_840, 20_001, 20_001]]);
+      await upsert(`pad = '${"z".repeat(140_000)}'`);
+      expect((await client.query(read)).rows()).toEqual([[512, 131_840, 140_000, 140_000]]);
+    } finally {
+      await owner.close();
+    }
+    expect(owner.core.harness.governor.usedBytes).toBe(0);
+  }, 60_000);
+
   it("preserves RETURNING first-error precedence for DO NOTHING before later constraint errors (R3 P2 #2)", async () => {
     const core = await new StorageCore(64).open();
     try {

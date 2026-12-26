@@ -94,7 +94,7 @@ export function statementRuleReach(
           if (!fk.enforced) continue;
           if (fk.onDelete === "setDefault") unsupportedReferentialActions = true;
           if (fk.onDelete === "cascade") enqueue(child.id, "delete", state.budget, null);
-          else if (fk.onDelete === "setNull")
+          else if (fk.onDelete === "setNull" || fk.onDelete === "setDefault")
             enqueue(child.id, "update", state.budget, fk.columnIds);
         } else {
           const index = own.indexes.find((i) => i.id === fk.parentIndexId);

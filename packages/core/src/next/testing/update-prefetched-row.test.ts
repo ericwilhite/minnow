@@ -1,9 +1,9 @@
 /**
- * `TableWriter.update` with a prefetched old row (access/modify.ts `PrefetchedRow`): ON CONFLICT
+ * `TableWriter.update` with a prefetched old row (access/modify.ts `PrefetchedRows`): ON CONFLICT
  * DO UPDATE passes the conflicting row it already read, and the update uses it instead of reading
  * the row again.
  *
- * Law (the contract comment on `PrefetchedRow`): the prefetched values are used only when the batch
+ * Law (the contract comment on `PrefetchedRows`): the prefetched values are used only when the batch
  * targets exactly their locator and they are the table's columns in catalog order; otherwise the
  * update reads the row itself, so a stale or foreign prefetch never reaches the table. When the
  * table has a key other tables reference, the update keeps its own copy: parent-key checks hold
@@ -87,7 +87,7 @@ it("uses a prefetched row only at its own locator and with the table's columns",
           ? [ints([1]), ints([10]), ints([100])]
           : [ints([9]), ints([99]), ints([999])];
       const prefetched = {
-        locator: variant === "other locator" ? need(second) : need(first),
+        locators: [variant === "other locator" ? need(second) : need(first)],
         columnIds:
           variant === "other columns"
             ? [def.columns[0]?.id ?? 0, w, v]
