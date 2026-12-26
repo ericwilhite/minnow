@@ -65,6 +65,8 @@ import { callResult, callTask, cancelledReason, type RequestBody } from "./clien
 import { clientCursor } from "./client-cursor.js";
 import { writeColumns } from "./client-input.js";
 import { ClientClosedError } from "./errors.js";
+import { SessionLostError } from "../errors.js";
+import { storageUnresponsive } from "../storage-errors.js";
 import type { WireInputColumn } from "./frame.js";
 import { localClone, sharedMemoryRefusal } from "./local-clone.js";
 import { copyUint8Array, isSharedMemory, isUint8ArrayBrand } from "../buffer-brand.js";
@@ -737,10 +739,14 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
         // or reply to wait for.
         if (!scope.rolledBack && (begin === null || begin.sent())) {
           scope.rolledBack = true;
+          // Lost with its owner, it is over: only the next owner answers, and there may be none.
+          const over =
+            storageUnresponsive(error) !== null ||
+            (error instanceof SessionLostError && error.lost === "transaction");
           try {
-            await this.track(
-              this.shared.protocol.send({ t: "rollback", session, retire: true }).promise,
-            );
+            const { promise } = this.shared.protocol.send({ t: "rollback", session, retire: true });
+            if (over) promise.catch(() => undefined);
+            else await this.track(promise);
           } catch {
             /* Preserve terminal cause, including unknown effect. */
           }

@@ -305,6 +305,31 @@ for (const seed of SEEDS)
     await db.close();
   });
 
+it("ends a transaction with its owner, not with an answer of the next one", async () => {
+  const { idb, world } = silentWorld("strict");
+  const { db, hosts } = world.tab();
+  await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, pad TEXT)");
+  let lostAt = 0;
+  const ended = await outcome(
+    "a transaction",
+    db.transaction(async (tx) => {
+      await tx.execute(insert(1));
+      idb.answer = () => "never"; // The next owner cannot open.
+      lostAt = performance.now();
+      const stopped = hosts[0]?.stop("closing", true);
+      await tx.execute(insert(2));
+      await stopped;
+    }),
+  );
+  expect(ended).toMatchObject({ state: "failed", error: { name: "SessionLostError" } });
+  expect(performance.now() - lostAt).toBeLessThan(2_000);
+  idb.recover();
+  expect(await ids(db)).toEqual([]);
+  await db.execute(insert(3));
+  expect(await ids(db)).toEqual([3]);
+  await db.close();
+});
+
 /** Far above a give-up, and below one try to open silent storage (5 s): an import waits for none. */
 const IMPORT_BOUND_MS = 4_000;
 for (const seed of SEEDS.slice(0, 16))
