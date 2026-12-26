@@ -35,6 +35,10 @@ const EXPRESSIONS = {
   "text position": "substr(f.t, 1, f.i - 1)",
   "guarded division": "CASE WHEN f.id > 0 THEN 10 / f.i END",
   "coalesced division": "COALESCE(NULLIF(f.i, f.i), 10 / f.i)",
+  "division beside COALESCE": "COALESCE(f.id, 0) + 10 / f.i",
+  "division by a subquery's value": "10 / (f.i + (SELECT MIN(low.w) FROM d low))",
+  "field that a date does not have":
+    "date_part(CASE f.i WHEN 0 THEN 'x' ELSE 'day' END, DATE '2024-01-01')",
 } as const;
 
 /** Aggregates over the rows of `f`: a total that overflows, or an argument that raises. */
@@ -77,6 +81,34 @@ const EXPRESSION_FORMS: Readonly<Record<string, (q: string) => string>> = {
   "derived table, grouped by it": (q) =>
     `SELECT s.q, COUNT(*) FROM (SELECT p, ${q} AS q FROM f) s
      JOIN d ON d.k = s.p GROUP BY s.q ORDER BY 1`,
+  // PostgreSQL tests a condition on one table where it reads the rows, below the join.
+  "condition on the nullable side": (q) =>
+    `SELECT d.k, s.q FROM d LEFT JOIN (SELECT p, (${q})::text AS q FROM f) s ON d.k = s.p
+     WHERE s.q <> 'q' ORDER BY 1, 2`,
+  "boolean on the nullable side": (q) =>
+    `SELECT d.k FROM d LEFT JOIN (SELECT p, (${q})::text <> 'q' AS q FROM f) s ON d.k = s.p
+     WHERE s.q ORDER BY 1`,
+  "condition on the rows of LATERAL": (q) =>
+    `SELECT d.k, l.z FROM d LEFT JOIN LATERAL (SELECT s.q, s.q || d.t AS z
+     FROM (SELECT p, (${q})::text AS q FROM f) s WHERE s.p = d.k) l ON TRUE WHERE l.q <> 'q' ORDER BY 1, 2`,
+  "condition on both sides": (q) =>
+    `SELECT d.k, s.q FROM d JOIN (SELECT p, (${q})::text AS q FROM f) s ON d.k = s.p
+     WHERE s.q <> d.t || 'q' ORDER BY 1, 2`,
+  "condition of EXISTS": (q) =>
+    `SELECT d.k FROM d WHERE EXISTS (SELECT 1 FROM f WHERE f.p = d.k AND (${q})::text <> 'q')
+     ORDER BY 1`,
+  // It computes these whole.
+  "derived table with a volatile column": (q) =>
+    `SELECT d.k, s.q FROM (SELECT p, ${q} AS q, random() AS r FROM f) s JOIN d ON d.k = s.p
+     ORDER BY 1, 2`,
+  "materialized CTE": (q) =>
+    `WITH s AS MATERIALIZED (SELECT p, ${q} AS q FROM f)
+     SELECT d.k, s.q FROM s JOIN d ON d.k = s.p ORDER BY 1, 2`,
+  "CTE read twice": (q) =>
+    `WITH s AS (SELECT p, ${q} AS q FROM f), t AS (SELECT s.p, s.q FROM s JOIN d ON d.k = s.p)
+     SELECT t.p, t.q FROM t JOIN s ON s.p = t.p ORDER BY 1, 2`,
+  "CTE read once": (q) =>
+    `WITH s AS (SELECT p, ${q} AS q FROM f) SELECT d.k, s.q FROM s JOIN d ON d.k = s.p ORDER BY 1, 2`,
   // Every row needs its key: PostgreSQL raises for a row without a partner.
   "join key": (q) =>
     `SELECT d.k, s.q FROM (SELECT p, (${q})::text AS q FROM f) s JOIN d ON d.t = s.q ORDER BY 1, 2`,
@@ -99,6 +131,13 @@ const EXPRESSION_FORMS: Readonly<Record<string, (q: string) => string>> = {
   "FILTER of a scalar subquery": (q) =>
     `SELECT d.k, (SELECT COUNT(*) FILTER (WHERE (${q})::text <> 'q') FROM f WHERE f.p = d.k)
      FROM d ORDER BY 1`,
+  // The sort reads all rows of the outer row, where EXISTS alone stops at one that passes.
+  "EXISTS in a scalar subquery": (q) =>
+    `SELECT d.k, (SELECT COUNT(*) FROM d e WHERE e.w <= d.w AND EXISTS (SELECT 1 FROM (SELECT f.id FROM f
+     WHERE f.p = d.k AND (${q})::text <> 'q' ORDER BY f.id DESC OFFSET 0) s)) FROM d ORDER BY 1`,
+  "EXISTS that reads two outer rows": (q) =>
+    `SELECT d.k, (SELECT COUNT(*) FROM d e WHERE e.k = d.k AND EXISTS (SELECT 1 FROM (SELECT f.id FROM f
+     WHERE f.p = d.k AND f.id >= e.w AND (${q})::text <> 'q' ORDER BY f.id DESC OFFSET 0) s)) FROM d ORDER BY 1`,
   LATERAL: (q) =>
     `SELECT d.k, l.q FROM d CROSS JOIN LATERAL (SELECT ${q} AS q FROM f WHERE f.p = d.k) l
      ORDER BY 1, 2`,
@@ -147,6 +186,8 @@ const AGGREGATE_FORMS: Readonly<Record<string, (a: string) => string>> = {
     `SELECT d.k, (SELECT ${a} FROM f WHERE f.p = d.k) FROM d ORDER BY 1`,
   "in a condition": (a) =>
     `SELECT d.k FROM d WHERE (SELECT (${a})::text FROM f WHERE f.p = d.k) IS NOT NULL ORDER BY 1`,
+  "in a strict condition": (a) =>
+    `SELECT d.k FROM d WHERE (SELECT ${a} FROM f WHERE f.p = d.k)::text <> 'q' ORDER BY 1`,
   "in LATERAL": (a) =>
     `SELECT d.k, l.a FROM d CROSS JOIN LATERAL (SELECT ${a} AS a FROM f WHERE f.p = d.k) l
      ORDER BY 1`,
@@ -179,6 +220,10 @@ const drawn = (
     ),
   );
 
+const PARTNERS = [
+  "CREATE TABLE d (k INT PRIMARY KEY, w INT NOT NULL, t TEXT)",
+  "INSERT INTO d VALUES (1, 1, '1'), (2, 0, '2'), (3, 1, '3'), (4, 2, '10')",
+];
 /** Where no value of a group can be NULL, a total that is NULL has overflowed. */
 const table = (not: "" | "NOT NULL") =>
   `CREATE TABLE f (id INT PRIMARY KEY, p INT ${not}, v DOUBLE PRECISION ${not}, r REAL ${not},
@@ -215,6 +260,7 @@ describe("errors of rows without a partner", () => {
   it("draws only expressions and aggregates that such rows make raise", async () => {
     const pair = await PostgresPair.open();
     try {
+      for (const sql of PARTNERS) await pair.run(sql);
       await pair.run(table(""));
       await pair.run(insert([plain(1, 1), extreme(9), extreme(9)]));
       for (const what of [...Object.values(EXPRESSIONS), ...Object.values(AGGREGATES)])
@@ -254,8 +300,7 @@ describe("errors of rows without a partner", () => {
         }
       };
       try {
-        await pair.run("CREATE TABLE d (k INT PRIMARY KEY, w INT NOT NULL, t TEXT)");
-        await pair.run("INSERT INTO d VALUES (1, 1, '1'), (2, 0, '2'), (3, 1, '3'), (4, 2, '10')");
+        for (const sql of PARTNERS) await pair.run(sql);
         await fc.assert(fc.asyncProperty(history, run), { seed, numRuns: 12, endOnFailure: true });
       } finally {
         await pair.close();

@@ -8,22 +8,25 @@
  * row without a partner would fail a statement that PostgreSQL answers.
  *
  * - **Expressions that can raise move above the join** (`lift`), where only the rows it keeps
- *   are left. An outer join gives NULLs for a missing row, so only an expression that is NULL
- *   there moves above its nullable side.
+ *   are left. Only a strict one moves above the nullable side of an outer join: it is NULL for a
+ *   missing row. An expression that a condition on its own table reads stays, as PostgreSQL tests
+ *   that condition for each row of the table.
  * - **A correlated aggregate keeps the errors of its groups** (`keepErrors`): it has to run below
  *   the join, so an argument that raises becomes `keep_value(x)`, NULL there, and `keep_error(x)`,
  *   whose minimum the group carries. The value above the join is `raise_kept(value, error)`.
  *   Where a group has several errors, which of them is raised is open, as in PostgreSQL.
  * - **A float total that overflows** gives NULL, and its error above the join (float-totals.ts).
  *
- * PostgreSQL computes a subquery with DISTINCT, GROUP BY, LIMIT or a window whole, below the join,
- * so its errors are raised here too, whether or not the join keeps the row.
+ * PostgreSQL computes a subquery with DISTINCT, GROUP BY, LIMIT, a window or a volatile function
+ * whole, below the join, and so a CTE that it does not inline. Their errors are raised here too,
+ * whether or not the join keeps the row, and so are those in a condition of EXISTS, which
+ * PostgreSQL joins.
  */
 import { mint, NUL } from "../../engine/minted-names.js";
 import { KEEP_ERROR, KEEP_VALUE, NON_STRICT_FUNCTIONS, RAISE_KEPT } from "../ir/functions.js";
 import type { AggregateCall, OutputColumn, Rel, ScalarExpr, SortKey } from "../ir/ir.js";
-import type { PhysicalType } from "../types.js";
-import { isNonThrowingPureExpr, isPureNonVolatileExpr } from "./aggregate-pushdown.js";
+import { isPureNonVolatileExpr } from "./aggregate-pushdown.js";
+import { canRaise, isVolatile } from "./can-raise.js";
 import {
   addTotal,
   anyOf,
@@ -39,7 +42,7 @@ import {
 } from "./float-totals.js";
 import { at, column, columnsIn, mapColumns, mapOperands, substitute } from "./plan.js";
 import { boolLiteral } from "./literals.js";
-import { conjunctsOf, identity, mapInputs, operandsOf } from "./tree.js";
+import { conditionOf, conjunctsOf, identity, mapInputs, operandsOf } from "./tree.js";
 
 type AggregateRel = Extract<Rel, { op: "aggregate" }>;
 type JoinRel = Extract<Rel, { op: "join" }>;
@@ -55,8 +58,10 @@ interface Place {
   readonly above: Above;
   /** It is a correlated subquery, up to its first join: PostgreSQL runs it for each outer row. */
   readonly correlated: boolean;
+  /** Conditions above, over its output, that PostgreSQL tests where it reads the rows. */
+  readonly tested: readonly ScalarExpr[];
 }
-const ALONE: Place = { above: "nothing", correlated: false };
+const ALONE: Place = { above: "nothing", correlated: false, tested: [] };
 
 /** `rel` and what the columns of the relation it stands for are over its output. */
 interface Lifted {
@@ -67,80 +72,30 @@ interface Lifted {
   readonly errors: readonly ScalarExpr[];
 }
 
-/** Functions that raise for no value of their arguments. */
-const SAFE_FUNCTIONS: ReadonlySet<string> = new Set([
-  "coalesce",
-  "nullif",
-  "greatest",
-  "least",
-  "lower",
-  "upper",
-  "length",
-  "octet_length",
-  "btrim",
-  "ltrim",
-  "rtrim",
-  "strpos",
-  "starts_with",
-  "reverse",
-  "concat",
-  "extract",
-  "date_part",
-  KEEP_VALUE,
-  KEEP_ERROR,
-]);
+/** Whether `expr` reads a column and is NULL where any column it reads is. */
+const isStrict = (expr: ScalarExpr): boolean => columnsIn(expr).size > 0 && callsStrict(expr);
 
-/** Whether a cast raises for no value. */
-function safeCast(from: PhysicalType, to: PhysicalType): boolean {
-  if (to.kind === "text" || (from.kind === to.kind && from.kind === "bool")) return true;
-  const integer = from.kind === "int32" || from.kind === "int64";
-  if (to.kind === "float64") return integer || from.kind === "float32" || from.kind === "float64";
-  if (to.kind === "decimal") return integer && to.precision === null;
-  if (to.kind === "int64") return integer;
-  return to.kind === "int32" && from.kind === "int32" && from.bits <= to.bits;
-}
-
-/** The end of a LIKE pattern cannot be an escape without its character. */
-const safePattern = (pattern: ScalarExpr): boolean =>
-  pattern.op === "literal" &&
-  pattern.value.data.layout === "varlen" &&
-  pattern.value.data.bytes[(pattern.value.data.offsets[1] ?? 0) - 1] !== 0x5c;
-
-/** Whether some value of the columns makes `expr` raise, as far as its shape tells. */
-function canRaise(expr: ScalarExpr): boolean {
-  const raises =
-    expr.op === "call"
-      ? !SAFE_FUNCTIONS.has(expr.fn)
-      : expr.op === "cast"
-        ? !safeCast(expr.input.type, expr.type)
-        : expr.op === "like" && !(expr.escape === null && safePattern(expr.pattern));
-  return raises || operandsOf(expr).some(canRaise);
-}
-
-/** Whether `expr` is NULL, and raises nothing, where every column it reads is NULL. */
-function nullOnNulls(expr: ScalarExpr): boolean {
+/** Whether `expr` is made of nothing but functions that are NULL for any NULL. */
+function callsStrict(expr: ScalarExpr): boolean {
   switch (expr.op) {
     case "column":
+    case "literal":
+    case "param":
       return true;
-    case "call": {
-      const [value] = expr.args;
-      if (expr.fn === RAISE_KEPT) return value !== undefined && nullOnNulls(value);
-      if (NON_STRICT_FUNCTIONS.has(expr.fn)) return false;
-      break;
-    }
+    case "call":
+      return expr.fn === RAISE_KEPT
+        ? callsStrict(at(expr.args, 0))
+        : !NON_STRICT_FUNCTIONS.has(expr.fn) && expr.args.every(callsStrict);
+    case "inList":
+      return callsStrict(expr.arg) && expr.list.every(({ op }) => op === "literal");
     case "cast":
     case "compare":
     case "like":
     case "not":
-      break;
+      return operandsOf(expr).every(callsStrict);
     default:
       return false;
   }
-  const operands = operandsOf(expr);
-  return (
-    operands.some(nullOnNulls) &&
-    operands.every((operand) => nullOnNulls(operand) || !canRaise(operand))
-  );
 }
 
 /** Whether `expr` raises the kept error of a group. */
@@ -150,9 +105,30 @@ const raisesKept = (expr: ScalarExpr): boolean =>
 /** Aggregates that the executor runs only by themselves, without a kept error beside them. */
 const ORDERED_SET: ReadonlySet<string> = new Set(["percentile_cont", "percentile_disc", "mode"]);
 
-/** Whether `name` is a key that decorrelation joins the relation on. */
-const isKeyName = (name: string): boolean =>
-  name.startsWith(NUL) && /^(?:correlation|lateral) key /u.test(name.slice(1));
+const minted = (name: string, kind: RegExp): boolean =>
+  name.startsWith(NUL) && kind.test(name.slice(1));
+
+/** Whether `rel` is what is left of EXISTS: the keys that have a row. PostgreSQL joins it too. */
+const isExists = ({ output }: Rel): boolean =>
+  output.every(({ name }) => minted(name, /^correlation (?:key|match) ?/u));
+
+/**
+ * Whether PostgreSQL runs the subquery `rel` for each outer row: decorrelation joins it by a key.
+ * It joins the rows of a simple LATERAL subquery in place, which has the columns as written.
+ */
+const isCorrelated = (rel: ProjectRel, volatile: boolean): boolean =>
+  rel.output.some(({ name }) => minted(name, /^(?:correlation|lateral(?: row)?) key /u)) &&
+  !isExists(rel) &&
+  (volatile || !joinedInPlace(rel.input) || rel.output.every(({ name }) => name.startsWith(NUL)));
+
+/** Whether `rel` is EXISTS in a correlated subquery, by `keys` of `other` that read the outer row. */
+const isInnerExists = (rel: Rel, keys: readonly ScalarExpr[], other: Rel): boolean =>
+  isExists(rel) &&
+  keys.some((key) =>
+    [...columnsIn(key)].some((index) =>
+      minted(at(other.output, index).name, /^correlation probe /u),
+    ),
+  );
 const isRankName = (name: string): boolean => name.startsWith(`${NUL}lateral row `);
 
 const keepValue = (x: ScalarExpr) => call(KEEP_VALUE, x.type, x);
@@ -162,22 +138,28 @@ class Lifting {
   constructor(
     readonly nextId: () => number,
     readonly initSlots: ReadonlySet<number>,
+    /** Relations, by id, that PostgreSQL computes whole for a reason their shape does not tell. */
+    readonly whole: ReadonlySet<number>,
   ) {}
 
   /** Whether `expr` raises for some rows and may be computed elsewhere, or not at all. */
   #raises(expr: ScalarExpr): boolean {
-    return (
-      !isNonThrowingPureExpr(expr, this.initSlots) &&
-      isPureNonVolatileExpr(expr, this.initSlots) &&
-      columnsIn(expr).size > 0 &&
-      canRaise(expr)
-    );
+    return canRaise(expr) && !isVolatile(expr) && columnsIn(expr).size > 0;
+  }
+
+  /** Whether an outer join gives NULL for `expr` where PostgreSQL computes it above the join. */
+  #strict(expr: ScalarExpr): boolean {
+    return isStrict(expr) && isPureNonVolatileExpr(expr, this.initSlots);
   }
 
   /** `rel` with the output it had. */
   settled(rel: Rel): Rel {
     const { rel: next, exprs } = this.lift(rel, ALONE);
     return exprs === null ? next : this.#project(next, exprs, rel.output);
+  }
+
+  #alone(rel: Rel): Lifted {
+    return { rel: this.settled(rel), exprs: null, errors: [] };
   }
 
   #project(input: Rel, exprs: readonly ScalarExpr[], output: readonly OutputColumn[]): ProjectRel {
@@ -194,13 +176,14 @@ class Lifting {
   }
 
   lift(rel: Rel, place: Place): Lifted {
+    if (place.above !== "nothing" && this.whole.has(rel.id)) return this.#alone(rel);
     switch (rel.op) {
       case "project":
         return this.#liftProject(rel, place);
       case "filter":
         return this.#liftFilter(rel, place);
       case "join":
-        return this.#liftJoin(rel, place.above);
+        return this.#liftJoin(rel, place);
       case "window":
         if (place.correlated && isRankName(at(rel.output, rel.output.length - 1).name))
           return this.#liftRank(rel, place);
@@ -216,10 +199,17 @@ class Lifting {
     };
   }
 
-  #liftProject(rel: ProjectRel, { above, correlated: inherited }: Place): Lifted {
-    const correlated =
-      inherited || (above !== "nothing" && rel.output.some(({ name }) => isKeyName(name)));
-    const input = this.lift(rel.input, { above, correlated });
+  #liftProject(rel: ProjectRel, place: Place): Lifted {
+    const { above } = place;
+    const volatile = rel.exprs.some(isVolatile);
+    const correlated = place.correlated || (above !== "nothing" && isCorrelated(rel, volatile));
+    if (above !== "nothing" && !correlated && volatile) return this.#alone(rel);
+    const tested = correlated ? [] : place.tested;
+    const input = this.lift(rel.input, {
+      above,
+      correlated,
+      tested: tested.map((expr) => substitute(expr, rel.exprs)),
+    });
     const over = input.exprs;
     const exprs = over === null ? rel.exprs : rel.exprs.map((expr) => substitute(expr, over));
     const own = (): Lifted => ({
@@ -255,9 +245,10 @@ class Lifting {
         const like = at(input.rel.output, from);
         return columnIndex(stay(column(from, like.type), like));
       });
+    const inPlace = new Set(tested.flatMap((expr) => [...columnsIn(expr)]));
     const moved = exprs.map((expr, index): ScalarExpr => {
-      if (!this.#raises(expr)) return stay(expr, at(rel.output, index));
-      if (above === "join" || nullOnNulls(expr)) return raised(expr);
+      if (inPlace.has(index) || !this.#raises(expr)) return stay(expr, at(rel.output, index));
+      if (above === "join" || this.#strict(expr)) return raised(expr);
       // PostgreSQL computes such an expression below an outer join too, for each row there.
       if (!correlated) return stay(expr, at(rel.output, index));
       const value = keepValue(expr);
@@ -272,7 +263,9 @@ class Lifting {
   }
 
   #liftFilter(rel: FilterRel, place: Place): Lifted {
-    const input = this.lift(rel.input, place);
+    const own = conjunctsOf(rel.predicate).map(conditionOf);
+    const tested = place.correlated ? [] : [...place.tested, ...own];
+    const input = this.lift(rel.input, { ...place, tested });
     if (input.exprs === null)
       return {
         rel: input.rel === rel.input ? rel : { ...rel, input: input.rel },
@@ -312,7 +305,7 @@ class Lifting {
     };
   }
 
-  #liftJoin(rel: JoinRel, above: Above): Lifted {
+  #liftJoin(rel: JoinRel, { above, tested }: Place): Lifted {
     const oneSided = rel.kind === "semi" || rel.kind === "anti" || rel.kind === "mark";
     const under = above === "nothing" ? "join" : above;
     const leftAbove = rel.kind === "right" || rel.kind === "full" ? "outer join" : under;
@@ -322,8 +315,22 @@ class Lifting {
     for (const condition of [rel.residual, rel.filter ?? null])
       if (condition !== null && rel.leftKeys.length === 0) columnsIn(condition, read);
     const width = rel.left.output.length;
+    // A strict condition on the nullable side of an outer join makes PostgreSQL join the rows
+    // without NULLs for the missing ones, and so test it below.
+    const testedOf = (side: Above, from: number, to: number): readonly ScalarExpr[] =>
+      tested
+        .filter(
+          (expr) =>
+            [...columnsIn(expr)].every((index) => index >= from && index < to) &&
+            (side === "join" || this.#strict(expr)),
+        )
+        .map((expr) => mapColumns(expr, (index) => index - from));
     const left = this.#pinned(
-      this.lift(rel.left, { above: leftAbove, correlated: false }),
+      this.lift(rel.left, {
+        above: leftAbove,
+        correlated: isInnerExists(rel.left, rel.rightKeys, rel.right),
+        tested: testedOf(leftAbove, 0, width),
+      }),
       rel.left,
       rel.leftKeys,
       [...read],
@@ -331,7 +338,11 @@ class Lifting {
     const right = oneSided
       ? { rel: this.settled(rel.right), exprs: null, errors: [] }
       : this.#pinned(
-          this.lift(rel.right, { above: rightAbove, correlated: false }),
+          this.lift(rel.right, {
+            above: rightAbove,
+            correlated: isInnerExists(rel.right, rel.leftKeys, rel.left),
+            tested: testedOf(rightAbove, width, width + rel.right.output.length),
+          }),
           rel.right,
           rel.rightKeys,
           [...read].map((index) => index - width),
@@ -703,6 +714,7 @@ export function keepDroppedErrors(
   root: Rel,
   nextId: () => number,
   initSlots: ReadonlySet<number>,
+  whole: ReadonlySet<number>,
 ): Rel {
-  return new Lifting(nextId, initSlots).settled(root);
+  return new Lifting(nextId, initSlots, whole).settled(root);
 }

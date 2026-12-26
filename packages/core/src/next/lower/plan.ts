@@ -130,6 +130,8 @@ export class PlanBuilder {
   readonly slots: PhysicalType[] = [];
   clockSlot: number | null = null;
   readonly initPlans: Array<{ readonly slot: number; readonly plan: Rel }> = [];
+  /** Relations, by id, of CTEs that PostgreSQL computes whole (lower/kept-errors.ts). */
+  readonly whole = new Set<number>();
   /** Recursive CTE references in scope → their work table and columns. */
   readonly workTables = new Map<
     string,

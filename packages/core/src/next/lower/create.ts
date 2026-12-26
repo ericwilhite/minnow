@@ -237,6 +237,7 @@ function physicalPlan(
         pushFilters(rel, { catalog, builder: plan.builder, initSlots }),
         nextId,
         initSlots,
+        plan.builder.whole,
       ),
       catalog,
       nextId,
