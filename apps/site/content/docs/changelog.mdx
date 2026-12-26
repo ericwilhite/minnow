@@ -184,6 +184,7 @@ for the semver and stored-format compatibility policy.
   | A table's original name after it has an alias                                         | `42P01`                 |
   | A `GROUP BY` constant that is not a position                                          | `42601`                 |
   | `SELECT DISTINCT ... ORDER BY` of a column that is not selected                       | `42P10`                 |
+  | `SELECT DISTINCT ON (a) ... ORDER BY b`                                               | `42P10` (was `42601`)   |
   | An unknown collation                                                                  | `42704`                 |
   | Text whose collations disagree                                                        | `42P21` or `42P22`      |
   | A window function where none is allowed, such as in `WHERE`                           | `42P20`                 |

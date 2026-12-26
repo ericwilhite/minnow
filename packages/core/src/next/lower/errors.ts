@@ -106,6 +106,7 @@ export const FRONT_END_STATES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^number of columns does not match number of values$/u, "42601"],
   [/^non-integer constant in (?:GROUP BY|ORDER BY|DISTINCT ON)$/u, "42601"],
   [/^SELECT DISTINCT orders by selected columns or output aliases only$/u, "42P10"],
+  [/^SELECT DISTINCT ON expressions must match initial ORDER BY expressions$/u, "42P10"],
   [/^(?:GROUP BY|ORDER BY|DISTINCT ON) position -?\d+ is not in select list$/u, "42P10"],
   [/^ORDER BY .+ is ambiguous$/u, "42702"],
   [/^missing FROM-clause entry for table /u, "42P01"],

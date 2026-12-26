@@ -110,6 +110,10 @@ const CASES: ReadonlyArray<readonly [sql: string, message: string, source?: "pub
     "A JSON function in the FROM clause of a subquery cannot use a column of the outer query",
   ],
   ["SELECT 1 FROM a JOIN a ON true", 'table name "a" specified more than once'],
+  [
+    "SELECT DISTINCT ON (id) id FROM a ORDER BY v",
+    "SELECT DISTINCT ON expressions must match initial ORDER BY expressions",
+  ],
   ["SELECT * FROM missing", "SELECT * requires known columns for: "],
   ["SELECT z.* FROM a", "Unknown table for z.*: "],
   [
