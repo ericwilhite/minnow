@@ -14,7 +14,13 @@ import { compileFtsMatch } from "./fts.js";
 import { compileLike } from "./like.js";
 import { compileBoundedTextcat, compileConcat, textcatOperands } from "./concat.js";
 import { ftsExpression } from "../../ir/fts-expression.js";
-import { KEEP_ERROR, KEEP_VALUE, LEFT_FOLD, VOLATILE_FUNCTIONS } from "../../ir/functions.js";
+import {
+  KEEP_ERROR,
+  KEEP_VALUE,
+  LEFT_FOLD,
+  VOLATILE_FUNCTIONS,
+  VOLATILE_OR_SEQUENCE_FUNCTIONS,
+} from "../../ir/functions.js";
 import { boundedTextcat, jsonExpression } from "../../ir/json-expression.js";
 import { identity } from "../../ir/join-range.js";
 import { compileIntervalExtract } from "./interval-extract.js";
@@ -1043,14 +1049,7 @@ function isPureScalarExpr(expr: ScalarExpr): boolean {
     case "like":
       return isPureScalarExpr(expr.arg) && isPureScalarExpr(expr.pattern);
     case "call":
-      if (
-        expr.fn === "random" ||
-        expr.fn === "gen_random_uuid" ||
-        expr.fn === "nextval" ||
-        expr.fn === "currval"
-      ) {
-        return false;
-      }
+      if (VOLATILE_OR_SEQUENCE_FUNCTIONS.has(expr.fn)) return false;
       return expr.args.every(isPureScalarExpr);
   }
 }

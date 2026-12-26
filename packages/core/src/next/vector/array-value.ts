@@ -27,7 +27,7 @@ import {
   requireTag,
   requireValueHeader,
 } from "../durable-value-format.js";
-import type { PhysicalType } from "../types.js";
+import { INT32_MAX, INT32_MIN, INT64_MAX, INT64_MIN, type PhysicalType } from "../types.js";
 
 export type ArrayElement =
   | boolean
@@ -183,10 +183,6 @@ export function integerFromTwosComplement(bytes: Uint8Array): bigint {
 
 /** PostgreSQL's MaxArraySize: the most elements an array may hold. */
 export const MAX_ARRAY_ELEMENTS = 134_217_727;
-const INT32_MIN = -2_147_483_648;
-const INT32_MAX = 2_147_483_647;
-const INT64_MIN = -(2n ** 63n);
-const INT64_MAX = 2n ** 63n - 1n;
 
 const isInt32 = (value: unknown): value is number =>
   typeof value === "number" && Number.isInteger(value) && value >= INT32_MIN && value <= INT32_MAX;

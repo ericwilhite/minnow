@@ -51,7 +51,7 @@
  */
 import { pauseIfDue, type TaskWork } from "../task.js";
 import type { ChunkData, ColumnChunk, PageEntry, StatValue } from "../format/manifest.js";
-import { PageEncoding } from "../format/manifest.js";
+import { MAX_GROUP_ROWS, PageEncoding } from "../format/manifest.js";
 import { xxHash32 } from "../hash/xxhash32.js";
 import {
   MAX_BLOB_BYTES,
@@ -157,7 +157,7 @@ export interface WrittenGroup {
   readonly extents: readonly ExtentRef[];
 }
 
-export const MAX_GROUP_ROWS = 65_536;
+export { MAX_GROUP_ROWS };
 /** Default `GroupWriterOptions.maxChunkBytes`: far below the 4 GiB directory offsets address. */
 export const MAX_CHUNK_BYTES = 1024 * 1024 * 1024;
 /**

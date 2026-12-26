@@ -56,7 +56,7 @@ import {
   type Transfer,
 } from "./pipeline.js";
 import { keysEqual, markChanges, type SortColumn } from "./sort-keys.js";
-import { PartitionStream, streamable, type StreamHost } from "./window-stream.js";
+import { BIGINT_BYTES, PartitionStream, streamable, type StreamHost } from "./window-stream.js";
 import { temporalKey } from "./window-interval.js";
 import { emptyWideChunks, WindowOwner, WindowPage } from "./window-owner.js";
 import {
@@ -327,8 +327,6 @@ export interface WindowProfile {
 }
 
 const POOL_BYTES = 1024 * 1024;
-/** Charged bytes of an int64-derived bigint value and its fixed-capacity array slot (up to 128 bits). */
-const BIGINT_BYTES = 48;
 const RANKING: ReadonlySet<string> = new Set([
   "row_number",
   "rank",
