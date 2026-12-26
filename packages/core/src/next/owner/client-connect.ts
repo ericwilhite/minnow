@@ -1,4 +1,4 @@
-/** Client-only native connector glue. Backend/worker/broker selection stays with the caller. */
+/** Client connector wiring `MinnowDatabaseClient` to a custom owner transport and broker. */
 import { ProtocolClient, type ProtocolClientOptions } from "./client.js";
 import {
   OwnerConnector,
@@ -18,26 +18,7 @@ export interface ClientConnectionOptions extends Omit<ConnectorOptions, "client"
   readonly lifecycleTarget?: Parameters<typeof relayPageLifecycle>[1] | null;
 }
 
-const clientStatusSubscribers = new WeakMap<
-  MinnowDatabaseClient,
-  (listener: (status: ClientStatus) => void) => () => void
->();
-
-/**
- * Subscribes to derived `ClientStatus` transitions on a client created by `connectClient`.
- * Listeners are deduped (only called when the status changes) and errors thrown by one listener
- * are isolated from the connector and other listeners.
- */
-export function subscribeClientStatus(
-  client: MinnowDatabaseClient,
-  listener: (status: ClientStatus) => void,
-): () => void {
-  const subscribe = clientStatusSubscribers.get(client);
-  if (subscribe === undefined) throw new TypeError("Client was not created by connectClient");
-  return subscribe(listener);
-}
-
-/** A single existing protocol/election state machine; never a second dispatcher or executor. */
+/** Connects a `MinnowDatabaseClient` to an owner worker using the single protocol/election state machine. */
 export function connectClient(options: ClientConnectionOptions): MinnowDatabaseClient {
   const { protocolOptions, onOwnerError, onStatusChange, lifecycleTarget, ...input } = options;
   const settings = input.settings === undefined ? undefined : structuredClone(input.settings);
@@ -195,7 +176,5 @@ export function connectClient(options: ClientConnectionOptions): MinnowDatabaseC
       if (lost !== null) throw lost;
     },
   };
-  const client = new MinnowDatabaseClient(protocol, lifecycle);
-  clientStatusSubscribers.set(client, subscribeStatus);
-  return client;
+  return new MinnowDatabaseClient(protocol, lifecycle);
 }

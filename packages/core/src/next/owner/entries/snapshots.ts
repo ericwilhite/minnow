@@ -1,5 +1,5 @@
-/** Public 1.0 snapshot barrel: streaming snapshot client, summary reader, and snapshot errors. */
-export { SnapshotClient, SNAPSHOT_TRANSFER_BYTES, readSnapshotSummary } from "../snapshot-api.js";
+/** Portable snapshot client, header summary reader, and snapshot error classes. */
+export { SnapshotClient, readSnapshotSummary } from "../snapshot-api.js";
 export type {
   SnapshotApi,
   SnapshotExportOptions,

@@ -51,11 +51,6 @@
           "description": "Schema DSL, inferred row types, and typed table handles."
         },
         {
-          "subpath": "./schema-wire",
-          "audience": "extension",
-          "description": "Structured-clone-safe schema serialization for workers and tooling."
-        },
-        {
           "subpath": "./snapshots",
           "audience": "application",
           "description": "Portable 1.0 snapshot summaries, framing, streaming, and validation."
