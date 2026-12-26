@@ -1,23 +1,19 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { LiveState } from "./state.js";
 it("keeps stable loading/ready/error snapshots and isolates listener failures", () => {
   let bytes = 0,
-    errors = 0,
     calls = 0;
-  const state = LiveState.create<number>(
-    {
-      allocate: (n) => {
-        bytes += n;
-        return true;
-      },
-      free: (n) => {
-        bytes -= n;
-      },
+  const reported: unknown[] = [];
+  vi.stubGlobal("reportError", (error: unknown) => reported.push(error));
+  const state = LiveState.create<number>({
+    allocate: (n) => {
+      bytes += n;
+      return true;
     },
-    () => {
-      errors++;
+    free: (n) => {
+      bytes -= n;
     },
-  );
+  });
   const initial = state.getSnapshot();
   state.loading();
   expect(state.getSnapshot()).toBe(initial);
@@ -43,7 +39,8 @@ it("keeps stable loading/ready/error snapshots and isolates listener failures", 
   state.ready(rows, 3, false);
   expect(state.getSnapshot().status).toBe("ready");
   expect(calls).toBe(4);
-  expect(errors).toBe(4);
+  expect(reported).toEqual(Array.from({ length: 4 }, () => new Error("listener")));
+  vi.unstubAllGlobals();
   stop();
   bad();
   state.close();

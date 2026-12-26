@@ -4,6 +4,7 @@ import type { PhysicalType } from "../types.js";
 import type { NativeInputTargets } from "./native-target-guard.js";
 import type { NativeParameterBinding } from "./native-parameters.js";
 import { ModifySpool, stepSpoolRows, modifySpoolBytes, wideRowStepBytes } from "./modify-spool.js";
+import { tracksTargets } from "./modify-target-set.js";
 import { sourceValueBytes } from "./input-size-plan.js";
 import type { Operator, Transfer } from "./pipeline.js";
 import { ColumnStore } from "./column-store.js";
@@ -28,6 +29,7 @@ import type { ByteBudget } from "../access/space.js";
 import type { Snapshot, TableSnapshot, TableReadRecipe } from "../access/snapshot.js";
 import type { Bound, PhysicalPlan, Rel } from "../ir/ir.js";
 import {
+  OTHER_WORK_HOLDS,
   STORAGE_FULL_HOLDS,
   type CallerHoldings,
   type Grant,
@@ -690,7 +692,7 @@ export class QueryRuntime {
       this.plan.root.kind !== "merge" &&
       this.plan.root.kind !== "truncate" &&
       !this.plan.root.usesRules &&
-      this.plan.root.onRepeat !== "first" &&
+      !tracksTargets(this.plan.root) &&
       !this.#directBatchInsert()
     );
   }
@@ -3688,12 +3690,7 @@ export function throwExpressionAdmissionError(
       "needs more memory than the cap admits beside its own statement: plan smaller batches",
     );
   }
-  throw new MemoryAdmissionError(
-    label,
-    bytes,
-    available,
-    "needs memory other active queries, live queries, or open cursors currently hold: retry once they finish or close",
-  );
+  throw new MemoryAdmissionError(label, bytes, available, OTHER_WORK_HOLDS);
 }
 
 /**

@@ -292,9 +292,11 @@ export interface Grant {
   readonly lendable?: number | undefined;
   /**
    * Rule 7. Memory that comes back later is awaited only through the promise `callback` returns.
-   * What it has not released when it returns anything else counts as kept.
+   * What it has not released when it returns anything else counts as kept. `required`: a running
+   * statement fails without it (`reclaimRoom`), so it may also take what the holder keeps ready
+   * for later work.
    */
-  onReclaimRequest(callback: (bytes: number) => unknown): void;
+  onReclaimRequest(callback: (bytes: number, required?: boolean) => unknown): void;
   /**
    * Memory the holder keeps while it does nothing (the write path between statements): asked for
    * whenever the growth (`tryGrow`) of a grant that `takesIdle` is refused, as the caches are, so
@@ -1443,7 +1445,7 @@ class GrantImpl implements Grant {
   loan = 0;
   loanPending = false;
   closed = false;
-  reclaim: ((bytes: number) => unknown) | null = null;
+  reclaim: ((bytes: number, required?: boolean) => unknown) | null = null;
   reclaiming: Promise<void> | null = null;
   idleRequest: ((bytes: number) => void) | null = null;
   takesIdle = false;
@@ -1583,7 +1585,7 @@ class GrantImpl implements Grant {
     );
   }
 
-  onReclaimRequest(callback: (bytes: number) => unknown): void {
+  onReclaimRequest(callback: (bytes: number, required?: boolean) => unknown): void {
     this.reclaim = callback;
   }
 
@@ -1708,6 +1710,10 @@ export const QUIET_TICK_MS = 100;
 /** Ticks in a row without progress before a wait is refused. They give an outside release already
  * under way (a live result's acknowledgement crossing the port) time to land. */
 export const QUIET_TICKS = 3;
+
+/** The refusal's reason when other work holds the memory: it may be the database's own. */
+export const OTHER_WORK_HOLDS =
+  "needs memory that other queries, live queries, open cursors or background work hold: retry once they finish or close";
 
 /** The way out of a shortage that lasts while the browser's storage is full. */
 export const STORAGE_FULL_HOLDS =
@@ -2829,12 +2835,7 @@ export class Governor implements MemoryGovernor {
     const free = room(0);
     const otherWork = this.otherWorkHeldBytes(holdings) + this.#parkedPinsBeside(holdings);
     if (otherWork > 0 && room(otherWork) >= bytes)
-      return new MemoryAdmissionError(
-        label,
-        bytes,
-        free,
-        "needs memory other active queries, live queries, or open cursors currently hold: retry once they finish or close",
-      );
+      return new MemoryAdmissionError(label, bytes, free, OTHER_WORK_HOLDS);
     const passing = this.#passingBytes;
     return passing > 0 && room(otherWork + passing) >= bytes
       ? new MemoryAdmissionError(label, bytes, free, STORAGE_FULL_HOLDS)
@@ -3939,9 +3940,9 @@ export class Governor implements MemoryGovernor {
   }
 
   /** Reclaim is serialized per holder; two readers must never spill the same store concurrently. */
-  #ask(grant: GrantImpl, bytes: number): void | Promise<void> {
+  #ask(grant: GrantImpl, bytes: number, required = false): void | Promise<void> {
     if (grant.reclaiming !== null) return grant.reclaiming;
-    const work = grant.reclaim?.(bytes);
+    const work = grant.reclaim?.(bytes, required);
     if (!(work instanceof Promise)) return;
     const pending = work.then(
       () => {
@@ -3980,7 +3981,7 @@ export class Governor implements MemoryGovernor {
     if (grow()) return true;
     for (const holder of [...this.#grants]) {
       if (holder === grant || holder.closed || !holder.spillable) continue;
-      const work = this.#ask(holder, grant.allocated + bytes - grant.held);
+      const work = this.#ask(holder, grant.allocated + bytes - grant.held, required);
       if (work !== undefined) {
         // Reclaim owns its buffers until it drains; cancellation stops this caller's
         // wait without pretending the other holder's outstanding operation finished.

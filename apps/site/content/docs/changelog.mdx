@@ -11,6 +11,18 @@ for the semver and stored-format compatibility policy.
 
 ### Before you upgrade
 
+**Coming from 0.x (`@minnowdb/core`)**
+
+- **Missing keys.** `db.update()` and `db.delete()` with a key that no row has affect 0 rows. They do not
+  fail. See [missing and repeated keys](/docs/engine#missing-and-repeated-keys).
+- **Repeated keys.** `db.delete()` accepts a key listed twice and deletes its row once. `db.update()`
+  refuses it with a `TypeError`.
+- **Errors in a transaction.** After a statement fails inside `db.transaction()`, later statements fail
+  with `25P02` and nothing is committed, even if your callback catches the error. Use a savepoint to go on.
+- **Changed primary keys.** The old key no longer finds the row. Replace old keys that your app still
+  holds. See [rekeying offline records](/docs/sql/dml#rekeying-offline-records).
+- **No result cache.** Each `db.query()` runs its query again. Use `db.liveQuery()` to keep a result.
+
 **Stored data**
 
 - **New stored format (`@minnowdb/core`).** The stored format is now `16` (manifest `19`). Databases
@@ -130,6 +142,9 @@ for the semver and stored-format compatibility policy.
 - **Arguments.** SQL that is not a string, `params` that is not an array, and `SharedArrayBuffer`s (or
   views backed by one) fail at once with `TypeError`. `upsert(..., { conflictWhere })` refuses cyclic or
   very deeply nested arrays.
+- **Repeated keys in `db.update()`.** A key listed twice in one call now fails with a `TypeError`, as in
+  `typedTable().update()`. Before, only the first of its rows was used, without an error. See
+  [missing and repeated keys](/docs/engine#missing-and-repeated-keys).
 - **Statements while a cursor is open.** Inside a transaction, a statement issued while a cursor is
   open is now always refused with a `TypeError` until you finish or close the cursor. Before, it ran if
   the cursor's rows were few enough, so a loop could pass on a small table and fail on real data.
@@ -385,6 +400,10 @@ for the semver and stored-format compatibility policy.
   (`53200`). Plain `RangeError`s and other internal errors in this case are gone too. One wait remains:
   do not wait for a large query on a second connection inside a transaction. See
   [Memory](/docs/engine/memory).
+- **Queries refused beside background work (`@minnowdb/core`).** A query or cursor over large values, read
+  right after a large write, could fail with `53200` while Minnow merged data in the background and still
+  kept free memory for the next write. It now gets that memory. The message of a refusal names
+  background work too, not only your own queries.
 - **`checkIntegrity()` and `compact()` (`@minnowdb/core`).** The check no longer starts over beside steady
   writes, holds up other requests, or reports damage when a table is dropped or memory is short.
   `compact()` works with a hundred or more tables and with large `NUMERIC` defaults. `db.close()` ends
@@ -400,6 +419,9 @@ for the semver and stored-format compatibility policy.
   key. When memory is short for a moment, they keep their last result and run again; the error shows
   only after five seconds. After a tab gave up on a hung owner, its live queries stayed on old data
   until the next request; they now follow again by themselves when an owner answers.
+- **Errors in your listeners (`@minnowdb/core`).** An error thrown by a `liveQuery()` subscriber or an
+  `onStatusChange()` listener was dropped without a word. It is now reported with `reportError()`, as the
+  browser does for event listeners. The other listeners still run.
 - **Tabs and connections (`@minnowdb/core`).** Safari recovers from a frozen database worker and no
   longer stalls when tabs reload. A hung owner is also found when the computer's clock is set back;
   before, requests could wait for as long as the clock had moved. A write whose connection ended with

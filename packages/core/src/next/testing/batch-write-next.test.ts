@@ -1102,16 +1102,17 @@ describe("next/ typed batch CRUD (ComposedSession.write + IR input)", () => {
         { k: "alpha", v: 1 },
         { k: "beta", v: 2 },
       ]);
-      const dupUpd = await db1.update(
-        "kv",
-        [
-          { k: "alpha", v: 10 },
-          { k: "alpha", v: 20 },
-        ],
-        { returning: ["k", "v"] },
-      );
-      expect(dupUpd.affectedRows).toBe(1);
-      expect(dupUpd.rows()).toEqual([{ k: "alpha", v: 10 }]);
+      await expect(
+        db1.update(
+          "kv",
+          [
+            { k: "alpha", v: 10 },
+            { k: "alpha", v: 20 },
+          ],
+          { returning: ["k", "v"] },
+        ),
+      ).rejects.toThrow("Duplicate key in update");
+      expect((await db1.query("SELECT v FROM kv WHERE k = 'alpha'")).rows()).toEqual([{ v: 1 }]);
       const dupDel = await db1.delete("kv", [{ k: "beta" }, { k: "beta" }], { returning: ["k"] });
       expect(dupDel.affectedRows).toBe(1);
       expect(dupDel.rows()).toEqual([{ k: "beta" }]);

@@ -77,6 +77,15 @@ statement for something its own statement does not need.
 - **A required step.** A running statement may take free room for what it fails without (one row's
   expression, one value's bytes) though others are queued (`Grant.reclaimRoom` with `required`).
   With no ordinary room left, that one step is lent from the reserve if it can be at once.
+  The loan is at most 64 KiB, since a cursor may wait for its reader while it holds it.
+- **What is kept for the next write.** The writer keeps room for the next write's rows and for its
+  commit. While no transaction is open and no write runs, both are idle, though a flush, a merge, a
+  compaction or a log recycle runs: those use the metadata and merge credit. So a required step, and
+  the growth of a query that `takesIdle`, take them at that moment, without a wait
+  (`WriteCredits.reclaimWriteForecasts`), and the next write asks for them again. Admissions and a
+  cursor's other growth leave the commit's window alone: a cursor keeps that memory while its caller
+  writes, and the write would be refused for it. The credit of a running merge is never taken: it was admitted whole, and
+  the merge does not ask for more on the way.
 - **A callback that throws.** A `holdings`, `returns`, `owner` or `onLeave` callback that throws
   refuses only its own request, typed (`GovernorCallbackError`, SQLSTATE `XX000`). In `servableNow`
   (which has no side effects) a holder whose callback throws counts as one that named nothing.

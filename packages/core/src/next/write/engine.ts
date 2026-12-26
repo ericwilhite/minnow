@@ -1498,9 +1498,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
                     : 0,
           },
     );
-    const reclaimWriter = (requestedBytes?: number) => {
+    const reclaimWriter = (requestedBytes?: number, required = false) => {
       if (engine !== null) engine.#arenaPool.clear();
-      if (engine === null || !engine.#canRetireIdleForecasts()) return credits.reclaimRows();
+      if (engine === null || !engine.#canRetireIdleForecasts())
+        // Only a step that fails without it takes the next write's memory. What a statement or a
+        // cursor keeps for longer waits for it: a write from the cursor's loop needs it back.
+        return required && engine?.noWriteNear === true
+          ? credits.reclaimWriteForecasts()
+          : credits.reclaimRows();
       // Retire idle forecasts first; only spill live memtables/unpublished state when idle
       // forecast reclamation alone does not leave enough room for the waiting request.
       // When `released > 0` and the request already fits under `capBytes`, return so the
@@ -1519,7 +1524,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
     grant.onReclaimRequest(reclaimWriter);
     grant.onIdleRequest?.(() => {
       // An open transaction keeps what its commit was promised, between its statements too.
-      if (engine === null || engine.#holder !== null || !engine.#canRetireIdleForecasts()) return;
+      if (engine === null || engine.#holder !== null) return;
+      if (!engine.#canRetireIdleForecasts()) {
+        if (engine.noWriteNear) credits.reclaimWriteForecasts();
+        return;
+      }
       credits.reclaimIdleForecasts();
       // Rows still in memory are written out in the background, for the next statement's growth;
       // a few of them are not worth a flush each time a query meets its limit.
@@ -4453,6 +4462,20 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#retryDeferred();
       if (!this.#closed) this.#credits.notifyReclaimable();
     });
+  }
+
+  /** No transaction is open and no write, commit or staging runs: background work or a log append
+   * at most (`WriteCredits.reclaimWriteForecasts`). A log recycle and a compaction count as
+   * background work although they hold the writer slot: they write through the metadata budget. */
+  get noWriteNear(): boolean {
+    return (
+      !this.#recovering &&
+      this.#holder === null &&
+      !this.#claimed &&
+      this.#minimumRuns.size === 0 &&
+      this.#commitRuns.size === 0 &&
+      this.#stagingRuns.size === 0
+    );
   }
 
   #canRetireIdleForecasts(): boolean {
