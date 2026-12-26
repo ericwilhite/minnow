@@ -267,7 +267,8 @@ describe("broker connect retries (TLA-ts broker counterexample)", () => {
     // The client's retry of the same request, on a fresh port, gets a port.
     const fresh = client();
     fresh.port.postMessage(connect(1));
-    await waitFor(() => fresh.seen.some((message) => message.t === "port"));
+    // The two ends travel on two ports, in no order.
+    await waitFor(() => fresh.seen.some((message) => message.t === "port") && clients.length === 2);
     expect(fresh.seen.filter((message) => message.t === "port")).toHaveLength(1);
     expect(clients).toHaveLength(2);
     expect(clients[1]?.seen).toEqual([]);
@@ -284,7 +285,8 @@ describe("broker connect retries (TLA-ts broker counterexample)", () => {
     // Attempt 3+: the connector asks again on a fresh port with the same nonce.
     const fresh = client();
     fresh.port.postMessage(connect(1));
-    await waitFor(() => fresh.seen.some((message) => message.t === "port"));
+    // The two ends travel on two ports, in no order.
+    await waitFor(() => fresh.seen.some((message) => message.t === "port") && clients.length === 2);
     expect(fresh.seen.filter((message) => message.t === "port")).toHaveLength(1);
     expect(clients).toHaveLength(2);
     expect(broker.duplicates).toBe(1);
