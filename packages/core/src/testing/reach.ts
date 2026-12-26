@@ -6447,6 +6447,24 @@ export const WINDOW_FLAGS_REACH = [
   "kept, grouped path",
 ] as const;
 
+/**
+ * next/exec/window.test.ts: frames served although the row's peer group does not fit, with small
+ * groups after it or not; frames that need the whole group; and, over small groups, a start that
+ * is still unknown when the next rows are read.
+ */
+export const WINDOW_PEERS_REACH = [
+  ...["rows", "groups", "range"].flatMap((unit) => [
+    `${unit}, later groups`,
+    `${unit}, a large second group`,
+    `${unit}, start past the end`,
+  ]),
+  ...["no-others", "current-row", "group", "ties"].flatMap((exclude) => [
+    ...["rows", "groups", "range"].map((unit) => `${unit}, ${exclude}`),
+    `from the start, ${exclude}`,
+  ]),
+  "refused",
+] as const;
+
 /** Window queries at table sizes around the memory limit (testing/window-memory-sweep.test.ts). */
 export const WINDOW_MEMORY_REACH = [
   "in memory",

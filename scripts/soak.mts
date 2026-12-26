@@ -63,6 +63,7 @@ const SUITES: Suite[] = [
     name: "next-window-faults",
     file: "packages/core/src/next/exec/window-pglite.test.ts",
   },
+  { name: "next-window-grouped", file: "packages/core/src/next/exec/window.test.ts" },
   {
     name: "next-window-interval",
     file: "packages/core/src/next/testing/window-interval-pglite.test.ts",
@@ -71,6 +72,7 @@ const SUITES: Suite[] = [
     name: "next-window-numeric",
     file: "packages/core/src/next/testing/window-numeric-pglite.test.ts",
   },
+  { name: "next-window-peers", file: "packages/core/src/next/exec/window.test.ts" },
   {
     name: "next-write-differential",
     file: "packages/core/src/next/testing/write-differential.test.ts",

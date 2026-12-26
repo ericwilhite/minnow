@@ -1027,9 +1027,14 @@ export class PartitionStream {
         return st < 0 ? null : st;
       }
       const target = s.targets[end ? 1 : 0];
-      if (target !== null && target !== undefined)
-        return this.#targetBound(i, target, end, this.#groupStart(g), this.#groupEnd(g));
-      return this.#rangeBound(i, sign * offset, end, this.#groupStart(g), this.#groupEnd(g));
+      const edge =
+        target !== null && target !== undefined
+          ? this.#targetBound(i, target, end, this.#groupStart(g), this.#groupEnd(g))
+          : this.#rangeBound(i, sign * offset, end, this.#groupStart(g), this.#groupEnd(g));
+      // A search that ends at the ring's own edge found no row before it. `#keepFrom` drops rows
+      // that an edge can still reach only from the first peer group: the edge is before that.
+      if (this.#base > 0 && edge === (end ? this.#base - 1 : this.#base)) return end ? -1 : 0;
+      return edge;
     }
   }
 
@@ -1198,7 +1203,9 @@ export class PartitionStream {
     if (exclude === "no-others" || exclude === "current-row")
       return membersOf(exclude, i, a, b, i, i, out);
     const g = this.#groupOf(i);
-    const end = s.decimal !== null && !this.#ordered ? this.#decimalRows - 1 : this.#groupEnd(g);
+    let end = s.decimal !== null && !this.#ordered ? this.#decimalRows - 1 : this.#groupEnd(g);
+    // The rows read since an open group began are its peers, and the frame has no later one.
+    if (end < 0) end = this.#read - 1;
     return membersOf(exclude, i, a, b, this.#groupStart(g), end, out);
   }
 
@@ -1229,16 +1236,16 @@ export class PartitionStream {
       }
       const bounds = this.#bounds(s, i);
       if (bounds === null) return false;
-      if (s.decimal !== null) {
-        if (
-          this.#ordered &&
-          (s.frame.exclude === "group" || s.frame.exclude === "ties") &&
-          this.#groupEnd(this.#groupOf(i)) < 0
-        )
-          return false;
-        continue;
-      }
-      if (s.frame.exclude !== "no-others" && this.#groupEnd(this.#groupOf(i)) < 0) return false;
+      // Every row read since an open peer group began is in it: excluding the group needs its
+      // end only for a frame that goes on past the rows read.
+      if (
+        (s.frame.exclude === "group" || s.frame.exclude === "ties") &&
+        (s.decimal === null || this.#ordered) &&
+        bounds[1] >= this.#read &&
+        this.#groupEnd(this.#groupOf(i)) < 0
+      )
+        return false;
+      if (s.decimal !== null) continue;
       // A value function needs its member row itself (read, or the partition's last row).
       if (VALUE.has(fn) && !this.#ended) {
         const target = this.#target(s, i, bounds);
@@ -1250,6 +1257,19 @@ export class PartitionStream {
         return false;
     }
     return true;
+  }
+
+  /**
+   * The first row that a frame edge needs, now or for a later row, when its cumulative values
+   * are those of `row`. An edge not known yet (null) is past the rows read. An edge of whole peer
+   * groups that is before the partition needs no row now, and a later one needs none before the
+   * end of the first group.
+   */
+  #edgeRow(unit: Frame["unit"], row: number | null): number {
+    if (row === null) return this.#read;
+    if (row >= 0 || unit === "rows") return row;
+    const first = this.#groupEnd(0);
+    return first < 0 ? this.#read : first;
   }
 
   /** The earliest row any call needs for row i (the ring keeps rows from there). */
@@ -1280,12 +1300,14 @@ export class PartitionStream {
       // Indexed numeric input is not kept in the ring. ROWS bounds need only row addresses;
       // the current peer metadata remains live for EXCLUDE GROUP/TIES.
       if (s.decimal !== null && s.frame.unit === "rows") continue;
-      if (s.frame.exclude !== "no-others") keep = Math.min(keep, ps - 1);
+      const { exclude, unit } = s.frame;
       // An end behind the row (… PRECEDING): its row holds the cumulative values read for it.
-      if (s.frame.end.kind === "preceding") {
-        const end = this.#bound(s, i, s.frame.end, true);
-        keep = Math.min(keep, end ?? this.#base);
-      }
+      if (s.frame.end.kind === "preceding")
+        keep = Math.min(keep, this.#edgeRow(unit, this.#bound(s, i, s.frame.end, true)));
+      // Excluding or keeping one row, or a peer group, splits the frame at the row before it.
+      if (exclude === "current-row" || exclude === "ties") keep = Math.min(keep, i - 1);
+      if (exclude === "group" || exclude === "ties")
+        keep = Math.min(keep, this.#edgeRow("groups", ps - 1));
       if (s.frame.start.kind === "unbounded-preceding") continue;
       // A start ahead of the row needs nothing before it (but the row before, for differences).
       if (s.frame.start.kind === "following" && s.frame.unit === "rows") {
@@ -1293,10 +1315,9 @@ export class PartitionStream {
         continue;
       }
       // RANGE/GROUPS FOLLOWING can still start at an earlier peer (zero offsets, NaN
-      // or infinity). Retain its actual prefix boundary, not merely i - 1. An unknown
-      // start conservatively keeps everything read so far.
+      // or infinity). Retain its actual prefix boundary, not merely i - 1.
       const start = this.#bound(s, i, s.frame.start, false);
-      keep = Math.min(keep, start === null ? this.#base : start - 1);
+      keep = Math.min(keep, this.#edgeRow(unit, start === null ? null : start - 1));
     }
     return Math.max(this.#base, Math.min(Math.max(0, keep), this.#read));
   }
