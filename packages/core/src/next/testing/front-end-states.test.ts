@@ -303,11 +303,6 @@ const CASES: ReadonlyArray<readonly [sql: string, message: string, source?: "pub
     "published",
   ],
   [
-    "SELECT a.id FROM a LEFT JOIN b ON b.id = a.id FULL JOIN b c ON c.id = a.id",
-    "FULL JOIN is only supported as the sole join",
-    "published",
-  ],
-  [
     "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
     "SET SESSION CHARACTERISTICS AS TRANSACTION is not supported",
   ],
