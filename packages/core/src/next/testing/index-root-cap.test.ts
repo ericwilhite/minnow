@@ -8,7 +8,7 @@
  * transaction stages its rows within the memory limit (write/engine.ts `#publishStaging`).
  */
 import { expect, it, vi } from "vitest";
-import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { SimBackend, SimDisk } from "../storage/sim-disk.js";
 import { need } from "../write/bytes.js";

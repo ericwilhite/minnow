@@ -15,7 +15,8 @@
  * that cannot match the oracle).
  */
 import { formatSqlInterval, isInfiniteInterval } from "../temporal-text.js";
-import type { CreateTableInput, DatabaseRow } from "../../engine/database.js";
+import type { DatabaseRow } from "../../engine/batch-types.js";
+import type { CreateTableInput } from "../../engine/catalog-mutations.js";
 import type { QueryParameter } from "../../engine/query.js";
 import type { SqlDomain } from "../../storage/types.js";
 import type {

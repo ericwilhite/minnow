@@ -2,10 +2,9 @@
 import { expect, it } from "vitest";
 import { seedsFor, mulberry32 } from "../../testing/seeds.js";
 import { createReach, FTS_WRITE_REACH } from "../../testing/reach.js";
-import { MinnowDatabase } from "../../engine/database.js";
-import { MemoryBlockStore } from "../../storage/index.js";
 import type { ParameterValue } from "../exec/executor.js";
 import { StorageCore } from "./storage-core.js";
+import { evalFtsBm25 } from "./fts-model.test-support.js";
 
 /** This base does not execute `modify` yet. Execute its real lowered source through
  * the ordinary query executor; the write operation itself remains stage 4's contract. */
@@ -57,7 +56,6 @@ async function selectedIds(core: StorageCore, sql: string, parameters: readonly 
 for (const seed of seedsFor("next-fts-write", [0xb801, 0xb802]))
   it(`keeps UPDATE/DELETE source scoring exact before predicates (${String(seed)})`, async () => {
     const core = await new StorageCore(16).open(),
-      db = new MinnowDatabase(new MemoryBlockStore(), { ftsAutoIndexRows: 1_000_000 }),
       random = mulberry32(seed);
     const reach = createReach(`FTS write ${String(seed)}`, FTS_WRITE_REACH);
     try {
@@ -70,36 +68,30 @@ for (const seed of seedsFor("next-fts-write", [0xb801, 0xb802]))
 
       for (let round = 0; round < 4; round++) {
         reach.beginHistory();
-        if (round) {
-          await core.execute("DROP TABLE docs");
-          await db.execute("DROP TABLE docs");
-        }
+        if (round) await core.execute("DROP TABLE docs");
         await core.execute(ddl);
-        await db.execute(ddl);
         await core.writeBatch("insertBatch", "docs", rows);
-        await db.insertBatch("docs", rows);
         const fresh = [{ id: 32 + round, a: "alpha beta" }];
         await core.writeBatch("insertBatch", "docs", fresh);
-        await db.insertBatch("docs", fresh);
         const query = round % 2 ? "al*" : "alpha";
-        const scores = (
-          await db.query("SELECT BM25(a) AGAINST $1 s FROM docs", {
-            params: [query],
-            memoize: false,
-          })
-        ).rows
-          .map((row) => row.s)
-          .filter((s): s is number => typeof s === "number" && s > 0);
-        const threshold = Math.min(...scores) * 0.95;
+        const snapshot = [...rows, ...fresh];
+        const allScores = evalFtsBm25(
+          snapshot.map((r) => [r.a]),
+          query,
+        );
+        const positiveScores = allScores.filter((s): s is number => s !== null && s > 0);
+        const threshold = Math.min(...positiveScores) * 0.95;
         const update = round % 2 === 0;
         const sql = `${update ? "UPDATE docs SET a='beta'" : "DELETE FROM docs"} WHERE id%2=0 AND BM25(a) AGAINST $1>$2 RETURNING id`;
-        const expected = await db.execute(sql, [query, threshold]);
-        if (expected.kind !== "update" && expected.kind !== "delete") throw Error("shipped modify");
+        const expectedIds = snapshot
+          .filter((r, i) => {
+            const score = allScores[i];
+            return r.id % 2 === 0 && score !== null && score !== undefined && score > threshold;
+          })
+          .map((r) => r.id)
+          .sort((a, b) => a - b);
         const actual = await selectedIds(core, sql, [query, threshold]);
-        expect(actual).toEqual(
-          (expected.returnedRows ?? []).map((row) => Number(row.id)).sort((a, b) => a - b),
-        );
-        expect(actual.length).toBe(expected.rowCount);
+        expect(actual).toEqual(expectedIds);
         reach.reach(update ? "UPDATE" : "DELETE");
         reach.reach("whole statement corpus");
         reach.reach("parameters and threshold");
@@ -109,6 +101,5 @@ for (const seed of seedsFor("next-fts-write", [0xb801, 0xb802]))
       reach.assertReached();
     } finally {
       await core.close();
-      await db.close();
     }
   }, 60000);

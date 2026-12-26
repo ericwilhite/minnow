@@ -1,4 +1,5 @@
 /** Client connector wiring `MinnowDatabaseClient` to a custom owner transport and broker. */
+import { reportListenerError } from "../report-error.js";
 import { ProtocolClient, type ProtocolClientOptions } from "./client.js";
 import {
   OwnerConnector,
@@ -133,8 +134,8 @@ export function connectClient(options: ClientConnectionOptions): MinnowDatabaseC
     for (const listener of [...statusListeners]) {
       try {
         listener(next);
-      } catch {
-        // Isolate subscriber errors so one bad listener cannot break the client or other listeners.
+      } catch (error) {
+        reportListenerError(error);
       }
     }
   };

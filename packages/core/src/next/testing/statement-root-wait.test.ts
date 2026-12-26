@@ -11,7 +11,7 @@
  * the wait suites cover real ones.
  */
 import { afterEach, expect, it, vi } from "vitest";
-import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { type Grant, type NativeGrantGroupOptions } from "../memory/governor.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { triggerBatchTuning } from "../owner/trigger-batches.js";

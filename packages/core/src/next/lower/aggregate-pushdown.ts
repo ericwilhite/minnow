@@ -227,7 +227,7 @@ function isExistsMarkRight(node: JoinRel): boolean {
 
 /**
  * Mirrors `exec/star-shape.ts` eligibility without importing `exec/` (respecting next/ layer rules)
- * so aggregate pushdown never disturbs `starDictionaryShape` / `starLookupShape` plans.
+ * so aggregate pushdown never disturbs `starDictionaryShape` plans.
  */
 function isStarDictionaryCandidate(rel: AggregateRel): boolean {
   if (
@@ -285,7 +285,7 @@ function isStarDictionaryCandidate(rel: AggregateRel): boolean {
     }
     return false;
   };
-  return visit(rel.input) && joins >= 1 && joins <= 3 && scans === joins + 1;
+  return visit(rel.input) && joins >= 1 && joins <= 8 && scans === joins + 1;
 }
 
 /** Substitutes `column(i)` in `expr` with `subst[i]`. Returns `null` on out-of-bounds index. */

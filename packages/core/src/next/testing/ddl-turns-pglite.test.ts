@@ -22,7 +22,7 @@
  */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
-import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { createReach, DDL_TURNS_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { ProtocolClient } from "../owner/client.js";

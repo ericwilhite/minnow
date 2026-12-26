@@ -4,14 +4,12 @@ import { PGlite } from "@electric-sql/pglite";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach } from "../../testing/reach.js";
-import { currentEngine } from "../../testing/differential-current.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
 import type { Snapshot } from "../access/snapshot.js";
 import type { IndexReader, IndexCursor } from "../access/key-index.js";
 import { OutputArena } from "../exec/kernels/vectors.js";
 import { packLocator } from "../vector/locator.js";
-import { currentNullBoundRefusal } from "./divergences.js";
 import { createExecutor } from "../exec/create.js";
 import { WINDOW_SIZING_LABEL } from "../exec/key-order.js";
 
@@ -52,8 +50,7 @@ it.each(seedsFor("next-executor-key-order", [0xe101, 0xe102]))(
       : input;
     const definition = textKey ? schema.replace("id INTEGER", "id TEXT") : schema;
     const core = await new StorageCore(8192).open(),
-      pg = new PGlite(),
-      current = await currentEngine("memory");
+      pg = new PGlite();
     const reach = createReach("key order", [
       textKey ? "text-key" : "integer-key",
       "wide-payload",
@@ -79,7 +76,6 @@ it.each(seedsFor("next-executor-key-order", [0xe101, 0xe102]))(
       "closed",
       "explicit-IR",
       "lowered-sort",
-      "null-refusal-registered",
     ]);
     const stats = {
       opens: 0,
@@ -204,9 +200,7 @@ it.each(seedsFor("next-executor-key-order", [0xe101, 0xe102]))(
         const sql = `CREATE TABLE ${table}(${definition})`;
         await core.execute(sql);
         await pg.exec(sql);
-        await current.run({ kind: "sql", sql });
         if (table === "e") continue;
-        await current.run({ kind: "insertBatch", table, rows: fixtureRows });
         for (let at = 0; at < fixtureRows.length; at += 64) {
           const part = fixtureRows.slice(at, at + 64);
           await pg.query(
@@ -272,7 +266,6 @@ it.each(seedsFor("next-executor-key-order", [0xe101, 0xe102]))(
         grant.close();
       }
       await pg.exec("DELETE FROM d WHERE CAST(id AS INTEGER) % 13 = 0");
-      await current.run({ kind: "sql", sql: "DELETE FROM d WHERE CAST(id AS INTEGER) % 13 = 0" });
       await fc.assert(
         fc.asyncProperty(
           fc.integer({ min: 0, max: 4 }),
@@ -329,40 +322,6 @@ it.each(seedsFor("next-executor-key-order", [0xe101, 0xe102]))(
                       : "projected-payload",
                 );
                 reach.reach(textKey ? "text-key" : "integer-key");
-              }
-              let legacyError: unknown;
-              try {
-                const legacy = await current.run({
-                  kind: "sql",
-                  sql,
-                  params: args.map((v) => (typeof v === "bigint" ? String(v) : v)),
-                });
-                expect(legacy.rows).toEqual(expected);
-              } catch (error) {
-                legacyError = error;
-              }
-              if (legacyError !== undefined) {
-                const normalized = args.map(
-                  (value, i) => value ?? (i === 0 ? fixtureRows.length : 0),
-                );
-                const retry = await current.run({
-                  kind: "sql",
-                  sql,
-                  params: normalized.map((value) =>
-                    typeof value === "bigint" ? String(value) : value,
-                  ),
-                });
-                expect(retry.rows).toEqual(expected);
-                const plan = core.prepare(sql).plan;
-                expect(currentNullBoundRefusal(plan, args, legacyError, true)).toBe(
-                  "current-null-bound-refusal",
-                );
-                expect(currentNullBoundRefusal(plan, normalized, legacyError, true)).toBeNull();
-                expect(currentNullBoundRefusal(plan, args, legacyError, false)).toBeNull();
-                expect(
-                  currentNullBoundRefusal(plan, args, new TypeError("other failure"), true),
-                ).toBeNull();
-                reach.reach("null-refusal-registered");
               }
               if (limit === 0) {
                 expect(stats.opens).toBe(0);
@@ -421,7 +380,6 @@ it.each(seedsFor("next-executor-key-order", [0xe101, 0xe102]))(
     } finally {
       await core.close();
       await pg.close();
-      await current.close();
     }
   },
   120000,

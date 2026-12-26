@@ -4,7 +4,6 @@ import { PGlite } from "@electric-sql/pglite";
 import { expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach } from "../../testing/reach.js";
-import { currentEngine } from "../../testing/differential-current.js";
 import { createExecutor } from "../exec/create.js";
 import { DomainCountSumOperator } from "../exec/agg/domain-count-sum.js";
 import { oracleRows } from "./differential-adapter.js";
@@ -42,12 +41,10 @@ it.each(seedsFor("next-executor-domain", [0xb4a3, 0xb4a4]))(
   "uses certified stored domains and exact general fallbacks (seed %i)",
   async (seed) => {
     const core = await new StorageCore(8192).open(),
-      pg = new PGlite(),
-      current = await currentEngine("memory");
+      pg = new PGlite();
     const reach = createReach("executor domain", [
       ...modes,
       "PG",
-      "current",
       "direct",
       "certificate",
       "general",
@@ -78,7 +75,6 @@ it.each(seedsFor("next-executor-domain", [0xb4a3, 0xb4a4]))(
               ddl = `CREATE TABLE ${name}(id INTEGER PRIMARY KEY,g INTEGER,v DOUBLE PRECISION)`;
             await core.execute(ddl);
             await pg.exec(ddl);
-            await current.run({ kind: "sql", sql: ddl });
             const edged = mode === "dense-edge" || mode === "sparse";
             let rows =
               mode === "empty"
@@ -102,7 +98,6 @@ it.each(seedsFor("next-executor-domain", [0xb4a3, 0xb4a4]))(
               rows[2].g = 2147483647;
             }
             if (rows.length) {
-              await current.run({ kind: "insertBatch", table: name, rows });
               await pg.query(
                 `INSERT INTO ${name} VALUES ${rows.map((_, k) => `($${String(3 * k + 1)},$${String(3 * k + 2)},$${String(3 * k + 3)})`).join(",")}`,
                 rows.flatMap((r) => [r.id, r.g, r.v]),
@@ -148,7 +143,6 @@ it.each(seedsFor("next-executor-domain", [0xb4a3, 0xb4a4]))(
               }
               const sql = `DELETE FROM ${name} WHERE g=${String(base)}`;
               await pg.exec(sql);
-              await current.run({ kind: "sql", sql });
               rows = rows.filter((r) => r.g !== base);
             }
             const key = mode === "computed" ? "g+0" : "g",
@@ -156,11 +150,7 @@ it.each(seedsFor("next-executor-domain", [0xb4a3, 0xb4a4]))(
             const sql = `SELECT ${key} AS g,COUNT(*) AS n,SUM(v) AS s FROM ${name}${mode === "filtered" ? ` WHERE g>=${String(base + 3)}` : ""} GROUP BY ${key} ORDER BY n DESC,g ASC NULLS ${nullsFirst ? "FIRST" : "LAST"} LIMIT ${limit} OFFSET ${String(offset)}`;
             const params = mode === "parameter" ? [10] : [];
             const expected = (await pg.query<Record<string, unknown>>(sql, params)).rows;
-            const legacy = await current.run({ kind: "sql", sql, params });
-            expect(legacy.kind).toBe("rows");
-            expect(legacy.rows).toEqual(expected);
             reach.reach("PG");
-            reach.reach("current");
             for (const enabled of [false, true, undefined]) {
               const executor = createExecutor(
                 enabled === undefined ? {} : { domainCountSum: enabled },
@@ -223,7 +213,6 @@ it.each(seedsFor("next-executor-domain", [0xb4a3, 0xb4a4]))(
     } finally {
       bounds.mockRestore();
       push.mockRestore();
-      await current.close();
       await pg.close();
       await core.close();
       expect(core.harness.governor.usedBytes).toBe(0);

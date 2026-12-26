@@ -44,7 +44,7 @@ import {
 
 const MiB = 1 << 20;
 const GROWTH = "complete grow write path";
-/** The most a tail's rows take in its memtable. */
+/** The most a tail's rows take in its memtable, their index keys included. */
 const TAIL_BYTES = 6 * MiB;
 
 interface Action {
@@ -133,8 +133,9 @@ async function writeTail(c: Case) {
   let bytes = 0;
   for (const commit of c.commits) {
     const length = commit.rows > 3 ? Math.min(commit.length, 4096) : commit.length;
-    if (bytes + commit.rows * (length + 64) > TAIL_BYTES) break;
-    bytes += commit.rows * (length + 64);
+    const added = commit.rows * (length + 64) * (c.index ? 2 : 1);
+    if (bytes + added > TAIL_BYTES) break;
+    bytes += added;
     const ids = Array.from({ length: commit.rows }, () => id++);
     const values = ids.map((k) => value(k, length));
     for (const [k, v] of ids.map((k, i) => [k, need(values[i])] as const)) rows.push([k, v]);

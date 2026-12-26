@@ -1,8 +1,7 @@
 /**
  * Review B3-p2a-3 (befa216): the reviewer's probes, as tests. Findings 1, 2 and 6 (resident group
  * metadata) are answered by the chunked directory (groups.ts, groups.test.ts); 3 by the pending
- * publication owning its charges; 5 by `LogAppender.append`'s boundary check. Finding 4 is in
- * testing/divergences.test.ts (write/ may not import testing/).
+ * publication owning its charges; 5 by `LogAppender.append`'s boundary check.
  */
 import { watchGrants } from "./test-support.js";
 import { describe, expect, it } from "vitest";

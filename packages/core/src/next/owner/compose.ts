@@ -6,9 +6,9 @@ import { withAddedDefault } from "./added-default.js";
 import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
 import { statementRuleReach } from "../exec/statement-reach.js";
 import {
-  checkInput,
   checkPlan,
   executeNativeCommand,
+  NativeRefusal,
   qualify,
   rowHooksRefusal,
 } from "./native-command.js";
@@ -32,7 +32,7 @@ import { registerRowHooks, rowHooksFor } from "../exec/row-hooks.js";
 import { rowHookTables, rowTriggerHooks } from "./row-trigger-hooks.js";
 import type { FlatVector } from "../vector/vector.js";
 import type { PhysicalType } from "../types.js";
-import type { TriggerBody } from "../access/trigger-def.js";
+import { triggersNeedOldRow, type TriggerBody } from "../access/trigger-def.js";
 /**
  * The composition root's engine: `OwnerEngine` and `EngineSession` (engine.ts) over the planner
  * port (planner.ts), the executor (exec/executor.ts) and the write path
@@ -84,7 +84,7 @@ import {
 } from "../../engine/schema-wire.js";
 import { migrateCatalog, type MigrationOptions } from "./catalog-migration.js";
 import { inspectCatalog } from "../lower/catalog-schema.js";
-import type { Statement, TableRules } from "../access/modify.js";
+import { RepeatedTargetError, type Statement, type TableRules } from "../access/modify.js";
 import type { Snapshot } from "../access/snapshot.js";
 import type {
   Savepoint,
@@ -669,7 +669,6 @@ class ComposedEngine implements CatalogOwnerEngine {
     }
     const plans = bodies;
     try {
-      checkInput(plan);
       const batches = triggerBatchPlan(plan, {
         catalog,
         rules,
@@ -1892,7 +1891,7 @@ class ComposedSession implements EngineSession {
         });
         try {
           if (openRoot.kind === "merge" && rowHookTables(tx.catalog, openRoot) !== null)
-            this.#fireRowTriggers(statement, active.plan, context);
+            this.#fireRowTriggers(statement, rowRules, active.plan, context);
           const execution = this.#execute(
             active.plan,
             activeParams,
@@ -2040,7 +2039,7 @@ class ComposedSession implements EngineSession {
         let tables: readonly number[] | null = null;
         try {
           if (activeRoot.kind === "merge") tables = rowHookTables(tx.catalog, activeRoot);
-          if (tables !== null) this.#fireRowTriggers(statement, active.plan, context);
+          if (tables !== null) this.#fireRowTriggers(statement, rowRules, active.plan, context);
           execution = this.#execute(
             active.plan,
             activeParams,
@@ -2106,13 +2105,19 @@ class ComposedSession implements EngineSession {
   }
 
   /** Has MERGE, ON CONFLICT and RETURNING fire the table's row triggers as they write each row. */
-  #fireRowTriggers(statement: Statement, plan: PhysicalPlan, context: RunContext): void {
+  #fireRowTriggers(
+    statement: Statement,
+    rules: StatementRules,
+    plan: PhysicalPlan,
+    context: RunContext,
+  ): void {
     const { options } = this.#engine;
     registerRowHooks(
       statement,
       rowTriggerHooks({
         plan,
         statement,
+        rules,
         governor: options.governor,
         label: `trigger rows#${String(this.#engine.nextQueryId())}`,
         signal: context.signal,
@@ -2145,10 +2150,10 @@ class ComposedSession implements EngineSession {
 
   /**
    * A statement whose rows fire triggers or explicit foreign-key actions, by the first of these
-   * that takes it: many rows at a time (`#executeTriggerBatches`); one row at a time with
-   * RETURNING or ON CONFLICT (`#executeRowHooks`); one row at a time
-   * (native-command.ts). Each computes the statement anew, and only the one that succeeds shows its
-   * values: `run.execution` has the rows of RETURNING.
+   * that takes it: many rows at a time (`#executeTriggerBatches`); one row at a time with RETURNING
+   * or ON CONFLICT (`#executeRowHooks`); one row at a time (native-command.ts); and with the row
+   * hooks again, what that refuses (`NativeRefusal`). Each computes the statement anew, and only
+   * the one that succeeds shows its values: `run.execution` has the rows of RETURNING.
    */
   async #executeNativeOnTx(
     lowered: LoweredModify,
@@ -2176,8 +2181,7 @@ class ComposedSession implements EngineSession {
         batchInput,
       );
       if (!("stopped" in batched)) return batched;
-      if (batched.stopped !== null)
-        rowLimit = { rows: ROW_BY_ROW_ROWS, refusal: batched.stopped };
+      if (batched.stopped !== null) rowLimit = { rows: ROW_BY_ROW_ROWS, refusal: batched.stopped };
     }
     if (root.op === "modify" && (root.returning !== null || root.onConflict !== null)) {
       const tables = rowHookTables(tx.catalog, root);
@@ -2232,7 +2236,26 @@ class ComposedSession implements EngineSession {
         returning: "atExecuted",
         ...(batchInput === undefined ? {} : { input: batchInput }),
       },
+    }).catch((error: unknown) => {
+      if (error instanceof NativeRefusal) return error;
+      throw error;
     });
+    if (result instanceof NativeRefusal) {
+      const tables = root.op === "modify" ? rowHookTables(tx.catalog, root) : null;
+      if (root.op !== "modify" || tables === null) throw result;
+      // Only the writer of a table with rules goes row by row.
+      const plan = { ...lowered.plan, root: { ...root, usesRules: true } };
+      return this.#executeRowHooks(
+        { ...lowered, plan },
+        params,
+        context,
+        tx,
+        tables,
+        run,
+        rowLimit,
+        batchInput,
+      );
+    }
     if (unreturned) throw new UnsupportedPlanError(rowHooksRefusal("RETURNING"));
     return {
       command: lowered.command,
@@ -2412,7 +2435,7 @@ class ComposedSession implements EngineSession {
     let execution: Execution;
     try {
       if (statement instanceof StatementImpl) statement.rowLimit = rowLimit;
-      this.#fireRowTriggers(statement, lowered.plan, context);
+      this.#fireRowTriggers(statement, rowRules, lowered.plan, context);
       execution = this.#execute(
         lowered.plan,
         params,
@@ -2913,7 +2936,10 @@ class ComposedSession implements EngineSession {
   ): Run {
     const owner = this.#owner();
     const run = this.#write(input, context);
-    const done = this.#abortOnFailure(run.done, owner);
+    const outcome = run.done.catch((error: unknown) => {
+      throw repeatedKeyRefusal(error, input);
+    });
+    const done = this.#abortOnFailure(outcome, owner);
     done.catch(() => undefined);
     return {
       results: run.results,
@@ -3279,6 +3305,16 @@ function resolveBatchConflictWhere(
     collation: null,
     type: { kind: "bool" },
   };
+}
+
+/** A `db.update()` with two rows for one stored row fails as `typedTable().update()` does. */
+function repeatedKeyRefusal(
+  error: unknown,
+  input: Pick<BatchWritePayload, "op" | "table">,
+): unknown {
+  return error instanceof RepeatedTargetError && input.op === "update"
+    ? new TypeError(`Duplicate key in update: two rows address the same row of ${input.table}`)
+    : error;
 }
 
 function batchWriteCommand(raw: unknown): "INSERT" | "UPDATE" | "DELETE" {
@@ -3665,7 +3701,7 @@ function buildKeyedBatchModify(
 
   // Empty array-of-objects batch (`db.update("t", [])` / `db.delete("t", [])`): `names` is empty.
   if (input.rowCount === 0 && input.names.length === 0) {
-    const needOldRow = returning !== null;
+    const needOldRow = returning !== null || triggersNeedOldRow(catalog, table.id, op, false);
     const oldCols: OutputColumn[] = needOldRow
       ? table.columns.map((def) => ({ name: def.name, type: def.type, nullable: def.nullable }))
       : [];
@@ -3684,7 +3720,8 @@ function buildKeyedBatchModify(
       deferGenerated: generatedCols.length > 0,
       input: emptyValues,
       assigned: [],
-      onRepeat: "first",
+      // A repeated key: db.delete() deletes the row once, db.update() refuses (`repeatedKeyRefusal`).
+      onRepeat: op === "update" ? "error" : "first",
       uniqueTargets: false,
       onConflict: null,
       returning: returning?.exprs ?? null,
@@ -3736,9 +3773,9 @@ function buildKeyedBatchModify(
   }
 
   const needOldRow =
-    op === "update"
-      ? returning !== null || generatedCols.length > 0 || table.checks.length > 0
-      : returning !== null;
+    returning !== null ||
+    (op === "update" && (generatedCols.length > 0 || table.checks.length > 0)) ||
+    triggersNeedOldRow(catalog, table.id, op, false);
   const scanCols = needOldRow ? table.columns : pkDefs;
   const pkScanPositions = pkDefs.map((pkDef) => {
     const pos = scanCols.indexOf(pkDef);
@@ -3896,7 +3933,7 @@ function buildKeyedBatchModify(
     deferGenerated: generatedCols.length > 0,
     input: projectRel,
     assigned: assignedDefs.map((def) => def.id),
-    onRepeat: "first",
+    onRepeat: op === "update" ? "error" : "first",
     uniqueTargets: false,
     onConflict: null,
     returning: returning?.exprs ?? null,

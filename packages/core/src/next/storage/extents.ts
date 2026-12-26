@@ -1,7 +1,7 @@
 /**
- * The extent space: how the format and write-path tracks place bytes in the store's data space,
+ * The extent space: how the format and write-path layers place bytes in the store's data space,
  * publish them atomically with a root, read them back through one verified cache, and get the
- * space back when no root reaches it. Owned by the storage track; one per open database, in the
+ * space back when no root reaches it. Owned by the storage layer; one per open database, in the
  * engine owner only. It knows extents and checksums, never pages, groups or tables.
  *
  * ```text
@@ -72,7 +72,7 @@
  *   accepted). Validation reads only immutable current/new lists. New root extents must come
  *   from current or supplied sealed writers, never the lossy map's complement. Invalid
  *   retirements fail before native root publication (private preparation may already write).
- * - **Two-generation reclaim (`reclaim.ts`).** Space retired by the publish of generation
+ * - **Two-generation reclaim (`retirement-tickets.ts`).** Space retired by the publish of generation
  *   g is reused only when the *next* publish (g+1) is durable **and** no pin below g remains.
  *   Until g+1 overwrites the other root slot, that slot holds g−1, the root a reopen falls back to
  *   if g's slot is lost; so the current and previous roots always read intact. The cost is that
@@ -186,10 +186,10 @@ import type {
 } from "./retirement-contract.js";
 import type { ExtentList } from "./extent-list.js";
 import type { StoreSession } from "./contract.js";
-import type { RootPin } from "./reclaim.js";
+import type { RootPin } from "./root-pins.js";
 import { MAX_SLAB } from "./slabs.js";
 
-export type { RootPin } from "./reclaim.js";
+export type { RootPin } from "./root-pins.js";
 
 /** The largest blob a writer accepts (one read slab). Larger structures span several blobs. */
 export const MAX_BLOB_BYTES = MAX_SLAB;
@@ -299,7 +299,7 @@ export interface EvictableCacheLike {
 // ── Open ───────────────────────────────────────────────────────────────────────────────────────
 
 /**
- * Everything `root` reaches, supplied by the format track: the extents, or the blobs (the space
+ * Everything `root` reaches, supplied by the format layer: the extents, or the blobs (the space
  * takes `BlobRef.extent`; no address is mapped back to an extent). The space calls it for the
  * current root and then the previous one (most of whose metadata the first walk already cached).
  * It reads metadata through `reader` (verified, cached), charging its leases to `budget` (the
@@ -342,8 +342,8 @@ export interface OpenSpaceOptions extends TaskWork {
    */
   readonly reachable: ReachableExtents;
   /**
-   * The full reachability walk (the format track's), when `reachable` is a list: `audit` checks
-   * that both name exactly the same extents for both roots, and so does the open when
+   * The full reachability walk (from format/reachable.ts), when `reachable` is a list: `audit`
+   * checks that both name exactly the same extents for both roots, and so does the open when
    * `verifyAtOpen` is set (test builds). A difference is `StoreCorruptionError`.
    */
   readonly walk?: ReachableExtents;
@@ -721,7 +721,11 @@ export class ReadDeniedError extends Error {
   readonly code = "MINNOW_READ_DENIED";
   /** PostgreSQL's out_of_memory, for the statement that had no loan left to retry with. */
   readonly sqlState = "53200";
-  constructor(readonly bytes: number) {
+  constructor(
+    readonly bytes: number,
+    /** The request the budget refused, where `bytes` also counts what the read needs next. */
+    readonly refused: number = bytes,
+  ) {
     super(`A read needs ${String(bytes)} bytes the budget does not have`);
     this.name = "ReadDeniedError";
   }

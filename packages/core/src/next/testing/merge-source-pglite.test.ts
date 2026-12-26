@@ -118,3 +118,21 @@ it("refuses a column list that is too long", async () => {
     ),
   ).rejects.toThrow("Column alias list must match the derived table's column count");
 });
+
+it("INSERT VALUES without a column list fills the first columns", async () => {
+  await run("DROP VIEW IF EXISTS source_view");
+  await run("DROP TABLE IF EXISTS target");
+  await run("CREATE TABLE target(id INT PRIMARY KEY, x INT, note TEXT DEFAULT 'new')");
+  for (const insert of [
+    "INSERT VALUES (a)",
+    "INSERT VALUES (a + 10, b)",
+    "INSERT VALUES (a + 20, b, 'c')",
+    "INSERT VALUES (a + 30, b, 'c', 4)",
+    "INSERT (id) VALUES (a + 40, b)",
+    "INSERT (id, x) VALUES (a + 50)",
+  ]) {
+    const sql = `MERGE INTO target USING (VALUES (1, 2), (2, 3)) AS s(a, b) ON false WHEN NOT MATCHED THEN ${insert}`;
+    await run(sql);
+    await target(sql);
+  }
+});

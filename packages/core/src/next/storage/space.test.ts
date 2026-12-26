@@ -4,7 +4,6 @@
  * cache. Crash behaviour is in space-crash.test.ts; the real governor in
  * testing/storage-space.test.ts.
  */
-import { RETAINED_BASE_BYTES } from "./retained-memory.js";
 import { describe, expect, it, vi } from "vitest";
 import { storeConformanceCases } from "./conformance.js";
 import { DATA_ALIGN, StoreCorruptionError, type StoreSession } from "./contract.js";
@@ -714,7 +713,7 @@ describe("extent space: reads, leases and the cache", () => {
     const { space } = await openOver(new MemoryBackend(), { memory });
     // Preserve this policy test's old encoded-cache capacity exactly; include the actual new
     // prepaid startup ownership instead of assuming the old 1 KiB retained-metadata base.
-    memory.setLimit(memory.used + 40 * (DATA_ALIGN + ENTRY_OVERHEAD) - RETAINED_BASE_BYTES);
+    memory.setLimit(memory.used + 40 * (DATA_ALIGN + ENTRY_OVERHEAD) - 1024);
     const writer = space.beginWrite("t");
     const hot = await writer.write([bytesOf(DATA_ALIGN, 1)]);
     const cold = await writer.write(

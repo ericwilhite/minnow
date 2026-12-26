@@ -4,7 +4,7 @@
  * `exec/window-pglite.test.ts` compares the same frames over partitions that stream.
  */
 import fc from "fast-check";
-import { it } from "vitest";
+import { expect, it } from "vitest";
 import { createReach, WINDOW_INTERVAL_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { PostgresPair } from "./postgres-pair.test-support.js";
@@ -127,6 +127,40 @@ it.each(seeds)(
   },
   180_000,
 );
+
+/** PostgreSQL's order of functions decides which bound's error it reports. */
+it("reads a frame's end first only where last_value is its first reader", async () => {
+  const pair = await PostgresPair.open();
+  try {
+    await pair.run("CREATE TABLE w(id INT PRIMARY KEY, d DATE)");
+    await pair.run("INSERT INTO w VALUES (1, '2024-01-31'), (2, '2024-02-29'), (3, NULL)");
+    const codes: Array<string | null> = [];
+    for (const calls of [
+      ["count(*)"],
+      ["last_value(id)"],
+      ["count(*)", "rank()", "last_value(id)", "first_value(id)"],
+      ["first_value(id)", "last_value(id)"],
+      ["nth_value(id, 2)", "last_value(id)"],
+    ])
+      for (const [start, end] of [
+        ["9999999 years", "-1 day"],
+        ["-1 day", "9999999 years"],
+      ])
+        codes.push(
+          await pair.compare(
+            `SELECT ${calls.map((call) => `${call} OVER w`).join(", ")} FROM w WINDOW w AS (ORDER BY d
+              RANGE BETWEEN INTERVAL '${start ?? ""}' PRECEDING AND INTERVAL '${end ?? ""}' FOLLOWING)`,
+          ),
+        );
+    const [startFirst, endFirst] = [
+      ["22008", "22013"],
+      ["22013", "22008"],
+    ];
+    expect(codes).toEqual([startFirst, endFirst, endFirst, startFirst, startFirst].flat());
+  } finally {
+    await pair.close();
+  }
+}, 60_000);
 
 /** A window definition's parts; PostgreSQL decides which a second window may add. */
 const FRAMES = [

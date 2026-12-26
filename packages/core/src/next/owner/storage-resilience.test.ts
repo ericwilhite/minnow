@@ -377,7 +377,9 @@ describe("client status subscription (onStatusChange)", () => {
       },
     });
 
-    // Bad listener that always throws must never disrupt other listeners or the client.
+    // A listener that throws is reported, and disturbs neither the client nor other listeners.
+    const reported: unknown[] = [];
+    vi.stubGlobal("reportError", (error: unknown) => reported.push(error));
     client.onStatusChange(() => {
       throw new Error("boom in subscriber");
     });
@@ -423,6 +425,8 @@ describe("client status subscription (onStatusChange)", () => {
     // Repeated close() does not emit a duplicate "closed".
     await client.close();
     expect(optionEvents).toEqual(["ready", "reconnecting", "ready", "closed"]);
+    expect(reported).toEqual(optionEvents.map(() => new Error("boom in subscriber")));
+    vi.unstubAllGlobals();
   });
 
   it("emits unresponsive on terminal StoreLockedError startup failure and on unresponsiveAfterMs timeout", async () => {

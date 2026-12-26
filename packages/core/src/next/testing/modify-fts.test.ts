@@ -12,7 +12,6 @@ import {
   MODIFY_FTS_COALESCING_REACH,
   MODIFY_FTS_PATHS_REACH,
 } from "../../testing/reach.js";
-import { currentEngine } from "../../testing/differential-current.js";
 import { ftsDef } from "../access/fts-def.js";
 import { StatementRules } from "../exec/statement-rules.js";
 import { compileTableRules } from "../exec/rules.js";
@@ -173,13 +172,11 @@ function mutation(form: Form, n: number, fail: boolean) {
 }
 for (const seed of seedsFor("next-modify-fts", [0xb613, 0xb614]))
   it(`keeps native DML FTS invalidation atomic with rows ${String(seed)}`, async () => {
-    const pg = new PGlite(),
-      shipped = await currentEngine("memory");
+    const pg = new PGlite();
     await pg.waitReady;
     const reach = createReach("native DML FTS", MODIFY_FTS_REACH);
     const reference = async (sql: string) => {
       await pg.exec(sql);
-      await shipped.run({ kind: "sql", sql });
     };
     try {
       await fc.assert(
@@ -271,14 +268,6 @@ for (const seed of seedsFor("next-modify-fts", [0xb613, 0xb614]))
                   await expect(pg.exec(sql)).rejects.toMatchObject({
                     code: form === "deleteUsing" ? "22012" : "23514",
                   });
-                  if (form === "deleteUsing") {
-                    // Shipped 0.x deliberately returns NULL for division by zero
-                    // (query.ts integerDivide; published 0.19.0 changelog). Native
-                    // follows PG22012; rollback to the same savepoint on both.
-                    const old = await shipped.run({ kind: "sql", sql });
-                    expect(old.counts?.rowCount).toBe(n - 1);
-                    expect(old.rows?.some((row) => row.expression === null)).toBe(true);
-                  } else await expect(shipped.run({ kind: "sql", sql })).rejects.toThrow();
                   reach.reach("late statement error");
                 } else {
                   await run(core, tx, sql);
@@ -341,7 +330,6 @@ for (const seed of seedsFor("next-modify-fts", [0xb613, 0xb614]))
                   actual = await core.execute(sql);
                 if (!("batches" in actual)) throw new Error("rows");
                 expect(oracleRows(actual)).toEqual((await pg.query(sql)).rows);
-                expect(oracleRows(actual)).toEqual((await shipped.run({ kind: "sql", sql })).rows);
               };
               await compare();
               await core.harness.path.recycleLog();
@@ -354,10 +342,7 @@ for (const seed of seedsFor("next-modify-fts", [0xb613, 0xb614]))
               reach.reach("PG and shipped");
             } finally {
               note.mockRestore();
-              await Promise.allSettled([
-                pg.exec("ROLLBACK"),
-                shipped.run({ kind: "sql", sql: "ROLLBACK" }),
-              ]);
+              await Promise.allSettled([pg.exec("ROLLBACK")]);
               tx?.rollback();
               await core.close();
               expect(core.harness.governor.usedBytes).toBe(0);
@@ -384,7 +369,6 @@ for (const seed of seedsFor("next-modify-fts", [0xb613, 0xb614]))
       );
       reach.assertReached();
     } finally {
-      await shipped.close();
       await pg.close();
     }
   }, 120_000);
@@ -460,8 +444,7 @@ for (const seed of seedsFor("next-modify-fts-coalescing", [0xb615, 0xb616]))
 for (const seed of seedsFor("next-modify-fts-paths", [0xb619, 0xb61a]))
   it(`journals internal RI, selected index and empty DML paths ${String(seed)}`, async () => {
     const reach = createReach("FTS native writer paths", MODIFY_FTS_PATHS_REACH),
-      pg = new PGlite(),
-      shipped = await currentEngine("memory");
+      pg = new PGlite();
     await pg.waitReady;
     try {
       await fc.assert(
@@ -487,7 +470,6 @@ for (const seed of seedsFor("next-modify-fts-paths", [0xb619, 0xb61a]))
               });
             const reference = async (sql: string) => {
               await pg.exec(sql);
-              await shipped.run({ kind: "sql", sql });
             };
             const all = async (sql: string) => {
               await core.execute(sql);
@@ -506,7 +488,6 @@ for (const seed of seedsFor("next-modify-fts-paths", [0xb619, 0xb61a]))
               const schema =
                 "CREATE TABLE docs(id INT PRIMARY KEY,body TEXT,n INT REFERENCES parents(id) ON DELETE CASCADE)";
               await core.execute(schema);
-              await shipped.run({ kind: "sql", sql: schema });
               // Omitted ON UPDATE follows original parent identities in the product;
               // explicit PG CASCADE is the independent reference for these disjoint keys.
               await pg.exec(
@@ -621,9 +602,6 @@ for (const seed of seedsFor("next-modify-fts-paths", [0xb619, 0xb61a]))
                     actual = await core.execute(sql);
                   if (!("batches" in actual)) throw new Error("rows");
                   expect(oracleRows(actual)).toEqual((await pg.query(sql)).rows);
-                  expect(oracleRows(actual)).toEqual(
-                    (await shipped.run({ kind: "sql", sql })).rows,
-                  );
                 }
               };
               await compare();
@@ -634,10 +612,7 @@ for (const seed of seedsFor("next-modify-fts-paths", [0xb619, 0xb61a]))
               reach.reach("reopen");
             } finally {
               spy.mockRestore();
-              await Promise.allSettled([
-                pg.exec("ROLLBACK"),
-                shipped.run({ kind: "sql", sql: "ROLLBACK" }),
-              ]);
+              await Promise.allSettled([pg.exec("ROLLBACK")]);
               tx?.rollback();
               await core.close();
               expect(core.harness.governor.usedBytes).toBe(0);
@@ -671,7 +646,6 @@ for (const seed of seedsFor("next-modify-fts-paths", [0xb619, 0xb61a]))
       );
       reach.assertReached();
     } finally {
-      await shipped.close();
       await pg.close();
     }
   }, 120_000);

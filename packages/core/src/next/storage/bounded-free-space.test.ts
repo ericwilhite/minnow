@@ -140,6 +140,9 @@ it("keeps larger holes, handles an interior split at capacity, and needs no slot
     expect(map.allocateAt(64, 64)).toBe(false);
     expect(map.largestRun).toBe(16 * 64);
     expect(map.allocateAt(large + 128, 64)).toBe(true);
+    // Past the end nothing is known to be free: only the end itself can be taken.
+    expect(map.allocateAt(total + 64, 64)).toBe(false);
+    expect(map.end).toBe(total);
     expect(map.untrackedFreeBytes).toBe(128);
     expect(map.runCount).toBe(map.capacity);
     const lost = map.untrackedFreeBytes;
@@ -180,6 +183,24 @@ it("copies a temporary borrowed reconstruction without retaining its slab or ret
   } finally {
     source.close();
     target.close();
+  }
+  expect(budget.used).toBe(0);
+});
+
+it("refuses double frees against tracked space, frees past the end, and unaligned offsets", () => {
+  const A = 4096;
+  const budget = countingBudget(MIN_RUN_ARENA_BYTES);
+  const map = BoundedFreeSpaceMap.create(A, MIN_RUN_ARENA_BYTES, budget);
+  try {
+    map.allocate(4 * A);
+    map.releaseKnownAllocated(A, A);
+    expect(() => map.releaseKnownAllocated(A, A)).toThrow(/Overlaps tracked free space/u);
+    expect(() => map.releaseKnownAllocated(0, 2 * A)).toThrow(/Overlaps tracked free space/u);
+    expect(() => map.releaseKnownAllocated(4 * A, A)).toThrow(/Free past end/u);
+    expect(() => map.releaseKnownAllocated(7, A)).toThrow(/Bad offset/u);
+    expect(map.runs()).toEqual([{ offset: A, length: A }]);
+  } finally {
+    map.close();
   }
   expect(budget.used).toBe(0);
 });

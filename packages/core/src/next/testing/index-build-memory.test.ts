@@ -7,7 +7,9 @@
  */
 import { expect, it } from "vitest";
 import { MinnowDatabase } from "../owner/database.js";
+import type { StorageBackend } from "../storage/contract.js";
 import { MemoryBackend } from "../storage/memory-store.js";
+import { SimBackend, SimDisk } from "../storage/sim-disk.js";
 
 /** Counts the bytes read of the store's data from the next open on; `stored` is its size. */
 function watchReads(backend: MemoryBackend): { bytes: number; stored: () => Promise<number> } {
@@ -71,3 +73,44 @@ it("an index larger than the memory cap is built, read, and built again at open"
     await db.close();
   }
 }, 120_000);
+
+it.each<[string, () => StorageBackend]>([
+  ["memory", () => new MemoryBackend()],
+  ["simulated", () => new SimBackend(new SimDisk())],
+])(
+  "releases each backfill chunk of a large-value durable group before loading the next (%s)",
+  async (_name, makeBackend) => {
+    // One durable group of 16,000 rows (4 chunks of 4,096 rows): one 1.5 MB out-of-line TEXT value
+    // per chunk (v IS NULL so the composite index (k, v) stays valid). Holding all 4 chunks' large
+    // values at once fails under the smallest openable 22 MB cap; releasing per chunk fits cleanly.
+    const backend = makeBackend();
+    const seed = await MinnowDatabase.open({ backend, memoryLimitBytes: 256 * 1024 * 1024 });
+    await seed.execute("CREATE TABLE t (id INT PRIMARY KEY, k TEXT, v INT)");
+    await seed.execute(`
+      INSERT INTO t
+      SELECT
+        g,
+        CASE
+          WHEN g IN (1, 4097, 8193, 12289) THEN md5(g::text) || repeat('x', 1500000)
+          ELSE 'short_' || g::text
+        END,
+        CASE WHEN g IN (1, 4097, 8193, 12289) THEN NULL ELSE g END
+      FROM generate_series(1, 16000) s(g)
+    `);
+    await seed.compact();
+    await seed.close();
+
+    const db = await MinnowDatabase.open({ backend, memoryLimitBytes: 22 * 1024 * 1024 });
+    try {
+      await db.execute("CREATE INDEX t_kv ON t (k, v)");
+      expect((await db.checkIntegrity()).ok).toBe(true);
+      expect(
+        (await db.query("SELECT id FROM t WHERE k = 'short_12345' AND v = 12345")).tuples(),
+      ).toEqual([[12345]]);
+      expect((await db.query("SELECT count(*) FROM t WHERE v IS NULL")).tuples()).toEqual([[4]]);
+    } finally {
+      await db.close();
+    }
+  },
+  120_000,
+);

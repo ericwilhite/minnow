@@ -141,7 +141,7 @@ export class FtsMutations {
       throw error;
     }
   }
-  /** R9: actual LSN, no allocation, IO, failure or per-row/per-table loop. */
+  /** Actual LSN, no allocation, IO, failure or per-row/per-table loop. */
   commit(commit: FtsMutationCommit, lsn: number): void {
     commit.lsn = lsn;
     commit.state = "committed";

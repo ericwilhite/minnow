@@ -46,6 +46,31 @@ export interface TriggerDef {
   readonly dialectVersion: number;
   readonly statements: readonly TriggerBody[];
 }
+/**
+ * Whether an UPDATE or DELETE carries the old row in its input for the triggers of `tableId`: the
+ * row hooks (owner/row-trigger-hooks.ts) take OLD from there, and only they run what the native
+ * runtime refuses (`NativeRefusal`): queries beside the rows, and rules that build new values.
+ * `queries` says that the statement has some of its own.
+ */
+export function triggersNeedOldRow(
+  catalog: CatalogView,
+  tableId: number,
+  event: TriggerEvent,
+  queries: boolean,
+): boolean {
+  const own = catalog.triggers.filter(
+    (trigger) => trigger.tableId === tableId && trigger.event === event,
+  );
+  if (own.length === 0) return false;
+  const bodies = own.flatMap(({ statements }) => statements);
+  if (queries || bodies.some(({ sql }) => /\b(?:select|match)\b/iu.test(sql))) return true;
+  const written = new Set([tableId, ...bodies.map(({ targetTableId }) => targetTableId)]);
+  return catalog.tables.some(
+    (table) =>
+      (table.checks.length > 0 || table.columns.some((column) => column.generatedSql !== null)) &&
+      (written.has(table.id) || table.foreignKeys.some((key) => written.has(key.parentTableId))),
+  );
+}
 const check = (yes: boolean, message: string): void => {
   if (!yes) throw new StoreCorruptionError(`Invalid trigger ${message}`);
 };

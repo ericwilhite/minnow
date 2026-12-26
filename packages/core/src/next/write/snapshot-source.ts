@@ -67,7 +67,7 @@ export class SnapshotSourcePrefix {
         readSignal.throwIfAborted();
         const into = scratch.subarray(0, Math.min(size, this.offset - offset));
         // The source is code outside the engine: each read gets a target of its own, as the
-        // replay's reads do (#84 round 5 review, P2: verifying a retry's prefix handed every
+        // replay's reads do (verifying a retry's prefix handed every
         // read the load's own signal).
         const io = ioLink(readSignal);
         try {
@@ -196,7 +196,7 @@ export class SnapshotReplay implements AsyncIterableIterator<Uint8Array> {
     this.#held = count * 2 + 128;
     const bytes = new Uint8Array(count);
     // The source is the application's: a target of its own per read, never the reader's owned
-    // signal (#84 round 4 review). The destination stays charged until the read settles (`return`).
+    // signal. The destination stays charged until the read settles (`return`).
     const io = ioLink(this.controller.signal);
     try {
       await this.source.readInto(this.#offset, bytes, io.signal);

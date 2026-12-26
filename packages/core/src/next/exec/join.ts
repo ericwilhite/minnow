@@ -3713,63 +3713,32 @@ class Prober {
     // Fast inner/right aligned path: skip aligned.fill(-1) and ColumnStore.appendFrom completely
     // when every gathered build column is handled by BuildFastCol or BuildTextDict.
     if (!outer && level.allBuildFast) {
-      const directMatched = this.#directMatched;
-      let allMatched: boolean;
-      let allRowsMatched: boolean;
-      /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
-      if (matched === null && chunk === null) {
-        if (directMatched === 0) return DONE;
-        if (directMatched === count) {
-          allRowsMatched = true;
-          if (identity) {
-            allMatched = count === batch.length;
-            if (!allMatched) {
-              for (let k = 0; k < count; k++) out.rows[k] = k;
-              out.count = count;
-            }
-          } else {
-            out.rows.set(resident.rows.subarray(0, count));
-            out.count = count;
-            allMatched = false;
-          }
-        } else if (identity) {
-          let outCount = 0;
-          const outRows = out.rows;
-          for (let k = 0; k < count; k++) {
-            if ((heads[k] as number) !== 0) outRows[outCount++] = k;
-          }
-          out.count = outCount;
-          if (outCount === 0) return DONE;
-          allRowsMatched = outCount === count;
-          allMatched = outCount === batch.length;
-        } else {
-          let outCount = 0;
-          const outRows = out.rows;
-          const resRows = resident.rows;
-          for (let k = 0; k < count; k++) {
-            if ((heads[k] as number) !== 0) outRows[outCount++] = resRows[k] as number;
-          }
-          out.count = outCount;
-          if (outCount === 0) return DONE;
-          allRowsMatched = outCount === count;
-          allMatched = false;
-        }
+      const outRows = out.rows;
+      const allRowsMatched = matched === null && chunk === null && this.#directMatched === count;
+      if (allRowsMatched) {
+        if (!identity) outRows.set(resident.rows.subarray(0, count));
+        out.count = count;
       } else {
+        // Packs the matched rows and their heads together without a branch, so every gather
+        // below reads matches only.
+        let n = 0;
+        /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
         for (let k = 0; k < count; k++) {
           const row = identity ? k : (resident.rows[k] as number);
           const head = heads[k] as number;
-          if (head !== 0) {
-            if (matched !== null) matched[head - 1] = 1;
-            if (chunk !== null) setBit(chunk.matched, chunk.base + row);
-            out.rows[out.count++] = row;
-          }
+          outRows[n] = row;
+          heads[n] = head;
+          n += head === 0 ? 0 : 1;
         }
-        if (out.count === 0) return DONE;
-        allRowsMatched = out.count === count;
-        allMatched = identity && out.count === batch.length;
+        if (matched !== null) for (let k = 0; k < n; k++) matched[(heads[k] as number) - 1] = 1;
+        if (chunk !== null)
+          for (let k = 0; k < n; k++) setBit(chunk.matched, chunk.base + (outRows[k] as number));
+        /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+        out.count = n;
       }
-      /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
-      const rowsArg = identity ? null : resident.rows;
+      if (out.count === 0) return DONE;
+      const allMatched = identity && out.count === batch.length;
+      const rowsArg = allMatched ? null : outRows;
       if (level.hasBuildFastCol && shared.buildPart.chunkCount === 0) shared.buildPart.vectors();
       const chunkShift = level.store.chunkShift;
       const chunkMask = level.store.chunkMask;
@@ -3792,7 +3761,7 @@ class Prober {
           outCols[probeLen + c] = dict.gatherAligned(
             heads,
             rowsArg,
-            count,
+            out.count,
             batch.length,
             false,
             allMatched,
@@ -3806,12 +3775,12 @@ class Prober {
               dst,
               heads,
               rowsArg,
-              count,
+              out.count,
               batch.length,
               null,
               chunkShift,
               chunkMask,
-              allRowsMatched,
+              true,
             );
             outCols[probeLen + c] = dst;
           }

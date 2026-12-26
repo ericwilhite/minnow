@@ -12,17 +12,15 @@ import * as keyEncoding from "../keys/key-encoding.js";
 import { flatOf, slotIndex } from "../exec/kernels/vectors.js";
 import { IndexKeyLimitError } from "../write/index-limits.js";
 import { ViewIndex } from "../write/view.js";
-import { currentEngine } from "../../testing/differential-current.js";
 import { checkPlan } from "./ir-check.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
 
 it.each(seedsFor("next-modify-upsert", [0xb5bd, 0xb5be]))(
-  "arbitrates native proposals against PostgreSQL/shipped (seed %i)",
+  "arbitrates native proposals against PostgreSQL (seed %i)",
   async (seed) => {
     const core = await new StorageCore(16).open(),
-      pg = new PGlite(),
-      shipped = await currentEngine("memory");
+      pg = new PGlite();
     await pg.waitReady;
     const reach = createReach("native ON CONFLICT", MODIFY_UPSERT_REACH);
     const all = async (sql: string, params: ReadonlyArray<number | string | null> = []) => {
@@ -31,15 +29,12 @@ it.each(seedsFor("next-modify-upsert", [0xb5bd, 0xb5be]))(
       const bag = (rows: readonly unknown[] | undefined) =>
         [...(rows ?? [])].sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
       const actual = await core.execute(sql, params),
-        expected = await pg.query(sql, [...params]),
-        old = await shipped.run({ kind: "sql", sql, params });
+        expected = await pg.query(sql, [...params]);
       if ("returning" in actual) {
         expect(bag(oracleRows(actual.returning))).toEqual(bag(expected.rows));
-        expect(bag(oracleRows(actual.returning))).toEqual(bag(old.rows));
       }
       if (actual.kind === "rows" && "batches" in actual) {
         expect(oracleRows(actual)).toEqual(expected.rows);
-        expect(oracleRows(actual)).toEqual(old.rows);
       }
       expect(core.spill.bytesInUse).toBe(0);
       return actual;
@@ -49,7 +44,6 @@ it.each(seedsFor("next-modify-upsert", [0xb5bd, 0xb5be]))(
         actual = await core.execute(sql);
       if (actual.kind !== "rows" || !("batches" in actual)) throw new Error("rows");
       expect(oracleRows(actual)).toEqual((await pg.query(sql)).rows);
-      expect(oracleRows(actual)).toEqual((await shipped.run({ kind: "sql", sql })).rows);
     };
     const schema =
       "CREATE TABLE ups (id INTEGER PRIMARY KEY,email TEXT UNIQUE,a INTEGER,b INTEGER,v INTEGER NOT NULL,UNIQUE(a,b))";
@@ -122,7 +116,6 @@ it.each(seedsFor("next-modify-upsert", [0xb5bd, 0xb5be]))(
               const sql = `INSERT INTO ups VALUES ${proposals} ON CONFLICT(id) DO UPDATE SET v=EXCLUDED.v RETURNING id,v`;
               await expect(core.execute(sql)).rejects.toMatchObject({ sqlState: "21000" });
               await expect(pg.query(sql)).rejects.toMatchObject({ code: "21000" });
-              await expect(shipped.run({ kind: "sql", sql })).rejects.toThrow(/twice/);
               reach.reach(proposals.startsWith("(1,") ? "repeated existing" : "repeated inserted");
               await compare();
             }
@@ -135,38 +128,24 @@ it.each(seedsFor("next-modify-upsert", [0xb5bd, 0xb5be]))(
               "INSERT INTO ups VALUES (1100,'e2',1100,1101,1),(1101,'e2',1101,1102,2) ON CONFLICT(email) DO UPDATE SET v=EXCLUDED.v";
             await expect(core.execute(repeatedUnique)).rejects.toMatchObject({ sqlState: "21000" });
             await expect(pg.query(repeatedUnique)).rejects.toMatchObject({ code: "21000" });
-            await expect(shipped.run({ kind: "sql", sql: repeatedUnique })).rejects.toThrow(
-              /twice/,
-            );
             reach.reach("repeated unique target");
             const nullProposal =
               "INSERT INTO ups VALUES (1,'e1',1,2,NULL) ON CONFLICT(id) DO NOTHING";
             await expect(core.execute(nullProposal)).rejects.toMatchObject({ sqlState: "23502" });
             await expect(pg.query(nullProposal)).rejects.toMatchObject({ code: "23502" });
-            // Shipped DO NOTHING skips this validation; PGlite is the constraint authority.
-            expect((await shipped.run({ kind: "sql", sql: nullProposal })).counts?.rowCount).toBe(
-              0,
-            );
             reach.reach("without RETURNING");
             reach.reach("proposed NOT NULL before conflict");
             const bad = "INSERT INTO ups VALUES (999,'e2',999,1000,1) ON CONFLICT(id) DO NOTHING";
             await expect(core.execute(bad)).rejects.toMatchObject({ sqlState: "23505" });
             await expect(pg.query(bad)).rejects.toMatchObject({ code: "23505" });
-            await expect(shipped.run({ kind: "sql", sql: bad })).rejects.toThrow();
             reach.reach("non-arbiter unique rollback");
             await compare();
             const refused =
               "INSERT INTO ups VALUES (1,'e1',1,2,1) ON CONFLICT(id) DO UPDATE SET id=EXCLUDED.id";
             await expect(core.execute(refused)).rejects.toThrow(/cannot reassign the conflict key/);
-            await expect(shipped.run({ kind: "sql", sql: refused })).rejects.toThrow(
-              /cannot reassign the conflict key/,
-            );
             const primaryThroughUnique =
               "INSERT INTO ups VALUES (1,'e1',1,2,1) ON CONFLICT(email) DO UPDATE SET id=EXCLUDED.id";
             await expect(core.execute(primaryThroughUnique)).rejects.toThrow(
-              /cannot reassign the conflict key/,
-            );
-            await expect(shipped.run({ kind: "sql", sql: primaryThroughUnique })).rejects.toThrow(
               /cannot reassign the conflict key/,
             );
             await all("CREATE TABLE fk_parent (id INTEGER PRIMARY KEY,code INTEGER UNIQUE)");
@@ -184,7 +163,6 @@ it.each(seedsFor("next-modify-upsert", [0xb5bd, 0xb5be]))(
               "INSERT INTO fk_child VALUES(1,999) ON CONFLICT(id) DO UPDATE SET ref=EXCLUDED.ref RETURNING id,ref";
             await expect(core.execute(missingParent)).rejects.toMatchObject({ sqlState: "23503" });
             await expect(pg.query(missingParent)).rejects.toMatchObject({ code: "23503" });
-            await expect(shipped.run({ kind: "sql", sql: missingParent })).rejects.toThrow();
             await all("SELECT * FROM fk_child ORDER BY id");
             await all("DROP TABLE fk_child");
             await all("DROP TABLE fk_parent");
@@ -205,7 +183,6 @@ it.each(seedsFor("next-modify-upsert", [0xb5bd, 0xb5be]))(
     } finally {
       await core.close();
       await pg.close();
-      await shipped.close();
       expect(core.harness.governor.usedBytes).toBe(0);
     }
   },
@@ -215,8 +192,7 @@ it.each(seedsFor("next-modify-upsert", [0xb5bd, 0xb5be]))(
 for (const seed of seedsFor("next-upsert-key-limits", [0xb5d2]))
   it(`checks oversized proposals before encoding their arbiter keys seed ${String(seed)}`, async () => {
     const reach = createReach("upsert key limits", MODIFY_UPSERT_KEY_LIMIT_REACH),
-      pg = new PGlite(),
-      old = await currentEngine("memory");
+      pg = new PGlite();
     try {
       await fc.assert(
         fc.asyncProperty(
@@ -233,8 +209,6 @@ for (const seed of seedsFor("next-upsert-key-limits", [0xb5d2]))
               await core.execute(ddl);
               await pg.exec("DROP TABLE IF EXISTS wide_ups");
               await pg.exec(ddl);
-              await old.run({ kind: "sql", sql: "DROP TABLE IF EXISTS wide_ups" });
-              await old.run({ kind: "sql", sql: ddl });
               const table = core.harness.path.catalog.tableByName("wide_ups"),
                 note = table?.columns.find((c) => c.name === "note"),
                 index = table?.indexes.find(
@@ -277,7 +251,6 @@ for (const seed of seedsFor("next-upsert-key-limits", [0xb5d2]))
               } finally {
                 encoding.mockRestore();
               }
-              await expect(old.run({ kind: "sql", sql, params: [value] })).rejects.toThrow();
               // PG accepts these compressible keys; Minnow's documented index-path cap is stricter.
               expect((await pg.query(sql, [value])).rows).toHaveLength(prefix ? 2 : 1);
               const empty = await core.execute("SELECT * FROM wide_ups");
@@ -339,6 +312,5 @@ for (const seed of seedsFor("next-upsert-key-limits", [0xb5d2]))
       reach.assertReached();
     } finally {
       await pg.close();
-      await old.close();
     }
   }, 120000);

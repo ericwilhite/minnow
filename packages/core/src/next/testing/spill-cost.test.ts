@@ -16,7 +16,7 @@ import { createHash } from "node:crypto";
 import fc from "fast-check";
 import { afterAll, expect, it, vi } from "vitest";
 import { createReach, SPILL_COST_REACH } from "../../testing/reach.js";
-import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabase } from "../owner/entries/index.js";
 import { FastSimDisk } from "../storage/fast-sim-disk.test-support.js";

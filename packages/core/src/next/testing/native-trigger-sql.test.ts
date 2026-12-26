@@ -36,6 +36,7 @@ it("enables ordinary row-trigger SQL and refuses statement-level/transaction-con
   try {
     await db.execute("CREATE TABLE t(id INT PRIMARY KEY)");
     await db.execute("CREATE TABLE audit(n INT)");
+    await db.execute("CREATE TABLE keyed(id INT PRIMARY KEY)");
     await expect(
       db.execute(
         "CREATE TRIGGER s AFTER INSERT ON t FOR EACH STATEMENT BEGIN INSERT INTO audit VALUES(NEW.id); END",
@@ -48,6 +49,27 @@ it("enables ordinary row-trigger SQL and refuses statement-level/transaction-con
         sqlState: "42601",
         message: "Trigger bodies support INSERT, UPDATE, and DELETE statements",
       });
+    for (const [head, body, state] of [
+      ["INSTEAD OF INSERT ON t", "DELETE FROM keyed", "42601"],
+      ["AFTER INSERT OR UPDATE ON t", "DELETE FROM keyed", "42601"],
+      ["AFTER INSERT ON missing", "DELETE FROM keyed", "42P01"],
+      ["AFTER INSERT ON t", "", "42601"],
+      ["AFTER INSERT ON t", "SELECT 1", "42601"],
+      ["AFTER INSERT ON t", "INSERT INTO keyed SELECT 1", "42601"],
+      ["AFTER INSERT ON t", "INSERT INTO keyed VALUES (1) ON CONFLICT DO NOTHING", "42601"],
+      ["AFTER INSERT ON t", "DELETE FROM keyed RETURNING id", "42601"],
+      ["AFTER INSERT ON t", "DELETE FROM keyed WHERE id = $1", "0A000"],
+      ["AFTER INSERT ON t", "DELETE FROM keyed USING t WHERE t.id = keyed.id", "0A000"],
+      ["AFTER INSERT ON t", "DELETE FROM audit", "0A000"], // It has no key.
+      ["AFTER INSERT ON t", "DELETE FROM t", "0A000"],
+      ["AFTER INSERT ON t", "DELETE FROM keyed WHERE id = OLD.id", "42703"],
+      ["AFTER DELETE ON t", "DELETE FROM keyed WHERE id = NEW.id", "42703"],
+      ["AFTER INSERT ON t", "DELETE FROM keyed WHERE id = NEW.missing", "42703"],
+      ["AFTER INSERT ON t", "DELETE FROM keyed; END nonsense; BEGIN", "42601"],
+    ] as const) {
+      const sql = `CREATE TRIGGER bad ${head} BEGIN ${body}; END`;
+      expect(await sqlState(() => db.execute(sql)), sql).toBe(state);
+    }
     await db.execute(
       "CREATE TRIGGER r AFTER INSERT ON t FOR EACH ROW BEGIN INSERT INTO audit VALUES(NEW.id); END",
     );

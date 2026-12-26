@@ -6,7 +6,7 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
-import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { createReach, SCAN_INTERVAL_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { QueryRuntime } from "../exec/run.js";

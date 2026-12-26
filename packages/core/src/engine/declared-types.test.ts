@@ -6,8 +6,6 @@
  */
 import { describe, expect, it } from "vitest";
 import type { Expression } from "../plan/model.js";
-import { MemoryBlockStore } from "../storage/index.js";
-import { MinnowDatabase } from "./database.js";
 import {
   compileCheckExpression,
   compileDefaultExpression,
@@ -244,66 +242,5 @@ describe("the current engine compiles exactly what it did", () => {
     expect(JSON.stringify(compileCheckExpression("a::int2 > 0", "c"))).not.toContain(
       "declaredTypeName",
     );
-  });
-
-  async function seeded(): Promise<{ database: MinnowDatabase; store: MemoryBlockStore }> {
-    const store = new MemoryBlockStore();
-    const database = new MinnowDatabase(store);
-    await database.execute(
-      "CREATE TABLE t (id SERIAL PRIMARY KEY, a SMALLINT, b BIGINT, c REAL, d DOUBLE PRECISION, e FLOAT(3))",
-    );
-    await database.execute("ALTER TABLE t ADD COLUMN f INT2");
-    await database.execute(
-      "INSERT INTO t (a, b, c, d, e, f) VALUES (1, 9007199254740991, 1.5, 2.25, 0.5, 7), (1, 2, 2.5, 3.5, 1.5, 8), (3, 4, 0.1, 0.2, 0.3, NULL)",
-    );
-    return { database, store };
-  }
-
-  it("stores no declared name in the table record", async () => {
-    const { store } = await seeded();
-    const table = await store.getTableByName("t");
-    if (table === undefined) throw new Error("Expected table t");
-    for (const column of table.columns)
-      expect(Object.keys(column)).not.toContain("declaredTypeName");
-  });
-
-  it("keeps results, including grouping across differently written widths", async () => {
-    const { database } = await seeded();
-    await expect(
-      database.query(
-        "SELECT CAST(a AS SMALLINT) AS k, COUNT(*) AS n FROM t GROUP BY CAST(a AS BIGINT) ORDER BY 1",
-      ),
-    ).resolves.toMatchObject({
-      rows: [
-        { k: 1, n: 2 },
-        { k: 3, n: 1 },
-      ],
-    });
-    await expect(
-      database.query(
-        "SELECT CAST(c AS REAL) AS k FROM t GROUP BY CAST(c AS DOUBLE PRECISION) ORDER BY 1",
-      ),
-    ).resolves.toMatchObject({ rows: [{ k: 0.1 }, { k: 1.5 }, { k: 2.5 }] });
-    await expect(
-      database.query(
-        "SELECT b::int2 AS narrow, b::int8 AS wide, c::float4 AS r, e::float(30) AS f FROM t ORDER BY id",
-      ),
-    ).resolves.toMatchObject({
-      rows: [
-        { narrow: 9007199254740991, wide: 9007199254740991, r: 1.5, f: 0.5 },
-        { narrow: 2, wide: 2, r: 2.5, f: 1.5 },
-        { narrow: 4, wide: 4, r: 0.1, f: 0.3 },
-      ],
-    });
-    await expect(
-      database.query("SELECT id FROM t WHERE f = ANY($1::int2[]) ORDER BY id", {
-        params: [[7, 8]],
-      }),
-    ).resolves.toMatchObject({ rows: [{ id: 1 }, { id: 2 }] });
-    await expect(
-      database.query(
-        "SELECT x FROM JSON_TABLE('[{\"x\": 4}]', '$[*]' COLUMNS (x INT2 PATH '$.x')) AS j",
-      ),
-    ).resolves.toMatchObject({ rows: [{ x: 4 }] });
   });
 });

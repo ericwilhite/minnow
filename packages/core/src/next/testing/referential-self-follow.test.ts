@@ -1,8 +1,7 @@
 /** Follow's captured identity is one target, even when later RI entries name its new
- * physical versions. Shipped execution and the original-target contract supply authority. */
+ * physical versions. The original-target contract and permutation invariant supply authority. */
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
-import { currentEngine } from "../../testing/differential-current.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, NATIVE_SELF_FOLLOW_REACH } from "../../testing/reach.js";
 import { batch, ints } from "../write/test-support.js";
@@ -19,7 +18,6 @@ for (const seed of seedsFor("next-native-self-follow", [0xb67d, 0xb67e]))
         fc.integer({ min: 1, max: 20 }),
         async (count, step, published, factor) => {
           reach.beginHistory();
-          const shipped = await currentEngine("memory");
           const shift = 1 + (step % (count - 1)),
             setup = [
               "CREATE TABLE p(id INT PRIMARY KEY REFERENCES p(id),v INT)",
@@ -44,11 +42,6 @@ for (const seed of seedsFor("next-native-self-follow", [0xb67d, 0xb67e]))
               return write(command, table, event, images, id, hooks, signal);
             });
           try {
-            for (const sql of setup) await shipped.run({ kind: "sql", sql });
-            await shipped.run({
-              kind: "sql",
-              sql: `UPDATE p SET id=((id+${String(shift)}-1)%${String(count)})+1`,
-            });
             const input = await f.capture(
               "p",
               Array.from({ length: count }, (_, i) => i),
@@ -67,12 +60,19 @@ for (const seed of seedsFor("next-native-self-follow", [0xb67d, 0xb67e]))
             await f.retire();
             const result = await f.core.execute("SELECT id,v FROM p ORDER BY id");
             if (!("batches" in result)) throw new Error("rows");
-            const old = await shipped.run({ kind: "sql", sql: "SELECT id,v FROM p ORDER BY id" });
+            // Authority (original-target contract): the root UPDATE rotates each row's id by
+            // +shift (mod count), and the self-referencing FK follow visits each original target
+            // exactly once (`seen.size === count`), applying the +shift rotation once more so
+            // row i (initially id=i+1, v=(i+1)*factor) lands at id=((i+2*shift)%count)+1.
+            const expectedRows = Array.from({ length: count }, (_, i) => [
+              ((i + 2 * shift) % count) + 1,
+              (i + 1) * factor,
+            ]).sort((a, b) => (a[0] ?? 0) - (b[0] ?? 0));
             expect(
               result.batches.flatMap((b) =>
                 Array.from({ length: b.length }, (_, i) => b.columns.map((v) => valueAt(v, i))),
               ),
-            ).toEqual(old.rows?.map((row) => [row.id, row.v]));
+            ).toEqual(expectedRows);
             reach.reach(count === 2 ? "swap" : "rotation");
             reach.reach(published ? "published" : "resident");
             reach.reach("one follow per original target");
@@ -81,7 +81,6 @@ for (const seed of seedsFor("next-native-self-follow", [0xb67d, 0xb67e]))
             applying = false;
             spy.mockRestore();
             await f.close();
-            await shipped.close();
           }
           reach.reach("zero ownership");
         },

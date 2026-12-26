@@ -1,16 +1,13 @@
-/** FTS booleans come from shipped SQL; JSON text comes independently from PG's constructor. */
+/** FTS booleans come from the FTS contract (`docs/sql/full-text-search.mdx`); JSON text comes from PG. */
 import { PGlite } from "@electric-sql/pglite";
 import { expect, it } from "vitest";
 import { seedsFor, mulberry32 } from "../../testing/seeds.js";
 import { createReach, FTS_JSON_REACH } from "../../testing/reach.js";
-import { MinnowDatabase } from "../../engine/database.js";
-import { MemoryBlockStore } from "../../storage/index.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
 for (const seed of seedsFor("next-fts-json", [0xb7fd, 0xb7fe]))
   it(`keeps FTS and JSON owned on the same resumable row (${String(seed)})`, async () => {
     const core = await new StorageCore().open(),
-      db = new MinnowDatabase(new MemoryBlockStore()),
       pg = new PGlite(),
       random = mulberry32(seed);
     const reach = createReach(`FTS JSON ${String(seed)}`, FTS_JSON_REACH);
@@ -19,19 +16,18 @@ for (const seed of seedsFor("next-fts-json", [0xb7fd, 0xb7fe]))
       await pg.waitReady;
       const ddl = "CREATE TABLE docs(id INTEGER PRIMARY KEY,a TEXT)";
       await core.execute(ddl);
-      await db.execute(ddl);
       const rows = Array.from({ length: 24 }, (_, id) => ({
         id,
         a: id % 6 === 0 ? null : random() < 0.5 ? "alpha" : "beta",
       }));
       await core.writeBatch("insertBatch", "docs", rows);
-      await db.insertBatch("docs", rows);
-      const values = (
-        await db.query("SELECT id,a,MATCH(a) AGAINST 'alpha' m FROM docs ORDER BY id")
-      ).rows;
       await pg.exec("CREATE TABLE expected(id int,a text,m boolean)");
-      for (const row of values)
-        await pg.query("INSERT INTO expected VALUES($1,$2,$3)", [row.id, row.a, row.m]);
+      for (const row of rows)
+        await pg.query("INSERT INTO expected VALUES($1,$2,$3)", [
+          row.id,
+          row.a,
+          row.a === null ? null : row.a === "alpha",
+        ]);
       for (const [native, authority, state] of [
         [
           "SELECT id,JSON_BUILD_OBJECT('m',MATCH(a) AGAINST 'alpha') j FROM docs ORDER BY id",
@@ -98,7 +94,6 @@ for (const seed of seedsFor("next-fts-json", [0xb7fd, 0xb7fe]))
       reach.assertReached();
     } finally {
       await core.close();
-      await db.close();
       await pg.close();
     }
   }, 60000);

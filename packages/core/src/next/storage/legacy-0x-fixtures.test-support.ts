@@ -1,6 +1,6 @@
 import { encodeLegacySegment } from "./select.js";
 
-export interface LegacyIdbIndexSpec {
+interface LegacyIdbIndexSpec {
   readonly name: string;
   readonly keyPath: string | string[];
   readonly unique: boolean;

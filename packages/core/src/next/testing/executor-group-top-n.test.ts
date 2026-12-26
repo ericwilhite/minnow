@@ -4,7 +4,6 @@ import { PGlite } from "@electric-sql/pglite";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach } from "../../testing/reach.js";
-import { currentEngine } from "../../testing/differential-current.js";
 import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
 
@@ -12,8 +11,7 @@ it.each(seedsFor("next-executor-group-top-n", [0xe235, 0xe236]))(
   "selects only safe aggregate winners (seed %i)",
   async (seed) => {
     const core = await new StorageCore(8192).open(),
-      pg = new PGlite(),
-      current = await currentEngine("memory");
+      pg = new PGlite();
     const reach = createReach("aggregate output top-N", [
       "memory",
       "stored",
@@ -42,9 +40,7 @@ it.each(seedsFor("next-executor-group-top-n", [0xe235, 0xe236]))(
         const sql = `CREATE TABLE ${name}(g INTEGER,v DOUBLE PRECISION)`;
         await core.execute(sql);
         await pg.exec(sql);
-        await current.run({ kind: "sql", sql });
         if (name === "e") continue;
-        await current.run({ kind: "insertBatch", table: name, rows });
         for (let from = 0; from < rows.length; from += 128) {
           const part = rows.slice(from, from + 128);
           await pg.query(
@@ -74,9 +70,6 @@ it.each(seedsFor("next-executor-group-top-n", [0xe235, 0xe236]))(
             const sql = `SELECT g,COUNT(*) AS n,SUM(v) AS s${mode === 2 ? ",AVG(v) AS a" : ""} FROM ${name} GROUP BY g ORDER BY ${keyOnly ? "" : `n ${desc ? "DESC" : "ASC"},`}g ${desc ? "DESC" : "ASC"} NULLS ${nullsFirst ? "FIRST" : "LAST"} ${mode === 1 ? "LIMIT $1 OFFSET $2" : `LIMIT ${String(limit)} OFFSET ${String(offset)}`}`;
             const params = mode === 1 ? [limit, offset] : [];
             const expected = (await pg.query<Record<string, unknown>>(sql, params)).rows;
-            const old = await current.run({ kind: "sql", sql, params });
-            expect(old.kind).toBe("rows");
-            expect(old.rows).toEqual(expected);
             const result = await core.execute(sql, params);
             if (!("batches" in result)) throw new Error("query rows");
             expect(oracleRows(result)).toEqual(expected);
@@ -134,7 +127,6 @@ it.each(seedsFor("next-executor-group-top-n", [0xe235, 0xe236]))(
       );
       reach.assertReached();
     } finally {
-      await current.close();
       await pg.close();
       await core.close();
       expect(core.harness.governor.usedBytes).toBe(0);

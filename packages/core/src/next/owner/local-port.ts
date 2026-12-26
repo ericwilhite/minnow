@@ -36,6 +36,7 @@
  * over the real channel. In Node the task that marks a burst's end never keeps the process alive;
  * the one a waiting delivery needs does, until it runs.
  */
+import { reportListenerError } from "../report-error.js";
 import { localClone } from "./local-clone.js";
 
 /** How long one task may run local deliveries before the next waits for a real task (ms). */
@@ -114,14 +115,6 @@ function endBurst(): void {
   inTask = false;
 }
 
-function report(error: unknown): void {
-  if (typeof reportError === "function") reportError(error);
-  else
-    queueMicrotask(() => {
-      throw error;
-    });
-}
-
 function schedule(): void {
   if (scheduled || head === queue.length) return;
   scheduled = true;
@@ -162,7 +155,7 @@ function deliverNext(): void {
     try {
       handler({ data } as MessageEvent);
     } catch (error) {
-      report(error);
+      reportListenerError(error);
     }
   }
   // Queued only now, behind every microtask the handler started.

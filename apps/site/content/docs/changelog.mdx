@@ -11,6 +11,18 @@ for the semver and stored-format compatibility policy.
 
 ### Before you upgrade
 
+**Coming from 0.x (`@minnowdb/core`)**
+
+- **Missing keys.** `db.update()` and `db.delete()` with a key that no row has affect 0 rows. They do not
+  fail. See [missing and repeated keys](/docs/engine#missing-and-repeated-keys).
+- **Repeated keys.** `db.delete()` accepts a key listed twice and deletes its row once. `db.update()`
+  refuses it with a `TypeError`.
+- **Errors in a transaction.** After a statement fails inside `db.transaction()`, later statements fail
+  with `25P02` and nothing is committed, even if your callback catches the error. Use a savepoint to go on.
+- **Changed primary keys.** The old key no longer finds the row. Replace old keys that your app still
+  holds. See [rekeying offline records](/docs/sql/dml#rekeying-offline-records).
+- **No result cache.** Each `db.query()` runs its query again. Use `db.liveQuery()` to keep a result.
+
 **Stored data**
 
 - **New stored format (`@minnowdb/core`).** The stored format is now `16` (manifest `19`). Databases
@@ -130,6 +142,9 @@ for the semver and stored-format compatibility policy.
 - **Arguments.** SQL that is not a string, `params` that is not an array, and `SharedArrayBuffer`s (or
   views backed by one) fail at once with `TypeError`. `upsert(..., { conflictWhere })` refuses cyclic or
   very deeply nested arrays.
+- **Repeated keys in `db.update()`.** A key listed twice in one call now fails with a `TypeError`, as in
+  `typedTable().update()`. Before, only the first of its rows was used, without an error. See
+  [missing and repeated keys](/docs/engine#missing-and-repeated-keys).
 - **Statements while a cursor is open.** Inside a transaction, a statement issued while a cursor is
   open is now always refused with a `TypeError` until you finish or close the cursor. Before, it ran if
   the cursor's rows were few enough, so a loop could pass on a small table and fail on real data.
@@ -148,8 +163,9 @@ for the semver and stored-format compatibility policy.
   `gen_random_uuid()`, `clock_timestamp()`, `nextval()`) is refused with `0A000` when the table has rows.
 - **Lost connections.** A statement from a transaction whose connection ended is now always refused with
   `SessionLostError` when it is retried. Before, it could run outside its transaction.
-- **`close()`.** `db.close()` drops a transaction that has not started yet, and its promise rejects. It
-  rejects with `StoreQuotaError` if commits with relaxed durability cannot be stored.
+- **`close()`.** `db.close()` drops a transaction that has not started yet, also one that waits for
+  another tab's transaction, and its promise rejects. `close()` rejects with `StoreQuotaError` if
+  commits with relaxed durability cannot be stored.
 - **Imports that were stored but reported as not stored.** If the imported database was stored but a
   later step failed, `importSnapshot()` now fails with `ImportPublishedError`
   (`MINNOW_IMPORT_PUBLISHED`, SQLSTATE `40003`, `mayHavePublished: true`, `retryable: false`). Before, it
@@ -252,7 +268,9 @@ for the semver and stored-format compatibility policy.
   `NOTNULL`, any text expression after `ESCAPE`, `LIMIT NULL`, `OFFSET NULL`, `OFFSET` before `LIMIT`, and
   row counts above 100,000.
 - **Triggers (`@minnowdb/core`).** `RETURNING`, `ON CONFLICT`, `db.upsert()`, identity columns,
-  `nextval()`, and random defaults now work on tables with triggers. See
+  `nextval()`, and random defaults now work on tables with triggers. So do `MATCH` and subqueries such
+  as `(SELECT MAX(id) FROM notes)`, in the statement and in trigger bodies, and tables whose `CHECK`s
+  or generated columns build text, `NUMERIC`, or JSON values. See
   [what is still refused](/docs/sql/triggers#writing-to-a-table-that-has-a-trigger).
 - **Kysely (`@minnowdb/kysely`).** `fn.jsonAgg()`, `fn.toJson()`, `json_build_object`, the JSON helpers in
   `kysely/helpers/postgres`, `alterColumn()` for defaults and `NOT NULL`, `dropType()`,
@@ -316,6 +334,8 @@ for the semver and stored-format compatibility policy.
   `OR` of equalities no longer compare every pair of rows. This includes `UPDATE ... FROM` and
   `DELETE ... USING`. A join of wide rows that does not fit in memory no longer copies the rows of its
   other side again for each part of the result.
+  A `GROUP BY` over four to eight joins on text primary keys takes about half the time when the joined
+  tables have more than about 500 rows.
 - **Filters and subqueries (`@minnowdb/core`).** A filter on a `GROUP BY` or `PARTITION BY` column reaches
   the table inside a subquery. A CTE, view, or subquery used several times is computed once. Planning
   nested `EXISTS` no longer doubles with each level.
@@ -348,6 +368,9 @@ for the semver and stored-format compatibility policy.
     `random()` or `nextval()`.
   - `NULLIF(a, b)` with a random `a`, which was computed twice.
   - `ORDER BY status::text` on an enum column with a `LIMIT` or a window.
+  - `JSON_TABLE` columns with numbers past `2^53` or with more than 15 digits, which were rounded.
+  - `MERGE ... THEN INSERT VALUES (...)` with too many values, which dropped the last ones, and
+    `FORMAT('%2$s %1$s %s', ...)`, whose plain `%s` now takes the argument after the numbered one.
   - `->` and `->>`, which could return an empty string instead of `NULL` after a very long row.
   - `jsonb_build_object()` and `jsonb_build_array()`, which could return `NULL` when memory was short.
   - A long read transaction, which could count the `NULL`s of newer rows as its own.
@@ -355,7 +378,8 @@ for the semver and stored-format compatibility policy.
   fails because of a later row, and `nextval()` no longer runs for rows it does not return.
 - **SQL that was refused (`@minnowdb/core`).** `INSERT INTO t SELECT ..., NULL` works for a column of any
   type, `NATURAL JOIN` works over subqueries and CTEs, `FETCH FIRST n ROWS WITH TIES` works with an ICU
-  collation, and quotes and comments work in every definition and default.
+  collation, and quotes and comments work in every definition and default. `QUOTE_LITERAL()` takes a
+  value of any type, and an integer constant past `2^53` returns as a `bigint`.
   `VALUES (NULL), (NULL), (3)` is a column of integers.
 - **Foreign keys (`@minnowdb/core`).** With `ON UPDATE CASCADE`, children stay with their own parent when
   an `UPDATE` moves keys between rows. When a `DELETE` reaches a table through two foreign keys, the
@@ -379,6 +403,10 @@ for the semver and stored-format compatibility policy.
   `RangeError`s and other internal errors in this case are gone too. One wait remains: do not wait for a
   large query on a second connection inside a transaction. See
   [Memory](/docs/engine/memory).
+- **Queries refused beside background work (`@minnowdb/core`).** A query or cursor over large values, read
+  right after a large write, could fail with `53200` while Minnow merged data in the background and still
+  kept free memory for the next write. It now gets that memory. The message of a refusal names
+  background work too, not only your own queries.
 - **`checkIntegrity()` and `compact()` (`@minnowdb/core`).** The check no longer starts over beside steady
   writes, holds up other requests, or reports damage when a table is dropped or memory is short.
   `compact()` works with a hundred or more tables and with large `NUMERIC` defaults. `db.close()` ends
@@ -394,6 +422,9 @@ for the semver and stored-format compatibility policy.
   key. When memory is short for a moment, they keep their last result and run again; the error shows
   only after five seconds. After a tab gave up on a hung owner, its live queries stayed on old data
   until the next request; they now follow again by themselves when an owner answers.
+- **Errors in your listeners (`@minnowdb/core`).** An error thrown by a `liveQuery()` subscriber or an
+  `onStatusChange()` listener was dropped without a word. It is now reported with `reportError()`, as the
+  browser does for event listeners. The other listeners still run.
 - **Tabs and connections (`@minnowdb/core`).** Safari recovers from a frozen database worker and no
   longer stalls when tabs reload. A hung owner is also found when the computer's clock is set back;
   before, requests could wait for as long as the clock had moved. A write whose connection ended with

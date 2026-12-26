@@ -4,7 +4,6 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, MODIFY_FK_GUARDS_REACH } from "../../testing/reach.js";
-import { currentEngine } from "../../testing/differential-current.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
 import { column, INT, tableInput } from "../write/test-support.js";
@@ -23,8 +22,7 @@ it.each(seedsFor("next-modify-fk-guards", [0xb5d4]))(
   "refuses unexecuted RI modes seed %i",
   async (seed) => {
     const reach = createReach("modify FK guards", MODIFY_FK_GUARDS_REACH),
-      pg = new PGlite(),
-      shipped = await currentEngine("memory");
+      pg = new PGlite();
     await pg.waitReady;
     try {
       await fc.assert(
@@ -38,22 +36,14 @@ it.each(seedsFor("next-modify-fk-guards", [0xb5d4]))(
             const core = await new StorageCore().open();
             try {
               await pg.exec("DROP TABLE IF EXISTS c;DROP TABLE IF EXISTS p");
-              await shipped.run({ kind: "sql", sql: "DROP TABLE IF EXISTS c" });
-              await shipped.run({ kind: "sql", sql: "DROP TABLE IF EXISTS p" });
               const all = async (sql: string) => {
                 await core.execute(sql);
                 await pg.exec(sql);
-                await shipped.run({ kind: "sql", sql });
               };
               await core.execute(
                 "CREATE TABLE p(id INTEGER PRIMARY KEY,k INTEGER UNIQUE,v INTEGER)",
               );
               await pg.exec("CREATE TABLE p(id INTEGER PRIMARY KEY,k INTEGER UNIQUE,v INTEGER)");
-              // Shipped references require the primary key; this is a default-follow semantic control.
-              await shipped.run({
-                kind: "sql",
-                sql: "CREATE TABLE p(id INTEGER UNIQUE,k INTEGER PRIMARY KEY,v INTEGER)",
-              });
               const def = core.harness.path.catalog.tableByName("p");
               if (!def) throw new Error("p");
               const parentIndex = def.indexes.find(
@@ -94,10 +84,6 @@ it.each(seedsFor("next-modify-fk-guards", [0xb5d4]))(
                   (info || mode === "follow" ? "ON UPDATE CASCADE" : action) +
                   ")",
               );
-              await shipped.run({
-                kind: "sql",
-                sql: "CREATE TABLE c(cid INTEGER PRIMARY KEY,pid INTEGER REFERENCES p(k))",
-              });
               await all("INSERT INTO p VALUES(1,1,0),(2,2,0)");
               await all("INSERT INTO c VALUES(1,1)");
               await all("UPDATE p SET v=v+1 WHERE id=1");
@@ -165,13 +151,6 @@ it.each(seedsFor("next-modify-fk-guards", [0xb5d4]))(
                   { pid: mode === "SET NULL" ? null : deleting || mode === "SET DEFAULT" ? 2 : 3 },
                 ]);
               }
-              // The shipped omitted-update contract is follow. New explicit actions cannot alias it.
-              if (!deleting) {
-                await shipped.run({ kind: "sql", sql: "UPDATE p SET k=k+2 WHERE id=1" });
-                expect((await shipped.run({ kind: "sql", sql: "SELECT pid FROM c" })).rows).toEqual(
-                  [{ pid: 3 }],
-                );
-              }
               reach.reach(mode);
               reach.reach(deleting ? "delete" : upsert ? "upsert" : "update");
               reach.reach(direct ? "raw guarded" : "owned guarded");
@@ -195,7 +174,6 @@ it.each(seedsFor("next-modify-fk-guards", [0xb5d4]))(
       reach.assertReached();
     } finally {
       await pg.close();
-      await shipped.close();
     }
   },
   60000,

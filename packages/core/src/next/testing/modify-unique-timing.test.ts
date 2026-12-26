@@ -1,9 +1,8 @@
 /** Lead 1.0 decision: row rules precede statement-end UNIQUE/PK verification.
- * PG chooses the earlier duplicate; shipped 0.x does so for the primary row key. */
+ * PG chooses the earlier duplicate. */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { currentEngine } from "../../testing/differential-current.js";
 import { createReach, MODIFY_UNIQUE_TIMING_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { oracleRows } from "./differential-adapter.js";
@@ -17,10 +16,6 @@ async function state(run: () => Promise<unknown>): Promise<string | null> {
     if (!(error instanceof Error)) throw error;
     if ("sqlState" in error && typeof error.sqlState === "string") return error.sqlState;
     if ("code" in error && typeof error.code === "string") return error.code;
-    // Shipped JS errors predate SQLSTATE: normalize their independent error identity only.
-    if (error.name === "UniqueConstraintError") return "23505";
-    if (error.message.includes("cannot be null")) return "23502";
-    if (/CHECK .*failed/.test(error.message)) return "23514";
     throw error;
   }
 }
@@ -29,8 +24,7 @@ for (const seed of seedsFor("next-modify-unique-timing", [0xb629, 0xb62a]))
   it(`keeps row-rule errors ahead of statement-end uniqueness ${String(seed)}`, async () => {
     const reach = createReach("statement-end uniqueness", MODIFY_UNIQUE_TIMING_REACH),
       core = await new StorageCore(256).open(),
-      pg = new PGlite(),
-      shipped = await currentEngine("memory");
+      pg = new PGlite();
     try {
       await fc.assert(
         fc.asyncProperty(
@@ -46,7 +40,6 @@ for (const seed of seedsFor("next-modify-unique-timing", [0xb629, 0xb62a]))
             const all = async (sql: string) => {
               await core.execute(sql);
               await pg.exec(sql);
-              await shipped.run({ kind: "sql", sql });
             };
             await all("DROP TABLE IF EXISTS unique_timing");
             await all(
@@ -81,11 +74,7 @@ for (const seed of seedsFor("next-modify-unique-timing", [0xb629, 0xb62a]))
             for (const mode of ["both", "unique-only", "row-only"] as const) {
               const sql = sqlFor(mode),
                 nativeState = mode === "unique-only" ? "23505" : rowState,
-                referenceState = mode === "row-only" ? rowState : "23505",
-                // Shipped's #assertInsertKeysAbsent contract checks the primary identity
-                // early; outside a write scope secondary terms reach the atomic commit
-                // check only after row validation. Keep both outcomes independent of PG.
-                shippedState = mode === "both" && key === "UNIQUE" ? rowState : referenceState;
+                referenceState = mode === "row-only" ? rowState : "23505";
               expect(
                 await state(() => core.execute(sql)),
                 `native ${mode}: row rules precede statement-end uniqueness`,
@@ -94,10 +83,6 @@ for (const seed of seedsFor("next-modify-unique-timing", [0xb629, 0xb62a]))
                 await state(() => pg.exec(sql)),
                 `PG ${mode}: immediate duplicate priority`,
               ).toBe(referenceState);
-              expect(
-                await state(() => shipped.run({ kind: "sql", sql })),
-                `shipped ${mode}: primary versus secondary timing`,
-              ).toBe(shippedState);
               const select = "SELECT * FROM unique_timing ORDER BY id",
                 nativeRows = await core.execute(select);
               if (!("batches" in nativeRows)) throw new Error("Missing native rows");
@@ -105,9 +90,6 @@ for (const seed of seedsFor("next-modify-unique-timing", [0xb629, 0xb62a]))
                 { id: 1, u: 1, v: 1 },
               ]);
               expect((await pg.query(select)).rows).toEqual([{ id: 1, u: 1, v: 1 }]);
-              expect((await shipped.run({ kind: "sql", sql: select })).rows).toEqual([
-                { id: 1, u: 1, v: 1 },
-              ]);
               expect(core.spill.bytesInUse).toBe(0);
             }
             await all(sqlFor("valid"));
@@ -115,9 +97,6 @@ for (const seed of seedsFor("next-modify-unique-timing", [0xb629, 0xb62a]))
               nativeRows = await core.execute(select);
             if (!("batches" in nativeRows)) throw new Error("Missing native success rows");
             expect(oracleRows(nativeRows)).toEqual((await pg.query(select)).rows);
-            expect(oracleRows(nativeRows)).toEqual(
-              (await shipped.run({ kind: "sql", sql: select })).rows,
-            );
             reach.reach(key);
             reach.reach(rule);
             reach.reach(form);
@@ -157,7 +136,6 @@ for (const seed of seedsFor("next-modify-unique-timing", [0xb629, 0xb62a]))
       reach.assertReached();
     } finally {
       await core.close();
-      await shipped.close();
       await pg.close();
     }
     expect(core.harness.governor.usedBytes).toBe(0);

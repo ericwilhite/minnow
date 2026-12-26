@@ -29,6 +29,10 @@ await pending.close();
 
 Every `LiveStore` implements React's `useSyncExternalStore` contract (`getSnapshot()` + `subscribe()`), so you can pass it straight into [`@minnowdb/react`](/docs/extensions/react) with zero wrapper code.
 
+An error that your subscriber throws is reported as the browser reports an error in an event listener: it appears in the console and reaches `window.onerror`. The other subscribers still run, and the live query keeps updating.
+
+Minnow does not cache query results: `db.query()` runs the query each time you call it. To show one result in several places, keep one live query open and read its snapshot.
+
 ## Snapshot lifecycle
 
 `store.getSnapshot()` always returns a stable object with one of three statuses:

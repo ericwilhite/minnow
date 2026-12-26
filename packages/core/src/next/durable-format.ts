@@ -46,6 +46,7 @@ import {
   VALUE_CODECS,
   VALUE_FORMATS,
   envelope,
+  freezeDeep,
   inherited,
   magic,
   requireBits,
@@ -867,13 +868,6 @@ export const DURABLE_FORMATS = {
 } as const satisfies Readonly<Record<string, Format>>;
 export type DurableFormatName = keyof typeof DURABLE_FORMATS;
 
-/** Persisted hints/scratch are swept/rebuilt, never recovery authorities or supported formats. */
-export const PRIVATE_FORMATS = {
-  metadataJournal: 0x504d4e4d,
-  simulatedIdbWal: 0x4c41574d,
-  spillPage: 0x50534e4d,
-  scratchRanges: 0x524e534d,
-} as const;
 /** Canonical run v1 flags, full-key Bloom recipe and dictionary gzip bit. */
 export const RESERVED_MASKS = {
   directoryFlags: 7,
@@ -947,14 +941,8 @@ export function requireHeader(
 ): void {
   requireFields(format, durableFields(format), bytes, ErrorType);
 }
-function freeze(value: object): void {
-  for (const child of Object.values(value) as unknown[])
-    if (typeof child === "object" && child !== null) freeze(child);
-  Object.freeze(value);
-}
-freeze(DURABLE_FORMATS);
-freeze(DURABLE_CODECS);
-freeze(PRIVATE_FORMATS);
+freezeDeep(DURABLE_FORMATS);
+freezeDeep(DURABLE_CODECS);
 Object.freeze(RUN_CODEC);
 Object.freeze(RESERVED_MASKS);
 Object.freeze(CONDITIONAL_FORMAT);

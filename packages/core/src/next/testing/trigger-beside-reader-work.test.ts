@@ -15,7 +15,7 @@
  * Limits: one owner on the memory store.
  */
 import { afterEach, expect, it, vi } from "vitest";
-import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { ProtocolClient } from "../owner/client.js";
 import { NativeCommandRoot } from "../owner/command-root.js";
 import { MinnowDatabaseClient as DatabaseClient } from "../owner/database-client.js";

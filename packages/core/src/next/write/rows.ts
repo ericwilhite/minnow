@@ -10,7 +10,7 @@ import type { GroupRoot, PageEntry } from "../format/manifest.js";
 import { directoryCacheFor } from "../page/directory-cache.js";
 import { VALUE_PART_BYTES } from "../page/large-value.js";
 import { ChunkReader } from "../page/reader.js";
-import { layoutOf } from "../types.js";
+import { layoutOf, type PhysicalType } from "../types.js";
 import type { FlatVector, Vector, VectorData } from "../vector/vector.js";
 import { MemtableMemoryError, need, type Charge } from "./bytes.js";
 import { missingVector } from "./missing-value.js";
@@ -35,7 +35,7 @@ function groupWorkspaceBytes(columns: number, wanted: number): number {
 }
 
 /** The column vectors one memtable chunk or durable group supplies: a column the read does not
- * want has no entry (#70 round 9 review: a placeholder vector for every unused column of every
+ * want has no entry (a placeholder vector for every unused column of every
  * row, 9.9 MB for 512 rows of 32 columns). */
 type SourceVectors = ReadonlyArray<Vector | undefined>;
 
@@ -225,7 +225,7 @@ function wholePagesLargeInfo(
 /**
  * Rows `rowIds` of `table` as `readRows` reads them for replay, but only the columns in `read`
  * (an index build's key columns): every other column is its missing value, a constant, so no
- * page of it is read and nothing of it is copied (#70 round 8: an index build read every
+ * page of it is read and nothing of it is copied (an index build read every
  * column). Vectors stay in catalog order.
  */
 export function readIndexedRows(
@@ -234,7 +234,7 @@ export function readIndexedRows(
   budget: ByteBudget,
   read: ReadonlySet<number>,
 ): MaybePromise<{ readonly vectors: Vector[]; readonly charged: number }> {
-  // Replay charges what it gathers (#70 round 8: an index build's vectors were uncharged, 8 MiB
+  // Replay charges what it gathers (an index build's vectors were uncharged, 8 MiB
   // a chunk of 4 KiB keys): each group's gathered vectors while they are assembled, then the
   // assembled chunk, which stays charged to `budget` until the caller frees `charged`.
   const charges = { gathered: 0, assembled: 0 };
@@ -340,7 +340,7 @@ function readColumns(
     }
     return bytes;
   };
-  // Fund the read's workspace before building it (#70 round 9 review: it grew 9.9 MB before the
+  // Fund the read's workspace before building it (it grew 9.9 MB before the
   // read's first charge): first each row's share, then each chunk's or group's.
   let workspace = 0;
   const fund = (bytes: number): void => {
@@ -475,9 +475,8 @@ function readColumns(
         const memtable = (segment as unknown as { memtable: import("./memtable.js").Memtable })
           .memtable;
         if (memtable.published === null) {
-          // One list of views per chunk, shared by its rows: only the wanted columns' (an index
-          // build's keys: #70 round 8 review, 96 unsolicited views over 32 rows of four
-          // columns); the rest are never read and have no entry.
+          // One list of views per chunk, shared by its rows: only the wanted columns' (e.g. an
+          // index build's key columns); the rest are never read and have no entry.
           const views = new Map<number, SourceVectors>();
           let chunk = -1;
           let vectors: SourceVectors | undefined;
@@ -816,7 +815,10 @@ function readColumns(
         assembledCharge !== undefined &&
         !assembledCharge.allocate(totalVarlenCharge)
       )
-        throw new ReadDeniedError(shortfall(totalVarlenCharge + maxStreamingPart));
+        throw new ReadDeniedError(
+          shortfall(totalVarlenCharge + maxStreamingPart),
+          totalVarlenCharge,
+        );
 
       // 2b. Column-by-column single-copy assembly (all varlen outputs already charged above).
       const vectors: Vector[] = [];
@@ -1217,39 +1219,72 @@ async function scanDurableGroup(
       const vectors: Vector[] = columns.map((column) => missingVector(column, liveCount));
       for (const entry of readers) {
         const { colIdx, column, stored, reader } = entry;
-        await readWithBudget(() => reader.load(reader.pagesForRows(positions)));
-        await readWithBudget(() => reader.loadValuesOf(positions));
-        const bytes = reader.gatherBytes(positions);
-        const decimalInt128 = column.type.kind === "decimal" && reader.needsInt128;
-        const decimalSpecials = column.type.kind === "decimal" && reader.hasDecimalSpecials;
-        const targetData: VectorData =
-          column.type.kind === "decimal" && (decimalInt128 || decimalSpecials)
-            ? {
-                layout: "decimal",
-                scale: column.type.scale === null ? null : Math.max(0, column.type.scale),
-                scales: column.type.scale === null ? new Uint16Array(liveCount) : null,
-                coefficients: decimalInt128
-                  ? { repr: "int128", limbs: new Uint32Array(liveCount * 4) }
-                  : { repr: "int64", values: new BigInt64Array(liveCount) },
-                specials: decimalSpecials ? new Uint8Array(liveCount) : null,
-              }
-            : allocateData(column.type, liveCount, bytes, "int64");
-        const target: FlatVector = {
-          form: "flat",
-          type: column.type,
-          length: 0,
-          validity:
-            stored.statistics.nullCount === 0 ? null : new Uint32Array(Math.ceil(liveCount / 32)),
-          data: targetData,
-        };
-        reader.gather(positions, target, 0);
-        target.length = liveCount;
-        vectors[colIdx] = target;
+        vectors[colIdx] = await gatherGroupColumn(
+          reader,
+          column.type,
+          stored.statistics.nullCount,
+          positions,
+          readWithBudget,
+        );
       }
       const out = onChunk(vectors, null, rowIds, liveCount);
       if (out instanceof Promise) await out;
     }
   } finally {
     for (const entry of readers) entry.reader.close();
+  }
+}
+
+/**
+ * Loads the pages and out-of-line large values needed for `positions`, copies them into a fresh
+ * `FlatVector` (aliasing nothing in the reader's pages or value leases), and releases the reader's
+ * loaded pages and values before returning.
+ */
+export async function gatherGroupColumn(
+  reader: ChunkReader,
+  type: PhysicalType,
+  nullCount: number,
+  positions: Int32Array,
+  readWithBudget?: <T>(read: () => MaybePromise<T>) => MaybePromise<T>,
+): Promise<FlatVector> {
+  const count = positions.length;
+  const pageLoad =
+    readWithBudget !== undefined
+      ? readWithBudget(() => reader.load(reader.pagesForRows(positions)))
+      : reader.load(reader.pagesForRows(positions));
+  if (pageLoad instanceof Promise) await pageLoad;
+  const valueLoad =
+    readWithBudget !== undefined
+      ? readWithBudget(() => reader.loadValuesOf(positions))
+      : reader.loadValuesOf(positions);
+  if (valueLoad instanceof Promise) await valueLoad;
+  try {
+    const bytes = reader.gatherBytes(positions);
+    const decimalInt128 = type.kind === "decimal" && reader.needsInt128;
+    const decimalSpecials = type.kind === "decimal" && reader.hasDecimalSpecials;
+    const targetData: VectorData =
+      type.kind === "decimal" && (decimalInt128 || decimalSpecials)
+        ? {
+            layout: "decimal",
+            scale: type.scale === null ? null : Math.max(0, type.scale),
+            scales: type.scale === null ? new Uint16Array(count) : null,
+            coefficients: decimalInt128
+              ? { repr: "int128", limbs: new Uint32Array(count * 4) }
+              : { repr: "int64", values: new BigInt64Array(count) },
+            specials: decimalSpecials ? new Uint8Array(count) : null,
+          }
+        : allocateData(type, count, bytes, "int64");
+    const target: FlatVector = {
+      form: "flat",
+      type,
+      length: 0,
+      validity: nullCount === 0 ? null : new Uint32Array(Math.ceil(count / 32)),
+      data: targetData,
+    };
+    reader.gather(positions, target, 0);
+    target.length = count;
+    return target;
+  } finally {
+    reader.release();
   }
 }

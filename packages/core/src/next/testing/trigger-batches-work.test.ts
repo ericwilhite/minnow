@@ -7,7 +7,7 @@
  * trigger-batches-pglite.test.ts's.
  */
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { NativeCommandRoot } from "../owner/command-root.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { MemoryAdmissionError } from "../memory-values.js";

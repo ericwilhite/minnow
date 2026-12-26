@@ -1,5 +1,5 @@
 /**
- * Sequences (access/write-path.ts `SequenceAccess`, ruling R4): values handed out from in-memory
+ * Sequences (access/write-path.ts `SequenceAccess`): values handed out from in-memory
  * blocks, each block reserved by a standalone sequence frame (a one-effect transaction) appended
  * to the log outside any open transaction. Calls stay synchronous when the bounded log queue
  * fits and otherwise wait for its drain before making values visible. They never wait for memory:
@@ -358,6 +358,40 @@ export class Sequences implements SequenceAccess {
     return this.nextFor(null, sequenceId, count, out, offset, signal);
   }
 
+  #withOverlay(
+    owner: object | null,
+    sequenceId: number,
+    signal: AbortSignal | undefined,
+    fromOverlay: () => number,
+    fromStore: () => MaybePromise<number>,
+  ): MaybePromise<number> {
+    const attempt = (): MaybePromise<number> => {
+      if (this.#mustWaitForTxReset(owner, sequenceId)) {
+        return this.#waitForTxReset(signal).then(() => {
+          this.host.check();
+          return attempt();
+        });
+      }
+      if (
+        owner !== null &&
+        owner === this.#txOwner &&
+        !this.#txResetsLocked &&
+        this.#txResets.has(sequenceId)
+      ) {
+        this.host.check();
+        return fromOverlay();
+      }
+      const res = this.#run(() => {
+        if (this.#txResets.has(sequenceId)) return RETRY_TX_RESET;
+        return fromStore();
+      });
+      if (res instanceof Promise)
+        return res.then((lsn) => (lsn === RETRY_TX_RESET ? attempt() : lsn));
+      return res === RETRY_TX_RESET ? attempt() : res;
+    };
+    return attempt();
+  }
+
   nextFor(
     owner: object | null,
     sequenceId: number,
@@ -366,33 +400,13 @@ export class Sequences implements SequenceAccess {
     offset: number,
     signal?: AbortSignal,
   ): MaybePromise<number> {
-    if (this.#mustWaitForTxReset(owner, sequenceId)) {
-      return this.#waitForTxReset(signal).then(() => {
-        this.host.check();
-        return this.nextFor(owner, sequenceId, count, out, offset, signal);
-      });
-    }
-    if (
-      owner !== null &&
-      owner === this.#txOwner &&
-      !this.#txResetsLocked &&
-      this.#txResets.has(sequenceId)
-    ) {
-      this.host.check();
-      return this.#nextFromOverlay(sequenceId, count, out, offset);
-    }
-    const res = this.#run(() => {
-      if (this.#txResets.has(sequenceId)) return RETRY_TX_RESET;
-      return this.#next(sequenceId, count, out, offset);
-    });
-    if (res instanceof Promise) {
-      return res.then((lsn) =>
-        lsn === RETRY_TX_RESET ? this.nextFor(owner, sequenceId, count, out, offset, signal) : lsn,
-      );
-    }
-    return res === RETRY_TX_RESET
-      ? this.nextFor(owner, sequenceId, count, out, offset, signal)
-      : res;
+    return this.#withOverlay(
+      owner,
+      sequenceId,
+      signal,
+      () => this.#nextFromOverlay(sequenceId, count, out, offset),
+      () => this.#next(sequenceId, count, out, offset),
+    );
   }
 
   #nextFromOverlay(sequenceId: number, count: number, out: Int64Values, offset: number): number {
@@ -491,31 +505,13 @@ export class Sequences implements SequenceAccess {
     isCalled: boolean,
     signal?: AbortSignal,
   ): MaybePromise<number> {
-    if (this.#mustWaitForTxReset(owner, sequenceId)) {
-      return this.#waitForTxReset(signal).then(() => {
-        this.host.check();
-        return this.setFor(owner, sequenceId, value, isCalled, signal);
-      });
-    }
-    if (
-      owner !== null &&
-      owner === this.#txOwner &&
-      !this.#txResetsLocked &&
-      this.#txResets.has(sequenceId)
-    ) {
-      this.host.check();
-      return this.#setOverlay(sequenceId, value, isCalled);
-    }
-    const res = this.#run(() => {
-      if (this.#txResets.has(sequenceId)) return RETRY_TX_RESET;
-      return this.#set(sequenceId, value, isCalled);
-    });
-    if (res instanceof Promise) {
-      return res.then((lsn) =>
-        lsn === RETRY_TX_RESET ? this.setFor(owner, sequenceId, value, isCalled, signal) : lsn,
-      );
-    }
-    return res === RETRY_TX_RESET ? this.setFor(owner, sequenceId, value, isCalled, signal) : res;
+    return this.#withOverlay(
+      owner,
+      sequenceId,
+      signal,
+      () => this.#setOverlay(sequenceId, value, isCalled),
+      () => this.#set(sequenceId, value, isCalled),
+    );
   }
 
   /** DSL explicit values only move a counter forward, serialized with next/set under pressure. */
@@ -529,35 +525,21 @@ export class Sequences implements SequenceAccess {
     atLeast: bigint,
     signal?: AbortSignal,
   ): MaybePromise<number> {
-    if (this.#mustWaitForTxReset(owner, sequenceId)) {
-      return this.#waitForTxReset(signal).then(() => {
-        this.host.check();
-        return this.advanceFor(owner, sequenceId, atLeast, signal);
-      });
-    }
-    if (
-      owner !== null &&
-      owner === this.#txOwner &&
-      !this.#txResetsLocked &&
-      this.#txResets.has(sequenceId)
-    ) {
-      this.host.check();
-      const entry = this.#txResets.get(sequenceId);
-      if (entry !== undefined && entry.next >= atLeast) return 0;
-      return this.#setOverlay(sequenceId, atLeast - 1n, true);
-    }
-    const res = this.#run(() => {
-      if (this.#txResets.has(sequenceId)) return RETRY_TX_RESET;
-      const state = this.#state(sequenceId);
-      if (state.next >= atLeast) return state.blockLsn;
-      return this.#set(sequenceId, atLeast - 1n, true);
-    });
-    if (res instanceof Promise) {
-      return res.then((lsn) =>
-        lsn === RETRY_TX_RESET ? this.advanceFor(owner, sequenceId, atLeast, signal) : lsn,
-      );
-    }
-    return res === RETRY_TX_RESET ? this.advanceFor(owner, sequenceId, atLeast, signal) : res;
+    return this.#withOverlay(
+      owner,
+      sequenceId,
+      signal,
+      () => {
+        const entry = this.#txResets.get(sequenceId);
+        if (entry !== undefined && entry.next >= atLeast) return 0;
+        return this.#setOverlay(sequenceId, atLeast - 1n, true);
+      },
+      () => {
+        const state = this.#state(sequenceId);
+        if (state.next >= atLeast) return state.blockLsn;
+        return this.#set(sequenceId, atLeast - 1n, true);
+      },
+    );
   }
 
   #setOverlay(sequenceId: number, value: bigint, isCalled: boolean): number {

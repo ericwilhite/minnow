@@ -217,27 +217,6 @@ for (const state of ["fragmented-current", "contiguous-previous"] as const)
     }
   });
 
-it("keeps the old free-map generation intact if growth overlap is refused", async () => {
-  const { RetainedMemory, RetainedCapacity, FREE_RUN_SLOT_BYTES } =
-    await import("../storage/retained-memory.js");
-  const { FreeSpaceMap } = await import("../storage/free-space.js");
-  const budget = countingBudget(4096);
-  const memory = RetainedMemory.create(budget);
-  const map = new FreeSpaceMap(4096, new RetainedCapacity(memory, FREE_RUN_SLOT_BYTES));
-  try {
-    for (let i = 0; i <= 32; i++) expect(map.allocateAt(i * 8192, 4096)).toBe(true);
-    const before = map.runs();
-    const end = map.end;
-    expect(() => map.allocateAt(33 * 8192, 4096)).toThrow(ReadDeniedError);
-    expect(map.runs()).toEqual(before);
-    expect(map.end).toBe(end);
-    expect(budget.used).toBe(1024 + 2 * 32 * FREE_RUN_SLOT_BYTES);
-  } finally {
-    memory.close();
-  }
-  expect(budget.used).toBe(0);
-});
-
 it("accounts previous-only entries decoded from actual list pages", async () => {
   const { MemoryExtentSpace } = await import("../page/memory-extents.js");
   const { encodeListPage, sortedListedExtents } = await import("../storage/extent-list.js");

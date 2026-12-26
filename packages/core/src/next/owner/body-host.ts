@@ -1,7 +1,7 @@
 /** Concrete non-ending trigger/body host. Whole raw input and complete OLD rows seal before
  * mutations. Directory packets contain scalar identities; only three frames are resident. */
 import type { Snapshot } from "../access/snapshot.js";
-import { CardinalityViolationError } from "../access/modify.js";
+import { RepeatedTargetError, type CardinalityViolationError } from "../access/modify.js";
 import type { CommandToken, NativeRowHooks, RowImageRef } from "../access/statement-command.js";
 import type { PhysicalPlan } from "../ir/ir.js";
 import type { FlatVector, Vector } from "../vector/vector.js";
@@ -222,7 +222,7 @@ export class NativeBodyHost implements TriggerBodyHost {
     );
     pin.checkRead();
     if (repeated) {
-      if (root.onRepeat === "error") throw new CardinalityViolationError(root.tableId, row);
+      if (root.onRepeat === "error") throw new RepeatedTargetError(root.tableId, row);
       return false;
     }
     return true;

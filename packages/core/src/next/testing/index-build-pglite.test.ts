@@ -17,7 +17,7 @@
  * failures are write/index-build.test.ts's.
  */
 import { afterAll, afterEach, beforeEach, expect, vi } from "vitest";
-import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { createReach, INDEX_BUILD_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabase } from "../owner/database.js";

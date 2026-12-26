@@ -327,7 +327,7 @@ export class WriteCredits {
    * The owner's holdings as it lends them to a statement holding its turn (the engine's
    * `writerHoldings`): its own queued growth names them (`NativeGrantGroupOptions.owner`), so a
    * statement without the turn counts them by the same figure, beyond the owner's lifetime holding
-   * and the statement's pins (#71 r3 P1). Unbound, the growth names its accounts only.
+   * and the statement's pins. Unbound, the growth names its accounts only.
    */
   bindOwner(owner: () => LentHoldings): void {
     this.#owner = owner;
@@ -383,7 +383,7 @@ export class WriteCredits {
    * The owner's own work served and running now (a merge holding its credit, a flush writing),
    * beyond the work whose growth is queued (`queuedOwnWork`): the engine reports it. While any
    * runs, what this owner holds is finite: that work ends and returns it, and its end wakes the
-   * queue, so every bound is decided again then, exactly (R* PR 2, per-work release).
+   * queue, so every bound is decided again then, exactly (per-work release).
    */
   bindRunningWork(running: () => number): void {
     this.#runningWork = running;
@@ -555,7 +555,7 @@ export class WriteCredits {
     wait: OwnerMinimumWait = {},
   ): Promise<WriteCredits> {
     // What the caller keeps through this wait beside the owner's holdings (an import's funding,
-    // held until its reopen ends): counted here and named in the bound (#71 r6 P1).
+    // held until its reopen ends): counted here and named in the bound.
     const kept = () => wait.kept?.() ?? [];
     let keptBytes = 0;
     for (const grant of kept()) keptBytes += grant.held;
@@ -602,7 +602,7 @@ export class WriteCredits {
 
   /** Every grant the owner holds now: its four accounts and an active merge step. */
   grants(): readonly Grant[] {
-    // One array while the merge step stays (#71 r10 perf: the governor reads it on every walk).
+    // One array while the merge step stays (the governor reads it on every walk).
     if (this.#grantList === null) {
       const grants = [this.rows, this.metadata, this.commits, this.merge];
       if (this.#mergeActive !== null) grants.push(this.#mergeActive);
@@ -640,9 +640,9 @@ export class WriteCredits {
    *   resident commit writers are lifetime; merge buffers end with their merge). Their forecasts,
    *   minimum or grown, return only through `reclaimIdleForecasts`, which needs the turn free.
    *   Returning the idle merge
-   *   forecast to a statement's own query was measured (review #51): it admits queries while
+   *   forecast to a statement's own query was measured: it admits queries while
    *   another holder still holds memory, whose progress lanes are then sized from what is left
-   *   and whose step loans refuse (the result lane's sizing, statement-sizing PR 2), turning
+   *   and whose step loans refuse (the result lane's sizing), turning
    *   writes that waited and succeeded into 53200. Revisit with those lanes.
    *
    * Each account counts at most what it holds now: the owner never grows while it waits.
@@ -684,6 +684,17 @@ export class WriteCredits {
   /** Return idle estimates only; live buffers, public loans and the row working minimum stay. */
   reclaimRows(): number {
     const released = releaseIdle(this.rows, Math.max(this.#rowMinimum, this.#rowsKept));
+    if (released) this.#changed?.();
+    return released;
+  }
+
+  /** Return what is kept for the next write's rows and its commit window. The owner's flushes and
+   * merges use neither, so it may be asked for while they run; the next write asks for it again.
+   * Rows and buffers that are live, and a window whose frames are not logged yet, stay. */
+  reclaimWriteForecasts(): number {
+    const released =
+      releaseIdle(this.rows, Math.max(this.#rowsKept, this.#workingMinimum().rows ?? 0)) +
+      releaseIdle(this.commits, this.#commitFloor());
     if (released) this.#changed?.();
     return released;
   }
@@ -732,7 +743,7 @@ export class WriteCredits {
 
   /** Return idle credit above the owner's fixed floors (row minimum, commit window, merge floor,
    * and funded metadata headroom) once a flush settles and the writer turn is free. Keeps the
-   * commit and merge floors intact (review #51) while releasing multi-MiB post-flush spikes back
+   * commit and merge floors intact while releasing multi-MiB post-flush spikes back
    * to the governor before `#room` evicts hot page caches. Pass `reclaimRows = false` to trim
    * only commit/merge/metadata excess without disturbing a small row buffer. */
   reclaimIdleAboveFloors(includeRows = true): number {
@@ -834,7 +845,7 @@ export class WriteCredits {
     this.#rowWait = floor;
     this.#rowWaitHold = hold;
     // Woken only when the floor drops (here, or by its own release): a write step replaces its
-    // hold several times, and each wake costs a drain (#89 r2 review P3-3).
+    // hold several times, and each wake costs a drain.
     if (lowered) this.#changed?.();
     let released = false;
     return () => {
@@ -1167,8 +1178,7 @@ export class WriteCredits {
       let credits: readonly Grant[];
       let linked: ReturnType<typeof linkSignals> | null = null;
       // Listed inside the `try` whose `finally` unlists it: a throw before the wait (a listener,
-      // the signals' join) leaves nothing listed and the grants' own `free` installed (#131 gate
-      // P3-3).
+      // the signals' join) leaves nothing listed and the grants' own `free` installed.
       try {
         if (this.#ownWaits.size === 0) this.#watchFrees(true);
         this.#ownWaits.add(own);

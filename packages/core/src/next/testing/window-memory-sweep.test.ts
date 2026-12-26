@@ -10,7 +10,7 @@
  * another run. exec/window-flags-memory.test.ts refuses each growth of the peer flags in turn.
  */
 import { afterAll, expect, it, vi } from "vitest";
-import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { createReach, WINDOW_MEMORY_REACH } from "../../testing/reach.js";
 import { WindowOperator } from "../exec/window.js";
 import { MinnowDatabase } from "../owner/database.js";
