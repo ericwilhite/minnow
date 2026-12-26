@@ -18556,6 +18556,11 @@ export const SILENT_STORAGE_REACH = [
   "an import in the worker that is not stored",
   "an import in the worker that may be stored",
   "a page that cannot open again",
+  "a tab closed beside the owner",
+  "a strict close does not wait",
+  "close() said that rows may be lost",
+  "closed while the next owner starts",
+  "close() waited until the rows were stored",
 ] as const;
 
 /** A flush that meets the full disk beside a large commit (`full-storage-race-generated`). */

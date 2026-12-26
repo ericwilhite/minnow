@@ -168,7 +168,7 @@ export async function open(
       if (options.silence !== undefined) {
         const { channel, silentMs } = options.silence;
         url.searchParams.set("channel", channel);
-        url.searchParams.set("mode", silences.get(channel) ?? "none");
+        url.searchParams.set("mode", String(silences.get(channel) ?? "none"));
         if (silentMs !== undefined) url.searchParams.set("silentMs", String(silentMs));
       }
       const worker = new Worker(url, { type: "module" });

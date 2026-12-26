@@ -43,25 +43,45 @@ export class SilentIdb {
     for (const goOn of [...this.#held]) goOn();
   }
 
-  readonly factory = {
-    open: (name: string, version?: number) => {
-      const request = this.#factory.open(name, version);
-      request.addEventListener("success", () => {
-        this.#watch(request.result);
-      });
-      return request;
-    },
-    deleteDatabase: (name: string) => this.#factory.deleteDatabase(name),
-  } as unknown as IDBFactory;
+  readonly factory = this.#open(new AbortController().signal);
 
-  open(name: string): Promise<IdbDatabaseLike> {
-    return openIndexedDb(this.factory, name);
+  /**
+   * Opens `name` for a worker that is terminated when `killed` aborts: its transactions end
+   * unstored, but for those that commit already, and it starts no more.
+   */
+  open(name: string, killed = new AbortController().signal): Promise<IdbDatabaseLike> {
+    return openIndexedDb(this.#open(killed), name);
   }
 
-  #watch(native: IDBDatabase): void {
+  #open(killed: AbortSignal): IDBFactory {
+    return {
+      open: (name: string, version?: number) => {
+        const request = this.#factory.open(name, version);
+        request.addEventListener("success", () => {
+          this.#watch(request.result, killed);
+        });
+        return request;
+      },
+      deleteDatabase: (name: string) => this.#factory.deleteDatabase(name),
+    } as unknown as IDBFactory;
+  }
+
+  #watch(native: IDBDatabase, killed: AbortSignal): void {
     const transaction = native.transaction.bind(native);
+    const live = new Set<IDBTransaction>();
+    killed.addEventListener("abort", () => {
+      for (const tx of live)
+        try {
+          tx.abort();
+        } catch {
+          // It commits.
+        }
+    });
     native.transaction = (...args: Parameters<IDBDatabase["transaction"]>) => {
+      if (killed.aborted) throw new DOMException("The worker was terminated", "InvalidStateError");
       const tx = transaction(...args) as FakeTransaction;
+      live.add(tx);
+      for (const end of ["complete", "abort"]) tx.addEventListener(end, () => live.delete(tx));
       const start = tx._start.bind(tx);
       const abort = tx.abort.bind(tx);
       const stores =

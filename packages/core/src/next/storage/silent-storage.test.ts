@@ -1,7 +1,7 @@
 /**
  * What each user of the platform's storage gets when it stops answering.
  *
- * Law (storage/silence.ts; `OwnerLease`): the operation ends with `StorageUnresponsiveError`, and
+ * Law (silence.ts; `OwnerLease`): the operation ends with `StorageUnresponsiveError`, and
  * so does every later one of the connection; the lease can be released in bounded time, and the
  * next owner gets the store once storage answers. A transaction that shows a sign of life is never
  * given up, however long it takes.
@@ -13,7 +13,7 @@ import { createIndexedDbBackend, deleteIndexedDbDatabase } from "./indexeddb.js"
 import { deleteOpfsDatabase, type OpfsRootDirectoryLike } from "./opfs.js";
 import { chooseBackend } from "./select.js";
 import type { DeleteLockManagerLike } from "./owner-identity.js";
-import { silenceTiming } from "./silence.js";
+import { silenceTiming } from "../silence.js";
 import { SilentIdb, type Step } from "./silent-idb.test-support.js";
 import { SimLocks } from "./sim-disk.js";
 

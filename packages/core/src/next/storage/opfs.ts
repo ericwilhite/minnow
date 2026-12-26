@@ -99,7 +99,7 @@ import {
 import { LegacyDataError, scanOpfsEntries } from "./legacy-data.js";
 import { FileScratch, FileStoreSession, type FileSet } from "./file-store.js";
 import { estimatedRoom } from "./persistence.js";
-import { answered } from "./silence.js";
+import { answered } from "../silence.js";
 
 /** `FileSystemFileHandle`, as far as the backend uses it. */
 export interface OpfsFileHandleLike {

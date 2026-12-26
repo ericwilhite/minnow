@@ -3,13 +3,15 @@
  * COMMIT, reads, a cursor, a live query and maintenance, or an import, and that comes back early,
  * late or only after the next owner asks (`silent-idb.test-support.ts`).
  *
- * Law (docs, engine/errors, "Storage that stops answering"; storage/silence.ts):
+ * Law (docs, engine/errors, "Storage that stops answering"; silence.ts):
  * - everything that waits ends in bounded time, `close()` too, with a typed error;
  * - an error that says nothing took effect is true: its rows are not there, now or later. A write
  *   that was acknowledged is there. One whose outcome is unknown is there once or not at all;
  * - once storage answers again the database opens, in the same place or another, sound and
  *   writable, and what it holds does not change when a transaction of the old owner ends late;
- * - storage that is only slow fails nothing.
+ * - storage that is only slow fails nothing;
+ * - `close()` that succeeds has stored every acknowledged row. It waits for slow storage while
+ *   relaxed commits are not stored yet, and for nothing else.
  */
 import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createReach, SILENT_STORAGE_REACH } from "../../testing/reach.js";
@@ -19,7 +21,8 @@ import type { MinnowDatabaseClient } from "../owner/database-client.js";
 import { ImportPublishedError } from "../owner/errors.js";
 import { createIndexedDbBackend } from "../storage/indexeddb.js";
 import { StorageUnresponsiveError } from "../storage-errors.js";
-import { silenceTiming } from "../storage/silence.js";
+import { silenceTiming } from "../silence.js";
+import { STEP_DOWN_BOUND_MS } from "../owner/election.js";
 import { SilentIdb, type Step } from "../storage/silent-idb.test-support.js";
 import { FullStorageWorld } from "./full-storage.test-support.js";
 
@@ -85,11 +88,11 @@ const insert = (from: number, count = 1) =>
 function silentWorld(durability: "strict" | "relaxed") {
   const idb = new SilentIdb();
   const world = new FullStorageWorld({ store: "IndexedDB", durability });
-  world.wrap = () =>
+  world.wrap = (_, terminated) =>
     createIndexedDbBackend({
       name: "db",
       locks: world.locks,
-      database: () => idb.open("db"),
+      database: () => idb.open("db", terminated),
       releaseSettleMs: 40,
     });
   const open = async (place: "page" | "worker"): Promise<MinnowDatabaseClient> => {
@@ -97,7 +100,7 @@ function silentWorld(durability: "strict" | "relaxed") {
     await db.ready();
     return db;
   };
-  return { idb, open };
+  return { idb, world, open };
 }
 
 for (const seed of SEEDS)
@@ -351,4 +354,77 @@ for (const seed of SEEDS.slice(0, 16))
     }
     expect((await db.checkIntegrity()).ok).toBe(true);
     await db.close();
+  });
+
+for (const seed of SEEDS.slice(0, 16))
+  it(`closes without losing an acknowledged row in silence (seed ${String(seed)})`, async () => {
+    reach.beginHistory();
+    // Slow storage answers each step of a log write far inside this, and all of them too late for
+    // a close that does not wait.
+    silenceTiming.silentMs = 1_500;
+    const random = mulberry32(seed);
+    const durability = random() < 0.7 ? "relaxed" : "strict";
+    const where = random() < 0.3 ? "page" : "worker";
+    const storage = random() < 0.5 ? "slow" : "silent";
+    const { idb, world, open } = silentWorld(durability);
+    let db = await open(where);
+    await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, pad TEXT)");
+    await db.close();
+    db = await open(where);
+    const other = where === "worker" && random() < 0.5 ? world.tab().db : null;
+    await other?.ready();
+    const stall = () => {
+      const each = 330 + Math.floor(random() * 100);
+      idb.answer = ({ mode, stores }) =>
+        storage === "silent"
+          ? "never"
+          : mode === "readwrite" && stores.includes("log")
+            ? each
+            : "now";
+    };
+    if (durability === "relaxed") stall();
+    const acked: number[] = [];
+    const rows = 1 + Math.floor(random() * 4);
+    for (let id = 1; id <= rows; id++) {
+      await (random() < 0.5 ? (other ?? db) : db).execute(insert(id));
+      acked.push(id);
+    }
+    if (durability === "strict") stall();
+
+    if (other !== null && random() < 0.5) {
+      // The owner lives on in the first tab: this one has nothing to wait for.
+      const began = performance.now();
+      expect(await outcome("close() of a tab", other.close())).toMatchObject({ state: "done" });
+      expect(performance.now() - began).toBeLessThan(500);
+      reach.reach("a tab closed beside the owner");
+    }
+    if (random() < 0.5) {
+      await pause(silenceTiming.silentMs + Math.floor(random() * 1_000));
+      if (where === "worker" && durability === "relaxed" && db.status !== "ready")
+        reach.reach("closed while the next owner starts");
+    }
+    const began = performance.now();
+    const closed = await outcome("close()", db.close());
+    const took = performance.now() - began;
+    if (closed.state === "failed") {
+      expect(closed.error).toBeInstanceOf(StorageUnresponsiveError);
+      expect(closed.error).toMatchObject({ effect: "unknown" });
+      expect(storage).toBe("silent");
+    }
+    if (where === "worker" && durability === "strict") {
+      expect(closed.state).toBe("done");
+      expect(took).toBeLessThan(STEP_DOWN_BOUND_MS + 1_000);
+      reach.reach("a strict close does not wait");
+    }
+    if (storage === "silent") idb.recover();
+    else idb.answer = () => "now";
+    db = await open("page");
+    const held = await ids(db);
+    if (closed.state === "done") expect(held).toEqual(acked);
+    else expect(acked).toEqual(expect.arrayContaining(held));
+    if (durability === "relaxed")
+      if (closed.state === "failed") reach.reach("close() said that rows may be lost");
+      else if (took > STEP_DOWN_BOUND_MS) reach.reach("close() waited until the rows were stored");
+    await db.close();
+    await other?.close();
   });

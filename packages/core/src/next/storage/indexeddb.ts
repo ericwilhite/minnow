@@ -101,7 +101,7 @@ import {
 } from "./owner-identity.js";
 import { ByteStore, inOrder } from "./idb-bytes.js";
 import { indexedDbStores } from "./legacy-data.js";
-import { SilenceWatch } from "./silence.js";
+import { SilenceWatch } from "../silence.js";
 import type { ByteBudget, CacheMemory, EvictableCacheLike } from "./extents.js";
 import { IdbMetadataCache, type MetadataCacheBacking } from "./idb-metadata-cache.js";
 import { IdbScratchCache, idbScratchIoFloorBytesFor } from "./idb-scratch-cache.js";

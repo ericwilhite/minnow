@@ -7,16 +7,17 @@
  * is the mode now, and `silentMs` shortens the time the engine waits.
  */
 import "./resiliency-integrity-worker.js";
-import { silenceTiming } from "../../dist/next/storage/silence.js";
+import { silenceTiming } from "../../dist/next/silence.js";
 
 /**
  * `all`: no event arrives. `commits`: only those that say a write of the log completed do not, so
- * the commit is stored and nobody hears of it. `slow`: each transaction completes 600 ms late.
+ * the commit is stored and nobody hears of it. A number: each transaction completes so many ms late.
  */
-export type Silence = "none" | "all" | "commits" | "slow";
+export type Silence = "none" | "all" | "commits" | number;
 
 const parameters = new URL(self.location.href).searchParams;
-let mode = (parameters.get("mode") ?? "none") as Silence;
+const first = parameters.get("mode") ?? "none";
+let mode = (/^\d+$/u.test(first) ? Number(first) : first) as Silence;
 new BroadcastChannel(parameters.get("channel") ?? "").onmessage = (event: MessageEvent) => {
   mode = event.data as Silence;
 };
@@ -42,7 +43,8 @@ function filter(prototype: object, name: string, commits: boolean): void {
           ? null
           : (event: Event) => {
               if (mode === "all" || (mode === "commits" && commits && writesLog(this))) return;
-              if (commits && mode === "slow") setTimeout(() => handler.call(this, event), 600);
+              if (commits && typeof mode === "number")
+                setTimeout(() => handler.call(this, event), mode);
               else handler.call(this, event);
             },
       );

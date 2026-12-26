@@ -1,10 +1,10 @@
 /**
- * Law (storage/silence.ts): only silence of the platform while this worker runs counts. Storage
+ * Law (silence.ts): only silence of the platform while this worker runs counts. Storage
  * that shows a sign of life is never given up, however slow it is, and neither is storage whose
  * worker was paused; storage that shows none for 30 s is, once.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { StorageUnresponsiveError } from "../storage-errors.js";
+import { StorageUnresponsiveError } from "./storage-errors.js";
 import { answered, SilenceWatch, silenceTiming } from "./silence.js";
 
 let silent: number[] = [];

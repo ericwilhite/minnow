@@ -1,5 +1,5 @@
 /**
- * Notices storage that stopped answering: an operation the platform accepted and never ends, with
+ * Notices storage that stopped answering (and, for a page that closes, an owner worker that did): an operation the platform accepted and never ends, with
  * no event in between (WebKit can leave every IndexedDB transaction like that until the browser
  * restarts).
  *
@@ -10,7 +10,7 @@
  *
  * One timer per watch, and only while something is pending: an operation costs two calls.
  */
-import { StorageUnresponsiveError } from "../storage-errors.js";
+import { StorageUnresponsiveError } from "./storage-errors.js";
 
 /** Fixed for users; tests shorten it (ms). */
 export const silenceTiming = {

@@ -168,6 +168,8 @@ interface Resources {
   watchFullStorage(watch: StorageFullWatch): () => void;
   /** host.ts `OwnerEngineFactory.unsavedCommits`. */
   unsavedCommits(): StoreQuotaError | null;
+  /** host.ts `OwnerEngineFactory.owesCommits`. */
+  owesCommits(): boolean;
   closeStorage(): Promise<void>;
   close(): Promise<void>;
 }
@@ -960,6 +962,7 @@ async function openResources(
         };
       },
       unsavedCommits: () => path?.unsavedCommits ?? null,
+      owesCommits: () => path?.owesCommits ?? false,
       onFailure(listener) {
         failureListeners.add(listener);
         const existing = healthError();
@@ -1189,6 +1192,7 @@ export async function startNativeOwnerHost(
     watchFullStorage: (fence, watch) =>
       fence.resources?.watchFullStorage(watch) ?? (() => undefined),
     unsavedCommits: (fence) => fence.resources?.unsavedCommits() ?? null,
+    owesCommits: (fence) => fence.resources?.owesCommits() ?? false,
   };
   // The worker speaks its own build's whole range, whatever the page sent: `protocol` alone would
   // make it a single-version owner (host.ts) that refuses an older tab it can still serve.

@@ -8,7 +8,7 @@ import { test } from "./fixtures.js";
  * Law (docs, engine/errors, "Storage that stops answering"): what waits ends in bounded time with
  * `StorageUnresponsiveError`, whose effect is true; `close()` ends too; once storage answers again
  * the database works, for the same page and for a new open, and holds each acknowledged row once.
- * Storage that is only slow fails nothing.
+ * Storage that is only slow fails nothing. A `close()` that succeeds lost no acknowledged commit.
  */
 type Run = typeof import("../browser/next-owner/resiliency-integrity-run.js");
 const RUN = "/packages/core/browser/next-owner/resiliency-integrity-run.ts";
@@ -38,11 +38,20 @@ async function written(page: Page): Promise<unknown[]> {
 }
 
 /** An owner of 20,000 stored rows that has read none of them yet. */
-async function openCold(page: Page, silentMs?: number) {
+async function openCold(
+  page: Page,
+  silentMs?: number,
+  durability: "strict" | "relaxed" = "strict",
+) {
   await page.goto("/packages/core/browser/next-owner/blank.html");
   const name = `silent-${String(Date.now())}`;
   const silence = { channel: `${name}-events`, ...(silentMs === undefined ? {} : { silentMs }) };
-  const options = { store: "indexeddb", broker: false, silence } as const;
+  const options = {
+    store: "indexeddb",
+    broker: false,
+    silence,
+    settings: { durability },
+  } as const;
   const open = () => call(page, "open", name, options);
   expect(await open()).toMatchObject({ ok: true });
   for (const sql of [
@@ -118,7 +127,7 @@ test("close() ends when storage stops answering before it, and slow storage fail
 }) => {
   test.setTimeout(120_000);
   const { open, channel } = await openCold(page, 2_000);
-  await call(page, "setSilence", channel, "slow");
+  await call(page, "setSilence", channel, 600);
   for (let id = 100_001; id <= 100_005; id++)
     expect(await insert(page, id)).toMatchObject({ ok: true });
   await call(page, "setSilence", channel, "all");
@@ -127,5 +136,37 @@ test("close() ends when storage stops answering before it, and slow storage fail
   await call(page, "setSilence", channel, "none");
   expect(await open()).toMatchObject({ ok: true });
   expect(await written(page)).toEqual([100_001, 100_002, 100_003, 100_004, 100_005]);
+  expect(await call(page, "close")).toMatchObject({ ok: true });
+});
+
+test("close() with relaxed durability stores what it acknowledged, or says that it may be lost", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const { open, channel } = await openCold(page, undefined, "relaxed");
+  // The second row is written once the first is stored: later than a close that does not wait.
+  await call(page, "setSilence", channel, 4_000);
+  for (const id of [100_001, 100_002]) {
+    expect(await insert(page, id)).toMatchObject({ ok: true });
+    await page.waitForTimeout(100);
+  }
+  const slow = await call(page, "close");
+  expect(slow).toMatchObject({ ok: true });
+  expect(slow.ms).toBeGreaterThan(3_000);
+
+  await call(page, "setSilence", channel, "none");
+  expect(await open()).toMatchObject({ ok: true });
+  expect(await written(page)).toEqual([100_001, 100_002]);
+  await call(page, "setSilence", channel, "all");
+  expect(await insert(page, 100_003)).toMatchObject({ ok: true });
+  const silent = await call(page, "close");
+  expect(silent).toMatchObject({ ok: false, error: SILENT, effect: "unknown" });
+  expect(silent.ms).toBeGreaterThan(25_000);
+  expect(silent.ms).toBeLessThan(45_000);
+
+  await call(page, "setSilence", channel, "none");
+  expect(await open()).toMatchObject({ ok: true });
+  expect((await written(page)).slice(0, 2)).toEqual([100_001, 100_002]);
+  expect(await call(page, "checkIntegrity")).toMatchObject({ ok: true, report: { ok: true } });
   expect(await call(page, "close")).toMatchObject({ ok: true });
 });

@@ -48,7 +48,7 @@ import {
   refuseLegacyIndexedDb,
 } from "./legacy-data.js";
 import { MemoryBackend } from "./memory-store.js";
-import { answered } from "./silence.js";
+import { answered } from "../silence.js";
 import {
   createOpfsBackend,
   OPFS_NAMESPACE,

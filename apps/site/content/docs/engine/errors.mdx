@@ -118,13 +118,13 @@ A browser's IndexedDB can stop answering while your database is open: a transact
 | A write or `COMMIT` that was being stored                              | `"unknown"`  | It may be stored, even later. Open the database again and check before you repeat it. |
 | A write that had not started to be stored, or a transaction still open | `"none"`     | Nothing was stored. Repeat it once the database is open again.                        |
 | A query, cursor or live query                                          | `"none"`     | Run it again once the database is open again.                                         |
-| `db.close()` of a database opened with `MinnowDatabase.open()`         | `"unknown"`  | The database is closed, but the last writes may not be stored.                        |
+| `db.close()` with relaxed durability, or after `MinnowDatabase.open()` | `"unknown"`  | The database is closed, but the last writes may not be stored.                        |
 
 `classifyError()` reports `mayHavePublished: true` for `"unknown"` and `retryable: true` for `"none"`. With relaxed durability, writes that resolved shortly before can be lost too.
 
 After the error:
 
-- **In a worker,** Minnow stops the worker and the same client starts another one at the next request. `db.close()` waits for the calls under way, then ends within a few seconds. It does not reject, even if storage lost the last writes with relaxed durability.
+- **In a worker,** Minnow stops the worker and the same client starts another one at the next request. `db.close()` waits for the calls under way. With strict durability it then ends within a few seconds and succeeds: nothing can be lost. With relaxed durability it rejects if commits that resolved before may be lost.
 - **With `MinnowDatabase.open()`,** close the client and open the database again.
 - **If storage is still silent,** opening fails after about 5 seconds. Try again later, or ask the user to restart the browser.
 - **If storage wakes up,** a write from before either is there or is not. It is never stored twice, and it cannot damage the database.

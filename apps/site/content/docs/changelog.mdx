@@ -149,7 +149,9 @@ for the semver and stored-format compatibility policy.
 - **Lost connections.** A statement from a transaction whose connection ended is now always refused with
   `SessionLostError` when it is retried. Before, it could run outside its transaction.
 - **`close()`.** `db.close()` drops a transaction that has not started yet, and its promise rejects. It
-  rejects with `StoreQuotaError` if commits with relaxed durability cannot be stored.
+  never succeeds when commits with relaxed durability may be lost: it waits for slow storage, and
+  rejects when storage is full (`StoreQuotaError`), storage stops answering
+  (`StorageUnresponsiveError`) or the worker does (`OutcomeUnknownError`).
 - **Imports that were stored but reported as not stored.** If the imported database was stored but a
   later step failed, `importSnapshot()` now fails with `ImportPublishedError`
   (`MINNOW_IMPORT_PUBLISHED`, SQLSTATE `40003`, `mayHavePublished: true`, `retryable: false`). Before, it

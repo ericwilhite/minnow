@@ -1,6 +1,6 @@
 import { LegacyDataError } from "../storage-errors.js";
 import { StoreCorruptionError } from "./contract.js";
-import { answered } from "./silence.js";
+import { answered } from "../silence.js";
 
 /** Defined once in next/storage-errors.ts: storage, owner and client share the same class. */
 export { LegacyDataError };
