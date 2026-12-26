@@ -9,8 +9,33 @@ import { reclaimingReader } from "./reclaim-reader.js";
 import { ReservedGrant } from "./admission.js";
 import { StepLoans } from "../memory/step-loans.js";
 import { ReadStep } from "./read-step.js";
-import { WorkingSet } from "../memory/working-set.js";
+import { admitWorkingSet } from "../memory/working-set.js";
+import type { Grant, MemoryGovernor } from "../memory/governor.js";
 import { yieldTask } from "../task.js";
+
+class WorkingSet {
+  private constructor(readonly parts: readonly Grant[]) {}
+  static async admit(
+    governor: MemoryGovernor,
+    sizes: readonly number[],
+    signal?: AbortSignal,
+  ): Promise<WorkingSet> {
+    const grants = await admitWorkingSet(governor, {
+      label: "execution/whole-minimum",
+      includesProgress: true,
+      grants: sizes.map((minimumBytes, index) => ({
+        label: `part#${String(index)}`,
+        minimumBytes,
+        spillable: false,
+      })),
+      ...(signal ? { signal } : {}),
+    });
+    return new WorkingSet(grants);
+  }
+  close(): void {
+    for (const grant of this.parts) grant.close();
+  }
+}
 
 it.each(seedsFor("next-bounded-read-steps", [0xc411, 0xc412]))(
   "two or more admitted executions pin input and request more without shared headroom (seed %i)",

@@ -13,7 +13,7 @@ import { encodeArrayValue } from "../vector/array-value.js";
 import { decodeRange, parsePage, type PageView } from "./decode.js";
 import { encodeDirectory, parseDirectory } from "./directory.js";
 import { chunkTagOf, PageFlag, ValueTag } from "./format.js";
-import { inflatePage } from "./gzip.js";
+import { inflateInto, inflatedLength } from "./gzip.js";
 import { PageEncoding } from "../format/manifest.js";
 import { DistinctSketch, validateSketch } from "./sketch.js";
 import { dataAddress } from "./reader.js";
@@ -352,7 +352,10 @@ const equalBytes = (a: Uint8Array, b: Uint8Array) =>
 async function raw(space: MemoryExtentSpace, chunk: ColumnChunk, page: PageEntry) {
   const start = dataAddress(chunk.data) + page.offset,
     bytes = space.bytes.slice(start, start + page.length);
-  return (page.encoding & PageEncoding.gzip) === 0 ? bytes : inflatePage(bytes);
+  if ((page.encoding & PageEncoding.gzip) === 0) return bytes;
+  const target = new Uint8Array(inflatedLength(bytes));
+  await inflateInto(bytes, target);
+  return target;
 }
 for (const seed of seedsFor("next-canonical-writer", [0xb2ad, 0xb2ae]))
   it(`round-trips the current writer corpus byte-identically seed ${String(seed)}`, async () => {

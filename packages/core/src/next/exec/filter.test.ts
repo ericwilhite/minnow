@@ -10,11 +10,7 @@ import type { Batch, FlatVector } from "../vector/vector.js";
 import { FilterOperator, ProjectOperator, conjuncts } from "./filter.js";
 import type { SlicedEvalNode } from "./kernels/json.js";
 import { OutputArena } from "./kernels/vectors.js";
-import {
-  ensureRowExpressionHost,
-  isRowSuspension,
-  setForcedRowYieldForTest,
-} from "./row-expr-host.js";
+import { ensureRowExpressionHost, isRowSuspension, RowRequest } from "./row-expr-host.js";
 import {
   BOOL,
   I32,
@@ -224,12 +220,13 @@ describe("filter and project", () => {
     };
     host.memory(node);
     let caught: unknown;
+    const previous = host.beginSuspendable();
     try {
-      host.evalOrSuspend(() =>
-        host.evaluate(node, { length: 1, selection: null, columns: [] }, null),
-      );
+      host.evaluate(node, { length: 1, selection: null, columns: [] }, null);
     } catch (error) {
       caught = error;
+    } finally {
+      host.endSuspendable(previous);
     }
     expect(isRowSuspension(caught)).toBe(true);
     expect(discarded).toBe(false);
@@ -276,7 +273,22 @@ describe("filter and project", () => {
       sink,
       host,
     );
-    setForcedRowYieldForTest(1);
+    const origEval = host.evaluate.bind(host);
+    let suspendedOnce = false;
+    vi.spyOn(host, "evaluate").mockImplementation((node, evalBatch, rows) => {
+      if (!suspendedOnce && host.volatileEpoch > 0 && !host.replaying) {
+        suspendedOnce = true;
+        const req = new RowRequest(node);
+        req.batch = evalBatch;
+        req.rows =
+          rows === null
+            ? null
+            : { rows: new Uint16Array(rows.rows.subarray(0, rows.count)), count: rows.count };
+        req.job = null;
+        throw req;
+      }
+      return origEval(node, evalBatch, rows);
+    });
     const origResume = host.resumeAsync.bind(host);
     const lateAbort = new Error("late abort after resume");
     vi.spyOn(host, "resumeAsync").mockImplementation(async (req, fn) => {
@@ -290,7 +302,7 @@ describe("filter and project", () => {
       await expect(filter.ready()).rejects.toThrow("late abort after resume");
       expect(pushed).toBe(0);
     } finally {
-      setForcedRowYieldForTest(0);
+      vi.restoreAllMocks();
       arena.close();
     }
   });

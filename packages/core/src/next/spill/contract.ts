@@ -7,7 +7,7 @@
  *   spill write is flushed for durability.
  * - The space is the backend's long-lived scratch space (`StorageBackend.scratch`, a
  *   `ScratchSpace`): OPFS's `spill` file, its sync handle opened at acquisition with the store's
- *   files; IndexedDB's dedicated `spill` object store (lead ruling R8), epoch-checked in every
+ *   files; IndexedDB's dedicated `spill` object store, epoch-checked in every
  *   transaction. Nothing is created or deleted per query: browsers do not return quota on truncate
  *   (Chromium, WebKit), so space is reused inside it. At startup, after the write path has
  *   recovered (format/manifest.ts "Startup order"), the whole space is free
@@ -39,7 +39,7 @@
  *   buffer; `read` borrows verified bytes that the caller accounts for but must not mutate or detach.
  *
  * ## Implementations
- * - The scratch service (storage track, phase 2: `spill/scratch-spill.ts`), for OPFS and
+ * - The scratch service (`spill/scratch-spill.ts`), for OPFS and
  *   IndexedDB alike: paged ownership and sorted/coalesced free ranges over the backend's
  *   `ScratchSpace`. Each `SpillFile` holds scalar chain coordinates; it extends its last extent when
  *   the space after it is free, so a run is written and read back sequentially

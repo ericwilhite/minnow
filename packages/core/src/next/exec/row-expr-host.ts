@@ -7,15 +7,17 @@
  * - Every variable output and transient scratch buffer is charged through `arena.charge`
  *   before allocation and freed on `retire()` / `arena.close()` or immediately on error/abort.
  * - Supports both synchronous evaluation (for `TableRules.check`/`generate` and direct
- *   synchronous callers) and cooperative R23 async evaluation (`evalAsync`) that yields to
+ *   synchronous callers) and cooperative async evaluation (`evalAsync`) that yields to
  *   the event loop on slice expiry and honours cancellation.
  */
 import { deterministicAdmissionError, MemoryAdmissionError } from "../memory-values.js";
 import { ValueTooLargeError, type Grant } from "../memory/governor.js";
+import { retryGuard } from "../memory/retry-guard.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { ReservedGrant } from "./admission.js";
 import { DeferredGrant } from "./deferred-grant.js";
 import type { Batch, Selection, Vector } from "../vector/vector.js";
+import { DeferredInitPlanError, PendingSequenceError } from "./kernels/compile.js";
 import {
   installJsonHost,
   type JsonHost,
@@ -70,28 +72,6 @@ function sameSelection(cached: SelectionSnapshot | undefined, rows: Selection | 
     if (a[i] !== b[i]) return false;
   }
   return true;
-}
-
-let forcedRowYieldEvery = 0;
-let forcedRowYieldTick = 0;
-
-/**
- * Test-only seam: forces `RowExpressionHost` to suspend deterministically every `every`
- * slice/node checkpoints (`0` disables).
- */
-export function setForcedRowYieldForTest(every: number): void {
-  forcedRowYieldEvery = every > 0 ? Math.floor(every) : 0;
-  forcedRowYieldTick = 0;
-}
-
-function shouldForceRowYield(): boolean {
-  return forcedRowYieldEvery > 0 && ++forcedRowYieldTick % forcedRowYieldEvery === 0;
-}
-
-class ForcedYieldSlice extends Slice {
-  override due(): boolean {
-    return shouldForceRowYield() || super.due();
-  }
 }
 
 export function isRowSuspension(error: unknown): error is RowRequest {
@@ -185,6 +165,49 @@ export async function ensurePoolRoom(
   }
 }
 
+/**
+ * Evaluates a pool-backed single-row expression callback, retrying on pending sequences,
+ * deferred initPlans (when `resolveInitPlan` is provided), and `ExpressionMemoryError`
+ * by growing `pool` under `grant`.
+ */
+export async function evalPoolWithRetry<T>(
+  options: {
+    readonly label: string;
+    readonly signal: AbortSignal;
+    readonly arena: OutputArena;
+    readonly pool: Pool;
+    readonly grant: Grant;
+    readonly host?: RowExpressionHost | undefined;
+    readonly resolveInitPlan?: ((slot: number) => Promise<void>) | undefined;
+  },
+  run: () => Promise<T> | T,
+): Promise<T> {
+  const { label, signal, arena, pool, grant, host, resolveInitPlan } = options;
+  const guard = retryGuard(label);
+  let need = 0;
+  for (;;) {
+    signal.throwIfAborted();
+    try {
+      return await run();
+    } catch (error) {
+      arena.retireVarlen();
+      if (error instanceof DeferredInitPlanError && resolveInitPlan !== undefined) {
+        await resolveInitPlan(error.slot);
+        continue;
+      }
+      if (error instanceof PendingSequenceError) {
+        await error.wait;
+        continue;
+      }
+      if (!(error instanceof ExpressionMemoryError)) throw error;
+      const denied = Math.max(error.bytes, host?.consumeDenied() ?? 0);
+      need = Math.max(need + Math.max(65536, denied), pool.room + denied);
+      guard.round(need);
+      await ensurePoolRoom(pool, grant, need, signal, host?.onRefuse);
+    }
+  }
+}
+
 /** Synchronous growth helper for a `Grant`-backed arena. */
 export function grantGrow(grant: Grant): (bytes: number) => boolean {
   return (bytes: number) => {
@@ -236,10 +259,7 @@ export class RowExpressionHost implements JsonHost {
   #progressBudget: ByteCharge | null = null;
 
   constructor(arena: OutputArena, options: RowExpressionHostOptions = {}) {
-    this.slice =
-      forcedRowYieldEvery > 0
-        ? new ForcedYieldSlice(YIELD_INTERVAL_MS)
-        : new Slice(YIELD_INTERVAL_MS);
+    this.slice = new Slice(YIELD_INTERVAL_MS);
     this.#arena = arena;
     this.#options = options;
     this.#variableCharge = arena.charge;
@@ -375,7 +395,7 @@ export class RowExpressionHost implements JsonHost {
       this.#values.delete(node);
       this.#valueRows.delete(node);
     }
-    if (this.#asyncMode || (this.#suspendable && shouldForceRowYield())) {
+    if (this.#asyncMode) {
       const request = this.#requests.get(node);
       if (request === undefined) throw new Error("Unregistered row expression kernel");
       request.batch = batch;
@@ -452,22 +472,6 @@ export class RowExpressionHost implements JsonHost {
     this.#suspendable = previous;
   }
 
-  /**
-   * Runs `fn` synchronously until a variable expression yields on slice expiry, in which case
-   * throws the suspended `RowRequest` so the caller can continue asynchronously via `resumeAsync`
-   * without adding async overhead to fast batches.
-   */
-  evalOrSuspend<T>(fn: () => T): T {
-    this.check();
-    if (this.#nodes.length === 0) return fn();
-    const previous = this.beginSuspendable();
-    try {
-      return fn();
-    } finally {
-      this.#suspendable = previous;
-    }
-  }
-
   /** Finishes a suspended `RowRequest` cooperatively and completes `fn` in async mode. */
   async resumeAsync<T>(suspended: RowRequest, fn: () => T): Promise<T> {
     const previous = this.#asyncMode;
@@ -494,26 +498,27 @@ export class RowExpressionHost implements JsonHost {
       } else {
         await this.#computeAsync(suspended);
       }
-      const maxReplays = Math.max(16, this.#nodes.length * 4);
-      for (let replays = 0; ; replays++) {
-        this.check();
-        try {
-          return fn();
-        } catch (error) {
-          if (!(error instanceof RowRequest)) throw error;
-          if (replays >= maxReplays) {
-            throw new Error(
-              "Row expression replay did not converge (non-deterministic selection)",
-              {
-                cause: error,
-              },
-            );
-          }
-          await this.#computeAsync(error);
-        }
-      }
+      return await this.#replayAsync(fn);
     } finally {
       this.#asyncMode = previous;
+    }
+  }
+
+  async #replayAsync<T>(fn: () => T): Promise<T> {
+    const maxReplays = Math.max(16, this.#nodes.length * 4);
+    for (let replays = 0; ; replays++) {
+      this.check();
+      try {
+        return fn();
+      } catch (error) {
+        if (!(error instanceof RowRequest)) throw error;
+        if (replays >= maxReplays) {
+          throw new Error("Row expression replay did not converge (non-deterministic selection)", {
+            cause: error,
+          });
+        }
+        await this.#computeAsync(error);
+      }
     }
   }
 
@@ -557,7 +562,7 @@ export class RowExpressionHost implements JsonHost {
     }
   }
 
-  /** Evaluates `fn` with cooperative R23 slicing for every variable expression it triggers. */
+  /** Evaluates `fn` with cooperative slicing for every variable expression it triggers. */
   async evalAsync<T>(fn: () => T): Promise<T> {
     this.check();
     if (this.#nodes.length === 0) return fn();
@@ -575,25 +580,8 @@ export class RowExpressionHost implements JsonHost {
     if (this.#nodes.length === 0) return fn();
     const previous = this.#asyncMode;
     this.#asyncMode = true;
-    const maxReplays = Math.max(16, this.#nodes.length * 4);
     try {
-      for (let replays = 0; ; replays++) {
-        this.check();
-        try {
-          return fn();
-        } catch (error) {
-          if (!(error instanceof RowRequest)) throw error;
-          if (replays >= maxReplays) {
-            throw new Error(
-              "Row expression replay did not converge (non-deterministic selection)",
-              {
-                cause: error,
-              },
-            );
-          }
-          await this.#computeAsync(error);
-        }
-      }
+      return await this.#replayAsync(fn);
     } finally {
       this.#asyncMode = previous;
     }

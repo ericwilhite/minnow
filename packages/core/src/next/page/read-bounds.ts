@@ -260,11 +260,10 @@ export function readsEveryColumn(
 // No registry entry or wrapper is allocated for a synchronous sizing result.
 const sizingJobs = new WeakMap<AbortSignal, Set<Promise<unknown>>>();
 
-/** Resource fence for the native execution's signal, separate from outcome completion. */
-/** Registers an asynchronous sizing job so `sizingSettled` waits for its readers to unwind; also
- * an aborted table scan's read still in flight (exec/table-scan.ts `retire`). Only an
- * Execution's own signal is awaited for it (exec/run.ts), and a native input's
- * (owner/native-input.ts). */
+/** Registers an asynchronous sizing job so `sizingSettled` waits for its readers to unwind (as a
+ * resource fence separate from outcome completion), and also tracks an aborted table scan's
+ * in-flight read (`exec/table-scan.ts` `retire`). Only an Execution's own signal (`exec/run.ts`)
+ * and a native input's (`owner/native-input.ts`) are awaited for it. */
 export function trackSizing<T>(signal: AbortSignal, result: MaybePromise<T>): MaybePromise<T> {
   if (result instanceof Promise) {
     let jobs = sizingJobs.get(signal);
@@ -342,6 +341,25 @@ function groupBoundCacheFor(pages: SpaceReader): Map<string, CachedGroupBound> {
   return cache;
 }
 
+function validCachedGroupBound(
+  groupBounds: Map<string, CachedGroupBound>,
+  key: string,
+  root: BlobRef,
+  governor: MemoryGovernor,
+  pages: SpaceReader,
+): CachedGroupBound | undefined {
+  const hit = groupBounds.get(key);
+  const availableRoom = governor.capBytes - governor.reserveBytes - governor.usedBytes;
+  if (
+    hit === undefined ||
+    hit.minSizingCap > availableRoom ||
+    hit.minSizingCap > governor.capBytes ||
+    pages.peek(root) === null
+  )
+    return undefined;
+  return hit;
+}
+
 function groupBoundKey(
   tableId: number,
   root: BlobRef,
@@ -408,7 +426,6 @@ export function boundSource(
         };
         const visits = lazy.segmentCount ?? table.segments.length;
         const groupBounds = groupBoundCacheFor(view.pages);
-        const availableRoom = governor.capBytes - governor.reserveBytes - governor.usedBytes;
         const columnsKey = source.columns.join(",");
         const batchRowsKey = source.batchRows ?? 0;
         let maximum = 0;
@@ -450,13 +467,14 @@ export function boundSource(
             spanRows,
             coarse,
           );
-          const hit = groupBounds.get(key);
-          if (
-            hit === undefined ||
-            hit.minSizingCap > availableRoom ||
-            hit.minSizingCap > governor.capBytes ||
-            view.pages.peek(segment.group.root) === null
-          ) {
+          const hit = validCachedGroupBound(
+            groupBounds,
+            key,
+            segment.group.root,
+            governor,
+            view.pages,
+          );
+          if (hit === undefined) {
             allHit = false;
             break;
           }
@@ -528,11 +546,10 @@ export function boundSource(
       remaining = source.rows;
     // Only the segments the source lists, when it lists them (a key read's, in ascending order):
     // the others are never touched, so a view that builds its segment wrappers on demand (a point
-    // read's recipe, write/view.ts `prepareRead`) builds none for them (#82 round 3: every key read
-    // built a wrapper per stored group, 2,049 beside 2,048 groups, kept by a transaction's view).
+    // read's recipe, write/view.ts `prepareRead`) builds none for them.
     const listed = source.segments;
     // One segment at a time when the view builds them so (`segmentAt`): a listed source reads
-    // only its own (#82 round 5 review, P2: a stored point read's sizing built every wrapper).
+    // only its own instead of building every wrapper in `table.segments`.
     const lazy = table as {
       readonly segmentAt?: (index: number) => (typeof table.segments)[number] | undefined;
       readonly segmentCount?: number;
@@ -703,7 +720,7 @@ export function boundSource(
             }
             if (!retry) {
               if (source.locators === undefined && resident > 0) unretainedMemory = true;
-              // B5's union of all measured prefixes bounds a short complete source,
+              // The union of all measured prefixes bounds a short complete source,
               // including shifted starts. A LIMIT covering only part of the physical
               // source cannot certify that union: retain the byte-target floor there.
               const covered = Math.max(totalOutput, largestOutput);
@@ -788,14 +805,14 @@ export function boundSource(
             )
           : null;
       if (segCacheKey !== null && groupBounds !== null) {
-        const hit = groupBounds.get(segCacheKey);
-        const availableRoom = governor.capBytes - governor.reserveBytes - governor.usedBytes;
-        if (
-          hit !== undefined &&
-          hit.minSizingCap <= availableRoom &&
-          hit.minSizingCap <= governor.capBytes &&
-          view.pages.peek(segment.group.root) !== null
-        ) {
+        const hit = validCachedGroupBound(
+          groupBounds,
+          segCacheKey,
+          segment.group.root,
+          governor,
+          view.pages,
+        );
+        if (hit !== undefined) {
           if (hit.maxBytes > maximum) maximum = hit.maxBytes;
           if (hit.io > io) io = hit.io;
           if (hit.largestValue > largestValue) largestValue = hit.largestValue;
@@ -1023,6 +1040,26 @@ export function boundSource(
               lease.release();
             }
           };
+          const noteIo = (bytes: number): void => {
+            const clamped = Math.min(MAX_READ_BYTES, bytes);
+            if (clamped > segIo) segIo = clamped;
+            if (clamped > io) io = clamped;
+          };
+          const noteValue = (bytes: number): void => {
+            if (bytes > segValueBytes) segValueBytes = bytes;
+            if (bytes > valueBytes) valueBytes = bytes;
+          };
+          const addWindowBytes = (
+            first: number,
+            last: number,
+            bytes: number,
+            encoded: number,
+          ): void => {
+            for (let w = first; w <= last; w++) {
+              held[w] = (held[w] ?? 0) + bytes;
+              encodedBytes[w] = (encodedBytes[w] ?? 0) + encoded;
+            }
+          };
           try {
             for (let c = 0; c < source.columns.length; c++) {
               const column = source.columns[c],
@@ -1090,19 +1127,13 @@ export function boundSource(
                           try {
                             directories += dirSize;
                             largestOpen = Math.max(largestOpen, chunk.directory.length);
-                            const dirIo = Math.min(MAX_READ_BYTES, chunk.directory.length);
-                            segIo = Math.max(segIo, dirIo);
-                            io = Math.max(io, dirIo);
+                            noteIo(chunk.directory.length);
                             if (dictionary !== null) {
                               const dictionaryBytes =
                                 2 * dictionary.length + 4 * dictionary.rowCount + 1024;
                               dictionaries += dictionaryBytes;
-                              const dictVal = single ? dictionary.length : dictionaryBytes;
-                              segValueBytes = Math.max(segValueBytes, dictVal);
-                              valueBytes = Math.max(valueBytes, dictVal);
-                              const dictIo = Math.min(MAX_READ_BYTES, dictionary.length);
-                              segIo = Math.max(segIo, dictIo);
-                              io = Math.max(io, dictIo);
+                              noteValue(single ? dictionary.length : dictionaryBytes);
+                              noteIo(dictionary.length);
                             }
                             let selectedHeld = 0,
                               selectedEncoded = 0;
@@ -1116,27 +1147,22 @@ export function boundSource(
                               const page = dirPages[pageIndex];
                               if (page === undefined || page.firstRow >= rows) break;
                               const encoded = page.length;
-                              const lane = isWide64 ? 8 * page.rowCount : 0;
-                              const pageIo = Math.min(MAX_READ_BYTES, encoded);
-                              segIo = Math.max(segIo, pageIo);
-                              io = Math.max(io, pageIo);
-                              segValueBytes = Math.max(segValueBytes, encoded);
-                              valueBytes = Math.max(valueBytes, encoded);
+                              const pageHeld =
+                                encoded + encoded + (isWide64 ? 8 * page.rowCount : 0) + 1024;
+                              noteIo(encoded);
+                              noteValue(encoded);
                               if (source.selectedRow) {
-                                selectedHeld = Math.max(
-                                  selectedHeld,
-                                  encoded + encoded + lane + 1024,
-                                );
+                                selectedHeld = Math.max(selectedHeld, pageHeld);
                                 selectedEncoded = Math.max(selectedEncoded, encoded);
                               } else {
-                                const first = Math.floor(page.firstRow / span),
-                                  last = Math.floor(
+                                addWindowBytes(
+                                  Math.floor(page.firstRow / span),
+                                  Math.floor(
                                     (Math.min(rows, page.firstRow + page.rowCount) - 1) / span,
-                                  );
-                                for (let w = first; w <= last; w++) {
-                                  held[w] = (held[w] ?? 0) + encoded + encoded + lane + 1024;
-                                  encodedBytes[w] = (encodedBytes[w] ?? 0) + encoded;
-                                }
+                                  ),
+                                  pageHeld,
+                                  encoded,
+                                );
                               }
                               if ((pi & 63) === 0 && pi > 0) {
                                 const pause = pauseIfDue(task);
@@ -1183,9 +1209,7 @@ export function boundSource(
               readers.push(reader);
               directories += budget.allocated - before;
               largestOpen = Math.max(largestOpen, chunk.directory.length);
-              const slowDirIo = Math.min(MAX_READ_BYTES, chunk.directory.length);
-              segIo = Math.max(segIo, slowDirIo);
-              io = Math.max(io, slowDirIo);
+              noteIo(chunk.directory.length);
               const dictionary = reader.directory.dictionary;
               if (dictionary) {
                 const ref = blobOf(chunk, dictionary);
@@ -1203,23 +1227,18 @@ export function boundSource(
                   : null;
                 if (decoded?.data.layout === "varlen") {
                   for (let row = 0; row < decoded.length; row++) {
-                    const rowLen =
-                      (decoded.data.offsets[row + 1] ?? 0) - (decoded.data.offsets[row] ?? 0);
-                    segValueBytes = Math.max(segValueBytes, rowLen);
-                    valueBytes = Math.max(valueBytes, rowLen);
+                    noteValue(
+                      (decoded.data.offsets[row + 1] ?? 0) - (decoded.data.offsets[row] ?? 0),
+                    );
                     if ((row & 1023) === 0) {
                       const pause = pauseIfDue(task);
                       if (pause) yield pause;
                     }
                   }
                 } else {
-                  const dictVal = single ? raw : dictionaryBytes;
-                  segValueBytes = Math.max(segValueBytes, dictVal);
-                  valueBytes = Math.max(valueBytes, dictVal);
+                  noteValue(single ? raw : dictionaryBytes);
                 }
-                const slowDictIo = Math.min(MAX_READ_BYTES, dictionary.length);
-                segIo = Math.max(segIo, slowDictIo);
-                io = Math.max(io, slowDictIo);
+                noteIo(dictionary.length);
               }
               let selectedHeld = 0,
                 selectedEncoded = 0,
@@ -1239,15 +1258,10 @@ export function boundSource(
                 if (page.firstRow >= rows) break;
                 const encoded = page.length;
                 let raw = encoded;
-                const lane =
-                  type.kind === "int64" || type.kind === "timestamp" || type.kind === "time"
-                    ? 8 * page.rowCount
-                    : 0;
+                const lane = isWide64 ? 8 * page.rowCount : 0;
                 const first = Math.floor(page.firstRow / span),
                   last = Math.floor((Math.min(rows, page.firstRow + page.rowCount) - 1) / span);
-                const slowPageIo = Math.min(MAX_READ_BYTES, encoded);
-                segIo = Math.max(segIo, slowPageIo);
-                io = Math.max(io, slowPageIo);
+                noteIo(encoded);
                 const need = pageNeed(page, question);
                 if (need !== PageNeed.none) {
                   const ref = blobOf(chunk, page);
@@ -1260,25 +1274,20 @@ export function boundSource(
                     raw = Math.max(encoded, budget.allocated - beforePage);
                     if (!page.largeRegion) {
                       const stop = Math.min(rows, page.firstRow + page.rowCount);
-                      const rowMax = reader.maxVarlenRowBytes(pageIndex, page.firstRow, stop);
-                      segValueBytes = Math.max(segValueBytes, rowMax);
-                      valueBytes = Math.max(valueBytes, rowMax);
+                      noteValue(reader.maxVarlenRowBytes(pageIndex, page.firstRow, stop));
                     }
                   }
                 }
-                if (!page.largeRegion && !question.longestValue) {
-                  segValueBytes = Math.max(segValueBytes, raw);
-                  valueBytes = Math.max(valueBytes, raw);
+                if (!page.largeRegion && !question.longestValue) noteValue(raw);
+                const pageHeld = encoded + raw + lane + 1024;
+                if (source.selectedRow) {
+                  selectedHeld = Math.max(selectedHeld, pageHeld);
+                  selectedEncoded = Math.max(selectedEncoded, encoded);
+                } else {
+                  addWindowBytes(first, last, pageHeld, encoded);
                 }
-                for (let w = first; w <= last; w++) {
-                  if (source.selectedRow) {
-                    selectedHeld = Math.max(selectedHeld, encoded + raw + lane + 1024);
-                    selectedEncoded = Math.max(selectedEncoded, encoded);
-                  } else {
-                    held[w] = (held[w] ?? 0) + encoded + raw + lane + 1024;
-                    encodedBytes[w] = (encodedBytes[w] ?? 0) + encoded;
-                  }
-                  if (page.largeRegion) {
+                if (page.largeRegion) {
+                  for (let w = first; w <= last; w++) {
                     const from = Math.max(w * span, page.firstRow),
                       to = Math.min(rows, (w + 1) * span, page.firstRow + page.rowCount);
                     // An enforced one-row scan never assembles all large values in
@@ -1302,21 +1311,16 @@ export function boundSource(
                     largestValue = Math.max(largestValue, large);
                     if (single) {
                       for (let row = from; row < to; row++) {
-                        const lv = reader.largeValueBytes(row, row + 1);
-                        segValueBytes = Math.max(segValueBytes, lv);
-                        valueBytes = Math.max(valueBytes, lv);
+                        noteValue(reader.largeValueBytes(row, row + 1));
                         if ((row & 1023) === 0) {
                           const pause = pauseIfDue(task);
                           if (pause) yield pause;
                         }
                       }
                     } else {
-                      segValueBytes = Math.max(segValueBytes, large);
-                      valueBytes = Math.max(valueBytes, large);
+                      noteValue(large);
                     }
-                    const largeIo = Math.min(MAX_READ_BYTES, large);
-                    segIo = Math.max(segIo, largeIo);
-                    io = Math.max(io, largeIo);
+                    noteIo(large);
                   }
                 }
                 reader.release([pageIndex]);

@@ -667,8 +667,8 @@ export function encodeFloatPage(
   let sawNumber = false;
   let constant = true;
   let first: number | null = null;
-  // Constant means one bit pattern, not one value: NaN payloads (and ±0) differ (review B2-p2i
-  // #2), so rows are compared as raw words, never as JS numbers.
+  // Constant means one bit pattern, not one value: NaN payloads (and ±0) differ, so rows are
+  // compared as raw words, never as JS numbers.
   const words = new Uint32Array(values.buffer, values.byteOffset, rows * (wide ? 2 : 1));
   let firstRow = -1;
   let allInt32NonNegZero = validity === null && wide;

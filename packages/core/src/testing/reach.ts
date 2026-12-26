@@ -17161,7 +17161,15 @@ export const LIVE_UPDATE_KEPT_KEYS_REACH = [
   "a chunk of 2,048 rows",
 ] as const;
 
-/** NUMERIC parameters from a client's numbers and text, against numeric_in and its typmod. */
+/** next/exec/parameters.test.ts: array parameters bound in slices against one piece. */
+export const ARRAY_SLICED_BIND_REACH = [
+  "accepted",
+  "longer than one piece",
+  "null past the first piece",
+  "nested",
+  "refused past the first piece",
+] as const;
+
 /** next/exec/parameters.test.ts: NUMERIC runs bound as batches against one slot at a time. */
 export const DECIMAL_RUN_BIND_REACH = [
   "accepted",
@@ -17174,6 +17182,7 @@ export const DECIMAL_RUN_BIND_REACH = [
   "refused before a run",
 ] as const;
 
+/** NUMERIC parameters from a client's numbers and text, against numeric_in and its typmod. */
 export const NUMERIC_CLIENT_BIND_REACH = [
   "number",
   "text",

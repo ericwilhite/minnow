@@ -36,8 +36,9 @@ import type { WorkQueue } from "./work-queue.js";
 type RecursiveRel = Extract<Rel, { op: "recursive" }>;
 type JoinRel = Extract<Rel, { op: "join" }>;
 
-const inputsOf = (rel: Rel): readonly Rel[] =>
-  rel.op === "recursive"
+/** Direct relational child nodes of `rel`. */
+export function childrenOf(rel: Rel): readonly Rel[] {
+  return rel.op === "recursive"
     ? [rel.base, rel.step]
     : rel.op === "apply"
       ? [rel.outer, rel.inner]
@@ -48,12 +49,13 @@ const inputsOf = (rel: Rel): readonly Rel[] =>
           : "input" in rel
             ? [rel.input]
             : [];
+}
 
 /** Whether `rel` reads work table `workTable`. */
 export function readsWorkTable(rel: Rel, workTable: number): boolean {
   return (
     (rel.op === "workTableScan" && rel.workTable === workTable) ||
-    inputsOf(rel).some((input) => readsWorkTable(input, workTable))
+    childrenOf(rel).some((input) => readsWorkTable(input, workTable))
   );
 }
 
@@ -62,7 +64,7 @@ export function recursesOverWideValues(rel: Rel): boolean {
   return (
     (rel.op === "recursive" &&
       rel.output.some(({ type }) => ["text", "bytes", "json", "array"].includes(type.kind))) ||
-    inputsOf(rel).some(recursesOverWideValues)
+    childrenOf(rel).some(recursesOverWideValues)
   );
 }
 
@@ -93,7 +95,7 @@ export function recursiveStep(rel: RecursiveRel): RecursiveStep {
     if (node.op === "recursive") return;
     if (node.op === "join" && keepsBuild(node) && !readsWorkTable(node.right, rel.workTable))
       keptJoins.add(node.id);
-    for (const input of inputsOf(node)) visit(input);
+    for (const input of childrenOf(node)) visit(input);
   };
   visit(rel.step);
   let node = rel.step;

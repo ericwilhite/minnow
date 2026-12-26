@@ -2,7 +2,7 @@
 import type { Grant, MemoryGovernor, NativeGrantGroupOptions } from "./governor.js";
 type ByteBudget = Pick<Grant, "allocate" | "free">;
 
-/** R6 keeps an uncontended admission synchronous. No buffer exists during this split.
+/** Uncontended admission stays synchronous; no buffer exists during this split.
  * If any synchronous part cannot be obtained, return EVERYTHING before the FIFO group wait.
  * This transfers only idle ordinary credit; it never moves a lease or live allocation. */
 export function admitWorkingSet(
@@ -127,29 +127,5 @@ export class MinimumBudget implements ByteBudget {
       throw new RangeError("minimum allocation underflow");
     this.owner.free(bytes);
     this.allocated -= bytes;
-  }
-}
-
-export class WorkingSet {
-  private constructor(readonly parts: readonly Grant[]) {}
-  static async admit(
-    governor: MemoryGovernor,
-    sizes: readonly number[],
-    signal?: AbortSignal,
-  ): Promise<WorkingSet> {
-    const grants = await admitWorkingSet(governor, {
-      label: "execution/whole-minimum",
-      includesProgress: true,
-      grants: sizes.map((minimumBytes, index) => ({
-        label: `part#${String(index)}`,
-        minimumBytes,
-        spillable: false,
-      })),
-      ...(signal ? { signal } : {}),
-    });
-    return new WorkingSet(grants);
-  }
-  close(): void {
-    for (const grant of this.parts) grant.close();
   }
 }

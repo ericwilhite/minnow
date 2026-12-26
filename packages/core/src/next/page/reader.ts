@@ -1,14 +1,14 @@
 /**
  * Reads one column chunk: its directory, then only the pages a row range or a selection needs.
- * This is the executor's `ChunkPages` (exec/scan.ts, ruling R14.4), opened over the extent
+ * This is the executor's `ChunkPages` (exec/scan.ts), opened over the extent
  * space's reader (storage/extents.ts `ExtentReader`: `read` with a lease, `peek` for hits).
  *
  * - **Verify once.** The space checks every blob's xxHash32 when its bytes come from storage and
  *   caches verified encoded blobs; the reader does not hash again. It parses each page (the
  *   structural checks of decode.ts) when it loads it; a loaded page decodes with no checks.
- * - **Synchronous when cached (rulings R6, R14.4).** `open`, `load` and `loadDictionary` return
+ * - **Synchronous when cached.** `open`, `load` and `loadDictionary` return
  *   a value, not a Promise, when every blob they need is resident: `peek` for stored pages, the
- *   inflated-page cache (`options.inflated`, R15.5) for gzip pages.
+ *   inflated-page cache (`options.inflated`) for gzip pages.
  * - **One load per page.** Concurrent `load`s of the same page (or of the dictionary) share one
  *   read: a page is in flight at most once, so no lease or charge is taken twice.
  * - **Memory.** Every byte the reader holds is charged to `options.budget`: leased bytes by the
@@ -24,7 +24,7 @@
  *   index directly, FOR pages too, delta pages walk at most one 128-row block per run of
  *   selected rows. `gatherCodes` does the same for dictionary codes.
  *
- * - **Out-of-line values (R15.4, large-value.ts).** A page slot may hold a pointer to a value of
+ * - **Out-of-line values (large-value.ts).** A page slot may hold a pointer to a value of
  *   up to 64 MiB stored as ≤ 1 MiB parts in the chunk's data. `load` reads pages only; a decode
  *   that reaches such a row needs its value loaded first (`loadValues` for a range,
  *   `loadValuesOf` for a selection; `ValueNotLoadedError` otherwise). Loading charges the parts
@@ -105,31 +105,19 @@ import type { BlobCache } from "../format/blob-cache.js";
 
 export { MAX_BLOB_BYTES, MAX_READ_BYTES };
 
-/**
- * Selection-aware decode: below this fraction of a span's rows, `gather` of the selected rows
- * beats `decodeRange` of the span; at or above it, decode the span densely and keep the
- * selection over it. Measured by scripts/pushdown-bench.mts on the W1M table's 30 projected
- * columns (gather / dense: 0.31 at 10 %, 0.74 at 30 %, 1.1–1.25 at 50–60 %, 2.2 at 70 % and up).
- */
-export const DENSE_SELECTION = 0.4;
-
-/** Whether `selected` rows of a `span`-row range should be decoded densely (`DENSE_SELECTION`). */
-export const prefersDense = (selected: number, span: number): boolean =>
-  selected >= span * DENSE_SELECTION;
-
 type Rows = Uint16Array | Uint32Array | Int32Array;
 export type MaybePromise<T> = T | Promise<T>;
 
 export interface ChunkReadOptions {
   /** Window work uses the owner task clock; no per-reader slice starts. */
   readonly task?: TaskWork;
-  /** Charged for every byte the reader holds (ruling R5). */
+  /** Charged for every byte the reader holds. */
   readonly budget: ByteBudget;
   readonly signal?: AbortSignal;
-  /** Where gzip pages stay inflated across loads and readers (R15.5); without it they inflate per load. */
+  /** Where gzip pages stay inflated across loads and readers; without it they inflate per load. */
   readonly inflated?: InflatedPageCache;
   /**
-   * Parsed chunk directories shared across readers (R15.7): a hit opens with no parse and no
+   * Parsed chunk directories shared across readers: a hit opens with no parse and no
    * read. Without it each `open` parses the directory.
    */
   readonly directories?: BlobCache<ChunkDirectory>;
@@ -428,11 +416,11 @@ export class ChunkReader {
   #values: Map<number, LoadedValue> | null = null;
   #valuesPending: Map<number, Promise<void>> | null = null;
   /**
-   * Bumped when a row's pending load is released (review B2-p2b #3): a load that completes for
+   * Bumped when a row's pending load is released: a load that completes for
    * an older generation gives its holds back instead of installing.
    */
   #generations: Map<number, number> | null = null;
-  /** `valueParts` streams not finished: `close` releases what they hold (review B2-p2b #2). */
+  /** `valueParts` streams not finished: `close` releases what they hold. */
   #streams: Set<Stream> | null = null;
   /** Each compiled predicate's matching dictionary codes, charged until `close`. */
   #codes: Map<CompiledPredicate, Uint32Array> | null = null;
@@ -489,7 +477,7 @@ export class ChunkReader {
   ): MaybePromise<ChunkReader> {
     const ref = chunk.directory;
     const cache = options.directories;
-    // A one-pass reader's pin leaves the directory's eviction order alone (review B2-p2h #2).
+    // A one-pass reader's pin leaves the directory's eviction order alone.
     const pinning = options.once === true ? PEEK_ONCE : undefined;
     const hit = cache?.pin(ref, pinning) ?? null;
     if (cache !== undefined && hit !== null) {
@@ -501,7 +489,7 @@ export class ChunkReader {
           hit.value.tag === chunkTagOf(chunk.type),
           "Page directory tag differs from the column type",
         );
-        // The entry was parsed for whichever chunk read it first (review B2-p2a #1).
+        // The entry was parsed for whichever chunk read it first.
         checkDirectoryWithin(hit.value, chunk.data.length);
         if (!options.budget.allocate(size)) throw new PageBudgetError(size);
         charged = true;
@@ -516,7 +504,7 @@ export class ChunkReader {
       }
     }
     const build = (bytes: Uint8Array): ChunkReader => {
-      // Charged from the header's page count before the parse builds anything (B2-2 #4).
+      // Charged from the header's page count before the parse builds anything.
       let charge = directoryChargeOf(sized(bytes, ref.length));
       if (!options.budget.allocate(charge + DECODE_MEMO_BYTES))
         throw new PageBudgetError(charge + DECODE_MEMO_BYTES);
@@ -697,9 +685,8 @@ export class ChunkReader {
     return true;
   }
 
-  /** Starts one read for `missing` (and the dictionary) and registers it as their pending load. */
   /**
-   * Loads pages of several readers through shared reads (increment 9): their pages, in the
+   * Loads pages of several readers through shared reads: their pages, in the
    * order of their addresses, go to the space in batches of up to `MAX_READ_BYTES`, so the
    * space coalesces neighbouring pages of different columns into large reads (a scan's window
    * over every column becomes a few large, nearly sequential reads). Every page is installed in
@@ -829,7 +816,7 @@ export class ChunkReader {
     };
     try {
       const jobs: TogetherJob[] = [];
-      // One page set per reader before any work (review B2-p2i #3): a reader named twice, or
+      // One page set per reader before any work: a reader named twice, or
       // overlapping page arrays, must not install a page twice (the second install would drop
       // the first's lease share without releasing it).
       const merged = new Map<ChunkReader, Set<number>>();
@@ -887,7 +874,7 @@ export class ChunkReader {
         if (reader.#options.task === undefined) {
           if (reader.#loadCached(missing, false)) continue;
         } else {
-          // Bounded cached installation keeps R6's sync path until the shared clock is due.
+          // Bounded cached installation keeps the sync path until the shared clock is due.
           for (let start = 0; start < missing.length; start += 128) {
             const pause = reader.#pause();
             if (pause !== undefined) yield pause;
@@ -998,6 +985,7 @@ export class ChunkReader {
     }
   }
 
+  /** Starts one read for `missing` (and the dictionary) and registers it as their pending load. */
   #start(missing: readonly number[], wantsDictionary: boolean): Promise<void> {
     const run = this.#loadRead(missing, wantsDictionary);
     if (missing.length > 0) {
@@ -1065,7 +1053,7 @@ export class ChunkReader {
         installed++;
       }
     } catch (error) {
-      // `#install` gave back the hold that failed (one owner per hold, B2-2 #3); the rest are ours.
+      // `#install` gave back the hold that failed (one owner per hold); the rest are ours.
       for (let k = installed + 1; k < found.length; k++) {
         const { bytes, pinned } = at(found, k);
         this.#options.budget.free(bytes.length);
@@ -1200,7 +1188,6 @@ export class ChunkReader {
     });
   }
 
-  /** Parses and installs one page or the dictionary; on failure, gives `held` back. */
   /**
    * Parses and installs one page or the dictionary; on failure, gives `held` back. `stored`: the
    * blob whose cached bytes `bytes` are (null for inflated bytes), whose cache entry may carry
@@ -1223,7 +1210,7 @@ export class ChunkReader {
         this.#dictionaryVector = dictionaryVector(dictionary, this.chunk.type);
       } else {
         // Validated against the chunk, its dictionary's domain included: every consumer
-        // (select, refine, gather, decode) relies on this one check (review B2-p2d #1), run once
+        // (select, refine, gather, decode) relies on this one check, run once
         // per cache residency when the page's descriptor rides on its cache entry.
         this.#pages[page] = this.#parse(entry, bytes, stored);
         this.#held[page] = held;
@@ -1253,8 +1240,8 @@ export class ChunkReader {
       return cached.view;
     const view = parsePage(bytes, entry, tag, scale, dictionarySize);
     // Only a view of the entry's own bytes may ride on the entry: parse copies a misaligned blob,
-    // and the space refuses bytes that are not the resident entry's (a one-pass read's private
-    // copy, review B2-p2g #3). A one-pass reader attaches nothing.
+    // and the space refuses bytes that are not the resident entry's (such as a one-pass read's
+    // private copy). A one-pass reader attaches nothing.
     if (cached === null && view.bytes === bytes && this.#options.once !== true)
       this.#space.attach?.(
         stored,
@@ -1306,7 +1293,7 @@ export class ChunkReader {
     return this.#options.once === true ? PEEK_ONCE : undefined;
   }
 
-  /** A cache hit; a one-pass reader's is not a use (review B2-p2g #2). */
+  /** A cache hit; a one-pass reader's is not a use. */
   #peek(ref: BlobRef): Uint8Array | null {
     return this.#options.once === true ? this.#space.peek(ref, PEEK_ONCE) : this.#space.peek(ref);
   }
@@ -1341,7 +1328,7 @@ export class ChunkReader {
    * `intern` may call back into the reader, but not `translationMap` with itself while its map is
    * being built (`TranslationReentryError`). If it closes the reader, the map is not kept and the
    * call throws `ReaderClosedError`. Whenever no map is recorded (a throw, a refused reentry, a
-   * close), its reservation is given back (review B2-p2g #1).
+   * close), its reservation is given back.
    */
   translationMap(
     intern: (bytes: Uint8Array, start: number, end: number) => number,
@@ -1356,7 +1343,7 @@ export class ChunkReader {
     const bytes = dictionary.size * 4;
     if (!this.#options.budget.allocate(bytes)) throw new PageBudgetError(bytes);
     // Provisional until every entry is interned and the reader is still open: otherwise (a
-    // throwing interner or allocation, review B2-p2f #1; a close from the interner, B2-p2g #1)
+    // throwing interner or allocation, or a close from the interner)
     // the reservation goes back and nothing is recorded.
     const building = (this.#building ??= new Set());
     building.add(intern);
@@ -1887,7 +1874,7 @@ export class ChunkReader {
    * of page release, or a charged copy if the page was peeked/inflated without a lease.
    * Out-of-line memory: one part, whatever the value's size. Retained leases stay charged whole.
    *
-   * **A failed stream is wholly invalid** (review B2-p2b #4). Every part is verified before it
+   * **A failed stream is wholly invalid.** Every part is verified before it
    * is yielded, but a later part may still fail (`StoreCorruptionError`, a refused budget, an
    * abort, `ReaderClosedError`): the consumer must then discard everything the stream gave it,
    * not keep a prefix. `loadValues` (and so `decodeRange` / `gather`) reads and verifies every
@@ -2204,7 +2191,7 @@ export class ChunkReader {
 
   /**
    * Installs a loaded value; gives it back instead (one owner per hold) when the reader closed
-   * (and refuses), when the row was released since the load began (review B2-p2b #3), or when
+   * (and refuses), when the row was released since the load began, or when
    * another load installed it first.
    */
   #installValue(job: ValueJob, value: LoadedValue): void {

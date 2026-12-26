@@ -36,7 +36,7 @@ import type { ChunkReadOptions } from "../page/reader.js";
  * - **Reserved working set.** Before decoding, the scan prepays the batch's working set: the
  *   out-of-line values it leases and every target buffer it grows (`ScanMemory`, which both the
  *   targets and the chunk readers charge, draws on that reserve first). A refusal halves the
- *   batch; for one row the scan borrows a progress loan (ruling R18.3, memory/governor.ts rule 5)
+ *   batch; for one row the scan borrows a progress loan (memory/governor.ts rule 5)
  *   for it, and repays it once its buffers and values are back: when that batch's borrow ends,
  *   or at once when the residual rejected the row (before the scan moves on or borrows again).
  * - A column the group predates reads `ColumnDef.missing` (a constant).
@@ -52,9 +52,9 @@ import type { ChunkReadOptions } from "../page/reader.js";
  * Read through `MemorySegmentScan` (exec/memory-scan.ts: one borrowed chunk at a time, zero copy
  * while resident); the whole filter is the residual there.
  *
- * ## Pacing and ending (ruling R23)
+ * ## Pacing and ending
  * - Work that emits nothing (ranges, chunks and groups filtered or pruned away) yields with a task
- *   once `yieldIntervalMs` has passed since the worker's task began (R23.5: the one task clock,
+ *   once `yieldIntervalMs` has passed since the worker's task began (using the shared task clock,
  *   stamped by that yield; nothing here starts a slice, not construction nor a `next()`), so a
  *   long run of rejected rows does not hold the owner.
  * - At the end of the table the scan releases everything it holds (readers, values, buffers,
@@ -228,7 +228,7 @@ function specForPrefix(
   return specForRows(rows, count);
 }
 
-/** At or above this share of a range's positions selected, decode the range densely (B2's 40 %). */
+/** At or above this share of a range's positions selected, decode the range densely (40 %). */
 export const DENSE_SELECTION = 0.4;
 
 /** What the scan counts (diagnostics, tests, benches). */
@@ -247,7 +247,7 @@ export interface ScanStats {
   /** Batches cut short by the byte target. */
   splits: number;
   loans: number;
-  /** Pushed conjuncts per chunk evaluated on encoded pages (B2), and on decoded values. */
+  /** Pushed conjuncts per chunk evaluated on encoded pages, and on decoded values. */
   encodedPredicates: number;
   decodedPredicates: number;
   /** Yields requested directly by this scan; reader-window task yields are not counted here. */
@@ -310,7 +310,7 @@ export interface TableScanOptions {
   readonly emitLocator: boolean;
   /** Kernels compile from here (its arena, parameter slots); `input` is ignored. */
   readonly context: CompileContext;
-  /** The pipeline grant's progress loans (R18.3); without them a refused single row fails. */
+  /** The pipeline grant's progress loans; without them a refused single row fails. */
   readonly loans?: { borrow(bytes: number): Promise<Loan> };
   /** Acquires temporary memory for a required single-row filter expression step, or throws a
    * properly classified `MemoryAdmissionError` (deterministic vs transient). */
@@ -323,7 +323,7 @@ export interface TableScanOptions {
   /** False: no pushdown, dense decode, the whole filter on decoded values (decode-then-filter). */
   readonly pushdown?: boolean;
   readonly targetBytes?: number;
-  /** Executor admission includes B3's complete publication-stable memory step. */
+  /** Executor admission includes the write path's complete publication-stable memory step. */
   readonly boundedMemory?: boolean;
   /**
    * Given the step in flight when the scan is aborted, which still holds what it reads (a read of
@@ -675,7 +675,7 @@ export class TableScan implements BatchSource {
   readonly #target: number;
   readonly #interval: number;
   readonly #intervalRows: number;
-  /** The worker's task clock, or a test's (R23.5): no slice start of its own. */
+  /** The worker's task clock, or a test's: no slice start of its own. */
   readonly #clock: TaskClock;
   readonly #readTask: TaskWork | undefined;
   #segment = 0;
@@ -696,12 +696,10 @@ export class TableScan implements BatchSource {
   /**
    * An injected `ChunkReads` is code outside the engine: each open gets an I/O target of its own
    * (`ioLink`), for its signal and its task's, so one reader's listener cannot keep another's
-   * cancellation from running (#84 round 6 review, P2: a group-wide target let one column's
-   * stopping listener hide the next column's cancel). They are released when their stored group
-   * closes (#84 round 5 review: kept until teardown, 128 links in a 16,384-row scan), and they
-   * share one identity (`signalIdentity`), so a factory's `loadTogether` still coalesces a
-   * group's readers across columns. The engine's own readers take the owned signal: they link
-   * each storage read themselves (exec/read-step.ts).
+   * cancellation from running. They are released when their stored group closes so links do not
+   * accumulate across a long scan, and they share one identity (`signalIdentity`), so a factory's
+   * `loadTogether` still coalesces a group's readers across columns. The engine's own readers take
+   * the owned signal: they link each storage read themselves (exec/read-step.ts).
    */
   readonly #injected: boolean;
   readonly #groupLinks = new Map<GroupSegment, IoLink[]>();
@@ -856,7 +854,7 @@ export class TableScan implements BatchSource {
   }
 
   next(): MaybePromise<SourceItem | null> {
-    // No slice starts here (R23.4, R23.5): a caller resuming at once (a resolved Promise, a
+    // No slice starts here: a caller resuming at once (a resolved Promise, a
     // microtask) is no task yield; only a yield begins the worker's task.
     const fast = this.#trySyncDense();
     if (fast !== undefined) return fast;
@@ -1042,7 +1040,7 @@ export class TableScan implements BatchSource {
 
   /**
    * Scan progress that emits nothing (ranges, chunks and groups filtered or pruned away) yields
-   * with a task once `yieldIntervalMs` has passed since the task began (rulings R23, R23.5: the
+   * with a task once `yieldIntervalMs` has passed since the task began (using the
    * worker's task clock, stamped by the yield itself), so a long run of rejected rows does not
    * hold the owner for the whole table. Nothing here starts a slice: not construction, not a
    * `next()`, which a caller may make again at once, in a microtask.
@@ -1335,55 +1333,7 @@ export class TableScan implements BatchSource {
       let batch = this.#normalizeMemoryBatch(item.batch);
       if (this.#sequenceAttempt !== null && this.#options.filter !== null) {
         this.#sequenceAttempt.value += 1;
-        let sel: Selection;
-        let seqLoan: Loan | null = null;
-        let seqNeed = 0;
-        const seqGuard = retryGuard("filter expression");
-        const prevSeqExact = arena.exactVarlenGrowth;
-        try {
-          for (;;) {
-            try {
-              sel = this.#memoryPredicate().select(batch);
-              break;
-            } catch (error) {
-              const liveVarlen = arena.retireVarlenBytes();
-              const resolve = this.#options.context.resolveInitPlan;
-              if (error instanceof DeferredInitPlanError && resolve !== undefined) {
-                yield resolve(error.slot);
-                continue;
-              }
-              if (error instanceof PendingSequenceError) {
-                yield error.wait;
-                continue;
-              }
-              if (error instanceof ExpressionMemoryError) {
-                arena.exactVarlenGrowth = true;
-                const required = liveVarlen + error.bytes;
-                const need =
-                  seqNeed === 0
-                    ? required
-                    : Math.max(required, seqNeed + Math.max(4096, error.bytes));
-                if (seqLoan !== null) {
-                  seqLoan.repay();
-                  seqLoan = null;
-                }
-                seqGuard.round(need);
-                const grown = yield* this.#growFilter(need);
-                if (grown === "denied")
-                  throw new MemoryAdmissionError("filter expression", error.bytes, 0);
-                seqLoan = grown;
-                seqNeed = need;
-                continue;
-              }
-              throw error;
-            } finally {
-              arena.retireVarlen();
-            }
-          }
-        } finally {
-          arena.exactVarlenGrowth = prevSeqExact;
-          seqLoan?.repay();
-        }
+        const sel = yield* this.#evalFilterWithRetry(() => this.#memoryPredicate().select(batch));
         if (sel.count === 0) {
           item.transfer?.release();
           yield* this.#pace();
@@ -1609,7 +1559,6 @@ export class TableScan implements BatchSource {
         if (chunk === null) throw new RangeError("Chunk vanished");
         const compiled = pushedColumn(
           column.pages,
-          chunk,
           predicate,
           at(this.#fallbacks, p),
           this.#options.encodedPushdown ?? true,
@@ -2403,7 +2352,7 @@ export class TableScan implements BatchSource {
   /**
    * Reserves the working set of decoding `spec` (`#workingSet`), so the decode cannot be refused
    * halfway. False when the grant refuses a batch of several rows (the caller decodes fewer); for
-   * one row, borrows a progress loan for it (R18.3), repaid when the batch's borrow ends.
+   * one row, borrows a progress loan for it, repaid when the batch's borrow ends.
    */
   *#reserveOutput(bytes: number, spec: DecodeSpec): Step<boolean> {
     if (this.#ownedMemory === this.#memory) return true;
@@ -2548,9 +2497,58 @@ export class TableScan implements BatchSource {
     }
   }
 
+  /** Slow-path single-row filter evaluation with initPlan, sequence, and growth retries. */
+  *#evalFilterWithRetry<T>(evaluate: () => T): Step<T> {
+    const arena = this.#options.context.arena;
+    let loan: Loan | null = null;
+    let need = 0;
+    const guard = retryGuard("filter expression");
+    const prevExact = arena.exactVarlenGrowth;
+    try {
+      for (;;) {
+        try {
+          return evaluate();
+        } catch (error) {
+          const liveVarlen = arena.retireVarlenBytes();
+          const resolve = this.#options.context.resolveInitPlan;
+          if (error instanceof DeferredInitPlanError && resolve !== undefined) {
+            yield resolve(error.slot);
+            continue;
+          }
+          if (error instanceof PendingSequenceError) {
+            yield error.wait;
+            continue;
+          }
+          if (error instanceof ExpressionMemoryError) {
+            arena.exactVarlenGrowth = true;
+            const required = liveVarlen + error.bytes;
+            const nextNeed =
+              need === 0 ? required : Math.max(required, need + Math.max(4096, error.bytes));
+            if (loan !== null) {
+              loan.repay();
+              loan = null;
+            }
+            guard.round(nextNeed);
+            const grown = yield* this.#growFilter(nextNeed);
+            if (grown === "denied")
+              throw new MemoryAdmissionError("filter expression", error.bytes, 0);
+            loan = grown;
+            need = nextNeed;
+            continue;
+          }
+          throw error;
+        } finally {
+          arena.retireVarlen();
+        }
+      }
+    } finally {
+      arena.exactVarlenGrowth = prevExact;
+      loan?.repay();
+    }
+  }
+
   /** Row-by-row residual fallback when vectorized evaluation exceeds arena memory. */
   *#selectResidualPrecise(residual: Predicate, batch: Batch): Step<Selection> {
-    const arena = this.#options.context.arena;
     const total = batch.selection?.count ?? batch.length;
     const out = (this.#residualOut ??= new Uint16Array(BATCH_ROWS));
     const single = (this.#residualOne ??= new Uint16Array(1));
@@ -2560,53 +2558,7 @@ export class TableScan implements BatchSource {
       const row = batch.selection !== null ? (batch.selection.rows[k] ?? 0) : k;
       single[0] = row;
       const oneBatch: Batch = { length: batch.length, columns: batch.columns, selection: oneSel };
-      let loan: Loan | null = null;
-      let need = 0;
-      let matched: Selection;
-      const guard = retryGuard("filter expression");
-      const prevExact = arena.exactVarlenGrowth;
-      try {
-        for (;;) {
-          try {
-            matched = residual.select(oneBatch);
-            break;
-          } catch (error) {
-            const liveVarlen = arena.retireVarlenBytes();
-            const resolve = this.#options.context.resolveInitPlan;
-            if (error instanceof DeferredInitPlanError && resolve !== undefined) {
-              yield resolve(error.slot);
-              continue;
-            }
-            if (error instanceof PendingSequenceError) {
-              yield error.wait;
-              continue;
-            }
-            if (error instanceof ExpressionMemoryError) {
-              arena.exactVarlenGrowth = true;
-              const required = liveVarlen + error.bytes;
-              const nextNeed =
-                need === 0 ? required : Math.max(required, need + Math.max(4096, error.bytes));
-              if (loan !== null) {
-                loan.repay();
-                loan = null;
-              }
-              guard.round(nextNeed);
-              const grown = yield* this.#growFilter(nextNeed);
-              if (grown === "denied")
-                throw new MemoryAdmissionError("filter expression", error.bytes, 0);
-              loan = grown;
-              need = nextNeed;
-              continue;
-            }
-            throw error;
-          } finally {
-            arena.retireVarlen();
-          }
-        }
-      } finally {
-        arena.exactVarlenGrowth = prevExact;
-        loan?.repay();
-      }
+      const matched = yield* this.#evalFilterWithRetry(() => residual.select(oneBatch));
       if (matched.count > 0) out[count++] = row;
     }
     return { rows: out, count };
@@ -2947,184 +2899,7 @@ export class TableScan implements BatchSource {
     from: number,
     to: number,
     owned?: OwnedColumn[],
-  ): Step<SourceItem | null> {
-    const span = to - from;
-    const all = this.#all;
-    const positions = this.#pending;
-    // Dense when enough of the range is selected and the whole range fits the byte target.
-    const fresh = group.fresh;
-    group.fresh = false;
-    const wanted = this.#rowsNeeded();
-    let dense =
-      fresh &&
-      span <= (group.oneInterval ? this.#intervalRows : BATCH_ROWS) &&
-      group.pendingCount >= span * DENSE_SELECTION &&
-      group.pendingCount <= wanted;
-    if (
-      dense &&
-      this.#options.pushdown !== false &&
-      this.#residual !== null &&
-      group.deferred.length === 0 &&
-      !group.owned &&
-      this.#residualColList.length > 0 &&
-      this.#nonResidualColList.length > 0
-    ) {
-      const late = yield* this.#tryDenseResidualLate(group, from, to, owned);
-      if (late.done) return late.item;
-      dense = false;
-    }
-    const count = group.pendingCount;
-    yield* this.#ensureColumnsOpen(group, all);
-    if (dense) {
-      // Sizing reads page headers: the range's pages first (no values yet).
-      yield* this.#loadPages(group, { from, to });
-      dense =
-        this.#bytesFor(group, { from, to }) <= this.#target &&
-        (yield* this.#prepay(group, { from, to }));
-    }
-    const columns: Vector[] = new Array<Vector>(this.#defs.length);
-    if (dense) {
-      yield* this.#decode(group, { from, to }, all, columns, owned, true);
-      let selection: Selection | null = null;
-      if (count < span) {
-        const s = this.#selection;
-        for (let k = 0; k < count; k++) s.rows[k] = (positions[k] ?? 0) - from;
-        s.count = count;
-        selection = s;
-      }
-      group.pendingCount = 0;
-      group.pendingAll = false;
-      let batch: Batch = { length: span, columns, selection };
-      if (group.deferred.length > 0) {
-        const kept = this.#applyDeferred(group, columns, span, batch.selection);
-        if (kept !== null) {
-          if (kept.count === 0) return null;
-          batch = { ...batch, selection: kept.count === span ? null : kept };
-        }
-      }
-      if (this.#residual !== null) {
-        const rows = yield* this.#selectResidual(batch);
-        this.stats.residualBatches += 1;
-        if (rows.count === 0) return null;
-        batch = { ...batch, selection: rows.count === span ? null : rows };
-      }
-      this.stats.denseBatches += 1;
-      return { batch: this.#withLocators(batch, group, (k) => from + k) };
-    }
-    const hasFilter =
-      !group.pendingFiltered && (this.#residual !== null || group.deferred.length > 0);
-    if (group.pendingAll && !hasFilter) {
-      const pendingFrom = group.pendingFrom;
-      let take = Math.min(count, wanted);
-      let takeSpec: DecodeSpec = { from: pendingFrom, to: pendingFrom + take };
-      yield* this.#loadPages(group, takeSpec);
-      for (;;) {
-        if (take <= 1) break;
-        const bytes = this.#bytesFor(group, takeSpec);
-        if (bytes <= this.#target) break;
-        take = Math.max(1, Math.min(take - 1, Math.floor((take * this.#target) / bytes)));
-        takeSpec = { from: pendingFrom, to: pendingFrom + take };
-      }
-      while (!(yield* this.#prepay(group, takeSpec))) {
-        take = Math.max(1, Math.floor(take / 2));
-        takeSpec = { from: pendingFrom, to: pendingFrom + take };
-      }
-      if (take < count) this.stats.splits += 1;
-      group.pendingFrom = pendingFrom + take;
-      group.pendingCount = count - take;
-      if (group.pendingCount === 0) {
-        group.pendingAll = false;
-        group.pendingFiltered = false;
-      }
-      yield* this.#decode(group, takeSpec, all, columns, owned, true);
-      this.stats.gatherBatches += 1;
-      return {
-        batch: this.#withLocators(
-          { length: take, columns, selection: null },
-          group,
-          (k) => pendingFrom + k,
-        ),
-      };
-    }
-    this.#ensurePending(group);
-    let take = !hasFilter ? Math.min(count, wanted) : count;
-    if (group.oneInterval) take = this.#inFirstInterval(take);
-    // One contiguity walk per batch: every later prefix reuses the classification.
-    let takeSpec = specForRows(positions, take);
-    yield* this.#loadPages(group, takeSpec);
-    // Gather: a prefix of the positions that fits the byte target (at least one row), then the
-    // grant (halving until it holds the prefix's working set, or one row under a loan).
-    for (;;) {
-      if (take <= 1) break;
-      const bytes = this.#bytesFor(group, takeSpec);
-      if (bytes <= this.#target) break;
-      const fewer = Math.max(1, Math.min(take - 1, Math.floor((take * this.#target) / bytes)));
-      takeSpec = specForPrefix(positions, fewer, takeSpec, take);
-      take = fewer;
-    }
-    while (!(yield* this.#prepay(group, takeSpec))) {
-      const fewer = Math.max(1, Math.floor(take / 2));
-      takeSpec = specForPrefix(positions, fewer, takeSpec, take);
-      take = fewer;
-    }
-    if (take < count) this.stats.splits += 1;
-    // The taken positions move to `#survivors` before `pending` is shifted (below).
-    const survivors = this.#survivors;
-    survivors.set(positions.subarray(0, take));
-    let kept = take;
-    let consumed = take;
-    let keptSpec: DecodeSpec | null = null;
-    if (hasFilter) {
-      // Deferred + residual columns first, for the candidates; the rest only for the survivors.
-      const first = all.filter(
-        (c) =>
-          this.#residualColumns.has(c) ||
-          group.deferred.some((p) => at(this.#pushed, p).column === c),
-      );
-      const probe: Vector[] = all.map(() => this.#placeholder);
-      const survTakeSpec: DecodeSpec =
-        "from" in takeSpec ? takeSpec : { rows: survivors, count: take };
-      yield* this.#decode(group, survTakeSpec, first, probe, undefined, true);
-      let rows: Selection | null =
-        group.deferred.length > 0 ? this.#applyDeferred(group, probe, take, null) : null;
-      if (this.#residual !== null && (rows === null || rows.count > 0)) {
-        rows = yield* this.#selectResidual({ length: take, columns: probe, selection: rows });
-        this.stats.residualBatches += 1;
-      }
-      if (rows !== null) {
-        kept = Math.min(rows.count, wanted);
-        if (rows.count > kept) consumed = (rows.rows[kept - 1] ?? 0) + 1;
-        for (let k = 0; k < kept; k++) survivors[k] = survivors[rows.rows[k] ?? 0] ?? 0;
-      } else {
-        // Every candidate passed: the rows kept are a prefix of the ones classified above.
-        kept = Math.min(take, wanted);
-        consumed = kept;
-        keptSpec = specForPrefix(survivors, kept, survTakeSpec, take);
-      }
-    } else {
-      keptSpec = "from" in takeSpec ? takeSpec : { rows: survivors, count: take };
-    }
-    // Consume the taken positions; keep the rest for the next batch.
-    positions.copyWithin(0, consumed, count);
-    group.pendingCount = count - consumed;
-    if (group.pendingCount === 0) group.pendingFiltered = false;
-    if (kept === 0) return null;
-    yield* this.#decode(group, keptSpec ?? specForRows(survivors, kept), all, columns, owned, true);
-    this.stats.gatherBatches += 1;
-    return {
-      batch: this.#withLocators(
-        { length: kept, columns, selection: null },
-        group,
-        (k) => survivors[k] ?? 0,
-      ),
-    };
-  }
-
-  protected *emitEncodedReserved(
-    group: OpenGroup,
-    from: number,
-    to: number,
-    owned?: OwnedColumn[],
+    tryEncoded = false,
   ): Step<SourceItem | null> {
     const span = to - from;
     const all = this.#all;
@@ -3158,7 +2933,7 @@ export class TableScan implements BatchSource {
       yield* this.#loadPages(group, { from, to });
       dense = this.#bytesFor(group, { from, to }) <= this.#target;
     }
-    if (dense) {
+    if (dense && tryEncoded) {
       const consumeRows =
         group.pendingAll && to <= LOCATOR_POSITIONS
           ? denseRowsView(from, to)
@@ -3170,6 +2945,8 @@ export class TableScan implements BatchSource {
         return null;
       }
       this.#ensurePending(group);
+    }
+    if (dense) {
       dense = yield* this.#prepay(group, { from, to });
     }
     if (dense) {
@@ -3226,7 +3003,7 @@ export class TableScan implements BatchSource {
         group.pendingAll = false;
         group.pendingFiltered = false;
       }
-      if (this.#options.pageConsumer !== undefined) {
+      if (tryEncoded && this.#options.pageConsumer !== undefined) {
         let consumeRows: Uint16Array;
         if (pendingFrom + take <= LOCATOR_POSITIONS) {
           consumeRows = denseRowsView(pendingFrom, pendingFrom + take);
@@ -3313,7 +3090,7 @@ export class TableScan implements BatchSource {
     group.pendingCount = count - consumed;
     if (group.pendingCount === 0) group.pendingFiltered = false;
     if (kept === 0) return null;
-    if (this.#consumePages(group, survivors, kept)) {
+    if (tryEncoded && this.#consumePages(group, survivors, kept)) {
       this.stats.gatherBatches++;
       return null;
     }
@@ -3554,6 +3331,6 @@ export class EncodedTableScan extends TableScan {
     to: number,
     owned?: OwnedColumn[],
   ): Step<SourceItem | null> {
-    return this.emitEncodedReserved(group, from, to, owned);
+    return super.emitReserved(group, from, to, owned, true);
   }
 }

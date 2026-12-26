@@ -3,7 +3,7 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import { createReach, GROUP_AGGREGATE_NATIVE_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
-import { readGroupAggregate, groupAggregateCoefficient } from "../page/group-aggregate.js";
+import { readGroupAggregates, groupAggregateCoefficient } from "../page/group-aggregate.js";
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { MemoryOpfs } from "../../testing/opfs-shim.js";
 import { createOpfsBackend } from "../storage/opfs.js";
@@ -77,14 +77,15 @@ for (const seed of seedsFor("next-group-aggregate-native", [0xb2e7, 0xb2e8]))
                 expect(column.aggregateSummary).not.toBeNull();
                 reach.reach("real stored source");
                 const read = async () => {
-                  const held = await readGroupAggregate(old.pages, segment.group, column, {
+                  const held = await readGroupAggregates(old.pages, segment.group, [column], {
                     budget: grant,
                   });
-                  if (held?.value.sum === null || held === null)
+                  const first = held?.values[0];
+                  if (first?.sum === null || first === undefined || held === null)
                     throw new Error("Missing native exact record");
                   try {
-                    expect(held.value.nonNullCount).toBe(segment.group.rowCount);
-                    expect(groupAggregateCoefficient(held.value.sum.coefficientBytes)).toBe(
+                    expect(first.nonNullCount).toBe(segment.group.rowCount);
+                    expect(groupAggregateCoefficient(first.sum.coefficientBytes)).toBe(
                       values
                         .slice(
                           segment.group.firstRowId - 1,
@@ -133,7 +134,7 @@ for (const seed of seedsFor("next-group-aggregate-native", [0xb2e7, 0xb2e8]))
                     const source = next.chunk(2);
                     if (source === null) throw new Error("Missing updated source");
                     expect(next.group.deletions).not.toBeNull();
-                    const held = await readGroupAggregate(fresh.pages, next.group, source, {
+                    const held = await readGroupAggregates(fresh.pages, next.group, [source], {
                       budget: grant,
                     });
                     try {

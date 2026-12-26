@@ -7,6 +7,17 @@ import {
 } from "../memory/governor.js";
 import { StepLoans } from "../memory/step-loans.js";
 
+/** Releases idle (unallocated, unloaned) credit held by `grant` above `keep`. */
+export function releaseIdle(grant: Grant, keep = 0): void {
+  const idle = grant.held - Math.max(keep, grant.allocated) - grant.loaned;
+  if (idle > 0) grant.release(idle);
+}
+
+/** Registers a reclaim listener that releases any idle credit held by `grant`. */
+export function returnIdleOnReclaim(grant: Grant): void {
+  grant.onReclaimRequest(() => releaseIdle(grant));
+}
+
 /**
  * A share of the plan's fixed reservation plus an ordinary, independent spillable grant for
  * growth and progress loans. Unstarted pipelines keep their share: a full hash build cannot

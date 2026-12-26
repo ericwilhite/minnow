@@ -1,12 +1,12 @@
 /**
- * Bounded slices of synchronous work (ruling R23.2), shared by the heavy operators: a deadline
+ * Bounded slices of synchronous work, shared by the heavy operators: a deadline
  * (`Slice`), jobs written as generators that yield when it is due or when they block
  * (`SlicedJob`), and the runner that gives the event loop a real task between slices.
  */
 import { TaskClock, afterYield, taskClock, yieldTask } from "./pipeline.js";
 
 /**
- * The deadline of synchronous work (R16.4, R23.2, R23.5): `due()` once `ms` have passed since the
+ * The deadline of synchronous work: `due()` once `ms` have passed since the
  * current **task** began, on the worker's task clock (pipeline.ts `TaskClock`). A slice keeps no
  * start of its own: every operator in a task shares the one bound. Long loops check it per chunk
  * of rows, never per element. `Slice(0)` is always due, `Slice(Infinity)` never; tests pass a
@@ -53,7 +53,7 @@ export type SlicedJob<T> = Generator<Promise<void> | void, T, void>;
  * no Promise). A due slice gets a task yield (`yieldTask`, never a resolved Promise) and a fresh
  * slice; a blocked job awaits its Promise, then takes a task yield if its slice is due by then.
  * A Promise that is already resolved (a downstream's `ready()` when its backpressure cleared in
- * this task) resumes the job in a microtask of the same task (R23.4), so the deadline still
+ * this task) resumes the job in a microtask of the same task, so the deadline still
  * holds there. `between()` (the abort check) runs at every resumption.
  */
 export function runSliced<T>(job: SlicedJob<T>, slice: Slice, between: () => void): T | Promise<T> {

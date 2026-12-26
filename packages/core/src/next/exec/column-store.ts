@@ -1,8 +1,7 @@
 /**
  * A chunked columnar store of rows an operator keeps past a batch's borrow: the build side of a
  * hash join, a spill partition read back, a spill page being filled, and the dense output batches
- * a join assembles. A shared exec/ file (ruling R20.2), owned by track B7: aggregation spill and
- * sort runs use it too.
+ * a join assembles. Shared across operators: aggregation spill and sort runs use it too.
  *
  * ## Shape
  * - One `FlatVector` per column per chunk. Chunk k holds rows `[k × chunkRows, (k + 1) ×
@@ -65,7 +64,7 @@ export const TIER_WIDE = 3;
 /** An omitted column's slot in the wide tier: it reads as a valid zero, and is released as one. */
 const WIDE_ZERO_BYTES = bigintBytes(0n);
 
-// A cache, not scratch (R23.1): each view is fixed by its array, so sharing it is safe.
+// A cache, not scratch: each view is fixed by its array, so sharing it is safe.
 const wordViews = new WeakMap<BigInt64Array, Int32Array>();
 
 /** The (lo, hi) Int32 words of a BigInt64Array, cached per array: no BigInt per read. */
@@ -489,28 +488,19 @@ export class ColumnStore {
 
   /** Uncreated chunk bytes (0 once chunk 0 exists) plus exact sequential peak of tier upgrades. */
   stepBytesForTiers(tiers: Uint8Array | undefined, sourceCols: readonly number[]): number {
-    const bytes = this.#chunkCount === 0 ? this.fixedBytes(1) : 0;
-    const totalChunks = Math.max(1, this.#chunkCount);
-    let net = 0;
-    let peak = 0;
-    for (let c = 0; c < this.#columns.length; c++) {
-      const column = this.#columns[c];
-      if (column === undefined || column.skipped) continue;
-      const src = sourceCols[c] ?? -1;
-      if (src < 0) continue;
-      const needTier = tiers?.[src] ?? 0;
-      if (needTier > column.tier) {
-        const before = this.#chunkBytes(column) * totalChunks;
-        const after = this.#chunkBytesAtTier(column, needTier) * totalChunks;
-        if (net + after > peak) peak = net + after;
-        net += after - before;
-      }
-    }
-    return bytes + peak;
+    return this.#stepBytesForTiers(sourceCols, tiers, null);
   }
 
   /** Uncreated chunk bytes (0 once chunk 0 exists) plus exact sequential peak of tier upgrades. */
   stepBytesFromStore(source: ColumnStore, sourceCols: readonly number[]): number {
+    return this.#stepBytesForTiers(sourceCols, undefined, source);
+  }
+
+  #stepBytesForTiers(
+    sourceCols: readonly number[],
+    tiers: Uint8Array | undefined,
+    source: ColumnStore | null,
+  ): number {
     const bytes = this.#chunkCount === 0 ? this.fixedBytes(1) : 0;
     const totalChunks = Math.max(1, this.#chunkCount);
     let net = 0;
@@ -520,7 +510,7 @@ export class ColumnStore {
       if (column === undefined || column.skipped) continue;
       const src = sourceCols[c] ?? -1;
       if (src < 0) continue;
-      const needTier = source.#col(src).tier;
+      const needTier = source !== null ? source.#col(src).tier : (tiers?.[src] ?? 0);
       if (needTier > column.tier) {
         const before = this.#chunkBytes(column) * totalChunks;
         const after = this.#chunkBytesAtTier(column, needTier) * totalChunks;
@@ -1341,7 +1331,6 @@ export class ColumnStore {
     const keep = Math.ceil(rows / this.chunkRows);
     for (const column of this.#columns) {
       while (column.chunks.length > keep) {
-        const k = column.chunks.length - 1;
         const chunk = column.chunks.pop();
         column.bitmaps.pop();
         column.used.pop();
@@ -1350,7 +1339,6 @@ export class ColumnStore {
         let bytes = this.#chunkBytes(column);
         if (column.layout === "varlen")
           bytes += (chunk.data as Varlen).bytes.length - this.#varlenInitial;
-        void k;
         this.#free(bytes);
       }
     }
@@ -1677,7 +1665,6 @@ function writeDecimal(target: Decimal, at: number, source: Decimal, slot: number
 
 /** One value: slot `slot` of `flat` (non-null) into slot `at` of chunk `target`. */
 function writeSlot(
-  column: Column,
   target: FlatVector,
   at: number,
   flat: FlatVector,
@@ -1732,7 +1719,6 @@ function writeSlot(
       return used;
     }
   }
-  void column;
 }
 
 /** Leaves `count` slots from `at` unwritten (a varlen column's values empty). */
@@ -2070,7 +2056,7 @@ function writeFromSource(
       continue;
     }
     if (target.validity !== null) setValidSlot(column, k, at + i);
-    used = writeSlot(column, target, at + i, source.flat, slot, used);
+    used = writeSlot(target, at + i, source.flat, slot, used);
   }
   column.used[k] = used;
 }
@@ -2154,36 +2140,22 @@ function writeFromStore(
     switch (out.layout) {
       case "int64": {
         const dst = out.values;
-        if (dst.repr !== (source.tier === TIER_SAFE ? "safe" : "int64")) break;
+        // `dst.repr === "safe" && source.tier === TIER_SAFE` was already handled by `gatherF64`.
+        if (dst.repr !== "int64" || source.tier === TIER_SAFE) break;
         let nulls = false;
-        if (dst.repr === "safe") {
-          const values = dst.values;
-          for (let i = 0; i < n; i++) {
-            const id = ids[rows.from + i] ?? -1;
-            if (id < 0) {
-              nulls = true;
-              continue;
-            }
-            values[at + i] =
-              ((chunks[id >>> shift]?.data as typeof out).values.values as Float64Array)[
-                id & mask
-              ] ?? 0;
+        const to = wordsOf(dst.values);
+        for (let i = 0; i < n; i++) {
+          const id = ids[rows.from + i] ?? -1;
+          if (id < 0) {
+            nulls = true;
+            continue;
           }
-        } else {
-          const to = wordsOf(dst.values);
-          for (let i = 0; i < n; i++) {
-            const id = ids[rows.from + i] ?? -1;
-            if (id < 0) {
-              nulls = true;
-              continue;
-            }
-            const from = wordsOf(
-              (chunks[id >>> shift]?.data as typeof out).values.values as BigInt64Array,
-            );
-            const slot = id & mask;
-            to[(at + i) * 2] = from[slot * 2] ?? 0;
-            to[(at + i) * 2 + 1] = from[slot * 2 + 1] ?? 0;
-          }
+          const from = wordsOf(
+            (chunks[id >>> shift]?.data as typeof out).values.values as BigInt64Array,
+          );
+          const slot = id & mask;
+          to[(at + i) * 2] = from[slot * 2] ?? 0;
+          to[(at + i) * 2 + 1] = from[slot * 2 + 1] ?? 0;
         }
         if (nulls || target.validity !== null)
           for (let i = 0; i < n; i++) {
@@ -2359,7 +2331,7 @@ function writeFromStore(
       continue;
     }
     if (target.validity !== null) setValidSlot(column, k, at + i);
-    used = writeSlot(column, target, at + i, chunk, slot, used);
+    used = writeSlot(target, at + i, chunk, slot, used);
   }
   column.used[k] = used;
 }

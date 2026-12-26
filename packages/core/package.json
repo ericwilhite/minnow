@@ -125,6 +125,7 @@
     "!dist/next/testing/**",
     "!dist/next/lower/memory-catalog.*",
     "!dist/next/spill/chaos-workload.*",
+    "!dist/next/page/memory-extents.*",
     "!dist/next/storage/sim-idb.*",
     "!dist/next/**/*.json",
     "!dist/storage/opfs/**",
