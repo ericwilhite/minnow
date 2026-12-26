@@ -106,7 +106,8 @@ export class NativeRows {
     for (const child of scope.statement.catalog.tables) {
       for (const fk of child.foreignKeys) {
         if (fk.enforced || fk.onUpdate === "follow") this.#parentTables.add(fk.parentTableId);
-        if (fk.onUpdate === "follow") this.#followParentTables.add(fk.parentTableId);
+        if (fk.onUpdate === "follow" || (fk.enforced && fk.onUpdate !== "noAction"))
+          this.#followParentTables.add(fk.parentTableId);
       }
     }
     this.#bytes = nativeRowMinimumBytes(columns, scope.frames, scope.rowEvents);
@@ -302,11 +303,11 @@ export class NativeRows {
           lease.release();
           binding.rules.retireGenerated();
         }
-        const hasFollowParent = event === "update" && this.#followParentTables.has(tableId);
         if (
           oldRowId !== null &&
           (scope.targets.hasCaptures ||
-            hasFollowParent ||
+            this.#enforcedFkTables.has(tableId) ||
+            this.#parentTables.has(tableId) ||
             scope.needsLineage?.(command, tableId) !== false)
         ) {
           await scope.targets.note(tableId, oldRowId, newRowId);

@@ -40,6 +40,8 @@ import { callsVolatile } from "./sequence-order.js";
 
 /** Work counters for tests (counts direct executions and fallbacks, never wall time). */
 export const directTriggerBodyWork = { directRuns: 0, fallbacks: 0 };
+/** Test switch to exercise the general query-in-body fallback path directly. */
+export const directTriggerBodyTuning = { enabled: true };
 
 /** Maximum target rows one direct keyed firing handles before falling back to streaming. */
 const DIRECT_MAX_MATCHES = 64;
@@ -543,6 +545,7 @@ export class DirectTriggerBody {
     catalog: CatalogView,
     ctx: DirectBodyContext,
   ): DirectTriggerBody | null {
+    if (!directTriggerBodyTuning.enabled) return null;
     const { root } = plan;
     if (
       root.op !== "modify" ||

@@ -572,7 +572,12 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
           for (const match of outcome.matches) {
             signal.throwIfAborted();
             locatorBuffer[0] = match.locator;
-            const cols: Vector[] = kind === "update" ? [locVec, ...match.assignedValues] : [locVec];
+            const cols: Vector[] =
+              kind === "update"
+                ? ruled
+                  ? [locVec, ...match.assignedValues, ...match.oldColumns]
+                  : [locVec, ...match.assignedValues]
+                : [locVec];
             const batch: Batch = { length: 1, selection: null, columns: cols };
             const knownOld =
               kind === "update" && colIds !== null
