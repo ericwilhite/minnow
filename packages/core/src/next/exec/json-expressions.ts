@@ -15,6 +15,7 @@ import {
   type JsonMemory,
   type SlicedEvalNode,
 } from "./kernels/json.js";
+import { isDataError } from "./kernels/kept-errors.js";
 import { OutputArena, type Compiled } from "./kernels/vectors.js";
 import {
   afterYield,
@@ -197,6 +198,8 @@ export class JsonExpressions implements Operator, JsonHost {
     return memory;
   }
   evaluate(node: SlicedEvalNode, batch: Batch, rows: Selection | null): Vector {
+    const failure = this.#failures.get(node);
+    if (failure !== undefined) throw failure;
     if (this.#completed.get(node) === this.#epoch) {
       // The owner records the exact vector, whose byte borrow lasts to the end of this row.
       const value = this.#values.get(node);
@@ -210,6 +213,8 @@ export class JsonExpressions implements Operator, JsonHost {
     throw request;
   }
   readonly #values = new Map<SlicedEvalNode, Vector>();
+  /** Errors of this row's values: raised where the value is read, which may keep them. */
+  readonly #failures = new Map<SlicedEvalNode, Error>();
   #check(): void {
     this.shared.signal?.throwIfAborted();
     if (this.#aborted) throw this.#reason;
@@ -272,6 +277,10 @@ export class JsonExpressions implements Operator, JsonHost {
             await error.wait;
             this.#check();
             continue;
+          }
+          if (isDataError(error)) {
+            this.#failures.set(request.node, error);
+            return;
           }
           if (!(error instanceof JsonRequest)) throw error;
           const dependencies = this.#dependencies.get(request.node);
@@ -347,6 +356,7 @@ export class JsonExpressions implements Operator, JsonHost {
       this.#pinned.clear();
       for (const node of this.#nodes) node.reset();
       this.#values.clear();
+      this.#failures.clear();
       if (this.slice.due()) {
         await yieldTask();
         afterYield(this.slice.clock);

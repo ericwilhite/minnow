@@ -57,6 +57,7 @@ export function supportsDomainCountSum(
     sum.args.length === 1 &&
     sum.args[0]?.op === "column" &&
     context.input[sum.args[0].index]?.kind === "float64" &&
+    sum.overflow === undefined &&
     rel.aggregates.every((a) => !a.distinct && a.filter === null && a.orderBy.length === 0) &&
     top !== undefined &&
     Number.isSafeInteger(top.count) &&

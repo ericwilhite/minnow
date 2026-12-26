@@ -396,7 +396,7 @@ export class AggregateOperator implements Operator {
       call.type,
       argument?.type ?? null,
       this.#charge,
-      { batchDictionaryMinMax, safeAverage },
+      { batchDictionaryMinMax, safeAverage, overflowIsNull: call.overflow === "null" },
     );
     let distinct: DistinctSet | ScalarByteDistinct | PrimitiveDistinct | null = null;
     let filter: Predicate | null;
