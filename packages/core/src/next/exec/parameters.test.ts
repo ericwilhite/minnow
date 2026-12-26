@@ -46,7 +46,7 @@ let pg: PGlite;
 beforeAll(async () => {
   pg = new PGlite();
   await pg.waitReady;
-  // The rebuild core's session time zone is UTC (types.ts), independent of the host's TZ.
+  // The engine's session time zone is UTC (types.ts), independent of the host's TZ.
   await pg.exec("SET TIME ZONE 'UTC'");
 }, 60_000);
 afterAll(async () => {

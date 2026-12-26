@@ -1,7 +1,6 @@
 /**
- * PostgreSQL 18's escape-string decoding, for next/ (the tokenizer calls it only under
- * `declaredTypesActive`; 0.x keeps its own decoding). One decoder for both forms that spell text
- * with escapes (PostgreSQL docs, sql-syntax-lexical, 4.1.2.2 and 4.1.2.3; scan.l and parser.c):
+ * PostgreSQL 18's escape-string decoding. One decoder for both forms that spell text with
+ * escapes (PostgreSQL docs, sql-syntax-lexical, 4.1.2.2 and 4.1.2.3; scan.l and parser.c):
  *
  * - `E'…'`: `\b \f \n \r \t \v`; `\o`, `\oo`, `\ooo` (octal) and `\xh`, `\xhh` (hex) make one
  *   BYTE each (octal keeps the low 8 bits); `\uXXXX` and `\UXXXXXXXX` make a code point, a UTF-16

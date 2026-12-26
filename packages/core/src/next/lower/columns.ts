@@ -1,8 +1,7 @@
 import type { CatalogView } from "../access/catalog.js";
 /**
- * Column types from DDL: the front end's column definition, compiled under
- * `compileWithDeclaredTypes` (engine/query.ts), to the new catalog's physical type and declared
- * descriptor (access/catalog.ts `ColumnDef.type` / `.declared`). The one place lowering reads
+ * Column types from DDL: the front end's column definition to the catalog's physical type and
+ * declared descriptor (access/catalog.ts `ColumnDef.type` / `.declared`). The one place lowering reads
  * declared widths: a numeric column without one is a lowering bug, never int64 or float64 by
  * accident.
  */
@@ -30,9 +29,9 @@ export interface DeclaredColumnType {
 
 /**
  * The physical type and declared descriptor of one DDL column. Throws `TypeError` (from
- * `requireDeclaredWidths`) for a numeric column compiled without `compileWithDeclaredTypes`, and
+ * `requireDeclaredWidths`) for a numeric column without a declared width, and
  * `PlanningError` for an unknown named type, or `UnsupportedPlanError` for an array of an
- * element type the new core does not name. Named enums resolve against the supplied catalog.
+ * element type the engine does not name. Named enums resolve against the supplied catalog.
  */
 export function declaredColumnType(
   column: FrontEndColumn,

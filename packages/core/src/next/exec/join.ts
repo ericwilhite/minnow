@@ -10155,7 +10155,7 @@ const KEY_VALUE: FlatVector = {
 
 /**
  * A join with no equality keys, only a residual (PostgreSQL refuses a FULL JOIN
- * without a hash- or merge-joinable condition for an implementation reason; the new core keeps
+ * without a hash- or merge-joinable condition for an implementation reason; this engine keeps
  * the well-defined result). It runs as the keyed join over one constant key: every build row
  * is a candidate for every probe row and the residual decides, so outer rows, matched bits,
  * spilling (one partition that does not split: chunk mode) and slicing are the keyed join's.

@@ -31,31 +31,11 @@ import type {
   SimulationDriver,
 } from "./interaction-simulator.js";
 import { MemoryOpfs } from "./opfs-shim.js";
+import { positionalToNumbered } from "./oracle.js";
 
 (globalThis as { IDBKeyRange?: unknown }).IDBKeyRange ??= IDBKeyRange;
 
 type InjectedFaultPoint = Exclude<FaultPointName, "crash">;
-
-/** Converts `?` placeholders (the simulator's dialect) into `$1, $2, ...` outside quotes. */
-export function numberPlaceholders(sql: string): string {
-  let out = "";
-  let n = 0;
-  let quote: string | null = null;
-  for (const ch of sql) {
-    if (quote !== null) {
-      if (ch === quote) quote = null;
-      out += ch;
-    } else if (ch === "'" || ch === '"') {
-      quote = ch;
-      out += ch;
-    } else if (ch === "?") {
-      out += `$${String(++n)}`;
-    } else {
-      out += ch;
-    }
-  }
-  return out;
-}
 
 /** Creates an isolated 1.0 storage backend for Node tests (memory, fake-indexeddb, or MemoryOpfs). */
 export async function createNextBackend(kind: StoreKind): Promise<StorageBackend> {
@@ -245,11 +225,11 @@ export async function createNextInteractionDriver(
       connectionMap.set(id, slot);
       return {
         execute: async (sql, params) => {
-          const result = await currentDb(id).execute(numberPlaceholders(sql), params ?? []);
+          const result = await currentDb(id).execute(positionalToNumbered(sql), params ?? []);
           return { kind: result.command.toLowerCase(), rowCount: result.affectedRows ?? 0 };
         },
         query: async (sql, params) => {
-          const result = await currentDb(id).query(numberPlaceholders(sql), params ?? []);
+          const result = await currentDb(id).query(positionalToNumbered(sql), params ?? []);
           return {
             columns: result.columns.map((column) => column.name),
             rows: result.rows(),
@@ -279,7 +259,7 @@ export async function createNextInteractionDriver(
         explain: async (sql) => {
           const db = currentDb(id);
           const [desc, catalog] = await Promise.all([
-            db.explain(numberPlaceholders(sql)),
+            db.explain(positionalToNumbered(sql)),
             db.describeCatalog(),
           ]);
           const secondaryIds = new Set<number>();
@@ -365,7 +345,7 @@ export const nextDifferentialEngine: EngineFactory = async (kind) => {
           return { kind: "deleteBatch", counts: { rowCount: res.affectedRows ?? 0 } };
         }
         case "sql": {
-          const sql = numberPlaceholders(operation.sql);
+          const sql = positionalToNumbered(operation.sql);
           const params = (operation.params ?? []) as readonly Param[];
           const result = await database.execute(sql, params);
           const command = result.command.toLowerCase();

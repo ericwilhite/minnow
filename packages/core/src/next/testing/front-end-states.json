@@ -1,15 +1,5 @@
 [
   {
-    "file": "catalog-mutations.ts",
-    "message": "Unsupported column type: X",
-    "state": "0A000"
-  },
-  {
-    "file": "catalog-mutations.ts",
-    "message": "Unsupported data type: X",
-    "state": "0A000"
-  },
-  {
     "file": "correlated-sources.ts",
     "message": "Correlated subqueries with outer-level aggregates are not supported",
     "state": "0A000"
@@ -23,36 +13,6 @@
     "file": "correlated-sources.ts",
     "message": "Correlated subquery references an unavailable outer source: X",
     "state": "42P01"
-  },
-  {
-    "file": "database.ts",
-    "message": "Declarative secondary indexes on X require MinnowDB 1.0 (not supported by 0.x migrate())",
-    "state": "0A000"
-  },
-  {
-    "file": "database.ts",
-    "message": "Column X.X (X) requires MinnowDB 1.0 (not supported by 0.x migrate())",
-    "state": "0A000"
-  },
-  {
-    "file": "database.ts",
-    "message": "ON CONFLICT DO UPDATE cannot reassign the conflict key",
-    "state": "0A000"
-  },
-  {
-    "file": "database.ts",
-    "message": "Unsupported column type: X",
-    "state": "0A000"
-  },
-  {
-    "file": "database.ts",
-    "message": "SET X = DEFAULT is not supported for an auto-increment column",
-    "state": "0A000"
-  },
-  {
-    "file": "database.ts",
-    "message": "Unsupported upsert conflict operator: X",
-    "state": "0A000"
   },
   {
     "file": "lateral-probes.ts",
@@ -213,11 +173,6 @@
     "file": "optimizer.ts",
     "message": "ORDER BY \"X\" is ambiguous",
     "state": "42702"
-  },
-  {
-    "file": "optimizer.ts",
-    "message": "Correlated subqueries cannot be nested inside an aggregate (not supported)",
-    "state": "0A000"
   },
   {
     "file": "optimizer.ts",
@@ -461,38 +416,8 @@
   },
   {
     "file": "query.ts",
-    "message": "A scalar subquery must select exactly one column",
-    "state": "42601"
-  },
-  {
-    "file": "query.ts",
-    "message": "An IN subquery must select exactly one column",
-    "state": "42601"
-  },
-  {
-    "file": "query.ts",
     "message": "SQL plan exceeds maximum AST size (X nodes)",
     "state": "54001"
-  },
-  {
-    "file": "query.ts",
-    "message": "Unknown table alias: X",
-    "state": "42P01"
-  },
-  {
-    "file": "query.ts",
-    "message": "Ambiguous or missing column: X",
-    "state": "42702"
-  },
-  {
-    "file": "query.ts",
-    "message": "X requires a string argument",
-    "state": "42883"
-  },
-  {
-    "file": "query.ts",
-    "message": "Unknown table for X.*: X",
-    "state": "42P01"
   },
   {
     "file": "query.ts",
@@ -516,16 +441,6 @@
   },
   {
     "file": "query.ts",
-    "message": "Window functions are only allowed in the select list",
-    "state": "42P20"
-  },
-  {
-    "file": "query.ts",
-    "message": "Unsupported EXTRACT field: X",
-    "state": "0A000"
-  },
-  {
-    "file": "query.ts",
     "message": "GENERATE_SERIES takes a start, a stop, and an optional step",
     "state": "42883"
   },
@@ -543,16 +458,6 @@
     "file": "query.ts",
     "message": "GENERATE_SERIES takes integer or timestamp arguments",
     "state": "42883"
-  },
-  {
-    "file": "query.ts",
-    "message": "GENERATE_SERIES over timestamps takes timestamps and an INTERVAL step",
-    "state": "42883"
-  },
-  {
-    "file": "query.ts",
-    "message": "IN is only supported in WHERE predicates",
-    "state": "0A000"
   },
   {
     "file": "query.ts",
@@ -636,16 +541,6 @@
   },
   {
     "file": "query.ts",
-    "message": "ON UPDATE X is not supported: a rekey always moves its references (use ON UPDATE CASCADE or omit the clause)",
-    "state": "0A000"
-  },
-  {
-    "file": "query.ts",
-    "message": "SET DEFAULT is not supported; use SET NULL or CASCADE",
-    "state": "0A000"
-  },
-  {
-    "file": "query.ts",
     "message": "CHECK X cannot take a parameter",
     "state": "42P02"
   },
@@ -678,11 +573,6 @@
     "file": "query.ts",
     "message": "ALTER TABLE DROP COLUMN CASCADE is not supported; drop dependents explicitly",
     "state": "0A000"
-  },
-  {
-    "file": "query.ts",
-    "message": "Unsupported CAST target: X",
-    "state": "42704"
   },
   {
     "file": "query.ts",
@@ -772,6 +662,11 @@
   {
     "file": "query.ts",
     "message": "Aggregate functions are not allowed in mutation predicates",
+    "state": "42803"
+  },
+  {
+    "file": "query.ts",
+    "message": "aggregate functions are not allowed in VALUES",
     "state": "42803"
   },
   {
@@ -1031,11 +926,6 @@
   },
   {
     "file": "query.ts",
-    "message": "JSON_ARRAYAGG FILTER is not supported; filter rows in WHERE",
-    "state": "0A000"
-  },
-  {
-    "file": "query.ts",
     "message": "aggregate functions are not allowed in FILTER",
     "state": "42803"
   },
@@ -1131,41 +1021,6 @@
   },
   {
     "file": "query.ts",
-    "message": "frame starting offset must not be null",
-    "state": "22004"
-  },
-  {
-    "file": "query.ts",
-    "message": "frame ending offset must not be null",
-    "state": "22004"
-  },
-  {
-    "file": "query.ts",
-    "message": "argument of ROWS must be type bigint, not type interval",
-    "state": "42804"
-  },
-  {
-    "file": "query.ts",
-    "message": "argument of GROUPS must be type bigint, not type interval",
-    "state": "42804"
-  },
-  {
-    "file": "query.ts",
-    "message": "Window frame offsets other than numeric literals are not supported",
-    "state": "0A000"
-  },
-  {
-    "file": "query.ts",
-    "message": "frame starting offset must not be negative",
-    "state": "22013"
-  },
-  {
-    "file": "query.ts",
-    "message": "frame ending offset must not be negative",
-    "state": "22013"
-  },
-  {
-    "file": "query.ts",
     "message": "RANGE frame offsets outside double precision are not supported",
     "state": "0A000"
   },
@@ -1191,16 +1046,6 @@
   },
   {
     "file": "query.ts",
-    "message": "NATURAL FULL JOIN is not supported; name the shared columns: FULL JOIN … USING (columns)",
-    "state": "0A000"
-  },
-  {
-    "file": "query.ts",
-    "message": "FULL JOIN is only supported as the sole join",
-    "state": "0A000"
-  },
-  {
-    "file": "query.ts",
     "message": "table name \"X\" specified more than once",
     "state": "42712"
   },
@@ -1208,6 +1053,11 @@
     "file": "query.ts",
     "message": "column reference \"X\" is ambiguous",
     "state": "42702"
+  },
+  {
+    "file": "query.ts",
+    "message": "Window functions are only allowed in the select list",
+    "state": "42P20"
   },
   {
     "file": "query.ts",
@@ -1226,13 +1076,13 @@
   },
   {
     "file": "query.ts",
-    "message": "UPDATE SET (columns) = (SELECT …) with a volatile or sequence function is not supported",
-    "state": "0A000"
+    "message": "Unknown table for X.*: X",
+    "state": "42P01"
   },
   {
     "file": "query.ts",
-    "message": "SELECT DISTINCT orders by selected columns or output aliases only",
-    "state": "42P10"
+    "message": "UPDATE SET (columns) = (SELECT …) with a volatile or sequence function is not supported",
+    "state": "0A000"
   },
   {
     "file": "query.ts",
@@ -1310,59 +1160,9 @@
     "state": "42702"
   },
   {
-    "file": "schema-expressions.ts",
-    "message": "Generated column X.X cannot reference a generated column: X",
-    "state": "42P17"
-  },
-  {
-    "file": "sql-casts.ts",
-    "message": "Unsupported CAST: X to X",
-    "state": "0A000"
-  },
-  {
     "file": "sql-domains.ts",
     "message": "X cannot contain a cycle",
     "state": "0A000"
-  },
-  {
-    "file": "sql-domains.ts",
-    "message": "Unsupported collation: X",
-    "state": "0A000"
-  },
-  {
-    "file": "sql-domains.ts",
-    "message": "PostgreSQL array concatenation (||) is not supported",
-    "state": "0A000"
-  },
-  {
-    "file": "sql-domains.ts",
-    "message": "PostgreSQL JSONB concatenation (||) is not supported",
-    "state": "0A000"
-  },
-  {
-    "file": "sql-functions.ts",
-    "message": "X requires a numeric argument",
-    "state": "42883"
-  },
-  {
-    "file": "sql-functions.ts",
-    "message": "X requires a datetime argument",
-    "state": "42883"
-  },
-  {
-    "file": "sql-json.ts",
-    "message": "X array positions are integers",
-    "state": "42883"
-  },
-  {
-    "file": "sql-json.ts",
-    "message": "X keys are member names or array positions",
-    "state": "42883"
-  },
-  {
-    "file": "sql-semantics.ts",
-    "message": "X requires a string argument",
-    "state": "42883"
   },
   {
     "file": "subquery-places.ts",
@@ -1380,38 +1180,8 @@
     "state": "0A000"
   },
   {
-    "file": "vector.ts",
-    "message": "Unsupported vector type: X",
-    "state": "0A000"
-  },
-  {
-    "file": "vector.ts",
-    "message": "Window functions are only allowed in the select list",
-    "state": "42P20"
-  },
-  {
-    "file": "vector.ts",
-    "message": "Unknown table alias: X",
-    "state": "42P01"
-  },
-  {
-    "file": "vector.ts",
-    "message": "Ambiguous or missing column: X",
-    "state": "42702"
-  },
-  {
-    "file": "vector.ts",
-    "message": "Selected column must appear in GROUP BY",
-    "state": "42803"
-  },
-  {
-    "file": "vector.ts",
-    "message": "Selected full-text expression must appear in GROUP BY",
-    "state": "42803"
-  },
-  {
-    "file": "windows.ts",
-    "message": "Offset RANGE frames require exactly one ORDER BY expression",
-    "state": "42P20"
+    "file": "window-inputs.ts",
+    "message": "X requires a value argument",
+    "state": "42883"
   }
 ]

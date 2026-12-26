@@ -1,8 +1,6 @@
 /**
  * Live SQL conformance run over the shipped feature matrix. MinnowDatabase executes
- * every example the same way the engine's own test suite does: query examples through
- * compileQuery/executeQuery over an in-memory fixture, mutation and transaction
- * examples through database.execute() on a throwaway keyed database. Unsupported
+ * every example over a fresh in-memory database. Unsupported
  * examples must still fail with the recorded error — anything else is drift. SQLite and
  * PGlite run the same statements against an identical fixture, purely as information
  * about where other engines' surfaces differ.

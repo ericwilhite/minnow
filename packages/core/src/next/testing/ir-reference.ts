@@ -1,8 +1,7 @@
 /**
- * A row-at-a-time reference interpreter for the IR lowering emits (milestones M1 and M3), used
- * only by tests: it checks that lowered plans compute what PostgreSQL and the current engine
- * compute (the lowering-pglite and lowering-differential suites) before the real executor
- * exists. It is deliberately simple and slow, and it is not the executor's specification: the
+ * A row-at-a-time reference interpreter for the IR lowering emits, used only by tests: it checks
+ * that lowered plans compute what PostgreSQL computes (the lowering-pglite suites), apart from the
+ * executor. It is deliberately simple and slow, and it is not the executor's specification: the
  * IR contract comments are. Init plans run lazily, on the first read of their slot (R24.1);
  * window frames follow PostgreSQL's ROWS / RANGE / GROUPS and EXCLUDE rules.
  *

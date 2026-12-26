@@ -68,14 +68,7 @@ describe("DISTINCT ON over sources with the same column names", () => {
             try {
               actual = JSON.stringify((await database.query(sql)).rows());
             } catch (error) {
-              const sqlState = (error as { sqlState?: string }).sqlState;
-              actual =
-                sqlState === "42P10" ||
-                String(error).includes(
-                  "SELECT DISTINCT ON expressions must match initial ORDER BY expressions",
-                )
-                  ? "error 42P10"
-                  : `error ${String(error)}`;
+              actual = `error ${(error as { sqlState?: string }).sqlState ?? String(error)}`;
             }
             if (actual === expected)
               reach.reach(expected.startsWith("error") ? "refused" : "accepted");

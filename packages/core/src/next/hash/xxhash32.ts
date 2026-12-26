@@ -1,7 +1,7 @@
 /**
  * xxHash32 (Yann Collet's XXH32, spec: https://github.com/Cyan4973/xxHash/blob/dev/doc/xxhash_spec.md).
  *
- * The one checksum of the new core: log frames, header slots, root slots, page references and
+ * The one checksum of stored data: log frames, header slots, root slots, page references and
  * spill pages all use it. It is not a cryptographic hash and is never used as one.
  *
  * Contract: `xxHash32(bytes, seed, start, end)` equals the reference XXH32 of

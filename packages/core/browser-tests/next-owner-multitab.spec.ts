@@ -2,8 +2,8 @@ import { expect, type Page } from "@playwright/test";
 import { test } from "./fixtures.js";
 
 /**
- * Several tabs over the 1.0 rebuild's real native owner (not the stand-ins), through the internal
- * cutover entries: where a non-owner tab's reads and writes are refused, queued or stalled, and
+ * Several tabs over the engine's real owner (not the stand-ins), through the package's
+ * entries: where a non-owner tab's reads and writes are refused, queued or stalled, and
  * what the owner tab's close, reload, freeze or hang costs the others. Each test logs what it
  * measured (`MULTITAB <scenario> <json>`) and pins the behaviour it expects, so a change that
  * adds a denial or a stall fails here. `MINNOW_MULTITAB_STORE=indexeddb` runs the IndexedDB

@@ -404,12 +404,12 @@ export const ENUM_LABEL_BYTES = CATALOG_NATIVE_GRAMMAR.maximumEnumLabelBytes;
 
 /**
  * The front end's description of one column or typed expression, as the catalog and the
- * compiler carry it today, plus the declared SQL type name, which the current front end drops.
+ * compiler carry it, with the declared SQL type name.
  *
- * `declaredTypeName` is required for exactness: today INTEGER, SMALLINT and BIGINT all compile to
+ * `declaredTypeName` carries the width: INTEGER, SMALLINT and BIGINT all compile to
  * `{ type: "number", integer: true }`, and REAL and DOUBLE to `{ type: "number" }`. Without the
- * name an integer column maps to int64 (it never narrows a value the old engine accepted), and a
- * floating column to float64. Lowering requires the name (C5): `requireDeclaredWidths`.
+ * name an integer column maps to int64, which holds every integer, and a floating column to
+ * float64. Lowering requires the name: `requireDeclaredWidths`.
  */
 export interface SqlTypeDescriptor {
   readonly type: SimpleDataType;
@@ -543,7 +543,7 @@ const ELEMENT_TYPES: ReadonlyMap<string, PhysicalType> = new Map<string, Physica
   ["TIME", { kind: "time" }],
   ["TIMESTAMP", { kind: "timestamp", zoned: false }],
   ["TIMESTAMPTZ", { kind: "timestamp", zoned: true }],
-  // The current engine's DATETIME reads as TIMESTAMP (without time zone).
+  // Minnow's DATETIME reads as TIMESTAMP (without time zone).
   ["DATETIME", { kind: "timestamp", zoned: false }],
   ["INTERVAL", { kind: "interval" }],
   ["UUID", { kind: "uuid" }],

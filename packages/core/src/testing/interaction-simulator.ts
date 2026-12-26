@@ -2,9 +2,7 @@
  * Interaction-plan simulator: a seeded, replayable workload over the whole SQL surface an
  * application uses, checked against a shadow model and a set of properties.
  *
- * `simulator.ts` is the storage-completion simulator: one table, keyed upserts and deletes, a
- * seeded completion order for every block-store call. This one sits above it, in the spirit of
- * Turso's simulator. A plan is a sequence of *interactions* -- DDL, inserts, predicate updates
+ * A plan is a sequence of *interactions* -- DDL, inserts, predicate updates
  * and deletes, selects, indexes, SQL transactions, concurrent rounds across several connections,
  * faults, reopens, maintenance -- generated from a seed and serialized as JSON, so a failing CI
  * seed replays exactly and can be checked in. Every interaction is executed through the real
@@ -49,13 +47,10 @@
  *     table's visible segments bounded, so automatic folds keep up
  *
  * The runner is driver-agnostic. `SimulationDriver` opens connections over one shared database;
- * the Node driver wraps `MinnowDatabase` over any block store, and the Playwright driver wraps
- * one real browser tab per connection over IndexedDB or OPFS, so the same plan runs in both.
+ * the Node driver wraps the 1.0 engine over any backend (`next-driver.ts`), and the Playwright
+ * driver wraps one real browser tab per connection over IndexedDB or OPFS, so the same plan runs
+ * in both.
  */
-
-import { MinnowDatabase, type MinnowDatabaseOptions } from "../engine/database.js";
-import type { BlockStore } from "../storage/index.js";
-import { FaultInjectingBlockStore, type FaultPoint } from "./index.js";
 
 // --- Plan ----------------------------------------------------------------------------------------
 
@@ -408,8 +403,7 @@ export interface InteractionPlanOptions {
   /**
    * With `schemaChanges`: whether `DROP COLUMN` takes the column's own indexes, `UNIQUE`
    * constraint and foreign key with it and `RENAME COLUMN` renames foreign-key columns, as
-   * PostgreSQL does (the 1.0 engine), instead of being refused (the 0.x engine). Pair it with the
-   * driver's `dropColumnTakesOwnObjects`. Default false.
+   * PostgreSQL does. Pair it with the driver's `dropColumnTakesOwnObjects`. Default false.
    */
   readonly dropColumnTakesOwnObjects?: boolean;
   /** Adds full-text `MATCH` queries, over keyed tables and over append-only tables it indexes. */
@@ -481,15 +475,15 @@ export interface SimulationDriver {
   listedGap?(error: unknown): string | null;
   readonly faults?: SimulatedFaults;
   /**
-   * Whether a rekey leaves a forward from each key it retires (the 0.x engine: engine/rekeying,
-   * `keyForwardRetentionMs`). False is PostgreSQL's behaviour and the 1.0 rebuild's (decision
-   * D14): the old key names nothing at once and may be inserted again. Default true.
+   * Whether a rekey leaves a forward from each key it retires. False is PostgreSQL's behaviour
+   * and Minnow 1.0's: the old key names nothing at once and may be inserted again. Default true
+   * for backward-compatible plan generation.
    */
   readonly keyForwarding?: boolean;
   /**
    * Whether `DROP COLUMN` takes the column's own indexes, `UNIQUE` constraint and foreign key
-   * with it (PostgreSQL's rule and the 1.0 rebuild's) rather than being refused (the 0.x engine).
-   * Plans must be generated with the same `dropColumnTakesOwnObjects`. Default false.
+   * with it (PostgreSQL's rule and Minnow 1.0's). Plans must be generated with the same
+   * `dropColumnTakesOwnObjects`. Default false.
    */
   readonly dropColumnTakesOwnObjects?: boolean;
   /** Whether errors the driver reports carry `name`; a driver over a text channel may not. */
@@ -4888,7 +4882,7 @@ function isTableAlreadyExists(error: unknown, table: string): boolean {
     (name, message, sqlState) =>
       (name === "Error" && message === `Table name already exists: ${table}`) ||
       (name === "TypeError" && message === `Table already exists: ${table}`) ||
-      // PostgreSQL's duplicate_table, as the rebuild engine reports it.
+      // PostgreSQL's duplicate_table, as the engine reports it.
       (sqlState === "42P07" && message === `relation "${table}" already exists`),
   );
 }
@@ -4906,7 +4900,7 @@ function isUnknownTable(error: unknown, table: string): boolean {
 }
 
 function isUniqueViolation(error: unknown): boolean {
-  // PostgreSQL's unique_violation (23505), as the rebuild engine reports it.
+  // PostgreSQL's unique_violation (23505), as the engine reports it.
   return errorChainSome(
     error,
     (name, _message, sqlState) => name === "UniqueConstraintError" || sqlState === "23505",
@@ -4920,7 +4914,7 @@ function isMissingParent(error: unknown): boolean {
     (name, message, sqlState, problem) =>
       (name === "TypeError" && /^FOREIGN KEY \S+ has no \S+ row with /u.test(message ?? "")) ||
       // PostgreSQL's foreign_key_violation on the referencing side ("is not present in table"):
-      // the rebuild engine types that side as problem "missingParent".
+      // the engine types that side as problem "missingParent".
       (sqlState === "23503" && problem === "missingParent"),
   );
 }
@@ -4933,7 +4927,7 @@ function isRestricted(error: unknown): boolean {
       (name === "TypeError" &&
         /^FOREIGN KEY \S+ still has \d+ \S+ row\(s\) referencing /u.test(message ?? "")) ||
       // PostgreSQL's foreign_key_violation on the referenced side ("is still referenced from
-      // table"), typed "referenced" by the rebuild engine, or restrict_violation (23001) for an
+      // table"), typed "referenced" by the engine, or restrict_violation (23001) for an
       // explicit RESTRICT.
       (sqlState === "23503" && problem === "referenced") ||
       sqlState === "23001",
@@ -5063,7 +5057,7 @@ function findErrorInChain(
     const name = typeof current.name === "string" ? current.name : undefined;
     const message = typeof current.message === "string" ? current.message : undefined;
     const sqlState = typeof current.sqlState === "string" ? current.sqlState : undefined;
-    // The rebuild engine's typed foreign-key side ("missingParent" | "referenced").
+    // The engine's typed foreign-key side ("missingParent" | "referenced").
     const problem = typeof current.problem === "string" ? current.problem : undefined;
     if (predicate(name, message, sqlState, problem)) return current;
     current = current.cause;
@@ -5105,8 +5099,7 @@ class AcceptedStoreUnresponsive extends Error {
   }
 }
 
-// Stream-identical copy of `mulberry32` in ./seeds.ts; see simulator.ts for why the published
-// simulator cannot import the canonical copy.
+// Stream-identical copy of `mulberry32` in ./seeds.ts.
 function mulberry32(seed: number): () => number {
   let state = seed >>> 0;
   return () => {
@@ -5116,182 +5109,4 @@ function mulberry32(seed: number): () => number {
     mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), mixed | 61);
     return ((mixed ^ (mixed >>> 14)) >>> 0) / 4_294_967_296;
   };
-}
-
-// --- In-process driver ----------------------------------------------------------------------------------
-
-export interface DatabaseDriverOptions {
-  /** Options for every `MinnowDatabase` the driver opens; `now` and `createId` stay the engine's. */
-  readonly databaseOptions?: MinnowDatabaseOptions;
-}
-
-/**
- * Where a connection's block store comes from: one shared instance, as several engines in one
- * process share it, or a factory that opens a separate instance over the same durable database
- * for every connection and every reopen -- the shape of separate tabs, each with its own
- * adapter caches, which is where a cross-tab cache that goes stale shows up.
- */
-export type DriverStoreSource = BlockStore | (() => Promise<BlockStore>);
-
-/**
- * A driver whose connections are `MinnowDatabase` instances over one database, with the storage
- * fault points armed through `FaultInjectingBlockStore`. Crash faults are skipped: there is no
- * process to kill.
- */
-export function createDatabaseDriver(
-  source: DriverStoreSource,
-  options: DatabaseDriverOptions = {},
-): SimulationDriver {
-  const controller = new InjectedFaultController();
-  const owned = new Set<BlockStore>();
-  const wrap = (store: BlockStore): BlockStore =>
-    new FaultInjectingBlockStore(store, (point) => {
-      controller.inject(point);
-    });
-  const shared = typeof source === "function" ? undefined : wrap(source);
-  const acquire = async (): Promise<BlockStore> => {
-    if (shared !== undefined) return shared;
-    const store = await (source as () => Promise<BlockStore>)();
-    owned.add(store);
-    return store;
-  };
-  const release = (store: BlockStore | undefined): void => {
-    if (store === undefined) return;
-    owned.delete(store);
-    store.close();
-  };
-  const databases = new Set<MinnowDatabase>();
-  const reports = new WeakMap<MinnowDatabase, { count: number }>();
-  const assertDiagnostics = (database: MinnowDatabase): void => {
-    const status = database.maintenanceStatus();
-    if (
-      status.backgroundFailureCount !== reports.get(database)?.count ||
-      status.backgroundErrors.length !== Math.min(32, status.backgroundFailureCount) ||
-      status.backgroundErrors.some(
-        (entry, index) =>
-          entry.sequence !==
-          status.backgroundFailureCount - status.backgroundErrors.length + index + 1,
-      )
-    ) {
-      throw new Error("Background diagnostic history and observer evidence diverged");
-    }
-  };
-  const open = async (): Promise<{ database: MinnowDatabase; store: BlockStore | undefined }> => {
-    const store = await acquire();
-    const evidence = { count: 0 };
-    const observer = options.databaseOptions?.onBackgroundError;
-    const database = new MinnowDatabase(shared === undefined ? wrap(store) : store, {
-      ...options.databaseOptions,
-      onBackgroundError: (error, context) => {
-        evidence.count += 1;
-        if (observer !== undefined) observer(error, context);
-        else console.error(`[minnowdb] background failure (${context}):`, error);
-      },
-    });
-    reports.set(database, evidence);
-    databases.add(database);
-    return { database, store: shared === undefined ? store : undefined };
-  };
-  return {
-    faults: controller,
-    open: async (): Promise<SimulatedConnection> => {
-      let { database, store } = await open();
-      return {
-        execute: async (sql, params) => {
-          const result = await database
-            .execute(sql, params)
-            .finally(() => assertDiagnostics(database));
-          return "rowCount" in result
-            ? { kind: result.kind, rowCount: result.rowCount }
-            : { kind: result.kind };
-        },
-        query: async (sql, params) => {
-          const result = await database
-            .query(
-              sql,
-              params === undefined ? { memoize: false } : { memoize: false, params: [...params] },
-            )
-            .finally(() => assertDiagnostics(database));
-          return { columns: result.columns, rows: result.rows };
-        },
-        reopen: async () => {
-          await database.close();
-          assertDiagnostics(database);
-          databases.delete(database);
-          release(store);
-          ({ database, store } = await open());
-        },
-        maintain: async (table) => {
-          await database.compactTable(table);
-          await database.collectGarbage();
-          // A fold and a collection must leave storage whole: every record owned, every live
-          // payload readable. The shared in-memory store has no checker.
-          const report = await store?.checkIntegrity?.({ mode: "full" });
-          if (report !== undefined && !report.ok) {
-            throw new Error(`integrity after maintenance: ${JSON.stringify(report.issues)}`);
-          }
-        },
-        compact: async (table) => {
-          if (table !== null) {
-            await database.compactTable(table);
-          } else {
-            for (const entry of await database.listTables()) {
-              await database.compactTable(entry.name);
-            }
-          }
-          await database.collectGarbage();
-          const report = await store?.checkIntegrity?.({ mode: "full" });
-          if (report !== undefined && !report.ok) {
-            throw new Error(`integrity after compact: ${JSON.stringify(report.issues)}`);
-          }
-        },
-        explain: (sql) => database.explain(sql),
-        visibleSegments: async (table) => {
-          let count = 0;
-          let page = await database.listVisibleSegmentPage(table);
-          count += page.records.length;
-          while (page.nextCursor !== null) {
-            page = await database.listVisibleSegmentPage(table, { cursor: page.nextCursor });
-            count += page.records.length;
-          }
-          return count;
-        },
-      };
-    },
-    close: async () => {
-      await Promise.allSettled([...databases].map((database) => database.close()));
-      for (const store of owned) store.close();
-      owned.clear();
-    },
-  };
-}
-
-class InjectedFaultController implements SimulatedFaults {
-  #point: FaultPoint | undefined;
-  #occurrence = 0;
-  #seen = 0;
-  #fired = false;
-
-  arm(point: Exclude<FaultPointName, "crash">, occurrence: number): void {
-    this.#point = point;
-    this.#occurrence = occurrence;
-    this.#seen = 0;
-    this.#fired = false;
-  }
-
-  disarm(): void {
-    this.#point = undefined;
-  }
-
-  fired(): boolean {
-    return this.#fired;
-  }
-
-  inject(point: FaultPoint): void {
-    if (point !== this.#point || this.#fired) return;
-    this.#seen++;
-    if (this.#seen !== this.#occurrence) return;
-    this.#fired = true;
-    throw new Error(`injected ${point} #${String(this.#occurrence)}`);
-  }
 }

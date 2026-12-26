@@ -120,8 +120,8 @@ export function ftsValue(vector: Vector, row: number): string | undefined {
       const value = int64At(data.values, slot);
       if (vector.type.kind === "timestamp") {
         const date = new Date(unixMillisFromTimestamp(value));
-        // Common 0.x Date values keep the exact intrinsic ISO spelling. Native-only
-        // sub-ms / extended-range / infinite values retain the full native ISO value.
+        // A whole millisecond within Date's range has Date's ISO spelling; a finer, wider or
+        // infinite value has the engine's own.
         return value % 1000n === 0n && Number.isFinite(date.getTime())
           ? renderDocumentValue(date)
           : formatTimestamp(value, vector.type.zoned);

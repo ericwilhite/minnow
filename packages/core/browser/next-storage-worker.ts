@@ -4,7 +4,7 @@ import type { ChooseResult } from "./next-storage-run.js";
 import { buildListedReopenSpace, openListedReopen } from "./next-storage-listed-reopen.js";
 let reopenClose: (() => Promise<void>) | null = null;
 /**
- * The rebuild core's storage in a real dedicated worker over real OPFS sync access handles
+ * The engine's storage in a real dedicated worker over real OPFS sync access handles
  * (packages/core/src/next/storage). Driven by next-storage-run.ts through a small RPC; each
  * operation names its database directory, so the page can kill this worker and verify the same
  * files from another one.

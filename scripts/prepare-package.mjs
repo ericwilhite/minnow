@@ -363,10 +363,6 @@ function shipsJavaScript(dist, file) {
   return (
     !path.startsWith("next/testing/") &&
     !path.startsWith("testing/") &&
-    !path.startsWith("storage/opfs/") &&
-    !path.startsWith("storage/toolkit/") &&
-    !path.startsWith("worker-protocol/") &&
-    !path.startsWith("transactions/") &&
     !/\.(?:test|spec|bench|test-support)\.js$/u.test(path)
   );
 }

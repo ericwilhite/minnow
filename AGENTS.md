@@ -129,17 +129,17 @@ The places that make claims of this kind:
 
 - **`apps/site/content/docs/reference/agents.mdx`** — its rules block is published as
   `/agent-rules.md` and pasted into other people's repositories, where it long outlives this
-  release. It states the environment ("needs IndexedDB and `CompressionStream`", "no Node build"),
+  release. It states the environment (Web Locks, IndexedDB/OPFS, no Node build),
   the API shape, and the SQL forms to avoid.
 - **`apps/site/content/docs/installation.mdx`** — the entry-point table and "Where it runs".
-- **`apps/site/content/docs/storage/`** — what each block store costs and guarantees.
+- **`apps/site/content/docs/storage/`** — what each storage backend costs and guarantees.
 - **`README.md`** — the feature list, including sizes and the comparisons around them.
 - **Package `README.md` files** — the one-paragraph summary of what each package is.
 
-Adding an OPFS block store, for one example, is never one file: the agent rules say the engine
-needs IndexedDB, installation says "Anything with IndexedDB and `CompressionStream`", the storage
-guide lists the adapters, the README says blocks live on IndexedDB, and the rules tell a model to
-reach for `MemoryBlockStore` in tests. Every one of them is then wrong, and no test says so.
+Adding a storage backend, for one example, is never one file: the agent rules list the backends,
+installation lists the storage subpaths, the storage guide documents their guarantees, the README
+summarizes where durable data lives, and the rules tell a model to reach for `MemoryBackend` in
+tests. Every one of them goes stale together, and no test says so.
 
 What the suites do and do not cover:
 

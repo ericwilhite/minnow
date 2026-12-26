@@ -1719,7 +1719,7 @@
       "id": "aggregate.ordered-set",
       "status": "supported",
       "example": "SELECT region, percentile_cont(0.5) WITHIN GROUP (ORDER BY amount) AS median, percentile_disc(0.5) WITHIN GROUP (ORDER BY amount DESC) AS upper_median, mode() WITHIN GROUP (ORDER BY active) AS usual FROM rows GROUP BY region",
-      "notes": "PERCENTILE_CONT(f) interpolates between the two inputs around position f × (n − 1) and returns a double; PERCENTILE_DISC(f) returns the first input at or past fraction f of the sorted group; MODE() returns the most frequent input, a tie going to the one that sorts first. NULL inputs are ignored, an empty group is NULL, and a fraction outside 0..1 is an error. The array-of-fractions forms, FILTER, and hypothetical-set aggregates (rank(x) WITHIN GROUP) are not supported."
+      "notes": "PERCENTILE_CONT(f) interpolates between the two inputs around position f × (n − 1) and returns a double; PERCENTILE_DISC(f) returns the first input at or past fraction f of the sorted group; MODE() returns the most frequent input, a tie going to the one that sorts first. NULL inputs are ignored, an empty group is NULL, and a fraction outside 0..1 is an error. The array-of-fractions forms, hypothetical-set aggregates (rank(x) WITHIN GROUP), and an ordinary aggregate such as COUNT(*) in the same query are not supported."
     },
     {
       "id": "aggregate.ordered-set-filter",

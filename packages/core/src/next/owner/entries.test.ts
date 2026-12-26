@@ -1,4 +1,4 @@
-/** Internal cutover entries must stay store-specific and side-effect-free. */
+/** The package's entries must stay store-specific and side-effect-free. */
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { expect, it } from "vitest";

@@ -1,6 +1,5 @@
 /**
- * The `minnow` engine as the 1.0 rebuild: the cutover's client entry (`owner/entries/client`)
- * electing and starting `next-worker.ts`, coordinated through `next-broker.ts` (SharedWorker)
+ * The `minnow` engine: the package's client entry (`owner/entries/client`) electing and starting `next-worker.ts`, coordinated through `next-broker.ts` (SharedWorker)
  * so cross-tab and multi-connection point cells reach the single owner. Loads use native
  * columnar `db.insert(table, { columns })`.
  */

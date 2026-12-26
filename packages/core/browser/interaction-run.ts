@@ -7,6 +7,7 @@
  */
 import { connectWorkerClient, type MinnowDatabaseClient, type Param } from "@minnowdb/core/client";
 import { toWireError, type WireError } from "../src/next/owner/errors.js";
+import { positionalToNumbered } from "../src/testing/oracle.js";
 
 type StoreKind = "indexeddb" | "opfs";
 
@@ -47,26 +48,6 @@ window.addEventListener("unhandledrejection", (event) => {
     error: toWireError(event.reason),
   });
 });
-
-function numberPlaceholders(sql: string): string {
-  let out = "";
-  let n = 0;
-  let quote: string | null = null;
-  for (const ch of sql) {
-    if (quote !== null) {
-      if (ch === quote) quote = null;
-      out += ch;
-    } else if (ch === "'" || ch === '"') {
-      quote = ch;
-      out += ch;
-    } else if (ch === "?") {
-      out += `$${String(++n)}`;
-    } else {
-      out += ch;
-    }
-  }
-  return out;
-}
 
 function spawnOwnerWorker(kind: StoreKind): Worker {
   const url = new URL("./published-worker.ts", import.meta.url);
@@ -128,7 +109,7 @@ const tab = {
   async execute(sql: string, params?: Param[]): Promise<TabExecuteResult | TabFailure> {
     if (client === undefined) throw new Error("open() first");
     try {
-      const result = await client.execute(numberPlaceholders(sql), params ?? []);
+      const result = await client.execute(positionalToNumbered(sql), params ?? []);
       return {
         kind: result.command.toLowerCase(),
         ...(typeof result.affectedRows === "number" ? { rowCount: result.affectedRows } : {}),
@@ -140,7 +121,7 @@ const tab = {
   async query(sql: string, params?: Param[]): Promise<TabQueryResult | TabFailure> {
     if (client === undefined) throw new Error("open() first");
     try {
-      const result = await client.query(numberPlaceholders(sql), params ?? []);
+      const result = await client.query(positionalToNumbered(sql), params ?? []);
       return {
         columns: result.columns.map((column) => column.name),
         rows: result.rows(),

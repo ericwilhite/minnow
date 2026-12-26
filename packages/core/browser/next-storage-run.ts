@@ -1,7 +1,7 @@
 import { armRequestGate, type RequestKind } from "./next-storage-gate.js";
 import { OPFS_FILE_NAMES } from "../src/next/storage/opfs.js";
 /**
- * Page side of the rebuild core's storage browser suite (browser-tests/next-storage.spec.ts):
+ * Page side of the engine's storage browser suite (browser-tests/next-storage.spec.ts):
  * spawns next-storage-worker.ts workers, kills them mid-publish, and verifies from fresh ones.
  */
 import type { StorageImage } from "./next-storage-legacy.js";

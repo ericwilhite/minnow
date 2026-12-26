@@ -29,7 +29,7 @@
  * physical rows actually written, ascending (capacity ≥ active rows): every active row for insert;
  * for update and delete, all but repeats skipped under `onRepeat: "first"`.
  *
- * ## When constraints are checked (PostgreSQL's non-deferrable timing, today's engine's results)
+ * ## When constraints are checked (PostgreSQL's non-deferrable timing)
  * - Immediately, in the call: type/shape errors (`TypeError`), NOT NULL, CHECK (via
  *   `TableRules.check` on the complete new row), the row-affected-twice rule.
  * - At `Statement.end()`: uniqueness and foreign keys, after every row of the statement is

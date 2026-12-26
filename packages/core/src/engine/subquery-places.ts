@@ -1,6 +1,6 @@
 /**
  * Two places where a correlated subquery needs its query reshaped before the decorrelation
- * rewrites (optimizer.ts) can join its rows (next/ only):
+ * rewrites (optimizer.ts) can join its rows:
  *
  * - **HAVING and the select list of a grouped query** read the groups, and a join can only be
  *   added to the rows below them. `splitGroups` makes the grouping a derived table, so HAVING
@@ -51,7 +51,7 @@ const outsideReferences = (block: CompiledQuery): StructuredOuterRef[] => {
 };
 
 /** Whether a subquery in `expression` reads a column of an enclosing query, outside aggregates. */
-export function readsGroups(expression: Expression): boolean {
+function readsGroups(expression: Expression): boolean {
   if (expression.kind === "subquery" || expression.kind === "exists")
     return outsideReferences(expression.block).length > 0;
   if (isAggregateCall(expression)) return false;

@@ -30,7 +30,6 @@ export interface FtsStats {
   totalTokens: number;
   dfByTerm: number[];
 }
-export const FTS_RENDER_VERSION = 1;
 export const FTS_SCORER_VERSION = 1;
 
 export const FTS_TOKENIZER_VERSION = 1;
@@ -330,20 +329,6 @@ export function validateFtsQuery(query: string): void {
     throw new TypeError(`Full-text queries support at most ${String(MAX_FTS_QUERY_TERMS)} terms`);
 }
 
-/** Bitmask of query terms present in a token list: bit i set means terms[i] matched. */
-export function termsMask(tokens: readonly string[], terms: readonly FtsQueryTerm[]): number {
-  let mask = 0;
-  for (const token of tokens) {
-    for (let index = 0; index < terms.length; index += 1) {
-      const term = terms[index];
-      if (term !== undefined && (mask & (1 << index)) === 0 && termMatches(token, term)) {
-        mask |= 1 << index;
-      }
-    }
-  }
-  return mask;
-}
-
 /** The all-terms-present mask; terms.length is capped at 32 so the shift stays in range. */
 export function fullTermsMask(termCount: number): number {
   return termCount >= 32 ? -1 : (1 << termCount) - 1;
@@ -388,10 +373,7 @@ export function ftsMatchTruth(
  * Per-term frequencies of the query's terms in one token list, aligned with the term order.
  * A document matches when every slot is non-zero.
  */
-export function termFrequencies(
-  tokens: readonly string[],
-  terms: readonly FtsQueryTerm[],
-): number[] {
+function termFrequencies(tokens: readonly string[], terms: readonly FtsQueryTerm[]): number[] {
   const frequencies = new Array<number>(terms.length).fill(0);
   for (const token of tokens) {
     for (let index = 0; index < terms.length; index += 1) {

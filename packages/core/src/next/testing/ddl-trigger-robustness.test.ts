@@ -238,7 +238,7 @@ describe("Wave 9 Lane 3: DROP TRIGGER [IF EXISTS] name [ON table]", () => {
         sqlState: "42704",
       });
 
-      // 0.x compileStatement stays unchanged: ON table and IF EXISTS remain refused in 0.x
+      // Lowering reads these forms itself; the shared parser refuses them.
       expect(() => compileStatement("DROP TRIGGER trg ON b")).toThrow();
       expect(() => compileStatement("DROP TRIGGER IF EXISTS nope")).toThrow();
       expect(() => compileStatement("CREATE SEQUENCE s START WITH 10")).toThrow();

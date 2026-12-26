@@ -1,6 +1,6 @@
 /**
  * A FROM entry may have the alias of an entry of a query around it, and the names below it still
- * read the outer one where PostgreSQL's scopes say so (next/ only):
+ * read the outer one where PostgreSQL's scopes say so:
  *
  *     SELECT (SELECT max(u.c) FROM q AS n, (SELECT n.k AS c FROM p) AS u) FROM e AS n
  *     SELECT … FROM p AS e WHERE a >= (SELECT max(e.id) FROM q AS e WHERE a < e.id)

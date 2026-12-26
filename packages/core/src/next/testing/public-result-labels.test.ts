@@ -113,12 +113,11 @@ for (const seed of seedsFor("next-public-result-labels", [46962, 46963]))
               return row;
             });
             if (shape === "direct") {
-              expect(compileQuery(sql).select.map((item) => item.alias)).toEqual([
-                label,
-                `${label}_2`,
-                `${label}_2_2`,
-              ]);
-              reach.reach("0.x binding identities unchanged");
+              // The written names stay; the repeated one binds under a name of its own.
+              const [first, repeated, written] = compileQuery(sql).select.map((item) => item.alias);
+              expect([first, written]).toEqual([label, `${label}_2`]);
+              expect([first, written]).not.toContain(repeated);
+              reach.reach("binding identities");
             }
             const result = await native.query(sql);
             expect(result.columns.map((column) => column.name)).toEqual(names);

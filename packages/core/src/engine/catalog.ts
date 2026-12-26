@@ -1,15 +1,10 @@
-import {
-  secondaryIndexColumnIds,
-  secondaryIndexDirections,
-  type ColumnDefault,
-  type ColumnGenerated,
-  type SecondaryIndexState,
-  type SimpleDataType,
-  type SqlDomain,
-  type TableRecord,
+import type {
+  ColumnDefault,
+  ColumnGenerated,
+  SecondaryIndexState,
+  SimpleDataType,
+  SqlDomain,
 } from "../storage/types.js";
-import { externalSqlDomainValue } from "./sql-domains.js";
-import { storedExpressionColumns } from "./schema-expressions.js";
 
 /**
  * The published shape of the catalog: everything a schema tool needs to diff a live database
@@ -50,7 +45,7 @@ export interface CatalogColumn {
 }
 
 /** A stored generated expression, with the sibling columns it reads. */
-export interface CatalogGenerated extends ColumnGenerated {
+interface CatalogGenerated extends ColumnGenerated {
   /**
    * The table's columns the expression reads, unqualified, as the engine resolved them. Absent
    * when the engine cannot re-read the stored text, and in catalogs from versions before these
@@ -142,105 +137,4 @@ export interface CatalogView {
 export interface Catalog {
   readonly tables: readonly CatalogTable[];
   readonly views: readonly CatalogView[];
-}
-
-function toCatalogColumn(tableName: string, column: TableRecord["columns"][number]): CatalogColumn {
-  const generated = column.generatedValue;
-  const generatedColumns =
-    generated === undefined
-      ? undefined
-      : storedExpressionColumns(tableName, generated.sql, `generated ${tableName}.${column.name}`);
-  return {
-    id: column.id,
-    name: column.name,
-    type: column.type,
-    ...(column.integer === true ? { integer: true } : {}),
-    ...(column.sqlDomain === undefined ? {} : { sqlDomain: structuredClone(column.sqlDomain) }),
-    ...(column.withoutTimeZone === true ? { withoutTimeZone: true } : {}),
-    nullable: column.nullable,
-    ...(column.defaultValue === undefined ? {} : { defaultValue: column.defaultValue }),
-    ...(generated === undefined
-      ? {}
-      : {
-          generatedValue: {
-            ...generated,
-            ...(generatedColumns === undefined ? {} : { columns: generatedColumns }),
-          },
-        }),
-    ...(column.enumValues === undefined ? {} : { enumValues: [...column.enumValues] }),
-    ...(column.backfill === undefined
-      ? {}
-      : { backfill: externalSqlDomainValue(column.backfill) as boolean | number | string | Date }),
-    isAutoIncrementing: column.defaultValue?.kind === "autoincrement",
-  };
-}
-
-/** Projects storage's table records into the published catalog, sorted by name for stable diffs. */
-export function toCatalog(records: readonly TableRecord[]): Catalog {
-  const byName = [...records].sort((left, right) => left.name.localeCompare(right.name));
-  const tables: CatalogTable[] = [];
-  const views: CatalogView[] = [];
-  for (const record of byName) {
-    if (
-      record.enumType !== undefined ||
-      record.sequence !== undefined ||
-      record.keyForwards === true
-    ) {
-      continue;
-    }
-    const columns = record.columns
-      .filter((column) => !column.hidden)
-      .map((column) => toCatalogColumn(record.name, column));
-    if (record.view !== undefined) {
-      views.push({
-        name: record.name,
-        sql: record.view.sql,
-        columns,
-        managed: record.view.managed,
-      });
-      continue;
-    }
-    tables.push({
-      name: record.name,
-      managed: record.managed,
-      columns,
-      ...(record.uniqueKeyColumnId === undefined ||
-      record.columns.find((column) => column.id === record.uniqueKeyColumnId)?.hidden === true
-        ? {}
-        : { uniqueKeyColumnId: record.uniqueKeyColumnId }),
-      ...(record.primaryKeyColumnIds === undefined
-        ? {}
-        : { primaryKeyColumnIds: [...record.primaryKeyColumnIds] }),
-      foreignKeys: (record.foreignKeys ?? []).map((key) => ({
-        ...key,
-        enforced: key.enforced !== false,
-      })),
-      checks: (record.checks ?? []).map((check) => {
-        const read = storedExpressionColumns(record.name, check.sql, check.name);
-        return { ...check, ...(read === undefined ? {} : { columns: read }) };
-      }),
-      ...(record.secondaryIndexes === undefined
-        ? {}
-        : {
-            indexes: Object.values(record.secondaryIndexes)
-              .map((index) => ({
-                name: index.name,
-                columns: secondaryIndexColumnIds(index).map((columnId, position) => ({
-                  name: record.columns.find((column) => column.id === columnId)?.name ?? columnId,
-                  direction: secondaryIndexDirections(index)[position] ?? "asc",
-                })),
-                unique: index.unique === true,
-                state: index.state,
-              }))
-              .sort((left, right) => left.name.localeCompare(right.name)),
-          }),
-      triggers: (record.triggers ?? []).map(({ id, name, event, timing }) => ({
-        id,
-        name,
-        event,
-        timing,
-      })),
-    });
-  }
-  return { tables, views };
 }

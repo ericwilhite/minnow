@@ -27,7 +27,7 @@ import { isResendable } from "../owner/sequence.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { ftsDef } from "../access/fts-def.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
-import { numberPlaceholders } from "./simulator-driver.js";
+import { positionalToNumbered } from "../../testing/oracle.js";
 
 async function waitFor(predicate: () => boolean, timeoutMs = 5000): Promise<void> {
   const deadline = performance.now() + timeoutMs;
@@ -1599,11 +1599,11 @@ describe("interaction simulator compaction coverage over next/", () => {
             let entry = await connect();
             return {
               execute: async (sql, params) => {
-                const out = await entry.db.execute(numberPlaceholders(sql), params ?? []);
+                const out = await entry.db.execute(positionalToNumbered(sql), params ?? []);
                 return { kind: out.command.toLowerCase(), rowCount: out.affectedRows ?? 0 };
               },
               query: async (sql, params) => {
-                const out = await entry.db.query(numberPlaceholders(sql), params ?? []);
+                const out = await entry.db.query(positionalToNumbered(sql), params ?? []);
                 return { columns: out.columns.map((c) => c.name), rows: out.rows() };
               },
               reopen: async () => {

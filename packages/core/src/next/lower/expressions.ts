@@ -740,7 +740,7 @@ function hasCommonType(values: readonly Typed[]): boolean {
   }
 }
 
-/** Whether `expr` reads a column (of any query level: the 0.x front end moves an enclosing
+/** Whether `expr` reads a column (of any query level: the front end moves an enclosing
  * query's values into the block reading them, so none is told apart here). */
 function readsColumn(expr: ScalarExpr): boolean {
   if (expr.op === "column") return true;
@@ -867,7 +867,7 @@ const COMPARISONS: Readonly<Record<string, "=" | "<>" | "<" | "<=" | ">" | ">=">
 
 /**
  * A front-end condition node (an expression's, or a WHERE / HAVING / ON predicate) as a bool
- * expression. The 0.x negation pass rewrites `NOT (x op y)` into `x op' y` and marks the condition
+ * expression. The front end's negation pass rewrites `NOT (x op y)` into `x op' y` and marks the condition
  * and its left operand (`rewriteSource` "negated"): a rebuild after a subquery's second pass keeps
  * the operand, a USING join's merge of the operand keeps the condition. The operand's mark counts
  * only outside a NOT: a De Morgan rewrite that fails on another branch (`NOT (i = s AND b)`) keeps
@@ -1646,7 +1646,7 @@ function lowerCall(
       return withCollation(typed, namedCollation(collation.value));
     }
     case "MINNOW_TIMESTAMP_TEXT": {
-      // Rendering wrapper of the current engine: a zoneless timestamp already renders bare.
+      // The front end's rendering wrapper: a zoneless timestamp already renders bare.
       const [operand] = args;
       if (operand === undefined) throw new PlanningError(`Malformed ${name}`, "42601");
       return lowerExpression(operand, scope, state);

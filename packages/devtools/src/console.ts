@@ -157,7 +157,7 @@ function returnedResult(result: ExecuteResult): QueryResult | undefined {
   };
 }
 
-/** Fallback classifier for 1.0 SQL statements whose syntax exceeds the 0.x compiler. */
+/** Classifies a statement by its verb, for the forms `compileStatement` cannot describe. */
 function fallbackNativeIntent(sql: string): StatementIntent {
   const stripped = sql.replace(/^(?:\s|--[^\n]*\n|\/\*[\s\S]*?\*\/)*/u, "").trimStart();
   const verb = /^([A-Za-z]+)/.exec(stripped)?.[1]?.toUpperCase() ?? "";

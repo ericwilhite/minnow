@@ -1,4 +1,4 @@
-/** Exact SQL identifier boundaries for typed lowering, outside the published plan DTO. */
+/** The parts of a name as it was written, beside the plan node. */
 interface IdentifierSource {
   readonly parts: readonly string[];
   readonly quoted: readonly boolean[];

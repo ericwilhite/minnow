@@ -100,7 +100,7 @@ afterEach(() => {
 });
 
 describe("isStorageTarget", () => {
-  it("recognizes targets exposing any 0.x or 1.0 diagnostic method", () => {
+  it("recognizes targets exposing any diagnostic method", () => {
     expect(isStorageTarget(makeTarget())).toBe(false);
     expect(isStorageTarget(makeTarget({ memoryStats: async () => sampleMemory() }))).toBe(true);
     expect(isStorageTarget(makeTarget({ storageStats: async () => sampleStorage() }))).toBe(true);

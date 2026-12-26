@@ -38,7 +38,7 @@ Use `query()` for read-only statements so your adapter inherits Minnow's lock-fr
 ## Inspecting schemas & SQL capabilities
 
 - **Runtime catalog:** Call `await db.describeCatalog()` for a typed `CatalogDescription` containing every table, column (`sqlType`, `nullable`, `defaultSql`, `generatedSql`, `autoIncrement`, `identity`), primary key, index, foreign key, `CHECK` constraint, view, enum, sequence, and trigger.
-- **SQL syntax checks:** Import `compileStatement` / `compileQuery` from `@minnowdb/core/query` to validate SQL client-side (used by `@minnowdb/devtools` for live editor diagnostics).
+- **SQL syntax checks:** Import `compileStatement` / `compileQuery` from `@minnowdb/core/query` to validate SQL client-side (used by `@minnowdb/devtools` for live editor diagnostics). They read the same SQL as the database. `compileStatement` refuses a few forms that the database runs but its result cannot describe: `DROP TYPE`, `DROP SEQUENCE`, `MERGE ... DO NOTHING`, `ALTER TABLE ... ALTER COLUMN`, `CREATE SEQUENCE` with options, `DROP TRIGGER` with `IF EXISTS` or `ON`, and `CREATE TABLE ... AS ... WITH [NO] DATA`.
 - **Feature discovery:** Import `@minnowdb/core/sql-feature-matrix.json` if your tool needs a machine-readable map of supported PostgreSQL features.
 
 ## Building reactive integrations

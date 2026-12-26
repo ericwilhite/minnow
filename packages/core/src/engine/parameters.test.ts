@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { bindPlanParameters, compileQuery, compileStatement } from "./query.js";
+import { compileQuery, compileStatement } from "./query.js";
 
 describe("parameter compilation", () => {
   it("counts positional placeholders in document order", () => {
@@ -28,33 +28,6 @@ describe("parameter compilation", () => {
     );
   });
 
-  it("binds copy-on-write: the cached plan keeps its placeholders", () => {
-    const plan = compileQuery("SELECT name FROM people WHERE score > ?");
-    const bound = bindPlanParameters(plan, [20]);
-    expect(bound).not.toBe(plan);
-    expect(bound.parameterCount).toBeUndefined();
-    expect(plan.parameterCount).toBe(1);
-    expect(JSON.stringify(plan)).toContain('"parameter"');
-    expect(JSON.stringify(bound)).not.toContain('"parameter"');
-  });
-
-  it("validates the parameter count in both directions", () => {
-    const plan = compileQuery("SELECT name FROM people WHERE score > ?");
-    expect(() => bindPlanParameters(plan, [])).toThrow("takes 1 parameter, got 0");
-    expect(() => bindPlanParameters(plan, [1, 2])).toThrow("takes 1 parameter, got 2");
-    const bare = compileQuery("SELECT name FROM people");
-    expect(() => bindPlanParameters(bare, [1])).toThrow("takes 0 parameters, got 1");
-  });
-
-  it("validates parameter values", () => {
-    const plan = compileQuery("SELECT name FROM people WHERE score > ?");
-    expect(() => bindPlanParameters(plan, [Number.NaN])).toThrow("finite");
-    expect(() => bindPlanParameters(plan, [new Date("nope")])).toThrow("valid date");
-    expect(() => bindPlanParameters(plan, [{ nested: true } as unknown as string])).toThrow(
-      "null, boolean, number, string, or Date",
-    );
-  });
-
   it("compiles placeholders in mutation statements", () => {
     expect(
       compileStatement("INSERT INTO people (name, score) VALUES (?, ?), (?, ?)").parameterCount,
@@ -63,9 +36,8 @@ describe("parameter compilation", () => {
     expect(compileStatement("DELETE FROM people WHERE name = ?").parameterCount).toBe(1);
   });
 
-  it("rejects placeholders nested inside INSERT value expressions", () => {
-    expect(() => compileStatement("INSERT INTO people (score) VALUES (? + 1)")).toThrow(
-      "bare ? placeholder",
-    );
+  it("counts a placeholder inside an INSERT value expression", () => {
+    const insert = compileStatement("INSERT INTO people (score) VALUES (? + 1), (abs(?))");
+    expect(insert.parameterCount).toBe(2);
   });
 });

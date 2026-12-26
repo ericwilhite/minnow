@@ -7,27 +7,8 @@ import {
   semanticOutcome,
   semanticFingerprint,
 } from "../src/testing/semantic-corpus.js";
+import { positionalToNumbered } from "../src/testing/oracle.js";
 import { closeSemanticResources, semanticRunFailure } from "./semantic-cleanup.js";
-
-function numberPlaceholders(sql: string): string {
-  let out = "";
-  let n = 0;
-  let quote: string | null = null;
-  for (const ch of sql) {
-    if (quote !== null) {
-      if (ch === quote) quote = null;
-      out += ch;
-    } else if (ch === "'" || ch === '"') {
-      quote = ch;
-      out += ch;
-    } else if (ch === "?") {
-      out += `$${String(++n)}`;
-    } else {
-      out += ch;
-    }
-  }
-  return out;
-}
 
 /** The same 1.0 engine on both sides: in-process memory here, real worker storage over RPC there. */
 export async function runSemanticEquivalence(kind: "indexeddb" | "opfs") {
@@ -64,7 +45,7 @@ export async function runSemanticEquivalence(kind: "indexeddb" | "opfs") {
       await db.execute("INSERT INTO semantic_rows VALUES (1),(2)");
     }
     for (const testCase of semanticCorpus()) {
-      const sql = numberPlaceholders(testCase.sql);
+      const sql = positionalToNumbered(testCase.sql);
       const params = (testCase.params ?? []) as readonly Param[];
       const expected = await semanticOutcome(async () => {
         const res = await database.query(sql, params);

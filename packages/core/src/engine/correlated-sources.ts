@@ -1,5 +1,5 @@
 /**
- * Correlated subqueries whose FROM clause itself reads the outer row (next/ only):
+ * Correlated subqueries whose FROM clause itself reads the outer row:
  *
  *     SELECT t.id FROM t WHERE t.a IN
  *       (SELECT u.a FROM u WHERE u.k = t.k UNION SELECT w.a FROM w WHERE w.k = t.k)

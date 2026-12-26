@@ -5,26 +5,8 @@
 const intrinsicDateGetTime = Date.prototype.getTime;
 // eslint-disable-next-line @typescript-eslint/unbound-method -- See the getTime capture above.
 const intrinsicDateToISOString = Date.prototype.toISOString;
-// eslint-disable-next-line @typescript-eslint/unbound-method -- Captured for the same reason.
-const intrinsicDateGetUtcFullYear = Date.prototype.getUTCFullYear;
-// eslint-disable-next-line @typescript-eslint/unbound-method -- Captured for the same reason.
-const intrinsicDateGetUtcMonth = Date.prototype.getUTCMonth;
-// eslint-disable-next-line @typescript-eslint/unbound-method -- Captured for the same reason.
-const intrinsicDateGetUtcDate = Date.prototype.getUTCDate;
-// eslint-disable-next-line @typescript-eslint/unbound-method -- Captured for the same reason.
-const intrinsicDateGetUtcDay = Date.prototype.getUTCDay;
-// eslint-disable-next-line @typescript-eslint/unbound-method -- Captured for the same reason.
-const intrinsicDateGetUtcHours = Date.prototype.getUTCHours;
-// eslint-disable-next-line @typescript-eslint/unbound-method -- Captured for the same reason.
-const intrinsicDateGetUtcMinutes = Date.prototype.getUTCMinutes;
-// eslint-disable-next-line @typescript-eslint/unbound-method -- Captured for the same reason.
-const intrinsicDateGetUtcSeconds = Date.prototype.getUTCSeconds;
-// eslint-disable-next-line @typescript-eslint/unbound-method -- Captured for the same reason.
-const intrinsicDateSetUtcDate = Date.prototype.setUTCDate;
-// eslint-disable-next-line @typescript-eslint/unbound-method -- Captured for the same reason.
-const intrinsicDateSetUtcMonth = Date.prototype.setUTCMonth;
 
-/** Rebuild parser provenance only. Weak keys follow literal lifetime; no Date or published type changes. */
+/** The text of a TIMESTAMP literal, by the Date the parser made of it. */
 export const timestampLiteralSources = new WeakMap<Date, string>();
 
 /** Whether `value` is a `Date` of any realm, by its internal `[[DateValue]]` slot. */
@@ -51,49 +33,6 @@ export function copyDate(value: Date): Date {
 /** Formats a Date's internal value without invoking an instance override. */
 export function dateIsoString(value: Date): string {
   return intrinsicDateToISOString.call(value);
-}
-
-export function dateUtcFullYear(value: Date): number {
-  return intrinsicDateGetUtcFullYear.call(value);
-}
-
-export function dateUtcMonth(value: Date): number {
-  return intrinsicDateGetUtcMonth.call(value);
-}
-
-export function dateUtcDate(value: Date): number {
-  return intrinsicDateGetUtcDate.call(value);
-}
-
-export function dateUtcDay(value: Date): number {
-  return intrinsicDateGetUtcDay.call(value);
-}
-
-export function dateUtcHours(value: Date): number {
-  return intrinsicDateGetUtcHours.call(value);
-}
-
-export function dateUtcMinutes(value: Date): number {
-  return intrinsicDateGetUtcMinutes.call(value);
-}
-
-export function dateUtcSeconds(value: Date): number {
-  return intrinsicDateGetUtcSeconds.call(value);
-}
-
-export function setDateUtcDate(value: Date, day: number): number {
-  return intrinsicDateSetUtcDate.call(value, day);
-}
-
-export function setDateUtcMonth(value: Date, month: number): number {
-  return intrinsicDateSetUtcMonth.call(value, month);
-}
-
-const MS_PER_DAY = 86_400_000;
-
-/** Whole days since 1970-01-01 for an epoch-millisecond value (floored, so negatives work). */
-export function epochDays(milliseconds: number): number {
-  return Math.floor(milliseconds / MS_PER_DAY);
 }
 
 /**

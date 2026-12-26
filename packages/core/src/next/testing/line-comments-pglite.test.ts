@@ -2,8 +2,7 @@
  * A `--` comment ends at a line feed or a carriage return in next/, as in PostgreSQL (scan.l:
  * `newline [\n\r]`), in queries and in the view, CHECK, generated-column and DEFAULT texts next/
  * stores. Each script runs in PGlite and in next/ through its client: both return the same rows
- * from its last statement, or both refuse the same statement. (0.x keeps its reading, to a line
- * feed only: engine/line-comments-0x.test.ts.)
+ * from its last statement, or both refuse the same statement.
  */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";

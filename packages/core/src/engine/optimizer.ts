@@ -18,13 +18,6 @@ import {
   requireTypeAnalysis,
 } from "./catalog-ddl-sources.js";
 import { encodeQueryIdentity } from "./query-identity.js";
-import {
-  civilFromDays,
-  dateIsoString,
-  dateMilliseconds,
-  daysFromCivil,
-  epochDays,
-} from "../date-value.js";
 import type { SharedCte } from "../plan/model.js";
 import { crossJoinPlan, DUAL_TABLE } from "../plan/model.js";
 import {
@@ -34,7 +27,6 @@ import {
   childExpressions,
   clonePlanTree,
   clonePlanRoot,
-  declaredTypesActive,
   isNoFromSource,
   expressionAliases,
   forEachBlockExpression,
@@ -42,6 +34,7 @@ import {
   forEachNestedBlock,
   hasAggregate,
   isAggregateCall,
+  isArrayAggregate,
   isAnonymousExpressionItem,
   clearCommaJoinBoundary,
   discardedExistsOf,
@@ -107,11 +100,10 @@ import {
   placeOuterJoinConditions,
   splitGroups,
 } from "./subquery-places.js";
-import { isNextFunction } from "./next-functions.js";
-import { foldBlockConstants } from "./optimizer-fold.js";
+import { isJsonOperatorCall } from "./json-operators.js";
 
 /** Controls optional LATERAL prefix-sharing and equality-decorrelation shortcut rewrites. */
-export interface LateralRewriteMode {
+interface LateralRewriteMode {
   /** Allow `shareLateralPrefix` to materialize repeated LATERAL prefixes as a SharedCte. */
   readonly sharePrefix: boolean;
   /** Bypass the equality-correlation shortcut and use general probe decorrelation. */
@@ -175,7 +167,7 @@ export function isLateralPrefixSharingEnabled(): boolean {
   return activeRewriteMode.sharePrefix;
 }
 
-export function isLateralProbesForced(): boolean {
+function isLateralProbesForced(): boolean {
   return activeRewriteMode.forceLateralProbes;
 }
 
@@ -183,29 +175,8 @@ export function recordLateralPrefixShared(): void {
   if (activeRewriteTrace !== null) activeRewriteTrace.sharedPrefix = true;
 }
 
-export function recordLateralEqualityDecorrelated(): void {
+function recordLateralEqualityDecorrelated(): void {
   if (activeRewriteTrace !== null) activeRewriteTrace.equalityDecorrelated = true;
-}
-
-/**
- * Deterministic plan-to-plan rewrites over the shared compiled representation. Every rule
- * preserves result semantics exactly; rules that cannot prove safety leave the plan unchanged.
- * The optimizer runs before subquery resolution, so subquery blocks optimize recursively and
- * predicates containing subqueries stay self-contained when they move.
- */
-export function optimizePlan(plan: CompiledQuery, options: OptimizeOptions = {}): CompiledQuery {
-  return runOptimizePlan(plan, options, foldBlockConstants);
-}
-
-/**
- * Structural plan-to-plan rewrites for the 1.0 native front end (no 0.x constant folding, so
- * 1.0 bundles tree-shake `optimizer-fold.ts` and the 0.x scalar runtime completely).
- */
-export function optimizeNativePlan(
-  plan: CompiledQuery,
-  options: OptimizeOptions = {},
-): CompiledQuery {
-  return runOptimizePlan(plan, options, undefined);
 }
 
 let activeTableColumns: ReadonlyMap<string, readonly string[]> | undefined;
@@ -217,14 +188,16 @@ export function columnSpelling(block: CompiledQuery, reference: Expression): Spe
   return activeSpelling?.(block, reference);
 }
 
-function runOptimizePlan(
-  plan: CompiledQuery,
-  options: OptimizeOptions,
-  foldConstants: ((block: CompiledQuery) => void) | undefined,
-): CompiledQuery {
+/**
+ * Deterministic structural plan-to-plan rewrites over the shared compiled representation. Every
+ * rule preserves result semantics exactly; rules that cannot prove safety leave the plan
+ * unchanged. The optimizer runs before subquery resolution, so subquery blocks optimize
+ * recursively and predicates containing subqueries stay self-contained when they move.
+ */
+export function optimizePlan(plan: CompiledQuery, options: OptimizeOptions = {}): CompiledQuery {
   const optimized = options.owned === true ? plan : clonePlanRoot(plan);
   const aliases = new Set<string>();
-  const invalidCast = collectPlanAliases(optimized, aliases, declaredTypesActive());
+  const invalidCast = collectPlanAliases(optimized, aliases);
   const prevTableColumns = activeTableColumns;
   const prevSpelling = activeSpelling;
   const prevCompatiblePartitionKey = activeCompatiblePartitionKey;
@@ -236,7 +209,6 @@ function runOptimizePlan(
       optimized,
       correlationAliasFactory(aliases, options.resolvedNames === true, options.tableColumns),
       !invalidCast,
-      foldConstants,
       options.nested !== true,
     );
   } finally {
@@ -299,25 +271,6 @@ type NextAlias = (() => string) & {
   /** Set while a subquery of an expression is optimized: a name in it can be a column further out. */
   inSubquery?: boolean;
 };
-
-/**
- * The bind-time half of the calendar rewrite. Compilation runs before parameters exist, so
- * `DATE_TRUNC('day', col) = ?` reaches execution as a per-row call over the whole scan; once
- * the placeholder is a Date literal the same range rewrite applies. Walks every block the
- * optimizer would have — nested sources and subquery blocks included.
- */
-export function rewriteBoundCalendarEqualities(plan: CompiledQuery): void {
-  rewriteCalendarEqualities(plan);
-  forEachNestedBlock(plan, rewriteBoundCalendarEqualities);
-  const visit = (expression: Expression): void => {
-    if (expression.kind === "subquery" || expression.kind === "exists") {
-      rewriteBoundCalendarEqualities(expression.block);
-      return;
-    }
-    forEachChildExpression(expression, visit);
-  };
-  forEachBlockExpression(plan, visit);
-}
 
 /**
  * Resolves an unqualified column in a nested block against the nearest enclosing query scope
@@ -1380,19 +1333,19 @@ function runJoinScopeAndCorrelation(
 }
 
 /** Every source alias in the tree, and whether it still needs to diagnose a deferred cast. */
-function collectPlanAliases(block: CompiledQuery, aliases: Set<string>, native: boolean): boolean {
-  let invalidCast = native && needsTypeAnalysis(block);
+function collectPlanAliases(block: CompiledQuery, aliases: Set<string>): boolean {
+  let invalidCast = needsTypeAnalysis(block);
   aliases.add(block.base.alias);
   for (const join of block.joins) aliases.add(join.alias);
   const visitBlock = (nested: CompiledQuery): void => {
-    if (collectPlanAliases(nested, aliases, native)) invalidCast = true;
+    if (collectPlanAliases(nested, aliases)) invalidCast = true;
   };
   const visitExpression = (expression: Expression): void => {
     if (expression.kind === "subquery" || expression.kind === "exists") {
       visitBlock(expression.block);
       return;
     }
-    if (native && !invalidCast && expression.kind === "call" && expression.name === "CAST") {
+    if (!invalidCast && expression.kind === "call" && expression.name === "CAST") {
       const target = expression.arguments[1];
       if (target?.kind === "literal" && invalidNumericTarget(target.value) !== undefined)
         invalidCast = true;
@@ -1404,42 +1357,10 @@ function collectPlanAliases(block: CompiledQuery, aliases: Set<string>, native: 
   return invalidCast;
 }
 
-/**
- * Cost-based build-side selection using prepared or catalog-derived row counts. A single inner
- * equi-join probes from the base into an index over the joined table, so a joined input more than
- * twice the base size swaps sides and builds over the smaller input. Asymmetric and observable
- * source-order shapes stay unchanged.
- */
-export function chooseJoinOrder(
-  plan: CompiledQuery,
-  inputs: ReadonlyMap<string, { readonly rowCount: number }>,
-): CompiledQuery {
-  const join = plan.joins[0];
-  if (
-    plan.joins.length !== 1 ||
-    join?.kind !== "inner" ||
-    join.on !== undefined ||
-    plan.select[0]?.expression.kind === "wildcard"
-  ) {
-    return plan;
-  }
-  const baseRows = inputs.get(plan.base.table)?.rowCount ?? 0;
-  const joinRows = inputs.get(join.table)?.rowCount ?? 0;
-  if (joinRows <= baseRows * 2) return plan;
-  const { kind, left, right, ...joinSource } = join;
-  void kind;
-  return {
-    ...plan,
-    base: joinSource,
-    joins: [{ ...plan.base, kind: "inner", left, right }],
-  };
-}
-
 function optimizeBlock(
   block: CompiledQuery,
   nextCorrelationAlias: NextAlias,
   rewriteProjections: boolean,
-  foldConstants: ((block: CompiledQuery) => void) | undefined,
   isTopLevel: boolean,
 ): void {
   if (!rewriteProjections) requireTypeAnalysis(block);
@@ -1459,7 +1380,6 @@ function optimizeBlock(
       nested,
       nextCorrelationAlias,
       rewriteProjections,
-      foldConstants,
       isTopLevel && nested === transparentChild,
     );
   });
@@ -1469,13 +1389,7 @@ function optimizeBlock(
       if (deferUnresolvedQuotedDotted(expression.block, nextCorrelationAlias)) return;
       const outside = nextCorrelationAlias.inSubquery ?? false;
       nextCorrelationAlias.inSubquery = true;
-      optimizeBlock(
-        expression.block,
-        nextCorrelationAlias,
-        rewriteProjections,
-        foldConstants,
-        false,
-      );
+      optimizeBlock(expression.block, nextCorrelationAlias, rewriteProjections, false);
       nextCorrelationAlias.inSubquery = outside;
       return;
     }
@@ -1485,14 +1399,11 @@ function optimizeBlock(
   // Binding needs the original FROM, target list, and predicates in their SQL scopes. For
   // example, pushing a WHERE predicate into a derived table can make it mask a later FROM error.
   if (!rewriteProjections) return;
-  // Lowering's compilation keeps constants typed; it folds after overload resolution.
-  if (foldConstants !== undefined && !declaredTypesActive()) foldConstants(block);
   extractJoinKeys(block, nextCorrelationAlias.resolvedNames);
   normalizeBooleanPredicates(block);
   coalesceOrEqualityLists(block);
-  if (!declaredTypesActive()) rewriteCalendarEqualities(block);
   propagateJoinKeyConstants(block);
-  if (declaredTypesActive() && block.predicates.length > 1) {
+  if (block.predicates.length > 1) {
     block.predicates = promoteConstantErrorPredicates(block.predicates);
   }
   pushPredicatesIntoDerived(block, nextCorrelationAlias.resolvedNames);
@@ -1514,7 +1425,7 @@ function optimizeBlock(
  *
  * Without grouping or LIMIT a range correlation (`o.amount > c.threshold`) is a plain join too.
  * Everything else, a range with grouping or LIMIT for one, needs the outer values inside the
- * subquery: lateral-probes.ts (next/ only; the 0.x engine refuses it).
+ * subquery: lateral-probes.ts.
  */
 function decorrelateLateralSources(
   block: CompiledQuery,
@@ -1527,9 +1438,7 @@ function decorrelateLateralSources(
   const available = new Set([block.base.alias]);
   const rewritten = new Map<JoinPlan, RewrittenLateral>();
   const joinsAcrossCommas =
-    declaredTypesActive() &&
-    nextAlias.resolvedNames &&
-    block.joins.some((join) => join.lateral === true);
+    nextAlias.resolvedNames && block.joins.some((join) => join.lateral === true);
   let lateralSequence = 0;
   for (let index = 0; index < block.joins.length; index++) {
     const join = block.joins[index];
@@ -1546,7 +1455,7 @@ function decorrelateLateralSources(
       delete join.lateral;
       throw new TypeError("LATERAL requires a derived query");
     }
-    if (declaredTypesActive() && !nextAlias.resolvedNames) {
+    if (!nextAlias.resolvedNames) {
       // Names, wildcards and view bodies are not bound yet: any of them may be an outer column, and
       // a view may call a volatile function. The pass over the bound query rewrites the source.
       available.add(join.alias);
@@ -1574,9 +1483,8 @@ function decorrelateLateralSources(
       (join.on?.kind === "literal" && join.on.value === true);
     const laterNullExtends = block.joins.slice(index + 1).some((later) => later.full === true);
     if (
-      declaredTypesActive() &&
-      (isLateralProbesForced() ||
-        lateralNeedsProbes(block, join, derived, inner, available, cross, laterNullExtends))
+      isLateralProbesForced() ||
+      lateralNeedsProbes(block, join, derived, inner, available, cross, laterNullExtends)
     ) {
       delete join.lateral;
       const { limitParameter, offsetParameter } = inner;
@@ -1609,7 +1517,7 @@ function decorrelateLateralSources(
     const ranked = blockHasRowWindow(inner);
     // Lowering checks the types of a key that partitions rows, by its name.
     const partitions = grouped || globalAggregate || ranked || inner.having.length > 0;
-    const keyKind = declaredTypesActive() && !partitions ? "lateral row key" : "lateral key";
+    const keyKind = !partitions ? "lateral row key" : "lateral key";
     const keyAliases = keys.map((_, index) => mint(keyKind, index + 1));
     const lateralLimitParameter = ranked ? inner.limitParameter : undefined;
     const lateralOffsetParameter = ranked ? inner.offsetParameter : undefined;
@@ -1618,16 +1526,12 @@ function decorrelateLateralSources(
         "Correlated LATERAL aggregates without GROUP BY cannot use LIMIT or OFFSET",
       );
     }
-    if (ranked && declaredTypesActive() && blockHasVolatileOrSequenceCall(derived)) {
+    if (ranked && blockHasVolatileOrSequenceCall(derived)) {
       throw new TypeError(
         "Volatile or sequence expressions are not supported in correlated LATERAL queries with LIMIT or OFFSET",
       );
     }
-    if (
-      ranked &&
-      declaredTypesActive() &&
-      (hasAnonymousExpressionSteal(derived) || hasAnonymousExpressionSteal(inner))
-    ) {
+    if (ranked && (hasAnonymousExpressionSteal(derived) || hasAnonymousExpressionSteal(inner))) {
       throw new TypeError(
         "Correlated LATERAL queries with LIMIT or OFFSET are not supported when an anonymous expression precedes an explicit expression alias",
       );
@@ -1657,16 +1561,35 @@ function decorrelateLateralSources(
     } else {
       inner.orderBy = [];
     }
+    // An item that is more than an aggregate is computed above the join, from a column for each
+    // aggregate it reads. The keys, which are columns, stay below.
+    const joinedItems = new Map<
+      CompiledQuery["select"][number],
+      { expression: Expression; aliases: string[] }
+    >();
+    const hiddenAliases = [...keyAliases];
+    if (globalAggregate) {
+      for (const item of [...inner.select]) {
+        if (isAggregateOutput(item.expression) || item.expression.kind === "column") continue;
+        const aliases = aggregateOutputs(item.expression).map((expression) => {
+          const alias = correlationInputAlias(hiddenAliases.length);
+          inner.select.push({ expression: clonePlanTree(expression), alias });
+          hiddenAliases.push(alias);
+          return alias;
+        });
+        joinedItems.set(item, { expression: clonePlanTree(item.expression), aliases });
+      }
+    }
     if (wrapper !== undefined) {
-      for (const keyAlias of keyAliases) {
+      for (const alias of hiddenAliases) {
         derived.select.push({
-          expression: { kind: "column", reference: `${derived.base.alias}.${keyAlias}` },
-          alias: keyAlias,
+          expression: { kind: "column", reference: `${derived.base.alias}.${alias}` },
+          alias,
         });
       }
     }
-    if (join.columnAliases !== undefined && keyAliases.length > 0) {
-      join.columnAliases = [...join.columnAliases, ...keyAliases];
+    if (join.columnAliases !== undefined && hiddenAliases.length > 0) {
+      join.columnAliases = [...join.columnAliases, ...hiddenAliases];
     }
     if (globalAggregate) {
       if (!cross) {
@@ -1696,8 +1619,23 @@ function decorrelateLateralSources(
       for (const item of inner.select) {
         const outerAlias = visibleOuter.get(item.alias);
         if (outerAlias === undefined) continue;
-        const empty = emptyScalarExpression(clonePlanTree(item.expression));
-        if (empty.kind === "literal" && empty.value === null) continue;
+        const joined = joinedItems.get(item);
+        if (joined !== undefined) {
+          replacements.set(
+            `${join.alias}.${outerAlias}`,
+            overJoinedAggregates(
+              joined.expression,
+              (index) => ({
+                kind: "column",
+                reference: `${join.alias}.${joined.aliases[index] ?? ""}`,
+              }),
+              new Set(),
+            ),
+          );
+          continue;
+        }
+        // Only COUNT has a value over no rows; every other column of the join is NULL there.
+        if (item.expression.kind !== "call" || item.expression.name !== "COUNT") continue;
         const otherwise: Expression = { kind: "column", reference: `${join.alias}.${outerAlias}` };
         if (outerAlias.includes(".")) {
           rememberIdentifierSource(otherwise, [join.alias, outerAlias], [true, true]);
@@ -1712,7 +1650,7 @@ function decorrelateLateralSources(
                 left: clonePlanTree(keyReference),
                 right: { kind: "literal", value: null },
               },
-              then: empty,
+              then: { kind: "literal", value: 0 },
             },
           ],
           otherwise,
@@ -1828,7 +1766,6 @@ function assertParameterizedLateralBounds(
   cross: boolean,
   isTopLevel: boolean,
 ): void {
-  if (!declaredTypesActive()) return;
   if (inner.limitParameter === undefined && inner.offsetParameter === undefined) return;
   if (!isTopLevel || !isSafeParameterizedLateralOuter(block, join, cross)) {
     throw new TypeError(
@@ -1866,7 +1803,7 @@ function lateralBoundValidation(
   limitParameter: number | undefined,
   offsetParameter: number | undefined,
 ): Expression | undefined {
-  if (!declaredTypesActive() || outer.length === 0) return undefined;
+  if (outer.length === 0) return undefined;
   if (limitParameter === undefined && offsetParameter === undefined) return undefined;
   return {
     kind: "condition",
@@ -2356,7 +2293,7 @@ export function rankLateralRows(
   const rows: CompiledQuery = unbounded;
   void limitWithTies;
   // LIMIT 0 reads no row, so none may fail.
-  if (limit === 0 && declaredTypesActive()) rows.limit = 0;
+  if (limit === 0) rows.limit = 0;
   rows.orderBy = [];
   const rankedAlias = mint("lateral ranked", sequence);
   const rowNumber: Expression = {
@@ -2547,7 +2484,7 @@ function replaceOuterReferences(
  */
 function extractJoinKeys(block: CompiledQuery, resolvedNames: boolean): void {
   const excludedBaseJoins = mutationBaseExcludedJoinCount(block);
-  const deferScopedJoinOn = declaredTypesActive() && !resolvedNames;
+  const deferScopedJoinOn = !resolvedNames;
   const available = new Set([block.base.alias]);
   let commaWindowStart = -1;
   for (let i = 0; i < block.joins.length; i++) {
@@ -2587,148 +2524,6 @@ function extractJoinKeys(block: CompiledQuery, resolvedNames: boolean): void {
     delete join.on;
     block.predicates.push(...conjuncts.filter((_, index) => index !== keyIndex));
     available.add(join.alias);
-  }
-}
-
-/**
- * `DATE_TRUNC('unit', col) = ts` and `EXTRACT(YEAR FROM col) = n` are equalities on a derived
- * value that the scan cannot use; the same truth as a range on the column itself — `col >=
- * start AND col < start + 1 unit` — reads by value range, prunes blocks by their statistics,
- * and runs on the raw datetime kernel. A timestamp that is not aligned to its unit can never
- * equal a truncation, so that predicate becomes a constant false.
- */
-function rewriteCalendarEqualities(block: CompiledQuery): void {
-  const rewritten: Predicate[] = [];
-  for (const predicate of block.predicates) {
-    if (predicate.operator !== "=") {
-      rewritten.push(predicate);
-      continue;
-    }
-    let call: Extract<Expression, { kind: "call" }> | undefined;
-    let literal: Extract<Expression, { kind: "literal" }> | undefined;
-    if (predicate.left.kind === "call" && predicate.right.kind === "literal") {
-      call = predicate.left;
-      literal = predicate.right;
-    } else if (predicate.left.kind === "literal" && predicate.right.kind === "call") {
-      call = predicate.right;
-      literal = predicate.left;
-    }
-    if (call === undefined || literal === undefined) {
-      rewritten.push(predicate);
-      continue;
-    }
-    const range = calendarRange(call, literal);
-    if (range === undefined) {
-      rewritten.push(predicate);
-      continue;
-    }
-    if (range === "never") {
-      rewritten.push({
-        left: { kind: "literal", value: 1 },
-        operator: "=",
-        right: { kind: "literal", value: 0 },
-      });
-      continue;
-    }
-    rewritten.push(
-      {
-        left: clonePlanTree(range.column),
-        operator: ">=",
-        right: { kind: "literal", value: range.start },
-      },
-      {
-        left: clonePlanTree(range.column),
-        operator: "<",
-        right: { kind: "literal", value: range.end },
-      },
-    );
-  }
-  block.predicates = rewritten;
-}
-
-/** Constructs a UTC midnight Date without JS `Date.UTC`'s 0..99 -> 1900..1999 year mapping. */
-function utcDate(year: number, month: number, day: number): Date {
-  const date = new Date(0);
-  date.setUTCFullYear(year, month, day);
-  return date;
-}
-
-function calendarRange(
-  call: Extract<Expression, { kind: "call" }>,
-  literal: Extract<Expression, { kind: "literal" }>,
-): { column: Expression; start: Date; end: Date } | "never" | undefined {
-  if (call.name === "DATE_TRUNC") {
-    const [unit, column] = call.arguments;
-    if (
-      unit?.kind !== "literal" ||
-      typeof unit.value !== "string" ||
-      column?.kind !== "column" ||
-      !(literal.value instanceof Date)
-    ) {
-      return undefined;
-    }
-    const normalized = unit.value.toLowerCase();
-    if (!calendarUnitSteps.has(normalized)) return undefined;
-    const start = truncateCalendarDate(normalized, literal.value);
-    if (Number.isNaN(start.getTime())) return undefined;
-    if (start.getTime() !== literal.value.getTime()) return "never";
-    return { column, start, end: addCalendarUnit(start, normalized) };
-  }
-  if (call.name === "EXTRACT") {
-    const [field, column] = call.arguments;
-    if (
-      field?.kind !== "literal" ||
-      typeof field.value !== "string" ||
-      field.value.toLowerCase() !== "year" ||
-      column?.kind !== "column" ||
-      typeof literal.value !== "number"
-    ) {
-      return undefined;
-    }
-    const year = literal.value;
-    if (!Number.isInteger(year) || year < 1 || year > 9999) return "never";
-    return {
-      column,
-      start: utcDate(year, 0, 1),
-      end: utcDate(year + 1, 0, 1),
-    };
-  }
-  return undefined;
-}
-
-const calendarUnitSteps: ReadonlySet<string> = new Set([
-  "year",
-  "quarter",
-  "month",
-  "week",
-  "day",
-  "hour",
-  "minute",
-  "second",
-]);
-
-/** The instant one calendar unit after an aligned UTC instant. */
-function addCalendarUnit(start: Date, unit: string): Date {
-  const year = start.getUTCFullYear();
-  const month = start.getUTCMonth();
-  const day = start.getUTCDate();
-  switch (unit) {
-    case "year":
-      return utcDate(year + 1, 0, 1);
-    case "quarter":
-      return utcDate(year, month + 3, 1);
-    case "month":
-      return utcDate(year, month + 1, 1);
-    case "week":
-      return new Date(start.getTime() + 7 * 86_400_000);
-    case "day":
-      return utcDate(year, month, day + 1);
-    case "hour":
-      return new Date(start.getTime() + 3_600_000);
-    case "minute":
-      return new Date(start.getTime() + 60_000);
-    default:
-      return new Date(start.getTime() + 1000);
   }
 }
 
@@ -3101,9 +2896,9 @@ function simplifyNegations(
       const complement = complementaryOperators.get(expression.operator);
       if (complement !== undefined) {
         const rewritten = { ...expression, operator: complement, left, right };
-        // next/ names the operator as written in its errors, as PostgreSQL does: side-table marks
-        // on the condition and on its left operand (only under compileWithDeclaredTypes).
-        if (declaredTypesActive()) rememberRewrite(3 /* negated */, rewritten.left, rewritten);
+        // Errors name the operator as written, as PostgreSQL's do: marks on the condition and on
+        // its left operand (json-call-sources.ts).
+        rememberRewrite(3 /* negated */, rewritten.left, rewritten);
         return rewritten;
       }
       const inner =
@@ -3519,11 +3314,10 @@ function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
   const outerFloor = nextAlias.probeJoinFloor;
   nextAlias.probeJoinFloor = undefined;
   try {
-    // In native lowering before `qualifyCorrelatedReferences`, defer decorrelation when outer
+    // Before `qualifyCorrelatedReferences`, defer decorrelation when outer
     // WHERE predicates still hold unqualified names or a scalar derived wrapper has an unresolved
     // bare column, so correlation probes and derived-column checks see complete catalog scopes.
     if (
-      declaredTypesActive() &&
       !nextAlias.resolvedNames &&
       (block.predicates.some(
         (predicate) =>
@@ -3539,15 +3333,15 @@ function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
       });
       return;
     }
-    if (declaredTypesActive()) reshapeForSubqueries(block, nextAlias);
+    reshapeForSubqueries(block, nextAlias);
     const originalJoinCount = block.joins.length;
     const scope = new Set([block.base.alias, ...block.joins.map((join) => join.alias)]);
     const excludedBaseJoins = mutationBaseExcludedJoinCount(block);
-    const deferScopedJoinOn = declaredTypesActive() && !nextAlias.resolvedNames;
+    const deferScopedJoinOn = !nextAlias.resolvedNames;
     // An INNER JOIN ON condition containing a subquery can be hoisted into WHERE only when:
     // 1. No subsequent RIGHT or FULL join follows (which would lose NULL-extended outer rows),
     // 2. It contains no forward reference to a later join alias or excluded mutation target (42P01),
-    // 3. In native mode with later joins or an excluded mutation base, wait until
+    // 3. With later joins or an excluded mutation base, wait until
     //    `qualifyCorrelatedReferences` (`resolvedNames: true`) has validated unqualified names
     //    against the join step's exact lexical scope.
     let commaWindowStart = -1;
@@ -3598,28 +3392,25 @@ function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
     }
     // Probes of the outer rows repeat the block's other conditions (`probePredicates`). They must
     // not see one that is already taken apart: without its correlation it holds for other rows.
-    const native = declaredTypesActive();
     const given = block.predicates;
     const rewritten: Predicate[] = [];
     given.forEach((predicate, index) => {
       const replacement = decorrelatePredicate(block, predicate, scope, nextAlias);
       if (replacement !== "consumed") rewritten.push(replacement ?? predicate);
-      if (native && replacement !== undefined)
-        block.predicates = [...rewritten, ...given.slice(index + 1)];
+      if (replacement !== undefined) block.predicates = [...rewritten, ...given.slice(index + 1)];
     });
-    if (native) block.predicates = rewritten;
+    block.predicates = rewritten;
     block.predicates = rewritten.map((predicate, index) => {
       const next: Predicate = {
         ...predicate,
         left: rewriteCorrelatedExpression(block, predicate.left, scope, nextAlias),
         // The set of an IN, ANY or ALL that waits for resolved names is no scalar subquery.
-        right:
-          native && readsSubqueryRows(predicate)
-            ? predicate.right
-            : rewriteCorrelatedExpression(block, predicate.right, scope, nextAlias),
+        right: readsSubqueryRows(predicate)
+          ? predicate.right
+          : rewriteCorrelatedExpression(block, predicate.right, scope, nextAlias),
       };
       copyJsonCall(predicate, next);
-      if (native) rewritten[index] = next;
+      rewritten[index] = next;
       return next;
     });
     const grouped =
@@ -3651,18 +3442,12 @@ function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
     for (const item of block.select) {
       if (!expressionHasActiveCorrelatedSubquery(item.expression, nextAlias)) continue;
       if (grouped) {
-        if (declaredTypesActive()) {
-          item.expression = rewriteAggregateInputs(block, item.expression, scope, nextAlias);
-          if (!expressionHasActiveCorrelatedSubquery(item.expression, nextAlias)) continue;
-          // The pass with resolved names computes it over the groups (reshapeForSubqueries).
-          if (!nextAlias.resolvedNames && hasQuantifiedOverAggregate(item.expression)) {
-            deferredGroupedSelect = true;
-            continue;
-          }
-        } else if (hasCorrelatedSubqueryInsideAggregate(item.expression, nextAlias)) {
-          throw new TypeError(
-            "Correlated subqueries cannot be nested inside an aggregate (not supported)",
-          );
+        item.expression = rewriteAggregateInputs(block, item.expression, scope, nextAlias);
+        if (!expressionHasActiveCorrelatedSubquery(item.expression, nextAlias)) continue;
+        // The pass with resolved names computes it over the groups (reshapeForSubqueries).
+        if (!nextAlias.resolvedNames && hasQuantifiedOverAggregate(item.expression)) {
+          deferredGroupedSelect = true;
+          continue;
         }
         if (hasCorrelatedQuantifiedOverAggregate(item.expression, nextAlias)) {
           throw new TypeError(
@@ -3802,7 +3587,7 @@ function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
           }
           const refKey = qualifier === undefined ? `1\0${colName}` : `2\0${qualifier}\0${colName}`;
           if (groupedKeys.has(refKey)) continue;
-          if (!allSourcesKnown && declaredTypesActive() && !nextAlias.resolvedNames) {
+          if (!allSourcesKnown && !nextAlias.resolvedNames) {
             deferredForCatalogPk = true;
             break;
           }
@@ -3855,24 +3640,6 @@ const readsSubqueryRows = ({ operator, right }: Predicate): boolean =>
 
 function containsAggregateCall(expression: Expression): boolean {
   return hasAggregate(expression);
-}
-
-function hasCorrelatedSubqueryInsideAggregate(
-  expression: Expression,
-  nextAlias: NextAlias,
-  insideAggregate = false,
-): boolean {
-  if (expression.kind === "subquery" || expression.kind === "exists") {
-    return (
-      insideAggregate &&
-      !deferUnresolvedQuotedDotted(expression.block, nextAlias) &&
-      blockReferencesOutside(expression.block)
-    );
-  }
-  const agg = insideAggregate || isAggregateCall(expression);
-  return childExpressions(expression).some((child) =>
-    hasCorrelatedSubqueryInsideAggregate(child, nextAlias, agg),
-  );
 }
 
 function hasCorrelatedQuantifiedOverAggregate(
@@ -4040,12 +3807,12 @@ function rewriteCorrelatedExpression(
     !deferUnresolvedQuotedDotted(expression.block, nextAlias) &&
     blockReferencesOutside(expression.block)
   ) {
-    const origin = declaredTypesActive() ? clonePlanTree(expression) : undefined;
+    const origin = clonePlanTree(expression);
     const rewritten = whileActive(expression.block, nextAlias, () =>
       decorrelateExistsExpression(block, expression, scope, nextAlias),
     );
     if (rewritten === undefined) return expression;
-    if (origin !== undefined && rewritten !== expression) {
+    if (rewritten !== expression) {
       rememberDecorrelatedOrigin(rewritten, origin);
     }
     if (nextAlias.rewrittenGroupedLeaves !== undefined && rewritten !== expression) {
@@ -4060,7 +3827,7 @@ function rewriteCorrelatedExpression(
       !deferUnresolvedQuotedDotted(expression.right.block, nextAlias) &&
       blockReferencesOutside(expression.right.block)
     ) {
-      const origin = declaredTypesActive() ? clonePlanTree(expression) : undefined;
+      const origin = clonePlanTree(expression);
       const rightBlock = expression.right.block;
       const recordMintedLeaves = (expr: Expression): void => {
         const leaves = nextAlias.rewrittenGroupedLeaves;
@@ -4090,7 +3857,7 @@ function rewriteCorrelatedExpression(
         if (value === undefined) return expression;
         const rewritten: Expression =
           expression.operator === "NOT IN" ? { kind: "not", operand: value } : value;
-        if (origin !== undefined) rememberDecorrelatedOrigin(rewritten, origin);
+        rememberDecorrelatedOrigin(rewritten, origin);
         recordMintedLeaves(rewritten);
         return rewritten;
       }
@@ -4108,7 +3875,7 @@ function rewriteCorrelatedExpression(
           ),
         );
         if (rewritten === undefined) return expression;
-        if (origin !== undefined && rewritten !== expression) {
+        if (rewritten !== expression) {
           rememberDecorrelatedOrigin(rewritten, origin);
         }
         if (rewritten !== expression) recordMintedLeaves(rewritten);
@@ -4123,12 +3890,12 @@ function rewriteCorrelatedExpression(
     !deferUnresolvedQuotedDotted(expression.block, nextAlias) &&
     blockReferencesOutside(expression.block)
   ) {
-    const origin = declaredTypesActive() ? clonePlanTree(expression) : undefined;
+    const origin = clonePlanTree(expression);
     const rewritten = whileActive(expression.block, nextAlias, () =>
       decorrelateScalarSubquery(block, expression, scope, nextAlias),
     );
     if (rewritten === undefined) return expression;
-    if (origin !== undefined && rewritten !== expression) {
+    if (rewritten !== expression) {
       rememberDecorrelatedOrigin(rewritten, origin);
     }
     if (nextAlias.rewrittenGroupedLeaves !== undefined && rewritten !== expression) {
@@ -4174,7 +3941,7 @@ function rewriteCorrelatedExpression(
     );
     return expression;
   }
-  if (expression.kind === "list" && declaredTypesActive()) {
+  if (expression.kind === "list") {
     expression.items = expression.items.map((item) =>
       rewriteCorrelatedExpression(block, item, scope, nextAlias),
     );
@@ -4189,7 +3956,6 @@ function rewriteCorrelatedExpression(
     const outerWasConditional = nextAlias.inConditional === true;
     const priorWhens: Expression[] = [];
     const canHoistGuard = (expr: Expression): boolean =>
-      declaredTypesActive() &&
       !outerWasConditional &&
       !expressionHasAnySubquery(expr) &&
       !expressionHasVolatileOrSequenceCall(expr);
@@ -4289,7 +4055,6 @@ function separatedSubquery(
   nextAlias: NextAlias,
   isolated = needsOwnSource(inner, use),
 ): CompiledQuery | undefined {
-  if (!declaredTypesActive()) return inner;
   const ownSource = isolated || joinsReadHidden(inner);
   const joined = nextAlias.resolvedNames ? joinsReadOutside(inner) : needsResolvedNames(inner);
   // EXISTS and a scalar subquery have rewrites of their own for a correlation that is not a plain
@@ -4454,10 +4219,6 @@ function existenceOf(
     return undefined;
   };
   let rows = unwrapExistsBlock(raw);
-  if (!declaredTypesActive()) {
-    recordDiscardedExists(block, clonePlanTree(raw));
-    return { rows, checked: false };
-  }
   if (rows.base.union !== undefined && !nextAlias.resolvedNames) return defer();
   if (
     rows.limit !== undefined &&
@@ -4531,12 +4292,12 @@ function decorrelatePredicate(
     const rawInner = node.block;
     if (deferUnresolvedQuotedDotted(rawInner, nextAlias) || !blockReferencesOutside(rawInner))
       return undefined;
-    if (declaredTypesActive() && blockHasVolatileOrSequenceCall(rawInner)) {
+    if (blockHasVolatileOrSequenceCall(rawInner)) {
       throw new TypeError(
         "Correlated subqueries with volatile or sequence expressions are not supported",
       );
     }
-    if (declaredTypesActive() && boundsAreParameters(rawInner)) {
+    if (boundsAreParameters(rawInner)) {
       // A test of its own refuses bounds below zero, which rows that are only joined would hide.
       const exists = { ...node, negated };
       const found = whileActive(rawInner, nextAlias, () =>
@@ -4642,14 +4403,14 @@ function decorrelatePredicate(
         ? rewriteUncorrelatedIn(block, predicate, inner, nextAlias)
         : undefined;
     }
-    if (declaredTypesActive() && blockHasVolatileOrSequenceCall(inner)) {
+    if (blockHasVolatileOrSequenceCall(inner)) {
       throw new TypeError(
         "Correlated subqueries with volatile or sequence expressions are not supported",
       );
     }
-    if (declaredTypesActive() && predicate.left.kind === "list" && predicate.operator === "IN")
+    if (predicate.left.kind === "list" && predicate.operator === "IN")
       return rowMembership(block, predicate.left.items, inner, scope, nextAlias);
-    if (declaredTypesActive() && (predicate.left.kind === "list" || boundsAreParameters(inner)))
+    if (predicate.left.kind === "list" || boundsAreParameters(inner))
       return asExpression(predicate);
     const raw = inner;
     const active = (nextAlias.activeSubqueries ??= new Set());
@@ -4719,13 +4480,12 @@ function decorrelatePredicate(
     const raw = predicate.right.block;
     if (deferUnresolvedQuotedDotted(raw, nextAlias) || !blockReferencesOutside(raw))
       return undefined;
-    if (declaredTypesActive() && blockHasVolatileOrSequenceCall(raw)) {
+    if (blockHasVolatileOrSequenceCall(raw)) {
       throw new TypeError(
         "Correlated subqueries with volatile or sequence expressions are not supported",
       );
     }
-    if (declaredTypesActive() && (predicate.left.kind === "list" || boundsAreParameters(raw)))
-      return asExpression(predicate);
+    if (predicate.left.kind === "list" || boundsAreParameters(raw)) return asExpression(predicate);
     const active = (nextAlias.activeSubqueries ??= new Set());
     active.add(raw);
     const inner = separatedSubquery(block, raw, "ANY/ALL", scope, nextAlias);
@@ -5103,12 +4863,12 @@ function decorrelateQuantifiedExpression(
   nextAlias: NextAlias,
   label: "IN" | "ANY/ALL",
 ): Expression | undefined {
-  if (declaredTypesActive() && blockHasVolatileOrSequenceCall(subquery)) {
+  if (blockHasVolatileOrSequenceCall(subquery)) {
     throw new TypeError(
       "Correlated subqueries with volatile or sequence expressions are not supported",
     );
   }
-  const tests = declaredTypesActive() && tested.kind === "list" ? tested.items : [tested];
+  const tests = tested.kind === "list" ? tested.items : [tested];
   if (tests.length > 1) {
     nameSetColumns(subquery);
     checkRowWidth(subquery, tests.length);
@@ -5293,49 +5053,46 @@ function decorrelateScalarSubquery(
   // subqueries cannot preserve volatile side effects under set-based decorrelation and refuse 0A000.
   const passthrough = scalarPassthrough(raw);
   if (passthrough !== undefined) return passthrough;
-  if (declaredTypesActive() && blockHasVolatileOrSequenceCall(raw)) {
+  if (blockHasVolatileOrSequenceCall(raw)) {
     throw new TypeError(
       "Correlated scalar subqueries with volatile or sequence expressions are not supported",
     );
   }
   let inner = raw;
-  if (declaredTypesActive()) {
-    nameSetColumns(raw);
-    const plain = raw.base.derived === undefined && raw.select[0]?.expression.kind !== "wildcard";
-    const rows =
-      plain && raw.select.length === 1 ? raw : scalarShape(raw, nextAlias.resolvedNames).rows;
-    const spelled = readsSpellings(block, raw, nextAlias.resolvedNames);
-    if (
-      spelled ||
-      sourcesReadOutside(rows) ||
-      (nextAlias.resolvedNames ? joinsReadOutside(rows) : needsResolvedNames(raw)) ||
-      needsOwnSource(rows, "scalar")
-    ) {
-      const { limitParameter, offsetParameter } = raw;
-      const separated = separatedSubquery(
-        block,
-        raw,
-        "scalar",
-        scope,
-        nextAlias,
-        spelled || needsOwnSource(raw, "scalar"),
+  nameSetColumns(raw);
+  const plain = raw.base.derived === undefined && raw.select[0]?.expression.kind !== "wildcard";
+  const rows =
+    plain && raw.select.length === 1 ? raw : scalarShape(raw, nextAlias.resolvedNames).rows;
+  const spelled = readsSpellings(block, raw, nextAlias.resolvedNames);
+  if (
+    spelled ||
+    sourcesReadOutside(rows) ||
+    (nextAlias.resolvedNames ? joinsReadOutside(rows) : needsResolvedNames(raw)) ||
+    needsOwnSource(rows, "scalar")
+  ) {
+    const { limitParameter, offsetParameter } = raw;
+    const separated = separatedSubquery(
+      block,
+      raw,
+      "scalar",
+      scope,
+      nextAlias,
+      spelled || needsOwnSource(raw, "scalar"),
+    );
+    if (separated === undefined) return undefined;
+    if (separated !== raw && separated.base.derived === raw)
+      return guardParameterizedScalarBounds(
+        decorrelateGeneralScalar(block, separated, scope, nextAlias),
+        limitParameter,
+        offsetParameter,
       );
-      if (separated === undefined) return undefined;
-      if (separated !== raw && separated.base.derived === raw)
-        return guardParameterizedScalarBounds(
-          decorrelateGeneralScalar(block, separated, scope, nextAlias),
-          limitParameter,
-          offsetParameter,
-        );
-      inner = separated;
-    }
+    inner = separated;
   }
-  // Native JSON result typing must precede an empty correlated-input fallback.
+  // The JSON result's type must precede an empty correlated-input fallback.
   // Hoist a literal COALESCE fallback around the existing scalar aggregate rewrite;
   // resolving COALESCE(NULL, '[]') alone would incorrectly settle it as TEXT.
   const wrapped = inner.select[0];
   if (
-    declaredTypesActive() &&
     wrapped?.expression.kind === "call" &&
     wrapped.expression.name === "COALESCE" &&
     wrapped.expression.arguments.length === 2
@@ -5371,10 +5128,9 @@ function decorrelateScalarSubquery(
     (inner.limit !== undefined && inner.limit < 1) ||
     (inner.offset !== undefined && inner.offset > 0) ||
     blockHasRowWindow(inner) ||
-    (declaredTypesActive() &&
-      (inner.base.derived !== undefined ||
-        inner.joins.some((join) => join.derived !== undefined) ||
-        (nextAlias.extraProbePredicates?.length ?? 0) > 0)) ||
+    inner.base.derived !== undefined ||
+    inner.joins.some((join) => join.derived !== undefined) ||
+    (nextAlias.extraProbePredicates?.length ?? 0) > 0 ||
     !canExtractCorrelation(inner, scope, "scalar", true)
   ) {
     return decorrelateGeneralScalar(block, inner, scope, nextAlias);
@@ -5597,7 +5353,7 @@ function inlineDerivedProjection(
       }
       if (
         (parts.length === 2 && parts[0] === alias) ||
-        (parts.length === 1 && !name.includes(".") && declaredTypesActive() && resolvedNames)
+        (parts.length === 1 && !name.includes(".") && resolvedNames)
       ) {
         throw new TypeError(
           parts.length === 2
@@ -5649,31 +5405,45 @@ function inheritSourceOrder(rows: CompiledQuery): void {
   });
 }
 
-/** The value a scalar aggregate expression produces for an empty correlated input. */
-function emptyScalarExpression(
+/** An aggregate call, or ARRAY_AGG's with the wrapper lowering recognizes it by. */
+function isAggregateOutput(expression: Expression): boolean {
+  return isAggregateCall(expression) || isArrayAggregate(expression);
+}
+
+/** The aggregates `expression` computes with, in the order `mapChildExpressions` meets them. */
+function aggregateOutputs(expression: Expression): Expression[] {
+  return isAggregateOutput(expression)
+    ? [expression]
+    : childExpressions(expression).flatMap(aggregateOutputs);
+}
+
+/**
+ * `expression` over the aggregates that a LEFT JOIN brings as columns (`output`, by position). An
+ * outer row without a match reads them as NULL of their own types and COUNT as 0, so the
+ * expression picks the same operators there as over a group (`max(ts) - min(ts)`), and
+ * `coalesce(max(n), 1) / 2` divides as NUMERIC. A column that is not in `outerColumns` is NULL.
+ */
+function overJoinedAggregates(
   expression: Expression,
-  preservedColumns: ReadonlySet<string> = new Set(),
+  output: (index: number) => Expression,
+  outerColumns: ReadonlySet<string>,
 ): Expression {
-  if (isAggregateCall(expression)) {
-    return { kind: "literal", value: expression.name === "COUNT" ? 0 : null };
-  }
-  // ARRAY_AGG over no rows is NULL. next/ knows this adapter only around its aggregate.
-  if (
-    declaredTypesActive() &&
-    expression.kind === "call" &&
-    expression.name === "MINNOW_ARRAY_FROM_JSON"
-  )
-    return { kind: "literal", value: null };
-  if (expression.kind === "column") {
-    return preservedColumns.has(structuredRefKey(expression)) ||
-      preservedColumns.has(expression.reference)
-      ? clonePlanTree(expression)
-      : { kind: "literal", value: null };
-  }
-  if (expression.kind === "wildcard") {
-    return { kind: "literal", value: null };
-  }
-  return mapChildExpressions(expression, (child) => emptyScalarExpression(child, preservedColumns));
+  let next = 0;
+  const above = (node: Expression): Expression => {
+    if (isAggregateOutput(node)) {
+      const value = output(next++);
+      return node.kind === "call" && node.name === "COUNT"
+        ? { kind: "call", name: "COALESCE", arguments: [value, { kind: "literal", value: 0 }] }
+        : value;
+    }
+    if (node.kind === "column") {
+      return outerColumns.has(structuredRefKey(node)) || outerColumns.has(node.reference)
+        ? clonePlanTree(node)
+        : { kind: "literal", value: null };
+    }
+    return mapChildExpressions(node, above);
+  };
+  return above(expression);
 }
 
 /**
@@ -5690,7 +5460,7 @@ function decorrelateGeneralScalar(
   forceProbeLifted = false,
   fromExists = false,
 ): Expression {
-  if (declaredTypesActive() && !fromExists) {
+  if (!fromExists) {
     if (blockHasOuterOnlyAggregate(inner)) {
       throw new TypeError(
         "Correlated scalar subqueries with outer-level aggregates are not supported",
@@ -5704,7 +5474,7 @@ function decorrelateGeneralScalar(
   // `SELECT row_number() OVER () AS "o.id" ORDER BY o.id`) into `windowed.block.select` as a
   // minted `order` column. Hoist such unused-by-window outer-only `order` expressions out of
   // `windowed.block` to `rows.orderBy` so normal probe decorrelation handles them cleanly.
-  if (declaredTypesActive() && rows.joins.length === 0 && rows.base.windowed !== undefined) {
+  if (rows.joins.length === 0 && rows.base.windowed !== undefined) {
     const windowed = rows.base.windowed;
     const winUsed = new Set<string>();
     for (const spec of windowed.windows) {
@@ -5770,51 +5540,48 @@ function decorrelateGeneralScalar(
     throw new TypeError("Correlated subqueries with OFFSET and WITH TIES are not supported");
   }
   if (
-    declaredTypesActive() &&
-    (blockHasVolatileOrSequenceCall(rows) || expressionHasVolatileOrSequenceCall(shape.expression))
+    blockHasVolatileOrSequenceCall(rows) ||
+    expressionHasVolatileOrSequenceCall(shape.expression)
   ) {
     throw new TypeError(
       "Correlated scalar subqueries with volatile or sequence expressions are not supported",
     );
   }
-  if (declaredTypesActive()) {
-    const checkNestedParamBounds = (nested: CompiledQuery, depth: number): void => {
-      const nestedKind = syntheticProbeBlockKind(nested);
-      if (nestedKind === "correlation-probes" || nestedKind === "correlation-probes-filtered") {
-        return;
-      }
-      if (
-        depth > 0 &&
-        (nested.limitParameter !== undefined || nested.offsetParameter !== undefined)
-      ) {
-        throw new TypeError(
-          "Nested parameterized LIMIT or OFFSET inside a correlated scalar subquery is not supported",
-        );
-      }
-      const nextDepth = depth + (blockHasRowWindow(nested) ? 1 : 0);
-      for (const source of [nested.base, ...nested.joins]) {
-        if (source.derived !== undefined) checkNestedParamBounds(source.derived, nextDepth);
-        if (source.union !== undefined) {
-          for (const member of source.union.blocks) checkNestedParamBounds(member, nextDepth);
-        }
-        if (source.windowed !== undefined) {
-          checkNestedParamBounds(source.windowed.block, nextDepth);
-        }
-      }
-    };
-    for (const source of [rows.base, ...rows.joins]) {
-      if (source.derived !== undefined) checkNestedParamBounds(source.derived, 0);
-      if (source.union !== undefined) {
-        for (const member of source.union.blocks) checkNestedParamBounds(member, 0);
-      }
-      if (source.windowed !== undefined) checkNestedParamBounds(source.windowed.block, 0);
+  const checkNestedParamBounds = (nested: CompiledQuery, depth: number): void => {
+    const nestedKind = syntheticProbeBlockKind(nested);
+    if (nestedKind === "correlation-probes" || nestedKind === "correlation-probes-filtered") {
+      return;
     }
+    if (
+      depth > 0 &&
+      (nested.limitParameter !== undefined || nested.offsetParameter !== undefined)
+    ) {
+      throw new TypeError(
+        "Nested parameterized LIMIT or OFFSET inside a correlated scalar subquery is not supported",
+      );
+    }
+    const nextDepth = depth + (blockHasRowWindow(nested) ? 1 : 0);
+    for (const source of [nested.base, ...nested.joins]) {
+      if (source.derived !== undefined) checkNestedParamBounds(source.derived, nextDepth);
+      if (source.union !== undefined) {
+        for (const member of source.union.blocks) checkNestedParamBounds(member, nextDepth);
+      }
+      if (source.windowed !== undefined) {
+        checkNestedParamBounds(source.windowed.block, nextDepth);
+      }
+    }
+  };
+  for (const source of [rows.base, ...rows.joins]) {
+    if (source.derived !== undefined) checkNestedParamBounds(source.derived, 0);
+    if (source.union !== undefined) {
+      for (const member of source.union.blocks) checkNestedParamBounds(member, 0);
+    }
+    if (source.windowed !== undefined) checkNestedParamBounds(source.windowed.block, 0);
   }
   // Pull up plain derived base tables into `rows` (matching PostgreSQL subquery pull-up) so
   // `deferInnerEval` filters by surviving outer correlation keys BEFORE evaluating derived WHERE
   // predicates or fallible derived projections (e.g. `1/(x-100)` or `600/(x-100)`).
   if (
-    declaredTypesActive() &&
     nextAlias.resolvedNames &&
     shape.windowDerived === undefined &&
     !expressionHasAnySubquery(shape.expression)
@@ -5951,7 +5718,7 @@ function decorrelateGeneralScalar(
       shape.expression = nextShapeExpr;
     }
   }
-  if (declaredTypesActive() && hasAggregate(shape.expression)) inheritSourceOrder(rows);
+  if (hasAggregate(shape.expression)) inheritSourceOrder(rows);
   const inlinedShapeExpression =
     shape.windowDerived === undefined
       ? shape.expression
@@ -6057,11 +5824,7 @@ function decorrelateGeneralScalar(
       const parts = key.inner.kind === "column" ? key.inner.reference.split(".") : [];
       return parts.length === 1 || parts[0] === rows.base.alias;
     });
-    if (
-      declaredTypesActive() &&
-      keys.length > 0 &&
-      (!keysReadBase || keys.some((key) => key.operator !== "="))
-    ) {
+    if (keys.length > 0 && (!keysReadBase || keys.some((key) => key.operator !== "="))) {
       probeKeyGuard = keys.reduce<Expression | undefined>((acc, key, index) => {
         const probe = keyProbes[index];
         if (probe === undefined) throw new Error("Correlation key is missing its probe");
@@ -6140,10 +5903,7 @@ function decorrelateGeneralScalar(
     }
     if (
       (parts.length === 2 && parts[0] === wd.alias) ||
-      (parts.length === 1 &&
-        !name.includes(".") &&
-        declaredTypesActive() &&
-        nextAlias.resolvedNames)
+      (parts.length === 1 && !name.includes(".") && nextAlias.resolvedNames)
     ) {
       throw new TypeError(
         parts.length === 2
@@ -6169,13 +5929,9 @@ function decorrelateGeneralScalar(
     if (isAggregateCall(expression)) {
       const projectArgument = (argument: Expression): Expression => {
         if (argument.kind === "wildcard") return clonePlanTree(argument);
-        // ARRAY_AGG keeps the wrapper that says how its element is stored: next/ recognizes the
+        // ARRAY_AGG keeps the wrapper that says how its element is stored: lowering recognizes the
         // aggregate by it, so only the element itself moves below the aggregate.
-        if (
-          declaredTypesActive() &&
-          argument.kind === "call" &&
-          argument.name === "MINNOW_ARRAY_ELEMENT"
-        )
+        if (argument.kind === "call" && argument.name === "MINNOW_ARRAY_ELEMENT")
           return { ...argument, arguments: argument.arguments.map(projectArgument) };
         return shape.windowDerived !== undefined && !expressionHasAnySubquery(argument)
           ? projectAfterWindow(argument)
@@ -6236,6 +5992,11 @@ function decorrelateGeneralScalar(
   };
 
   const groupedValueExpression = grouped ? aggregateResult(shape.expression) : undefined;
+  // An aggregate alone is the value; an expression over aggregates is computed above the join.
+  const joinedAggregates =
+    groupedValueExpression === undefined || isAggregateOutput(groupedValueExpression)
+      ? undefined
+      : aggregateOutputs(groupedValueExpression);
   const scalarValueArg = grouped
     ? undefined
     : shape.windowDerived !== undefined && !expressionHasAnySubquery(shape.expression)
@@ -6248,7 +6009,7 @@ function decorrelateGeneralScalar(
   // block's own WHERE, JOIN, GROUP BY, SELECT, and ORDER BY while preserving the exact evaluation
   // boundary between the derived block and enclosing joins.
   let baseProbeMatchedCount = 0;
-  if (declaredTypesActive() && keys.length > 0) {
+  if (keys.length > 0) {
     const blockHasWindowOrFts = (q: CompiledQuery): boolean => {
       const walk = (expr: Expression): boolean => {
         if (expr.kind === "window" || expr.kind === "fts") return true;
@@ -6520,7 +6281,6 @@ function decorrelateGeneralScalar(
     limitParameter: number | undefined,
     offsetParameter: number | undefined,
   ): Expression | undefined => {
-    if (!declaredTypesActive()) return undefined;
     let cond: Expression | undefined;
     if (limit === 0) {
       cond = combineAnd(cond, { kind: "literal", value: false });
@@ -6566,7 +6326,7 @@ function decorrelateGeneralScalar(
   // Anchor inner predicates to `probesAlias` so `lower/from.ts` cannot push them below the
   // correlation join onto unmatched inner rows (e.g. an unmatched key with `1/(x-900)=0`).
   const probeAnchor: Expression | undefined =
-    declaredTypesActive() && probeReferences[0] !== undefined
+    probeReferences[0] !== undefined
       ? {
           kind: "condition",
           operator: "IS NOT DISTINCT FROM",
@@ -6927,16 +6687,13 @@ function decorrelateGeneralScalar(
   const innerRowsAlias = nextAlias();
   const mirrored = probeLifted ? [] : mirrorPredicatesThroughKeys(probes.predicates, keys);
   const deferInnerEval =
-    declaredTypesActive() &&
     !probeLifted &&
     !projected.some((item) => expressionHasAnySubquery(item.expression)) &&
     !rows.predicates.some(
       (predicate) =>
         expressionHasAnySubquery(predicate.left) || expressionHasAnySubquery(predicate.right),
     );
-  const orderedRowsPreds = declaredTypesActive()
-    ? sortPredicatesByEvalCost(rows.predicates)
-    : rows.predicates;
+  const orderedRowsPreds = sortPredicatesByEvalCost(rows.predicates);
   let rawRows: CompiledQuery;
   let matched: CompiledQuery;
   if (deferInnerEval) {
@@ -7179,7 +6936,6 @@ function decorrelateGeneralScalar(
   // Defer scalar cardinality (21000) to the outer expression whenever an outer filter, CASE/OR/
   // COALESCE short-circuit, volatile join, or row window could skip rows that produce >1 match.
   const deferCardinality =
-    declaredTypesActive() &&
     !grouped &&
     (rows.limit !== 1 || rows.limitWithTies === true) &&
     (postWindowEval ||
@@ -7381,8 +7137,15 @@ function decorrelateGeneralScalar(
         expression,
         alias: correlationKeyAlias(index),
       })),
-      { expression: valueExpression, alias: correlationValueAlias() },
-      { expression: { kind: "literal", value: 1 }, alias: correlationMarkerAlias() },
+      ...(joinedAggregates === undefined
+        ? [
+            { expression: valueExpression, alias: correlationValueAlias() },
+            { expression: { kind: "literal" as const, value: 1 }, alias: correlationMarkerAlias() },
+          ]
+        : joinedAggregates.map((expression, index) => ({
+            expression,
+            alias: correlationInputAlias(index),
+          }))),
       ...(deferCardinality
         ? [
             {
@@ -7463,27 +7226,41 @@ function decorrelateGeneralScalar(
       then: { kind: "literal", value: null },
     };
   };
-  const result: Expression = {
-    kind: "case",
-    branches: [
-      ...(deferCardinality ? [cardinalityBranch()] : []),
-      {
-        when: {
-          kind: "condition",
-          operator: "IS NULL",
-          left: marker,
-          right: { kind: "literal", value: null },
-        },
-        then: grouped
-          ? emptyScalarExpression(originalExpression, new Set(references.map((ref) => ref.key)))
-          : { kind: "literal", value: null },
-      },
-    ],
-    otherwise: {
-      kind: "column",
-      reference: `${resultAlias}.${correlationValueAlias()}`,
-    },
-  };
+  const result: Expression =
+    joinedAggregates !== undefined
+      ? overJoinedAggregates(
+          originalExpression,
+          (index) => ({
+            kind: "column",
+            reference: `${resultAlias}.${correlationInputAlias(index)}`,
+          }),
+          new Set(references.map((ref) => ref.key)),
+        )
+      : {
+          kind: "case",
+          branches: [
+            ...(deferCardinality ? [cardinalityBranch()] : []),
+            {
+              when: {
+                kind: "condition",
+                operator: "IS NULL",
+                left: marker,
+                right: { kind: "literal", value: null },
+              },
+              then: {
+                kind: "literal",
+                value:
+                  originalExpression.kind === "call" && originalExpression.name === "COUNT"
+                    ? 0
+                    : null,
+              },
+            },
+          ],
+          otherwise: {
+            kind: "column",
+            reference: `${resultAlias}.${correlationValueAlias()}`,
+          },
+        };
   // A LIMIT 0 or a positive OFFSET leaves the aggregate's one row out: the subquery is empty,
   // so its value is NULL (even for COUNT, whose value over no input rows is 0). Wrap `result`
   // in an untaken CASE branch so the typed NULL keeps `result`'s SQL type instead of falling
@@ -7547,7 +7324,7 @@ function decorrelateGeneralScalar(
 
 /**
  * Attaches a lazy uncorrelated `(SELECT 1 LIMIT $l OFFSET $o)` initPlan check to a decorrelated
- * scalar expression in native lowering. The subquery can only yield `1` or `NULL` (never `0`), so
+ * scalar expression. The subquery can only yield `1` or `NULL` (never `0`), so
  * the `ELSE` branch always preserves the value and type while raising `2201X`/`2201W` on negative
  * bounds if and only if at least one outer row reaches the expression — matching PostgreSQL.
  */
@@ -7556,7 +7333,7 @@ function guardParameterizedScalarBounds(
   limitParameter: number | undefined,
   offsetParameter: number | undefined,
 ): Expression {
-  if (!declaredTypesActive() || (limitParameter === undefined && offsetParameter === undefined)) {
+  if (limitParameter === undefined && offsetParameter === undefined) {
     return expression;
   }
   const check: CompiledQuery = {
@@ -7716,7 +7493,7 @@ function decorrelateExistsExpression(
   nextAlias: NextAlias,
 ): Expression | undefined {
   const rawInner = exists.block;
-  if (declaredTypesActive() && blockHasVolatileOrSequenceCall(rawInner)) {
+  if (blockHasVolatileOrSequenceCall(rawInner)) {
     throw new TypeError(
       "Correlated subqueries with volatile or sequence expressions are not supported",
     );
@@ -9344,10 +9121,9 @@ export function outerProbeBlockWithMeta(
   );
   const retainedJoins = block.joins.slice(0, prefix.lastSource);
   if (
-    declaredTypesActive() &&
-    (sourceHasVolatileOrSequence(block.base) ||
-      retainedJoins.some(joinHasVolatileOrSequence) ||
-      outerExpressions.some(expressionHasVolatileOrSequenceCall))
+    sourceHasVolatileOrSequence(block.base) ||
+    retainedJoins.some(joinHasVolatileOrSequence) ||
+    outerExpressions.some(expressionHasVolatileOrSequenceCall)
   ) {
     throw new TypeError(
       "Correlated subqueries over volatile or sequence FROM sources are not supported",
@@ -9590,7 +9366,7 @@ function outerProbePrefix(
     // Never clone a volatile/sequence join (or anything past it) into `probes`, which would
     // duplicate side effects like `nextval()`. Otherwise retain filtering user joins (INNER/SEMI/
     // ANTI or a LEFT JOIN referenced by outer WHERE) so eliminated rows do not trigger 21000.
-    if (declaredTypesActive() && isFiltering) {
+    if (isFiltering) {
       if (seenStatementScopedJoin) {
         skippedVolatileFilter = true;
       } else {
@@ -9671,7 +9447,6 @@ function probeSafeExpression(
     case "subquery":
     case "exists":
       return (
-        declaredTypesActive() &&
         activeSubqueries?.has(expression.block) !== true &&
         !blockNeedsCatalogDeferral(expression.block) &&
         !blockReferencesOutside(expression.block) &&
@@ -9683,7 +9458,7 @@ function probeSafeExpression(
       return false;
     case "call":
       if (
-        (!scalarFunctionNames.has(expression.name) && !isNextFunction(expression.name)) ||
+        (!scalarFunctionNames.has(expression.name) && !isJsonOperatorCall(expression.name)) ||
         isStatementScopedCall(expression.name)
       ) {
         return false;
@@ -9725,20 +9500,18 @@ function mirrorPredicatesThroughKeys(
   if (substitutions.size === 0) return [];
   const mirrored: Predicate[] = [];
   for (const predicate of predicates) {
-    if (declaredTypesActive()) {
-      // Only mirror direct key-column comparisons against constants/parameters/lists: mirroring
-      // arbitrary expressions like `1/t.id = 0` or `10/t.id > 1` onto an inner column can change
-      // arithmetic types (int vs float/numeric) or divide by zero on unmatched inner keys.
-      const simpleLeft =
-        predicate.left.kind === "column" &&
-        substitutions.has(predicate.left.reference) &&
-        isMirrorSafeConstant(predicate.right);
-      const simpleRight =
-        predicate.right.kind === "column" &&
-        substitutions.has(predicate.right.reference) &&
-        isMirrorSafeConstant(predicate.left);
-      if (!simpleLeft && !simpleRight) continue;
-    }
+    // Only mirror direct key-column comparisons against constants/parameters/lists: mirroring
+    // arbitrary expressions like `1/t.id = 0` or `10/t.id > 1` onto an inner column can change
+    // arithmetic types (int vs float/numeric) or divide by zero on unmatched inner keys.
+    const simpleLeft =
+      predicate.left.kind === "column" &&
+      substitutions.has(predicate.left.reference) &&
+      isMirrorSafeConstant(predicate.right);
+    const simpleRight =
+      predicate.right.kind === "column" &&
+      substitutions.has(predicate.right.reference) &&
+      isMirrorSafeConstant(predicate.left);
+    if (!simpleLeft && !simpleRight) continue;
     const left = substituteColumns(predicate.left, substitutions);
     if (left === undefined) continue;
     const right = substituteColumns(predicate.right, substitutions);
@@ -9750,12 +9523,12 @@ function mirrorPredicatesThroughKeys(
 
 /**
  * A copy of `expression` to stand where a column that carries its value stood. A column's
- * collation yields to a COLLATE clause around it, so for next/ one written inside `expression`
+ * collation yields to a COLLATE clause around it, so one written inside `expression`
  * must too: MINNOW_COLLATE with one argument keeps its operand's collation as a column's.
  */
 function columnValue(expression: Expression): Expression {
   const copy = clonePlanTree(expression);
-  return declaredTypesActive() && copy.kind !== "column" && writesCollation(copy)
+  return copy.kind !== "column" && writesCollation(copy)
     ? { kind: "call", name: "MINNOW_COLLATE", arguments: [copy] }
     : copy;
 }
@@ -10096,11 +9869,11 @@ function jsonRowsReadOutside(block: CompiledQuery): boolean {
 }
 
 function deferUnresolvedQuotedDotted(block: CompiledQuery, nextAlias: NextAlias): boolean {
-  if (declaredTypesActive() && nextAlias.resolvedNames && jsonRowsReadOutside(block))
+  if (nextAlias.resolvedNames && jsonRowsReadOutside(block))
     throw new TypeError(
       "A JSON function in the FROM clause of a subquery cannot use a column of the outer query",
     );
-  return declaredTypesActive() && !nextAlias.resolvedNames && blockNeedsCatalogDeferral(block);
+  return !nextAlias.resolvedNames && blockNeedsCatalogDeferral(block);
 }
 
 export function blockReferencesOutside(block: CompiledQuery): boolean {
@@ -10881,7 +10654,7 @@ function correlationComparison(
   getInnerCols?: LocalColsProvider,
 ): CorrelationKey | undefined {
   const { left, right } = predicate;
-  if (declaredTypesActive() && comparisons && predicate.operator === "IS NOT DISTINCT FROM") {
+  if (comparisons && predicate.operator === "IS NOT DISTINCT FROM") {
     const key = correlationComparison(
       { left, operator: "=", right },
       innerScope,
@@ -10974,7 +10747,7 @@ function correlationComparison(
   return undefined;
 }
 
-export function reverseComparison<Operator extends CorrelationOperator>(
+function reverseComparison<Operator extends CorrelationOperator>(
   operator: Operator,
 ): Operator | ComparisonOperator {
   switch (operator) {
@@ -11007,11 +10780,8 @@ function rewriteUncorrelatedIn(
   inner: CompiledQuery,
   nextAlias: NextAlias,
 ): "consumed" | undefined {
-  const distinct =
-    declaredTypesActive() &&
-    isDistinctSet(inner) &&
-    !isFloatSpelling(columnSpelling(block, predicate.left));
-  if (declaredTypesActive()) nameSetColumns(inner);
+  const distinct = isDistinctSet(inner) && !isFloatSpelling(columnSpelling(block, predicate.left));
+  nameSetColumns(inner);
   const item = inner.select[0];
   if (
     predicate.left.kind !== "column" ||
@@ -11094,7 +10864,7 @@ function unwrapExistsBlock(inner: CompiledQuery): CompiledQuery {
 /**
  * EXISTS over an aggregate without GROUP BY or HAVING: the subquery yields one row whatever it
  * reads, so LIMIT 0 / positive OFFSET empties it (FALSE without evaluating the body). Otherwise,
- * in native mode, evaluate the aggregate per surviving outer probe so runtime errors in WHERE,
+ * evaluate the aggregate per surviving outer probe so runtime errors in WHERE,
  * JOINs, aggregate arguments (e.g. `sum(10/(x-x))`), and select expressions (e.g. `count(*)+1/0`)
  * fire just as in PostgreSQL instead of being suppressed by a constant TRUE shortcut.
  */
@@ -11108,12 +10878,6 @@ function decorrelateAggregateExists(
 ): Expression | undefined {
   if (inner.groupBy.length > 0 || inner.having.length > 0) return undefined;
   if (!inner.select.some((item) => hasAggregate(item.expression))) return undefined;
-  if (!declaredTypesActive()) {
-    const kept = aggregateRowKept(inner);
-    const answered: Expression =
-      typeof kept === "boolean" ? { kind: "literal", value: kept } : kept;
-    return negated ? { kind: "not", operand: answered } : answered;
-  }
   if (
     inner.limitParameter !== undefined ||
     inner.offsetParameter !== undefined ||
@@ -11210,9 +10974,8 @@ function assertNoCorrelation(
     if (expression.kind === "subquery" || expression.kind === "exists") {
       if (deferred.has(expression.block)) return;
       if (
-        declaredTypesActive() &&
-        ((deferScopedJoinOn && blockNeedsCatalogDeferral(expression.block)) ||
-          (inSelect && deferGroupedSelect))
+        (deferScopedJoinOn && blockNeedsCatalogDeferral(expression.block)) ||
+        (inSelect && deferGroupedSelect)
       ) {
         return;
       }
@@ -11260,29 +11023,6 @@ function assertNoCorrelation(
   }
 }
 
-// --- Calendar date truncation (self-contained for range rewrites) -------------------------------
-
-function truncateCalendarDate(unit: string, value: Date): Date {
-  const milliseconds = dateMilliseconds(value);
-  if (!Number.isFinite(milliseconds)) return new Date(Number.NaN);
-  const day = 86_400_000;
-  if (unit === "second") return new Date(Math.floor(milliseconds / 1000) * 1000);
-  if (unit === "minute") return new Date(Math.floor(milliseconds / 60_000) * 60_000);
-  if (unit === "hour") return new Date(Math.floor(milliseconds / 3_600_000) * 3_600_000);
-  const days = epochDays(milliseconds);
-  if (unit === "day") return new Date(days * day);
-  if (unit === "week") {
-    const weekday = (((days + 3) % 7) + 7) % 7;
-    return new Date((days - weekday) * day);
-  }
-  const [year, month] = civilFromDays(days);
-  if (unit === "month") return new Date(daysFromCivil(year, month, 1) * day);
-  if (unit === "quarter") {
-    return new Date(daysFromCivil(year, Math.floor(month / 3) * 3, 1) * day);
-  }
-  return new Date(daysFromCivil(year, 0, 1) * day);
-}
-
 // --- Predicate pushdown into derived sources ----------------------------------------------------
 
 function pushPredicatesIntoDerived(block: CompiledQuery, resolvedNames = true): void {
@@ -11300,15 +11040,14 @@ function pushPredicatesIntoDerived(block: CompiledQuery, resolvedNames = true): 
   ];
   const singleSource = block.joins.length === 0;
   const remaining: Predicate[] = [];
-  const pushMemo = declaredTypesActive() ? createConstEvalMemo() : undefined;
+  const pushMemo = createConstEvalMemo();
   let priorConstantError = false;
   let priorConstantFalse = false;
   for (const predicate of block.predicates) {
     const isConstError =
-      pushMemo !== undefined &&
-      (hasConstantErrorCandidate(predicate.left, pushMemo) ||
-        hasConstantErrorCandidate(predicate.right, pushMemo));
-    const isConstFalse = pushMemo !== undefined && isConstantFalsePredicate(predicate, pushMemo);
+      hasConstantErrorCandidate(predicate.left, pushMemo) ||
+      hasConstantErrorCandidate(predicate.right, pushMemo);
+    const isConstFalse = isConstantFalsePredicate(predicate, pushMemo);
     // Inside the derived block a name of the subquery that is not resolved yet would read that
     // block's own sources: `FROM (SELECT k AS a FROM p) t WHERE EXISTS (… WHERE q.id = a)`.
     const waits =
@@ -11327,9 +11066,7 @@ function pushPredicatesIntoDerived(block: CompiledQuery, resolvedNames = true): 
       continue;
     }
     target.derived.predicates.push(target.rewritten);
-    if (declaredTypesActive()) {
-      target.derived.predicates = sortPredicatesByEvalCost(target.derived.predicates);
-    }
+    target.derived.predicates = sortPredicatesByEvalCost(target.derived.predicates);
     // The derived block was optimized before this predicate arrived; let it travel on to a
     // nested derived source when one exposes the column it names.
     pushPredicatesIntoDerived(target.derived, resolvedNames);
@@ -11527,7 +11264,8 @@ function rewriteForInner(
 function containsAggregateOrWindow(expression: Expression): boolean {
   if (expression.kind === "window") return true;
   if (expression.kind === "call") {
-    if (!scalarFunctionNames.has(expression.name) && !isNextFunction(expression.name)) return true;
+    if (!scalarFunctionNames.has(expression.name) && !isJsonOperatorCall(expression.name))
+      return true;
     return expression.arguments.some(containsAggregateOrWindow);
   }
   if (expression.kind === "binary") {
@@ -11637,7 +11375,7 @@ function referencedOutputAliases(
     if (expression.kind === "column") {
       // A deferred whole row is expanded only after a pending wildcard has bound.
       // Its declaration cannot be pruned before that expansion names every field.
-      if (declaredTypesActive() && expression.reference === source.alias) {
+      if (expression.reference === source.alias) {
         state.provable = false;
         return;
       }
@@ -11772,134 +11510,4 @@ export function optimizeDerivedAfterBinding(block: CompiledQuery, columnRefsOnly
     forEachChildExpression(expression, visit);
   };
   forEachBlockExpression(block, visit);
-}
-
-// --- Plan rendering -----------------------------------------------------------------------------
-
-/** Renders a stable, human-readable plan for snapshot tests and explain(). */
-export function renderPlan(plan: CompiledQuery): string {
-  const lines: string[] = [];
-  renderBlock(plan, 0, lines);
-  return lines.join("\n");
-}
-
-function renderBlock(block: CompiledQuery, depth: number, lines: string[]): void {
-  const pad = "  ".repeat(depth);
-  lines.push(
-    `${pad}select ${block.select
-      .map((item) => `${item.alias}: ${renderExpression(item.expression)}`)
-      .join(", ")}`,
-  );
-  renderSource(block.base, "from", depth, lines);
-  for (const join of block.joins) {
-    renderSource(
-      join,
-      `${join.kind} join on ${renderExpression(join.left)} = ${renderExpression(join.right)}`,
-      depth,
-      lines,
-    );
-  }
-  for (const predicate of block.predicates) {
-    lines.push(`${pad}  where ${renderPredicate(predicate)}`);
-  }
-  if (block.groupBy.length > 0) {
-    lines.push(`${pad}  group by ${block.groupBy.map(renderExpression).join(", ")}`);
-  }
-  for (const predicate of block.having) {
-    lines.push(`${pad}  having ${renderPredicate(predicate)}`);
-  }
-  if (block.orderBy.length > 0) {
-    lines.push(
-      `${pad}  order by ${block.orderBy
-        .map((order) => `${renderExpression(order.expression)} ${order.direction}`)
-        .join(", ")}`,
-    );
-  }
-  if (block.limit !== undefined) lines.push(`${pad}  limit ${String(block.limit)}`);
-  if (block.offset !== undefined) lines.push(`${pad}  offset ${String(block.offset)}`);
-}
-
-function renderSource(source: TableSource, label: string, depth: number, lines: string[]): void {
-  const pad = "  ".repeat(depth);
-  if (source.union !== undefined) {
-    lines.push(`${pad}  ${label} union [${source.alias}]`);
-    source.union.blocks.forEach((member, index) => {
-      if (index > 0) {
-        lines.push(`${pad}    ${source.union?.ops[index - 1] ?? "union"}`);
-      }
-      renderBlock(member, depth + 2, lines);
-    });
-    return;
-  }
-  if (source.windowed !== undefined) {
-    lines.push(
-      `${pad}  ${label} window [${source.windowed.windows
-        .map((window) => `${window.alias}: ${window.name}`)
-        .join(", ")}]`,
-    );
-    renderBlock(source.windowed.block, depth + 2, lines);
-    return;
-  }
-  if (source.recursive !== undefined) {
-    lines.push(
-      `${pad}  ${label} recursive [${source.alias}] ${source.recursive.all ? "union all" : "union"}`,
-    );
-    renderBlock(source.recursive.base, depth + 2, lines);
-    lines.push(`${pad}    step`);
-    renderBlock(source.recursive.step, depth + 2, lines);
-    return;
-  }
-  if (source.derived !== undefined) {
-    lines.push(`${pad}  ${label} derived [${source.alias}]`);
-    renderBlock(source.derived, depth + 2, lines);
-    return;
-  }
-  lines.push(
-    `${pad}  ${label} table ${source.table}${source.alias === source.table ? "" : ` as ${source.alias}`}`,
-  );
-}
-
-function renderPredicate(predicate: Predicate): string {
-  return `${renderExpression(predicate.left)} ${predicate.operator} ${renderExpression(predicate.right)}`;
-}
-
-function renderExpression(expression: Expression): string {
-  if (expression.kind === "literal") {
-    const value = expression.value;
-    if (value === null) return "null";
-    if (value instanceof Date) return `date ${dateIsoString(value)}`;
-    if (typeof value === "string") return `'${value}'`;
-    return String(value);
-  }
-  if (expression.kind === "parameter") return `$${String(expression.index + 1)}`;
-  if (expression.kind === "column") return expression.reference;
-  if (expression.kind === "wildcard") return "*";
-  if (expression.kind === "binary") {
-    return `(${renderExpression(expression.left)} ${expression.operator} ${renderExpression(expression.right)})`;
-  }
-  if (expression.kind === "call") {
-    return `${expression.name}(${expression.arguments.map(renderExpression).join(", ")})`;
-  }
-  if (expression.kind === "list") {
-    return `(${expression.items.map(renderExpression).join(", ")})`;
-  }
-  if (expression.kind === "subquery") return "(subquery)";
-  if (expression.kind === "condition") {
-    return `(${renderExpression(expression.left)} ${expression.operator} ${renderExpression(expression.right)})`;
-  }
-  if (expression.kind === "logical") {
-    return `(${renderExpression(expression.left)} ${expression.operator} ${renderExpression(expression.right)})`;
-  }
-  if (expression.kind === "not") return `(not ${renderExpression(expression.operand)})`;
-  if (expression.kind === "exists") return "exists (subquery)";
-  if (expression.kind === "case") {
-    return `case [${String(expression.branches.length)} branches]`;
-  }
-  if (expression.kind === "fts") {
-    const columns =
-      expression.columns === "*" ? "*" : expression.columns.map(renderExpression).join(", ");
-    const name = expression.op === "match" ? "match" : "bm25";
-    return `${name}(${columns}) against '${expression.query}'`;
-  }
-  return `${expression.name}(...) over (...)`;
 }

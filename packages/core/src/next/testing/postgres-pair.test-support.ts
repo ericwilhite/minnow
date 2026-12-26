@@ -100,6 +100,7 @@ const plain = (value: unknown): unknown =>
 interface Outcome {
   readonly error?: string;
   readonly message?: string;
+  readonly names?: readonly string[];
   readonly types?: readonly number[];
   readonly rows?: unknown;
 }
@@ -135,6 +136,7 @@ export class PostgresPair {
       const result = await this.pg.query<unknown[]>(sql, [...params], { rowMode: "array" });
       const types = result.fields.map((field) => field.dataTypeID);
       return {
+        names: result.fields.map((field) => field.name),
         // User-defined types have no fixed number; both sides report them as 0.
         types: types.map((oid) => (oid === BPCHAR || oid === VARCHAR ? 25 : oid < 16384 ? oid : 0)),
         rows: plain(
@@ -173,7 +175,11 @@ export class PostgresPair {
           );
         }
       }
-      return { types: result.columns.map(({ type }) => oidOf(type)), rows: plain(rows) };
+      return {
+        names: result.columns.map(({ name }) => name),
+        types: result.columns.map(({ type }) => oidOf(type)),
+        rows: plain(rows),
+      };
     } catch (error) {
       const { sqlState, message } = error as { sqlState?: string; message: string };
       if (sqlState === undefined) throw error;
@@ -190,7 +196,7 @@ export class PostgresPair {
       );
       return expected.error;
     }
-    expect(actual, sql).toEqual(expected);
+    expect({ ...actual, names: undefined }, sql).toEqual({ ...expected, names: undefined });
     return null;
   }
   /** Moves the core's rows from the memtable into stored groups. */

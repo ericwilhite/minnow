@@ -26,7 +26,7 @@ import {
 } from "./literals.js";
 import { timestampFromDate } from "../temporal.js";
 import type { CompiledStatement, ForeignKeyDefinition } from "../../engine/query.js";
-import { compileNativeCheckExpression, compileWithDeclaredTypes } from "../../engine/query.js";
+import { compileCheckExpression } from "../../engine/query.js";
 import { identityOptionsText } from "../../engine/catalog-ddl-sources.js";
 import { validateColumnDefault, type ColumnDefault } from "../../storage/types.js";
 import { dateMilliseconds } from "../../date-value.js";
@@ -122,7 +122,7 @@ function checkColumns(
   name: string,
   columns: ReadonlyArray<{ readonly name: string }>,
 ): number[] {
-  const expression = compileWithDeclaredTypes(() => compileNativeCheckExpression(sql, name));
+  const expression = compileCheckExpression(sql, name);
   const names = [...new Set(ruleReferences(expression).map((reference) => reference.name))];
   return positionsOf(names, columns, `CHECK ${name}`);
 }
@@ -647,8 +647,8 @@ export function missingValue(
       "42601",
     );
   // Validation uses resolved enum labels; the front end leaves a named type's labels empty.
-  // Domain normalizers return the old engine's tagged representation, which is never a
-  // native literal. Keep the source spelling for native coercion after validating it.
+  // The domain normalizer only validates here: it returns the front end's tagged text, which is
+  // never a stored value, so the source spelling is what the engine coerces.
   if (type.kind !== "decimal") {
     const target =
       type.kind === "enum" && column.sqlDomain?.kind === "enum"
@@ -1568,8 +1568,8 @@ function lowerDropTrigger(
 }
 
 /**
- * Lowers 1.0-only DDL syntax (`CREATE SEQUENCE` with options, `DROP TRIGGER [IF EXISTS] ... [ON table]`)
- * directly in next/ without expanding the released 0.x `CompiledStatement` union or parser surface.
+ * Lowers the DDL the front end's `CompiledStatement` has no form for: `CREATE SEQUENCE` with
+ * options and `DROP TRIGGER [IF EXISTS] ... [ON table]`.
  */
 export function tryLowerNativeDdl(
   text: string,

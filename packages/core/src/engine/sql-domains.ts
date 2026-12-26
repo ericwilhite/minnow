@@ -6,7 +6,6 @@ import {
   postgresIntervalText,
   postgresTimeText,
   postgresTimestampJsonText,
-  postgresTimestampText,
 } from "./sql-datetime-text.js";
 import { JsonNumber, parseJsonValue } from "./json-values.js";
 import {
@@ -29,27 +28,6 @@ const INTERVAL_VALUE = `${PREFIX}interval:`;
 const ARRAY_VALUE = `${PREFIX}array:`;
 const COLLATION_VALUE = `${PREFIX}collation:`;
 const ENUM_VALUE = `${PREFIX}enum:`;
-
-/**
- * Protects an ordinary SQL string that happens to use the internal domain namespace. Physical
- * TEXT remains unchanged on disk; this wrapper is applied at execution boundaries so a user
- * value can never be mistaken for NUMERIC, INTERVAL, enum, or another tagged logical value.
- */
-export function protectedSqlTextValue(value: string): string {
-  return value.startsWith(PREFIX) ? TEXT_VALUE + value : value;
-}
-
-/** Removes only the ordinary-TEXT wrapper, leaving real domain values tagged. */
-export function externalSqlTextValue(value: unknown): unknown {
-  return typeof value === "string" && value.startsWith(TEXT_VALUE)
-    ? value.slice(TEXT_VALUE.length)
-    : value;
-}
-
-/** Explicit TEXT retains its type and must not be read as an unknown SQL string literal. */
-export function typedSqlTextValue(value: string): string {
-  return TEXT_VALUE + value;
-}
 
 interface DecimalParts {
   coefficient: bigint;
@@ -130,78 +108,6 @@ function taggedDecimalParts(value: unknown): DecimalParts | undefined {
   return decimalParts(value.slice(NUMERIC.length));
 }
 
-/** The fractional digits a finite number shows when written as a decimal: 1.25 has 2, 8 has 0. */
-export function decimalScaleOfNumber(value: number): number {
-  return normalizeDecimal(decimalParts(value)).scale;
-}
-
-export function isExactNumeric(value: unknown): value is string {
-  return taggedDecimalParts(value) !== undefined;
-}
-
-/**
- * PostgreSQL's numeric ROUND and TRUNC at `digits` fractional places, which may be negative to
- * work left of the decimal point (`ROUND(12345.67, -1)` is 12350). ROUND is half away from
- * zero, TRUNC toward zero. The result is canonical; a caller wanting display scale reads it
- * from the inferred column domain.
- */
-export function exactNumericRounded(
-  value: string,
-  digits: number,
-  mode: "round" | "trunc",
-): string {
-  const parts = taggedDecimalParts(value);
-  if (parts === undefined) throw new TypeError("ROUND and TRUNC take an exact NUMERIC value");
-  if (!Number.isSafeInteger(digits) || digits > 100_000 || digits < -100_000) {
-    throw new RangeError(`NUMERIC scale is outside the supported range: ${String(digits)}`);
-  }
-  let result = parts;
-  if (parts.scale > digits) {
-    const divisor = pow10(parts.scale - digits);
-    let quotient = parts.coefficient / divisor;
-    if (mode === "round") {
-      const remainder = parts.coefficient % divisor;
-      if ((remainder < 0n ? -remainder : remainder) * 2n >= divisor) {
-        quotient += parts.coefficient < 0n ? -1n : 1n;
-      }
-    }
-    result =
-      digits >= 0
-        ? { coefficient: quotient, scale: digits }
-        : { coefficient: quotient * pow10(-digits), scale: 0 };
-  }
-  return boundedTaggedDomainValue(
-    NUMERIC,
-    formatDecimal(normalizeDecimal(result)),
-    "NUMERIC result",
-  );
-}
-
-/** ABS, FLOOR, CEIL, and SIGN over an exact NUMERIC value, as PostgreSQL's numeric variants. */
-export function exactNumericUnary(name: "ABS" | "FLOOR" | "CEIL" | "SIGN", value: string): string {
-  const parts = taggedDecimalParts(value);
-  if (parts === undefined) throw new TypeError(`${name} takes an exact NUMERIC value`);
-  const { coefficient, scale } = parts;
-  let result: DecimalParts;
-  if (name === "ABS") {
-    result = { coefficient: coefficient < 0n ? -coefficient : coefficient, scale };
-  } else if (name === "SIGN") {
-    result = { coefficient: coefficient === 0n ? 0n : coefficient < 0n ? -1n : 1n, scale: 0 };
-  } else {
-    const divisor = pow10(scale);
-    let quotient = coefficient / divisor;
-    const remainder = coefficient % divisor;
-    if (name === "FLOOR" && remainder < 0n) quotient -= 1n;
-    if (name === "CEIL" && remainder > 0n) quotient += 1n;
-    result = { coefficient: quotient, scale: 0 };
-  }
-  return boundedTaggedDomainValue(
-    NUMERIC,
-    formatDecimal(normalizeDecimal(result)),
-    "NUMERIC result",
-  );
-}
-
 export function exactNumericValue(
   value: unknown,
   precision?: number,
@@ -234,169 +140,6 @@ export function exactNumericValue(
     formatDecimal(normalizeDecimal(adjusted)),
     "NUMERIC value",
   );
-}
-
-/**
- * Tags a SQL numeric constant with its exact digits, as written. Unlike `exactNumericValue`
- * this does not canonicalize: trailing fractional zeros are PostgreSQL display scale, and
- * division selects its result scale from the operands' scales, so a literal's digits are part
- * of its meaning. Scientific notation is the exception — PostgreSQL expands the exponent when
- * it parses the literal, so `1.5e2` is `150` and `1e400` is the full digit string, and the
- * display scale comes from that expansion. The text is still validated and bounded.
- */
-export function exactNumericLiteral(text: string): string {
-  const parts = decimalParts(text);
-  const plain = /[eE]/.test(text) ? formatDecimal(parts) : text;
-  return boundedTaggedDomainValue(NUMERIC, plain, "NUMERIC literal");
-}
-
-/**
- * The Float64 this exact numeric value reads back identically from — the nearest float's
- * canonical rendering re-parses to the same decimal value, so `0.1` qualifies while
- * `9007199254740993` does not — or undefined when the trip through a number would visibly
- * round. A value that survives stays an ordinary number so every number-typed path keeps
- * running; only visibly rounded values stay tagged NUMERIC.
- */
-export function exactNumericAsNumber(value: string): number | undefined {
-  const parts = taggedDecimalParts(value);
-  if (parts === undefined) return undefined;
-  const candidate = Number(value.slice(NUMERIC.length));
-  if (!Number.isFinite(candidate)) return undefined;
-  const roundTrip = normalizeDecimal(decimalParts(String(candidate)));
-  const exact = normalizeDecimal(parts);
-  return roundTrip.coefficient === exact.coefficient && roundTrip.scale === exact.scale
-    ? candidate
-    : undefined;
-}
-
-/**
- * The leading base-10000 digit of a decimal, aligned at the decimal point the way PostgreSQL's
- * NUMERIC digit array is: group k covers the decimal digits at 10^(4k)..10^(4k+3). `weight` is
- * the group index of the first nonzero group and `firstDigit` its value (1..9999); zero reports
- * both as 0, matching PostgreSQL's defaults when no nonzero digit exists.
- */
-function nbaseLeading(parts: DecimalParts): { weight: number; firstDigit: number } {
-  const magnitude = parts.coefficient < 0n ? -parts.coefficient : parts.coefficient;
-  if (magnitude === 0n) return { weight: 0, firstDigit: 0 };
-  const fractionGroups = Math.ceil(parts.scale / 4);
-  const aligned = magnitude * pow10(fractionGroups * 4 - parts.scale);
-  const groups = Math.ceil(aligned.toString().length / 4);
-  return {
-    weight: groups - 1 - fractionGroups,
-    firstDigit: Number(aligned / pow10((groups - 1) * 4)),
-  };
-}
-
-/**
- * PostgreSQL's `select_div_scale`: the fractional digits a NUMERIC quotient is computed and
- * rounded to. The estimated quotient weight guarantees roughly sixteen significant digits, and
- * the result never displays fewer fractional digits than either operand. `minimumScale` stands
- * in for display scale the canonical encoding cannot carry: PostgreSQL floors this selection at
- * each operand's dscale, which for an AVG over a declared-scale column is that declared scale.
- */
-function quotientScale(a: DecimalParts, b: DecimalParts, minimumScale: number): number {
-  const leftLeading = nbaseLeading(a);
-  const rightLeading = nbaseLeading(b);
-  let estimatedWeight = leftLeading.weight - rightLeading.weight;
-  if (leftLeading.firstDigit <= rightLeading.firstDigit) estimatedWeight -= 1;
-  const scale = Math.max(16 - estimatedWeight * 4, a.scale, b.scale, minimumScale, 0);
-  return Math.min(scale, 1000);
-}
-
-/**
- * A remainder, integer quotient, or sign without JavaScript's negative zero: `-4 % 4` is `-0` in
- * JavaScript and `0` in PostgreSQL, which has `%`, `MOD`, and `DIV` only for integers and NUMERIC,
- * neither of which has a negative zero, and whose float8 `SIGN(-0)` is `0`. Every other value,
- * NaN included, is returned unchanged.
- */
-export function computedNumber(value: number): number {
-  return value + 0;
-}
-
-export function exactNumericBinary(
-  operator: "+" | "-" | "*" | "/" | "%",
-  left: unknown,
-  right: unknown,
-  minimumQuotientScale = 0,
-  // Stored and returned values are canonical (trailing fractional zeros stripped). Constant
-  // folding keeps the computed scale instead: PostgreSQL carries display scale through each
-  // step — max for +, -, %, the operands' sum for *, the selected scale for / — and a later
-  // division selects its own scale from it, so folding must not strip what execution never sees.
-  canonicalize = true,
-): string | null | undefined {
-  const leftTagged = taggedDecimalParts(left);
-  const rightTagged = taggedDecimalParts(right);
-  if (leftTagged === undefined && rightTagged === undefined) return undefined;
-  const a = leftTagged ?? decimalParts(typeof left === "number" ? left : String(left));
-  const b = rightTagged ?? decimalParts(typeof right === "number" ? right : String(right));
-  if ((operator === "/" || operator === "%") && b.coefficient === 0n) return null;
-  let result: DecimalParts;
-  if (operator === "+" || operator === "-") {
-    const scale = Math.max(a.scale, b.scale);
-    const ac = a.coefficient * pow10(scale - a.scale);
-    const bc = b.coefficient * pow10(scale - b.scale);
-    result = { coefficient: operator === "+" ? ac + bc : ac - bc, scale };
-  } else if (operator === "*") {
-    result = { coefficient: a.coefficient * b.coefficient, scale: a.scale + b.scale };
-  } else if (operator === "%") {
-    const scale = Math.max(a.scale, b.scale);
-    result = {
-      coefficient:
-        (a.coefficient * pow10(scale - a.scale)) % (b.coefficient * pow10(scale - b.scale)),
-      scale,
-    };
-  } else {
-    // PostgreSQL NUMERIC division computes to its selected result scale and rounds the final
-    // digit half away from zero; matching the scale selection keeps every rendered digit in
-    // agreement, deterministically and without ever crossing binary Float64.
-    const scale = quotientScale(a, b, minimumQuotientScale);
-    const numerator = a.coefficient * pow10(scale + b.scale);
-    const denominator = b.coefficient * pow10(a.scale);
-    let coefficient = numerator / denominator;
-    const remainder = numerator % denominator;
-    const magnitude = denominator < 0n ? -denominator : denominator;
-    if ((remainder < 0n ? -remainder : remainder) * 2n >= magnitude) {
-      coefficient += numerator < 0n !== denominator < 0n ? -1n : 1n;
-    }
-    result = { coefficient, scale };
-  }
-  return boundedTaggedDomainValue(
-    NUMERIC,
-    formatDecimal(canonicalize ? normalizeDecimal(result) : result),
-    "NUMERIC result",
-  );
-}
-
-export function exactNumericCompare(left: unknown, right: unknown): number | undefined {
-  const leftTagged = taggedDecimalParts(left);
-  const rightTagged = taggedDecimalParts(right);
-  if (leftTagged === undefined && rightTagged === undefined) return undefined;
-  const a =
-    leftTagged ??
-    (typeof left === "number" || typeof left === "string" ? decimalParts(left) : undefined);
-  const b =
-    rightTagged ??
-    (typeof right === "number" || typeof right === "string" ? decimalParts(right) : undefined);
-  if (a === undefined || b === undefined) return undefined;
-  const scale = Math.max(a.scale, b.scale);
-  const ac = a.coefficient * pow10(scale - a.scale);
-  const bc = b.coefficient * pow10(scale - b.scale);
-  return ac === bc ? 0 : ac < bc ? -1 : 1;
-}
-
-/** Integer quotient, toward zero, without rounding the dividend through a binary float. */
-export function exactNumericIntegerDivision(left: unknown, right: unknown): string | undefined {
-  const a = taggedDecimalParts(left);
-  const b = taggedDecimalParts(right);
-  if (a === undefined && b === undefined) return undefined;
-  const dividend = a ?? decimalParts(String(externalSqlDomainValue(left)));
-  const divisor = b ?? decimalParts(String(externalSqlDomainValue(right)));
-  if (divisor.coefficient === 0n) throw new TypeError("DIV by zero");
-  const scale = Math.max(dividend.scale, divisor.scale);
-  const quotient =
-    (dividend.coefficient * pow10(scale - dividend.scale)) /
-    (divisor.coefficient * pow10(scale - divisor.scale));
-  return boundedTaggedDomainValue(NUMERIC, quotient.toString(), "DIV result");
 }
 
 interface JsonEncodingState {
@@ -578,47 +321,7 @@ export function jsonDomainValue(value: unknown, binary: boolean): string | null 
   );
 }
 
-/** Returns the JSON document carried by an internal JSON/JSONB scalar, if any. */
-export function jsonDomainDocument(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  if (value.startsWith(JSONB_VALUE)) return value.slice(JSONB_VALUE.length);
-  if (value.startsWith(JSON_VALUE)) return value.slice(JSON_VALUE.length);
-  return undefined;
-}
-
-/**
- * Tags already-constructed JSON without parsing and re-stringifying it. The validation parse
- * rejects malformed documents, while retaining duplicate object names and the constructor's
- * exact member order for embedding in an outer JSON value.
- */
-export function preservedJsonDomainValue(document: string, binary = false): string {
-  assertBoundedDomainString(document, binary ? "JSONB value" : "JSON value");
-  try {
-    parseJsonValue(document);
-  } catch (error) {
-    if (!(error instanceof SyntaxError)) throw error;
-    throw new TypeError("Invalid JSON value", { cause: error });
-  }
-  return boundedTaggedDomainValue(
-    binary ? JSONB_VALUE : JSON_VALUE,
-    document,
-    binary ? "JSONB value" : "JSON value",
-  );
-}
-
-/**
- * Joins JSON text the engine wrote itself from encoded scalar members — what `jsonConstructor`
- * builds when no member is a document — into a JSON-domain value, which a validating parse could
- * only confirm. The tag is joined with the text, so the value is one flat string rather than a
- * tag and a document to be copied together on first use. The caller has bounded the length and
- * hands over `pieces`. Anything else goes through `preservedJsonDomainValue`.
- */
-export function builtJsonDomainValue(pieces: string[]): string {
-  pieces.unshift(JSON_VALUE);
-  return pieces.join("");
-}
-
-export function uuidDomainValue(value: unknown): string | null {
+function uuidDomainValue(value: unknown): string | null {
   if (value === null || value === undefined) return null;
   if (typeof value !== "string") throw new TypeError("UUID accepts a string value");
   assertBoundedDomainString(value, "UUID value");
@@ -632,7 +335,7 @@ export function uuidDomainValue(value: unknown): string | null {
 }
 
 /** Canonical, zoneless SQL DATE value. No JavaScript time zone participates in validation. */
-export function dateDomainValue(value: unknown): string | null {
+function dateDomainValue(value: unknown): string | null {
   if (value === null || value === undefined) return null;
   let source: string;
   if (value instanceof Date) {
@@ -666,10 +369,6 @@ export function dateDomainValue(value: unknown): string | null {
     throw new TypeError(`Invalid DATE value: ${String(value)}`);
   }
   return DATE_VALUE + source.slice(0, 10);
-}
-
-export function isDateDomainValue(value: unknown): value is string {
-  return typeof value === "string" && value.startsWith(DATE_VALUE);
 }
 
 export function timeDomainValue(value: unknown): string | null {
@@ -847,59 +546,6 @@ function parsedIntervalText(value: string): [number, number, number] {
     : [months === 0 ? 0 : months, days === 0 ? 0 : days, microseconds === 0 ? 0 : microseconds];
 }
 
-/**
- * An interval text read as months and milliseconds, for date arithmetic that applies a
- * literal interval directly: days fold into milliseconds, which is exact because every
- * datetime here is UTC and a day is always 24 hours.
- */
-export function intervalTextMonthsAndMilliseconds(text: string): {
-  months: number;
-  milliseconds: number;
-} {
-  const [months, days, microseconds] = parsedIntervalText(text);
-  return { months, milliseconds: days * 86_400_000 + microseconds / 1_000 };
-}
-
-/** The [months, days, microseconds] fields of a tagged INTERVAL, or undefined for any other value. */
-export function intervalDomainParts(value: unknown): readonly [number, number, number] | undefined {
-  if (typeof value !== "string" || !value.startsWith(INTERVAL_VALUE)) return undefined;
-  const payload = value.slice(INTERVAL_VALUE.length);
-  if (!payload.startsWith("[")) return undefined;
-  return parseJson(payload) as [number, number, number];
-}
-
-/** A tagged INTERVAL from its three fields, each a safe integer. */
-export function intervalDomainFromParts(
-  months: number,
-  days: number,
-  microseconds: number,
-): string {
-  if (
-    !Number.isSafeInteger(months) ||
-    !Number.isSafeInteger(days) ||
-    !Number.isSafeInteger(microseconds)
-  ) {
-    throw new RangeError("INTERVAL value is out of range");
-  }
-  // JSON.stringify writes -0 as 0, so the canonical text never carries a signed zero.
-  return INTERVAL_VALUE + JSON.stringify([months, days, microseconds]);
-}
-
-/** The JSON array text inside a tagged ARRAY value, or undefined for any other value. */
-export function arrayDomainText(value: unknown): string | undefined {
-  return typeof value === "string" && value.startsWith(ARRAY_VALUE)
-    ? value.slice(ARRAY_VALUE.length)
-    : undefined;
-}
-
-export function arrayDomainValue(values: readonly unknown[]): string {
-  return boundedTaggedDomainValue(
-    ARRAY_VALUE,
-    boundedJsonText(values.map(externalSqlDomainValue), true, "ARRAY value"),
-    "ARRAY value",
-  );
-}
-
 function enumDomainValue(value: unknown, name: string, values: readonly string[]): string | null {
   if (value === null || value === undefined) return null;
   if (typeof value !== "string") throw new TypeError(`Enum ${name} accepts a string value`);
@@ -934,21 +580,6 @@ function enumDomainValue(value: unknown, name: string, values: readonly string[]
     boundedJsonText([name, index, source], false, `Enum ${name} value`),
     `Enum ${name} value`,
   );
-}
-
-export function enumDomainCompare(left: unknown, right: unknown): number | undefined {
-  if (
-    typeof left !== "string" ||
-    typeof right !== "string" ||
-    !left.startsWith(ENUM_VALUE) ||
-    !right.startsWith(ENUM_VALUE)
-  ) {
-    return undefined;
-  }
-  const a = parseJson(left.slice(ENUM_VALUE.length)) as [string, number, string];
-  const b = parseJson(right.slice(ENUM_VALUE.length)) as [string, number, string];
-  if (a[0] !== b[0]) throw new TypeError("Cannot compare values of different enum types");
-  return a[1] - b[1];
 }
 
 export function normalizeSqlDomainValue(domain: SqlDomain, value: unknown): string | null {
@@ -1001,26 +632,6 @@ export function normalizeSqlDomainValue(domain: SqlDomain, value: unknown): stri
   );
 }
 
-const collators = new Map<string, Intl.Collator>();
-const MAX_COLLATOR_CACHE_ENTRIES = 64;
-
-export function collatedDomainValue(value: unknown, collation: unknown): string | null {
-  if (value === null || value === undefined) return null;
-  value = externalSqlDomainValue(value);
-  if (typeof value !== "string" || typeof collation !== "string") {
-    throw new TypeError("COLLATE requires a string value and collation name");
-  }
-  assertBoundedDomainString(value, "COLLATE value");
-  assertBoundedDomainString(collation, "COLLATE name");
-  const locale = collation === "POSIX" ? "C" : collation;
-  if (locale !== "C") collatorFor(locale, collation);
-  return boundedTaggedDomainValue(
-    COLLATION_VALUE,
-    boundedJsonText([locale, value], false, "COLLATE value"),
-    "COLLATE value",
-  );
-}
-
 function boundedTaggedDomainValue(prefix: string, value: string, label: string): string {
   // The prefix is an internal physical tag and is removed at the JavaScript boundary. Limit the
   // user-visible payload, while the fixed tag adds only a few bounded bytes in storage.
@@ -1028,85 +639,6 @@ function boundedTaggedDomainValue(prefix: string, value: string, label: string):
     throw new RangeError(`${label} exceeds ${String(MAX_SQL_SCALAR_RESULT_CHARACTERS)} characters`);
   }
   return prefix + value;
-}
-
-export function collatedDomainCompare(left: unknown, right: unknown): number | undefined {
-  const decode = (value: unknown): [string, string] | undefined =>
-    typeof value === "string" && value.startsWith(COLLATION_VALUE)
-      ? (parseJson(value.slice(COLLATION_VALUE.length)) as [string, string])
-      : undefined;
-  const a = decode(left);
-  const b = decode(right);
-  if (a === undefined && b === undefined) return undefined;
-  if (a === undefined && typeof left !== "string") return undefined;
-  if (b === undefined && typeof right !== "string") return undefined;
-  const locale = a?.[0] ?? b?.[0] ?? "C";
-  if ((a !== undefined && a[0] !== locale) || (b !== undefined && b[0] !== locale)) {
-    throw new TypeError("Cannot compare values with different collations");
-  }
-  const leftValue = a?.[1] ?? (left as string);
-  const rightValue = b?.[1] ?? (right as string);
-  if (locale === "C") return leftValue === rightValue ? 0 : leftValue < rightValue ? -1 : 1;
-  return collatorFor(locale, locale).compare(leftValue, rightValue);
-}
-
-function collatorFor(locale: string, displayName: string): Intl.Collator {
-  const cached = collators.get(locale);
-  if (cached !== undefined) {
-    collators.delete(locale);
-    collators.set(locale, cached);
-    return cached;
-  }
-  let created: Intl.Collator;
-  try {
-    created = new Intl.Collator(locale, { usage: "sort", sensitivity: "variant" });
-  } catch {
-    throw new TypeError(`Unsupported collation: ${displayName}`);
-  }
-  if (collators.size >= MAX_COLLATOR_CACHE_ENTRIES) {
-    const oldest = collators.keys().next().value;
-    if (oldest !== undefined) collators.delete(oldest);
-  }
-  collators.set(locale, created);
-  return created;
-}
-
-/**
- * Renders one result value at the JavaScript boundary using its column's logical domain.
- * A NUMERIC column with a declared scale displays PostgreSQL-style at exactly that scale:
- * the physical encoding is canonical (trailing fractional zeros stripped), so the declared
- * scale is restored by padding — never rounding — and a value carrying more fractional
- * digits than the declaration keeps every digit it has. Every other domain, and every value
- * without one, renders exactly as externalSqlDomainValue.
- */
-export function externalSqlDomainColumnValue(
-  value: unknown,
-  domain: SqlDomain | null | undefined,
-): unknown {
-  if (domain?.kind === "numeric" && typeof value === "number" && Number.isFinite(value)) {
-    // A plain number reaching a NUMERIC column — `COALESCE(amount, 0)`, a CASE branch — is
-    // PostgreSQL's implicit cast of that constant to NUMERIC: it renders as decimal text at its
-    // own scale, not padded to the column's, exactly as PostgreSQL shows `0` beside `7.00`.
-    try {
-      return externalSqlDomainValue(exactNumericValue(value));
-    } catch {
-      return value;
-    }
-  }
-  if (
-    domain?.kind === "numeric" &&
-    domain.scale !== undefined &&
-    domain.scale > 0 &&
-    typeof value === "string" &&
-    value.startsWith(NUMERIC)
-  ) {
-    const text = value.slice(NUMERIC.length);
-    const dot = text.indexOf(".");
-    const fractionDigits = dot === -1 ? 0 : text.length - dot - 1;
-    if (fractionDigits >= domain.scale) return text;
-    return (dot === -1 ? `${text}.` : text) + "0".repeat(domain.scale - fractionDigits);
-  }
-  return externalSqlDomainValue(value);
 }
 
 /** Domains whose external value is their tagged text with the tag removed. */
@@ -1133,241 +665,4 @@ export function externalSqlDomainValue(value: unknown): unknown {
     return (parseJson(value.slice(ENUM_VALUE.length)) as [string, number, string])[2];
   }
   return value;
-}
-
-/**
- * The text a full-text document indexed for a TIME or INTERVAL value before SQL text followed
- * PostgreSQL: the canonical TIME as stored, and `M mons D days U usecs`. Persisted postings hold
- * terms of exactly this text, so full-text search keeps reading these two domains this way;
- * undefined for any other value.
- */
-export function fullTextDomainText(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  if (value.startsWith(TIME_VALUE)) return value.slice(TIME_VALUE.length);
-  if (!value.startsWith(INTERVAL_VALUE)) return undefined;
-  const decoded = parseJson(value.slice(INTERVAL_VALUE.length)) as [number, number, number];
-  return `${String(decoded[0])} mons ${String(decoded[1])} days ${String(decoded[2])} usecs`;
-}
-
-/**
- * The domain kind carried by an internal string value, or undefined for ordinary text. The
- * protected-TEXT wrapper and collated text are both ordinary text to PostgreSQL's operator
- * resolution, so they report no kind.
- */
-function concatenationDomainKind(value: string): string | undefined {
-  if (!value.startsWith(PREFIX)) return undefined;
-  if (value.startsWith(TEXT_VALUE) || value.startsWith(COLLATION_VALUE)) return undefined;
-  const rest = value.slice(PREFIX.length);
-  const colon = rest.indexOf(":");
-  return colon === -1 ? undefined : rest.slice(0, colon);
-}
-
-/**
- * SQL `||` over internal string values, shared by both executors and constant folding so the
- * three paths cannot disagree. PostgreSQL resolves `||` to text concatenation only when one
- * side is text: its array and JSONB `||` operators are structural concatenation, which this
- * engine does not implement, and two non-text operands have no `||` operator at all. Refusing
- * those shapes keeps `||` from inventing a text concatenation PostgreSQL does not have —
- * and from ever concatenating internal domain encodings.
- */
-export function concatenatedSqlValue(leftValue: unknown, rightValue: unknown): string {
-  // PostgreSQL has text || anynonarray and anynonarray || text: one side is text and the other
-  // renders as text. Two non-text operands (1 || 2, TRUE || FALSE) have no || operator.
-  const leftText = typeof leftValue === "string";
-  const rightText = typeof rightValue === "string";
-  if (!leftText && !rightText) throw new TypeError("|| requires a string operand");
-  const left = leftText ? leftValue : concatenationOperandText(leftValue);
-  const right = rightText ? rightValue : concatenationOperandText(rightValue);
-  const leftKind = concatenationDomainKind(left);
-  const rightKind = concatenationDomainKind(right);
-  for (const kind of [leftKind, rightKind]) {
-    if (kind === "array") {
-      throw new TypeError("PostgreSQL array concatenation (||) is not supported");
-    }
-    if (kind === "jsonb") {
-      throw new TypeError("PostgreSQL JSONB concatenation (||) is not supported");
-    }
-  }
-  if (leftKind !== undefined && rightKind !== undefined) {
-    throw new TypeError(`No || operator for ${leftKind} and ${rightKind} values`);
-  }
-  return protectedSqlTextValue(
-    String(externalSqlDomainValue(left)) + String(externalSqlDomainValue(right)),
-  );
-}
-
-/** The text a non-string || operand contributes: PostgreSQL's output rendering of the value. */
-function concatenationOperandText(value: unknown): string {
-  if (typeof value === "number") return String(value);
-  if (typeof value === "boolean") return value ? "true" : "false";
-  if (value instanceof Date) return postgresTimestampText(dateMilliseconds(value), true);
-  throw new TypeError("|| requires a string operand");
-}
-
-/**
- * Orders two INTERVAL values the way PostgreSQL's interval comparison does: a month counts as
- * 30 days and a day as 24 hours, so INTERVAL '3 months' equals INTERVAL '90 days' and
- * INTERVAL '2 days' sorts below INTERVAL '10 days'. Undefined unless both are intervals.
- */
-export function intervalDomainCompare(left: unknown, right: unknown): number | undefined {
-  if (
-    typeof left !== "string" ||
-    typeof right !== "string" ||
-    !left.startsWith(INTERVAL_VALUE) ||
-    !right.startsWith(INTERVAL_VALUE)
-  ) {
-    return undefined;
-  }
-  const total = (value: string): number => {
-    const [months, days, microseconds] = parseJson(value.slice(INTERVAL_VALUE.length)) as [
-      number,
-      number,
-      number,
-    ];
-    return (months * 30 + days) * 86_400_000_000 + microseconds;
-  };
-  const difference = total(left) - total(right);
-  return difference === 0 ? 0 : difference < 0 ? -1 : 1;
-}
-
-export function isSqlDomainValue(value: unknown): value is string {
-  return typeof value === "string" && value.startsWith(PREFIX);
-}
-
-/** SQL extraction from TIME and INTERVAL without collapsing calendar months into a timestamp. */
-export function temporalDomainPart(field: string, value: unknown): number | undefined {
-  if (typeof value !== "string") return undefined;
-  let months = 0;
-  let days = 0;
-  let usecs: number;
-  const interval = value.startsWith(INTERVAL_VALUE);
-  if (interval) {
-    [months, days, usecs] = parseJson(value.slice(INTERVAL_VALUE.length)) as [
-      number,
-      number,
-      number,
-    ];
-  } else if (value.startsWith(TIME_VALUE)) {
-    const [hour = "0", minute = "0", second = "0"] = value.slice(TIME_VALUE.length).split(":");
-    usecs =
-      Number(hour) * 3_600_000_000 +
-      Number(minute) * 60_000_000 +
-      Math.round(Number(second) * 1_000_000);
-  } else return undefined;
-  switch (field) {
-    case "hour":
-      return Math.trunc(usecs / 3_600_000_000);
-    case "minute":
-      return Math.trunc(usecs / 60_000_000) % 60;
-    case "second":
-      return (usecs % 60_000_000) / 1_000_000;
-    case "milliseconds":
-      return (usecs % 60_000_000) / 1000;
-    case "microseconds":
-      return usecs % 60_000_000;
-    case "epoch":
-      return interval
-        ? (Math.trunc(months / 12) * 365.25 + (months % 12) * 30 + days) * 86_400 +
-            usecs / 1_000_000
-        : usecs / 1_000_000;
-  }
-  if (interval) {
-    const years = Math.trunc(months / 12);
-    switch (field) {
-      case "year":
-        return years;
-      case "month":
-        return months % 12;
-      case "day":
-        return days;
-      case "quarter":
-        return Math.trunc((months % 12) / 3) + 1;
-      case "decade":
-        return Math.trunc(years / 10);
-      case "century":
-        return Math.trunc(years / 100);
-      case "millennium":
-        return Math.trunc(years / 1000);
-    }
-  }
-  throw new TypeError(`Cannot extract ${field} from ${interval ? "INTERVAL" : "TIME"}`);
-}
-
-/** Structural ordering for shipped JSONB and one-dimensional ARRAY values. */
-export function structuredDomainCompare(left: unknown, right: unknown): number | undefined {
-  if (typeof left !== "string" || typeof right !== "string") return undefined;
-  const array = left.startsWith(ARRAY_VALUE) && right.startsWith(ARRAY_VALUE);
-  const jsonb = left.startsWith(JSONB_VALUE) && right.startsWith(JSONB_VALUE);
-  if (!array && !jsonb) return undefined;
-  if (left === right) return 0;
-  const prefix = array ? ARRAY_VALUE : JSONB_VALUE;
-  const a: unknown = array
-    ? parseJson(left.slice(prefix.length))
-    : parseJsonValue(left.slice(prefix.length));
-  const b: unknown = array
-    ? parseJson(right.slice(prefix.length))
-    : parseJsonValue(right.slice(prefix.length));
-  if (array && Array.isArray(a) && Array.isArray(b)) {
-    for (let index = 0; index < Math.min(a.length, b.length); index += 1) {
-      const x: unknown = a[index];
-      const y: unknown = b[index];
-      // SQL array NULL elements sort after non-NULL elements, unlike JSON null.
-      const order =
-        x === null || y === null ? (x === y ? 0 : x === null ? 1 : -1) : compareJsonStructure(x, y);
-      if (order !== 0) return order;
-    }
-    return a.length - b.length;
-  }
-  // PostgreSQL's historical empty top-level array sorts before every scalar.
-  if (Array.isArray(a) && a.length === 0) return Array.isArray(b) && b.length === 0 ? 0 : -1;
-  if (Array.isArray(b) && b.length === 0) return 1;
-  return compareJsonStructure(a, b);
-}
-
-function compareJsonStructure(left: unknown, right: unknown): number {
-  if (left === right) return 0;
-  const rank = (value: unknown): number =>
-    value === null
-      ? 0
-      : typeof value === "string"
-        ? 1
-        : typeof value === "number" || value instanceof JsonNumber
-          ? 2
-          : typeof value === "boolean"
-            ? 3
-            : Array.isArray(value)
-              ? 4
-              : 5;
-  const difference = rank(left) - rank(right);
-  if (difference !== 0) return difference;
-  if (left instanceof JsonNumber && right instanceof JsonNumber) {
-    return exactNumericCompare(exactNumericValue(left.text), exactNumericValue(right.text)) ?? 0;
-  }
-  if (typeof left === "number" && typeof right === "number") return left - right;
-  if (typeof left === "string" && typeof right === "string") return left < right ? -1 : 1;
-  if (typeof left === "boolean" && typeof right === "boolean") return Number(left) - Number(right);
-  if (Array.isArray(left) && Array.isArray(right)) {
-    if (left.length !== right.length) return left.length - right.length;
-    for (let index = 0; index < left.length; index += 1) {
-      const order = compareJsonStructure(left[index], right[index]);
-      if (order !== 0) return order;
-    }
-    return 0;
-  }
-  const a = left as Record<string, unknown>;
-  const b = right as Record<string, unknown>;
-  const encoder = new TextEncoder();
-  const keyOrder = (x: string, y: string): number =>
-    encoder.encode(x).length - encoder.encode(y).length || (x === y ? 0 : x < y ? -1 : 1);
-  const keysA = Object.keys(a).sort(keyOrder);
-  const keysB = Object.keys(b).sort(keyOrder);
-  if (keysA.length !== keysB.length) return keysA.length - keysB.length;
-  for (let index = 0; index < keysA.length; index += 1) {
-    const x = keysA[index] ?? "";
-    const y = keysB[index] ?? "";
-    if (x !== y) return x < y ? -1 : 1;
-    const order = compareJsonStructure(a[x], b[y]);
-    if (order !== 0) return order;
-  }
-  return 0;
 }

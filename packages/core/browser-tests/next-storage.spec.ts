@@ -1,7 +1,7 @@
 import { requestKind as classifyRequest } from "../browser/next-storage-gate.js";
 import { reopenCpuSampler } from "./reopen-cpu.js";
 /**
- * The rebuild core's storage (packages/core/src/next/storage) in real browsers, over real OPFS sync
+ * The engine's storage (packages/core/src/next/storage) in real browsers, over real OPFS sync
  * access handles in dedicated workers, on a persistent profile on disk (fixtures.ts):
  * store conformance, kill and tab close during publish, the handle fence across workers, and the
  * spill scratch file.

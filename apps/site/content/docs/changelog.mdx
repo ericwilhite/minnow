@@ -84,6 +84,13 @@ for the semver and stored-format compatibility policy.
     `"minnow-devtools"`.
   - `@minnowdb/kysely`: `MinnowKyselyDriver`, `MinnowKyselyIntrospector`, `MinnowQueryCompiler` →
     `createKysely()` or `MinnowDialect`.
+- **The parser reads the engine's SQL (`@minnowdb/core`, `@minnowdb/devtools`).** `compileQuery()` and
+  `compileStatement()` from `@minnowdb/core/query` read an older dialect: they refused SQL the
+  database runs, such as `LAG` with a computed offset or a correlated subquery in `HAVING`, and the
+  devtools editor marked it as an error. They now read the same SQL as the database. The syntax trees
+  they return also say more, such as the declared width of a number. `compileStatement()` still
+  refuses a few forms that its result cannot describe. See
+  [inspecting schemas and SQL capabilities](/docs/reference/extending#inspecting-schemas--sql-capabilities).
 - **`typedTable()` reads (`@minnowdb/core`).** `rows()` is replaced by `get(key)` and
   `all({ where, orderBy, limit })`. `update()` and `delete()` refuse duplicate keys.
 - **Core is a peer dependency (`@minnowdb/kysely`, `@minnowdb/react`, `@minnowdb/export`,
@@ -373,6 +380,9 @@ for the semver and stored-format compatibility policy.
   - An inner join followed by a `FULL JOIN`, and filters that moved across a `FULL JOIN` or past
     `random()` or `nextval()`.
   - `NULLIF(a, b)` with a random `a`, which was computed twice.
+  - An expression over the aggregates of a correlated subquery, for outer rows without a match:
+    `(SELECT COALESCE(MAX(o.discount), 1) / 2 FROM ...)` over a `NUMERIC` column returned 0 instead
+    of 0.5, and other expressions, such as `MAX(x) - MIN(x)`, were refused.
   - `ORDER BY status::text` on an enum column with a `LIMIT` or a window.
   - `JSON_TABLE` columns with numbers past `2^53` or with more than 15 digits, which were rounded, and
     a number in a `TIMESTAMP` column, which became a date. A value that the column's type cannot read

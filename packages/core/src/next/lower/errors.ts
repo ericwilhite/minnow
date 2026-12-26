@@ -31,7 +31,7 @@ export type UnsupportedConstruct =
   | "correlatedSubquery"
   /** A function or operator overload with no kernel signature yet. */
   | "function"
-  /** A column type the new core's catalog cannot declare yet (an array of an unknown element). */
+  /** A column type the catalog cannot declare yet (an array of an unknown element). */
   | "columnType"
   /** An ALTER TABLE form beyond ADD / RENAME / DROP COLUMN. */
   | "alterTable"
@@ -66,7 +66,6 @@ const SIZE_LIMIT = /^(?:A SQL statement|SQL text) cannot exceed /u;
  * with two faults may report the other one PostgreSQL would report first.
  */
 export const FRONT_END_STATES: ReadonlyArray<readonly [RegExp, string]> = [
-  [/^SELECT DISTINCT ON expressions must match initial ORDER BY expressions$/u, "42P10"],
   [/^recursive (reference to )?query ".*" (must not appear|does not have the form) /u, "42P19"],
   [/^aggregate functions are not allowed in a recursive query's recursive term$/u, "42P19"],
   [/ in a recursive query is not implemented$/u, "0A000"],
@@ -112,7 +111,6 @@ export const FRONT_END_STATES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^NTILE requires a positive integer bucket count$/u, "22014"],
   [/^NTH_VALUE requires a positive integer position$/u, "22016"],
   [/^Unsupported DATE_TRUNC unit: /u, "22023"],
-  [/^Unsupported CAST target: /u, "42704"],
   [/^IDENTITY sequence options /u, "0A000"],
   [/^IDENTITY requires ALWAYS or BY DEFAULT$/u, "42601"],
   [/^Conflicting identity declarations for column /u, "42601"],
@@ -149,12 +147,11 @@ export const FRONT_END_STATES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^number of columns does not match number of values$/u, "42601"],
   [/^non-integer constant in (?:GROUP BY|ORDER BY|DISTINCT ON)$/u, "42601"],
   [/^SELECT DISTINCT orders by selected columns or output aliases only$/u, "42P10"],
+  [/^SELECT DISTINCT ON expressions must match initial ORDER BY expressions$/u, "42P10"],
   [/^(?:GROUP BY|ORDER BY|DISTINCT ON) position -?\d+ is not in select list$/u, "42P10"],
   [/^ORDER BY .+ is ambiguous$/u, "42702"],
   [/^missing FROM-clause entry for table /u, "42P01"],
   [/^argument of (ROWS|GROUPS) must be type bigint, not type \S+$/u, "42804"],
-  [/^frame (starting|ending) offset must not be negative$/u, "22013"],
-  [/^frame (starting|ending) offset must not be null$/u, "22004"],
   [/^bigint out of range$/u, "22003"],
   [/^(LIMIT must not be negative|row count cannot be null in FETCH FIRST)/u, "2201W"],
   [/^OFFSET must not be negative$/u, "2201X"],

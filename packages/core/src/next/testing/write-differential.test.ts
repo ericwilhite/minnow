@@ -101,7 +101,7 @@ async function postgres(): Promise<Oracle> {
     classify: (error) => {
       const code = (error as { code?: unknown }).code;
       if (code === "23505") return "unique";
-      // The rebuild must match which of the two it is: write/fk-generated.test.ts.
+      // The engine must match which of the two it is: write/fk-generated.test.ts.
       if (code === "23503" || code === "23001") return "foreignKey";
       throw error;
     },

@@ -1,7 +1,7 @@
 /**
  * Lowering plus the IR reference interpreter as a small database for tests: DDL applies to an
  * in-memory catalog, plans run row by row (ir-reference.ts). Used by the differential tests
- * against the current engine and against PostgreSQL (PGlite).
+ * against PostgreSQL (PGlite).
  */
 import type { ExecutorCosts } from "../ir/costs.js";
 import { createLowerer } from "../lower/create.js";

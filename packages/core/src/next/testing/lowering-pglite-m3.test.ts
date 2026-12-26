@@ -66,7 +66,7 @@ describe("lowering agrees with PostgreSQL on joins", () => {
       },
       {
         // ORDER BY selected columns: the front end's FULL JOIN desugar maps an unselected `c.id`
-        // to the output `id` (o.id), in the current engine too (reported; not lowering's to undo).
+        // to the output `id` (o.id); not lowering's to undo.
         sql: "SELECT c.name, o.id FROM customers c FULL JOIN orders o ON o.customer_id = c.id ORDER BY c.name NULLS LAST, o.id NULLS LAST",
       },
       {

@@ -1,6 +1,5 @@
 /**
- * Ported PostgreSQL scalar & SQL audit regressions (from 0.x scalar-audit-regressions and
- * audit-sql): exact NUMERIC DIV/TO_CHAR/QUOTE_LITERAL, FORMAT, MAKE_TIMESTAMP, QUOTE_IDENT
+ * PostgreSQL scalar and SQL regressions: exact NUMERIC DIV/TO_CHAR/QUOTE_LITERAL, FORMAT, MAKE_TIMESTAMP, QUOTE_IDENT
  * across PostgreSQL's full pg_get_keywords() catalog, TEXT vs INTEGER refusal, CAST/EXTRACT,
  * lazy NEXTVAL demand, and single-member / excluded window float precision.
  */

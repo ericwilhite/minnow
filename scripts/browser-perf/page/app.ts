@@ -48,7 +48,7 @@ const LOAD_BATCH_ROWS = 50_000;
 
 type Params = ReadonlyArray<string | number | boolean | null>;
 
-/** A column of a table Minnow creates: its 0.x logical type and its SQL type for next/. */
+/** A column of a table Minnow creates: its logical type and SQL type. */
 export interface MinnowColumn {
   readonly name: string;
   readonly logical: string;
@@ -68,9 +68,9 @@ export interface Engine {
   /** One parameterized read; returns its row count. */
   read(sql: string, params: Params, connection?: number): Promise<number>;
   readonly connections: number;
-  /** Minnow only: load one columnar batch (0.x: `insertBatch`; next/: multi-row INSERTs). */
+  /** Minnow only: load one columnar batch via multi-row INSERTs. */
   insertColumns?(table: string, columns: Record<string, unknown[]>): Promise<void>;
-  /** Minnow only: a table from logical (0.x) or SQL (next/) column types. */
+  /** Minnow only: create a table from SQL column types. */
   createTable?(name: string, columns: readonly MinnowColumn[], primaryKey?: string): Promise<void>;
   /** Minnow 1.0 only: storage statistics for settling. */
   storageStats?(): Promise<{

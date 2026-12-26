@@ -6,10 +6,9 @@
  */
 
 export const NUMERIC_MAX_INTEGER_DIGITS = 131_072;
-export const NUMERIC_MAX_SCALE = 16_383;
 export const NUMERIC_MAX_DISPLAY_SCALE = 1000;
 export const NUMERIC_MIN_SIG_DIGITS = 16;
-export const PG_EXP_OVERFLOW_LN = 6000;
+const PG_EXP_OVERFLOW_LN = 6000;
 
 const LN10 = Math.LN10;
 const LOG10_16 = Math.log10(16);
@@ -20,7 +19,7 @@ export interface DecimalResult {
   readonly special: number;
 }
 
-export type NumericMathErrorState = "22003" | "22012" | "2201E" | "2201F";
+type NumericMathErrorState = "22003" | "22012" | "2201E" | "2201F";
 
 export type NumericMathOutcome =
   | ({ readonly ok: true } & DecimalResult)
@@ -48,7 +47,7 @@ const DIV_ZERO_ERR: NumericMathOutcome = errOutcome("22012", "division by zero")
 let rangeCeiling: bigint | undefined;
 let rangeFloor: bigint | undefined;
 
-export function isNumericInRange(coefficient: bigint, scale: number): boolean {
+function isNumericInRange(coefficient: bigint, scale: number): boolean {
   rangeCeiling ??= 10n ** BigInt(NUMERIC_MAX_INTEGER_DIGITS);
   rangeFloor ??= -rangeCeiling;
   if (coefficient >= rangeCeiling || coefficient <= rangeFloor) {
@@ -241,7 +240,7 @@ function fixedExp(c: bigint, s: number, prec: number): bigint | null {
 }
 
 /** Approximate base-10 log of positive `c * 10^(-s)` without float overflow or O(N^2) decimal conversion. */
-export function approxNumericLog10(c: bigint, s: number): number {
+function approxNumericLog10(c: bigint, s: number): number {
   if (c <= 9_007_199_254_740_991n) return Math.log10(Number(c)) - s;
   const hex = c.toString(16);
   const leadLen = Math.min(hex.length, 13);
@@ -292,7 +291,7 @@ function approxLnPositiveDecimal(
  * Estimates `b * ln(|a|)` in log space so near-1 bases paired with huge exponents
  * (e.g. `POWER(1.0 + 1e-301, 6000e301)` or `POWER(1.0 + 1e-301, -1e305)`) never produce `NaN`.
  */
-export function estimateNumericPowerLn(
+function estimateNumericPowerLn(
   absA: bigint,
   as: number,
   bc: bigint,
@@ -465,7 +464,7 @@ function pgPowerNonIntDisplayScale(
 }
 
 /** PostgreSQL display `rscale` for transcendental numeric results. */
-export function pgNumericDisplayScale(estLog10Abs: number, scale1: number, scale2 = 0): number {
+function pgNumericDisplayScale(estLog10Abs: number, scale1: number, scale2 = 0): number {
   if (estLog10Abs === -Infinity) return NUMERIC_MAX_DISPLAY_SCALE;
   if (estLog10Abs === Infinity)
     return Math.min(NUMERIC_MAX_DISPLAY_SCALE, Math.max(0, scale1, scale2));

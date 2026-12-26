@@ -176,7 +176,7 @@ describe("scripts", () => {
   });
 });
 
-describe("statements only the 1.0 engine reads", () => {
+describe("statements the parser entry cannot describe", () => {
   const native = { extra: { describeCatalog: async () => ({}) } };
 
   it.each([
@@ -186,7 +186,7 @@ describe("statements only the 1.0 engine reads", () => {
     "-- widen it\nALTER TABLE people ALTER COLUMN score DROP DEFAULT",
     "CREATE SEQUENCE invoice_number START WITH 1000",
   ])("rereads the catalog after %s", async (sql) => {
-    // The 0.x compiler cannot name the change, so the console goes by the verb.
+    // Without a name for the change, the console goes by the verb.
     expect(() => classifyStatement(sql)).toThrow();
     const h = harness(native);
     await h.view.runQuery(sql);

@@ -1,5 +1,4 @@
-/** Real native composition for local and worker owners. No simulator/test executor or 0.x
- * engine fallback. Backend selection/namespace preflight belongs to the storage adapter. */
+/** The engine's composition for local and worker owners. Backend selection/namespace preflight belongs to the storage adapter. */
 import { ownedSignal } from "../signals.js";
 import {
   DATA_ALIGN,

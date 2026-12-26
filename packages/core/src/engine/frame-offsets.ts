@@ -1,7 +1,7 @@
 import type { Expression } from "../plan/model.js";
 
 /** Parser-owned frame precision and literal types, kept outside the logical plan fields. */
-export interface FrameOffsetMetadata {
+interface FrameOffsetMetadata {
   readonly text?: string;
   /** SQL NULL is retained for execution-time offset validation. */
   readonly nullOffset?: true;

@@ -1,21 +1,14 @@
 /**
- * The new core as an `EngineUnderTest` (testing/differential-harness.ts), so every track can run
- * differential workloads against the current engine as soon as it has something to run.
+ * The engine's core as an `EngineUnderTest` (testing/differential-harness.ts), without the owner
+ * or the public API: a test supplies a `NextCore`, and this adapter turns the core's columnar
+ * results into the harness's rows.
  *
- * A track supplies a `NextCore`: whatever subset of the engine it has (a scan over a memory
- * table, the write path with a stub executor…). This adapter converts the core's columnar
- * results into the harness's row form.
- *
- * Values are converted to the **oracle's** representation, not the new public one: the current
- * engine is the reference, and the harness compares exact public values. Where the new core can
- * hold a value the oracle cannot (a timestamp with sub-millisecond digits, an int64 past 2^53),
- * the converted value differs and the comparison fails loudly; that is a known divergence to
- * record, never one to paper over here. Types the adapter does not convert yet throw
- * `UnsupportedOracleValueError` (a harness defect, so `replay` reports it as an error outcome
- * that cannot match the oracle).
+ * Values are plain JavaScript ones, so an answer can be compared with a hand-written or a
+ * PostgreSQL one: a safe int8 is a number and a timestamp a Date. A value those cannot hold
+ * keeps its exact form (a bigint past 2^53, ISO text with microseconds) and so never compares
+ * equal to a rounded one. A type with no such form throws `UnsupportedOracleValueError`.
  */
 import { formatSqlInterval, isInfiniteInterval } from "../temporal-text.js";
-import type { DatabaseRow } from "../../engine/batch-types.js";
 import type { CreateTableInput } from "../../engine/catalog-mutations.js";
 import type { QueryParameter } from "../../engine/query.js";
 import type { SqlDomain } from "../../storage/types.js";
@@ -39,6 +32,9 @@ import { isValid } from "../vector/validity.js";
 import { decodeUtf8 } from "../vector/varlen.js";
 import { decodeArrayValue, type ArrayElement } from "../vector/array-value.js";
 import type { Batch, FlatVector, Vector } from "../vector/vector.js";
+
+/** One row of a column store, keyed by column name. */
+export type DatabaseRow = Record<string, boolean | number | string | Date | null>;
 
 /** A columnar result: output columns and batches (the core may reuse nothing across them). */
 export interface NextRows {
@@ -82,7 +78,7 @@ export class UnsupportedOracleValueError extends Error {
   }
 }
 
-/** The current engine's `SqlDomain | null` for a physical type (result `domains`). */
+/** The catalog's `SqlDomain | null` for a physical type (result `domains`). */
 export function oracleDomain(type: PhysicalType): SqlDomain | null {
   switch (type.kind) {
     case "decimal":
@@ -128,7 +124,6 @@ function flatValue(vector: FlatVector, row: number): unknown {
       return data.values[row];
     case "int64": {
       if (vector.type.kind === "timestamp") {
-        // The oracle returns Date (ms); D1's ISO text replaces it at cut-over.
         const micros = int64At(data.values, row);
         if (micros === TIMESTAMP_POS_INFINITY || micros === TIMESTAMP_NEG_INFINITY)
           return { infiniteTimestamp: String(micros > 0n) };
@@ -137,8 +132,7 @@ function flatValue(vector: FlatVector, row: number): unknown {
         return new Date(Number(unix / 1000n));
       }
       if (vector.type.kind !== "int64") throw new UnsupportedOracleValueError(vector.type);
-      // The oracle returns safe numbers (D2's public bigint arrives at cut-over); a value past
-      // 2^53 stays a bigint here, so it fails against the oracle loudly.
+      // A value past 2^53 stays a bigint, so it never compares equal to a rounded number.
       const value = int64At(data.values, row);
       return value >= -BigInt(Number.MAX_SAFE_INTEGER) && value <= BigInt(Number.MAX_SAFE_INTEGER)
         ? Number(value)
@@ -229,7 +223,7 @@ function flatValue(vector: FlatVector, row: number): unknown {
   }
 }
 
-/** One slot of any vector form, in the oracle's public representation. */
+/** One slot of any vector form, as the plain JavaScript value a comparison reads. */
 export function oracleValue(vector: Vector, row: number): unknown {
   switch (vector.form) {
     case "flat":

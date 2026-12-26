@@ -12,7 +12,7 @@
  * A CTE that reads a row of the query around it has other rows for each of those. That is refused.
  */
 import type { SharedCte } from "../../plan/model.js";
-import { clonePlanRoot, compileWithDeclaredTypes } from "../../engine/query.js";
+import { clonePlanRoot } from "../../engine/query.js";
 import { isMinted } from "../../engine/minted-names.js";
 import type { PhysicalPlan, Rel } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
@@ -31,7 +31,7 @@ interface Entry {
 }
 
 /** The front end binds a query in place. */
-const copyOf = (cte: SharedCte) => compileWithDeclaredTypes(() => clonePlanRoot(cte.body));
+const copyOf = (cte: SharedCte) => clonePlanRoot(cte.body);
 
 /** The shared CTEs of one statement. */
 export class SharedCtes {

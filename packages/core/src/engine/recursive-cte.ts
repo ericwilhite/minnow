@@ -1,5 +1,5 @@
 /**
- * WITH RECURSIVE for next/: splits the query of a recursive CTE into its non-recursive and
+ * WITH RECURSIVE: splits the query of a recursive CTE into its non-recursive and
  * recursive terms, and refuses the places PostgreSQL refuses a reference to the CTE itself
  * (`checkWellFormedRecursion` and `parseCheckAggregates`). It reads the parsed blocks, before any
  * rewrite: an optimizer may turn an outer join into an inner one, but the refusal is of the text.

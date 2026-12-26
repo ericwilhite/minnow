@@ -12,9 +12,8 @@ import type {
 } from "../target.js";
 
 /**
- * The diagnostics reports and repair operations a database can expose. Both 0.x (`storageStats`,
- * `maintenanceStatus`) and 1.0 (`memoryStats`, `storageStats`, `checkIntegrity`, `reindex`)
- * targets qualify; a target with none of these gets no Storage tab at all.
+ * The diagnostics reports and repair operations a database can expose. A target with
+ * none of these gets no Storage tab at all.
  */
 export interface StorageTarget extends DevtoolsTarget {
   memoryStats?(options?: { readonly signal?: AbortSignal }): Promise<DevtoolsMemoryStats>;
