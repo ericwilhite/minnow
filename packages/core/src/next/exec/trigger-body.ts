@@ -55,18 +55,6 @@ export interface TriggerBodyHost {
   /** Origin-checked, idempotent and IO-fenced, including rejection. Does not retire images owned
    * by the AFTER registry. No callback/effect; root retains final cleanup ownership on failure. */
   releaseBodyInput(command: CommandToken, input: TriggerBodyInput): Promise<void>;
-  /**
-   * Optional single-step fast path for terminal simple trigger bodies (no triggers, FKs,
-   * generated columns, modified unique keys, or concurrent frame conflicts on target).
-   * Returns true if executed directly, false to run the standard command/spool/apply path.
-   */
-  tryRunDirectBody?(request: {
-    readonly ownerTableId: number;
-    readonly plan: PhysicalPlan;
-    readonly body: TriggerBody;
-    readonly images: RowImageRef;
-    readonly signal: AbortSignal;
-  }): Promise<boolean>;
 }
 export interface TriggerBodyScope {
   readonly statement: Pick<Statement, "catalog" | "readOwn">;
@@ -118,7 +106,6 @@ export function planCatalogCompatible(
 
 export class TriggerBodyRunner {
   readonly plan: PhysicalPlan;
-  readonly ownerTableId: number;
   readonly #bindings: TriggerBindingProgram;
   get minimumBytes(): number {
     return this.#bindings.minimumBytes;
@@ -128,7 +115,6 @@ export class TriggerBodyRunner {
     readonly body: TriggerBody,
     plan: PhysicalPlan,
   ) {
-    this.ownerTableId = owner.id;
     const root = plan.root;
     if (
       root.op !== "modify" ||

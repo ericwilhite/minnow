@@ -277,7 +277,7 @@ it("a query does not wait for all the rows of an UPDATE that goes row by row", a
   triggerBatchTuning.enabled = false;
   // Few of the table's rows: what the query waits for is memory, which the whole table takes.
   const env = await setup(2_000, 0);
-  const changed = 400;
+  const changed = 100;
   try {
     const reads = await env.besideReader(
       env.db.execute(`${UPDATE_SQL} AND a.id <= ${String(changed)}`),

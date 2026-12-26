@@ -2140,13 +2140,6 @@ class ComposedSession implements EngineSession {
         governor: options.governor,
         label: `trigger rows#${String(this.#engine.nextQueryId())}`,
         signal: context.signal,
-        statementTime: this.#statementTime(context),
-        sequences: guardedSequences(
-          this.#sequenceAccess,
-          () => this.#modes.readOnly,
-          context.signal,
-        ),
-        sequenceSession: this.sequences,
         lower: (body) => {
           const lowered = options.planner.lower(body.sql, {
             catalog: statement.catalog,

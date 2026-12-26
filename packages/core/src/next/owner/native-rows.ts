@@ -42,8 +42,6 @@ export interface NativeRowScope {
   readonly rowEvents: number;
   readonly charge: ByteCharge;
   readonly signal: AbortSignal;
-  /** True when another active frame or target range may resolve lineage on `tableId`. */
-  needsLineage?(command: CommandToken, tableId: number): boolean;
   /** Root computes rule workspace from immutable image widths/programs. No image/source
    * borrow exists here. Validation runs after writer credit is protected: its room belongs
    * to the same prepaid complete root step, never an independent governor admission. */
@@ -87,10 +85,6 @@ export class NativeRows {
   #slots: Slot[] = [];
   #active = 0;
   readonly #bytes: number;
-  readonly #parentTables = new Set<number>();
-  readonly #followParentTables = new Set<number>();
-  readonly #generatedTables = new Set<number>();
-  readonly #enforcedFkTables = new Set<number>();
   constructor(scope: NativeRowScope) {
     scope.signal.throwIfAborted();
     let columns = 0;
@@ -98,17 +92,6 @@ export class NativeRows {
       if (scope.statement.catalog.table(binding.table.id) !== binding.table)
         throw new TypeError("Foreign native row program");
       columns = Math.max(columns, binding.table.columns.length);
-      if (binding.table.columns.some((c) => c.generatedSql !== null))
-        this.#generatedTables.add(binding.table.id);
-      if (binding.table.foreignKeys.some((fk) => fk.enforced))
-        this.#enforcedFkTables.add(binding.table.id);
-    }
-    for (const child of scope.statement.catalog.tables) {
-      for (const fk of child.foreignKeys) {
-        if (fk.enforced || fk.onUpdate === "follow") this.#parentTables.add(fk.parentTableId);
-        if (fk.onUpdate === "follow" || (fk.enforced && fk.onUpdate !== "noAction"))
-          this.#followParentTables.add(fk.parentTableId);
-      }
     }
     this.#bytes = nativeRowMinimumBytes(columns, scope.frames, scope.rowEvents);
     if (!scope.charge.allocate(this.#bytes))
@@ -144,7 +127,6 @@ export class NativeRows {
     oldRowId: number | null,
     hooks: NativeRowHooks,
     signal: AbortSignal,
-    changed: readonly number[] | null = null,
   ): Promise<AcceptedCommandRow> {
     const scope = this.scope,
       binding = scope.tables.find((binding) => binding.table.id === tableId),
@@ -178,7 +160,7 @@ export class NativeRows {
           original.hasNew !== (event !== "delete")
         )
           throw new TypeError("Native row image sides differ from event");
-        if (event !== "delete" && this.#generatedTables.has(tableId)) {
+        if (event !== "delete") {
           for (const column of binding.table.columns)
             if (column.generatedSql !== null)
               slot.changes.push({ columnId: column.id, value: null });
@@ -194,7 +176,10 @@ export class NativeRows {
         scope.releaseIdleStep();
         await hooks.beforeRow(command, tableId, event, images, budget);
         check();
-        if (event !== "delete" && this.#generatedTables.has(tableId)) {
+        if (
+          event !== "delete" &&
+          binding.table.columns.some((column) => column.generatedSql !== null)
+        ) {
           binding.rules.retireGenerated();
           await scope.prepareRules(binding.table, images, "generate", signal);
           check();
@@ -233,13 +218,15 @@ export class NativeRows {
             binding.rules.retireGenerated();
           }
         }
-        if (event !== "delete" && this.#generatedTables.has(tableId)) {
-          slot.widths.length = binding.table.columns.length;
-          const shape = await scope.images.describe(images, slot.widths, signal);
-          check();
-          if (shape.tableId !== tableId || shape.hasOld !== (event !== "insert") || !shape.hasNew)
-            throw new TypeError("Native row image sides differ from event");
-        }
+        slot.widths.length = binding.table.columns.length;
+        const shape = await scope.images.describe(images, slot.widths, signal);
+        check();
+        if (
+          shape.tableId !== tableId ||
+          shape.hasOld !== (event !== "insert") ||
+          shape.hasNew !== (event !== "delete")
+        )
+          throw new TypeError("Native row image sides differ from event");
         scope.releaseIdleStep();
         if (event !== "delete") {
           const currentTable = scope.statement.catalog.table(tableId);
@@ -297,63 +284,22 @@ export class NativeRows {
         let newRowId: number | null;
         try {
           check();
-          newRowId = await scope.primary.apply(prepared, lease.old, lease.new, changed);
+          newRowId = await scope.primary.apply(prepared, lease.old, lease.new);
           check();
         } finally {
           lease.release();
           binding.rules.retireGenerated();
         }
-        if (
-          oldRowId !== null &&
-          (scope.targets.hasCaptures ||
-            this.#enforcedFkTables.has(tableId) ||
-            this.#parentTables.has(tableId) ||
-            scope.needsLineage?.(command, tableId) !== false)
-        ) {
+        if (oldRowId !== null) {
           await scope.targets.note(tableId, oldRowId, newRowId);
           check();
         }
         const row: AcceptedCommandRow = { command, tableId, event, images, oldRowId, newRowId };
-        let needsUnique = false;
-        if (event === "insert") {
-          const currentTable = scope.statement.catalog.table(tableId);
-          needsUnique =
-            currentTable?.indexes.some((index) => index.unique && index.invalid !== true) === true;
-        } else if (event === "update") {
-          const currentTable = scope.statement.catalog.table(tableId);
-          if (currentTable !== undefined) {
-            for (const index of currentTable.indexes) {
-              if (!index.unique || index.invalid === true) continue;
-              if (
-                changed === null ||
-                index.columnIds.some(
-                  (id) =>
-                    changed.includes(id) ||
-                    (this.#generatedTables.has(tableId) &&
-                      currentTable.columns.some((c) => c.id === id && c.generatedSql !== null)),
-                )
-              ) {
-                needsUnique = true;
-                break;
-              }
-            }
-          }
-        }
-        const hasRefWork =
-          (event !== "delete" && this.#enforcedFkTables.has(tableId)) ||
-          (event !== "insert" && this.#parentTables.has(tableId));
-        await scope.commands.accept(row, {
-          unique: needsUnique,
-          references: event !== "delete" && this.#enforcedFkTables.has(tableId),
-          follow: event === "update" && this.#followParentTables.has(tableId),
-          hasReferential: hasRefWork,
-        });
+        await scope.commands.accept(row);
         check();
         const entries = slot.entries;
-        if (hasRefWork) {
-          await this.events(row, entries, signal);
-          check();
-        }
+        await this.events(row, entries, signal);
+        check();
         if (entries.length > scope.rowEvents)
           throw new TypeError("Native event workspace exceeded");
         await hooks.afterRow(command, tableId, event, images, entries, budget);

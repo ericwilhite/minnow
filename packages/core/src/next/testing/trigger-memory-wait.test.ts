@@ -10,21 +10,16 @@
  * and the executing query did not: the governor took it for other work that runs, and the
  * statement's own read waited for it for good, with every later writer behind it.
  */
-import { afterEach, expect, it, vi } from "vitest";
+import { expect, it, vi } from "vitest";
 import type { Grant } from "../memory/governor.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { MinnowDatabase } from "../owner/database.js";
-import { directTriggerBodyTuning } from "../owner/direct-trigger-body.js";
 import { TriggerBatches } from "../owner/trigger-batches.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { StatementImpl } from "../write/transaction.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
 const MiB = 1024 * 1024;
-
-afterEach(() => {
-  directTriggerBodyTuning.enabled = true;
-});
 
 /** "done", its SQLSTATE, or "waits for good" when nothing in the governor moves for 3 s. */
 async function endOf(
@@ -154,9 +149,6 @@ for (const [cap, takenBack] of [
   [23, true],
 ] as const)
   it(`a MERGE that must grow while a trigger's body runs ends at ${String(cap)} MiB beside a cursor${takenBack ? " whose memory the owner takes back" : ""}`, async () => {
-    // Exercise the query-in-body fallback path (`runBody`) whose nested query admission interacts
-    // with the MERGE's growth wait.
-    directTriggerBodyTuning.enabled = false;
     const owner = await publicOwner({
       capBytes: cap * MiB,
       // The MERGE needs seconds, on any machine, before it is refused.
@@ -218,8 +210,6 @@ for (const [cap, takenBack] of [
  */
 for (const beyond of [0.5, 1])
   it(`a trigger's body goes before a request for ${String(beyond)} MiB that its own statement keeps`, async () => {
-    // Exercise the query-in-body fallback path (`runBody`) which opens a per-row `readOwn()` view.
-    directTriggerBodyTuning.enabled = false;
     const owner = await publicOwner({ capBytes: 22 * MiB });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     const { governor } = owner.core.harness;

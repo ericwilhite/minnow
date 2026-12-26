@@ -38,7 +38,6 @@ export interface TriggerAfterEvent {
 class Epoch {
   readonly store: ColumnStore;
   readonly tape: RecursiveTape;
-  spilled = false;
   #closing: Promise<void> | null = null;
   constructor(readonly io: SpillIo) {
     this.store = new ColumnStore(TYPES, io.pool, {
@@ -55,7 +54,6 @@ class Epoch {
   }
   async flush(): Promise<void> {
     if (!this.store.rows) return;
-    this.spilled = true;
     await this.tape.append(this.store.vectors(), this.store.rows);
     this.io.reset(this.store);
   }
@@ -77,9 +75,9 @@ class Epoch {
   }
 }
 export class TriggerAfterQueue {
-  #files: SpillFiles | null = null;
-  #pages: PageWriter | null = null;
-  #io: SpillIo | null = null;
+  readonly #files: SpillFiles;
+  readonly #pages: PageWriter;
+  readonly #io: SpillIo;
   #input: Float64Array | null = null;
   #columns: readonly FlatVector[] = [];
   #window: Float64Array | null = null;
@@ -92,7 +90,6 @@ export class TriggerAfterQueue {
   #closed = false;
   #failure: { readonly reason: unknown } | null = null;
   #rows = 0;
-  readonly #service: SpillService;
   constructor(
     readonly parent: SpillIo,
     service: SpillService,
@@ -107,29 +104,23 @@ export class TriggerAfterQueue {
       throw new TypeError("Invalid AFTER frame origin");
     if (!parent.pool.allocate(FIXED))
       throw new Error("AFTER queue fixed workspace was not admitted");
-    this.#service = service;
-  }
-  #ensureOpen(): { readonly io: SpillIo; readonly write: Epoch; readonly input: Float64Array } {
-    if (this.#io !== null && this.#write !== null && this.#input !== null) {
-      return { io: this.#io, write: this.#write, input: this.#input };
-    }
-    const files = (this.#files = new SpillFiles(this.#service, this.parent.context.queryId, {
+    this.#files = new SpillFiles(service, parent.context.queryId, {
       allocate: () => false,
       free: () => {
         throw new Error("Unbuffered AFTER file freed cache");
       },
-    }));
+    });
     let pages: PageWriter | null = null;
     try {
-      this.#pages = pages = new PageWriter(this.parent.pool, 16384);
-      const io = (this.#io = new SpillIo(
-        this.parent.pool,
-        files,
+      this.#pages = pages = new PageWriter(parent.pool, 16384);
+      this.#io = new SpillIo(
+        parent.pool,
+        this.#files,
         pages,
-        this.parent.context,
+        parent.context,
         () => this.#check(),
-        this.parent.pace,
-      ));
+        parent.pace,
+      );
       const input = (this.#input = new Float64Array(WIDTH));
       this.#window = new Float64Array(WIDTH * ROWS);
       this.#columns = TYPES.map((type, i) => ({
@@ -139,16 +130,10 @@ export class TriggerAfterQueue {
         validity: null,
         data: { layout: "f64", values: input.subarray(i, i + 1) },
       }));
-      const write = (this.#write = new Epoch(io));
-      return { io, write, input };
+      this.#write = new Epoch(this.#io);
     } catch (error) {
       pages?.close();
-      this.#pages = null;
-      this.#io = null;
-      this.#input = null;
-      this.#window = null;
-      this.#columns = [];
-      this.#write = null;
+      parent.pool.free(FIXED);
       throw error;
     }
   }
@@ -205,8 +190,11 @@ export class TriggerAfterQueue {
       e.budget > 1
     )
       throw new TypeError("Invalid AFTER event or foreign frame");
-    const { write, input } = this.#ensureOpen();
+    const input = this.#input;
+    if (!input) throw new SpillClosedError();
     input.set(numbers);
+    const write = this.#write;
+    if (!write) throw new Error("Missing AFTER append epoch");
     if (write.store.append(this.#columns, null, 0, 1) !== 1) {
       await write.flush();
       this.#check();
@@ -282,28 +270,12 @@ export class TriggerAfterQueue {
     while (this.#rows) {
       this.#check();
       const read = this.#write;
-      const io = this.#io;
-      if (!read || !io) throw new Error("Missing AFTER epoch");
-      // Fast path: when nothing spilled to tape yet, copy directly from the resident block
-      // into #window and reuse the epoch for any events appended during `visit`.
-      if (!read.spilled && read.store.rows > 0) {
-        const count = read.store.rows;
-        this.#copy(read.store.vectors(), count);
-        io.reset(read.store);
-        for (let row = 0; row < count; row++) {
-          this.#check();
-          const event = this.#event(row);
-          this.#rows--;
-          await visit(event);
-          this.#check();
-        }
-        continue;
-      }
+      if (!read) throw new Error("Missing AFTER epoch");
       this.#read = read;
       this.#write = null; // install ownership before every await
       await read.flush();
       this.#check();
-      this.#write = new Epoch(io);
+      this.#write = new Epoch(this.#io);
       await read.tape.eachCopied(
         TYPES,
         (columns, rows) => this.#copy(columns, rows),
@@ -338,17 +310,14 @@ export class TriggerAfterQueue {
         .filter((r): r is PromiseRejectedResult => r.status === "rejected")
         .map((r) => r.reason as unknown);
       try {
-        await this.#files?.closeAll();
+        await this.#files.closeAll();
       } catch (error) {
         errors.push(error);
       } finally {
-        this.#files = null;
-        this.#io = null;
         this.#input = null;
         this.#window = null;
         this.#columns = [];
-        this.#pages?.close();
-        this.#pages = null;
+        this.#pages.close();
         this.parent.pool.free(FIXED);
       }
       if (errors.length) throw new AggregateError(errors, "AFTER queue cleanup failed");

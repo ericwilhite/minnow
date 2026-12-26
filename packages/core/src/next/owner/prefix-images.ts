@@ -1,6 +1,6 @@
 /** Native OLD payload capture. The source step is prepaid, one physical row is decoded,
  * then streamed to the root image file. No legacy uncharged row copies or user callbacks. */
-import { ownedController, ownedSignal, sharedSignal } from "../signals.js";
+import { ownedController, ownedSignal } from "../signals.js";
 import type { TableDef } from "../access/catalog.js";
 import { retryGuard } from "../memory/retry-guard.js";
 import type { MaybePromise } from "../access/key-index.js";
@@ -166,7 +166,6 @@ function decimalSlot(): DecimalSlot {
 }
 export class NativePrefixImages {
   readonly #stop = ownedController();
-  #rootStop: AbortSignal | null = null;
   #scope: NativePrefixImageScope | null;
   #pending: Promise<unknown> | null = null;
   #closing: Promise<void> | null = null;
@@ -194,11 +193,9 @@ export class NativePrefixImages {
     if (!scope.charge.allocate(this.#bytes)) throw new RangeError("Prefix images must be admitted");
     this.#scope = scope;
     try {
-      this.#rootStop = sharedSignal([scope.signal, this.#stop.signal]);
       this.#positions = new Uint16Array(1);
       this.#decimals = Array.from({ length: columns }, decimalSlot);
     } catch (error) {
-      this.#rootStop = null;
       this.#positions = null;
       this.#decimals = [];
       this.#scope = null;
@@ -294,33 +291,30 @@ export class NativePrefixImages {
     // This fence has no native pin or payload. A fresh pin after a funding wait
     // may revalidate physical representation, never a logically changed prefix.
     const checkPhase = this.scope.statement.readOwnCheck();
-    const rootSignal = this.scope.signal;
-    const fastStop = signal === rootSignal ? this.#rootStop : null;
-    const operation = fastStop === null ? ownedController() : null;
-    const stop = fastStop ?? operation?.signal ?? invalid();
-    const closeSignal = this.#stop.signal;
+    // No root-dependent composite history per captured row. All operation listeners
+    // retire with its one pending slot, even when an un-aborted root lives a long time.
+    const operation = ownedController(),
+      stop = operation.signal,
+      rootSignal = this.scope.signal,
+      closeSignal = this.#stop.signal;
     const abort = () => {
-      this.#scan?.abort();
-    };
-    const rootAbort = () => operation?.abort(rootSignal.reason as unknown);
-    const callerAbort = () => {
-      const reason: unknown = signal.reason;
-      operation?.abort(reason);
-      this.scope.abortRoot(reason);
-    };
-    const closeAbort = () => operation?.abort(closeSignal.reason as unknown);
-    if (operation !== null) {
-      ownedSignal(stop).addEventListener("abort", abort, { once: true });
-      ownedSignal(rootSignal).addEventListener("abort", rootAbort, { once: true });
-      if (signal !== rootSignal)
-        ownedSignal(signal).addEventListener("abort", callerAbort, { once: true });
-      ownedSignal(closeSignal).addEventListener("abort", closeAbort, { once: true });
-      if (rootSignal.aborted) rootAbort();
-      if (signal.aborted && signal !== rootSignal) callerAbort();
-      if (closeSignal.aborted) closeAbort();
-    } else {
-      ownedSignal(stop).addEventListener("abort", abort, { once: true });
-    }
+        this.#scan?.abort();
+      },
+      rootAbort = () => operation.abort(rootSignal.reason as unknown),
+      callerAbort = () => {
+        const reason: unknown = signal.reason;
+        operation.abort(reason);
+        this.scope.abortRoot(reason);
+      },
+      closeAbort = () => operation.abort(closeSignal.reason as unknown);
+    ownedSignal(stop).addEventListener("abort", abort, { once: true });
+    ownedSignal(rootSignal).addEventListener("abort", rootAbort, { once: true });
+    if (signal !== rootSignal)
+      ownedSignal(signal).addEventListener("abort", callerAbort, { once: true });
+    ownedSignal(closeSignal).addEventListener("abort", closeAbort, { once: true });
+    if (rootSignal.aborted) rootAbort();
+    if (signal.aborted && signal !== rootSignal) callerAbort();
+    if (closeSignal.aborted) closeAbort();
     // Install pending ownership before even a synchronous preparation callback can
     // abort/reenter close. Close then fences the whole operation, not only its reads.
     const work = Promise.resolve().then(() => {
@@ -494,11 +488,9 @@ export class NativePrefixImages {
       })
       .finally(() => {
         ownedSignal(stop).removeEventListener("abort", abort);
-        if (operation !== null) {
-          ownedSignal(rootSignal).removeEventListener("abort", rootAbort);
-          if (signal !== rootSignal) ownedSignal(signal).removeEventListener("abort", callerAbort);
-          ownedSignal(closeSignal).removeEventListener("abort", closeAbort);
-        }
+        ownedSignal(rootSignal).removeEventListener("abort", rootAbort);
+        if (signal !== rootSignal) ownedSignal(signal).removeEventListener("abort", callerAbort);
+        ownedSignal(closeSignal).removeEventListener("abort", closeAbort);
         if (this.#pending === pending) this.#pending = null;
       });
     this.#pending = pending;
