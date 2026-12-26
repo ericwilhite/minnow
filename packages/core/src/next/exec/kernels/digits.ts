@@ -6,8 +6,8 @@
 import { daysFromCivil } from "../../temporal.js";
 import { DECLINED } from "./jsonb-canonical-sync.js";
 
-export const FIRST_PLAIN_DAY = daysFromCivil(1, 1, 1);
-export const LAST_PLAIN_DAY = daysFromCivil(9999, 12, 31);
+const FIRST_PLAIN_DAY = daysFromCivil(1, 1, 1);
+const LAST_PLAIN_DAY = daysFromCivil(9999, 12, 31);
 export const DAY_MICROS = 86_400_000_000;
 /** Days from 0000-03-01, where a year starts with March, to 2000-01-01. */
 const MARCH_EPOCH = 730_425;

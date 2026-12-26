@@ -4,26 +4,18 @@
  * the even-indexed ones and the other stores; the plan, the driver, and the assertions are the
  * same there. Replay a seed with MINNOW_SEED (it then runs in the main schema file).
  */
-import { IDBFactory } from "fake-indexeddb";
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { IndexedDbBlockStore } from "../storage/index.js";
-import { heavyTestTimeout } from "../engine/storage-test-helpers.js";
 import {
-  createDatabaseDriver,
   generateInteractionPlan,
   runInteractionPlan,
-  type DriverStoreSource,
   type InteractionReachState,
 } from "./interaction-simulator.js";
+import { createNextInteractionDriver } from "./next-driver.js";
 import { createReach } from "./reach.js";
 import { seedsFor } from "./seeds.js";
 
-vi.setConfig({ testTimeout: heavyTestTimeout(120_000) });
+vi.setConfig({ testTimeout: process.env.MINNOW_COVERAGE_RUN === "1" ? 300_000 : 120_000 });
 
-/**
- * The states this campaign's seeds must reach on every store: the base campaign's, refused unique
- * values, schema changes on populated tables, and lookups the secondary index answered.
- */
 const DECLARED_REACH = [
   "update-matched",
   "delete-matched",
@@ -38,13 +30,6 @@ const DECLARED_REACH = [
   "alter-populated",
   "index-lookup-rows",
 ] as const satisfies readonly InteractionReachState[];
-
-/** A separate adapter instance per connection over one database, as separate tabs do. */
-function indexedDbSource(): DriverStoreSource {
-  const indexedDB = new IDBFactory();
-  const name = crypto.randomUUID();
-  return () => IndexedDbBlockStore.open({ name, indexedDB });
-}
 
 // The defaults must match interaction-simulator-schema.test.ts.
 const suite = "interaction-simulator-schema";
@@ -63,7 +48,7 @@ describe("interaction simulator with constraints and schema changes over 'indexe
     reach.assertReached();
   });
   it.each(oddSeeds)("seed %i", async (seed) => {
-    const store = indexedDbSource();
+    const driver = await createNextInteractionDriver("indexeddb");
     try {
       const plan = generateInteractionPlan(seed, {
         length: 200,
@@ -74,23 +59,18 @@ describe("interaction simulator with constraints and schema changes over 'indexe
         schemaChanges: true,
         fullText: true,
         burstCommits: 60,
+        dropColumnTakesOwnObjects: true,
       });
-      const result = await runInteractionPlan(
-        plan,
-        createDatabaseDriver(store, {
-          databaseOptions: { rowsPerBlock: 8, ftsAutoIndexRows: 8 },
-        }),
-      );
+      const result = await runInteractionPlan(plan, driver);
       expect(result.interactions).toBe(plan.interactions.length);
       expect(result.acceptedWrites).toBeGreaterThan(20);
       expect(result.expectedFailures).toBeGreaterThan(0);
       expect(result.rejectedConflicts).toBe(0);
       expect(result.burstCommits).toBeGreaterThanOrEqual(30);
-      // The lookups are shaped for the secondary-index path; some must have taken it.
       expect(result.indexPathQueries).toBeGreaterThan(0);
       reach.recordHistory(result.reached);
     } finally {
-      if (typeof store !== "function") store.close();
+      await driver.close();
     }
   });
 });

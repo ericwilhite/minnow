@@ -1,4 +1,4 @@
-/** OpfsBlockStore.close() starts asynchronous checkpoint/handle shutdown. Keep its worker
+/** Closing an OPFS owner starts asynchronous handle shutdown. Keep its worker
  * alive until coordinated deletion has waited for the connection lock and removed the files.
  * A dispose reply alone is not that handle-drain fence. Always attempt every cleanup stage. */
 export async function closeSemanticResources(

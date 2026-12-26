@@ -1,7 +1,6 @@
 /**
- * Window functions over one partition (B7 increment 3): peer groups, frame bounds and the
- * functions themselves, on typed arrays. PostgreSQL's rules (the reference interpreter,
- * testing/ir-reference.ts on rebuild/lower-p2b, follows them too):
+ * Window functions over one partition: peer groups, frame bounds and the
+ * functions themselves, on typed arrays, following PostgreSQL's rules:
  *
  * - **Peers** are rows with equal ORDER BY keys; without ORDER BY every row is a peer.
  * - **Frames.** ROWS counts rows, GROUPS counts peer groups, RANGE compares the (single) ORDER BY
@@ -39,8 +38,8 @@ import {
 /** Fixed-cost prefix/frame work between task-clock checks. */
 export const WINDOW_STEP_ROWS = 1024;
 
-export type FrameUnit = "rows" | "range" | "groups";
-export type FrameBoundKind =
+type FrameUnit = "rows" | "range" | "groups";
+type FrameBoundKind =
   "unbounded-preceding" | "preceding" | "current-row" | "following" | "unbounded-following";
 
 export interface FrameBound {
@@ -226,7 +225,7 @@ function* rangeBounds(
   const { values, valid, descending, nullsFirst } = key;
   const big = key.big ?? null;
   if (big !== null) {
-    // Exact int64 keys (review B7-p2d-1 #3): the same walk in bigints, the offset exact.
+    // Exact int64 keys: the same walk in bigints, the offset exact.
     if (!Number.isInteger(delta))
       throw new RangeError("A RANGE offset over int8 keys is an integer");
     const dir = descending ? -1n : 1n;

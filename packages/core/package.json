@@ -94,13 +94,9 @@
       "types": "./dist/next/owner/entries/schema.d.ts",
       "default": "./dist/next/owner/entries/schema.js"
     },
-    "./schema-wire": {
-      "types": "./dist/engine/schema-wire.d.ts",
-      "default": "./dist/engine/schema-wire.js"
-    },
     "./json": {
-      "types": "./dist/block-format/json-parse.d.ts",
-      "default": "./dist/block-format/json-parse.js"
+      "types": "./dist/next/owner/entries/json.d.ts",
+      "default": "./dist/next/owner/entries/json.js"
     },
     "./query": {
       "types": "./dist/next/owner/entries/query.d.ts",

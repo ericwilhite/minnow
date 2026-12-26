@@ -355,6 +355,40 @@ export const AGG_GROWTH_REACH = [
   "one group copied many values",
 ] as const;
 
+/** next/exec/agg/state-transitions.test.ts: float8_accum's state, one update at a time. */
+export const AGG_TRANSITION_REACH = [
+  "flat",
+  "dictionary",
+  "constant",
+  "NULL",
+  "selection",
+  "groups grow",
+  "ordinary values",
+  "special values",
+  "near 2^400 values",
+  "overflow values",
+  "Sxx overflow",
+] as const;
+
+/** next/exec/agg/state-transitions.test.ts: where a state's allocation was refused. */
+export const AGG_REFUSAL_REACH = [
+  "refused first",
+  "refused with buffers held",
+  "complete",
+] as const;
+
+/** next/exec/agg/hash-bound.test.ts: the shapes whose certified workspace was checked. */
+export const AGG_HASH_BOUND_REACH = [
+  "flat keys",
+  "dictionary keys",
+  "composite key",
+  "NULL key",
+  "most groups",
+  "groups arrive over batches",
+  "text MIN/MAX",
+  "exact sums",
+] as const;
+
 /** next/testing/recursive-phase-pglite.test.ts: recursive queries beside a step with a phase. */
 export const RECURSIVE_PHASE_REACH = [
   "JOIN",
@@ -4924,10 +4958,13 @@ export const RECURSIVE_LIFECYCLE_REACH = [
   "append failure",
   "read failure",
   "consumer failure",
+  "consumer throw",
+  "abort before push",
   "streaming step",
   "repeated step",
   "borrow fence",
   "fault cleanup",
+  "synchronous throw",
   "returned all bytes",
 ] as const;
 
@@ -5019,7 +5056,6 @@ export const AGGREGATE_PROGRESS_REACH = [
   "cancelled credit wait",
   "competing holder releases",
   "no shared growth headroom",
-  "numeric promotion",
   "private resize",
   "codebook translation growth",
   "tuple growth",
@@ -5489,6 +5525,25 @@ export const WINDOW_TOPK_LIFECYCLE_REACH = [
   "queued loan cancellation",
   "complete legacy step refused",
   "zero resources",
+] as const;
+
+/** next/exec/window-transfer.test.ts: the routes and ends whose batches were counted back. */
+export const WINDOW_TRANSFER_REACH = [
+  "top rows",
+  "grouped rows",
+  "sort",
+  "finished",
+  "cancelled before a push",
+  "cancelled in a push",
+  "spill failed",
+  "a row store threw",
+  "top rows refused",
+  "top rows refused, then top rows took",
+  "top rows refused, then top rows refused",
+  "grouped rows refused",
+  "grouped rows refused, then top rows took",
+  "grouped rows refused, then top rows refused",
+  "a push after the end",
 ] as const;
 
 export const SQL_ALIAS_ISOLATION_REACH = [
@@ -13175,6 +13230,7 @@ export const SET_OPERATION_TYPES_REACH = [
   "one key",
   "two keys",
   "a chain of UNION in one aggregation",
+  "correlated lateral below set operation",
 ] as const;
 
 /** Set operations against PostgreSQL (set-operation-differential). */

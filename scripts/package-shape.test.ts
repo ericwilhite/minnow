@@ -279,7 +279,7 @@ describe("published core tarball", () => {
       const packedPaths = (report?.files ?? []).map(({ path }) => path);
       expect(packedPaths).not.toContain("dist/engine/query-cache.d.ts");
       expect(packedPaths).not.toContain("dist/testing/semantic-corpus.js");
-      expect(packedPaths).not.toContain("dist/testing/maintenance-diagnostics.js");
+      expect(packedPaths).not.toContain("dist/testing/next-driver.js");
       expect(packedPaths).toContain("dist/next/owner/entries/index.d.ts");
       expect(packedPaths.filter((path) => path.startsWith("dist/next/testing/"))).toEqual([]);
       expect(packedPaths.filter((path) => path.includes(".test-support."))).toEqual([]);

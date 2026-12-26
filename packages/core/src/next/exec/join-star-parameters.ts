@@ -7,7 +7,7 @@ import type { ParameterValue } from "./executor.js";
 import { MemoryAdmissionError } from "../memory/governor.js";
 import { prepareParameters, type ParameterBinding } from "./parameters.js";
 
-export type StarParameterFootprint = Pick<ParameterBinding, "bytes" | "largestSlot" | "slotBytes">;
+type StarParameterFootprint = Pick<ParameterBinding, "bytes" | "largestSlot" | "slotBytes">;
 const EMPTY: StarParameterFootprint = { bytes: 0, largestSlot: 0, slotBytes: [] };
 export function plainStarText(type: PhysicalType | undefined): boolean {
   return type?.kind === "text" && type.maxLength === undefined;

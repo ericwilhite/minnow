@@ -2,9 +2,9 @@
 
 This directory holds the Minnow 1.0 storage engine, vectorized SQL executor, planner lowering,
 live-query runtime, and multi-tab ownership layer. Public package entry points in
-`packages/core/package.json` re-export from `owner/entries/` (alongside `./schema-wire` and
-`./json`). Public release notes live in `apps/site/content/docs/changelog.mdx`; core design
-decisions live in [`DECISIONS.md`](./DECISIONS.md).
+`packages/core/package.json` re-export from `owner/entries/`. Public release notes live in
+`apps/site/content/docs/changelog.mdx`; core design decisions live in
+[`DECISIONS.md`](./DECISIONS.md).
 
 ## Module map
 

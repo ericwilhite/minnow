@@ -29,6 +29,7 @@ it.each(seedsFor("aggregate-membership-eviction", [0xb4b9, 0xb4ba]))(
       "group bitmaps and pairs",
       "legacy pairs",
       "initially wide pairs",
+      "bitmap or pairs restored",
       "PG exact",
       "all charges returned",
     ]);
@@ -95,9 +96,6 @@ it.each(seedsFor("aggregate-membership-eviction", [0xb4b9, 0xb4ba]))(
             sinkB = new CollectSink(),
             writer = new PageWriter(grant);
           const options = {
-            typedLayout: false,
-            packedAverages: false,
-            packedIntegers: false,
             groupedDistinctBitmap: scenario !== "legacy pairs",
           };
           const a = new AggregateOperator(
@@ -155,7 +153,7 @@ it.each(seedsFor("aggregate-membership-eviction", [0xb4b9, 0xb4ba]))(
                   if (!table) throw new Error("Missing grouped state");
                   row.value(table.keyBytes(0, group, 1), () => table.emitKey(0, group, 1));
                 }
-                a.saveGroup(group, row);
+                for (const call of a.stateCalls) a.saveCall(call, group, row);
                 snapshot(row, (reader) => {
                   const id = grouped
                     ? (b.assignGroups({
@@ -165,14 +163,33 @@ it.each(seedsFor("aggregate-membership-eviction", [0xb4b9, 0xb4ba]))(
                       })[0] ?? 0)
                     : 0;
                   mapped[group] = id;
-                  b.restoreGroup(id, reader);
+                  for (const call of b.stateCalls) b.restoreCall(call, id, reader);
                 });
               } finally {
                 row.close();
               }
             }
-            expect(b.distinctMode(0)).toBe(a.distinctMode(0));
-            if (scenario === "initially wide pairs") expect(b.distinctMode(0)).toBe(0);
+            if (a.checkpointCalls()[0]?.mode) {
+              const readMode = (op: AggregateOperator): number => {
+                const row = new StateRow(grant);
+                try {
+                  op.saveCall(0, 0, row);
+                  let mode = -1;
+                  snapshot(row, (reader) => {
+                    reader.number();
+                    mode = reader.number();
+                  });
+                  return mode;
+                } finally {
+                  row.close();
+                }
+              };
+              const modeA = readMode(a);
+              const modeB = readMode(b);
+              expect(modeB).toBe(modeA);
+              reach.reach("bitmap or pairs restored");
+              if (scenario === "initially wide pairs") expect(modeB).toBe(0);
+            }
             for (const value of a.distinctValues()) {
               const row = new StateRow(grant);
               try {

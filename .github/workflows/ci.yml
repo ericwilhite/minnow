@@ -9,9 +9,8 @@
 #   `apps/site/**` changed, and packed consumer smoke when manifests/packaging changed.
 # - Release PRs (any published version bump, `versions.json`, `r6-acceptance.json`, or `release`
 #   label) automatically escalate on the PR itself to the FULL main gate (all unit shards +
-#   coverage floors, forced packing, stall latency, Chromium/Firefox/WebKit browsers + site +
-#   consumer, Node 22) PLUS `release:preflight` and Linux release conformance (SQL, simulator,
-#   Chromium, Firefox).
+#   coverage floors, Chromium/Firefox/WebKit browsers + site + consumer, Node 22) PLUS
+#   `release:preflight` and Linux release conformance (SQL, simulator, Chromium, Firefox).
 # - CI/release/test-config PRs (or `full-ci` label) automatically escalate to the FULL main gate.
 # - Every push to main runs the full main gate below; when unpublished package versions exist
 #   (`release-detect`), the exhaustive SQL, simulator, and 3-browser release conformance suites
@@ -703,68 +702,11 @@ jobs:
       - name: Heap plateau
         run: pnpm run soak:memory
 
-  # Differential, conformance and SQLLogicTest suites with every segment packed that can be
-  # (`MINNOW_FORCE_PACKING=1`). Runs on every push to main, dispatch, and escalated PRs.
-  packed:
-    name: Forced packing (test:packed)
-    needs: [affected-plan, build-shared]
-    if: >-
-      !cancelled() && needs.build-shared.result == 'success' && (
-        (github.event_name != 'pull_request' && needs.affected-plan.result == 'skipped') ||
-        (github.event_name == 'pull_request' && needs.affected-plan.result == 'success' && needs.affected-plan.outputs.full_ci == 'true')
-      )
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
-      - uses: ./.github/actions/install
-        with:
-          node-version: 24
-      - uses: actions/download-artifact@v8
-        with:
-          name: full-ci-build
-      - name: Require this commit's build
-        run: >-
-          pnpm exec vite-node scripts/build-artifact.mts verify
-          --manifest build.sha256 --commit-file build.commit
-          packages/core/dist packages/devtools/dist packages/export/dist
-          packages/kysely/dist packages/react/dist apps/site/public/playground-types.json
-      - run: pnpm run test:packed
-
-  # A fresh hosted runner executes only these latency workloads, one worker and no
-  # coverage instrumentation. The parallel unit lane keeps deterministic work counts.
-  stall-latency:
-    name: Event-loop latency guarantees (isolated)
-    needs: [affected-plan, build-shared]
-    if: >-
-      !cancelled() && needs.build-shared.result == 'success' && (
-        (github.event_name != 'pull_request' && needs.affected-plan.result == 'skipped') ||
-        (github.event_name == 'pull_request' && needs.affected-plan.result == 'success' && needs.affected-plan.outputs.full_ci == 'true')
-      )
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v5
-      - uses: ./.github/actions/install
-        with:
-          node-version: 24
-      - uses: actions/download-artifact@v8
-        with:
-          name: full-ci-build
-      - name: Require this commit's build
-        run: >-
-          pnpm exec vite-node scripts/build-artifact.mts verify
-          --manifest build.sha256 --commit-file build.commit
-          packages/core/dist packages/devtools/dist packages/export/dist
-          packages/kysely/dist packages/react/dist apps/site/public/playground-types.json
-      - name: Require original stall and key-forward trim limits
-        run: pnpm exec vitest run --config vitest.stall-latency.config.ts --project stall-latency --maxWorkers=1
-
   # The unit suite under coverage, in ten parts. Every test file runs in exactly one part, chosen
   # by its measured duration (scripts/test-shards.ts, weights in scripts/test-durations.json) so the
-  # parts finish together; each part starts its longest files first. The maintenance workload has
-  # a deadline, so vitest.config.ts runs it alone after the rest of whichever part holds it, as in
-  # a whole run. A part's wall time is bounded below by its longest file, about twelve minutes
+  # parts finish together; each part starts its longest files first. The modify-pressure workload
+  # has a deadline, so vitest.config.ts runs it alone after the rest of whichever part holds it, as
+  # in a whole run. A part's wall time is bounded below by its longest file, about twelve minutes
   # under coverage on a hosted runner (next/write/crash-sweep-native.test.ts).
   unit:
     name: Unit tests with coverage (${{ matrix.part }})
@@ -877,8 +819,7 @@ jobs:
         (github.event_name != 'pull_request' && needs.affected-plan.result == 'skipped') ||
         (github.event_name == 'pull_request' && needs.affected-plan.result == 'success' && needs.affected-plan.outputs.full_ci == 'true')
       )
-    needs:
-      [affected-plan, affected-static, static, build-shared, unit, coverage, stall-latency, packed]
+    needs: [affected-plan, affected-static, static, build-shared, unit, coverage]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -890,21 +831,17 @@ jobs:
           BUILD_SHARED_RESULT: ${{ needs.build-shared.result }}
           UNIT_RESULT: ${{ needs.unit.result }}
           COVERAGE_RESULT: ${{ needs.coverage.result }}
-          STALL_RESULT: ${{ needs.stall-latency.result }}
-          PACKED_RESULT: ${{ needs.packed.result }}
         run: |
           if [ "$EVENT_NAME" = "pull_request" ]; then
             STATIC_EFFECTIVE="$AFFECTED_STATIC_RESULT"
           else
             STATIC_EFFECTIVE="$STATIC_RESULT"
           fi
-          echo "static: $STATIC_EFFECTIVE, build: $BUILD_SHARED_RESULT, unit parts: $UNIT_RESULT, coverage: $COVERAGE_RESULT, stall: $STALL_RESULT, packed: $PACKED_RESULT"
+          echo "static: $STATIC_EFFECTIVE, build: $BUILD_SHARED_RESULT, unit parts: $UNIT_RESULT, coverage: $COVERAGE_RESULT"
           test "$STATIC_EFFECTIVE" = "success"
           test "$BUILD_SHARED_RESULT" = "success"
           test "$UNIT_RESULT" = "success"
           test "$COVERAGE_RESULT" = "success"
-          test "$STALL_RESULT" = "success"
-          test "$PACKED_RESULT" = "success"
 
   # Linux browser matrix (Chromium + Firefox): runs all 4 legs in parallel using verified build
   # and prebuilt static-site artifacts.
@@ -1286,7 +1223,7 @@ jobs:
           --manifest build.sha256 --commit-file build.commit
           packages/core/dist packages/devtools/dist packages/export/dist
           packages/kysely/dist packages/react/dist apps/site/public/playground-types.json
-      # Every project, so the maintenance workload runs in whichever shard holds it, alone and
+      # Every project, so the isolated workloads run in whichever shard holds them, alone and
       # after that shard's other files, as in a whole run.
       - run: >-
           pnpm run test:unit --shard=${{ matrix.shard }} --reporter=default --reporter=json

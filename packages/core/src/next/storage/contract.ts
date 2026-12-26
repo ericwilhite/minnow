@@ -37,7 +37,7 @@
  * - **Scratch** (`ScratchSpace`). The spill service's byte space: never flushed, never named by a
  *   root, emptied on open. OPFS: the `spill` file. IndexedDB: a dedicated `spill` object store.
  *
- * ## Startup order (driven by the owner)
+ * ## Startup order
  * 1. `acquire` the fence (Web Lock, then handles or epoch).
  * 2. `open` the store session.
  * 3. Open the extent space (`extents.ts` `OpenExtentSpace`): read the current and previous roots
@@ -247,8 +247,8 @@ export interface OwnerLease {
   /**
    * Closes handles and releases the lock. Idempotent. The owner awaits it before terminating its
    * worker (IndexedDB: in-flight transactions finish, bounded, then any left are aborted, and the
-   * connection closes before the lock is released; WebKit can otherwise block IndexedDB for the
-   * session: DECISIONS.md "Step-down"). Backends with transactions to settle report them.
+   * connection closes before the lock is released, so WebKit cannot leave IndexedDB blocked for the
+   * session). Backends with transactions to settle report them.
    *
    * Rejects with `ReleaseUnsettledError` when an aborted transaction never reported its end within
    * a second bound: the lock is released and the connection closed anyway, so a successor can take

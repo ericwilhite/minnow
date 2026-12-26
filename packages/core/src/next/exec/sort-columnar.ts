@@ -81,20 +81,6 @@ function copyTupleIds(
 ): void {
   for (let i = from; i < to; i++) ids[dstOffset + i] = tuples[i * 4 + 3] ?? 0;
 }
-export function columnarNumericSort(spec: SortSpec): boolean {
-  return (
-    (spec.limit === null || spec.offset + spec.limit >= COLUMNAR_WINDOW_MIN) &&
-    !spec.withTies &&
-    spec.keys.length > 0 &&
-    spec.keys.length <= 4 &&
-    spec.types.length <= 16 &&
-    spec.types.every(payloadType) &&
-    spec.keys.every((key) => {
-      const type = spec.types[key.column];
-      return type !== undefined && numericWordCount(type) > 0 && isByteCollation(key.collation);
-    })
-  );
-}
 
 /** Columnar sort eligibility: numeric and C-collation text/bytes keys over supported payloads. */
 export function columnarSort(spec: SortSpec): boolean {

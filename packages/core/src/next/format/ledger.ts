@@ -308,7 +308,7 @@ export class RequestLedger {
   }
 
   /**
-   * Ends an admitted request that records nothing (a standalone query: at-least-once), so
+   * Ends an admitted request that records nothing (a standalone at-least-once query), so
    * a retry runs it again. Never for a statement inside an open transaction or a commit.
    */
   settle(clientId: string, sequence: number): void {

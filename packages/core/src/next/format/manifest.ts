@@ -17,9 +17,9 @@
  * - **Addresses.** Everything lives in the store's data space (storage/contract.ts), allocated in
  *   **extents** (`ExtentRef`: a `DATA_ALIGN`-aligned offset and the bytes written), the unit of
  *   allocation and reclaim. Every reference names the extent it lives in: a `BlobRef` is
- *   `{extent, offset, length, checksum}` with `offset` relative to `extent.offset` (storage's
- *   shape). So a reachability walk yields each reference's `extent` as it meets it and never infers
- *   an extent from an address.
+ *   `{extent, offset, length, checksum}` with `offset` relative to `extent.offset`. So a
+ *   reachability walk yields each reference's `extent` as it meets it and never infers an extent
+ *   from an address.
  * - **Packing.** Small blobs (metadata blobs, page directories, sketches, the data of small column
  *   chunks) may share one 4 KiB-aligned extent; a large chunk's data has an extent of its own. An
  *   extent is reclaimed as a unit: it is free only when no blob in it is reachable from the current
@@ -91,12 +91,12 @@ export type { ColumnStatistics, StatValue };
  * 4: the versioned MCAT catalog tree.
  * 3: explicit run encoding (inline/overflow); all earlier rebuild roots were unpublished.
  * 2: the root names its extent list (`extentList`). Roots of format 1 were written
- * only by development builds (no supported writer) and are refused.
+ * only by unpublished development builds and are refused.
  */
 export const MANIFEST_FORMAT_VERSION = DURABLE_FORMATS.manifest.version;
 
 /**
- * Data-space addresses come from storage/extents.ts: an `ExtentRef`
+ * Data-space addresses (`storage/extents.ts`): an `ExtentRef`
  * is the unit of allocation and reclaim; a `BlobRef` is a checksummed byte range inside one extent;
  * `blobAddress` is a blob's data-space address.
  */
@@ -135,9 +135,9 @@ export interface ManifestRoot {
   readonly tables: readonly TableRoot[];
   readonly clients: readonly ClientLedgerEntry[];
   /**
-   * the paged, offset-sorted list of every extent this root reaches except the ones
-   * the list's pages live in (storage/extent-list.ts). Startup reads it, never the group roots;
-   * the full walk (reachable.ts) is the audit's cross-check.
+   * The paged, offset-sorted list of every extent this root reaches except the ones
+   * the list's pages live in (`storage/extent-list.ts`). Startup reads it, never the group roots;
+   * the full walk is the audit's cross-check.
    */
   readonly extentList: ExtentList;
   /** Native FTS publication journal, independent of row checkpoints and portable MCAT. */

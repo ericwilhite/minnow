@@ -1,7 +1,7 @@
 /**
  * Per-group values: a growable typed column indexed by group id, appended slot by slot from
  * vectors of any form, overwritten in place, and emitted as flat vectors. It holds group key
- * values (EncodedKeys), MIN/MAX states and single-value results. (B7's exec/column-store.ts is
+ * values (EncodedKeys), MIN/MAX states and single-value results. (`exec/column-store.ts` is
  * the shared append-only row store for spill and join builds; this one is indexed and updatable.)
  *
  * ## Storage (struct-of-arrays, no object or Map entry per value)
@@ -53,8 +53,9 @@ interface TypedConstructor<T extends Typed> {
 }
 
 /**
- * Scratch for one int64 value's words (input side of a write). R23: module-level, so it is written and read only within one synchronous call that never
- * suspends (no await, Promise or yield between): never live across a suspension point.
+ * Scratch for one int64 value's words (input side of a write). Module-level, so it is written and
+ * read only within one synchronous call that never suspends (no await, Promise or yield between):
+ * never live across a suspension point.
  */
 const WORDS = new Uint32Array(2);
 

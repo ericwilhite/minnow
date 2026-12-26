@@ -1338,7 +1338,7 @@ export interface DeleteOpfsDatabaseOptions {
   readonly root?: OpfsRootDirectoryLike;
   /** Web Locks manager used to serialize deletions and refuse while an owner lock is held. */
   readonly locks?: DeleteLockManagerLike;
-  /** How long to wait for a closing owner before refusing (default: `DEFAULT_DELETE_IN_USE_TIMEOUT_MS`). */
+  /** How long to wait for a closing owner before refusing (default: 1 second). */
   readonly inUseTimeoutMs?: number;
   /** Optional abort signal checked before platform access and before deletion. */
   readonly signal?: AbortSignal;

@@ -1,4 +1,4 @@
-/** The first native format fixes name encoding; names are never normalized. */
+/** Database name validation and path encoding (names are never normalized). */
 
 import { markMinnowError, type MinnowError } from "../minnow-error.js";
 export const MAX_STORE_NAME_BYTES = 80;

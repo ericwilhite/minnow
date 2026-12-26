@@ -53,7 +53,7 @@ export function queryText(vector: Vector): string {
 }
 /** Copy UTF-16 units, including a v1 truncation at a surrogate boundary. Substrings
  * must not pin an entire normalized/decoded 16 KiB query for each cached term. */
-export const FTS_QUERY_STATE_BYTES = 8192;
+const FTS_QUERY_STATE_BYTES = 8192;
 export function queryTerms(text: string): readonly FtsQueryTerm[] {
   validateFtsQuery(text);
   const units = new Uint16Array(32);
