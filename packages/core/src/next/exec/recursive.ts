@@ -52,7 +52,7 @@ export function childrenOf(rel: Rel): readonly Rel[] {
 }
 
 /** Whether `rel` reads work table `workTable`. */
-export function readsWorkTable(rel: Rel, workTable: number): boolean {
+function readsWorkTable(rel: Rel, workTable: number): boolean {
   return (
     (rel.op === "workTableScan" && rel.workTable === workTable) ||
     childrenOf(rel).some((input) => readsWorkTable(input, workTable))
@@ -129,7 +129,7 @@ export function relay(): { readonly sink: Operator; readonly to: (next: Operator
   };
 }
 
-export interface RecursionContext {
+interface RecursionContext {
   readonly streaming: boolean;
   readonly queues: readonly [WorkQueue, WorkQueue];
   /** UNION without ALL. */
@@ -170,7 +170,13 @@ export class Recursion {
   #sink(queue: () => WorkQueue): Operator {
     return {
       push: (batch, transfer) => {
-        const accepted = this.#accept(batch, queue());
+        let accepted: MaybePromise<void>;
+        try {
+          accepted = this.#accept(batch, queue());
+        } catch (error) {
+          transfer?.release();
+          throw error;
+        }
         if (!isPromise(accepted)) {
           transfer?.release();
           return "ready";

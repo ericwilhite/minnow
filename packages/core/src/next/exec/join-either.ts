@@ -114,14 +114,6 @@ export interface EitherCursor {
   looked: number;
 }
 
-/** Test observation of indexes built and of the pairs each call offers; null in production. */
-let observer: ((event: "built" | "offered", pairs: number) => void) | null = null;
-
-/** Test-only: reports each index built and the pairs offered, until reset with null. */
-export function observeEitherJoins(next: typeof observer): void {
-  observer = next;
-}
-
 /** The arms' groups of one join table's build rows. */
 export class EitherIndex {
   readonly #probes: Int32Array;
@@ -231,7 +223,6 @@ export class EitherIndex {
         }
       }
       kept = true;
-      observer?.("built", 0);
       return new EitherIndex(
         either,
         rows,
@@ -277,7 +268,6 @@ export class EitherIndex {
     const probes = this.#probes;
     const arms = this.either.arms.length;
     const { pk } = at;
-    const first = n;
     if (head === 0) at.arm = arms;
     for (; at.arm < arms && n < limit && at.looked < budget; at.arm++, at.pos = -1) {
       const { arm } = at;
@@ -306,7 +296,6 @@ export class EitherIndex {
         break;
       }
     }
-    observer?.("offered", n - first);
     return n;
   }
 
@@ -326,7 +315,6 @@ export class EitherIndex {
     if (armPos === null || armEnd === null) throw new TypeError("Missing ordered arm cursors");
     const arms = this.either.arms.length;
     const { pk } = at;
-    const first = n;
     if (head === 0) {
       at.arm = arms;
       at.pos = -1;
@@ -386,7 +374,6 @@ export class EitherIndex {
         if (pos < (armEnd[a] as number) && (members[pos] as number) === minRow) armPos[a] = pos + 1;
       }
     }
-    observer?.("offered", n - first);
     return n;
   }
 }

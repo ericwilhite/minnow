@@ -2749,7 +2749,7 @@ describe("window 1-row batching, charged reconstruction, GroupValues compaction,
     90_000,
   );
 
-  it("GroupedRows.prepareFallback frees non-skipped partition metadata immediately", () => {
+  it("GroupedRows.releaseTracking frees non-skipped partition metadata immediately", () => {
     reach.beginHistory();
     let allocated = 0;
     const charge = {
@@ -2768,7 +2768,7 @@ describe("window 1-row batching, charged reconstruction, GroupValues compaction,
       expect(grouped.add(batch)).toBe(true);
     }
     const before = allocated;
-    grouped.prepareFallback();
+    grouped.releaseTracking();
     const after = allocated;
     // Releasing `#parts` (4,000 * 64B = 256 KiB) + `#arrays` (~52 KiB) returns > 250 KiB before
     // chunks move to SortOperator.

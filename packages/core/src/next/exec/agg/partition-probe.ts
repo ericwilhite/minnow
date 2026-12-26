@@ -11,7 +11,7 @@ import { IDENTITY } from "../kernels/vectors.js";
 import { GroupTable } from "./groups.js";
 import { nullConstant } from "../column-store.js";
 
-export const MAX_AGGREGATE_PASSES = 32;
+const MAX_AGGREGATE_PASSES = 32;
 export const GROUP_PROBE_BYTES = 1 << 20;
 export interface PartitionBounds {
   readonly rows: number;

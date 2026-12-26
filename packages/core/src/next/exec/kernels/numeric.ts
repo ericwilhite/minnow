@@ -2,8 +2,12 @@
  * Exact numeric value access shared by the arithmetic, comparison and cast kernels: operands in
  * their stride form, int64-family values as bigint, decimal slots as (coefficient, scale, special).
  */
-import { NumericOutOfRangeError } from "../errors.js";
+import { bigintBytes } from "../../memory/governor.js";
+import type { PhysicalType } from "../../types.js";
+import { MAX_SAFE } from "../../vector/int64.js";
 import type { FlatVector, Int64Values, Validity, Vector } from "../../vector/vector.js";
+import { NumericOutOfRangeError } from "../errors.js";
+import type { OutputArena } from "./vectors.js";
 
 export {
   coefficientAt,
@@ -54,8 +58,8 @@ export const NUMERIC_MAX_INTEGER_DIGITS = 131_072;
 /**
  * 10^131072 and its negation, made at the first check: a coefficient strictly between them has at
  * most 131,072 digits, so it is in range at any scale ≥ 0 (scales here are never negative), and a
- * BigInt compare decides it. Only a longer one has its digits counted (#98 review P2-1: counted
- * past 10^38, for every past-128-bit product and quotient, it cost those paths 25–60%).
+ * BigInt compare decides it. Only a longer one has its digits counted (counting past 10^38 for
+ * every past-128-bit product and quotient cost those paths 25–60%).
  */
 let rangeCeiling: bigint | undefined;
 let rangeFloor: bigint | undefined;
@@ -70,4 +74,115 @@ export function checkNumericRange(coefficient: bigint, scale: number): bigint {
       throw new NumericOutOfRangeError("value overflows numeric format");
   }
   return coefficient;
+}
+
+/** Rounds a half to the even integer: C's rint, which PostgreSQL's float8 rounding uses. */
+export function rint(x: number): number {
+  const r = Math.round(x);
+  return r - x === 0.5 && r % 2 !== 0 ? r - 1 : r;
+}
+
+const SAFE_BIG = BigInt(MAX_SAFE);
+
+/**
+ * Reusable safe/wide decimal output buffers for numeric scalar kernels (ROUND/TRUNC, math).
+ * Holds fixed safe/scale/special/validity arrays charged once, plus a wide BigInt tier
+ * promoted on demand and refunded before the next batch.
+ */
+export class DecimalOutputBuffer {
+  readonly safe: Float64Array;
+  readonly scales: Uint16Array;
+  readonly specials: Uint8Array;
+  readonly validity: Uint32Array;
+  readonly #wide: bigint[];
+  readonly #wideSlots: Uint8Array;
+  readonly #outputs: readonly [FlatVector, FlatVector];
+  #retained = 0;
+  #wideDirty = false;
+
+  constructor(
+    type: PhysicalType,
+    readonly arena: OutputArena,
+    scratchBytes: number,
+  ) {
+    const n = arena.capacity;
+    // The wide array's references and small BigInts are fixed; larger coefficients charge
+    // their size before/at retention and remain charged until the next evaluation or close.
+    arena.take(scratchBytes + n * (8 + 32 + 1 + 2 + 1));
+    this.safe = new Float64Array(n);
+    this.#wide = new Array<bigint>(n).fill(0n);
+    this.#wideSlots = new Uint8Array(n);
+    this.scales = new Uint16Array(n);
+    this.specials = new Uint8Array(n);
+    this.validity = arena.validity();
+    const makeVector = (
+      coefficients: { repr: "safe"; values: Float64Array } | { repr: "wide"; values: bigint[] },
+    ): FlatVector => ({
+      form: "flat",
+      type,
+      length: 0,
+      validity: this.validity,
+      data: {
+        layout: "decimal",
+        scale: null,
+        scales: this.scales,
+        coefficients,
+        specials: this.specials,
+      },
+    });
+    this.#outputs = [
+      makeVector({ repr: "safe", values: this.safe }),
+      makeVector({ repr: "wide", values: this.#wide }),
+    ];
+  }
+
+  beginBatch(): void {
+    if (this.#wideDirty) {
+      this.#wide.fill(0n);
+      this.#wideSlots.fill(0);
+      this.#wideDirty = false;
+    }
+    if (this.#retained > 0) this.arena.give(this.#retained);
+    this.#retained = 0;
+  }
+
+  writeCoefficient(row: number, coefficient: bigint, preBound = 0): boolean {
+    if (coefficient >= -SAFE_BIG && coefficient <= SAFE_BIG) {
+      this.safe[row] = Number(coefficient);
+      if (preBound > 0) this.arena.give(preBound);
+      return false;
+    }
+    const bytes = bigintBytes(coefficient);
+    if (preBound > 0) this.arena.give(preBound - bytes);
+    else this.arena.take(bytes);
+    this.#retained += bytes;
+    this.#wide[row] = coefficient;
+    this.#wideSlots[row] = 1;
+    return true;
+  }
+
+  finishDenseSafe(length: number): FlatVector {
+    const out = this.#outputs[0];
+    out.length = length;
+    out.validity = null;
+    return out;
+  }
+
+  finish(length: number, active: Uint16Array, count: number, anyWide: boolean): FlatVector {
+    if (anyWide) {
+      this.#wideDirty = true;
+      for (let k = 0; k < count; k++) {
+        const row = active[k] ?? 0;
+        if (
+          this.#wideSlots[row] === 0 &&
+          ((this.validity[row >>> 5] ?? 0) & (1 << (row & 31))) !== 0
+        )
+          this.#wide[row] = BigInt(this.safe[row] ?? 0);
+      }
+    }
+    const out = this.#outputs[anyWide ? 1 : 0];
+    out.length = length;
+    out.validity = this.validity;
+    return out;
+  }
 }

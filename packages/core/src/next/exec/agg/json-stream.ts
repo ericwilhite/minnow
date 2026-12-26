@@ -16,7 +16,7 @@ import { EMPTY_BLOB, JSON_LOG_BYTES, JsonBlobs, type JsonBlob } from "./json-blo
 export const JSON_FRAGMENT = 65536;
 const SLACK = 8192;
 /** Its buffer, and the room its log needs when a value outgrows the buffer. */
-export const JSON_STREAM_BYTES = JSON_FRAGMENT + SLACK + JSON_LOG_BYTES;
+const JSON_STREAM_BYTES = JSON_FRAGMENT + SLACK + JSON_LOG_BYTES;
 /** Values, or bytes, written between two looks at the clock. */
 const STRIDE_VALUES = 64;
 const STRIDE_BYTES = 16384;

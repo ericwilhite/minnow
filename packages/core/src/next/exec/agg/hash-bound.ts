@@ -82,7 +82,7 @@ export function scalarHashMinimum(
   return compiler + 65536 + callBytes;
 }
 
-export interface DictionaryHashShape {
+interface DictionaryHashShape {
   readonly scanId: number;
   readonly source: DictionaryProbeSource;
   /** Aggregate input column per bounded byte MIN/MAX payload. */
@@ -176,9 +176,6 @@ export function dictionaryHashMinimum(
     512 * 1024 +
     rel.groupBy.length * 128 * 1024 +
     5 * bounds.keyBytes.reduce((a, b) => a + b, 0);
-  // The packed record is 256 B/group; capacity <=2G and old/new overlap <=1.5C.
-  // Ordinary promotion arrays coexist until every member restores its prefix.
-  bytes += 384 * capacity;
   for (const call of rel.aggregates) {
     const arg = call.args[0],
       type = arg?.op === "column" ? input[arg.index] : undefined;

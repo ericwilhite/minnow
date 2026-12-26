@@ -159,7 +159,7 @@ it.each(seedsFor("aggregate-checkpoint-pass", [0xb4bf, 0xb4c0]))(
             oldArena = new OutputArena(oldGrant, 2048),
             controlSink = new CollectSink(),
             result = new CollectSink(),
-            options = { typedLayout: false, packedAverages: false, packedIntegers: false },
+            options = {},
             control = new AggregateOperator(
               rel,
               { arena: controlArena, input, params: { slots: [] } },

@@ -1,5 +1,5 @@
 /**
- * Kernel bindings onto ir/functions.ts (ruling R19): that table is the one authority for function
+ * Kernel bindings onto ir/functions.ts: that table is the one authority for function
  * names, overloads and casts; this file says, for each of its entries, which kernel implements it
  * or that the executor refuses it, with a construct key. No second list of functions.
  *
@@ -19,7 +19,7 @@ import type { PhysicalKind, PhysicalType } from "../../types.js";
 import { UnsupportedPlanError } from "../errors.js";
 
 /** The call kernels compile.ts dispatches to. */
-export type CallKernel =
+type CallKernel =
   | "arith"
   | "neg"
   | "coalesce"
@@ -57,7 +57,7 @@ export type Binding =
   | { readonly refused: string; readonly construct: "function" };
 
 /** One binding per overload of a function, keyed by `overloadKey`. */
-export interface PerOverload {
+interface PerOverload {
   readonly overloads: Readonly<Record<string, Binding>>;
 }
 const per = (overloads: Record<string, Binding>): PerOverload => ({ overloads });
@@ -104,13 +104,13 @@ export const COMPARABLE_KINDS: ReadonlySet<PhysicalKind> = new Set<PhysicalKind>
 ]);
 
 /** Kinds CASE and COALESCE can produce. */
-export const CASE_RESULT_KINDS: ReadonlySet<PhysicalKind> = new Set<PhysicalKind>([
+const CASE_RESULT_KINDS: ReadonlySet<PhysicalKind> = new Set<PhysicalKind>([
   ...COMPARABLE_KINDS,
   "interval",
 ]);
 
 /** Kinds GREATEST and LEAST can order, and NULLIF can compare. */
-export const EXTREMUM_KINDS: ReadonlySet<PhysicalKind> = new Set<PhysicalKind>([
+const EXTREMUM_KINDS: ReadonlySet<PhysicalKind> = new Set<PhysicalKind>([
   ...COMPARABLE_KINDS,
   "interval",
 ]);

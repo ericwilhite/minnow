@@ -110,7 +110,7 @@ class FixedOperand {
     }
     this.stride = 1;
     const source = vector.dictionary.data;
-    // A dictionary of exact int64 values materializes into an int64 scratch (finding 7).
+    // A dictionary of exact int64 values materializes into an int64 scratch.
     const wide = source.layout === "int64" && source.values.repr === "int64";
     const scratch = wide ? this.#wide() : this.#safe();
     for (let k = 0; k < count; k++) {
