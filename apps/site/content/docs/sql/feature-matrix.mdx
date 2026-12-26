@@ -57,6 +57,13 @@ fails with an error that has a `sqlState`.
 **Statements**
 
 - `MERGE` has no `WHEN NOT MATCHED BY SOURCE`. Run a `DELETE ... WHERE NOT EXISTS (...)` beside it.
+- `ON CONFLICT ... DO UPDATE` cannot set a column of the conflict key. Change the key with an `UPDATE`.
+- A transaction is `REPEATABLE READ` unless you set another level. PostgreSQL starts with
+  `READ COMMITTED`. `SERIALIZABLE` is refused.
+- `DROP TABLE ... CASCADE` and `DROP COLUMN ... CASCADE` are refused. Drop what depends on it first.
+- A trigger body is checked when you create the trigger, so a wrong column or type fails there. PostgreSQL
+  checks a function body when it runs.
+- A generated column can turn a date or a timestamp into text (`'at ' || at`). PostgreSQL refuses it.
 - `CREATE TYPE ... AS ENUM ()` needs at least one value.
 - Views are read-only. An `INSERT`, `UPDATE`, or `DELETE` on a view fails with `0A000`.
 - A foreign key column has exactly the type of the key: an `INTEGER` column cannot reference a `BIGINT`
