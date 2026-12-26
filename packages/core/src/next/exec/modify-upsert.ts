@@ -10,7 +10,7 @@ import type { PhysicalType } from "../types.js";
 import { BATCH_ROWS, type Batch, type Selection, type Vector } from "../vector/vector.js";
 import { varlenMatchesString } from "../vector/varlen.js";
 import { releaseIdle } from "./admission.js";
-import { ColumnStore } from "./column-store.js";
+import { ColumnStore, nullConstant } from "./column-store.js";
 import { compileExpr, type CompileContext } from "./kernels/compile.js";
 import {
   ExpressionMemoryError,
@@ -24,6 +24,7 @@ import type { Operator, Transfer } from "./pipeline.js";
 import { ensurePoolRoom, evalPoolWithRetry, type RowExpressionHost } from "./row-expr-host.js";
 import { rowHooksFor, type RowTriggerHooks } from "./row-hooks.js";
 import { PageBudgetError } from "../page/reader.js";
+import { locatorSegment } from "../vector/locator.js";
 import type { ChunkReads } from "./scan.js";
 import { sortRowView, SORT_ROW_VIEW_BYTES } from "./sort-row.js";
 import type { Pool } from "./spill-pool.js";
@@ -51,12 +52,21 @@ const VOLATILE_OR_SEQ_FNS = new Set([
   "clock_timestamp",
 ]);
 
+const GROUP_UPDATE_SLICE = 256;
+
 function analyzeConflictExprs(
   exprs: readonly ScalarExpr[],
   tableColumnCount: number,
-): { readonly readsOldTable: boolean; readonly hasVolatileOrSequence: boolean } {
+): {
+  readonly readsOldTable: boolean;
+  readonly hasVolatileOrSequence: boolean;
+  readonly oldReadCols: readonly number[];
+  readonly excludedReadCols: readonly number[];
+} {
   let readsOldTable = false;
   let hasVolatileOrSequence = false;
+  const oldSet = new Set<number>();
+  const exclSet = new Set<number>();
   const visit = (item: unknown): void => {
     if (item === null || typeof item !== "object" || ArrayBuffer.isView(item)) return;
     if (Array.isArray(item)) {
@@ -65,13 +75,25 @@ function analyzeConflictExprs(
     }
     if ("op" in item) {
       const expr = item as ScalarExpr;
-      if (expr.op === "column" && expr.index < tableColumnCount) readsOldTable = true;
-      else if (expr.op === "call" && VOLATILE_OR_SEQ_FNS.has(expr.fn)) hasVolatileOrSequence = true;
+      if (expr.op === "column") {
+        if (expr.index < tableColumnCount) {
+          readsOldTable = true;
+          oldSet.add(expr.index);
+        } else {
+          exclSet.add(expr.index);
+        }
+      } else if (expr.op === "call" && VOLATILE_OR_SEQ_FNS.has(expr.fn))
+        hasVolatileOrSequence = true;
     }
     for (const value of Object.values(item)) visit(value);
   };
   for (const expr of exprs) visit(expr);
-  return { readsOldTable, hasVolatileOrSequence };
+  return {
+    readsOldTable,
+    hasVolatileOrSequence,
+    oldReadCols: [...oldSet].sort((a, b) => a - b),
+    excludedReadCols: [...exclSet].sort((a, b) => a - b),
+  };
 }
 
 export function upsertMetadata(rel: ModifyRel): number {
@@ -329,6 +351,15 @@ export class UpsertWriter implements Operator {
   readonly #hasOrderSensitiveConstraints: boolean;
   readonly #updatesArbiter: boolean;
   readonly #canBatchUpdate: boolean;
+  readonly #canBatchGroupUpdate: boolean;
+  readonly #oldReadCols: readonly number[];
+  readonly #excludedReadCols: readonly number[];
+  readonly #upsertInputTypes: readonly PhysicalType[];
+  readonly #sliceOld: ColumnStore | null;
+  readonly #sliceExcl: ColumnStore | null;
+  readonly #sliceLocators: Float64Array;
+  readonly #sliceRows: Uint16Array;
+  readonly #sliceMatched: Uint16Array;
   readonly #assignmentPositions: readonly number[];
   readonly #locator: ReturnType<CompileContext["arena"]["flat"]>;
   readonly #old: ColumnStore;
@@ -440,9 +471,10 @@ export class UpsertWriter implements Operator {
     });
     this.#rowHost = rowHost;
     this.#hooks = rowHooksFor(statement);
+    this.#upsertInputTypes = upsertTypes(rel);
     this.#kernels = new UpsertExpressions(rel, {
       ...context,
-      input: upsertTypes(rel),
+      input: this.#upsertInputTypes,
       sequenceAttempt: this.#sequenceAttempt,
     });
     this.#project =
@@ -454,6 +486,8 @@ export class UpsertWriter implements Operator {
       ...assignments.map((a) => a.expr),
     ];
     const analysis = analyzeConflictExprs(conflictExprs, table.columns.length);
+    this.#oldReadCols = analysis.oldReadCols;
+    this.#excludedReadCols = analysis.excludedReadCols;
     this.#canBatchUpdate =
       conflict?.action === "update" &&
       !this.#updatesArbiter &&
@@ -463,6 +497,41 @@ export class UpsertWriter implements Operator {
       rel.deferGenerated !== true &&
       this.#project === null &&
       (rowHost === undefined || rowHost.nodeCount === 0);
+    this.#canBatchGroupUpdate =
+      conflict?.action === "update" &&
+      !this.#updatesArbiter &&
+      !analysis.hasVolatileOrSequence &&
+      (context.params.pendingInitSlots?.size ?? 0) === 0 &&
+      rel.deferGenerated !== true &&
+      this.#project === null &&
+      !this.#canBatchUpdate;
+    this.#sliceLocators = new Float64Array(GROUP_UPDATE_SLICE);
+    this.#sliceRows = new Uint16Array(GROUP_UPDATE_SLICE);
+    this.#sliceMatched = new Uint16Array(GROUP_UPDATE_SLICE);
+    this.#sliceOld =
+      this.#canBatchGroupUpdate && this.#oldReadCols.length > 0
+        ? new ColumnStore(
+            this.#oldReadCols.map((c) => {
+              const col = table.columns[c];
+              if (col === undefined) throw new RangeError("Missing old column");
+              return col.type;
+            }),
+            pool,
+            { chunkRows: GROUP_UPDATE_SLICE, targetBytes: 65536 },
+          )
+        : null;
+    this.#sliceExcl =
+      this.#canBatchGroupUpdate && this.#excludedReadCols.length > 0
+        ? new ColumnStore(
+            this.#excludedReadCols.map((c) => {
+              const type = this.#upsertInputTypes[c];
+              if (type === undefined) throw new RangeError("Missing excluded type");
+              return type;
+            }),
+            pool,
+            { chunkRows: GROUP_UPDATE_SLICE, targetBytes: 65536 },
+          )
+        : null;
   }
   push(batch: Batch, transfer?: Transfer): "blocked" {
     this.#pending = this.#write(batch).finally(() => transfer?.release());
@@ -1071,6 +1140,231 @@ export class UpsertWriter implements Operator {
         return;
       }
     }
+    // Fast Path B2: vectorized DO UPDATE over flushed group segments (including expressions that
+    // read OLD table columns or use RowExpressionHost, e.g. `v = t.v + excluded.v, pad = excluded.pad || 'x'`).
+    // Sorts each bounded slice by (segment, position), reads only referenced OLD columns via
+    // PointFetcher's group-segment memo, evaluates vectorized, and writes in one TableWriter.update.
+    // On any expression/validation/budget error before a slice's write, falls back to Path C for
+    // the remaining update rows to preserve exact first-failing-row error precedence.
+    if (
+      this.#canBatchGroupUpdate &&
+      existingCount > 1 &&
+      !hasRepeatError &&
+      !hasDuplicateExisting &&
+      (!interleaved || !this.#hasOrderSensitiveConstraints)
+    ) {
+      const snapshot = this.statement.view;
+      const original = (this.#table ??= await snapshot.table(this.table.id, {
+        budget: this.pool,
+      }));
+      let allGroup = true;
+      for (let i = 0; i < existingCount; i++) {
+        const r = this.#updateRows[i] ?? 0;
+        const seg = original.segments[locatorSegment(locators[r] ?? -1)];
+        if (seg?.kind !== "group") {
+          allGroup = false;
+          break;
+        }
+      }
+      if (allGroup) {
+        if (insertsBeforeUpdates && insertCount > 0) {
+          const insertSelection: Selection | null =
+            insertCount === activeCount
+              ? batch.selection
+              : { rows: this.#insertRows, count: insertCount };
+          await this.#insertRun(preparedTableCols, preparedAllCols, batch.length, insertSelection);
+        }
+        const assignCount = this.#kernels.assignments.length;
+        const exclSrcCols = this.#excludedReadCols.map((idx) => {
+          const col =
+            idx < 2 * n ? preparedTableCols[idx - n] : preparedAllCols[idx - n - assignCount];
+          if (col === undefined) throw new RangeError("Missing excluded column");
+          return col;
+        });
+        let fallbackAt = -1;
+        for (let sFrom = 0; sFrom < existingCount; sFrom += GROUP_UPDATE_SLICE) {
+          this.signal.throwIfAborted();
+          const sliceLen = Math.min(GROUP_UPDATE_SLICE, existingCount - sFrom);
+          for (let i = 0; i < sliceLen; i++) {
+            const r = this.#updateRows[sFrom + i] ?? 0;
+            this.#sliceRows[i] = r;
+            this.#sliceLocators[i] = locators[r] ?? -1;
+          }
+          // Ensure modest step room for the 256-row group fetch + excluded slice gather.
+          if (this.pool.room < 131072) {
+            try {
+              await ensurePoolRoom(
+                this.pool,
+                this.grant,
+                131072,
+                this.signal,
+                this.#rowHost?.onRefuse,
+              );
+            } catch (error) {
+              if (this.signal.aborted) throw error;
+              fallbackAt = sFrom;
+              break;
+            }
+          }
+          // 1. Fetch referenced OLD columns sorted by (segment, position) via group memo.
+          if (this.#sliceOld !== null) {
+            const fetched = await this.#fetcher.fetchGroupColumns(
+              original,
+              snapshot.pages,
+              this.#sliceLocators,
+              sliceLen,
+              this.#oldReadCols,
+              this.#sliceOld,
+            );
+            if (!fetched) {
+              fallbackAt = sFrom;
+              break;
+            }
+          }
+          // 2. Gather referenced EXCLUDED / passthrough columns for this slice.
+          if (this.#sliceExcl !== null) {
+            this.#sliceExcl.reset(true);
+            if (this.#sliceExcl.append(exclSrcCols, this.#sliceRows, 0, sliceLen) !== sliceLen) {
+              this.#sliceOld?.reset(true);
+              this.#sliceExcl.reset(true);
+              fallbackAt = sFrom;
+              break;
+            }
+          }
+          // 3. Build compact sliceLen evalBatch and evaluate WHERE + assignments vectorized.
+          const evalCols: Vector[] = this.#upsertInputTypes.map((t) => nullConstant(t, sliceLen));
+          if (this.#sliceOld !== null) {
+            const oldVecs = this.#sliceOld.vectors();
+            for (let k = 0; k < this.#oldReadCols.length; k++) {
+              const colIdx = this.#oldReadCols[k];
+              const vec = oldVecs[k];
+              if (colIdx !== undefined && vec !== undefined) evalCols[colIdx] = vec;
+            }
+          }
+          if (this.#sliceExcl !== null) {
+            const exclVecs = this.#sliceExcl.vectors();
+            for (let k = 0; k < this.#excludedReadCols.length; k++) {
+              const colIdx = this.#excludedReadCols[k];
+              const vec = exclVecs[k];
+              if (colIdx !== undefined && vec !== undefined) evalCols[colIdx] = vec;
+            }
+          }
+          const evalBatch: Batch = { length: sliceLen, selection: null, columns: evalCols };
+          let matchSel: Selection | null = null;
+          let matchedCount = sliceLen;
+          let batchedWrites: Vector[] | null = null;
+          let sliceFailed = false;
+          try {
+            if (this.#kernels.where !== null) {
+              const whereKernel = this.#kernels.where;
+              const cond =
+                this.#rowHost !== undefined && this.#rowHost.nodeCount > 0
+                  ? await this.#rowHost.evalAsync(() => whereKernel.evaluate(evalBatch, null))
+                  : whereKernel.evaluate(evalBatch, null);
+              const data = flatOf(cond).data;
+              if (data.layout !== "bool") throw new TypeError("Conflict WHERE must be boolean");
+              matchedCount = 0;
+              for (let i = 0; i < sliceLen; i++) {
+                if (isValidSlot(cond, i) && data.values[slotIndex(cond, i)] === 1) {
+                  this.#sliceMatched[matchedCount++] = i;
+                }
+              }
+              matchSel = { rows: this.#sliceMatched, count: matchedCount };
+            }
+            if (matchedCount > 0) {
+              batchedWrites = [];
+              for (const kernel of this.#kernels.assignments) {
+                const vec =
+                  this.#rowHost !== undefined && this.#rowHost.nodeCount > 0
+                    ? await this.#rowHost.evalAsync(() => kernel.evaluate(evalBatch, matchSel))
+                    : kernel.evaluate(evalBatch, matchSel);
+                batchedWrites.push(vec);
+              }
+              if (matchedCount > 1) {
+                const checkSel =
+                  matchSel ??
+                  (() => {
+                    for (let i = 0; i < sliceLen; i++) this.#sliceMatched[i] = i;
+                    return { rows: this.#sliceMatched, count: sliceLen };
+                  })();
+                if (this.#hasUpdatedValidationError(batchedWrites, checkSel, sliceLen)) {
+                  sliceFailed = true;
+                }
+              }
+            }
+          } catch (error) {
+            if (this.signal.aborted) {
+              this.context.arena.retireVarlen();
+              this.#sliceOld?.reset(true);
+              this.#sliceExcl?.reset(true);
+              throw error;
+            }
+            sliceFailed = true;
+          }
+          if (sliceFailed) {
+            this.context.arena.retireVarlen();
+            this.#sliceOld?.reset(true);
+            this.#sliceExcl?.reset(true);
+            fallbackAt = sFrom;
+            break;
+          }
+          if (matchedCount > 0 && batchedWrites !== null) {
+            const locatorVector = this.#locator.vector;
+            if (locatorVector.data.layout !== "f64") throw new TypeError("Conflict locator layout");
+            locatorVector.data.values.set(this.#sliceLocators.subarray(0, sliceLen), 0);
+            locatorVector.length = sliceLen;
+            this.pool.trimStep();
+            releaseIdle(this.grant);
+            let updated: number;
+            try {
+              updated = await this.#update.update(
+                {
+                  length: sliceLen,
+                  selection: matchSel,
+                  columns: [locatorVector, ...batchedWrites],
+                },
+                null,
+              );
+            } catch (error) {
+              this.context.arena.retireVarlen();
+              this.#sliceOld?.reset(true);
+              this.#sliceExcl?.reset(true);
+              if (error instanceof CardinalityViolationError)
+                throw new CardinalityViolationError(
+                  this.table.id,
+                  error.row,
+                  "ON CONFLICT DO UPDATE",
+                );
+              throw error;
+            }
+            if (updated > 0) this.statement.noteFtsMutation(this.table.id, "upsert");
+            this.counts.updated += updated;
+          }
+          this.context.arena.retireVarlen();
+          this.#sliceOld?.reset(true);
+          this.#sliceExcl?.reset(true);
+        }
+        if (fallbackAt >= 0) {
+          for (let i = fallbackAt; i < existingCount; i++) {
+            this.signal.throwIfAborted();
+            const r = this.#updateRows[i] ?? 0;
+            const loc = locators[r] ?? -1;
+            const proposed = preparedAllCols.map((column) => sortRowView(column, r));
+            await this.#updateExistingRow(proposed, loc, conflict);
+          }
+        }
+        if (!insertsBeforeUpdates && insertCount > 0) {
+          const insertSelection: Selection | null =
+            insertCount === activeCount
+              ? batch.selection
+              : { rows: this.#insertRows, count: insertCount };
+          await this.#insertRun(preparedTableCols, preparedAllCols, batch.length, insertSelection);
+        }
+        this.context.arena.retireVarlen();
+        this.scope?.retire(this.table.id);
+        return;
+      }
+    }
     // Path C: ordered execution using the ALREADY-COMPUTED batch conflict decisions (zero extra
     // arbiter index lookups), coalescing contiguous ConflictKind.none runs into bulk inserts and
     // tracking updated locators so a second proposal hitting an already-updated row raises 21000
@@ -1126,6 +1420,8 @@ export class UpsertWriter implements Operator {
     this.#project = null;
     this.#assigned.close();
     this.#old.close();
+    this.#sliceOld?.close();
+    this.#sliceExcl?.close();
     this.#table = null;
   }
 }
