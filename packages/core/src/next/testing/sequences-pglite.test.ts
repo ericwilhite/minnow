@@ -2,9 +2,6 @@ import { PGlite } from "@electric-sql/pglite";
 import { describe, expect, it } from "vitest";
 import type { SequenceAccess } from "../access/write-path.js";
 import { SequenceExhaustedError } from "../access/write-path.js";
-import { compileStatement } from "../../engine/query.js";
-import { MemoryBlockStore } from "../../storage/memory.js";
-import { MinnowDatabase as LegacyMinnowDatabase } from "../../engine/database.js";
 import { createExecutor } from "../exec/create.js";
 import { EXECUTOR_COSTS } from "../exec/executor.js";
 import { chunkReads } from "../exec/scan.js";
@@ -808,23 +805,6 @@ describe("1.0 sequences against PGlite 18.3", () => {
         "ALTER TABLE t2 ADD COLUMN g INT GENERATED ALWAYS AS IDENTITY DEFAULT 5",
         "42601",
       );
-
-      // 0.x engine isolation: ADD COLUMN SERIAL remains unchanged on the legacy 0.x path.
-      const legacyStmt = compileStatement("ALTER TABLE Empty0 ADD COLUMN Ser SERIAL");
-      expect(legacyStmt.kind).toBe("add-column");
-      if (legacyStmt.kind === "add-column") {
-        expect(legacyStmt.table).toBe("Empty0");
-        expect(legacyStmt.column.name).toBe("Ser");
-        expect(legacyStmt.column.nullable).toBe(true);
-        expect(legacyStmt.column.defaultValue).toBeUndefined();
-      }
-      const legacyDb = new LegacyMinnowDatabase(new MemoryBlockStore());
-      try {
-        await legacyDb.execute("CREATE TABLE Empty0 (a TEXT)");
-        await legacyDb.execute("ALTER TABLE Empty0 ADD COLUMN Ser SERIAL");
-      } finally {
-        await legacyDb.close();
-      }
 
       // Non-empty table: adding SERIAL/IDENTITY requires rewriting existing rows -> 0A000 (never silent NULL).
       await pair.minnow.execute("CREATE TABLE nonempty (a TEXT)");

@@ -3,12 +3,11 @@ import {
   encodeCatalogStream,
   type CatalogStreamData,
 } from "../write/catalog-stream.js";
-/** Cutover capability authority is the shipped index-path policy, not PostgreSQL's btree cap. */
+/** Index key admission policy authority: next/write/index-limits.ts contract (scalar 16,384 UTF-16
+ * units; tuple string component = 5*len+5, number/datetime = 16, boolean = 1; composite primary
+ * term <= 16,384; secondary tuple term <= 65,536). */
 import fc from "fast-check";
 import { afterAll, expect, it, vi } from "vitest";
-import { MinnowDatabase } from "../../engine/database.js";
-import { MemoryBlockStore } from "../../storage/memory.js";
-import { keyToken, secondaryTupleComponent, secondaryIndexTerm } from "../../engine/index-terms.js";
 import {
   createReach,
   LONG_KEY_LIMIT_STATES,
@@ -189,20 +188,22 @@ for (const seed of seedsFor("next-catalog-key-limit-policy", [0xb512]))
               length: 1,
             };
           const columns = [vector, ints([1])];
-          let refused = false;
-          try {
-            if (shape === "scalar") keyToken("string", value);
-            else if (shape === "legacyScalar") secondaryIndexTerm("string", value);
-            else {
-              const term =
-                secondaryTupleComponent("string", value) + secondaryTupleComponent("number", 1);
-              if (shape === "primaryTuple") keyToken("string", term);
-              else if (term.length > 65536) throw new RangeError("term limit");
-            }
-          } catch (error) {
-            if (!(error instanceof RangeError)) throw error;
-            refused = true;
-          }
+          // Contract from next/write/index-limits.ts:
+          // - scalar / legacyScalar text limit: 16,384 UTF-16 units
+          // - tuple string component: 5 * units + 5 (subject to 16,384 scalar cap); number component: 16
+          // - composite primary term limit: 16,384; secondary tuple term limit: 65,536
+          const SCALAR_LIMIT = 16_384;
+          const TUPLE_LIMIT = 65_536;
+          const stringComponentLen = value.length * 5 + 5;
+          const numberComponentLen = 16;
+          const refused =
+            shape === "scalar" || shape === "legacyScalar"
+              ? value.length > SCALAR_LIMIT
+              : shape === "primaryTuple"
+                ? value.length > SCALAR_LIMIT ||
+                  stringComponentLen + numberComponentLen > SCALAR_LIMIT
+                : value.length > SCALAR_LIMIT ||
+                  stringComponentLen + numberComponentLen > TUPLE_LIMIT;
           const violation = indexLimitViolation(index, table, columns, null, 0, 1);
           expect(violation !== null).toBe(refused);
           if (violation !== null) {
@@ -259,8 +260,6 @@ for (const seed of seedsFor("next-catalog-long-key-sql", [0xb513]))
           reach.beginHistory();
           const core = await new StorageCore(4).open();
           let active = await connection(core);
-          const store = new MemoryBlockStore(),
-            released = new MinnowDatabase(store);
           const value = text(units, glyph);
           try {
             const ddl =
@@ -268,27 +267,29 @@ for (const seed of seedsFor("next-catalog-long-key-sql", [0xb513]))
                 ? "CREATE TABLE t(k TEXT PRIMARY KEY,n INTEGER)"
                 : "CREATE TABLE t(k TEXT,n INTEGER PRIMARY KEY)";
             await active.client.query(ddl);
-            await released.execute(ddl);
             if (shape !== "primary") {
               const index = `CREATE ${shape === "unique" ? "UNIQUE " : ""}INDEX by_k ON t(k)`;
               await active.client.query(index);
-              await released.execute(index);
             }
             await core.writeBatch("insertBatch", "t", [{ k: "a", n: 1 }]);
-            await released.execute("INSERT INTO t VALUES('a',1)");
             const prepared = await active.client.prepare(
               "SELECT n FROM t WHERE k >= $1 AND k <= $1",
             );
 
             const old = core.harness.path.pin();
             try {
-              let authorityError = false;
-              try {
-                await released.execute("INSERT INTO t VALUES($1,2)", [value]);
-              } catch (error) {
-                if (!(error instanceof RangeError)) throw error;
-                authorityError = true;
-              }
+              // Contract from next/write/index-limits.ts:
+              // - scalar PK refuses > 16,384 UTF-16 units
+              // - unique secondary tuple refuses when 5 * len + 5 > 65,536 (len > 13,106)
+              // - non-unique secondary tuple accepts and invalidates index when 5 * len + 5 > 65,536
+              const overSecondaryTuple = value.length > 16_384 || value.length * 5 + 5 > 65_536;
+              const authorityError =
+                shape === "primary"
+                  ? value.length > 16_384
+                  : shape === "unique"
+                    ? overSecondaryTuple
+                    : false;
+              const expectedInvalid = shape === "secondary" && overSecondaryTuple;
               if (authorityError) {
                 await expect(
                   core.writeBatch("insertBatch", "t", [{ k: value, n: 2 }]),
@@ -313,10 +314,7 @@ for (const seed of seedsFor("next-catalog-long-key-sql", [0xb513]))
                       shape === "primary" ? i.role === "primary" : i.name === "by_k",
                     ),
                   );
-                const legacyIndex = (await released.introspect()).tables[0]?.indexes?.find(
-                  (i) => i.name === "by_k",
-                );
-                expect(index.invalid === true).toBe(legacyIndex?.state === "invalid");
+                expect(index.invalid === true).toBe(expectedInvalid);
                 if (index.invalid === true) {
                   const unavailable = core.harness.path.pin();
                   try {
@@ -417,8 +415,6 @@ for (const seed of seedsFor("next-catalog-long-key-sql", [0xb513]))
           } finally {
             await active.close();
             await core.close();
-            await released.close();
-            store.close();
           }
           expect(core.harness.governor.usedBytes).toBe(0);
         },
@@ -589,8 +585,8 @@ for (const seed of seedsFor("next-catalog-domain-term-costs", [0xb517]))
             }
           }
           const budget = primary ? 16384 : 65536,
-            term = secondaryTupleComponent("string", legacy);
-          const units = Math.floor((budget - term.length - 5) / 5) + extra,
+            termLen = legacy.length * 5 + 5;
+          const units = Math.floor((budget - termLen - 5) / 5) + extra,
             value = "\u0800".repeat(units);
           let catalog = Catalog.empty().change(
             {
@@ -619,15 +615,8 @@ for (const seed of seedsFor("next-catalog-domain-term-costs", [0xb517]))
             ).catalog;
           const table = need(catalog.table(1)),
             index = need(table.indexes[0]);
-          let refused = false;
-          try {
-            const full = secondaryTupleComponent("string", value) + term;
-            if (primary) keyToken("string", full);
-            else if (full.length > 65536) throw new RangeError("whole term");
-          } catch (error) {
-            if (!(error instanceof RangeError)) throw error;
-            refused = true;
-          }
+          const fullLen = value.length * 5 + 5 + termLen;
+          const refused = value.length > 16384 || legacy.length > 16384 || fullLen > budget;
           expect(
             indexLimitViolation(index, table, [texts([value]), vector], null, 0, 1) !== null,
           ).toBe(refused);

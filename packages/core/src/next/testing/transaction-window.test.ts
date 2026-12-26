@@ -20,7 +20,7 @@
  * 192 waiting writes of its client, still waits for them: that read is not the transaction's.
  */
 import { afterAll, expect, it, vi } from "vitest";
-import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { createReach, TRANSACTION_WINDOW_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { MAX_OUTSTANDING_REQUESTS } from "../format/ledger.js";

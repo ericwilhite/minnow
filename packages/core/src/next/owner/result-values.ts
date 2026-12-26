@@ -1,5 +1,6 @@
 /** Client-side decoding of native scalar values.
  * No executor implementation, Date conversion, or lossy NUMERIC/INT8 coercion. */
+import { markMinnowError } from "../../minnow-error.js";
 import type { PhysicalType } from "../types.js";
 import type { Int64Values, VectorData } from "../vector/vector.js";
 import { int128At } from "../vector/int128.js";
@@ -34,11 +35,22 @@ export function coefficientAt(
       ? required(c.values[row])
       : bigAt(c, row);
 }
+/** 22003: an integer that is not a BIGINT is a JavaScript number, and none holds this one. */
+class UnsafeIntegerError extends RangeError {
+  readonly code = "MINNOW_NUMERIC_OUT_OF_RANGE";
+  readonly sqlState = "22003";
+  static {
+    markMinnowError(this);
+  }
+  constructor() {
+    super("Integer result exceeds JavaScript's exact range; use ::bigint");
+    this.name = "UnsafeIntegerError";
+  }
+}
 function integer(value: bigint, render: WireColumnMeta["render"]): number | bigint {
   if (render !== "number") return value;
   const number = Number(value);
-  if (!Number.isSafeInteger(number))
-    throw new RangeError("Integer result exceeds JavaScript's exact range; use ::bigint");
+  if (!Number.isSafeInteger(number)) throw new UnsafeIntegerError();
   return number;
 }
 function uuid(bytes: Uint8Array): string {

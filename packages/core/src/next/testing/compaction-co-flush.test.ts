@@ -7,7 +7,7 @@
  * no writes in between rewrites nothing. A crash at any step of it loses no committed row.
  */
 import { expect, it, vi } from "vitest";
-import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { SimDisk } from "../storage/sim-disk.js";
 import { Harness, powerLossImage } from "../write/test-support.js";

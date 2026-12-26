@@ -1,8 +1,6 @@
 /** PG array_out/::text is renderer2 authority; storage bytes do not set the FTS text limit. */
 import { expect, it } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
-import { MinnowDatabase } from "../../engine/database.js";
-import { MemoryBlockStore } from "../../storage/index.js";
 import { createReach, FTS_ARRAY_RENDER_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { ftsValue } from "../exec/fts-value.js";
@@ -11,6 +9,7 @@ import type { PhysicalType } from "../types.js";
 import type { FlatVector } from "../vector/vector.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
+import { evalFtsBm25, evalFtsMatch } from "./fts-model.test-support.js";
 
 const encoder = new TextEncoder();
 function vector(element: PhysicalType, values: ReadonlyArray<ArrayElement | null>): FlatVector {
@@ -49,8 +48,7 @@ const whitespace = [
 for (const seed of seedsFor("next-fts-array-render", [0xb805, 0xb806]))
   it(`uses exact PG array text at the character boundary (${String(seed)})`, async () => {
     const pg = new PGlite(),
-      core = await new StorageCore().open(),
-      db = new MinnowDatabase(new MemoryBlockStore(), { ftsAutoIndexRows: 1_000_000 });
+      core = await new StorageCore().open();
     const random = mulberry32(seed),
       reach = createReach(`FTS array ${String(seed)}`, FTS_ARRAY_RENDER_REACH);
     try {
@@ -58,7 +56,7 @@ for (const seed of seedsFor("next-fts-array-render", [0xb805, 0xb806]))
       const numericCases = async () => {
         reach.beginHistory();
         await core.execute("CREATE TABLE docs(a BIGINT[])");
-        await db.execute("CREATE TABLE docs(a TEXT)");
+        const docTexts: string[] = [];
         const table = core.harness.path.catalog.tableByName("docs");
         if (!table) throw Error("table");
         for (const [count, first, length] of [
@@ -81,7 +79,7 @@ for (const seed of seedsFor("next-fts-array-render", [0xb805, 0xb806]))
           }
           expect(ftsValue(input, 0)).toBe(canonical);
           await core.insertVectors(table, { length: 1, selection: null, columns: [input] });
-          await db.insertBatch("docs", [{ a: canonical }]);
+          docTexts.push(canonical);
         }
         const nullable: Array<bigint | null> = Array<bigint>(8190).fill(0n);
         nullable[0] = null;
@@ -97,11 +95,15 @@ for (const seed of seedsFor("next-fts-array-render", [0xb805, 0xb806]))
         expect(nullableVector.data.bytes.length).toBeGreaterThan(65536);
         expect(ftsValue(nullableVector, 0)).toBe(nullText);
         await core.insertVectors(table, { length: 1, selection: null, columns: [nullableVector] });
-        await db.insertBatch("docs", [{ a: nullText }]);
+        docTexts.push(nullText);
         const sql = "SELECT MATCH(a) AGAINST '0' m,BM25(a) AGAINST '0' s FROM docs";
         const actual = await core.execute(sql);
         if (!("batches" in actual)) throw Error("query");
-        expect(oracleRows(actual)).toEqual((await db.query(sql, { memoize: false })).rows);
+        const corpusDocs = docTexts.map((t) => [t]);
+        const scores = evalFtsBm25(corpusDocs, "0");
+        expect(oracleRows(actual)).toEqual(
+          corpusDocs.map((doc, i) => ({ m: evalFtsMatch(doc, "0"), s: scores[i] })),
+        );
         reach.reach("MATCH BM25 SQL");
         const tooLong = Array<bigint>(8191).fill(0n);
         tooLong[0] = -10n;
@@ -116,7 +118,6 @@ for (const seed of seedsFor("next-fts-array-render", [0xb805, 0xb806]))
         if (expected === undefined) throw Error("PG text array");
         expect(expected.length).toBe(16383);
         await core.execute("CREATE TABLE unicode_docs(a TEXT[])");
-        await db.execute("CREATE TABLE unicode_docs(a TEXT)");
         const unicode = core.harness.path.catalog.tableByName("unicode_docs");
         if (!unicode) throw Error("unicode table");
         await core.insertVectors(unicode, {
@@ -124,11 +125,13 @@ for (const seed of seedsFor("next-fts-array-render", [0xb805, 0xb806]))
           selection: null,
           columns: [vector({ kind: "text" }, [encoder.encode(source)])],
         });
-        await db.insertBatch("unicode_docs", [{ a: expected }]);
         const query = "SELECT MATCH(a) AGAINST 'b' m,BM25(a) AGAINST 'b' s FROM unicode_docs";
         const result = await core.execute(query);
         if (!("batches" in result)) throw Error("query");
-        expect(oracleRows(result)).toEqual((await db.query(query, { memoize: false })).rows);
+        const unicodeDocs = [[expected]];
+        expect(oracleRows(result)).toEqual([
+          { m: evalFtsMatch([expected], "b"), s: evalFtsBm25(unicodeDocs, "b")[0] },
+        ]);
       };
       if (seed & 1) await numericCases();
       for (const separator of whitespace) {
@@ -185,7 +188,6 @@ for (const seed of seedsFor("next-fts-array-render", [0xb805, 0xb806]))
       reach.assertReached();
     } finally {
       await core.close();
-      await db.close();
       await pg.close();
     }
   }, 60000);

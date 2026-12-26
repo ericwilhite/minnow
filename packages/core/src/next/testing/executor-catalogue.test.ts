@@ -2,8 +2,6 @@
 import fixtureData from "./executor-catalogue.json" with { type: "json" };
 import { PGlite } from "@electric-sql/pglite";
 import { expect, it, vi } from "vitest";
-import { MinnowDatabase } from "../../engine/database.js";
-import { MemoryBlockStore } from "../../storage/index.js";
 import { encodeValue } from "../../testing/differential-harness.js";
 import { UnsupportedPlanError } from "../errors.js";
 import { PlanningError } from "../lower/errors.js";
@@ -19,7 +17,6 @@ import {
   CATALOGUE_REFUSAL_REASONS,
   ROUND_OVERLOAD_AUTHORITY,
   type CatalogueRefusal,
-  CATALOGUE_CURRENT_AUTHORITY,
 } from "./divergences.js";
 
 interface Table {
@@ -84,7 +81,6 @@ for (const [dataset, packed] of [
           "lowered",
           "dictionary MIN/MAX configured",
           "all PG columns",
-          "current engine",
         ])
       : null;
     reach?.beginHistory();
@@ -104,17 +100,12 @@ for (const [dataset, packed] of [
     });
     await pg.waitReady;
     await pg.exec("SET TIME ZONE 'UTC'");
-    const current = new MinnowDatabase(new MemoryBlockStore(), {
-      autoCompact: false,
-      autoCollect: false,
-    });
     const compiled: string[] = [],
       refused: Array<{ id: string } & CatalogueRefusal> = [];
     try {
       for (const table of FIXTURE.datasets[dataset] ?? []) {
         await core.execute(table.ddl);
         await pg.exec(table.ddl);
-        await current.execute(table.ddl);
         if (table.rows.length === 0) continue;
         const def = core.harness.path.catalog.tableByName(table.name);
         if (def === undefined) throw new Error("missing fixture table");
@@ -129,7 +120,6 @@ for (const [dataset, packed] of [
           ),
         );
         await core.writeBatch("insertBatch", table.name, rows);
-        await current.insertBatch(table.name, rows);
         const names = def.columns.map((column) => column.name);
         const params: unknown[] = [];
         const tuples = table.rows.map(
@@ -187,7 +177,6 @@ for (const [dataset, packed] of [
       for (const query of FIXTURE.queries.filter((query) => query.dataset === dataset)) {
         const original = originalRoundSQL(query.id, query.sql);
         if (original !== null) {
-          // Record the retained legacy extension without crediting it as a PG-valid cell.
           await expect(
             pg.query(original),
             `${query.id}: ${ROUND_OVERLOAD_AUTHORITY}`,
@@ -195,14 +184,12 @@ for (const [dataset, packed] of [
           expect(() => core.prepare(original), query.id).toThrow(
             expect.objectContaining({ sqlState: "42883" }),
           );
-          expect((await current.query(original)).rows, query.id).toBeDefined();
         }
         const originalJson = originalJsonSQL(query.id, query.sql);
         if (originalJson !== null) {
           await expect(pg.query(originalJson), query.id).rejects.toMatchObject({ code: "42725" });
           const authority = await pg.query(query.sql);
           expect(authority.rows, query.id).toEqual([{ width: "30" }]);
-          expect((await current.query(query.sql)).rows, query.id).toEqual(authority.rows);
         }
         accumulatorSpy?.mockClear();
         const expectedRefusal = CATALOGUE_REFUSALS[query.id];
@@ -277,28 +264,6 @@ for (const [dataset, packed] of [
             `${query.id} row ${String(index)}, column ${String(cell)} (${String(result.columns[cell]?.name)}): next=${String(av[cell])} PG=${String(bv[cell])}; counts ${String(a.length)}/${String(b.length)}`,
           );
         }
-        const witnessSQL = CATALOGUE_CURRENT_AUTHORITY[query.id];
-        if (query.id === "guide-7" || query.id === "guide-8") {
-          const nullFree = (value: unknown): boolean =>
-            value !== null && (typeof value !== "object" || Object.values(value).every(nullFree));
-          for (const row of pgRows)
-            for (const [index, value] of Object.values(row).entries())
-              if (result.columns[index]?.type.kind === "json")
-                expect(
-                  typeof value === "string" && nullFree(JSON.parse(value)),
-                  "legacy compact-text witness must not remove NULL members",
-                ).toBe(true);
-        }
-        const legacyExpected =
-          witnessSQL === undefined
-            ? pgRows
-            : numbersForSafeBigints((await pg.query<Record<string, unknown>>(witnessSQL)).rows);
-        const legacy = await current.query(query.sql);
-        assertCatalogueOrder(query.sql, legacy.columns, legacy.rows, legacyExpected);
-        expect(
-          canonical(legacy.rows),
-          `${query.id} against independent PostgreSQL${witnessSQL === undefined ? "" : " R21 witness"}`,
-        ).toEqual(canonical(legacyExpected));
         if (enabled && query.id === "agg_3dims_20aggs") {
           reach?.reach("lowered");
           expect(
@@ -310,7 +275,6 @@ for (const [dataset, packed] of [
           ).toBe(true);
           reach?.reach("dictionary MIN/MAX configured");
           reach?.reach("all PG columns");
-          reach?.reach("current engine");
         }
         compiled.push(query.id);
       }
@@ -347,7 +311,6 @@ for (const [dataset, packed] of [
       );
     } finally {
       accumulatorSpy?.mockRestore();
-      await current.close();
       await pg.close();
       await core.close();
     }

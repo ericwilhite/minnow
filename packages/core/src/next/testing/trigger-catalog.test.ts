@@ -1,12 +1,10 @@
-/** The shipped CREATE/DROP/schema-dependency contract, persisted through native MCAT/WAL. */
-import { column, schema, table as schemaTable } from "../../engine/schema.js";
+/** Documented CREATE/DROP/schema-dependency trigger contract (docs/sql/triggers.mdx), persisted
+ * through native MCAT/WAL, with PostgreSQL (PGlite) as authority for identifier folding. */
 import { currentInput } from "../lower/ddl.js";
 import { inspectCatalog } from "../lower/catalog-schema.js";
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { MinnowDatabase } from "../../engine/database.js";
-import { MemoryBlockStore } from "../../storage/index.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, TRIGGER_CATALOG_REACH } from "../../testing/reach.js";
 import { StorageCore } from "./storage-core.js";
@@ -23,7 +21,7 @@ const accepts = async (run: () => unknown) => {
   }
 };
 for (const seed of seedsFor("next-trigger-catalog", [0xb7c4, 0xb7c5]))
-  it(`keeps shipped trigger definitions and stable dependencies seed ${String(seed)}`, async () => {
+  it(`keeps documented trigger definitions and stable dependencies seed ${String(seed)}`, async () => {
     const reach = createReach("trigger catalog", TRIGGER_CATALOG_REACH);
     await fc.assert(
       fc.asyncProperty(
@@ -37,20 +35,15 @@ for (const seed of seedsFor("next-trigger-catalog", [0xb7c4, 0xb7c5]))
         async (event, timing, name, bodies, implicit, checkpoint, repeated) => {
           reach.beginHistory();
           const native = await new StorageCore().open(),
-            old = new MinnowDatabase(new MemoryBlockStore()),
             n = q(name);
-          const both = async (sql: string) => {
-            const expected = await accepts(() => old.execute(sql));
-            expect(await accepts(() => native.execute(sql)), sql).toBe(expected);
-            return expected;
-          };
+          const runs = (sql: string) => accepts(() => native.execute(sql));
           try {
             for (const sql of [
               `CREATE TABLE src(id INT PRIMARY KEY,${n} INT,msg TEXT)`,
               "CREATE TABLE audit(msg TEXT,n INT DEFAULT 17,g INT GENERATED ALWAYS AS(n+1) STORED)",
               "CREATE TABLE target(id INT PRIMARY KEY,n INT)",
             ])
-              expect(await both(sql)).toBe(true);
+              expect(await runs(sql), sql).toBe(true);
             const source = event === "delete" ? "OLD" : "NEW",
               statements = Array.from({ length: bodies }, (_, i) =>
                 i === 0
@@ -62,7 +55,7 @@ for (const seed of seedsFor("next-trigger-catalog", [0xb7c4, 0xb7c5]))
                     : `DELETE FROM target WHERE id=${source}.id`,
               );
             const create = `CREATE TRIGGER tr ${timing.toUpperCase()} ${event.toUpperCase()} ON src BEGIN ${statements.join(";")}; END`;
-            expect(await both(create)).toBe(true);
+            expect(await runs(create), create).toBe(true);
             const def = native.harness.path.catalog.triggers[0];
             if (!def) throw new Error("missing trigger");
             expect(def.event).toBe(event);
@@ -95,13 +88,16 @@ for (const seed of seedsFor("next-trigger-catalog", [0xb7c4, 0xb7c5]))
             } finally {
               record.close();
             }
-            expect(await both(create)).toBe(false);
+            // Global trigger name uniqueness: duplicate name on same or different table is refused.
+            expect(await runs(create)).toBe(false);
             expect(
-              await both(
+              await runs(
                 "CREATE TRIGGER tr AFTER INSERT ON target BEGIN INSERT INTO audit(msg) VALUES('duplicate'); END",
               ),
             ).toBe(false);
             reach.reach("global name uniqueness");
+            // Invalid definitions per docs/sql/triggers.mdx: missing/wrong NEW/OLD ref, self-write,
+            // UPDATE on keyless table, writing generated column, unknown target column.
             const invalid = [
               `CREATE TRIGGER bad ${timing.toUpperCase()} ${event.toUpperCase()} ON src BEGIN INSERT INTO audit(msg) VALUES(${event === "insert" ? "OLD" : event === "delete" ? "NEW" : "NEW"}.missing); END`,
               `CREATE TRIGGER bad AFTER INSERT ON src BEGIN INSERT INTO src(id) VALUES(1); END`,
@@ -109,9 +105,9 @@ for (const seed of seedsFor("next-trigger-catalog", [0xb7c4, 0xb7c5]))
               `CREATE TRIGGER bad AFTER INSERT ON src BEGIN INSERT INTO audit(msg,n,g) VALUES('bad',1,9); END`,
               `CREATE TRIGGER bad AFTER INSERT ON src BEGIN UPDATE target SET missing=1; END`,
             ];
-            for (const sql of invalid) expect(await both(sql)).toBe(false);
+            for (const sql of invalid) expect(await runs(sql), sql).toBe(false);
             reach.reach("invalid definition refused");
-            // PostgreSQL lets a body insert into any table; 0.x takes only one without a key.
+            // PostgreSQL and docs/sql/triggers.mdx allow INSERT ... VALUES into any other table, keyed or keyless.
             expect(() =>
               native.lowerer.lower(
                 "CREATE TRIGGER keyed AFTER INSERT ON src BEGIN INSERT INTO target(id,n) VALUES(1,2); END",
@@ -122,15 +118,15 @@ for (const seed of seedsFor("next-trigger-catalog", [0xb7c4, 0xb7c5]))
               `ALTER TABLE src RENAME COLUMN ${n} TO renamed`,
               `ALTER TABLE src DROP COLUMN ${n}`,
               "DROP TABLE audit",
-            ])
+            ]) {
               expect(() => native.lowerer.lower(sql, native.context())).toThrow(
                 expect.objectContaining({ sqlState: "2BP01" }),
               );
-            expect(await both(`ALTER TABLE src RENAME COLUMN ${n} TO renamed`)).toBe(false);
-            expect(await both(`ALTER TABLE src DROP COLUMN ${n}`)).toBe(false);
-            expect(await both("DROP TABLE audit")).toBe(false);
+              expect(await runs(sql), sql).toBe(false);
+            }
             reach.reach("dependency refused");
-            expect(await both("ALTER TABLE audit ADD COLUMN extra TEXT")).toBe(!implicit);
+            // Adding a column to audit breaks positional INSERT VALUES(...) (`implicit`), but is safe with named columns.
+            expect(await runs("ALTER TABLE audit ADD COLUMN extra TEXT")).toBe(!implicit);
             if (checkpoint) {
               await native.harness.path.recycleLog();
               reach.reach("checkpoint");
@@ -167,15 +163,15 @@ for (const seed of seedsFor("next-trigger-catalog", [0xb7c4, 0xb7c5]))
               data.tables.length ? native.harness.path.catalog.encode() : again,
             );
             expect(optional.triggers).toEqual([def]);
-            expect(await both("DROP TRIGGER tr")).toBe(true);
+            expect(await runs("DROP TRIGGER tr")).toBe(true);
             expect(native.harness.path.catalog.triggers).toEqual([]);
-            expect(await both(create)).toBe(true);
+            expect(await runs(create)).toBe(true);
             expect(native.harness.path.catalog.triggers[0]?.id).toBeGreaterThan(def.id);
             reach.reach("identity not reused");
-            expect(await both("DROP TABLE src")).toBe(true);
+            expect(await runs("DROP TABLE src")).toBe(true);
             expect(native.harness.path.catalog.triggers).toEqual([]);
             reach.reach("owner drop");
-            expect(await both("DROP TRIGGER tr")).toBe(false);
+            expect(await runs("DROP TRIGGER tr")).toBe(false);
             reach.reach(event);
             reach.reach(timing);
             reach.reach(name === "n" ? "plain binding" : "quoted binding");
@@ -184,7 +180,6 @@ for (const seed of seedsFor("next-trigger-catalog", [0xb7c4, 0xb7c5]))
             reach.reach(repeated ? "repeated binding" : "single binding");
           } finally {
             await native.close();
-            await old.close();
           }
         },
       ),
@@ -238,31 +233,13 @@ it("folds unquoted trigger names and keeps quoted names exactly as PostgreSQL", 
 });
 
 it("keeps required trigger INSERT defaults through managed-schema changes", async () => {
-  const native = await new StorageCore().open(),
-    old = new MinnowDatabase(new MemoryBlockStore());
+  const native = await new StorageCore().open();
   try {
     await native.execute("CREATE TABLE source(n INT NOT NULL)");
     await native.execute("CREATE TABLE audit(msg TEXT,n INT NOT NULL DEFAULT 17)");
-    await old.migrate(
-      schema([
-        schemaTable("source", { n: column.integer() }),
-        schemaTable("audit", { msg: column.string().nullable(), n: column.integer().default(17) }),
-      ]),
-    );
     const sql =
       "CREATE TRIGGER uses_default AFTER INSERT ON source BEGIN INSERT INTO audit(msg) VALUES('value'); END";
     await native.execute(sql);
-    await old.execute(sql);
-    expect(
-      await accepts(() =>
-        old.migrate(
-          schema([
-            schemaTable("source", { n: column.integer() }),
-            schemaTable("audit", { msg: column.string().nullable(), n: column.integer() }),
-          ]),
-        ),
-      ),
-    ).toBe(false);
     const target = native.harness.path.catalog.tableByName("audit");
     if (!target) throw new Error("missing target");
     const { input, columns } = currentInput(target);
@@ -282,6 +259,5 @@ it("keeps required trigger INSERT defaults through managed-schema changes", asyn
     expect(native.harness.path.catalog.table(target.id)?.columns[1]?.defaultSql).toBe("17");
   } finally {
     await native.close();
-    await old.close();
   }
 });

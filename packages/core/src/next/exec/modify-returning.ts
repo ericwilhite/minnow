@@ -55,6 +55,49 @@ export function returningShape(rel: ModifyRel): {
   const width = rel.input.output.length - start - (rel.passthrough ?? 0);
   return { start, width, types: rel.input.output.slice(start).map((column) => column.type) };
 }
+/** Where the row to write is in a modification's input. */
+export interface WriteShape {
+  readonly kind: ModifyRel["kind"];
+  readonly start: number;
+  readonly width: number;
+  /** Position in the table of each assigned column. */
+  readonly assigned: readonly number[];
+}
+export const writeShape = (rel: ModifyRel, table: TableDef): WriteShape => ({
+  kind: rel.kind,
+  ...returningShape(rel),
+  assigned: rel.assigned.map((id) => table.columns.findIndex((column) => column.id === id)),
+});
+/**
+ * What the writer takes for `batch`, and the affected rows. `complete` computes the generated
+ * columns of whole rows and checks their rules.
+ */
+export async function completeWrite(
+  { kind, start, width, assigned }: WriteShape,
+  batch: Batch,
+  complete: ((rows: Batch) => Promise<readonly Vector[]>) | null,
+): Promise<{ columns: readonly Vector[]; affected: readonly Vector[] }> {
+  const write = batch.columns.slice(0, kind === "insert" ? width : start);
+  const affected = kind === "insert" ? [...batch.columns] : batch.columns.slice(start);
+  if (kind === "update" && width > 0)
+    for (const [j, position] of assigned.entries()) {
+      const value = batch.columns[j + 1];
+      if (position < 0 || !value) throw new TypeError("Missing affected assignment");
+      affected[position] = value;
+    }
+  if (kind === "delete" || width === 0 || complete === null) return { columns: write, affected };
+  const rows = await complete({ ...batch, columns: affected.slice(0, width) });
+  const done = [...rows, ...affected.slice(width)];
+  if (kind === "insert") return { columns: rows, affected: done };
+  const locator = batch.columns[0];
+  if (!locator) throw new TypeError("Missing update locator");
+  const values = assigned.map((position) => {
+    const value = rows[position];
+    if (!value) throw new TypeError("Missing completed assignment");
+    return value;
+  });
+  return { columns: [locator, ...values], affected: done };
+}
 export const returningMetadata = (rel: ModifyRel): number =>
   2048 + 64 * rel.input.output.length + 4 * MODIFY_ROWS;
 
@@ -175,9 +218,7 @@ export class ReturningWriter implements Operator {
   readonly #written: Selection;
   readonly #part: Selection;
   #project: ReturningProjector | null;
-  readonly #assigned: readonly number[];
-  readonly #start: number;
-  readonly #width: number;
+  readonly #shape: WriteShape;
   readonly #writer: ReturnType<Statement["table"]>;
   readonly #hooks: RowTriggerHooks | undefined;
   #pending: Promise<void> = Promise.resolve();
@@ -198,15 +239,10 @@ export class ReturningWriter implements Operator {
     context.arena.take(returningMetadata(rel));
     this.#written = { rows: new Uint16Array(MODIFY_ROWS), count: 0 };
     this.#part = { rows: new Uint16Array(MODIFY_ROWS), count: 0 };
-    this.#assigned = rel.assigned.map((id) =>
-      table.columns.findIndex((column) => column.id === id),
-    );
-    const shape = returningShape(rel);
+    this.#shape = writeShape(rel, table);
     this.#hooks = rowHooksFor(statement);
-    if (this.#hooks !== undefined && shape.width !== table.columns.length)
+    if (this.#hooks !== undefined && this.#shape.width !== table.columns.length)
       throw new TypeError("Row triggers need the whole row");
-    this.#start = shape.start;
-    this.#width = shape.width;
     this.#writer = statement.table(rel.tableId, {
       assigned: rel.assigned,
       onRepeat: rel.onRepeat,
@@ -269,7 +305,7 @@ export class ReturningWriter implements Operator {
           ),
         );
       const written =
-        kind !== "delete" && this.#width > 0 && this.scope
+        kind !== "delete" && this.#shape.width > 0 && this.scope
           ? await this.scope.withPrevalidated(this.table.id, writeBatch)
           : await writeBatch();
       this.counts[kind === "insert" ? "inserted" : kind === "update" ? "updated" : "deleted"] +=
@@ -299,57 +335,31 @@ export class ReturningWriter implements Operator {
     const row = this.#part.rows[0] ?? 0;
     const { kind } = this.rel;
     const view = (columns: readonly Vector[]): Vector[] =>
-      columns.slice(0, this.#width).map((column) => sortRowView(column, row));
-    const old = kind === "insert" ? null : view(batch.columns.slice(this.#start));
+      columns.slice(0, this.#shape.width).map((column) => sortRowView(column, row));
+    const old = kind === "insert" ? null : view(batch.columns.slice(this.#shape.start));
     if (kind === "delete") return { old, next: null };
     if (written !== undefined) return { old, next: view(written) };
-    const next = view(batch.columns.slice(this.#start));
+    const next = view(batch.columns.slice(this.#shape.start));
     if (kind === "update")
-      for (const [j, position] of this.#assigned.entries()) {
+      for (const [j, position] of this.#shape.assigned.entries()) {
         const value = batch.columns[j + 1];
         if (position >= 0 && value) next[position] = sortRowView(value, row);
       }
     return { old, next };
   }
-  async #prepare(
-    batch: Batch,
-  ): Promise<{ columns: readonly Vector[]; affected: readonly Vector[] }> {
-    const kind = this.rel.kind;
-    let write = batch.columns.slice(0, kind === "insert" ? this.#width : this.#start);
-    let affected = kind === "insert" ? [...batch.columns] : batch.columns.slice(this.#start);
-    if (kind === "update" && this.#width > 0) {
-      for (const [j, position] of this.#assigned.entries()) {
-        const value = batch.columns[j + 1];
-        if (position < 0 || !value) throw new TypeError("Missing affected assignment");
-        affected[position] = value;
-      }
-    }
-    if (kind !== "delete" && this.#width > 0 && this.scope) {
-      const complete = await this.scope.prepare(
-        this.table.id,
-        { ...batch, columns: affected.slice(0, this.#width) },
-        this.rel.deferGenerated === true,
-        this.pool,
-        this.grant,
-        this.signal,
-      );
-      affected = [...complete, ...affected.slice(this.#width)];
-      if (kind === "insert") write = [...complete];
-      else {
-        const locator = batch.columns[0];
-        if (!locator) throw new TypeError("Missing update locator");
-        write = [
-          locator,
-          ...this.#assigned.map((position) => {
-            const value = complete[position];
-            if (!value) throw new TypeError("Missing completed assignment");
-            return value;
-          }),
-        ];
-      }
-    } else if (kind !== "delete" && this.rel.deferGenerated)
+  #prepare(batch: Batch): Promise<{ columns: readonly Vector[]; affected: readonly Vector[] }> {
+    const { scope } = this;
+    const generated = this.rel.deferGenerated === true;
+    if (!scope && generated && this.rel.kind !== "delete")
       throw new TypeError("Generated writes need their admitted row-rule scope");
-    return { columns: write, affected };
+    return completeWrite(
+      this.#shape,
+      batch,
+      scope
+        ? (rows) =>
+            scope.prepare(this.table.id, rows, generated, this.pool, this.grant, this.signal)
+        : null,
+    );
   }
   ready() {
     return this.#pending;

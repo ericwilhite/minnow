@@ -19,7 +19,7 @@
  * `migrate()` is held too, but as a plan that changes nothing.
  */
 import { afterAll, expect, it, vi } from "vitest";
-import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { column, schema, table } from "../../engine/schema.js";
 import {
   ADMINISTRATION_WINDOW_REACH,

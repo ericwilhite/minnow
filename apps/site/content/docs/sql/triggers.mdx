@@ -38,6 +38,7 @@ END
 - **Granularity:** `FOR EACH ROW` (optional — all triggers run per row).
 - **Row references:** `NEW.<column>` on `INSERT` and `UPDATE`; `OLD.<column>` on `UPDATE` and `DELETE`.
 - **Body statements:** one or more semicolon-separated `INSERT ... VALUES`, `UPDATE`, or `DELETE` statements inside `BEGIN ... END` (no `$1` query parameters, `ON CONFLICT`, `RETURNING`, `FROM`/`USING`, or `SAVEPOINT`).
+- **Column lists:** an `INSERT` in a body names its columns, or gives a value for every column of the table (SQLSTATE `42601` otherwise).
 - **Target table rules:** a trigger cannot write to its own table (SQLSTATE `0A000`). A trigger can `INSERT ... VALUES` into any other table; trigger `UPDATE` and `DELETE` need a table with a `PRIMARY KEY`.
 
 ### Writing to a table that has a trigger
@@ -68,6 +69,12 @@ A few forms are not supported yet and fail with SQLSTATE `0A000`:
   foreign-key action writes a table with triggers, or when a `BEFORE` trigger writes rows that
   reference the table itself. The same can happen with an `ON DELETE SET DEFAULT` or `ON UPDATE`
   action. Leave the clause out, and read the rows with a `SELECT` in the same transaction.
+- `MATCH`, or a subquery that reads no column of the rows around it (such as
+  `(SELECT MAX(id) FROM notes)`), in the statement or in a trigger body, in the same cases: when a
+  trigger body fires another trigger, and so on. Run the subquery first and pass its value.
+- A `CHECK` or generated column that builds text, `NUMERIC`, or JSON values (such as
+  `UPPER(name)` or `code LIKE 'A%'`), in the same cases, on any table the statement or its triggers
+  write. A comparison of plain columns, such as `status <> 'x'`, is fine.
 - A statement that writes several rows and takes numbers from a sequence that one of its `BEFORE`
   triggers also uses. Write one row per statement, use an `AFTER` trigger, or use two sequences.
 

@@ -146,3 +146,21 @@ it.each(seedsFor("next-json-table-null-declarations", [0xb617, 0xb618]))(
   },
   120_000,
 );
+
+it("keeps every digit of a number, as PG", async () => {
+  const whole = ["9007199254740993", "-9223372036854775808", "5"];
+  const numbers = [...whole, "1.0000000000000001", "9007199254740993.0001", "0.1", "1e2", '"7"'];
+  for (const [type, values] of [
+    ["NUMERIC", numbers],
+    ["NUMERIC(35,16)", numbers],
+    ["TEXT", numbers],
+    ["DOUBLE PRECISION", numbers],
+    ["BIGINT", whole],
+  ] as const) {
+    const json = `[${values.map((value) => `{"v":${value}}`).join()}]`;
+    const sql = `SELECT v::text AS v FROM JSON_TABLE('${json}', '$[*]' COLUMNS (v ${type} PATH '$.v')) AS j`;
+    const result = await core.execute(sql);
+    if (!("batches" in result)) throw new Error("Expected JSON_TABLE query");
+    expect(oracleRows(result), type).toEqual((await pg.query(sql)).rows);
+  }
+});

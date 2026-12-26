@@ -13,7 +13,7 @@
  * Limits: simulated files and IndexedDB, one owner.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { createReach, INTEGRITY_UNDER_WRITES_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { DATA_ALIGN, type DataRange } from "../storage/contract.js";

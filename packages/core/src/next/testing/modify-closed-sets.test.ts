@@ -2,8 +2,7 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { MinnowDatabase, type CreateTableInput } from "../../engine/database.js";
-import { MemoryBlockStore } from "../../storage/index.js";
+import type { CreateTableInput } from "../../engine/catalog-mutations.js";
 import { seedsFor } from "../../testing/seeds.js";
 import {
   createReach,
@@ -28,7 +27,6 @@ for (const seed of seedsFor("next-modify-closed-sets", [0xb5ce]))
         async (check, generated, n) => {
           reach.beginHistory();
           const core = await new StorageCore().open(),
-            old = new MinnowDatabase(new MemoryBlockStore()),
             pg = new PGlite();
           const input: CreateTableInput = {
             name: "closed_rows",
@@ -52,7 +50,6 @@ for (const seed of seedsFor("next-modify-closed-sets", [0xb5ce]))
           };
           try {
             await core.createTable(input);
-            await old.createTable(input);
             // A PG CHECK is the equivalent accepted-value law; native identity stays column based.
             await pg.exec(
               `CREATE TABLE closed_rows(id BIGINT PRIMARY KEY,tag TEXT CHECK(tag IN ('ok','é')),n BIGINT${generated ? ",g BIGINT GENERATED ALWAYS AS(n+1) STORED" : ""}${check ? ",CONSTRAINT positive CHECK(n>0)" : ""})`,
@@ -63,7 +60,6 @@ for (const seed of seedsFor("next-modify-closed-sets", [0xb5ce]))
             if (!tag) throw new Error("tag");
             const all = async (sql: string) => {
               await core.execute(sql);
-              await old.execute(sql);
               await pg.exec(sql);
             };
             const values = Array.from(
@@ -86,7 +82,6 @@ for (const seed of seedsFor("next-modify-closed-sets", [0xb5ce]))
                 tableId: table.id,
                 columnId: tag.id,
               });
-              await expect(old.execute(sql)).rejects.toThrow(/must be one of/);
               await expect(pg.exec(sql)).rejects.toMatchObject({ code: "23514" });
             }
             reach.reach("INSERT");
@@ -97,7 +92,6 @@ for (const seed of seedsFor("next-modify-closed-sets", [0xb5ce]))
             // Same closed column, distinguish first invalid physical row after a valid prefix.
             const bad = `INSERT INTO closed_rows(id,tag,n) VALUES ${Array.from({ length: n }, (_, k) => `(${String(k + 100)},'ok',1)`).join(",")},(900,'bad',1),(901,'worse',1)`;
             await expect(core.execute(bad)).rejects.toMatchObject({ columnId: tag.id, row: n });
-            await expect(old.execute(bad)).rejects.toThrow(`tag[${String(n)}] must be one of`);
             await expect(pg.exec(bad)).rejects.toMatchObject({ code: "23514" });
             reach.reach("first invalid row");
             const after = await core.execute("SELECT * FROM closed_rows ORDER BY id");
@@ -117,13 +111,10 @@ for (const seed of seedsFor("next-modify-closed-sets", [0xb5ce]))
               "INSERT INTO closed_rows(id,tag,n) VALUES(1,'é',1) ON CONFLICT(id) DO UPDATE SET tag=EXCLUDED.tag,n=EXCLUDED.n",
             );
             const rows = await core.execute("SELECT * FROM closed_rows ORDER BY id"),
-              shipped = await old.execute("SELECT * FROM closed_rows ORDER BY id"),
               expected = await pg.query<Record<string, unknown>>(
                 "SELECT * FROM closed_rows ORDER BY id",
               );
-            if (rows.kind !== "rows" || !("batches" in rows) || shipped.kind !== "rows")
-              throw new Error("rows");
-            expect(oracleRows(rows)).toEqual(shipped.result.rows);
+            if (rows.kind !== "rows" || !("batches" in rows)) throw new Error("rows");
             expect(oracleRows(rows)).toEqual(
               expected.rows.map((r) =>
                 Object.fromEntries(
@@ -137,7 +128,6 @@ for (const seed of seedsFor("next-modify-closed-sets", [0xb5ce]))
             expect(core.spill.bytesInUse).toBe(0);
           } finally {
             await core.close();
-            await old.close();
             await pg.close();
           }
           expect(core.harness.governor.usedBytes).toBe(0);

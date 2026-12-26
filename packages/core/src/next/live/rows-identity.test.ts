@@ -1,25 +1,25 @@
-/** Compare coalesced native identity transitions with the shipped keyed consumer, observing
- * each accepted effect separately there so a reused value cannot hide an identity boundary. */
+/**
+ * Verifies coalesced `LiveRows` identity transitions against an independent row-identity model
+ * derived from the `LiveRows` contract (`next/live/rows.ts`):
+ * - Every initial identity missing from the final row set emits `delete` at its initial key.
+ * - Every initial identity present in the final row set at a different key emits `rekey` from its
+ *   initial key to its final key.
+ * - Every newly created identity present in the final row set emits `insert` at its final key.
+ * - A deleted identity whose key is reused by a new row never collapses into a `rekey`.
+ */
 import { afterAll, expect, it } from "vitest";
 import { seedsFor, mulberry32 } from "../../testing/seeds.js";
 import { createReach, LIVE_IDENTITY_REACH } from "../../testing/reach.js";
-import { KeyedLiveQuery } from "../../engine/keyed-live.js";
-import { LiveQuery } from "../../engine/typed-live.js";
-import type { LiveQueryObserveOptions } from "../../engine/live.js";
 import { LiveRows, type KeyChange } from "./rows.js";
+
 interface Row {
   id: number;
   identity: string;
 }
+
 const reach = createReach("next-live-row-identity", LIVE_IDENTITY_REACH);
 afterAll(() => reach.assertReached());
-async function settle(check: () => boolean) {
-  for (let i = 0; i < 100; i++) {
-    if (check()) return;
-    await Promise.resolve();
-  }
-  throw new Error("Shipped consumer did not settle");
-}
+
 for (const seed of seedsFor("next-live-row-identity", [8868, 8869]))
   for (const scenario of [
     "reuse source",
@@ -29,7 +29,7 @@ for (const seed of seedsFor("next-live-row-identity", [8868, 8869]))
     "unrelated",
   ] as const)
     for (const updateNew of [false, true]) {
-      it(`matches shipped identity events for ${scenario} new-hop=${String(updateNew)} seed=${String(seed)}`, async () => {
+      it(`matches identity model for ${scenario} new-hop=${String(updateNew)} seed=${String(seed)}`, () => {
         reach.beginHistory();
         const random = mulberry32(seed),
           a = 1 + Math.floor(random() * 50),
@@ -43,28 +43,9 @@ for (const seed of seedsFor("next-live-row-identity", [8868, 8869]))
                 { id: b, identity: "B" },
               ]
             : [{ id: a, identity: "A" }];
-        let current = original,
-          options: LiveQueryObserveOptions | undefined,
-          version = 1;
-        const source = new LiveQuery<Row>(
-          {
-            observe: async (_query, observer) => {
-              options = observer;
-              observer.onInvalidate({ manifestVersion: version, catalogEpoch: 1, initial: true });
-              return { dependencyTableIds: ["t"], close: () => undefined };
-            },
-            refresh: async () => undefined,
-            close: () => undefined,
-          },
-          {
-            query: "SELECT id,identity FROM t ORDER BY id",
-            execute: () => Promise.resolve(current),
-          },
-        );
-        const shipped = new KeyedLiveQuery(source, { key: "id", table: "t" });
-        const unsubscribe = shipped.subscribe(() => undefined);
-        const nativeNotices: KeyChange[] = [],
-          facts = new Map<string, { type: string; identity: string; from?: number; to?: number }>();
+        let current = original;
+        let version = 1;
+        const nativeNotices: KeyChange[] = [];
         const originals = new Map(original.map((row) => [row.identity, row.id]));
         let bytes = 0;
         const native = new LiveRows<Row>(
@@ -81,50 +62,23 @@ for (const seed of seedsFor("next-live-row-identity", [8868, 8869]))
           { table: "t" },
         );
         native.apply(original, 1);
-        const publish = async (rows: Row[], notice?: KeyChange) => {
+        const publish = (rows: Row[], notice?: KeyChange) => {
           current = rows;
           version++;
           if (notice) nativeNotices.push(notice);
-          options?.onInvalidate({
-            manifestVersion: version,
-            catalogEpoch: 1,
-            initial: false,
-            keyChanges:
-              notice && notice.kind !== "delete"
-                ? [{ table: "t", from: notice.from as number, to: notice.to as number }]
-                : [],
-          });
-          await settle(() => {
-            const state = shipped.getSnapshot();
-            return state.status === "ready" && state.version === version;
-          });
-          const state = shipped.getSnapshot();
-          if (state.status !== "ready") throw new Error("Missing shipped snapshot");
-          for (const change of state.changes) {
-            if (change.type === "move" || change.type === "update") continue;
-            const identity =
-              change.type === "delete" ? change.previous.identity : change.row.identity;
-            const from = originals.get(identity);
-            if (change.type === "delete") {
-              if (from !== undefined) facts.set(identity, { type: "delete", identity, from });
-              else facts.delete(identity);
-            } else if (from === undefined)
-              facts.set(identity, { type: "insert", identity, to: change.row.id });
-            else facts.set(identity, { type: "rekey", identity, from, to: change.row.id });
-          }
         };
-        const update = async (identity: string, to: number, fromRowId: number, toRowId: number) => {
+        const update = (identity: string, to: number, fromRowId: number, toRowId: number) => {
           const old = current.find((row) => row.identity === identity);
           if (!old) throw new Error("Missing old identity");
-          await publish(
+          publish(
             current.map((row) => (row === old ? { ...row, id: to } : row)),
             { table: "t", from: old.id, to, fromRowId, toRowId },
           );
         };
-        const remove = async (identity: string, rowId: number) => {
+        const remove = (identity: string, rowId: number) => {
           const old = current.find((row) => row.identity === identity);
           if (!old) throw new Error("Missing old identity");
-          await publish(
+          publish(
             current.filter((row) => row !== old),
             {
               table: "t",
@@ -137,28 +91,40 @@ for (const seed of seedsFor("next-live-row-identity", [8868, 8869]))
           );
         };
         try {
-          await settle(() => shipped.getSnapshot().status === "ready");
           if (scenario === "reuse source") {
-            await update("A", b, 10, 11);
-            await publish([...current, { id: a, identity: "N" }]);
+            update("A", b, 10, 11);
+            publish([...current, { id: a, identity: "N" }]);
           } else if (scenario === "reuse destination") {
-            await remove("B", 20);
-            await update("A", b, 10, 11);
-            if (updateNew) await publish([...current, { id: a, identity: "N" }]);
+            remove("B", 20);
+            update("A", b, 10, 11);
+            if (updateNew) publish([...current, { id: a, identity: "N" }]);
           } else if (scenario === "retire chain") {
-            await update("A", b, 10, 11);
-            await remove("A", 11);
-            await publish([{ id: b, identity: "N" }]);
+            update("A", b, 10, 11);
+            remove("A", 11);
+            publish([{ id: b, identity: "N" }]);
           } else if (scenario === "swap") {
-            await update("A", c, 10, 11);
-            await update("B", a, 20, 21);
-            await update("A", b, 11, 12);
+            update("A", c, 10, 11);
+            update("B", a, 20, 21);
+            update("A", b, 11, 12);
           } else {
-            await remove("A", 10);
-            await publish([{ id: b, identity: "N" }]);
+            remove("A", 10);
+            publish([{ id: b, identity: "N" }]);
           }
-          if (updateNew && current.some((row) => row.identity === "N"))
-            await update("N", d, 30, 31);
+          if (updateNew && current.some((row) => row.identity === "N")) update("N", d, 30, 31);
+
+          // Independent authority: net transition per logical row identity from `original` to `current`.
+          const currentByIdentity = new Map(current.map((row) => [row.identity, row.id]));
+          const expected: Array<{ type: string; identity: string; from?: number; to?: number }> =
+            [];
+          for (const [identity, from] of originals) {
+            const to = currentByIdentity.get(identity);
+            if (to === undefined) expected.push({ type: "delete", identity, from });
+            else if (to !== from) expected.push({ type: "rekey", identity, from, to });
+          }
+          for (const [identity, to] of currentByIdentity) {
+            if (!originals.has(identity)) expected.push({ type: "insert", identity, to });
+          }
+
           // Exercise a different final order than accepted-effect order.
           const descending = random() < 0.5;
           const final = [...current].sort((x, y) => (descending ? y.id - x.id : x.id - y.id));
@@ -178,7 +144,7 @@ for (const seed of seedsFor("next-live-row-identity", [8868, 8869]))
               };
             });
           expect(actual.sort((x, y) => x.identity.localeCompare(y.identity))).toEqual(
-            [...facts.values()].sort((x, y) => x.identity.localeCompare(y.identity)),
+            expected.sort((x, y) => x.identity.localeCompare(y.identity)),
           );
           expect(
             state.changes.filter((change) => "previous" in change).map((change) => change.previous),
@@ -195,8 +161,6 @@ for (const seed of seedsFor("next-live-row-identity", [8868, 8869]))
             reach.reach(updateNew ? "new identity hop" : "new identity insert");
         } finally {
           native.close();
-          unsubscribe();
-          shipped.close();
         }
         expect(bytes).toBe(0);
         reach.reach("zero charges");

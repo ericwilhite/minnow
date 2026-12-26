@@ -23,7 +23,7 @@ import {
   type AnyTable,
   type SchemaDefinition,
 } from "../../engine/schema.js";
-import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { ADDED_MIGRATE_REACH, createReach } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";

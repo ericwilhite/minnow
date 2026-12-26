@@ -526,6 +526,11 @@
   },
   {
     "file": "query.ts",
+    "message": "Generated column X cannot reference a generated column: X",
+    "state": "42P17"
+  },
+  {
+    "file": "query.ts",
     "message": "Multiple ON X clauses are not allowed",
     "state": "42601"
   },
@@ -597,7 +602,7 @@
   {
     "file": "query.ts",
     "message": "RETURNING cannot use aggregate functions",
-    "state": "0A000"
+    "state": "42803"
   },
   {
     "file": "query.ts",
@@ -1003,6 +1008,11 @@
     "file": "repeated-columns.ts",
     "message": "common column name \"X\" appears more than once in right table",
     "state": "42702"
+  },
+  {
+    "file": "schema-expressions.ts",
+    "message": "Generated column X.X cannot reference a generated column: X",
+    "state": "42P17"
   },
   {
     "file": "sql-casts.ts",

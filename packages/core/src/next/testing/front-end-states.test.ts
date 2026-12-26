@@ -72,6 +72,11 @@ const SETUP = ["CREATE TABLE a (id integer, v integer)", "CREATE TABLE b (id int
  * refusal of SQL PostgreSQL runs (0A000).
  */
 const CASES: ReadonlyArray<readonly [sql: string, message: string, source?: "published"]> = [
+  ["UPDATE a SET v = 1 RETURNING count(*)", "RETURNING cannot use aggregate functions"],
+  [
+    "CREATE TABLE t (a int, b int GENERATED ALWAYS AS (a + 1) STORED, c int GENERATED ALWAYS AS (b + 1) STORED)",
+    "cannot reference a generated column: b",
+  ],
   [
     "CREATE TABLE dup_fk(n INT REFERENCES a(id) ON UPDATE CASCADE ON UPDATE NO ACTION)",
     "Multiple ON UPDATE clauses are not allowed",

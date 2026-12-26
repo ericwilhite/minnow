@@ -3,7 +3,6 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
-import { currentEngine } from "../../testing/differential-current.js";
 import { seedsFor } from "../../testing/seeds.js";
 import {
   createReach,
@@ -14,7 +13,6 @@ import { NativeChildInputs } from "../owner/child-inputs.js";
 import { batch, ints } from "../write/test-support.js";
 import { referentialFixture } from "./referential.test-support.js";
 function state(error: unknown): string {
-  if (error instanceof Error && error.name === "UniqueConstraintError") return "23505";
   if (typeof error === "object" && error !== null) {
     if ("sqlState" in error && typeof error.sqlState === "string") return error.sqlState;
     if ("code" in error && typeof error.code === "string") return error.code;
@@ -24,7 +22,6 @@ function state(error: unknown): string {
 for (const seed of seedsFor("next-native-follow-groups", [0xb66b, 0xb66c]))
   it(`checks whole original follow groups before returning to AFTER seed ${String(seed)}`, async () => {
     const pg = new PGlite(),
-      shipped = await currentEngine("memory"),
       reach = createReach("native follow groups", NATIVE_FOLLOW_GROUP_REACH);
     try {
       await fc.assert(
@@ -71,14 +68,10 @@ for (const seed of seedsFor("next-native-follow-groups", [0xb66b, 0xb66c]))
                 }
                 reach.reach("explicit CASCADE PG");
               } else {
-                await shipped.run({ kind: "sql", sql: "DROP TABLE IF EXISTS c" });
-                await shipped.run({ kind: "sql", sql: "DROP TABLE IF EXISTS p" });
-                for (const s of setup) await shipped.run({ kind: "sql", sql: s });
-                try {
-                  await shipped.run({ kind: "sql", sql });
-                } catch (e) {
-                  expected = state(e);
-                }
+                // Product authority (engine/rekeying.mdx): omitted ON UPDATE follows the whole
+                // original target group before uniqueness verification, so a permutation succeeds
+                // and a collapsing generated value fails with 23505.
+                expected = bad ? "23505" : null;
                 reach.reach("omitted follow shipped");
               }
               let actual: string | null = null,
@@ -152,7 +145,6 @@ for (const seed of seedsFor("next-native-follow-groups", [0xb66b, 0xb66c]))
       reach.assertReached();
     } finally {
       await pg.close();
-      await shipped.close();
     }
   }, 120000);
 

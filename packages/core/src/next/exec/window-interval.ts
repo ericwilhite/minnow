@@ -9,12 +9,17 @@
  * come out in the opposite order of their keys (30 January 10:00 and 31 January 09:00 plus a
  * month are 28 February 10:00 and 09:00). PostgreSQL's frame edges only move forward, so a
  * target never falls behind the target before it.
+ *
+ * PostgreSQL adds the offset only to compare the result with a key: once an edge has passed the
+ * last non-NULL key, later rows compare nothing and cannot overflow. A DATE key is compared as a
+ * timestamp, so a date past the timestamp range is an error on its own, whatever the offset.
  */
 import type { PhysicalType } from "../types.js";
 import {
   DATE_NEG_INFINITY,
   DATE_POS_INFINITY,
   MICROS_PER_DAY_BIG,
+  TIMESTAMP_END,
   TIMESTAMP_NEG_INFINITY,
   TIMESTAMP_POS_INFINITY,
 } from "../temporal.js";
@@ -25,6 +30,8 @@ import { addCalendar } from "./kernels/calendar-add.js";
 
 const SAFE = 9007199254740991;
 const MICROS_PER_DAY = Number(MICROS_PER_DAY_BIG);
+/** The first finite date after the last timestamp; the first date is also the first timestamp. */
+const DATE_END = Number(TIMESTAMP_END / MICROS_PER_DAY_BIG);
 
 /** An INTERVAL frame offset; `FrameBound.offset` then holds only its sign. */
 export interface IntervalOffset {
@@ -48,12 +55,15 @@ export function intervalSign(offset: IntervalOffset, key: TemporalKey): number {
   return total < 0n ? -1 : total > 0n ? 1 : 0;
 }
 
-/** A key's microseconds as a double (±Infinity for an infinite date or timestamp). */
+/**
+ * A key's microseconds as a double: ±Infinity for an infinite date or timestamp, NaN for a
+ * finite date that no timestamp can hold.
+ */
 export function keyMicros(kind: TemporalKey, value: number, big: bigint | null): number {
   if (kind === "date") {
     if (value === DATE_NEG_INFINITY) return Number.NEGATIVE_INFINITY;
     if (value === DATE_POS_INFINITY) return Number.POSITIVE_INFINITY;
-    return value * MICROS_PER_DAY;
+    return value < DATE_END ? value * MICROS_PER_DAY : Number.NaN;
   }
   if (big === TIMESTAMP_NEG_INFINITY) return Number.NEGATIVE_INFINITY;
   if (big === TIMESTAMP_POS_INFINITY) return Number.POSITIVE_INFINITY;
@@ -72,17 +82,22 @@ export function pastSafe(value: number): boolean {
 
 /**
  * One frame bound's targets, row by row along the sort direction. `value` is the target as a
- * double, ±Infinity, or NaN where PostgreSQL's addition leaves the timestamp range; `big` is
- * exact when `value` is past 2^53.
+ * double or ±Infinity; `big` is exact when `value` is past 2^53. NaN is PostgreSQL's error: the
+ * partition's first target, or the row's own key, is outside the timestamp range.
  */
 export class IntervalTarget {
   value = Number.NaN;
   big = 0n;
+  /**
+   * Set from the first row whose own target leaves the timestamp range; `value` keeps the
+   * target before it. PostgreSQL refuses the row unless that target is past every non-NULL key,
+   * and then no later one matters.
+   */
+  overflowed = false;
   readonly #sign: 1 | -1;
   /** The offset when it has no months: a constant number of microseconds. */
   readonly #constant: number | null;
   readonly #infinite: boolean;
-  #started = false;
   #next = 0n;
 
   constructor(
@@ -107,22 +122,18 @@ export class IntervalTarget {
         : this.#sign * Number(micros);
   }
 
-  /** Starts a partition. */
-  reset(): void {
-    this.#started = false;
-  }
-
   /** The next non-NULL row's target from its key (`micros` as `keyMicros` gives it). */
   next(micros: number, exact: bigint | null): void {
-    let value = this.#shifted(micros, exact);
-    if (this.#started && !Number.isNaN(this.value)) {
-      const order = this.#order(value);
-      if (this.descending ? order > 0 : order < 0) {
-        value = this.value;
-        this.#next = this.big;
-      }
+    if (Number.isNaN(micros)) this.value = Number.NaN;
+    const value = this.#shifted(micros, exact);
+    if (Number.isNaN(value)) {
+      this.overflowed = true;
+      return;
     }
-    this.#started = true;
+    if (!Number.isNaN(this.value)) {
+      const order = this.#order(value);
+      if (this.descending ? order > 0 : order < 0) return;
+    }
     this.value = value;
     this.big = this.#next;
   }
@@ -136,6 +147,7 @@ export class IntervalTarget {
 
   #shifted(micros: number, exact: bigint | null): number {
     this.#next = 0n;
+    if (Number.isNaN(micros)) return micros;
     if (this.#infinite) {
       const target = this.#sign * Number.POSITIVE_INFINITY;
       // The two infinities cancel: PostgreSQL admits every row.
@@ -162,7 +174,6 @@ export class IntervalTarget {
         BigInt(this.#sign) * rest,
       );
     } catch (error) {
-      // Raised when a frame reads it: PostgreSQL stops before rows that no result needs.
       if (error instanceof DatetimeOverflowError) return Number.NaN;
       throw error;
     }
@@ -185,7 +196,7 @@ export function compareTarget(
   return less === descending ? 1 : -1;
 }
 
-/** PostgreSQL's error for a target outside the timestamp range. */
+/** PostgreSQL's error for a key or a target outside the timestamp range. */
 export function targetOverflow(): DatetimeOverflowError {
   return new DatetimeOverflowError("timestamp out of range");
 }

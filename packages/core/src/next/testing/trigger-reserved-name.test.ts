@@ -1,9 +1,7 @@
-/** The internal RI namespace is an explicit 1.0 cutover refusal, not PG OID emulation. */
+/** The internal RI namespace is an explicit 1.0 refusal (docs/sql/triggers.mdx, SQLSTATE 42939). */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { MinnowDatabase } from "../../engine/database.js";
-import { MemoryBlockStore } from "../../storage/index.js";
 import { createReach, TRIGGER_RESERVED_NAME_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { StorageCore } from "./storage-core.js";
@@ -30,21 +28,17 @@ for (const seed of seedsFor("next-trigger-reserved-name", [0xb7c8, 0xb7c9]))
               token = quoted ? quote(name) : name,
               resolved = quoted ? name : name.toLowerCase(),
               reserved = resolved.startsWith("RI_ConstraintTrigger_"),
-              native = await new StorageCore().open(),
-              shipped = new MinnowDatabase(new MemoryBlockStore());
+              native = await new StorageCore().open();
             let pgCreated = false;
             try {
-              for (const db of [native, shipped]) {
-                await db.execute("CREATE TABLE src(n INT)");
-                await db.execute("CREATE TABLE audit(n INT)");
-              }
+              await native.execute("CREATE TABLE src(n INT)");
+              await native.execute("CREATE TABLE audit(n INT)");
               const sql = `CREATE TRIGGER ${token} AFTER INSERT ON src BEGIN INSERT INTO audit(n) VALUES(NEW.n); END`;
-              // Both authorities accept the name. Only 1.0 reserves this exact resolved prefix.
+              // PostgreSQL accepts all these names; 1.0 reserves the exact resolved prefix RI_ConstraintTrigger_.
               await pg.exec(
                 `CREATE TRIGGER ${token} AFTER INSERT ON src FOR EACH ROW EXECUTE FUNCTION mark()`,
               );
               pgCreated = true;
-              await shipped.execute(sql);
               if (reserved) {
                 expect(() => native.lowerer.lower(sql, native.context())).toThrow(
                   expect.objectContaining({ sqlState: "42939" }),
@@ -64,7 +58,6 @@ for (const seed of seedsFor("next-trigger-reserved-name", [0xb7c8, 0xb7c9]))
             } finally {
               if (pgCreated) await pg.exec(`DROP TRIGGER ${quote(resolved)} ON src`);
               await native.close();
-              await shipped.close();
             }
           },
         ),

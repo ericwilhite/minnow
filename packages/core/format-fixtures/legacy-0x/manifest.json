@@ -1,5 +1,6 @@
 {
   "description": "Frozen Minnow 0.x stored-format fixtures written by the real 0.x engine (IndexedDbBlockStore I8, OpfsBlockStore O13, MinnowDatabase.exportSnapshot) before 0.x removal. Used to prove 1.0 refuses 0.x data without mutating a single byte.",
+  "releasedWriters": "released-writers.json.gz holds one `orders` table (two rows) written by each named @minnowdb/core package from npm: every IndexedDB schema a 0.x release wrote (I6 was never released) and the OPFS layouts older than the frozen opfs-layout6..13 fixtures.",
   "indexedDbSchemaVersion": 8,
   "opfsLayoutFormatVersion": 13,
   "snapshotArtifactsImportedToIdb": [
@@ -25,6 +26,10 @@
     "indexeddb-0x-snapshots.json.gz": {
       "bytes": 146054,
       "sha256": "d8354f4c35ed7d0e8b794d8071ec95743779ff51efb397c8750257b829caba44"
+    },
+    "released-writers.json.gz": {
+      "bytes": 8344,
+      "sha256": "820d675124afc3c9e1d640fab84b4ffd04cb23b8a2673a4c960f020a8cea249e"
     }
   }
 }

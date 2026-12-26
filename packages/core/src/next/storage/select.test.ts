@@ -1,6 +1,5 @@
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { describe, expect, it } from "vitest";
-import { encodeSegment } from "../../storage/opfs/files.js";
 import { encodeStoreName } from "../store-name.js";
 import {
   LegacyDataError,
@@ -181,15 +180,16 @@ describe("backend choice", () => {
 
   it("refuses the pre-reset engine's data, in OPFS or IndexedDB, before creating anything (finding 3)", async () => {
     const name = "orders é/1";
+    const encodedLegacyName = "orders%20%C3%A9%2F1";
     const root = directory();
     await (
       await root.getDirectoryHandle("minnowdb", { create: true })
-    ).getDirectoryHandle(encodeSegment(name), { create: true });
+    ).getDirectoryHandle(encodedLegacyName, { create: true });
     const opfs = chooseBackend(name, withOpfs(root), new SimLocks());
     await expect(opfs).rejects.toThrow(LegacyDataError);
     await expect(opfs).rejects.toMatchObject({
       store: "opfs",
-      location: `minnowdb/${encodeSegment(name)}`,
+      location: `minnowdb/${encodedLegacyName}`,
     });
     expect([...root.children.keys()]).toEqual(["minnowdb"]);
 
@@ -453,9 +453,24 @@ describe("backend choice", () => {
     );
   });
 
-  it("encodes legacy names exactly as the pre-reset engine did", () => {
-    for (const name of ["db", ".hidden", "a.b", "spaces and/slashes", "é", "日本", "x%y", "-_."])
-      expect(encodeLegacySegment(name), name).toBe(encodeSegment(name));
+  it("encodes legacy names using the frozen 0.x OPFS path encoding", () => {
+    // Frozen vectors from 0.x storage/opfs/files.ts `encodeSegment`: `[A-Za-z0-9_-]` and
+    // non-leading `.` pass through, empty string encodes as `%`, everything else as uppercase UTF-8 `%XX`.
+    const vectors: ReadonlyArray<readonly [string, string]> = [
+      ["", "%"],
+      ["db", "db"],
+      [".hidden", "%2Ehidden"],
+      ["a.b", "a.b"],
+      ["orders é/1", "orders%20%C3%A9%2F1"],
+      ["spaces and/slashes", "spaces%20and%2Fslashes"],
+      ["é", "%C3%A9"],
+      ["日本", "%E6%97%A5%E6%9C%AC"],
+      ["x%y", "x%25y"],
+      ["-_.", "-_."],
+    ];
+    for (const [name, expected] of vectors) {
+      expect(encodeLegacySegment(name), name).toBe(expected);
+    }
   });
 
   it("is memory only where neither exists (Safari Lockdown Mode)", async () => {

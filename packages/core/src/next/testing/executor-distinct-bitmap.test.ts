@@ -7,7 +7,6 @@ import { PGlite } from "@electric-sql/pglite";
 import { expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach } from "../../testing/reach.js";
-import { currentEngine } from "../../testing/differential-current.js";
 import { HybridAggregateOperator } from "../exec/agg/hybrid.js";
 import { DistinctSet } from "../exec/agg/distinct.js";
 import { createExecutor } from "../exec/create.js";
@@ -18,8 +17,7 @@ it.each(seedsFor("next-executor-distinct-bitmap", [0xe245, 0xe246]))(
   "matches PG with word boundaries, filters and late groups (seed %i)",
   async (seed) => {
     const core = await new StorageCore(8192).open(),
-      pg = new PGlite(),
-      current = await currentEngine("memory");
+      pg = new PGlite();
     const reach = createReach("SQL distinct bitmap", [
       "memory",
       "stored",
@@ -50,7 +48,6 @@ it.each(seedsFor("next-executor-distinct-bitmap", [0xe245, 0xe246]))(
         const sql = `CREATE TABLE ${name}(g INTEGER,t TEXT,v DOUBLE PRECISION,d NUMERIC(12,2))`;
         await core.execute(sql);
         await pg.exec(sql);
-        await current.run({ kind: "sql", sql });
         if (name === "e") continue;
         const rows = Array.from({ length: 5121 }, (_, i) => ({
           g: i % 31 === 0 ? null : name === "x" && i >= 4096 ? i % 100 : i % 10,
@@ -59,7 +56,6 @@ it.each(seedsFor("next-executor-distinct-bitmap", [0xe245, 0xe246]))(
           d: i % 19 === 0 ? null : `${String(i % 257)}.${i % 2 ? "50" : "5"}`,
         }));
         await core.writeBatch("insertBatch", name, rows);
-        await current.run({ kind: "insertBatch", table: name, rows });
         for (let from = 0; from < rows.length; from += 128) {
           const part = rows.slice(from, from + 128);
           await pg.query(
@@ -83,9 +79,6 @@ it.each(seedsFor("next-executor-distinct-bitmap", [0xe245, 0xe246]))(
             if (!name) throw new Error("fixture");
             const sql = `SELECT g,COUNT(DISTINCT t) AS nt,COUNT(DISTINCT v) AS nv${numeric ? ",COUNT(DISTINCT d) AS nd" : ""}${filtered ? ",COUNT(DISTINCT t) FILTER (WHERE v>100) AS nf" : ""} FROM ${name} GROUP BY g ORDER BY g NULLS FIRST`;
             const expected = (await pg.query<Record<string, unknown>>(sql)).rows;
-            const old = await current.run({ kind: "sql", sql });
-            expect(old.kind).toBe("rows");
-            expect(old.rows).toEqual(expected);
             const hybridBefore = hybrid.mock.calls.length,
               modeBefore = modes.length;
             const result = await core.execute(sql);
@@ -150,7 +143,6 @@ it.each(seedsFor("next-executor-distinct-bitmap", [0xe245, 0xe246]))(
     } finally {
       hybrid.mockRestore();
       membership.mockRestore();
-      await current.close();
       await pg.close();
       await core.close();
       expect(core.harness.governor.usedBytes).toBe(0);

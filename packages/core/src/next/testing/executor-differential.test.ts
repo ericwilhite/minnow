@@ -1,7 +1,6 @@
 /** SQL -> lowering -> real executor -> frames, over real writes, flushes and reopen. */
 import { PGlite } from "@electric-sql/pglite";
 import { expect, it } from "vitest";
-import { currentEngine } from "../../testing/differential-current.js";
 import {
   compareEngines,
   type EngineUnderTest,
@@ -157,13 +156,12 @@ for (const seed of SEEDS)
       }
       return runCandidate(operation);
     };
-    const reference = await currentEngine("memory");
     const pg = await postgres();
     let checked = 0,
       currentTable = "",
       reopened = false;
     try {
-      await compareEngines(workload, [pg, candidate, reference], (outcome) => {
+      await compareEngines(workload, [pg, candidate], (outcome) => {
         if (!outcome.ok) throw new Error("a matching error does not establish SQL execution");
         const operation = operations[checked++];
         if (operation?.kind === "schema") {
@@ -208,7 +206,6 @@ for (const seed of SEEDS)
       reach.assertReached();
     } finally {
       await pg.close();
-      await reference.close();
       await candidate.close();
     }
   }, 60_000);

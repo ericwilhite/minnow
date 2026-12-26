@@ -12,7 +12,7 @@
  * Limits: one owner over simulated files; a check short of memory is integrity-memory-refusal's.
  */
 import { afterAll, expect, it, vi } from "vitest";
-import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { createReach, INTEGRITY_BESIDE_DDL_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { StorageCore } from "./storage-core.js";
