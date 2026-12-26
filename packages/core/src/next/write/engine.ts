@@ -1175,6 +1175,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     // The owner's queued growth names its holdings by the figure a statement holding the turn
     // counts them by: one function for what the writer keeps (#71 r3 P1).
     credits.bindOwner(() => this.writerHoldings());
+    credits.bindStatementGrants(() => [...this.#keptWhileWaiting().grants]);
     // Per-work release: the owner's work running now beyond what waits in the governor for growth.
     credits.bindRunningWork(() =>
       Math.max(0, this.#flushesWriting + (this.#merging ? 1 : 0) - credits.queuedOwnWork),
