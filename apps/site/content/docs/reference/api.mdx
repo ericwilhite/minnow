@@ -7,27 +7,27 @@ description: Clean overview of Minnow 1.0 package entry points, client methods, 
 
 ### `@minnowdb/core`
 
-| Subpath                                  | Purpose                                                                                                                                                             |
-| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@minnowdb/core`                         | `MinnowDatabase`, `MinnowDatabaseClient`, schema DSL (`table`, `column`, `view`, `schema`), `parseJson`, and typed error classes.                                   |
-| `@minnowdb/core/client`                  | Lightweight browser client (`connectWorkerClient`, `connectClient`, `MinnowDatabaseClient`) with zero engine or storage code.                                       |
-| `@minnowdb/core/worker/auto`             | `installOwnerWorker` + `chooseBackend` (OPFS with automatic IndexedDB fallback).                                                                                    |
-| `@minnowdb/core/worker/opfs`             | `installOwnerWorker` + `createOpfsBackend`.                                                                                                                         |
-| `@minnowdb/core/worker/indexeddb`        | `installOwnerWorker` + `createIndexedDbBackend`.                                                                                                                    |
-| `@minnowdb/core/worker/memory`           | `installOwnerWorker` + `MemoryBackend`.                                                                                                                             |
-| `@minnowdb/core/broker`                  | `installBroker` for your multi-tab SharedWorker broker.                                                                                                             |
-| `@minnowdb/core/storage/auto`            | `chooseBackend`, `listDatabases`, `deleteDatabase`, `deleteLegacyDatabase`, `ensureOriginPersistence`, `StoreConflictError`, `StoreLockedError`, `LegacyDataError`. |
-| `@minnowdb/core/storage/opfs`            | `createOpfsBackend`, `deleteOpfsDatabase`, `StoreLockedError`, OPFS backend options.                                                                                |
-| `@minnowdb/core/storage/persistence`     | `ensureOriginPersistence`, `OriginPersistenceRequiredError`, persistence policy types.                                                                              |
-| `@minnowdb/core/storage/indexeddb`       | `createIndexedDbBackend`, `deleteIndexedDbDatabase`, IndexedDB backend options.                                                                                     |
-| `@minnowdb/core/storage/memory`          | `MemoryBackend` (for tests and ephemeral workloads).                                                                                                                |
-| `@minnowdb/core/storage/contracts`       | `StorageBackend`, `StoreSession`, `OwnerLease`, `AcquireOptions` types.                                                                                             |
-| `@minnowdb/core/snapshots`               | `SnapshotClient`, `readSnapshotSummary`, snapshot types, and snapshot error classes.                                                                                |
-| `@minnowdb/core/live`                    | `LiveStore`, `KeyedLiveStore`, and live-snapshot types.                                                                                                             |
-| `@minnowdb/core/schema`                  | Schema DSL, row types (`InferRow`, `InferInsertRow`, …), and `typedTable()` (`table`, `column`, `view`, `schema`, `typedTable`).                                    |
-| `@minnowdb/core/json`                    | `parseJson` helper.                                                                                                                                                 |
-| `@minnowdb/core/query`                   | Parser-only SQL syntax checking (`compileStatement`, `compileQuery`, `SqlCompileError`) without the execution engine.                                               |
-| `@minnowdb/core/sql-feature-matrix.json` | Machine-readable PostgreSQL compatibility matrix.                                                                                                                   |
+| Subpath                                  | Purpose                                                                                                                                                                                               |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@minnowdb/core`                         | `MinnowDatabase`, `MinnowDatabaseClient`, schema DSL (`table`, `column`, `view`, `schema`), `parseJson`, date helpers for column views (`formatDate`, `formatTimestamp`, …), and typed error classes. |
+| `@minnowdb/core/client`                  | Lightweight browser client (`connectWorkerClient`, `connectClient`, `MinnowDatabaseClient`) with zero engine or storage code.                                                                         |
+| `@minnowdb/core/worker/auto`             | `installOwnerWorker` + `chooseBackend` (OPFS with automatic IndexedDB fallback).                                                                                                                      |
+| `@minnowdb/core/worker/opfs`             | `installOwnerWorker` + `createOpfsBackend`.                                                                                                                                                           |
+| `@minnowdb/core/worker/indexeddb`        | `installOwnerWorker` + `createIndexedDbBackend`.                                                                                                                                                      |
+| `@minnowdb/core/worker/memory`           | `installOwnerWorker` + `MemoryBackend`.                                                                                                                                                               |
+| `@minnowdb/core/broker`                  | `installBroker` for your multi-tab SharedWorker broker.                                                                                                                                               |
+| `@minnowdb/core/storage/auto`            | `chooseBackend`, `listDatabases`, `deleteDatabase`, `deleteLegacyDatabase`, `ensureOriginPersistence`, `StoreConflictError`, `StoreLockedError`, `LegacyDataError`.                                   |
+| `@minnowdb/core/storage/opfs`            | `createOpfsBackend`, `deleteOpfsDatabase`, `StoreLockedError`, OPFS backend options.                                                                                                                  |
+| `@minnowdb/core/storage/persistence`     | `ensureOriginPersistence`, `OriginPersistenceRequiredError`, persistence policy types.                                                                                                                |
+| `@minnowdb/core/storage/indexeddb`       | `createIndexedDbBackend`, `openIndexedDb` (opens the connection for its `database` option), `deleteIndexedDbDatabase`, IndexedDB backend options.                                                     |
+| `@minnowdb/core/storage/memory`          | `MemoryBackend` (for tests and ephemeral workloads).                                                                                                                                                  |
+| `@minnowdb/core/storage/contracts`       | `StorageBackend`, `StoreSession`, `OwnerLease`, `AcquireOptions` types.                                                                                                                               |
+| `@minnowdb/core/snapshots`               | `readSnapshotSummary`, snapshot types, and snapshot error classes.                                                                                                                                    |
+| `@minnowdb/core/live`                    | `LiveStore`, `KeyedLiveStore`, and live-snapshot types.                                                                                                                                               |
+| `@minnowdb/core/schema`                  | Schema DSL, row types (`InferRow`, `InferInsertRow`, …), and `typedTable()` (`table`, `column`, `view`, `schema`, `typedTable`).                                                                      |
+| `@minnowdb/core/json`                    | `parseJson` helper.                                                                                                                                                                                   |
+| `@minnowdb/core/query`                   | Parser-only SQL syntax checking (`compileStatement`, `compileQuery`, `SqlCompileError`) without the execution engine.                                                                                 |
+| `@minnowdb/core/sql-feature-matrix.json` | Machine-readable PostgreSQL compatibility matrix.                                                                                                                                                     |
 
 ### Companion packages
 
@@ -90,14 +90,14 @@ description: Clean overview of Minnow 1.0 package entry points, client methods, 
 
 ## `Result<TRow>`
 
-| Member                | Type / Description                                                                                       |
-| --------------------- | -------------------------------------------------------------------------------------------------------- |
-| `command`             | SQL command tag (`"SELECT"`, `"INSERT"`, `"UPDATE"`, `"DELETE"`, `"CREATE TABLE"`, etc.).                |
-| `columns`             | `readonly ResultColumn[]` (`name`, `sqlType`, `nullable`, `type`).                                       |
-| `rowCount`            | Number of returned rows.                                                                                 |
-| `affectedRows`        | Number of modified rows (`null` for `SELECT`).                                                           |
-| `rows()`              | Lazily materializes and caches `TRow[]`.                                                                 |
-| `tuples()`            | Lazily materializes `Value[][]` (positional, safe with duplicate column names).                          |
-| `column(nameOrIndex)` | Returns a zero-copy typed `ColumnView` (`Int32Array`, `Float64Array`, etc. + validity bitmap).           |
-| `values(nameOrIndex)` | Returns a plain `Value[]` array for one column (throws `AmbiguousResultColumnError` on duplicate names). |
-| `row(i)`              | Returns the `i`-th row object.                                                                           |
+| Member                | Type / Description                                                                                                                                           |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `command`             | SQL command tag (`"SELECT"`, `"INSERT"`, `"UPDATE"`, `"DELETE"`, `"CREATE TABLE"`, etc.).                                                                    |
+| `columns`             | `readonly ResultColumn[]` (`name`, `sqlType`, `nullable`, `type`).                                                                                           |
+| `rowCount`            | Number of returned rows.                                                                                                                                     |
+| `affectedRows`        | Number of modified rows (`null` for `SELECT`).                                                                                                               |
+| `rows()`              | Lazily materializes and caches `TRow[]`.                                                                                                                     |
+| `tuples()`            | Lazily materializes `Value[][]` (positional, safe with duplicate column names).                                                                              |
+| `column(nameOrIndex)` | Returns a zero-copy typed `ColumnView` (`Int32Array`, `Float64Array`, etc. + validity bitmap). See [Dates in column views](/docs/sql#dates-in-column-views). |
+| `values(nameOrIndex)` | Returns a plain `Value[]` array for one column (throws `AmbiguousResultColumnError` on duplicate names).                                                     |
+| `row(i)`              | Returns the `i`-th row object.                                                                                                                               |

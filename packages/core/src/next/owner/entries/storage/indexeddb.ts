@@ -6,3 +6,4 @@ export type {
   IndexedDbBackendOptions,
 } from "../../../storage/indexeddb.js";
 export { openIndexedDb } from "../../../storage/idb-like.js";
+export type { IdbDatabaseLike } from "../../../storage/idb-like.js";

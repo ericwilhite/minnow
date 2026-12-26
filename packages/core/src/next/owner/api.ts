@@ -44,9 +44,9 @@ import type {
   CompactReport,
   IntegrityReport,
   ReindexReport,
-  WritePathStats,
+  WritePathStats as StorageStats,
 } from "../access/write-path.js";
-import type { Catalog } from "../../engine/catalog.js";
+import type { Catalog as SchemaCatalog } from "../../engine/catalog.js";
 import type { AnyTable, SchemaDefinition } from "../../engine/schema.js";
 import type { MigrationOptions } from "./catalog-migration.js";
 import type { MemoryStats, WireMigrationPlan } from "./compose.js";
@@ -69,6 +69,8 @@ export type ValidityBytes = Uint8Array;
 /**
  * A zero-copy typed view of one column. Never a bare typed-array
  * union: `kind` and `repr` say how to read the values. `validity` is null when every row is valid.
+ * Dates and timestamps are raw counts from `epoch`: `formatDate`, `formatTimestamp` and
+ * `unixMillisFromTimestamp` convert them.
  * Views alias the result's buffers: they stay valid as long as the `Result` is reachable.
  */
 export type ColumnView =
@@ -194,7 +196,7 @@ export interface CursorOptions extends CallOptions {
   readonly frameRows?: number;
   /**
    * Result bytes the owner may send ahead of the consumer (the stream's window). Defaults to
-   * `DEFAULT_RESULT_WINDOW_BYTES` (two ~1 MiB frames). A frame is released to the owner when the
+   * two frames of about 1 MiB. A frame is released to the owner when the
    * iterator hands it out, so this bounds both the owner's charge and this client's backlog.
    */
   readonly prefetchBytes?: number;
@@ -322,15 +324,12 @@ export type ClientStatus =
   | "reconnecting"
   /** No answer within `unresponsiveAfterMs`; calls fail with `OwnerUnresponsiveError`. */
   | "unresponsive"
-  /** A newer build owns the database; see `whenSuperseded`. */
+  /** A newer build owns the database: reload the page. */
   | "superseded"
   | "closed";
 
-/** The schema catalog `catalog()` returns. */
-export type SchemaCatalog = Catalog;
-
-/** Storage and write-path accounting snapshot returned by `storageStats()`. */
-export type StorageStats = WritePathStats;
+// Exported by name, not as aliases: declaration emit can only name a type an entry exports.
+export type { SchemaCatalog, StorageStats };
 
 export interface MinnowClient extends SqlExecutor, SnapshotApi {
   readonly status: ClientStatus;

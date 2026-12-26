@@ -28,7 +28,7 @@
         {
           "subpath": "./live",
           "audience": "application",
-          "description": "Page-safe live query stores, keyed row reconciliation, and live diagnostics."
+          "description": "Page-safe live query stores and the types of their rows and changes."
         },
         {
           "subpath": "./package.json",
@@ -53,7 +53,7 @@
         {
           "subpath": "./snapshots",
           "audience": "application",
-          "description": "Portable 1.0 snapshot summaries, framing, streaming, and validation."
+          "description": "Snapshot summary reader, snapshot option types, and snapshot errors."
         },
         {
           "subpath": "./sql-feature-matrix.json",

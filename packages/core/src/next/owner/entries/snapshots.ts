@@ -1,13 +1,11 @@
-/** Portable snapshot client, header summary reader, and snapshot error classes. */
-export { SnapshotClient, readSnapshotSummary } from "../snapshot-api.js";
+/** Snapshot summary reader, snapshot option and progress types, and snapshot error classes. */
+export { readSnapshotSummary } from "../snapshot-api.js";
 export type {
   SnapshotApi,
   SnapshotExportOptions,
   SnapshotExportProgress,
   SnapshotImportOptions,
   SnapshotImportProgress,
-  SnapshotOp,
-  SnapshotRpc,
   SnapshotSummary,
 } from "../snapshot-api.js";
 export {

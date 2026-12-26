@@ -352,6 +352,20 @@
               ]
             },
             {
+              "name": "formatDate",
+              "kind": "value",
+              "declarations": [
+                "export declare function formatDate(days: number): string;"
+              ]
+            },
+            {
+              "name": "formatTimestamp",
+              "kind": "value",
+              "declarations": [
+                "export declare function formatTimestamp(micros: bigint, zoned: boolean): string;"
+              ]
+            },
+            {
               "name": "ImportNotPublishedError",
               "kind": "type-and-value",
               "declarations": [
@@ -419,6 +433,20 @@
               "kind": "type",
               "declarations": [
                 "export interface InsertOptions extends WriteOptions {\n    readonly ignoreConflicts?: boolean;\n}"
+              ]
+            },
+            {
+              "name": "Int128Values",
+              "kind": "type",
+              "declarations": [
+                "export interface Int128Values {\n    readonly repr: \"int128\";\n    readonly limbs: Uint32Array;\n}"
+              ]
+            },
+            {
+              "name": "Int64Values",
+              "kind": "type",
+              "declarations": [
+                "export type Int64Values = {\n    readonly repr: \"safe\";\n    readonly values: Float64Array;\n} | {\n    readonly repr: \"int64\";\n    readonly values: BigInt64Array;\n};"
               ]
             },
             {
@@ -646,10 +674,31 @@
               ]
             },
             {
+              "name": "parseDate",
+              "kind": "value",
+              "declarations": [
+                "export declare function parseDate(value: string): number;"
+              ]
+            },
+            {
               "name": "parseJson",
               "kind": "value",
               "declarations": [
                 "export declare function parseJson(text: string): unknown;"
+              ]
+            },
+            {
+              "name": "parseTimestamp",
+              "kind": "value",
+              "declarations": [
+                "export declare function parseTimestamp(text: string): bigint | null;"
+              ]
+            },
+            {
+              "name": "PhysicalType",
+              "kind": "type",
+              "declarations": [
+                "export type PhysicalType = BoolType | Int32Type | Int64Type | Float64Type | Float32Type | DecimalType | DateType | TimeType | TimestampType | IntervalType | TextType | BytesType | JsonType | UuidType | EnumType | ArrayType | LocatorType;"
               ]
             },
             {
@@ -782,7 +831,7 @@
               "name": "SchemaCatalog",
               "kind": "type",
               "declarations": [
-                "export type SchemaCatalog = Catalog;"
+                "export interface Catalog {\n    readonly tables: readonly CatalogTable[];\n    readonly views: readonly CatalogView[];\n}"
               ]
             },
             {
@@ -950,7 +999,7 @@
               "name": "StorageStats",
               "kind": "type",
               "declarations": [
-                "export type StorageStats = WritePathStats;"
+                "export interface WritePathStats {\n    readonly appliedLsn: number;\n    readonly durableLsn: number;\n    readonly logBytes: number;\n    readonly memtableBytes: number;\n    readonly frozenMemtables: number;\n    readonly frozenMemtableBytes: number;\n    readonly borrowedChunkBytes: number;\n    readonly repointedReaders: number;\n    readonly repointPins: number;\n    readonly levelZeroRuns: number;\n    readonly garbageBytes: number;\n    readonly pins: number;\n    readonly oldestPin: {\n        readonly label: string;\n        readonly ageMs: number;\n    } | null;\n    readonly backpressure: boolean;\n    readonly retainedBytes?: number;\n    readonly cacheResidentBytes?: number;\n}"
               ]
             },
             {
@@ -1050,6 +1099,13 @@
               "kind": "type",
               "declarations": [
                 "export interface TableSchema<TColumns extends Record<string, AnyColumn>, TName extends string = string, TPrimaryKey extends ReadonlyArray<keyof TColumns & string> = readonly [\n]> extends AnyTable {\n    readonly name: TName;\n    readonly columns: TColumns;\n    readonly primaryKey: TPrimaryKey;\n    readonly foreignKeys: ReadonlyArray<TableForeignKey<keyof TColumns & string>>;\n    readonly checks: readonly TableCheck[];\n    readonly indexes: ReadonlyArray<TableIndex<keyof TColumns & string>>;\n}"
+              ]
+            },
+            {
+              "name": "timestampFromDate",
+              "kind": "value",
+              "declarations": [
+                "export declare function timestampFromDate(date: Date): bigint;"
               ]
             },
             {
@@ -1158,6 +1214,13 @@
               ]
             },
             {
+              "name": "unixMillisFromTimestamp",
+              "kind": "value",
+              "declarations": [
+                "export declare function unixMillisFromTimestamp(micros: bigint): number;"
+              ]
+            },
+            {
               "name": "UnsupportedCatalogError",
               "kind": "type-and-value",
               "declarations": [
@@ -1225,6 +1288,13 @@
               "kind": "type",
               "declarations": [
                 "export interface ViewSchema<TColumns extends Record<string, AnyColumn>, TName extends string = string> {\n    readonly kind: \"view\";\n    readonly name: TName;\n    readonly sql: string;\n    readonly columns: TColumns;\n}"
+              ]
+            },
+            {
+              "name": "WideCoefficients",
+              "kind": "type",
+              "declarations": [
+                "export interface WideCoefficients {\n    readonly repr: \"wide\";\n    readonly values: bigint[];\n}"
               ]
             },
             {
@@ -1583,6 +1653,20 @@
               ]
             },
             {
+              "name": "formatDate",
+              "kind": "value",
+              "declarations": [
+                "export declare function formatDate(days: number): string;"
+              ]
+            },
+            {
+              "name": "formatTimestamp",
+              "kind": "value",
+              "declarations": [
+                "export declare function formatTimestamp(micros: bigint, zoned: boolean): string;"
+              ]
+            },
+            {
               "name": "ImportNotPublishedError",
               "kind": "type-and-value",
               "declarations": [
@@ -1622,6 +1706,20 @@
               "kind": "type",
               "declarations": [
                 "export interface InsertOptions extends WriteOptions {\n    readonly ignoreConflicts?: boolean;\n}"
+              ]
+            },
+            {
+              "name": "Int128Values",
+              "kind": "type",
+              "declarations": [
+                "export interface Int128Values {\n    readonly repr: \"int128\";\n    readonly limbs: Uint32Array;\n}"
+              ]
+            },
+            {
+              "name": "Int64Values",
+              "kind": "type",
+              "declarations": [
+                "export type Int64Values = {\n    readonly repr: \"safe\";\n    readonly values: Float64Array;\n} | {\n    readonly repr: \"int64\";\n    readonly values: BigInt64Array;\n};"
               ]
             },
             {
@@ -1828,6 +1926,27 @@
               ]
             },
             {
+              "name": "parseDate",
+              "kind": "value",
+              "declarations": [
+                "export declare function parseDate(value: string): number;"
+              ]
+            },
+            {
+              "name": "parseTimestamp",
+              "kind": "value",
+              "declarations": [
+                "export declare function parseTimestamp(text: string): bigint | null;"
+              ]
+            },
+            {
+              "name": "PhysicalType",
+              "kind": "type",
+              "declarations": [
+                "export type PhysicalType = BoolType | Int32Type | Int64Type | Float64Type | Float32Type | DecimalType | DateType | TimeType | TimestampType | IntervalType | TextType | BytesType | JsonType | UuidType | EnumType | ArrayType | LocatorType;"
+              ]
+            },
+            {
               "name": "PlanningError",
               "kind": "type-and-value",
               "declarations": [
@@ -1922,7 +2041,7 @@
               "name": "SchemaCatalog",
               "kind": "type",
               "declarations": [
-                "export type SchemaCatalog = Catalog;"
+                "export interface Catalog {\n    readonly tables: readonly CatalogTable[];\n    readonly views: readonly CatalogView[];\n}"
               ]
             },
             {
@@ -2062,7 +2181,7 @@
               "name": "StorageStats",
               "kind": "type",
               "declarations": [
-                "export type StorageStats = WritePathStats;"
+                "export interface WritePathStats {\n    readonly appliedLsn: number;\n    readonly durableLsn: number;\n    readonly logBytes: number;\n    readonly memtableBytes: number;\n    readonly frozenMemtables: number;\n    readonly frozenMemtableBytes: number;\n    readonly borrowedChunkBytes: number;\n    readonly repointedReaders: number;\n    readonly repointPins: number;\n    readonly levelZeroRuns: number;\n    readonly garbageBytes: number;\n    readonly pins: number;\n    readonly oldestPin: {\n        readonly label: string;\n        readonly ageMs: number;\n    } | null;\n    readonly backpressure: boolean;\n    readonly retainedBytes?: number;\n    readonly cacheResidentBytes?: number;\n}"
               ]
             },
             {
@@ -2101,6 +2220,13 @@
               ]
             },
             {
+              "name": "timestampFromDate",
+              "kind": "value",
+              "declarations": [
+                "export declare function timestampFromDate(date: Date): bigint;"
+              ]
+            },
+            {
               "name": "Transaction",
               "kind": "type",
               "declarations": [
@@ -2133,6 +2259,13 @@
               "kind": "type-and-value",
               "declarations": [
                 "export declare class UniqueViolationError extends ConstraintError {\n    readonly indexId: number;\n    readonly key: Uint8Array;\n    readonly code = \"MINNOW_UNIQUE_VIOLATION\";\n    readonly sqlState = \"23505\";\n    readonly indexName?: string;\n    readonly constraintName?: string;\n    readonly columnName?: string;\n    constructor(tableId: number, indexId: number, key: Uint8Array, names?: {\n        readonly tableName?: string;\n        readonly indexName?: string;\n        readonly constraintName?: string;\n        readonly columnName?: string;\n    });\n}"
+              ]
+            },
+            {
+              "name": "unixMillisFromTimestamp",
+              "kind": "value",
+              "declarations": [
+                "export declare function unixMillisFromTimestamp(micros: bigint): number;"
               ]
             },
             {
@@ -2189,6 +2322,13 @@
               "kind": "type",
               "declarations": [
                 "export type Value = null | boolean | number | bigint | string | Uint8Array | readonly Value[];"
+              ]
+            },
+            {
+              "name": "WideCoefficients",
+              "kind": "type",
+              "declarations": [
+                "export interface WideCoefficients {\n    readonly repr: \"wide\";\n    readonly values: bigint[];\n}"
               ]
             },
             {
@@ -2748,13 +2888,6 @@
               ]
             },
             {
-              "name": "SnapshotClient",
-              "kind": "type-and-value",
-              "declarations": [
-                "export declare class SnapshotClient implements SnapshotApi {\n    readonly call: SnapshotRpc;\n    readonly keepAlive: () => () => void;\n    constructor(call: SnapshotRpc, keepAlive?: () => () => void);\n    exportSnapshot(options?: SnapshotExportOptions): Promise<Uint8Array>;\n    exportSnapshotStream(options?: SnapshotExportOptions): AsyncGenerator<Uint8Array, void, void>;\n    importSnapshot(bytes: Uint8Array, options?: SnapshotImportOptions): Promise<void>;\n    importSnapshotStream(source: AsyncIterable<Uint8Array>, options?: SnapshotImportOptions): Promise<void>;\n}"
-              ]
-            },
-            {
               "name": "SnapshotExportOptions",
               "kind": "type",
               "declarations": [
@@ -2794,20 +2927,6 @@
               "kind": "type",
               "declarations": [
                 "export interface SnapshotImportProgress {\n    readonly phase: \"blocks\" | \"catalog\" | \"done\";\n    readonly writtenBytes: number;\n    readonly totalBytes: number;\n}"
-              ]
-            },
-            {
-              "name": "SnapshotOp",
-              "kind": "type",
-              "declarations": [
-                "export type SnapshotOp = \"snapshotExportOpen\" | \"snapshotExportRead\" | \"snapshotExportClose\" | \"snapshotImportOpen\" | \"snapshotImportWrite\" | \"snapshotImportFinish\" | \"snapshotImportAbort\";"
-              ]
-            },
-            {
-              "name": "SnapshotRpc",
-              "kind": "type",
-              "declarations": [
-                "export type SnapshotRpc = (op: SnapshotOp, args: readonly WireValue[], signal?: AbortSignal) => Promise<unknown>;"
               ]
             },
             {
@@ -3050,6 +3169,13 @@
               "kind": "type",
               "declarations": [
                 "export interface DeleteLockManagerLike {\n    query?(): Promise<{\n        held?: ReadonlyArray<{\n            name?: string;\n        }>;\n    }>;\n    request(name: string, options: {\n        signal?: AbortSignal;\n        ifAvailable?: boolean;\n    }, callback: (lock: unknown) => Promise<void>): Promise<unknown>;\n}"
+              ]
+            },
+            {
+              "name": "IdbDatabaseLike",
+              "kind": "type",
+              "declarations": [
+                "export interface IdbDatabaseLike {\n    transaction(stores: readonly string[], mode: \"readonly\" | \"readwrite\", durability: \"strict\" | \"relaxed\", body: (tx: IdbTransactionLike) => void): Promise<void>;\n    close(): void;\n}"
               ]
             },
             {
