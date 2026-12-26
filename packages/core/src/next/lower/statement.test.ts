@@ -16,7 +16,7 @@ describe("classifyStatement", () => {
     expect(classify("DELETE FROM t").command).toBe("DELETE");
     expect(classify("TRUNCATE t")).toEqual({
       kind: "modify",
-      command: "DELETE",
+      command: "TRUNCATE",
       controlsTransaction: false,
     });
     expect(classify("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE").kind).toBe(
