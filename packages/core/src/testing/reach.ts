@@ -6551,6 +6551,27 @@ export const STAR_SQL_REACH = [
   "lexical top-N",
 ] as const;
 
+/** One to eight dimension joins, each with the statement forms that can change its answer. */
+export const STAR_JOIN_COUNT_REACH = [
+  "ordered",
+  "ties",
+  "row order",
+  "filtered",
+  "parameter",
+  "overflow",
+  "division by zero",
+  "cast error",
+  "small cap",
+  "cancel",
+  "one to three joins",
+  "four to eight joins",
+  "error 22003",
+  "error 22012",
+  "error 22P02",
+  "answered under a cap",
+  "refused under a cap",
+] as const;
+
 export const STAR_EDGE_REACH = ["ready", "blocked", "cancel", "map-error", "push-error"] as const;
 
 export const STAR_PRESSURE_REACH = [
@@ -16285,63 +16306,13 @@ export const QUERY_INDEX_SEEN_REACH = [
   "zero ownership",
 ] as const;
 
-export const B9_STAR_FLOAT_DEMAND_REACH = [
-  "native bits or exact error",
-  "same plan deterministic",
-  "finite extremes",
-  "NaN",
-  "infinities",
-  "signed zero",
-  "all NULL",
-] as const;
-
-export const B9_STAR_SHAPE_REACH = [
-  "composite keys",
-  "AVG transition",
-  "additional SUM",
-  "ordered aggregate",
-  "volatile plan",
-] as const;
-
-export const B9_STAR_BUCKET_REACH = [
-  "native transition order",
-  "multiple native chunks",
-  "PostgreSQL bags",
-  "nullable groups",
-  "strict key misses",
-  "bounded empty bucket steps",
-  "all credit returned",
-] as const;
-
-export const B9_STAR_LOOKUP_SQL_REACH = [
-  "native unordered row order",
-  "ordinary SQL sink reached",
-  "native float bits",
-  "PostgreSQL groups",
-  "reversed source ordinals",
-  "forward source ordinals",
-  "NULL grouping values",
-  "all ownership returned",
-] as const;
-
-export const B9_STAR_PRESSURE_REACH = [
-  "sparse buckets keep native state",
-  "dense resident sink",
-  "exact default bits",
-  "64 MiB cap",
-  "cancelled native wait",
-  "no hold while waiting",
-  "uncontended completion",
-  "all credit returned",
-] as const;
-
-/** Ordinary owner's bound TEXT must reach the exact-order star without weakening input demand. */
-export const B9_STAR_BOUND_TEXT_REACH = [
+/** Ordinary owner's bound TEXT must reach the star dictionary path without weakening input demand. */
+export const STAR_BOUND_TEXT_REACH = [
   "explicit TEXT slot",
   "owner normalized literal",
   "PGlite exact ordered bags",
   "same native bits",
-  "lookup and proof route reached",
+  "dictionary and proof route reached",
   "NULL binding",
   "string binding",
   "empty binding",
@@ -16351,7 +16322,7 @@ export const B9_STAR_BOUND_TEXT_REACH = [
 ] as const;
 
 /** Invalid parameter forms must not add optional dictionary proof reads. */
-export const B9_STAR_TEXT_DEMAND_REACH = [
+export const STAR_TEXT_DEMAND_REACH = [
   "missing",
   "NUL",
   "bool",
@@ -16362,51 +16333,19 @@ export const B9_STAR_TEXT_DEMAND_REACH = [
   "no optional proof demand",
 ] as const;
 
-/** Bound TEXT cannot enable a different dictionary recipe or ancestor family. */
-export const B9_STAR_TEXT_SCOPE_REACH = [
+/** Bound TEXT keeps unsupported parameter/ancestor families generic while supporting dictionary shapes. */
+export const STAR_TEXT_SCOPE_REACH = [
   "one join",
   "two joins",
   "AVG",
   "COUNT only",
+  "non-TEXT parameter",
   "parameter LIMIT",
   "computed sort",
+  "left join",
+  "dictionary route reached",
   "exact native fallback",
   "no optional proof demand",
-] as const;
-
-export const B9_STAR_SOURCE_DEMAND_REACH = [
-  "facts fail before A and B demand",
-  "A fails before B demand",
-  "native source phase order",
-  "finite prefix forwards B failure",
-  "multiple B batches",
-  "PGlite22003",
-  "native22003",
-  "selected lookup no fault",
-  "native stops before late B failure",
-  "lookup retains22003",
-  "zero charges",
-] as const;
-
-/** Staging preserves prefix demand without changing native duplicate/NULL visitation. */
-export const B9_STAR_STAGED_PREFIX_REACH = [
-  "skipped staged A",
-  "staged NULL payload",
-  "duplicate B visits",
-  "nonmonotonic query IDs",
-  "bounded prefix steps",
-  "native B A fact order",
-  "all credit returned",
-] as const;
-
-/** Constructor census observes native backing capacities before allocation returns. */
-export const B9_STAR_BACKING_REACH = [
-  "actual backing independent of charges",
-  "A and B sidecars",
-  "8 MiB cap",
-  "multiple fact batches",
-  "matrix domain",
-  "all credit returned",
 ] as const;
 
 /** Flat TEXT batches intern keys in one loop and grow exactly as the per-row route. */

@@ -179,61 +179,41 @@ class StarTextBook {
       const validity = vector.validity;
       const dBytes = dict.data.bytes;
       const dOffsets = dict.data.offsets;
-      if (selection === null) {
-        if (validity === null) {
+      const rows = selection?.rows ?? null;
+      if (validity === null) {
+        // Every entry is translated after its first row, so most batches take only this loop.
+        let seen = 0;
+        /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+        if (rows === null) {
           for (let i = 0; i < count; i++) {
-            const code = codes[i] ?? 0;
-            let id = trans[code] ?? -1;
-            if (id < 0) {
-              id = this.#intern(dBytes, dOffsets[code] ?? 0, dOffsets[code + 1] ?? 0);
-              trans[code] = id;
-            }
+            const id = trans[codes[i] as number] as number;
             outIds[i] = id;
-          }
-        } else {
-          for (let i = 0; i < count; i++) {
-            if (((validity[i >>> 5] ?? 0) & (1 << (i & 31))) === 0) {
-              outIds[i] = 0;
-              continue;
-            }
-            const code = codes[i] ?? 0;
-            let id = trans[code] ?? -1;
-            if (id < 0) {
-              id = this.#intern(dBytes, dOffsets[code] ?? 0, dOffsets[code + 1] ?? 0);
-              trans[code] = id;
-            }
-            outIds[i] = id;
-          }
-        }
-      } else {
-        const rows = selection.rows;
-        if (validity === null) {
-          for (let k = 0; k < count; k++) {
-            const i = rows[k] ?? 0;
-            const code = codes[i] ?? 0;
-            let id = trans[code] ?? -1;
-            if (id < 0) {
-              id = this.#intern(dBytes, dOffsets[code] ?? 0, dOffsets[code + 1] ?? 0);
-              trans[code] = id;
-            }
-            outIds[i] = id;
+            seen |= id;
           }
         } else {
           for (let k = 0; k < count; k++) {
-            const i = rows[k] ?? 0;
-            if (((validity[i >>> 5] ?? 0) & (1 << (i & 31))) === 0) {
-              outIds[i] = 0;
-              continue;
-            }
-            const code = codes[i] ?? 0;
-            let id = trans[code] ?? -1;
-            if (id < 0) {
-              id = this.#intern(dBytes, dOffsets[code] ?? 0, dOffsets[code + 1] ?? 0);
-              trans[code] = id;
-            }
+            const i = rows[k] as number;
+            const id = trans[codes[i] as number] as number;
             outIds[i] = id;
+            seen |= id;
           }
         }
+        /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+        if (seen >= 0) return;
+      }
+      for (let k = 0; k < count; k++) {
+        const i = rows === null ? k : (rows[k] ?? 0);
+        if (validity !== null && ((validity[i >>> 5] ?? 0) & (1 << (i & 31))) === 0) {
+          outIds[i] = 0;
+          continue;
+        }
+        const code = codes[i] ?? 0;
+        let id = trans[code] ?? -1;
+        if (id < 0) {
+          id = this.#intern(dBytes, dOffsets[code] ?? 0, dOffsets[code + 1] ?? 0);
+          trans[code] = id;
+        }
+        outIds[i] = id;
       }
       return;
     }

@@ -1,34 +1,36 @@
 /** Owner literal normalization is a production entry: bounded TEXT values may
- * select exact-order star state, while invalid bindings keep old demand/errors. */
+ * select resident star dictionaries, while invalid bindings keep old demand/errors. */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import {
   createReach,
-  B9_STAR_BOUND_TEXT_REACH,
-  B9_STAR_TEXT_DEMAND_REACH,
-  B9_STAR_TEXT_SCOPE_REACH,
+  STAR_BOUND_TEXT_REACH,
+  STAR_TEXT_DEMAND_REACH,
+  STAR_TEXT_SCOPE_REACH,
 } from "../../testing/reach.js";
 import { createExecutor } from "../exec/create.js";
 import { QueryRuntime } from "../exec/run.js";
 import { prepareParameters } from "../exec/parameters.js";
 import { Governor } from "../memory/governor.js";
-import { StarLookups } from "../exec/join-star-lookups.js";
+import { StarDictionaryBooks } from "../exec/star-dictionary.js";
 import { composeEngine } from "../owner/compose.js";
 import { OwnerServer } from "../owner/server.js";
 import { ProtocolClient, type ClientResult } from "../owner/client.js";
 import type { WireValue } from "../owner/protocol.js";
 import { chunkReads } from "../exec/scan.js";
 import { StorageCore } from "./storage-core.js";
+
 const VALUES = [null, "t1", "t0", "", "λ", "\ufefft1", "quote'", "x".repeat(1024)] as const;
 const statement = (tier: string) =>
   `SELECT a.tier AS tier_a,b.tier AS tier_b,c.label AS label_c,COUNT(*) AS n,SUM(f.v) AS s FROM sf f JOIN sa a ON a.k=f.a JOIN sb b ON b.k=f.b JOIN sc c ON c.k=f.c WHERE a.active AND b.weight>1 AND c.tier=${tier} GROUP BY a.tier,b.tier,c.label ORDER BY s DESC,tier_a,tier_b,label_c LIMIT 50`;
 const quoted = (s: string) => `'${s.replaceAll("'", "''")}'`;
+
 async function owner(shared?: StorageCore, queryGovernor?: Governor, planCacheBytes = 0) {
   const core = shared ?? (await new StorageCore(32).open()),
     candidate = createExecutor(),
-    control = createExecutor({ starLookups: false, starDictionary: false });
+    control = createExecutor({ starDictionary: false });
   let enabled = true,
     prepares = 0;
   const engine = composeEngine({
@@ -77,6 +79,7 @@ async function owner(shared?: StorageCore, queryGovernor?: Governor, planCacheBy
   };
 }
 type Owner = Awaited<ReturnType<typeof owner>>;
+
 async function fixture(o: Owner, pg?: PGlite) {
   const ddl = [
     "CREATE TABLE sf(id INTEGER PRIMARY KEY,a TEXT,b TEXT,c TEXT,v DOUBLE PRECISION)",
@@ -125,6 +128,7 @@ async function fixture(o: Owner, pg?: PGlite) {
   await o.core.harness.path.recycleLog();
   await o.core.harness.path.quiesce();
 }
+
 const bits = (result: ClientResult) =>
   result
     .rows()
@@ -135,6 +139,7 @@ const bits = (result: ClientResult) =>
           : v,
       ),
     );
+
 function proofCounter(o: Owner) {
   let count = 0;
   const governor = o.governor,
@@ -158,6 +163,7 @@ function proofCounter(o: Owner) {
     },
   };
 }
+
 let pg: PGlite;
 beforeAll(async () => {
   pg = new PGlite();
@@ -166,10 +172,11 @@ beforeAll(async () => {
 afterAll(async () => {
   await pg.close();
 });
-it.each(seedsFor("b9-bound-text-star", [0xb9e71, 0xb9e72]))(
+
+it.each(seedsFor("next-star-bound-text", [0xb9e71, 0xb9e72]))(
   "ordinary owner binds TEXT once with exact PG keys/native bits seed %i",
   async (seed) => {
-    const reach = createReach("B9 ordinary bound TEXT star", B9_STAR_BOUND_TEXT_REACH);
+    const reach = createReach("ordinary bound TEXT star", STAR_BOUND_TEXT_REACH);
     await fc.assert(
       fc.asyncProperty(fc.constantFrom(...VALUES), fc.boolean(), async (value, explicit) => {
         reach.beginHistory();
@@ -186,15 +193,15 @@ it.each(seedsFor("b9-bound-text-star", [0xb9e71, 0xb9e72]))(
           expect(planned.plan.parameters[0]?.kind).toBe("text");
           reach.reach(parameter ? "explicit TEXT slot" : "owner normalized literal");
           const before = await o.query(false, sql, params),
-            replay = vi.spyOn(StarLookups.prototype, "probe"),
+            encode = vi.spyOn(StarDictionaryBooks.prototype, "encode"),
             proofs = proofCounter(o);
           let after: ClientResult;
           try {
             after = await o.query(true, sql, params);
-            expect(replay).toHaveBeenCalledTimes(1);
+            expect(encode.mock.calls.length).toBeGreaterThan(0);
             expect(proofs.count).toBeGreaterThan(0);
           } finally {
-            replay.mockRestore();
+            encode.mockRestore();
             proofs.close();
           }
           expect(bits(after)).toEqual(bits(before));
@@ -223,7 +230,7 @@ it.each(seedsFor("b9-bound-text-star", [0xb9e71, 0xb9e72]))(
           expect(actual).toEqual(expected);
           reach.reach("PGlite exact ordered bags");
           reach.reach("same native bits");
-          reach.reach("lookup and proof route reached");
+          reach.reach("dictionary and proof route reached");
           reach.reach(value === null ? "NULL binding" : "string binding");
           if (value === "") reach.reach("empty binding");
           if (value?.includes("λ") || value?.includes("\ufeff")) reach.reach("Unicode BOM binding");
@@ -251,11 +258,12 @@ it.each(seedsFor("b9-bound-text-star", [0xb9e71, 0xb9e72]))(
   },
   180000,
 );
-it.each(seedsFor("b9-bound-text-demand", [0xb9e73, 0xb9e74]))(
+
+it.each(seedsFor("next-star-bound-text-demand", [0xb9e73, 0xb9e74]))(
   "invalid or over-bound TEXT keeps old binding demand seed %i",
   async (seed) => {
     const o = await owner(),
-      reach = createReach("B9 TEXT binding demand", B9_STAR_TEXT_DEMAND_REACH);
+      reach = createReach("TEXT binding demand", STAR_TEXT_DEMAND_REACH);
     try {
       await fixture(o);
       const sql = statement("$1");
@@ -290,13 +298,13 @@ it.each(seedsFor("b9-bound-text-demand", [0xb9e73, 0xb9e74]))(
                         : ["x".repeat(1025 + width)];
             const before = await result(false, params),
               proofs = proofCounter(o),
-              replay = vi.spyOn(StarLookups.prototype, "probe");
+              encode = vi.spyOn(StarDictionaryBooks.prototype, "encode");
             try {
               expect(await result(true, params)).toEqual(before);
               expect(proofs.count).toBe(0);
-              expect(replay).not.toHaveBeenCalled();
+              expect(encode).not.toHaveBeenCalled();
             } finally {
-              replay.mockRestore();
+              encode.mockRestore();
               proofs.close();
             }
             reach.reach(mode);
@@ -327,8 +335,7 @@ it.each(seedsFor("b9-bound-text-demand", [0xb9e73, 0xb9e74]))(
 );
 
 /** The writer fixture keeps its original governor; query-only caps isolate the
- * optional strategy decision. Recalibrate after real batch-size changes, without
- * replacing a budget or allocation. Native32/64MiB checks remain separate. */
+ * optional strategy decision. */
 it("a selected resident star includes bound TEXT in its complete cap decision", async () => {
   const large = await owner(),
     smallOwners: Owner[] = [];
@@ -465,14 +472,14 @@ it("one cached ordinary-owner plan rechecks each normalized TEXT binding", async
     for (const value of ["t1", "λ", "\ufefft1", "", "x".repeat(1024), "x".repeat(1025), "t1"]) {
       const sql = statement(quoted(value)),
         before = await control.query(false, sql, []),
-        replay = vi.spyOn(StarLookups.prototype, "probe"),
+        encode = vi.spyOn(StarDictionaryBooks.prototype, "encode"),
         proofs = proofCounter(cached);
       try {
         expect(bits(await cached.query(true, sql, []))).toEqual(bits(before));
-        expect(replay).toHaveBeenCalledTimes(value.length <= 1024 ? 1 : 0);
+        expect(encode.mock.calls.length > 0).toBe(value.length <= 1024);
         expect(proofs.count > 0).toBe(value.length <= 1024);
       } finally {
-        replay.mockRestore();
+        encode.mockRestore();
         proofs.close();
       }
     }
@@ -484,11 +491,11 @@ it("one cached ordinary-owner plan rechecks each normalized TEXT binding", async
   }
 }, 60000);
 
-it.each(seedsFor("b9-star-text-scope", [0xb9e75, 0xb9e76]))(
-  "bound TEXT keeps unsupported dictionary and ancestor families generic seed %i",
+it.each(seedsFor("next-star-text-scope", [0xb9e75, 0xb9e76]))(
+  "bound TEXT supports dictionary shapes and keeps unsupported families generic seed %i",
   async (seed) => {
     const o = await owner(),
-      reach = createReach("B9 bound TEXT scope", B9_STAR_TEXT_SCOPE_REACH);
+      reach = createReach("bound TEXT scope", STAR_TEXT_SCOPE_REACH);
     try {
       await fixture(o);
       await fc.assert(
@@ -498,8 +505,10 @@ it.each(seedsFor("b9-star-text-scope", [0xb9e75, 0xb9e76]))(
             "two joins",
             "AVG",
             "COUNT only",
+            "non-TEXT parameter",
             "parameter LIMIT",
             "computed sort",
+            "left join",
           ),
           async (mode) => {
             reach.beginHistory();
@@ -514,39 +523,64 @@ it.each(seedsFor("b9-star-text-scope", [0xb9e75, 0xb9e76]))(
                       ? statement("$1")
                           .replace(",SUM(f.v) AS s", "")
                           .replace("ORDER BY s DESC,", "ORDER BY n DESC,")
-                      : mode === "parameter LIMIT"
-                        ? statement("$1").replace("LIMIT 50", "LIMIT $2")
-                        : statement("$1").replace("ORDER BY s DESC,", "ORDER BY SUM(f.v)+1 DESC,");
-            const params: WireValue[] = mode === "parameter LIMIT" ? ["t1", 50] : ["t1"],
-              before = await o.query(false, sql, params),
+                      : mode === "non-TEXT parameter"
+                        ? statement("'t1'").replace("b.weight>1", "b.weight>$1")
+                        : mode === "parameter LIMIT"
+                          ? statement("$1").replace("LIMIT 50", "LIMIT $2")
+                          : mode === "computed sort"
+                            ? statement("$1").replace(
+                                "ORDER BY s DESC,",
+                                "ORDER BY SUM(f.v)+1 DESC,",
+                              )
+                            : statement("$1").replace("JOIN sc c", "LEFT JOIN sc c");
+            const params: WireValue[] =
+              mode === "parameter LIMIT"
+                ? ["t1", 50]
+                : mode === "non-TEXT parameter"
+                  ? [1]
+                  : ["t1"];
+            const supported =
+              mode === "one join" ||
+              mode === "two joins" ||
+              mode === "AVG" ||
+              mode === "COUNT only";
+            const before = await o.query(false, sql, params),
               proofs = proofCounter(o),
-              replay = vi.spyOn(StarLookups.prototype, "probe");
+              encode = vi.spyOn(StarDictionaryBooks.prototype, "encode");
             try {
               expect(bits(await o.query(true, sql, params))).toEqual(bits(before));
-              expect(
-                proofs.count,
-                "unsupported bound family must not open optional proof readers",
-              ).toBe(0);
-              expect(replay).not.toHaveBeenCalled();
+              if (supported) {
+                expect(proofs.count).toBeGreaterThan(0);
+                expect(encode.mock.calls.length).toBeGreaterThan(0);
+                reach.reach("dictionary route reached");
+              } else {
+                expect(
+                  proofs.count,
+                  "unsupported bound family must not open optional proof readers",
+                ).toBe(0);
+                expect(encode).not.toHaveBeenCalled();
+                reach.reach("exact native fallback");
+                reach.reach("no optional proof demand");
+              }
             } finally {
               proofs.close();
-              replay.mockRestore();
+              encode.mockRestore();
             }
             reach.reach(mode);
-            reach.reach("exact native fallback");
-            reach.reach("no optional proof demand");
           },
         ),
         {
           seed,
-          numRuns: 12,
+          numRuns: 14,
           examples: [
             ["one join"],
             ["two joins"],
             ["AVG"],
             ["COUNT only"],
+            ["non-TEXT parameter"],
             ["parameter LIMIT"],
             ["computed sort"],
+            ["left join"],
           ],
         },
       );
