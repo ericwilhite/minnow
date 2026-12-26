@@ -1499,10 +1499,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
                     : 0,
           },
     );
-    const reclaimWriter = (requestedBytes?: number) => {
+    const reclaimWriter = (requestedBytes?: number, required = false) => {
       if (engine !== null) engine.#arenaPool.clear();
       if (engine === null || !engine.#canRetireIdleForecasts())
-        return engine?.noWriteNear === true
+        // Only a step that fails without it takes the next write's memory. What a statement or a
+        // cursor keeps for longer waits for it: a write from the cursor's loop needs it back.
+        return required && engine?.noWriteNear === true
           ? credits.reclaimWriteForecasts()
           : credits.reclaimRows();
       // Retire idle forecasts first; only spill live memtables/unpublished state when idle

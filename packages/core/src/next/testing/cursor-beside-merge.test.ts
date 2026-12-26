@@ -2,7 +2,8 @@
  * A cursor beside a merge that the database runs by itself.
  *
  * Law (docs/engine/memory.mdx, "Large values and the cap"): memory that Minnow only keeps ready for
- * the next write is given to a statement at once, also while a flush or merge runs.
+ * the next write is given at once to a running statement that would fail without it, also while a
+ * flush or merge runs.
  */
 import { afterAll, expect, it } from "vitest";
 import { createReach } from "../../testing/reach.js";
@@ -110,6 +111,15 @@ it("a query beside a merge gets the row memory and the commit's window, and a wr
     query.close();
     await db.execute("INSERT INTO t VALUES (0,'next')");
     expect(path.maintenanceState.merging).toBe(true);
+    // A cursor (it never takes idle memory) keeps what it grows by while its caller writes: such a
+    // growth leaves the commit's window alone, and only a step that fails without it takes it.
+    const cursor = await governor.admit({ label: "cursor", minimumBytes: 0, spillable: true });
+    for (let step = 4 * MIB; step >= 1024; step /= 2)
+      while (await cursor.reclaimRoom?.(step)) cursor.allocate(step);
+    expect(await cursor.reclaimRoom?.(4 * MIB)).toBe(false);
+    expect(await cursor.reclaimRoom?.(4 * MIB, undefined, true)).toBe(true);
+    cursor.free(cursor.allocated);
+    cursor.close();
     release();
     await path.quiesce();
     expect((await db.query("SELECT count(*)::int n FROM t")).rows()).toEqual([{ n: 251 }]);
