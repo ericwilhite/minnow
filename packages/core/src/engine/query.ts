@@ -22723,6 +22723,7 @@ function numberRepeatedOutputs(items: readonly SelectItem[]): void {
     ? new Set(items.filter((item) => !anonymousExpressionItems.has(item)).map((item) => item.alias))
     : undefined;
   const aliases = new Set<string>();
+  const nextSuffix = new Map<string, number>();
   for (const item of items) {
     // Native display labels survive collision numbering; the 0.x binding/output ids stay identical.
     if (recordDeclaredTypes && rowOutputName(item) === undefined)
@@ -22733,9 +22734,10 @@ function numberRepeatedOutputs(items: readonly SelectItem[]): void {
       explicitBases.has(item.alias);
     if (mustDeferAnonymous || aliases.has(item.alias)) {
       const base = item.alias;
-      let suffix = 2;
+      let suffix = nextSuffix.get(base) ?? 2;
       while (aliases.has(numbered(base, suffix))) suffix++;
       item.alias = numbered(base, suffix);
+      nextSuffix.set(base, suffix + 1);
     }
     aliases.add(item.alias);
   }
