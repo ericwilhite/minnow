@@ -2,9 +2,9 @@
  * A statement takes its transaction's snapshot exactly when PostgreSQL's would, except where
  * PostgreSQL rejects the text before taking one (divergence `syntax-error-snapshot`).
  *
- * The law next/ follows (lead ruling 2026-11-23, after Neon's review of #59):
+ * The law Minnow follows:
  * - A statement that lowers: its planned kind decides (owner/compose.ts `#guard`).
- * - A statement that fails to lower: next/'s parser reads a subset of PostgreSQL's grammar, so its
+ * - A statement that fails to lower: Minnow's parser reads a subset of PostgreSQL's grammar, so its
  *   failure says nothing about PostgreSQL's raw parse. It counts as raw-parsed, and takes the
  *   snapshot unless its first word starts a statement that takes none (lower/snapshot-rule.ts):
  *   whitespace, leading semicolons and both comment forms (a `--` comment ends at `\n` or `\r`)
@@ -84,9 +84,8 @@ const STATEMENTS = {
     "CALL no_such()",
     "DROP TABLE missing_table",
   ],
-  // Parsed and run by PostgreSQL; refused by next/ after it read them, or before (it does not
-  // read them): both take one. Neon's review of #59 lists the second group: valid PostgreSQL
-  // that #59's token rules claimed PostgreSQL rejects.
+  // Parsed and run by PostgreSQL; refused by Minnow after it read them, or before (valid
+  // PostgreSQL forms outside Minnow's grammar): both take a snapshot.
   valid: [
     "SELECT id FROM t WHERE id IN (SELECT t.id FROM u)",
     "SELECT EXISTS (VALUES (1))",
@@ -261,7 +260,7 @@ it("takes no snapshot for PREPARE TRANSACTION (PostgreSQL's ends the transaction
   // PostgreSQL ends the transaction (55000, then 25P01), so its probe cannot see this one:
   // `PlannedStmtRequiresSnapshot` refuses TransactionStmt (utility.c) is the authority.
   expect((await tookSnapshot(next, "PREPARE TRANSACTION 'x'")).took).toBe(false);
-  // Neon's re-check of #59 (4d9e0a44): a dollar-quoted identifier with an astral tag is a string.
+  // A dollar-quoted identifier with an astral tag is a string.
   expect((await tookSnapshot(next, "PREPARE TRANSACTION $𝕏$x$𝕏$")).took).toBe(false);
   expect((await tookSnapshot(next, "PREPARE p AS SELECT 1")).took).toBe(true);
 });

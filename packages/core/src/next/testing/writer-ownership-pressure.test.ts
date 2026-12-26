@@ -1,4 +1,4 @@
-/** Writer cardinality is private scratch, not an unfunded resident vector (R23/R25).
+/** Writer cardinality is private scratch, not an unfunded resident vector.
  * The independent logical root describes rows arithmetically, never by copying ownership.
  */
 import fc from "fast-check";

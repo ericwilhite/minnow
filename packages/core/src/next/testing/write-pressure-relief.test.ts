@@ -5,18 +5,16 @@
  * Law (GOVERNOR-WAIT-POLICY point 5, next/memory/README.md): a request that no finite holder's
  * release can serve is refused with 53200, never left waiting. A refused statement changes nothing.
  *
- * The defect (release review of `eric/neon-write-browser-speed`): a frozen memtable's stage was
- * refused, because its residual delta asks for its bytes in one allocation. The refusal was
- * swallowed, one row was funded, and the next row staged the same memtable again: hundreds of
- * thrown-away stages, about 2 MB of storage writes each. The loop is older than that branch, but its
+ * When a frozen memtable's stage is refused because its residual delta asks for its bytes in one
+ * allocation, swallowing the refusal would re-stage the same memtable on every subsequent row
+ * (hundreds of thrown-away ~2 MB storage writes). The loop must stop and refuse instead.
  * new pressure paths (`WritePathImpl.#freezeOversizedLive`, `#admitAfterMinimum`) reach it at sizes
  * that worked before: the upsert took minutes at 32 MiB (seconds before), and in a transaction at
  * 23 MiB it never ended (refused in about a second before).
  *
  * The test counts bytes written, not time: relief that makes progress writes each row a few times.
  *
- * Limits: two sizes of one table shape. The deadlock seen at 22 MiB (about one fresh process in
- * five, `mem:tx 22` in the review) depends on timing and is not covered here.
+ * Limits: two sizes of one table shape. Timing-dependent deadlocks at 22 MiB are not covered here.
  */
 import { describe, expect, it, vi } from "vitest";
 import { MinnowDatabase } from "../owner/database.js";

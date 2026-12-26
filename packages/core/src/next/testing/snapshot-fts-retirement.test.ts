@@ -1,5 +1,5 @@
 /** Portable scope excludes FTS definitions; replacement retires native FTS with the old
- * generation under R25's complete inventory and R8's two-root reclamation contract. */
+ * generation under extent-list inventory and two-root reclamation contracts. */
 import fc from "fast-check";
 import { afterAll, describe, expect, it } from "vitest";
 import { closedDiskFixture } from "./closed-disk-fixture.test-support.js";

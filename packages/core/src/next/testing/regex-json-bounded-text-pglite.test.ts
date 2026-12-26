@@ -1,5 +1,5 @@
 /**
- * PGlite 18.3 differential tests for Wave 10 Lane 1:
+ * PGlite 18.3 differential tests for bounded text, regex, and SQL/JSON:
  * - Bounded text casts (VARCHAR(n) explicit truncation & assignment 22001; CHAR(n) refused 0A000)
  * - POSIX regular expressions (~, !~, ~*, !~*, SUBSTRING FROM, REGEXP_REPLACE, SIMILAR TO)
  * - SQL/JSON 2023 scalar functions (JSON_VALUE, JSON_QUERY, JSON_EXISTS, IS [NOT] JSON)

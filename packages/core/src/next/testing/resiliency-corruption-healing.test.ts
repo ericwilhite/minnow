@@ -1220,7 +1220,7 @@ describe("automatic unclaimed-staging cleanup on idle reopen", () => {
     const reopened = await harness.crash();
     expect(reopened.maintenance.stagingDropped).toBe(1);
 
-    // Wait for automatic idle publishes to drop unclaimed staging and release R8 waitingBytes.
+    // Wait for automatic idle publishes to drop unclaimed staging and release waitingBytes.
     const deadline = Date.now() + 5_000;
     while (
       Date.now() < deadline &&

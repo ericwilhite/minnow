@@ -1,6 +1,6 @@
 /**
- * A replayed step's text columns in the live chunk (REPLAY_LIVE_COLUMNS_SUMMED, #123 r2 Opus gate
- * P2-1): a table of four text columns and no index, one short row, then 2,047 rows of 4,000-byte
+ * A replayed step's text columns in the live chunk (REPLAY_LIVE_COLUMNS_SUMMED):
+ * a table of four text columns and no index, one short row, then 2,047 rows of 4,000-byte
  * values with every fifth value NULL in each column (not a dense append), so the second commit's
  * step goes into the live chunk value by value. `Memtable.append` fills the step's columns one after
  * another; its exact charge summed each column's arena at its own peak, replaced half included:

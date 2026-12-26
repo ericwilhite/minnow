@@ -1,8 +1,7 @@
 /**
  * Every scan sizes its batch target from the bounded demand of its source (exec/plan.ts
  * sourceTarget): a retained resident source of known rows takes indexReadTarget, not the
- * cap-wide batchTargetFor. #16 split the scan recipe and #17's change reached only the
- * page-scan copy; one shared recipe now serves both forms.
+ * cap-wide batchTargetFor, through one shared recipe for both page-scan and memory-scan forms.
  */
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { indexReadTarget } from "../exec/key-order.js";

@@ -352,7 +352,7 @@ for (const seed of seedsFor("next-trigger-batches", [0x7b01, 0x7b02, 0x7b03, 0x7
       const insertSql = (rows: ReadonlyArray<Record<string, string | number | null>>): string =>
         `INSERT INTO src VALUES ${rows.map((row) => `(${Object.values(row).map(literal).join(", ")})`).join(", ")}`;
 
-      /** Targets back in place, and rows of `src` in the order of their ids in both engines. */
+      /** Targets back in place, and rows of `src` in the order of their ids in Minnow and PostgreSQL. */
       const prepare = async (on: Pair): Promise<void> => {
         await all(on, "DELETE FROM audit", "TRUNCATE audit");
         await all(on, "DELETE FROM strict", "TRUNCATE strict");

@@ -1,6 +1,6 @@
 /**
- * The writer's holdings name the grants it holds now, through a merge step (#71 r10 perf: the
- * holdings are one object for the engine's life and the grant list is cached per merge step).
+ * The writer's holdings name the grants it holds now, through a merge step (the holdings are
+ * one object for the engine's life and the grant list is cached per merge step).
  *
  * Law (`WriteCredits.grants`, `LentHoldings.grants`; memory/README.md "Execution admission"):
  * what a waiting statement lends is what the writer holds then: its four accounts, and the active

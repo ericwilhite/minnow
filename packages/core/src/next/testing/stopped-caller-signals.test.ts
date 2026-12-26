@@ -1,9 +1,9 @@
 /**
  * Cancellation reaches the engine whatever a caller's listener, or an I/O's, does with the abort
- * event (#84 round 2 review). Law: the pipeline contract (cancellation reaches waits and I/O at
- * once and ends with the caller's reason) and main's behavior, which never put an engine listener
- * on a signal code outside the engine also listens on: it listened on its own `AbortSignal.any`
- * composites, which the native abort marks before the source's listeners run. Here an earlier
+ * event. Law: the pipeline contract (cancellation reaches waits and I/O at once and ends with the
+ * caller's reason; no engine listener on a signal code outside the engine also listens on —
+ * listen on engine-owned `AbortSignal.any` composites, which native abort marks before the
+ * source's listeners run). Here an earlier
  * listener stops the abort event's immediate propagation (next/signals.ts: `ownedSignal`,
  * `ioLink`), and:
  *
@@ -318,8 +318,7 @@ for (const mode of ["ordinary", "stopped", "nested", "before"] as const)
   });
 
 // A growth joins its two cancellations only when it waits (write/credits.ts `#growTo`): growths
-// served at once make no composite, and growths that each wait reach the join every time (#95
-// review, P2: with every growth served at once, an `AbortSignal.any` per wait passed this check).
+// served at once make no composite, and growths that each wait reach the join every time.
 it.each(["served at once", "that each wait"] as const)(
   "one caller's 128 credit growths %s compose at most once",
   async (mode) => {
@@ -369,8 +368,7 @@ it.each(["served at once", "that each wait"] as const)(
         credits.retireMetadataHeadroom(0);
       }
       if (mode === "that each wait") expect(waited, "growths that waited").toBe(128);
-      // The pair's one composite (next/signals.ts `sharedSignal`), never one per growth (#84
-      // round 2 review, P2: the per-growth mutant passed the statement bound).
+      // The pair's one composite (next/signals.ts `sharedSignal`), never one per growth.
       expect(calls, "composites over 128 growths").toBeLessThanOrEqual(1);
     } finally {
       AbortSignal.any = any;

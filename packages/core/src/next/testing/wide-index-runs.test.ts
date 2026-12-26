@@ -1,9 +1,8 @@
 /**
- * Pinned: the review's repros of an index run whose fences passed the blob cap (#70 round 5's
- * review, on main a9c42dd6). One INSERT of 5,000 rows with 1.2 KB index keys failed at staging,
- * and 500-row INSERTs of 2 KB distinct keys wedged the write path after about 2,500 rows: every
- * later write failed with "An index run has more blocks than one run can index". The generated
- * cases are in wide-index-keys-generated.test.ts.
+ * Pinned cases for index runs whose fences pass the 1 MiB blob cap: one INSERT of 5,000 rows with
+ * 1.2 KB index keys (staging) and 500-row INSERTs of 2 KB distinct keys past 2,500 rows (flushing)
+ * must split runs into continuation pieces rather than failing with "An index run has more blocks
+ * than one run can index". The generated cases are in wide-index-keys-generated.test.ts.
  */
 import { expect, it } from "vitest";
 import { StorageCore } from "./storage-core.js";

@@ -1,8 +1,7 @@
 /**
  * Reads beside and of wide rows, judged against an independently derived need (GOVERNOR-WAIT-POLICY:
- * never refuse below the usable cap). Review of #48's limits and P1's report: one stored wide value
- * made every read of its column refused at a small cap, and a 12 MiB row could not be read back at
- * 64 MiB.
+ * never refuse below the usable cap). One stored wide value must not make every read of its column
+ * refuse at a small cap, and a 12 MiB row must read back at 64 MiB.
  *
  * The need of a read is derived from the rows it reads, not from the engine's estimate: at most every
  * copy of a row the read holds at once. That is the fetched or scanned row's decoded output twice
@@ -11,7 +10,7 @@
  * and fixed arrays. A read whose need fits the usable cap must complete with the exact values.
  * Any other outcome may only be a typed 53200 whose need exceeds that cap. A one-row read (by key)
  * also admits no more than that need plus the remaining terms named below: a step funds what it
- * can use (as in #48). What a read holds is measured, not what it asked: the peak of its grants'
+ * can use. What a read holds is measured, not what it asked: the peak of its grants'
  * summed `held` credit (which includes reserve loans), observed at every change (`Governor.observeHoldings`:
  * admissions, growth, transfers, carving, releases), and it must be measured (non-zero).
  * Sizing by the table's widest row, or funding the same row's copies twice, over-admits by several
@@ -24,7 +23,7 @@
  * Limits:
  * - at 32 MiB, `UPDATE t SET b = a` over a 2 or 3 MiB value is refused with a typed 53200: its
  *   query cannot fit beside its own statement's holdings (15,117,092 and 21,413,668 bytes, 13.8 MB
- *   available; #51 turned the former endless wait into this refusal);
+ *   available);
  * - at 64 MiB, copying a 6 MiB value is refused with a typed 53200 (the write path's memtable,
  *   25,178,288 bytes).
  * - named remaining terms of a one-row read's admission:
@@ -33,10 +32,9 @@
  *     stored selected-value factor is a follow-up.
  * - at 64 MiB, `ORDER BY` over a 3 MiB value and its 3 MiB copy asks 64,041,638 bytes: within the
  *   usable cap (64,046,142), but the writer's idle live allocations (about 286 KB) can leave only
- *   64,037,596 grantable. Before #51 it could wait there; #51 closed that gap, so it is served or
- *   refused with a typed 53200, and a stall fails the test.
+ *   64,037,596 grantable; it must be served or refused with a typed 53200, never stall.
  * - at 32 MiB, inserting a small row and a 3 MiB row in one statement is refused at run time
- *   (`result/progress` needs 5,077,416 bytes, 1,815,232 funded: P1's write-side lane work), so the
+ *   (`result/progress` needs 5,077,416 bytes, 1,815,232 funded), so the
  *   shared-group stored case runs at 64 MiB only.
  * Those two-column cases are not built here. A scan's own progress lane, and a sort's, are still
  * the four-copy envelope (the one-row fix is scoped to reads by key), so scans are held to the
@@ -99,8 +97,8 @@ it.each(cases)(
     // peak, are what the read held.
     const seen = new WeakSet();
     // A new set per read (below): a grant of an earlier read, released while a later one runs (its
-    // result grant, after delivery), is not that read's (#82 review: the 6 MiB read was reported
-    // 1,048,576 bytes low, 20,397,608 for 21,446,184).
+    // result grant, after delivery), is not that read's (otherwise a 6 MiB read's peak is
+    // under-reported by 1 MiB).
     let query = new WeakSet();
     const holdings = { on: false, current: 0, peak: 0, retained: false };
     // Read through a call: the observer sets it while a read runs.
@@ -114,10 +112,10 @@ it.each(cases)(
       holdings.current += delta;
       holdings.peak = Math.max(holdings.peak, holdings.current);
     };
-    // A row's chunk retained up front (exec/run.ts `retainSourceRow`). Retention is opportunistic
-    // (the lead's rule on #82 round 6): a read whose grant is not there at once takes main's path
-    // and its envelope, so only a retention that happened earns the emitted-row sizing. A source
-    // recipe the over-cap retry takes is main's path, not this one.
+    // A row's chunk retained up front (exec/run.ts `retainSourceRow`). Retention is opportunistic:
+    // a read whose grant is not there at once takes the non-retaining path and its envelope, so
+    // only a retention that happened earns the emitted-row sizing. A source recipe the over-cap
+    // retry takes is the standard path, not this one.
     // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver
     const retainSourceRow = QueryRuntime.prototype.retainSourceRow;
     vi.spyOn(QueryRuntime.prototype, "retainSourceRow").mockImplementation(function (
@@ -237,7 +235,7 @@ it.each(cases)(
         );
         holdings.on = false;
         if (cap === 64 && width === 3 * MiB && copy && read.sql.endsWith("ORDER BY id")) {
-          // At the edge of the usable-vs-grantable gap (Limits). #51 closed it: the query is
+          // At the edge of the usable-vs-grantable gap (Limits): the query is
           // served, or refused with a typed 53200, and never waits there.
           expect(
             (outcome as { code?: string }).code,
@@ -276,10 +274,9 @@ it.each(cases)(
         // - a stored read bound counts a selected large value four times, its fetch allocates two
         //   (`2 x` that value; the stored selected-value factor, a follow-up);
         // - a memtable read that retained its row's chunk has none: it takes the emitted-row
-        //   result sizing (#82 review, P2: it kept four copies of the row, 23.5 MB for a 3 MiB
-        //   value at 64 MiB, where main held 12.0 MB). One that did not (a flush published the
-        //   row before the read, or the recipe's grant was not there at once: retention is
-        //   opportunistic) takes main's path and main's terms: its chunk's publication worst
+        //   result sizing (keeping ~12.0 MB for a 3 MiB value at 64 MiB rather than 23.5 MB).
+        //   One that did not (a flush published the row before the read, or the recipe's grant was
+        //   not there at once: retention is opportunistic) takes the non-retaining path: its chunk's publication worst
         //   case and its result step's source envelope, four copies of the row's values.
         const allowed =
           derived +

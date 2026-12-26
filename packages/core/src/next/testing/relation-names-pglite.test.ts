@@ -274,7 +274,7 @@ for (const seed of seedsFor("next-relation-names", [0xd0a1, 0xd0a2]))
     reach.assertReached();
   }, 600_000);
 
-// The names the engine makes (#109 r2): each history draws one spelling and puts it in one role ×
+// Engine-made names: each history draws one spelling and puts it in one role ×
 // clause where the engine builds a name of its own, beside a table `t (z, y)`. The spellings are
 // printable ones an engine could have used for such names, near misses of them, ordinary
 // names (controls), and spellings that would hold NUL, raw or through U&"\0000": PostgreSQL has no
@@ -573,7 +573,7 @@ const CLEANUP = (n: string) => [
 
 for (const seed of seedsFor("next-relation-names", [0xd0a1, 0xd0a2]))
   it(`keeps SQL names apart from the names the engine makes (seed ${String(seed)})`, async () => {
-    // A fresh PGlite: after a thousand histories of DDL one PGlite answers 54001 (#69 r18).
+    // A fresh PGlite: after a thousand histories of DDL one PGlite answers 54001.
     await pg.close();
     pg = new PGlite();
     const reach = createReach("engine-made names", NEXT_NAME_ROLE_REACH, { minimum: 3 });
@@ -751,9 +751,9 @@ for (const seed of seedsFor("next-relation-names", [0xd0a1, 0xd0a2]))
     reach.assertReached();
   }, 300_000);
 
-// RULINGS #109 r2 NUL: next/ refuses a statement holding NUL anywhere with 0A000. Literal
-// auto-parameterization reads the text before the tokenizer does, so once a statement of the same
-// shape was cached, a string literal holding NUL went to the binder instead (22023). Each history
+// Minnow refuses a statement holding NUL anywhere with 0A000. Literal
+// auto-parameterization reads the text before the tokenizer does, so even once a statement of the
+// same shape is cached, a string literal holding NUL must still be refused 0A000 (not 22023). Each history
 // draws a statement shape, a literal and where NUL goes in it, and whether a NUL-free statement of
 // the same shape ran first (the plan cache outlives a history, so either may meet a cached plan).
 const LITERAL_SHAPES: ReadonlyArray<(s: string) => string> = [

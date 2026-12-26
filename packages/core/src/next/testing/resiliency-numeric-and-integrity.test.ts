@@ -1,12 +1,12 @@
 /**
- * Wave 6 Lane 2 resiliency & correctness suite:
- * 1. P0 `NUMERIC > 2^53` DELETE / UPDATE / RETURNING / INSERT ... SELECT on flushed groups,
+ * Resiliency & correctness suite:
+ * 1. `NUMERIC > 2^53` DELETE / UPDATE / RETURNING / INSERT ... SELECT on flushed groups,
  *    plus indexed `NUMERIC(20,2)`, `NUMERIC(38,6)` 128-bit coefficients, and decimal specials.
  * 2. Logical index integrity verification in `checkIntegrity()` and online `reindex()`
  *    self-healing (missing entries, orphan entries, catalog-invalid secondary indexes, reopen
  *    durability, atomicity/rollback, and governor memory return).
  * 3. Shared leaf error module (`storage-errors.ts`) single class identity & wire round-trip.
- * 4. Reviewed public `DEFAULT_MEMORY_LIMIT_BYTES` (256 MiB) in `openOwner` and
+ * 4. Public `DEFAULT_MEMORY_LIMIT_BYTES` (256 MiB) in `openOwner` and
  *    `startNativeOwnerHost`.
  */
 import { describe, expect, it, vi } from "vitest";

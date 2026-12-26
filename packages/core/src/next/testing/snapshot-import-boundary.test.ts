@@ -1,5 +1,5 @@
 /**
- * An import's reopen at the edge of what fits (#71 r6 P1, the review's import-boundary probe):
+ * An import's reopen at the edge of what fits:
  * the write owner minimum's precheck and its bound count the import's funding, which the import
  * still holds while it reopens.
  *
@@ -10,11 +10,10 @@
  * decided, and `ImportPublishedError` (40003) says so; at its need it reopens. Nothing stalls,
  * and the governor drains to zero. Cancelled before publication at a cap the old database fits by
  * 512 bytes, the same synchronous refusal answers with the caller's own reason, and the old data
- * stays (#71 r8 review P1, the reviewer's unpublished hard-cap case).
+ * stays.
  *
  * The need is read from the build (`WriteCredits.observeComplete` at a generous cap), so the probe
- * follows the engine's constants: the review's archive (33 tables) into an existing OPFS-shim
- * database.
+ * follows the engine's constants: a 33-table archive into an existing OPFS-shim database.
  */
 import { afterEach, expect, it, vi } from "vitest";
 import { Governor } from "../memory/governor.js";
@@ -131,8 +130,8 @@ it("refuses a reopen just short of the import's funding at once, and reopens at 
   expect(roomy.outcome).toBe("imported");
   const need = roomy.precheck;
   expect(need).toBeGreaterThan(0);
-  // 512 bytes short of the need (the review's case: above what was counted without the 1,024
-  // byte transport): refused at once, with or without a cancellation, never a stall.
+  // 512 bytes short of the need (above what would be counted without the 1,024-byte transport):
+  // refused at once, with or without a cancellation, never a stall.
   for (const cancel of [false, true]) {
     const short = await importAt(capFor(need - 512), cancel);
     expect(short.outcome, `cancel ${String(cancel)}`).toBe("40003");
@@ -144,7 +143,7 @@ it("refuses a reopen just short of the import's funding at once, and reopens at 
     expect(short.rows).toEqual([[1]]);
     expect(short.recoveredUsed).toBe(0);
   }
-  // At its need (and 1,536 bytes above it, the review's control): it reopens.
+  // At its need (and 1,536 bytes above it as a control): it reopens.
   for (const above of [0, 1536]) {
     const fits = await importAt(capFor(need + above), false);
     expect(fits.outcome, `+${String(above)}`).toBe("imported");

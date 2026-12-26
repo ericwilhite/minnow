@@ -1,10 +1,9 @@
 /**
  * A key read that retains its row's chunk up front lets the recipe go with the producer that read
  * the source: an aggregate that changes phase asks for its next phase's buffers without it, and is
- * refused (53200) when it can never fit, served when it can, never waiting on itself. #82 round 4
- * review (P1): a phase change dropped the 9,248 B recipe grant from the query's reported holdings
- * while the recipe lived, and the restore waited forever where main refused; round 6 review (P1):
- * kept among the holdings, the recipe and its lent chunk raised the restore's cap above main's. Law: the governor's wait policy (memory/governor.ts `servableNow`: a request beyond
+ * refused (53200) when it can never fit, served when it can, never waiting on itself (dropping the
+ * 9,248 B recipe grant from reported holdings while live would wait forever; keeping the recipe
+ * and its lent chunk past the source phase would raise the restore's cap). Law: the governor's wait policy (memory/governor.ts `servableNow`: a request beyond
  * what its statement's own holdings leave is refused at once) and the executor's admission
  * contract (a query fits its cap or is refused with 53200).
  *
@@ -139,7 +138,7 @@ for (const seed of seedsFor("next-retained-recipe-phase", [0x82c1, 0x82c2]))
             else lo = cap;
           }
           // The restore carries no source recipe: it went with the producer that read the source
-          // (#82 round 6 review, P1: kept, it raised the restore's cap 25,892 B above main's).
+          // (keeping it would raise the restore's cap by 25,892 B).
           expect(recipeHeld, "a source recipe among the restore's holdings").toBe(0);
           // Below the boundary by a recipe's grant, by a page, by a byte: refused, never waiting.
           for (const below of [9248, 4096, 1]) {
@@ -170,10 +169,8 @@ for (const seed of seedsFor("next-retained-recipe-phase", [0x82c1, 0x82c2]))
 
 /**
  * A table that only a recursive CTE in a later phase reads is among the tables that phase reads,
- * so its recipe stays (exec/plan.ts `visitRemaining`). #82 round 7 review (P3): the walk followed
- * `inputs`, `left`/`right` and `input` only, never a recursive CTE's `base` and `step`. The fix
- * names the CTE's tables only; the phase's admission entries stay main's (walked into the
- * remaining relations, the restore was refused at 48-54 MiB where main returned rows).
+ * so its recipe stays (exec/plan.ts `visitRemaining` must walk a recursive CTE's `base` and `step`
+ * for table ids only, without adding extra admission entries that raise the restore's cap).
  */
 it.each([
   // One operator reads both arms; an aggregation reads them, then has a phase of its own.

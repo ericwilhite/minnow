@@ -1,11 +1,10 @@
 /**
  * Retaining a key read's chunk never raises what the read needs above what it needed without
- * retaining up front (main's sizing: the over-cap retry retains a one-segment table whole), and
- * admission is monotonic in the cap: once a cap fits, every larger cap fits (#82 round 3 review,
- * P2: up-front point retention added its recipe's 9,504 B, refused at 28 MiB a one-row read main
- * served, and a 1 MiB value fitted, was refused, then fitted again one byte higher). Law: the
- * lead's ruling (a cap that fits on main must fit; admission monotonic in the cap) and the
- * executor's admission contract (a query fits its cap or is refused with 53200).
+ * retaining up front (the over-cap retry retains a one-segment table whole), and
+ * admission is monotonic in the cap: once a cap fits, every larger cap fits (up-front point
+ * retention must not add 9,504 B to refuse a one-row read at 28 MiB or create a non-monotonic gap
+ * around a 1 MiB value). Law: admission is monotonic in the cap, and a query fits its cap or is
+ * refused with 53200.
  *
  * Generated: the table's shape (one row; a memtable of more than one chunk; stored groups and a
  * resident key; two memtables), the selected value's width, an unselected row's width in the key's
@@ -14,25 +13,22 @@
  * fitting cap is found by bisection with and without up-front retention
  * (`QueryRuntime.retainUpFront`), and caps above it are checked to fit.
  *
- * Retention is opportunistic (the lead's ruling on #82 round 6): a read retains only when the
- * grant is there at once, never waits for it, and takes main's path otherwise. So each case also
- * leaves generated free credit at retention's boundaries (below, at and above a whole and a point
- * recipe) beside another holding, the read's own writer's or another statement's: the read is
- * served wherever main's sizing serves it, waits only where main's waits, and never waits on its
- * own writer (#82 round 6 review, P1: a writable transaction's read waited on its first recipe
- * grant with 803 B free; main's own retry waited the same way on its writer's holding).
+ * Retention is opportunistic: a read retains only when the grant is there at once, never waits
+ * for it, and takes the non-retaining path otherwise. So each case also leaves generated free
+ * credit at retention's boundaries (below, at and above a whole and a point recipe) beside another
+ * holding, the read's own writer's or another statement's: the read is served wherever standard
+ * sizing serves it, waits only where standard sizing waits, and never waits on its own writer (a
+ * writable transaction's read must not wait on its first recipe grant with 803 B free).
  *
- * Both sides are funded: main's retry built the table's segment list uncharged before its
- * admission, and retained a one-segment table whole at no charge; here the retry builds no list
+ * Both sides are funded: standard sizing builds no uncharged segment list before admission
  * (`residentSegmentCount`), and a whole one-segment recipe is charged its measured size
  * (`wholeRecipeBytes` and the runtime's `RECIPE_INSTALL_BYTES`, and for a runtime's first recipe
- * `RECIPE_RUNTIME_BYTES`: about 2,500 B installed at two columns; #82 round 5 review, P2, round 6
- * review, P2, and rounds 8 and 9). The property compares
- * funded sizings; matching main's under-count is not the goal (the lead's ruling on #82 round 4).
+ * `RECIPE_RUNTIME_BYTES`: about 2,500 B installed at two columns). The property compares funded
+ * sizings rather than an uncharged baseline.
  * The fanout shape reads twelve one-segment tables in one query, so twelve whole recipes are
  * charged at once, and every recipe asks at least the object floor plus 8 B a column.
  *
- * Staggered contention (#82 round 8 review, P1): copies of the read started 0 or 1 ms apart on
+ * Staggered contention: copies of the read started 0 or 1 ms apart on
  * one governor, at caps just above the smallest that fits one, take turns and are each served.
  * The over-cap retry's whole recipe is the read's own need, so it waits like main's retry; tried
  * only, a read that another had just crowded was sized for the worst case (about 30 MB for a
@@ -110,14 +106,13 @@ const caseArb: fc.Arbitrary<Case> = fc.record({
   stagger: fc.constantFrom<Case["stagger"]>(null, 0, 1),
 });
 
-/** The review's three one-row widths. */
+/** Pinned one-row widths and boundary shapes. */
 const PINNED: Array<[Case]> = (
   [
     ...[1, 1 << 20, 3 << 20].map((width): [Omit<Case, "stagger">] => [
       { shape: "one row", width, form: "key", other: 0, room: 128, holder: "writer" },
     ]),
-    // #82 round 4 review (P2): a mixed read beside 64 stored groups needed 16,640 B more than main
-    // (the retry funded a wrapper for every group).
+    // Mixed read beside 64 stored groups must not fund a wrapper for every group (16,640 B extra).
     [
       {
         shape: "many groups",
@@ -128,11 +123,9 @@ const PINNED: Array<[Case]> = (
         holder: "writer",
       },
     ],
-    // #82 round 5 review (P2): a 12-table UNION ALL held twelve whole-table recipes, uncharged.
+    // 12-table UNION ALL holding twelve whole-table recipes must charge every one.
     [{ shape: "fanout", width: 64 << 10, form: "key", other: 0, room: 4096, holder: "writer" }],
-    // #82 round 6 review (P1s): a writer's read waited on its first recipe grant with 803 B free
-    // where main returned; an unselected 3 MiB row raised the smallest cap; an aggregate over the
-    // retained chunk needed more than main.
+    // Writer's read with 803 B free, unselected 3 MiB row, and aggregate over a retained chunk.
     [{ shape: "one row", width: 1, form: "key", other: 0, room: WHOLE - 1, holder: "writer" }],
     [{ shape: "chunks", width: 1, form: "in", other: 0, room: POINT - 1, holder: "writer" }],
     [
@@ -162,7 +155,7 @@ const PINNED: Array<[Case]> = (
 )
   .map(([c]): [Case] => [{ ...c, stagger: null }])
   .concat(
-    // #82 round 8 review (P1): one-row key reads 0 and 1 ms apart.
+    // One-row key reads 0 and 1 ms apart.
     ([0, 1] as const).map((stagger): [Case] => [
       { shape: "one row", width: 1, form: "key", other: 0, room: 4096, holder: "other", stagger },
     ]),
@@ -326,9 +319,9 @@ async function run(c: Case): Promise<void> {
       }
       return hi;
     };
-    // Every source recipe asks what main's retry asked: its control and each resident memtable's
-    // retained-column references (exec/run.ts), no wrapper for a segment it never reads (#82
-    // round 4 review, P2: 65 wrappers funded beside 64 stored groups, 16,640 B more than main).
+    // Every source recipe asks for its control and each resident memtable's retained-column
+    // references (exec/run.ts), with no wrapper for a segment it never reads (avoiding 65 wrappers
+    // beside 64 stored groups, 16,640 B extra).
     // "many groups" flushes memtables of one row: an unselected row is a second resident one.
     const resident =
       c.shape === "two memtables" || (c.shape === "many groups" && c.other > 0) ? 2 : 1;
@@ -356,8 +349,7 @@ async function run(c: Case): Promise<void> {
     QueryRuntime.retainUpFront = true;
     const retaining = await smallest();
     // A one-segment table's whole recipe is charged its measured state (`wholeRecipeBytes`),
-    // which main left uncharged: a read that retains one per table may need that much more (the
-    // lead's ruling on #82 round 5), and nothing else.
+    // so a read retaining one per table needs only that allowance and nothing else.
     const allowance = c.shape === "fanout" ? FANOUT * WHOLE : 0;
     expect(
       retaining,
@@ -371,8 +363,7 @@ async function run(c: Case): Promise<void> {
     expect(largestRecipe, "a source recipe asks no more than main's").toBeLessThanOrEqual(
       mainRecipe,
     );
-    // And at least the governor's object floor and its measured state per column: a recipe
-    // charged 1 B passed before (#82 round 5 review, P3).
+    // And at least the governor's object floor and its measured state per column (rejecting a 1 B charge).
     if (recipes > 0)
       expect(smallestRecipe, "a source recipe asks at least its floor").toBeGreaterThanOrEqual(
         OBJECT_OVERHEAD_BYTES + 8 * 2,
@@ -426,9 +417,8 @@ async function run(c: Case): Promise<void> {
       reach.reach("fanout charged");
     }
     // Free credit at retention's boundary, beside a writer's holding: retention takes its grant
-    // only when it is there at once and never waits for it, so the read is served wherever main's
-    // sizing serves it, and refused (typed) otherwise (#82 round 6 review, P1: a writable
-    // transaction's read waited on its first recipe grant with 803 B free).
+    // only when it is there at once and never waits for it, so the read is served wherever standard
+    // sizing serves it, and refused (typed) otherwise (never waiting with 803 B free).
     // Two boundaries: `room` free beside another holding at the roomy cap (its progress reserve
     // still there) and at main's smallest cap. The holding is the read's writer's (a writable
     // transaction's read: a wait on it is never served, so it is refused) or another statement's

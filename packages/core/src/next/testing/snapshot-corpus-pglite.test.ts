@@ -3,13 +3,10 @@
  * in PostgreSQL, except where PostgreSQL rejects the text before taking one (divergence
  * `syntax-error-snapshot`, testing/divergences.ts).
  *
- * Why: #59 first decided a failed statement's snapshot from token rules meant to tell where
- * PostgreSQL's raw parser rejects text. Neon's review found a dozen rule groups that reject valid
- * PostgreSQL, and a corpus whose space-joined mutations could not show them. The rules are gone
- * (lead ruling 2026-11-23): a statement that lowers decides by its planned kind, and one that
- * fails to lower counts as raw-parsed and decides by its first words (lower/snapshot-rule.ts).
- * This differential compares the decision itself, through the 25001 probe, on both engines, for
- * every statement of the corpus, whatever next/ does with it.
+ * Why: a statement that lowers decides by its planned kind, and one that fails to lower counts as
+ * raw-parsed and decides by its first words (lower/snapshot-rule.ts), rather than trying to mimic
+ * PostgreSQL's raw parser with token rules. This differential compares the decision itself,
+ * through the 25001 probe, on Minnow and PostgreSQL for every statement of the corpus.
  *
  * Law: PostgreSQL 18 (PGlite), extended protocol (`pg.query`, one statement per request, as
  * next/'s requests are). After `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SAVEPOINT s;
@@ -191,7 +188,7 @@ async function simulatorStatements(seed: number): Promise<CorpusSource> {
     constraints: true,
     schemaChanges: true,
   });
-  // Only the text matters here: a plan an open finding stops still recorded what it sent.
+  // Only the text matters here: an aborted plan still recorded what it sent.
   await runInteractionPlan(plan, recording).catch(() => undefined);
   return { name: "interaction simulator", statements: [...new Set(recorded)] };
 }

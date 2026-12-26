@@ -556,20 +556,20 @@ describe("1.0 sequences against PGlite 18.3", () => {
         }
       };
 
-      // P1-2: ProjectOperator forced-async multi-sequence retry must NOT double-advance column 0.
+      // ProjectOperator forced-async multi-sequence retry must NOT double-advance column 0.
       const proj = await runQuery("SELECT nextval('s'), nextval('s'), currval('s')");
       expect(proj.rows).toEqual([[1n, 2n, 2n]]);
-      // P1-3: ResultFrame.requiresLsn must reflect the sequence reservation LSN (> observedLsn).
+      // ResultFrame.requiresLsn must reflect the sequence reservation LSN (> observedLsn).
       expect(proj.frameLsns.length).toBeGreaterThan(0);
       expect(Math.max(...proj.frameLsns)).toBeGreaterThan(proj.observedLsn);
       expect(Math.max(...proj.frameLsns)).toBe(proj.summary.requiresLsn);
 
-      // P1-2: FilterOperator forced-async single-sequence predicate must NOT leak PendingSequenceError.
+      // FilterOperator forced-async single-sequence predicate must NOT leak PendingSequenceError.
       // counter is at 3; next 3 rows get 3, 4, 5 -> > 3 matches rows k=20 (4) and k=30 (5).
       const filt1 = await runQuery("SELECT k FROM nums WHERE nextval('s') > 3 ORDER BY k");
       expect(filt1.rows).toEqual([[20], [30]]);
 
-      // P1-2: FilterOperator forced-async multi-sequence predicate runs row-by-row without double-advance.
+      // FilterOperator forced-async multi-sequence predicate runs row-by-row without double-advance.
       // counter is at 6; rows get (6,6), (7,7), (8,8) -> currval % 2 = 0 matches k=10 (6) and k=30 (8).
       const filt2 = await runQuery(
         "SELECT k FROM nums WHERE nextval('s') > 0 AND currval('s') % 2 = 0 ORDER BY k",

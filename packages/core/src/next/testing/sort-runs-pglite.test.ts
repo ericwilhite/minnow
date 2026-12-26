@@ -1312,7 +1312,7 @@ describe("sort run batching, exact reserves, and balanced merges across cap swee
         }
       }
 
-      // 8. Item 5 (`S1-row-wide-unobserved`): 1-row wide-decimal pages written via `#writeRow`
+      // 8. 1-row wide-decimal pages written via `#writeRow`
       //    (8 cols x 260,000 bits => ~260 KiB encoded + ~260 KiB decoded = ~520 KiB held/row)
       //    must observe `lastWideBytes` so Phase 2 reserves the full workspace in one loan.
       {
@@ -2266,7 +2266,7 @@ describe("sort run batching, exact reserves, and balanced merges across cap swee
       }
       reach.reach("multi-column text sort finishes under tight memory");
 
-      // 4b. Direct `HeldRow.hold` step-pinning invariant (kills Cause 2 / `M-R5-2-held-no-withstep`):
+      // 4b. Direct `HeldRow.hold` step-pinning invariant:
       //     When `pool` has partial room (`chunkFixed + col0Grow <= pool.room < fullRowNeed`) and
       //     `grant` has 0 free bytes, `HeldRow.hold` calls `io.need(fullRowNeed)`. Without
       //     `pool.withStep`, growing column 0 from 64 B -> 512 B calls `pool.free(64)` while
@@ -3082,7 +3082,7 @@ describe("window 1-row batching, charged reconstruction, GroupValues compaction,
       reach.reach("window text partition order sliced");
     }
 
-    // 6. Items 2, 3, and 5 (`R2-no-avail-clamp`):
+    // 6. Strict-prefix and extending-prefix radix key clamping:
     //    (a) Strict-prefix keys where shorter keys follow longer ones inside a radix-splitting
     //        group (kills omitting `if (avail < common) common = avail;`).
     //    (b) Extending prefix chains (`repeat('a', g)`, leading spaces, `node/node/...`) fall

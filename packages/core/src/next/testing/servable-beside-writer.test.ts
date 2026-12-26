@@ -12,15 +12,14 @@
  *   would leave this waiting forever: a hang);
  * - `s + 1` is never served (an undercount would let it through: the check would refuse
  *   requests that fit, an over-refusal).
- * The review repro (Astra, #51): 700 rows, a snapshot pinning the table's index, the table
- * dropped. The snapshot's state must count as releasable.
+ * 700 rows, a snapshot pinning the table's index, then the table is dropped:
+ * the snapshot's state must count as releasable.
  *
  * A keyed delete committed before the statement leaves FTS mutation records on the writer's
  * metadata account until a publication covers them, and none runs while the statement holds the
- * turn: they stay. Counted as finite, `s` waited forever (Fable High, final triad review: a bulk
- * UPDATE's row read hung beside its own writer; testing/bulk-update-writer-row-read.test.ts).
+ * turn: they stay. Counted as finite, `s` would wait forever (testing/bulk-update-writer-row-read.test.ts).
  *
- * Three more holdings of the same class (Fable High, class review), each its own dimension:
+ * Three more holdings of the same class, each its own dimension:
  * - an earlier write in the statement's own transaction: its rollback pin stays on the writer's
  *   metadata account until the transaction ends (`WritePathImpl.#stayingMetadataBytes` counts
  *   every allocation it cannot show returns);
@@ -32,12 +31,12 @@
  *   - records no figure names (any outside holder the governor cannot see): the order counts them
  *     as finite: released, `s` is served; kept, the write path's wait for `s` beside them
  *     (`WritePathImpl.#admitBeside`) is refused 53200, deterministic, at once (its no-progress
- *     backstop), also beside a reader queued behind it that holds nothing (Astra High P1: a second
- *     client's read turned the backstop off), and served once they go (no refusal beside a holder
+ *     backstop), also beside a reader queued behind it that holds nothing (a second client's
+ *     read must not turn the backstop off), and served once they go (no refusal beside a holder
  *     that does release);
  *   - records the cache reports as pinned (`EvictableCache.pinnedBytes`, as the live runtime
  *     does): the order counts them as staying, so what it says is servable beside them is served,
- *     and one byte more is refused by the order itself, transient (`overCap` false: Astra High P2,
+ *     and one byte more is refused by the order itself, transient (`overCap` false, because
  *     the records go when the subscription closes).
  */
 import fc from "fast-check";
@@ -102,7 +101,7 @@ interface Before {
   readonly integrity: boolean;
 }
 const NOTHING_BEFORE: Before = { live: false, earlier: false, integrity: false };
-/** A live subscription's records in the live runtime's cache (Fable's repro: 19,442 B). */
+/** A live subscription's records in the live runtime's cache (19,442 B). */
 const LIVE_RECORDS = 19_442;
 
 const FREE = { allocate: () => true, free: () => undefined };
@@ -297,7 +296,7 @@ async function scenario(
       recordsHeld = 0;
     };
     // A writable statement holds the writer turn while its request waits. `begin` waits while
-    // frozen memtables awaiting publication exceed their cap (engine.ts `begin`, ruling 6):
+    // frozen memtables awaiting publication exceed their cap (engine.ts `begin`):
     // a held flush is let go then, as for the inserts above.
     const starting = path.begin();
     let tx = await within(starting, 1_000);
@@ -397,8 +396,8 @@ async function scenario(
           reach.reach("a wait nothing running frees refused");
           // The same wait beside readers queued behind it that hold nothing (a second client's
           // read step and its sizing admission): they free nothing while they wait, so the
-          // backstop still refuses it, at once (Astra High P1: they turned it off, and the wait
-          // and the readers waited for each other forever).
+          // backstop still refuses it, at once (turning it off would let the wait and the
+          // readers wait for each other forever).
           const cancel = new AbortController();
           const freeBeside = governor.capBytes - governor.reserveBytes - governor.usedBytes;
           const reader = await governor.admit({
@@ -530,7 +529,7 @@ async function scenario(
   }
 }
 
-it("counts a snapshot's state over a dropped table as releasable (review repro)", async () => {
+it("counts a snapshot's state over a dropped table as releasable", async () => {
   const reach = createReach("servable beside writer repro", [
     "table dropped under a snapshot",
     "served exactly",

@@ -431,8 +431,8 @@ it("the planning summary is of the committed table while a truncate is open", as
  * durable, a root (here an unrelated table's merge) carries the table's previous generation.
  * With the WAL barrier held, the installed root's target entry is the previous root's; a strict
  * reader reads the old rows and a read of the applied LSN reads the empty table. Finalizing at
- * the commit instead installs the empty table under a root whose checkpoint is below the
- * truncate (the review's early-finalization mutant).
+ * the commit instead would install the empty table under a root whose checkpoint is below the
+ * truncate.
  */
 it("no root carries a truncate before its commit is durable", async () => {
   const h = new Harness("strict", "sim", 4, undefined, { merges: { mode: "manual", fanIn: 2 } });

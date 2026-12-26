@@ -206,9 +206,8 @@ describe("coalesced scan window task lifecycle", () => {
     120_000,
   );
   it("a forwarding factory keeps the window's cross-column coalescing", async () => {
-    // #84 round 5 review, P3: a target per open made a forwarding factory's readers fail the
-    // window's signal check (page/reader.ts `loadTogether`): 16 leases of at most 3 references
-    // where the engine's own factory made 9 of up to 24.
+    // A forwarding factory's readers must still pass the window's signal check
+    // (page/reader.ts `loadTogether`) so cross-column reads coalesce into shared leases.
     const source = await fixtureOf();
     const runs: Array<{ rows: number; leases: number; most: number; calls: number }> = [];
     for (const forwarding of [false, true]) {
@@ -285,8 +284,8 @@ describe("coalesced scan window task lifecycle", () => {
               new Set<AbortSignal | undefined>(),
               new Set<AbortSignal | undefined>(),
             ];
-            // Read at open, while the target is linked: a released target drops its parent (#84
-            // round 8), and the window coalesces only while its readers are open.
+            // Read at open, while the target is linked: a released target drops its parent,
+            // and the window coalesces only while its readers are open.
             const identities = new Set<AbortSignal | undefined>();
             const storageSignals = new Set<AbortSignal | undefined>();
             const read: typeof ctx.pages.read = (refs, options) => {
@@ -351,10 +350,8 @@ describe("coalesced scan window task lifecycle", () => {
               reach.reach("no backend calls after cancel");
               // An injected `ChunkReads` gets a target of its own per open, never one the engine
               // listens on, aborted with the scan, its storage reads under them; the group's
-              // targets share one identity, so the window still coalesces them (#84 round 4
-              // review: every open shared the scan's owned signal; round 5: a target per open
-              // split the window; round 6: one target per group let a reader's listener hide its
-              // sibling's cancel).
+              // targets share one identity, so the window still coalesces them while preventing
+              // one reader's abort listener from hiding a sibling's cancel.
               const opened = [...(signals[0] ?? [])];
               const firstSignal = opened[0];
               expect(firstSignal, "the scan's signal must reach readers").toBeDefined();

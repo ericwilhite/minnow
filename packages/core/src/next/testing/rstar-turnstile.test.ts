@@ -3,7 +3,7 @@
  * `WRITER_TURN_LIMIT` writer turns have completed while the same new admission waited, a new
  * writer waits before the writer turn, holding nothing, instead of joining the queue for it.
  *
- * Law (memory/README.md "Admission order (R*)", council R*, adopted 2026-11-24): bounded fairness.
+ * Law (memory/README.md "Admission order (R*)"): bounded fairness.
  * A queued new admission is not starved by continuous writers; a writer at the turnstile holds
  * nothing, so nothing waits on it; when the writer goes idle and the admission still cannot be
  * served, another batch of turns goes.
@@ -83,7 +83,7 @@ it("holds a new writer at the turnstile after the turn limit, then opens another
   expect(governor.usedBytes).toBe(0);
 });
 
-it("reports a cancelled begin's turn end, so the turnstile sees the writer idle (#77 review)", async () => {
+it("reports a cancelled begin's turn end, so the turnstile sees the writer idle", async () => {
   // The third writer ends with a fourth queued (not idle); the fourth is cancelled as its begin
   // resumes with the turn. Its begin reports that turn's end: the writer is idle, so a new
   // writer is not left at a closed turnstile while B waits for a holder that is not the writer's.
@@ -139,7 +139,7 @@ it("reports a cancelled begin's turn end, so the turnstile sees the writer idle 
   }
 }, 60_000);
 
-it("lets a writer that keeps credit past a closed turnstile (#77 review)", async () => {
+it("lets a writer that keeps credit past a closed turnstile", async () => {
   // ROLLBACK TO restoring a read-write transaction begins while it holds its read pin
   // (`BeginOptions.holdsCredit`): a waiting request may need that pin's credit, so the writer does
   // not wait at the turnstile for that request. A credit-free writer still waits there.
@@ -183,7 +183,7 @@ it("lets a writer that keeps credit past a closed turnstile (#77 review)", async
   }
 }, 60_000);
 
-it("ROLLBACK TO restoring a read-write transaction passes a closed turnstile with its read pin (#77 review)", async () => {
+it("ROLLBACK TO restoring a read-write transaction passes a closed turnstile with its read pin", async () => {
   // BEGIN; SAVEPOINT; SET TRANSACTION READ ONLY; a read takes the snapshot (the read pin);
   // ROLLBACK TO restores read-write and begins the writer transaction while holding that pin
   // (`#applyModes`): it skips the turnstile, so it is not left waiting for a request that may

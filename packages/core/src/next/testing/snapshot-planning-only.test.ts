@@ -2,10 +2,10 @@
  * Planning a statement never takes its transaction's snapshot; running it does, and so does a
  * prepare where PostgreSQL's Parse does.
  *
- * Neon's review of #59 (P2): `ComposedSession.plan` pinned the snapshot for every caller,
- * including those that never run the statement: an explain (`admin("explain")`), a request the
- * ledger did not admit (a refused retry), and a failed prepare. Each then fixed the isolation
- * level (25001) of a transaction PostgreSQL leaves untouched.
+ * `ComposedSession.plan` must not pin a snapshot for callers that never run the statement:
+ * an explain (`admin("explain")`), a request the ledger did not admit (a refused retry), or a
+ * failed prepare; otherwise each would fix the isolation level (25001) of a transaction PostgreSQL
+ * leaves untouched.
  *
  * Law: PostgreSQL 18 takes the snapshot when a statement runs (exec_simple_query, or Execute) or
  * when an extended-protocol Parse analyses it (exec_parse_message, `analyze_requires_snapshot`):
@@ -135,7 +135,7 @@ it("a prepare takes the snapshot exactly where PostgreSQL's Parse does", async (
     "SHOW search_path",
     // A raw syntax error: none.
     "SET",
-    // Neon's re-check of #59 (f361faf1). TRUNCATE is a utility statement: none at Parse.
+    // TRUNCATE is a utility statement: none at Parse.
     "TRUNCATE t",
     "TRUNCATE missing_table",
     // CREATE TABLE AS in every form, lowered or not, and CREATE MATERIALIZED VIEW: analysed.
@@ -158,10 +158,10 @@ it("a prepare takes the snapshot exactly where PostgreSQL's Parse does", async (
     "CALL no_such()",
     "DO $$ BEGIN END $$",
     "PREPARE p AS SELECT 1",
-    // A keyword folds ASCII letters only: no statement in PostgreSQL, none in next/.
+    // A keyword folds ASCII letters only: no statement in PostgreSQL, none in Minnow.
     "ſelect 1",
-    // Neon's re-check of #59 (4d9e0a44): an astral dollar-quote tag (scan.l takes every
-    // non-ASCII byte) is one string, so its ") AS (" is no CREATE TABLE AS.
+    // An astral dollar-quote tag (scan.l takes every non-ASCII byte) is one string, so its ") AS ("
+    // is not CREATE TABLE AS.
     "CREATE TABLE z (a text DEFAULT $𝕏$) AS ($𝕏$, b no_such_type)",
   ]) {
     const postgres = await postgresParse(sql);

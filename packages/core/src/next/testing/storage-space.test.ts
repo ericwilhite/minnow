@@ -26,7 +26,7 @@ describe("extent space under the memory governor", () => {
       budget: startup,
       registerCache: (cache) => governor.registerCache(cache),
     });
-    // The space's retained metadata (R25) is charged for its lifetime beside the fixed cache; the
+    // The space's retained metadata is charged for its lifetime beside the fixed cache; the
     // startup grant still holds what it reserved for that metadata before the transfer.
     expect(space.stats.retainedBytes).toBeGreaterThan(0);
     expect(governor.usedBytes).toBe(FIXED_CACHE_BYTES + space.stats.retainedBytes + startup.held);
@@ -72,7 +72,7 @@ describe("extent space under the memory governor", () => {
     expect(query.tryGrow(10 * MiB)).toBe(true);
     expect(space.stats.cache.residentBytes).toBeLessThan(resident);
     expectBytes(space.peek(at(blobs, 0)), bytesOf(32_768, 0), "pinned blob");
-    // The pinned entry's header stays charged to the cache (#70 round 9 review).
+    // The pinned entry's header stays charged to the cache.
     entries =
       Math.round((space.stats.cache.residentBytes - space.stats.cache.pinnedBytes) / 32_768) + 1;
     expect(governor.usedBytes).toBe(accounted());

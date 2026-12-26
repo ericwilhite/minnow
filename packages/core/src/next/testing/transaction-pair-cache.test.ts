@@ -1,8 +1,7 @@
 /**
  * A transaction's composites of its signal and its calls' signals go with the transaction
- * (owner/database-client.ts). #84 round 4 review: in the module's cache, 32 retired read-only
- * transactions over the same 32 call signals kept all 1,024 pairs while the signals lived, where
- * main kept none.
+ * (owner/database-client.ts): 32 retired read-only transactions over the same 32 call signals
+ * must not retain all 1,024 pairs in a module cache while the signals live.
  */
 // eslint-disable-next-line no-restricted-imports -- Test-only listener count.
 import { getEventListeners } from "node:events";

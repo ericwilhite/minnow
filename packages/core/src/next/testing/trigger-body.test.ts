@@ -1,5 +1,5 @@
 /** Real prefix pins, native writers/row rules and PG rollback around an injected source host.
- * Source execution/registry remains B5b's separate implementation; this tests B6's body protocol.
+ * Source execution/registry is tested separately; this tests the trigger body protocol.
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";

@@ -1,10 +1,8 @@
 /**
  * A transaction that writes two out-of-order rows into each of many small indexed tables fits a
- * cap main fits (#70 round 11 review, P2: 256 tables of a primary key and three unique indexes,
- * two descending rows each, committed on main at 24,064 and 24,256 KiB and were refused here: each
- * order's first slab, its leaf list and its directory cost about 1 KB, the directory uncharged).
- * Law: the lead's ruling on #70 (a cap that fits on main must fit) and write/ordered-entries.ts (an
- * order's first leaf is a slab of one held alone: `ORDERED_SOLO_BYTES`).
+ * small cap (256 tables of a primary key and three unique indexes, two descending rows each,
+ * commit at 24,064 and 24,256 KiB; each order's first leaf is a solo slab `ORDERED_SOLO_BYTES`
+ * rather than a full slab with a leaf list and directory). Law: write/ordered-entries.ts.
  */
 import { expect, it } from "vitest";
 import { Governor } from "../memory/governor.js";

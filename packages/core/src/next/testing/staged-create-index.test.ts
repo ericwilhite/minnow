@@ -3,7 +3,7 @@
  *   - Writes inserted after `CREATE INDEX` on a committed table stage to disk instead of staying
  *     resident in memory until commit.
  *   - The staged root entry carries runs for the newly created index alongside committed indexes,
- *     preserving R25 extent reachability, in-transaction secondary index reads, savepoint
+ *     preserving extent-list reachability, in-transaction secondary index reads, savepoint
  *     truncation/rollback, `DROP INDEX`, commit replay, fold, and unclaimed-staging cleanup.
  *   - Rows inserted before `CREATE INDEX` in the same transaction remain emitted before the
  *     `createIndex` catalog effect, never pulled across the catalog boundary by `publishedRows`.
