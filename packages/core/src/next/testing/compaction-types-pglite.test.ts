@@ -15,7 +15,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { COMPACTION_TYPES_REACH, createReach } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
-import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 

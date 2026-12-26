@@ -14,7 +14,7 @@
  * text, tables without a primary key). They are added here, with matchers, by the harnesses that
  * observe them.
  */
-import { DEFAULT_KEY_FORWARD_RETENTION_MS } from "../../engine/key-forwards.js";
+const DEFAULT_KEY_FORWARD_RETENTION_MS = 10 * 24 * 60 * 60 * 1000;
 import type { PhysicalPlan } from "../ir/ir.js";
 
 /** The constraint class a statement failed with, or "ok". */

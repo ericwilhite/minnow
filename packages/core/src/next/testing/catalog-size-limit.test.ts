@@ -14,7 +14,7 @@
  * Limits: an in-memory store. The limit is MinnowDB's own, so there is no PostgreSQL run beside it.
  */
 import { afterAll, expect, it, vi } from "vitest";
-import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { CATALOG_SIZE_REACH, createReach } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { classifyError } from "../owner/classify-error.js";

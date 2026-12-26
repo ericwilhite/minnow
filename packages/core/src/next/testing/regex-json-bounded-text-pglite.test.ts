@@ -6,7 +6,7 @@
  */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { MinnowDatabase } from "../owner/entries/index.js";
 import { MemoryBackend } from "../owner/entries/storage/memory.js";
 import { resultCell } from "../owner/result.js";

@@ -16,7 +16,7 @@
  * waits that a real one takes first are shortened (write/index-check.test.ts has them).
  */
 import { afterAll, afterEach, expect, it, vi } from "vitest";
-import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { createReach, INTEGRITY_REFUSAL_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { MemoryAdmissionError, type Governor } from "../memory/governor.js";

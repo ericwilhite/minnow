@@ -28,7 +28,7 @@
  * index-root-generated.reach.test.ts asserts the union.
  */
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import type { INDEX_ROOT_REACH, Reach } from "../../testing/reach.js";
 import { committedSeeds, mulberry32, seedsFor } from "../../testing/seeds.js";
 import type { Durability } from "../access/write-path.js";
