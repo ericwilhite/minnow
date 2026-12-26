@@ -192,6 +192,32 @@ export function release(key: string): void {
   gates.get(key)?.();
 }
 
+/** Compacts the database, then checks its integrity; `rows` holds the report. */
+export function compactAndCheck(): Promise<Outcome> {
+  return timed(async () => {
+    await current().db.compact();
+    const { ok, issues } = await current().db.checkIntegrity();
+    return { rows: [{ ok, issues: JSON.stringify(issues) }] };
+  });
+}
+
+let acknowledged = 0;
+/** Commits `sale`s of one unit each, one transaction after another, until the page goes away. */
+export function startSales(): void {
+  void (async () => {
+    for (let id = 1; ; id++) {
+      await current().db.transaction(async (tx) => {
+        await tx.execute("INSERT INTO sale VALUES ($1)", [id]);
+        await tx.execute("UPDATE stock SET qty = qty - 1");
+        await tx.execute("INSERT INTO line VALUES ($1, $1)", [id]);
+      });
+      acknowledged = id;
+    }
+  })();
+}
+/** The last sale whose commit was acknowledged. */
+export const acknowledgedSales = (): number => acknowledged;
+
 export async function close(): Promise<Outcome> {
   return timed(async () => {
     await current().db.close();
@@ -279,7 +305,7 @@ export async function silenceDuring(
   return { ...outcome, maxGapMs: Math.round(maxGapMs), startedAt, endedAt: Date.now() };
 }
 
-/** One `SELECT 1 AS one` probe, in epoch milliseconds so another page can compare. `end` null: unsettled. */
+/** One probe, in epoch milliseconds so another page can compare. `end` null: unsettled. */
 export interface Probe {
   start: number;
   end: number | null;
@@ -287,20 +313,24 @@ export interface Probe {
   error?: string;
 }
 
-/** Sends `SELECT 1 AS one` every `everyMs` until `stopProbes`. */
+/** Sends `sql` (its answer: `rows`) every `everyMs` until `stopProbes`. */
 let probing: { stop: boolean; probes: Probe[]; inFlight: Promise<unknown> | null } | null = null;
-export function startProbes(everyMs: number): void {
+export function startProbes(
+  everyMs: number,
+  sql = "SELECT 1 AS one",
+  rows: readonly unknown[] = [{ one: 1 }],
+): void {
   const state: NonNullable<typeof probing> = { stop: false, probes: [], inFlight: null };
   probing = state;
   void (async () => {
     while (!state.stop) {
       const probe: Probe = { start: Date.now(), end: null, ok: false };
       state.probes.push(probe);
-      const running = query("SELECT 1 AS one");
+      const running = query(sql);
       state.inFlight = running;
       const outcome = await running;
       probe.end = Date.now();
-      probe.ok = outcome.ok && JSON.stringify(outcome.rows) === JSON.stringify([{ one: 1 }]);
+      probe.ok = outcome.ok && JSON.stringify(outcome.rows) === JSON.stringify(rows);
       if (!probe.ok)
         probe.error = outcome.ok ? JSON.stringify(outcome.rows) : (outcome.error ?? "error");
       await new Promise((resolve) => setTimeout(resolve, everyMs));

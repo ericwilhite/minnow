@@ -1,4 +1,10 @@
-import type { QueryResult, QueryValue } from "../engine/index.js";
+import type { QueryValue } from "../engine/query.js";
+
+export interface SqlLogicQueryResult {
+  readonly columns: readonly string[];
+  readonly rows: ReadonlyArray<Readonly<Record<string, unknown>>>;
+  readonly columnDomains?: readonly unknown[];
+}
 
 export type SqlLogicType = "I" | "R" | "T";
 export type SqlLogicSortMode = "nosort" | "rowsort" | "valuesort";
@@ -61,7 +67,7 @@ export type SqlLogicRecord =
 export interface SqlLogicDatabase {
   readonly engineName: string;
   execute(sql: string): Promise<unknown>;
-  query(sql: string): Promise<QueryResult>;
+  query(sql: string): Promise<SqlLogicQueryResult>;
   close(): void | Promise<void>;
 }
 
@@ -389,7 +395,7 @@ async function runStatement(record: SqlLogicStatement, database: SqlLogicDatabas
 }
 
 async function runQuery(record: SqlLogicQuery, database: SqlLogicDatabase): Promise<string[]> {
-  let result: QueryResult;
+  let result: SqlLogicQueryResult;
   try {
     result = await database.query(record.sql);
   } catch (cause) {

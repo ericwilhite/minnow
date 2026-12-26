@@ -389,10 +389,13 @@ for the semver and stored-format compatibility policy.
   and no longer hangs among many requests.
 - **Live queries (`@minnowdb/core`).** They no longer miss some updates to columns outside the primary
   key. When memory is short for a moment, they keep their last result and run again; the error shows
-  only after five seconds.
+  only after five seconds. After a tab gave up on a hung owner, its live queries stayed on old data
+  until the next request; they now follow again by themselves when an owner answers.
 - **Tabs and connections (`@minnowdb/core`).** Safari recovers from a frozen database worker and no
-  longer stalls when tabs reload. A write whose connection ended with nothing stored runs again, once.
-  Records of closed tabs are removed. Dropped cursors and live stores no longer hold memory.
+  longer stalls when tabs reload. A hung owner is also found when the computer's clock is set back;
+  before, requests could wait for as long as the clock had moved. A write whose connection ended with
+  nothing stored runs again, once. Records of closed tabs are removed. Dropped cursors and live stores
+  no longer hold memory.
 - **Imports and exports (`@minnowdb/core`).** A storage error during `importSnapshot()`, or an export
   beside it, could leave every later query without an answer or failing. The database now opens itself
   again.

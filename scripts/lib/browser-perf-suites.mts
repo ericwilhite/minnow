@@ -289,9 +289,7 @@ export const datasetDatabase = (dataset: AnalyticsDataset): string => `perf-${da
 /** Each Minnow variant keeps its own copy of a dataset in the shared profile. */
 function cacheKey(ctx: LaneContext, engine: EngineId, dataset: AnalyticsDataset): string {
   const variant = ctx.browser.options.minnowVariant;
-  return engine === "minnow" && variant !== "legacy"
-    ? `minnow@${variant}:${dataset.id}`
-    : `${engine}:${dataset.id}`;
+  return engine === "minnow" ? `minnow@${variant}:${dataset.id}` : `${engine}:${dataset.id}`;
 }
 
 const durabilityOf = (engine: EngineId, config: Record<string, unknown> | undefined): string => {
@@ -301,10 +299,9 @@ const durabilityOf = (engine: EngineId, config: Record<string, unknown> | undefi
   return `sqlite journal_mode=${String(config?.journal_mode)} synchronous=${String(config?.synchronous)} locking_mode=${String(config?.locking_mode)}`;
 };
 
-/** SQLite and PGlite beside a rebuild variant: their setup failures fail only their own cells.
- * The 0.x lane's SQLite arm keeps its original fatal behaviour. */
-const comparisonArm = (ctx: LaneContext, engine: EngineId): boolean =>
-  ctx.browser.options.minnowVariant !== "legacy" && (engine === "sqlite" || engine === "pglite");
+/** SQLite and PGlite beside Minnow: their setup failures fail only their own cells. */
+const comparisonArm = (_ctx: LaneContext, engine: EngineId): boolean =>
+  engine === "sqlite" || engine === "pglite";
 
 /** Opens the database in a fresh page and checks every table against the manifest. */
 async function reopenAndCount(
@@ -558,123 +555,6 @@ function invalidSamples(reps: number, stage: string): FailureRecord {
   };
 }
 
-function validTimes(times: readonly number[], count: number): boolean {
-  return times.length === count && times.every((ms) => Number.isFinite(ms) && ms > 0);
-}
-
-async function legacyAnalyticsCell(
-  ctx: LaneContext,
-  engine: EngineId,
-  cell: AnalyticsCell,
-): Promise<CellRecord> {
-  const base = {
-    type: "cell" as const,
-    run: ctx.run,
-    attempt: ctx.attempt,
-    suite: "analytics" as const,
-    cell: cell.id,
-    engine,
-    unit: "ms" as const,
-  };
-  const page = await ctx.browser.openPage();
-  const p = probe(page);
-  const fail = (failure: FailureRecord, extra: Partial<CellRecord> = {}): CellRecord => ({
-    ...base,
-    ok: false,
-    failure,
-    rssAfterOpenMB: null,
-    peakRssMB: p.peak(),
-    cpuMs: null,
-    at: now(),
-    ...extra,
-  });
-  const closeFailure = async (prior?: FailureRecord): Promise<FailureRecord | undefined> => {
-    // The deadline has already terminated the worker. An unacknowledged call is already fatal.
-    if (prior?.pageDeadline || prior?.stage === "transport") return undefined;
-    try {
-      // Stop a failed query's engine without a graceful close, so the reopen sees a killed worker.
-      await page.call("close", prior === undefined ? undefined : true, 60_000);
-      return undefined;
-    } catch (error) {
-      return thrownFailure("transport", error);
-    }
-  };
-  try {
-    const opened = await attempt(() => page.call("open", openFor(engine, cell), 600_000), "open");
-    if (!opened.ok) return fail(opened.failure);
-    const rssAfterOpen = p.rss();
-    const query = {
-      sql: sqlFor(cell.query, engine, principalRows(cell.dataset)),
-      ordered: cell.query.ordered === true,
-      ...(cell.query.kind === undefined ? {} : { kind: cell.query.kind }),
-      ...(cell.query.check === "generated" || cell.query.id === "lookup_point_pk"
-        ? { check: "count" as const }
-        : {}),
-    };
-    p.resetPeak();
-    const cpu0 = p.cpu();
-    const cold = await attempt(
-      () =>
-        page.call(
-          "runQuery",
-          { ...query, reps: 1, digest: true, timeoutMs: ctx.timeoutMs },
-          ctx.timeoutMs + 60_000,
-        ),
-      "cold",
-    );
-    const cpu1 = p.cpu();
-    const shared = {
-      openMs: Math.round(opened.value.openMs),
-      config: opened.value.config,
-      rssAfterOpenMB: rssAfterOpen,
-    };
-    if (!cold.ok)
-      return fail((await closeFailure(cold.failure)) ?? cold.failure, {
-        ...shared,
-        peakRssMB: p.peak(),
-      });
-    if (!validTimes(cold.value.times, 1)) return fail(invalidSamples(1, "cold"), shared);
-    const reps = ctx.warm;
-    const warm = await attempt(
-      () =>
-        page.call(
-          "runQuery",
-          { ...query, reps, digest: false, timeoutMs: ctx.timeoutMs },
-          reps * (ctx.timeoutMs + 10_000) + 60_000,
-        ),
-      "warm",
-    );
-    const cpu2 = p.cpu();
-    const digest = {
-      coldMs: Number(cold.value.times[0]?.toFixed(2)),
-      ...(cold.value.rows === undefined ? {} : { rows: cold.value.rows }),
-      ...(cold.value.columns === undefined ? {} : { columns: cold.value.columns }),
-      ...(cold.value.hash === undefined ? {} : { hash: cold.value.hash }),
-      ...(cold.value.dump === undefined ? {} : { dump: cold.value.dump }),
-      coldCpuMs: delta(cpu0, cpu1),
-    };
-    const failure = await closeFailure(warm.ok ? undefined : warm.failure);
-    if (failure !== undefined) return fail(failure, { ...shared, ...digest, peakRssMB: p.peak() });
-    if (!warm.ok) return fail(warm.failure, { ...shared, ...digest, peakRssMB: p.peak() });
-    if (!validTimes(warm.value.times, reps))
-      return fail(invalidSamples(reps, "warm"), { ...shared, ...digest });
-    const samples = warm.value.times.map((t) => Number(t.toFixed(2)));
-    return {
-      ...base,
-      ok: true,
-      ...shared,
-      ...digest,
-      samples,
-      timing: summarize(samples),
-      peakRssMB: p.peak(),
-      cpuMs: delta(cpu1, cpu2, reps),
-      at: now(),
-    };
-  } finally {
-    await page.close();
-  }
-}
-
 async function referenceAnalyticsCell(
   ctx: LaneContext,
   engine: "minnow" | "duckdb" | "pglite" | "sqlite",
@@ -818,15 +698,12 @@ export async function runAnalytics(ctx: LaneContext, plan: AnalyticsPlan): Promi
   for (const dataset of plan.datasets) {
     const cells = analyticsCells(dataset).filter(plan.include);
     if (cells.length === 0) continue;
-    const legacy = ctx.browser.options.minnowVariant === "legacy";
-    const db = legacy
-      ? undefined
-      : openReferenceStore(process.env.MINNOW_BROWSER_PERF_REFERENCE ?? "", dataset.id);
+    const db = openReferenceStore(process.env.MINNOW_BROWSER_PERF_REFERENCE ?? "", dataset.id);
     try {
       for (const engine of plan.engines(dataset)) {
-        // A rebuild comparison arm has no memory cap to hold it to: a capped cell is not its
+        // A comparison arm has no memory cap to hold it to: a capped cell is not its
         // workload. Record those cells as unsupported, and load the arm only if others remain.
-        const arm = db !== undefined && (engine === "sqlite" || engine === "pglite");
+        const arm = engine === "sqlite" || engine === "pglite";
         for (const cell of cells.filter((c) => arm && c.budget !== undefined)) {
           const record: CellRecord = {
             type: "cell",
@@ -880,10 +757,7 @@ export async function runAnalytics(ctx: LaneContext, plan: AnalyticsPlan): Promi
             records.push(record);
             continue;
           }
-          let record =
-            db === undefined
-              ? await legacyAnalyticsCell(ctx, engine, cell)
-              : await referenceAnalyticsCell(ctx, engine, cell, db);
+          let record = await referenceAnalyticsCell(ctx, engine, cell, db);
           if (!record.ok && engine === "minnow") {
             const reopen = await reopenAndCount(
               ctx,
@@ -906,7 +780,7 @@ export async function runAnalytics(ctx: LaneContext, plan: AnalyticsPlan): Promi
         }
       }
     } finally {
-      db?.close();
+      db.close();
     }
   }
   return records;

@@ -2450,7 +2450,7 @@ function trackOwnerTimers() {
 
 describe("a broker request is bounded (connector.ts ConnectorStatus)", () => {
   it("a broker that never answers: OwnerUnreachableError at the bound, never left connecting", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
     const w = world();
     const unreachable: Error[] = [];
     const { connector, silent } = silentTab(w, unreachable);
@@ -2538,7 +2538,7 @@ describe("a broker request is bounded (connector.ts ConnectorStatus)", () => {
   });
 
   it("close() mid-request leaves no timer and sends nothing more", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
     const w = world();
     const timers = trackOwnerTimers();
     try {
@@ -2749,7 +2749,7 @@ describe("requests end in bounded time too (client.ts connect and giveUp)", () =
   });
 
   it("the deadline (fake timers): unreachable for unresponsiveAfterMs, then waiting requests fail", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
     // Over the fake timers: counts only the connector's and the client's.
     const timers = trackOwnerTimers();
     try {
@@ -2910,7 +2910,7 @@ describe("review P1: responsive discovery still has a deadline", () => {
             sent: fc.boolean(),
           }),
           async ({ mode, bound, unresponsive, sent }) => {
-            vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+            vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
             try {
               const registry = new FakeLockRegistry();
               const held = registry.context();
