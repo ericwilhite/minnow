@@ -1499,6 +1499,40 @@ const statisticalAggregates = new Map<string, AggregateName>([
   ["STDDEV", "STDDEV_SAMP"],
 ]);
 
+/** Functions of any type that answer in it, or in JSON of it: PostgreSQL's `anyelement`. */
+const polymorphicFunctions: ReadonlySet<string> = new Set([
+  "FIRST_VALUE",
+  "LAST_VALUE",
+  "NTH_VALUE",
+  "LAG",
+  "LEAD",
+  "ANY_VALUE",
+  "MODE",
+  "PERCENTILE_DISC",
+  "JSON_AGG",
+  "JSON_AGG_STRICT",
+  "JSONB_AGG",
+  "JSONB_AGG_STRICT",
+]);
+
+/**
+ * Refuses a bare `'text'` or NULL as the one argument that gives `written` its type: PostgreSQL has
+ * no type for it there. `'text'::text` has one.
+ */
+function requireTypedArgument(written: string, argument: Expression | undefined): void {
+  if (
+    !recordDeclaredTypes ||
+    argument?.kind !== "literal" ||
+    argument.internalSqlValue === true ||
+    (argument.value !== null && typeof argument.value !== "string")
+  )
+    return;
+  if (written === "ARRAY_AGG" || written === "SUM" || written === "AVG")
+    throw new TypeError(`function ${written.toLowerCase()}(unknown) is not unique`);
+  if (polymorphicFunctions.has(written))
+    throw new TypeError("could not determine polymorphic type because input has type unknown");
+}
+
 interface CompileQueryOptions {
   /** Set false to skip deterministic plan rewrites, for example to snapshot the raw plan. */
   readonly optimize?: boolean;
@@ -16869,6 +16903,7 @@ class Parser {
         if (argument.kind === "wildcard") {
           throw new TypeError(`${upper} requires a value argument`);
         }
+        requireTypedArgument(upper, argument);
         this.#keyword("OVER");
         const { partitionBy, orderBy, frame } = this.#overClause();
         if (orderBy.length === 0) {
@@ -16895,6 +16930,8 @@ class Parser {
             `${upper} takes a value, an optional offset, and an optional default`,
           );
         }
+        // (A default gives the value its type, or both are text.)
+        if (lagArgs.length < 3) requireTypedArgument(upper, lagArgs[0]);
         if (recordDeclaredTypes) {
           const typed = typedWindowShift(upper, lagArgs);
           if (typed !== undefined) {
@@ -17083,6 +17120,7 @@ class Parser {
       if (name === "JSON_ARRAYAGG" && args[0]?.kind === "wildcard") {
         throw new TypeError("JSON_ARRAYAGG requires a scalar value expression");
       }
+      requireTypedArgument(upper, args[0]);
       const simple = simpleScalarFunctionMeta.get(name);
       if (simple !== undefined) {
         if (name === "AGE" && args.length === 1) {
@@ -17151,7 +17189,7 @@ class Parser {
         throw new TypeError("JSON_OBJECT takes key and value pairs");
       }
       if (name === "IS_JSON") {
-        throw new TypeError("Use the IS JSON predicate rather than calling IS_JSON");
+        throw new TypeError("function is_json does not exist: write the predicate, x IS JSON");
       }
       // The path is fixed at compile time, so a malformed one fails here rather than per row.
       if (name === "JSON_VALUE" || name === "JSON_QUERY" || name === "JSON_EXISTS") {
@@ -17386,6 +17424,7 @@ class Parser {
     if (hasAggregate(sorted.expression) || containsWindow(sorted.expression)) {
       throw new TypeError(`${name} cannot order by another aggregate`);
     }
+    requireTypedArgument(name, sorted.expression);
     if (recordDeclaredTypes && this.#isKeyword("FILTER")) {
       this.#keyword("FILTER");
       this.#expectPunctuation("(");

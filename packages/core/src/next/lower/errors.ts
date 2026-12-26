@@ -80,7 +80,9 @@ export const FRONT_END_STATES: ReadonlyArray<readonly [RegExp, string]> = [
   [/references an unavailable outer source: /u, "42P01"],
   // Grammar constructs, not functions: a wrong argument count is a syntax error in PostgreSQL.
   [/^(COALESCE|NULLIF|GREATEST|LEAST) requires /u, "42601"],
-  [/^(Unknown|Unsupported) function: /u, "42883"],
+  [/^(Unknown|Unsupported) function: |^function \S+ does not exist/u, "42883"],
+  [/^function \S+\(unknown\) is not unique$/u, "42725"],
+  [/^could not determine polymorphic type because input has type unknown$/u, "42804"],
   // An argument count no overload takes: "LENGTH requires exactly one argument", "ROUND
   // requires one or two arguments", "CONCAT takes at least 1 arguments", "NOW takes no arguments".
   [
