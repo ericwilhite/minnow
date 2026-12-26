@@ -170,6 +170,8 @@ export class MetadataBudget implements ByteBudget {
       this.#funded.add(funding);
       const settle = () => {
         this.#funded.delete(funding);
+        // Idle only now: a reclaim that ran as the attempt ended still kept it.
+        this.changed?.();
       };
       return this.#wait(funding, check, grow).then(
         () => {
