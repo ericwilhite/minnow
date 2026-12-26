@@ -168,10 +168,10 @@ export const LOG_COALESCE_BYTES = 64 * 1024;
 
 /**
  * A release of more ranges than this is split into transactions of at most this many, with a task
- * between them so a large release does not monopolize the commit chain. Safe to split: released space is free (no durable root, previous root or pin reaches it,
- * and the caller reuses it only once the release resolves), so a crash between chunks leaves some
- * of it deleted and some not; what remains only occupies free space until it is reused, and never
- * a byte a root names.
+ * between them so a large release does not monopolize the commit chain. Safe to split: released
+ * space is free (no durable root, previous root or pin reaches it, and the caller reuses it only
+ * once the release resolves), so a crash between chunks leaves some of it deleted and some not;
+ * what remains only occupies free space until it is reused, and never a byte a root names.
  */
 export const RELEASE_CHUNK = 1024;
 

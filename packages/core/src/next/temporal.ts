@@ -191,8 +191,9 @@ const ISO =
   /^([+-]\d{6}|\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(Z|[+-]00(?::?00)?)?$/u;
 
 /**
- * Timestamp text as microseconds since 2000-01-01T00:00:00Z: the forms `formatTimestamp` writes, plus a space separator, 1–6 fraction digits, and
- * `+00` / `+00:00` for UTC. Returns null for anything else or an out-of-range value.
+ * Timestamp text as microseconds since 2000-01-01T00:00:00Z: the forms `formatTimestamp` writes,
+ * plus a space separator, 1–6 fraction digits, and `+00` / `+00:00` for UTC. Returns null for
+ * anything else or an out-of-range value.
  */
 export function parseTimestamp(text: string): bigint | null {
   if (text === "infinity") return TIMESTAMP_POS_INFINITY;

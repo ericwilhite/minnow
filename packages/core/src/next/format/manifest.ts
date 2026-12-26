@@ -17,8 +17,9 @@
  * - **Addresses.** Everything lives in the store's data space (storage/contract.ts), allocated in
  *   **extents** (`ExtentRef`: a `DATA_ALIGN`-aligned offset and the bytes written), the unit of
  *   allocation and reclaim. Every reference names the extent it lives in: a `BlobRef` is
- *   `{extent, offset, length, checksum}` with `offset` relative to `extent.offset`. So a reachability walk yields each reference's `extent` as it meets it and
- *   never infers an extent from an address.
+ *   `{extent, offset, length, checksum}` with `offset` relative to `extent.offset`. So a
+ *   reachability walk yields each reference's `extent` as it meets it and never infers an extent
+ *   from an address.
  * - **Packing.** Small blobs (metadata blobs, page directories, sketches, the data of small column
  *   chunks) may share one 4 KiB-aligned extent; a large chunk's data has an extent of its own. An
  *   extent is reclaimed as a unit: it is free only when no blob in it is reachable from the current
