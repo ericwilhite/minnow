@@ -1,10 +1,6 @@
 /**
- * Regression tests for P1 findings from the 1.0 E2E adversarial audit:
- * - P1-1: SharedWorker Broker successor registration race, throwing locks.query(), dead waiter ports
- * - P1-2: Production IndexedDB backend receives governor accounting and activates IdbMetadataCache
- * - P1-3: Client LiveStore releases excess pre-decode headroom and yields DatabaseReplacedError
- *         on async iterators created after replacement
- * - P1-4: LiveRuntime awaits durability for 0-row results and advances acknowledgedLsn on equal sweeps
+ * Owner broker registration isolation, IndexedDB governor accounting and metadata caching,
+ * LiveStore headroom release and replacement iterators, and LiveRuntime 0-row durability.
  */
 import { describe, expect, it, vi } from "vitest";
 import { Broker, type LockQuery } from "../owner/broker.js";
@@ -34,7 +30,7 @@ function waitMessage<T = BrokerMessage>(port: MessagePort): Promise<T> {
   });
 }
 
-describe("P1-1: Broker successor registration race and fault isolation", () => {
+describe("Broker successor registration race and fault isolation", () => {
   it("does not delete a live successor owner registered while locks.query() is in flight", async () => {
     let releaseQuery!: () => void;
     let markQueryStarted!: () => void;
@@ -180,12 +176,12 @@ describe("P1-1: Broker successor registration race and fault isolation", () => {
   });
 });
 
-describe("P1-2: Production IndexedDB backend receives governor accounting and metadata cache", () => {
+describe("Production IndexedDB backend receives governor accounting and metadata cache", () => {
   it("activates IdbMetadataCache and accounts session memory through openOwner and MinnowDatabase.open", async () => {
     const disk = new SimDisk();
     const locks = new SimLocks();
     const backend = createIndexedDbBackend({
-      name: "p1-2-idb-cache",
+      name: "idb-metadata-cache-accounting",
       database: () => Promise.resolve(simIndexedDb(disk)),
       locks,
     });
@@ -252,7 +248,7 @@ describe("P1-2: Production IndexedDB backend receives governor accounting and me
   });
 });
 
-describe("P1-3: LiveStore decode headroom release and replacement iterator", () => {
+describe("LiveStore decode headroom release and replacement iterator", () => {
   it("releases excess pre-decode headroom so multiple wide live queries fit under client cap", async () => {
     const db = await MinnowDatabase.open({
       backend: new MemoryBackend(),
@@ -278,7 +274,7 @@ describe("P1-3: LiveStore decode headroom release and replacement iterator", () 
       };
       await db.insert("wide", { columns: cols });
 
-      // Previously, 3 stores × 2,500 rows × 11 cols × 1024 B permanently retained ~84.5 MB > 64 MiB
+      // Excess pre-decode headroom must be released so 3 wide stores stay within the 64 MiB cap.
       // CLIENT_LIVE_CAP and threw MemoryAdmissionError("live client decode").
       const store1 = db.liveQuery<Record<string, unknown>>("SELECT * FROM wide ORDER BY id");
       const store2 = db.liveQuery<Record<string, unknown>>(
@@ -362,7 +358,7 @@ describe("P1-3: LiveStore decode headroom release and replacement iterator", () 
   });
 });
 
-describe("P1-4: LiveRuntime 0-row durability and unchanged-sweep watermark advancement", () => {
+describe("LiveRuntime 0-row durability and unchanged-sweep watermark advancement", () => {
   it("awaits engine durability for snapshotLsn on 0-row results when snapshotLsn advances past probed LSN", async () => {
     const active = await setup();
     const runtime = active.engine.live;

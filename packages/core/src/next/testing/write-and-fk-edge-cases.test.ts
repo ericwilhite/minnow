@@ -1,5 +1,5 @@
 /**
- * Workstream B regression tests covering reliability fixes R1–R7 and performance paths P0–P7.
+ * Write-path, foreign-key, change-feed, point-probe, and columnar-append invariants.
  */
 import { describe, expect, it } from "vitest";
 import { ChangeFeed, CHANGE_FEED_BYTES } from "../access/changes.js";
@@ -68,7 +68,7 @@ async function createTable(
   return id;
 }
 
-describe("R1: FTS + transactional sequence overlay WAL ordering", () => {
+describe("FTS and transactional sequence overlay WAL ordering", () => {
   for (const invalidate of [false, true])
     for (const streaming of [false, true])
       it(`preserves sequence reservedThrough and ftsEffect.invalidated=${String(invalidate)} (${streaming ? "streaming" : "small"} body)`, async () => {
@@ -194,7 +194,7 @@ describe("R1: FTS + transactional sequence overlay WAL ordering", () => {
       });
 });
 
-describe("R2: KeyDelta.addOrderedBatch OOM rollback safety with pre-existing leaves", () => {
+describe("KeyDelta.addOrderedBatch OOM rollback safety with pre-existing leaves", () => {
   it("falls back safely when _ordered already has leaves so OOM rollback never corrupts state", () => {
     let limit = Infinity;
     let used = 0;
@@ -259,7 +259,7 @@ describe("R2: KeyDelta.addOrderedBatch OOM rollback safety with pre-existing lea
   });
 });
 
-describe("R3: close() drain race against in-flight begin()", () => {
+describe("close() drain race against in-flight begin()", () => {
   it("does not deadlock or install a transaction when close() races an in-flight begin()", async () => {
     const harness = new Harness("strict", "sim", 4, undefined, { logRecycleBytes: 1 });
     const path = await harness.open();
@@ -286,7 +286,7 @@ describe("R3: close() drain race against in-flight begin()", () => {
   });
 });
 
-describe("R4: ON DELETE RESTRICT vs NO ACTION timing (PostgreSQL 23001 vs 23503)", () => {
+describe("ON DELETE RESTRICT vs NO ACTION timing (PostgreSQL 23001 vs 23503)", () => {
   it("throws RestrictViolationError (23001) for RESTRICT and ForeignKeyViolationError (23503) for NO ACTION, and enforces RESTRICT immediately even when a replacement key is re-inserted in the same statement", async () => {
     const harness = new Harness();
     const path = await harness.open();
@@ -367,7 +367,7 @@ describe("R4: ON DELETE RESTRICT vs NO ACTION timing (PostgreSQL 23001 vs 23503)
   });
 });
 
-describe("R5: addIndexDelta freeze undo entry & buildBulkOrder scratch charging", () => {
+describe("addIndexDelta freeze undo entry & buildBulkOrder scratch charging", () => {
   it("rolls back a frozen memtable created by addIndexDelta during failed CREATE UNIQUE INDEX", async () => {
     // 2-row memtable cap so live memtable is full after 2 inserts; CREATE UNIQUE INDEX forces a freeze.
     const harness = new Harness("strict", "memory", 2);
@@ -445,7 +445,7 @@ describe("R5: addIndexDelta freeze undo entry & buildBulkOrder scratch charging"
   });
 });
 
-describe("R6: #validateAlterForeignKeys with newly added column and multi-segment streaming", () => {
+describe("#validateAlterForeignKeys with newly added column and multi-segment streaming", () => {
   it("validates a foreign key referencing a newly added column with a DEFAULT across segments", async () => {
     const harness = new Harness("strict", "memory", 4);
     const path = await harness.open();
@@ -530,7 +530,7 @@ describe("R6: #validateAlterForeignKeys with newly added column and multi-segmen
   });
 });
 
-describe("R7: ChangeFeed.install drops pending and history on reset or owner mismatch", () => {
+describe("ChangeFeed.install drops pending and history on reset or owner mismatch", () => {
   it("drops pending and history without copying unreachable entries when #rekeyReset or #prepared !== owner", () => {
     let bytes = 0;
     const feed = ChangeFeed.create(
@@ -592,7 +592,7 @@ describe("R7: ChangeFeed.install drops pending and history on reset or owner mis
   });
 });
 
-describe("P0: O(1) KeyDelta minSeq / maxSeq", () => {
+describe("O(1) KeyDelta minSeq / maxSeq", () => {
   it("matches exact full scan across commits, restampRange, savepoint pops, and rollbacks", () => {
     const delta = new KeyDelta();
     const check = () => {
@@ -641,7 +641,7 @@ describe("P0: O(1) KeyDelta minSeq / maxSeq", () => {
   });
 });
 
-describe("P1 & P6a: Fast PointProbePlan/PointProbeCursor and ordered ViewIndex.collect", () => {
+describe("Fast PointProbePlan/PointProbeCursor and ordered ViewIndex.collect", () => {
   it("probes flushed runs with ~16 KiB minimumBytes for complete keys while keeping prefix fallback for partial composite keys", async () => {
     const harness = new Harness("strict", "memory", 16);
     const path = await harness.open();
@@ -734,7 +734,7 @@ describe("P1 & P6a: Fast PointProbePlan/PointProbeCursor and ordered ViewIndex.c
   });
 });
 
-describe("P2/P4/P6b: Post-NULL vectorized append, warm KeyWriter, and batched ON UPDATE CASCADE", () => {
+describe("Post-NULL vectorized append, warm KeyWriter, and batched ON UPDATE CASCADE", () => {
   it("handles ColumnChunk.append with validity bitmaps and post-NULL non-null batches cleanly", () => {
     const chunk = new ColumnChunk(INT);
     // Append a batch with NULLs

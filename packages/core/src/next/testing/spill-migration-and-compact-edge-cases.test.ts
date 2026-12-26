@@ -1,14 +1,6 @@
 /**
- * Regression suite for bugs and optimization invariants discovered during 5-lane
- * real-browser simulation across Chromium, Firefox, and WebKit (OPFS + IndexedDB):
- *
- * 1. Wide-row external sort spill step-loan cleanup (`exec/sort.ts`).
- * 2. LiveRuntime non-PK UPDATE unchanged suppression and `PlanningError` DML silence (`live/runtime.ts`).
- * 3. SQL `ALTER TABLE ADD COLUMN ... DEFAULT` + `db.migrate()` schema backfill interop (`engine/schema.ts`).
- * 4. Whole-DB `db.compact()` WAL recycle (`write/engine.ts`).
- * 5. Owner failover mid-admin (`compact`/`reindex`/`migrate`) `SessionLostError("result")` (`owner/server.ts`).
- * 6. Optimization invariants: `IndexFetch` reuse across memtable + durable groups, nullable ASCII/UTF-8
- *    `decodeFlat`, and multi-frame `Result.column()` parity.
+ * External sort spill step-loan cleanup, LiveRuntime DML filtering, ALTER/migrate interop,
+ * whole-DB compaction WAL recycle, admin failover outcomes, and IndexFetch / Result parity.
  */
 import { describe, expect, it } from "vitest";
 import { column, schema, table } from "../../engine/schema.js";
@@ -41,7 +33,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 5000): Promise<void
   }
 }
 
-describe("real-browser simulation bug and optimization regressions", () => {
+describe("spill, migration, compaction, and failover invariants", () => {
   it("spills wide-row external sorts under 64 MiB cap without step-loan RangeError", async () => {
     const owner = await publicOwner({ capBytes: 64 << 20 });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });

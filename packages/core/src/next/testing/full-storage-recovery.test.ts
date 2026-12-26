@@ -1,5 +1,6 @@
 /**
- * Storage errors the full-storage suites did not reach, from the review of the full-disk branch.
+ * Recovery after failed root flushes, abrupt kills before root flush, refused schema changes, and
+ * partial identity writes under full storage.
  *
  * Law:
  * - Docs, storage, "When storage is full": no committed row is lost, reads keep answering from the

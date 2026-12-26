@@ -1,5 +1,6 @@
 /**
- * What the review of the "open stores what it trusts" change found.
+ * Owner reopen safety after repeated storage refusals, snapshot imports, concurrent exports, and
+ * prior-session log headers.
  *
  * Law:
  * - Docs, storage, "When storage is full": Minnow keeps answering reads. After a `SpaceFailedError`

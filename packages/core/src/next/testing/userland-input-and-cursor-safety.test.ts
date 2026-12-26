@@ -1,12 +1,7 @@
 /**
- * Regression suite for userland bugs discovered during Round 1 adversarial real-browser QA:
- *
- * - P1-1: Non-string SQL / non-array params rejected immediately with TypeError (never hang or wedge tx).
- * - P1-2: Standalone cursors open lazily, abort stops immediately without draining buffered frames,
- *         and explicit `compact()` fails fast under exhausted cursor memory instead of hanging.
- * - P2-5: Concurrent bursts (>256 non-cursor queries) queue cleanly up to 4096 instead of throwing RangeError.
- * - P2-10: Constraint errors expose human-readable `tableName`, `columnName`, `constraintName`, `indexName`.
- * - P3-11: `TransactionIdleTimeoutError` reports the effective default timeout (30000 ms), never 0 ms.
+ * Userland API input validation, lazy cursor cancellation, concurrent query queuing, constraint
+ * error metadata, idle timeout reporting, LiveStore GC, FTS oversized values, and concurrent DDL
+ * safety.
  */
 import { describe, expect, it } from "vitest";
 import {
@@ -31,8 +26,8 @@ import { parseClientMessage, ProtocolError } from "../owner/protocol.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 import { parkRest } from "./cursor-caller-wait.test-support.js";
 
-describe("Round 1 adversarial userland QA regressions", () => {
-  it("P1-1: rejects non-string SQL and non-array params with TypeError without wedging transactions", async () => {
+describe("userland input, cursor, and lifecycle safety", () => {
+  it("rejects non-string SQL and non-array params with TypeError without wedging transactions", async () => {
     const owner = await publicOwner({ capBytes: 64 << 20 });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     try {
@@ -91,7 +86,7 @@ describe("Round 1 adversarial userland QA regressions", () => {
     }
   });
 
-  it("P1-2: standalone cursors are lazy, abort stops immediately after arrival, and compact fails fast under cursor pressure", async () => {
+  it("standalone cursors are lazy, abort stops immediately after arrival, and compact fails fast under cursor pressure", async () => {
     const owner = await publicOwner({ capBytes: 32 << 20 });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     try {
@@ -137,7 +132,7 @@ describe("Round 1 adversarial userland QA regressions", () => {
     }
   });
 
-  it("P1-2: explicit compact() fails fast with MemoryAdmissionError instead of hanging when parked cursors exhaust memory", async () => {
+  it("explicit compact() fails fast with MemoryAdmissionError instead of hanging when parked cursors exhaust memory", async () => {
     const owner = await publicOwner({ capBytes: 24 << 20 });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     const parkAbort = new AbortController();
@@ -194,7 +189,7 @@ describe("Round 1 adversarial userland QA regressions", () => {
     }
   });
 
-  it("P2-5: Promise.all of 500 concurrent queries queues cleanly without RangeError", async () => {
+  it("Promise.all of 500 concurrent queries queues cleanly without RangeError", async () => {
     const owner = await publicOwner({ capBytes: 64 << 20 });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     try {
@@ -210,7 +205,7 @@ describe("Round 1 adversarial userland QA regressions", () => {
     }
   });
 
-  it("P2-10: constraint errors include human-readable tableName, columnName, and constraintName", async () => {
+  it("constraint errors include human-readable tableName, columnName, and constraintName", async () => {
     const owner = await publicOwner({ capBytes: 64 << 20 });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     try {
@@ -329,7 +324,7 @@ describe("Round 1 adversarial userland QA regressions", () => {
     }
   });
 
-  it("P3-11: TransactionIdleTimeoutError reports the effective default 30000 ms timeout instead of 0 ms", async () => {
+  it("TransactionIdleTimeoutError reports the effective default 30000 ms timeout instead of 0 ms", async () => {
     const { openOwner } = await import("../owner/native-boot.js");
     const owner = await openOwner({ backend: new MemoryBackend() });
     try {
@@ -360,7 +355,7 @@ describe("Round 1 adversarial userland QA regressions", () => {
     }
   });
 
-  it("R2 P1-1: compact() with multi-run indexes fails fast under exhausted parked-cursor memory", async () => {
+  it("compact() with multi-run indexes fails fast under exhausted parked-cursor memory", async () => {
     const owner = await publicOwner({ capBytes: 24 << 20 });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     const parkAbort = new AbortController();
@@ -426,7 +421,7 @@ describe("Round 1 adversarial userland QA regressions", () => {
     }
   });
 
-  it("R2 P1-2: concurrent cross-client DDL never surfaces PlanStaleError on reads or writes", async () => {
+  it("concurrent cross-client DDL never surfaces PlanStaleError on reads or writes", async () => {
     const { openOwner } = await import("../owner/native-boot.js");
     const { ProtocolClient } = await import("../owner/client.js");
     const owner = await openOwner({ backend: new MemoryBackend() });
@@ -507,7 +502,7 @@ describe("Round 1 adversarial userland QA regressions", () => {
     }
   });
 
-  it("R2 P2-5: abandoned LiveStores are garbage-collected and release CLIENT_LIVE_CAP accounting", async () => {
+  it("abandoned LiveStores are garbage-collected and release CLIENT_LIVE_CAP accounting", async () => {
     const { setFlagsFromString } = await import("node:v8");
     const { runInNewContext } = await import("node:vm");
     const { LiveStore } = await import("../owner/live-store.js");
@@ -522,7 +517,7 @@ describe("Round 1 adversarial userland QA regressions", () => {
         for (let i = 0; i < 30; i++) {
           void db.liveQuery("SELECT id FROM live_gc WHERE id = $1", [i]);
         }
-        // R3 P2-4: subscribed-then-unsubscribed LiveStores must also be collected (never retained
+        // Subscribed-then-unsubscribed LiveStores must also be collected (never retained
         // through `#gcToken.abort`'s V8 abort DOMException stack frame).
         const unsubs: Array<() => void> = [];
         for (let i = 30; i < 60; i++) {
@@ -550,7 +545,7 @@ describe("Round 1 adversarial userland QA regressions", () => {
     }
   });
 
-  it("R2 P2-6: one oversized (>16,384-char) value does not break FTS MATCH or BM25 for other rows", async () => {
+  it("one oversized (>16,384-char) value does not break FTS MATCH or BM25 for other rows", async () => {
     const owner = await publicOwner({ capBytes: 64 << 20 });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     try {
@@ -583,8 +578,8 @@ describe("Round 1 adversarial userland QA regressions", () => {
     }
   });
 
-  it("R2 P3-7 & P3-19: worker-rehydrated errors are real Error instances and view-dependent RENAME carries SQLSTATE 2BP01", async () => {
-    // P3-7: real Error internal slot (survives structuredClone + Error.isError + always has stack)
+  it("worker-rehydrated errors are real Error instances and view-dependent RENAME carries SQLSTATE 2BP01", async () => {
+    // Real Error internal slot (survives structuredClone + Error.isError + always has stack)
     const raw = new UniqueViolationError(1, 2, new Uint8Array([1]), {
       tableName: "users",
       indexName: "users_email_key",
@@ -601,7 +596,7 @@ describe("Round 1 adversarial userland QA regressions", () => {
     const cloned = structuredClone(rehydrated);
     expect(cloned.message).toContain("users_email_key");
 
-    // P3-19: RENAME COLUMN on a column referenced by a view carries SQLSTATE 2BP01
+    // RENAME COLUMN on a column referenced by a view carries SQLSTATE 2BP01
     const owner = await publicOwner({ capBytes: 64 << 20 });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     try {
@@ -621,7 +616,7 @@ describe("Round 1 adversarial userland QA regressions", () => {
     }
   });
 
-  it("R3 P1-2: SELECT * and RETURNING * under concurrent ADD/DROP COLUMN never throw ProtocolError", async () => {
+  it("SELECT * and RETURNING * under concurrent ADD/DROP COLUMN never throw ProtocolError", async () => {
     const owner = await publicOwner({ capBytes: 64 << 20 });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     const extra = new MessageChannel();

@@ -1,9 +1,10 @@
 /**
- * Regression suite for Lane B: multi-tab concurrency, protocol safety, failover, cursor leak,
- * snapshot replacement, and lifecycle invariants.
+ * Multi-tab concurrency, protocol safety, failover, cursor leak, snapshot replacement, and
+ * lifecycle invariants.
  */
 import { describe, expect, it } from "vitest";
 import { column, schema, table } from "../../engine/schema.js";
+import { deferred, until } from "../async.test-support.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { classifyError } from "../owner/classify-error.js";
 import { ProtocolClient } from "../owner/client.js";
@@ -27,27 +28,8 @@ import type { WebLockManager } from "../web-locks.js";
 import { FakeLockRegistry } from "./fake-locks.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
-function deferred<T = void>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  promise.catch(() => undefined);
-  return { promise, resolve, reject };
-}
-
-async function until(predicate: () => boolean, timeoutMs = 3_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!predicate()) {
-    if (Date.now() > deadline) throw new Error(`Timed out after ${String(timeoutMs)} ms`);
-    await new Promise<void>((resolve) => setTimeout(resolve, 5));
-  }
-}
-
-describe("Lane B robustness regressions", () => {
-  it("1 [P0]: db.transaction() preserves OutcomeUnknownError on giveUp() during COMMIT without leaking hasPins", async () => {
+describe("multi-tab protocol robustness", () => {
+  it("db.transaction() preserves OutcomeUnknownError on giveUp() during COMMIT without leaking hasPins", async () => {
     const owner = await publicOwner();
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     const post = owner.channel.port2.postMessage.bind(owner.channel.port2);
@@ -106,7 +88,7 @@ describe("Lane B robustness regressions", () => {
     }
   });
 
-  it("2 [P1]: OwnerConnector.#connect() fails fast on platform locks.request() rejection without starving timers", async () => {
+  it("OwnerConnector.#connect() fails fast on platform locks.request() rejection without starving timers", async () => {
     let lockCalls = 0;
     const brokenLocks: WebLockManager = {
       request: () => {
@@ -155,7 +137,7 @@ describe("Lane B robustness regressions", () => {
     }
   });
 
-  it("3 [P1]: db.migrate() and db.reindex() are non-resendable and fail unknown across failover instead of re-running", async () => {
+  it("db.migrate() and db.reindex() are non-resendable and fail unknown across failover instead of re-running", async () => {
     const idle = { transaction: "idle" as const, unresolvedControl: 0 };
     expect(isResendable({ t: "admin", op: "migrate" }, idle)).toBe(false);
     expect(isResendable({ t: "admin", op: "reindex" }, idle)).toBe(false);
@@ -237,7 +219,7 @@ describe("Lane B robustness regressions", () => {
     }
   });
 
-  it("4 [P1]: MinnowDatabase survives failed/cancelled importSnapshot(), transitions cleanly on valid importSnapshot(), and exposes inPageDatabase marker", async () => {
+  it("MinnowDatabase survives failed/cancelled importSnapshot(), transitions cleanly on valid importSnapshot(), and exposes inPageDatabase marker", async () => {
     const source = await MinnowDatabase.open({ backend: new MemoryBackend() });
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     try {
@@ -300,7 +282,7 @@ describe("Lane B robustness regressions", () => {
     }
   });
 
-  it("6 [P1]: OwnerConnector.lifecycle('pagehide' | 'freeze') steps down without self-re-electing, then wakes on later activity", async () => {
+  it("OwnerConnector.lifecycle('pagehide' | 'freeze') steps down without self-re-electing, then wakes on later activity", async () => {
     for (const event of ["pagehide", "freeze"] as const) {
       const registry = new FakeLockRegistry();
       const sharedBackend = new MemoryBackend();
@@ -374,7 +356,7 @@ describe("Lane B robustness regressions", () => {
     }
   });
 
-  it("7 [P1]: SupersededError is surfaced by ready(), new calls, and active liveQuery stores while preserving unknown-outcome on in-flight writes", async () => {
+  it("SupersededError is surfaced by ready(), new calls, and active liveQuery stores while preserving unknown-outcome on in-flight writes", async () => {
     const owner = await openOwner({ backend: new MemoryBackend() });
     const registry = new FakeLockRegistry();
     const ownerLocks = registry.context();
@@ -509,7 +491,7 @@ describe("Lane B robustness regressions", () => {
     }
   });
 
-  it("8 [P1]: client.close() during in-flight reindex and snapshotImportFinish reports OutcomeUnknownError (mayHavePublished: true)", async () => {
+  it("client.close() during in-flight reindex and snapshotImportFinish reports OutcomeUnknownError (mayHavePublished: true)", async () => {
     // 8a: reindex
     const owner1 = await openOwner({ backend: new MemoryBackend() });
     const ch1 = new MessageChannel();
@@ -585,7 +567,7 @@ describe("Lane B robustness regressions", () => {
     }
   });
 
-  it("9 [P1]: db.close() aborts stalled importSnapshotStream() and does not deadlock on blocked write inside transaction", async () => {
+  it("db.close() aborts stalled importSnapshotStream() and does not deadlock on blocked write inside transaction", async () => {
     // 9a: stalled importSnapshotStream
     const db1 = await MinnowDatabase.open({ backend: new MemoryBackend() });
     try {
@@ -694,7 +676,7 @@ describe("Lane B robustness regressions", () => {
     }
   });
 
-  it("10 [P1]: liveQuery subscribed before connect() receives startup giveUp() error and settles refresh()", async () => {
+  it("liveQuery subscribed before connect() receives startup giveUp() error and settles refresh()", async () => {
     const client = new ProtocolClient();
     const db = new MinnowDatabaseClient(client, { ready: new Promise(() => undefined) });
     const silent = new MessageChannel();
@@ -727,7 +709,7 @@ describe("Lane B robustness regressions", () => {
     }
   });
 
-  it("11 [P1]: early-closed cursor immediately releases owner-side stream.posted frames (outstandingFrames === 0)", async () => {
+  it("early-closed cursor immediately releases owner-side stream.posted frames (outstandingFrames === 0)", async () => {
     const owner = await openOwner({ backend: new MemoryBackend() });
     const ch = new MessageChannel();
     const client = new ProtocolClient();
@@ -778,7 +760,7 @@ describe("Lane B robustness regressions", () => {
     }
   });
 
-  it("12 [P1/P2/P3]: Safari ReadableStream fallback, liveEnded defer during slow decode, un-iterated cursor cleanup, cursor replacement error, and ClientClosedError on liveStore", async () => {
+  it("Safari ReadableStream fallback, liveEnded defer during slow decode, un-iterated cursor cleanup, cursor replacement error, and ClientClosedError on liveStore", async () => {
     // 12A: Safari/WebKit ReadableStream (has getReader, NO Symbol.asyncIterator)
     const src = await MinnowDatabase.open({ backend: new MemoryBackend() });
     const dst = await MinnowDatabase.open({ backend: new MemoryBackend() });
@@ -968,7 +950,7 @@ describe("Lane B robustness regressions", () => {
     }
   });
 
-  it("13 [P3]: resent snapshotImportFinish with cancelled: true refuses with MINNOW_SNAPSHOT_HANDLE, never false-safe CancelledError", async () => {
+  it("resent snapshotImportFinish with cancelled: true refuses with MINNOW_SNAPSHOT_HANDLE, never false-safe CancelledError", async () => {
     const owner = await openOwner({ backend: new MemoryBackend() });
     const ch = new MessageChannel();
     const replies: Array<{ t: string; seq?: number; error?: { code?: string; name?: string } }> =
@@ -1026,7 +1008,7 @@ describe("Lane B robustness regressions", () => {
     }
   });
 
-  it("14 [P3]: retireSession(session, { force: true }) clears hasPins and prevents late non-idle replies from re-pinning", async () => {
+  it("retireSession(session, { force: true }) clears hasPins and prevents late non-idle replies from re-pinning", async () => {
     const owner = await publicOwner();
     const post = owner.channel.port2.postMessage.bind(owner.channel.port2);
     const heldMessages: Array<{
