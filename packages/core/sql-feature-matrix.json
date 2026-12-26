@@ -1664,7 +1664,7 @@
       "id": "json.table",
       "status": "supported",
       "example": "SELECT j.a FROM JSON_TABLE('{\"a\":1}', '$' COLUMNS (a INTEGER PATH '$.a')) AS j",
-      "notes": "Constant documents support $ and $[*] row paths. A document read from row data is refused (see json.table-correlated)."
+      "notes": "Constant documents support $ and $[*] row paths. A column takes a scalar's text as its type reads it, or the JSON itself for JSON and JSONB; a value the type cannot read is NULL, as in PostgreSQL (NULL ON ERROR). PASSING, WRAPPER, DEFAULT, ON EMPTY and ON ERROR clauses, FOR ORDINALITY, NESTED PATH, and CHAR(n) and array columns are refused. A document read from row data is refused too (see json.table-correlated)."
     },
     {
       "id": "json.table-correlated",

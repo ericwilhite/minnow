@@ -130,6 +130,8 @@ export const FRONT_END_STATES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^Generated column .+ cannot reference a generated column: /u, "42P17"],
   [/^window functions are (?:not allowed in|only allowed in the select list)/iu, "42P20"],
   [/^Ambiguous or missing column: /u, "42702"],
+  [/^invalid input syntax for type json$|^JSON .+ contains an unpaired surrogate /u, "22P02"],
+  [/^unsupported Unicode escape sequence$/u, "22P05"],
   [
     /not supported|is only supported|are supported only|supports? only|cannot (use|contain|select)|^Unsupported /u,
     "0A000",

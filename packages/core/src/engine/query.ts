@@ -1721,7 +1721,11 @@ function legacyJsonTableBlock(
   return assembleJsonTableDerived(members, blockFor, nextDerivedSequence);
 }
 
-function wrapJsonTableDeclaredCast(literal: Expression, column: JsonTableColumnSpec): Expression {
+function wrapJsonTableDeclaredCast(
+  literal: Expression,
+  column: JsonTableColumnSpec,
+  jsonTable = false,
+): Expression {
   const domain = column.sqlDomain;
   const target: Expression = {
     kind: "literal",
@@ -1732,6 +1736,7 @@ function wrapJsonTableDeclaredCast(literal: Expression, column: JsonTableColumnS
     ...(column.declaredTypeName === undefined ? {} : { declaredTypeName: column.declaredTypeName }),
     ...(column.declaredLength === undefined ? {} : { declaredLength: column.declaredLength }),
     ...(column.withoutTimeZone === true ? { timestamp: true as const } : {}),
+    ...(jsonTable ? { jsonTable: true as const } : {}),
   };
   return { kind: "call", name: "CAST", arguments: [literal, target] };
 }
@@ -1794,10 +1799,29 @@ function nativeJsonTableDocumentText(expression: Expression): string {
   throw new TypeError("JSON_TABLE document must be JSON text");
 }
 
-function nativeJsonTableAtPath(member: unknown, path: string): { found: boolean; value?: unknown } {
+/**
+ * What a column path finds in a row's JSON, or undefined where it finds nothing or several values
+ * (SQL/JSON's `NULL ON EMPTY` and `NULL ON ERROR`). Paths are lax, as PostgreSQL's are by default:
+ * a member step looks into the elements of an array, and any other value is its own element 0.
+ */
+function nativeJsonTableAtPath(member: unknown, path: string): unknown {
   const text = path.trim();
   if (!text.startsWith("$")) throw new TypeError("JSON_TABLE paths start at $");
-  let current: unknown = member;
+  let current: unknown[] = [member];
+  const elements = (value: unknown): readonly unknown[] =>
+    Array.isArray(value) ? (value as unknown[]) : [value];
+  const named = (name: string): unknown[] =>
+    current
+      .flatMap(elements)
+      .flatMap((value) =>
+        value !== null &&
+        typeof value === "object" &&
+        !Array.isArray(value) &&
+        !(value instanceof JsonNumber) &&
+        Object.hasOwn(value, name)
+          ? [(value as Record<string, unknown>)[name]]
+          : [],
+      );
   let cursor = 1;
   while (cursor < text.length) {
     if (text[cursor] === ".") {
@@ -1805,15 +1829,7 @@ function nativeJsonTableAtPath(member: unknown, path: string): { found: boolean;
       const start = cursor;
       while (cursor < text.length && /[A-Za-z0-9_]/.test(text[cursor] ?? "")) cursor += 1;
       if (cursor === start) throw new TypeError("JSON_TABLE path expects a member name after .");
-      const name = text.slice(start, cursor);
-      if (
-        current === null ||
-        typeof current !== "object" ||
-        Array.isArray(current) ||
-        !Object.hasOwn(current, name)
-      )
-        return { found: false };
-      current = (current as Record<string, unknown>)[name];
+      current = named(text.slice(start, cursor));
       continue;
     }
     if (text[cursor] === "[") {
@@ -1823,33 +1839,42 @@ function nativeJsonTableAtPath(member: unknown, path: string): { found: boolean;
       cursor = close + 1;
       if (/^\d+$/.test(inner)) {
         const index = Number(inner);
-        if (!Array.isArray(current) || index >= current.length) return { found: false };
-        current = current[index];
+        current = current.flatMap((value) => elements(value).slice(index, index + 1));
         continue;
       }
       const quoted = /^'(.*)'$/.exec(inner) ?? /^"(.*)"$/.exec(inner);
       if (quoted?.[1] !== undefined) {
-        const name = quoted[1];
-        if (
-          current === null ||
-          typeof current !== "object" ||
-          Array.isArray(current) ||
-          !Object.hasOwn(current, name)
-        )
-          return { found: false };
-        current = (current as Record<string, unknown>)[name];
+        current = named(quoted[1]);
         continue;
       }
       throw new TypeError(`JSON_TABLE paths take array indexes and member names, not: ${inner}`);
     }
     throw new TypeError(`JSON_TABLE path is not understood: ${text}`);
   }
-  return { found: true, value: current };
+  return current.length === 1 ? current[0] : undefined;
 }
 
-/** A JSON value as text: a string's characters, and numbers in every digit. */
-const jsonTableText = (value: unknown): string =>
-  typeof value === "string" ? value : boundedJsonText(value, false);
+/**
+ * The text a scalar JSON_TABLE column reads, as PostgreSQL's `JSON_VALUE` has it: a string's
+ * characters, a number as JSONB writes it, `t` or `f`. JSON null, an object, and an array have none.
+ */
+function nativeJsonTableScalar(value: unknown): string | null {
+  if (typeof value === "string") return value;
+  if (typeof value === "boolean") return value ? "t" : "f";
+  return value instanceof JsonNumber ? value.text : null;
+}
+
+/** One JSON_TABLE cell: `JSON_VALUE` for a scalar column, `JSON_QUERY` for a JSON or JSONB one. */
+function nativeJsonTableCell(value: unknown, column: JsonTableColumnSpec): Expression {
+  const kind = column.sqlDomain?.kind;
+  const text =
+    value === undefined
+      ? null
+      : kind === "json" || kind === "jsonb"
+        ? boundedJsonText(value, false)
+        : nativeJsonTableScalar(value);
+  return wrapJsonTableDeclaredCast({ kind: "literal", value: text }, column, text !== null);
+}
 
 function nativeJsonTableBlock(
   document: Expression,
@@ -1858,76 +1883,36 @@ function nativeJsonTableBlock(
   nextDerivedSequence: () => number,
 ): CompiledQuery {
   const raw = nativeJsonTableDocumentText(document);
+  // JSONB, which PostgreSQL reads the document as, cannot hold the character U+0000.
+  if (/(?<!\\)(?:\\\\)*\\u0000/u.test(raw))
+    throw new TypeError("unsupported Unicode escape sequence");
   let parsed: unknown;
   try {
-    parsed = parseJsonValue(raw);
+    parsed = parseJsonValue(raw, true);
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
-    throw new TypeError("JSON_TABLE document is invalid JSON", { cause: error });
+    throw new TypeError("invalid input syntax for type json", { cause: error });
   }
   const members =
     rowPath === "$"
       ? [parsed]
-      : rowPath === "$[*]" && Array.isArray(parsed)
-        ? parsed
+      : rowPath === "$[*]"
+        ? Array.isArray(parsed)
+          ? (parsed as unknown[])
+          : [parsed]
         : (() => {
-            throw new TypeError("JSON_TABLE row path supports $ and $[*]");
+            throw new TypeError("JSON_TABLE row path supports only $ and $[*]");
           })();
   const blockFor = (member: unknown, empty = false): CompiledQuery => ({
     sql: "(json table row)",
     base: noFromSource(),
     joins: [],
     select: columns.map((column) => {
-      const selected = empty ? { found: false } : nativeJsonTableAtPath(member, column.path);
-      const rawVal = selected.found ? selected.value : null;
-      let literal: Expression;
-      if (rawVal === null || rawVal === undefined) {
-        literal = {
-          kind: "literal",
-          value: null,
-          ...(column.sqlDomain === undefined
-            ? {}
-            : { internalSqlValue: true as const, sqlDomain: column.sqlDomain }),
-        };
-      } else if (column.sqlDomain?.kind === "json" || column.sqlDomain?.kind === "jsonb") {
-        literal = {
-          kind: "literal",
-          value: tagDomainLiteral(column.sqlDomain.kind, jsonTableText(rawVal)),
-          internalSqlValue: true,
-          sqlDomain: column.sqlDomain,
-        };
-      } else if (column.sqlDomain !== undefined) {
-        literal = { kind: "literal", value: jsonTableText(rawVal) };
-      } else if (column.type === "string") {
-        literal = { kind: "literal", value: jsonTableText(rawVal) };
-      } else if (column.type === "boolean") {
-        if (typeof rawVal !== "boolean")
-          throw new TypeError("JSON_TABLE boolean column needs a boolean");
-        literal = { kind: "literal", value: rawVal };
-      } else if (column.type === "number") {
-        const text = jsonTableText(rawVal);
-        const num = Number(text);
-        if (!Number.isFinite(num) || (column.integer === true && !Number.isInteger(num))) {
-          throw new TypeError("JSON_TABLE numeric column has an invalid value");
-        }
-        literal = {
-          kind: "literal",
-          value: num,
-          ...(/^-?\d+$/u.test(text) ? { exactText: text } : {}),
-        };
-      } else {
-        const date =
-          rawVal instanceof JsonNumber
-            ? new Date(Number(rawVal.text))
-            : typeof rawVal === "string"
-              ? nativeTimestampLiteral(rawVal)
-              : null;
-        if (date === null || !Number.isFinite(dateMilliseconds(date))) {
-          throw new TypeError("JSON_TABLE datetime is invalid");
-        }
-        literal = { kind: "literal", value: date };
-      }
-      return { expression: wrapJsonTableDeclaredCast(literal, column), alias: column.name };
+      const value = nativeJsonTableAtPath(member, column.path);
+      return {
+        expression: nativeJsonTableCell(empty ? undefined : value, column),
+        alias: column.name,
+      };
     }),
     predicates: empty
       ? [

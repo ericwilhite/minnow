@@ -296,6 +296,10 @@ FROM JSON_TABLE(
 ) AS item
 ```
 
+A value that the column's type cannot read is `NULL`, as in PostgreSQL. For example, `"two"` is `NULL`
+in an `INTEGER` column. A `JSON` or `JSONB` column takes the value as it is, objects and arrays
+included. In any other column, an object or an array is `NULL`.
+
 ## Common table expressions (CTEs) & series
 
 Break complex queries into readable steps with `WITH`:
