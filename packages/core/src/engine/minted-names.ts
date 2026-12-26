@@ -123,6 +123,8 @@ type NativeKind =
   | "row assignment"
   /** A column of a grouped query's groups, below its HAVING (engine/subquery-places.ts). */
   | "group output"
+  /** A query in FROM written without an alias. */
+  | "unnamed source"
   /** A correlation key of a LATERAL subquery whose rows are the inner rows, one for one. */
   | "lateral row key"
   /** The value of a subquery in an outer join's ON, on the side it reads. */

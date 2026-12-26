@@ -376,7 +376,8 @@ for the semver and stored-format compatibility policy.
   column of a `NATURAL JOIN`: `SELECT (SELECT id) FROM a NATURAL JOIN b`. It failed with `42702`.
 - **More PostgreSQL spellings (`@minnowdb/core`).** `TRIM(LEADING 'x')`, `TRIM(BOTH a, 'xy')`, and
   `TRIM(FROM a)`; `CURRENT_TIMESTAMP(3)` and any greater precision; a `RETURNING` label without `AS`
-  (`RETURNING id key`); and `[[]]` as an array parameter, which is the empty array.
+  (`RETURNING id key`); `[[]]` as an array parameter, which is the empty array; and a subquery in `FROM`
+  without an alias.
 - **SQL that should fail (`@minnowdb/core`).** `LAG('x')`, `FIRST_VALUE(NULL)`, `ANY_VALUE('x')`,
   `JSON_AGG('x')`, and `MODE()` or `PERCENTILE_DISC` over `'x'` fail with `42804`, and `ARRAY_AGG('x')`
   with `42725`, as in PostgreSQL. Give the value a type: `LAG('x'::text)`.

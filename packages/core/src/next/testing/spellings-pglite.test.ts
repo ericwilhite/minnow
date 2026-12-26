@@ -87,3 +87,29 @@ it("takes a RETURNING label without AS", async () => {
   ])
     await same(sql);
 });
+
+it("takes a query in FROM without an alias", async () => {
+  const sources = [
+    "(SELECT 1 AS x, 2 AS y)",
+    "(VALUES (1, 2), (3, 4))",
+    "(SELECT 1 AS x UNION ALL SELECT 2)",
+    "(SELECT * FROM (SELECT 1 AS x))",
+    "(SELECT 1 AS x) CROSS JOIN (SELECT 2 AS y)",
+    "(SELECT 1 AS x) JOIN (SELECT 1 AS x, 5 AS z) USING (x)",
+    "(SELECT 1 AS x) NATURAL JOIN (SELECT 1 AS x, 5 AS z)",
+    "(SELECT 1 AS x) LEFT JOIN (SELECT 2 AS y) ON x = y",
+    "(SELECT 1 AS x) CROSS JOIN LATERAL (SELECT x + 1 AS y)",
+    "(WITH q AS (SELECT 1 AS x) SELECT x FROM q)",
+    // The same name twice, and a name that no source has.
+    "(SELECT 1 AS x) CROSS JOIN (SELECT 2 AS x)",
+    "(SELECT 1 AS w)",
+  ];
+  let rows = 0;
+  for (const source of sources)
+    for (const select of ["*", "x", "SUM(x) AS s", "x + 1 AS n", "(SELECT x) AS n"])
+      if (Array.isArray(await same(`SELECT ${select} FROM ${source}`))) rows++;
+  expect(rows).toBeGreaterThan(40);
+  await same("INSERT INTO t SELECT x, y FROM (SELECT 7 AS x, 8 AS y) RETURNING *");
+  await same("UPDATE t SET a = x FROM (SELECT 9 AS x) WHERE id = 7 RETURNING id, a, x");
+  await same("DELETE FROM t USING (SELECT 7 AS x) WHERE id = x RETURNING id, x");
+});

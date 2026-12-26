@@ -13610,8 +13610,7 @@ class Parser {
       }
       const close = this.#peek();
       this.#expectPunctuation(")");
-      const sourceAlias = this.#sourceAlias();
-      if (sourceAlias === undefined) throw new TypeError("A MERGE source query requires an alias");
+      const sourceAlias = this.#derivedAlias("A MERGE source query");
       source = {
         alias: this.#entryName(sourceAlias),
         sql: this.text.slice(open.start + 1, close.start).trim(),
@@ -15339,8 +15338,7 @@ class Parser {
           ? this.#valuesBlock()
           : this.#queryExpression("(derived)");
       this.#expectPunctuation(")");
-      const alias = this.#sourceAlias();
-      if (alias === undefined) throw new TypeError("A derived table requires an alias");
+      const alias = this.#derivedAlias("A derived table");
       if (this.#punctuation("(")) this.#applyColumnAliases(derived, alias);
       return this.#derivedSource(derived, alias);
     }
@@ -15357,8 +15355,7 @@ class Parser {
       this.#expectPunctuation("(");
       const derived = this.#queryExpression("(lateral)");
       this.#expectPunctuation(")");
-      const alias = this.#sourceAlias();
-      if (alias === undefined) throw new TypeError("A LATERAL derived table requires an alias");
+      const alias = this.#derivedAlias("A LATERAL derived table");
       if (this.#punctuation("(")) {
         this.#applyColumnAliases(derived, alias);
       }
@@ -15637,6 +15634,14 @@ class Parser {
       return this.#identifier();
     }
     return undefined;
+  }
+
+  /** The alias of a query in FROM. PostgreSQL lets it be left out: no name reaches it then. */
+  #derivedAlias(source: string): string {
+    const alias = this.#sourceAlias();
+    if (alias !== undefined) return alias;
+    if (!recordDeclaredTypes) throw new TypeError(`${source} requires an alias`);
+    return mint("unnamed source", this.nextDerivedSequence());
   }
 
   #derivedSource(derived: CompiledQuery, alias: string): TableSource {
