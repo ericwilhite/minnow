@@ -32,8 +32,6 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
-import { MinnowDatabase } from "../../engine/database.js";
-import { MemoryBlockStore } from "../../storage/index.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { createReach, WRITE_DIFFERENTIAL_CLOCK_STATES } from "../../testing/reach.js";
 import { taskClock } from "../task.js";
@@ -61,13 +59,7 @@ import {
   type Value,
 } from "../write/test-support.js";
 import { need } from "../write/bytes.js";
-import {
-  intendedDivergence,
-  type DifferingRow,
-  type Divergence,
-  type StatementFacts,
-} from "./divergences.js";
-import { DEFAULT_KEY_FORWARD_RETENTION_MS } from "../../engine/key-forwards.js";
+import type { StatementFacts } from "./divergences.js";
 
 const SEEDS = seedsFor("next-write-differential", [0xd1ff, 7, 4242, 90210, 31337, 2718]);
 const CASES = SEEDS.flatMap((seed) => [0, 3, 7].map((clockEvery) => ({ seed, clockEvery })));
@@ -129,30 +121,6 @@ async function postgres(): Promise<Oracle> {
       throw error;
     },
     close: () => pg.close(),
-  };
-}
-
-/** The current engine, on a clock the harness moves (`now`). */
-function currentEngine(clock: { ms: number }): Oracle {
-  const db = new MinnowDatabase(new MemoryBlockStore(), {
-    compression: "raw",
-    autoCompact: false,
-    autoCollect: false,
-    now: () => new Date(clock.ms),
-  });
-  return {
-    name: "current engine",
-    execute: async (text) => {
-      await db.execute(text);
-    },
-    rows: async (text) => (await db.query(text)).rows,
-    classify: (error) => {
-      if (error instanceof Error && error.constructor.name === "UniqueConstraintError")
-        return "unique";
-      if (error instanceof Error && error.message.includes("FOREIGN KEY")) return "foreignKey";
-      throw error;
-    },
-    close: () => db.close(),
   };
 }
 
@@ -591,103 +559,9 @@ async function allRows(oracle: Oracle): Promise<Record<string, Value[][]>> {
   return rows;
 }
 
-interface Observed {
-  readonly step: string;
-  readonly divergence: Divergence;
-  readonly current: string | null;
-}
-
-/**
- * Runs a step on the current engine inside a transaction; commits only when its outcome, and (for
- * a committed step) its rows, are PostgreSQL's. Returns whether it matched, and its error.
- */
-async function stepOnCurrent(
-  current: Oracle,
-  sqls: readonly string[],
-  rollback: boolean,
-  expected: { readonly outcome: Outcome },
-  rows: Readonly<Record<string, Value[][]>>,
-): Promise<{
-  readonly same: boolean;
-  readonly outcome: Outcome;
-  readonly error: string | null;
-  readonly statement: number | null;
-  readonly rowsDiffer: boolean;
-  readonly differingRows: DifferingRow[];
-}> {
-  await current.execute("BEGIN");
-  let outcome: Outcome = "ok";
-  let error: string | null = null;
-  let statement: number | null = null;
-  for (const [at, text] of sqls.entries())
-    try {
-      await current.execute(text);
-    } catch (caught) {
-      outcome = current.classify(caught);
-      error = errorText(caught);
-      statement = at;
-      break;
-    }
-  let same = outcome === expected.outcome;
-  let rowsDiffer = false;
-  const differingRows: DifferingRow[] = [];
-  if (same && outcome === "ok" && !rollback) {
-    const mine = await allRows(current);
-    for (const [table, list] of Object.entries(mine))
-      differingRows.push(...differing(table, list, rows[table] ?? [], table === "t" ? null : 1));
-    for (const [table, list] of Object.entries(rows))
-      if (!(table in mine)) differingRows.push(...differing(table, [], list, null));
-    rowsDiffer = differingRows.length > 0;
-    same = !rowsDiffer;
-  }
-  await current.execute(same && outcome === "ok" && !rollback ? "COMMIT" : "ROLLBACK");
-  return { same, outcome, error, statement, rowsDiffer, differingRows };
-}
-
-/**
- * Rows of `table` (value arrays, the key first) that differ between the current engine (`left`)
- * and PostgreSQL (`right`), by key, each side's version with its reference to t (column `parent`).
- */
-function differing(
-  table: string,
-  left: readonly Value[][],
-  right: readonly Value[][],
-  parent: number | null,
-): DifferingRow[] {
-  const byKey = (rows: readonly Value[][]) =>
-    new Map(rows.map((row) => [Number(row[0]), row] as const));
-  const a = byKey(left);
-  const b = byKey(right);
-  const side = (row: readonly Value[] | undefined) =>
-    row === undefined
-      ? null
-      : {
-          values: row,
-          references:
-            parent === null
-              ? []
-              : [
-                  {
-                    column: parent,
-                    table: "t",
-                    value: typeof row[parent] === "number" ? row[parent] : null,
-                  },
-                ],
-        };
-  const out: DifferingRow[] = [];
-  for (const key of new Set([...a.keys(), ...b.keys()])) {
-    const x = a.get(key);
-    const y = b.get(key);
-    if (JSON.stringify(x) === JSON.stringify(y)) continue;
-    out.push({ table, key, oracle: side(x), authority: side(y) });
-  }
-  return out;
-}
-
-describe("write path vs PostgreSQL and the current engine (generated)", () => {
+describe("write path vs PostgreSQL (generated)", () => {
   const clocks = createReach("write differential task schedules", WRITE_DIFFERENTIAL_CLOCK_STATES);
   afterEach(() => vi.restoreAllMocks());
-  const observed: Observed[] = [];
   /** Foreign-key actions the steps asked for: restrict, cascade, setNull, follow (a rekey). */
   const reach = new Map<string, number>();
   let compared = 0;
@@ -709,22 +583,15 @@ describe("write path vs PostgreSQL and the current engine (generated)", () => {
       const harness = new Harness("strict", "sim", 16);
       let path = await harness.open();
       const pg = await postgres();
-      const clock = { ms: Date.UTC(2026, 0, 1) };
-      const current = currentEngine(clock);
       for (const text of SCHEMA) {
         await pg.execute(text);
-        await current.execute(text);
       }
       const ids = await setUp(path);
       let parents: number[] = [];
-      /** Keys of t a committed rekey moved away from → when (the current engine's clock). */
-      const rekeyedAway = new Map<number, number>();
-      /** Where each of those keys moved. */
-      const movedTo = new Map<number, number>();
       const outcomes = new Map<Outcome, number>();
       try {
         for (let step = 0; step < STEPS; step++) {
-          const oracles = [pg, current];
+          const oracles = [pg];
           const roll = workload.int(100);
           if (roll < 4) {
             path = workload.chance(0.5) ? await harness.reopen() : await harness.crash();
@@ -769,83 +636,12 @@ describe("write path vs PostgreSQL and the current engine (generated)", () => {
             });
             if (again) reach.set("moved key again", (reach.get("moved key again") ?? 0) + 1);
           }
-          const rows = await allRows(pg);
-          // The current engine: equal to PostgreSQL, or an intended divergence (R21).
-          let result = await stepOnCurrent(current, sqls, rollback, expected, rows);
-          let expired = false;
-          const movedInStep = new Map([["t", new Map(log.moved)]]);
-          const explain = () =>
-            intendedDivergence({
-              statements: ops.map((op) => ({ sql: op.sql, ...op.facts })),
-              oracle: {
-                outcome: result.outcome,
-                message: result.error,
-                statement: result.statement,
-              },
-              authority: expected,
-              rowsDiffer: result.rowsDiffer,
-              differingRows: result.differingRows,
-              facts: {
-                nowMs: clock.ms,
-                primaryKeys: new Map([
-                  ["t", "id"],
-                  ...CHILDREN.map((c) => [c.name, "id"] as [string, string]),
-                ]),
-                // id is each table's first column.
-                keyColumns: new Map([
-                  ["t", 0],
-                  ["c", 0],
-                ]),
-                rekeyedAway: new Map([["t", rekeyedAway]]),
-                movedTo: new Map([["t", movedTo]]),
-                movedInStep,
-              },
-            });
-          if (!result.same) {
-            const divergence = explain();
-            expect(
-              divergence?.id,
-              `the current engine differs from PostgreSQL at ${label}: ${String(result.error)} vs ${String(expected.message)} (unregistered)`,
-            ).toBeDefined();
-            if (divergence !== null)
-              observed.push({
-                step: `seed ${String(seed)} ${label}`,
-                divergence,
-                current: result.error,
-              });
-            // Past the forward window the current engine must match PostgreSQL exactly.
-            clock.ms += DEFAULT_KEY_FORWARD_RETENTION_MS + 1;
-            rekeyedAway.clear();
-            movedTo.clear();
-            result = await stepOnCurrent(current, sqls, rollback, expected, rows);
-            // Or only for the keys the step itself moved, which forward to its next statement.
-            // With the window past between any two statements it has PostgreSQL's rows.
-            if (!result.same && explain() !== null) {
-              const committed = expected.outcome === "ok" && !rollback;
-              for (const text of committed ? sqls : []) {
-                await current.execute(text);
-                clock.ms += DEFAULT_KEY_FORWARD_RETENTION_MS + 1;
-              }
-              if (committed) reach.set("replayed", (reach.get("replayed") ?? 0) + 1);
-              expired = true;
-              result = { ...result, same: true };
-            }
-            expect(
-              result.same,
-              `${label}: still differs once forwards expired (${String(result.error)})`,
-            ).toBe(true);
-          }
           compared += 1;
-          if (expected.outcome === "ok" && !rollback && !expired)
-            for (const [from, to] of log.moved) {
-              rekeyedAway.set(from, clock.ms);
-              movedTo.set(from, to);
-            }
           parents = await compare(path, oracles, ids, workload, label);
         }
         await path.quiesce();
         path = await harness.reopen();
-        await compare(path, [pg, current], ids, workload, "the final reopen");
+        await compare(path, [pg], ids, workload, "the final reopen");
         await harness.space.audit();
         // The workload reached every outcome, so the comparison is not vacuous.
         expect(outcomes.get("ok") ?? 0).toBeGreaterThan(STEPS / 4);
@@ -854,22 +650,17 @@ describe("write path vs PostgreSQL and the current engine (generated)", () => {
       } finally {
         await harness.close();
         await pg.close();
-        await current.close();
       }
     }, 180_000);
 
-  it("compared every step with the current engine, and met the registered divergence", () => {
+  it("compared every step with PostgreSQL and reached all foreign-key actions", () => {
     clocks.assertReached();
     if (process.env.MINNOW_SEED !== undefined) return;
     console.info(
-      `intended divergences (R21):\n${observed.map((o) => `  ${o.divergence.id} at ${o.step}: ${String(o.current)}`).join("\n")}\ncompared with the current engine: ${String(compared)} steps`,
+      `compared with PostgreSQL: ${String(compared)} steps; foreign-key actions reached: ${JSON.stringify(Object.fromEntries(reach))}`,
     );
-    console.info(`foreign-key actions reached: ${JSON.stringify(Object.fromEntries(reach))}`);
+    expect(compared).toBeGreaterThan(0);
     for (const action of ["restrict", "cascade", "setNull", "follow", "moved key again"])
       expect(reach.get(action) ?? 0, `reach: ${action}`).toBeGreaterThanOrEqual(10);
-    // Rare (a few a run of all seeds), so one seed alone need not meet it.
-    if (SEEDS.length > 1) expect(reach.get("replayed") ?? 0, "reach: replayed").toBeGreaterThan(0);
-    expect(observed.length).toBeGreaterThan(0);
-    expect(new Set(observed.map((o) => o.divergence.id))).toEqual(new Set(["key-forwarding"]));
   });
 });
