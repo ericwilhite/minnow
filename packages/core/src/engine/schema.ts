@@ -4,8 +4,6 @@ import {
   validateSqlDomain,
   type ColumnDefault,
   type SqlDomain,
-  type TableColumnRecord,
-  type TableRecord,
 } from "../storage/types.js";
 import {
   normalizeNativeValue,
@@ -14,17 +12,8 @@ import {
   validateLegacyColumnValue,
   validateSchemaName,
   validateTableMetadata,
-  wireColumnFromState,
 } from "./schema-table-core.js";
-import type { ComparisonOperator } from "../plan/model.js";
-import type { BatchRow, BatchValue, InsertBatchInput } from "./batch.js";
 import type { Catalog, CatalogColumn, CatalogTable } from "./catalog.js";
-import type {
-  DatabaseRow,
-  DeleteBatchInput,
-  UpdateBatchInput,
-  UpsertOptions,
-} from "./batch-types.js";
 import {
   coerceMigrationBackfill,
   planNativeSchema,
@@ -284,8 +273,6 @@ export interface ColumnBuilder<
       ) => ColumnBuilder<TValue, TNullable, TUnique, true, TInput, TDomain, TGenerated, TInteger>
     : never;
 }
-
-export type SqlDomainKind = SqlDomain["kind"];
 
 type LegacySchemaValue = boolean | number | string | Date;
 type NativeSchemaValue = bigint | Uint8Array;
@@ -569,31 +556,6 @@ function createColumn<
       TInteger
     >["autoIncrement"],
   };
-}
-
-/** Rebuilds a fluent column from structured-clone-safe metadata. */
-export function columnFromState(
-  state: Pick<AnyColumn, "type" | "isNullable" | "isUnique"> &
-    Partial<
-      Pick<
-        AnyColumn,
-        | "integer"
-        | "declaredTypeName"
-        | "sqlDomain"
-        | "withoutTimeZone"
-        | "renamedFromName"
-        | "reference"
-        | "defaultSpec"
-        | "nativeDefaultValue"
-        | "generatedSpec"
-        | "enumValues"
-        | "backfillValue"
-        | "nativeBackfillValue"
-      >
-    >,
-): AnyColumn {
-  const data = wireColumnFromState(state);
-  return createColumn(data.type, data);
 }
 
 /** Maps a declared SQL array element type name to its 1.0 JavaScript element type. */
@@ -1199,22 +1161,7 @@ export type InferUpdateChanges<TTable extends AnyTable> = {
 /** The bound every schema type parameter carries. */
 export type AnySchema = SchemaDefinition<readonly AnyTable[]>;
 
-/**
- * The schema type parameter's default: no declaration, so the batch API addresses tables by
- * plain string. It is `any` rather than `AnySchema` so that a database declared against a schema
- * remains assignable to the undeclared class — `MinnowDatabase<typeof mine>` is a
- * `MinnowDatabase` — which no ordinary type argument can express once table names are checked.
- * Every type below resolves to its erased branch for it, so nothing else about it is `any`.
- */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export type UntypedSchema = any;
-
 type SchemaTable<TSchema extends AnySchema> = TSchema["tables"][number];
-
-/** True when the schema carries no literal table names — the untyped default. */
-type ErasedSchema<TSchema extends AnySchema> = string extends SchemaTable<TSchema>["name"]
-  ? true
-  : false;
 
 /** The declared table names; `string` for an untyped database. */
 export type TableName<TSchema extends AnySchema> = SchemaTable<TSchema>["name"];
@@ -1224,135 +1171,6 @@ export type TableOf<TSchema extends AnySchema, TName extends TableName<TSchema>>
   SchemaTable<TSchema>,
   { readonly name: TName }
 >;
-
-/** A declared table's column names; `string` for an untyped database. */
-export type BatchColumnName<TSchema extends AnySchema, TName extends TableName<TSchema>> =
-  ErasedSchema<TSchema> extends true ? string : keyof TableOf<TSchema, TName>["columns"] & string;
-
-type BatchColumnValue<TColumn extends AnyColumn> = Extract<ColumnValue<TColumn>, BatchValue>;
-type BatchColumnInputValue<TColumn extends AnyColumn> = Extract<
-  ColumnInputValue<TColumn>,
-  BatchValue
->;
-
-type LegacyBatchInsertRow<TTable extends AnyTable> = {
-  [K in RequiredInsertKeys<TTable>]: BatchColumnInputValue<TTable["columns"][K]>;
-} & {
-  [K in OptionalInsertKeys<TTable>]?: BatchColumnInputValue<TTable["columns"][K]>;
-};
-
-type LegacyBatchReadRow<TTable extends AnyTable> = {
-  [K in keyof TTable["columns"]]: BatchColumnValue<TTable["columns"][K]>;
-};
-
-type LegacyBatchUpdateChanges<TTable extends AnyTable> = {
-  [K in keyof TTable["columns"] as K extends GeneratedKeys<TTable> ? never : K]?:
-    BatchColumnInputValue<TTable["columns"][K]> | undefined;
-};
-
-/** The columnar form of `InferInsertRow`: one vector per column, optional where the row is. */
-export interface ColumnarInsertBatch<TTable extends AnyTable> {
-  readonly columns: {
-    readonly [K in RequiredInsertKeys<TTable>]: ReadonlyArray<
-      BatchColumnInputValue<TTable["columns"][K]>
-    >;
-  } & {
-    readonly [K in OptionalInsertKeys<TTable>]?: ReadonlyArray<
-      BatchColumnInputValue<TTable["columns"][K]>
-    >;
-  };
-  /** Per row, whether the column was omitted (takes its default) rather than set to NULL. */
-  readonly omitted?: Partial<Readonly<Record<OptionalInsertKeys<TTable>, readonly boolean[]>>>;
-  readonly rowCount?: number;
-}
-
-/** What `insertBatch` and `upsertBatch` accept for one table: typed rows, or a typed columnar batch. */
-export type BatchInsertInput<TSchema extends AnySchema, TName extends TableName<TSchema>> =
-  ErasedSchema<TSchema> extends true
-    ? InsertBatchInput
-    : | ReadonlyArray<LegacyBatchInsertRow<TableOf<TSchema, TName>>>
-      | ColumnarInsertBatch<TableOf<TSchema, TName>>;
-
-/** One row for `insert`, `upsert`, or a buffered writer's `add`. */
-export type BatchInsertRow<TSchema extends AnySchema, TName extends TableName<TSchema>> =
-  ErasedSchema<TSchema> extends true ? BatchRow : LegacyBatchInsertRow<TableOf<TSchema, TName>>;
-
-/** What `readTable` returns per row. */
-export type BatchReadRow<TSchema extends AnySchema, TName extends TableName<TSchema>> =
-  ErasedSchema<TSchema> extends true ? DatabaseRow : LegacyBatchReadRow<TableOf<TSchema, TName>>;
-
-/**
- * The key a batch write addresses a row by: the `.unique()` column or a one-column table-level
- * primary key. A composite primary key is addressed through its hidden locator, which the batch
- * API does not expose, so those tables get `never` here and are written through SQL instead.
- */
-type BatchKey<TTable extends AnyTable> = TTable["primaryKey"] extends readonly [
-  unknown,
-  unknown,
-  ...unknown[],
-]
-  ? never
-  : TTable["primaryKey"] extends readonly [infer TOnly extends keyof TTable["columns"]]
-    ? NonNullable<BatchColumnValue<TTable["columns"][TOnly]>>
-    : NonNullable<Extract<ScalarUniqueKeyValue<TTable>, BatchValue>>;
-
-/** One key value for `update` and `delete`. */
-export type BatchKeyValue<TSchema extends AnySchema, TName extends TableName<TSchema>> =
-  ErasedSchema<TSchema> extends true
-    ? Exclude<BatchValue, null>
-    : BatchKey<TableOf<TSchema, TName>>;
-
-/** The changes object `update` takes: every non-generated column, each optional. */
-export type BatchUpdateChanges<TSchema extends AnySchema, TName extends TableName<TSchema>> =
-  ErasedSchema<TSchema> extends true
-    ? Readonly<Record<string, BatchValue>>
-    : LegacyBatchUpdateChanges<TableOf<TSchema, TName>>;
-
-/** What `updateBatch` takes: typed keys and one vector per changed column. */
-export type BatchUpdateInput<TSchema extends AnySchema, TName extends TableName<TSchema>> =
-  ErasedSchema<TSchema> extends true
-    ? UpdateBatchInput
-    : {
-        readonly keys: ReadonlyArray<BatchKey<TableOf<TSchema, TName>>>;
-        readonly changes: {
-          readonly [K in keyof LegacyBatchUpdateChanges<TableOf<TSchema, TName>>]?: ReadonlyArray<
-            Exclude<LegacyBatchUpdateChanges<TableOf<TSchema, TName>>[K], undefined>
-          >;
-        };
-      };
-
-/** What `deleteBatch` takes. */
-export type BatchDeleteInput<TSchema extends AnySchema, TName extends TableName<TSchema>> =
-  ErasedSchema<TSchema> extends true
-    ? DeleteBatchInput
-    : { readonly keys: ReadonlyArray<BatchKey<TableOf<TSchema, TName>>> };
-
-/** A `conflictWhere` guard whose `value` follows the column it names. */
-export type BatchConflictWhere<TTable extends AnyTable> = {
-  [K in keyof TTable["columns"] & string]: {
-    readonly column: K;
-    readonly operator: ComparisonOperator;
-    readonly value: BatchColumnInputValue<TTable["columns"][K]>;
-  };
-}[keyof TTable["columns"] & string];
-
-/** `upsertBatch`/`upsert` options, with the guard typed against the table. */
-export type BatchUpsertOptions<TSchema extends AnySchema, TName extends TableName<TSchema>> =
-  ErasedSchema<TSchema> extends true
-    ? UpsertOptions
-    : { readonly conflictWhere?: BatchConflictWhere<TableOf<TSchema, TName>> };
-
-/** `readTable` options; naming `columns` narrows the returned rows to those columns. */
-export interface BatchReadOptions<
-  TSchema extends AnySchema,
-  TName extends TableName<TSchema>,
-  TColumns extends ReadonlyArray<BatchColumnName<TSchema, TName>> = ReadonlyArray<
-    BatchColumnName<TSchema, TName>
-  >,
-> {
-  readonly version?: number;
-  readonly columns?: TColumns;
-}
 
 // --- Migration planning -------------------------------------------------------------------------
 
@@ -1622,16 +1440,6 @@ function resolveBackfill(
     validateLegacyColumnValue(definition, value, "added column", "Backfill");
   }
   return value;
-}
-
-function storedBackfill(
-  definition: AnyColumn,
-  value: boolean | number | string | Date,
-): boolean | number | string | Date {
-  if (definition.sqlDomain === undefined) return value;
-  const normalized = normalizeSqlDomainValue(definition.sqlDomain, value);
-  if (normalized === null) throw new TypeError("A backfill cannot be NULL");
-  return normalized;
 }
 
 function backfillsEqual(left: unknown, right: unknown): boolean {
@@ -2206,101 +2014,6 @@ export type PrimaryKeyValue<TTable extends AnyTable> = TTable["primaryKey"] exte
   : TTable["primaryKey"] extends readonly [infer TOnly extends keyof TTable["columns"]]
     ? ColumnValue<TTable["columns"][TOnly]>
     : DeclaredPrimaryKeyValue<TTable>;
-
-/** Applies one table's alteration steps onto its current column records. */
-export function applyColumnSteps(
-  record: TableRecord,
-  steps: readonly MigrationStep[],
-  createId: () => string,
-): TableColumnRecord[] {
-  const columns = structuredClone(record.columns);
-  for (const step of steps) {
-    if (step.kind === "rename-column") {
-      const target = columns.find(({ name }) => name === step.from);
-      if (target !== undefined) target.name = step.to;
-      continue;
-    }
-    if (step.kind === "add-column") {
-      if (!columns.some(({ name }) => name === step.columnName)) {
-        columns.push({
-          id: createId(),
-          name: step.columnName,
-          type: step.definition.type,
-          ...(step.definition.integer ? { integer: true } : {}),
-          ...(step.definition.sqlDomain === undefined
-            ? {}
-            : { sqlDomain: structuredClone(step.definition.sqlDomain) }),
-          ...(step.definition.withoutTimeZone === true ? { withoutTimeZone: true } : {}),
-          // A backfill is what lets the column be non-nullable: every row has a value, either
-          // written or substituted at read time.
-          nullable: step.backfill === undefined ? true : step.definition.isNullable,
-          ...(step.backfill === undefined
-            ? {}
-            : {
-                backfill: storedBackfill(step.definition, step.backfill),
-              }),
-          ...(step.definition.defaultSpec === undefined
-            ? {}
-            : { defaultValue: step.definition.defaultSpec }),
-          ...(step.definition.enumValues === undefined
-            ? {}
-            : { enumValues: [...step.definition.enumValues] }),
-        });
-      }
-      continue;
-    }
-    if (step.kind === "widen-enum") {
-      const target = columns.find(({ name }) => name === step.columnName);
-      if (target !== undefined) {
-        if (step.enumValues === null) delete target.enumValues;
-        else target.enumValues = [...step.enumValues];
-      }
-      continue;
-    }
-    if (step.kind === "widen-nullable") {
-      const target = columns.find(({ name }) => name === step.columnName);
-      if (target !== undefined) target.nullable = true;
-      continue;
-    }
-    if (step.kind === "drop-column") {
-      // The column record goes; the stored blocks stay until compaction rewrites the segments
-      // that hold them, which is what keeps the drop a metadata step.
-      const index = columns.findIndex(({ name }) => name === step.columnName);
-      if (index !== -1) columns.splice(index, 1);
-      continue;
-    }
-    if (step.kind === "tighten-nullable") {
-      // The proof happens before this runs; see MinnowDatabase#columnHoldsNull.
-      const target = columns.find(({ name }) => name === step.columnName);
-      if (target !== undefined) target.nullable = false;
-      continue;
-    }
-    if (step.kind === "set-auto-increment") {
-      const target = columns.find(({ name }) => name === step.columnName);
-      if (target !== undefined) {
-        if (step.enabled) target.defaultValue = { kind: "autoincrement" };
-        else delete target.defaultValue;
-      }
-      continue;
-    }
-    if (step.kind === "alter-default") {
-      const target = columns.find(({ name }) => name === step.columnName);
-      if (target !== undefined) {
-        if (step.defaultValue === null) delete target.defaultValue;
-        else target.defaultValue = step.defaultValue;
-      }
-      continue;
-    }
-    if (step.kind === "alter-generated") {
-      const target = columns.find(({ name }) => name === step.columnName);
-      if (target !== undefined) {
-        if (step.generatedValue === null) delete target.generatedValue;
-        else target.generatedValue = step.generatedValue;
-      }
-    }
-  }
-  return columns;
-}
 
 function columnDefaultsEqual(
   left: ColumnDefault | undefined,
