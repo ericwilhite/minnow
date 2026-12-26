@@ -67,13 +67,17 @@ type Outcome =
   | { readonly state: "done"; readonly value: unknown }
   | { readonly state: "failed"; readonly error: unknown };
 /** How `work` ends; fails the test if it does not end. */
-async function outcome(what: string, work: Promise<unknown>): Promise<Outcome> {
+async function outcome(
+  what: string,
+  work: Promise<unknown>,
+  boundMs: number = BOUND_MS,
+): Promise<Outcome> {
   const ended = await Promise.race([
     work.then(
       (value): Outcome => ({ state: "done", value }),
       (error: unknown): Outcome => ({ state: "failed", error }),
     ),
-    pause(BOUND_MS).then(() => null),
+    pause(boundMs).then(() => null),
   ]);
   if (ended === null) throw new Error(`${what} never ended`);
   return ended;
@@ -381,6 +385,8 @@ for (const seed of SEEDS.slice(0, 16))
     await db.close();
   });
 
+/** Slow storage takes about 20 steps for the most that a close below waits for. */
+const SLOW_CLOSE_BOUND_MS = 30_000;
 for (const seed of SEEDS.slice(0, 16))
   it(`closes without losing an acknowledged row in silence (seed ${String(seed)})`, async () => {
     reach.beginHistory();
@@ -399,7 +405,8 @@ for (const seed of SEEDS.slice(0, 16))
     const other = where === "worker" && random() < 0.5 ? world.tab().db : null;
     await other?.ready();
     const stall = () => {
-      const each = 330 + Math.floor(random() * 100);
+      // Six steps store one commit: longer than a close that does not wait may take.
+      const each = 550 + Math.floor(random() * 100);
       idb.answer = ({ mode, stores }) =>
         storage === "silent"
           ? "never"
@@ -429,7 +436,7 @@ for (const seed of SEEDS.slice(0, 16))
         reach.reach("closed while the next owner starts");
     }
     const began = performance.now();
-    const closed = await outcome("close()", db.close());
+    const closed = await outcome("close()", db.close(), SLOW_CLOSE_BOUND_MS);
     const took = performance.now() - began;
     if (closed.state === "failed") {
       expect(closed.error).toBeInstanceOf(StorageUnresponsiveError);
