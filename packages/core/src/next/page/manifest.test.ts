@@ -25,7 +25,7 @@ import {
 import type { BlobRef, GroupRef, GroupRoot, ManifestRoot, TableRoot } from "../format/manifest.js";
 import { MetadataReader, manifestReader } from "../format/metadata-reader.js";
 import { reachable, reachableExtents } from "../format/reachable.js";
-import type { CacheMemory, ExtentRef } from "../storage/extents.js";
+import type { ByteBudget, CacheMemory, ExtentRef } from "../storage/extents.js";
 import { trackedBudget as tracked } from "../storage/space-test-support.js";
 import type { ChunkDirectory } from "./directory.js";
 import { PageCorruptionError } from "./format.js";

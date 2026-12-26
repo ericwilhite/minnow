@@ -7,7 +7,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { createReach } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { DATA_ALIGN } from "../storage/contract.js";
-import type { BlobRef, ExtentRef } from "../storage/extents.js";
+import type { BlobRef, ByteBudget, ExtentRef } from "../storage/extents.js";
 import { trackedBudget as tracked } from "../storage/space-test-support.js";
 import type { ColumnStatistics, PhysicalType, StatValue } from "../types.js";
 import { ByteWriter, ManifestCorruptionError } from "./bytes.js";
