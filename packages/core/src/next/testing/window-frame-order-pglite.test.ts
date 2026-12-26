@@ -27,11 +27,11 @@ for (const seed of seedsFor("sql-window-frame-order", [0x7741, 0x7742]))
         ] as const) {
           const sql = `SELECT COUNT(*)OVER(ORDER BY id ${unit} BETWEEN ${start} AND ${end})AS n FROM f`;
           await expect(pg.query(sql)).rejects.toMatchObject({ code: "42P20" });
-          await expect(current.query(sql)).rejects.toThrow(/frame/u);
+          await expect(current.query(sql)).rejects.toMatchObject({ sqlState: "42P20" });
           if (state === "following then current") {
             const shorthand = `SELECT COUNT(*)OVER(ORDER BY id ${unit} ${start})AS n FROM f`;
             await expect(pg.query(shorthand)).rejects.toMatchObject({ code: "42P20" });
-            await expect(current.query(shorthand)).rejects.toThrow(/frame/u);
+            await expect(current.query(shorthand)).rejects.toMatchObject({ sqlState: "42P20" });
             reach.reach("shorthand");
           }
           reach.reach(unit);

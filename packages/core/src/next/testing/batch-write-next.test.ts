@@ -618,6 +618,72 @@ describe("next/ typed batch CRUD (ComposedSession.write + IR input)", () => {
     expect(owner.core.harness.governor.usedBytes).toBe(0);
   });
 
+  it("needs the same columns in every row, and takes the first row of a repeated key", async () => {
+    const owner = await publicOwner();
+    const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+    try {
+      await db.execute("CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT DEFAULT 'd')");
+      await expect(
+        db.insert("t", [
+          { id: 1, a: 1 },
+          { id: 2, b: "x" },
+        ]),
+      ).rejects.toThrow("Batch rows must name the same columns");
+      await db.insert("t", [
+        { id: 1, a: 1 },
+        { id: 2, a: 2 },
+        { id: 3, a: 3 },
+      ]);
+      const twice = [
+        { id: 1, a: 10 },
+        { id: 1, a: 20 },
+      ];
+      await expectSqlState(() => db.insert("t", twice), "23505");
+      await expectSqlState(() => db.upsert("t", twice), "21000");
+      expect((await db.update("t", twice)).affectedRows).toBe(1);
+      expect((await db.delete("t", [{ id: 2 }, { id: 2 }, { id: 9 }])).affectedRows).toBe(1);
+      expect((await db.query("SELECT id, a, b FROM t ORDER BY id")).tuples()).toEqual([
+        [1, 10, "d"],
+        [3, 3, "d"],
+      ]);
+    } finally {
+      await db.close();
+      await owner.close();
+    }
+  });
+
+  it("keeps columns named like members of Object.prototype", async () => {
+    const owner = await publicOwner();
+    const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+    try {
+      await db.execute(
+        'CREATE TABLE t (id INT PRIMARY KEY, "__proto__" INT, "constructor" INT GENERATED ALWAYS AS ("__proto__" + 1) STORED)',
+      );
+      await db.execute('INSERT INTO t (id, "__proto__") VALUES (1, 5)');
+      await db.insert("t", [
+        Object.fromEntries([
+          ["id", 2],
+          ["__proto__", 7],
+        ]),
+      ]);
+      await db.execute('UPDATE t SET "__proto__" = "__proto__" + 1');
+      const rows = (await db.query("SELECT * FROM t ORDER BY id")).rows();
+      expect(rows.map((row) => Object.entries(row))).toEqual(
+        [
+          [1, 6, 7],
+          [2, 8, 9],
+        ].map(([id, proto, next]) => [
+          ["id", id],
+          ["__proto__", proto],
+          ["constructor", next],
+        ]),
+      );
+    } finally {
+      await db.close();
+      await owner.close();
+    }
+  });
+
   it("supports transactions, savepoints, rollback, and refuses read-only transactions (25006)", async () => {
     const owner = await publicOwner({ planCacheBytes: 0 });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });

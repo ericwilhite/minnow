@@ -18,7 +18,7 @@ SELECT name FROM products WHERE MATCH(name, brand) AGAINST 'copper kettle'
 SELECT name FROM products WHERE MATCH(*) AGAINST 'yirgacheffe'
 ```
 
-`MATCH(*)` searches every declared column using PostgreSQL's canonical text formatting (including numbers, dates, timestamps, arrays, and JSON/JSONB). Boolean columns are skipped and internal row IDs are never searchable.
+`MATCH(*)` searches every declared column. Numbers, dates, times, arrays, and JSON/JSONB are searched as PostgreSQL writes them, with two differences: a `NUMERIC` has no trailing zeros (`1.50` is searched as `1.5`), and a timestamp is written as in JavaScript (`2024-01-02T03:04:05.000Z`), so `02T03` is one word of it. Boolean columns are skipped (`MATCH` over nothing else is `NULL`), and internal row IDs are never searchable.
 
 ## Ranking with `BM25`
 
@@ -61,6 +61,6 @@ Multiple terms combine with AND — a row matches when it contains all of them.
 - **Predictable Unicode tokenization:** Values are NFKC-normalized, lowercased, and split on non-alphanumeric boundaries.
 - **Chinese and Japanese out of the box:** Chinese and Japanese runs are indexed as character pairs, so a search finds words inside longer text with no dictionary to download. Korean text is split at spaces, like English: search for a word and its endings with a prefix, such as `한국*`.
 - **No hidden stemming or stop words:** `running` does not match `run`, so search behavior is completely predictable across languages.
-- **Native durable postings:** Full-text indexes survive `INSERT`, `UPDATE`, `DELETE`, reopen, and portable snapshot export/import automatically. A value longer than 16,384 characters is skipped by full-text indexing and matching; queries on the rest of the column keep working. Only the first 4,096 words of a value are searchable.
+- **Native durable postings:** Full-text indexes survive `INSERT`, `UPDATE`, `DELETE`, reopen, and portable snapshot export/import automatically. A value longer than 16,384 characters is skipped by full-text indexing and matching; queries on the rest of the column keep working. Only the first 4,096 words of a value are searchable, and only the first 32 characters of a word count. A search takes at most 32 words.
 
 Using Kysely? `@minnowdb/kysely` provides typed `search.match()` and `search.rank()` helpers — see the [Kysely guide](/docs/adapters/kysely).

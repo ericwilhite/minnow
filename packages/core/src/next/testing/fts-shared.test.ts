@@ -84,6 +84,27 @@ it("applies representation callbacks once per renderable member", () => {
   expect(seen).toEqual([cell, cell]);
 });
 
+it("MATCH(*) searches a column added later", async () => {
+  const core = await new StorageCore().open();
+  try {
+    await core.execute("CREATE TABLE d (id INT PRIMARY KEY, a TEXT)");
+    await core.execute("INSERT INTO d VALUES (1, 'red'), (2, 'blue')");
+    await core.execute("ALTER TABLE d ADD COLUMN b TEXT DEFAULT 'needle'");
+    await core.execute("INSERT INTO d VALUES (3, 'green', 'other')");
+    const found = await core.execute(
+      "SELECT id, MATCH(*) AGAINST 'needle' AS m FROM d ORDER BY id",
+    );
+    if (!("batches" in found)) throw new Error("query");
+    expect(oracleRows(found)).toEqual([
+      { id: 1, m: true },
+      { id: 2, m: true },
+      { id: 3, m: false },
+    ]);
+  } finally {
+    await core.close();
+  }
+});
+
 it("does not render or tokenize NULL-only documents", () => {
   let calls = 0;
   const renderer = (): string => {
