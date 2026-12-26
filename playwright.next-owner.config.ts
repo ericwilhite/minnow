@@ -10,6 +10,8 @@ const port = 4186;
 
 export default defineConfig({
   ...runnerDefaults,
+  // Its own folder: a runner empties it as it starts, and the live browser profiles are in it.
+  outputDir: "test-results/next-owner",
   // One browser at a time: the latency lane must not measure the other engines' load.
   workers: 1,
   testDir: "./packages/core/browser-tests",
