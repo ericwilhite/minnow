@@ -76,8 +76,9 @@ const RECOVERS = [
     rows: [3, 41, 60].map((id) => ({ id, w: wide(id), j: String(id) })),
   },
   {
+    // With RETURNING it reads them one at a time.
     what: "an upsert that reads the old row",
-    sql: "INSERT INTO r (id, i, w) VALUES (2, 0, 'a'), (50, 0, 'b') ON CONFLICT (id) DO UPDATE SET w = r.w || excluded.w",
+    sql: "INSERT INTO r (id, i, w) VALUES (2, 0, 'a'), (50, 0, 'b') ON CONFLICT (id) DO UPDATE SET w = r.w || excluded.w RETURNING id",
     check: "SELECT id, w FROM r WHERE id IN (2, 50) ORDER BY id",
     rows: [
       { id: 2, w: `${wide(2)}a` },

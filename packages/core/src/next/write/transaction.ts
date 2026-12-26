@@ -46,7 +46,7 @@ import {
   foreignKeyViolationNames,
   uniqueViolationNames,
   type ConflictOutput,
-  type PrefetchedRow,
+  type PrefetchedRows,
   type Statement,
   type StatementOptions,
   type TableRules,
@@ -5140,10 +5140,18 @@ export class TableWriterImpl implements TableWriter {
     return settle(visit(0), () => ({ rows: Uint16Array.from(kept), rowIds }));
   }
 
+  read(locators: readonly number[]): MaybePromise<FlatVector[]> {
+    const table = (this.#inputView ?? this.statement.view).internalTable(this.tableId);
+    return this.statement.readRows(
+      table,
+      locators.map((locator) => table.rowId(locator)),
+    );
+  }
+
   update(
     batch: Batch,
     written: Selection | null,
-    prefetched?: PrefetchedRow,
+    prefetched?: PrefetchedRows,
   ): MaybePromise<number> {
     checkBatchRows(batch);
     checkBatchValues(batch, 1, (k) => {
@@ -5167,7 +5175,7 @@ export class TableWriterImpl implements TableWriter {
         const old = this.#prefetchedOld(batch, rows, prefetched);
         const update = (from: number, to: number) =>
           to - from === rowIds.length
-            ? this.#update(rowIds, this.#assigned, sources, false, old)
+            ? this.#update(rowIds, this.#assigned, sources, false)
             : this.#update(
                 rowIds.slice(from, to),
                 this.#assigned,
@@ -5179,7 +5187,10 @@ export class TableWriterImpl implements TableWriter {
           this.#writeSliceDue(rowIds.length)
             ? yieldTask().then(() => rowIds.length)
             : rowIds.length;
-        const pending = this.#inSteps(rowIds.length, this.def.columns, update);
+        const pending =
+          old === undefined
+            ? this.#inSteps(rowIds.length, this.def.columns, update)
+            : this.#update(rowIds, this.#assigned, sources, false, old);
         if (triggers === undefined) return settle(pending, finish);
         return this.statement.after(pending, () =>
           this.statement.after(this.statement.fireTriggers(), finish),
@@ -5189,41 +5200,50 @@ export class TableWriterImpl implements TableWriter {
   }
 
   /**
-   * The caller's read of the one row this update targets (`PrefetchedRow`), used as the old
-   * version an update tombstones, compares and keeps unassigned values from, as `readRows` would
-   * return it. Undefined, so the row is read, unless the batch
-   * targets exactly the prefetched locator (the view the locators come from, `#targets`, is the one
-   * it was read in; a row this statement already rewrote is a repeat, refused there) and the
-   * values are this table's columns in catalog order. The caller's vectors must stay unchanged until
-   * the update settles; they are copied only when the table has referenced keys (below).
+   * The caller's read of the rows this update targets (`PrefetchedRows`), used as the old versions
+   * an update tombstones, compares and keeps unassigned values from, as `readRows` would return
+   * them. Undefined, so the rows are read, unless every target is among them (the view the
+   * locators come from, `#targets`, is the one they were read in; a row this statement already
+   * rewrote is a repeat, refused there) and the values are this table's columns in catalog order.
+   * The caller's vectors must stay unchanged until the update settles; they are copied where only
+   * some rows are targets, and where the table has referenced keys (below).
    */
   #prefetchedOld(
     batch: Batch,
     rows: Uint16Array,
-    prefetched: PrefetchedRow | undefined,
+    prefetched: PrefetchedRows | undefined,
   ): FlatVector[] | undefined {
-    if (prefetched === undefined || rows.length !== 1) return undefined;
+    if (prefetched === undefined) return undefined;
     const locators = batch.columns[0];
     if (locators?.form !== "flat" || locators.data.layout !== "f64") return undefined;
-    if (locators.data.values[rows[0] ?? 0] !== prefetched.locator) return undefined;
-    const columns = this.def.columns;
+    const { columns } = this.def;
+    const { columnIds, values } = prefetched;
     if (
-      prefetched.columnIds.length !== columns.length ||
-      prefetched.values.length !== columns.length ||
-      columns.some((column, c) => prefetched.columnIds[c] !== column.id)
+      columnIds.length !== columns.length ||
+      values.length !== columns.length ||
+      columns.some((column, c) => columnIds[c] !== column.id)
     )
       return undefined;
-    // Nothing keeps the old row past the step unless a referenced key changes: then parent-key
-    // checks keep the new row's vectors (`#parentChecksForChange`), which reuse unassigned old
+    const found = new Uint16Array(rows.length);
+    let at = -1;
+    for (const [k, row] of rows.entries()) {
+      at = prefetched.locators.indexOf(locators.data.values[row] ?? -1, at + 1);
+      if (at < 0) return undefined;
+      found[k] = at;
+    }
+    // Nothing keeps the old rows past the step unless a referenced key changes: then parent-key
+    // checks keep the new rows' vectors (`#parentChecksForChange`), which reuse unassigned old
     // ones, until the statement ends. Borrow otherwise; the caller's buffers live until the
     // update settles.
-    const values = prefetched.values;
-    if (this.#referenced.size === 0 && values.every((vector) => vector.form === "flat"))
+    if (
+      this.#referenced.size === 0 &&
+      found.length === prefetched.locators.length &&
+      values.every((vector) => vector.form === "flat")
+    )
       return values as FlatVector[];
-    const one = new Uint16Array(1);
     return columns.map((column, c) => {
       const chunk = new ColumnChunk(column.type);
-      chunk.append(need(values[c]), one, 0, 1);
+      chunk.append(need(values[c]), found, 0, found.length);
       return chunk.view();
     });
   }

@@ -67,7 +67,7 @@
  * staged writers).
  */
 import { MinnowError } from "../../minnow-error.js";
-import type { Batch, Selection, Vector } from "../vector/vector.js";
+import type { Batch, FlatVector, Selection, Vector } from "../vector/vector.js";
 import type { CatalogChange, CatalogView } from "./catalog.js";
 import type { MaybePromise } from "./key-index.js";
 import type { Snapshot } from "./snapshot.js";
@@ -231,15 +231,15 @@ export interface TableWriteOptions {
 }
 
 /**
- * The one row an `update` targets, as its caller already read it (ON CONFLICT DO UPDATE fetches
- * the conflicting row to evaluate its assignments): `values[c]` holds column `columnIds[c]` at
- * row 0, for every table column in catalog order, read at `locator` in the view the update's
- * locators come from. The update then copies it instead of reading the row again. It is used
- * only when the batch targets exactly that locator and the columns are the table's; otherwise
- * the update reads the row itself.
+ * The rows an `update` targets, as its caller already read them (ON CONFLICT DO UPDATE reads the
+ * conflicting rows to evaluate its assignments): `values[c]` holds column `columnIds[c]` for every
+ * table column in catalog order, its row k the one at `locators[k]` in the view the update's
+ * locators come from. The update then uses them instead of reading the rows again. It does so only
+ * when it finds each of its targets, in its own order, among `locators`, and the columns are the
+ * table's; otherwise it reads the rows itself.
  */
-export interface PrefetchedRow {
-  readonly locator: number;
+export interface PrefetchedRows {
+  readonly locators: readonly number[];
   readonly columnIds: readonly number[];
   readonly values: readonly Vector[];
 }
@@ -248,8 +248,14 @@ export interface TableWriter {
   readonly tableId: number;
   /** Returns the number of rows written. */
   insert(batch: Batch, written: Selection | null): MaybePromise<number>;
-  update(batch: Batch, written: Selection | null, prefetched?: PrefetchedRow): MaybePromise<number>;
+  update(
+    batch: Batch,
+    written: Selection | null,
+    prefetched?: PrefetchedRows,
+  ): MaybePromise<number>;
   delete(batch: Batch, written: Selection | null): MaybePromise<number>;
+  /** The rows at `locators` as the statement's view has them: a flat vector for every column. */
+  read(locators: readonly number[]): MaybePromise<readonly FlatVector[]>;
   /**
    * ON CONFLICT: for each active proposed row, whether its key on one of `arbiters` (index ids,
    * tried in order; an empty list means every unique index, for a bare `DO NOTHING`) is already
