@@ -822,6 +822,7 @@ describe("step-down and version skew", () => {
     expect(statuses.map((status) => status.t)).toEqual([
       "minnow:ready",
       "minnow:failed",
+      "minnow:closing",
       "minnow:stopped",
     ]);
     const failed = statuses.find((status) => status.t === "minnow:failed");

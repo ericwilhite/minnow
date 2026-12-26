@@ -132,7 +132,8 @@ for (const seed of seedsFor("sequence-sql", [47049, 47050]))
               for (const answer of [actual, expected as typeof actual])
                 expectJoined(
                   answer,
-                  rows.filter((_, i) => !filter || i % 2 === 0),
+                  // FILTER takes a row's value from the aggregate, not the row from its group.
+                  rows.map((row, i) => (filter && i % 2 !== 0 ? { ...row, v: null } : row)),
                 );
               reach.reach("string in any order");
             } else if (anyOrder) {

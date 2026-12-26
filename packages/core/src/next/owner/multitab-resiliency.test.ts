@@ -25,7 +25,8 @@ import {
   type OwnerMessage,
   type StepDown,
 } from "./protocol.js";
-import { watchLock, type WebLockManager } from "./web-locks.js";
+import { watchLock } from "./web-locks.js";
+import type { WebLockManager } from "../web-locks.js";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {

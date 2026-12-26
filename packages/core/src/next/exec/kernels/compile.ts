@@ -14,8 +14,9 @@ import { compileFtsMatch } from "./fts.js";
 import { compileLike } from "./like.js";
 import { compileBoundedTextcat, compileConcat, textcatOperands } from "./concat.js";
 import { ftsExpression } from "../../ir/fts-expression.js";
-import { LEFT_FOLD, VOLATILE_FUNCTIONS } from "../../ir/functions.js";
+import { KEEP_ERROR, KEEP_VALUE, LEFT_FOLD, VOLATILE_FUNCTIONS } from "../../ir/functions.js";
 import { boundedTextcat, jsonExpression } from "../../ir/json-expression.js";
+import { identity } from "../../ir/join-range.js";
 import { compileIntervalExtract } from "./interval-extract.js";
 import { compileCalendarAdd } from "./calendar-add.js";
 import type { ScalarExpr } from "../../ir/ir.js";
@@ -53,6 +54,7 @@ import { compileJsonInspect } from "./json-inspect.js";
 import { compileSqlJson } from "./sql-json.js";
 import { compileArray } from "./array.js";
 import { compileArrayInspect } from "./array-inspect.js";
+import { compileKept, compileRaiseKept } from "./kept-errors.js";
 import { compileMath } from "./math.js";
 import { compileNumericRound } from "./round.js";
 import {
@@ -789,6 +791,9 @@ function compileCall(expr: Extract<ScalarExpr, { op: "call" }>, context: Compile
       ? compileBoundedTextcat(expr.type, operands, context.arena)
       : compileConcat(expr.fn, expr.type, operands, context.arena);
   }
+  const [first] = expr.args;
+  if ((expr.fn === KEEP_VALUE || expr.fn === KEEP_ERROR) && first !== undefined)
+    return compileKept(expr.fn, identity(first), () => compileExpr(first, context), context.arena);
   const args = expr.args.map((arg) => compileExpr(arg, context));
   return expr.fn === LEFT_FOLD
     ? compileLeftFold(expr, args, context)
@@ -874,6 +879,12 @@ function bindKernel(
     }
     case "temporalFn":
       return compileTemporalFunction(expr.fn, expr.type, args, arena);
+    case "keptError": {
+      const [value, error] = args;
+      if (value === undefined || error === undefined)
+        throw new TypeError("raise_kept takes two arguments");
+      return compileRaiseKept(value, error);
+    }
     case "volatile":
       return compileVolatile(expr.fn, expr.type, arena);
     case "sequence":

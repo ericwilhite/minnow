@@ -4026,6 +4026,36 @@ function copyExplicitSourceAlias(source: object, target: object): void {
   if (hasExplicitSourceAlias(source)) markExplicitSourceAlias(target);
 }
 
+/** On the source itself, as `EXPLICIT_ALIAS` is. */
+const CTE_READS = Symbol("CTE reads");
+/** Whether PostgreSQL computes a CTE whole, where it does not inline it. */
+interface CteReads {
+  whole: boolean;
+}
+
+/** Marks a source that reads a CTE. All copies share `reads`: a later reference counts for each. */
+function markCteReads(source: object, reads: CteReads | undefined): void {
+  if (reads !== undefined) (source as { [CTE_READS]?: CteReads })[CTE_READS] = reads;
+}
+
+const cteReadsOf = (source: object) => (source as { [CTE_READS]?: CteReads })[CTE_READS];
+
+/** Whether `source` reads a CTE that is MATERIALIZED, or that the statement reads more than once. */
+export const readsWholeCte = (source: object): boolean => cteReadsOf(source)?.whole === true;
+
+/** On the block itself, so that a block made of one (`{ ...block, limit }`) keeps it. */
+const OF_EXISTS = Symbol("subquery of EXISTS");
+/** Marks `block`, and the blocks that hold its select list where the parser wrapped them. */
+function markOfExists(block: CompiledQuery): void {
+  (block as { [OF_EXISTS]?: true })[OF_EXISTS] = true;
+  const { alias, derived, windowed, union } = block.base;
+  if (!isMinted(alias)) return;
+  for (const inner of [derived, windowed?.block, ...(union?.blocks ?? [])])
+    if (inner !== undefined) markOfExists(inner);
+}
+/** Whether `block` is the subquery of an EXISTS, or was made from one. */
+export const isOfExists = (block: object): boolean => OF_EXISTS in block;
+
 const mutationBaseExcludedJoinsByBlock = new WeakMap<object, number>();
 
 /** Marks the first `count` joins of a synthetic UPDATE...FROM / DELETE...USING block so their
@@ -4355,6 +4385,8 @@ function cloneTreeValue(
   copyJsonCall(value, copy);
   copyIdentifierSource(value, copy);
   copyExplicitSourceAlias(value, copy);
+  markCteReads(copy, cteReadsOf(value));
+  if (isOfExists(value)) (copy as { [OF_EXISTS]?: true })[OF_EXISTS] = true;
   if (recordDeclaredTypes) {
     copyCatalogDeclarations(value, copy);
     copyDiscardedExists(value, copy, memo, budget);
@@ -11701,6 +11733,7 @@ class Parser {
   /** CTEs planned in this query scope; nested declarations are isolated with their body. */
   rowLockingCtes: CompiledQuery[] = [];
   readonly #cteRefCounts = new WeakMap<CompiledQuery, number>();
+  readonly #cteReads = new WeakMap<CompiledQuery, CteReads>();
   readonly #ctes = new Map<string, CompiledQuery>();
   readonly #cteReferences = new WeakSet<CompiledQuery>();
   /** The volatile CTEs, by the query `#ctes` or `#recursiveCtes` holds (next/ only). */
@@ -11762,9 +11795,12 @@ class Parser {
       // because the step refers to the working set by these names and not by the base's.
       const columns = this.#cteColumnList();
       this.#keyword("AS");
-      // [NOT] MATERIALIZED is PostgreSQL's planner hint; it changes no rows. PostgreSQL ignores
-      // NOT MATERIALIZED where it would: on a CTE that calls a volatile function.
+      // [NOT] MATERIALIZED is PostgreSQL's planner hint; it changes no rows, but which errors are
+      // raised. PostgreSQL ignores NOT MATERIALIZED on a CTE that calls a volatile function.
+      const reads: CteReads = { whole: this.#isKeyword("MATERIALIZED") };
+      let inlined = false;
       if (this.#isKeyword("NOT")) {
+        inlined = true;
         this.#keyword("NOT");
         this.#keyword("MATERIALIZED");
       } else if (this.#isKeyword("MATERIALIZED")) {
@@ -11788,6 +11824,7 @@ class Parser {
         if (columns !== undefined) renameBlockOutputs(block, columns, withQuery(name));
         this.#recursiveCtes.delete(name);
         this.#ctes.set(name, block);
+        if (recordDeclaredTypes && !inlined) this.#cteReads.set(block, reads);
       }
       // A WITH inside a recursive CTE's query may declare that CTE's own name again.
       if (recordDeclaredTypes && this.#recursiveCandidate !== undefined)
@@ -15543,6 +15580,9 @@ class Parser {
         this.#applyColumnAliases(source, alias);
       }
       const derived = this.#derivedSource(source, alias);
+      const reads = this.#cteReads.get(cte);
+      if (reads !== undefined) reads.whole ||= (this.#cteRefCounts.get(cte) ?? 0) > 1;
+      markCteReads(derived, reads);
       markWrittenAlias(derived, parsedAlias);
       return derived;
     }
@@ -16638,6 +16678,7 @@ class Parser {
       const block = this.#subqueryBody();
       // Existence needs at most one row, so cap the subquery unless it already limits itself.
       block.limit ??= 1;
+      if (recordDeclaredTypes) markOfExists(block);
       return { kind: "exists", block, negated: false };
     }
     if (

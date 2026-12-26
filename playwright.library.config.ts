@@ -17,6 +17,8 @@ const testMatch = partTestMatch(testDir, testIgnore);
 
 export default defineConfig({
   ...runnerDefaults,
+  // Its own folder: a runner empties it as it starts, and the live browser profiles are in it.
+  outputDir: "test-results/library",
   testDir,
   testIgnore,
   ...(testMatch === undefined ? {} : { testMatch }),

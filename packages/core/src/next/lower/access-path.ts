@@ -53,7 +53,7 @@ import {
   type PlanBuilder,
   type TableRead,
 } from "./plan.js";
-import { conjunctsOf, identity } from "./tree.js";
+import { conditionOf, conjunctsOf, identity } from "./tree.js";
 
 /** Index ranges are chosen only when they keep at most this fraction of the table's rows. */
 export const INDEX_RANGE_MAX_FRACTION = 0.05;
@@ -624,19 +624,6 @@ function impliedBound(or: readonly ScalarExpr[]): {
     }
   }
   return null;
-}
-
-/** `x IS TRUE` keeps the rows `x` does. */
-function conditionOf(expr: ScalarExpr): ScalarExpr {
-  if (expr.op !== "distinctFrom" || !expr.negated) return expr;
-  const { right } = expr;
-  return right.op === "literal" &&
-    right.type.kind === "bool" &&
-    right.value.validity === null &&
-    right.value.data.layout === "bool" &&
-    (right.value.data.values[0] ?? 0) % 2 === 1
-    ? expr.left
-    : expr;
 }
 
 export function factsOf(conjuncts: readonly Typed[]): Facts {

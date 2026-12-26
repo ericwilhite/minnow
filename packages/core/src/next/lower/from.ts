@@ -1,5 +1,9 @@
 import { rememberRowOutputName } from "../../engine/json-call-sources.js";
-import { hasExplicitSourceAlias, syntheticProbeBlockKind } from "../../engine/query.js";
+import {
+  hasExplicitSourceAlias,
+  readsWholeCte,
+  syntheticProbeBlockKind,
+} from "../../engine/query.js";
 import { isPreparedQuery, prepareNestedQuery, type OuterNames } from "./frontend.js";
 import { rememberIdentifierSource } from "../../engine/identifier-sources.js";
 import { isMinted, mint, NUL } from "../../engine/minted-names.js";
@@ -512,8 +516,11 @@ export function lowerFrom(
       const over = jsonRowsOver(rows, { ...input, columns: [], rows: 1 }, document, false, builder);
       return derived(over);
     }
-    if (source.derived !== undefined)
-      return derived(lowerInner(source.derived, builder, options.outer));
+    if (source.derived !== undefined) {
+      const inner = lowerInner(source.derived, builder, options.outer);
+      if (readsWholeCte(source)) builder.whole.add(inner.rel.id);
+      return derived(inner);
+    }
     if (source.union !== undefined)
       return derived(lowerSetOperation(source.union, builder, lowerInner, options.outer));
     if (source.recursive !== undefined)

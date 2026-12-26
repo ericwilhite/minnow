@@ -8,7 +8,8 @@
  * effect (`OutcomeUnknownError`, `ImportOutcomeUnknownError`, `ImportPublishedError` (it did),
  * `CommittedWithoutResultError`,
  * `StatementWithoutResultError`, `RequestExpiredError`, `WritePathFailedError`,
- * `SpaceFailedError`, or `SessionLostError` / `OwnerUnreachableError` with `effect: "unknown"`),
+ * `SpaceFailedError`, or `SessionLostError` / `OwnerUnreachableError` / `StorageUnresponsiveError`
+ * with `effect: "unknown"`),
  * `mayHavePublished` is `true` and `retryable` is `false`.
  */
 import { MemoryAdmissionError } from "../memory-values.js";
@@ -41,6 +42,7 @@ import {
   SpaceFailedError,
   SpillQuotaError,
   StatementWithoutResultError,
+  StorageUnresponsiveError,
   StoreConflictError,
   StoreCorruptionError,
   StoreLockedError,
@@ -273,9 +275,9 @@ const DIRECT_RULES: readonly DirectRule[] = [
       withSqlState(effect === "none" ? TRANSIENT : UNKNOWN_OUTCOME_USABLE, sqlState),
   ],
   [
-    [OwnerUnreachableError],
-    ["OwnerUnreachableError"],
-    ["MINNOW_OWNER_UNREACHABLE"],
+    [OwnerUnreachableError, StorageUnresponsiveError],
+    ["OwnerUnreachableError", "StorageUnresponsiveError"],
+    ["MINNOW_OWNER_UNREACHABLE", "MINNOW_STORAGE_UNRESPONSIVE"],
     ({ effect, sqlState }) =>
       withSqlState(effect === "none" ? CONNECTION_LOST_RETRYABLE : UNKNOWN_OUTCOME_LOST, sqlState),
   ],

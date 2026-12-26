@@ -230,7 +230,7 @@ describe("terminal owner startup error propagation", () => {
     const { init, close } = makeInit("worker-post-ready-fail-db");
     const handle = start(init);
 
-    worker.emitStatus({ t: "minnow:ready", ownerId: "owner-1" });
+    worker.emitStatus({ t: "minnow:ready", ownerId: "owner-1", durability: "strict" });
     expect(await handle.ready).toBe("owner-1");
 
     // A live owner that later fails broker re-registration posts minnow:failed and then calls

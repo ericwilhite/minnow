@@ -189,6 +189,7 @@ export class ExternalCall {
       this.prefix?.stateType ?? this.call.type,
       this.#valueType,
       this.#charge,
+      { overflowIsNull: this.call.overflow === "null" },
     );
     a.grow(1);
     return a;

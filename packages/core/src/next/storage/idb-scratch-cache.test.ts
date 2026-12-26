@@ -882,7 +882,10 @@ describe("IdbScratchCache generated batching, read-ahead, and I/O floor laws", (
                 } else {
                   const out = new Uint8Array(op.length);
                   await cache.readInto(op.offset, out);
-                  expect(out).toEqual(model.subarray(op.offset, op.offset + op.length));
+                  // `toEqual` walks up to 96,000 elements one by one; most of the run went there.
+                  expect(
+                    Buffer.compare(out, model.subarray(op.offset, op.offset + op.length)),
+                  ).toBe(0);
                 }
               } else if (op.kind === "release") {
                 const offset = op.block * 4096;
