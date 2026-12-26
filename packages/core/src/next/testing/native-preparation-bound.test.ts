@@ -508,10 +508,10 @@ for (const seed of seedsFor("next-native-preparation-bound", [49721, 49722]))
     expect(worst).toBeGreaterThan(0);
   }, 300000);
 
-// The review of #96 (P2-A): a 300-term chain after each gap, in a trigger body and in a CHECK. Before
-// scanSql ended `--` at a carriage return and nested bracketed comments, it skipped the chain after
-// `-- c` + CR (the front end reads it) and after the nested comment (a quote left in it hid the
-// chain): the charge was 4 to 5 times short of what lowering retained.
+// A 300-term chain after each gap, in a trigger body and in a CHECK. A scanSql that did not end
+// `--` at a carriage return, or did not nest bracketed comments, would skip the chain after
+// `-- c` + CR (the front end reads it) or after the nested comment (a quote left in it hides the
+// chain), and charge 4 to 5 times less than lowering retains.
 it.each(Object.entries(GAPS))("charges the tokens after a %s gap", async (_, gap) => {
   const terms = " + 1".repeat(300);
   const core = new StorageCore(256);

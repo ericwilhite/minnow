@@ -6044,7 +6044,7 @@ export const LATERAL_UNQUALIFIED_REACH = [
   "fallible where guard",
 ] as const;
 
-/** next/testing/lateral-range-pglite.test.ts: EXISTS beside chained LATERALs, empty-group aggregate chaining, alias-shadowing, nested refs, and quoted-alias sharing (P1-2, P1-4, P2-2, P3b). */
+/** next/testing/lateral-range-pglite.test.ts: EXISTS beside chained LATERALs, empty-group aggregate chaining, alias-shadowing, nested refs, and quoted-alias sharing. */
 export const LATERAL_EXISTS_AGG_REACH = [
   "exists in select",
   "exists in where",
@@ -6064,7 +6064,7 @@ export const LATERAL_EXISTS_AGG_REACH = [
   "3-step quoted alias window under 128MB",
 ] as const;
 
-/** next/testing/lateral-range-pglite.test.ts: rewrite-on vs rewrite-off parity, positional prefix sharing, and fallback recovery (A, B2). */
+/** next/testing/lateral-range-pglite.test.ts: rewrite-on vs rewrite-off parity, positional prefix sharing, and fallback recovery. */
 export const LATERAL_REWRITE_FALLBACK_REACH = [
   "rewrites on vs off lateral chain",
   "rewrites on vs off exists",
@@ -6148,7 +6148,7 @@ export const PAGE_FIRST_SKEW_REACH = [
   "fell through to scan",
 ] as const;
 
-/** next/testing/page-first-pglite.test.ts: grant refusals on prefixed & skewed fallbackRange (P1-1/P1-3). */
+/** next/testing/page-first-pglite.test.ts: grant refusals on prefixed & skewed fallbackRange. */
 export const PAGE_FIRST_REFUSAL_REACH = [
   "prefixed array keyLookup",
   "single-column array keyLookup",

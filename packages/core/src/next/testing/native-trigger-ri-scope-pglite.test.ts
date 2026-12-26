@@ -8,12 +8,11 @@
  * with CASCADE deletes or rekeys them, with SET NULL clears their reference, and each change a
  * cascade makes is checked against its own children the same way; the trigger that put the
  * statement on this path, however deep, changes none of that. PGlite answers as authority.
- * TRIGGER_DELETE_PARENT_CONSTRAINT_SCOPE (L-P, #69 r16): the native command's check scope held
- * only the tables it wrote, so a trigger body's DELETE of a referenced parent, a DELETE of a parent
- * that has a trigger, and an INSERT or UPDATE of a child that has one answered "Invalid native
- * command constraint scope" (a TypeError, no SQLSTATE) and did nothing. An UPDATE that moves a
- * parent key under an explicit ON UPDATE NO ACTION or RESTRICT did the same, with or without a
- * trigger (#97 review P1-1).
+ * The native command's check scope must therefore hold the tables it only reads too. With only the
+ * tables it writes, these answer "Invalid native command constraint scope" (a TypeError, no
+ * SQLSTATE) and do nothing: a trigger body's DELETE of a referenced parent, a DELETE of a parent
+ * that has a trigger, an INSERT or UPDATE of a child that has one, and an UPDATE that moves a
+ * parent key under an explicit ON UPDATE NO ACTION or RESTRICT, with or without a trigger.
  * Oracle: the SQLSTATE (or none) and every row of p, c and log, against PGlite.
  */
 import { PGlite } from "@electric-sql/pglite";
@@ -117,7 +116,7 @@ const caseArb = fc
     ),
     /**
      * A grandchild g referencing c's (pid, id) with NO ACTION or RESTRICT, so a cascade or SET
-     * NULL from p that deletes or rekeys a c row must find g's rows (#97 review P2-3), or none.
+     * NULL from p that deletes or rekeys a c row must find g's rows, or none.
      */
     grandchild: fc.constantFrom(null, null, "NO ACTION" as const, "RESTRICT" as const),
     /**
@@ -258,8 +257,8 @@ for (const seed of seedsFor("next-native-trigger-ri-scope", [0x7d51, 0x7d52]))
               reach.reach(
                 statement.table === "p" ? "text-indexed child read" : "serial parent read",
               );
-            // The shapes of the review's two scope mutants (#97 review P2-3): a body's INSERT into
-            // a referencing table, and a child written from a second trigger's body.
+            // Two shapes a scope can miss: a body's INSERT into a referencing table, and a child
+            // written from a second trigger's body.
             if (c.trigger.startsWith("a body") && statement.table === "k")
               reach.reach("a body inserts a keyless child");
             if (c.trigger === "a body two levels down" && statement.table !== "p")
@@ -291,8 +290,7 @@ for (const seed of seedsFor("next-native-trigger-ri-scope", [0x7d51, 0x7d52]))
         {
           seed,
           numRuns: 120,
-          // The four shapes that answered the TypeError on main, and one of the 21 that still did on
-          // d5ee8526 (#97 review P1-1).
+          // Five shapes that need a table the statement only reads in its scope.
           examples: [
             [
               {

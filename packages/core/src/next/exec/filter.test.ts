@@ -85,12 +85,12 @@ class Collect implements Operator {
   }
 }
 
-/** A frozen task clock for runs expected to be synchronous (R23.5). */
+/** A frozen task clock for runs expected to be synchronous. */
 const FROZEN = { now: () => 0 };
 
 describe("filter and project", () => {
   // Runs expected synchronous use a frozen clock (`FROZEN`): only a real Promise can make them
-  // async, whatever the worker's task clock says (ruling R23.5).
+  // async, whatever the worker's task clock says.
   it("flattens nested ANDs into conjuncts", () => {
     const a = cmp(">", col(0, I32), int(1));
     expect(conjuncts(and(a, and(a, a)))).toHaveLength(3);

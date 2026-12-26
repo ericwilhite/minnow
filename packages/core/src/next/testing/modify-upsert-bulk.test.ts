@@ -170,7 +170,7 @@ describe("vectorized bulk upsert", () => {
     expect(core.harness.governor.usedBytes).toBe(0);
   }, 60_000);
 
-  it("raises 21000 on repeated existing key with changing WHERE and preserves prior state (R2 P1 #1)", async () => {
+  it("raises 21000 on repeated existing key with changing WHERE and preserves prior state", async () => {
     const core = await new StorageCore(128).open();
     try {
       await core.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
@@ -203,7 +203,7 @@ describe("vectorized bulk upsert", () => {
     expect(core.harness.governor.usedBytes).toBe(0);
   }, 30_000);
 
-  it("does not invent duplicate updates when WHERE-filtered vectorized DO UPDATE falls back on memory pressure (R2 P1 #3)", async () => {
+  it("does not invent duplicate updates when WHERE-filtered vectorized DO UPDATE falls back on memory pressure", async () => {
     const owner = await publicOwner({ capBytes: 48 << 20 });
     try {
       await owner.client.query("CREATE TABLE big_u (id INTEGER PRIMARY KEY, v TEXT)");
@@ -256,7 +256,7 @@ describe("vectorized bulk upsert", () => {
     expect(owner.core.harness.governor.usedBytes).toBe(0);
   }, 60_000);
 
-  it("preserves RETURNING first-error precedence for DO NOTHING before later constraint errors (R3 P2 #2)", async () => {
+  it("preserves RETURNING first-error precedence for DO NOTHING before later constraint errors", async () => {
     const core = await new StorageCore(64).open();
     try {
       await core.execute(
@@ -282,7 +282,7 @@ describe("vectorized bulk upsert", () => {
     expect(core.harness.governor.usedBytes).toBe(0);
   }, 30_000);
 
-  it("does not let a later oversized arbiter key mask earlier 22012 or 21000 errors (R3 P2 #3)", async () => {
+  it("does not let a later oversized arbiter key mask earlier 22012 or 21000 errors", async () => {
     const core = await new StorageCore(64).open();
     try {
       await core.execute("CREATE TABLE k (id TEXT PRIMARY KEY, v INTEGER)");
@@ -308,7 +308,7 @@ describe("vectorized bulk upsert", () => {
       if (!("batches" in preserved)) throw new Error("Expected rows");
       expect(oracleRows(preserved)).toEqual([{ id: "a", v: 1 }]);
 
-      // Composite PK with TEXT + two NUMERIC(10, 800) columns (R4 P2 #1a):
+      // Composite PK with TEXT + two NUMERIC(10, 800) columns:
       // rendered key > 16,384 units even though TEXT alone is 1,900 bytes (< 2,048).
       await core.execute(
         "CREATE TABLE k_num (a TEXT, b NUMERIC(10, 800), c NUMERIC(10, 800), v INTEGER, PRIMARY KEY (a, b, c))",
@@ -326,7 +326,7 @@ describe("vectorized bulk upsert", () => {
         ),
       ).rejects.toMatchObject({ sqlState: "21000" });
 
-      // Composite PK with TEXT (2,048 bytes) + 22 UUID columns (R4 P2 #1b):
+      // Composite PK with TEXT (2,048 bytes) + 22 UUID columns:
       // 22 * 285 + 5 * 2048 + 5 = 16,515 > 16,384 units.
       const uuidCols = Array.from({ length: 22 }, (_, i) => `u${String(i)} UUID`).join(", ");
       const uuidNames = Array.from({ length: 22 }, (_, i) => `u${String(i)}`).join(", ");
@@ -345,7 +345,7 @@ describe("vectorized bulk upsert", () => {
         ),
       ).rejects.toMatchObject({ sqlState: "22012" });
 
-      // DO NOTHING: earlier oversized key must not be masked by later row's CHECK or NOT NULL (R4 P2 #2).
+      // DO NOTHING: earlier oversized key must not be masked by later row's CHECK or NOT NULL.
       await core.execute(
         "CREATE TABLE k_dn (id TEXT PRIMARY KEY, v INTEGER NOT NULL CHECK (v >= 0))",
       );
@@ -365,7 +365,7 @@ describe("vectorized bulk upsert", () => {
     expect(core.harness.governor.usedBytes).toBe(0);
   }, 30_000);
 
-  it("propagates 23502 instead of MINNOW_TRANSACTION_STATE on NOT NULL violation during DO UPDATE (R2 P2 #6)", async () => {
+  it("propagates 23502 instead of MINNOW_TRANSACTION_STATE on NOT NULL violation during DO UPDATE", async () => {
     const core = await new StorageCore(64).open();
     try {
       await core.execute("CREATE TABLE nn (id INTEGER PRIMARY KEY, v TEXT NOT NULL)");
@@ -384,7 +384,7 @@ describe("vectorized bulk upsert", () => {
     expect(core.harness.governor.usedBytes).toBe(0);
   }, 30_000);
 
-  it("preserves exact first-failing-row error precedence across CHECK and expression errors (R2 P2 #7)", async () => {
+  it("preserves exact first-failing-row error precedence across CHECK and expression errors", async () => {
     const core = await new StorageCore(64).open();
     try {
       await core.execute("CREATE TABLE chk (id INTEGER PRIMARY KEY, v INTEGER CHECK (v >= 0))");
@@ -421,7 +421,7 @@ describe("vectorized bulk upsert", () => {
     expect(core.harness.governor.usedBytes).toBe(0);
   }, 30_000);
 
-  it("preserves row-1 MINNOW_INDEX_KEY_TOO_LONG over row-2 CHECK/NOT NULL on updated unique indexes (R5 P2 #1)", async () => {
+  it("preserves row-1 MINNOW_INDEX_KEY_TOO_LONG over row-2 CHECK/NOT NULL on updated unique indexes", async () => {
     const core = await new StorageCore(64).open();
     try {
       await core.execute(
@@ -461,7 +461,7 @@ describe("vectorized bulk upsert", () => {
     expect(core.harness.governor.usedBytes).toBe(0);
   }, 30_000);
 
-  it("preserves earlier 22012/21000/CHECK errors before later closed-set allowedValues violations (R5 P2 #2)", async () => {
+  it("preserves earlier 22012/21000/CHECK errors before later closed-set allowedValues violations", async () => {
     const core = await new StorageCore(64).open();
     try {
       await autocommit(core.harness.path, (st) =>
@@ -511,7 +511,7 @@ describe("vectorized bulk upsert", () => {
       if (!("batches" in preserved)) throw new Error("Expected rows");
       expect(oracleRows(preserved)).toEqual([{ id: 1, tag: "ok", v: 1 }]);
 
-      // Large unused allowedValues label must not trigger eager TextEncoder.encode() copies (R6 P2).
+      // Large unused allowedValues label must not trigger eager TextEncoder.encode() copies.
       const bigUnusedLabel = "u".repeat(1 << 20);
       await autocommit(core.harness.path, (st) =>
         st.changeCatalog({

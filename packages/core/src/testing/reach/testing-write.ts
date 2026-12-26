@@ -266,7 +266,7 @@ export const OWNER_TRANSACTION_MODE_STATES = [
   "failed write snapshot",
 ] as const;
 
-/** B3/B5: async sequence callers stop at cancellation before continuing batched inputs. */
+/** Async sequence callers stop at cancellation before continuing batched inputs. */
 export const OWNER_SEQUENCE_PRESSURE_STATES = [
   "plain sequence expression",
   "case then sequence expression",

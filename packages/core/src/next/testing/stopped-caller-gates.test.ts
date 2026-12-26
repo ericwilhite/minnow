@@ -1,21 +1,17 @@
 /**
  * A native statement cancelled at any of its owner gates fails with the caller's reason and rolls
- * back, whatever an earlier listener of the caller's signal does with the abort event (#84 round 2
- * review, P1: a cancelled zero-growth metadata preparation reported success, and the UPDATE
- * committed 24 parent rows and 24 audit rows where main rolled back). Law: the pipeline contract
- * (cancellation ends the work with the caller's reason) and main's results. Generated: the gate (a
- * native step, root funding, row bindings, registry commands and following, a unique check, a
- * prepaid admission), which of its calls is cancelled, how (already aborted, aborted during the
- * call, or a turn later), whether an earlier listener stops the event's propagation, and the
- * statement (a trigger UPDATE, or a key UPDATE that cascades to a child table).
- *
- * Round 3 (#84 round 3 review): ten more gates, the command execution's, prefix images' and child
- * inputs' (a raw listener on the caller's signal there let a stopped abort commit 24 parents, 24
- * child references and 24 audit rows), with a key UPDATE over an informational foreign key for
- * the prefix visit; and the signal's lifetime: the gate's call alone, or the whole statement's
- * (the public signal too). An abort a turn later reached only the call, which had returned, so
- * every such statement committed and the property took that as a pass: with the statement's
- * signal, an abort before the transaction's commit began must roll it back.
+ * back, whatever an earlier listener of the caller's signal does with the abort event: a gate that
+ * listens on the caller's signal directly never hears a stopped event, reports success, and the
+ * statement commits. Law: the pipeline contract (cancellation ends the work with the caller's
+ * reason). Generated: the gate (a native step, root funding, row bindings, registry commands and
+ * following, a unique check, a prepaid admission, and the command execution's, prefix images' and
+ * child inputs' gates), which of its calls is cancelled, how (already aborted, aborted during the
+ * call, or a turn later), whether an earlier listener stops the event's propagation, the statement
+ * (a trigger UPDATE, a key UPDATE that cascades to a child table, or a key UPDATE over an
+ * informational foreign key, for the prefix visit), and the signal's lifetime: the gate's call
+ * alone, or the whole statement's (the public signal too). An abort a turn later may find the call
+ * already returned; with the statement's signal, an abort before the transaction's commit began
+ * must still roll it back.
  *
  * The gates are the native commands': batches and rows that write as they go (next/README.md, "Row
  * triggers in batches") would serve these statements without them, and their cancellation is
@@ -86,7 +82,7 @@ interface Case {
   /** The signal is the gate's call's alone, or the statement's too (its public signal). */
   readonly lifetime: "call" | "statement";
   /** Cancelled at the gate, or while the client captures the statement's parameters (a getter
-   * on them aborts the statement's signal; #84 round 4 review: the INSERT was sent anyway). */
+   * on them aborts the statement's signal, and the statement must not be sent). */
   readonly point: "gate" | "capture";
 }
 
@@ -101,7 +97,7 @@ const caseArb: fc.Arbitrary<Case> = fc.record({
   point: fc.constantFrom<Case["point"]>("gate", "gate", "capture"),
 });
 
-/** The round 2 review's matrix: every gate's second call, cancelled during the call and already
+/** Pinned: each of the first seven gates' second call, cancelled during the call and already
  * cancelled, behind a stopping listener, with the primitive reason 17. */
 const PINNED: Array<[Case]> = [
   ...GATES.slice(0, 7).flatMap((_, gate) =>
@@ -189,7 +185,7 @@ for (const seed of seedsFor("next-stopped-caller-gates", [0x84a1, 0x84a2]))
         const lifetime = capture ? "statement" : c.lifetime;
         try {
           // One history, which may end early: the cleanup and the byte checks after it run for
-          // every history (#84 round 4 review: early returns skipped them).
+          // every history.
           await (async () => {
             for (const sql of [
               "CREATE TABLE p (id int PRIMARY KEY, v int)",
@@ -202,12 +198,10 @@ for (const seed of seedsFor("next-stopped-caller-gates", [0x84a1, 0x84a2]))
               "INSERT INTO c SELECT i, i FROM generate_series(1, 24) AS i",
             ])
               await db.execute(sql);
-            // The transaction's commit, to tell an abort before it from one after (#84 round 3
-            // review: the later aborts all came before the commit, and all committed).
+            // The transaction's commit, to tell an abort before it from one after.
             const commits = vi.spyOn(TransactionImpl.prototype, "commit");
             // Whether the gate's call had started and had not settled when the abort came: an
-            // abort before the call is not one during its wait (#84 round 4 review: the witness
-            // credited aborts that came before the call had run).
+            // abort before the call is not one during its wait.
             const atAbort = { commits: -1, pending: false };
             let entered = false,
               settled = false;
@@ -299,8 +293,8 @@ for (const seed of seedsFor("next-stopped-caller-gates", [0x84a1, 0x84a2]))
               return;
             }
             if (capture) {
-              // Never sent: the caller's own reason, nothing written (#84 round 4 review: it was
-              // sent, then cancelled, and with a stopping listener committed).
+              // Never sent: the caller's own reason, nothing written. Sent and then
+              // cancelled, it could commit behind a stopping listener.
               expect(sent, "parameter capture: the statement was sent").not.toContain("statement");
               expect(outcome, "parameter capture: the caller's reason, itself").toBe(reason);
               expect([changed, children, audits], "parameter capture: nothing written").toEqual([
@@ -312,7 +306,7 @@ for (const seed of seedsFor("next-stopped-caller-gates", [0x84a1, 0x84a2]))
             }
             if (lifetime === "statement" && caller.signal.aborted && !committing) {
               // The statement's own signal aborted before its commit began: it rolls back, with
-              // the caller's reason, whatever the gate's call had done (#84 round 3 review, P2).
+              // the caller's reason, whatever the gate's call had done.
               expect(failed, `${name}: the statement failed`).toBe(true);
               // The caller's reason: itself when the client's cancellation answered, else as the
               // engine failed with it, sent over the protocol (a reconstructed Error).
