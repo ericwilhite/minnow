@@ -24,7 +24,6 @@ const TEST_ONLY = new Set([
   "write/directory-fixture-files.ts",
   "write/directory-compat-api.ts",
   "write/directory-frozen.ts",
-  "write/directory-current.test-support.ts",
 ]);
 function productionFiles(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
@@ -32,9 +31,7 @@ function productionFiles(dir: string): string[] {
       name = relative(NEXT, path);
     if (name === "testing") return [];
     if (entry.isDirectory()) return productionFiles(path);
-    return entry.name.endsWith(".ts") && !entry.name.endsWith(".test.ts") && !TEST_ONLY.has(name)
-      ? [path]
-      : [];
+    return /(?<!\.test|\.test-support)\.ts$/.test(entry.name) && !TEST_ONLY.has(name) ? [path] : [];
   });
 }
 function* parents(node: ts.Node): Generator<ts.Node> {
