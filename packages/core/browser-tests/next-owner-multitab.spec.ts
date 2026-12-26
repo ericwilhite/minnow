@@ -433,3 +433,98 @@ test("F13 400 live queries opened at once in each of two tabs survive the owner 
   expect(write.ok, JSON.stringify(write)).toBe(true);
   expect(survived).toEqual({ current: 400 });
 });
+
+test("F14 a tab closed mid CREATE UNIQUE INDEX leaves the index to the next tab, never half built", async ({
+  page,
+  context,
+}) => {
+  const name = dbName("index-takeover");
+  const a = await seeded(page, name, true);
+  await call(a, "execute", "INSERT INTO t SELECT g, g FROM generate_series(2, 200000) AS s(g)");
+  const b = await tab(await context.newPage());
+  await call(b, "open", name, { store, broker: true });
+  await call(a, "send", "index", "CREATE UNIQUE INDEX t_n ON t (n)");
+  await call(b, "send", "index", "CREATE UNIQUE INDEX IF NOT EXISTS t_n ON t (n)");
+  await b.waitForTimeout(20);
+  const built = await call(a, "settled", "index");
+  const closedAt = Date.now();
+  await a.close();
+  const index = await call(b, "settle", "index");
+  const ms = Date.now() - closedAt;
+  const duplicate = await call(b, "execute", "INSERT INTO t VALUES (0, 5)");
+  const found = await call(b, "query", "SELECT id FROM t WHERE n = 199999");
+  const checked = await call(b, "compactAndCheck");
+  record("F14-index-takeover", { built, ms, index, duplicate, found, checked });
+  expect(built, "the tab closed while its index was being built").toBe(false);
+  expect(index).toMatchObject({ ok: true });
+  expect(ms).toBeLessThan(15_000);
+  expect(duplicate).toMatchObject({ ok: false, sqlState: "23505" });
+  expect(found.rows).toEqual([{ id: 199999 }]);
+  expect(checked).toMatchObject({ ok: true, rows: [{ ok: true, issues: "[]" }] });
+});
+
+test("F15 eight tabs write at once, one changes the table and one closes while it waits", async ({
+  page,
+  context,
+}) => {
+  const name = dbName("burst");
+  const a = await seeded(page, name, true);
+  const others = await Promise.all(Array.from({ length: 7 }, () => context.newPage().then(tab)));
+  await Promise.all(others.map((other) => call(other, "open", name, { store, broker: true })));
+  // The writer's turn is held, so that every tab's writes wait in the owner's queue.
+  await call(a, "holdTransaction", "tx", ["UPDATE t SET n = 1 WHERE id = 1"]);
+  const writes = 5;
+  await Promise.all(
+    others.map(async (other, i) => {
+      for (let w = 0; w < writes; w++) {
+        if (i === 0 && w === 2)
+          await call(other, "send", "alter", "ALTER TABLE t ADD COLUMN note TEXT");
+        const id = 100 * (i + 1) + w;
+        await call(other, "send", `w${String(w)}`, "INSERT INTO t (id, n) VALUES ($1, $2)", [
+          id,
+          i,
+        ]);
+      }
+    }),
+  );
+  await others.pop()?.close();
+  const releasedAt = Date.now();
+  await call(a, "release", "tx");
+  const outcomes = await Promise.all([
+    call(a, "settle", "tx"),
+    ...others.flatMap((other, i) => [
+      ...(i === 0 ? [call(other, "settle", "alter")] : []),
+      ...Array.from({ length: writes }, (_, w) => call(other, "settle", `w${String(w)}`)),
+    ]),
+  ]);
+  const ms = Date.now() - releasedAt;
+  const reads = await Promise.all(
+    [a, ...others].map((each) =>
+      call(each, "query", "SELECT count(*)::int AS c FROM t WHERE n < 6 AND note IS NULL"),
+    ),
+  );
+  const abandoned = await call(a, "query", "SELECT count(*)::int AS c FROM t WHERE n = 6");
+  record("F15-write-burst", { ms, outcomes: outcomes.length, reads, abandoned });
+  expect(outcomes.filter((outcome) => !outcome.ok)).toEqual([]);
+  expect(ms).toBeLessThan(10_000);
+  for (const read of reads) expect(read.rows).toEqual([{ c: 1 + others.length * writes }]);
+});
+
+test("F16 a live query of another tab follows its table again after the owner hung and came back", async ({
+  page,
+  context,
+}) => {
+  const name = dbName("live-hung");
+  const a = await seeded(page, name, true);
+  const b = await tab(await context.newPage());
+  await call(b, "open", name, { store, broker: true });
+  await call(b, "openLive", 1, "SELECT n FROM t WHERE id = 1");
+  expect(await call(b, "liveStates", '[{"n":0}]', 20_000)).toEqual({ current: 1 });
+  await call(b, "hangOwner", 16_000);
+  await b.waitForTimeout(18_000);
+  const write = await call(a, "execute", "UPDATE t SET n = 1 WHERE id = 1");
+  const followed = await call(b, "liveStates", '[{"n":1}]', 20_000);
+  record("F16-live-hung", { write, followed, status: await call(b, "status") });
+  expect(write).toMatchObject({ ok: true });
+  expect(followed).toEqual({ current: 1 });
+});
