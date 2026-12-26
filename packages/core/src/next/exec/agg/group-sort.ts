@@ -28,7 +28,7 @@ const ROWS = 1024;
 const BYTES = 256 * 1024;
 const SLOTS = 2 * ROWS;
 
-export interface GroupSortSpec {
+interface GroupSortSpec {
   readonly types: readonly PhysicalType[];
   /** The order of the output. Rows equal by it stay in input order. */
   readonly keys: readonly SortColumn[];
@@ -36,7 +36,7 @@ export interface GroupSortSpec {
   readonly distinct: readonly SortColumn[] | null;
 }
 
-export interface GroupSortHost {
+interface GroupSortHost {
   readonly pool: { allocate(bytes: number, keep?: number): boolean; free(bytes: number): void };
   sortContext(grant: Grant): SortContext;
   resetSort(grant: Grant): void;

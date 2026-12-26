@@ -11,19 +11,15 @@
  *   batches never reserve phantom wide-upgrade headroom, and only groups whose slack is below
  *   the batch row count contribute resize credit.
  */
-import { OBJECT_OVERHEAD_BYTES as IMPORTED_OBJECT_OVERHEAD_BYTES } from "../../memory/governor.js";
+import { OBJECT_OVERHEAD_BYTES } from "../../memory/governor.js";
 /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
 import type { PhysicalType } from "../../types.js";
-import { MAX_SAFE as IMPORTED_MAX_SAFE } from "../../vector/int64.js";
+import { MAX_SAFE } from "../../vector/int64.js";
 import type { ByteCharge } from "../../vector/varlen.js";
 import type { FlatVector, Selection, Vector } from "../../vector/vector.js";
 import { int64Words } from "../kernels/limbs.js";
-import { IDENTITY as IMPORTED_IDENTITY, flatOf } from "../kernels/vectors.js";
+import { IDENTITY, flatOf } from "../kernels/vectors.js";
 import { Charged } from "./groups.js";
-
-const OBJECT_OVERHEAD_BYTES = IMPORTED_OBJECT_OVERHEAD_BYTES;
-const MAX_SAFE = IMPORTED_MAX_SAFE;
-const IDENTITY = IMPORTED_IDENTITY;
 
 const MAX_PER_GROUP = 256;
 /**

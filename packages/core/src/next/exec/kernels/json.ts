@@ -54,7 +54,7 @@ export type ByteRowWriter = (
   memory: JsonMemory,
 ) => SlicedJob<boolean>;
 /** The one-pass writer of a `ByteRowWriter`'s rows, or null when only that has one. */
-export type ByteBatchWriter = (
+type ByteBatchWriter = (
   vectors: readonly Vector[],
   rows: Uint16Array,
   count: number,

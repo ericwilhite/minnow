@@ -775,14 +775,14 @@ export class ProtocolClient {
 
   /**
    * When the client last heard from its owner (any message), or when its requests came into
-   * flight if later (`now()` clock): the connector's silence deadline (protocol.ts
-   * `SILENCE_DEADLINE_MS`) counts from here.
+   * flight if later: the connector's silence deadline (protocol.ts `SILENCE_DEADLINE_MS`) counts
+   * from here. On the `performance.now()` clock, which a change of the wall clock does not move.
    */
   get lastHeardAt(): number {
     return this.#lastHeardAt;
   }
 
-  /** When the last message from an owner arrived (`now()` clock), 0 before any. */
+  /** When the last message from an owner arrived (`performance.now()` clock), 0 before any. */
   get lastMessageAt(): number {
     return this.#lastMessageAt;
   }
@@ -2127,7 +2127,7 @@ export class ProtocolClient {
     };
     if (control && session === 0) this.#session0.unresolvedControl++;
     // Silence is counted from when requests came into flight, not from an idle stretch before.
-    if (this.#pending.size === 0) this.#lastHeardAt = this.#now();
+    if (this.#pending.size === 0) this.#lastHeardAt = performance.now();
     this.#pending.set(seq, pending);
     const { live } = options;
     if (live !== undefined) {
@@ -2806,7 +2806,7 @@ export class ProtocolClient {
   }
 
   #receive(message: OwnerMessage): void {
-    this.#lastHeardAt = this.#now();
+    this.#lastHeardAt = performance.now();
     this.#lastMessageAt = this.#lastHeardAt;
     switch (message.t) {
       case "welcome": {

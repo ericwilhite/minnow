@@ -1,7 +1,6 @@
 /**
- * Window functions over one partition (B7 increment 3): peer groups, frame bounds and the
- * functions themselves, on typed arrays. PostgreSQL's rules (the reference interpreter,
- * testing/ir-reference.ts on rebuild/lower-p2b, follows them too):
+ * Window functions over one partition: peer groups, frame bounds and the
+ * functions themselves, on typed arrays, following PostgreSQL's rules:
  *
  * - **Peers** are rows with equal ORDER BY keys; without ORDER BY every row is a peer.
  * - **Frames.** ROWS counts rows, GROUPS counts peer groups, RANGE compares the (single) ORDER BY
@@ -20,7 +19,10 @@
  *   default) that the operator gathers.
  *
  * Errors are PostgreSQL's: a NULL frame offset 22004, a negative one 22013, ntile ≤ 0 22014,
- * nth_value ≤ 0 22016.
+ * nth_value ≤ 0 22016. PostgreSQL finds a RANGE bound's error when it first compares two
+ * non-NULL keys for a row. So the error of the earliest row counts, and on one row the start's
+ * before the end's; where `last_value` is the first to read the frame, the end's before the
+ * start's (`readsEndFirst`).
  */
 import type { VarianceFn } from "../ir/ir.js";
 import { isVariance, WindowFloat, type Float8Final } from "./window-float.js";
@@ -39,8 +41,8 @@ import {
 /** Fixed-cost prefix/frame work between task-clock checks. */
 export const WINDOW_STEP_ROWS = 1024;
 
-export type FrameUnit = "rows" | "range" | "groups";
-export type FrameBoundKind =
+type FrameUnit = "rows" | "range" | "groups";
+type FrameBoundKind =
   "unbounded-preceding" | "preceding" | "current-row" | "following" | "unbounded-following";
 
 export interface FrameBound {
@@ -117,20 +119,56 @@ export function fillPeers(peers: Peers, newGroup: Uint8Array, n: number): void {
   }
 }
 
-function offsetOf(bound: FrameBound): number {
-  const offset = bound.offset;
-  if (offset === null) throw new WindowError("frame offset must not be null", "22004");
-  if (offset < 0 || Number.isNaN(offset))
-    throw new WindowError("frame offset must not be negative or NaN", "22013");
-  return offset;
+export function negativeOffset(): WindowError {
+  return new WindowError("frame offset must not be negative or NaN", "22013");
+}
+
+/** The first row whose bound PostgreSQL refuses, and its error. */
+interface BoundFault {
+  readonly row: number;
+  readonly error: Error;
+}
+
+/** A function of a window, as far as the order in which it reads the frame. */
+interface FrameReader {
+  readonly fn: string;
+  readonly frame: Frame | null;
+}
+
+function sameBound(a: FrameBound, b: FrameBound): boolean {
+  return (
+    a.kind === b.kind &&
+    a.offset === b.offset &&
+    a.interval?.months === b.interval?.months &&
+    a.interval?.days === b.interval?.days &&
+    a.interval?.micros === b.interval?.micros
+  );
+}
+
+/**
+ * Whether PostgreSQL finds this frame's end before its start. It evaluates a window's value
+ * functions in order, then its aggregates; all start at the frame's head but `last_value`.
+ */
+export function readsEndFirst(functions: readonly FrameReader[], frame: Frame): boolean {
+  const reader = functions.find(
+    ({ fn, frame: other }) =>
+      (fn === "first_value" || fn === "last_value" || fn === "nth_value") &&
+      other !== null &&
+      other.unit === frame.unit &&
+      other.exclude === frame.exclude &&
+      sameBound(other.start, frame.start) &&
+      sameBound(other.end, frame.end),
+  );
+  return reader?.fn === "last_value";
 }
 
 /**
  * Frame bounds `[starts[i], ends[i]]` of every row (start > end: empty), before EXCLUDE. A
- * sliced job: the RANGE scans check the deadline per row block.
+ * sliced job: the RANGE scans check the deadline per row block. `functions` are the window's.
  */
 export function* frameBounds(
   frame: Frame | null,
+  functions: readonly FrameReader[],
   ordered: boolean,
   peers: Peers,
   key: RangeKey | null,
@@ -146,64 +184,78 @@ export function* frameBounds(
     }
     return;
   }
-  for (const [bound, end] of [
-    [frame.start, false],
-    [frame.end, true],
-  ] as const) {
-    const out = end ? ends : starts;
-    switch (bound.kind) {
-      case "unbounded-preceding":
-        out.fill(0, 0, n);
-        continue;
-      case "unbounded-following":
-        out.fill(n - 1, 0, n);
-        continue;
-      case "current-row":
-        if (frame.unit === "rows") fillIdentity(out, n);
-        else out.set((end ? peers.end : peers.start).subarray(0, n));
-        continue;
-    }
-    // NULL offsets are startup errors; negative/NaN RANGE offsets are errors only if
-    // in_range compares non-NULL keys. A sorted NULL-only partition contains just peers.
-    if (
-      frame.unit === "range" &&
-      key !== null &&
-      bound.offset !== null &&
-      (n === 0 || (key.valid[0] !== 1 && key.valid[n - 1] !== 1))
-    ) {
-      out.set((end ? peers.end : peers.start).subarray(0, n));
-      continue;
-    }
-    const offset = offsetOf(bound);
-    const sign = bound.kind === "preceding" ? -1 : 1;
-    if (frame.unit === "rows") {
-      fillRowsOffset(out, n, sign * offset, end);
-      continue;
-    }
-    if (frame.unit === "groups") {
-      for (let i = 0; i < n; i++) {
-        const g = (peers.group[i] ?? 0) + sign * offset;
-        if (g < 0) out[i] = end ? -1 : 0;
-        else if (g >= peers.groups) out[i] = end ? n - 1 : n;
-        else out[i] = (end ? peers.groupEnd[g] : peers.groupStart[g]) ?? 0;
-      }
-      continue;
-    }
-    if (key === null) throw new TypeError("RANGE with an offset needs one numeric ORDER BY key");
-    if (bound.interval !== undefined) {
-      yield* intervalBounds(
-        key,
-        peers,
-        bound.interval,
-        bound.kind === "preceding",
-        end,
-        out,
-        slice,
-      );
-      continue;
-    }
-    yield* rangeBounds(key, peers, sign * offset, end, out, slice);
+  const start = yield* boundRows(frame.unit, frame.start, false, peers, key, starts, slice);
+  const end = yield* boundRows(frame.unit, frame.end, true, peers, key, ends, slice);
+  if (start === null && end === null) return;
+  const endFirst =
+    start === null ||
+    (end !== null &&
+      (end.row < start.row || (end.row === start.row && readsEndFirst(functions, frame))));
+  const fault = endFirst ? end : start;
+  if (fault !== null) throw fault.error;
+}
+
+/** One bound of every row into `out`, up to the first row that PostgreSQL refuses. */
+function* boundRows(
+  unit: FrameUnit,
+  bound: FrameBound,
+  end: boolean,
+  peers: Peers,
+  key: RangeKey | null,
+  out: Int32Array,
+  slice: Slice,
+): SlicedJob<BoundFault | null> {
+  const n = peers.n;
+  switch (bound.kind) {
+    case "unbounded-preceding":
+      out.fill(0, 0, n);
+      return null;
+    case "unbounded-following":
+      out.fill(n - 1, 0, n);
+      return null;
+    case "current-row":
+      if (unit === "rows") fillIdentity(out, n);
+      else out.set((end ? peers.end : peers.start).subarray(0, n));
+      return null;
   }
+  const offset = bound.offset;
+  if (offset === null) throw new WindowError("frame offset must not be null", "22004");
+  const sign = bound.kind === "preceding" ? -1 : 1;
+  const negative = offset < 0 || Number.isNaN(offset);
+  if (unit !== "range") {
+    if (negative) throw negativeOffset();
+    if (unit === "rows") {
+      fillRowsOffset(out, n, sign * offset, end);
+      return null;
+    }
+    for (let i = 0; i < n; i++) {
+      const g = (peers.group[i] ?? 0) + sign * offset;
+      if (g < 0) out[i] = end ? -1 : 0;
+      else if (g >= peers.groups) out[i] = end ? n - 1 : n;
+      else out[i] = (end ? peers.groupEnd[g] : peers.groupStart[g]) ?? 0;
+    }
+    return null;
+  }
+  if (key === null) throw new TypeError("RANGE with an offset needs one numeric ORDER BY key");
+  // Sorted NULL keys are at one end, and a partition of only NULLs contains just peers.
+  if (n === 0 || (key.valid[0] !== 1 && key.valid[n - 1] !== 1)) {
+    out.set((end ? peers.end : peers.start).subarray(0, n));
+    return null;
+  }
+  if (bound.interval !== undefined)
+    return yield* intervalBounds(
+      key,
+      peers,
+      bound.interval,
+      negative,
+      bound.kind === "preceding",
+      end,
+      out,
+      slice,
+    );
+  if (negative) return { row: key.valid.indexOf(1), error: negativeOffset() };
+  yield* rangeBounds(key, peers, sign * offset, end, out, slice);
+  return null;
 }
 
 /**
@@ -226,7 +278,7 @@ function* rangeBounds(
   const { values, valid, descending, nullsFirst } = key;
   const big = key.big ?? null;
   if (big !== null) {
-    // Exact int64 keys (review B7-p2d-1 #3): the same walk in bigints, the offset exact.
+    // Exact int64 keys: the same walk in bigints, the offset exact.
     if (!Number.isInteger(delta))
       throw new RangeError("A RANGE offset over int8 keys is an integer");
     const dir = descending ? -1n : 1n;
@@ -283,11 +335,12 @@ function* intervalBounds(
   key: RangeKey,
   peers: Peers,
   offset: IntervalOffset,
+  negative: boolean,
   preceding: boolean,
   end: boolean,
   out: Int32Array,
   slice: Slice,
-): SlicedJob<void> {
+): SlicedJob<BoundFault | null> {
   const n = peers.n;
   const { values, valid, descending, nullsFirst } = key;
   const kind = key.temporal ?? null;
@@ -299,6 +352,7 @@ function* intervalBounds(
   const cmp = (j: number): number => {
     if (valid[j] !== 1) return nullsFirst ? -1 : 1;
     const micros = keyMicros(kind, values[j] ?? 0, bigAt(j));
+    if (Number.isNaN(micros)) return 1;
     const exact = pastSafe(micros) ? exactKeyMicros(micros, bigAt(j)) : 0n;
     return compareTarget(micros, exact, target.value, target.big, descending);
   };
@@ -308,8 +362,11 @@ function* intervalBounds(
       out[i] = (end ? peers.end[i] : peers.start[i]) ?? i;
       continue;
     }
-    target.next(keyMicros(kind, values[i] ?? 0, bigAt(i)), bigAt(i));
-    if (Number.isNaN(target.value)) throw targetOverflow();
+    const micros = keyMicros(kind, values[i] ?? 0, bigAt(i));
+    if (Number.isNaN(micros)) return { row: i, error: targetOverflow() };
+    if (negative) return { row: i, error: negativeOffset() };
+    target.next(micros, bigAt(i));
+    if (Number.isNaN(target.value)) return { row: i, error: targetOverflow() };
     if (end) {
       while (p < n && cmp(p) <= 0) p++;
       out[i] = p - 1;
@@ -317,8 +374,16 @@ function* intervalBounds(
       while (p < n && cmp(p) < 0) p++;
       out[i] = p;
     }
+    // PostgreSQL compares row p, where the edge stops, with this row's own target.
+    if (p < n && valid[p] === 1)
+      if (
+        target.overflowed ||
+        (kind === "date" && Number.isNaN(keyMicros(kind, values[p] ?? 0, null)))
+      )
+        return { row: i, error: targetOverflow() };
     if ((i & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
   }
+  return null;
 }
 
 /**

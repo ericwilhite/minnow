@@ -42,6 +42,7 @@ import {
 import { readInt32, readText } from "./text.js";
 import { ianaOffsetSeconds } from "./text-input.js";
 import { compileToChar } from "./to-char.js";
+import { widenSafeInt64 } from "./date-trunc.js";
 import {
   countIn,
   flatOf,
@@ -356,59 +357,6 @@ function fastUnitCode(unit: TemporalField): number {
 
 const US_PER_DAY = 86_400_000_000;
 const INV_US_PER_DAY = 1 / US_PER_DAY;
-/** 2^21: a high word strictly inside ±2^21 keeps `high * 2^32 + low` inside ±(2^53 − 1). */
-const SAFE_HIGH_WORD = 0x20_0000;
-
-/**
- * Widens active valid BigInt64 timestamps into `out` as exact doubles via two 32-bit word reads
- * per row. Returns false if any active valid value leaves the safe integer range.
- */
-function widenSafeInt64(
-  values: BigInt64Array,
-  out: Float64Array,
-  rows: Uint16Array,
-  selection: Selection | null,
-  validity: Uint32Array | null,
-  count: number,
-): boolean {
-  const words = new Int32Array(values.buffer, values.byteOffset, values.length * 2);
-  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
-  if (validity === null) {
-    if (selection === null) {
-      for (let row = 0; row < count; row++) {
-        const high = words[2 * row + 1] as number;
-        if (high <= -SAFE_HIGH_WORD || high >= SAFE_HIGH_WORD) return false;
-        out[row] = high * 4_294_967_296 + ((words[2 * row] as number) >>> 0);
-      }
-      return true;
-    }
-    for (let k = 0; k < count; k++) {
-      const row = rows[k] as number;
-      const high = words[2 * row + 1] as number;
-      if (high <= -SAFE_HIGH_WORD || high >= SAFE_HIGH_WORD) return false;
-      out[row] = high * 4_294_967_296 + ((words[2 * row] as number) >>> 0);
-    }
-    return true;
-  }
-  if (selection === null) {
-    for (let row = 0; row < count; row++) {
-      if (((validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) continue;
-      const high = words[2 * row + 1] as number;
-      if (high <= -SAFE_HIGH_WORD || high >= SAFE_HIGH_WORD) return false;
-      out[row] = high * 4_294_967_296 + ((words[2 * row] as number) >>> 0);
-    }
-    return true;
-  }
-  for (let k = 0; k < count; k++) {
-    const row = rows[k] as number;
-    if (((validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) continue;
-    const high = words[2 * row + 1] as number;
-    if (high <= -SAFE_HIGH_WORD || high >= SAFE_HIGH_WORD) return false;
-    out[row] = high * 4_294_967_296 + ((words[2 * row] as number) >>> 0);
-  }
-  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
-  return true;
-}
 
 const MONTH_IDX_MIN_MICROS = DAY_TABLE_MIN * US_PER_DAY;
 const MONTH_IDX_MAX_MICROS = (DAY_TABLE_MAX + 1) * US_PER_DAY;

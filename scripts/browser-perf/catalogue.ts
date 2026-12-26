@@ -14,12 +14,11 @@ export type EngineId = "minnow" | "duckdb" | "sqlite" | "pglite";
 export const ENGINE_IDS: readonly EngineId[] = ["minnow", "duckdb", "sqlite", "pglite"];
 
 /**
- * Which Minnow the `minnow` engine is: the published 0.x client and OPFS worker (`legacy`, the
- * default), or the 1.0 rebuild (`packages/core/src/next`) booted through its cutover worker entry
- * on OPFS or on IndexedDB. Each variant is calibrated in its own baseline profile.
+ * Which Minnow 1.0 storage variant the `minnow` engine uses: OPFS (`next-opfs`, default) or
+ * IndexedDB (`next-idb`). Each variant is calibrated in its own baseline profile.
  */
-export type MinnowVariant = "legacy" | "next-opfs" | "next-idb";
-export const MINNOW_VARIANTS: readonly MinnowVariant[] = ["legacy", "next-opfs", "next-idb"];
+export type MinnowVariant = "next-opfs" | "next-idb";
+export const MINNOW_VARIANTS: readonly MinnowVariant[] = ["next-opfs", "next-idb"];
 
 /**
  * next/'s owner governor limit for cells that name none. PROVISIONAL until the default is

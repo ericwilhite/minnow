@@ -13,11 +13,12 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import {
   createReach,
   WINDOW_PACKING_REACH,
+  WINDOW_PEERS_REACH,
   WINDOW_RING_GROWTH_CASES,
 } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { Governor, type Grant } from "../memory/governor.js";
-import { bigintBytes } from "../memory-values.js";
+import { bigintBytes, MemoryAdmissionError } from "../memory-values.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import type { PhysicalType } from "../types.js";
 import type { Batch, Vector } from "../vector/vector.js";
@@ -1002,6 +1003,144 @@ describe("window: generated against the oracle", () => {
       }, 120_000);
 });
 
+const RANKS = new Set(["row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile"]);
+
+/**
+ * Whether a row's frame needs the end of its own peer group: the group is then read, and held,
+ * before its first row goes out, and a grant smaller than the group may refuse it (53200).
+ */
+function needsPeers({ frame, fn }: WindowFunctionSpec): boolean {
+  if (frame === null)
+    return fn === "cume_dist" || !(RANKS.has(fn) || fn === "lag" || fn === "lead");
+  const peers = (bound: FrameBound): boolean =>
+    bound.kind === "current-row" || bound.kind === "following" || bound.offset === 0;
+  return (
+    (frame.unit !== "rows" && (peers(frame.end) || frame.start.kind === "following")) ||
+    (frame.end.kind === "unbounded-following" &&
+      (frame.exclude === "group" || frame.exclude === "ties"))
+  );
+}
+
+/** The operator's rows, or null where it refused a peer group that some frame needs whole. */
+async function runLargePeers(
+  spec: WindowSpec,
+  rows: readonly Row[],
+  options: Parameters<typeof runWindow>[2],
+): Promise<Awaited<ReturnType<typeof runWindow>> | null> {
+  try {
+    return await runWindow(spec, rows, options);
+  } catch (error) {
+    if (!(error instanceof MemoryAdmissionError) || !spec.functions.some(needsPeers)) throw error;
+    // Transient: the statement fits once others release their memory.
+    expect(error.sqlState).toBe("53200");
+    expect(error.overCap).toBe(false);
+    return null;
+  }
+}
+
+const ahead = (offset: number): FrameBound => ({ kind: "following", offset });
+const behind = (offset: number): FrameBound => ({ kind: "preceding", offset });
+const UNBOUNDED: FrameBound = { kind: "unbounded-preceding", offset: null };
+
+describe("window: streamed frames hold the rows they need, not the partition", () => {
+  for (const seed of seedsFor("next-window-peers", [0x4c1, 0x4c2]))
+    it(`seed ${String(seed)}`, async () => {
+      const random = mulberry32(seed);
+      const reach = createReach<string>("large window peers", WINDOW_PEERS_REACH);
+      for (let round = 0; round < 108; round++) {
+        reach.beginHistory();
+        // Every unit with every exclusion, over three kinds of frame and of data.
+        const unit = (["rows", "groups", "range"] as const)[round % 3] ?? "rows";
+        const excludes = ["no-others", "current-row", "group", "ties"] as const;
+        const exclude = excludes[Math.floor(round / 3) % 4] ?? "no-others";
+        const kind = (["before", "past", "any"] as const)[Math.floor(round / 12) % 3];
+        // One peer group of most rows: alone, before small ones, or before a large one and small
+        // ones (the ring then moves on while the second is read). Or small groups only.
+        const large = kind === "before" || (kind === "any" && random() < 0.7);
+        const layout = Math.floor(round / 36);
+        const ordered = !large || layout > 0 || unit === "range" || random() < 0.5;
+        const base: WindowSpec = {
+          types: TYPES,
+          partitionBy: [P],
+          orderBy: ordered
+            ? [
+                {
+                  column: K,
+                  direction: random() < 0.5 ? "asc" : "desc",
+                  nulls: random() < 0.5 ? "first" : "last",
+                  collation: null,
+                },
+              ]
+            : [],
+          functions: [],
+        };
+        const { start, end } = randomFrame(random, ordered) ?? { start: UNBOUNDED, end: behind(2) };
+        // An end before the row's peers; a ROWS end can reach past the row as well.
+        const ends = unit === "rows" ? [behind(1), behind(0), ahead(1)] : [behind(1), behind(2)];
+        // Totals from the partition's start: past the row, only the exclusion needs the row
+        // before it.
+        const whole = kind === "before" && layout === 0;
+        const near = (whole ? ends.at(-1) : ends[Math.floor(random() * ends.length)]) ?? behind(1);
+        const frame: Frame =
+          kind === "before"
+            ? { unit, start: whole || random() < 0.5 ? UNBOUNDED : behind(3), end: near, exclude }
+            : kind === "past"
+              ? // This start is unknown whenever the next rows are read.
+                { unit, start: ahead(3), end: ahead(1), exclude }
+              : { unit, start, end, exclude };
+        const count: WindowFunctionSpec = { fn: "count_star", arg: null, frame, type: BIG };
+        // Four functions: a ring of 17,000 rows is then larger than the grant.
+        const functions = [ID, O, K, X].map((arg): WindowFunctionSpec => {
+          if (whole) return { fn: arg === X ? "count" : "sum", arg, frame, type: BIG };
+          const call = fixTypes(randomCall(random, ordered));
+          // A default frame can need the peers, and the round would then only test a refusal.
+          const own = call.frame === null && !(kind === "before" && needsPeers(call));
+          const framed = own ? call : { ...call, frame };
+          // Excluding a row of a large group adds the group again for each of its rows.
+          const slow =
+            frame.exclude !== "no-others" &&
+            needsPeers(count) &&
+            ["sum", "avg", "min", "max"].includes(call.fn);
+          // cume_dist needs the whole group whatever the frame.
+          return slow || call.fn === "cume_dist" || streamable(base, framed) !== null
+            ? count
+            : framed;
+        });
+        const spec = { ...base, functions, streamRows: 1024 };
+        const { direction, nulls } = base.orderBy[0] ?? {};
+        const small = layout > 0 ? 300 : 0;
+        const first = layout === 2 ? 13_000 : 17_000;
+        const key = (i: number): number | null => {
+          const group = !large ? Math.floor(i / 4) : i < first ? 0 : i < 17_000 ? 1 : 2 + (i % 20);
+          if (group === 21 && nulls === "last") return null;
+          return direction === "desc" ? -group : group;
+        };
+        const rows = generateRows(random, 17_000 + small, 1).map((row, i): Row => [
+          0,
+          key(i),
+          ...row.slice(2),
+        ]);
+        const options = { slack: 0, batchRows: 1 + Math.floor(random() * 2048) };
+        const result = large
+          ? await runLargePeers(spec, rows, options)
+          : await runWindow(spec, rows, options);
+        if (result === null) {
+          reach.reach("refused");
+          continue;
+        }
+        expect(result.profile.streamedPartitions).toBe(1);
+        checkWindow(spec, rows, result.rows);
+        if (kind === "past") reach.reach(`${unit}, start past the end`);
+        if (!large || needsPeers(count)) continue;
+        reach.reach(`${unit}, ${exclude}`);
+        if (unit === "rows" && whole) reach.reach(`from the start, ${exclude}`);
+        if (layout > 0)
+          reach.reach(`${unit}, ${layout === 1 ? "later groups" : "a large second group"}`);
+      }
+      reach.assertReached();
+    }, 180_000);
+});
+
 describe("window: the grouped sort against the oracle (window-sort.ts)", () => {
   // Partition keys of every grouped kind (int, text — plain or dictionary — int64) or none;
   // ORDER BY keys of ints, floats (NaN-free, NULLs) and int64 (negative), either direction and
@@ -1052,7 +1191,12 @@ describe("window: the grouped sort against the oracle (window-sort.ts)", () => {
           batchRows: 1 + Math.floor(random() * 2048),
           dictionary: random() < 0.5,
         };
-        const result = await runWindow(spec, rows, options);
+        // Without ORDER BY a partition is one peer group.
+        const result =
+          tight && orderBy.length === 0
+            ? await runLargePeers(spec, rows, options)
+            : await runWindow(spec, rows, options);
+        if (result === null) continue;
         checkWindow(spec, rows, result.rows);
         grouped += result.profile.groupedRows > 0 ? 1 : 0;
         fallbacks += result.profile.groupedFallbacks;

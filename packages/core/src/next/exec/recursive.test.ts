@@ -20,6 +20,8 @@ const phases = [
   "append failure",
   "read failure",
   "consumer failure",
+  "consumer throw",
+  "abort before push",
 ] as const;
 it.each(seedsFor("next-recursive-lifecycle", [0xb672, 0xb673]))(
   "waits for borrows and returns all bytes on cancellation/fault (seed %i)",
@@ -94,6 +96,10 @@ it.each(seedsFor("next-recursive-lifecycle", [0xb672, 0xb673]))(
           };
           const sink: Operator = {
             push: () => {
+              if (phase === "consumer throw") {
+                gated = true;
+                throw reason;
+              }
               if (!gated && phase.startsWith("consumer")) {
                 consumerBlocked = true;
                 return "blocked";
@@ -154,6 +160,10 @@ it.each(seedsFor("next-recursive-lifecycle", [0xb672, 0xb673]))(
             if (item === null) return null;
             if (first) {
               first = false;
+              if (phase === "abort before push") {
+                gated = true;
+                recursion.abort(reason);
+              }
               return {
                 ...item,
                 transfer: {
@@ -180,7 +190,7 @@ it.each(seedsFor("next-recursive-lifecycle", [0xb672, 0xb673]))(
             (error: unknown) => error,
           );
           try {
-            if (!phase.endsWith("failure")) {
+            if (phase === "append" || phase === "read" || phase === "consumer") {
               await Promise.race([
                 begun,
                 running.then(() => {
@@ -196,7 +206,7 @@ it.each(seedsFor("next-recursive-lifecycle", [0xb672, 0xb673]))(
               reach.reach("borrow fence");
             } else {
               expect(await outcome).toBe(reason);
-              reach.reach("fault cleanup");
+              reach.reach(phase.endsWith("failure") ? "fault cleanup" : "synchronous throw");
             }
             expect(gated).toBe(true);
             expect(released).toBe(1);

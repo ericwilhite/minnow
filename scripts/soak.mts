@@ -60,9 +60,19 @@ const SUITES: Suite[] = [
   { name: "next-to-char", file: "packages/core/src/next/testing/to-char-pglite.test.ts" },
   { name: "next-volatile-cte", file: "packages/core/src/next/testing/volatile-cte-pglite.test.ts" },
   {
+    name: "next-window-faults",
+    file: "packages/core/src/next/exec/window-pglite.test.ts",
+  },
+  { name: "next-window-grouped", file: "packages/core/src/next/exec/window.test.ts" },
+  {
+    name: "next-window-interval",
+    file: "packages/core/src/next/testing/window-interval-pglite.test.ts",
+  },
+  {
     name: "next-window-numeric",
     file: "packages/core/src/next/testing/window-numeric-pglite.test.ts",
   },
+  { name: "next-window-peers", file: "packages/core/src/next/exec/window.test.ts" },
   {
     name: "next-write-differential",
     file: "packages/core/src/next/testing/write-differential.test.ts",
@@ -146,15 +156,7 @@ const SUITES: Suite[] = [
     file: "packages/core/src/next/testing/refused-batch.test.ts",
   },
   { name: "differential-harness", file: "packages/core/src/testing/differential-harness.test.ts" },
-  { name: "block-format-properties", file: "packages/core/src/block-format/properties.test.ts" },
-  { name: "sql-conformance", file: "packages/core/src/engine/sql-conformance.test.ts" },
-  {
-    name: "sql-mutation-conformance",
-    file: "packages/core/src/engine/sql-mutation-conformance.test.ts",
-  },
-  { name: "differential", file: "packages/core/src/engine/differential.test.ts" },
   { name: "next-execution-retirement", file: "packages/core/src/next/exec/retirement.test.ts" },
-  { name: "deterministic-simulator", file: "packages/core/src/testing/simulator.test.ts" },
   {
     name: "interaction-simulator",
     file: "packages/core/src/testing/interaction-simulator.test.ts",
@@ -187,35 +189,8 @@ const SUITES: Suite[] = [
     name: "interaction-simulator-next-full-text",
     file: "packages/core/src/next/testing/interaction-simulator-next.test.ts",
   },
-  { name: "compaction-soak", file: "packages/core/src/engine/compaction-soak.test.ts" },
-  {
-    name: "auto-compaction-soak",
-    file: "packages/core/src/engine/auto-compaction-soak.test.ts",
-  },
-  {
-    name: "partitioned-compaction-soak",
-    file: "packages/core/src/engine/partitioned-compaction.test.ts",
-  },
-  {
-    name: "concurrency-simulation",
-    file: "packages/core/src/engine/concurrency-simulation.test.ts",
-  },
-  { name: "index-oracle", file: "packages/core/src/engine/index-oracle.test.ts" },
-  { name: "live-oracle", file: "packages/core/src/engine/live-oracle.test.ts" },
-  { name: "compaction-interleave", file: "packages/core/src/engine/compaction-interleave.test.ts" },
-  { name: "fts-oracle", file: "packages/core/src/engine/fts-oracle.test.ts" },
-  { name: "live-differential", file: "packages/core/src/engine/live-differential.test.ts" },
-  { name: "live-correctness", file: "packages/core/src/engine/live-correctness.test.ts" },
-  { name: "key-forwards", file: "packages/core/src/engine/key-forwards.test.ts" },
   { name: "json-values", file: "packages/core/src/engine/json-values.test.ts" },
-  {
-    name: "indexeddb-schema4-lookups",
-    file: "packages/core/src/storage/indexeddb-schema4.test.ts",
-  },
-  { name: "opfs-segment-names", file: "packages/core/src/storage/opfs/files.test.ts" },
   { name: "unicode-properties", file: "packages/core/src/block-format/unicode.test.ts" },
-  { name: "record-json-properties", file: "packages/core/src/storage/toolkit/wire.test.ts" },
-  { name: "temp-owner-lifecycle", file: "packages/core/src/storage/temp-owner-lifecycle.test.ts" },
   {
     name: "next-compaction-generated",
     file: "packages/core/src/next/testing/compaction-generated.test.ts",

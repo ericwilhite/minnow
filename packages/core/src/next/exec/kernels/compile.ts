@@ -6,7 +6,7 @@
  * - Columns return the input batch's own vector (no copy). Literals and parameters are constants;
  *   parameter slots are read at evaluation time from `context.params`, so a plan compiled once
  *   serves every execution that binds new values into the same slots.
- * - Function names and overloads are ir/functions.ts's (R19); bindings.ts maps each overload to
+ * - Function names and overloads are ir/functions.ts's; bindings.ts maps each overload to
  *   a kernel or a refusal. Anything else is `UnsupportedPlanError` here, never a wrong answer
  *   later.
  */

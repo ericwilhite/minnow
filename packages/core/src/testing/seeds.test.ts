@@ -121,16 +121,16 @@ describe("regression seeds", () => {
   });
 
   it("runs a suite's defaults first and then every seed recorded for it", () => {
-    const recorded = regressionSeeds.suites["auto-compaction-soak"] ?? [];
+    const recorded = regressionSeeds.suites["next-write-merges"] ?? [];
     // The registry is the fixture here; an empty entry would make the check vacuous.
     expect(recorded.length).toBeGreaterThan(0);
-    expect(seedsFor("auto-compaction-soak", [0x7a5c])).toEqual([0x7a5c, ...recorded]);
+    expect(seedsFor("next-write-merges", [0x7a5c])).toEqual([0x7a5c, ...recorded]);
     expect(seedsFor("never-recorded", [1, 2, 1])).toEqual([1, 2]);
   });
 
   it("replays exactly the MINNOW_SEED override and refuses a non-numeric one", () => {
     vi.stubEnv("MINNOW_SEED", "123456");
-    expect(seedsFor("auto-compaction-soak", [0x7a5c])).toEqual([123456]);
+    expect(seedsFor("next-write-merges", [0x7a5c])).toEqual([123456]);
     // A campaign that splits its seeds across files still sees the order it would run them in.
     expect(committedSeeds("never-recorded", [2, 1, 2])).toEqual([2, 1]);
     vi.stubEnv("MINNOW_SEED", "");

@@ -21,8 +21,9 @@ import {
   runJoin,
   type Row,
 } from "./join-fixtures.js";
-import { joinEitherOf, observeEitherJoins } from "./join-either.js";
+import { joinEitherOf } from "./join-either.js";
 import type { HashJoinKind, HashJoinSpec } from "./join.js";
+import { spyEitherJoins } from "./join-index.test-support.js";
 
 const PROBE = [INT, INT, INT, TEXT, INT];
 const BUILD = [INT, INT, INT, TEXT, INT, TEXT];
@@ -138,17 +139,21 @@ it.each(seedsFor("next-either-join-operator", [0x7b11, 0x7b12]))(
           expect(spec.either).not.toBeNull();
           let built = 0;
           let offered = 0;
-          observeEitherJoins((event, pairs) => {
+          const stopSpy = spyEitherJoins((event, pairs) => {
             if (event === "built") built++;
             offered += pairs;
           });
-          const result = await runJoin(spec, build, probe, {
-            rangeIndex: policy,
-            batchRows: 700,
-            blockEvery: 3,
-            ...(tight ? { cap: "tight", slack: 200 * 1024 } : {}),
-          });
-          observeEitherJoins(null);
+          let result: Awaited<ReturnType<typeof runJoin>>;
+          try {
+            result = await runJoin(spec, build, probe, {
+              rangeIndex: policy,
+              batchRows: 700,
+              blockEvery: 3,
+              ...(tight ? { cap: "tight", slack: 200 * 1024 } : {}),
+            });
+          } finally {
+            stopSpy();
+          }
           const expected = oracleJoin(
             {
               kind,

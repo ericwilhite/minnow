@@ -5,16 +5,16 @@
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import {
   createReach,
   EITHER_JOIN_MODIFY_REACH,
   EITHER_JOIN_SQL_REACH,
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
-import { observeEitherJoins } from "../exec/join-either.js";
 import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
+import { spyEitherJoins } from "../exec/join-index.test-support.js";
 
 let pg: PGlite;
 let core: StorageCore;
@@ -24,7 +24,7 @@ beforeAll(async () => {
   await pg.exec("SET TIME ZONE 'UTC'");
 }, 60_000);
 afterEach(async () => {
-  observeEitherJoins(null);
+  vi.restoreAllMocks();
   await core.close();
 });
 afterAll(async () => {
@@ -195,7 +195,7 @@ it.each(seedsFor("next-either-join-sql", [0x7b01, 0x7b02]))(
                 : `${either} AND ${beside}`;
           const sql = statement(kind, x, y, on);
           let built = 0;
-          observeEitherJoins((event) => {
+          const stopSpy = spyEitherJoins((event) => {
             if (event === "built") built++;
           });
           const run = async (query: () => Promise<unknown>) => {
@@ -206,12 +206,16 @@ it.each(seedsFor("next-either-join-sql", [0x7b01, 0x7b02]))(
               return sqlState ?? code;
             }
           };
-          const actual = await run(async () => {
-            const result = await core.execute(sql);
-            if (!("batches" in result)) throw new Error("Expected rows");
-            return texts(oracleRows(result));
-          });
-          observeEitherJoins(null);
+          let actual: unknown;
+          try {
+            actual = await run(async () => {
+              const result = await core.execute(sql);
+              if (!("batches" in result)) throw new Error("Expected rows");
+              return texts(oracleRows(result));
+            });
+          } finally {
+            stopSpy();
+          }
           let expected: ReadonlyArray<Record<string, unknown>> = [];
           const authority = await run(async () => {
             expected = (await pg.query<Record<string, unknown>>(sql)).rows;
@@ -266,13 +270,17 @@ it("forms the matching pairs alone, each once", async () => {
   ] as const) {
     let pairs = 0;
     let built = 0;
-    observeEitherJoins((event, offered) => {
+    const stopSpy = spyEitherJoins((event, offered) => {
       if (event === "built") built++;
       pairs += offered;
     });
     const sql = `SELECT count(*) AS n, count(y.id) AS ys, sum(x.id) AS xs FROM few x ${kind} JOIN many y ON ${on}`;
-    const result = await core.execute(sql);
-    observeEitherJoins(null);
+    let result: Awaited<ReturnType<StorageCore["execute"]>>;
+    try {
+      result = await core.execute(sql);
+    } finally {
+      stopSpy();
+    }
     if (!("batches" in result)) throw new Error("Expected rows");
     expect(texts(oracleRows(result)), sql).toEqual(
       texts((await pg.query<Record<string, unknown>>(sql)).rows),
@@ -385,7 +393,7 @@ it.each(seedsFor("next-either-join-modify", [0x7b21, 0x7b22]))(
           }
           let built = 0;
           let offered = 0;
-          observeEitherJoins((event, pairs) => {
+          const stopSpy = spyEitherJoins((event, pairs) => {
             if (event === "built") built++;
             offered += pairs;
           });
@@ -396,8 +404,11 @@ it.each(seedsFor("next-either-join-modify", [0x7b21, 0x7b22]))(
             op === "update"
               ? `UPDATE mt t SET tag = s.tag FROM ms s WHERE ${where}`
               : `DELETE FROM mt t USING ms s WHERE ${where}`;
-          await runBoth(sql);
-          observeEitherJoins(null);
+          try {
+            await runBoth(sql);
+          } finally {
+            stopSpy();
+          }
           await snapshot("mt");
           reach.reach(op === "update" ? "update from" : "delete using");
           if (shape === "empty") reach.reach("empty input");
@@ -435,12 +446,15 @@ it.each(seedsFor("next-either-join-modify", [0x7b21, 0x7b22]))(
     );
     let builtOrd = 0;
     let offeredOrd = 0;
-    observeEitherJoins((event, pairs) => {
+    const stopSpyOrd = spyEitherJoins((event, pairs) => {
       if (event === "built") builtOrd++;
       offeredOrd += pairs;
     });
-    await core.execute("UPDATE mt t SET tag = s.tag FROM ms s WHERE t.a = s.a OR t.b = s.b");
-    observeEitherJoins(null);
+    try {
+      await core.execute("UPDATE mt t SET tag = s.tag FROM ms s WHERE t.a = s.a OR t.b = s.b");
+    } finally {
+      stopSpyOrd();
+    }
     expect(builtOrd).toBeGreaterThan(0);
     const exactPairs = await pg.query<{ n: number }>(
       "SELECT count(*)::int AS n FROM mt t JOIN ms s ON t.a = s.a OR t.b = s.b",
@@ -519,13 +533,16 @@ it("preserves oldestFirst UPDATE order when an either-or arm hits its per-call s
      FROM generate_series(1, 70000) AS x(g)`,
   );
   let built = 0;
-  observeEitherJoins((event) => {
+  const stopSpy = spyEitherJoins((event) => {
     if (event === "built") built++;
   });
-  await core.execute(
-    "UPDATE bt t SET tag = s.tag FROM bs s WHERE t.k = s.k AND (t.a = s.a OR t.b = s.b)",
-  );
-  observeEitherJoins(null);
+  try {
+    await core.execute(
+      "UPDATE bt t SET tag = s.tag FROM bs s WHERE t.k = s.k AND (t.a = s.a OR t.b = s.b)",
+    );
+  } finally {
+    stopSpy();
+  }
   expect(built).toBeGreaterThan(0);
   const res = await core.execute("SELECT min(tag) AS lo, max(tag) AS hi FROM bt");
   if (!("batches" in res)) throw new Error("Expected rows");

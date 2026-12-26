@@ -156,13 +156,6 @@
               ]
             },
             {
-              "name": "ClientLifecycle",
-              "kind": "type",
-              "declarations": [
-                "export interface ClientLifecycle {\n    readonly ready: Promise<void>;\n    status?(): ClientStatus;\n    subscribeStatus?(listener: (status: ClientStatus) => void): () => void;\n    closing?(): void;\n    close?(): Promise<void>;\n}"
-              ]
-            },
-            {
               "name": "ClientStatus",
               "kind": "type",
               "declarations": [
@@ -310,13 +303,6 @@
               ]
             },
             {
-              "name": "DEFAULT_MEMORY_LIMIT_BYTES",
-              "kind": "value",
-              "declarations": [
-                "DEFAULT_MEMORY_LIMIT_BYTES: number"
-              ]
-            },
-            {
               "name": "DivisionByZeroError",
               "kind": "type-and-value",
               "declarations": [
@@ -447,6 +433,20 @@
               "kind": "type",
               "declarations": [
                 "export interface InsertOptions extends WriteOptions {\n    readonly ignoreConflicts?: boolean;\n}"
+              ]
+            },
+            {
+              "name": "Int128Values",
+              "kind": "type",
+              "declarations": [
+                "export interface Int128Values {\n    readonly repr: \"int128\";\n    readonly limbs: Uint32Array;\n}"
+              ]
+            },
+            {
+              "name": "Int64Values",
+              "kind": "type",
+              "declarations": [
+                "export type Int64Values = {\n    readonly repr: \"safe\";\n    readonly values: Float64Array;\n} | {\n    readonly repr: \"int64\";\n    readonly values: BigInt64Array;\n};"
               ]
             },
             {
@@ -625,13 +625,6 @@
               ]
             },
             {
-              "name": "openOwner",
-              "kind": "value",
-              "declarations": [
-                "export declare function openOwner(input: OwnerBootOptions): Promise<Owner>;"
-              ]
-            },
-            {
               "name": "OriginPersistenceRequiredError",
               "kind": "type-and-value",
               "declarations": [
@@ -643,13 +636,6 @@
               "kind": "type-and-value",
               "declarations": [
                 "export declare class OutcomeUnknownError extends MinnowError {\n    readonly code = \"MINNOW_OUTCOME_UNKNOWN\";\n    readonly name = \"OutcomeUnknownError\";\n    readonly reason: \"unresponsive\" | \"expired\" | \"closed\";\n    constructor(reason: \"unresponsive\" | \"expired\" | \"closed\", options?: ErrorOptions);\n}"
-              ]
-            },
-            {
-              "name": "Owner",
-              "kind": "type",
-              "declarations": [
-                "export interface Owner {\n    readonly server: OwnerServer;\n    readonly engine: OwnerEngine;\n    readonly governor: Governor;\n    readonly spill: SpillService;\n    accept(port: ServerPort): void;\n    onReopenDue(listener: () => void, soonest?: number): void;\n    close(): Promise<void>;\n}"
               ]
             },
             {
@@ -706,6 +692,13 @@
               "kind": "value",
               "declarations": [
                 "export declare function parseTimestamp(text: string): bigint | null;"
+              ]
+            },
+            {
+              "name": "PhysicalType",
+              "kind": "type",
+              "declarations": [
+                "export type PhysicalType = BoolType | Int32Type | Int64Type | Float64Type | Float32Type | DecimalType | DateType | TimeType | TimestampType | IntervalType | TextType | BytesType | JsonType | UuidType | EnumType | ArrayType | LocatorType;"
               ]
             },
             {
@@ -838,7 +831,7 @@
               "name": "SchemaCatalog",
               "kind": "type",
               "declarations": [
-                "export type SchemaCatalog = Catalog;"
+                "export interface Catalog {\n    readonly tables: readonly CatalogTable[];\n    readonly views: readonly CatalogView[];\n}"
               ]
             },
             {
@@ -1006,7 +999,7 @@
               "name": "StorageStats",
               "kind": "type",
               "declarations": [
-                "export type StorageStats = WritePathStats;"
+                "export interface WritePathStats {\n    readonly appliedLsn: number;\n    readonly durableLsn: number;\n    readonly logBytes: number;\n    readonly memtableBytes: number;\n    readonly frozenMemtables: number;\n    readonly frozenMemtableBytes: number;\n    readonly borrowedChunkBytes: number;\n    readonly repointedReaders: number;\n    readonly repointPins: number;\n    readonly levelZeroRuns: number;\n    readonly garbageBytes: number;\n    readonly pins: number;\n    readonly oldestPin: {\n        readonly label: string;\n        readonly ageMs: number;\n    } | null;\n    readonly backpressure: boolean;\n    readonly retainedBytes?: number;\n    readonly cacheResidentBytes?: number;\n}"
               ]
             },
             {
@@ -1035,13 +1028,6 @@
               "kind": "type-and-value",
               "declarations": [
                 "export declare class StoreQuotaError extends MinnowError {\n    readonly code = \"MINNOW_STORE_QUOTA\";\n    readonly name = \"StoreQuotaError\";\n    constructor(message?: string);\n}"
-              ]
-            },
-            {
-              "name": "subscribeClientStatus",
-              "kind": "value",
-              "declarations": [
-                "export declare function subscribeClientStatus(client: MinnowDatabaseClient, listener: (status: ClientStatus) => void): () => void;"
               ]
             },
             {
@@ -1305,6 +1291,13 @@
               ]
             },
             {
+              "name": "WideCoefficients",
+              "kind": "type",
+              "declarations": [
+                "export interface WideCoefficients {\n    readonly repr: \"wide\";\n    readonly values: bigint[];\n}"
+              ]
+            },
+            {
               "name": "WireMigrationPlan",
               "kind": "type",
               "declarations": [
@@ -1344,13 +1337,6 @@
               "kind": "type-and-value",
               "declarations": [
                 "export declare class WritePathFailedError extends MinnowError {\n    readonly code = \"MINNOW_WRITE_PATH_FAILED\";\n    constructor(options?: ErrorOptions);\n}"
-              ]
-            },
-            {
-              "name": "WritePathStats",
-              "kind": "type",
-              "declarations": [
-                "export interface WritePathStats {\n    readonly appliedLsn: number;\n    readonly durableLsn: number;\n    readonly logBytes: number;\n    readonly memtableBytes: number;\n    readonly frozenMemtables: number;\n    readonly frozenMemtableBytes: number;\n    readonly borrowedChunkBytes: number;\n    readonly repointedReaders: number;\n    readonly repointPins: number;\n    readonly levelZeroRuns: number;\n    readonly garbageBytes: number;\n    readonly pins: number;\n    readonly oldestPin: {\n        readonly label: string;\n        readonly ageMs: number;\n    } | null;\n    readonly backpressure: boolean;\n    readonly retainedBytes?: number;\n    readonly cacheResidentBytes?: number;\n}"
               ]
             }
           ]
@@ -1489,13 +1475,6 @@
               "kind": "type",
               "declarations": [
                 "export interface ClientConnectionOptions extends Omit<ConnectorOptions, \"client\"> {\n    readonly protocolOptions?: ProtocolClientOptions;\n    readonly onOwnerError?: ProtocolClient[\"onOwnerError\"];\n    readonly onStatusChange?: (status: ClientStatus) => void;\n    readonly lifecycleTarget?: Parameters<typeof relayPageLifecycle>[1] | null;\n}"
-              ]
-            },
-            {
-              "name": "ClientLifecycle",
-              "kind": "type",
-              "declarations": [
-                "export interface ClientLifecycle {\n    readonly ready: Promise<void>;\n    status?(): ClientStatus;\n    subscribeStatus?(listener: (status: ClientStatus) => void): () => void;\n    closing?(): void;\n    close?(): Promise<void>;\n}"
               ]
             },
             {
@@ -1730,6 +1709,20 @@
               ]
             },
             {
+              "name": "Int128Values",
+              "kind": "type",
+              "declarations": [
+                "export interface Int128Values {\n    readonly repr: \"int128\";\n    readonly limbs: Uint32Array;\n}"
+              ]
+            },
+            {
+              "name": "Int64Values",
+              "kind": "type",
+              "declarations": [
+                "export type Int64Values = {\n    readonly repr: \"safe\";\n    readonly values: Float64Array;\n} | {\n    readonly repr: \"int64\";\n    readonly values: BigInt64Array;\n};"
+              ]
+            },
+            {
               "name": "IntegrityReport",
               "kind": "type",
               "declarations": [
@@ -1947,6 +1940,13 @@
               ]
             },
             {
+              "name": "PhysicalType",
+              "kind": "type",
+              "declarations": [
+                "export type PhysicalType = BoolType | Int32Type | Int64Type | Float64Type | Float32Type | DecimalType | DateType | TimeType | TimestampType | IntervalType | TextType | BytesType | JsonType | UuidType | EnumType | ArrayType | LocatorType;"
+              ]
+            },
+            {
               "name": "PlanningError",
               "kind": "type-and-value",
               "declarations": [
@@ -2041,7 +2041,7 @@
               "name": "SchemaCatalog",
               "kind": "type",
               "declarations": [
-                "export type SchemaCatalog = Catalog;"
+                "export interface Catalog {\n    readonly tables: readonly CatalogTable[];\n    readonly views: readonly CatalogView[];\n}"
               ]
             },
             {
@@ -2181,7 +2181,7 @@
               "name": "StorageStats",
               "kind": "type",
               "declarations": [
-                "export type StorageStats = WritePathStats;"
+                "export interface WritePathStats {\n    readonly appliedLsn: number;\n    readonly durableLsn: number;\n    readonly logBytes: number;\n    readonly memtableBytes: number;\n    readonly frozenMemtables: number;\n    readonly frozenMemtableBytes: number;\n    readonly borrowedChunkBytes: number;\n    readonly repointedReaders: number;\n    readonly repointPins: number;\n    readonly levelZeroRuns: number;\n    readonly garbageBytes: number;\n    readonly pins: number;\n    readonly oldestPin: {\n        readonly label: string;\n        readonly ageMs: number;\n    } | null;\n    readonly backpressure: boolean;\n    readonly retainedBytes?: number;\n    readonly cacheResidentBytes?: number;\n}"
               ]
             },
             {
@@ -2210,13 +2210,6 @@
               "kind": "type-and-value",
               "declarations": [
                 "export declare class StoreQuotaError extends MinnowError {\n    readonly code = \"MINNOW_STORE_QUOTA\";\n    readonly name = \"StoreQuotaError\";\n    constructor(message?: string);\n}"
-              ]
-            },
-            {
-              "name": "subscribeClientStatus",
-              "kind": "value",
-              "declarations": [
-                "export declare function subscribeClientStatus(client: MinnowDatabaseClient, listener: (status: ClientStatus) => void): () => void;"
               ]
             },
             {
@@ -2332,6 +2325,13 @@
               ]
             },
             {
+              "name": "WideCoefficients",
+              "kind": "type",
+              "declarations": [
+                "export interface WideCoefficients {\n    readonly repr: \"wide\";\n    readonly values: bigint[];\n}"
+              ]
+            },
+            {
               "name": "WireMigrationPlan",
               "kind": "type",
               "declarations": [
@@ -2372,13 +2372,6 @@
               "declarations": [
                 "export declare class WritePathFailedError extends MinnowError {\n    readonly code = \"MINNOW_WRITE_PATH_FAILED\";\n    constructor(options?: ErrorOptions);\n}"
               ]
-            },
-            {
-              "name": "WritePathStats",
-              "kind": "type",
-              "declarations": [
-                "export interface WritePathStats {\n    readonly appliedLsn: number;\n    readonly durableLsn: number;\n    readonly logBytes: number;\n    readonly memtableBytes: number;\n    readonly frozenMemtables: number;\n    readonly frozenMemtableBytes: number;\n    readonly borrowedChunkBytes: number;\n    readonly repointedReaders: number;\n    readonly repointPins: number;\n    readonly levelZeroRuns: number;\n    readonly garbageBytes: number;\n    readonly pins: number;\n    readonly oldestPin: {\n        readonly label: string;\n        readonly ageMs: number;\n    } | null;\n    readonly backpressure: boolean;\n    readonly retainedBytes?: number;\n    readonly cacheResidentBytes?: number;\n}"
-              ]
             }
           ]
         },
@@ -2391,13 +2384,6 @@
               "kind": "value",
               "declarations": [
                 "export declare function parseJson(text: string): unknown;"
-              ]
-            },
-            {
-              "name": "parsePortableJson",
-              "kind": "value",
-              "declarations": [
-                "export declare function parsePortableJson(text: string): unknown;"
               ]
             }
           ]
@@ -2421,45 +2407,10 @@
               ]
             },
             {
-              "name": "LIVE_ERROR_MAX_BYTES",
-              "kind": "value",
-              "declarations": [
-                "LIVE_ERROR_MAX_BYTES: number"
-              ]
-            },
-            {
-              "name": "LIVE_ERROR_SCRATCH_BYTES",
-              "kind": "value",
-              "declarations": [
-                "LIVE_ERROR_SCRATCH_BYTES: number"
-              ]
-            },
-            {
-              "name": "LIVE_UNACKED_DROP_MS",
-              "kind": "value",
-              "declarations": [
-                "LIVE_UNACKED_DROP_MS = 60000"
-              ]
-            },
-            {
-              "name": "LiveDelivery",
-              "kind": "type",
-              "declarations": [
-                "export interface LiveDelivery {\n    readonly version: number;\n    readonly lsn: number;\n    readonly reset: boolean;\n    readonly rekeys: readonly RekeyEffect[];\n    readonly columns: readonly WireColumnMeta[];\n    readonly frames: readonly FramePayload[];\n}"
-              ]
-            },
-            {
               "name": "LiveDriver",
               "kind": "type",
               "declarations": [
                 "export interface LiveDriver {\n    liveQuery<R extends object>(sql: string, params?: readonly Param[], options?: LiveStoreOptions<R>): LiveStore<R>;\n}"
-              ]
-            },
-            {
-              "name": "LiveHandle",
-              "kind": "type",
-              "declarations": [
-                "export interface LiveHandle {\n    ack(version: number, accepted?: boolean): void;\n    refresh(): void;\n    close(): void;\n}"
               ]
             },
             {
@@ -2477,24 +2428,10 @@
               ]
             },
             {
-              "name": "LiveRows",
-              "kind": "type-and-value",
-              "declarations": [
-                "export declare class LiveRows<R extends object> {\n    #private;\n    readonly budget: ByteBudget;\n    readonly key: LiveKeyOf<R>;\n    readonly options: {\n        readonly table?: string;\n        readonly maxRows?: number;\n    };\n    constructor(budget: ByteBudget, key: LiveKeyOf<R>, options?: {\n        readonly table?: string;\n        readonly maxRows?: number;\n    });\n    getSnapshot(): RowsSnapshot<R> | null;\n    apply(input: readonly R[], version: number, delivery?: {\n        readonly reset?: boolean;\n        readonly keyChanges?: readonly KeyChange[];\n    }): RowsSnapshot<R>;\n    close(): void;\n}"
-              ]
-            },
-            {
               "name": "LiveSnapshot",
               "kind": "type",
               "declarations": [
                 "export type LiveSnapshot<R> = {\n    readonly status: \"loading\";\n    readonly rows: readonly R[];\n} | {\n    readonly status: \"ready\";\n    readonly rows: readonly R[];\n    readonly version: number;\n    readonly reset: boolean;\n} | {\n    readonly status: \"error\";\n    readonly rows: readonly R[];\n    readonly version: number | null;\n    readonly error: unknown;\n};"
-              ]
-            },
-            {
-              "name": "LiveState",
-              "kind": "type-and-value",
-              "declarations": [
-                "export declare class LiveState<R> {\n    #private;\n    readonly budget: ByteBudget;\n    readonly onListenerError?: ((error: unknown) => void) | undefined;\n    static create<R>(budget: ByteBudget, onListenerError?: (error: unknown) => void): LiveState<R>;\n    private constructor();\n    readonly getSnapshot: () => LiveSnapshot<R>;\n    readonly subscribe: (listener: () => void) => (() => void);\n    loading(): void;\n    ready(rows: readonly R[], version: number, reset: boolean, resultChanged?: boolean): void;\n    reset(error: unknown): void;\n    error(error: unknown): void;\n    close(): void;\n}"
               ]
             },
             {
@@ -2519,24 +2456,10 @@
               ]
             },
             {
-              "name": "liveValueBytes",
-              "kind": "value",
-              "declarations": [
-                "declare function bytesOf(value: unknown): number;"
-              ]
-            },
-            {
               "name": "MemoryAdmissionError",
               "kind": "type-and-value",
               "declarations": [
                 "export declare class MemoryAdmissionError extends RangeError implements MinnowError {\n    readonly label: string;\n    readonly bytes: number;\n    readonly capacity: number;\n    readonly code = \"MINNOW_MEMORY_ADMISSION\";\n    readonly sqlState = \"53200\";\n    readonly overCap: boolean;\n    constructor(label: string, bytes: number, capacity: number, reason?: string);\n}"
-              ]
-            },
-            {
-              "name": "prepareLiveError",
-              "kind": "value",
-              "declarations": [
-                "export declare function prepareLiveError(error: unknown, admit: (bytes: number) => boolean): WireError;"
               ]
             },
             {
@@ -2558,13 +2481,6 @@
               "kind": "type",
               "declarations": [
                 "export interface RowsSnapshot<R> {\n    readonly rows: readonly R[];\n    readonly changes: ReadonlyArray<RowChange<R>>;\n    readonly patch: RowsPatch<R>;\n    readonly reset: boolean;\n    readonly version: number;\n    readonly keyChanges: readonly KeyChange[];\n}"
-              ]
-            },
-            {
-              "name": "sameLiveValue",
-              "kind": "value",
-              "declarations": [
-                "export declare function sameLiveValue(left: unknown, right: unknown): boolean;"
               ]
             }
           ]
@@ -2912,68 +2828,6 @@
           ]
         },
         {
-          "subpath": "./schema-wire",
-          "audience": "extension",
-          "exports": [
-            {
-              "name": "deserializeSchema",
-              "kind": "value",
-              "declarations": [
-                "export declare function deserializeSchema(wire: WireSchema): SchemaDefinition<readonly AnyTable[]>;"
-              ]
-            },
-            {
-              "name": "serializeMigrationSteps",
-              "kind": "value",
-              "declarations": [
-                "export declare function serializeMigrationSteps(steps: readonly MigrationStep[]): WireMigrationStep[];"
-              ]
-            },
-            {
-              "name": "serializeSchema",
-              "kind": "value",
-              "declarations": [
-                "export declare function serializeSchema(definition: SchemaDefinition<readonly AnyTable[]>): WireSchema;"
-              ]
-            },
-            {
-              "name": "WireColumn",
-              "kind": "type",
-              "declarations": [
-                "export interface WireColumn {\n    readonly type: SchemaColumnType;\n    readonly isNullable: boolean;\n    readonly isUnique: boolean;\n    readonly integer?: true;\n    readonly declaredTypeName?: SchemaDeclaredType;\n    readonly sqlDomain?: SqlDomain;\n    readonly withoutTimeZone?: true;\n    readonly defaultSpec?: ColumnDefault;\n    readonly nativeDefaultValue?: bigint | Uint8Array;\n    readonly generatedSpec?: ColumnGenerated;\n    readonly renamedFromName?: string;\n    readonly reference?: {\n        table: string;\n        column: string;\n        onDelete: ReferentialAction;\n        enforced?: boolean;\n    };\n    readonly enumValues?: readonly string[];\n    readonly backfillValue?: boolean | number | string | Date;\n    readonly nativeBackfillValue?: bigint | Uint8Array;\n}"
-              ]
-            },
-            {
-              "name": "WireMigrationStep",
-              "kind": "type",
-              "declarations": [
-                "export type WireMigrationStep = {\n    kind: \"create-table\";\n    table: WireTable;\n} | {\n    kind: \"add-column\";\n    tableName: string;\n    columnName: string;\n    definition: WireColumn;\n} | {\n    kind: \"rename-column\";\n    tableName: string;\n    from: string;\n    to: string;\n} | {\n    kind: \"widen-nullable\";\n    tableName: string;\n    columnName: string;\n} | {\n    kind: \"tighten-nullable\";\n    tableName: string;\n    columnName: string;\n} | {\n    kind: \"drop-column\";\n    tableName: string;\n    columnName: string;\n} | {\n    kind: \"drop-table\";\n    tableName: string;\n} | {\n    kind: \"set-auto-increment\";\n    tableName: string;\n    columnName: string;\n    enabled: boolean;\n} | {\n    kind: \"widen-enum\";\n    tableName: string;\n    columnName: string;\n    enumValues: string[] | null;\n} | {\n    kind: \"alter-default\";\n    tableName: string;\n    columnName: string;\n    defaultValue: ColumnDefault | null;\n    nativeDefaultValue?: bigint | Uint8Array | null;\n} | {\n    kind: \"alter-generated\";\n    tableName: string;\n    columnName: string;\n    generatedValue: ColumnGenerated | null;\n} | {\n    kind: \"alter-foreign-keys\";\n    tableName: string;\n    foreignKeys: Extract<MigrationStep, {\n        kind: \"alter-foreign-keys\";\n    }>[\"foreignKeys\"];\n} | {\n    kind: \"create-index\";\n    tableName: string;\n    index: NormalizedTableIndex;\n} | {\n    kind: \"drop-index\";\n    tableName: string;\n    indexName: string;\n} | {\n    kind: \"replace-view\";\n    view: WireView;\n} | {\n    kind: \"drop-view\";\n    viewName: string;\n};"
-              ]
-            },
-            {
-              "name": "WireSchema",
-              "kind": "type",
-              "declarations": [
-                "export interface WireSchema {\n    readonly tables: readonly WireTable[];\n    readonly views?: readonly WireView[];\n}"
-              ]
-            },
-            {
-              "name": "WireTable",
-              "kind": "type",
-              "declarations": [
-                "export interface WireTable {\n    readonly name: string;\n    readonly columns: Record<string, WireColumn>;\n    readonly primaryKey?: readonly string[];\n    readonly foreignKeys?: readonly TableForeignKey[];\n    readonly checks?: readonly TableCheck[];\n    readonly indexes?: readonly TableIndex[];\n}"
-              ]
-            },
-            {
-              "name": "WireView",
-              "kind": "type",
-              "declarations": [
-                "export interface WireView {\n    readonly name: string;\n    readonly sql: string;\n    readonly columns: Record<string, WireColumn>;\n}"
-              ]
-            }
-          ]
-        },
-        {
           "subpath": "./snapshots",
           "audience": "application",
           "exports": [
@@ -3020,13 +2874,6 @@
               ]
             },
             {
-              "name": "SNAPSHOT_TRANSFER_BYTES",
-              "kind": "value",
-              "declarations": [
-                "SNAPSHOT_TRANSFER_BYTES: number"
-              ]
-            },
-            {
               "name": "SnapshotApi",
               "kind": "type",
               "declarations": [
@@ -3038,13 +2885,6 @@
               "kind": "type-and-value",
               "declarations": [
                 "export declare class SnapshotBudgetError extends MinnowError {\n    readonly bytes: number;\n    readonly code = \"MINNOW_SNAPSHOT_BUDGET\";\n    constructor(bytes: number);\n}"
-              ]
-            },
-            {
-              "name": "SnapshotClient",
-              "kind": "type-and-value",
-              "declarations": [
-                "export declare class SnapshotClient implements SnapshotApi {\n    readonly call: SnapshotRpc;\n    readonly keepAlive: () => () => void;\n    constructor(call: SnapshotRpc, keepAlive?: () => () => void);\n    exportSnapshot(options?: SnapshotExportOptions): Promise<Uint8Array>;\n    exportSnapshotStream(options?: SnapshotExportOptions): AsyncGenerator<Uint8Array, void, void>;\n    importSnapshot(bytes: Uint8Array, options?: SnapshotImportOptions): Promise<void>;\n    importSnapshotStream(source: AsyncIterable<Uint8Array>, options?: SnapshotImportOptions): Promise<void>;\n}"
               ]
             },
             {
@@ -3087,20 +2927,6 @@
               "kind": "type",
               "declarations": [
                 "export interface SnapshotImportProgress {\n    readonly phase: \"blocks\" | \"catalog\" | \"done\";\n    readonly writtenBytes: number;\n    readonly totalBytes: number;\n}"
-              ]
-            },
-            {
-              "name": "SnapshotOp",
-              "kind": "type",
-              "declarations": [
-                "export type SnapshotOp = \"snapshotExportOpen\" | \"snapshotExportRead\" | \"snapshotExportClose\" | \"snapshotImportOpen\" | \"snapshotImportWrite\" | \"snapshotImportFinish\" | \"snapshotImportAbort\";"
-              ]
-            },
-            {
-              "name": "SnapshotRpc",
-              "kind": "type",
-              "declarations": [
-                "export type SnapshotRpc = (op: SnapshotOp, args: readonly WireValue[], signal?: AbortSignal) => Promise<unknown>;"
               ]
             },
             {
@@ -3166,20 +2992,6 @@
               ]
             },
             {
-              "name": "DEFAULT_DELETE_IN_USE_TIMEOUT_MS",
-              "kind": "value",
-              "declarations": [
-                "DEFAULT_DELETE_IN_USE_TIMEOUT_MS = 1000"
-              ]
-            },
-            {
-              "name": "DEFAULT_IDB_PROBE_TIMEOUT_MS",
-              "kind": "value",
-              "declarations": [
-                "DEFAULT_IDB_PROBE_TIMEOUT_MS = 1000"
-              ]
-            },
-            {
               "name": "deleteDatabase",
               "kind": "value",
               "declarations": [
@@ -3208,13 +3020,6 @@
               ]
             },
             {
-              "name": "INDEXEDDB_PREFIX",
-              "kind": "value",
-              "declarations": [
-                "INDEXEDDB_PREFIX = \"minnow-core:\""
-              ]
-            },
-            {
               "name": "LegacyDataError",
               "kind": "type-and-value",
               "declarations": [
@@ -3233,13 +3038,6 @@
               "kind": "type",
               "declarations": [
                 "export interface ListDatabasesOptions {\n    readonly probeTimeoutMs?: number;\n}"
-              ]
-            },
-            {
-              "name": "OPFS_NAMESPACE",
-              "kind": "value",
-              "declarations": [
-                "OPFS_NAMESPACE = \"minnow-core\""
               ]
             },
             {
@@ -3353,20 +3151,6 @@
               ]
             },
             {
-              "name": "DEFAULT_DELETE_IN_USE_TIMEOUT_MS",
-              "kind": "value",
-              "declarations": [
-                "DEFAULT_DELETE_IN_USE_TIMEOUT_MS = 1000"
-              ]
-            },
-            {
-              "name": "DEFAULT_IDB_DELETE_BLOCKED_MS",
-              "kind": "value",
-              "declarations": [
-                "DEFAULT_IDB_DELETE_BLOCKED_MS = 5000"
-              ]
-            },
-            {
               "name": "deleteIndexedDbDatabase",
               "kind": "value",
               "declarations": [
@@ -3388,10 +3172,10 @@
               ]
             },
             {
-              "name": "INDEXEDDB_PREFIX",
-              "kind": "value",
+              "name": "IdbDatabaseLike",
+              "kind": "type",
               "declarations": [
-                "INDEXEDDB_PREFIX = \"minnow-core:\""
+                "export interface IdbDatabaseLike {\n    transaction(stores: readonly string[], mode: \"readonly\" | \"readwrite\", durability: \"strict\" | \"relaxed\", body: (tx: IdbTransactionLike) => void): Promise<void>;\n    close(): void;\n}"
               ]
             },
             {
@@ -3435,13 +3219,6 @@
               ]
             },
             {
-              "name": "DEFAULT_DELETE_IN_USE_TIMEOUT_MS",
-              "kind": "value",
-              "declarations": [
-                "DEFAULT_DELETE_IN_USE_TIMEOUT_MS = 1000"
-              ]
-            },
-            {
               "name": "DeleteLockManagerLike",
               "kind": "type",
               "declarations": [
@@ -3460,13 +3237,6 @@
               "kind": "type",
               "declarations": [
                 "export interface DeleteOpfsDatabaseOptions {\n    readonly root?: OpfsRootDirectoryLike;\n    readonly locks?: DeleteLockManagerLike;\n    readonly inUseTimeoutMs?: number;\n    readonly signal?: AbortSignal;\n}"
-              ]
-            },
-            {
-              "name": "OPFS_NAMESPACE",
-              "kind": "value",
-              "declarations": [
-                "OPFS_NAMESPACE = \"minnow-core\""
               ]
             },
             {
@@ -3924,24 +3694,10 @@
               ]
             },
             {
-              "name": "DevtoolsTarget",
-              "kind": "type",
-              "declarations": [
-                "export interface DevtoolsTarget {\n    listTables(): Promise<TableDefinition[]>;\n    introspect?(): Promise<Catalog>;\n    describeCatalog?(options?: {\n        readonly signal?: AbortSignal;\n    }): Promise<DevtoolsCatalogDescription>;\n    query(sql: string, options?: QueryOptions): Promise<QueryResult>;\n    explain(sql: string): Promise<string>;\n    explainNative?(sql: string): Promise<DevtoolsExplainDescription>;\n    execute(sql: string): Promise<ExecuteResult>;\n    memoryStats?(options?: {\n        readonly signal?: AbortSignal;\n    }): Promise<DevtoolsMemoryStats>;\n    storageStats?(options?: {\n        readonly signal?: AbortSignal;\n    }): Promise<object>;\n    maintenanceStatus?(): Promise<object> | object;\n    checkIntegrityNative?(options?: DevtoolsCheckIntegrityOptions): Promise<DevtoolsIntegrityReport>;\n    reindex?(tableName?: string, indexName?: string, options?: {\n        readonly signal?: AbortSignal;\n    }): Promise<DevtoolsReindexReport>;\n}"
-              ]
-            },
-            {
               "name": "DevtoolsTheme",
               "kind": "type",
               "declarations": [
                 "export type DevtoolsTheme = \"system\" | \"light\" | \"dark\";"
-              ]
-            },
-            {
-              "name": "elementName",
-              "kind": "value",
-              "declarations": [
-                "elementName = \"minnow-devtools\""
               ]
             },
             {
@@ -4205,31 +3961,10 @@
               ]
             },
             {
-              "name": "MinnowKyselyDriver",
-              "kind": "type-and-value",
-              "declarations": [
-                "export declare class MinnowKyselyDriver implements Driver {\n    #private;\n    constructor(driver: MinnowSqlDriver, resultDecoding?: MinnowResultDecoding);\n    init(): Promise<void>;\n    acquireConnection(): Promise<DatabaseConnection>;\n    beginTransaction(connection: DatabaseConnection, settings: TransactionSettings): Promise<void>;\n    commitTransaction(connection: DatabaseConnection): Promise<void>;\n    rollbackTransaction(connection: DatabaseConnection): Promise<void>;\n    savepoint(connection: DatabaseConnection, savepointName: string, compileQuery: QueryCompiler[\"compileQuery\"]): Promise<void>;\n    rollbackToSavepoint(connection: DatabaseConnection, savepointName: string, compileQuery: QueryCompiler[\"compileQuery\"]): Promise<void>;\n    releaseSavepoint(connection: DatabaseConnection, savepointName: string, compileQuery: QueryCompiler[\"compileQuery\"]): Promise<void>;\n    releaseConnection(connection: DatabaseConnection): Promise<void>;\n    destroy(): Promise<void>;\n}"
-              ]
-            },
-            {
-              "name": "MinnowKyselyIntrospector",
-              "kind": "type-and-value",
-              "declarations": [
-                "export declare class MinnowKyselyIntrospector implements DatabaseIntrospector {\n    #private;\n    constructor(driver: MinnowSqlDriver);\n    getSchemas(): Promise<SchemaMetadata[]>;\n    getTables(options?: DatabaseMetadataOptions): Promise<TableMetadata[]>;\n}"
-              ]
-            },
-            {
               "name": "MinnowOperandType",
               "kind": "type",
               "declarations": [
                 "export type MinnowOperandType<DB, TB extends keyof DB, RE extends StringReference<DB, TB>> = ExtractTypeFromStringReference<DB, TB, RE> extends {\n    readonly __minnow_operand__: infer TOperand;\n} ? TOperand : never;"
-              ]
-            },
-            {
-              "name": "MinnowQueryCompiler",
-              "kind": "type-and-value",
-              "declarations": [
-                "export declare class MinnowQueryCompiler extends PostgresQueryCompiler {\n    #private;\n    constructor(schema?: SchemaDefinition<readonly AnyTable[]>);\n    compileQuery(node: RootOperationNode, queryId: QueryId): CompiledQuery;\n    protected visitSelectQuery(node: SelectQueryNode): void;\n    protected visitFunction(node: FunctionNode): void;\n    protected visitAggregateFunction(node: AggregateFunctionNode): void;\n    protected visitJoin(node: JoinNode): void;\n    protected visitJSONPath(node: JSONPathNode): void;\n    protected visitMatched(node: MatchedNode): void;\n    protected visitInsertQuery(node: InsertQueryNode): void;\n    protected visitUpdateQuery(node: UpdateQueryNode): void;\n    protected visitDeleteQuery(node: DeleteQueryNode): void;\n    protected visitOnConflict(node: OnConflictNode): void;\n    protected visitValueList(node: ValueListNode): void;\n    protected visitPrimitiveValueList(node: PrimitiveValueListNode): void;\n    protected visitSchemableIdentifier(node: SchemableIdentifierNode): void;\n    protected visitCreateTable(node: CreateTableNode): void;\n    protected visitDropTable(node: DropTableNode): void;\n    protected visitDropType(node: DropTypeNode): void;\n    protected visitDropView(node: DropViewNode): void;\n    protected visitDropIndex(node: DropIndexNode): void;\n    protected visitPrimaryKeyConstraint(node: PrimaryKeyConstraintNode): void;\n    protected visitUniqueConstraint(node: UniqueConstraintNode): void;\n    protected visitForeignKeyConstraint(node: ForeignKeyConstraintNode): void;\n    protected getAutoIncrement(): string;\n    protected visitColumnDefinition(node: ColumnDefinitionNode): void;\n    protected visitCreateIndex(node: CreateIndexNode): void;\n    protected visitCreateView(node: CreateViewNode): void;\n    protected visitAlterTable(node: AlterTableNode): void;\n}"
               ]
             },
             {

@@ -355,6 +355,40 @@ export const AGG_GROWTH_REACH = [
   "one group copied many values",
 ] as const;
 
+/** next/exec/agg/state-transitions.test.ts: float8_accum's state, one update at a time. */
+export const AGG_TRANSITION_REACH = [
+  "flat",
+  "dictionary",
+  "constant",
+  "NULL",
+  "selection",
+  "groups grow",
+  "ordinary values",
+  "special values",
+  "near 2^400 values",
+  "overflow values",
+  "Sxx overflow",
+] as const;
+
+/** next/exec/agg/state-transitions.test.ts: where a state's allocation was refused. */
+export const AGG_REFUSAL_REACH = [
+  "refused first",
+  "refused with buffers held",
+  "complete",
+] as const;
+
+/** next/exec/agg/hash-bound.test.ts: the shapes whose certified workspace was checked. */
+export const AGG_HASH_BOUND_REACH = [
+  "flat keys",
+  "dictionary keys",
+  "composite key",
+  "NULL key",
+  "most groups",
+  "groups arrive over batches",
+  "text MIN/MAX",
+  "exact sums",
+] as const;
+
 /** next/testing/recursive-phase-pglite.test.ts: recursive queries beside a step with a phase. */
 export const RECURSIVE_PHASE_REACH = [
   "JOIN",
@@ -4915,10 +4949,13 @@ export const RECURSIVE_LIFECYCLE_REACH = [
   "append failure",
   "read failure",
   "consumer failure",
+  "consumer throw",
+  "abort before push",
   "streaming step",
   "repeated step",
   "borrow fence",
   "fault cleanup",
+  "synchronous throw",
   "returned all bytes",
 ] as const;
 
@@ -5010,7 +5047,6 @@ export const AGGREGATE_PROGRESS_REACH = [
   "cancelled credit wait",
   "competing holder releases",
   "no shared growth headroom",
-  "numeric promotion",
   "private resize",
   "codebook translation growth",
   "tuple growth",
@@ -5480,6 +5516,25 @@ export const WINDOW_TOPK_LIFECYCLE_REACH = [
   "queued loan cancellation",
   "complete legacy step refused",
   "zero resources",
+] as const;
+
+/** next/exec/window-transfer.test.ts: the routes and ends whose batches were counted back. */
+export const WINDOW_TRANSFER_REACH = [
+  "top rows",
+  "grouped rows",
+  "sort",
+  "finished",
+  "cancelled before a push",
+  "cancelled in a push",
+  "spill failed",
+  "a row store threw",
+  "top rows refused",
+  "top rows refused, then top rows took",
+  "top rows refused, then top rows refused",
+  "grouped rows refused",
+  "grouped rows refused, then top rows took",
+  "grouped rows refused, then top rows refused",
+  "a push after the end",
 ] as const;
 
 export const SQL_ALIAS_ISOLATION_REACH = [
@@ -6392,6 +6447,24 @@ export const WINDOW_FLAGS_REACH = [
   "kept, grouped path",
 ] as const;
 
+/**
+ * next/exec/window.test.ts: frames served although the row's peer group does not fit, with small
+ * groups after it or not; frames that need the whole group; and, over small groups, a start that
+ * is still unknown when the next rows are read.
+ */
+export const WINDOW_PEERS_REACH = [
+  ...["rows", "groups", "range"].flatMap((unit) => [
+    `${unit}, later groups`,
+    `${unit}, a large second group`,
+    `${unit}, start past the end`,
+  ]),
+  ...["no-others", "current-row", "group", "ties"].flatMap((exclude) => [
+    ...["rows", "groups", "range"].map((unit) => `${unit}, ${exclude}`),
+    `from the start, ${exclude}`,
+  ]),
+  "refused",
+] as const;
+
 /** Window queries at table sizes around the memory limit (testing/window-memory-sweep.test.ts). */
 export const WINDOW_MEMORY_REACH = [
   "in memory",
@@ -6494,6 +6567,27 @@ export const STAR_SQL_REACH = [
   "descending",
   "aggregate order",
   "lexical top-N",
+] as const;
+
+/** One to eight dimension joins, each with the statement forms that can change its answer. */
+export const STAR_JOIN_COUNT_REACH = [
+  "ordered",
+  "ties",
+  "row order",
+  "filtered",
+  "parameter",
+  "overflow",
+  "division by zero",
+  "cast error",
+  "small cap",
+  "cancel",
+  "one to three joins",
+  "four to eight joins",
+  "error 22003",
+  "error 22012",
+  "error 22P02",
+  "answered under a cap",
+  "refused under a cap",
 ] as const;
 
 export const STAR_EDGE_REACH = ["ready", "blocked", "cancel", "map-error", "push-error"] as const;
@@ -13166,6 +13260,7 @@ export const SET_OPERATION_TYPES_REACH = [
   "one key",
   "two keys",
   "a chain of UNION in one aggregation",
+  "correlated lateral below set operation",
 ] as const;
 
 /** Set operations against PostgreSQL (set-operation-differential). */
@@ -16229,63 +16324,13 @@ export const QUERY_INDEX_SEEN_REACH = [
   "zero ownership",
 ] as const;
 
-export const B9_STAR_FLOAT_DEMAND_REACH = [
-  "native bits or exact error",
-  "same plan deterministic",
-  "finite extremes",
-  "NaN",
-  "infinities",
-  "signed zero",
-  "all NULL",
-] as const;
-
-export const B9_STAR_SHAPE_REACH = [
-  "composite keys",
-  "AVG transition",
-  "additional SUM",
-  "ordered aggregate",
-  "volatile plan",
-] as const;
-
-export const B9_STAR_BUCKET_REACH = [
-  "native transition order",
-  "multiple native chunks",
-  "PostgreSQL bags",
-  "nullable groups",
-  "strict key misses",
-  "bounded empty bucket steps",
-  "all credit returned",
-] as const;
-
-export const B9_STAR_LOOKUP_SQL_REACH = [
-  "native unordered row order",
-  "ordinary SQL sink reached",
-  "native float bits",
-  "PostgreSQL groups",
-  "reversed source ordinals",
-  "forward source ordinals",
-  "NULL grouping values",
-  "all ownership returned",
-] as const;
-
-export const B9_STAR_PRESSURE_REACH = [
-  "sparse buckets keep native state",
-  "dense resident sink",
-  "exact default bits",
-  "64 MiB cap",
-  "cancelled native wait",
-  "no hold while waiting",
-  "uncontended completion",
-  "all credit returned",
-] as const;
-
-/** Ordinary owner's bound TEXT must reach the exact-order star without weakening input demand. */
-export const B9_STAR_BOUND_TEXT_REACH = [
+/** Ordinary owner's bound TEXT must reach the star dictionary path without weakening input demand. */
+export const STAR_BOUND_TEXT_REACH = [
   "explicit TEXT slot",
   "owner normalized literal",
   "PGlite exact ordered bags",
   "same native bits",
-  "lookup and proof route reached",
+  "dictionary and proof route reached",
   "NULL binding",
   "string binding",
   "empty binding",
@@ -16295,7 +16340,7 @@ export const B9_STAR_BOUND_TEXT_REACH = [
 ] as const;
 
 /** Invalid parameter forms must not add optional dictionary proof reads. */
-export const B9_STAR_TEXT_DEMAND_REACH = [
+export const STAR_TEXT_DEMAND_REACH = [
   "missing",
   "NUL",
   "bool",
@@ -16306,51 +16351,19 @@ export const B9_STAR_TEXT_DEMAND_REACH = [
   "no optional proof demand",
 ] as const;
 
-/** Bound TEXT cannot enable a different dictionary recipe or ancestor family. */
-export const B9_STAR_TEXT_SCOPE_REACH = [
+/** Bound TEXT keeps unsupported parameter/ancestor families generic while supporting dictionary shapes. */
+export const STAR_TEXT_SCOPE_REACH = [
   "one join",
   "two joins",
   "AVG",
   "COUNT only",
+  "non-TEXT parameter",
   "parameter LIMIT",
   "computed sort",
+  "left join",
+  "dictionary route reached",
   "exact native fallback",
   "no optional proof demand",
-] as const;
-
-export const B9_STAR_SOURCE_DEMAND_REACH = [
-  "facts fail before A and B demand",
-  "A fails before B demand",
-  "native source phase order",
-  "finite prefix forwards B failure",
-  "multiple B batches",
-  "PGlite22003",
-  "native22003",
-  "selected lookup no fault",
-  "native stops before late B failure",
-  "lookup retains22003",
-  "zero charges",
-] as const;
-
-/** Staging preserves prefix demand without changing native duplicate/NULL visitation. */
-export const B9_STAR_STAGED_PREFIX_REACH = [
-  "skipped staged A",
-  "staged NULL payload",
-  "duplicate B visits",
-  "nonmonotonic query IDs",
-  "bounded prefix steps",
-  "native B A fact order",
-  "all credit returned",
-] as const;
-
-/** Constructor census observes native backing capacities before allocation returns. */
-export const B9_STAR_BACKING_REACH = [
-  "actual backing independent of charges",
-  "A and B sidecars",
-  "8 MiB cap",
-  "multiple fact batches",
-  "matrix domain",
-  "all credit returned",
 ] as const;
 
 /** Flat TEXT batches intern keys in one loop and grow exactly as the per-row route. */
@@ -17901,6 +17914,19 @@ export const WINDOW_INTERVAL_REACH = [
   "22008",
   "22013",
   "42P20",
+] as const;
+
+/**
+ * next/exec/window-pglite.test.ts: RANGE frames with offsets PostgreSQL refuses for some rows.
+ * "start first" and "end first": one bound has a negative offset and the other a long one, and
+ * the frame's readers begin at that bound. "overflow": the offset takes a key of the data past
+ * the timestamp range. "late date": a date past it.
+ */
+export const WINDOW_FAULT_REACH = [
+  ...["answered", "22008", "22013"],
+  ...["start first, 22008", "start first, 22013", "end first, 22008", "end first, 22013"],
+  ...["overflow, answered", "overflow, 22008", "overflow, 22013"],
+  ...["late date, 22008"],
 ] as const;
 
 /** next/testing/collation-pglite.test.ts: where a derived collation is used, and its refusals. */

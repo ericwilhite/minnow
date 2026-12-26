@@ -563,8 +563,12 @@ describe("a terminated hung worker that the browser frees late", () => {
 });
 
 describe("Target 2 (P0): hung remote owner is bounded to 10-15 s instead of ~45.5 s", () => {
-  it("at production timings, fails cleanly around 13.5 s with at most 1 dead-owner handshake probe", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  it.each([
+    ["the wall clock runs on", 0],
+    ["the wall clock is set back an hour", -3_600_000],
+    ["the wall clock is set forward an hour", 3_600_000],
+  ])("fails around 13.5 s after 1 dead-owner handshake while %s", async (_name, jumpMs) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
     try {
       const registry = new TestLockRegistry();
       const ownerCtx = registry.context();
@@ -632,7 +636,7 @@ describe("Target 2 (P0): hung remote owner is bounded to 10-15 s instead of ~45.
 
       // Remote owner hangs now.
       hung = true;
-      const startedAt = Date.now();
+      const startedAt = performance.now();
       const result = {
         settledAt: null as number | null,
         handshakesAtSettle: null as number | null,
@@ -652,13 +656,15 @@ describe("Target 2 (P0): hung remote owner is bounded to 10-15 s instead of ~45.
         })
         .promise.catch((error: unknown) => {
           result.caught = error;
-          result.settledAt = Date.now();
+          result.settledAt = performance.now();
           result.handshakesAtSettle = handshakesAfterHang;
           result.brokerConnectsAtSettle = brokerConnects;
         });
 
       // Advance 15_000 ms (the upper bound of the 10-15 s F9 target).
-      await vi.advanceTimersByTimeAsync(15_000);
+      await vi.advanceTimersByTimeAsync(1_000);
+      vi.setSystemTime(Date.now() + jumpMs);
+      await vi.advanceTimersByTimeAsync(14_000);
       await Promise.race([read, Promise.resolve()]);
 
       expect(result.caught).toBeInstanceOf(OwnerUnreachableError);
@@ -892,7 +898,7 @@ describe("Target 4 (P1): liveness lock is awaited before BEGIN/cursor and actual
 
 describe("Target 5 (P1): 3+ tab reconnection storm wakes immediately on registered during settleSkew", () => {
   it("wakes waiting tabs immediately when registered arrives during the 200 ms skew window instead of sleeping 1.2 s", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
     try {
       const registry = new TestLockRegistry();
       let brokerPort: MessagePort | null = null;

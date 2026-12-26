@@ -36,24 +36,42 @@ for the semver and stored-format compatibility policy.
 **API names and types**
 
 - **Canonical 1.0 names (`@minnowdb/core`, `@minnowdb/devtools`).** The public API drops its
-  `Native` prefix. Rename on upgrade: `openNativeOwner` → `openOwner`,
-  `NativeBootOptions` → `OwnerBootOptions`, `NativeOwner` → `Owner`, `connectNativeClient` →
-  `connectClient`, `NativeClientConnectionOptions` → `ClientConnectionOptions`,
-  `connectNativeWorkerClient` → `connectWorkerClient`, `NativeWorkerClientOptions` →
-  `WorkerClientOptions`, `installNativeOwnerWorker` → `installOwnerWorker`, `NativeWorkerScope`
-  → `OwnerWorkerScope`, `installNativeBroker` → `installBroker`, `NativeLiveStore` → `LiveStore`,
-  `NativeKeyedLiveStore` → `KeyedLiveStore`, `NativeLiveOptions` → `LiveStoreOptions`,
-  `NativeLiveDriver` → `LiveDriver`, `NativeStoreSnapshot` → `LiveStoreSnapshot`,
-  `NativeLiveState` → `LiveState`, `NativeLiveSnapshot` → `LiveSnapshot`; in
+  `Native` prefix. Rename on upgrade: `NativeBootOptions` → `OwnerBootOptions`,
+  `connectNativeClient` → `connectClient`, `NativeClientConnectionOptions` →
+  `ClientConnectionOptions`, `connectNativeWorkerClient` → `connectWorkerClient`,
+  `NativeWorkerClientOptions` → `WorkerClientOptions`, `installNativeOwnerWorker` →
+  `installOwnerWorker`, `NativeWorkerScope` → `OwnerWorkerScope`, `installNativeBroker` →
+  `installBroker`, `NativeLiveStore` → `LiveStore`, `NativeKeyedLiveStore` → `KeyedLiveStore`,
+  `NativeLiveOptions` → `LiveStoreOptions`, `NativeLiveDriver` → `LiveDriver`,
+  `NativeStoreSnapshot` → `LiveStoreSnapshot`, `NativeLiveSnapshot` → `LiveSnapshot`; in
   `@minnowdb/devtools`, `NativeDevtoolsAttachable` → `DevtoolsClient`, `DevtoolsNativeResult` →
   `DevtoolsResult`, `DevtoolsNativeLiveStore` → `DevtoolsLiveStore`.
 - **Renamed field (`@minnowdb/core`).** The result of `classifyError()` now has `sqlState` instead of
   `sqlstate`, to match the errors.
-- **Removed exports (`@minnowdb/core`).** The deprecated `LiveQuery` type is gone (use `LiveStore`),
-  and so are the unused `ClientOptions` and `RelayLifecycle` types. `@minnowdb/core/schema` now
-  exports only the schema DSL, its row types, and `typedTable`; use `db.migrate()` instead of the
-  migration planner functions. The `@minnowdb/core/worker/*` entries no longer export page helpers
-  such as `deleteDatabase` and `listDatabases`; import them from `@minnowdb/core/storage/*`.
+- **Removed exports (`@minnowdb/core`, `@minnowdb/devtools`, `@minnowdb/kysely`).**
+  These names were internal. Use the replacement:
+  - `openNativeOwner`, `NativeOwner` → `MinnowDatabase.open()`, or `installOwnerWorker()` in a worker.
+  - `subscribeClientStatus(client, listener)` → `client.onStatusChange(listener)`.
+  - `DEFAULT_MEMORY_LIMIT_BYTES` → leave out `memoryLimitBytes`.
+  - `WritePathStats` → `StorageStats`. `LiveQuery` → `LiveStore`.
+  - `ClientLifecycle`, `ClientOptions`, `RelayLifecycle` → no replacement.
+  - `@minnowdb/core/schema-wire` and the migration planner functions of `@minnowdb/core/schema` →
+    `db.migrate()`. `@minnowdb/core/schema` now has only the schema DSL, its row types, and
+    `typedTable()`.
+  - `@minnowdb/core/live`: `NativeLiveState`, `LiveRows`, `LiveDelivery`, `LiveHandle`,
+    `liveValueBytes`, `sameLiveValue`, `prepareLiveError`, and the `LIVE_*` constants →
+    `db.liveQuery()`.
+  - `@minnowdb/core/snapshots`: `SnapshotClient`, `SnapshotOp`, `SnapshotRpc`, and
+    `SNAPSHOT_TRANSFER_BYTES` → `db.exportSnapshot()`, `db.importSnapshot()`, and their stream forms.
+  - `@minnowdb/core/json`: `parsePortableJson` → `parseJson`.
+  - `@minnowdb/core/storage/*`: `OPFS_NAMESPACE`, `INDEXEDDB_PREFIX`, and the `DEFAULT_*_MS` timeouts →
+    `listDatabases()`, `deleteDatabase()`, and their options.
+  - `@minnowdb/core/worker/*`: page helpers such as `deleteDatabase` and `listDatabases` → import them
+    from `@minnowdb/core/storage/*`.
+  - `@minnowdb/devtools`: `DevtoolsTarget` → `DevtoolsAttachable`. `elementName` → the text
+    `"minnow-devtools"`.
+  - `@minnowdb/kysely`: `MinnowKyselyDriver`, `MinnowKyselyIntrospector`, `MinnowQueryCompiler` →
+    `createKysely()` or `MinnowDialect`.
 - **`typedTable()` reads (`@minnowdb/core`).** `rows()` is replaced by `get(key)` and
   `all({ where, orderBy, limit })`. `update()` and `delete()` refuse duplicate keys.
 - **Core is a peer dependency (`@minnowdb/kysely`, `@minnowdb/react`, `@minnowdb/export`,
@@ -300,6 +318,8 @@ for the semver and stored-format compatibility policy.
   `OR` of equalities no longer compare every pair of rows. This includes `UPDATE ... FROM` and
   `DELETE ... USING`. A join of wide rows that does not fit in memory no longer copies the rows of its
   other side again for each part of the result.
+  A `GROUP BY` over four to eight joins on text primary keys takes about half the time when the joined
+  tables have more than about 500 rows.
 - **Filters and subqueries (`@minnowdb/core`).** A filter on a `GROUP BY` or `PARTITION BY` column reaches
   the table inside a subquery. A CTE, view, or subquery used several times is computed once. Planning
   nested `EXISTS` no longer doubles with each level.
@@ -377,10 +397,13 @@ for the semver and stored-format compatibility policy.
   and no longer hangs among many requests.
 - **Live queries (`@minnowdb/core`).** They no longer miss some updates to columns outside the primary
   key. When memory is short for a moment, they keep their last result and run again; the error shows
-  only after five seconds.
+  only after five seconds. After a tab gave up on a hung owner, its live queries stayed on old data
+  until the next request; they now follow again by themselves when an owner answers.
 - **Tabs and connections (`@minnowdb/core`).** Safari recovers from a frozen database worker and no
-  longer stalls when tabs reload. A write whose connection ended with nothing stored runs again, once.
-  Records of closed tabs are removed. Dropped cursors and live stores no longer hold memory.
+  longer stalls when tabs reload. A hung owner is also found when the computer's clock is set back;
+  before, requests could wait for as long as the clock had moved. A write whose connection ended with
+  nothing stored runs again, once. Records of closed tabs are removed. Dropped cursors and live stores
+  no longer hold memory.
 - **Imports and exports (`@minnowdb/core`).** A storage error during `importSnapshot()`, or an export
   beside it, could leave every later query without an answer or failing. The database now opens itself
   again.

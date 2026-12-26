@@ -19,7 +19,7 @@ import { limitSamples, recordedLimits } from "./lib/browser-perf-limits.mts";
 import { browserWorkload } from "./lib/browser-perf-workload.mts";
 
 const [variantName, ...files] = process.argv.slice(2);
-const variant = MINNOW_VARIANTS.find((name) => name !== "legacy" && name === variantName);
+const variant = MINNOW_VARIANTS.find((name) => name === variantName);
 if (variant === undefined || files.length === 0)
   throw new Error("Usage: browser-perf-limits.mts next-opfs|next-idb <cells.jsonl>...");
 

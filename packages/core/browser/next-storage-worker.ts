@@ -1,4 +1,6 @@
 import { ChaosRequestGate, gatedChaosPoster } from "./next-storage-gate.js";
+import { storageImage, writeLegacyDatabase } from "./next-storage-legacy.js";
+import type { ChooseResult } from "./next-storage-run.js";
 import { buildListedReopenSpace, openListedReopen } from "./next-storage-listed-reopen.js";
 let reopenClose: (() => Promise<void>) | null = null;
 /**
@@ -62,6 +64,7 @@ export type NextStorageRequest = {
   | { readonly op: "listed-reopen-close" }
   | { readonly op: "conformance"; readonly prefix: string }
   | { readonly op: "choose"; readonly name?: string }
+  | { readonly op: "refuse-legacy"; readonly name: string; readonly fixture: unknown }
   | { readonly op: "idb-scenarios" }
   | { readonly op: "publish-loop"; readonly dir: string; readonly rounds: number }
   | {
@@ -570,23 +573,32 @@ async function heavySample(count: number): Promise<void> {
   }
 }
 
+async function choose(name: string): Promise<ChooseResult> {
+  try {
+    const chosen = await chooseBackend(name);
+    return { kind: chosen.kind, opfsRefused: chosen.opfsRefused, error: null };
+  } catch (error) {
+    const failure = error as Error & { store?: string; location?: string };
+    return {
+      kind: null,
+      opfsRefused: null,
+      error: { name: failure.name, store: failure.store, location: failure.location },
+    };
+  }
+}
+
 async function handle(request: NextStorageRequest): Promise<unknown> {
   store = request.store ?? "opfs";
   serializeIdb = request.serialize ?? true;
   switch (request.op) {
-    case "choose": {
-      try {
-        const chosen = await chooseBackend(request.name ?? `choose-${String(Date.now())}`);
-        return { kind: chosen.kind, opfsRefused: chosen.opfsRefused, error: null };
-      } catch (error) {
-        const failure = error as Error & { store?: string; location?: string };
-        return {
-          kind: null,
-          opfsRefused: null,
-          error: { name: failure.name, store: failure.store, location: failure.location },
-        };
-      }
+    case "refuse-legacy": {
+      await writeLegacyDatabase(store, request.name, request.fixture);
+      const before = await storageImage();
+      const result = await choose(request.name);
+      return { result, before, after: await storageImage() };
     }
+    case "choose":
+      return choose(request.name ?? `choose-${String(Date.now())}`);
     case "idb-scenarios": {
       // The same scenarios on the platform's IndexedDB and on the simulator: they must agree.
       const name = `next-test:scenarios-${String(Date.now())}-${String(Math.random()).slice(2, 8)}`;

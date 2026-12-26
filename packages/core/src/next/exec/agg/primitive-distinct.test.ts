@@ -390,7 +390,6 @@ it("checkpoints high-cardinality DISTINCT members in batched spill pages without
     { arena, input, params: { slots: [] } },
     hashGrant,
     new CollectSink(),
-    { typedLayout: false, packedAverages: false, packedIntegers: false },
   );
 
   try {

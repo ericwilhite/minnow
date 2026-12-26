@@ -55,7 +55,7 @@ import { compileTextInputCast, compileTimestampToTime } from "./text-input.js";
 import { VarlenTextOut } from "./text.js";
 import { castRefusal } from "./bindings.js";
 import { EnumCast } from "./enum.js";
-import { coefficientAt, scaleAt, specialAt, type DecimalData } from "./numeric.js";
+import { coefficientAt, rint, scaleAt, specialAt, type DecimalData } from "./numeric.js";
 import {
   IDENTITY,
   isValidSlot,
@@ -71,12 +71,6 @@ import {
 
 const MICROS_PER_DAY_BIG = BigInt(MICROS_PER_DAY);
 const FLOAT4_MAX = 3.4028234663852886e38;
-
-/** Round half to even (C's rint in the default rounding mode). */
-function rint(x: number): number {
-  const r = Math.round(x);
-  return r - x === 0.5 && r % 2 !== 0 ? r - 1 : r;
-}
 
 type Reader = (row: number) => number | bigint;
 
@@ -994,7 +988,7 @@ export function compileCast(
       case "int32":
         if (from.kind === "int32" && from.bits === type.bits) return input;
         // Widening int2 → int4 keeps every value; the node must still carry the target type,
-        // since calls bind their overload from their arguments' compiled types (R19).
+        // since calls bind their overload from their arguments' compiled types.
         if (from.kind === "int32" && type.bits === 32) return new Retype(type, input);
         return new ToInt32(type, input, arena);
       case "int64":

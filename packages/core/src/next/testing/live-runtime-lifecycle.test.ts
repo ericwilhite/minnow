@@ -423,9 +423,9 @@ describe("native live registration and dependency lifetimes", () => {
           },
         });
       });
-      const now = Date.now.bind(Date);
+      const now = performance.now.bind(performance);
       let ahead = 0;
-      const clock = vi.spyOn(Date, "now").mockImplementation(() => now() + ahead);
+      const clock = vi.spyOn(performance, "now").mockImplementation(() => now() + ahead);
       const seen: string[] = [];
       let handle: ClientLiveHandle | undefined;
       const rows = 1 + (seed % 5);

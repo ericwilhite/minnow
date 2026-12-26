@@ -1,7 +1,7 @@
 import { writerViewSource } from "./writer-view.js";
 import { WriterInventoryRequiredError } from "./writer-inventory.js";
 /**
- * Ruling R25: each published root references a paged, offset-sorted list of the exact extents it
+ * Each published root references a paged, offset-sorted list of the exact extents it
  * reaches, so startup rebuilds free space from the current and previous roots' lists (two reads
  * of O(extents / LIST_PAGE_EXTENTS) pages) instead of walking every group root.
  *
@@ -21,7 +21,7 @@ import { WriterInventoryRequiredError } from "./writer-inventory.js";
  * falls in: those are read, edited, re-split (or merged with a small neighbour) and written as new
  * blobs through the publication's own writer; every other page is shared with the previous list
  * by reference. The replaced pages' extents, once no page of the new list lives in them, are
- * retired by the same publication (R8: held while the previous root or a pin reaches them). What
+ * retired by the same publication (held while the previous root or a pin reaches them). What
  * `prepare` builds is provisional: `commit` installs it, `abort` drops it. A keeper is built from
  * the durable root's list at open, never from earlier callbacks (a sink that failed mid-publication
  * is rebuilt by reopening).

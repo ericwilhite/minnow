@@ -636,7 +636,7 @@ function literalMatcher(cp: number, insensitive: boolean): CharPredicate {
   return (c) => c === cp || foldLower(c) === low;
 }
 
-export interface RegexMatchResult {
+interface RegexMatchResult {
   readonly index: number;
   readonly groups: ReadonlyArray<string | undefined>;
 }

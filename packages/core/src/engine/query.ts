@@ -1269,8 +1269,8 @@ const createTableTypeNames: ReadonlyMap<string, SqlColumnType> = new Map([
   ["DATETIME", "datetime"],
 ]);
 
-// Numeric type words by PostgreSQL's canonical name, recorded with text widths for the new core's
-// lowering only (next/DECISIONS.md C5). `FLOAT(p ≤ 24)` is real.
+// Numeric type words by PostgreSQL's canonical name, recorded with text widths for
+// lowering only. `FLOAT(p ≤ 24)` is real.
 const declaredNumericNames = new Map<string, DeclaredNumericTypeName>(
   (
     [
@@ -1286,7 +1286,7 @@ let recordDeclaredTypes = false;
 
 /**
  * Runs `compile` with `declaredTypeName` / `declaredLength` on numeric and character column
- * definitions and CAST targets (C5, R17.4), and with PostgreSQL's end of a `--` comment: a line
+ * definitions and CAST targets, and with PostgreSQL's end of a `--` comment: a line
  * feed or a carriage return (`tokenize`).
  * For lowering only: outside it, compiled plans are exactly as before.
  */
@@ -1334,7 +1334,7 @@ export function registerSharedCte(label: string, body: CompiledQuery): SharedCte
 /**
  * Whether the current compilation runs under `compileWithDeclaredTypes`. There the parser and
  * optimizer keep typed expressions instead of folding them with the current engine's number
- * semantics (lowering folds after overload resolution; review B6-p2a finding 2).
+ * semantics (lowering folds after overload resolution).
  */
 export function declaredTypesActive(): boolean {
   return recordDeclaredTypes;
@@ -5409,7 +5409,7 @@ export function createPreparedQuery(
 
 /**
  * The shape passes `createPreparedColumnarQuery` runs before binding, in the same order, for the
- * new core's lowering, which binds against its own catalog: pending wildcard shapes, source
+ * 1.0 lowering, which binds against its own catalog: pending wildcard shapes, source
  * column aliases, NATURAL joins, qualified and DISTINCT wildcards, grouped references, then the
  * grouping check. WITH TIES and the statement clock stay in the plan (the IR has both).
  */

@@ -199,21 +199,13 @@ import { probeDictionaryGroups } from "./agg/dictionary-probe.js";
 import { starDictionaryShape, type StarDictionaryShape } from "./star-shape.js";
 import {
   starBound,
+  starParameterFootprint,
   starPrimaryKeys,
   starPredicate,
   terminalStar,
   type StarBound,
 } from "./star-bound.js";
 import { StarDictionaryBooks } from "./star-dictionary.js";
-import { StarLookups } from "./join-star-lookups.js";
-import { starParameterFootprint } from "./join-star-parameters.js";
-
-import {
-  starLookupShape,
-  starLookupBound,
-  type StarLookupShape,
-  type StarLookupBound,
-} from "./join-star-shape.js";
 import { starColumns } from "./star-pipeline.js";
 import type { PartitionBounds } from "./agg/partition-probe.js";
 import {
@@ -1349,8 +1341,6 @@ export interface CompileOptions {
   readonly aggregateInputPacking?: boolean;
   /** False retains ordinary TEXT producers for star-join diagnostic controls. */
   readonly starDictionary?: boolean;
-  /** False retains all three resident native star joins for diagnostic controls. */
-  readonly starLookups?: boolean;
   /** Diagnostic control for bounded sole rank/row_number windows. */
   readonly windowTopK?: boolean;
   /** Parent control for the resident full numeric columnar sort. */
@@ -1363,11 +1353,6 @@ export interface CompileOptions {
   readonly groupedDistinctBitmap?: boolean;
   readonly scalarByteDistinct?: boolean;
   readonly groupedUpdateFusion?: boolean;
-  /** False retains independent AVG states as a benchmark control. */
-  readonly packedAverages?: boolean;
-  /** False retains independent integer states as a benchmark control. */
-  readonly packedIntegers?: boolean;
-  readonly typedLayout?: boolean;
   /** False retains per-row dictionary MIN/MAX updates as a benchmark control. */
   readonly batchDictionaryMinMax?: boolean;
   /** False retains the general hash recipe as a benchmark control. */
@@ -1860,7 +1845,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
   };
   findIds(plan.root);
   const readSources = new Map<number, ReadSource>();
-  const scanRecipes = new Map<number, Recipe>();
+  const scanIds = new Set<number>();
   const starPlanners = new Map<
     number,
     { shape: StarDictionaryShape; identity: OperatorIdentity }
@@ -1868,12 +1853,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
   const starCompilers = new Map<number, number>();
   const starChoices = new WeakMap<
     QueryRuntime,
-    {
-      shape: StarDictionaryShape;
-      identity: OperatorIdentity;
-      bound: StarBound;
-      lookup?: { shape: StarLookupShape; bound: StarLookupBound };
-    }
+    { shape: StarDictionaryShape; identity: OperatorIdentity; bound: StarBound }
   >();
   const starBooks = new WeakMap<QueryRuntime, StarDictionaryBooks>();
   const starRel = (runtime: QueryRuntime, rel: Rel): Rel =>
@@ -3241,7 +3221,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               }),
           );
         };
-        scanRecipes.set(rel.id, scanRecipe);
+        scanIds.add(rel.id);
         return scanRecipe;
       }
       case "fts": {
@@ -3912,9 +3892,6 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           groupedDistinctBitmap: options.groupedDistinctBitmap !== false,
           scalarByteDistinct: options.scalarByteDistinct !== false,
           groupedUpdateFusion: options.groupedUpdateFusion !== false,
-          packedAverages: options.packedAverages !== false,
-          packedIntegers: options.packedIntegers !== false,
-          typedLayout: options.typedLayout !== false,
           batchDictionaryMinMax: options.batchDictionaryMinMax !== false,
         };
         const domain =
@@ -3948,13 +3925,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           options.starDictionary === false || rel.op !== "aggregate" || !terminalStar(plan, rel.id)
             ? null
             : starDictionaryShape(aggregate, plan.volatile);
-        // Bound TEXT is new only for the exact three-lookup family. Existing
-        // literal dictionary recipes keep their broader, unchanged eligibility.
-        if (
-          star &&
-          (plan.parameters.length === 0 ||
-            (options.starLookups !== false && starLookupShape(star) !== null))
-        ) {
+        if (star) {
           const identity: OperatorIdentity = {
             id: nextPhysicalId++,
             op: "project",
@@ -4184,65 +4155,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 !(operator instanceof ExternalAggregateOperator) &&
                 !(operator instanceof HybridAggregateOperator) &&
                 !(operator instanceof RestoredAggregateOperator)
-              ) {
-                const lookup = starChoices.get(runtime)?.lookup;
-                if (lookup === undefined) return child(runtime, operator, []);
-                return instantiate(
-                  runtime,
-                  lookup.bound.owner,
-                  [],
-                  lookup.bound.minimum,
-                  1,
-                  (context, grant) => {
-                    const lookups = new StarLookups(
-                      lookup.shape,
-                      lookup.bound,
-                      grant,
-                      runtime.signal,
-                    );
-                    context.ownOperator?.(lookups);
-                    return lookups;
-                  },
-                  (lookups) =>
-                    (async () => {
-                      try {
-                        const c = scanRecipes.get(lookup.shape.c.scan.id),
-                          facts = scanRecipes.get(lookup.shape.fact.id),
-                          a = scanRecipes.get(lookup.shape.a.scan.id),
-                          b = scanRecipes.get(lookup.shape.b.scan.id);
-                        if (!c || !facts || !a || !b) throw new Error("Missing star scan");
-                        if (lookup.shape.order === "left-deep") {
-                          await b(runtime, lookups.dimension(1), []);
-                          let runFacts = lookups.hasDimensionRows(1);
-                          if (runFacts) {
-                            await a(runtime, lookups.dimension(0), []);
-                            runFacts = lookups.hasDimensionRows(0);
-                          }
-                          if (runFacts) {
-                            await c(runtime, lookups.dimension(2), []);
-                            runFacts = lookups.hasDimensionRows(2);
-                          }
-                          const probeOp = lookups.probe(operator);
-                          if (runFacts) {
-                            await facts(runtime, probeOp, []);
-                          } else {
-                            await probeOp.finish();
-                          }
-                        } else {
-                          // Keep the native source barriers and drain every B prefix before next().
-                          await c(runtime, lookups.dimension(2), []);
-                          await facts(runtime, lookups.fact(), []);
-                          await a(runtime, lookups.dimension(0), []);
-                          await lookups.linkFacts();
-                          await b(runtime, lookups.probe(operator), []);
-                        }
-                      } finally {
-                        lookups.close();
-                      }
-                    })(),
-                  true,
-                );
-              }
+              )
+                return child(runtime, operator, []);
               runtime.dispose(() => operator.closed);
               return (async () => {
                 try {
@@ -6365,19 +6279,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           // All probe grants have closed. Only numeric facts survive this complete atomic
           // admission; no source buffer or private partial reservation waits for credit.
           choices.set(shape.aggregate.id, { kind: "hash", minimum: bound.aggregate, loans: 0 });
-          const lookup = options.starLookups === false ? null : starLookupShape(shape),
-            lookupBound =
-              lookup === null
-                ? null
-                : starLookupBound(shape, lookup, bound, proofs, runtime.view.catalog);
-          starChoices.set(runtime, {
-            shape,
-            identity,
-            bound,
-            ...(lookup === null || lookupBound === null
-              ? {}
-              : { lookup: { shape: lookup, bound: lookupBound } }),
-          });
+          starChoices.set(runtime, { shape, identity, bound });
           break;
         }
       choicesReady = true;
@@ -6793,7 +6695,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             // A table scan of wide rows reads fewer of them at once, so its pages leave the
             // statement's other operators their memory. An export's whole windows come first.
             const sizeMain = (found?: WindowSegments, selectedRows = false) =>
-              scanRecipes.has(source.id) && !(windows && source.windowBytes > 0)
+              scanIds.has(source.id) && !(windows && source.windowBytes > 0)
                 ? boundSpan(runtime.sizingBytes / 16, (span) => sizeInterval(span, found))
                 : sizeInterval(BATCH_ROWS, found, selectedRows);
             const matches = { many: false };

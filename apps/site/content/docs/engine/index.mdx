@@ -53,7 +53,7 @@ await db.insert("metrics", {
 });
 ```
 
-Each column in `columns` must have the same length and can be a plain `Param[]` array, a typed array (`Int32Array`, `Float64Array`, or `BigInt64Array`), or `{ values, validity }` with a packed bitmask `Uint8Array` for nullable typed-array columns. Batch inputs stream through the engine in bounded batches, yield cooperatively so concurrent reads stay responsive, and never blow past your `memoryLimitBytes` cap.
+Each column in `columns` must have the same length and can be a plain `Param[]` array, a typed array (`Int32Array`, `Float64Array`, or `BigInt64Array`), or `{ values, validity }` with a packed bitmask `Uint8Array` for nullable typed-array columns. Give date and time columns as a plain array of text (timestamps also take `Date`); a typed array of numbers is refused. Batch inputs stream through the engine in bounded batches, yield cooperatively so concurrent reads stay responsive, and never blow past your `memoryLimitBytes` cap.
 
 ## Engine options
 

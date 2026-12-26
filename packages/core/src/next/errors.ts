@@ -114,12 +114,10 @@ export class SessionLostError extends MinnowError {
 }
 
 /**
- * The new core does not support a construct yet (shared class for lowering and the
- * executor). SQLSTATE 0A000, feature_not_supported. The owner reports it as "not supported by the
- * new core"; the differential harness counts refusals per `construct` instead of treating them as
- * wrong answers.
- * - `stage: "lower"`: lowering refused the statement (lower/errors.ts lists the construct keys).
- * - `stage: "execute"`: the executor's `prepare` (or a kernel) lacks an operator, overload or type.
+ * Raised when a SQL statement uses a construct Minnow does not support (SQLSTATE 0A000,
+ * feature_not_supported).
+ * - `stage: "lower"`: lowering refused the statement.
+ * - `stage: "execute"`: the executor lacks an operator, overload, or type.
  */
 export class UnsupportedPlanError extends MinnowError {
   readonly code = "MINNOW_UNSUPPORTED_PLAN";

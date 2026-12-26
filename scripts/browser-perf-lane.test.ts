@@ -23,11 +23,7 @@ import {
   type CellObservation,
 } from "./lib/browser-perf-baseline.mts";
 import { filesystemTypeFor, isMemoryFilesystem, parseMounts } from "./lib/browser-perf-host.mts";
-import {
-  compareLegacyResults,
-  referenceValueCheck,
-  sqliteMeasuredValue,
-} from "./lib/browser-perf-comparison.mts";
+import { referenceValueCheck, sqliteMeasuredValue } from "./lib/browser-perf-comparison.mts";
 import { floatBound, floatCompanion } from "./lib/browser-perf-float.mts";
 import { laneOptions } from "./lib/browser-perf-options.mts";
 import { checkReferenceSample } from "./lib/browser-perf-reference-check.mts";
@@ -383,16 +379,6 @@ describe("browser lane result checks", () => {
     expect(() => laneOptions(["--minnow=next-idb", "--scale=W50K", ...args])).toThrow(/cannot/);
   });
 
-  it("keeps #100's legacy digest verdict and approximate fallback without a SQL type check", () => {
-    const ref = { hash: "old-ref", dump: [[123, 2679.6300000000265]] };
-    const candidate = { hash: "old-candidate", dump: [[123, 2679.630000000013]] };
-    expect(compareLegacyResults(ref, ref, false)).toBe("match");
-    expect(compareLegacyResults(ref, candidate, false)).toBe("tolerance");
-    expect(compareLegacyResults(ref, { ...candidate, dump: [[124, 2679.63]] }, false)).toBe(
-      "mismatch",
-    );
-  });
-
   it("canonicalizes each engine's representation of the same value", () => {
     expect(canonicalValue("12.50", "decimal")).toBe(canonicalValue("12.5", "decimal"));
     expect(canonicalValue("12.50", "text")).not.toBe(canonicalValue("12.5", "text"));
@@ -689,9 +675,10 @@ describe("lane options", () => {
     ]);
   });
 
-  it("defaults rebuild variants to analytics, supports point/all, and keeps legacy's default", () => {
-    expect(laneOptions([]).minnowVariant).toBe("legacy");
-    expect(laneOptions([]).selected.some((cell) => cell.startsWith("point/"))).toBe(true);
+  it("defaults to next-opfs analytics, supports point/all, and rejects unsupported flags", () => {
+    expect(laneOptions([]).minnowVariant).toBe("next-opfs");
+    expect(laneOptions([]).suite).toBe("analytics");
+    expect(laneOptions([]).selected.some((cell) => cell.startsWith("point/"))).toBe(false);
     for (const variant of ["next-opfs", "next-idb"]) {
       const options = laneOptions([`--minnow=${variant}`]);
       expect(options.suite).toBe("analytics");
@@ -712,15 +699,10 @@ describe("lane options", () => {
       expect(all.selected.some((cell) => cell.startsWith("point/"))).toBe(true);
       expect(all.selected.some((cell) => !cell.startsWith("point/"))).toBe(true);
     }
+    expect(() => laneOptions(["--minnow=legacy"])).toThrow("--minnow must be one of");
     expect(() => laneOptions(["--minnow=next"])).toThrow("--minnow must be one of");
-    expect(() => laneOptions(["--minnow=next-idb", "--with-sqlite"])).toThrow(
-      "only with --minnow=legacy",
-    );
-    expect(() => laneOptions(["--limits"])).toThrow("--limits requires next-opfs or next-idb");
-    expect(laneOptions(["--minnow=legacy", "--with-sqlite"]).flag("with-sqlite")).toBe(true);
-    expect(() => laneOptions(["--minnow=legacy", "--with-competitors"])).toThrow(
-      "only with --minnow=next-opfs or next-idb",
-    );
+    expect(() => laneOptions(["--minnow=next-idb", "--with-sqlite"])).toThrow("Unknown argument");
+    expect(laneOptions(["--limits"]).minnowVariant).toBe("next-opfs");
     expect(laneOptions(["--minnow=next-opfs", "--with-competitors"]).flag("with-competitors")).toBe(
       true,
     );

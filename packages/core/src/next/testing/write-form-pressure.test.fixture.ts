@@ -33,7 +33,7 @@ vi.setConfig({ testTimeout: 600_000 });
 const SUITE = "write form pressure";
 /** The committed seeds, how many databases each has with how many forms, and how
  * many files share them. */
-const SEEDS = [2, 3, 5, 28, 32];
+const SEEDS = [2, 3, 5, 28, 32, 81_017];
 const DATABASES = 4;
 const FORMS_EACH = 6;
 const PARTS = 6;

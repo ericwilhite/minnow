@@ -3,7 +3,7 @@
  * strings, byte comparison for equality and C-collation order, and the one place a stored value
  * becomes a JS string.
  *
- * Contract (DECISIONS.md C8): equality and hashing of text are on bytes, and the default order
+ * Contract: equality and hashing of text are on bytes, and the default order
  * is byte order (PostgreSQL's C collation, = code point order). An explicit ICU collation orders
  * by query-wide ranks computed with `Intl.Collator` (ties broken by bytes), or, when the distinct
  * values do not fit the grant, by an external comparison sort; neither derives sort-key bytes,

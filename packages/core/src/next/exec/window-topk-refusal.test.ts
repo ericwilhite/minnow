@@ -13,11 +13,24 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import { createReach, TOPK_REFUSAL_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { Governor } from "../memory/governor.js";
+import { MemoryAdmissionError } from "../memory-values.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import type { PhysicalType } from "../types.js";
 import type { ByteCharge } from "../vector/varlen.js";
-import { BIG, CollectSink, INT, batchesOf, valueAt, type Row } from "./join-fixtures.js";
-
+import {
+  ANYNUM,
+  BIG,
+  BOOL,
+  CollectSink,
+  DATE,
+  DBL,
+  INT,
+  NUM,
+  TEXT,
+  batchesOf,
+  valueAt,
+  type Row,
+} from "./join-fixtures.js";
 import { Slice } from "./slices.js";
 import type { SortColumn } from "./sort-keys.js";
 import { GroupedRows, GroupedTopK } from "./window-sort.js";
@@ -102,6 +115,58 @@ function actual(
   }
   return out.sort();
 }
+
+describe("a row store that memory refuses while it is made", () => {
+  // The window falls back to its sort for `MemoryAdmissionError` only (`exec/window.ts`), so any
+  // other error here would end a query that the sort can answer.
+  const partitions: ReadonlyArray<readonly PhysicalType[]> = [
+    ...[INT, BIG, DBL, TEXT, BOOL, DATE, NUM, ANYNUM, WIDE].map((type) => [type]),
+    [INT, TEXT],
+    [TEXT, NUM],
+    [],
+  ];
+  it("throws a memory refusal and gives back what it charged", () => {
+    let refusals = 0;
+    for (const partition of partitions) {
+      for (const key of [INT, DBL, TEXT, ANYNUM]) {
+        for (const read of [false, true]) {
+          const types = [...partition, key, TEXT];
+          const partitionBy = partition.map((_, column) => column);
+          const order: SortColumn[] = [
+            { column: partition.length, direction: "asc", nulls: "last", collation: null },
+          ];
+          const makers = [
+            (charge: ByteCharge) => new GroupedRows(types, partitionBy, order, charge, read),
+            ...RANKINGS.flatMap((ranking) =>
+              [2, 100, 900].map(
+                (k) => (charge: ByteCharge) =>
+                  new GroupedTopK(types, partitionBy, order, k, ranking, charge, read),
+              ),
+            ),
+          ];
+          for (const make of makers) {
+            for (let refuseAt = 1; ; refuseAt++) {
+              const charge = new RefusingCharge();
+              charge.refuseAt = refuseAt;
+              let made: { close(): void } | null = null;
+              try {
+                made = make(charge);
+              } catch (error) {
+                expect(error).toBeInstanceOf(MemoryAdmissionError);
+                refusals++;
+              }
+              made?.close();
+              expect(charge.held).toBe(0);
+              if (charge.refuseAt > 0) break;
+              expect(made, `allocation ${String(refuseAt)} was refused`).toBeNull();
+            }
+          }
+        }
+      }
+    }
+    expect(refusals).toBeGreaterThan(0);
+  });
+});
 
 describe("bounded ranking after a refused step", () => {
   for (const seed of SEEDS) {

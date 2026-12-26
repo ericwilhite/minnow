@@ -14,8 +14,6 @@ import {
   type PointTable,
 } from "../point-sql.ts";
 import * as duckdb from "@duckdb/duckdb-wasm";
-import { MinnowDatabaseClient } from "../../../packages/core/dist/engine/client.js";
-import { deleteOpfsDatabase } from "../../../packages/core/dist/storage/opfs/index.js";
 import * as arrow from "apache-arrow";
 import { generateEntityBatch } from "../../../apps/site/bench/benchmark.ts";
 import { type EngineId, type MinnowVariant } from "../catalogue.ts";
@@ -28,15 +26,12 @@ import type {
   PageFailure,
   PageResult,
   PointSamples,
-  QueryRequest,
-  QueryResult,
   SqlitePragmaSet,
 } from "../protocol.ts";
 import { datasetEntities } from "../entities.ts";
 import { starTypes } from "../star-types.ts";
 import { boolVector, float64Vector, int32Vector, table, utf8Vector } from "./arrow.ts";
 import { decimalText, WrongResult, type ResultView } from "./canonical.ts";
-import { legacyDigestResult } from "./legacy-digest.ts";
 import {
   DAY_MS,
   dimensionTables,
@@ -115,7 +110,7 @@ function watchWorker(worker: Worker): void {
 
 /** Fixed for the page's lifetime: the driver opens every page as `/index.html?minnow=<variant>`. */
 const MINNOW_VARIANT = (new URLSearchParams(location.search).get("minnow") ??
-  "legacy") as MinnowVariant;
+  "next-opfs") as MinnowVariant;
 
 function failureOf(error: unknown): PageFailure {
   if (error instanceof Error) {
@@ -123,9 +118,7 @@ function failureOf(error: unknown): PageFailure {
       name: error.name === "Error" ? error.constructor.name : error.name,
       message: error.message.slice(0, 2000),
       timeout: error instanceof DeadlineError,
-      ...(MINNOW_VARIANT !== "legacy" && error instanceof DeadlineError
-        ? ({ infrastructure: true } as const)
-        : {}),
+      ...(error instanceof DeadlineError ? ({ infrastructure: true } as const) : {}),
     };
   }
   return { name: typeof error, message: String(error).slice(0, 2000), timeout: false };
@@ -184,113 +177,14 @@ function engine(): Engine {
 // Minnow
 
 async function openMinnow(request: OpenRequest): Promise<Engine> {
-  if (MINNOW_VARIANT !== "legacy")
-    return openNext(
-      MINNOW_VARIANT,
-      request,
-      (message) => {
-        workerFault ??= message;
-      },
-      watchWorker,
-    );
-  if (request.fresh === true) await deleteOpfsDatabase({ name: request.db });
-  const durability = request.durability ?? "strict";
-  const workers: Worker[] = [];
-  const clients: MinnowDatabaseClient[] = [];
-  const connections = Math.max(1, request.connections ?? 1);
-  const workerErrors: string[] = [];
-  // One at a time: the first connection becomes the leader, and later ones find it.
-  for (let index = 0; index < connections; index++) {
-    const worker = new Worker("/minnow-worker.js", { type: "module" });
-    watchWorker(worker);
-    workers.push(worker);
-    const client = new MinnowDatabaseClient(worker, {
-      store: { kind: "opfs", name: request.db, durability },
-      requestTimeoutMs: 180_000,
-      whenSuperseded: "prompt",
-      ...(request.minnowOptions === undefined ? {} : { databaseOptions: request.minnowOptions }),
-      onWorkerError: (event) => {
-        const message = `${event.kind} ${event.context}: ${event.error.name}: ${event.error.message}`;
-        workerFault ??= message;
-        workerErrors.push(message.slice(0, 500));
-        console.log(`minnow-worker-error ${message.slice(0, 300)}`);
-      },
-    });
-    await client.ready();
-    clients.push(client);
-  }
-  const primary = clients[0];
-  if (primary === undefined) throw new Error("no Minnow connection opened");
-  minnowPrimary = primary;
-  const pick = (connection = 0): MinnowDatabaseClient =>
-    clients[connection % clients.length] ?? primary;
-  const view = (result: Awaited<ReturnType<MinnowDatabaseClient["query"]>>): ResultView => ({
-    names: result.columns,
-    rows: result.rows.length,
-    columns: result.columns.length,
-    get: (row, column) => result.rows[row]?.[result.columns[column] ?? ""],
-  });
-  return {
-    kind: "minnow",
-    connections,
-    config: {
-      store: "opfs",
-      durability,
-      connections,
-      databaseOptions: request.minnowOptions ?? "defaults",
-      memoize: false,
-      workerErrors,
+  return openNext(
+    MINNOW_VARIANT,
+    request,
+    (message) => {
+      workerFault ??= message;
     },
-    async exec(sql) {
-      await primary.execute(sql);
-    },
-    async query(sql) {
-      return view(await primary.query(sql, { memoize: false }));
-    },
-    async exportAll(sql) {
-      // Keep the 0.x timed consumer under its existing workload identity.
-      let rows = 0;
-      let sumId = 0;
-      let nonNull = 0;
-      for await (const page of primary.queryCursor(sql, { batchRows: 10_000, memoize: false })) {
-        for (const row of page.rows) {
-          rows++;
-          sumId += Number(row.id);
-          if (row.x00 !== null) nonNull++;
-        }
-      }
-      return { rows, check: `${String(rows)}:${String(sumId)}:${String(nonNull)}` };
-    },
-    async write(sql, params, connection) {
-      await pick(connection).execute(sql, params);
-    },
-    async read(sql, params, connection) {
-      const options = params.length === 0 ? { memoize: false } : { params, memoize: false };
-      return (await pick(connection).query(sql, options)).rows.length;
-    },
-    async insertColumns(table, columns) {
-      await primary.insertBatch(table, { columns } as never);
-    },
-    async createTable(name, columns, primaryKey) {
-      await primary.createTable({
-        name,
-        ...(primaryKey === undefined ? {} : { uniqueKey: primaryKey }),
-        columns: columns.map((column) => ({ name: column.name, type: column.logical })),
-      } as never);
-    },
-    async close() {
-      for (const client of clients.slice().reverse()) {
-        await Promise.race([
-          client.close({ terminateWorker: true }).catch(() => undefined),
-          new Promise((resolve) => setTimeout(resolve, 20_000)),
-        ]);
-      }
-      for (const worker of workers) worker.terminate();
-    },
-    kill() {
-      for (const worker of workers) worker.terminate();
-    },
-  };
+    watchWorker,
+  );
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -328,55 +222,33 @@ async function openDuckdb(request: OpenRequest): Promise<Engine> {
   watchWorker(worker);
   const database = new duckdb.AsyncDuckDB(new duckdb.VoidLogger(), worker);
   await database.instantiate(`${DUCKDB_ASSETS}duckdb-eh.wasm`);
-  const legacyTiming = MINNOW_VARIANT === "legacy";
   await database.open({
     path: `opfs://${file}`,
     accessMode: duckdb.DuckDBAccessMode.READ_WRITE,
     query: {
-      castBigIntToDouble: legacyTiming,
-      castDecimalToDouble: legacyTiming,
-      castTimestampToDate: legacyTiming,
+      castBigIntToDouble: false,
+      castDecimalToDouble: false,
+      castTimestampToDate: false,
     },
   });
   const connection = await database.connect();
   duckdbPrimary = connection;
   if (request.duckdbMemoryLimitBytes !== undefined) {
-    await connection.query(
-      MINNOW_VARIANT === "legacy"
-        ? `SET memory_limit='${String(Math.round(request.duckdbMemoryLimitBytes / 1048576))}MB'`
-        : `SET memory_limit='${String(request.duckdbMemoryLimitBytes)}B'`,
-    );
+    await connection.query(`SET memory_limit='${String(request.duckdbMemoryLimitBytes)}B'`);
   }
   const settings = (
     await connection.query(
       "SELECT CAST(current_setting('threads') AS INTEGER) AS threads, current_setting('memory_limit') AS memory_limit, version() AS version",
     )
   ).toArray()[0] as { toJSON(): Record<string, unknown> } | undefined;
-  // Preserve the calibrated decimal cap for the frozen 0.x lane.
-  const memoryLimitBytes =
-    request.duckdbMemoryLimitBytes === undefined
-      ? undefined
-      : legacyTiming
-        ? Math.round(request.duckdbMemoryLimitBytes / 1048576) * 1_000_000
-        : request.duckdbMemoryLimitBytes;
+  const memoryLimitBytes = request.duckdbMemoryLimitBytes;
   if (memoryLimitBytes !== undefined) {
     const actual = settings?.toJSON().memory_limit;
     if (actual !== `${(memoryLimitBytes / 2 ** 20).toFixed(1)} MiB`)
       throw new Error(`Unexpected DuckDB memory_limit: ${String(actual)}`);
   }
-  const view = (result: arrow.Table | arrow.RecordBatch, timedLegacy = false): ResultView => {
+  const view = (result: arrow.Table | arrow.RecordBatch): ResultView => {
     const fields = result.schema.fields;
-    if (timedLegacy) {
-      const vectors = fields.map((_, index) => result.getChildAt(index));
-      return {
-        get names() {
-          return fields.map((field) => field.name);
-        },
-        rows: result.numRows,
-        columns: vectors.length,
-        get: (row, column) => vectors[column]?.get(row) as unknown,
-      };
-    }
     const vectors: Array<arrow.Vector | null | undefined> = [];
     return {
       get names() {
@@ -412,7 +284,7 @@ async function openDuckdb(request: OpenRequest): Promise<Engine> {
       await connection.query(sql);
     },
     async query(sql) {
-      return view(await connection.query(sql), legacyTiming);
+      return view(await connection.query(sql));
     },
     describe,
     async *exportViews(sql) {
@@ -921,12 +793,7 @@ async function loadStar(input: { kind: "S" | "T"; scale: number }): Promise<Load
 }
 
 // The load paths need engine-specific calls the generic handle does not expose.
-let minnowPrimary: MinnowDatabaseClient | undefined;
 let duckdbPrimary: duckdb.AsyncDuckDBConnection | undefined;
-function minnowClient(): MinnowDatabaseClient {
-  if (minnowPrimary === undefined) throw new Error("Minnow is not open");
-  return minnowPrimary;
-}
 function duckdbConnection(): duckdb.AsyncDuckDBConnection {
   if (duckdbPrimary === undefined) throw new Error("DuckDB is not open");
   return duckdbPrimary;
@@ -1155,24 +1022,20 @@ async function pointCompact(input: {
   table: PointTable;
 }): Promise<{ ms: number; result: unknown }> {
   const started = performance.now();
-  if (engine().kind === "minnow" && MINNOW_VARIANT !== "legacy") {
+  if (engine().kind === "minnow") {
     throw new Error(
-      "next/ does not expose explicit point compaction (maintenance is background-managed)",
+      `Minnow 1.0 does not expose explicit point compaction for ${input.table} (maintenance is background-managed)`,
     );
   }
-  const result =
-    engine().kind === "minnow" ? await minnowClient().compactTable(input.table) : "not applicable";
-  return { ms: performance.now() - started, result: JSON.parse(JSON.stringify(result)) as unknown };
+  return { ms: performance.now() - started, result: "not applicable" };
 }
 
 /**
- * Waits for Minnow's background maintenance to finish:
- * - On legacy Minnow: no compaction or collection job active, collection neither running nor
- *   requested, and the store's footprint unchanged for ten observations 250 ms apart.
- * - On 1.0 (`next-*`): durability caught up (`durableLsn === appliedLsn`), no backpressure or
- *   frozen memtables, and `storageStats()` footprint unchanged for ten observations 200 ms apart.
- *   Note: `storageStats()` does not expose internal merge-task activity directly, so the 2 s
- *   quiet window guards against catching an in-flight L0 merge.
+ * Waits for Minnow 1.0's background maintenance to finish:
+ * durability caught up (`durableLsn === appliedLsn`), no backpressure or frozen memtables,
+ * and `storageStats()` footprint unchanged for ten observations 200 ms apart.
+ * Note: `storageStats()` does not expose internal merge-task activity directly, so the 2 s
+ * quiet window guards against catching an in-flight L0 merge.
  * Other engines have no background work and settle at once.
  */
 async function settle(input: {
@@ -1181,76 +1044,41 @@ async function settle(input: {
   const started = performance.now();
   const currentEngine = engine();
   if (currentEngine.kind !== "minnow") return { settledMs: 0, footprint: "", observable: true };
-  if (MINNOW_VARIANT !== "legacy") {
-    if (currentEngine.storageStats === undefined)
-      return { settledMs: 0, footprint: "", observable: false };
-    let previous = "";
-    let quiet = 0;
-    for (;;) {
-      if (performance.now() - started > input.timeoutMs) {
-        throw new Error(
-          `1.0 maintenance did not settle within ${String(input.timeoutMs)} ms (last footprint ${previous})`,
-        );
-      }
-      await new Promise((resolve) => setTimeout(resolve, 200));
-      const stats = await currentEngine.storageStats();
-      if (
-        stats.frozenMemtables > 0 ||
-        stats.frozenMemtableBytes > 0 ||
-        stats.durableLsn < stats.appliedLsn ||
-        stats.backpressure
-      ) {
-        quiet = 0;
-        previous = "";
-        continue;
-      }
-      const footprint = JSON.stringify([
-        stats.appliedLsn,
-        stats.durableLsn,
-        stats.memtableBytes,
-        stats.frozenMemtables,
-        stats.frozenMemtableBytes,
-        stats.levelZeroRuns,
-        stats.garbageBytes,
-      ]);
-      quiet = footprint === previous ? quiet + 1 : 0;
-      previous = footprint;
-      if (quiet >= 10)
-        return { settledMs: performance.now() - started - 2000, footprint, observable: true };
-    }
-  }
-  const client = minnowClient();
+  if (currentEngine.storageStats === undefined)
+    return { settledMs: 0, footprint: "", observable: false };
   let previous = "";
   let quiet = 0;
   for (;;) {
     if (performance.now() - started > input.timeoutMs) {
       throw new Error(
-        `maintenance did not settle within ${String(input.timeoutMs)} ms (last footprint ${previous})`,
+        `1.0 maintenance did not settle within ${String(input.timeoutMs)} ms (last footprint ${previous})`,
       );
     }
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    const compacting = (await client.listCompactionJobs()).some(
-      (job) => job.state !== "published" && job.state !== "cancelled" && job.state !== "aborted",
-    );
-    const collecting = (await client.listGarbageCollectionJobs()).some(
-      (job) => job.state === "planned" || job.state === "running",
-    );
-    const status = await client.maintenanceStatus();
-    if (compacting || collecting || status.collectionRunning || status.collectionRequested) {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const stats = await currentEngine.storageStats();
+    if (
+      stats.frozenMemtables > 0 ||
+      stats.frozenMemtableBytes > 0 ||
+      stats.durableLsn < stats.appliedLsn ||
+      stats.backpressure
+    ) {
       quiet = 0;
       previous = "";
       continue;
     }
-    const stats = await client.storageStats();
     const footprint = JSON.stringify([
-      stats.liveBlockCount + stats.obsoleteBlockCount,
-      stats.manifestCount,
-      stats.segmentCount,
+      stats.appliedLsn,
+      stats.durableLsn,
+      stats.memtableBytes,
+      stats.frozenMemtables,
+      stats.frozenMemtableBytes,
+      stats.levelZeroRuns,
+      stats.garbageBytes,
     ]);
     quiet = footprint === previous ? quiet + 1 : 0;
     previous = footprint;
     if (quiet >= 10)
-      return { settledMs: performance.now() - started - 2500, footprint, observable: true };
+      return { settledMs: performance.now() - started - 2000, footprint, observable: true };
   }
 }
 
@@ -1279,7 +1107,6 @@ async function close(abrupt?: true): Promise<boolean> {
   const engineToClose = current;
   current = undefined;
   pendingSample = undefined;
-  minnowPrimary = undefined;
   duckdbPrimary = undefined;
   // After a failed query, stop the workers as a closing tab does; Gate A reopens what that leaves.
   if (abrupt === true) engineToClose?.kill();
@@ -1290,58 +1117,12 @@ async function close(abrupt?: true): Promise<boolean> {
   return true;
 }
 
-async function runLegacyQuery(request: QueryRequest): Promise<PageResult<QueryResult>> {
-  return guarded(async () => {
-    const target = engine();
-    const times: number[] = [];
-    let summary: Omit<QueryResult, "times"> = {};
-    for (let rep = 0; rep < request.reps; rep++) {
-      const started = performance.now();
-      if (request.kind === "export") {
-        if (target.exportAll === undefined) throw new WrongResult("missing legacy cursor");
-        const exported = await deadline(target.exportAll(request.sql), request.timeoutMs, target);
-        times.push(performance.now() - started);
-        if (rep === 0)
-          summary = {
-            rows: exported.rows,
-            hash: exported.check,
-          };
-      } else {
-        const result = await deadline(target.query(request.sql), request.timeoutMs, target);
-        times.push(performance.now() - started);
-        if (rep === 0) {
-          if (request.check === "count") {
-            summary = {
-              rows: result.rows,
-              columns: result.columns,
-              hash: `${String(result.rows)}x${String(result.columns)}`,
-            };
-          } else if (request.digest) {
-            const digest = legacyDigestResult(result, request.ordered);
-            summary = {
-              rows: digest.rows,
-              columns: digest.columns,
-              hash: digest.hash,
-              ...(digest.dump === undefined ? {} : { dump: digest.dump }),
-            };
-          } else {
-            summary = { rows: result.rows, columns: result.columns };
-          }
-        }
-      }
-    }
-    return { times, ...summary };
-  });
-}
-
 async function startMeasuredSample(input: {
   sql: string;
   timeoutMs: number;
   stream?: true;
 }): Promise<Omit<MeasuredSample, "fields">> {
   const target = engine();
-  if (MINNOW_VARIANT === "legacy")
-    throw new WrongResult("PostgreSQL reference samples require a rebuild analytics engine");
   if (pendingSample !== undefined) throw new WrongResult("previous measured sample not drained");
   const stream = input.stream ? target.exportViews?.(input.sql) : undefined;
   if (input.stream && stream === undefined) throw new WrongResult("missing measured cursor");
@@ -1477,7 +1258,6 @@ function wrap<I, O extends object>(
 const api = {
   open,
   close,
-  runQuery: runLegacyQuery,
   startMeasuredSample: wrap(startMeasuredSample),
   describeMeasuredSample: wrap(describeMeasuredSample),
   takeMeasuredRows: wrap(takeMeasuredRows),

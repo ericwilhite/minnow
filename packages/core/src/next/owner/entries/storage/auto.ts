@@ -1,4 +1,4 @@
-/** Internal native storage entry; no open, worker installation or 0.x fallback on import. */
+/** Automatic OPFS/IndexedDB storage selection, database listing/deletion, and origin persistence. */
 export {
   chooseBackend,
   deleteDatabase,
@@ -6,10 +6,6 @@ export {
   listDatabases,
   LegacyDataError,
   StoreConflictError,
-  OPFS_NAMESPACE,
-  INDEXEDDB_PREFIX,
-  DEFAULT_DELETE_IN_USE_TIMEOUT_MS,
-  DEFAULT_IDB_PROBE_TIMEOUT_MS,
 } from "../../../storage/select.js";
 export type {
   ChooseBackendOptions,

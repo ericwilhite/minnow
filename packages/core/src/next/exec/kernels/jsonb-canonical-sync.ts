@@ -415,7 +415,7 @@ export function writeEscape(out: Uint8Array, at: number, code: number): number {
   return at;
 }
 
-/** Fixed scratch for one synchronous call at a time (R23): 32 KiB for the worker. */
+/** Fixed scratch for one synchronous call at a time: 32 KiB for the worker. */
 let shared: CanonicalWriter | null = null;
 
 /**

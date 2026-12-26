@@ -1,7 +1,7 @@
 /**
- * Join keys in canonical form: what a hash join hashes, partitions and compares (track B7).
+ * Join keys in canonical form: what a hash join hashes, partitions and compares.
  *
- * ## Law (SQL equality, DECISIONS.md C7/C8)
+ * ## Law (SQL equality)
  * Two keys are equal exactly when their canonical forms are equal, and equal keys hash equally:
  * - int32, date, bool: one word, the value.
  * - int64, time, timestamp: two words (lo, hi) of the exact value, whatever the vector's
@@ -17,9 +17,9 @@
  *   bytes or enum column as a header byte (0 null, 1 a value), its byte length (4 bytes) and
  *   its bytes as stored. Each part is self-delimiting, so equal keys are exactly equal bytes.
  *   Text is not escaped (escaping exists for memcomparable order, which equality does not
- *   need: review B7-p2c-3 #4). The batch's keys get one buffer of their exact size (every part's
+ *   need). The batch's keys get one buffer of their exact size (every part's
  *   length is known first), charged before it exists, and each value is copied into it once in
- *   pieces of key work: no regrowth copies a written prefix (review B7-p2c-4).
+ *   pieces of key work: no regrowth copies a written prefix.
  * - JSONB and arrays take that encoding too (keys/structural-key.ts). JSON, arrays of JSON values and
  *   locators are not join keys here (`UnsupportedPlanError`).
  * - NULL: a key column compared with `=` makes the row unmatched (`nulls` bit set). With
@@ -29,7 +29,7 @@
  * ## Hashing
  * `hashWords` (murmur-style mixing per word, then fmix32) and xxHash32 for bytes. Partitioning
  * uses the top bits of `levelHash(h, level)`; table slots use further bits of the same value, so
- * routing and buckets never share bits (design-joins-agg-spill.md "Radix").
+ * routing and buckets never share bits.
  *
  * Extraction reads flat, constant and dictionary vectors, writes caller-owned scratch, and
  * allocates nothing per row.
@@ -52,7 +52,7 @@ import { Slice, runToEnd, type SlicedJob } from "./slices.js";
 
 export const HASH_SEED = 0x2f0b_3c4d;
 /** Most words a key keeps inline in its hash-table slot. */
-export const MAX_INLINE_WORDS = 6;
+const MAX_INLINE_WORDS = 6;
 
 export type KeyPart = "w1" | "w2i" | "w2f" | "w4" | "raw" | "enc";
 
@@ -181,7 +181,7 @@ export function levelHash(hash: number, level: number): number {
 
 // --- extraction ------------------------------------------------------------------------------
 
-// Module scratch, sync-only (R23.1): written and read inside one synchronous extraction.
+// Module scratch, sync-only: written and read inside one synchronous extraction.
 const f64 = new Float64Array(1);
 const f64Words = new Int32Array(f64.buffer);
 
@@ -204,7 +204,7 @@ export class KeyScratch {
   rawData: { readonly bytes: Uint8Array; readonly offsets: Int32Array } | null = null;
   /**
    * `raw`: the slots index a dictionary (or a constant), so rows repeat slots: a lookup does one
-   * comparison per distinct slot (review B7-p2c-1 #3c).
+   * comparison per distinct slot.
    */
   rawShared = false;
   #rawViewBytes: Uint8Array | null = null;
@@ -605,8 +605,7 @@ function* encodeJob(
   const raw = layout.rawColumns;
   // Every part's encoded length is known before any copy (the persisted part, then per varlen
   // column a header, a 4-byte length and the bytes): the batch's keys get one buffer of their
-  // exact size, charged before it exists, so no regrowth ever copies a written prefix (review
-  // B7-p2c-3 #4 / B7-p2c-4).
+  // exact size, charged before it exists, so no regrowth ever copies a written prefix.
   let total = 0;
   for (let k = 0; k < count; k++) {
     if (parts !== null) total += (parts.offsets[k + 1] ?? 0) - (parts.offsets[k] ?? 0);
@@ -725,12 +724,12 @@ function* encodeSizedJob(
   return n;
 }
 
-/** Key bytes one bounded step of key work scans (hashing, encoding, comparing): R23.2. */
+/** Key bytes one bounded step of key work scans (hashing, encoding, comparing). */
 export const KEY_STEP_BYTES = 256 * 1024;
 
 /** Keys longer than this get a second hash (`HASH_SEED2`): 64 bits before any byte compare. */
 export const LONG_KEY_BYTES = 64;
-export const HASH_SEED2 = 0x6a09_e667;
+const HASH_SEED2 = 0x6a09_e667;
 
 /** Both hashes of one key, at once (the synchronous paths; the key fits a step). */
 function hashInto(
@@ -750,10 +749,10 @@ function hashInto(
 }
 
 /**
- * A budget of key bytes per step (review B7-p2c-2: every byte of hashing and equality counts).
+ * A budget of key bytes per step (every byte of hashing and equality counts).
  * `spend(bytes, slice)` returns true ("yield now") when the step is used up and the slice is
- * due; the budget then starts again. Every caller must yield on true before more key work
- * (review B7-p2c-3 #1): the next `spend` throws when no task began on the slice's clock since a
+ * due; the budget then starts again. Every caller must yield on true before more key work:
+ * the next `spend` throws when no task began on the slice's clock since a
  * "yield now" (the runner's yield begins one), so an ignored signal fails loudly rather than
  * running a chain in one step. `total` is the bytes spent overall (tests read it per step).
  */
@@ -795,7 +794,7 @@ const WORK_CHUNK = 4096;
  * steps of the budget: a key longer than what is left is streamed (XxHash32Stream), so an
  * oversized key spans many steps. Equal to `hashInto` for every key.
  */
-export function* hashKeyJob(
+function* hashKeyJob(
   bytes: Uint8Array,
   start: number,
   end: number,
@@ -1216,7 +1215,7 @@ export function keyNulls(
 }
 
 /** A selection view over explicit row ids for the key encoder (identity rows get a scratch). */
-// Module scratch (R23.1), safe across awaits: filled once with identity rows and never written
+// Module scratch, safe across awaits: filled once with identity rows and never written
 // again, so a view handed out stays valid when the array is later replaced by a longer one.
 let identity = new Uint16Array(0);
 function rowsSelection(

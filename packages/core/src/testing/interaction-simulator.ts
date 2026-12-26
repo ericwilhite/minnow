@@ -407,8 +407,9 @@ export interface InteractionPlanOptions {
   readonly schemaChanges?: boolean;
   /**
    * With `schemaChanges`: whether `DROP COLUMN` takes the column's own indexes, `UNIQUE`
-   * constraint and foreign key with it, as PostgreSQL does (the 1.0 rebuild), instead of being
-   * refused (the 0.x engine). Pair it with the driver's `dropColumnTakesOwnObjects`. Default false.
+   * constraint and foreign key with it and `RENAME COLUMN` renames foreign-key columns, as
+   * PostgreSQL does (the 1.0 engine), instead of being refused (the 0.x engine). Pair it with the
+   * driver's `dropColumnTakesOwnObjects`. Default false.
    */
   readonly dropColumnTakesOwnObjects?: boolean;
   /** Adds full-text `MATCH` queries, over keyed tables and over append-only tables it indexes. */
@@ -1007,7 +1008,7 @@ export function generateInteractionPlan(
     }
     if (roll < 0.75) {
       const column = stream.pick(table.columns);
-      const refused = column.references !== undefined;
+      const refused = options.dropColumnTakesOwnObjects !== true && column.references !== undefined;
       const dropped = (droppedColumns.get(table.name) ?? []).filter(
         (name) => !table.columns.some((candidate) => candidate.name === name),
       );
@@ -2895,7 +2896,7 @@ class ShadowModel {
       );
       return false;
     }
-    if (column.references !== undefined) return true;
+    if (!this.dropColumnTakesOwnObjects && column.references !== undefined) return true;
     if (this.columns(name).includes(change.to)) {
       throw new Error(`Model already has column ${change.to} on ${name}`);
     }
@@ -5010,7 +5011,13 @@ function isConflict(error: unknown): boolean {
 }
 
 function isExpiredTransaction(error: unknown): boolean {
-  return errorChainSome(error, (name) => name === "TransactionExpiredError");
+  return errorChainSome(
+    error,
+    (name, _message, sqlState) =>
+      name === "TransactionExpiredError" ||
+      name === "TransactionIdleTimeoutError" ||
+      sqlState === "25P03",
+  );
 }
 
 /** A SQL transaction the engine refused for a documented reason; the plan step ends with it. */
@@ -5065,7 +5072,15 @@ function findErrorInChain(
 }
 
 function isExpectedCrashOutcome(error: unknown): boolean {
-  return errorChainSome(error, (name) => name === "DatabaseWorkerOutcomeUnknownError");
+  return errorChainSome(
+    error,
+    (name) =>
+      name === "DatabaseWorkerOutcomeUnknownError" ||
+      name === "OutcomeUnknownError" ||
+      name === "OwnerUnreachableError" ||
+      name === "SessionLostError" ||
+      name === "OwnerUnresponsiveError",
+  );
 }
 
 function isInjectedFault(error: unknown, point: Exclude<FaultPointName, "crash">): boolean {
