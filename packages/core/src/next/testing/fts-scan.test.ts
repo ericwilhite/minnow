@@ -1,6 +1,6 @@
 /**
  * Native scan FTS verified against the documented FTS specification
- * (`apps/site/content/docs/sql/full-text-search.mdx` and `full-text/semantics.ts`), including
+ * (`apps/site/content/docs/sql/full-text-search.mdx`, as fts-model.test-support.ts), including
  * whole-corpus snapshot statistics, wildcard rebinding, logical type rendering, joins, and limits.
  */
 import { expect, it } from "vitest";
@@ -50,7 +50,19 @@ for (const seed of seedsFor("next-fts-scan", [0xb7f3, 0xb7f4]))
         allDocs.push(...rows);
         allDocs.sort((x, y) => x.id - y.id);
 
-        for (const query of ["alpha al*", "beta", "東京", "ﬁle", "", "!!!", "alpha alpha"]) {
+        // FILE is spelled otherwise in the text, and 東 and タ are there but not side by side.
+        const queries = [
+          "alpha al*",
+          "beta",
+          "東京",
+          "東タ",
+          "ﬁle",
+          "FILE",
+          "",
+          "!!!",
+          "alpha alpha",
+        ];
+        for (const query of queries) {
           reach.beginHistory();
           reach.reach("whole corpus");
           reach.reach("NULL empty");
