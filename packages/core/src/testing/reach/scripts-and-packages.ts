@@ -7,7 +7,7 @@ export const HOT_KEY_SORT_WORK_STATES = [
   "bounded legacy ratio",
 ] as const;
 
-/** Rebuild campaign: each source plus both successful and refused SQL must execute. */
+/** Differential campaign: each source plus both successful and refused SQL must execute. */
 export const DIFFERENTIAL_REACH = [
   "conformance",
   "fast-check",
@@ -70,7 +70,7 @@ export const STORAGE_CONCURRENT_KILL_REACH = [
   "request-open-with-two-operations-in-windows",
 ] as const;
 
-/** Production Gate A executor bridge over real transfers and delayed cumulative credits. */
+/** Production executor export bridge over real transfers and delayed cumulative credits. */
 export const EXECUTOR_EXPORT_REACH = [
   "production executor preparation",
   "multiple source groups",

@@ -34,7 +34,7 @@ export default defineConfig({
       ? [gateAFixtureServer(process.env.MINNOW_EXPORT_FIXTURE_DIR)]
       : []),
   ],
-  // Test pages only: the next/ engine re-verifies cached bytes at every lease release and
+  // Test pages only: the storage cache re-verifies cached bytes at every lease release and
   // eviction, so a writer into them fails in the browser lanes too
   // (packages/core/src/next/storage/verify-cached.ts). Off for the opt-in OPFS export timing lane
   // (next-export-bench.spec.ts), which times reads the guard would re-hash.

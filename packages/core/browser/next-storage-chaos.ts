@@ -1,5 +1,5 @@
 /**
- * The storage kill campaign's workload and recovery (Gate A) live in
+ * The storage kill campaign's workload and recovery live in
  * src/next/spill/chaos-workload.ts, so the Node power-loss sweep (chaos-crash.test.ts) runs the
  * same code the browser worker does.
  */

@@ -7,7 +7,7 @@
  *   exports through ProtocolClient.exportStream -> OwnerServer -> SQL lowering -> production
  *   executor/result path in one persistent owner. MINNOW_EXPORT_GATE_A=1 loads the verified
  *   fixture from MINNOW_EXPORT_FIXTURE_DIR / _SEED / _HASH.
- * - MINNOW_EXPORT_FOCUS=1 (used by `benchmark:export`): Gate A's page-stream configuration
+ * - MINNOW_EXPORT_FOCUS=1 (used by `benchmark:export`): the page-stream configuration
  *   (cold ×5, warm ×5, plus one profiled warm pass).
  * - Default: cold/warm readahead sweep and a cached second pass.
  */
@@ -330,7 +330,7 @@ interface Row {
   readonly fixture?: unknown;
 }
 
-test.describe("rebuild core export on OPFS (bench)", () => {
+test.describe("export on OPFS (bench)", () => {
   test("SELECT * over the wide table: cold, warm and cached, readahead, memory", async ({
     page,
     browserName,

@@ -1108,7 +1108,7 @@ async function close(abrupt?: true): Promise<boolean> {
   current = undefined;
   pendingSample = undefined;
   duckdbPrimary = undefined;
-  // After a failed query, stop the workers as a closing tab does; Gate A reopens what that leaves.
+  // After a failed query, stop the workers as a closing tab does; the reopen check verifies what that leaves.
   if (abrupt === true) engineToClose?.kill();
   else if (engineToClose !== undefined) await engineToClose.close();
   const fault = workerFault;

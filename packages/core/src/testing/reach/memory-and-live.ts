@@ -38,7 +38,7 @@ export const NATIVE_CREDIT_STATES = [
   "served cancellation",
 ] as const;
 
-/** Required in the B1 integration, whose cache can take allocated native credit. */
+/** Required where the cache can take allocated native credit. */
 export const NATIVE_CREDIT_CACHE_STATES = [
   "takeover owns real buffer",
   "transfer after takeover",

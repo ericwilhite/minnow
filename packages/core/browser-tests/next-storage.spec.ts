@@ -7,7 +7,7 @@ import { reopenCpuSampler } from "./reopen-cpu.js";
  * spill scratch file.
  * The same scenarios run on the IndexedDB backend, on the persistent profile and where OPFS is
  * absent (Firefox private browsing, a WebKit ephemeral session as in Safari private browsing).
- * The kill campaign (Gate A, next-storage-chaos.ts) kills a worker running a random storage
+ * The kill campaign (next-storage-chaos.ts) kills a worker running a random storage
  * workload at seeded request checkpoints and checks every reopen against what was acknowledged
  * (MINNOW_NEXT_STORAGE_KILLS=1000 for the nightly count).
  */
@@ -49,7 +49,7 @@ function requestKind(request: string): "publish" | "log" | "spill" | "data" | "o
   return classifyRequest(request.slice(0, request.indexOf(":")));
 }
 
-test.describe("rebuild core storage on OPFS", () => {
+test.describe("storage on OPFS", () => {
   test.beforeEach(async ({ page }) => {
     await page.goto("/packages/core/browser/");
     await requireWorkerOpfs(page);
@@ -196,7 +196,7 @@ function expectIndexedDbScenarios(result: Awaited<ReturnType<typeof indexedDbSce
   expect(result.spill).toMatchObject({ pages: 64, after: 0 });
 }
 
-test.describe("rebuild core storage on IndexedDB", () => {
+test.describe("storage on IndexedDB", () => {
   test("persistent profile: conformance, kills in every phase, the epoch fence and spill", async ({
     page,
   }) => {
@@ -280,7 +280,7 @@ test.describe("rebuild core storage on IndexedDB", () => {
   });
 });
 
-test.describe("rebuild core storage at scale (heavy, opt-in)", () => {
+test.describe("storage at scale (heavy, opt-in)", () => {
   test("multi-GB OPFS: fill, reopen, reclaim, then quota pressure and clean recovery", async ({
     page,
     browserName,
@@ -386,7 +386,7 @@ test.describe("rebuild core storage at scale (heavy, opt-in)", () => {
   });
 });
 
-test.describe("rebuild core storage microbench (recorded nightly)", () => {
+test.describe("storage microbench (recorded nightly)", () => {
   test("storage microbench: cache hits, cold slab, publish and commit latency", async ({
     page,
     browserName,
@@ -437,7 +437,7 @@ const KILL_TARGETS: readonly ChaosStep[] = [
   "reset",
 ];
 
-test.describe("rebuild core storage kill campaign (Gate A)", () => {
+test.describe("storage kill campaign", () => {
   const nightly = Number(process.env.MINNOW_NEXT_STORAGE_KILLS ?? "0");
   const kills = nightly > 0 ? nightly : 50;
   for (const kind of ["opfs", "indexeddb"] as const)
@@ -596,7 +596,7 @@ test.describe("rebuild core storage kill campaign (Gate A)", () => {
       });
 });
 
-test.describe("rebuild core storage kill campaign: its isolated page", () => {
+test.describe("storage kill campaign: its isolated page", () => {
   test("only the campaign's page is cross-origin isolated; a plain page stays as it was", async ({
     page,
     context,
@@ -614,7 +614,7 @@ test.describe("rebuild core storage kill campaign: its isolated page", () => {
   });
 });
 
-test.describe("rebuild core storage kill campaign: its own failure paths", () => {
+test.describe("storage kill campaign: its own failure paths", () => {
   test("a failure posted before the kill fails it, though it arrives after, in both kill modes", async ({
     page,
   }) => {
@@ -722,7 +722,7 @@ test.describe("rebuild core storage kill campaign: its own failure paths", () =>
   });
 });
 
-test.describe("rebuild core storage concurrent kill campaign (Gate A)", () => {
+test.describe("storage concurrent kill campaign", () => {
   const nightly = Number(process.env.MINNOW_NEXT_STORAGE_KILLS ?? "0");
   const kills = nightly > 0 ? nightly : 50;
   for (const kind of ["opfs", "indexeddb"] as const)
@@ -886,7 +886,7 @@ test.describe("rebuild core storage concurrent kill campaign (Gate A)", () => {
       });
 });
 
-test.describe("rebuild core storage reopen at a million blobs (Gate A, opt-in)", () => {
+test.describe("storage reopen at a million blobs (opt-in)", () => {
   const blobs = Number(process.env.MINNOW_NEXT_STORAGE_REOPEN_BLOBS ?? "1000000");
   for (const [kind, layout] of [
     ["opfs", "packed"],
@@ -916,7 +916,7 @@ test.describe("rebuild core storage reopen at a million blobs (Gate A, opt-in)",
     });
 });
 
-test.describe("rebuild core storage graceful step-down (the WebKit IndexedDB wedge)", () => {
+test.describe("storage graceful step-down (the WebKit IndexedDB wedge)", () => {
   test("stop, drain, close, release, then terminate: the next owner always recovers", async ({
     page,
     browserName,
@@ -998,7 +998,7 @@ test.describe("rebuild core storage graceful step-down (the WebKit IndexedDB wed
 });
 
 // Opt-in because building a million independently allocated group extents writes ~4 GB.
-test.describe("extent list reopen (Gate A, opt-in)", () => {
+test.describe("extent list reopen (opt-in)", () => {
   for (const kind of ["opfs", "indexeddb"] as const)
     for (const groups of [100_000, 1_000_000])
       test(`${kind}, ${String(groups)} groups`, async ({ page, browserName }, info) => {

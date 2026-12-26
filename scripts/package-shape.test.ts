@@ -243,7 +243,7 @@ describe("published core tarball", () => {
     try {
       await mkdir(isolatedCore, { recursive: true });
       // npm publishes root metadata and dist. Keep the ENTIRE dist tree, including every
-      // excluded rebuild/test declaration, so all archive-exclusion checks remain real.
+      // excluded internal/test declaration, so all archive-exclusion checks remain real.
       // Source, browser fixtures and SQLLogicTest inputs never participate in prepack.
       let distFiles: string[] = [];
       for (const entry of fixtureRoots) {

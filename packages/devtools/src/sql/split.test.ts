@@ -88,7 +88,7 @@ describe("withAppendedClause", () => {
   });
 });
 
-describe("splitStatements trailing comments, hasTopLevelLimit, and withRowLimit (P2-9)", () => {
+describe("splitStatements trailing comments, hasTopLevelLimit, and withRowLimit", () => {
   it("drops comment-only trailing fragments after semicolons", () => {
     expect(texts("SELECT 1; -- trailing comment")).toEqual(["SELECT 1"]);
     expect(texts("SELECT 1; /* block comment */")).toEqual(["SELECT 1"]);

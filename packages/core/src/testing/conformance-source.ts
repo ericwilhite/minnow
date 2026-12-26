@@ -640,7 +640,7 @@ export const templates: Template[] = [
   }),
 ];
 
-/** PostgreSQL name resolution must precede grouping validation in both engines. */
+/** PostgreSQL name resolution must precede grouping validation in Minnow and PostgreSQL. */
 export const NAME_RESOLUTION_SETUP = [
   "CREATE TABLE a (id integer PRIMARY KEY, v integer)",
   "INSERT INTO a VALUES (1, 10), (2, 20)",

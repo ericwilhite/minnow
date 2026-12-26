@@ -1,5 +1,5 @@
 /**
- * Gate A's reopen, at the storage layer (next-storage.spec.ts, opt-in): a space holding a million
+ * Storage-layer reopen benchmark (next-storage.spec.ts, opt-in): a space holding a million
  * blobs is built once, then reopened in fresh workers, timing each part: the owner's fence
  * (`acquire`), the store session (`backend.open`: on IndexedDB this loads and validates the data
  * and log record indexes) and the extent space (`openExtentSpace`: the walk of every extent the

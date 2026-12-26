@@ -1,5 +1,5 @@
 /**
- * Scan-side diagnostic only, not Gate A export: real TableScan/driver and page reads,
+ * Scan-side diagnostic only, not streaming export: real TableScan/driver and page reads,
  * with borrowed vectors consumed synchronously before advancing. No frame assembler,
  * ResultChannel, ownership copies, MessagePort or client row construction. Fixture
  * descriptors replace SQL/catalog/root reads. Endpoint fingerprints are consumption

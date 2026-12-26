@@ -75,7 +75,7 @@ describe("running a snippet", () => {
     expect((await runSnippet("const = ;", scope)).failure).toMatch(/Unexpected token/);
   });
 
-  it("P3-13: rewrites dynamic import() to resolve against the page module registry", async () => {
+  it("rewrites dynamic import() to resolve against the page module registry", async () => {
     expect(toRunnableBody('const mod = await import("kysely");')).toBe(
       'const mod = await __import("kysely");',
     );

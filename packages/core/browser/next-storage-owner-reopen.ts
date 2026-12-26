@@ -1,5 +1,5 @@
 /**
- * Gate A owner-ready measurement: backend/ByteStore -> extent space -> real WritePathImpl
+ * Owner-ready reopen measurement: backend/ByteStore -> extent space -> real WritePathImpl
  * recovery -> owner host ready. The executor is a stand-in and is UNUSED during startup.
  * Its optional first SELECT count(*) reads write-path row statistics only; it measures planning,
  * protocol and delivery, not a scan or the integrated executor. No startup phase uses fake data.

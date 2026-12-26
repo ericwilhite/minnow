@@ -2,8 +2,8 @@ import { defineConfig } from "@playwright/test";
 import { browserProjects, localUrl, runnerDefaults } from "./playwright.shared.mjs";
 
 /**
- * The next core's owner lane (B5): cross-tab election, owner death and resends, lifecycle, skew
- * (next-owner.spec.ts) and the cross-tab point-read latency lane (next-owner-latency.spec.ts).
+ * The owner browser suite: cross-tab election, owner death and resends, lifecycle, skew
+ * (next-owner.spec.ts) and the cross-tab point-read latency suite (next-owner-latency.spec.ts).
  * Its own port, so it runs beside the library runner.
  */
 const port = 4186;

@@ -5,7 +5,7 @@
  * driver reads the page's renderer from `/proc`: RSS after open, peak RSS (VmHWM, reset with
  * `clear_refs` before the cell), and CPU time of all its threads. A failure is a record, never an
  * abort: its class and message are kept, and after any failed Minnow cell the store is reopened
- * and counted (Gate A), because a store that will not reopen is the worst outcome there is.
+ * and counted, because a store that will not reopen is the worst outcome there is.
  */
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";

@@ -999,7 +999,7 @@ function orderedSetAggregateCases(): Case[] {
  * Every path that turns a datetime into SQL text, diffed against PostgreSQL's own output: CAST
  * and `::text`, `||`, CONCAT, CONCAT_WS, FORMAT, QUOTE_LITERAL, string functions over the text,
  * LIKE and equality on it, STRING_AGG, the JSON constructors and aggregates, and the text of
- * DATE, TIME, and INTERVAL values. `joined` is declared TIMESTAMPTZ on both engines, an
+ * DATE, TIME, and INTERVAL values. `joined` is declared TIMESTAMPTZ on Minnow and PostgreSQL, an
  * instant, so it renders `2026-01-02 03:04:05+00`; `noted` is declared TIMESTAMP, and it, a
  * TIMESTAMP literal, a cast to TIMESTAMP, MAKE_TIMESTAMP, `date + interval`, and the derived,
  * CTE, series, set-operation, subquery, aggregate, and window outputs built from them render
@@ -1124,7 +1124,7 @@ function datetimeTextCases(): Case[] {
     pg(
       `SELECT id, TO_CHAR(noted, 'YYYY-MM-DD HH24:MI:SS TZ') AS n, TO_CHAR(joined, 'YYYY-MM-DD HH24:MI:SS TZ') AS j, TO_CHAR(TIMESTAMP '2026-01-02 03:04:05', 'HH24 TZ') AS l FROM data ORDER BY id`,
     ),
-    // Comparisons and arithmetic read the same instants as before: UTC on both engines.
+    // Comparisons and arithmetic read the same instants as before: UTC on Minnow and PostgreSQL.
     pg(
       `SELECT id, noted = joined AS same, noted - TIMESTAMP '2026-01-01' AS since, noted - joined AS gap, EXTRACT(EPOCH FROM noted) AS epoch FROM data WHERE noted IS NOT NULL ORDER BY id`,
     ),
@@ -1188,7 +1188,7 @@ function distinctOnCases(): Case[] {
     ),
     // Integer constants are select-list positions in DISTINCT ON and in its ORDER BY, which
     // decides both the row each group keeps and the order of the result.
-    // A qualified spelling inside an expression is the same sort target (review B6-streamA-1).
+    // A qualified spelling inside an expression is the same sort target.
     {
       ...pg(`SELECT DISTINCT ON (id + 0) id, amount FROM data ORDER BY data.id + 0, amount DESC`),
       reach: ["qualified expression key"],
