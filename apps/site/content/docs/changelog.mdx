@@ -377,6 +377,10 @@ for the semver and stored-format compatibility policy.
   (`53200`). Plain `RangeError`s and other internal errors in this case are gone too. One wait remains:
   do not wait for a large query on a second connection inside a transaction. See
   [Memory](/docs/engine/memory).
+- **Queries refused beside background work (`@minnowdb/core`).** A query or cursor over large values, read
+  right after a large write, could fail with `53200` while Minnow merged data in the background and still
+  kept free memory for the next write. It now gets that memory. The message of a refusal names
+  background work too, not only your own queries.
 - **`checkIntegrity()` and `compact()` (`@minnowdb/core`).** The check no longer starts over beside steady
   writes, holds up other requests, or reports damage when a table is dropped or memory is short.
   `compact()` works with a hundred or more tables and with large `NUMERIC` defaults. `db.close()` ends

@@ -688,6 +688,17 @@ export class WriteCredits {
     return released;
   }
 
+  /** Return what is kept for the next write's rows and its commit window. The owner's flushes and
+   * merges use neither, so it may be asked for while they run; the next write asks for it again.
+   * Rows and buffers that are live, and a window whose frames are not logged yet, stay. */
+  reclaimWriteForecasts(): number {
+    const released =
+      releaseIdle(this.rows, Math.max(this.#rowsKept, this.#workingMinimum().rows ?? 0)) +
+      releaseIdle(this.commits, this.#commitFloor());
+    if (released) this.#changed?.();
+    return released;
+  }
+
   /** Retire a completed phase's row forecast; allocations, loans and an admitted
    * row step remain owned. This never asks another owner for credit. */
   retireRowsMinimum(bytes: number): number {

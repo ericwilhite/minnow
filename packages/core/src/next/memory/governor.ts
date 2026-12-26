@@ -1709,6 +1709,10 @@ export const QUIET_TICK_MS = 100;
  * under way (a live result's acknowledgement crossing the port) time to land. */
 export const QUIET_TICKS = 3;
 
+/** The refusal's reason when other work holds the memory: it may be the database's own. */
+export const OTHER_WORK_HOLDS =
+  "needs memory that other queries, live queries, open cursors or background work hold: retry once they finish or close";
+
 /** The way out of a shortage that lasts while the browser's storage is full. */
 export const STORAGE_FULL_HOLDS =
   "needs memory that holds rows full browser storage cannot take: retry once there is room";
@@ -2853,12 +2857,7 @@ export class Governor implements MemoryGovernor {
     const free = room(0);
     const otherWork = this.otherWorkHeldBytes(holdings) + this.#parkedPinsBeside(holdings);
     if (otherWork > 0 && room(otherWork) >= bytes)
-      return new MemoryAdmissionError(
-        label,
-        bytes,
-        free,
-        "needs memory other active queries, live queries, or open cursors currently hold: retry once they finish or close",
-      );
+      return new MemoryAdmissionError(label, bytes, free, OTHER_WORK_HOLDS);
     const passing = this.#passingBytes;
     return passing > 0 && room(otherWork + passing) >= bytes
       ? new MemoryAdmissionError(label, bytes, free, STORAGE_FULL_HOLDS)

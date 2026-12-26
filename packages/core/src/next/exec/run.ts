@@ -28,6 +28,7 @@ import type { ByteBudget } from "../access/space.js";
 import type { Snapshot, TableSnapshot, TableReadRecipe } from "../access/snapshot.js";
 import type { Bound, PhysicalPlan, Rel } from "../ir/ir.js";
 import {
+  OTHER_WORK_HOLDS,
   STORAGE_FULL_HOLDS,
   type CallerHoldings,
   type Grant,
@@ -3688,12 +3689,7 @@ export function throwExpressionAdmissionError(
       "needs more memory than the cap admits beside its own statement: plan smaller batches",
     );
   }
-  throw new MemoryAdmissionError(
-    label,
-    bytes,
-    available,
-    "needs memory other active queries, live queries, or open cursors currently hold: retry once they finish or close",
-  );
+  throw new MemoryAdmissionError(label, bytes, available, OTHER_WORK_HOLDS);
 }
 
 /**
