@@ -260,8 +260,9 @@ export class OwnerConnector {
    * The silence backstop's state for the current connection. `rounds`: probes unanswered since the
    * owner last spoke (at `messageAt`, the client's `lastMessageAt`). `roundAt`: when the last
    * round ended, the earliest point the next deadline counts from. `startedAt`: when continuous
-   * silence began for the current in-flight stretch (`Date.now()` clock). `probeAt`: a `ping`
-   * awaiting its answer.
+   * silence began for the current in-flight stretch. `probeAt`: a `ping`
+   * awaiting its answer. The connector measures every wait on the `performance.now()` clock: a
+   * wall clock set back must not hide a hung owner.
    */
   #silence = { rounds: 0, messageAt: 0, roundAt: 0, startedAt: 0, probeAt: null as number | null };
   /** The next connection must be a new generation, never a resume (the old one is dead). */
@@ -269,7 +270,7 @@ export class OwnerConnector {
   /** Owner id proven silent past `SILENT_PROBES_LIMIT`, cleared once any owner welcomes us. */
   #deadOwnerId: string | null = null;
   /**
-   * When continuous silence began against `#deadOwnerId` (`Date.now()` clock), or, once the page
+   * When continuous silence began against `#deadOwnerId`, or, once the page
    * hosting it terminated it, when that was: from then on the wait is for a successor.
    */
   #deadOwnerSince: number | null = null;
@@ -284,7 +285,7 @@ export class OwnerConnector {
   #attempt: AbortController | null = null;
   #attemptWait: Promise<never> | null = null;
   #attemptTimer: ReturnType<typeof setTimeout> | null = null;
-  /** The attempt's wall-clock budget left, and when its timer was last armed (null: paused). */
+  /** The attempt's budget left, and when its timer was last armed (null: paused). */
   #attemptBudget = { remaining: 0, armedAt: null as number | null };
   /** The attempt's last failed own startup, named by the wall timer when it ends the attempt. */
   #startupFailure: string | null = null;
@@ -292,7 +293,7 @@ export class OwnerConnector {
   #attachOwnerGone = false;
   /** Non-retryable startup refusal hit on the latest attempt: suppress automatic retries. */
   #terminalStartup = false;
-  /** When full storage last refused the owner's start (`Date.now()`), until another outcome. */
+  /** When full storage last refused the owner's start, until another outcome. */
   #storageFullAt: number | null = null;
   /** Starts refused in a row by full storage, and the timer to the next one. */
   #fullStarts = 0;
@@ -423,7 +424,7 @@ export class OwnerConnector {
           this.#hostingBrokerInstance = null;
         }
         if (this.#status === "connecting") {
-          this.#storageFullAt = error instanceof StoreQuotaError ? Date.now() : null;
+          this.#storageFullAt = error instanceof StoreQuotaError ? performance.now() : null;
           this.#fullStarts = this.#storageFullAt === null ? 0 : this.#fullStarts + 1;
           if (isTerminalStartupError(error)) {
             const detail = new OwnerUnreachableError(error.message);
@@ -469,13 +470,13 @@ export class OwnerConnector {
     this.#attemptTimer = null;
   }
 
-  /** Runs the attempt's wall clock again with the budget it had left (discovery, lock waits). */
+  /** Runs the attempt's clock again with the budget it had left (discovery, lock waits). */
   #resumeAttemptClock(): void {
     const attempt = this.#attempt;
     if (attempt === null || attempt.signal.aborted) return;
     this.#clearAttemptTimer();
     const ms = this.#options.brokerBoundMs ?? BROKER_REQUEST_BOUND_MS;
-    this.#attemptBudget.armedAt = Date.now();
+    this.#attemptBudget.armedAt = performance.now();
     const expire = () => {
       const failure = this.#startupFailure;
       attempt.abort(
@@ -503,9 +504,9 @@ export class OwnerConnector {
   } {
     const attempt = this.#attempt;
     const budget = this.#attemptBudget;
-    const startedAt = Date.now();
+    const startedAt = performance.now();
     if (budget.armedAt !== null)
-      budget.remaining = Math.max(0, budget.remaining - (Date.now() - budget.armedAt));
+      budget.remaining = Math.max(0, budget.remaining - (performance.now() - budget.armedAt));
     budget.armedAt = null;
     const ms = this.#options.brokerBoundMs ?? BROKER_REQUEST_BOUND_MS;
     let last = "starting the owner worker";
@@ -527,7 +528,7 @@ export class OwnerConnector {
         if (budget.armedAt === null) arm();
       },
       failed: (since = startedAt) => {
-        budget.remaining = Math.max(0, budget.remaining - (Date.now() - since));
+        budget.remaining = Math.max(0, budget.remaining - (performance.now() - since));
       },
     };
   }
@@ -542,7 +543,7 @@ export class OwnerConnector {
     if (this.#unresponsiveTimer !== null || this.#client.gaveUp) return;
     const ms = this.#options.unresponsiveAfterMs ?? DEFAULT_UNRESPONSIVE_AFTER_MS;
     const elapsed =
-      this.#deadOwnerSince === null ? 0 : Math.max(0, Date.now() - this.#deadOwnerSince);
+      this.#deadOwnerSince === null ? 0 : Math.max(0, performance.now() - this.#deadOwnerSince);
     const wait = Math.max(0, ms - elapsed);
     this.#unresponsiveTimer = setTimeout(() => {
       this.#unresponsiveTimer = null;
@@ -570,7 +571,7 @@ export class OwnerConnector {
     return (
       this.#status === "unreachable" &&
       this.#storageFullAt !== null &&
-      Date.now() - this.#storageFullAt >= fullStorageTiming.restartMs
+      performance.now() - this.#storageFullAt >= fullStorageTiming.restartMs
     );
   }
 
@@ -592,7 +593,7 @@ export class OwnerConnector {
         this.#fullTimer = null;
         if (this.#client.liveCount > 0) this.#retryIfUnreachable();
       },
-      Math.max(0, this.#storageFullAt + wait - Date.now()),
+      Math.max(0, this.#storageFullAt + wait - performance.now()),
     );
   }
 
@@ -792,7 +793,7 @@ export class OwnerConnector {
           this.#disarmUnresponsive();
           // The next deadline counts from now, with the backoff the rounds have reached: a resume
           // is not an answer.
-          this.#silence.roundAt = Date.now();
+          this.#silence.roundAt = performance.now();
           this.#notifyState();
           this.#activity();
           return;
@@ -842,7 +843,7 @@ export class OwnerConnector {
   #deadOwnerUnresponsive(): boolean {
     if (this.#deadOwnerSince === null) return false;
     const ms = this.#options.unresponsiveAfterMs ?? DEFAULT_UNRESPONSIVE_AFTER_MS;
-    return Date.now() - this.#deadOwnerSince >= ms;
+    return performance.now() - this.#deadOwnerSince >= ms;
   }
 
   /** Connects the client on `port`; false when it must try again (skew handled). */
@@ -1061,7 +1062,7 @@ export class OwnerConnector {
     try {
       // Raced with close(): an owner that never reports ready must not keep start() pending.
       await this.#untilClosed(handle.ready);
-      readyAt = Date.now();
+      readyAt = performance.now();
       // Ready: the clock stays paused while the page connects to it (#attach has its own
       // bounds: the handshake timeout and the host-lock watch).
       this.#clearAttemptTimer();
@@ -1524,7 +1525,7 @@ export class OwnerConnector {
    */
   #ownerTerminated(id: string): void {
     if (this.#terminatedOwner?.id === id) return;
-    const at = Date.now();
+    const at = performance.now();
     this.#terminatedOwner = { id, at };
     if (this.#deadOwnerId === id) this.#deadOwnerSince = at;
   }
@@ -1567,8 +1568,8 @@ export class OwnerConnector {
         this.#silence.startedAt = 0;
       return;
     }
-    if (this.#silence.startedAt === 0) this.#silence.startedAt = Date.now();
-    if (this.#silenceTimer === null) this.#armSilence(this.#silenceDueAt() - Date.now());
+    if (this.#silence.startedAt === 0) this.#silence.startedAt = performance.now();
+    if (this.#silenceTimer === null) this.#armSilence(this.#silenceDueAt() - performance.now());
   }
 
   #silenceDeadlineMs(): number {
@@ -1611,12 +1612,12 @@ export class OwnerConnector {
         rounds: 0,
         messageAt: this.#client.lastMessageAt,
         roundAt: 0,
-        startedAt: Math.min(Date.now(), this.#client.lastHeardAt),
+        startedAt: this.#client.lastHeardAt,
         probeAt: null,
       };
     }
     const state = this.#silence;
-    const now = Date.now();
+    const now = performance.now();
     if (state.probeAt === null) {
       const due = this.#silenceDueAt();
       if (now < due) {

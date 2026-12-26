@@ -82,7 +82,7 @@ class Entry {
   planError = false;
   /** Its last run was refused memory that other work held: the poll runs it again. */
   retry = false;
-  /** When such refusals began (`Date.now()`), until a run succeeds. */
+  /** When such refusals began (`performance.now()`), until a run succeeds. */
   refusedSince: number | null = null;
   /** The subscriber was told about them: once is enough. */
   refusalReported = false;
@@ -555,7 +555,7 @@ export class LiveRuntime {
           entry.planError = false;
         }
       }
-      const now = Date.now();
+      const now = performance.now();
       for (const entry of this.#entries) {
         if (entry.retry) entry.dirty = true;
         if (entry.waiting !== null && now - entry.sentAt >= LIVE_UNACKED_DROP_MS) {
@@ -846,7 +846,7 @@ export class LiveRuntime {
     // again, and the subscriber hears of it only if that goes on (`LIVE_REFUSAL_GRACE_MS`).
     if (error instanceof MemoryAdmissionError && !error.overCap) {
       entry.retry = true;
-      const now = Date.now();
+      const now = performance.now();
       entry.refusedSince ??= now;
       if (entry.refusalReported || now - entry.refusedSince < LIVE_REFUSAL_GRACE_MS) return;
       entry.refusalReported = true;
@@ -895,7 +895,7 @@ export class LiveRuntime {
     entry.waiting = version;
     entry.waitingResult = false;
     entry.errored = true;
-    entry.sentAt = Date.now();
+    entry.sentAt = performance.now();
     try {
       entry.error(error, version);
     } catch {
@@ -1116,7 +1116,7 @@ export class LiveRuntime {
         entry.admitted();
         entry.waiting = result.version;
         entry.waitingResult = true;
-        entry.sentAt = Date.now();
+        entry.sentAt = performance.now();
         try {
           entry.deliver(result);
         } catch (error) {
