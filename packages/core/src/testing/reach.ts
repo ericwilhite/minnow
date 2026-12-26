@@ -1,5 +1,3 @@
-
-
 export interface Reach<State extends string> {
   /** Starts one generated history. */
   beginHistory(): void;

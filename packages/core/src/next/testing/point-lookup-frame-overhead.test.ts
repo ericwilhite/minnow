@@ -33,7 +33,11 @@ async function openClientServer(core: StorageCore) {
     spill: core.spill,
     reads: directChunkReads,
   });
-  const server = new OwnerServer(engine, { ownerId: "point-overhead-test", epoch: 1, build: "test" });
+  const server = new OwnerServer(engine, {
+    ownerId: "point-overhead-test",
+    epoch: 1,
+    build: "test",
+  });
   const { port1, port2 } = new MessageChannel();
   const posted: Array<{ message: OwnerMessage; transfer: ArrayBuffer[] }> = [];
   const rawPost = port1.postMessage.bind(port1);

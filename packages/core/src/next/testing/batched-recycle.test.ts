@@ -58,7 +58,12 @@ function opfsOver(disk: SimDisk) {
       createSyncAccessHandle: async () => disk.open(name, true),
     }),
   };
-  const backend = createOpfsBackend({ directory, name: "batched-recycle-test", locks: new SimLocks(), observe });
+  const backend = createOpfsBackend({
+    directory,
+    name: "batched-recycle-test",
+    locks: new SimLocks(),
+    observe,
+  });
   const count = (key: string) => counts.get(key) ?? 0;
   const rootFlushes = () => count("root-0:flush") + count("root-1:flush");
   return { backend, counts, count, rootFlushes, reset: () => counts.clear() };
