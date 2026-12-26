@@ -73,7 +73,7 @@ const ALLOWED: Readonly<Record<string, readonly string[]>> = {
     "owner",
   ],
 };
-// Representation-neutral leaves shared with the front end or the old engine.
+// Representation-neutral leaves shared with the SQL front end.
 const SHARED_LEAVES = new Set([
   join(SRC, "date-value.js"),
   // The base every Minnow error extends; the front end's SqlCompileError is branded with it too.
@@ -92,7 +92,7 @@ const SHARED_LEAVES = new Set([
 ]);
 
 // What a non-bridge next/ source may import from a shared leaf that exports more: minted-names
-// also exports setNativeNames, the 0.x front end's process-wide mode switch (#111 r2 gate F4).
+// also exports setNativeNames, the front end's mode switch.
 const LEAF_NAMES: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   [join(SRC, "engine", "minted-names.js"), new Set(["mint"])],
 ]);

@@ -403,8 +403,7 @@ export interface InteractionPlanOptions {
   /**
    * With `schemaChanges`: whether `DROP COLUMN` takes the column's own indexes, `UNIQUE`
    * constraint and foreign key with it and `RENAME COLUMN` renames foreign-key columns, as
-   * PostgreSQL does (the 1.0 engine), instead of being refused (the 0.x engine). Pair it with the
-   * driver's `dropColumnTakesOwnObjects`. Default false.
+   * PostgreSQL does. Pair it with the driver's `dropColumnTakesOwnObjects`. Default false.
    */
   readonly dropColumnTakesOwnObjects?: boolean;
   /** Adds full-text `MATCH` queries, over keyed tables and over append-only tables it indexes. */
@@ -476,15 +475,15 @@ export interface SimulationDriver {
   listedGap?(error: unknown): string | null;
   readonly faults?: SimulatedFaults;
   /**
-   * Whether a rekey leaves a forward from each key it retires (the 0.x engine: engine/rekeying,
-   * `keyForwardRetentionMs`). False is PostgreSQL's behaviour and the 1.0 rebuild's (decision
-   * D14): the old key names nothing at once and may be inserted again. Default true.
+   * Whether a rekey leaves a forward from each key it retires. False is PostgreSQL's behaviour
+   * and Minnow 1.0's: the old key names nothing at once and may be inserted again. Default true
+   * for backward-compatible plan generation.
    */
   readonly keyForwarding?: boolean;
   /**
    * Whether `DROP COLUMN` takes the column's own indexes, `UNIQUE` constraint and foreign key
-   * with it (PostgreSQL's rule and the 1.0 rebuild's) rather than being refused (the 0.x engine).
-   * Plans must be generated with the same `dropColumnTakesOwnObjects`. Default false.
+   * with it (PostgreSQL's rule and Minnow 1.0's). Plans must be generated with the same
+   * `dropColumnTakesOwnObjects`. Default false.
    */
   readonly dropColumnTakesOwnObjects?: boolean;
   /** Whether errors the driver reports carry `name`; a driver over a text channel may not. */

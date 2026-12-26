@@ -3,7 +3,7 @@ import type { EntityDefinition } from "../../apps/site/bench/benchmark.ts";
 /** The generated strings that hold a JSON document. */
 const JSON_COLUMNS: readonly string[] = ["documents.data"];
 
-/** Shared by the timed loaders and PostgreSQL reference. Published 0.x uses logical types. */
+/** Shared by the timed loaders and PostgreSQL reference. */
 export function starTypes(
   entity: EntityDefinition,
   scale: number,

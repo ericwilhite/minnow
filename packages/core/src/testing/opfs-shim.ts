@@ -1,7 +1,7 @@
 /**
  * An in-memory Origin Private File System for Node tests: enough of
  * `FileSystemDirectoryHandle` / `FileSystemFileHandle` / `FileSystemSyncAccessHandle` for the
- * OPFS block store, with the semantics that make OPFS interesting to test against:
+ * OPFS storage backend, with the semantics that make OPFS interesting to test against:
  *
  * - **Exclusive sync-access locks.** One open handle per file across every directory handle on
  *   the same shim — a second `createSyncAccessHandle` throws `NoModificationAllowedError`,
@@ -19,9 +19,9 @@
  *   writes, creates, or flushes; `setTransferLimit` makes reads or writes return any valid short
  *   byte count, including zero progress, at deterministic offsets.
  *
- * For applications, `MemoryBlockStore` remains the right store in Node tests. This shim is for
- * adapter authors: it hosts `OpfsBlockStore` (pass `root`) or anything built on the storage
- * toolkit's `SyncFileHandle` surface, in plain vitest, with crashes and quota failures on tap.
+ * For applications, `MemoryBackend` remains the right backend in Node tests. This shim is for
+ * storage testing: it hosts `createOpfsBackend` (pass `root`) in plain vitest, with crashes and
+ * quota failures on tap.
  */
 
 interface FileNode {

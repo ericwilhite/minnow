@@ -1,8 +1,7 @@
 /**
  * Under `compileWithDeclaredTypes` the parser records each numeric type's declared width
- * (`declaredTypeName`) for the new core's lowering (next/DECISIONS.md C5). Outside it, which is
- * everywhere the current engine compiles, nothing changes: no field, so no change to query
- * identity, stored schemas or results.
+ * (`declaredTypeName`) for lowering. Outside it (plain compilation via `@minnowdb/core/query`),
+ * no extra field is emitted.
  */
 import { describe, expect, it } from "vitest";
 import type { Expression } from "../plan/model.js";
@@ -36,7 +35,7 @@ function castTarget(sql: string): Extract<Expression, { kind: "literal" }> {
 }
 
 describe("declared numeric type names for lowering", () => {
-  it("keeps native relation markers out of 0.x plans", () => {
+  it("keeps native relation markers out of plain plans", () => {
     const values = compileQuery("VALUES (1), (2)").base.union;
     expect(values).toBeDefined();
     expect(values).not.toHaveProperty("values");
@@ -71,7 +70,7 @@ describe("declared numeric type names for lowering", () => {
       t: undefined,
       u: undefined,
     });
-    // Every other field is what the current engine compiles.
+    // Every other field matches plain compilation.
     const plain = createdColumns(WIDTHS_TABLE);
     for (const [name, column] of Object.entries(columns))
       expect({ ...column, declaredTypeName: undefined }, name).toEqual(plain[name]);
@@ -225,7 +224,7 @@ describe("constants and statements stay typed only under the scope (review B6-p2
   });
 });
 
-describe("the current engine compiles exactly what it did", () => {
+describe("plain compilation stays free of declaredTypeName", () => {
   it("adds no field outside the scope", () => {
     const texts = [
       WIDTHS_TABLE,

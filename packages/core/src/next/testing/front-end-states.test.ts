@@ -344,9 +344,9 @@ describe("every pattern's code against PostgreSQL", () => {
       if (!("error" in expected)) expect(failure.sqlState, `${sql}: a refusal`).toBe("0A000");
       expect(frontEndSqlState(cause, failure.position !== undefined)).toBe(failure.sqlState);
     }
-    // Every pattern of the map is exercised by SQL above, but those whose messages only the
-    // current engine's execution paths raise: lowering resolves those names itself first. The
-    // limits of nesting and size are Minnow's own (long-chains.ts runs statements beyond them).
+    // Every pattern of the map is exercised by SQL above, except those whose messages lowering
+    // resolves itself first. The limits of nesting and size are Minnow's own (long-chains.ts runs
+    // statements beyond them).
     expect(
       FRONT_END_STATES.map(([pattern]) => pattern.source).filter((source) => !reached.has(source)),
     ).toEqual([
