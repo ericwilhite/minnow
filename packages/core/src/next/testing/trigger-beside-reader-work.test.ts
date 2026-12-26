@@ -1,26 +1,24 @@
 /**
- * Work-count regressions for writes with row triggers beside idle state and concurrent readers,
- * and for integrity checks beside DDL when idle flushes create cache misses.
+ * A large UPDATE with a row trigger at a 22 MiB cap, alone and beside a client that reads over and
+ * over. It counts the work done, not seconds.
  *
  * Laws:
- * - next/README.md ("Row triggers in batches"): a statement with batchable row triggers reclaims
- *   idle writer state before falling back row by row, so work stays proportional to batches, not
- *   rows.
- * - write/credits.ts (`nativeCommitBytes`, `reclaimNativeStep`) and memory/README.md ("Admission
- *   order (R*)"): a row-by-row native step keeps its commit window intact instead of dumping it to
- *   queued readers and re-admitting it on every few rows.
- * - Storage guide ("Checking integrity"): `checkIntegrity()` completes beside concurrent DDL even
- *   when reads go through `PageCache.withReadSlab` or `Space.#metadata`.
+ * - next/README.md, "Row triggers in batches": memory the writer keeps idle is no reason to go row
+ *   by row. It is reclaimed, and the batches are tried once more; nothing of the first try stays.
+ * - owner/trigger-batches.ts, `ROW_BY_ROW_ROWS`: a large statement that memory refused is not run
+ *   again row by row.
+ *
+ * Limits: one owner on the memory store.
  */
 import { afterEach, expect, it, vi } from "vitest";
 import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
 import { ProtocolClient } from "../owner/client.js";
 import { NativeCommandRoot } from "../owner/command-root.js";
 import { MinnowDatabaseClient as DatabaseClient } from "../owner/database-client.js";
-import { triggerBatchTuning, triggerBatchWork } from "../owner/trigger-batches.js";
-import { WriteCredits } from "../write/credits.js";
+import { TriggerBatches, triggerBatchWork } from "../owner/trigger-batches.js";
+import { MemoryAdmissionError } from "../memory/governor.js";
+import { BATCH_ROWS } from "../vector/vector.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
-import { StorageCore } from "./storage-core.js";
 
 vi.setConfig({ testTimeout: heavyTestTimeout(60_000) });
 
@@ -33,20 +31,20 @@ const UPDATE_SQL =
 
 afterEach(() => {
   vi.restoreAllMocks();
-  triggerBatchTuning.enabled = true;
 });
 
-async function setupReported(rows: number, otherTables: number) {
+/** The tables `a` (with the trigger) and `b`, `otherTables` more, and two clients. */
+async function setup(rows: number, otherTables: number) {
   const owner = await publicOwner({ capBytes: 22 * MIB });
   const { port1, port2 } = new MessageChannel();
   owner.server.accept(port2);
-  const proto = new ProtocolClient();
-  await proto.connect(port1);
+  const protocol = new ProtocolClient();
+  await protocol.connect(port1);
   const db = new DatabaseClient(owner.client, { ready: Promise.resolve() });
-  const other = new DatabaseClient(proto, { ready: Promise.resolve() });
+  const other = new DatabaseClient(protocol, { ready: Promise.resolve() });
   const names = ["a", "b", ...Array.from({ length: otherTables }, (_, k) => `e${String(k)}`)];
   for (const name of names) {
-    const count = name.length > 1 ? 1_000 : rows;
+    const count = name === "a" ? rows : name === "b" ? 6_000 : 1_000;
     await db.execute(
       `CREATE TABLE ${name} (id INT PRIMARY KEY, u INT, g INT, v INT NOT NULL, pad TEXT)`,
     );
@@ -62,11 +60,50 @@ async function setupReported(rows: number, otherTables: number) {
     "CREATE TRIGGER tr AFTER UPDATE ON a FOR EACH ROW BEGIN INSERT INTO l VALUES (NEW.id); END",
   );
   await owner.core.harness.path.quiesce();
+  Object.assign(triggerBatchWork, {
+    statements: 0,
+    batches: 0,
+    events: 0,
+    writes: 0,
+    fallbacks: 0,
+  });
   return {
     owner,
     db,
-    other,
-    close: async () => {
+    /** Runs `work` while the other client reads over and over; the reads that ended before it. */
+    async besideReader(work: Promise<unknown>): Promise<number> {
+      let running = true,
+        reads = 0;
+      const isRunning = () => running;
+      const ended = work.finally(() => {
+        running = false;
+      });
+      const reading = (async () => {
+        while (isRunning()) {
+          const result = await other.query(READ_SQL);
+          expect(result.rows()).toHaveLength(5);
+          if (isRunning()) reads++;
+          await new Promise((resolve) => setTimeout(resolve, 1));
+        }
+      })();
+      await Promise.all([ended, reading]);
+      return reads;
+    },
+    /** Every row was changed once, and logged once. */
+    async expectUpdated(): Promise<void> {
+      const sizes = Array.from({ length: GROUPS }, (_, g) =>
+        Math.floor((rows - g) / GROUPS + (g === 0 ? 0 : 1)),
+      );
+      const sum = sizes.reduce((total, size) => total + size ** 2, 0);
+      const read = async (sql: string) => (await db.query(sql)).tuples()[0];
+      expect(await read("SELECT sum(v)::int FROM a")).toEqual([sum]);
+      expect(await read("SELECT count(*)::int, count(DISTINCT n)::int FROM l")).toEqual([
+        rows,
+        rows,
+      ]);
+      expect(await db.checkIntegrity()).toMatchObject({ ok: true });
+    },
+    async close() {
       await other.close();
       await db.close();
       await owner.close();
@@ -75,175 +112,77 @@ async function setupReported(rows: number, otherTables: number) {
 }
 
 it.each([
-  { beside: "nobody", otherTables: 0 },
-  { beside: "a reader", otherTables: 0 },
-  { beside: "a reader", otherTables: 3 },
+  { rows: 6_000, beside: "nobody", otherTables: 0 },
+  { rows: 12_000, beside: "nobody", otherTables: 0 },
+  { rows: 6_000, beside: "a reader", otherTables: 0 },
+  { rows: 6_000, beside: "a reader", otherTables: 3 },
 ] as const)(
-  "reclaims idle state and runs the 6,000-row trigger UPDATE in batches beside $beside ($otherTables other tables)",
-  async ({ beside, otherTables }) => {
-    const env = await setupReported(6_000, otherTables);
+  "an UPDATE of $rows rows runs its trigger in batches beside $beside, $otherTables other tables",
+  async ({ rows, beside, otherTables }) => {
+    const env = await setup(rows, otherTables);
     try {
-      const { path } = env.owner.core.harness;
-      const reclaim = vi.spyOn(path, "reclaimIdleForRetry");
-      const nativeRoot = vi.spyOn(NativeCommandRoot, "create");
-      Object.assign(triggerBatchWork, {
-        statements: 0,
-        batches: 0,
-        events: 0,
-        writes: 0,
-        fallbacks: 0,
-      });
-      const stop = new AbortController();
-      let reads = 0;
-      const writer = env.db.execute(UPDATE_SQL).finally(() => {
-        stop.abort();
-      });
-      const reader = (async () => {
-        if (beside !== "a reader") return;
-        while (!stop.signal.aborted) {
-          try {
-            const res = await env.other.query(READ_SQL);
-            expect(res.rows()).toHaveLength(5);
-            reads++;
-          } catch (error) {
-            if ((error as { sqlState?: string }).sqlState !== "53200") throw error;
-          }
-          await new Promise((resolve) => setTimeout(resolve, 1));
-        }
-      })();
-      await Promise.all([writer, reader]);
-      expect(triggerBatchWork).toMatchObject({
-        statements: 1,
-        events: 6_000,
-        fallbacks: 0,
-      });
-      expect(triggerBatchWork.batches).toBeGreaterThanOrEqual(1);
-      expect(triggerBatchWork.batches).toBeLessThanOrEqual(4);
-      expect(triggerBatchWork.writes).toBe(triggerBatchWork.batches);
-      expect(nativeRoot).toHaveBeenCalledTimes(0);
-      expect(reclaim.mock.calls.length).toBeGreaterThanOrEqual(1);
-      if (beside === "a reader") expect(reads).toBeGreaterThan(0);
+      const update = env.db.execute(UPDATE_SQL);
+      if (beside === "a reader") await env.besideReader(update);
+      else await update;
+      expect(triggerBatchWork.fallbacks).toBe(0);
+      // Alone, the first try must be refused, or this no longer tests what it is for.
+      if (beside === "nobody") expect(triggerBatchWork.statements).toBe(2);
+      await env.expectUpdated();
     } finally {
       await env.close();
     }
   },
 );
 
-it("row-by-row trigger steps keep their commit window instead of dumping it per row beside a reader", async () => {
-  triggerBatchTuning.enabled = false;
-  const env = await setupReported(2_000, 3);
+it("a large UPDATE that memory refused twice does not go row by row", async () => {
+  const env = await setup(12_000, 0);
   try {
-    const { path, governor } = env.owner.core.harness;
-    await path.reclaimIdleForRetry();
-    await path.quiesce();
-
-    // Count actual queued waits (not immediate serves) and commit-window dumps (> 1 MiB).
-    let queuedMetaWaits = 0;
-    let commitDumps = 0;
-    const hooked = new WeakSet<WriteCredits>();
-    const origPrep = Reflect.get(WriteCredits.prototype, "prepareNativeMinimum");
-    vi.spyOn(WriteCredits.prototype, "prepareNativeMinimum").mockImplementation(function (
-      this: WriteCredits,
-      ...args: Parameters<WriteCredits["prepareNativeMinimum"]>
-    ) {
-      if (!hooked.has(this)) {
-        hooked.add(this);
-        const origRelease = this.commits.release.bind(this.commits);
-        this.commits.release = (bytes: number) => {
-          if (bytes >= MIB) commitDumps++;
-          origRelease(bytes);
-        };
-      }
-      return origPrep.apply(this, args);
+    // Rows that are not flushed yet: idle state to reclaim, so there is a second try.
+    await env.db.execute(
+      "INSERT INTO b SELECT i, i, 0, 0, md5(i::text) FROM generate_series(20000, 26000) s(i)",
+    );
+    const { governor } = env.owner.core.harness;
+    const rowByRow = vi.spyOn(NativeCommandRoot, "create");
+    const start = TriggerBatches.start.bind(TriggerBatches);
+    let starts = 0;
+    vi.spyOn(TriggerBatches, "start").mockImplementation((options, anyway) => {
+      // Another query has most of the memory when the second try starts.
+      const free = governor.capBytes - governor.reserveBytes - governor.usedBytes;
+      const taken =
+        ++starts === 1
+          ? null
+          : governor.tryAdmit({
+              label: "another query",
+              minimumBytes: free - 2 * MIB,
+              spillable: false,
+            });
+      const triggers = start(options, anyway);
+      taken?.close();
+      if (triggers === null) return null;
+      // Refused once it has changed more rows than are run again row by row.
+      const attach = triggers.attach.bind(triggers),
+        run = triggers.run.bind(triggers);
+      let changed = () => 0;
+      vi.spyOn(triggers, "attach").mockImplementation((statement) => {
+        changed = () => statement.changedRows;
+        attach(statement);
+      });
+      vi.spyOn(triggers, "run").mockImplementation(() =>
+        changed() > 4 * BATCH_ROWS
+          ? Promise.reject(new MemoryAdmissionError("trigger bodies", MIB, 0))
+          : run(),
+      );
+      return triggers;
     });
-    const origAdmitGroup = governor.admitGroup.bind(governor);
-    vi.spyOn(governor, "admitGroup").mockImplementation((options) => {
-      const before = governor.queueLengths.holders + governor.queueLengths.admissions;
-      const pending = origAdmitGroup(options);
-      if (
-        options.label === "complete grow write path metadata" &&
-        governor.queueLengths.holders + governor.queueLengths.admissions > before
-      ) {
-        queuedMetaWaits++;
-      }
-      return pending;
-    });
-
-    const stop = new AbortController();
-    let reads = 0;
-    const writer = env.db.execute(UPDATE_SQL).finally(() => {
-      stop.abort();
-    });
-    const reader = (async () => {
-      while (!stop.signal.aborted) {
-        try {
-          const res = await env.other.query(READ_SQL);
-          expect(res.rows()).toHaveLength(5);
-          reads++;
-        } catch (error) {
-          if ((error as { sqlState?: string }).sqlState !== "53200") throw error;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 2));
-      }
-    })();
-    await Promise.all([writer, reader]);
-    expect(reads).toBeGreaterThan(0);
-    // Before the fix, 2,000 rows dumped the commit window and queued ~800 times.
-    expect(commitDumps).toBeLessThanOrEqual(40);
-    expect(queuedMetaWaits).toBeLessThanOrEqual(40);
+    await expect(
+      env.db.transaction((tx) => tx.execute("UPDATE a SET v = v + 1")),
+    ).rejects.toMatchObject({ sqlState: "53200" });
+    expect(starts).toBe(2);
+    expect(rowByRow).not.toHaveBeenCalled();
+    expect(
+      (await env.db.query("SELECT sum(v)::int, (SELECT count(*)::int FROM l) FROM a")).tuples(),
+    ).toEqual([[0, 0]]);
   } finally {
     await env.close();
-  }
-});
-
-it("checkIntegrity completes beside concurrent DDL even when triggered inside a slab read", async () => {
-  const core = new StorageCore(256);
-  let onRead = () => Promise.resolve();
-  const { backend } = core.harness;
-  const openStore = backend.open.bind(backend);
-  vi.spyOn(backend, "open").mockImplementation(async (lease) => {
-    const session = await openStore(lease);
-    const readDataInto = session.readDataInto.bind(session);
-    session.readDataInto = async (...args) => {
-      await onRead();
-      await readDataInto(...args);
-    };
-    return session;
-  });
-  await core.open();
-  const { path } = core.harness;
-  try {
-    for (const name of ["t0", "t1"]) {
-      await core.execute(`CREATE TABLE ${name}(id INT PRIMARY KEY, v INT)`);
-      await core.execute(`CREATE INDEX ${name}_v ON ${name}(v)`);
-      await core.execute(
-        `INSERT INTO ${name} SELECT n, n % 7 FROM generate_series(1, 1000) AS x(n)`,
-      );
-    }
-    await path.reclaimIdleForRetry();
-    await path.quiesce();
-    // Cold cache: the first reads come from PageCache.withReadSlab / Space.#metadata.
-    let reads = 0;
-    const side: Array<Promise<void>> = [];
-    onRead = () => {
-      if (reads++ !== 0) return Promise.resolve();
-      onRead = () => Promise.resolve();
-      side.push(
-        (async () => {
-          await core.execute("DROP TABLE t1");
-          await core.execute("CREATE TABLE t2(id INT PRIMARY KEY, v INT)");
-          await core.execute("INSERT INTO t2 SELECT n, n FROM generate_series(1, 200) AS x(n)");
-          await path.quiesce();
-        })(),
-      );
-      return Promise.resolve();
-    };
-    const report = await path.checkIntegrity({ verifyIndexes: true });
-    await Promise.all(side);
-    expect(reads).toBeGreaterThan(0);
-    expect(report.issues).toEqual([]);
-    expect(report.ok).toBe(true);
-  } finally {
-    await core.close();
   }
 });

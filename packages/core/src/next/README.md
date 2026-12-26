@@ -163,7 +163,8 @@ A statement that changes many rows pays its fixed costs once for each step, not 
 - A batch never reports an error. When anything but a cancellation goes wrong, the statement is
   rolled back and run again row by row in the same transaction, and that run decides the result.
 - Memory that cannot be had is a reason to go row by row. Memory the writer keeps idle can be had, so
-  it is reclaimed first.
+  it is reclaimed first: before the statement, or after a try that was refused, which is then rolled
+  back and made once more.
 
 ### Foreign-key actions in batches
 

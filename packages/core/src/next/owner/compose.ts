@@ -2255,34 +2255,29 @@ class ComposedSession implements EngineSession {
       },
     };
     // Row by row takes milliseconds for each row, so what the writer keeps idle goes first: its
-    // committed rows not flushed yet, and memory set aside for its next steps. If the start probe
-    // fits before idle state is flushed, the statement's own query can still hit 53200 beside
-    // unreclaimed memtables; reclaim once and retry batched before falling back row by row.
+    // committed rows not flushed yet, and memory set aside for its next steps. The statement may
+    // start beside those and still be refused later: it is then rolled back and tried once more.
     const { writePath } = this.#engine;
-    let reclaimed = false;
-    let priorRefusal: MemoryAdmissionError | null = null;
     const reclaimIdle = async (): Promise<boolean> => {
       if (writePath.hasReclaimableIdleState?.() !== true) return false;
-      const freed =
-        (await writePath.reclaimIdleForRetry?.(context.signal, tx).catch(() => false)) ?? false;
+      const freed = await writePath.reclaimIdleForRetry?.(context.signal, tx).catch(() => false);
       context.signal.throwIfAborted();
-      return freed;
+      return freed === true;
     };
-    for (let attempt = 0; ; attempt++) {
-      let triggers = TriggerBatches.start(options, attempt > 0);
-      if (triggers === null && attempt === 0) {
+    let reclaimed = false;
+    /** The refusal of a try that row by row would meet too (`TriggerBatches.refusalStands`). */
+    let standing: MemoryAdmissionError | null = null;
+    for (;;) {
+      const triggers = TriggerBatches.start(options, reclaimed);
+      if (triggers === null) {
         if (!reclaimed) {
           reclaimed = true;
           await reclaimIdle();
+          continue;
         }
-        triggers = TriggerBatches.start(options, true);
-      }
-      if (triggers === null) {
-        if (priorRefusal !== null) throw priorRefusal;
+        if (standing !== null) throw standing;
         return null;
       }
-      if (attempt > 0) triggerBatchWork.statements--;
-      const startLsn = writePath.appliedLsn;
       const rowRules = new StatementRules(
         tx.catalog,
         root.tableId,
@@ -2296,8 +2291,7 @@ class ComposedSession implements EngineSession {
         triggers,
       });
       let execution: Execution | null = null;
-      let retryError: MemoryAdmissionError;
-      let refusalStands: boolean;
+      let refused = false;
       try {
         if (!(statement instanceof StatementImpl))
           throw new TypeError("Trigger batches need the native statement");
@@ -2320,33 +2314,22 @@ class ComposedSession implements EngineSession {
         };
       } catch (error) {
         run.execution = null;
-        const touchedSequence =
-          writePath.appliedLsn !== startLsn || execution?.usedSequence?.() === true;
         execution?.cancel(error);
         statement.rollback();
         await execution?.settled?.().catch(() => undefined);
         context.signal.throwIfAborted();
-        refusalStands = triggers.refusalStands;
-        if (
-          error instanceof MemoryAdmissionError &&
-          !reclaimed &&
-          !touchedSequence &&
-          tx.isClean === true &&
-          writePath.hasReclaimableIdleState?.() === true
-        ) {
-          retryError = error;
-        } else {
-          if (error instanceof MemoryAdmissionError && refusalStands) throw error;
-          triggerBatchWork.fallbacks++;
-          return null;
+        if (error instanceof MemoryAdmissionError) {
+          refused = true;
+          if (standing !== null || triggers.refusalStands) standing = error;
         }
       } finally {
         await triggers.close();
       }
-      reclaimed = true;
-      if (refusalStands) priorRefusal = retryError;
-      if (await reclaimIdle()) continue;
-      if (refusalStands) throw retryError;
+      if (refused && !reclaimed) {
+        reclaimed = true;
+        if (await reclaimIdle()) continue;
+      }
+      if (refused && standing !== null) throw standing;
       triggerBatchWork.fallbacks++;
       return null;
     }
