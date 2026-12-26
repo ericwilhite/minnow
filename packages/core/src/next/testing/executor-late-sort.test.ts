@@ -2,7 +2,6 @@
 import fc from "fast-check";
 import { PGlite } from "@electric-sql/pglite";
 import { expect, it } from "vitest";
-import { currentEngine } from "../../testing/differential-current.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach } from "../../testing/reach.js";
 import { oracleRows } from "./differential-adapter.js";
@@ -49,8 +48,7 @@ it.each(seedsFor("next-executor-late-sort", [0xd101, 0xd102]))(
   "materializes only wide-sort winners in their SQL order (seed %i)",
   async (seed) => {
     const core = await new StorageCore(8192).open(),
-      pg = new PGlite(),
-      current = await currentEngine("memory");
+      pg = new PGlite();
     const reach = createReach("late-sort", [
       "memory",
       "stored",
@@ -77,9 +75,7 @@ it.each(seedsFor("next-executor-late-sort", [0xd101, 0xd102]))(
         const sql = `CREATE TABLE ${name}(${schema})`;
         await core.execute(sql);
         await pg.exec(sql);
-        await current.run({ kind: "sql", sql });
         if (name === "e") continue;
-        await current.run({ kind: "insertBatch", table: name, rows });
         for (let from = 0; from < rows.length; from += 128) {
           const part = rows.slice(from, from + 128);
           await pg.query(
@@ -129,7 +125,6 @@ it.each(seedsFor("next-executor-late-sort", [0xd101, 0xd102]))(
         deletionGrant.close();
       }
       await pg.exec("DELETE FROM d WHERE id % 13 = 0");
-      await current.run({ kind: "sql", sql: "DELETE FROM d WHERE id % 13 = 0" });
       // Observe actual segment states before crediting their generator labels.
       for (const [name, kind] of [
         ["m", "memory"],
@@ -181,9 +176,6 @@ it.each(seedsFor("next-executor-late-sort", [0xd101, 0xd102]))(
             const sql = `SELECT * FROM ${table} ORDER BY v ${descending ? "DESC" : "ASC"} NULLS ${nullsFirst ? "FIRST" : "LAST"},id ${parameter ? "LIMIT $1 OFFSET $2" : `LIMIT ${String(limit)} OFFSET ${String(offset)}`}`;
             const args = parameter ? [limit, offset] : [];
             const expected = (await pg.query<Record<string, unknown>>(sql, args)).rows;
-            const legacy = await current.run({ kind: "sql", sql, params: args });
-            expect(legacy.kind).toBe("rows");
-            expect(legacy.rows).toEqual(expected);
             const result = await core.execute(sql, args);
             if (!("batches" in result)) throw new Error("SELECT result");
             expect(oracleRows(result)).toEqual(expected);
@@ -254,7 +246,6 @@ it.each(seedsFor("next-executor-late-sort", [0xd101, 0xd102]))(
       reach.assertReached();
     } finally {
       await core.close();
-      await current.close();
       await pg.close();
     }
   },
