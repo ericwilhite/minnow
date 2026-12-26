@@ -164,7 +164,8 @@ A statement that changes many rows pays its fixed costs once for each step, not 
   rolled back and run again row by row in the same transaction, and that run decides the result.
 - Memory that cannot be had is a reason to go row by row. Memory the writer keeps idle can be had, so
   it is reclaimed first: before the statement, or after a try that was refused, which is then rolled
-  back and made once more.
+  back and made once more. When other statements hold it all, the batches wait until they have what
+  they keep from the start, as the row by row path waits for its root.
 
 ### Foreign-key actions in batches
 

@@ -7,6 +7,8 @@
  *   by row. It is reclaimed, and the batches are tried once more; nothing of the first try stays.
  * - owner/trigger-batches.ts, `ROW_BY_ROW_ROWS`: a large statement that memory refused is not run
  *   again row by row.
+ * - The same section: when other statements hold all the memory, the batches wait for it, as the
+ *   row by row path would. A cancelled statement does not go on waiting.
  * - memory/README.md, "Bounded fairness": no request waits for good while others are served. A query
  *   does not wait for all the rows of a statement that goes row by row.
  *
@@ -18,7 +20,7 @@ import { ProtocolClient } from "../owner/client.js";
 import { NativeCommandRoot } from "../owner/command-root.js";
 import { MinnowDatabaseClient as DatabaseClient } from "../owner/database-client.js";
 import { TriggerBatches, triggerBatchTuning, triggerBatchWork } from "../owner/trigger-batches.js";
-import { MemoryAdmissionError } from "../memory/governor.js";
+import { type Grant, MemoryAdmissionError } from "../memory/governor.js";
 import { BATCH_ROWS } from "../vector/vector.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
@@ -185,6 +187,83 @@ it("a large UPDATE that memory refused twice does not go row by row", async () =
     expect(
       (await env.db.query("SELECT sum(v)::int, (SELECT count(*)::int FROM l) FROM a")).tuples(),
     ).toEqual([[0, 0]]);
+  } finally {
+    await env.close();
+  }
+});
+
+it.each(["ends", "goes on until the UPDATE is cancelled"] as const)(
+  "an UPDATE whose triggers find no memory free waits while another query %s",
+  async (query) => {
+    const env = await setup(1_500, 0);
+    const stop = new AbortController();
+    let other: Grant | null = null;
+    let update: Promise<void> = Promise.resolve();
+    try {
+      const { governor } = env.owner.core.harness;
+      const rowByRow = vi.spyOn(NativeCommandRoot, "create");
+      const start = TriggerBatches.start.bind(TriggerBatches);
+      vi.spyOn(TriggerBatches, "start").mockImplementation((options, anyway) => {
+        if (anyway !== true) return null;
+        // Once the idle memory is reclaimed, another query has all there is.
+        other ??= governor.tryAdmit({
+          label: "another query",
+          minimumBytes: governor.capBytes - governor.reserveBytes - governor.usedBytes,
+          spillable: false,
+        });
+        return start(options, anyway);
+      });
+      const waits = vi.spyOn(TriggerBatches, "startLater");
+      let outcome = "waits";
+      update = env.db.execute("UPDATE a SET v = v + 1", [], { signal: stop.signal }).then(
+        () => {
+          outcome = "done";
+        },
+        () => {
+          outcome = "cancelled";
+        },
+      );
+      await vi.waitFor(() => {
+        expect(waits, "the batches wait for memory").toHaveBeenCalled();
+      });
+      expect(rowByRow, "row by row").not.toHaveBeenCalled();
+      if (query === "ends") (other as Grant | null)?.close();
+      else stop.abort();
+      const ends = query === "ends" ? "done" : "cancelled";
+      await vi.waitFor(
+        () => {
+          expect(outcome).toBe(ends);
+        },
+        { timeout: 10_000 },
+      );
+      (other as Grant | null)?.close();
+      expect(rowByRow, "row by row").not.toHaveBeenCalled();
+      expect(triggerBatchWork.fallbacks).toBe(0);
+      const rows = query === "ends" ? 1_500 : 0;
+      expect(
+        (await env.db.query("SELECT sum(v)::int, (SELECT count(*)::int FROM l) FROM a")).tuples(),
+      ).toEqual([[rows, rows]]);
+    } finally {
+      stop.abort();
+      (other as Grant | null)?.close();
+      await update;
+      await env.close();
+    }
+  },
+);
+
+it("an UPDATE whose triggers are refused the memory they wait for goes row by row", async () => {
+  const env = await setup(300, 0);
+  try {
+    vi.spyOn(TriggerBatches, "start").mockReturnValue(null);
+    vi.spyOn(TriggerBatches, "startLater").mockRejectedValue(
+      new MemoryAdmissionError("triggers", MIB, 0),
+    );
+    await env.db.execute("UPDATE a SET v = v + 1");
+    expect(triggerBatchWork.fallbacks).toBe(1);
+    expect(
+      (await env.db.query("SELECT sum(v)::int, (SELECT count(*)::int FROM l) FROM a")).tuples(),
+    ).toEqual([[300, 300]]);
   } finally {
     await env.close();
   }

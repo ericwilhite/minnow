@@ -2269,11 +2269,22 @@ class ComposedSession implements EngineSession {
       context.signal.throwIfAborted();
       return freed === true;
     };
-    let reclaimed = false;
+    let reclaimed = false,
+      waited = false;
     /** The refusal of a try that row by row would meet too (`TriggerBatches.refusalStands`). */
     let standing: MemoryAdmissionError | null = null;
     for (;;) {
-      const triggers = TriggerBatches.start(options, reclaimed);
+      let triggers = TriggerBatches.start(options, reclaimed);
+      if (triggers === null && reclaimed && standing === null && !waited) {
+        waited = true;
+        triggers = await TriggerBatches.startLater(options, () => writePath.writerHoldings()).catch(
+          (error: unknown) => {
+            context.signal.throwIfAborted();
+            if (error instanceof MemoryAdmissionError) return null;
+            throw error;
+          },
+        );
+      }
       if (triggers === null) {
         if (!reclaimed) {
           reclaimed = true;
@@ -2281,6 +2292,7 @@ class ComposedSession implements EngineSession {
           continue;
         }
         if (standing !== null) throw standing;
+        triggerBatchWork.fallbacks++;
         return null;
       }
       const rowRules = new StatementRules(
