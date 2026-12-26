@@ -54,3 +54,43 @@ it("says when a hold ends, takes no memory and is one at a time", () => {
   expect(changes).toBe(1);
   pins.hold(0)();
 });
+
+it("reports the oldest live pin and its age for backpressure", () => {
+  let now = 1_000;
+  const pins = new RootPins(
+    { charge: () => true, release: () => undefined },
+    () => undefined,
+    () => now,
+  );
+  expect(pins.oldestPin).toBeNull();
+  const first = pins.pin("slow reader");
+  now = 1_500;
+  pins.advance();
+  const second = pins.pin("fresh");
+  now = 2_000;
+  expect(pins.oldestPin).toEqual({ label: "slow reader", ageMs: 1_000 });
+  first.release();
+  expect(pins.oldestPin).toEqual({ label: "fresh", ageMs: 500 });
+  second.release();
+  expect(pins.oldestPin).toBeNull();
+});
+
+it("releases a pin once, however often it is asked", () => {
+  let charged = 0;
+  let changes = 0;
+  const pins = new RootPins(
+    { charge: (bytes) => ((charged += bytes), true), release: (bytes) => (charged -= bytes) },
+    () => changes++,
+  );
+  const first = pins.pin("first");
+  const second = pins.pin("second");
+  first.release();
+  first.release();
+  expect(changes).toBe(1);
+  expect(pins.pinCount).toBe(1);
+  expect(charged).toBe(second.bytes);
+  expect(pins.oldestPinned).toBe(0);
+  second.release();
+  expect(pins.pinCount).toBe(0);
+  expect(charged).toBe(0);
+});

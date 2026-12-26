@@ -102,7 +102,7 @@ const ARRAY_HEADER_BYTES = 256;
 /**
  * The objects of a delta beyond its arrays' elements: the twelve arrays' headers and the delta.
  * An empty delta charges 1,232 bytes of elements and holds 4,080 live. A delta made with
- * `objects` charges them too: replay's staged memtables do (#70 round 8: replaying a large
+ * `objects` charges them too: replay's staged memtables do (replaying a large
  * transaction's 1,000 staged groups, 13 key deltas each, held about 39 MB no account charged).
  * Live memtables do not yet: charged there, a live UPDATE's row read at 64 MiB is refused
  * untyped (testing/writer-holder-growth.test.ts), a live-path admission gap of its own.
@@ -136,7 +136,7 @@ const SLICE_ORDER = new Int32Array(BATCH_ENTRIES);
 function deltaAppendBytes(
   // The delta's array sizes: its keys and key arrays' capacity, hash slots, entries and entry
   // arrays' capacity, and key arena used and its length. Scalars, not an object: every replayed
-  // step's charge asks this per index (#70 rounds 13 and 16).
+  // step's charge asks this per index.
   heldKeys: number,
   keyCapacity: number,
   slots: number,
@@ -272,7 +272,7 @@ export function residualOrderBytes(plan: ResidualPlan): {
 }
 
 export class KeyDelta implements OrderHost {
-  // Fields are TypeScript-private, not `#` (#70 round 14): V8 defines a `#` field as a keyed store,
+  // Fields are TypeScript-private, not `#`: V8 defines a `#` field as a keyed store,
   // and an object past 12 fields stored outside it becomes a dictionary. Whether a delta's fields
   // fit inside it depends on whether its class's first instances outlived V8's sizing of them: when
   // they did not, a delta held about 1.6 KB of properties beyond its charge
@@ -1374,7 +1374,7 @@ export class KeyDelta implements OrderHost {
     this._next[entry] = this._head[keySlot] ?? -1;
     this._keyOf[entry] = keySlot;
     if (this._ordered === null) {
-      // The order object (#70 round 10 review: 64 B charged for about 400 retained, most of it the
+      // The order object (64 B charged for about 400 retained, most of it the
       // charge object and closures an order no longer has).
       this.#reserve(ORDER_OBJECT_BYTES);
       this._ordered = new OrderedEntries(this);

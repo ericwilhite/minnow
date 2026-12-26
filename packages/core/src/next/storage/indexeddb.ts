@@ -244,7 +244,7 @@ async function within(work: Promise<unknown>, ms: number): Promise<boolean> {
  * What every tracker over one inner connection object shares: how many use it (it closes when the
  * last one closes) and, when serialized, the connection's one chain. An `options.database` that
  * hands several acquisitions, or several backends, the same object (tests do) still gets one chain
- * on it (review B1-p2h-2 finding 1: a tracker's own chain let a stealing acquisition's fence start
+ * on it (a tracker's own chain let a stealing acquisition's fence start
  * beside its predecessor's transaction, two chains on one connection).
  */
 interface SharedConnection {
@@ -267,7 +267,7 @@ interface Issued {
 }
 
 /**
- * One acquisition's connection (review B1-p2h-1 finding 2: a stolen lease's release closed the
+ * One acquisition's connection (a stolen lease's release closed the
  * connection its successor shared), tracking every transaction so a release can settle them
  * before closing it (`drainAndClose`).
  *
@@ -276,7 +276,7 @@ interface Issued {
  * such kills in a plain-IndexedDB repro); closing the connection immediately before the kill does
  * not prevent it, letting the in-flight transactions finish first does (0 of 40). So a release
  * waits for them, aborts any still running when the wait runs out and waits for their abort
- * events, then closes: the lock is released only after (review B1-p2h-1 finding 1). The owner
+ * events, then closes: the lock is released only after. The owner
  * awaits `lease.release()` before it terminates its worker.
  *
  * Admission, cancellation and accounting are per tracker (releasing one acquisition never cancels
@@ -408,8 +408,8 @@ class TrackedConnection implements IdbDatabaseLike {
       for (const issued of this.#inFlight.values())
         if (issued.tx !== null) issued.tx.abort(this.#stopped);
         // Never created (queued behind the chain, possibly behind a transaction that will not
-        // end): its outcome is known, refused now (review B1-p2h-3). If the platform was asked
-        // for it, its body aborts itself when it runs.
+        // end): its outcome is known, so refuse it now. If the platform was asked for it, its body
+        // aborts itself when it runs.
         else issued.giveUp(this.#stopped);
       // The platform fires a terminal event (complete or abort) for every transaction it created;
       // one that was already committing completes and counts as drained.
@@ -449,7 +449,7 @@ class IdbLease implements OwnerLease {
   readonly database: TrackedConnection;
   readonly #lock: NativeAuthority;
   /** The lease's loss, handed to the backend's caller (its `signal`): a plain signal, which the
-   * engine follows through its owned signal (#84 round 6 review, P2: an owned one let a
+   * engine follows through its owned signal (an owned one let a
    * forwarding backend's listener and the engine's share a target). */
   readonly #lost = new AbortController();
   /** Removes the lock's loss listener on a voluntary release (`followAbort`). */
@@ -656,7 +656,7 @@ export const IDB_BATCH_OPERATIONS = 256;
 
 /**
  * The session. Relaxed writes (`writeData`, `appendLog`, `writeLogHeader`) are queued and committed
- * together, in call order, in one transaction (review B1-p2c finding 6): at the next macrotask,
+ * together, in call order, in one transaction: at the next macrotask,
  * when the batch reaches `IDB_BATCH_BYTES` or `IDB_BATCH_OPERATIONS` (then the call waits for it:
  * backpressure), before any read, and inside the same transaction as a barrier (`publish`,
  * `flushLog`), so a barrier commits everything queued before it, atomically and in order. A
@@ -1997,7 +1997,7 @@ export function createIndexedDbBackend(options: IndexedDbBackendOptions): Storag
   ): Promise<StoreSession> {
     const owned = own(lease);
     owned.guard();
-    // R25.5: only each byte space's last-record boundary. Persisted range lookup serves
+    // only each byte space's last-record boundary. Persisted range lookup serves
     // reads/writes; full physical index checks run in audit and test-build open.
     const memory = options.memory ?? accounting?.memory ?? null;
     const registerCache = options.registerCache ?? accounting?.registerCache ?? null;

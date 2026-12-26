@@ -11,6 +11,8 @@ import { compareRunBound, runOutsideKeys, runOutsideRange } from "./run-bounds.j
 import { hashKey } from "./key-hashes.js";
 import { xxHash32 } from "../hash/xxhash32.js";
 import { GroupRead } from "../page/group-read.js";
+import { MarkTable } from "./mark-table.js";
+import { markTablesPeak } from "./step-charge.js";
 import { MemoryReads } from "./memory-read.js";
 import { missingScalar, missingVector } from "./missing-value.js";
 import { planIndexRange, prepareResidentIndexRange } from "./range-plan.js";
@@ -91,7 +93,7 @@ import { need, byteString } from "./bytes.js";
 
 /**
  * What one segment wrapper (`GroupSegmentImpl`, `MemorySegmentImpl`) holds live, with its slot
- * in the view's segment array: about 220 bytes measured (#82 review: 512 wrappers, 18.3 MB
+ * in the view's segment array: about 220 bytes measured (512 wrappers, 18.3 MB
  * across 160 reads).
  */
 export const SEGMENT_WRAPPER_BYTES = 256;
@@ -333,8 +335,8 @@ class GroupSegmentImpl implements GroupSegment {
         : this.view.snapshot.shared.groupRoot(this.directory.root(this.index), budget));
     if (got instanceof Promise && this.#pending !== got) {
       this.#pending = got;
-      // A failed read is not kept: concurrent callers share its rejection, a later call retries
-      // (review B3-p2a-2 #3).
+      // A failed read is not kept: concurrent callers share its rejection, and a later call
+      // retries.
       got.catch(() => {
         if (this.#pending === got) this.#pending = null;
       });
@@ -386,8 +388,8 @@ class GroupSegmentImpl implements GroupSegment {
 
   /**
    * Gives up this segment's root and decoded group entry before the snapshot ends: a reader that
-   * visits each segment once (replay's index build) keeps one group's, not every group's (#70
-   * round 8 review: about 2.9 KB a group, 12.6 MB at 4,096 groups). A later `root()` reads again.
+   * visits each segment once (replay's index build) keeps one group's, not every group's (about
+   * 2.9 KB a group, 12.6 MB at 4,096 groups). A later `root()` reads again.
    */
   dropRoot(): void {
     if (this.portable !== null) {
@@ -968,6 +970,117 @@ export function rowLocator({ memtables, groups }: TableView, rowId: number): num
   return packLocator(segment, rowId - groups.firstRowId(segment));
 }
 
+/**
+ * Peak mark-table bytes (`markTablesPeak`) to mark `rowIds[from … to)` on `table` at `seq`.
+ * Fast-paths single-row and single-segment spans without allocating a Map. When `allowMissing` is
+ * true (log replay), unknown row ids are skipped (they fail when marked).
+ */
+export function quoteTableMarks(
+  table: TableView,
+  rowIds: ArrayLike<number>,
+  from: number,
+  to: number,
+  seq?: number,
+  allowMissing = false,
+): number {
+  const n = to - from;
+  if (n <= 0) return 0;
+  const locate = (
+    rowId: number,
+  ): { target: MarkTable | number; base: number; end: number } | null => {
+    if (!allowMissing) {
+      const locator = rowLocator(table, rowId);
+      const segment = Math.floor(locator / 65_536);
+      return {
+        target:
+          segment < table.groups.count
+            ? table.groups.groupId(segment)
+            : need(table.memtables[segment - table.groups.count]).deletions,
+        base: rowId - (locator % 65_536),
+        end: segmentEnd(table, segment),
+      };
+    }
+    for (const memtable of table.memtables)
+      if (rowId >= memtable.firstRowId && rowId < memtable.firstRowId + memtable.rowCount) {
+        return {
+          target: memtable.deletions,
+          base: memtable.firstRowId,
+          end: memtable.firstRowId + memtable.rowCount,
+        };
+      }
+    const at = table.groups.indexOfRow(rowId);
+    if (at < 0) return null;
+    const base = table.groups.firstRowId(at);
+    return {
+      target: table.groups.groupId(at),
+      base,
+      end: base + table.groups.rowCount(at),
+    };
+  };
+  const markOf = (target: MarkTable | number): MarkTable | undefined =>
+    typeof target === "number" ? table.groupDeletes.byGroup.get(target) : target;
+
+  if (n === 1) {
+    const rowId = rowIds[from] ?? 0;
+    const hit = locate(rowId);
+    if (hit === null) return 0;
+    const q = MarkTable.quote(markOf(hit.target), 1, seq, rowId - hit.base);
+    return q.net + q.copied;
+  }
+
+  let k = from;
+  let first: { target: MarkTable | number; base: number; end: number } | null = null;
+  while (k < to && first === null) {
+    first = locate(rowIds[k] ?? 0);
+    if (first === null) k++;
+  }
+  if (first === null) return 0;
+  let firstAdded = 0;
+  let firstMaxPos = 0;
+  while (k < to) {
+    const r = rowIds[k] ?? 0;
+    if (r < first.base || r >= first.end) break;
+    const pos = r - first.base;
+    if (pos > firstMaxPos) firstMaxPos = pos;
+    firstAdded++;
+    k++;
+  }
+  if (k === to) {
+    const q = MarkTable.quote(markOf(first.target), firstAdded, seq, firstMaxPos);
+    return q.net + q.copied;
+  }
+  const counts = new Map<MarkTable | number, { added: number; maxPos: number }>();
+  counts.set(first.target, { added: firstAdded, maxPos: firstMaxPos });
+  while (k < to) {
+    const rowId = rowIds[k] ?? 0;
+    const hit = locate(rowId);
+    if (hit === null) {
+      k++;
+      continue;
+    }
+    let added = 0;
+    let maxPos = 0;
+    while (k < to) {
+      const r = rowIds[k] ?? 0;
+      if (r < hit.base || r >= hit.end) break;
+      const pos = r - hit.base;
+      if (pos > maxPos) maxPos = pos;
+      added++;
+      k++;
+    }
+    const entry = counts.get(hit.target);
+    if (entry === undefined) counts.set(hit.target, { added, maxPos });
+    else {
+      entry.added += added;
+      if (maxPos > entry.maxPos) entry.maxPos = maxPos;
+    }
+  }
+  const quotes: Array<{ net: number; copied: number }> = [];
+  for (const [target, { added, maxPos }] of counts)
+    quotes.push(MarkTable.quote(markOf(target), added, seq, maxPos));
+  return markTablesPeak(quotes);
+}
+
 export class TableSnapshotImpl implements TableSnapshot {
   readonly tableId: number;
   readonly schemaVersion: number;
@@ -976,7 +1089,7 @@ export class TableSnapshotImpl implements TableSnapshot {
   /**
    * Wrappers built one at a time (`segmentAt`), reused by the list when it is built. Made on first
    * use, as the column index is: a view that only quotes a recipe and declines (a stored key read's
-   * `retainSourceRow`) builds neither (#82 round 8 review: 100k stored point reads, +3%).
+   * `retainSourceRow`) builds neither (100k stored point reads, +3%).
    */
   #built: Map<number, Segment> | null = null;
   #columnIndex: ReadonlyMap<number, number> | null = null;
@@ -994,11 +1107,11 @@ export class TableSnapshotImpl implements TableSnapshot {
 
   /**
    * `TableSnapshot.readRecipeBytes`: from the group directory and the memtable list, so a stored
-   * point read builds no segment wrapper (#82 review: a probe of a stored key built one per segment,
+   * point read builds no segment wrapper (a probe of a stored key built one per segment,
    * 512 in a 2,048-group table, uncharged and kept by the transaction's pin). A key in a memtable
-   * already published to a stored group retains nothing either (#82 round 2 review: an older
+   * already published to a stored group retains nothing either (an older
    * transaction's 40 reads built 20,520 wrappers and lent nothing). A point recipe builds one
-   * wrapper, for its own memtable, never the table's list (#82 round 2 review: 2,049 wrappers,
+   * wrapper, for its own memtable, never the table's list (2,049 wrappers,
    * 524,544 B, refused a read main served).
    */
   get segmentCount(): number {
@@ -1014,7 +1127,7 @@ export class TableSnapshotImpl implements TableSnapshot {
 
   /**
    * The segment at `index`, built alone on first use: a read builds the wrappers it uses, not the
-   * table's whole list (#82 round 4 review, P2: a mixed-key read beside 64 stored groups funded 64
+   * table's whole list (a mixed-key read beside 64 stored groups funded 64
    * wrappers it never read, 16,640 B more than main; P3: one short facade operation built all 129).
    * Like the list (`segments`), it is the view's and lives as long as the view.
    */
@@ -1025,7 +1138,7 @@ export class TableSnapshotImpl implements TableSnapshot {
     const built = this.#built?.get(index);
     if (built !== undefined) return built;
     // A reader past a few segments is walking the table: it gets the list, which keeps those
-    // already built, as main's did, and no second index of them (#82 round 6 review, P2: a full
+    // already built, as main's did, and no second index of them (a full
     // scan over 2,048 groups grew a map of all 2,048 wrappers per view, 492-500 KB against
     // 465 KB for the list).
     if ((this.#built?.size ?? 0) >= SPARSE_SEGMENTS) return this.segments[index];
@@ -1050,8 +1163,8 @@ export class TableSnapshotImpl implements TableSnapshot {
     // No memtable there (a stored group), or one already published to a stored group.
     if (memtable?.published !== null) return null;
     // The retention's control, as main charged it, by the memtable's physical columns (one chunk
-    // reference each), which a catalog-only ALTER leaves as they were (#82 round 7 review, P3:
-    // 1,278 of 1,280 columns dropped, a point recipe charged 9,248 B kept 13,432 B). The wrapper
+    // reference each), which a catalog-only ALTER leaves as they were: by the
+    // catalog's columns, a recipe would keep more than it charges after a DROP COLUMN. The wrapper
     // it reads through is the view's.
     return 8192 + 1024 + memtable.columns.length * 16;
   }
@@ -1096,7 +1209,7 @@ export class TableSnapshotImpl implements TableSnapshot {
     const segments: Segment[] = [];
     const total = this.tableView.groups.count + this.tableView.memtables.length;
     // Those built one at a time are reused; the others are made for the list alone, with no
-    // second index of them (#82 round 5 review, P2: a dense build filled and dropped a map the
+    // second index of them (a dense build filled and dropped a map the
     // size of the directory, 57 KB at 2,048 groups, uncharged).
     for (let index = 0; index < total; index++)
       segments.push(need(this.#built?.get(index) ?? this.#make(index)));
@@ -1114,9 +1227,8 @@ export class TableSnapshotImpl implements TableSnapshot {
     const groups = this.tableView.groups.count;
     const selected = locator === undefined ? null : Math.floor(locator / 65536);
     // A recipe reads through the view's wrappers, built one at a time as they are used
-    // (`segmentAt`): no list of its own, nothing built for segments the read never reaches (#82
-    // round 4 review, P2: the whole-table recipe funded a wrapper for every stored group, 16,640 B
-    // more than main beside 64 of them).
+    // (`segmentAt`): no list of its own, nothing built for segments the read never
+    // reaches.
     const at = (index: number): Segment | undefined => this.segmentAt(index);
     const total = groups + this.tableView.memtables.length;
     const target = selected === null ? null : at(selected);
@@ -1204,7 +1316,7 @@ export class TableSnapshotImpl implements TableSnapshot {
       if (replacements.size === 0 && options === undefined) return { table: this, close };
       const liveRows = () => this.liveRowCount;
       // Each segment a reader asks for, built then and alone: a short array operation builds what
-      // it reads (#82 round 4 review, P3: one iterator step built all 129 wrappers).
+      // it reads (one iterator step built all 129 wrappers).
       const segmentAt = (index: number): Segment | undefined =>
         index < 0 || index >= total ? undefined : (replacements.get(index) ?? at(index));
       const facade = new Proxy<readonly Segment[]>([], {
@@ -1214,7 +1326,7 @@ export class TableSnapshotImpl implements TableSnapshot {
             : Reflect.has([], key),
         // Array methods and iteration are the generic `Array.prototype` ones, unbound: called on
         // this facade, or on a facade over it (exec/read-table.ts), they read each index through
-        // the caller, lazily (#82 round 3 review, P2: a method bound to a dense copy built 129
+        // the caller, lazily (a method bound to a dense copy built 129
         // wrappers uncharged, and an iterator over this facade bypassed the executor's
         // query-funded group reads).
         get: (_target, key): unknown => {
@@ -1274,7 +1386,7 @@ export class TableSnapshotImpl implements TableSnapshot {
       else if (active !== null && active.borrowed >= 0) {
         active.memtable.unborrow(active.borrowed);
         active.borrowed = -1;
-        // Its borrow ended: the snapshot keeps it no longer (#82 round 4 review, P2: an export of
+        // Its borrow ended: the snapshot keeps it no longer (an export of
         // 24 resident tables kept all 24 finished segments to its footer, main one).
         this.snapshot.dropBorrow(active);
       }
@@ -1467,7 +1579,7 @@ export class SnapshotImpl implements Snapshot {
   /**
    * Memory segments that borrowed a chunk of this snapshot's memtables: their borrows end with
    * the snapshot, a recipe's own segments included. Segments, not the table views handed out:
-   * a view that holds no borrow is not kept (#82 round 3 review, P1: every handed-out view stayed
+   * a view that holds no borrow is not kept (every handed-out view stayed
    * until the transaction ended, three for each stored read, so a long read-only transaction
    * grew with the statements it ran; and P3: a recipe's private segment escaped the release).
    * Segments whose borrow has ended are dropped as the set grows.
@@ -1498,7 +1610,7 @@ export class SnapshotImpl implements Snapshot {
   /**
    * Keeps `held` until the snapshot is released (at once, if it already is). With a `key` (the
    * object held), a second hold of the same object is given back at once: the first keeps it until
-   * the release (#82 round 3 review, P1: every stored read of a long read-only transaction added a
+   * the release (every stored read of a long read-only transaction added a
    * hold of the same group root). True when the snapshot keeps `held`.
    */
   hold(held: { release(): void }, key?: object): boolean {
@@ -1837,7 +1949,7 @@ export class ViewIndex implements IndexReader {
       if (layer < memtables.length) {
         const memtable = need(memtables[memtables.length - 1 - layer]);
         const published = memtable.published;
-        // Retained deltas answer for readers older than the publication (ruling 2).
+        // Retained deltas answer for readers older than the publication.
         const own =
           published === null || !memtable.deltasDropped
             ? null

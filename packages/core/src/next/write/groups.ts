@@ -1,5 +1,5 @@
 /**
- * A table's resident group directory (lead ruling on review B3-p2a-3, findings 1, 2 and 6): the
+ * A table's resident group directory: the
  * durable `GroupRef`s in row-id order, held as fixed-size immutable **chunks** of up to
  * `CHUNK_GROUPS` groups, each a struct of typed arrays in one `ArrayBuffer`.
  *
@@ -471,9 +471,9 @@ export class GroupDirectory {
         rest += take;
       }
       for (const group of appended) live += group.liveRowCount;
-      // The new directory's creation reference covers every chunk it lists: the shared ones too
-      // (review B3-p2a-4 #3), so a pending publication keeps them charged while it awaits even
-      // if every installed generation lets them go meanwhile.
+      // The new directory's creation reference covers every chunk it lists, including the shared
+      // ones, so a pending publication keeps them charged while it awaits even if every installed
+      // generation lets them go meanwhile.
       const createdSet = new Set(created);
       const shared = chunks.filter((chunk) => !createdSet.has(chunk));
       for (const chunk of shared) chunk.retain();

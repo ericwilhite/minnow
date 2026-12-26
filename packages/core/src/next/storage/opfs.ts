@@ -37,7 +37,7 @@
  * - A short read inside the file is `StoreCorruptionError`.
  *
  * ## Not here
- * Page lifecycle (`pagehide` terminate, `freeze` step-down) belongs to the ownership track. The
+ * Page lifecycle (`pagehide` terminate, `freeze` step-down) belongs to the owner. The
  * engine uses read-only Blob snapshots for pre-fence format checks; afterward it uses only
  * these handles. Clients never open these files: any
  * other opener would block the owner.
@@ -231,9 +231,8 @@ function settle<T>(check: () => T): PromiseSettledResult<T> {
  * guard reports `OwnershipLostError` first anyway).
  *
  * The count matters: Chromium 151 does not throw for a write the quota cuts short; it writes what
- * fits and returns 2^32 − 8 (a 1 MiB write with 0.5 MiB left; probed 2026-11-05 while adding the
- * B1-p2d quota continuation). Taken at its word, that count is "everything and more", and a
- * caller would publish bytes that never landed.
+ * fits and returns 2^32 − 8 (observed on a 1 MiB write with 0.5 MiB left). Taken at its word, that
+ * count is "everything and more", and a caller would publish bytes that never landed.
  */
 class QuotaMappedFile implements SyncFile {
   readonly #handle: SyncFile;
@@ -365,7 +364,7 @@ class OpfsLease implements OwnerLease {
   readonly publication: PublicationGate;
   registerCache: ((cache: EvictableCacheLike) => CacheMemory) | null = null;
   /** The lease's loss, handed to the backend's caller (its `signal`): a plain signal, which the
-   * engine follows through its owned signal (#84 round 6 review, P2: an owned one let a
+   * engine follows through its owned signal (an owned one let a
    * forwarding backend's listener and the engine's share a target). */
   readonly #lost = new AbortController();
   /** Removes the lock's loss listener on a voluntary release (`followAbort`). */
@@ -1433,7 +1432,7 @@ export function webLocks(locks: WebLocksLike): LockManagerLike {
     request(name, { steal, signal }) {
       return new Promise<HeldLock>((resolve, reject) => {
         // Handed to the lock's holder: a plain controller, followed by the engine through its
-        // owned signal (#84 round 6 review, P2: this adapter still handed out an owned one).
+        // owned signal (this adapter still handed out an owned one).
         const lost = new AbortController();
         let granted = false;
         let release!: () => void;

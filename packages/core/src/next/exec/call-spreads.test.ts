@@ -133,7 +133,6 @@ it.each(layers)("keeps only proven bounded call spreads in rebuild layer %s", (l
     ["format/fts-codec.ts", new Set(["String.fromCharCode"])],
     ["lower/coerce.ts", new Set(["Math.max"])],
     ["storage/metadata-journal.ts", new Set(["this.#frames.push"])],
-    ["storage/extents.examples.ts", new Set(["pending.push"])],
     ["spill/chaos-workload.ts", new Set(["written.push"])],
     ["write/crash-sweep.test-support.ts", new Set(["kept.push"])],
     ["write/engine.ts", new Set(["write"])],

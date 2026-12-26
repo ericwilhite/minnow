@@ -2,7 +2,8 @@ import { execFileSync } from "node:child_process";
 import { constants, existsSync, readdirSync, readFileSync } from "node:fs";
 import { copyFile, cp, mkdir, mkdtemp, readdir, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, posix } from "node:path";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
 const repoRoot = join(import.meta.dirname, "..");
@@ -28,6 +29,50 @@ async function filesUnder(directory: string, prefix = ""): Promise<string[]> {
     else files.push(relative);
   }
   return files;
+}
+
+/** Every module specifier of a file: static and dynamic imports, re-exports, `import()` types and
+ * `/// <reference path>`. Parsed, not scanned: `ts.preProcessFile` loses what follows a regular
+ * expression that holds a quote or a backtick. */
+function specifiersOf(path: string, text: string): string[] {
+  const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, false);
+  const found = source.referencedFiles.map((entry) => entry.fileName);
+  const visit = (node: ts.Node): void => {
+    let specifier: ts.Node | undefined;
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node))
+      specifier = node.moduleSpecifier;
+    else if (ts.isImportTypeNode(node))
+      specifier = ts.isLiteralTypeNode(node.argument) ? node.argument.literal : undefined;
+    else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword)
+      specifier = node.arguments[0];
+    if (specifier !== undefined && ts.isStringLiteralLike(specifier)) found.push(specifier.text);
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return found;
+}
+
+/**
+ * Every relative import of a packed `.js` or `.d.ts` file whose target is not packed. A
+ * declaration's `./x.js` needs `x.d.ts`: with only the JavaScript there, its types are lost.
+ */
+function missingPackedImports(
+  packedPaths: readonly string[],
+  readSource: (path: string) => string,
+): string[] {
+  const packed = new Set(packedPaths);
+  const missing: string[] = [];
+  for (const file of packedPaths) {
+    const declaration = file.endsWith(".d.ts");
+    if (!declaration && !file.endsWith(".js")) continue;
+    for (const specifier of specifiersOf(file, readSource(file))) {
+      if (!specifier.startsWith("./") && !specifier.startsWith("../")) continue;
+      const resolved = posix.join(posix.dirname(file), specifier);
+      const target = declaration ? resolved.replace(/(?<!\.d)\.js$/u, ".d.ts") : resolved;
+      if (!packed.has(target)) missing.push(`${file} -> ${specifier} (${target})`);
+    }
+  }
+  return missing;
 }
 
 /** Clone every emitted input with bounded I/O, without cp's repeated per-file metadata walk. */
@@ -231,14 +276,44 @@ describe("published core tarball", () => {
         unpackedSize: number;
         files: Array<{ path: string }>;
       }>;
-      expect(report?.files.map(({ path }) => path)).not.toContain("dist/engine/query-cache.d.ts");
-      expect(report?.files.map(({ path }) => path)).not.toContain(
-        "dist/testing/semantic-corpus.js",
-      );
-      expect(report?.files.map(({ path }) => path)).not.toContain("dist/testing/next-driver.js");
-      expect(report?.files.map(({ path }) => path)).toContain("dist/next/owner/entries/index.d.ts");
-      expect(report?.files.filter(({ path }) => path.startsWith("dist/next/testing/"))).toEqual([]);
-      expect(report?.files.filter(({ path }) => path.includes(".test-support."))).toEqual([]);
+      const packedPaths = (report?.files ?? []).map(({ path }) => path);
+      expect(packedPaths).not.toContain("dist/engine/query-cache.d.ts");
+      expect(packedPaths).not.toContain("dist/testing/semantic-corpus.js");
+      expect(packedPaths).not.toContain("dist/testing/next-driver.js");
+      expect(packedPaths).toContain("dist/next/owner/entries/index.d.ts");
+      expect(packedPaths.filter((path) => path.startsWith("dist/next/testing/"))).toEqual([]);
+      expect(packedPaths.filter((path) => path.includes(".test-support."))).toEqual([]);
+      for (const testOnly of [
+        "dist/next/storage/conformance.js",
+        "dist/next/storage/conformance.d.ts",
+        "dist/next/storage/idb-scenarios.js",
+        "dist/next/storage/idb-scenarios.d.ts",
+        "dist/next/storage/kit.js",
+        "dist/next/storage/kit.d.ts",
+        "dist/next/write/directory-compat-api.js",
+        "dist/next/write/directory-compat-api.d.ts",
+        "dist/next/write/directory-frozen.js",
+        "dist/next/write/directory-frozen.d.ts",
+      ])
+        expect(packedPaths).not.toContain(testOnly);
+      // Every packed module and declaration must resolve all of its local imports within the tarball.
+      expect(
+        missingPackedImports(packedPaths, (path) => readFileSync(join(isolatedCore, path), "utf8")),
+      ).toEqual([]);
+      // Self-check: a packed file importing an unpacked relative file fails the check, by any kind
+      // of import, and a declaration's too when only the JavaScript is packed.
+      const sources: Record<string, string> = {
+        "dist/a.js":
+          'import { x } from "./gone.js"; const r = /`/u; export const y = () => [r, x, import("./late.js")];',
+        "dist/a.d.ts": 'export type Y = import("./only-js.js").X; export * from "./gone.js";',
+        "dist/only-js.js": "export {};",
+      };
+      expect(missingPackedImports(Object.keys(sources), (path) => sources[path] ?? "")).toEqual([
+        "dist/a.js -> ./gone.js (dist/gone.js)",
+        "dist/a.js -> ./late.js (dist/late.js)",
+        "dist/a.d.ts -> ./only-js.js (dist/only-js.d.ts)",
+        "dist/a.d.ts -> ./gone.js (dist/gone.d.ts)",
+      ]);
       // prepare-package.mjs strips only the JavaScript it expects to ship; every shipped file
       // must come out stripped, so a too-wide skip rule fails here.
       const javaScript = (report?.files ?? []).filter(({ path }) => path.endsWith(".js"));

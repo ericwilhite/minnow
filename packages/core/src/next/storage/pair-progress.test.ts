@@ -14,7 +14,8 @@ import {
   METADATA_PAYLOAD_BYTES,
 } from "./metadata-journal.js";
 import { ExtentPairs, mergeExtents, openPairs, spoolExtents } from "./metadata-extents.js";
-import { validateRetirements, validatePublication } from "./publication-validation.js";
+import { validatePublication } from "./publication-validation.js";
+import { validateRetirements } from "./space-test-support.js";
 import { countingBudget } from "./space-test-support.js";
 import { ScriptedMetadataPages } from "./metadata-test-support.js";
 import type { ExtentRef } from "./extents.js";

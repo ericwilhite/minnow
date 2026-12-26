@@ -6,9 +6,9 @@ import {
   WRITER_INVENTORY_WINDOW,
   writerInventoryBytes,
 } from "./writer-inventory.js";
-/** Extent allocation and ownership over StoreSession. R8 state is a disk queue of immutable
- * before/after snapshots; the capped free-run arena never treats its unknown complement as
- * ownership. Every ownership removal/transition is serialized through one mutation barrier.
+/** Extent allocation and ownership over StoreSession. Two-generation reclaim keeps a disk queue of
+ * immutable before/after snapshots; the capped free-run arena never treats its unknown complement
+ * as ownership. Every ownership removal/transition is serialized through one mutation barrier.
  */
 import { pauseIfDue, type TaskWork } from "../task.js";
 import { countOperations } from "./operations.js";
@@ -48,8 +48,7 @@ import {
 import type { ExtentList } from "./extent-list.js";
 import { BoundedFreeSpaceMap } from "./bounded-free-space.js";
 import { PageCache } from "./page-cache.js";
-import type { RootPin } from "./reclaim.js";
-import { RootPins } from "./root-pins.js";
+import { RootPins, type RootPin } from "./root-pins.js";
 import { ExtentReservation, type SealPlan } from "./reservation.js";
 import { MAX_SLAB } from "./slabs.js";
 import { ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
@@ -81,13 +80,14 @@ import {
   saveExtentInput,
   reconstructState,
   reconstructNativeState,
+  disposeAll as discardPrepared,
   disposeSnapshot,
   type ReconstructedState,
 } from "./extent-snapshot.js";
 import { RetirementTickets } from "./retirement-tickets.js";
 import { PAIR_FRAMES_START, pairPhase, type MetadataWork } from "./metadata-work.js";
 import { sortExtents, mergeExtents, openPairs } from "./metadata-extents.js";
-import { validatePublication, releaseWorklist, discardPrepared } from "./publication-validation.js";
+import { validatePublication, releaseWorklist } from "./publication-validation.js";
 const alignDown = (value: number) => value - (value % DATA_ALIGN);
 export const BUILDER_BUFFER_BYTES = 256 * 1024;
 class Mutex {
@@ -597,7 +597,7 @@ class Space implements ExtentSpace {
   #failed: Error | null = null;
   #closed = false;
   #releasingBytes = 0;
-  /** The retired part of `#releasingBytes` (so waiting debt excludes it, review finding 5). */
+  /** The retired part of `#releasingBytes` (so waiting debt excludes it). */
   #releasingRetired = 0;
   #relocations = 0;
   /** Bytes the data space holds as far as this space knows (written or kept since open). */
@@ -1769,7 +1769,7 @@ class Space implements ExtentSpace {
   }
 
   #scheduleReclaim(): void {
-    // R8's generation-zero ticket cannot become eligible before the first publication.
+    // The generation-zero ticket cannot become eligible before the first publication.
     // Startup pin churn must not start pointless private I/O during the host-ready interval.
     if (this.generation === 0 || this.#tickets.waitingBytes === 0) return;
     if (this.#closing || this.#closed || this.#failed !== null) return;
