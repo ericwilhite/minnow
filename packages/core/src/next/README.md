@@ -163,7 +163,14 @@ A statement that changes many rows pays its fixed costs once for each step, not 
 - A batch never reports an error. When anything but a cancellation goes wrong, the statement is
   rolled back and run again row by row in the same transaction, and that run decides the result.
 - Memory that cannot be had is a reason to go row by row. Memory the writer keeps idle can be had, so
-  it is reclaimed first.
+  it is reclaimed first: before the statement, or after a try that was refused, which is then rolled
+  back and made once more. When other statements hold it all, the batches wait until they have what
+  they keep from the start, as the row by row path waits for its root.
+- A statement of a transaction first flushes the committed rows still in memory, when they hold an
+  eighth of the cap (`flushCommittedRows`). Its own rows would share their memtable, which could then
+  not leave memory before the transaction ends, and `COMMIT` would lack what they keep.
+- A statement that changed many rows and would not fit alone (`overCap`) is refused. Row by row it
+  would take minutes to reach the same refusal (`TriggerBatches.refusalStands`).
 
 ### Foreign-key actions in batches
 

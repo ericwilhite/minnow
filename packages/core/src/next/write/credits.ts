@@ -335,6 +335,17 @@ export class WriteCredits {
     this.holderChain.holdings = owner;
   }
 
+  #statementGrants: () => readonly Grant[] = () => [];
+
+  /**
+   * The grants the open statement keeps while it waits (the engine's `#keptWhileWaiting`: a native
+   * root's among them). Growth it waits for that carries no holdings of its own names them: they
+   * free nothing before that growth is served.
+   */
+  bindStatementGrants(grants: () => readonly Grant[]): void {
+    this.#statementGrants = grants;
+  }
+
   /** The bound permanent owner holdings, now (observation). */
   get ownerHoldingsBytes(): number {
     return this.#ownerHoldings();
@@ -1198,14 +1209,20 @@ export class WriteCredits {
           ...(holdings === undefined
             ? {
                 ...(this.#owner === null ? {} : { owner: this.#owner() }),
-                // While other work of the owner runs, what it holds is finite (`bindRunningWork`).
-                returns: () =>
-                  this.workRunning
+                returns: () => [
+                  // While other work of the owner runs, what it holds is finite
+                  // (`bindRunningWork`).
+                  ...(this.workRunning
                     ? []
                     : accounts.map((account, i) => ({
                         grant: account,
                         bytes: Math.max(0, account.held - (floors[i] ?? 0)),
-                      })),
+                      }))),
+                  // The statement that waits for this growth keeps its own grants until then.
+                  ...(awaited
+                    ? this.#statementGrants().map((kept) => ({ grant: kept, bytes: 0 }))
+                    : []),
+                ],
               }
             : {}),
           onLeave: leave,

@@ -273,6 +273,12 @@ export interface WritePath {
    * by a clean transaction with zero uncommitted writes) so a rolled-back statement can retry once
    * on a clean cap. */
   reclaimIdleForRetry?(signal?: AbortSignal, cleanTx?: WriteTransaction): Promise<boolean>;
+  /**
+   * Flushes the live memtables that hold only committed rows, when they hold much of the cap.
+   * Called between two statements of an open transaction: the rows it writes next would share
+   * those memtables, which then stay in memory, committed rows and all, until it ends.
+   */
+  flushCommittedRows?(signal: AbortSignal): Promise<void>;
   readonly appliedLsn: number;
   readonly durableLsn: number;
   /** The latest committed catalog. */
