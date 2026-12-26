@@ -200,9 +200,10 @@ export interface ConnectorOptions {
  *   recovery's yields and log frames), so a long recovery opens; a single step that cannot
  *   report (the worker script starting to run) and takes longer than the bound still fails.
  * - `unreachable`: an attempt failed or this context cannot host. onUnreachable is called.
- *   Requests/activity or owner/broker announcements can retry. Waiting SQL has one additional
- *   unresponsiveAfterMs deadline (10 s by default) from the first failure since a successful
- *   connection; retries never renew it. At that deadline waiting requests fail with
+ *   Requests/activity or owner/broker announcements can retry, and after a give-up a timer does
+ *   while there are live queries. Waiting SQL has one additional unresponsiveAfterMs deadline
+ *   (10 s by default) from the first failure since a successful connection; retries never renew
+ *   it. At that deadline waiting requests fail with
  *   OwnerUnreachableError: none only for SQL never posted, unknown for sent unanswered SQL.
  *   Thus a continuously disconnected request waits at most one attempt budget plus that grace,
  *   conditional on event-loop execution. New calls after give-up fail immediately with none.
@@ -295,9 +296,10 @@ export class OwnerConnector {
   #terminalStartup = false;
   /** When full storage last refused the owner's start, until another outcome. */
   #storageFullAt: number | null = null;
-  /** Starts refused in a row by full storage, and the timer to the next one. */
+  /** Starts refused in a row by full storage. */
   #fullStarts = 0;
-  #fullTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The next attempt for the live queries alone (`#retryForLive`). */
+  #liveRetryTimer: ReturnType<typeof setTimeout> | null = null;
   /** How long an owner started here serves, if full storage fails it (host.ts `serveForMs`). */
   readonly #pace = new RestartPace();
   /** The owner this page hosts ended this page's connection only (a snapshot import did). */
@@ -390,7 +392,7 @@ export class OwnerConnector {
   start(): Promise<void> {
     if (this.#connecting !== null) return this.#connecting;
     this.#suspended = false;
-    this.#clearFullTimer();
+    this.#clearLiveRetryTimer();
     const attempt = ownedController();
     this.#attempt = attempt;
     this.#attemptWait = new Promise<never>((_, reject) => {
@@ -433,7 +435,7 @@ export class OwnerConnector {
             this.#disarmUnresponsive();
             this.#lastFailure = detail;
             this.#client.giveUp(error.message, error);
-            this.#retryWhileFull();
+            this.#retryForLive();
             this.#notifyState();
             this.#options.onUnreachable?.(detail);
             throw error;
@@ -447,6 +449,7 @@ export class OwnerConnector {
           this.#status = "unreachable";
           this.#lastFailure = failure;
           this.#armUnresponsive();
+          this.#retryForLive();
           this.#notifyState();
           this.#options.onUnreachable?.(failure);
           throw failure;
@@ -556,6 +559,7 @@ export class OwnerConnector {
           (last === null ? "" : `; the last attempt failed: ${last.detail}`),
         new OwnerUnresponsiveError(ms),
       );
+      this.#retryForLive();
       this.#notifyState();
     }, wait);
   }
@@ -576,30 +580,39 @@ export class OwnerConnector {
   }
 
   /**
-   * Full storage refused the owner's start, and live queries wait for one: nobody sends anything,
-   * so a timer starts it again, each refusal doubling the wait up to `restartMaxMs`.
+   * Connecting gave up while live queries wait for an owner: nobody sends anything, so a timer
+   * tries again. Full storage that refused an owner's start doubles the wait with each refusal, up
+   * to `restartMaxMs`. An owner that hung, or whose page was frozen, comes back without announcing
+   * itself: it is asked again every `DEFAULT_UNRESPONSIVE_AFTER_MS`.
    */
-  #retryWhileFull(): void {
-    if (this.#status !== "unreachable" || this.#storageFullAt === null) return;
+  #retryForLive(): void {
+    const fullAt = this.#storageFullAt;
+    if (this.#status !== "unreachable" || !this.#client.gaveUp) return;
+    if (this.#terminalStartup && fullAt === null) return;
     if (this.#client.liveCount === 0) {
-      this.#clearFullTimer();
+      this.#clearLiveRetryTimer();
       return;
     }
-    if (this.#fullTimer !== null) return;
+    if (this.#liveRetryTimer !== null) return;
     const { restartMs, restartMaxMs } = fullStorageTiming;
-    const wait = Math.min(restartMs * 2 ** (this.#fullStarts - 1), restartMaxMs);
-    this.#fullTimer = setTimeout(
+    const wait =
+      fullAt === null
+        ? DEFAULT_UNRESPONSIVE_AFTER_MS
+        : fullAt +
+          Math.min(restartMs * 2 ** (this.#fullStarts - 1), restartMaxMs) -
+          performance.now();
+    this.#liveRetryTimer = setTimeout(
       () => {
-        this.#fullTimer = null;
+        this.#liveRetryTimer = null;
         if (this.#client.liveCount > 0) this.#retryIfUnreachable();
       },
-      Math.max(0, this.#storageFullAt + wait - performance.now()),
+      Math.max(0, wait),
     );
   }
 
-  #clearFullTimer(): void {
-    if (this.#fullTimer !== null) clearTimeout(this.#fullTimer);
-    this.#fullTimer = null;
+  #clearLiveRetryTimer(): void {
+    if (this.#liveRetryTimer !== null) clearTimeout(this.#liveRetryTimer);
+    this.#liveRetryTimer = null;
   }
 
   /** Connects again if connecting gave up (`unreachable`): something says it may work now. */
@@ -614,7 +627,7 @@ export class OwnerConnector {
       this.#suspendedPending = this.#client.pendingCount;
       this.#suspendedLive = this.#client.liveCount;
       this.#stopWatch();
-      this.#clearFullTimer();
+      this.#clearLiveRetryTimer();
       if (this.#silenceTimer !== null) {
         clearTimeout(this.#silenceTimer);
         this.#silenceTimer = null;
@@ -655,7 +668,7 @@ export class OwnerConnector {
         !this.#terminalStartup
       )
         void this.start().catch(() => undefined);
-      else this.#retryWhileFull();
+      else this.#retryForLive();
     }
     const hosting = this.#hosting;
     if (hosting === null) return;
@@ -708,7 +721,7 @@ export class OwnerConnector {
     this.#status = "closed";
     this.#released = Promise.resolve(null);
     this.#clearAttemptTimer();
-    this.#clearFullTimer();
+    this.#clearLiveRetryTimer();
     this.#attempt?.abort(new ClientClosedError());
     this.#announcements?.close();
     if (this.#silenceTimer !== null) clearTimeout(this.#silenceTimer);
@@ -1512,7 +1525,7 @@ export class OwnerConnector {
     // Full storage is the exception (`isTerminalStartupError`): a request then asks for itself
     // (`onRequestWhileFull`), live queries have a timer.
     if (!this.#terminalStartup) this.#retryIfUnreachable();
-    else this.#retryWhileFull();
+    else this.#retryForLive();
     this.#updateWatch();
     this.#updateLiveness();
     this.#updateSilence();
