@@ -69,17 +69,17 @@ for (const seed of seedsFor("next-fts-scan", [0xb7f3, 0xb7f4]))
           const cases: Array<readonly [string, Array<Record<string, unknown>>]> = [
             [
               `SELECT id,MATCH(a,b) AGAINST ${q} m FROM docs ORDER BY id`,
-              allDocs.map((r, i) => ({ id: r.id, m: evalFtsMatch(abDocs[i]!, query) })),
+              allDocs.map((r, i) => ({ id: r.id, m: evalFtsMatch(abDocs[i] ?? [], query) })),
             ],
             [
               `SELECT id FROM docs WHERE NOT MATCH(a,b) AGAINST ${q} OR id%3=0 ORDER BY id`,
               allDocs
-                .filter((r, i) => evalFtsMatch(abDocs[i]!, query) === false || r.id % 3 === 0)
+                .filter((r, i) => evalFtsMatch(abDocs[i] ?? [], query) === false || r.id % 3 === 0)
                 .map((r) => ({ id: r.id })),
             ],
             [
               `SELECT id,MATCH(*) AGAINST ${q} m FROM docs ORDER BY id`,
-              allDocs.map((r, i) => ({ id: r.id, m: evalFtsMatch(starDocs[i]!, query) })),
+              allDocs.map((r, i) => ({ id: r.id, m: evalFtsMatch(starDocs[i] ?? [], query) })),
             ],
             [
               `SELECT id,BM25(a,b) AGAINST ${q} s FROM docs WHERE id%3=0 ORDER BY s DESC NULLS LAST,id LIMIT 5 OFFSET 1`,
@@ -105,7 +105,7 @@ for (const seed of seedsFor("next-fts-scan", [0xb7f3, 0xb7f4]))
               `SELECT id,CASE WHEN flag THEN MATCH(a,b) AGAINST ${q} ELSE NULL END m FROM docs ORDER BY id`,
               allDocs.map((r, i) => ({
                 id: r.id,
-                m: r.flag ? evalFtsMatch(abDocs[i]!, query) : null,
+                m: r.flag ? evalFtsMatch(abDocs[i] ?? [], query) : null,
               })),
             ],
           ];
@@ -131,7 +131,11 @@ for (const seed of seedsFor("next-fts-scan", [0xb7f3, 0xb7f4]))
           const scores = evalFtsBm25(abDocs, q);
           const expected = sortByScoreDescIdAsc(
             allDocs
-              .map((r, i) => ({ id: r.id, s: scores[i] ?? null, m: evalFtsMatch(abDocs[i]!, q) }))
+              .map((r, i) => ({
+                id: r.id,
+                s: scores[i] ?? null,
+                m: evalFtsMatch(abDocs[i] ?? [], q),
+              }))
               .filter((r) => r.m === true)
               .map(({ id, s }) => ({ id, s })),
           );
@@ -209,7 +213,7 @@ for (const seed of seedsFor("next-fts-scan", [0xb7f3, 0xb7f4]))
       expect(oracleRows(numericRows)).toEqual(
         nums.map((r, i) => ({
           id: r.id,
-          m: evalFtsMatch(numDocs[i]!, "0"),
+          m: evalFtsMatch(numDocs[i] ?? [], "0"),
           s: numScores[i],
         })),
       );
@@ -370,7 +374,8 @@ for (const seed of seedsFor("next-fts-scan-shapes", [0xb7f9, 0xb7fa]))
         [
           "SELECT l.id,r.id j FROM l LEFT JOIN r ON l.id=r.id AND MATCH(l.a,r.b) AGAINST 'alpha beta' ORDER BY l.id,j",
           lRows.map((lr) => {
-            const rr = rRows[lr.id]!;
+            const rr = rRows[lr.id];
+            if (rr === undefined) throw Error("missing r row");
             const matched = evalFtsMatch([lr.a, rr.b], "alpha beta") === true;
             return { id: lr.id, j: matched ? rr.id : null };
           }),
@@ -378,7 +383,7 @@ for (const seed of seedsFor("next-fts-scan-shapes", [0xb7f9, 0xb7fa]))
         [
           "SELECT l.id,r.id j FROM l FULL JOIN r ON l.id=r.id WHERE MATCH(l.a,r.b) AGAINST 'alpha' ORDER BY l.id NULLS LAST,j NULLS LAST",
           lRows
-            .filter((lr) => evalFtsMatch([lr.a, rRows[lr.id]!.b], "alpha") === true)
+            .filter((lr) => evalFtsMatch([lr.a, rRows[lr.id]?.b], "alpha") === true)
             .map((lr) => ({ id: lr.id, j: lr.id })),
         ],
         [
@@ -425,7 +430,7 @@ for (const seed of seedsFor("next-fts-scan-shapes", [0xb7f9, 0xb7fa]))
           .map((row, i) => ({
             id: row.id,
             n: Number(row.n),
-            m: evalFtsMatch(mixedDocs[i]!, q),
+            m: evalFtsMatch(mixedDocs[i] ?? [], q),
             s: scores[i],
           }))
           .filter((row) => row.n === matchNumeric)

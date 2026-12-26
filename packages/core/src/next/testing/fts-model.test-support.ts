@@ -13,7 +13,7 @@ import {
 } from "../full-text.js";
 
 export function ftsCorpusStats(
-  documents: ReadonlyArray<readonly (string | null | undefined)[]>,
+  documents: ReadonlyArray<ReadonlyArray<string | null | undefined>>,
   query: string,
 ): { readonly parsed: ReturnType<typeof tokenizeQuery>; readonly stats: FtsStats } {
   const parsed = tokenizeQuery(query);
@@ -29,14 +29,14 @@ export function ftsCorpusStats(
 }
 
 export function evalFtsMatch(
-  doc: readonly (string | null | undefined)[],
+  doc: ReadonlyArray<string | null | undefined>,
   query: string,
 ): boolean | null {
   return ftsMatchTruth(tokenizeQuery(query), doc);
 }
 
 export function evalFtsBm25(
-  documents: ReadonlyArray<readonly (string | null | undefined)[]>,
+  documents: ReadonlyArray<ReadonlyArray<string | null | undefined>>,
   query: string,
 ): Array<number | null> {
   const { parsed, stats } = ftsCorpusStats(documents, query);

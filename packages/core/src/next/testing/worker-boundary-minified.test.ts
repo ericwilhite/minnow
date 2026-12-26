@@ -1,3 +1,4 @@
+/* eslint-disable no-restricted-imports -- Node-only test bundles and imports minified client via esbuild; never shipped. */
 /**
  * Error identity across the 1.0 worker/owner wire boundary must not depend on class names
  * surviving the application's bundler. The client error registry and `classifyError` are bundled
@@ -36,15 +37,15 @@ const NON_WIRE_EXPORTED_ERRORS = new Set<string>(["MinnowError", "AmbiguousResul
 const factories: Record<string, ErrorFactory> = {
   BatchTooLargeError: () => new clientBarrel.BatchTooLargeError(10, 5),
   CancelledError: () => new clientBarrel.CancelledError(),
-  CannotConvertError: () => new clientBarrel.CannotConvertError("text", "int4", "bad"),
-  CardinalityError: () => new clientBarrel.CardinalityError("more than one row"),
+  CannotConvertError: () => new clientBarrel.CannotConvertError(1, "integer"),
+  CardinalityError: () => new clientBarrel.CardinalityError(),
   CardinalityViolationError: () => new clientBarrel.CardinalityViolationError(1, 2),
   CheckViolationError: () => new clientBarrel.CheckViolationError(1, 2, 0),
   ClientClosedError: () => new clientBarrel.ClientClosedError(),
-  ClosedSetViolationError: () => new clientBarrel.ClosedSetViolationError(1, 2, "x"),
+  ClosedSetViolationError: () => new clientBarrel.ClosedSetViolationError(1, 2, 0),
   CommittedWithoutResultError: () => new clientBarrel.CommittedWithoutResultError({ orders: 1 }),
   ConnectionRefusedError: () => new clientBarrel.ConnectionRefusedError("steppingDown", 2),
-  DatabaseIdentityExhaustedError: () => new clientBarrel.DatabaseIdentityExhaustedError("table"),
+  DatabaseIdentityExhaustedError: () => new clientBarrel.DatabaseIdentityExhaustedError(),
   DatabaseReplacedError: () => new clientBarrel.DatabaseReplacedError(),
   DatetimeOverflowError: () => new clientBarrel.DatetimeOverflowError("overflow"),
   DatetimeSyntaxError: () => new clientBarrel.DatetimeSyntaxError("date", "bad"),
@@ -58,7 +59,7 @@ const factories: Record<string, ErrorFactory> = {
   ImportPublishedError: () => new clientBarrel.ImportPublishedError("reopen failed"),
   InFailedTransactionError: () => new clientBarrel.InFailedTransactionError(),
   IndexKeyLimitError: () => new clientBarrel.IndexKeyLimitError(1, 3000, 2712),
-  InvalidStoreNameError: () => new clientBarrel.InvalidStoreNameError("", "empty"),
+  InvalidStoreNameError: () => new clientBarrel.InvalidStoreNameError(),
   LegacyDataError: () => new clientBarrel.LegacyDataError("indexeddb", "app"),
   LegacySnapshotError: () => new clientBarrel.LegacySnapshotError(),
   LogCorruptionError: () => new clientBarrel.LogCorruptionError("bad crc"),
@@ -72,7 +73,7 @@ const factories: Record<string, ErrorFactory> = {
   OwnerUnreachableError: () =>
     new clientBarrel.OwnerUnreachableError("offline", { sequence: 3, effect: "unknown" }),
   OwnerUnresponsiveError: () => new clientBarrel.OwnerUnresponsiveError(5_000),
-  ParameterBindError: () => new clientBarrel.ParameterBindError("missing $1"),
+  ParameterBindError: () => new clientBarrel.ParameterBindError("missing $1", 0),
   PlanStaleError: () => new clientBarrel.PlanStaleError(1, 2),
   PlanningError: () => new clientBarrel.PlanningError("column does not exist", "42703"),
   QueryCancelledError: () => new clientBarrel.QueryCancelledError(),
@@ -84,7 +85,7 @@ const factories: Record<string, ErrorFactory> = {
   SequenceExhaustedError: () => new clientBarrel.SequenceExhaustedError(4),
   SequenceStateError: () => new clientBarrel.SequenceStateError("currval", 1),
   SessionLostError: () => new clientBarrel.SessionLostError("transaction", 2, "unknown"),
-  SnapshotBudgetError: () => new clientBarrel.SnapshotBudgetError("budget"),
+  SnapshotBudgetError: () => new clientBarrel.SnapshotBudgetError(1024),
   SnapshotFormatError: () => new clientBarrel.SnapshotFormatError("bad archive"),
   SnapshotHandleError: () => new clientBarrel.SnapshotHandleError("closed"),
   SnapshotScopeError: () => new clientBarrel.SnapshotScopeError("scope"),
@@ -95,7 +96,7 @@ const factories: Record<string, ErrorFactory> = {
   StatementWithoutResultError: () => new clientBarrel.StatementWithoutResultError({ orders: 1 }),
   StoreConflictError: () => new clientBarrel.StoreConflictError("app"),
   StoreCorruptionError: () => new clientBarrel.StoreCorruptionError(),
-  StoreLockedError: () => new clientBarrel.StoreLockedError(),
+  StoreLockedError: () => new clientBarrel.StoreLockedError("app", 5000),
   StoreQuotaError: () => new clientBarrel.StoreQuotaError(),
   SupersededError: () => new clientBarrel.SupersededError(2),
   TransactionIdleTimeoutError: () => new clientBarrel.TransactionIdleTimeoutError(30_000),

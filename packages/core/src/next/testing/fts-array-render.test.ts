@@ -130,7 +130,7 @@ for (const seed of seedsFor("next-fts-array-render", [0xb805, 0xb806]))
         if (!("batches" in result)) throw Error("query");
         const unicodeDocs = [[expected]];
         expect(oracleRows(result)).toEqual([
-          { m: evalFtsMatch(unicodeDocs[0]!, "b"), s: evalFtsBm25(unicodeDocs, "b")[0] },
+          { m: evalFtsMatch([expected], "b"), s: evalFtsBm25(unicodeDocs, "b")[0] },
         ]);
       };
       if (seed & 1) await numericCases();

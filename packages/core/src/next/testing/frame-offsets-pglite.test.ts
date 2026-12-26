@@ -88,7 +88,7 @@ describe("frame offsets in 1.0", () => {
             } catch (error) {
               expected = { code: String((error as { code?: string }).code) };
             }
-            let actual: { rows: unknown } | { sqlState?: string; message: string };
+            let actual: { rows: unknown } | { sqlState: string | undefined; message: string };
             try {
               actual = { rows: (await database.query(sql)).rows() };
             } catch (error) {

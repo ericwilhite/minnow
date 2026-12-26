@@ -149,8 +149,8 @@ describe("TIMESTAMP vs TIMESTAMPTZ in 1.0", () => {
         formatted: row.formatted,
         json_a: row.json_a,
         json_b: row.json_b,
-        object: JSON.parse(row.object!),
-        array: JSON.parse(row.array!),
+        object: JSON.parse(row.object ?? "") as unknown,
+        array: JSON.parse(row.array ?? "") as unknown,
       }).toEqual({
         cast_a: LOCAL,
         cast_b: ZONED,
