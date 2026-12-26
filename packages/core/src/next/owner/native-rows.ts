@@ -236,11 +236,7 @@ export class NativeRows {
           slot.widths.length = binding.table.columns.length;
           const shape = await scope.images.describe(images, slot.widths, signal);
           check();
-          if (
-            shape.tableId !== tableId ||
-            shape.hasOld !== (event !== "insert") ||
-            shape.hasNew !== (event !== "delete")
-          )
+          if (shape.tableId !== tableId || shape.hasOld !== (event !== "insert") || !shape.hasNew)
             throw new TypeError("Native row image sides differ from event");
         }
         scope.releaseIdleStep();

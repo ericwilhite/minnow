@@ -137,7 +137,7 @@ class GroupMemoEntry implements ReaderMemoEntry {
 
   async decodeRows(
     reader: ChunkPages,
-    rows: Uint32Array,
+    rows: Uint16Array,
     count: number,
     target: ColumnTarget,
   ): Promise<Vector> {
@@ -211,8 +211,8 @@ export interface PointFetcherOptions {
 export class PointFetcher {
   readonly memo: ReaderMemo;
   readonly #vectors: Vector[];
-  readonly #oneRow = new Uint32Array(1);
-  readonly #batchPositions = new Uint32Array(GROUP_BATCH_CAPACITY);
+  readonly #oneRow = new Uint16Array(1);
+  readonly #batchPositions = new Uint16Array(GROUP_BATCH_CAPACITY);
   readonly #batchOrder = new Int32Array(GROUP_BATCH_CAPACITY);
   readonly #batchOrigToSorted = new Int32Array(GROUP_BATCH_CAPACITY);
   /**

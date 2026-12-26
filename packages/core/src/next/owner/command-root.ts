@@ -444,7 +444,7 @@ export class NativeCommandRoot {
           frames: scope.frames,
           charge,
           signal,
-          checkpoint: () => this.#checkpoint(),
+          checkpoint: () => Promise.resolve(this.#checkpoint()),
           releaseIdleStep: () => this.scope.funding.releaseIdleStep(),
         }),
         (v) => v.close(),

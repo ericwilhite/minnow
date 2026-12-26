@@ -38,6 +38,7 @@ export interface TriggerAfterEvent {
 class Epoch {
   readonly store: ColumnStore;
   readonly tape: RecursiveTape;
+  spilled = false;
   #closing: Promise<void> | null = null;
   constructor(readonly io: SpillIo) {
     this.store = new ColumnStore(TYPES, io.pool, {
@@ -54,6 +55,7 @@ class Epoch {
   }
   async flush(): Promise<void> {
     if (!this.store.rows) return;
+    this.spilled = true;
     await this.tape.append(this.store.vectors(), this.store.rows);
     this.io.reset(this.store);
   }
@@ -284,7 +286,7 @@ export class TriggerAfterQueue {
       if (!read || !io) throw new Error("Missing AFTER epoch");
       // Fast path: when nothing spilled to tape yet, copy directly from the resident block
       // into #window and reuse the epoch for any events appended during `visit`.
-      if (read.tape.pages === 0 && read.store.rows > 0) {
+      if (!read.spilled && read.store.rows > 0) {
         const count = read.store.rows;
         this.#copy(read.store.vectors(), count);
         io.reset(read.store);

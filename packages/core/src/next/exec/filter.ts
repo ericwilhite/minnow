@@ -900,7 +900,10 @@ export class ProjectOperator implements Operator {
             this.#columns.length = 0;
             const usedVarlen = arena.retireVarlenBytes();
             if (count === 1 && need > 0) {
-              const hasHost = progress.host !== undefined && progress.host.nodeCount > 0;
+              const hasHost =
+                progress.host !== undefined &&
+                progress.host !== null &&
+                progress.host.nodeCount > 0;
               if (grewInRetry) {
                 if (needHint > 0 && need > needHint)
                   this.#loanFloor = Math.max(this.#loanFloor, need);
