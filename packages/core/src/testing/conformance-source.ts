@@ -16,10 +16,10 @@ export interface FixtureRow {
   region: string | null;
   amount: number;
   active: boolean;
-  /** TIMESTAMPTZ on every engine: an instant, whose text ends in `+00`. */
+  /** TIMESTAMPTZ: an instant, whose text ends in `+00`. */
   joined: Date | null;
   label: string;
-  /** TIMESTAMP (without time zone) on Minnow and PostgreSQL: its text carries no zone. */
+  /** TIMESTAMP (without time zone): its text carries no zone. */
   noted: Date | null;
 }
 
@@ -32,6 +32,11 @@ const NOTED_START = Date.UTC(2026, 0, 1);
  */
 function notedFor(id: number): Date | null {
   return id % 5 === 0 ? null : new Date(NOTED_START + id * 3_601_250);
+}
+
+/** `value` as TIMESTAMP text: PostgreSQL's driver would write a Date in the host's zone. */
+export function wallClockText(value: Date | null): string | null {
+  return value === null ? null : value.toISOString().slice(0, 23).replace("T", " ");
 }
 
 export function buildFixture(seed: number): FixtureRow[] {
@@ -62,8 +67,6 @@ export const dims = [
   { region: "central", label: "Central", rank: 4 },
 ];
 
-type OracleName = "sqlite" | "pglite";
-
 /** A bound value: a scalar, or an array for a placeholder used as `= ANY($n)`. */
 type CaseParameter = QueryParameter;
 
@@ -72,8 +75,8 @@ export interface Case {
   params?: CaseParameter[];
   /** Compare row order exactly; requires an ORDER BY ending in a unique key. */
   ordered: boolean;
-  /** Oracles to skip, each for a documented semantic or dialect divergence. */
-  skip?: readonly OracleName[];
+  /** A Minnow extension PostgreSQL has no form of, so it cannot judge the case. */
+  minnowOnly?: true;
   /** Generator dimensions the case exercises (testing/reach.ts), counted when it agrees. */
   reach?: readonly string[];
 }
@@ -348,8 +351,7 @@ export const templates: Template[] = [
   () => ({
     sql: `SELECT id, CAST(amount AS INTEGER) AS whole, CAST(id AS TEXT) AS label, CAST('42.5' AS REAL) AS parsed FROM data ORDER BY id`,
     ordered: true,
-    // PostgreSQL rounds float-to-integer casts, and so does Minnow; SQLite truncates.
-    skip: ["sqlite"],
+    // PostgreSQL rounds float-to-integer casts.
   }),
   (rng) => ({
     sql: `SELECT "id", "data"."amount" AS "amt" FROM "data" WHERE "amount" >= ? ORDER BY "id"`,
@@ -359,8 +361,7 @@ export const templates: Template[] = [
   () => ({
     sql: `SELECT id, region FROM data ORDER BY region, id`,
     ordered: true,
-    // Default NULL ordering follows PostgreSQL; SQLite needs an explicit placement to agree.
-    skip: ["sqlite"],
+    // Default NULL ordering follows PostgreSQL.
   }),
   (rng) => ({
     sql:
@@ -431,8 +432,6 @@ export const templates: Template[] = [
   () => ({
     sql: `SELECT region, SUM(amount) / COUNT(DISTINCT label) AS per_label, COUNT(DISTINCT amount) + COUNT(DISTINCT label) AS spread FROM data GROUP BY region`,
     ordered: false,
-    // Integer division: SQLite would floor SUM/COUNT where Minnow and PostgreSQL do not.
-    skip: ["sqlite"],
   }),
   (rng) => ({
     sql: `SELECT region, COUNT(DISTINCT amount) AS amounts FROM data GROUP BY region HAVING COUNT(DISTINCT amount) > ? AND COUNT(*) > 1`,
@@ -475,7 +474,7 @@ export const templates: Template[] = [
     params: [pick(rng, ["a", "o", "lt", "zz"] as const)],
     ordered: true,
     // PostgreSQL spells INSTR as strpos.
-    skip: ["pglite"],
+    minnowOnly: true,
   }),
   (rng) => ({
     sql: `SELECT region, COUNT(*) FILTER (WHERE amount > ?) AS big, SUM(amount) FILTER (WHERE active = TRUE) AS active_total FROM data GROUP BY region`,
@@ -526,37 +525,30 @@ export const templates: Template[] = [
   () => ({
     sql: `SELECT v.n AS n, v.tag AS tag FROM (VALUES (1, 'one'), (2, 'two')) AS v(n, tag) ORDER BY n`,
     ordered: true,
-    // SQLite has no derived-table column alias lists; PGlite checks this one.
-    skip: ["sqlite"],
   }),
   (rng) => ({
     sql: `SELECT d.id AS id, x.column2 AS tag FROM data d JOIN (VALUES ('west', 'W'), ('east', 'E')) x ON x.column1 = d.region WHERE d.id <= ? ORDER BY id`,
     params: [20 + Math.floor(rng() * 40)],
     ordered: true,
   }),
-  // The next three exercise features SQLite lacks; PGlite is the oracle.
   (rng) => ({
     sql: `SELECT id FROM data WHERE amount > ALL (SELECT rank + ? FROM dims) ORDER BY id`,
     params: [Math.floor(rng() * 200) / 4],
     ordered: true,
-    skip: ["sqlite"],
   }),
   () => ({
     sql: `SELECT region FROM data INTERSECT ALL SELECT region FROM dims`,
     ordered: false,
-    skip: ["sqlite"],
   }),
   () => ({
     sql: `SELECT region, SUM(amount) AS total FROM data WHERE region IS NOT NULL GROUP BY ROLLUP(region)`,
     ordered: false,
-    skip: ["sqlite"],
   }),
   // --- Matrix SQL surface, over the same seeded fixture ----------------------------------------
   (rng) => ({
     // E021-06/09/11 and T055 against PostgreSQL, whose spellings are the standard's.
     sql: `SELECT id, SUBSTRING(label FROM ${String(1 + Math.floor(rng() * 4))} FOR 3) AS part, POSITION('a' IN label) AS at, LPAD(label, 9, '.') AS padded, RPAD(label, 9, '.') AS tail, OVERLAY(label PLACING 'ZZ' FROM 2 FOR 2) AS masked, CHAR_LENGTH(label) AS width, OCTET_LENGTH(label) AS bytes FROM data ORDER BY id`,
     ordered: true,
-    skip: ["sqlite"],
   }),
   (rng) => ({
     // A start below 1 and a window past the end are where the position-window rule shows. The
@@ -564,16 +556,13 @@ export const templates: Template[] = [
     // this position.
     sql: `SELECT id, SUBSTRING(label FROM ${String(Math.floor(rng() * 4))} FOR ${String(Math.floor(rng() * 12))}) AS part FROM data ORDER BY id`,
     ordered: true,
-    skip: ["sqlite"],
   }),
   () => ({
     sql: `SELECT id, TRIM(LEADING 'a' FROM label) AS lead, TRIM(TRAILING 'o' FROM label) AS trail, TRIM(BOTH 'a' FROM label) AS both FROM data ORDER BY id`,
     ordered: true,
-    skip: ["sqlite"],
   }),
   (rng) => ({
-    // E051-07: over one source, where the wildcard's output names are the columns' own. With
-    // several sources this engine prefixes them by alias, which no oracle does.
+    // E051-07: over one source, where the wildcard's output names are the columns' own.
     sql: `SELECT d.* FROM data d WHERE d.amount >= ? ORDER BY id`,
     params: [Math.floor(rng() * 300) / 4],
     ordered: true,
@@ -605,8 +594,6 @@ export const templates: Template[] = [
   () => ({
     sql: `SELECT id FROM data WHERE (region, label) IS NOT NULL ORDER BY id`,
     ordered: true,
-    // SQLite rejects a row value in a null predicate.
-    skip: ["sqlite"],
   }),
   (rng) => ({
     // T618 and T620: a named window reused by several functions.
@@ -614,7 +601,7 @@ export const templates: Template[] = [
     ordered: false,
   }),
   (rng) => ({
-    // T612: GROUPS frames and the exclusions, both of which SQLite and PostgreSQL implement.
+    // T612: GROUPS frames and the exclusions.
     sql: `SELECT id, COUNT(*) OVER (ORDER BY region GROUPS BETWEEN ${String(1 + Math.floor(rng() * 2))} PRECEDING AND CURRENT ROW) AS peers, SUM(amount) OVER (ORDER BY region RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP) AS others, COUNT(*) OVER (ORDER BY region RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES) AS untied FROM data WHERE region IS NOT NULL`,
     ordered: false,
   }),
@@ -622,35 +609,29 @@ export const templates: Template[] = [
     // T433 with several sets, the shape that caught a real bug: a literal-only select list.
     sql: `SELECT region, GROUPING(region) AS aggregated, COUNT(*) AS n FROM data WHERE region IS NOT NULL GROUP BY ROLLUP(region)`,
     ordered: false,
-    skip: ["sqlite"],
   }),
   () => ({
     sql: `SELECT VAR_POP(amount) AS vp, VAR_SAMP(amount) AS vs, STDDEV_POP(amount) AS sp, EVERY(amount >= 0) AS all_positive, BOOL_OR(amount > 70) AS any_large FROM data`,
     ordered: false,
-    skip: ["sqlite"],
   }),
   () => ({
     sql: `SELECT region, STDDEV_SAMP(amount) AS spread FROM data WHERE region IS NOT NULL GROUP BY region`,
     ordered: false,
-    skip: ["sqlite"],
   }),
   () => ({
     // Over an INTEGER column both sums and the count are integers, and the variance must still
     // divide exactly: PostgreSQL computes it in NUMERIC, never with integer `/`.
     sql: `SELECT VARIANCE(id) AS v, VAR_POP(id) AS vp, STDDEV(id) AS s, STDDEV_POP(id) AS sp FROM data WHERE id % 7 <> 0`,
     ordered: false,
-    skip: ["sqlite"],
   }),
   () => ({
     sql: `SELECT region, VAR_SAMP(id) AS v, STDDEV_POP(id) AS sp FROM data WHERE region IS NOT NULL GROUP BY region`,
     ordered: false,
-    skip: ["sqlite"],
   }),
   (rng) => ({
     // F866 over a column with ties, ordered so the tie set is unambiguous.
     sql: `SELECT region FROM data WHERE region IS NOT NULL ORDER BY region DESC FETCH FIRST ${String(1 + Math.floor(rng() * 3))} ROWS WITH TIES`,
     ordered: true,
-    skip: ["sqlite"],
   }),
   () => ({
     // E071-06 and T122: a set operation inside a derived table, under a nested WITH.

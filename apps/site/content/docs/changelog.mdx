@@ -372,6 +372,9 @@ for the semver and stored-format compatibility policy.
   - An inner join followed by a `FULL JOIN`, and filters that moved across a `FULL JOIN` or past
     `random()` or `nextval()`.
   - `NULLIF(a, b)` with a random `a`, which was computed twice.
+  - An expression over the aggregates of a correlated subquery, for outer rows without a match:
+    `(SELECT COALESCE(MAX(o.discount), 1) / 2 FROM ...)` over a `NUMERIC` column returned 0 instead
+    of 0.5, and other expressions, such as `MAX(x) - MIN(x)`, were refused.
   - `ORDER BY status::text` on an enum column with a `LIMIT` or a window.
   - `JSON_TABLE` columns with numbers past `2^53` or with more than 15 digits, which were rounded.
   - `MERGE ... THEN INSERT VALUES (...)` with too many values, which dropped the last ones, and

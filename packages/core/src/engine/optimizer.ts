@@ -36,6 +36,7 @@ import {
   forEachNestedBlock,
   hasAggregate,
   isAggregateCall,
+  isArrayAggregate,
   isAnonymousExpressionItem,
   clearCommaJoinBoundary,
   discardedExistsOf,
@@ -1577,16 +1578,35 @@ function decorrelateLateralSources(
     } else {
       inner.orderBy = [];
     }
+    // An item that is more than an aggregate is computed above the join, from a column for each
+    // aggregate it reads. The keys, which are columns, stay below.
+    const joinedItems = new Map<
+      CompiledQuery["select"][number],
+      { expression: Expression; aliases: string[] }
+    >();
+    const hiddenAliases = [...keyAliases];
+    if (globalAggregate) {
+      for (const item of [...inner.select]) {
+        if (isAggregateOutput(item.expression) || item.expression.kind === "column") continue;
+        const aliases = aggregateOutputs(item.expression).map((expression) => {
+          const alias = correlationInputAlias(hiddenAliases.length);
+          inner.select.push({ expression: clonePlanTree(expression), alias });
+          hiddenAliases.push(alias);
+          return alias;
+        });
+        joinedItems.set(item, { expression: clonePlanTree(item.expression), aliases });
+      }
+    }
     if (wrapper !== undefined) {
-      for (const keyAlias of keyAliases) {
+      for (const alias of hiddenAliases) {
         derived.select.push({
-          expression: { kind: "column", reference: `${derived.base.alias}.${keyAlias}` },
-          alias: keyAlias,
+          expression: { kind: "column", reference: `${derived.base.alias}.${alias}` },
+          alias,
         });
       }
     }
-    if (join.columnAliases !== undefined && keyAliases.length > 0) {
-      join.columnAliases = [...join.columnAliases, ...keyAliases];
+    if (join.columnAliases !== undefined && hiddenAliases.length > 0) {
+      join.columnAliases = [...join.columnAliases, ...hiddenAliases];
     }
     if (globalAggregate) {
       if (!cross) {
@@ -1616,8 +1636,23 @@ function decorrelateLateralSources(
       for (const item of inner.select) {
         const outerAlias = visibleOuter.get(item.alias);
         if (outerAlias === undefined) continue;
-        const empty = emptyScalarExpression(clonePlanTree(item.expression));
-        if (empty.kind === "literal" && empty.value === null) continue;
+        const joined = joinedItems.get(item);
+        if (joined !== undefined) {
+          replacements.set(
+            `${join.alias}.${outerAlias}`,
+            overJoinedAggregates(
+              joined.expression,
+              (index) => ({
+                kind: "column",
+                reference: `${join.alias}.${joined.aliases[index] ?? ""}`,
+              }),
+              new Set(),
+            ),
+          );
+          continue;
+        }
+        // Only COUNT has a value over no rows; every other column of the join is NULL there.
+        if (item.expression.kind !== "call" || item.expression.name !== "COUNT") continue;
         const otherwise: Expression = { kind: "column", reference: `${join.alias}.${outerAlias}` };
         if (outerAlias.includes(".")) {
           rememberIdentifierSource(otherwise, [join.alias, outerAlias], [true, true]);
@@ -1632,7 +1667,7 @@ function decorrelateLateralSources(
                 left: clonePlanTree(keyReference),
                 right: { kind: "literal", value: null },
               },
-              then: empty,
+              then: { kind: "literal", value: 0 },
             },
           ],
           otherwise,
@@ -5569,31 +5604,45 @@ function inheritSourceOrder(rows: CompiledQuery): void {
   });
 }
 
-/** The value a scalar aggregate expression produces for an empty correlated input. */
-function emptyScalarExpression(
+/** An aggregate call, or ARRAY_AGG's with the adapter next/ recognizes it by. */
+function isAggregateOutput(expression: Expression): boolean {
+  return isAggregateCall(expression) || isArrayAggregate(expression);
+}
+
+/** The aggregates `expression` computes with, in the order `mapChildExpressions` meets them. */
+function aggregateOutputs(expression: Expression): Expression[] {
+  return isAggregateOutput(expression)
+    ? [expression]
+    : childExpressions(expression).flatMap(aggregateOutputs);
+}
+
+/**
+ * `expression` over the aggregates that a LEFT JOIN brings as columns (`output`, by position). An
+ * outer row without a match reads them as NULL of their own types and COUNT as 0, so the
+ * expression picks the same operators there as over a group (`max(ts) - min(ts)`), and
+ * `coalesce(max(n), 1) / 2` divides as NUMERIC. A column that is not in `outerColumns` is NULL.
+ */
+function overJoinedAggregates(
   expression: Expression,
-  preservedColumns: ReadonlySet<string> = new Set(),
+  output: (index: number) => Expression,
+  outerColumns: ReadonlySet<string>,
 ): Expression {
-  if (isAggregateCall(expression)) {
-    return { kind: "literal", value: expression.name === "COUNT" ? 0 : null };
-  }
-  // ARRAY_AGG over no rows is NULL. next/ knows this adapter only around its aggregate.
-  if (
-    declaredTypesActive() &&
-    expression.kind === "call" &&
-    expression.name === "MINNOW_ARRAY_FROM_JSON"
-  )
-    return { kind: "literal", value: null };
-  if (expression.kind === "column") {
-    return preservedColumns.has(structuredRefKey(expression)) ||
-      preservedColumns.has(expression.reference)
-      ? clonePlanTree(expression)
-      : { kind: "literal", value: null };
-  }
-  if (expression.kind === "wildcard") {
-    return { kind: "literal", value: null };
-  }
-  return mapChildExpressions(expression, (child) => emptyScalarExpression(child, preservedColumns));
+  let next = 0;
+  const above = (node: Expression): Expression => {
+    if (isAggregateOutput(node)) {
+      const value = output(next++);
+      return node.kind === "call" && node.name === "COUNT"
+        ? { kind: "call", name: "COALESCE", arguments: [value, { kind: "literal", value: 0 }] }
+        : value;
+    }
+    if (node.kind === "column") {
+      return outerColumns.has(structuredRefKey(node)) || outerColumns.has(node.reference)
+        ? clonePlanTree(node)
+        : { kind: "literal", value: null };
+    }
+    return mapChildExpressions(node, above);
+  };
+  return above(expression);
 }
 
 /**
@@ -6156,6 +6205,11 @@ function decorrelateGeneralScalar(
   };
 
   const groupedValueExpression = grouped ? aggregateResult(shape.expression) : undefined;
+  // An aggregate alone is the value; an expression over aggregates is computed above the join.
+  const joinedAggregates =
+    groupedValueExpression === undefined || isAggregateOutput(groupedValueExpression)
+      ? undefined
+      : aggregateOutputs(groupedValueExpression);
   const scalarValueArg = grouped
     ? undefined
     : shape.windowDerived !== undefined && !expressionHasAnySubquery(shape.expression)
@@ -7301,8 +7355,15 @@ function decorrelateGeneralScalar(
         expression,
         alias: correlationKeyAlias(index),
       })),
-      { expression: valueExpression, alias: correlationValueAlias() },
-      { expression: { kind: "literal", value: 1 }, alias: correlationMarkerAlias() },
+      ...(joinedAggregates === undefined
+        ? [
+            { expression: valueExpression, alias: correlationValueAlias() },
+            { expression: { kind: "literal" as const, value: 1 }, alias: correlationMarkerAlias() },
+          ]
+        : joinedAggregates.map((expression, index) => ({
+            expression,
+            alias: correlationInputAlias(index),
+          }))),
       ...(deferCardinality
         ? [
             {
@@ -7383,27 +7444,41 @@ function decorrelateGeneralScalar(
       then: { kind: "literal", value: null },
     };
   };
-  const result: Expression = {
-    kind: "case",
-    branches: [
-      ...(deferCardinality ? [cardinalityBranch()] : []),
-      {
-        when: {
-          kind: "condition",
-          operator: "IS NULL",
-          left: marker,
-          right: { kind: "literal", value: null },
-        },
-        then: grouped
-          ? emptyScalarExpression(originalExpression, new Set(references.map((ref) => ref.key)))
-          : { kind: "literal", value: null },
-      },
-    ],
-    otherwise: {
-      kind: "column",
-      reference: `${resultAlias}.${correlationValueAlias()}`,
-    },
-  };
+  const result: Expression =
+    joinedAggregates !== undefined
+      ? overJoinedAggregates(
+          originalExpression,
+          (index) => ({
+            kind: "column",
+            reference: `${resultAlias}.${correlationInputAlias(index)}`,
+          }),
+          new Set(references.map((ref) => ref.key)),
+        )
+      : {
+          kind: "case",
+          branches: [
+            ...(deferCardinality ? [cardinalityBranch()] : []),
+            {
+              when: {
+                kind: "condition",
+                operator: "IS NULL",
+                left: marker,
+                right: { kind: "literal", value: null },
+              },
+              then: {
+                kind: "literal",
+                value:
+                  originalExpression.kind === "call" && originalExpression.name === "COUNT"
+                    ? 0
+                    : null,
+              },
+            },
+          ],
+          otherwise: {
+            kind: "column",
+            reference: `${resultAlias}.${correlationValueAlias()}`,
+          },
+        };
   // A LIMIT 0 or a positive OFFSET leaves the aggregate's one row out: the subquery is empty,
   // so its value is NULL (even for COUNT, whose value over no input rows is 0). Wrap `result`
   // in an untaken CASE branch so the typed NULL keeps `result`'s SQL type instead of falling

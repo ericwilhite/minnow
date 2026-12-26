@@ -39,6 +39,8 @@ export class StorageCore implements NextCore {
   readonly spill = new MemorySpillService();
   /** What lowering knows of the tables: nothing before `useStoredStatistics`. */
   statistics: LoweringContext["statistics"] = { table: () => null };
+  /** The time the statements read, in microseconds since 2000-01-01. */
+  statementTime = 0n;
   #queryId = 0;
 
   constructor(
@@ -124,7 +126,7 @@ export class StorageCore implements NextCore {
         snapshot,
         statement: null,
         parameters: params,
-        statementTime: 0n,
+        statementTime: this.statementTime,
         ...(signal === undefined ? {} : { signal }),
         governor,
         spill: this.spill,
@@ -168,7 +170,7 @@ export class StorageCore implements NextCore {
                   statement,
                   holderChain: tx.holderChain,
                   governor: this.harness.governor,
-                  statementTime: 0n,
+                  statementTime: this.statementTime,
                   signal: signal ?? new AbortController().signal,
                 }),
           ),
@@ -202,7 +204,7 @@ export class StorageCore implements NextCore {
         rowRules,
         statement,
         parameters: params,
-        statementTime: 0n,
+        statementTime: this.statementTime,
         ...(signal === undefined ? {} : { signal }),
         governor: this.harness.governor,
         spill: this.spill,

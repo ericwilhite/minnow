@@ -206,6 +206,9 @@ ORDER BY median_line DESC
 
 These aggregates also take `FILTER (WHERE ...)` after `WITHIN GROUP (...)`.
 
+A query that uses them cannot also use ordinary aggregates such as `COUNT(*)` or `AVG(x)`. Compute those in
+a second subquery and join the two.
+
 ## Building and querying JSON
 
 Shape nested JSON documents right inside SQL with `JSON_OBJECT`, `JSON_ARRAYAGG`, and `json_agg`:
