@@ -30,7 +30,6 @@ export interface FtsStats {
   totalTokens: number;
   dfByTerm: number[];
 }
-export const FTS_RENDER_VERSION = 1;
 export const FTS_SCORER_VERSION = 1;
 
 export const FTS_TOKENIZER_VERSION = 1;
@@ -328,20 +327,6 @@ export function termMatches(token: string, term: FtsQueryTerm): boolean {
 export function validateFtsQuery(query: string): void {
   if (tokenizeQuery(query).length > MAX_FTS_QUERY_TERMS)
     throw new TypeError(`Full-text queries support at most ${String(MAX_FTS_QUERY_TERMS)} terms`);
-}
-
-/** Bitmask of query terms present in a token list: bit i set means terms[i] matched. */
-export function termsMask(tokens: readonly string[], terms: readonly FtsQueryTerm[]): number {
-  let mask = 0;
-  for (const token of tokens) {
-    for (let index = 0; index < terms.length; index += 1) {
-      const term = terms[index];
-      if (term !== undefined && (mask & (1 << index)) === 0 && termMatches(token, term)) {
-        mask |= 1 << index;
-      }
-    }
-  }
-  return mask;
 }
 
 /** The all-terms-present mask; terms.length is capped at 32 so the shift stays in range. */

@@ -23,8 +23,4 @@ export const MAX_SQL_SCALAR_RESULT_CHARACTERS = 1024 * 1024;
 export const MAX_SQL_STRUCTURED_VALUE_ITEMS = 65_536;
 export const MAX_SQL_STRUCTURED_VALUE_DEPTH = 128;
 
-/** SQL patterns compile outside the execution memory budget and may be retained in small caches. */
-export const MAX_SQL_PATTERN_CHARACTERS = 16 * 1024;
-/** Pattern matching step limit. */
-export const MAX_SQL_PATTERN_MATCH_STEPS = 8 * 1024 * 1024;
 export const MAX_SQL_NUMERIC_DIGITS = 100_000;

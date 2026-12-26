@@ -286,25 +286,6 @@ type NextAlias = (() => string) & {
 };
 
 /**
- * The bind-time half of the calendar rewrite. Compilation runs before parameters exist, so
- * `DATE_TRUNC('day', col) = ?` reaches execution as a per-row call over the whole scan; once
- * the placeholder is a Date literal the same range rewrite applies. Walks every block the
- * optimizer would have — nested sources and subquery blocks included.
- */
-export function rewriteBoundCalendarEqualities(plan: CompiledQuery): void {
-  rewriteCalendarEqualities(plan);
-  forEachNestedBlock(plan, rewriteBoundCalendarEqualities);
-  const visit = (expression: Expression): void => {
-    if (expression.kind === "subquery" || expression.kind === "exists") {
-      rewriteBoundCalendarEqualities(expression.block);
-      return;
-    }
-    forEachChildExpression(expression, visit);
-  };
-  forEachBlockExpression(plan, visit);
-}
-
-/**
  * Resolves an unqualified column in a nested block against the nearest enclosing query scope
  * when that name does not exist in the nested block itself. Compilation has no catalog, so this
  * SQL name-resolution step runs later for database-backed plans and returns the original plan

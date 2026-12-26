@@ -105,9 +105,6 @@ export function rowsCondition(document: Expression, on: Expression | undefined):
   return on === undefined ? call : { kind: "logical", operator: "and", left: call, right: on };
 }
 
-export const isRowsCondition = (node: Expression): boolean =>
-  node.kind === "call" && node.name === "MINNOW_JSON_ROWS";
-
 /** Splits a join's ON condition into the document `rowsCondition` put there and the rest. */
 export function takeRowsDocument(on: Expression | undefined): {
   readonly document?: Expression;

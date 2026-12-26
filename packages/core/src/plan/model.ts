@@ -8,20 +8,12 @@ export type { FtsStats } from "../full-text/semantics.js";
 import type { SqlDomain } from "../storage/types.js";
 
 export type QueryValue = boolean | number | string | Date | null;
-export type QueryRow = Record<string, QueryValue>;
 /**
  * A value bound to one `?` or `$n` placeholder. An array binds only where PostgreSQL takes an
  * array operand — `expr = ANY($1)`, `expr <> ALL($1)` — and is how one placeholder carries a
  * whole IN list.
  */
 export type QueryParameter = QueryValue | readonly QueryValue[];
-
-export interface QueryResult {
-  columns: string[];
-  /** Logical SQL domain for each output column, positionally aligned with `columns`. */
-  columnDomains: Array<SqlDomain | null>;
-  rows: QueryRow[];
-}
 
 export type BinaryOperator = "+" | "-" | "*" | "/" | "%" | "||";
 export type ComparisonOperator = "=" | "!=" | "<>" | ">" | ">=" | "<" | "<=";
