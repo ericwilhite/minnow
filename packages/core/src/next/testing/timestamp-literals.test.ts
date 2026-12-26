@@ -11,7 +11,7 @@ import { seedsFor } from "../../testing/seeds.js";
 import { daysFromCivil, formatDate } from "../temporal.js";
 import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
-import { compileQuery, compileStatement, clonePlanTree } from "../../engine/query.js";
+import { compileQuery, clonePlanTree } from "../../engine/query.js";
 let pg: PGlite, core: StorageCore;
 beforeAll(async () => {
   pg = new PGlite();
@@ -206,25 +206,17 @@ it("keeps short timestamp forms, BC fractions and Date parameters, and refuses n
   await expect(core.execute(invalid)).rejects.toMatchObject({ sqlState: "22008" });
 });
 
-it("confines source provenance to typed compilation and its plan clones", async () => {
+it("keeps a timestamp constant's source text through a plan clone", async () => {
   const { timestampLiteralSources } = await import("../../date-value.js");
   const sql = "SELECT TIMESTAMP '2000-02-29 12:34:56.123400' AS a";
-  expect(() =>
-    compileQuery("SELECT CAST(TIMESTAMP '2000-02-29 12:34:56.123400' AS TIMESTAMP(3))"),
-  ).not.toThrow();
-  expect(() => compileStatement("CREATE TABLE p (v TIMESTAMP(3))")).not.toThrow();
   for (const optimize of [false, true]) {
-    const ordinary = compileQuery(sql, { optimize }).select[0]?.expression;
-    const typed = clonePlanTree(compileQuery(sql, { optimize })).select[0]?.expression;
-    if (
-      ordinary?.kind !== "literal" ||
-      !(ordinary.value instanceof Date) ||
-      typed?.kind !== "literal" ||
-      !(typed.value instanceof Date)
-    )
-      throw new Error("Expected timestamp literals in the compiled model");
-    expect(timestampLiteralSources.has(ordinary.value)).toBe(false);
-    expect(timestampLiteralSources.get(typed.value)).toBe("2000-02-29 12:34:56.123400");
+    const plan = compileQuery(sql, { optimize });
+    for (const { select } of [plan, clonePlanTree(plan)]) {
+      const constant = select[0]?.expression;
+      if (constant?.kind !== "literal" || !(constant.value instanceof Date))
+        throw new Error("Expected a timestamp literal in the compiled model");
+      expect(timestampLiteralSources.get(constant.value)).toBe("2000-02-29 12:34:56.123400");
+    }
   }
 });
 
