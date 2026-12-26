@@ -18,6 +18,8 @@ import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { StorageCore } from "./storage-core.js";
 
 vi.setConfig({ testTimeout: heavyTestTimeout(60_000) });
+/** How long a read of the store waits for the statements that run beside it. */
+const BLOCKED_MS = 200;
 const reach = createReach("next-integrity-beside-ddl", INTEGRITY_BESIDE_DDL_REACH);
 afterAll(() => {
   reach.assertReached();
@@ -49,7 +51,8 @@ for (const seed of seedsFor("next-integrity-beside-ddl", [1, 2, 3, 4, 5, 6, 7, 8
     });
     await core.open();
     const { path } = core.harness;
-    let made = 0;
+    let made = 0,
+      checking = false;
     const names: string[] = [];
     const create = async () => {
       const name = `t${String(made++)}`;
@@ -68,31 +71,40 @@ for (const seed of seedsFor("next-integrity-beside-ddl", [1, 2, 3, 4, 5, 6, 7, 8
       if (kind < 2 && names.length > 1) {
         names.splice(at, 1);
         await core.execute(`DROP TABLE ${name}`);
-        reach.reach("DROP TABLE during the check");
+        if (checking) reach.reach("DROP TABLE during the check");
       } else if (kind === 2) await create();
       else if (kind === 3)
         await core.execute(`ALTER TABLE ${name} ADD COLUMN c${String(made++)} TEXT`);
       else if (kind === 4) await core.execute(`TRUNCATE ${name}`);
       else await core.execute(`DROP INDEX IF EXISTS ${name}_v`);
     };
-    /** Runs a check, starting `then` at its `at`th read without blocking the read itself. */
+    /**
+     * Runs a check, and `then` at its `at`th read, which waits for it. Some reads hold a lock that
+     * the statements need too: such a read goes on after `BLOCKED_MS`, and they after it.
+     */
     const check = async (verifyIndexes: boolean, at: number, then: () => Promise<void>) => {
-      let reads = 0;
-      const side: Array<Promise<void>> = [];
-      beforeRead = () => {
-        if (reads++ !== at) return Promise.resolve();
+      let reads = 0,
+        side: Promise<void> = Promise.resolve();
+      beforeRead = async () => {
+        if (reads++ !== at) return;
         beforeRead = () => Promise.resolve();
-        // Do not block `readDataInto` while DDL runs: store reads inside `PageCache.withReadSlab`
-        // or `Space.#metadata` hold locks that DDL's publication also needs.
-        side.push(then());
-        return Promise.resolve();
+        side = then();
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const blocked = new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, BLOCKED_MS);
+        });
+        await Promise.race([side, blocked]).finally(() => {
+          clearTimeout(timer);
+        });
       };
+      checking = true;
       let report: Awaited<ReturnType<typeof path.checkIntegrity>>;
       try {
         report = await path.checkIntegrity({ verifyIndexes });
       } finally {
+        checking = false;
         beforeRead = () => Promise.resolve();
-        await Promise.all(side);
+        await side;
       }
       expect(report.issues).toEqual([]);
       expect(report.ok).toBe(true);
@@ -110,8 +122,8 @@ for (const seed of seedsFor("next-integrity-beside-ddl", [1, 2, 3, 4, 5, 6, 7, 8
         }
         await check(verifyIndexes, int(reads), async () => {
           for (let count = 1 + int(3); count > 0; count--) await change();
+          if (checking) reach.reach(verifyIndexes ? "with the indexes" : "without the indexes");
           await path.quiesce();
-          reach.reach(verifyIndexes ? "with the indexes" : "without the indexes");
         });
       }
     } finally {
