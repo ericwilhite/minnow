@@ -32,7 +32,7 @@ export const GLOBAL_INPUTS: readonly RegExp[] = [
   /^(?:pnpm-lock\.yaml|pnpm-workspace\.yaml|package-lock\.json)$/u,
   /(^|\/)tsconfig[^/]*\.json$/u,
   /^vitest[^/]*\.config\.ts$/u,
-  /^scripts\/(test-shards\.ts|test-parts\.mjs|reach-directory\.ts|pglite-snapshot(\.client)?\.ts|[^/]+\.setup\.ts|ci-install\.sh)$/u,
+  /^scripts\/(test-shards\.ts|test-parts\.mjs|reach-directory\.ts|pglite-snapshot(\.client)?\.ts|fast-check-draws\.client\.ts|[^/]+\.setup\.ts|ci-install\.sh)$/u,
   /^\.github\/actions\//u,
 ];
 
@@ -68,10 +68,6 @@ export const DECLARED: ReadonlyMap<string, string> = new Map([
   [
     "packages/core/src/next/write/directory-frozen.ts",
     "reads only ./fixtures/directory/ (named by new URL) and imports the frozen bundle it checks",
-  ],
-  [
-    "packages/core/src/next/write/directory-current.test-support.ts",
-    "bundles ./directory-compat-api.ts (named by new URL, so its graph is walked) and imports that bundle",
   ],
 ]);
 

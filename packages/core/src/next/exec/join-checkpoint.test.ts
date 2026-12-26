@@ -2,7 +2,7 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { beforeAll, afterAll, it, expect } from "vitest";
-import { seedsFor } from "../../testing/seeds.js";
+import { seededExamples, seedsFor } from "../../testing/seeds.js";
 import { createReach, RETAINED_JOIN_REACH } from "../../testing/reach.js";
 import { Governor } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
@@ -15,16 +15,19 @@ beforeAll(async () => {
   pg = new PGlite();
   await pg.waitReady;
 }, 60000);
+const joinCheckpointSeeds = seedsFor("next-join-checkpoints", [0xb781, 0xb782]);
+const joinCheckpointReach = createReach("join checkpoints", RETAINED_JOIN_REACH);
 afterAll(async () => {
   await pg.close();
+  joinCheckpointReach.assertReached();
 });
 async function push(op: Operator, rows: readonly Row[], key: typeof DBL) {
   for (const b of batchesOf([key, TEXT], rows, { batchRows: 7, dictionary: true, skip: 3 }))
     if (op.push(b) === "blocked") await op.ready();
 }
-for (const seed of seedsFor("next-join-checkpoints", [0xb781, 0xb782]))
+for (const seed of joinCheckpointSeeds)
   it(`retains exact state across retired grants (${String(seed)})`, async () => {
-    const reach = createReach(`join checkpoints (${String(seed)})`, RETAINED_JOIN_REACH);
+    const reach = joinCheckpointReach;
     // The integer campaign keeps its draws; the same seed then draws eight float histories.
     for (const float of [false, true])
       await fc.assert(
@@ -198,74 +201,67 @@ for (const seed of seedsFor("next-join-checkpoints", [0xb781, 0xb782]))
         ),
         float
           ? { seed, numRuns: 8 }
-          : {
-              seed,
-              // fast-check counts the six pins toward numRuns. Keep eight generated integer
-              // histories (56 kind-histories) per seed in addition to those pins.
-              numRuns: 14,
-              examples: [
-                [
-                  {
-                    n: 9,
-                    cutBuild: false,
-                    spill: false,
-                    keyless: true,
-                    residual: true,
-                    float: false,
-                  },
-                ],
-                [
-                  {
-                    n: 2000,
-                    cutBuild: false,
-                    spill: true,
-                    keyless: false,
-                    residual: false,
-                    float: false,
-                  },
-                ],
-                [
-                  {
-                    n: 9,
-                    cutBuild: false,
-                    spill: false,
-                    keyless: false,
-                    residual: false,
-                    float: false,
-                  },
-                ],
-                [
-                  {
-                    n: 9,
-                    cutBuild: true,
-                    spill: true,
-                    keyless: false,
-                    residual: false,
-                    float: false,
-                  },
-                ],
-                [
-                  {
-                    n: 9,
-                    cutBuild: false,
-                    spill: false,
-                    keyless: false,
-                    residual: true,
-                    float: true,
-                  },
-                ],
-                [
-                  {
-                    n: 2000,
-                    cutBuild: false,
-                    spill: true,
-                    keyless: false,
-                    residual: false,
-                    float: true,
-                  },
-                ],
+          : seededExamples(seed, joinCheckpointSeeds, 8, [
+              [
+                {
+                  n: 9,
+                  cutBuild: false,
+                  spill: false,
+                  keyless: true,
+                  residual: true,
+                  float: false,
+                },
               ],
-            },
+              [
+                {
+                  n: 2000,
+                  cutBuild: false,
+                  spill: true,
+                  keyless: false,
+                  residual: false,
+                  float: false,
+                },
+              ],
+              [
+                {
+                  n: 9,
+                  cutBuild: false,
+                  spill: false,
+                  keyless: false,
+                  residual: false,
+                  float: false,
+                },
+              ],
+              [
+                {
+                  n: 9,
+                  cutBuild: true,
+                  spill: true,
+                  keyless: false,
+                  residual: false,
+                  float: false,
+                },
+              ],
+              [
+                {
+                  n: 9,
+                  cutBuild: false,
+                  spill: false,
+                  keyless: false,
+                  residual: true,
+                  float: true,
+                },
+              ],
+              [
+                {
+                  n: 2000,
+                  cutBuild: false,
+                  spill: true,
+                  keyless: false,
+                  residual: false,
+                  float: true,
+                },
+              ],
+            ]),
       );
-    reach.assertReached();
   }, 120000);

@@ -496,3 +496,112 @@ it("refuses a need that could never be served beside its statement's holdings be
   facade.close();
   expect(governor.usedBytes).toBe(0);
 });
+
+it("classifies overCap consistently with Governor when usable capacity is zero or reduced by passing full-storage holds", async () => {
+  const MiB = 1 << 20;
+  // 1. Permanent holdings fill cap - reserve (usable <= 0): deterministic (overCap: true).
+  {
+    const governor = new Governor(8 * MiB);
+    const permanent = governor.tryAdmit({
+      label: "permanent",
+      minimumBytes: governor.capBytes - governor.reserveBytes,
+      spillable: false,
+    });
+    if (permanent === null) throw new Error("permanent");
+    const unregister = governor.registerPermanent(() => permanent.held);
+    const facade = new PreparationGovernor(governor);
+    expect(facade.usableCapacity(false)).toBe(0);
+
+    await expect(
+      facade.admitGroup({
+        label: "group-at-zero-usable",
+        grants: [{ label: "part", minimumBytes: 4096, spillable: false }],
+      }),
+    ).rejects.toMatchObject({ name: "MemoryAdmissionError", sqlState: "53200", overCap: true });
+
+    await expect(
+      facade.regrow(
+        new PreparationWouldWait("regrow-at-zero-usable", 4096, false, 0, [
+          { label: "part", minimumBytes: 4096, spillable: false },
+        ]),
+        new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({ name: "MemoryAdmissionError", sqlState: "53200", overCap: true });
+
+    facade.close();
+    unregister();
+    permanent.close();
+    expect(governor.usedBytes).toBe(0);
+  }
+
+  // 2. Full-storage passing holds reduce usable capacity below need, while need fits without them:
+  //    must be transient (overCap: false), matching Governor.admitGroup.
+  {
+    const governor = new Governor(16 * MiB);
+    const passing = governor.tryAdmit({
+      label: "full-storage-rows",
+      minimumBytes: 10 * MiB,
+      spillable: false,
+    });
+    if (passing === null) throw new Error("passing");
+    const unregister = governor.registerPermanent(
+      () => passing.held,
+      "full-storage-rows",
+      undefined,
+      {
+        grants: [passing],
+        bytes: () => passing.held,
+        passing: () => passing.held,
+      },
+    );
+    const facade = new PreparationGovernor(governor);
+    // usable = (16 - 2) - 10 = 4 MiB; need = 6 MiB fits without passing holds (<= 14 MiB).
+    expect(facade.usableCapacity(false)).toBe(4 * MiB);
+
+    await expect(
+      facade.admitGroup({
+        label: "group-under-full-storage",
+        grants: [{ label: "part", minimumBytes: 6 * MiB, spillable: false }],
+      }),
+    ).rejects.toMatchObject({ name: "MemoryAdmissionError", sqlState: "53200", overCap: false });
+
+    await expect(
+      facade.regrow(
+        new PreparationWouldWait("regrow-under-full-storage", 6 * MiB, false, 0, [
+          { label: "part", minimumBytes: 6 * MiB, spillable: false },
+        ]),
+        new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({ name: "MemoryAdmissionError", sqlState: "53200", overCap: false });
+
+    // Above ordinary capacity even without passing holds (> 14 MiB): still deterministic.
+    await expect(
+      facade.admitGroup({
+        label: "group-truly-over-cap",
+        grants: [{ label: "part", minimumBytes: 15 * MiB, spillable: false }],
+      }),
+    ).rejects.toMatchObject({ name: "MemoryAdmissionError", sqlState: "53200", overCap: true });
+
+    facade.close();
+    unregister();
+    passing.close();
+    expect(governor.usedBytes).toBe(0);
+  }
+
+  // 3. Governor.tryAdmit when capBytes <= reserveBytes (ordinary capacity === 0): overCap: true.
+  {
+    const governor = new Governor(1 * MiB);
+    expect(governor.capBytes - governor.reserveBytes).toBe(0);
+    let caught: unknown = null;
+    try {
+      governor.tryAdmit({ label: "tiny-cap", minimumBytes: 4096, spillable: false });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toMatchObject({
+      name: "MemoryAdmissionError",
+      sqlState: "53200",
+      overCap: true,
+    });
+  }
+});

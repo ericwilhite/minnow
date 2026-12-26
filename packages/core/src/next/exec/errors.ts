@@ -76,7 +76,7 @@ export class ParameterBindError extends ExecutionError {
 
 /**
  * The plan uses an operator, function overload or type the executor does not implement: the one
- * shared class (next/errors.ts, ruling R17.6), `stage: "execute"` by default.
+ * shared class (next/errors.ts), `stage: "execute"` by default.
  */
 export { UnsupportedPlanError } from "../errors.js";
 

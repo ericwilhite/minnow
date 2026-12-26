@@ -1,5 +1,5 @@
 /**
- * Reading the key index and secondary indexes (owner: write path + key index, track B3). The
+ * Reading the key index and secondary indexes. The
  * executor uses this for point reads (`keyLookup`), index nested-loop joins, index range scans
  * and ordered scans; the write path uses the same structure for constraint checks.
  *
@@ -11,7 +11,7 @@
  * - on disk: immutable sorted runs (format/manifest.ts `RunRef`), each with fences (every Nth key
  *   and its offset) and a partitioned Bloom filter. A run is visible to every view that pins its
  *   root, so run entries need no seq.
- * - **Levels (ruling on B3 increment 2a: tiering, not one run per level).** A flush adds a level-0
+ * - **Levels (tiered runs, not one run per level).** A flush adds a level-0
  *   run; a level holding 8 sorted runs is merged into one sorted run at the next level
  *   (write/merge.ts). With N entries and M entries per memtable flush there are
  *   L = 1 + ⌈log₈(N / M)⌉ levels, and each entry is written L times (2 at 1M keyed rows, 3 at 5M).

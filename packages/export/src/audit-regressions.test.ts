@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { MinnowDatabase } from "@minnowdb/core";
 import { MemoryBackend } from "@minnowdb/core/storage/memory";
 import { streamCsv, streamNdjson } from "./index.js";
@@ -169,5 +169,90 @@ describe("export stream opening and encoding", () => {
       '{"n":null,"b":true,"big":12345678901234567890,"d":"2024-01-02T03:04:05.000Z",' +
         '"bytes":"\\\\x000f10ff","arr":[1,[2,null]],"s":"q\\""}\n',
     );
+  });
+
+  it("rejects empty, quote, newline, and multi-char delimiters before opening a cursor", () => {
+    const source = {
+      cursor: vi.fn(() => {
+        throw new Error("must not start");
+      }),
+    };
+    for (const delimiter of ["", '"', "\n", "ab"])
+      expect(() => streamCsv(source, "SELECT", { delimiter })).toThrow(RangeError);
+    expect(source.cursor).not.toHaveBeenCalled();
+  });
+
+  it("closes the cursor when NDJSON encounters non-finite numbers (NaN, Infinity, -Infinity)", async () => {
+    for (const value of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      let returned = false;
+      const source = {
+        cursor() {
+          return (async function* () {
+            try {
+              yield { columns: [{ name: "n" }], tuples: () => [[value]] };
+            } finally {
+              returned = true;
+            }
+          })() as never;
+        },
+      };
+      await expect(collectText(streamNdjson(source, "SELECT"))).rejects.toThrow(RangeError);
+      expect(returned).toBe(true);
+    }
+  });
+
+  it("enforces AbortSignal before opening a cursor and mid-stream for CSV and NDJSON", async () => {
+    const preAborted = new AbortController();
+    const preReason = new Error("pre-aborted export");
+    preAborted.abort(preReason);
+    const unopenedSource = {
+      cursor: vi.fn(() => {
+        throw new Error("cursor must not open when signal is already aborted");
+      }),
+    };
+    await expect(
+      collectText(streamCsv(unopenedSource, "SELECT 1", { signal: preAborted.signal })),
+    ).rejects.toBe(preReason);
+    await expect(
+      collectText(streamNdjson(unopenedSource, "SELECT 1", { signal: preAborted.signal })),
+    ).rejects.toBe(preReason);
+    expect(unopenedSource.cursor).not.toHaveBeenCalled();
+
+    for (const mode of ["csv", "ndjson"] as const) {
+      const controller = new AbortController();
+      const stopReason = new Error(`stop ${mode} mid-stream`);
+      let returned = false;
+      let nextCalls = 0;
+      const bufferedSource = {
+        cursor() {
+          return {
+            [Symbol.asyncIterator]() {
+              return this;
+            },
+            async next() {
+              nextCalls += 1;
+              return {
+                done: false as const,
+                value: { columns: [{ name: "id" }], tuples: () => [[nextCalls]] },
+              };
+            },
+            async return() {
+              returned = true;
+              return { done: true as const, value: undefined };
+            },
+          } as never;
+        },
+      };
+      const readable =
+        mode === "csv"
+          ? streamCsv(bufferedSource, "SELECT id", { signal: controller.signal })
+          : streamNdjson(bufferedSource, "SELECT id", { signal: controller.signal });
+      const reader = readable.getReader();
+      expect((await reader.read()).done).toBe(false);
+      controller.abort(stopReason);
+      await expect(reader.read()).rejects.toBe(stopReason);
+      expect(returned).toBe(true);
+      expect(nextCalls).toBe(1);
+    }
   });
 });

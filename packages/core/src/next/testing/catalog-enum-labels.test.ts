@@ -1,17 +1,22 @@
 /** pg_enum labels are bounded by UTF8 bytes, not JavaScript code units. */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { expect, it } from "vitest";
-import { seedsFor } from "../../testing/seeds.js";
+import { afterAll, expect, it } from "vitest";
+import { seededExamples, seedsFor } from "../../testing/seeds.js";
 import { CATALOG_ENUM_LABELS_REACH, createReach } from "../../testing/reach.js";
 import { LoweredDatabase } from "./lowering-harness.js";
 import { ENUM_LABEL_LIMIT } from "../types.js";
 import { Catalog } from "../write/catalog.js";
 import { lowerDdl } from "../lower/ddl.js";
-for (const seed of seedsFor("next-catalog-enum-labels", [0xb792, 0xb793]))
+const enumLabelSeeds = seedsFor("next-catalog-enum-labels", [0xb792, 0xb793]);
+const enumLabelReach = createReach("enum label UTF8", CATALOG_ENUM_LABELS_REACH);
+afterAll(() => {
+  enumLabelReach.assertReached();
+});
+for (const seed of enumLabelSeeds)
   it(`matches enum label byte limits seed ${String(seed)}`, async () => {
     const pg = new PGlite(),
-      reach = createReach("enum label UTF8", CATALOG_ENUM_LABELS_REACH);
+      reach = enumLabelReach;
     try {
       await fc.assert(
         fc.asyncProperty(
@@ -46,18 +51,14 @@ for (const seed of seedsFor("next-catalog-enum-labels", [0xb792, 0xb793]))
             if (bytes === 64) reach.reach("64 bytes");
           },
         ),
-        {
-          seed,
-          numRuns: 30,
-          examples: [
-            ["z", 63],
-            ["z", 64],
-            ["汉", 21],
-            ["汉", 22],
-            ["😀", 15],
-            ["😀", 16],
-          ],
-        },
+        seededExamples(seed, enumLabelSeeds, 24, [
+          ["z", 63],
+          ["z", 64],
+          ["汉", 21],
+          ["汉", 22],
+          ["😀", 15],
+          ["😀", 16],
+        ]),
       );
       // The native two-byte sort-rank contract is an explicit limit, not a PG limit.
       fc.assert(
@@ -82,13 +83,12 @@ for (const seed of seedsFor("next-catalog-enum-labels", [0xb792, 0xb793]))
             }
           },
         ),
-        {
-          seed,
-          numRuns: 3,
-          examples: [[ENUM_LABEL_LIMIT - 1], [ENUM_LABEL_LIMIT], [ENUM_LABEL_LIMIT + 1]],
-        },
+        seededExamples(seed, enumLabelSeeds, 3, [
+          [ENUM_LABEL_LIMIT - 1],
+          [ENUM_LABEL_LIMIT],
+          [ENUM_LABEL_LIMIT + 1],
+        ]),
       );
-      reach.assertReached();
     } finally {
       await pg.close();
     }

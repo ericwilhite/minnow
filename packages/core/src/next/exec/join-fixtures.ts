@@ -397,17 +397,23 @@ export class CollectSink implements Operator {
   }
 }
 
-/** A residual from a JS function over (probe row, build row) with SQL three-valued results. */
+/**
+ * A residual from a JS function over (probe row, build row) with SQL three-valued results. `reads`:
+ * the columns of the pair it reads, when decoding the others for each pair would be much.
+ */
 export function residualOf(
   probeWidth: number,
   fn: (probe: Row, build: Row) => boolean | null,
+  reads?: readonly number[],
 ): VectorPredicate {
   const select = (batch: Batch, out: Selection, want: boolean | null): Selection => {
     const count = batch.selection === null ? batch.length : batch.selection.count;
     let kept = 0;
     for (let i = 0; i < count; i++) {
       const row = batch.selection === null ? i : (batch.selection.rows[i] ?? 0);
-      const values = batch.columns.map((column) => valueAt(column, row));
+      const values = batch.columns.map((column, c) =>
+        reads === undefined || reads.includes(c) ? valueAt(column, row) : null,
+      );
       if (fn(values.slice(0, probeWidth), values.slice(probeWidth)) === want)
         out.rows[kept++] = row;
     }

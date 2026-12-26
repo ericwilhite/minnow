@@ -37,6 +37,7 @@ import {
 } from "./input-size-plan.js";
 import { BATCH_ROWS } from "../vector/vector.js";
 import type { ParameterValue } from "./executor.js";
+import { childrenOf } from "./recursive.js";
 import type { Program, QueryRuntime } from "./run.js";
 import { runSliced, Slice, type SlicedJob } from "./slices.js";
 
@@ -53,13 +54,13 @@ const NUMERIC_TEXT_BYTES = 131_072 + 16_383 + 2;
 const siteExprs = (site: Site): readonly ScalarExpr[] =>
   site.op === "project" ? site.exprs : [site.predicate];
 
-function childrenOf(value: object, out: ScalarExpr[] = []): ScalarExpr[] {
+function childExprsOf(value: object, out: ScalarExpr[] = []): ScalarExpr[] {
   for (const child of Object.values(value)) {
     if (child === null || typeof child !== "object" || ArrayBuffer.isView(child)) continue;
     for (const item of Array.isArray(child) ? (child as unknown[]) : [child as unknown]) {
       if (item === null || typeof item !== "object") continue;
       if ("op" in item) out.push(item as ScalarExpr);
-      else if ("then" in item) childrenOf(item, out);
+      else if ("then" in item) childExprsOf(item, out);
     }
   }
   return out;
@@ -92,16 +93,7 @@ export function sitesUnderAggregates(
       if (site !== undefined) inner.push(site);
     }
     under ||= rel.op === "aggregate" && rel.aggregates.some(builds);
-    if ("input" in rel) visit(rel.input, under);
-    if ("left" in rel && "right" in rel) {
-      visit(rel.left, under);
-      visit(rel.right, under);
-    }
-    if ("inputs" in rel) for (const input of rel.inputs) visit(input, under);
-    if (rel.op === "recursive") {
-      visit(rel.base, under);
-      visit(rel.step, under);
-    }
+    for (const input of childrenOf(rel)) visit(input, under);
   };
   visit(root, false);
   return inner.length < sites.length ? inner : [];
@@ -111,16 +103,7 @@ function sitesOf(root: Rel, evaluates: (expr: ScalarExpr) => boolean): readonly 
   const visit = (rel: Rel): void => {
     if ((rel.op === "project" || rel.op === "filter") && siteExprs(rel).some(evaluates))
       sites.push(rel);
-    if ("input" in rel) visit(rel.input);
-    if ("left" in rel && "right" in rel) {
-      visit(rel.left);
-      visit(rel.right);
-    }
-    if ("inputs" in rel) for (const input of rel.inputs) visit(input);
-    if (rel.op === "recursive") {
-      visit(rel.base);
-      visit(rel.step);
-    }
+    for (const input of childrenOf(rel)) visit(input);
   };
   visit(root);
   return sites;
@@ -132,7 +115,7 @@ export function makesValues(site: Site): boolean {
     (expr.op !== "column" &&
       expr.op !== "literal" &&
       ["text", "bytes", "json", "array"].includes(expr.type.kind)) ||
-    childrenOf(expr).some(visit);
+    childExprsOf(expr).some(visit);
   return siteExprs(site).some(visit);
 }
 
@@ -381,7 +364,7 @@ function* rowBounds(
         // Every expanding part holds its own output until the row is delivered.
         const bytes = expressionInputBytes(expr, site.input, sizes) ?? Infinity;
         row = bytes <= limit ? row + bytes : Infinity;
-        for (const child of childrenOf(expr)) visit(child);
+        for (const child of childExprsOf(expr)) visit(child);
       };
       siteExprs(site).forEach(visit);
       if (row > 2 * limit) return null;

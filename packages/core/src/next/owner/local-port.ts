@@ -28,8 +28,8 @@
  * task form a burst; once a burst has run for `LOCAL_BURST_MS`, the next delivery waits for a
  * real task. A run of local round trips (a loop of awaited queries, a cursor's releases) so never
  * holds the thread for long, and timers, input and rendering still run between bursts. The server
- * begins the worker's task clock on each message it receives, local or not (R23.5), so the
- * engine's own slices are unchanged.
+ * begins the worker's task clock on each message it receives, local or not, so the engine's own
+ * slices are unchanged.
  *
  * Tasks are taken without the global timers (`TaskTick`): fake timers (`vi.useFakeTimers()`)
  * neither count nor hold them, so a test that fakes timers still gets its queries answered, as

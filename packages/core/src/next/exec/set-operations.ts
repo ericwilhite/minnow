@@ -13,6 +13,7 @@
  */
 import type { OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
+import { childrenOf } from "./recursive.js";
 
 const INT4: PhysicalType = { kind: "int32", bits: 32 };
 const BOOL: PhysicalType = { kind: "bool" };
@@ -181,14 +182,6 @@ export function aggregateSetOperations(root: Rel): Rel {
     return grouped ?? { ...rel, inputs };
   };
   return rewrite(root);
-}
-
-function childrenOf(rel: Rel): readonly Rel[] {
-  if (rel.op === "setOp") return rel.inputs;
-  if (rel.op === "apply") return [rel.outer, rel.inner];
-  if ("left" in rel && "right" in rel) return [rel.left, rel.right];
-  if (rel.op === "recursive") return [rel.base, rel.step];
-  return "input" in rel ? [rel.input] : [];
 }
 
 function withChildren(rel: Rel, change: (rel: Rel) => Rel): Rel {

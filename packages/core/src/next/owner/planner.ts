@@ -1,5 +1,5 @@
 /**
- * The planner port: lowering's own `Lowerer` (lower/lowerer.ts, B6), as the composition root
+ * The planner port: lowering's own `Lowerer` (lower/lowerer.ts), as the composition root
  * (compose.ts) calls it. Planning is synchronous and runs the whole front end (parse, catalog
  * rewrites, lowering) over one catalog version, with the owner's planning statistics and the
  * executor's costs. The composition caches templates/markers by normalized family and raw plans by text, each

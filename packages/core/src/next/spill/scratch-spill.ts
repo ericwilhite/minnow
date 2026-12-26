@@ -680,7 +680,7 @@ class ScratchSpillFile implements SpillFile {
     });
   }
 
-  /** Every caller shares one cleanup (review B1-p2b finding 4): all resolve when it is done. */
+  /** Every caller shares one cleanup: all resolve when it is done. */
   close(): Promise<void> {
     this.#closing ??= this.#close();
     return this.#closing;

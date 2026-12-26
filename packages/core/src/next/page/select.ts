@@ -175,7 +175,7 @@ function inWordRanges(high: number, low: number, ranges: WordRanges): boolean {
 }
 
 /**
- * 128-bit bounds as numeric limbs, prepared once per page (review B2-p2d #2): per range, the
+ * 128-bit bounds as numeric limbs, prepared once per page: per range, the
  * clipped low and high bounds as [signed limb 3, limb 2, limb 1, limb 0] (lower limbs
  * unsigned), so the row loop compares numbers, never BigInts.
  */

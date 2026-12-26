@@ -314,7 +314,7 @@ const BINARY_FUNCTIONS: Readonly<Record<string, string>> = {
 };
 
 /** The type a CAST target literal names (`"number-integer"` + `declaredTypeName`, …). */
-export function castTargetType(
+function castTargetType(
   target: Expression,
   catalog?: import("../access/catalog.js").CatalogView,
 ): PhysicalType {
@@ -609,7 +609,7 @@ const FLOAT_FAMILY = new Set(["float4", "float8"]);
 /**
  * NULLIF(a, b) as PostgreSQL types it (ir/functions.ts `NON_STRICT_FUNCTIONS`): compared in the
  * arguments' common type; the result is the first argument's type when both are integers or both
- * floats (PostgreSQL has cross-type `=` there), else the common type (review finding 9).
+ * floats (PostgreSQL has cross-type `=` there), else the common type.
  */
 function nullIf(args: readonly Typed[], state: ExpressionState): Typed {
   const [first, second] = args;
@@ -655,7 +655,7 @@ function nullIf(args: readonly Typed[], state: ExpressionState): Typed {
 
 /**
  * Folds integer `add`, `sub`, `mul`, `neg` over integer literals of the call's type when the
- * result fits it (constant folding after overload resolution, review finding 2). Anything that
+ * result fits it (constant folding after overload resolution). Anything that
  * would overflow, divide, or is not an integer literal stays a call, so the executor raises the
  * error PostgreSQL raises (22003).
  */
@@ -688,7 +688,7 @@ function compared(values: readonly Collated[]): Collation {
 
 /**
  * Coerces `values` to their common type. Comparison operands (`compared`) use its base type, so a
- * constant compared with a VARCHAR(n) column stays text and is never truncated to n (finding 1).
+ * constant compared with a VARCHAR(n) column stays text and is never truncated to n.
  */
 function unify(
   values: readonly Typed[],
@@ -702,8 +702,8 @@ function unify(
     : commonType(values, what);
   const type = compared ? baseType(common) : common;
   // An untyped `$n` compared with CHAR is CHAR (bpchar has its own operators). PostgreSQL's
-  // 42P08 for `$1 IN (ch, s)` needs its item-by-item IN rule, which next/ doesn't have yet
-  // (divergence `in-list-over-columns`).
+  // 42P08 for `$1 IN (ch, s)` needs its item-by-item IN rule (transformAExprIn), which next/
+  // does not have yet.
   const param = compared && isChar(common) ? CHAR : type;
   return values.map((value) =>
     coerce(value, value.pending?.kind === "param" ? param : type, "implicit", state.parameters),
@@ -1148,7 +1148,7 @@ export function lowerCondition(
       // without one, each item compared on its own, OR-ed (AND-ed for NOT IN) in list order, so
       // an item without an operator is that pair's 42883 ("operator does not exist").
       // PostgreSQL also compares an item that reads a column of this query on its own when a
-      // common type exists; next/ does not yet (next-parity-gaps.md "IN lists over columns").
+      // common type exists; next/ does not yet.
       // A list of constants only (no item reads a column) is compared in its common type
       // without a length or scale (select_common_type without a context, `listCommonType`): the
       // array PostgreSQL builds, whose refusal names that type (`j IN ('1', '1')` is json = json).

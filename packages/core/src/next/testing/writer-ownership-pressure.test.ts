@@ -2,8 +2,8 @@
  * The independent logical root describes rows arithmetically, never by copying ownership.
  */
 import fc from "fast-check";
-import { expect, it } from "vitest";
-import { seedsFor } from "../../testing/seeds.js";
+import { afterAll, expect, it } from "vitest";
+import { seededExamples, seedsFor } from "../../testing/seeds.js";
 import {
   createReach,
   WRITER_OWNED_PRODUCERS_REACH,
@@ -29,7 +29,15 @@ import {
 } from "../write/test-support.js";
 import { setupFts, ftsParts } from "./fts-transaction.test-support.js";
 
-for (const seed of seedsFor("next-writer-ownership-pressure", [0xb93f, 0xb940]))
+const ownershipPressureSeeds = seedsFor("next-writer-ownership-pressure", [0xb93f, 0xb940]);
+const ownershipPressureReach = createReach(
+  "native writer pressure",
+  WRITER_OWNERSHIP_PRESSURE_REACH,
+);
+afterAll(() => {
+  ownershipPressureReach.assertReached();
+});
+for (const seed of ownershipPressureSeeds)
   for (const count of [65, 4097])
     it(
       `bounds a native ${String(count)}-row writer seed ${String(seed)}`,
@@ -40,7 +48,7 @@ for (const seed of seedsFor("next-writer-ownership-pressure", [0xb93f, 0xb940]))
           stop.abort();
           await drain?.();
         });
-        const reach = createReach("native writer pressure", WRITER_OWNERSHIP_PRESSURE_REACH);
+        const reach = ownershipPressureReach;
         await fc.assert(
           fc.asyncProperty(fc.boolean(), async (publish) => {
             stop.signal.throwIfAborted();
@@ -137,9 +145,8 @@ for (const seed of seedsFor("next-writer-ownership-pressure", [0xb93f, 0xb940]))
             }
             reach.reach("zero ownership");
           }),
-          { seed, numRuns: 2, examples: [[true], [false]] },
+          seededExamples(seed, ownershipPressureSeeds, 2, [[true], [false]]),
         );
-        reach.assertReached();
       },
       process.env.CI ? 120_000 : 40_000,
     );

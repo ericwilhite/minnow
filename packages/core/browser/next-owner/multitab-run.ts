@@ -11,6 +11,8 @@ interface State {
   db: MinnowDatabaseClient;
   hosted: number;
   stopped: string[];
+  /** How long the last owner worker took to load its script; null before it started. */
+  scriptMs: number | null;
 }
 let state: State | null = null;
 const pending = new Map<string, Promise<Outcome>>();
@@ -74,7 +76,12 @@ export async function open(
   name: string,
   options: { store: Store; broker: boolean; settings?: Record<string, unknown> },
 ): Promise<Outcome & { hosting: boolean }> {
-  const s: State = { db: null as unknown as MinnowDatabaseClient, hosted: 0, stopped: [] };
+  const s: State = {
+    db: null as unknown as MinnowDatabaseClient,
+    hosted: 0,
+    stopped: [],
+    scriptMs: null,
+  };
   s.db = connectWorkerClient({
     database: name,
     locks: navigator.locks,
@@ -96,9 +103,13 @@ export async function open(
       s.hosted++;
       const url = new URL("./multitab-worker.ts", import.meta.url);
       url.searchParams.set("store", options.store);
+      const created = performance.now();
+      s.scriptMs = null;
       const worker = new Worker(url, { type: "module" });
       worker.addEventListener("message", (event: MessageEvent) => {
         const data = event.data as { t?: string; reason?: string };
+        // The first thing the owner says is that its script runs.
+        s.scriptMs ??= Math.round(performance.now() - created);
         if (data.t === "minnow:stopped") s.stopped.push(data.reason ?? "?");
       });
       return worker;
@@ -115,7 +126,7 @@ export async function open(
 
 export function status() {
   const s = current();
-  return { status: s.db.status, hosted: s.hosted, stopped: s.stopped };
+  return { status: s.db.status, hosted: s.hosted, stopped: s.stopped, scriptMs: s.scriptMs };
 }
 
 export function query(sql: string, params: unknown[] = []): Promise<Outcome> {
@@ -196,10 +207,10 @@ export async function wipe(name: string): Promise<void> {
 }
 
 /**
- * Records when this page's MessagePorts receive anything (owner replies, `alive`), so a test can
- * read the longest silence a waiting client sees. Install before `open()`.
+ * Records when this page's MessagePorts receive anything (owner replies, `alive`, the broker's
+ * messages), so a test can read the longest silence a waiting client sees. Install before `open()`.
  */
-const heard: number[] = [];
+const heard: Array<{ at: number; t: unknown }> = [];
 export function recordPortMessages(): void {
   const descriptor = Object.getOwnPropertyDescriptor(MessagePort.prototype, "onmessage");
   // Accessors taken off the prototype and called with an explicit receiver below.
@@ -219,12 +230,34 @@ export function recordPortMessages(): void {
         handler === null
           ? null
           : (event: MessageEvent) => {
-              heard.push(performance.now());
+              const data = event.data as { t?: unknown } | null;
+              heard.push({ at: performance.now(), t: data?.t });
               handler.call(this, event);
             },
       );
     },
   });
+}
+
+/** Forgets the messages recorded so far, so that `wakeMs` reads what comes after. */
+export function forgetPortMessages(): void {
+  heard.length = 0;
+}
+
+/**
+ * How this page waited for a new owner. `wakeMs`: from the broker's `registered` (the owner serves)
+ * to the port to that owner, which the broker sends when this page asks for it again; null if no
+ * `registered` was heard before the port, so nothing woke the page. `unreachable`: the broker said
+ * so first, that a new owner is starting, and the page waits on a timer rather than for the lock.
+ */
+export function wakeUp(): { wakeMs: number | null; unreachable: boolean } {
+  const first = (t: string) => heard.find((message) => message.t === t)?.at ?? Infinity;
+  const port = first("port");
+  const registered = first("registered");
+  return {
+    wakeMs: registered < port && port !== Infinity ? Math.round(port - registered) : null,
+    unreachable: first("unreachable") < port,
+  };
 }
 
 /** Runs `sql` and reports its time and the longest gap between port messages meanwhile. */
@@ -235,7 +268,11 @@ export async function silenceDuring(
   const start = performance.now();
   heard.length = 0;
   const outcome = await query(sql);
-  const times = [start, ...heard.filter((t) => t >= start), performance.now()];
+  const times = [
+    start,
+    ...heard.map((message) => message.at).filter((t) => t >= start),
+    performance.now(),
+  ];
   let maxGapMs = 0;
   for (let i = 1; i < times.length; i++)
     maxGapMs = Math.max(maxGapMs, (times[i] ?? 0) - (times[i - 1] ?? 0));

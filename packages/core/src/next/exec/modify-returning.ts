@@ -19,13 +19,13 @@ import {
   type CompileContext,
 } from "./kernels/compile.js";
 import { pushAndWait, type Operator, type Transfer } from "./pipeline.js";
+import { releaseIdle } from "./admission.js";
 import { ProjectOperator } from "./filter.js";
 import { ExpressionMemoryError, type Compiled } from "./kernels/vectors.js";
 import type { StatementRules } from "./statement-rules.js";
 import type { Pool } from "./spill-pool.js";
 import type { Grant } from "../memory/governor.js";
-import { retryGuard } from "../memory/retry-guard.js";
-import { ensurePoolRoom, type RowExpressionHost } from "./row-expr-host.js";
+import { evalPoolWithRetry, type RowExpressionHost } from "./row-expr-host.js";
 import { rowHooksFor, type RowHookEvent, type RowTriggerHooks } from "./row-hooks.js";
 import { sortRowView } from "./sort-row.js";
 
@@ -58,8 +58,8 @@ export function returningShape(rel: ModifyRel): {
 export const returningMetadata = (rel: ModifyRel): number =>
   2048 + 64 * rel.input.output.length + 4 * MODIFY_ROWS;
 
-/** Projects accepted RETURNING rows, using row-by-row R23 slicing and pool growth when variable
- * expressions are present, and the vectorized ProjectOperator fast path otherwise. */
+/** Projects accepted RETURNING rows, using row-by-row cooperative slicing and pool growth when
+ * variable expressions are present, and the vectorized ProjectOperator fast path otherwise. */
 export class ReturningProjector {
   readonly #project: ProjectOperator | null;
   readonly #exprs: readonly Compiled[] | null;
@@ -132,33 +132,26 @@ export class ReturningProjector {
       this.signal.throwIfAborted();
       this.#one.rows[0] = batch.selection?.rows[k] ?? k;
       if (this.#sequenceAttempt !== null) this.#sequenceAttempt.value += 1;
-      const guard = retryGuard("returning expression");
-      let columns: Vector[];
-      let need = 0;
-      for (;;) {
-        this.signal.throwIfAborted();
-        try {
-          columns = [];
+      const columns = await evalPoolWithRetry(
+        {
+          label: "returning expression",
+          signal: this.signal,
+          arena: this.context.arena,
+          pool: this.pool,
+          grant: this.grant,
+          host,
+        },
+        async () => {
+          const out: Vector[] = [];
           for (const expr of exprs)
-            columns.push(
+            out.push(
               host
                 ? await host.evalAsync(() => expr.evaluate(batch, this.#one))
                 : expr.evaluate(batch, this.#one),
             );
-          break;
-        } catch (error) {
-          this.context.arena.retireVarlen();
-          if (error instanceof PendingSequenceError) {
-            await error.wait;
-            continue;
-          }
-          if (!(error instanceof ExpressionMemoryError)) throw error;
-          const denied = Math.max(error.bytes, host?.consumeDenied() ?? 0);
-          need = Math.max(need + Math.max(65536, denied), this.pool.room + denied);
-          guard.round(need);
-          await ensurePoolRoom(this.pool, this.grant, need, this.signal, host?.onRefuse);
-        }
-      }
+          return out;
+        },
+      );
       try {
         await pushAndWait(this.output, {
           length: batch.length,
@@ -267,8 +260,7 @@ export class ReturningWriter implements Operator {
       }
       const kind = this.rel.kind as "insert" | "update" | "delete";
       this.pool.trimStep();
-      const idle = this.grant.held - this.grant.allocated - this.grant.loaned;
-      if (idle > 0) this.grant.release(idle);
+      releaseIdle(this.grant);
       const writeBatch = () =>
         Promise.resolve(
           this.#writer[kind](

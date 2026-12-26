@@ -77,18 +77,20 @@ function shapeOf(sort: Order): Shape | null {
   return { source: node, keys, conditions };
 }
 
-/** The conditions `source`'s keys or bounds stand for, over its columns; null when they are not a column's. */
-function indexConditions(source: IndexSource, table: TableDef): readonly ScalarExpr[] | null {
-  const index = table.indexes.find(({ id }) => id === source.indexId);
+/**
+ * Reconstructs the conditions an `indexRange` or `keyLookup` enforces over the columns resolved by
+ * `keyColumn`; returns null when keys/bounds do not map to those columns (or `nullArrayReadsAll`).
+ */
+export function extractIndexConditions(
+  source: IndexSource,
+  keyColumn: (at: number) => ScalarExpr | null,
+  onConstrained?: (at: number) => void,
+): ScalarExpr[] | null {
   const conditions: ScalarExpr[] = [];
-  const keyColumn = (at: number): ScalarExpr | null => {
-    const position = source.columns.indexOf(index?.columnIds[at] ?? -1);
-    const type = source.output[position]?.type;
-    return type === undefined ? null : column(position, type);
-  };
   const compare = (at: number, cmp: "=" | "<" | "<=" | ">" | ">=", key: ScalarExpr): boolean => {
     const left = keyColumn(at);
     if (left === null) return false;
+    onConstrained?.(at);
     conditions.push({ op: "compare", cmp, left, right: key, collation: null, type: BOOL });
     return true;
   };
@@ -102,6 +104,7 @@ function indexConditions(source: IndexSource, table: TableDef): readonly ScalarE
     const last = keyColumn(prefix.length);
     if (source.arrayKeys !== undefined) {
       if (last === null) return null;
+      onConstrained?.(prefix.length);
       const args = [last, source.arrayKeys, EQUALS];
       conditions.push({ op: "call", fn: "array_any", args, type: BOOL });
     } else if (several) {
@@ -112,6 +115,7 @@ function indexConditions(source: IndexSource, table: TableDef): readonly ScalarE
         list.push(key);
       }
       if (last === null) return null;
+      onConstrained?.(prefix.length);
       conditions.push({
         op: "inList",
         arg: last,
@@ -144,6 +148,16 @@ function indexConditions(source: IndexSource, table: TableDef): readonly ScalarE
       return null;
   }
   return conditions;
+}
+
+/** The conditions `source`'s keys or bounds stand for, over its columns; null when they are not a column's. */
+function indexConditions(source: IndexSource, table: TableDef): readonly ScalarExpr[] | null {
+  const index = table.indexes.find(({ id }) => id === source.indexId);
+  return extractIndexConditions(source, (at) => {
+    const position = source.columns.indexOf(index?.columnIds[at] ?? -1);
+    const type = source.output[position]?.type;
+    return type === undefined ? null : column(position, type);
+  });
 }
 
 type Choice = Pick<

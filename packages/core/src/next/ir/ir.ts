@@ -14,7 +14,7 @@
  * - **Bound once.** Placeholders and the statement clock are parameter slots (`param`), filled per
  *   execution. Uncorrelated scalar subqueries are `initPlans`, each filling one slot lazily: it
  *   runs on the first read of its slot during execution, once per query, never before the root
- *   needs the value (R24.1). A query whose rows never reach the read (WHERE false, LIMIT 0, a
+ *   needs the value. A query whose rows never reach the read (WHERE false, LIMIT 0, a
  *   CASE branch not taken) never runs it and never raises its errors (21000, 22012, …), as in
  *   PostgreSQL. A plan never changes shape with parameter values.
  * - **Semantics stay in the front end's laws.** SQL NULL, three-valued logic, PostgreSQL overflow
@@ -27,7 +27,7 @@ import type { FlatVector } from "../vector/vector.js";
 
 /**
  * A collation name as written (`"C"`, `"default"`, an ICU locale); null is the default, which is
- * byte (code point) order, PostgreSQL's C collation (DECISIONS.md C8). An ICU collation orders by
+ * byte (code point) order, PostgreSQL's C collation. An ICU collation orders by
  * query-wide ranks from `Intl.Collator` when the distinct values fit the grant, else by an
  * external comparison sort; ties are broken by bytes, so peers and equality stay byte equality.
  */
@@ -50,7 +50,7 @@ export type ScalarExpr =
     }
   /**
    * A cast to `type`. Explicit casts (`CAST`, `::`) follow PostgreSQL's explicit rules: a text
-   * value longer than a `text` type's `maxLength` is truncated. `assignment` (additive, R17.4)
+   * value longer than a `text` type's `maxLength` is truncated. `assignment`
    * marks PostgreSQL's assignment cast, which lowering puts on every value written to a column
    * (INSERT values, UPDATE SET, ON CONFLICT and MERGE assignments, defaults, generated columns):
    * there a value longer than `maxLength` is SQLSTATE 22001 (string_data_right_truncation), and
@@ -267,8 +267,8 @@ export interface RuntimeFilter {
 }
 
 /**
- * `mark` (a decorrelated [NOT] IN / ANY / ALL with SQL's three-valued result; rulings R20.1 and
- * R20.5): the output is the probe (left) columns plus one `bool` column, last, one row per probe
+ * `mark` (a decorrelated [NOT] IN / ANY / ALL with SQL's three-valued result):
+ * the output is the probe (left) columns plus one `bool` column, last, one row per probe
  * row. Two kinds of condition decide it:
  * - **Participation.** A build row takes part when its correlation keys (`join.correlated`
  *   leading keys, `=`: a NULL key matches none) equal the probe row's and `join.filter` (the
@@ -337,8 +337,8 @@ export type Rel =
    * Late materialization (vector/locator.ts): appends `columns` of `tableId`, read through the
    * locator column `locator` of the input, to the input's columns. A null locator (an outer
    * join's null-extended row) yields nulls. Batched: one fetch reads each needed page once.
-   * Executed through the `RowFetcher` contract (exec/fetch.ts): dense output in active-row order,
-   * caller-owned buffers, partial completion on a full or denied varlen builder.
+   * Lowering makes none and the executor refuses one; a sort that reads its wide columns last does
+   * so inside its own operator (exec/late-fetch.ts).
    */
   | (RelBase & {
       readonly op: "fetch";
@@ -399,12 +399,12 @@ export type Rel =
       readonly ends?: KeyEnds;
     })
   /**
-   * Rows of an `ordered` index between two bounds (additive, R17.5). Their order is open: no plan
+   * Rows of an `ordered` index between two bounds. Their order is open: no plan
    * relies on it, and the executor reads the rows in storage order when it can. `lower` and
    * `upper` are key prefixes (constants or params of the key columns' exact types, as for
    * `keyLookup`), `inclusive` per bound; null is unbounded. Equality on a prefix is
    * `lower = upper`, both inclusive. Lowering uses it only for an `ordered` index and comparisons
-   * under the default byte-order collation (C8). A null bound value (a NULL parameter) selects
+   * under the default byte-order collation. A null bound value (a NULL parameter) selects
    * nothing. `descending` returns the rows in reverse key order (for ORDER BY … DESC LIMIT).
    */
   | (RelBase & {
@@ -424,9 +424,9 @@ export type Rel =
       readonly ends?: KeyEnds;
     })
   /**
-   * The rows of a client batch write, supplied with the execution rather than read from storage
-   * (additive, R17.5): its `output` columns, in order, are the client's columns already converted
-   * to these types by the executor's bind (exec/ `ExecuteRequest`, B4 Phase 2). At most one per
+   * The rows of a client batch write, supplied with the execution rather than read from storage:
+   * its `output` columns, in order, are the client's columns already converted
+   * to these types by the executor's bind (`ExecuteRequest`). At most one per
    * plan. Lowering builds batch writes (`Lowerer.lowerWrite`) on it, so defaults, generated
    * columns, casts and RETURNING are the same plan as SQL INSERT.
    */
@@ -471,20 +471,20 @@ export type Rel =
        */
       readonly lookup?: { readonly indexId: number; readonly keys: readonly number[] };
       /**
-       * Mark joins: how many leading keys are correlation keys (R20.1); absent is 0. Never set on
+       * Mark joins: how many leading keys are correlation keys; absent is 0. Never set on
        * other kinds.
        */
       readonly correlated?: number;
       /**
        * Mark joins: the participation condition over left output ++ right output, with WHERE
-       * semantics (R20.5, additive; see `JoinKind`). Absent or null: every build row with matching
+       * semantics (see `JoinKind`). Absent or null: every build row with matching
        * correlation keys participates. Never set on other kinds, whose `residual` is the whole
        * remaining ON condition.
        */
       readonly filter?: ScalarExpr | null;
       /**
        * Remaining ON conditions, over left output ++ right output, after the key match. On a mark
-       * join, only the quantified comparison, evaluated three-valued (R20.5).
+       * join, only the quantified comparison, evaluated three-valued.
        */
       readonly residual: ScalarExpr | null;
       /**
@@ -617,14 +617,14 @@ export type Rel =
       readonly memoize: boolean;
     })
   /**
-   * What `modify`'s expressions read (additive wording, R17.5). "Table row" means every column of
+   * What `modify`'s expressions read. "Table row" means every column of
    * the table in catalog order (access/catalog.ts `TableDef.columns`), complete.
    * - `onConflict.assignments` and `onConflict.where`: the existing (conflicting) table row, then
    *   the proposed row (PostgreSQL's EXCLUDED), so column `i` is existing and `n + i` proposed.
    *   Assignments are evaluated in list order, each once per row, and assignment `j` may also
    *   read column `2n + i` for `i < j`: the value assignment `i` produced. Lowering recomputes a
    *   stored generated column from those values, so a volatile assigned expression is evaluated
-   *   once (review B6-p2a finding 3). Snapshotted parameter/passthrough values follow
+   *   once. Snapshotted parameter/passthrough values follow
    *   all assignment slots at `2n + assignments.length`.
    * - `returning`: the affected table row (new values for insert, update and upsert; old values
    *   for delete), then the input's passthrough columns (`passthrough`, below).
@@ -674,7 +674,7 @@ export type Rel =
         /**
          * The unique indexes a proposed row conflicts on, tried in order (access/
          * `TableWriter.conflicts`); empty means every unique index (a bare ON CONFLICT DO
-         * NOTHING). Additive (R17.5): `indexId` is kept and equals `arbiters[0]`, or −1 when
+         * NOTHING). `indexId` is kept and equals `arbiters[0]`, or −1 when
          * `arbiters` is empty.
          */
         readonly arbiters: readonly number[];
@@ -692,12 +692,12 @@ export type Rel =
        * (exec/modify-truncate.ts `clearTable`); the input still names them for when it may not.
        */
       readonly everyRow?: boolean;
-      /** Present iff `kind` is `"merge"` (additive, R17.5). */
+      /** Present iff `kind` is `"merge"`. */
       readonly merge?: MergeSpec;
     });
 
 /**
- * MERGE (additive, R17.5). The modify input is the source LEFT JOIN target on the match
+ * MERGE. The modify input is the source LEFT JOIN target on the match
  * condition: the source columns, then the target's row locator (null when no target row
  * matched), then the target row's columns in catalog order (null-extended), then passthrough
  * columns. For each input row the first action whose `when` matches (a locator present for
@@ -752,7 +752,7 @@ export interface PhysicalPlan {
   readonly clockSlot: number | null;
   /**
    * Uncorrelated scalar subqueries, each filling one slot on the first read of that slot, once
-   * per query (see the module comment, R24.1). An init plan may read the slots of others.
+   * per query (see the module comment). An init plan may read the slots of others.
    */
   readonly initPlans: ReadonlyArray<{ readonly slot: number; readonly plan: Rel }>;
   /**

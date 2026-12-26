@@ -12,8 +12,8 @@
  *   buffer alias. Live stores retained by the engine remain charged.
  * - Row objects, tuples and decoded JS values are built only when asked for, and cached.
  *   Rows and tuples reference the same decoded per-column values, including shared entries.
- * - JS values follow DECISIONS.md: BIGINT → `bigint` (D2); COUNT and SUM(int2/int4) → `number`
- *   (`WireColumnMeta.render`); NUMERIC, DATE, TIME, TIMESTAMP(TZ) (ISO, six fraction digits, D1),
+ * - JS value mapping: BIGINT → `bigint`; COUNT and SUM(int2/int4) → `number`
+ *   (`WireColumnMeta.render`); NUMERIC, DATE, TIME, TIMESTAMP(TZ) (ISO, six fraction digits),
  *   INTERVAL, UUID, JSON/JSONB → `string`; REAL/DOUBLE → `number`; BYTEA → `Uint8Array`; arrays
  *   → JS arrays of these.
  *
@@ -67,7 +67,7 @@ export type Row = Record<string, Value>;
 export type ValidityBytes = Uint8Array;
 
 /**
- * A zero-copy typed view of one column (DECISIONS.md D1's descriptor). Never a bare typed-array
+ * A zero-copy typed view of one column. Never a bare typed-array
  * union: `kind` and `repr` say how to read the values. `validity` is null when every row is valid.
  * Views alias the result's buffers: they stay valid as long as the `Result` is reachable.
  */
@@ -127,7 +127,7 @@ export type ColumnView =
       readonly validity: ValidityBytes | null;
     }
   | {
-      /** UTF-8 text-like values: TEXT, JSON/JSONB (canonical text), enum labels, BYTEA, arrays (C9 binary). */
+      /** UTF-8 text-like values: TEXT, JSON/JSONB (canonical text), enum labels, BYTEA, arrays (binary). */
       readonly kind: "text" | "json" | "enum" | "bytes" | "array";
       readonly encoding: "plain";
       /** Value i is `bytes[offsets[i] … offsets[i + 1])`. */
@@ -262,8 +262,8 @@ export type WriteInput = ReadonlyArray<Readonly<Record<string, Param>>> | Column
 /**
  * Columns by name. Typed arrays are sent without encoding, plain arrays are encoded by the
  * client. Input is structured-cloned, never transferred: the caller's arrays stay usable, and the
- * client keeps the clone source until the reply so it can resend the write after a reconnect
- * (ruling R9). Do not mutate them until the call settles.
+ * client keeps the clone source until the reply so it can resend the write after a reconnect. Do
+ * not mutate them until the call settles.
  */
 export interface ColumnarInput {
   readonly columns: Readonly<

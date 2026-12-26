@@ -262,8 +262,7 @@ export interface RowTriggerOptions {
   readonly signal: AbortSignal;
   /** Plans a stored body. */
   lower(body: TriggerBody): PhysicalPlan;
-  /** Runs a body's query over `view`. */
-  /** Runs a body's query, inside the statement that keeps `outerGrants` until it ends. */
+  /** Runs a body's query over `view`, inside the statement that keeps `outerGrants` until it ends. */
   readonly execute: (
     plan: PhysicalPlan,
     values: readonly WireValue[],

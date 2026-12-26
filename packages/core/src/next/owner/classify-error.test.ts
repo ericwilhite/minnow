@@ -749,6 +749,13 @@ describe("1.0 classifyError()", () => {
       classifyError({ name: "UnsupportedPageLayoutError", code: "MINNOW_PAGE_UNSUPPORTED_LAYOUT" })
         .kind,
     ).not.toBe("unsupported-format");
+    // Plan staleness wins over a changed snapshot source when an error carries both identities, so
+    // its SQLSTATE is not lost.
+    for (const both of [
+      { name: "SnapshotSourceChangedError", code: "MINNOW_PLAN_STALE" },
+      { name: "PlanStaleError", code: "MINNOW_SNAPSHOT_SOURCE_CHANGED" },
+    ])
+      expect(classifyError(both)).toMatchObject({ kind: "transient", sqlState: "0A000" });
   });
 
   it("classifies SqlCompileError and OriginPersistenceRequiredError, live, wired and by name", async () => {

@@ -296,7 +296,8 @@ for the semver and stored-format compatibility policy.
   `= ANY($1)` lists use the index when it helps, and a condition that matches most rows scans the table.
 - **Joins (`@minnowdb/core`).** Joins on a range, on the nearest row, on `IS NOT DISTINCT FROM`, and on an
   `OR` of equalities no longer compare every pair of rows. This includes `UPDATE ... FROM` and
-  `DELETE ... USING`.
+  `DELETE ... USING`. A join of wide rows that does not fit in memory no longer copies the rows of its
+  other side again for each part of the result.
 - **Filters and subqueries (`@minnowdb/core`).** A filter on a `GROUP BY` or `PARTITION BY` column reaches
   the table inside a subquery. A CTE, view, or subquery used several times is computed once. Planning
   nested `EXISTS` no longer doubles with each level.
@@ -308,7 +309,7 @@ for the semver and stored-format compatibility policy.
   [speed of large writes](/docs/sql/triggers#speed-of-large-writes).
 - **Values (`@minnowdb/core`, `@minnowdb/export`, `@minnowdb/kysely`).** Reading and building JSON, text
   functions, regular expressions, `TO_CHAR`, casts, aggregates, window functions, set operations, CSV
-  export, and Kysely result decoding all do less work.
+  export, Kysely result decoding, and inserts of long texts all do less work.
 - **IndexedDB (`@minnowdb/core`).** The first query on a table, and opening a database with many tables,
   read their data in a few large transactions instead of one for each page or table.
 
@@ -380,6 +381,7 @@ for the semver and stored-format compatibility policy.
 - **Full-text search (`@minnowdb/core`).** One value longer than 16,384 characters no longer turns off
   `MATCH` and `BM25` for its whole column. That value is skipped.
 - **Kysely (`@minnowdb/kysely`).** Raw SQL `SELECT`s with `.stream()` stream instead of loading every row.
+  Introspection reports `IDENTITY` columns as auto-incrementing, like `SERIAL` ones.
 - **React (`@minnowdb/react`).** `useSuspenseLiveQuery` no longer shows an error boundary when its
   parameters change while React is still revealing content, no longer refreshes a query during render,
   and suspends correctly when an error boundary resets during a retry.

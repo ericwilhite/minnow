@@ -1,3 +1,4 @@
+/** One query's admissions, resources and the executed/delivered lifecycle. */
 import { followAbort, ownedController, ownedOrNone } from "../signals.js";
 import type { PhysicalType } from "../types.js";
 import type { NativeInputTargets } from "./native-target-guard.js";
@@ -12,7 +13,6 @@ import { deterministicAdmissionError, MemoryAdmissionError } from "../memory-val
 import { allocatableFree, ensurePoolRoom } from "./row-expr-host.js";
 import { isValidSlot } from "./kernels/vectors.js";
 import type { Batch, FlatVector } from "../vector/vector.js";
-/** One query's admissions, resources and the executed/delivered lifecycle. */
 import type { MaybePromise } from "../access/key-index.js";
 import {
   RECIPE_INSTALL_BYTES,
@@ -27,13 +27,14 @@ import { readTable } from "./read-table.js";
 import type { ByteBudget } from "../access/space.js";
 import type { Snapshot, TableSnapshot, TableReadRecipe } from "../access/snapshot.js";
 import type { Bound, PhysicalPlan, Rel } from "../ir/ir.js";
-import type {
-  CallerHoldings,
-  Grant,
-  LentHoldings,
-  Loan,
-  MemoryGovernor,
-  StatementHoldings,
+import {
+  STORAGE_FULL_HOLDS,
+  type CallerHoldings,
+  type Grant,
+  type LentHoldings,
+  type Loan,
+  type MemoryGovernor,
+  type StatementHoldings,
 } from "../memory/governor.js";
 import { rowHooksFor, type RowTriggerHooks } from "./row-hooks.js";
 import { PreparationGovernor, PreparationWouldWait, preparationGovernor } from "./preparation.js";
@@ -66,13 +67,13 @@ import { RESULT_FRAME_TARGET_BYTES, RESULT_WINDOW_BYTES, ResultChannel } from ".
 import type { ResultAllocator } from "./result-buffer.js";
 import { ResultSink, resultFrameMetadataBytes, resultRowOverheadBytes } from "./result-sink.js";
 import type { ParameterSlots, CallResolver } from "./kernels/compile.js";
-import { ReservedGrant } from "./admission.js";
+import { releaseIdle, ReservedGrant, returnIdleOnReclaim } from "./admission.js";
 import type { CteRows } from "./cte-rows.js";
 import type { SharedRows } from "./shared-rows.js";
 import { accountsOf, DeferredGrant, deferredResultAllocator } from "./deferred-grant.js";
 import { ReadStep } from "./read-step.js";
 import { admitWorkingSet } from "../memory/working-set.js";
-import { MAX_BLOB_BYTES } from "../access/space.js";
+import { DENY_ALL, MAX_BLOB_BYTES } from "../access/space.js";
 import { refusedReadBytes } from "../page/read-ahead.js";
 import { StepLoans } from "../memory/step-loans.js";
 import {
@@ -111,8 +112,6 @@ interface Reservation {
 }
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
-/** A modification's input row, composed column by column (exec/plan.ts): the bytes of every
- * column a rule sizes, and whether any column has none. `source` is a table column's bound. */
 
 /** What a view keeps from release while its statement waits, by identity (`StatementHoldings`):
  * a view without a pin set (a test double) keeps no engine pin. */
@@ -121,6 +120,8 @@ function pinsOf(view: Snapshot | undefined): Pick<StatementHoldings, "pins"> {
   return { pins: view.pinSet.bind(view) };
 }
 
+/** A modification's input row, composed column by column (exec/plan.ts): the bytes of every
+ * column a rule sizes, and whether any column has none. `source` is a table column's bound. */
 export type ModifyRowBound = (
   slots: readonly number[],
   largest: number,
@@ -156,13 +157,6 @@ interface ResourcePhase {
   readonly aborters: Array<(reason: unknown) => void>;
 }
 const HANDOFF = new Error("Producer retired at aggregation phase handoff");
-/**
- * The budget of the table views a query opens only to find what to retain: it allocates nothing.
- * One module-level object, so a view the transaction keeps holds no query's scope (#82 round 3
- * review, P1: two arrow functions made per call kept each finished query's runtime, and its
- * parameters, alive for as long as a read-only transaction was open: 80 of 80, +46 MB).
- */
-const DENY_ALL: ByteBudget = { allocate: () => false, free: () => undefined };
 
 /** Shared never-aborted signal for synchronous requests that do not allocate a per-request AbortController. */
 export const NEVER_ABORTED_SIGNAL: AbortSignal = ownedController().signal;
@@ -917,6 +911,40 @@ export class QueryRuntime {
     const table = this.#sourceRecipes?.get(tableId)?.table;
     return table === undefined ? null : (table.segmentCount ?? table.segments.length);
   }
+  /** Binds an admitted source-recipe grant to this runtime, closing it on failure or absence. */
+  #bindSourceRecipe(
+    tableId: number,
+    grant: Grant,
+    open: () => TableReadRecipe | null | undefined,
+  ): boolean {
+    try {
+      this.signal.throwIfAborted();
+      if (this.#closed) throw new QueryCancelledError();
+      const recipe = open();
+      if (!recipe) {
+        grant.close();
+        return false;
+      }
+      this.#meter(grant, undefined);
+      (this.#recipeGrants ??= new Set()).add(grant);
+      (this.#sourceRecipes ??= new Map()).set(tableId, {
+        table: recipe.table,
+        close: () => {
+          this.#recipeGrants?.delete(grant);
+          try {
+            recipe.close();
+          } finally {
+            grant.close();
+          }
+        },
+      });
+      return true;
+    } catch (error) {
+      grant.close();
+      throw error;
+    }
+  }
+
   retryResidentSources(
     sources: ReadonlyArray<{ readonly tableId: number }>,
     wait = true,
@@ -939,8 +967,7 @@ export class QueryRuntime {
         if (installed) changed = true;
         return;
       }
-      // Counted without building the table's list (#82 round 3 review: the retry built the whole
-      // list uncharged).
+      // Counted without building the table's full segment list uncharged.
       let memory = table.residentSegmentCount ?? -1;
       if (memory < 0) {
         memory = 0;
@@ -948,9 +975,8 @@ export class QueryRuntime {
           if (segment.kind === "memory" && segment.rowCount > 0) memory++;
       }
       if (!wait && memory === 0) return;
-      // What main charged: the recipe builds no wrappers of its own; the ones a read uses are the
-      // view's, built as it reads them (#82 round 4 review, P2: funding a wrapper for every stored
-      // group needed 16,640 B more than main beside 64 of them).
+      // The recipe builds no segment wrappers of its own; the ones a read uses are the
+      // view's, built lazily as it reads them.
       const bytes =
         recipeBytes !== undefined && recipeBytes > 0
           ? recipeBytes
@@ -961,31 +987,8 @@ export class QueryRuntime {
         spillable: false,
       };
       const bind = (grant: Grant) => {
-        try {
-          this.signal.throwIfAborted();
-          const recipe = table.prepareRead?.({ budget: grant });
-          if (!recipe) {
-            grant.close();
-            return;
-          }
-          this.#meter(grant, undefined);
-          (this.#recipeGrants ??= new Set()).add(grant);
-          (this.#sourceRecipes ??= new Map()).set(tableId, {
-            table: recipe.table,
-            close: () => {
-              this.#recipeGrants?.delete(grant);
-              try {
-                recipe.close();
-              } finally {
-                grant.close();
-              }
-            },
-          });
+        if (this.#bindSourceRecipe(tableId, grant, () => table.prepareRead?.({ budget: grant })))
           changed = true;
-        } catch (error) {
-          grant.close();
-          throw error;
-        }
       };
       const grant = this.governor.tryAdmit(options);
       if (grant !== null) {
@@ -1012,6 +1015,44 @@ export class QueryRuntime {
     return next();
   }
 
+  /** Test seam: false disables up-front key-read chunk retention (the over-cap retry,
+   * `retryResidentSources`, still retains) as the admission-property baseline. */
+  static retainUpFront = true;
+
+  /**
+   * Retains a one-segment table whole (`prepareRead()` without options), charged what it keeps:
+   * the recipe at the table's measured price (`TableSnapshot.wholeRecipeBytes`: the physical
+   * columns' references, or a published memtable's replacement group), this runtime's
+   * bookkeeping of it (`RECIPE_INSTALL_BYTES`), and for the runtime's first recipe its backing
+   * stores (`RECIPE_RUNTIME_BYTES`). False when the table gives no recipe.
+   *
+   * `wait` (the over-cap retry): the recipe is the read's own need there, not bytes it could do
+   * without, so when its grant is not there at once it is admitted through the preparation
+   * facade, which waits (holding nothing, or refused at once with 53200 when it could never be
+   * served beside what the statement keeps). Declining there would fall back to worst-case
+   * publication sizing and fail immediately when waiting would succeed.
+   */
+  #retainWhole(tableId: number, table: TableSnapshot, wait = false): MaybePromise<boolean> {
+    const options = {
+      label: `query#${String(this.request.queryId)}/source-recipe`,
+      // What the recipe keeps (the table's own price: physical columns, or a published
+      // replacement), what this runtime keeps to hold it, and its first recipe's backing stores
+      // (`RECIPE_RUNTIME_BYTES`).
+      minimumBytes:
+        (table.wholeRecipeBytes?.() ?? wholeRecipeBytes(table.columns.length)) +
+        RECIPE_INSTALL_BYTES +
+        ((this.#sourceRecipes?.size ?? 0) === 0 ? RECIPE_RUNTIME_BYTES : 0),
+      spillable: false,
+    };
+    const bind = (grant: Grant): boolean =>
+      this.#bindSourceRecipe(tableId, grant, () => table.prepareRead?.());
+    // Up-front retention is opportunistic: its grant is taken only when it is there at once;
+    // otherwise the read proceeds without waiting for it. The over-cap retry waits (`wait`).
+    const grant = this.governor.tryAdmit(options);
+    if (grant !== null) return bind(grant);
+    return wait ? this.governor.admit({ ...options, signal: this.signal }).then(bind) : false;
+  }
+
   /**
    * Retains, up front, the memtable chunk holding a key read's selected row (`locator`), so the
    * read reads that resident data even if the memtable publishes before it opens, and its sizing
@@ -1022,76 +1063,6 @@ export class QueryRuntime {
    * is there at once. False when the row is not in an unpublished memtable chunk, or the grant is
    * not free: the read then takes the path it takes without retention.
    */
-  /** Test seam: false sizes key reads as main did, retaining nothing up front (the over-cap
-   * retry, `retryResidentSources`, still does): the baseline of the admission property. */
-  static retainUpFront = true;
-
-  /**
-   * Retains a one-segment table whole (`prepareRead()` without options), charged what it keeps:
-   * the recipe at the table's measured price (`TableSnapshot.wholeRecipeBytes`: the physical
-   * columns' references, or a published memtable's replacement group) and this runtime's
-   * bookkeeping of it (`RECIPE_INSTALL_BYTES`). #82 round 5 review, P2: left uncharged, a 12-table
-   * UNION held twelve; round 6, P2: charged 804 B, an installed two-column recipe kept 1,988 B, a
-   * published one 4,325 B; round 8: a runtime's first recipe, `RECIPE_RUNTIME_BYTES` more. False
-   * when the table gives no recipe.
-   *
-   * `wait` (the over-cap retry): the recipe is the read's own need there, not bytes it could do
-   * without, so when its grant is not there at once it is admitted through the preparation
-   * facade, which waits like main's retry (holding nothing, or refused at once with 53200 when it
-   * could never be served beside what the statement keeps). #82 round 8 review, P1: declined
-   * there, a read another statement had just crowded was sized for the worst case (about 30 MB
-   * for a one-row key) and refused at once where main waited and served it (#77's R* sessions
-   * generator, seeds 29345 and 29346; 4 of 32 staggered reads served at 3.58 MB, main 32).
-   */
-  #retainWhole(tableId: number, table: TableSnapshot, wait = false): MaybePromise<boolean> {
-    const options = {
-      label: `query#${String(this.request.queryId)}/source-recipe`,
-      // What the recipe keeps (the table's own price: physical columns, or a published
-      // replacement), and what this runtime keeps to hold it (#82 round 6 review, P2), its first
-      // recipe's backing stores too (`RECIPE_RUNTIME_BYTES`).
-      minimumBytes:
-        (table.wholeRecipeBytes?.() ?? wholeRecipeBytes(table.columns.length)) +
-        RECIPE_INSTALL_BYTES +
-        ((this.#sourceRecipes?.size ?? 0) === 0 ? RECIPE_RUNTIME_BYTES : 0),
-      spillable: false,
-    };
-    const bind = (grant: Grant): boolean => {
-      try {
-        this.signal.throwIfAborted();
-        if (this.#closed) throw new QueryCancelledError();
-        const recipe = table.prepareRead?.();
-        if (!recipe) {
-          grant.close();
-          return false;
-        }
-        this.#meter(grant, undefined);
-        (this.#recipeGrants ??= new Set()).add(grant);
-        (this.#sourceRecipes ??= new Map()).set(tableId, {
-          table: recipe.table,
-          close: () => {
-            this.#recipeGrants?.delete(grant);
-            try {
-              recipe.close();
-            } finally {
-              grant.close();
-            }
-          },
-        });
-        return true;
-      } catch (error) {
-        grant.close();
-        throw error;
-      }
-    };
-    // Up-front retention is opportunistic: its grant is taken only when it is there at once;
-    // otherwise the read takes main's path, never waiting for it (#82 round 6 review, P1: a
-    // writable transaction waited on its own first recipe grant with 803 B free, where main
-    // returned). The over-cap retry waits for it (`wait`).
-    const grant = this.governor.tryAdmit(options);
-    if (grant !== null) return bind(grant);
-    return wait ? this.governor.admit({ ...options, signal: this.signal }).then(bind) : false;
-  }
-
   retainSourceRow(tableId: number, locator: number): MaybePromise<boolean> {
     if (!QueryRuntime.retainUpFront || this.#sourceRecipes?.has(tableId) === true) return false;
     const install = (table: TableSnapshot): MaybePromise<boolean> => {
@@ -1099,51 +1070,25 @@ export class QueryRuntime {
       if (this.#closed) throw new QueryCancelledError();
       if (!table.prepareRead) return false;
       // A stored group's locator, or a published key: nothing to retain, nothing admitted or
-      // built (#82 review), checked before any recipe (#82 round 4 review, P2: the one-segment
-      // shortcut below ran first, built wrappers for stored keys and retained published ones).
+      // built; checked before the one-segment shortcut below so stored or published keys never
+      // build segment wrappers or retain published chunks.
       const bytes = table.readRecipeBytes
         ? table.readRecipeBytes(locator)
         : 8192 + 1024 + table.columns.length * 16;
       if (bytes === null) return false;
-      // One segment: the whole-table recipe the over-cap retry uses (`retryResidentSources`),
-      // charged what it keeps (`#retainWhole`) and cheaper than a point recipe's; that strategy is
-      // used here too (#82 round 3 review, P2: the point recipe's 9,504 B refused a one-row read
-      // main served at 28 MiB, and made admission non-monotonic in the cap).
-      // When it cannot (a memtable of more than one chunk), the point recipe below is the cheaper
-      // strategy left.
+      // One segment: prefer the cheaper whole-table recipe (`#retainWhole`, matching the over-cap
+      // retry) so admission stays monotonic in the cap. When it cannot (a memtable of more than
+      // one chunk), fall back to the point recipe below.
       const point = (): MaybePromise<boolean> => {
         const options = {
           label: `query#${String(this.request.queryId)}/source-recipe`,
           minimumBytes: bytes,
           spillable: false,
         };
-        const bind = (grant: Grant): boolean => {
-          try {
-            this.signal.throwIfAborted();
-            const recipe = table.prepareRead?.({ budget: grant, locator });
-            if (!recipe) {
-              grant.close();
-              return false;
-            }
-            this.#meter(grant, undefined);
-            (this.#recipeGrants ??= new Set()).add(grant);
-            (this.#sourceRecipes ??= new Map()).set(tableId, {
-              table: recipe.table,
-              close: () => {
-                this.#recipeGrants?.delete(grant);
-                try {
-                  recipe.close();
-                } finally {
-                  grant.close();
-                }
-              },
-            });
-            return true;
-          } catch (error) {
-            grant.close();
-            throw error;
-          }
-        };
+        const bind = (grant: Grant): boolean =>
+          this.#bindSourceRecipe(tableId, grant, () =>
+            table.prepareRead?.({ budget: grant, locator }),
+          );
         // Opportunistic, as the whole recipe (`#retainWhole`): at once, or main's path.
         const grant = this.governor.tryAdmit(options);
         return grant === null ? false : bind(grant);
@@ -1898,6 +1843,10 @@ export class QueryRuntime {
             return install(grants);
           })
         : install(admitted);
+    return this.#finishAfterReservation(reserved);
+  }
+
+  #finishAfterReservation(reserved: MaybePromise<void>): MaybePromise<void> {
     const after = this.#afterReservationFired ? null : QueryRuntime.afterReservation;
     if (after === null) return reserved;
     const queryId = this.request.queryId;
@@ -1908,9 +1857,40 @@ export class QueryRuntime {
     return reserved instanceof Promise ? reserved.then(invokeAfter) : invokeAfter();
   }
 
+  #admitFastWorkingSet(
+    grantsSpec: ReadonlyArray<{ label: string; minimumBytes: number; spillable: boolean }>,
+    includesProgress: boolean,
+    install: (grants: readonly Grant[]) => void,
+  ): MaybePromise<void> {
+    const prefix = `query#${String(this.request.queryId)}`;
+    const started = performance.now();
+    const admitted = admitWorkingSet(this.governor, {
+      label: `${prefix}/fixed-buffers`,
+      grants: grantsSpec,
+      includesProgress,
+      signal: this.signal,
+      holdings: () => this.heldWhileWaiting(),
+    });
+    const adopt = (grants: readonly Grant[]): void => {
+      if (this.#closed || this.isAborted) {
+        for (const grant of grants) grant.close();
+        this.signal.throwIfAborted();
+        throw new TypeError("admission completed after query disposal");
+      }
+      install(grants);
+    };
+    const reserved =
+      admitted instanceof Promise
+        ? admitted.then((grants) => {
+            this.#wait += performance.now() - started;
+            adopt(grants);
+          })
+        : adopt(admitted);
+    return this.#finishAfterReservation(reserved);
+  }
+
   #reserveFastResult(resultBytes: number): MaybePromise<void> {
     const prefix = `query#${String(this.request.queryId)}`;
-    const after = this.#afterReservationFired ? null : QueryRuntime.afterReservation;
     if (
       !this.isAborted &&
       !this.#closed &&
@@ -1926,50 +1906,24 @@ export class QueryRuntime {
       if (direct !== null) {
         this.#meter(direct);
         this.#fastResultGrant = direct;
-        if (after === null) return;
-        this.#afterReservationFired = true;
-        return after(this.request.queryId);
+        return this.#finishAfterReservation(undefined);
       }
     }
-    const started = performance.now();
-    const admitted = admitWorkingSet(this.governor, {
-      label: `${prefix}/fixed-buffers`,
-      grants: [{ label: `${prefix}/fast-result`, minimumBytes: resultBytes, spillable: true }],
-      includesProgress: true,
-      signal: this.signal,
-      holdings: () => this.heldWhileWaiting(),
-    });
-    const install = (grants: readonly Grant[]): void => {
-      if (this.#closed || this.isAborted) {
-        for (const grant of grants) grant.close();
-        this.signal.throwIfAborted();
-        throw new TypeError("admission completed after query disposal");
-      }
-      const result = grants[0];
-      if (!result) throw new TypeError("missing fast result grant");
-      this.#meter(result);
-      this.#fastResultGrant = result;
-    };
-    const reserved =
-      admitted instanceof Promise
-        ? admitted.then((grants) => {
-            this.#wait += performance.now() - started;
-            install(grants);
-          })
-        : install(admitted);
-    if (after === null) return reserved;
-    const queryId = this.request.queryId;
-    const invokeAfter = () => {
-      this.#afterReservationFired = true;
-      return after(queryId);
-    };
-    return reserved instanceof Promise ? reserved.then(invokeAfter) : invokeAfter();
+    return this.#admitFastWorkingSet(
+      [{ label: `${prefix}/fast-result`, minimumBytes: resultBytes, spillable: true }],
+      true,
+      (grants) => {
+        const result = grants[0];
+        if (!result) throw new TypeError("missing fast result grant");
+        this.#meter(result);
+        this.#fastResultGrant = result;
+      },
+    );
   }
 
   #reserveFast(scratchBytes: number, resultBytes: number): MaybePromise<void> {
     const prefix = `query#${String(this.request.queryId)}`;
     const atomic = this.#atomicResult !== null;
-    const after = this.#afterReservationFired ? null : QueryRuntime.afterReservation;
     if (
       !this.isAborted &&
       !this.#closed &&
@@ -1986,9 +1940,7 @@ export class QueryRuntime {
         if (scratch !== null) {
           this.#meter(scratch);
           this.#fastGrants = { scratch, result: null };
-          if (after === null) return;
-          this.#afterReservationFired = true;
-          return after(this.request.queryId);
+          return this.#finishAfterReservation(undefined);
         }
       } else {
         const total = scratchBytes + resultBytes;
@@ -2035,9 +1987,7 @@ export class QueryRuntime {
               this.#meter(scratch);
               this.#meter(result);
               this.#fastGrants = { scratch, result };
-              if (after === null) return;
-              this.#afterReservationFired = true;
-              return after(this.request.queryId);
+              return this.#finishAfterReservation(undefined);
             }
             scratch?.close();
             result?.close();
@@ -2055,41 +2005,14 @@ export class QueryRuntime {
         spillable: true,
       });
     }
-    const started = performance.now();
-    const admitted = admitWorkingSet(this.governor, {
-      label: `${prefix}/fixed-buffers`,
-      grants: grantsSpec,
-      includesProgress: atomic,
-      signal: this.signal,
-      holdings: () => this.heldWhileWaiting(),
-    });
-    const install = (grants: readonly Grant[]): void => {
-      if (this.#closed || this.isAborted) {
-        for (const grant of grants) grant.close();
-        this.signal.throwIfAborted();
-        throw new TypeError("admission completed after query disposal");
-      }
+    return this.#admitFastWorkingSet(grantsSpec, atomic, (grants) => {
       const scratch = grants[0];
       if (!scratch) throw new TypeError("missing fast scratch grant");
       const result = atomic ? (grants[1] ?? null) : null;
       this.#meter(scratch);
       if (result !== null) this.#meter(result);
       this.#fastGrants = { scratch, result };
-    };
-    const reserved =
-      admitted instanceof Promise
-        ? admitted.then((grants) => {
-            this.#wait += performance.now() - started;
-            install(grants);
-          })
-        : install(admitted);
-    if (after === null) return reserved;
-    const queryId = this.request.queryId;
-    const invokeAfter = () => {
-      this.#afterReservationFired = true;
-      return after(queryId);
-    };
-    return reserved instanceof Promise ? reserved.then(invokeAfter) : invokeAfter();
+    });
   }
 
   /**
@@ -2323,8 +2246,8 @@ export class QueryRuntime {
    */
   waitingHoldings(): StatementHoldings {
     const writer = writerOf(this.request);
-    // The same object while the writer's holdings are (#71 r8 perf: each waiter was rebuilt on
-    // every drain of an unchanged queue): its grants array and its view's pin are read live.
+    // Memoize while the writer's holdings are unchanged to avoid rebuilding on every drain: its
+    // grants array and its view's pin are read live.
     const memo = this.#holdingsMemo;
     if (memo !== null && memo.writer === writer) return withTriggers(this.request, memo.value);
     // What only this query's snapshot keeps (a flushed memtable's borrowed chunks, a dropped
@@ -2500,13 +2423,10 @@ export class QueryRuntime {
       // metering closures and per-phase arrays for every later restore admission.
       this.#grants.length = 0;
       // The producer that read the retained sources is gone. A source no later phase reads (the
-      // next restores what was built from it) has its recipe, retained chunks and grant go now,
-      // so no later phase keeps memory main's would not (#82 round 6 review, P1: an aggregate's
-      // restore kept 9,248 B of recipe and 16,644 B of lent writer chunks, refused 25,892 B above
-      // main's cap; round 4: a recipe dropped from the holdings but kept alive left the restore
-      // waiting). A table a later phase reads again (an EXCEPT's other input) keeps its recipe:
-      // that read was sized over the retained source, which a publication meanwhile must not
-      // replace.
+      // next restores what was built from it) releases its recipe, retained chunks and grant now,
+      // so no later phase holds unused recipe memory or lent writer chunks. A table a later phase
+      // reads again (an EXCEPT's other input) keeps its recipe: that read was sized over the
+      // retained source, which a publication meanwhile must not replace.
       if (this.#sourceRecipes !== null) {
         for (const [tableId, recipe] of this.#sourceRecipes)
           if (!tablesRead.has(tableId)) {
@@ -3021,8 +2941,8 @@ export class QueryExecution implements Execution {
    * Its stream waits for its caller (a cursor's client has not taken its window of frames) or
    * stopped waiting: while it waits, everything this execution holds (its runtime's grants and
    * its result grant) is held for that caller, not by work running here
-   * (`MemoryGovernor.waitForCaller`; Astra High P1, Fable High P3: an UPDATE beside a paused
-   * cursor waited for the abandoned-stream sweep).
+   * (`MemoryGovernor.waitForCaller`), so a write beside a paused cursor is not blocked waiting
+   * for the abandoned-stream sweep.
    */
   #parked(parked: boolean): void {
     if (!parked) {
@@ -3147,10 +3067,7 @@ export class QueryExecution implements Execution {
     if (runtime === null) throw new TypeError("execution runtime missing");
     // An empty result window must not prevent admission of its producer. Allocated frame
     // bytes remain held until credit; unused holdings can be reclaimed at any time.
-    grant.onReclaimRequest(() => {
-      const unused = grant.held - grant.allocated - grant.loaned;
-      if (unused > 0) grant.release(unused);
-    });
+    returnIdleOnReclaim(grant);
     this.#sink = new ResultSink(
       columnTypesOf(this.plan),
       grant,
@@ -3159,38 +3076,20 @@ export class QueryExecution implements Execution {
       {
         deferEnd: true,
         maxRows: this.request.resultFrameRows ?? null,
-        onRefuse: (needed, available) => {
-          const governor = runtime.governor;
-          const permanent = governor.permanentBytes ?? 0;
-          const ordinaryUsable = Math.max(0, governor.capBytes - governor.reserveBytes - permanent);
-          const ownQueryHeld = runtime.ownHeldBytes;
-          const otherWork =
-            governor.otherWorkHeldBytes?.(runtime.waitingHoldings()) ??
-            Math.max(0, governor.usedBytes - permanent - ownQueryHeld);
-          const evictableCache = governor.evictableCacheBytes ?? 0;
-          const missing = Math.max(0, needed - available);
-          const ownNeed = grant.allocated + needed;
-          const ownStatementNeed = ownQueryHeld - grant.held + ownNeed;
-          if (
-            ownNeed > ordinaryUsable ||
-            (otherWork === 0 && evictableCache === 0) ||
-            ownStatementNeed > ordinaryUsable ||
-            available + evictableCache + otherWork < missing
-          ) {
-            throw deterministicAdmissionError(
-              grant.label,
-              Math.max(ownNeed, ownStatementNeed),
-              ordinaryUsable,
-              "needs more memory than the cap admits beside its own statement: plan smaller batches",
-            );
-          }
-          throw new MemoryAdmissionError(
+        onRefuse: (needed, available) =>
+          throwExpressionAdmissionError(
+            runtime,
+            grant,
             grant.label,
             needed,
-            available,
-            "needs memory other active queries, live queries, or open cursors currently hold: retry once they finish or close",
-          );
-        },
+            grant.allocated + needed,
+            Math.max(0, needed - available),
+            false,
+            0,
+            false,
+            // A flush lowers what the scan reads, never the finished row beside its evaluated copy.
+            false,
+          ),
       },
     );
     this.#bind(runtime, grant);
@@ -3702,6 +3601,102 @@ export const memoryExceeded = (message: string) =>
   new ExecutionError(`${message}: out of memory`, "MINNOW_MEMORY_EXCEEDED", "53200");
 
 /**
+ * Refuses a required single-row expression or result step: `overCap: true` when the statement alone
+ * needs more than the cap can give it, else retryable, because other queries, open cursors, an
+ * evictable cache, full browser storage, or (`flushServes`) unflushed recent rows the statement
+ * reads hold memory whose release can serve the step.
+ */
+export function throwExpressionAdmissionError(
+  runtime: QueryRuntime,
+  grant: Grant,
+  label: string,
+  bytes: number,
+  ownNeed: number,
+  borrowBytes: number,
+  allowBoundedExtra: boolean,
+  statementFloor = 0,
+  allowProgress = true,
+  flushServes = runtime.hasMemorySegmentScan,
+): never {
+  const permanent = runtime.governor.permanentBytes ?? 0;
+  const passing = runtime.governor.passingBytes ?? 0;
+  const ordinaryUsable = Math.max(
+    0,
+    runtime.governor.capBytes - runtime.governor.reserveBytes - permanent,
+  );
+  const maxProgress =
+    allowProgress && grant instanceof ReservedGrant && (allowBoundedExtra || !grant.bounded)
+      ? (grant.progress?.capacity ?? 0)
+      : 0;
+  // A single growth step can reach ordinaryUsable via reclaimRoom/growRequiredExtra, plus
+  // maxProgress via grant.borrow() only when the shortfall fits in maxProgress, or a small loan
+  // from the reserve (`borrowForRequiredStep`).
+  const lent = allowProgress && grant instanceof ReservedGrant ? REQUIRED_STEP_LOAN_BYTES : 0;
+  const effectiveProgress =
+    borrowBytes <= maxProgress ? maxProgress : borrowBytes <= lent ? lent : 0;
+  const grantCap = Math.min(
+    Math.max(0, runtime.governor.capBytes - permanent),
+    ordinaryUsable + effectiveProgress,
+  );
+  const ownQueryHeld = runtime.ownHeldBytes;
+  const otherWork =
+    runtime.governor.otherWorkHeldBytes?.(runtime.waitingHoldings()) ??
+    Math.max(0, runtime.governor.usedBytes - permanent - ownQueryHeld);
+  const evictableCache = runtime.governor.evictableCacheBytes ?? 0;
+  const ownStatementNeed = Math.max(ownQueryHeld - grant.held + ownNeed, statementFloor);
+  const physicalFree = Math.max(0, runtime.governor.capBytes - runtime.governor.usedBytes);
+  const ordinaryFree = Math.max(
+    0,
+    runtime.governor.capBytes -
+      runtime.governor.reserveBytes -
+      (runtime.governor.usedBytes - (runtime.governor.loanedBytes ?? 0)),
+  );
+  const available = Math.min(physicalFree, ordinaryFree + effectiveProgress);
+  const boundedBlocked = !allowBoundedExtra && grant instanceof ReservedGrant && grant.bounded;
+  if (
+    boundedBlocked ||
+    ownNeed > grantCap ||
+    statementFloor > grantCap ||
+    (otherWork === 0 && evictableCache === 0) ||
+    (!flushServes &&
+      (ownStatementNeed > grantCap || available + evictableCache + otherWork < borrowBytes))
+  ) {
+    if (!boundedBlocked && passing > 0) {
+      const permanentWithoutPassing = Math.max(0, permanent - passing);
+      const ordinaryWithoutPassing = Math.max(
+        0,
+        runtime.governor.capBytes - runtime.governor.reserveBytes - permanentWithoutPassing,
+      );
+      const grantCapWithoutPassing = Math.min(
+        Math.max(0, runtime.governor.capBytes - permanentWithoutPassing),
+        ordinaryWithoutPassing + effectiveProgress,
+      );
+      if (
+        ownNeed <= grantCapWithoutPassing &&
+        statementFloor <= grantCapWithoutPassing &&
+        (flushServes ||
+          (ownStatementNeed <= grantCapWithoutPassing &&
+            available + evictableCache + otherWork + passing >= borrowBytes))
+      ) {
+        throw new MemoryAdmissionError(label, bytes, available, STORAGE_FULL_HOLDS);
+      }
+    }
+    throw deterministicAdmissionError(
+      label,
+      Math.max(ownNeed, ownStatementNeed),
+      grantCap,
+      "needs more memory than the cap admits beside its own statement: plan smaller batches",
+    );
+  }
+  throw new MemoryAdmissionError(
+    label,
+    bytes,
+    available,
+    "needs memory other active queries, live queries, or open cursors currently hold: retry once they finish or close",
+  );
+}
+
+/**
  * The first grant of an inner plan's result. While an outer inner plan runs it may not wait.
  */
 export async function admitInner(
@@ -3891,8 +3886,7 @@ export async function runInitPlan(parent: QueryRuntime, inner: InnerPlan): Promi
       tightGrant.close();
     }
     capture.pool?.trimStep();
-    const idle = deferred.held - deferred.allocated - deferred.loaned;
-    if (idle > 0) deferred.release(idle);
+    releaseIdle(deferred);
     keepDeferred = true;
     parent.setInitPlanValue(slot, { vector: vec, bytes: exactNeed }, deferred, closeCaptured);
   } catch (error) {

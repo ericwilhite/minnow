@@ -188,7 +188,7 @@ function completeRows(
   builder: PlanBuilder,
 ): Rel {
   const base = table.columns.map((def): Typed => {
-    // A placeholder of the column's own type; the next projection computes it (finding 6).
+    // A placeholder of the column's own type; the next projection computes it.
     if (def.generatedSql !== null)
       return { expr: nullLiteral(def.type), nullable: true, big: false };
     return supplied(def) ?? defaultValue(def, builder.state);
@@ -222,7 +222,7 @@ function arbitersFor(table: TableDef, columns: readonly string[]): IndexDef[] {
  * The stored generated columns that read an assigned column, computed over the new row: an
  * assigned column reads `assignedValue(def)`, the value already materialized once (an input
  * column of the next projection, or an earlier ON CONFLICT assignment), never its expression
- * again, so `SET x = nextval('s')` advances the sequence once (review finding 3); any other
+ * again, so `SET x = nextval('s')` advances the sequence once; any other
  * column reads `current`. In catalog order.
  */
 function dependentGenerated(
@@ -459,7 +459,7 @@ function conflictClause(
     nullable: def.nullable,
     big: def.type.kind === "int64",
   }));
-  // An unqualified name is both the target's and EXCLUDED's column: PostgreSQL's 42702 (finding 7).
+  // An unqualified name is both the target's and EXCLUDED's column: PostgreSQL's SQLSTATE 42702.
   const scope: Scope = {
     column: (reference) => {
       if (!reference.includes(".") && own.column(reference) !== undefined)
@@ -1646,7 +1646,7 @@ export function lowerBatchWrite(
       arbiters: [primary.id],
       indexId: primary.id,
       action: "update",
-      // The supplied columns, then the generated columns that read them (finding 6).
+      // The supplied columns, then the generated columns that read them.
       assignments: conflictAssignments(table, supplied, [table.name], builder),
       where: null,
     };

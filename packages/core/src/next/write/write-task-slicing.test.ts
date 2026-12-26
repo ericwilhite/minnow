@@ -4,7 +4,8 @@ import { createReach, WRITE_TASK_SLICING_REACH } from "../../testing/reach.js";
 import { ConflictKind, type ConflictOutput } from "../access/modify.js";
 import { TransactionStateError } from "../access/write-path.js";
 import { SimDisk } from "../storage/sim-disk.js";
-import { taskClock, withAlwaysDueClock } from "../task.js";
+import { taskClock } from "../task.js";
+import { withAlwaysDueClock } from "../task.test-support.js";
 import {
   autocommit,
   batch,

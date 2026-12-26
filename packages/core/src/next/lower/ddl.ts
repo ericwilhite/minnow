@@ -1,6 +1,6 @@
 /**
  * DDL statements to access/ `CatalogChange`s (lower/lowerer.ts `LoweredDdl`). Column types come
- * from declared names (lower/columns.ts, C5, R17.4); defaults, CHECKs and generated columns are
+ * from declared names (lower/columns.ts); defaults, CHECKs and generated columns are
  * stored as the front end's SQL text and type-checked here, against the table being defined, so
  * a bad default fails at CREATE time as in PostgreSQL. IF [NOT] EXISTS is decided against the
  * catalog version being lowered against: a no-op is `change: null`.
@@ -84,8 +84,7 @@ export interface TableDefinition {
   }>;
 }
 
-export function defaultSqlOf(value: ColumnDefault | undefined, _column: string): string | null {
-  void _column;
+export function defaultSqlOf(value: ColumnDefault | undefined): string | null {
   if (value === undefined) return null;
   if (value.kind === "autoincrement") return null; // The owned sequence is declared separately.
   return value.kind === "literal" ? defaultLiteralSql(value.value) : value.sql;
@@ -93,7 +92,7 @@ export function defaultSqlOf(value: ColumnDefault | undefined, _column: string):
 
 /**
  * The declared descriptor of a schema-DSL column, which names no SQL type: `column.integer()` is
- * INTEGER and `column.number()` DOUBLE PRECISION (R17.3).
+ * INTEGER and `column.number()` DOUBLE PRECISION.
  */
 function withSchemaWidths(column: FrontEndColumn): FrontEndColumn {
   if (
@@ -237,7 +236,7 @@ function tableDefinition(statement: CreateTable): TableDefinition {
 
 /**
  * A schema-DSL name reaches the catalog without SQL text, so it gets the tokenizer's refusal of
- * NUL here: no catalog name can then equal a name the engine mints (`mint`, #109).
+ * NUL here: no catalog name can then equal a name the engine mints (`mint`).
  */
 export function schemaName(name: string): string {
   if (name.includes(NUL))
@@ -359,7 +358,7 @@ export function tableInput(
       type,
       declared,
       nullable: front.nullable === true,
-      defaultSql: defaultSqlOf(front.defaultValue, front.name),
+      defaultSql: defaultSqlOf(front.defaultValue),
       ...(defaultSource === undefined ? {} : { defaultSource }),
       generatedSql: front.generatedValue?.sql ?? null,
       identitySequence: null,
@@ -442,7 +441,7 @@ export function validateRules(input: TableInput, catalog: CatalogView): TableInp
         "42601",
       );
   const loweredRules = lowerTableRules(provisional, catalog);
-  // PostgreSQL: a generation expression must be immutable (42P17; review finding 6): no volatile
+  // PostgreSQL: a generation expression must be immutable (SQLSTATE 42P17): no volatile
   // function, sequence or statement clock.
   const scope = tableRowScope(provisional);
   for (const column of provisional.columns) {
@@ -884,7 +883,7 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
         type,
         declared,
         nullable: front.nullable === true,
-        defaultSql: defaultSqlOf(front.defaultValue, front.name),
+        defaultSql: defaultSqlOf(front.defaultValue),
         ...(defaultSource === undefined ? {} : { defaultSource }),
         generatedSql: null,
         identitySequence: null,

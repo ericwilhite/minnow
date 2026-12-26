@@ -117,14 +117,6 @@ function constantWidth(tag: number): number {
   return plainWidth(tag);
 }
 
-/**
- * Parses and structurally validates a raw (uncompressed) page against its directory entry and
- * its chunk's tag. Throws `PageCorruptionError` on any inconsistency.
- */
-/**
- * `chunkScale` is the decimal chunk's directory scale: a fixed scale, or null for a mixed-scale
- * chunk (whose pages carry `scales` or `uniformScale`). Ignored for other tags.
- */
 // Monomorphic scans for the parse checks: one function per array type, so each loop's element
 // loads stay specialized (a loop over a union of typed arrays runs several times slower).
 function nonDecreasing16(offsets: Uint16Array, rows: number): boolean {
@@ -172,7 +164,7 @@ function max32(codes: Uint32Array, rows: number): number {
 
 /**
  * Every code of a dictionary page lies inside its chunk's dictionary of `size` entries: the
- * one check of the dictionary domain (review B2-p2d #1). `parsePage` already proved `aux` ≥
+ * single check of the dictionary domain. `parsePage` already proved `aux` ≥
  * every code, so it is O(1). Called where the page is validated against its chunk (the reader's
  * parse, once per page or cache residency) and by every consumer handed a page directly.
  */
@@ -187,6 +179,12 @@ function zeroPadding(bytes: Uint8Array, start: number, end: number): void {
 }
 
 /**
+ * Parses and structurally validates a raw (uncompressed) page against its directory entry and
+ * its chunk's tag. Throws `PageCorruptionError` on any inconsistency.
+ *
+ * `chunkScale` is the decimal chunk's directory scale: a fixed scale, or null for a mixed-scale
+ * chunk (whose pages carry `scales` or `uniformScale`). Ignored for other tags.
+ *
  * `dictionarySize`: the chunk's dictionary entries (its directory's dictionary page), checked
  * against a dictionary page's codes (`checkDictionaryCodes`); omitted, the caller checks before
  * it decodes or selects.
@@ -365,7 +363,7 @@ export function parsePage(
         unsigned = offsets;
         data = bytes.subarray(start + offsetBytes, length);
         if (large !== null) {
-          // The pointers tile the entry's region exactly, in row order (review B2-p2b #1): no
+          // The pointers tile the entry's region exactly, in row order: no
           // value can alias another or overlap a page, at one comparison per value.
           const region = entry.largeRegion;
           check(region !== undefined, "Large values without a region in the directory");
@@ -471,7 +469,7 @@ export function parsePage(
       fits(deltasAt + deltaBytes + 8);
       zeroPadding(bytes, deltasAt + rows * width, deltasAt + deltaBytes);
       // The writer's own rule (format.ts `scaledFloatSafe`) on the stored deltas, not on what
-      // the width could hold (review B2-p2i #1). When the width's maximum delta is already safe
+      // the width could hold. When the width's maximum delta is already safe
       // with `scaledBase`, every stored delta is provably safe without scanning them.
       if (width > 0) unsigned = unsignedView(buffer, offset + deltasAt, width, rows);
       const maxPossible = width === 0 ? 0 : width === 1 ? 0xff : width === 2 ? 0xffff : 0xffff_ffff;
@@ -511,7 +509,7 @@ export function parsePage(
   check(bytes.length === length, "Page length differs from its contents");
   const baseNumber = baseHigh * 4_294_967_296 + (baseLow >>> 0);
   // Only an int64 or decimal-coefficient payload supplies the base the proof reads; an interval's
-  // base is not decoded here, so its pages are always rechecked value by value (B2-2 #2).
+  // base is not decoded here, so its pages are always rechecked value by value.
   const boundSafe =
     safe &&
     (tag === ValueTag.i64 || tag === ValueTag.dec64) &&
@@ -1702,7 +1700,7 @@ function decodeValues(
       const out = data.values;
       if (view.kind === PageEncoding.constant) {
         // Copied as bytes, never through a JS number: the constant keeps its bit pattern. An
-        // empty range (checkRange allows from === to) copies nothing (review B2-p2i-2 #1).
+        // empty range (checkRange allows from === to) copies nothing.
         if (count === 0) return;
         const width = data.layout === "f64" ? 8 : 4;
         const lane = new Uint8Array(out.buffer, out.byteOffset + at * width, count * width);
@@ -1719,8 +1717,8 @@ function decodeValues(
       if (rows === null) out.set(values.subarray(from, to), at);
       else {
         // A non-NaN float keeps its bits through a Number (−0 and ±Infinity included); a NaN
-        // may not (ECMAScript NumericToRawBytes lets an engine store any NaN; review B2-p2i-2
-        // #2), so NaNs alone are copied as raw words. Raw words for every row cost more than
+        // may not (ECMAScript NumericToRawBytes lets an engine store any NaN), so NaNs alone are
+        // copied as raw words. Raw words for every row cost more than
         // the run-to-run spread (scripts/gather-bench.mts).
         const words = values.BYTES_PER_ELEMENT / 4;
         let source: Uint32Array | null = null;

@@ -951,6 +951,19 @@ class Shared {
     for (const dict of this.probeDicts) dict?.close();
   }
 
+  /**
+   * The most pairs the next output batch gathers: twice what the last one took, once one side's
+   * output held fewer than the other's. Otherwise, with a few wide rows to a batch, each batch
+   * would gather the other side's values of all the pairs again.
+   */
+  pairLimit = BATCH_ROWS;
+
+  /** An output batch took `taken` of the `tried` pairs it gathered, out of `left`. */
+  tookPairs(taken: number, tried: number, left: number): void {
+    if (taken < tried || tried < left)
+      this.pairLimit = Math.min(BATCH_ROWS, Math.max(1, 2 * taken));
+  }
+
   /** Output probe columns for gathered pairs: gathered columns + NULL constants for pruned ones. */
   matchedProbeColumns(length: number): Vector[] {
     if (this.unusedProbe.size === 0) return this.probeOut.vectors();
@@ -5571,7 +5584,8 @@ class Prober {
     }
     const skipBuildAppend = level.allBuildFast && !level.hasBuildFastCol;
     const buildAppendCols = level.anyBuildFast ? level.slowGatherColumns : shared.gatherColumns;
-    let limit = held ? 1 : n;
+    const tried = held ? 1 : Math.min(n, shared.pairLimit);
+    let limit = tried;
     let taken: number;
     let borrowBuildFallback: boolean;
     for (;;) {
@@ -5602,6 +5616,7 @@ class Prober {
       buildOut.reset(true);
       limit = Math.max(1, taken >> 1);
     }
+    if (!held) shared.tookPairs(taken, tried, n);
     if (taken === 0) {
       // One output pair is one bounded step: shrink the buffers first so appendNeed and
       // appendFromNeed measure row 0 across all columns from empty.
@@ -10967,7 +10982,9 @@ export class HashJoin {
             shared.reset(shared.probeOut);
             shared.reset(shared.buildPart);
           }
-          let limit = step.held ? 1 : pairCount - at;
+          const left = pairCount - at;
+          const tried = step.held ? 1 : Math.min(left, shared.pairLimit);
+          let limit = tried;
           let taken: number;
           for (;;) {
             taken =
@@ -10995,6 +11012,7 @@ export class HashJoin {
             shared.buildPart.reset(true);
             limit = Math.max(1, taken >> 1);
           }
+          if (!step.held) shared.tookPairs(taken, tried, left);
           if (taken === 0) {
             shared.probeOut.reset(true);
             shared.buildPart.reset(true);

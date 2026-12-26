@@ -16,7 +16,7 @@ import { frameOffsetMetadata } from "../../engine/frame-offsets.js";
  * IR `window` operators. Specs with the same PARTITION BY and ORDER BY share one operator; the
  * result is the inner block's columns, then one column per spec, named by its alias.
  *
- * Types (PostgreSQL): row_number, rank, dense_rank are bigint (rendered `number`, R17.1);
+ * Types (PostgreSQL): row_number, rank, dense_rank are bigint (rendered `number`);
  * percent_rank and cume_dist double precision; ntile integer; lag, lead, first_value,
  * last_value and nth_value their argument's type; aggregates as their aggregate forms (SUM over
  * int2/int4 bigint, over int8 exact numeric rendered bigint; AVG of integers numeric and of
@@ -127,7 +127,7 @@ function signature(
   }
   if (arg === null)
     throw new PlanningError(`${spec.name.toLowerCase()} needs an argument`, "42601");
-  // ir/functions.ts AGGREGATES (R19) types every aggregate.
+  // ir/functions.ts AGGREGATES types every aggregate.
   if (name === "sum") {
     const type = aggregateResult("sum", [arg]);
     if (type === null) throw new PlanningError(`function sum(${arg.kind}) does not exist`, "42883");

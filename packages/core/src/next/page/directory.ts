@@ -19,14 +19,14 @@
  *
  * Statistic values: bool u8; int32 i32; int64 i64; decimal i128 (coefficient at the chunk's
  * scale; a mixed-scale chunk stores u16 length + its sort key, keys/key-encoding.ts, so bounds
- * compare by value whatever the scales, ruling R15.10); float64 and float32 f64; text, bytes and uuid u16 length + bytes (byte order, possibly
+ * compare by value whatever the scales); float64 and float32 f64; text, bytes and uuid u16 length + bytes (byte order, possibly
  * truncated, `ByteBounds` in encode.ts). Interval has none.
  *
  * The directory is a `BlobRef` with its own checksum; `parseDirectory` additionally checks that
  * pages tile the chunk's rows in order, lie inside its extent in byte order without overlapping
  * (the dictionary page after them), and that each large-value region (`PageEntry.largeRegion`,
  * plain varlen pages only) lies between the previous page and its own: the page's pointers must
- * tile it (decode.ts `parsePage`), so no value aliases another or a page (review B2-p2b #1).
+ * tile it (decode.ts `parsePage`), so no value aliases another or a page.
  */
 import { CONDITIONAL_FORMAT, DURABLE_FORMATS, requireHeader } from "../durable-format.js";
 import type { ByteCharge } from "../vector/varlen.js";
@@ -38,7 +38,7 @@ import { check, MIXED_SCALE, ValueTag, PageCorruptionError } from "./format.js";
 import { LARGE_VALUE_BYTES } from "./large-value.js";
 
 const MAGIC = DURABLE_FORMATS.pageDirectory.magic; // "MPD1"
-/** Every blob is at most 1 MiB (storage track ruling); a page directory is a blob. */
+/** Every blob is at most 1 MiB; a page directory is a blob. */
 export const MAX_DIRECTORY_BYTES = 1024 * 1024;
 const VERSION = DURABLE_FORMATS.pageDirectory.version;
 
@@ -329,7 +329,7 @@ function endOf(directory: ChunkDirectory): number {
 /**
  * Throws unless every page and the dictionary of `directory` lie inside a chunk of
  * `extentLength` bytes. A directory parsed for one chunk is checked again when another chunk
- * references it from a cache (review B2-p2a #1); O(1) after the parse. Page lengths are
+ * references it from a cache; O(1) after the parse. Page lengths are
  * positive whichever chunk references it (`parseDirectory` checks that).
  */
 export function checkDirectoryWithin(directory: ChunkDirectory, extentLength: number): void {

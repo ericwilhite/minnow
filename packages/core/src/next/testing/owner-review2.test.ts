@@ -15,70 +15,14 @@ import { Broker } from "../owner/broker.js";
 import { ProtocolClient } from "../owner/client.js";
 import { OwnerConnector, workerOwner } from "../owner/connector.js";
 import { hostLockName } from "../owner/election.js";
-import { PROTOCOL_VERSION, type PreparedStatementKind } from "../owner/protocol.js";
+import { PROTOCOL_VERSION } from "../owner/protocol.js";
 import { FakeLockRegistry } from "./fake-locks.js";
-import { harness, raw, seed } from "./owner-harness.js";
+import { fakeOwner, harness, raw, seed } from "./owner-harness.js";
 
 const delay = (ms = 40) =>
   new Promise<void>((resolve) => {
     setTimeout(resolve, ms);
   });
-
-type Sent = Record<string, unknown>;
-
-/** A fake owner port: welcomes every hello, records what the client sends, replies on demand. */
-function fakeOwner() {
-  const sent: Sent[] = [];
-  const port = {
-    onmessage: null as ((event: { data: unknown }) => void) | null,
-    close: () => undefined,
-    postMessage(message: Sent) {
-      sent.push(message);
-      if (message.t === "hello")
-        queueMicrotask(() =>
-          port.onmessage?.({
-            data: { t: "welcome", databaseId: 1n, ownerId: "o", protocol: PROTOCOL_VERSION },
-          }),
-        );
-    },
-  };
-  const reply = (data: unknown) => {
-    port.onmessage?.({ data });
-  };
-  const lastSeq = () => sent.at(-1)?.seq as number;
-  const done = (seq: number, command: string, transaction: string) => {
-    reply({
-      t: "done",
-      seq,
-      columns: [],
-      frames: [],
-      summary: {
-        command,
-        rowCount: null,
-        counts: null,
-        lsn: null,
-        replayed: false,
-        closedEarly: false,
-        transaction,
-        catalogVersion: 1,
-      },
-    });
-  };
-  const prepared = (seq: number, id: number, statementKind: PreparedStatementKind) => {
-    reply({
-      t: "prepared",
-      seq,
-      id,
-      columns: [],
-      parameters: [],
-      catalogVersion: 1,
-      controlsTransaction: statementKind !== "other",
-      statementKind,
-      readOnly: false,
-    });
-  };
-  return { port: port as unknown as MessagePort, sent, reply, lastSeq, done, prepared };
-}
 
 const outcome = (promise: Promise<unknown>) =>
   promise.then(

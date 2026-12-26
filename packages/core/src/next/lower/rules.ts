@@ -1,6 +1,6 @@
 /**
  * A table's rule expressions (CHECK, generated columns, defaults) lowered from the catalog's SQL
- * text: `Lowerer.lowerTableRules` for the executor's `compileTableRules` (R14.3), and the same
+ * text: `Lowerer.lowerTableRules` for the executor's `compileTableRules`, and the same
  * expressions inlined into insert and update plans.
  */
 import type { CatalogView, ColumnDef, TableDef } from "../access/catalog.js";
@@ -155,12 +155,7 @@ export function generatedValue(def: ColumnDef, scope: Scope, state: ExpressionSt
 }
 
 /** A CHECK condition over `scope`, as bool. */
-export function checkCondition(
-  sql: string,
-  name: string,
-  scope: Scope,
-  state: ExpressionState,
-): Typed {
+function checkCondition(sql: string, name: string, scope: Scope, state: ExpressionState): Typed {
   return asBool(lowerExpression(parseRule(sql, name), scope, state), state);
 }
 

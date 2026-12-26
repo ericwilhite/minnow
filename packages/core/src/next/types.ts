@@ -73,7 +73,7 @@ export interface IntervalType {
 }
 /**
  * TEXT / VARCHAR / CHAR: UTF-8 bytes. Equality and hashing are byte equality.
- * `maxLength` (VARCHAR(n), CHAR(n); additive, ruling R17.4) is the most characters (code points)
+ * `maxLength` (VARCHAR(n), CHAR(n)) is the most characters (code points)
  * a stored value may have: an assignment cast of a longer value is SQLSTATE 22001, an explicit
  * cast truncates. `fixed` is CHAR(n): the same storage and rules, printed `character(n)`; values
  * are not blank-padded (a documented divergence from PostgreSQL). Absent: unbounded.
@@ -106,8 +106,8 @@ export interface EnumType {
   readonly labels: readonly string[];
 }
 /**
- * An array of `element`: one reversible stored value per row (vector/array-value.ts; DECISIONS.md
- * C9). It cannot be indexed; exec/kernels/structural-order.ts compares it.
+ * An array of `element`: one reversible stored value per row (vector/array-value.ts). It cannot be
+ * indexed; exec/kernels/structural-order.ts compares it.
  */
 export interface ArrayType {
   readonly kind: "array";
@@ -418,7 +418,7 @@ export interface SqlTypeDescriptor {
   readonly withoutTimeZone?: true;
   readonly enumValues?: readonly string[];
   readonly declaredTypeName?: string;
-  /** VARCHAR(n) / CHAR(n) (additive, R17.4): the declared width; CHAR without one is CHAR(1). */
+  /** VARCHAR(n) / CHAR(n): the declared width; CHAR without one is CHAR(1). */
   readonly declaredLength?: { readonly length: number; readonly fixed: boolean };
 }
 

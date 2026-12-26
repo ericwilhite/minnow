@@ -40,7 +40,7 @@ function hashable(type: PhysicalType): boolean {
   }
 }
 
-/** Hash keys use C8 byte equality. Locale-aware equalities remain vector comparisons. */
+/** Hash keys use byte equality. Locale-aware equalities remain vector comparisons. */
 export const byteCollation = (collation: string | null | undefined): boolean =>
   collation == null || ["C", "POSIX", "default", "ucs_basic"].includes(collation);
 

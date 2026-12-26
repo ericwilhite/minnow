@@ -38,8 +38,7 @@ export type {
   WireMigrationStep,
   WritePathStats,
 };
-/** Internal 1.0 facade. ProtocolClient remains the sole sequence/retry/outcome dispatcher.
- * Live external-store binding is added on B8's runtime; public barrels are held for cutover. */
+/** The client facade. ProtocolClient remains the sole sequence/retry/outcome dispatcher. */
 import type {
   CallOptions,
   Cursor,
@@ -367,15 +366,13 @@ class ClientSql implements SqlExecutor {
     private readonly scope: Scope | null = null,
     private readonly scopeSignal?: AbortSignal,
   ) {}
-  /** The transaction's composites, its own: they go with it (#84 round 4 review: in the module's
-   * cache, 32 retired transactions' pairs with 32 call signals, 1,024, stayed while the signals
-   * lived). */
+  /** Per-transaction composite cache so entries are reclaimed when the transaction ends. */
   readonly #pairs = sharedSignalCache();
   private signal(signal?: AbortSignal): AbortSignal | undefined {
     if (this.scopeSignal === undefined) return signal;
     if (signal === undefined || signal === this.scopeSignal) return this.scopeSignal;
-    // One composite per distinct pair, reused while both live (next/signals.ts), not one per
-    // statement (#84 round 3 review: 512 for 512 statements of one transaction on one call signal).
+    // Reuse one composite per distinct signal pair while both live (next/signals.ts), rather than
+    // allocating a new composite per statement.
     return sharedSignal([this.scopeSignal, signal], this.#pairs);
   }
   protected check(): void {
@@ -738,9 +735,8 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
         this.#activeTransactions.delete(scope);
         await Promise.allSettled([...scope.cursors].map((cursor) => cursor.close()));
         await Promise.allSettled([...scope.calls]);
-        // A BEGIN no owner saw opened nothing there: no ROLLBACK to send, nor a reply to wait for
-        // from an owner that may never connect (#84 round 4 review: cancelled before the first
-        // connection, the transaction stayed pending on its ROLLBACK).
+        // A BEGIN that was never sent opened nothing on the owner, so there is no ROLLBACK to send
+        // or reply to wait for.
         if (!scope.rolledBack && (begin === null || begin.sent())) {
           scope.rolledBack = true;
           try {

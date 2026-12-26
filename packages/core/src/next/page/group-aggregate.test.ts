@@ -10,8 +10,28 @@ import { xxHash32 } from "../hash/xxhash32.js";
 import {
   groupAggregateCoefficient,
   groupAggregateMinimum,
-  readGroupAggregate,
+  readGroupAggregates,
+  type GroupAggregateReadOptions,
+  type GroupAggregateRecord,
 } from "./group-aggregate.js";
+
+async function readGroupAggregate(
+  pages: ExtentReader,
+  group: GroupRef,
+  column: ColumnChunk,
+  options: GroupAggregateReadOptions,
+): Promise<{ readonly value: GroupAggregateRecord; release(): void } | null> {
+  const held = await readGroupAggregates(pages, group, [column], options);
+  if (held === null) return null;
+  return {
+    get value() {
+      const first = held.values[0];
+      if (first === undefined) throw new TypeError("Missing aggregate value");
+      return first;
+    },
+    release: () => held.release(),
+  };
+}
 import {
   defined,
   openChunk,

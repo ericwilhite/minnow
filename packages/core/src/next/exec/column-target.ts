@@ -4,7 +4,7 @@
  * (`decodeRange` / `decodeCodes`) or selected positions (`gather` / `gatherCodes`).
  *
  * - Dictionary-encoded spans stay codes: a `DictionaryVector` over the chunk's dictionary (whose
- *   bytes the reader charged to the query, ruling R5), one stable `dictionaryId` per dictionary.
+ *   bytes the reader charged to the query), one stable `dictionaryId` per dictionary.
  * - int64-family columns decode into the f64 `safe` representation when the pages prove it
  *   (`isSafe`), else into a BigInt64Array; decimals into the chunk's scale or per-slot scales, the
  *   int128 tier when the chunk needs it, specials when it has them.

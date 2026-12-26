@@ -17,13 +17,13 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { MemoryOpfs } from "../../testing/opfs-shim.js";
 import { ROOT_SLOT_OVERHEAD } from "../durable-format.js";
 import { Governor, type AdmitOptions, type Grant } from "../memory/governor.js";
-import { createLowerer } from "../lower/create.js";
 import { ProtocolClient } from "../owner/client.js";
-import { openNativeOwnerEngine } from "../owner/native.js";
-import { OwnerServer } from "../owner/server.js";
+import { openOwner as openNativeOwner } from "../owner/native-boot.js";
+import { ABANDONED_STREAM_MS } from "../owner/protocol.js";
 import { openIndexedDb } from "../storage/idb-like.js";
 import { createIndexedDbBackend } from "../storage/indexeddb.js";
 import { createOpfsBackend } from "../storage/opfs.js";
+import { openBackendSession, registerAccountingOpener } from "../storage/session-accounting.js";
 import { SMALL_ROOT_BYTES } from "../storage/root-memory.js";
 import { SimLocks } from "../storage/sim-disk.js";
 import { autocommit } from "../write/test-support.js";
@@ -87,7 +87,7 @@ for (const store of ["OPFS", "IndexedDB"] as const)
       const stop = new AbortController();
       const reason = new Error("the caller cancelled");
       const factory = new IDBFactory();
-      const backend =
+      const realBackend =
         store === "IndexedDB"
           ? createIndexedDbBackend({
               name: "target",
@@ -111,11 +111,9 @@ for (const store of ["OPFS", "IndexedDB"] as const)
         filler?: Grant | undefined;
         more?: Grant | undefined;
       } = { pressure: false, armed: false, published: false, cancelled: false };
-      const realOpen = backend.open.bind(backend);
       // The publish is durable, then its acknowledgement is lost as the caller cancels.
-      backend.open = async (...args: Parameters<typeof backend.open>) => {
-        const session = await realOpen(...args);
-        return new Proxy(session, {
+      const wrapSession = (session: Awaited<ReturnType<typeof realBackend.open>>) =>
+        new Proxy(session, {
           get(target, key) {
             if (key === "publish")
               return async (root: Uint8Array) => {
@@ -166,45 +164,40 @@ for (const store of ["OPFS", "IndexedDB"] as const)
               : value;
           },
         });
+      const backend: typeof realBackend = {
+        fence: realBackend.fence,
+        acquire: (options) => realBackend.acquire(options),
+        open: async (lease) => wrapSession(await realBackend.open(lease)),
+        scratch: (lease) => realBackend.scratch(lease),
       };
+      registerAccountingOpener(backend, async (lease, accounting) =>
+        wrapSession(await openBackendSession(realBackend, lease, accounting)),
+      );
       const open = async (capMiB: number) => {
-        const g = new Governor(capMiB * M);
-        const lease = await backend.acquire();
-        const engine = await openNativeOwnerEngine({
-          backend,
-          lease,
-          governor: g,
-          planner: createLowerer(),
-        });
-        // Advance no owner time: this tests cancellation at publication, not abandonment.
-        const now = Date.now();
-        const server = new OwnerServer(engine, {
-          ownerId: "root-read-budget",
-          epoch: lease.epoch,
-          build: "test",
-          abandonedStreamMs: 150_000,
-          now: () => now,
-        });
+        const owner = await openNativeOwner({ backend, memoryLimitBytes: capMiB * M });
+        owner.onReopenDue(() => undefined);
         const pair = new MessageChannel();
         const client = new ProtocolClient();
-        server.accept(pair.port1);
+        owner.accept(pair.port1);
         await client.connect(pair.port2);
         return {
-          g,
+          g: owner.governor,
           client,
           close: async () => {
             client.close();
-            const end = server.quiesce("closing");
-            await end.drained;
-            end.finish();
-            await engine.close();
-            pair.port1.close();
-            pair.port2.close();
-            await lease.release();
-            expect(g.usedBytes).toBe(0);
+            try {
+              await owner.close();
+            } finally {
+              pair.port1.close();
+              pair.port2.close();
+            }
+            expect(owner.governor.usedBytes).toBe(0);
           },
         };
       };
+      // Advance no owner time: this tests cancellation at publication, not abandonment.
+      const frozenNow = Date.now();
+      vi.spyOn(Date, "now").mockReturnValue(frozenNow);
       const first = await open(64);
       await first.client.query("create table t(v integer)");
       await first.client.query("insert into t values(-1)");
@@ -234,7 +227,7 @@ for (const store of ["OPFS", "IndexedDB"] as const)
           publicationChecks.push(grant);
           return grant;
         }
-        if (!seen.published || options.label !== "native owner startup") return admit(options);
+        if (!seen.published || options.label !== "owner startup") return admit(options);
         // And what the load released since: the reopen cannot fit.
         const left = g.capBytes - g.usedBytes;
         if (left > 0) {
@@ -283,7 +276,7 @@ for (const store of ["OPFS", "IndexedDB"] as const)
       }
     }, 180_000);
 
-// SNAPSHOT_BUSY_FINISH_SWEPT_AS_ABANDONED: at the fixture's 150 s cutoff the sweep currently
+// SNAPSHOT_BUSY_FINISH_SWEPT_AS_ABANDONED: at the abandoned-stream cutoff the sweep currently
 // answers AbortError ("Snapshot transport closed") and keeps row -1. It should reclaim only an
 // idle transport: Finish is still running, so import should succeed and replace -1 with 1.
 async function finishAtCutoff() {
@@ -291,21 +284,25 @@ async function finishAtCutoff() {
   const bytes = await snapshot(false);
   await seedOld(backend);
   let now = Date.now();
-  const target = await openOwner(backend, 64, () => now);
+  const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+  const target = await openOwner(backend, 64);
   const admit = target.g.admit.bind(target.g);
   let checks = 0;
   vi.spyOn(target.g, "admit").mockImplementation((options) => {
     // The second reservation is in beforePublish, while Finish is still in flight.
     if (options.label === "snapshot publication check" && ++checks === 2) {
-      now += 150_000;
-      vi.advanceTimersByTime(75_000); // the sweep runs at half the cutoff
+      now += ABANDONED_STREAM_MS;
+      vi.advanceTimersByTime(ABANDONED_STREAM_MS / 2); // the sweep runs at half the cutoff
     }
     return admit(options);
   });
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
   const result = await outcome(target.client.importSnapshot(bytes))
     .finally(() => target.close())
-    .finally(() => vi.useRealTimers());
+    .finally(() => {
+      vi.useRealTimers();
+      nowSpy.mockRestore();
+    });
   const rows = await freshRows(backend, 64);
   expect(checks, "the sweep ran in beforePublish").toBe(2);
   if (result !== "ok")

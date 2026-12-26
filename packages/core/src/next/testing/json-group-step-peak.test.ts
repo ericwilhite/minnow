@@ -2,7 +2,7 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { seedsFor } from "../../testing/seeds.js";
+import { seededExamples, seedsFor } from "../../testing/seeds.js";
 import {
   createReach,
   JSON_GROUP_STEP_REACH,
@@ -10,6 +10,7 @@ import {
 } from "../../testing/reach.js";
 import { JsonCampaign } from "./json-construct-history.test.fixture.js";
 import { stepHistory, retireStepHistories } from "./json-group-step-peak.test.fixture.js";
+
 let pg: PGlite;
 beforeAll(async () => {
   pg = new PGlite();
@@ -19,23 +20,37 @@ afterEach(retireStepHistories);
 afterAll(async () => {
   await pg.close();
 });
-describe.each(seedsFor("next-json-group-step-peak", [0xb740, 0xb741]))(
-  "step peak seed %i",
-  (seed) => {
-    for (const family of ["literal", "computed", "jsonb", "array"] as const)
-      for (let keys = 1; keys <= (family === "literal" || family === "computed" ? 16 : 4); keys++)
-        describe(`${family} ${String(keys)} keys at 16MiB`, () => {
-          const countState = JSON_GROUP_STEP_COUNTS_REACH[keys - 1];
-          if (!countState) throw new Error("Invalid semantic key-count dimension");
-          const reach = createReach<string>("JSON group step peak", [
-            ...JSON_GROUP_STEP_REACH,
-            countState,
-            ...(family === "literal" ? ["single input"] : []),
-          ]);
-          // Replay the same6-run RNG sequence per bounded body. Exactly ONE indexed
-          // history executes; the other5 only advance fast-check's original sequence.
-          // Across these6 bodies all4examples+2generated histories remain unchanged.
-          for (let slot = 0; slot < 6; slot++)
+
+const seeds = seedsFor("next-json-group-step-peak", [0xb740, 0xb741]);
+for (const family of ["literal", "computed", "jsonb", "array"] as const)
+  for (let keys = 1; keys <= (family === "literal" || family === "computed" ? 16 : 4); keys++)
+    describe(`${family} ${String(keys)} keys at 16MiB`, () => {
+      const countState = JSON_GROUP_STEP_COUNTS_REACH[keys - 1];
+      if (!countState) throw new Error("Invalid semantic key-count dimension");
+      const reach = createReach<string>("JSON group step peak", [
+        ...JSON_GROUP_STEP_REACH,
+        countState,
+        ...(family === "literal" ? ["single input"] : []),
+      ]);
+      const examples: Array<[number[], number, number, boolean, boolean, boolean]> = [
+        [
+          Array.from({ length: keys }, () => 65536),
+          family === "literal" ? 1 : 2,
+          0,
+          false,
+          false,
+          false,
+        ],
+        [Array.from({ length: keys }, () => 4681), 2, 65536, true, true, false],
+        [Array.from({ length: keys }, () => 4096), 17, 0, false, true, false],
+        [Array.from({ length: keys }, () => 2048), 3, 65536, false, false, true],
+      ];
+      for (const seed of seeds) {
+        const totalRuns = seededExamples(seed, seeds, 2, examples).numRuns;
+        describe(`seed ${String(seed)}`, () => {
+          // Replay the same RNG sequence per bounded body. Exactly ONE indexed history executes;
+          // the others only advance fast-check's sequence.
+          for (let slot = 0; slot < totalRuns; slot++)
             it(`history ${String(slot)}`, async () => {
               const campaign = new JsonCampaign();
               let seen = 0,
@@ -86,32 +101,18 @@ describe.each(seedsFor("next-json-group-step-peak", [0xb740, 0xb741]))(
                   },
                 ),
                 {
-                  seed,
-                  numRuns: 6,
+                  ...seededExamples(seed, seeds, 2, examples),
                   endOnFailure: true,
-                  examples: [
-                    [
-                      Array.from({ length: keys }, () => 65536),
-                      family === "literal" ? 1 : 2,
-                      0,
-                      false,
-                      false,
-                      false,
-                    ],
-                    [Array.from({ length: keys }, () => 4681), 2, 65536, true, true, false],
-                    [Array.from({ length: keys }, () => 4096), 17, 0, false, true, false],
-                    [Array.from({ length: keys }, () => 2048), 3, 65536, false, false, true],
-                  ],
                 },
               );
-              expect(seen).toBe(6);
+              expect(seen).toBe(totalRuns);
               expect(executed).toBe(1);
               await campaign.close();
             }, 120000);
-          it("Reach across all6histories", () => reach.assertReached());
         });
-  },
-);
+      }
+      it("Reach across all histories", () => reach.assertReached());
+    });
 
 // The former recycleLog/source-admission blockers are fixed on integrated main.
 // Keep their original six-wide stored shape as a permanent 16 MiB regression.

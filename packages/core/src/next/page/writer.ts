@@ -1,4 +1,3 @@
-import { pauseIfDue, type TaskWork } from "../task.js";
 /**
  * The streaming column-group writer: rows in (as vectors), one group's column chunks out, written
  * into the store's data space as they fill.
@@ -13,14 +12,14 @@ import { pauseIfDue, type TaskWork } from "../task.js";
  *   takes no more entries: later pages are plain too. The dictionary page is written at the end.
  *   Dictionary growth first takes free governor credit (never waiting), so the grant only turns
  *   a column plain under real memory pressure; readers handle such a mixed chunk per batch.
- * - `gzip` is for maintenance compaction only (ruling R15.5), never a memtable flush: varlen and
+ * - `gzip` is for maintenance compaction only, never a memtable flush: varlen and
  *   uuid pages ≥ 16 KiB are offered to gzip and kept at ≥ 2× (gzip.ts); after two misses in a row
  *   a column stops trying for the rest of the group. Readers keep gzip pages inflated in the
  *   inflated-page cache (inflated-cache.ts), so a page inflates once per cache residency.
  * - A chunk is `[pages][dictionary page][directory]`, back to back in one extent. Its directory
  *   `BlobRef` and its distinct sketch `BlobRef` (a range of the directory blob) live in it too.
  *
- * ## Placement (storage/extents.ts; rulings R15.1, R15.2)
+ * ## Placement (storage/extents.ts)
  * - The caller hands in one `ExtentWriter` (it publishes or aborts it). A chunk stays in memory
  *   until it passes `inlineBytes` (default 8 KiB). Chunks still that small at `finish` are packed
  *   into one shared extent (their `ColumnChunk.data` is that extent; page offsets are relative to
@@ -50,6 +49,7 @@ import { pauseIfDue, type TaskWork } from "../task.js";
  *   every value's own scale. Coefficients of at most 128 bits are stored in every form; larger ones
  *   (only a `bigint[]` can hold one) raise `UnsupportedPageLayoutError` (no stored form yet).
  */
+import { pauseIfDue, type TaskWork } from "../task.js";
 import type { ChunkData, ColumnChunk, PageEntry, StatValue } from "../format/manifest.js";
 import { PageEncoding } from "../format/manifest.js";
 import { xxHash32 } from "../hash/xxhash32.js";
@@ -134,7 +134,7 @@ export interface GroupWriterOptions extends TaskWork {
   readonly rawPageBytes?: number;
   readonly inlineBytes?: number;
   /**
-   * Maintenance compaction only (ruling R15.5): offer large varlen and uuid pages to gzip. A
+   * Maintenance compaction only: offer large varlen and uuid pages to gzip. A
    * memtable flush never sets it. Default false.
    */
   readonly gzip?: boolean;
@@ -833,7 +833,7 @@ class FloatWriter extends ColumnWriter {
     else {
       // A constant or dictionary vector expanded as raw words, never through a JS number: an
       // engine may store any NaN for a Number (ECMAScript NumericToRawBytes), so a NaN's
-      // payload survives only as bits (review B2-p2i-2 #2).
+      // payload survives only as bits.
       const words = this.values.BYTES_PER_ELEMENT / 4;
       const source = new Uint32Array(
         data.values.buffer,
@@ -1029,9 +1029,9 @@ class DecimalWriter extends ColumnWriter {
   }
 
   /**
-   * Normalized bounds of a mixed-scale page (ruling R15.10): the sort keys (keys/key-encoding.ts:
+   * Normalized bounds of a mixed-scale page: the sort keys (keys/key-encoding.ts:
    * value order, scale ignored, specials in PostgreSQL's order) of its least and greatest values,
-   * chosen by comparing those exact key bytes, never an approximation (B2-2 #1).
+   * chosen by comparing those exact key bytes, never an approximation.
    */
   #mixedBounds(scales: Uint16Array): [Uint8Array, Uint8Array] {
     const validity = this.pageValidity;
@@ -1889,7 +1889,6 @@ export class GroupWriter {
     };
   }
 
-  /** Appends the dictionary, directory and sketch of one column through `append`. */
   /**
    * Appends the dictionary, directory and sketch of one column through `append`. `base` is the
    * extent offset where the chunk's data starts (0 for its own extent, its place in a pack): page

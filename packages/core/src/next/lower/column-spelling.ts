@@ -16,6 +16,7 @@ import { identifierSource } from "../../engine/identifier-sources.js";
 import { rowFieldSource } from "../../engine/json-call-sources.js";
 import { NUL } from "../../engine/minted-names.js";
 import type { CompiledQuery, Expression, WindowSpec } from "../../plan/model.js";
+import { physicalTypeOfSql, type SqlType } from "../ir/functions.js";
 import type { PhysicalType } from "../types.js";
 
 /** Column types by table or view name, then by column. */
@@ -320,32 +321,22 @@ function samePartitionKeyPhysicalType(a: PhysicalType, b: PhysicalType): boolean
   return true;
 }
 
+const MERGED_SQL_TYPES = new Set<SqlType>([
+  "int2",
+  "int4",
+  "int8",
+  "float4",
+  "float8",
+  "numeric",
+  "text",
+  "date",
+  "timestamp",
+  "timestamptz",
+]);
+
 function physicalTypeOfMerged(merged: MergedJoinType | undefined): PhysicalType | undefined {
-  if (merged === undefined) return undefined;
-  switch (merged.tag) {
-    case "int2":
-      return { kind: "int32", bits: 16 };
-    case "int4":
-      return { kind: "int32", bits: 32 };
-    case "int8":
-      return { kind: "int64" };
-    case "float4":
-      return { kind: "float32" };
-    case "float8":
-      return { kind: "float64" };
-    case "numeric":
-      return { kind: "decimal", precision: null, scale: null };
-    case "text":
-      return { kind: "text" };
-    case "date":
-      return { kind: "date" };
-    case "timestamp":
-      return { kind: "timestamp", zoned: false };
-    case "timestamptz":
-      return { kind: "timestamp", zoned: true };
-    default:
-      return undefined;
-  }
+  if (merged === undefined || !MERGED_SQL_TYPES.has(merged.tag)) return undefined;
+  return physicalTypeOfSql(merged.tag);
 }
 
 function hasNonByteCollation(expr: Expression): boolean {

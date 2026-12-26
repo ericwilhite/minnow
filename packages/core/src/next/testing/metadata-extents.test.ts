@@ -19,7 +19,7 @@ import {
   spoolExtents,
 } from "../storage/metadata-extents.js";
 import { countingBudget } from "../storage/space-test-support.js";
-import { ScriptedMetadataPages } from "./metadata-test-support.js";
+import { ScriptedMetadataPages } from "../storage/metadata-test-support.js";
 
 const reach = createReach("private extent streams", METADATA_EXTENTS_REACH);
 const faultReach = createReach("metadata native write faults", METADATA_WRITE_FAULT_REACH);

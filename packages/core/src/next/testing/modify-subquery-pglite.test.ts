@@ -75,152 +75,136 @@ const BASE_SCHEMA = [
   "INSERT INTO adjustments VALUES (1, 1, 5, 'bonus'), (2, 2, 10, 'promo'), (3, 3, 15, 'manual'), (4, 5, 20, 'manual')",
 ];
 
-describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", () => {
-  it("UPDATE with correlated WHERE EXISTS (including multiple inner matches)", async () => {
-    await runDiff(
-      BASE_SCHEMA,
+const CUSTOMER_CHECK = ["SELECT id, name, status, score FROM customers ORDER BY id"] as const;
+
+const BASE_DIFF_CASES: ReadonlyArray<{
+  readonly name: string;
+  readonly mutations: ReadonlyArray<string | { readonly sql: string; readonly returning: boolean }>;
+}> = [
+  {
+    name: "UPDATE with correlated WHERE EXISTS (including multiple inner matches)",
+    mutations: [
       "UPDATE customers SET status = 'has_orders' WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = customers.id)",
-      ["SELECT id, name, status, score FROM customers ORDER BY id"],
-    );
-  });
-
-  it("UPDATE with aliased target and correlated WHERE EXISTS + RETURNING", async () => {
-    await runDiff(
-      BASE_SCHEMA,
-      "UPDATE customers AS c SET score = COALESCE(c.score, 0) + 100 WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id AND o.tag = 'vip') RETURNING c.id, c.score",
-      ["SELECT id, name, status, score FROM customers ORDER BY id"],
-      true,
-    );
-  });
-
-  it("UPDATE with correlated WHERE NOT EXISTS (NULL join keys and empty inner table)", async () => {
-    await runDiff(
-      BASE_SCHEMA,
+    ],
+  },
+  {
+    name: "UPDATE with aliased target and correlated WHERE EXISTS + RETURNING",
+    mutations: [
+      {
+        sql: "UPDATE customers AS c SET score = COALESCE(c.score, 0) + 100 WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id AND o.tag = 'vip') RETURNING c.id, c.score",
+        returning: true,
+      },
+    ],
+  },
+  {
+    name: "UPDATE with correlated WHERE NOT EXISTS (NULL join keys and empty inner table)",
+    mutations: [
       "UPDATE customers SET status = 'no_orders' WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = customers.id)",
-      ["SELECT id, name, status, score FROM customers ORDER BY id"],
-    );
-    await runDiff(
-      BASE_SCHEMA,
       "UPDATE customers SET status = 'all_unmatched' WHERE NOT EXISTS (SELECT 1 FROM empty_orders eo WHERE eo.customer_id = customers.id)",
-      ["SELECT id, name, status, score FROM customers ORDER BY id"],
-    );
-    await runDiff(
-      BASE_SCHEMA,
       "UPDATE customers SET status = 'none_matched' WHERE EXISTS (SELECT 1 FROM empty_orders eo WHERE eo.customer_id = customers.id)",
-      ["SELECT id, name, status, score FROM customers ORDER BY id"],
-    );
-  });
-
-  it("UPDATE with correlated scalar subquery in WHERE", async () => {
-    await runDiff(
-      BASE_SCHEMA,
+    ],
+  },
+  {
+    name: "UPDATE with correlated scalar subquery in WHERE",
+    mutations: [
       "UPDATE customers SET status = 'exact_match' WHERE score = (SELECT MAX(o.amount) FROM orders o WHERE o.customer_id = customers.id)",
-      ["SELECT id, name, status, score FROM customers ORDER BY id"],
-    );
-  });
-
-  it("UPDATE with subqueries in both SET and WHERE", async () => {
-    await runDiff(
-      BASE_SCHEMA,
-      "UPDATE customers SET score = (SELECT SUM(o.amount) FROM orders o WHERE o.customer_id = customers.id) WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = customers.id) RETURNING id, score",
-      ["SELECT id, name, status, score FROM customers ORDER BY id"],
-      true,
-    );
-  });
-
-  it("UPDATE with WHERE IN and NOT IN subqueries (including NULLs and empty inner table)", async () => {
-    await runDiff(
-      BASE_SCHEMA,
+    ],
+  },
+  {
+    name: "UPDATE with subqueries in both SET and WHERE",
+    mutations: [
+      {
+        sql: "UPDATE customers SET score = (SELECT SUM(o.amount) FROM orders o WHERE o.customer_id = customers.id) WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = customers.id) RETURNING id, score",
+        returning: true,
+      },
+    ],
+  },
+  {
+    name: "UPDATE with WHERE IN and NOT IN subqueries (including NULLs and empty inner table)",
+    mutations: [
       "UPDATE customers SET status = 'in_orders' WHERE id IN (SELECT customer_id FROM orders)",
-      ["SELECT id, name, status, score FROM customers ORDER BY id"],
-    );
-    // orders.customer_id contains NULL, so NOT IN must match zero rows (PostgreSQL 3VL).
-    await runDiff(
-      BASE_SCHEMA,
+      // orders.customer_id contains NULL, so NOT IN must match zero rows (PostgreSQL 3VL).
       "UPDATE customers SET status = 'not_in_orders' WHERE id NOT IN (SELECT customer_id FROM orders)",
-      ["SELECT id, name, status, score FROM customers ORDER BY id"],
-    );
-    // Empty inner table: NOT IN matches all rows.
-    await runDiff(
-      BASE_SCHEMA,
+      // Empty inner table: NOT IN matches all rows.
       "UPDATE customers SET status = 'not_in_empty' WHERE id NOT IN (SELECT customer_id FROM empty_orders)",
-      ["SELECT id, name, status, score FROM customers ORDER BY id"],
-    );
-  });
-
-  it("UPDATE ... FROM with correlated WHERE EXISTS and RETURNING", async () => {
-    await runDiff(
-      BASE_SCHEMA,
-      "UPDATE customers c SET score = COALESCE(c.score, 0) + a.delta FROM adjustments a WHERE c.id = a.customer_id AND EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id) RETURNING c.id, c.score",
-      ["SELECT id, name, status, score FROM customers ORDER BY id"],
-      true,
-    );
-  });
-
-  it("DELETE with correlated WHERE EXISTS (multiple inner matches without duplicate target errors)", async () => {
-    await runDiff(
-      BASE_SCHEMA,
-      "DELETE FROM customers WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = customers.id) RETURNING id, name",
-      ["SELECT id, name, status, score FROM customers ORDER BY id"],
-      true,
-    );
-  });
-
-  it("DELETE with correlated WHERE NOT EXISTS (NULL join keys and empty inner table)", async () => {
-    await runDiff(
-      BASE_SCHEMA,
-      "DELETE FROM customers WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = customers.id) RETURNING id, name",
-      ["SELECT id, name, status, score FROM customers ORDER BY id"],
-      true,
-    );
-    await runDiff(
-      BASE_SCHEMA,
+    ],
+  },
+  {
+    name: "UPDATE ... FROM with correlated WHERE EXISTS and RETURNING",
+    mutations: [
+      {
+        sql: "UPDATE customers c SET score = COALESCE(c.score, 0) + a.delta FROM adjustments a WHERE c.id = a.customer_id AND EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id) RETURNING c.id, c.score",
+        returning: true,
+      },
+    ],
+  },
+  {
+    name: "DELETE with correlated WHERE EXISTS (multiple inner matches without duplicate target errors)",
+    mutations: [
+      {
+        sql: "DELETE FROM customers WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = customers.id) RETURNING id, name",
+        returning: true,
+      },
+    ],
+  },
+  {
+    name: "DELETE with correlated WHERE NOT EXISTS (NULL join keys and empty inner table)",
+    mutations: [
+      {
+        sql: "DELETE FROM customers WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = customers.id) RETURNING id, name",
+        returning: true,
+      },
       "DELETE FROM customers WHERE NOT EXISTS (SELECT 1 FROM empty_orders eo WHERE eo.customer_id = customers.id)",
-      ["SELECT id, name, status, score FROM customers ORDER BY id"],
-    );
-    await runDiff(
-      BASE_SCHEMA,
       "DELETE FROM customers WHERE EXISTS (SELECT 1 FROM empty_orders eo WHERE eo.customer_id = customers.id)",
-      ["SELECT id, name, status, score FROM customers ORDER BY id"],
-    );
-  });
-
-  it("DELETE with correlated scalar subquery in WHERE", async () => {
-    await runDiff(
-      BASE_SCHEMA,
-      "DELETE FROM customers c WHERE c.score = (SELECT MIN(o.amount) FROM orders o WHERE o.customer_id = c.id) RETURNING c.id",
-      ["SELECT id, name, status, score FROM customers ORDER BY id"],
-      true,
-    );
-  });
-
-  it("DELETE with WHERE IN and NOT IN subqueries (NULLs and empty inner table)", async () => {
-    await runDiff(
-      BASE_SCHEMA,
-      "DELETE FROM customers WHERE id IN (SELECT customer_id FROM orders WHERE tag = 'vip') RETURNING id",
-      ["SELECT id, name, status, score FROM customers ORDER BY id"],
-      true,
-    );
-    await runDiff(
-      BASE_SCHEMA,
+    ],
+  },
+  {
+    name: "DELETE with correlated scalar subquery in WHERE",
+    mutations: [
+      {
+        sql: "DELETE FROM customers c WHERE c.score = (SELECT MIN(o.amount) FROM orders o WHERE o.customer_id = c.id) RETURNING c.id",
+        returning: true,
+      },
+    ],
+  },
+  {
+    name: "DELETE with WHERE IN and NOT IN subqueries (NULLs and empty inner table)",
+    mutations: [
+      {
+        sql: "DELETE FROM customers WHERE id IN (SELECT customer_id FROM orders WHERE tag = 'vip') RETURNING id",
+        returning: true,
+      },
       "DELETE FROM customers WHERE id NOT IN (SELECT customer_id FROM orders)",
-      ["SELECT id, name, status, score FROM customers ORDER BY id"],
-    );
-    await runDiff(
-      BASE_SCHEMA,
       "DELETE FROM customers WHERE id NOT IN (SELECT customer_id FROM empty_orders)",
-      ["SELECT id, name, status, score FROM customers ORDER BY id"],
-    );
-  });
+    ],
+  },
+  {
+    name: "DELETE ... USING with correlated WHERE EXISTS and RETURNING",
+    mutations: [
+      {
+        sql: "DELETE FROM customers c USING adjustments a WHERE c.id = a.customer_id AND EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id AND o.amount >= 20) RETURNING c.id, c.name",
+        returning: true,
+      },
+    ],
+  },
+  {
+    name: "UPDATE and DELETE with unqualified outer column correlation",
+    mutations: [
+      "UPDATE customers SET status = 'matched_score' WHERE EXISTS (SELECT 1 FROM orders o WHERE o.amount = score)",
+      "DELETE FROM customers WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.amount = score)",
+    ],
+  },
+];
 
-  it("DELETE ... USING with correlated WHERE EXISTS and RETURNING", async () => {
-    await runDiff(
-      BASE_SCHEMA,
-      "DELETE FROM customers c USING adjustments a WHERE c.id = a.customer_id AND EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id AND o.amount >= 20) RETURNING c.id, c.name",
-      ["SELECT id, name, status, score FROM customers ORDER BY id"],
-      true,
-    );
-  });
+describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", () => {
+  for (const entry of BASE_DIFF_CASES)
+    it(entry.name, async () => {
+      for (const mutation of entry.mutations) {
+        const sql = typeof mutation === "string" ? mutation : mutation.sql;
+        const returning = typeof mutation === "string" ? false : mutation.returning;
+        await runDiff(BASE_SCHEMA, sql, CUSTOMER_CHECK, returning);
+      }
+    });
 
   it("UPDATE with SET DEFAULT and correlated WHERE EXISTS", async () => {
     await runDiff(
@@ -232,19 +216,6 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       ],
       "UPDATE items SET label = DEFAULT WHERE EXISTS (SELECT 1 FROM flags f WHERE f.grp = items.grp)",
       ["SELECT id, label, grp FROM items ORDER BY id"],
-    );
-  });
-
-  it("UPDATE and DELETE with unqualified outer column correlation", async () => {
-    await runDiff(
-      BASE_SCHEMA,
-      "UPDATE customers SET status = 'matched_score' WHERE EXISTS (SELECT 1 FROM orders o WHERE o.amount = score)",
-      ["SELECT id, name, status, score FROM customers ORDER BY id"],
-    );
-    await runDiff(
-      BASE_SCHEMA,
-      "DELETE FROM customers WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.amount = score)",
-      ["SELECT id, name, status, score FROM customers ORDER BY id"],
     );
   });
 

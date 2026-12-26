@@ -322,8 +322,8 @@ export class NativeCommandChecks {
         scope = this.scope,
         out = this.#out ?? invalid();
       return targets.capture(async function* (captureSignal) {
-        // Linked for this capture (next/signals.ts): one per changed parent row of a cascade
-        // (#84 review: an `AbortSignal.any` per parent). Checked from its sources, released here.
+        // Linked for this capture (next/signals.ts), one per changed parent row of a cascade,
+        // checked from its sources and released on exit.
         const linked = linkSignals([stop, captureSignal]),
           combined = linked.signal;
         try {

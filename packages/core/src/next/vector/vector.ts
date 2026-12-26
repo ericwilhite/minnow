@@ -3,7 +3,7 @@
  * uses. The push protocol that moves batches between operators is exec/pipeline.ts.
  *
  * ## Shapes
- * - A `Batch` is up to `BATCH_ROWS` rows and about `BATCH_TARGET_BYTES` bytes (`batchRowsFor`):
+ * - A `Batch` is up to `BATCH_ROWS` rows and about `BATCH_TARGET_BYTES` bytes:
  *   an explicit terminal recycling export may target up to twice that byte budget, bounded by
  *   its result grant and credits. There is one `Vector` per column plus an optional `Selection`
  *   naming the active rows. Rows outside the
@@ -64,19 +64,6 @@ import { int128At, smallInt128 } from "./int128.js";
 export const BATCH_ROWS = 2048;
 /** Target bytes of one batch across all its columns; wide rows get fewer rows. */
 export const BATCH_TARGET_BYTES = 1024 * 1024;
-
-/**
- * Rows per batch for rows of about `rowBytes` bytes (all columns, including varlen estimates):
- * at most `BATCH_ROWS`, at most `BATCH_TARGET_BYTES` in total, a multiple of 64 when ≥ 64, and
- * at least 1.
- */
-export function batchRowsFor(rowBytes: number): number {
-  if (!(rowBytes > 0)) return BATCH_ROWS;
-  const rows = Math.floor(BATCH_TARGET_BYTES / rowBytes);
-  if (rows >= BATCH_ROWS) return BATCH_ROWS;
-  if (rows >= 64) return rows - (rows % 64);
-  return Math.max(1, rows);
-}
 
 /** A validity bitmap: bit `i % 32` of word `i >>> 5`, set = valid. */
 export type Validity = Uint32Array;

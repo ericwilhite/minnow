@@ -37,7 +37,7 @@
  */
 import { mint } from "../../engine/minted-names.js";
 import type { CatalogView } from "../access/catalog.js";
-import { VOLATILE_FUNCTIONS } from "../ir/functions.js";
+import { VOLATILE_OR_SEQUENCE_FUNCTIONS } from "../ir/functions.js";
 import type { AggregateCall, OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
 import { samePhysicalType, type PhysicalType } from "../types.js";
 import { groupDistinctArguments } from "./distinct-aggregates.js";
@@ -48,16 +48,6 @@ import { conjunctsOf } from "./tree.js";
 type JoinRel = Extract<Rel, { op: "join" }>;
 type AggregateRel = Extract<Rel, { op: "aggregate" }>;
 type ProjectRel = Extract<Rel, { op: "project" }>;
-
-/** Volatile or sequence-sensitive functions that must never be reordered or dropped. */
-export const VOLATILE_FNS: ReadonlySet<string> = new Set([
-  ...VOLATILE_FUNCTIONS,
-  "currval",
-  "lastval",
-  "setval",
-  "clock_timestamp",
-  "timeofday",
-]);
 
 /** Functions that never throw on any valid typed input (assuming non-throwing args). */
 const NON_THROWING_CALL_FNS: ReadonlySet<string> = new Set(["coalesce", "nullif"]);
@@ -155,7 +145,7 @@ export function isPureNonVolatileExpr(expr: ScalarExpr, initSlots: ReadonlySet<n
       return expr.args.every((arg) => isPureNonVolatileExpr(arg, initSlots));
     case "call":
       return (
-        !VOLATILE_FNS.has(expr.fn) &&
+        !VOLATILE_OR_SEQUENCE_FUNCTIONS.has(expr.fn) &&
         expr.args.every((arg) => isPureNonVolatileExpr(arg, initSlots))
       );
     case "case":
