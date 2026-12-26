@@ -164,8 +164,10 @@ for the semver and stored-format compatibility policy.
 - **Lost connections.** A statement from a transaction whose connection ended is now always refused with
   `SessionLostError` when it is retried. Before, it could run outside its transaction.
 - **`close()`.** `db.close()` drops a transaction that has not started yet, also one that waits for
-  another tab's transaction, and its promise rejects. `close()` rejects with `StoreQuotaError` if
-  commits with relaxed durability cannot be stored.
+  another tab's transaction, and its promise rejects. `close()` never succeeds when commits with
+  relaxed durability may be lost: it waits for slow storage, and rejects when storage is full
+  (`StoreQuotaError`), storage stops answering (`StorageUnresponsiveError`) or the worker does
+  (`OutcomeUnknownError`).
 - **Imports that were stored but reported as not stored.** If the imported database was stored but a
   later step failed, `importSnapshot()` now fails with `ImportPublishedError`
   (`MINNOW_IMPORT_PUBLISHED`, SQLSTATE `40003`, `mayHavePublished: true`, `retryable: false`). Before, it
@@ -422,6 +424,13 @@ for the semver and stored-format compatibility policy.
 - **Errors in your listeners (`@minnowdb/core`).** An error thrown by a `liveQuery()` subscriber or an
   `onStatusChange()` listener was dropped without a word. It is now reported with `reportError()`, as the
   browser does for event listeners. The other listeners still run.
+- **Storage that stops answering (`@minnowdb/core`).** When IndexedDB stopped answering while a
+  database was open, as Safari does now and then, writes and `db.close()` waited for ever. After 30
+  seconds without a sign of life they now fail with the new `StorageUnresponsiveError`, whose
+  `effect` says whether the write may be stored, and the database can be opened again. A
+  `db.transaction()` that loses its owner this way fails at once and does not wait for the next one.
+  Slow storage, a paused tab, or a sleeping computer does not cause it. See
+  [Storage that stops answering](/docs/engine/errors#storage-that-stops-answering).
 - **Tabs and connections (`@minnowdb/core`).** Safari recovers from a frozen database worker and no
   longer stalls when tabs reload. A hung owner is also found when the computer's clock is set back;
   before, requests could wait for as long as the clock had moved. A write whose connection ended with

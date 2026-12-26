@@ -1003,6 +1003,13 @@
               ]
             },
             {
+              "name": "StorageUnresponsiveError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class StorageUnresponsiveError extends MinnowError {\n    readonly code = \"MINNOW_STORAGE_UNRESPONSIVE\";\n    readonly name = \"StorageUnresponsiveError\";\n    readonly silentMs: number;\n    readonly effect: \"none\" | \"unknown\";\n    constructor(silentMs: number, effect?: \"none\" | \"unknown\", options?: ErrorOptions);\n}"
+              ]
+            },
+            {
               "name": "StoreConflictError",
               "kind": "type-and-value",
               "declarations": [
@@ -2185,6 +2192,13 @@
               ]
             },
             {
+              "name": "StorageUnresponsiveError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class StorageUnresponsiveError extends MinnowError {\n    readonly code = \"MINNOW_STORAGE_UNRESPONSIVE\";\n    readonly name = \"StorageUnresponsiveError\";\n    readonly silentMs: number;\n    readonly effect: \"none\" | \"unknown\";\n    constructor(silentMs: number, effect?: \"none\" | \"unknown\", options?: ErrorOptions);\n}"
+              ]
+            },
+            {
               "name": "StoreConflictError",
               "kind": "type-and-value",
               "declarations": [
@@ -3113,7 +3127,7 @@
               "name": "OwnerLease",
               "kind": "type",
               "declarations": [
-                "export interface OwnerLease {\n    readonly epoch: number;\n    readonly signal: AbortSignal;\n    release(): Promise<ReleaseReport | void>;\n}"
+                "export interface OwnerLease {\n    readonly epoch: number;\n    readonly signal: AbortSignal;\n    onUnresponsive?(listener: (error: StorageUnresponsiveError) => void): void;\n    release(): Promise<ReleaseReport | void>;\n}"
               ]
             },
             {

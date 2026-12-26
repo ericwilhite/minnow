@@ -62,7 +62,13 @@ import type {
   RunOutcome,
   SyncRun,
 } from "./engine.js";
-import { quotaRefusal, type StoreQuotaError } from "../storage-errors.js";
+import {
+  forRequest,
+  quotaRefusal,
+  storageUnresponsive,
+  type StorageUnresponsiveError,
+  type StoreQuotaError,
+} from "../storage-errors.js";
 import { IdleTransactionTimer } from "./engine.js";
 import {
   CancelledError,
@@ -210,6 +216,8 @@ interface QueuedRequest {
   readonly rollback: boolean;
   /** The same request was already here, running or queued, when this one came. */
   readonly repeats: boolean;
+  /** Sent again after a reconnect: an earlier owner may have run it. */
+  readonly retry: boolean;
   cancelled: boolean;
   close: boolean;
   /** Already answered with this refusal (#refuseBehindCursor): its turn does nothing. */
@@ -536,6 +544,9 @@ export class OwnerServer {
       connection.post({ t: "diagnostic", kind, context, error: wire });
   }
 
+  /** Set once storage stopped answering: what this owner tells the requests it leaves. */
+  silentStorage: StorageUnresponsiveError | null = null;
+
   /** The refusal, once this owner's storage is full. */
   storageFull: StoreQuotaError | null = null;
 
@@ -559,13 +570,16 @@ export class OwnerServer {
   /**
    * Reports a sticky write-path or extent-space failure once: broadcasts a `maintenance`
    * diagnostic when `context` is provided and invokes `onFatal` so the host steps down cleanly
-   * instead of wedging while holding its locks.
+   * instead of wedging while holding its locks. When storage stopped answering, it does so a turn
+   * later: the requests that waited for it end now and answer first (`end` answers the others).
    */
   reportFatal(error: unknown, context?: string): void {
     if (this.#fatalReported || this.#steppingDown !== null) return;
     this.#fatalReported = true;
     if (context !== undefined) this.broadcastDiagnostic("maintenance", context, error);
-    this.#options.onFatal?.(error);
+    this.silentStorage = storageUnresponsive(error);
+    if (this.silentStorage === null) this.#options.onFatal?.(error);
+    else setTimeout(() => this.#options.onFatal?.(error), 0);
   }
 
   /** Checks for a sticky background write-path or extent-space failure and triggers recovery. */
@@ -766,7 +780,13 @@ class Connection {
           : [];
       this.post({ t: "value", seq: request.seq, value }, transfer, true);
     } catch (error) {
-      this.post({ t: "error", seq: request.seq, error: toWireError(error) });
+      // An import's own errors already say whether it published; any other published nothing.
+      const said = errorCode(error).startsWith("MINNOW_IMPORT_");
+      this.post({
+        t: "error",
+        seq: request.seq,
+        error: toWireError(said ? error : forRequest(error, "none")),
+      });
       if (isFatalWriteFailure(error)) this.#server.reportFatal(error);
     } finally {
       this.#running.delete(request.seq);
@@ -1297,6 +1317,7 @@ class Connection {
       session: slot.id,
       ending,
       rollback,
+      retry: request.retry,
       repeats:
         this.#queued.has(request.seq) ||
         this.#server.inFlight.has(`${this.clientId}:${String(request.seq)}`),
@@ -1914,7 +1935,7 @@ class Connection {
         this.post({
           t: "error",
           seq: request.seq,
-          error: toWireError(error),
+          error: toWireError(forRequest(error, "none")),
         });
         if (isFatalWriteFailure(error)) this.#server.reportFatal(error);
         return;
@@ -1925,7 +1946,11 @@ class Connection {
         this.#prepare(request, session);
       } catch (error) {
         this.#finishLedger(request, planned, before, session, null, true, error);
-        this.post({ t: "error", seq: request.seq, error: toWireError(error) });
+        this.post({
+          t: "error",
+          seq: request.seq,
+          error: toWireError(forRequest(error, "none")),
+        });
         if (isFatalWriteFailure(error)) this.#server.reportFatal(error);
       }
       return;
@@ -1936,7 +1961,11 @@ class Connection {
         this.#subscribeLive(request);
       } catch (error) {
         this.#finishLedger(request, planned, before, session, null, true, error);
-        this.post({ t: "error", seq: request.seq, error: toWireError(error) });
+        this.post({
+          t: "error",
+          seq: request.seq,
+          error: toWireError(forRequest(error, "none")),
+        });
         if (isFatalWriteFailure(error)) this.#server.reportFatal(error);
       }
       return;
@@ -2651,6 +2680,8 @@ class Connection {
   }
 
   #mapError(error: unknown, running: Running): unknown {
+    if (storageUnresponsive(error) !== null)
+      return forRequest(error, running.run?.reachedCommit === true ? "unknown" : "none");
     if (running.lost !== null) return running.lost;
     if (
       running.cancelled &&
@@ -2985,6 +3016,8 @@ class Connection {
     keepPort = false,
   ): void {
     if (this.#state === "closed") return;
+    const silent = this.#server.silentStorage;
+    if (silent !== null && keepPort) this.#answerAll(silent);
     this.#state = "closed";
     for (const handle of this.#live.values()) handle.close();
     this.#live.clear();
@@ -3038,6 +3071,18 @@ class Connection {
     this.#server.dropped(this);
     this.#port.onmessage = null;
     if (!keepPort) this.#port.close?.();
+  }
+
+  /** Answers what still runs or waits its turn, as `end` leaves it: past the commit point or not. */
+  #answerAll(silent: StorageUnresponsiveError): void {
+    const answer = (seq: number, effect: "none" | "unknown") => {
+      this.post({ t: "error", seq, error: toWireError(forRequest(silent, effect)) });
+    };
+    for (const [seq, running] of this.#running)
+      answer(seq, running.run?.reachedCommit === true ? "unknown" : "none");
+    for (const [seq, queued] of this.#queued)
+      if (!queued.refused && !this.#running.has(seq))
+        answer(seq, queued.retry || queued.repeats ? "unknown" : "none");
   }
 
   /** A closed connection has drained only after its tasks AND their session cleanup finished. */

@@ -6626,6 +6626,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return this.#full;
   }
 
+  /** Commits acknowledged under relaxed durability are in memory only. */
+  get owesCommits(): boolean {
+    return this.durability === "relaxed" && this.durableLsn < this.appliedLsn;
+  }
+
   get unsavedCommits(): StoreQuotaError | null {
     return this.#appender.unsaved ? this.#full : null;
   }
@@ -9273,8 +9278,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     try {
       if (this.#appender.failure === null) await this.#appender.close();
       // Relaxed commits a failed log never stored: their callers were told they had committed.
-      else if (this.durability === "relaxed" && this.durableLsn < this.appliedLsn)
-        throw this.#appender.failure;
+      else if (this.owesCommits) throw this.#appender.failure;
     } finally {
       this.keys.close();
       this.#currentPin?.release();

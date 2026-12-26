@@ -68,8 +68,10 @@ export interface IdbStoreLike {
 
 export interface IdbTransactionLike {
   store(name: string): IdbStoreLike;
-  /** Aborts: the transaction's promise rejects with `reason`. */
+  /** Aborts: the transaction's promise rejects with `reason`, and no callback runs any more. */
   abort(reason: Error): void;
+  /** Calls `heard` whenever one of its requests, issued from now on, ends: it is alive. */
+  onProgress?(heard: () => void): void;
 }
 
 export interface IdbDatabaseLike {
@@ -260,6 +262,7 @@ export async function openIndexedDb(factory: IDBFactory, name: string): Promise<
       }
       return new Promise<void>((resolve, reject) => {
         let failure: Error | null = null;
+        let heard: (() => void) | null = null;
         let tx: IDBTransaction;
         try {
           tx = database.transaction([...stores], mode, { durability });
@@ -287,6 +290,9 @@ export async function openIndexedDb(factory: IDBFactory, name: string): Promise<
         const guarded =
           <T>(then: (value: T) => void) =>
           (value: T) => {
+            heard?.();
+            // Given up: the caller may use the buffers of its callbacks for something else.
+            if (failure !== null) return;
             try {
               then(value);
             } catch (error) {
@@ -335,23 +341,28 @@ export async function openIndexedDb(factory: IDBFactory, name: string): Promise<
               request.onsuccess = () => guarded(then)(request.result?.value);
             },
             put(key, value) {
-              store.put(value, key);
+              store.put(value, key).onsuccess = heard;
             },
             delete(key) {
-              store.delete(key);
+              store.delete(key).onsuccess = heard;
             },
             deleteRange(range) {
               const bounds = keyRange(range);
-              if (bounds === null) store.clear();
-              else store.delete(bounds);
+              (bounds === null ? store.clear() : store.delete(bounds)).onsuccess = heard;
             },
             clear() {
-              store.clear();
+              store.clear().onsuccess = heard;
             },
           };
         };
         try {
-          body({ store: wrap, abort: fail });
+          body({
+            store: wrap,
+            abort: fail,
+            onProgress(listener) {
+              heard = listener;
+            },
+          });
         } catch (error) {
           fail(error);
         }
