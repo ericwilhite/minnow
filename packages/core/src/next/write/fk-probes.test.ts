@@ -1,6 +1,6 @@
 /**
- * Review B3-p2b-1 findings 1 and 2: the reviewer's foreign-key probes, as tests (the generated
- * coverage is fk-generated.test.ts).
+ * Focused foreign-key action edge cases against PostgreSQL (generated coverage lives in
+ * `fk-generated.test.ts`).
  */
 import { PGlite } from "@electric-sql/pglite";
 import { expect, it } from "vitest";
@@ -75,7 +75,7 @@ async function sorted(path: WritePathImpl, table: number) {
   return rows.sort((a, b) => Number(a[0]) - Number(b[0]));
 }
 
-it("review: overlapping old/new parent keys follow PG", async () => {
+it("overlapping old/new parent keys follow PG", async () => {
   const pg = await PGlite.create();
   const h = new Harness();
   const path = await h.open();
@@ -105,7 +105,7 @@ it("review: overlapping old/new parent keys follow PG", async () => {
   }
 }, 60000);
 
-it("review: diamond delete cascade", async () => {
+it("diamond delete cascade", async () => {
   const h = new Harness();
   const path = await h.open();
   try {
@@ -143,7 +143,7 @@ it("review: diamond delete cascade", async () => {
   }
 });
 
-it("review: two SET NULL paths with a freeze between actions", async () => {
+it("two SET NULL paths with a freeze between actions", async () => {
   const h = new Harness("strict", "memory", 1);
   const path = await h.open();
   try {
@@ -169,7 +169,7 @@ it("review: two SET NULL paths with a freeze between actions", async () => {
   }
 });
 
-it("review: PG accepts both SET NULL paths and composite MATCH SIMPLE", async () => {
+it("PG accepts both SET NULL paths and composite MATCH SIMPLE", async () => {
   const pg = await PGlite.create();
   try {
     await pg.exec(
@@ -209,7 +209,7 @@ it("review: PG accepts both SET NULL paths and composite MATCH SIMPLE", async ()
   }
 }, 60000);
 
-it("review 2 B1: two foreign keys sharing a child column follow an overlapping rekey once", async () => {
+it("two foreign keys sharing a child column follow an overlapping rekey once", async () => {
   const pg = await PGlite.create();
   const h = new Harness();
   const path = await h.open();

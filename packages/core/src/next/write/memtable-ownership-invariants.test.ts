@@ -1,5 +1,6 @@
 /**
- * Review B3-p2a-1, findings 1–6: each reviewer probe as a test (rulings 1–6).
+ * Write-path memtable ownership, unpublished CREATE INDEX checkpoints, snapshot isolation across
+ * publications, replay ordering, prefix-matching composite FK indexes, and strict drop durability.
  */
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
@@ -89,8 +90,8 @@ async function createIndex(path: WritePathImpl, t: number): Promise<number> {
   return id;
 }
 
-describe("review B3-p2a-1", () => {
-  it("1: a checkpoint of another table never covers an unpublished CREATE INDEX build", async () => {
+describe("write-path memtable ownership and snapshot invariants", () => {
+  it("a checkpoint of another table never covers an unpublished CREATE INDEX build", async () => {
     const harness = new Harness();
     let path = await harness.open();
     const t = await create(path, "t");
@@ -107,7 +108,7 @@ describe("review B3-p2a-1", () => {
     await harness.close();
   });
 
-  it("2: a snapshot older than a publication keeps its own index answers", async () => {
+  it("a snapshot older than a publication keeps its own index answers", async () => {
     const harness = new Harness();
     const path = await harness.open();
     const t = await create(path, "t");
@@ -128,7 +129,7 @@ describe("review B3-p2a-1", () => {
     await harness.close();
   });
 
-  it("3: replay applies a DELETE before a later CREATE INDEX of the same transaction", async () => {
+  it("replay applies a DELETE before a later CREATE INDEX of the same transaction", async () => {
     const harness = new Harness();
     let path = await harness.open();
     const t = await create(path, "t");
@@ -157,7 +158,7 @@ describe("review B3-p2a-1", () => {
     await harness.close();
   });
 
-  it("4: a composite supporting index answers a foreign key by prefix", async () => {
+  it("a composite supporting index answers a foreign key by prefix", async () => {
     const harness = new Harness();
     const path = await harness.open();
     const t = await create(path, "t");
@@ -195,7 +196,7 @@ describe("review B3-p2a-1", () => {
     await harness.close();
   });
 
-  it("5: a strict reader keeps a dropped table until the drop is durable", async () => {
+  it("a strict reader keeps a dropped table until the drop is durable", async () => {
     const harness = new Harness();
     const path = await harness.open();
     const t = await create(path, "t");
@@ -217,7 +218,7 @@ describe("review B3-p2a-1", () => {
     await harness.close();
   });
 
-  it("6: memtable memory is charged, bounded across tables, and borrowed chunks counted", async () => {
+  it("memtable memory is charged, bounded across tables, and borrowed chunks counted", async () => {
     const harness = new Harness("strict", "memory");
     // A small cap: the memtable cap (a quarter, at least 16 MiB) binds before the governor's.
     Object.assign(harness, { governor: new Governor(64 * 1024 * 1024) });

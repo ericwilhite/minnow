@@ -5,7 +5,7 @@ import { afterAll, afterEach, expect, it, vi } from "vitest";
 import { seededExamples, seedsFor } from "../../testing/seeds.js";
 import {
   createReach,
-  CATALOG_REVIEW_REACH,
+  CATALOG_INVARIANT_REACH,
   CATALOG_INFORMATIONAL_REACH,
   CATALOG_WAL_VERSION_REACH,
 } from "../../testing/reach.js";
@@ -47,9 +47,9 @@ const modes = [
   "short validity",
   "array missing element",
 ] as const;
-for (const seed of seedsFor("next-catalog-review-shapes", [0xb76c, 0xb76d]))
+for (const seed of seedsFor("next-catalog-invariant-shapes", [0xb76c, 0xb76d]))
   it(`refuses semantic corruptions before exposing a catalog (seed ${String(seed)})`, () => {
-    const reach = createReach("catalog review shapes", CATALOG_REVIEW_REACH);
+    const reach = createReach("catalog invariant shapes", CATALOG_INVARIANT_REACH);
     fc.assert(
       fc.property(
         fc.integer({ min: 0, max: modes.length - 1 }),

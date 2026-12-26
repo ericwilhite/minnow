@@ -1147,7 +1147,7 @@ export const CATALOG_RECYCLE_REACH = [
   "reserved values durable",
 ] as const;
 
-export const CATALOG_REVIEW_REACH = [
+export const CATALOG_INVARIANT_REACH = [
   "enum missing labels",
   "enum empty labels",
   "missing vector huge length",

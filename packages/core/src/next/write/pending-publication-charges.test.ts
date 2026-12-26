@@ -1,7 +1,6 @@
 /**
- * Review B3-p2a-4 finding 3: a pending publication keeps the chunks its new directory shares with
- * the installed generation charged while it awaits, even if a drop meanwhile releases every
- * installed generation (the reviewer's probe).
+ * A pending publication keeps the chunks its new directory shares with the installed generation
+ * charged while it awaits, even if a drop meanwhile releases every installed generation.
  */
 import { watchGrants } from "./test-support.js";
 import { expect, it } from "vitest";
@@ -45,7 +44,7 @@ it("a pending publication retains its shared chunks while a drop lands during th
   await path.quiesce();
   const before = need(path.state().tables.get(t)).groups;
   expect(before.count).toBeGreaterThan(1024);
-  // The reviewer's probe: capture the directory the pending publication builds.
+  // Capture the directory the pending publication builds.
   // eslint-disable-next-line @typescript-eslint/unbound-method -- restored below, called with apply
   const original = GroupDirectory.prototype.with;
   let pending: GroupDirectory | null = null;

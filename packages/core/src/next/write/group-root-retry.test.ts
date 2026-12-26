@@ -1,12 +1,9 @@
-/**
- * Review B3-p2a-2 probes for the write path (the catalog probes live with their module:
- * lower/memory-catalog.test.ts).
- */
+/** A group segment retries reading its root after an earlier budget failure. */
 import { describe, expect, it } from "vitest";
 import { autocommit, batch, column, Harness, INT, ints, tableInput } from "./test-support.js";
 
-describe("review B3-p2a-2", () => {
-  it("3: a group root read that failed for budget is retried by the same segment", async () => {
+describe("group root retry", () => {
+  it("retries a group root read after an earlier budget failure on the same segment", async () => {
     const harness = new Harness("strict", "memory", 2);
     const caches: Array<{ evict(bytes: number): number }> = [];
     const register = harness.governor.registerCache.bind(harness.governor);

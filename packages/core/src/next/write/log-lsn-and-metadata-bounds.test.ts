@@ -1,7 +1,6 @@
 /**
- * Review B3-p2a-3 (befa216): the reviewer's probes, as tests. Findings 1, 2 and 6 (resident group
- * metadata) are answered by the chunked directory (groups.ts, groups.test.ts); 3 by the pending
- * publication owning its charges; 5 by `LogAppender.append`'s boundary check.
+ * Resident group-metadata accounting across snapshots, drops, and pending publications, and
+ * `LogAppender` refusal of LSN exhaustion before mutating state.
  */
 import { watchGrants } from "./test-support.js";
 import { describe, expect, it } from "vitest";
@@ -60,8 +59,8 @@ async function insert(path: WritePathImpl, t: number, ...rows: number[][]): Prom
   for (const ids of rows) await autocommit(path, (s) => s.table(t).insert(batch(ints(ids)), null));
 }
 
-describe("review B3-p2a-3", () => {
-  it("#2: an older snapshot keeps its generation's root and directory charged until it closes", async () => {
+describe("resident group metadata and drop accounting", () => {
+  it("an older snapshot keeps its generation's root and directory charged until it closes", async () => {
     const { harness, grant, pinCredit } = metered();
     const path = await harness.open();
     const t = await table(path);
@@ -86,10 +85,10 @@ describe("review B3-p2a-3", () => {
     await harness.close();
   });
 
-  // Raced against a later flush (the reviewer's probe) and against the table's first flush, whose
-  // publication grows the page index from nothing.
+  // Raced against a later flush and against the table's first flush, whose publication grows the
+  // page index from nothing.
   for (const earlier of [3, 0])
-    it(`#3: a drop during an in-flight publish leaves no orphan charge (${String(earlier)} earlier flushes)`, async () => {
+    it(`a drop during an in-flight publish leaves no orphan charge (${String(earlier)} earlier flushes)`, async () => {
       const { harness, grant, pinCredit } = metered();
       const path = await harness.open();
       const t = await table(path);
@@ -174,8 +173,8 @@ describe("review B3-p2a-3", () => {
     harness.space.publish = () => Promise.reject(failure);
     await insert(path, t, [1, 2], [3, 4]);
     await path.quiesce().catch(() => undefined);
-    // The lead's #86 r2/r3 ruling: an unclassified failure (this plain Error) is the write path's
-    // invariant failure (XX000), with the injected error as its cause.
+    // An unclassified failure (this plain Error) is reported as `WritePathInvariantError` (XX000)
+    // with the injected error as its cause.
     expect(path.failure).toBeInstanceOf(WritePathInvariantError);
     expect(path.failure?.cause).toBe(failure);
     expect(grant().allocated).toBe(before);
@@ -183,7 +182,7 @@ describe("review B3-p2a-3", () => {
   });
 });
 
-describe("review B3-p2a-3 #5: the log refuses LSN exhaustion before changing anything", () => {
+describe("the log refuses LSN exhaustion before changing anything", () => {
   async function appender(lastLsn: number) {
     const backend = new MemoryBackend();
     const lease = await backend.acquire();
@@ -223,7 +222,7 @@ describe("review B3-p2a-3 #5: the log refuses LSN exhaustion before changing any
     await close();
   });
 
-  it("refuses at MAX_LSN without queueing a frame (the reviewer's probe)", async () => {
+  it("refuses at MAX_LSN without queueing a frame", async () => {
     const { log, close } = await appender(MAX_LSN);
     expect(() => log.append(new Uint8Array([0]))).toThrow(LogExhaustedError);
     expect(log.bytes).toBe(0);
