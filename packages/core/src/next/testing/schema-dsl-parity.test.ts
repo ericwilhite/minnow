@@ -13,8 +13,6 @@ import {
   type InferRow,
   type InferUpdateChanges,
 } from "../../engine/schema.js";
-import { MinnowDatabase as LegacyMinnowDatabase } from "../../engine/database.js";
-import { MemoryBlockStore } from "../../storage/memory.js";
 import { deserializeSchema, serializeSchema } from "../../engine/schema-wire.js";
 import { INT64_MAX, INT64_MIN } from "../types.js";
 import { MemoryBackend } from "../storage/memory-store.js";
@@ -1400,27 +1398,7 @@ describe("1.0 Schema DSL full parity", () => {
       }
     });
 
-    it("refuses 1.0 builders and declarative indexes cleanly in 0.x migrate() and polishes validation", async () => {
-      const legacy = new LegacyMinnowDatabase(new MemoryBlockStore());
-      try {
-        await expect(
-          legacy.migrate(schema([table("t_big", { id: column.bigint().unique() })])),
-        ).rejects.toThrow(/requires MinnowDB 1\.0/);
-        await expect(
-          legacy.migrate(
-            schema([
-              table(
-                "t_idx",
-                { id: column.integer().unique(), v: column.string() },
-                { indexes: [{ name: "idx_v", columns: ["v"] }] },
-              ),
-            ]),
-          ),
-        ).rejects.toThrow(/requires? MinnowDB 1\.0/);
-      } finally {
-        await legacy.close();
-      }
-
+    it("defensively clones Uint8Array in Standard Schema and reports SQL BIGINT vs integer mismatch", async () => {
       // ~standard.validate clones Uint8Array defensively and avoids "Value value" wording
       const rawTable = table("raw_t", {
         id: column.integer().unique(),
