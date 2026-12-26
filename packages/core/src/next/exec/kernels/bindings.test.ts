@@ -337,6 +337,7 @@ describe("kernel bindings onto ir/functions.ts (R19)", () => {
                 if (overload.args[index] === "any")
                   return sample({ kind: "array", element: { kind: "text" } });
               }
+              if (fn === "raise_kept" && index === 1) return texts([null, null]);
               if (fn === "is_json" && index === 1) return texts(["object", "value"]);
               return sample(type);
             }),

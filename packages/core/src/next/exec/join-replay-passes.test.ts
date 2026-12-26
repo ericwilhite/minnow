@@ -47,7 +47,7 @@ const gathered = { rows: 0, dropped: 0 };
 beforeEach(() => {
   vi.spyOn(Governor.prototype, "grow").mockReturnValue(false);
   /* eslint-disable @typescript-eslint/unbound-method -- called with their own `this` below */
-  const { append, appendFrom, truncate } = ColumnStore.prototype;
+  const { append, appendFrom, release, truncate } = ColumnStore.prototype;
   /* eslint-enable @typescript-eslint/unbound-method */
   vi.spyOn(ColumnStore.prototype, "append").mockImplementation(function (
     this: ColumnStore,
@@ -71,6 +71,15 @@ beforeEach(() => {
   ) {
     if (this.targetBytes !== Infinity) gathered.dropped += this.rows - rows;
     truncate.call(this, rows);
+  });
+  // A store that gives its buffers back empties itself of rows that were emitted.
+  vi.spyOn(ColumnStore.prototype, "release").mockImplementation(function (
+    this: ColumnStore,
+    ...chunk
+  ) {
+    const { dropped } = gathered;
+    release.apply(this, chunk);
+    gathered.dropped = dropped;
   });
 });
 afterEach(() => {
@@ -143,6 +152,8 @@ async function check(
     publishes: [],
   };
   gathered.rows = gathered.dropped = 0;
+  // A spy keeps the arguments of every call: here, all the rows of the joins before.
+  vi.clearAllMocks();
   const { rows: got, join, governor } = await runJoin(spec, build, probe);
   const name = `${kind} of ${String(buildRows)}x${String(buildWidth)} and ${String(probeRows)}x${String(probeWidth)} bytes in ${String(probeTexts)} columns, ${keys}${conditioned ? ", conditioned" : ""}`;
   expect(canonical(got), name).toEqual(

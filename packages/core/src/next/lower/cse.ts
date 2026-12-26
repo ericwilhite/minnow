@@ -25,11 +25,14 @@
  *    by `directExistsPreventsSimplify` is preserved.
  */
 import { NUL } from "../../engine/minted-names.js";
-import { VOLATILE_OR_SEQUENCE_FUNCTIONS } from "../ir/functions.js";
+import { KEEP_ERROR, KEEP_VALUE, VOLATILE_OR_SEQUENCE_FUNCTIONS } from "../ir/functions.js";
 import type { AggregateCall, OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
 import { joinRangeShape } from "../ir/join-range.js";
 import type { PhysicalType } from "../types.js";
 import { column, columnsIn, mapColumns } from "./plan.js";
+
+/** An error in their argument does not end the statement: it stays inside the call. */
+const KEEPS: ReadonlySet<string> = new Set([KEEP_VALUE, KEEP_ERROR]);
 
 /** Maximum nested CSE hoisting passes per operator (defensive bound; AST size strictly drops). */
 const MAX_CSE_PASSES = 16;
@@ -340,7 +343,9 @@ function analyzeRoots(roots: readonly RootExpr[], initSlots: ReadonlySet<number>
         for (let i = 0; i < expr.args.length; i += 1) {
           const arg = expr.args[i];
           if (arg === undefined) continue;
-          const argUncond = shortCircuitTail ? (i === 0 ? unconditional : false) : unconditional;
+          const argUncond = shortCircuitTail
+            ? i === 0 && unconditional
+            : !KEEPS.has(expr.fn) && unconditional;
           const r = visit(arg, argUncond);
           pure &&= r.pure;
           hasCol ||= r.hasCol;

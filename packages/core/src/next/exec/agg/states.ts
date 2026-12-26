@@ -1896,6 +1896,9 @@ export function updateGroupedTriple(
   return first.updateWithSumAndSafeAvg(second, third, middle, right, gids, rows, count);
 }
 
+/** The state of a SUM whose total passed the type's range (`FloatSumAccumulator.overflowIsNull`). */
+const OVERFLOWED = 2;
+
 class FloatSumAccumulator implements Accumulator {
   // Existing dense/gather decode differs for a writer-unreachable -0 width0 base. Preserve
   // that route rather than choosing a new value sign in an execution-only optimization.
@@ -1948,6 +1951,7 @@ class FloatSumAccumulator implements Accumulator {
   pageKernel(type: PhysicalType, entry: PageEntry): EncodedPageKernel<Accumulator> | null {
     const kind = entry.encoding & ~PageEncoding.gzip;
     return !this.average &&
+      !this.overflowIsNull &&
       type.kind === "float64" &&
       (kind === PageEncoding.constant ||
         kind === PageEncoding.plain ||
@@ -1995,6 +1999,12 @@ class FloatSumAccumulator implements Accumulator {
     charge: ByteCharge,
     readonly average: boolean,
     readonly safeAverage = false,
+    /**
+     * An overflow makes the group NULL (ir.ts `AggregateCall.overflow`): `#has` is then
+     * `OVERFLOWED` or the count is negative, and a total that is not finite keeps the fast loops
+     * away from the group.
+     */
+    readonly overflowIsNull = false,
   ) {
     this.#memory = new Charged(charge);
   }
@@ -2294,6 +2304,7 @@ class FloatSumAccumulator implements Accumulator {
       const g = scalar ? 0 : (gids[i] ?? 0);
       const v = values[i] ?? 0;
       const before = counts[g] ?? 0;
+      if (before < 0) continue;
       const n = before + 1;
       const old = sums[g] ?? 0;
       const sum = old + v;
@@ -2304,8 +2315,13 @@ class FloatSumAccumulator implements Accumulator {
         // Rare (a non-finite state), so the branch predicts.
         if (sum - sum !== 0 || sxx - sxx !== 0) {
           if (sum === Infinity || sum === -Infinity || sxx === Infinity || sxx === -Infinity) {
-            if (old !== Infinity && old !== -Infinity && v !== Infinity && v !== -Infinity)
-              throw new NumericOutOfRangeError("value out of range: overflow");
+            if (old !== Infinity && old !== -Infinity && v !== Infinity && v !== -Infinity) {
+              if (!this.overflowIsNull)
+                throw new NumericOutOfRangeError("value out of range: overflow");
+              sums[g] = NaN;
+              counts[g] = -1;
+              continue;
+            }
             sxx = NaN;
           }
         }
@@ -2344,11 +2360,19 @@ class FloatSumAccumulator implements Accumulator {
         old !== -Infinity &&
         v !== Infinity &&
         v !== -Infinity
-      )
-        throw new NumericOutOfRangeError("value out of range: overflow");
+      ) {
+        if (!this.overflowIsNull) throw new NumericOutOfRangeError("value out of range: overflow");
+        has[g] = OVERFLOWED;
+      }
       sums[g] = sum;
-      has[g] = 1;
+      if (has[g] !== OVERFLOWED) has[g] = 1;
     }
+  }
+  /** SUM: which of `count` groups have a total. */
+  #present(from: number, count: number): Uint8Array {
+    return this.#has
+      .subarray(from, from + count)
+      .map((state) => (state === OVERFLOWED ? 0 : state));
   }
   outputBytes(_from: number, count: number): number {
     return validityBytes(count) + 8 * count;
@@ -2356,7 +2380,9 @@ class FloatSumAccumulator implements Accumulator {
   emit(from: number, count: number): FlatVector {
     const validity = this.average
       ? validityFromCounts(this.#counts, from, count)
-      : validityFrom(this.#has, from, count);
+      : this.overflowIsNull
+        ? validityFrom(this.#present(from, count), 0, count)
+        : validityFrom(this.#has, from, count);
     if (this.type.kind === "float32") {
       const out = Float32Array.from(this.#sums.subarray(from, from + count));
       return {
@@ -2397,7 +2423,7 @@ class FloatSumAccumulator implements Accumulator {
       const has = this.#has;
       for (let k = 0; k < count; k++) {
         const g = ids[k] ?? 0;
-        present[k] = has[g] ?? 0;
+        present[k] = has[g] === OVERFLOWED ? 0 : (has[g] ?? 0);
         out[k] = sums[g] ?? -0;
       }
     }
@@ -2420,12 +2446,12 @@ class FloatSumAccumulator implements Accumulator {
     };
   }
   rankColumn(): RankColumn | null {
-    if (this.average || this.type.kind !== "float64") return null;
+    if (this.average || this.type.kind !== "float64" || this.overflowIsNull) return null;
     return { kind: "f64", values: this.#sums, has: this.#has };
   }
   /** float8_accum's final for a variance or deviation of `group`, or null for too few values. */
   protected variance(group: number, fn: VarianceFn): number | null {
-    return float8Variance(fn, this.#counts[group] ?? 0, this.#squares[group] ?? 0);
+    return float8Variance(fn, Math.max(0, this.#counts[group] ?? 0), this.#squares[group] ?? 0);
   }
   close(): void {
     this.#memory.close();
@@ -2441,8 +2467,9 @@ class FloatVarianceAccumulator extends FloatSumAccumulator {
     type: PhysicalType,
     charge: ByteCharge,
     readonly fn: VarianceFn,
+    overflowIsNull = false,
   ) {
-    super(type, charge, true);
+    super(type, charge, true, false, overflowIsNull);
   }
   override emit(from: number, count: number): FlatVector {
     return this.#finals(count, (k) => from + k);
@@ -3340,6 +3367,17 @@ interface Ranking {
   readonly unlabelled: boolean;
 }
 
+/** Whether one of the rows of `vector` has a value. */
+function hasValue(vector: Vector, rows: Uint16Array, count: number): boolean {
+  const { validity, empty } = readerOf(vector);
+  if (empty || count === 0) return false;
+  if (validity === null) return true;
+  for (let k = 0; k < count; k++) if (validAt(validity, rows[k] ?? 0)) return true;
+  return false;
+}
+
+const NO_BYTES = new Uint8Array(0);
+
 /**
  * MIN / MAX over any comparable type: the best value per group in `GroupValues`, compared with
  * the stored one per row (`compareToStored`). Ties take the new value, as PostgreSQL's
@@ -3358,14 +3396,18 @@ class MinMaxAccumulator implements Accumulator {
   save(group: number, row: StateRow): void {
     row.number(this.#has[group] ?? 0);
     row.number(this.#numeric[group] ?? NaN);
-    row.value(this.#values.outputBytes(null, group, 1), () => this.#values.emit(group, 1));
+    row.value(this.outputBytes(group, 1), () => this.emit(group, 1));
   }
   restore(group: number, row: StateReader): void {
     this.grow(group + 1);
-    this.#has[group] = row.number();
+    const has = row.number();
     const numeric = row.number();
+    const value = row.value();
+    if (this.#waiting && has === 0) return;
+    this.#start();
+    this.#has[group] = has;
     if (this.#numeric.length > group) this.#numeric[group] = numeric;
-    this.#values.set(group, row.value(), row.row);
+    this.#values.set(group, value, row.row);
     if (this.#positionEpoch.length > group) this.#positionEpoch[group] = 0;
     this.#decimalScaleState = 2;
   }
@@ -3377,6 +3419,7 @@ class MinMaxAccumulator implements Accumulator {
     selection?: Selection | null,
     tight = false,
   ): number {
+    if (this.#waiting && vector !== null && readerOf(vector).empty) return 0;
     const payload =
       vector === null ? 0 : copiedPayloadBytes(vector, rows, groups, selection, false);
     const dictionary = vector?.form === "dictionary" ? vector.dictionary.length : 0;
@@ -3393,6 +3436,9 @@ class MinMaxAccumulator implements Accumulator {
     );
   }
 
+  /** TEXT and the like: no value yet, so there are only `#groups` groups and no state of them. */
+  #waiting: boolean;
+  #groups = 0;
   readonly #values: GroupValues;
   readonly #memory: Charged;
   #has: Uint8Array = new Uint8Array(0);
@@ -3427,8 +3473,19 @@ class MinMaxAccumulator implements Accumulator {
     this.#memory = new Charged(charge);
     const layout = layoutOf(type);
     this.#bytes = layout === "varlen" || layout === "fixed16";
+    this.#waiting = layout === "varlen";
+  }
+  /** Makes the state of the groups, for the first value. */
+  #start(): void {
+    if (!this.#waiting) return;
+    this.#waiting = false;
+    this.grow(this.#groups);
   }
   grow(groups: number): void {
+    if (this.#waiting) {
+      this.#groups = Math.max(this.#groups, groups);
+      return;
+    }
     if (groups > this.#has.length) {
       const capacity = grownCapacity(this.#has.length, groups);
       this.#has = this.#memory.uint8(this.#has, capacity);
@@ -3460,6 +3517,10 @@ class MinMaxAccumulator implements Accumulator {
     scalar: boolean,
   ): void {
     if (vector === null) return;
+    if (this.#waiting) {
+      if (!hasValue(vector, rows, count)) return;
+      this.#start();
+    }
     if (
       this.#bytes &&
       vector.form === "dictionary" &&
@@ -3868,10 +3929,19 @@ class MinMaxAccumulator implements Accumulator {
   }
 
   outputBytes(from: number, count: number): number {
-    return this.#values.outputBytes(null, from, count);
+    return this.#waiting
+      ? validityBytes(count) + 4 * (count + 1)
+      : this.#values.outputBytes(null, from, count);
   }
   emit(from: number, count: number): FlatVector {
-    return this.#values.emit(from, count);
+    if (!this.#waiting) return this.#values.emit(from, count);
+    return {
+      form: "flat",
+      type: this.type,
+      length: count,
+      validity: new Uint32Array((count + 31) >>> 5),
+      data: { layout: "varlen", bytes: NO_BYTES, offsets: new Int32Array(count + 1) },
+    };
   }
   close(): void {
     this.#values.close();
@@ -4222,7 +4292,11 @@ export function accumulatorFor(
   type: PhysicalType,
   input: PhysicalType | null,
   charge: ByteCharge,
-  options: { readonly batchDictionaryMinMax?: boolean; readonly safeAverage?: boolean } = {},
+  options: {
+    readonly batchDictionaryMinMax?: boolean;
+    readonly safeAverage?: boolean;
+    readonly overflowIsNull?: boolean;
+  } = {},
 ): Accumulator {
   switch (fn) {
     case "count_star":
@@ -4241,6 +4315,7 @@ export function accumulatorFor(
           charge,
           average,
           average && kind === "float64" && options.safeAverage === true,
+          options.overflowIsNull,
         );
       if (kind === "decimal") return new DecimalSumAccumulator(type, input, charge, average);
       throw new UnsupportedPlanError(`${fn} over ${String(kind)}`, { construct: "aggregate" });
@@ -4249,7 +4324,7 @@ export function accumulatorFor(
     case "var_samp":
     case "stddev_pop":
     case "stddev_samp":
-      return new FloatVarianceAccumulator(type, charge, fn);
+      return new FloatVarianceAccumulator(type, charge, fn, options.overflowIsNull);
     case "min":
     case "max":
       return layoutOf(type) === "i32" || layoutOf(type) === "f32" || layoutOf(type) === "f64"

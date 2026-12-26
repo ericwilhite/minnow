@@ -28,6 +28,8 @@ const finishAggregate = AggregateOperator.prototype.finish;
 // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked with .call(this).
 const reserve = QueryRuntime.prototype.reserve;
 // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked with .call(this).
+const admit = QueryRuntime.prototype.admit;
+// eslint-disable-next-line @typescript-eslint/unbound-method -- invoked with .call(this).
 const encode = StarDictionaryBooks.prototype.encode;
 const live = new Set<Execution>();
 afterEach(() => {
@@ -395,6 +397,47 @@ it("reserves every join's complete table before the statement starts, so none ca
     // Every added build row needs at least its int32 key and its int32 chain entry.
     for (const [join, bytes] of large.entries())
       expect(bytes - (small[join] ?? 0)).toBeGreaterThanOrEqual(2000 * 8);
+  } finally {
+    await core.close();
+  }
+}, 60000);
+
+it("aggregates in the memory it reserved for its groups, without phases", async () => {
+  const core = await new StorageCore(8192).open();
+  try {
+    await core.execute("CREATE TABLE f(ka TEXT,kb TEXT,v DOUBLE PRECISION)");
+    await core.execute("INSERT INTO f VALUES ('k0','k1',1),('k1','k0',2)");
+    for (const name of ["a", "b"]) {
+      await core.execute(`CREATE TABLE ${name}(k TEXT PRIMARY KEY,t TEXT)`);
+      await core.execute(`INSERT INTO ${name} VALUES ('k0','x'),('k1','y')`);
+    }
+    await core.harness.path.recycleLog();
+    await core.harness.path.quiesce();
+    const star = vi.spyOn(StarDictionaryBooks.prototype, "encode");
+    const phases = vi.spyOn(QueryRuntime.prototype, "enablePhases");
+    const reserved: number[] = [],
+      admitted: number[] = [];
+    vi.spyOn(QueryRuntime.prototype, "reserve").mockImplementation(function (
+      this: QueryRuntime,
+      entries,
+    ) {
+      reserved.push(...entries.flatMap((e) => (e.rel.op === "aggregate" ? [e.minimum] : [])));
+      return reserve.call(this, entries);
+    });
+    vi.spyOn(QueryRuntime.prototype, "admit").mockImplementation(function (
+      this: QueryRuntime,
+      ...args
+    ) {
+      if (args[0].startsWith("aggregate#")) admitted.push(args[1]);
+      return admit.apply(this, args);
+    });
+    await core.execute(
+      "SELECT a.t AS x,b.t AS y,SUM(f.v) AS s FROM f JOIN a ON a.k=f.ka JOIN b ON b.k=f.kb GROUP BY a.t,b.t",
+    );
+    expect(star).toHaveBeenCalled();
+    expect(phases).not.toHaveBeenCalled();
+    expect(reserved).toHaveLength(1);
+    expect(admitted).toEqual(reserved);
   } finally {
     await core.close();
   }

@@ -45,6 +45,7 @@ type CallKernel =
   | "array"
   | "fts"
   | "concat"
+  | "keptError"
   | "volatile"
   | "sequence";
 
@@ -216,6 +217,7 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
   coalesce: { kernel: "coalesce", kinds: CASE_RESULT_KINDS },
   nullif: { kernel: "nullif", kinds: EXTREMUM_KINDS },
   ...bindAll("greatest least", { kernel: "extremum", kinds: EXTREMUM_KINDS }),
+  ...bindAll("keep_value keep_error raise_kept", { kernel: "keptError" }),
   date_trunc: per({
     "text,timestamp": { kernel: "dateTrunc" },
     "text,timestamptz": { kernel: "dateTrunc" },
