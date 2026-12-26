@@ -235,7 +235,7 @@ export class JsonObjectTransition implements JsonTransition {
     this.#value = value;
     return takeRows(this.host, this.#values ?? this.#out, count, this.#now, this.#later);
   }
-  /** A NULL key's error waits for the repeats of the keys before it; nothing after it is written. */
+  /** A NULL key's error waits until the repeats are known; nothing after it is written. */
   #nullKey(row: number): boolean {
     if (this.#nullAt === Infinity) {
       if (this.#key !== null && isValidSlot(this.#key, row)) return false;
@@ -610,7 +610,10 @@ export class JsonObjectTransition implements JsonTransition {
     return this.#finish();
   }
   #finish(): StreamedJsonField | Promise<StreamedJsonField> {
-    if (this.call.json?.unique && this.#duplicateAt < this.#nullAt)
+    // PostgreSQL looks for repeats as it reads the rows of a JSON object, and of a JSONB object only
+    // once every row is read, after any NULL key.
+    const repeatsBefore = this.#binary && this.#nullAt !== Infinity ? 0 : this.#nullAt;
+    if (this.call.json?.unique && this.#duplicateAt < repeatsBefore)
       throw new ExecutionError(
         "duplicate JSON object key value",
         "MINNOW_JSON_DUPLICATE_KEY",

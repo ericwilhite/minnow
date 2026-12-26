@@ -355,6 +355,8 @@ for the semver and stored-format compatibility policy.
   - A long read transaction, which could count the `NULL`s of newer rows as its own.
 - **Errors past a `LIMIT` (`@minnowdb/core`).** A query that has the rows its `LIMIT` asks for no longer
   fails because of a later row, and `nextval()` no longer runs for rows it does not return.
+- **Error code of a repeated key (`@minnowdb/core`).** `jsonb_object_agg_unique()` over rows with both a
+  repeated key and a `NULL` key now fails with `22023`, as in PostgreSQL, not `22030`.
 - **SQL that was refused (`@minnowdb/core`).** `INSERT INTO t SELECT ..., NULL` works for a column of any
   type, `NATURAL JOIN` works over subqueries and CTEs, `FETCH FIRST n ROWS WITH TIES` works with an ICU
   collation, and quotes and comments work in every definition and default.

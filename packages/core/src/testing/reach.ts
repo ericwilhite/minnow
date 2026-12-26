@@ -6859,19 +6859,6 @@ export const JSON_AGGREGATE_TYPED_REACH = [
   "DISTINCT typed scalar",
 ] as const;
 
-export const JSON_AGGREGATE_ERROR_REACH = [
-  "JSON",
-  "JSONB",
-  "unique",
-  "strict",
-  "NULL key",
-  "value conversion",
-  "descending",
-  "ascending",
-  "PG SQLSTATE",
-  "duplicate omitted NULL values",
-] as const;
-
 export const JSON_AGGREGATE_GROUP_REACH = [
   "sixteen groups",
   "thirty-two groups",
