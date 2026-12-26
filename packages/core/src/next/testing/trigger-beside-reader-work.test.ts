@@ -19,9 +19,13 @@ import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { ProtocolClient } from "../owner/client.js";
 import { NativeCommandRoot } from "../owner/command-root.js";
 import { MinnowDatabaseClient as DatabaseClient } from "../owner/database-client.js";
-import { TriggerBatches, triggerBatchTuning, triggerBatchWork } from "../owner/trigger-batches.js";
+import {
+  ROW_BY_ROW_ROWS,
+  TriggerBatches,
+  triggerBatchTuning,
+  triggerBatchWork,
+} from "../owner/trigger-batches.js";
 import { type Grant, MemoryAdmissionError } from "../memory/governor.js";
-import { BATCH_ROWS } from "../vector/vector.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
 vi.setConfig({ testTimeout: heavyTestTimeout(60_000) });
@@ -173,7 +177,7 @@ it("a large UPDATE that memory refused twice does not go row by row", async () =
         attach(statement);
       });
       vi.spyOn(triggers, "run").mockImplementation(() =>
-        changed() > 4 * BATCH_ROWS
+        changed() > ROW_BY_ROW_ROWS
           ? Promise.reject(new MemoryAdmissionError("trigger bodies", MIB, 0))
           : run(),
       );

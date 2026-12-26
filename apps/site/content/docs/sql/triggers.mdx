@@ -116,6 +116,12 @@ Other bodies run once per row and cost a millisecond or more each. The common ca
 A statement that fails also runs its triggers row by row, to report the error of the first row that
 fails.
 
+When memory is short, Minnow uses smaller groups of rows. If that is not enough and the statement
+changes more than about a thousand rows, it fails with SQLSTATE `53200` and changes nothing, instead of
+running row by row for minutes. The message says when an open cursor, a live query, or another query
+holds the memory: close it, or retry once it ends. See
+[Memory](/docs/engine/memory).
+
 Foreign-key actions on large writes work the same way: `CASCADE`, `SET NULL`, and `SET DEFAULT` change
 the child rows of many parents at once. For `SET DEFAULT` and `ON UPDATE` actions, some schemas still
 take a millisecond or more per parent row: a table that references itself, two foreign keys that reach

@@ -10,8 +10,15 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { NativeCommandRoot } from "../owner/command-root.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
-import { deterministicAdmissionError, MemoryAdmissionError } from "../memory-values.js";
-import { TriggerBatches, triggerBatchTuning, triggerBatchWork } from "../owner/trigger-batches.js";
+import { MemoryAdmissionError } from "../memory-values.js";
+import {
+  LEAST_BATCH_ROWS,
+  ROW_BY_ROW_ROWS,
+  TriggerBatches,
+  triggerBatchTuning,
+  triggerBatchWork,
+} from "../owner/trigger-batches.js";
+import { StatementImpl } from "../write/transaction.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
 vi.setConfig({ testTimeout: heavyTestTimeout(60_000) });
@@ -255,61 +262,132 @@ it("runs batches where only the writer holds the memory, and leaves it most of w
   expect(await rows("SELECT count(*)::int FROM audit")).toEqual([[40]]);
 });
 
+// eslint-disable-next-line @typescript-eslint/unbound-method -- forwarded with its receiver
+const { attach, capture } = TriggerBatches.prototype;
+/** Refuses each attempt with `refusal` once it captured more than `rowsBefore` rows. */
+function refuseAfter(rowsBefore: number, refusal: MemoryAdmissionError): void {
+  const captured = new WeakMap<TriggerBatches, number>();
+  vi.spyOn(TriggerBatches.prototype, "capture").mockImplementation(function (
+    this: TriggerBatches,
+    ...args: Parameters<typeof capture>
+  ) {
+    captured.set(this, (captured.get(this) ?? 0) + args[5]);
+    if ((captured.get(this) ?? 0) > rowsBefore) throw refusal;
+    capture.apply(this, args);
+  });
+}
+
 it("runs a statement refused memory row by row only while it has changed few rows", async () => {
   await trigger("INSERT", CASES[0][2]);
-  // eslint-disable-next-line @typescript-eslint/unbound-method -- forwarded with its receiver
-  const capture = TriggerBatches.prototype.capture;
-  const refuseAfter = (rowsBefore: number, refusal = new MemoryAdmissionError("a batch", 1, 0)) => {
-    // Of each attempt: a refused statement is tried once more after the writer's idle memory went.
-    const captured = new WeakMap<TriggerBatches, number>();
-    vi.spyOn(TriggerBatches.prototype, "capture").mockImplementation(function (
-      this: TriggerBatches,
-      ...args: Parameters<typeof capture>
-    ) {
-      captured.set(this, (captured.get(this) ?? 0) + args[5]);
-      if ((captured.get(this) ?? 0) > rowsBefore) throw refusal;
-      capture.apply(this, args);
-    });
-    Object.assign(triggerBatchWork, { fallbacks: 0 });
-  };
-  refuseAfter(100);
+  const rowByRow = vi.spyOn(NativeCommandRoot, "create");
+  const refusal = new MemoryAdmissionError("a batch", 1, 0);
+  Object.assign(triggerBatchWork, { fallbacks: 0 });
+  refuseAfter(100, refusal);
   await db.execute(fill(1, 200));
   expect(triggerBatchWork.fallbacks).toBe(1);
+  expect(rowByRow).toHaveBeenCalledTimes(1);
   expect(await rows("SELECT count(*)::int FROM audit")).toEqual([[200]]);
-  // Past 8,192 rows (the bodies' own count too), the refusal stands: nothing runs again.
-  refuseAfter(10_000);
-  await expect(db.execute(fill(3_001, 20_000))).rejects.toMatchObject({ sqlState: "53200" });
-  expect(triggerBatchWork.fallbacks).toBe(0);
+  // Past `ROW_BY_ROW_ROWS`, the bodies' own rows too, the refusal stands: nothing runs again.
+  refuseAfter(3_000, refusal);
+  await expect(db.execute(fill(3_001, 9_000))).rejects.toMatchObject({
+    sqlState: "53200",
+    overCap: false,
+  });
+  expect(triggerBatchWork.fallbacks).toBe(1);
+  expect(rowByRow).toHaveBeenCalledTimes(1);
   expect(await rows("SELECT count(*)::int FROM audit")).toEqual([[200]]);
+});
+
+it("ends row by row with the refusal that led to it once it has changed many rows", async () => {
+  await trigger("INSERT", CASES[0][2]);
+  vi.spyOn(TriggerBatches, "start").mockReturnValue(null);
+  vi.spyOn(TriggerBatches, "startLater").mockRejectedValue(
+    new MemoryAdmissionError("a batch", 1, 0, "waits for a query"),
+  );
+  const noteChanged = vi.spyOn(StatementImpl.prototype, "noteChanged");
+  const changes = () => noteChanged.mock.calls.reduce((sum, [count]) => sum + count, 0);
+  Object.assign(triggerBatchWork, { fallbacks: 0 });
+  // Each row changes two: its own and the one its trigger adds.
+  await db.execute(fill(1, ROW_BY_ROW_ROWS / 2));
+  expect(changes()).toBe(ROW_BY_ROW_ROWS);
+  noteChanged.mockClear();
+  await expect(db.execute(fill(3_001, 9_000))).rejects.toMatchObject({
+    sqlState: "53200",
+    message: expect.stringContaining("waits for a query") as string,
+  });
+  expect(changes()).toBe(ROW_BY_ROW_ROWS + 1);
+  // It is not run a second time.
+  expect(triggerBatchWork.fallbacks).toBe(2);
+  vi.restoreAllMocks();
+  expect(await rows("SELECT count(*)::int, (SELECT count(*)::int FROM src) FROM audit")).toEqual([
+    [ROW_BY_ROW_ROWS / 2, ROW_BY_ROW_ROWS / 2],
+  ]);
+  expect(await db.checkIntegrity()).toMatchObject({ ok: true });
+});
+
+it("does not limit a statement whose triggers must run row by row", async () => {
+  // The body's target has its own trigger.
+  await trigger("INSERT", CASES[3][2]);
+  await trigger(
+    "UPDATE",
+    "INSERT INTO audit VALUES (NEW.id, OLD.n, NEW.n, NULL)",
+    "AFTER",
+    "stats",
+  );
+  Object.assign(triggerBatchWork, { statements: 0 });
+  const count = ROW_BY_ROW_ROWS / 2;
+  await db.execute(fill(1, count));
+  expect(triggerBatchWork.statements).toBe(0);
+  expect(await rows("SELECT count(*)::int, (SELECT sum(n)::int FROM stats) FROM audit")).toEqual([
+    [count, count],
+  ]);
+});
+
+it("makes its batches smaller when their own memory is refused, down to a least size", async () => {
+  await db.execute("CREATE TABLE source (id INT PRIMARY KEY, pad TEXT)");
+  await db.execute("CREATE TABLE wide (id INT, pad TEXT)");
+  await trigger("UPDATE", "INSERT INTO wide VALUES (NEW.id, NEW.pad)", "AFTER", "source");
+  await db.execute(
+    "INSERT INTO source SELECT g, repeat('w', 960) FROM generate_series(1, 3000) s(g)",
+  );
   const { governor } = owner.core.harness;
   const tryAdmit = governor.tryAdmit.bind(governor);
-  const besideOthers = (sql: string) =>
-    beside(24 * MiB, async () => {
-      vi.spyOn(governor, "tryAdmit").mockImplementation((options) =>
-        options.label.startsWith("triggers#") && options.minimumBytes > 4 * MiB
-          ? null
-          : tryAdmit(options),
-      );
-      await db.execute(sql);
-    });
-  // It started with little free, and would not fit alone either.
-  refuseAfter(8_200, deterministicAdmissionError("a batch", 1, 0));
-  await expect(besideOthers(fill(3_001, 11_300))).rejects.toMatchObject({
-    sqlState: "53200",
-    overCap: true,
+  let room = 0;
+  vi.spyOn(governor, "tryAdmit").mockImplementation((options) => {
+    if (!options.label.startsWith("triggers#") || options.minimumBytes > 4 * MiB)
+      return tryAdmit(options);
+    const grant = tryAdmit({ ...options, minimumBytes: room });
+    if (grant !== null) grant.tryGrow = () => false;
+    return grant;
   });
-  expect(triggerBatchWork.fallbacks).toBe(0);
-  expect(await rows("SELECT count(*)::int FROM audit")).toEqual([[200]]);
-  // It started with little free, and others hold what it lacks: row by row it may still fit. Its
-  // first row is enough to see that.
-  refuseAfter(8_200);
-  const rowByRow = vi
-    .spyOn(NativeCommandRoot, "create")
-    .mockRejectedValue(new Error("the first row"));
-  await expect(besideOthers(fill(3_001, 11_300))).rejects.toThrow("the first row");
-  expect(rowByRow).toHaveBeenCalledTimes(1);
-  expect(triggerBatchWork.fallbacks).toBe(1);
-  expect(await rows("SELECT count(*)::int FROM audit")).toEqual([[200]]);
+  const steps: number[] = [];
+  vi.spyOn(TriggerBatches.prototype, "attach").mockImplementation(function (
+    this: TriggerBatches,
+    statement,
+  ) {
+    steps.push(statement.stepRows);
+    attach.call(this, statement);
+  });
+  const rowByRow = vi.spyOn(NativeCommandRoot, "create");
+  Object.assign(triggerBatchWork, { fallbacks: 0 });
+  // Room for the rows of 512, not of 2,048.
+  room = 1_200_000;
+  await db.execute("UPDATE source SET pad = pad || 'x'");
+  expect(new Set(steps)).toEqual(new Set([2_048, 512]));
+  expect(await rows("SELECT count(*)::int, min(length(pad)), max(length(pad)) FROM wide")).toEqual([
+    [3_000, 961, 961],
+  ]);
+  expect([triggerBatchWork.fallbacks, rowByRow.mock.calls.length]).toEqual([0, 0]);
+  // No room for the least batch: row by row it is refused, and the refusal says what to do.
+  steps.length = 0;
+  room = 64 * 1024;
+  await expect(db.execute("UPDATE source SET pad = pad || 'y'")).rejects.toMatchObject({
+    sqlState: "53200",
+    overCap: false,
+    message: expect.stringMatching(/cursors, live queries or other queries.*fewer rows/) as string,
+  });
+  expect(new Set(steps)).toEqual(new Set([2_048, 512, LEAST_BATCH_ROWS]));
+  expect([triggerBatchWork.fallbacks, rowByRow.mock.calls.length]).toEqual([1, 1]);
 });
 
 /** What `fill(1, 130)` does to `k`: 0 to 99, then 1 to 30 again. */
