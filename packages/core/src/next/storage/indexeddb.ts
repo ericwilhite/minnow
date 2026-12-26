@@ -490,11 +490,11 @@ class TrackedConnection implements IdbDatabaseLike {
           },
           silent === null ? undefined : { cause: silent },
         );
-        // Never acknowledged, never reported as aborted. Their callbacks do nothing any more, so
-        // the buffers they were to fill are free.
+        // Never acknowledged, never reported as aborted. Their buffers stay charged until the
+        // platform ends them; on silent storage that may be never, and nothing may wait for it.
         for (const issued of waiting) {
           issued.giveUp(silent ?? error);
-          issued.nativeSettled();
+          if (silent !== null) issued.nativeSettled();
         }
         this.#closeInner();
         throw error;

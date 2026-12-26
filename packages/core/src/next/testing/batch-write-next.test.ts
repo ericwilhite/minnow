@@ -621,7 +621,10 @@ describe("next/ typed batch CRUD (ComposedSession.write + IR input)", () => {
           { id: 1, a: 1 },
           { id: 2, b: "x" },
         ]),
-      ).rejects.toThrow("Batch rows must name the same columns");
+      ).rejects.toMatchObject({
+        sqlState: "08P01",
+        message: expect.stringContaining("Batch rows must name the same columns") as string,
+      });
       await db.insert("t", [
         { id: 1, a: 1 },
         { id: 2, a: 2 },

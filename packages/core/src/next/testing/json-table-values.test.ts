@@ -6,6 +6,7 @@ import {
   createReach,
   JSON_TABLE_VALUES_REACH,
   JSON_TABLE_NULL_REACH,
+  JSON_TABLE_PATHS_REACH,
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { StorageCore } from "./storage-core.js";
@@ -13,7 +14,7 @@ import { oracleRows } from "./differential-adapter.js";
 let pg: PGlite, core: StorageCore;
 beforeAll(async () => {
   pg = new PGlite();
-  await pg.waitReady;
+  await pg.exec("SET TIME ZONE 'UTC'");
   core = await new StorageCore().open();
 }, 60_000);
 afterAll(async () => {
@@ -163,4 +164,110 @@ it("keeps every digit of a number, as PG", async () => {
     if (!("batches" in result)) throw new Error("Expected JSON_TABLE query");
     expect(oracleRows(result), type).toEqual((await pg.query(sql)).rows);
   }
+});
+
+/** Every kind of JSON value, and texts that each type below reads or refuses. */
+const CELLS = [
+  ...["null", "true", "false", "0", "1", "2.5", "1.50", "-0.0", "1e2", "12345.678", "3000000000"],
+  ...["1e400", "{}", "[]", "[3]", '{"b": [1.0, {"a": null}], "a": 1}', '"x"', '"t"', '" 7 "', '""'],
+  ...['"1.50"', '"ab "', '"ab  "', '"NaN"', '"infinity"', '"24:00"', '"1 day"', '"\\u00e9"'],
+  ...['"2024-01-02"', '"2024-13-02"', '"2024-01-02T03:04:05Z"', '"2024-01-02 03:04:05.25+02"'],
+  ...['"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"', '"[1,2]"', '"99999999999999999999"'],
+];
+const CELL_TYPES = [
+  ...["TEXT", "VARCHAR(2)", "SMALLINT", "INT", "BIGINT", "NUMERIC", "NUMERIC(6,2)", "REAL"],
+  ...["DOUBLE PRECISION", "BOOLEAN", "DATE", "TIMESTAMP", "TIMESTAMPTZ", "INTERVAL", "UUID"],
+  ...["JSON", "JSONB"],
+];
+/** TIME's input here takes a time alone, where PostgreSQL's drops a date and an offset. */
+const TIME_CELLS = CELLS.filter((cell) => !cell.includes("03:04:05"));
+
+const cellRows = async (cells: readonly string[], type: string, path = "$") => {
+  const document = `[${cells.join()}]`;
+  const sql = `SELECT v::text AS v, v IS NULL AS n FROM JSON_TABLE('${document}', '$[*]' COLUMNS (v ${type} PATH '${path}')) AS j`;
+  const result = await core.execute(sql);
+  if (!("batches" in result)) throw new Error("Expected JSON_TABLE rows");
+  return { sql, rows: oracleRows(result), expected: (await pg.query(sql)).rows };
+};
+
+it("reads every JSON value into every type as PG, with NULL where the type refuses it", async () => {
+  for (const [type, cells] of [
+    ...CELL_TYPES.map((type) => [type, CELLS] as const),
+    ["TIME", TIME_CELLS] as const,
+  ]) {
+    const { sql, rows, expected } = await cellRows(cells, type);
+    // One list of rows, however many the document has: not a query for each.
+    const lowered = core.lowerer.lower(sql, core.context());
+    const ops = JSON.stringify(lowered, (_, item: unknown) =>
+      typeof item === "bigint" ? String(item) : item,
+    );
+    expect(ops, type).not.toContain('"setOp"');
+    const named = (all: readonly unknown[]) => all.map((row, i) => [cells[i], row]);
+    expect(named(rows), type).toEqual(named(expected));
+  }
+});
+
+it.each(seedsFor("next-json-table-paths", [0xb619, 0xb61a]))(
+  "finds what a lax path finds in nested JSON, as PG (seed %i)",
+  async (seed) => {
+    const reach = createReach("JSON_TABLE paths", JSON_TABLE_PATHS_REACH);
+    const { value } = fc.letrec<{ value: string }>((tie) => ({
+      value: fc.oneof(
+        { depthSize: "small", withCrossShrink: true },
+        fc.constantFrom(...CELLS),
+        fc.array(tie("value"), { maxLength: 3 }).map((items) => `[${items.join()}]`),
+        fc
+          .array(fc.tuple(fc.constantFrom("a", "b", "text"), tie("value")), { maxLength: 3 })
+          .map((entries) => `{${entries.map(([key, item]) => `"${key}": ${item}`).join()}}`),
+      ),
+    }));
+    const path = fc
+      .array(fc.constantFrom(".a", ".b", ".text", "[0]", "[1]"), { maxLength: 3 })
+      .map((steps) => `$${steps.join("")}`);
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(value, { minLength: 1, maxLength: 6 }),
+        path,
+        fc.constantFrom(...CELL_TYPES),
+        async (cells, at, type) => {
+          reach.beginHistory();
+          const { sql, rows, expected } = await cellRows(cells, type, at);
+          expect(rows, sql).toEqual(expected);
+          for (const row of expected as Array<{ n: boolean }>)
+            reach.reach(row.n ? "missing" : "found");
+          if (at !== "$" && cells.some((cell) => cell.startsWith("[")))
+            reach.reach("into an array");
+        },
+      ),
+      { seed, numRuns: 250 },
+    );
+    reach.assertReached();
+  },
+  120_000,
+);
+
+it.each([
+  ["[1,", "22P02"],
+  ['["\\ud800"]', "22P02"],
+  ['["a\\u0000b"]', "22P05"],
+])("refuses the document %s as PG does", async (document, code) => {
+  const sql = `SELECT v FROM JSON_TABLE('${document}', '$[*]' COLUMNS (v TEXT PATH '$')) AS j`;
+  await expect(pg.query(sql)).rejects.toMatchObject({ code });
+  await expect(core.execute(sql)).rejects.toMatchObject({ sqlState: code });
+});
+
+it.each([
+  "SELECT * FROM JSON_TABLE('[1, 2]', '$[*]' COLUMNS (v INT PATH '$'))",
+  "SELECT json_table.v FROM JSON_TABLE('[1, 2]', '$[*]' COLUMNS (v INT PATH '$')) WHERE v > 1",
+])("names a JSON_TABLE without an alias json_table, as PG: %s", async (sql) => {
+  const result = await core.execute(sql);
+  if (!("batches" in result)) throw new Error("Expected JSON_TABLE rows");
+  expect(oracleRows(result)).toEqual((await pg.query(sql)).rows);
+});
+
+it("reads a document that is no array as one row of $[*]", async () => {
+  const sql = `SELECT v FROM JSON_TABLE('{"v": 7}', '$[*]' COLUMNS (v INT PATH '$.v')) AS j`;
+  const result = await core.execute(sql);
+  if (!("batches" in result)) throw new Error("Expected JSON_TABLE rows");
+  expect(oracleRows(result)).toEqual((await pg.query(sql)).rows);
 });

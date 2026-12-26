@@ -146,9 +146,11 @@ everything the waiting session requests keep. One that needs their memory waits 
   and the request still cannot be served. A writer that keeps memory while it waits skips it.
 - A request that goes first holds back those behind it only while something runs that could serve it.
   When nothing does, the backstop refuses it, since it lacks room, and those behind it get theirs.
-- A read refused only because the owner's work goes first (`BehindOwnWorkError`) starts over, when its caller
-  has seen nothing of it (`owner/starting-over.ts`). Only a read with subqueries or CTEs asks for memory
-  while it keeps some.
+- A read refused only because the owner's work goes first (`BehindOwnWorkError`), or because other
+  reads run beside it (`BesideOthersError`), starts over when its caller has seen nothing of it
+  (`owner/starting-over.ts`). It gives everything back, its snapshot too, and waits until those reads
+  have ended. Reads that start over run one at a time. A read that only open cursors or live queries
+  keep from its memory does not start over: nothing says that they will end.
 - Every place that frees the writer's slot reports the end of the turn, a cancelled `begin` and
   maintenance too. One that did not would leave new writers at the turnstile.
 

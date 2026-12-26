@@ -79,6 +79,11 @@ export const CHAINS: Readonly<Record<string, Chain>> = {
       `SELECT CASE ${join(n, " ", (at) => `WHEN a = ${String(at)} THEN ${String(at * 2)}`)} END FROM t WHERE id = 9`,
     () => [[18]],
   ),
+  "unnamed results": chain(
+    TERMS,
+    (n) => `SELECT ${join(n, ", ", (at) => `a + ${String(at)}`)} FROM t WHERE id = 1`,
+    (n) => [Array.from({ length: n }, (_, at) => at + 1)],
+  ),
   "IN (VALUES)": chain(
     TERMS,
     (n) => `SELECT count(*) FROM t WHERE a IN (VALUES ${join(n, ", ", (at) => `(${String(at)})`)})`,

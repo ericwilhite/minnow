@@ -13,6 +13,11 @@ import { PGlite } from "@electric-sql/pglite";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  MAX_SQL_PARAMETERS,
+  MAX_SQL_TEXT_CHARACTERS,
+  MAX_SQL_TOKENS,
+} from "../../engine/cache-limits.js";
 import { compileQuery } from "../../engine/query.js";
 import {
   FRONT_END_STATES,
@@ -64,7 +69,11 @@ afterAll(async () => {
   await pg.close();
 });
 
-const SETUP = ["CREATE TABLE a (id integer, v integer)", "CREATE TABLE b (id integer, v integer)"];
+const SETUP = [
+  "CREATE TABLE a (id integer, v integer)",
+  "CREATE TABLE b (id integer, v integer)",
+  "CREATE TABLE k (id integer PRIMARY KEY)",
+];
 
 /**
  * One row per pattern (several where a pattern covers distinct messages): the SQL, and the
@@ -88,6 +97,34 @@ const CASES: ReadonlyArray<readonly [sql: string, message: string, source?: "pub
   ["SELECT '[]'::json -> 1.5", "-> array positions are integers"],
   ["SELECT '{}'::json ->> true", "->> keys are member names or array positions"],
   ["SELECT 1 FROM jsonb_array_elements('[1]') AS x(a, b)", 'table "x" has 1 columns available but'],
+  ["SELECT 1 FROM (SELECT 1) AS x(a, b)", 'table "x" has 1 columns available but'],
+  ["SELECT array_agg('x') FROM a", "function array_agg(unknown) is not unique"],
+  ["SELECT any_value('x') FROM a", "could not determine polymorphic type"],
+  ["SELECT is_json('1')", "function is_json does not exist"],
+  [
+    "SELECT * FROM JSON_TABLE('{', '$' COLUMNS (v INT PATH '$')) j",
+    "invalid input syntax for type",
+  ],
+  [
+    `SELECT * FROM JSON_TABLE('"\\u0000"', '$' COLUMNS (v TEXT PATH '$')) j`,
+    "unsupported Unicode escape sequence",
+  ],
+  [
+    "SELECT * FROM JSON_TABLE('{}', '$.a' COLUMNS (v INT PATH '$')) j",
+    "JSON_TABLE row path supports only",
+  ],
+  ...["$.*", "$[0 to 1]", "$.a ? (@ > 1)", "strict $"].map((path): readonly [string, string] => [
+    `SELECT * FROM JSON_TABLE('{}', '$' COLUMNS (v INT PATH '${path}')) j`,
+    "JSON_TABLE path is not supported: ",
+  ]),
+  [
+    "SELECT 1 FROM b, JSON_TABLE(b.id::text, '$' COLUMNS (v INT PATH '$')) j",
+    "JSON_TABLE currently requires a constant document",
+  ],
+  [
+    "SELECT 1 FROM JSON_TABLE(NULL, '$' COLUMNS (v INT PATH '$')) j",
+    "JSON_TABLE document must be JSON text",
+  ],
   [
     "SELECT 1 FROM a RIGHT JOIN jsonb_array_elements(to_jsonb(a.id)) AS x ON true",
     "invalid reference to FROM-clause entry for table in the arguments of x",
@@ -291,7 +328,109 @@ const CASES: ReadonlyArray<readonly [sql: string, message: string, source?: "pub
   ["SELECT count(*) FROM a GROUP BY 'x'", "non-integer constant in GROUP BY"],
   ["SELECT DISTINCT id FROM a ORDER BY v", "SELECT DISTINCT orders by selected columns"],
   ["SELECT id FROM a GROUP BY 2", "GROUP BY position 2 is not in select list"],
+  [
+    "SELECT DISTINCT ON (id) id, v FROM a ORDER BY v",
+    "SELECT DISTINCT ON expressions must match initial ORDER BY expressions",
+  ],
+  ["SELECT replace('a')", "REPLACE requires a string, "],
+  ["SELECT lpad('a')", "LPAD requires a string, "],
+  ["SELECT lag(id, 1, 2, 3) OVER (ORDER BY id) FROM a", "LAG takes a value, "],
+  ["SELECT * FROM generate_series(1) AS n", "GENERATE_SERIES takes a start, "],
+  [
+    "SELECT * FROM generate_series(TIMESTAMP '2026-01-01', TIMESTAMP '2026-01-05') AS n",
+    "GENERATE_SERIES over timestamps takes ",
+  ],
+  ["SELECT ltrim('a', 'b', 'c')", "takes a string and optional trim characters"],
+  ["SELECT string_agg('a', ',', ';') FROM a", "STRING_AGG requires a value and delimiter"],
+  ["SELECT sum(DISTINCT id, v) FROM a", "SUM(DISTINCT) requires exactly one scalar argument"],
+  ["SELECT percentile_cont(0.5) FROM a", "requires WITHIN GROUP (ORDER BY ...)"],
+  [
+    "SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY id, v) FROM a",
+    "takes exactly one ORDER BY expression",
+  ],
+  ["SELECT id FROM a WHERE (id, v) = 1", "A row comparison takes a row on both sides"],
+  ["SELECT id FROM a WHERE (id, v) IN (1, 2)", "A row IN list takes row constructors"],
+  ["SELECT rank(1) FROM a", "WITHIN GROUP is required for ordered-set aggregate rank"],
+  ["SELECT row_number() FROM a", "window function row_number requires an OVER clause"],
+  ["SELECT abs(DISTINCT id) FROM a", "DISTINCT is only supported inside aggregate functions"],
+  [
+    "SELECT mode() WITHIN GROUP (ORDER BY sum(id)) FROM a",
+    "MODE cannot order by another aggregate",
+  ],
+  [
+    "SELECT ntile(0) OVER (ORDER BY id) FROM (SELECT 1 AS id) AS q",
+    "NTILE requires a positive integer bucket count",
+  ],
+  [
+    "SELECT nth_value(id, 0) OVER (ORDER BY id) FROM (SELECT 1 AS id) AS q",
+    "NTH_VALUE requires a positive integer position",
+  ],
+  ["SELECT date_trunc('foo', TIMESTAMP '2026-01-01')", "Unsupported DATE_TRUNC unit: foo"],
+  ["INSERT INTO a (id, id) VALUES (1, 2)", "INSERT columns must be unique"],
+  ["CREATE TABLE t (a int, UNIQUE (a, a))", "Constraint columns must be unique"],
+  ["WITH q AS (SELECT 1), q AS (SELECT 2) SELECT 1 FROM q", "Duplicate CTE name: q"],
+  [
+    "MERGE INTO a USING a ON true WHEN MATCHED THEN DELETE",
+    "MERGE source and target need distinct names",
+  ],
+  ["CREATE TABLE t (a int PRIMARY KEY, b int PRIMARY KEY)", "CREATE TABLE has two PRIMARY KEYs"],
+  [
+    "CREATE TABLE t (a int, b int, FOREIGN KEY (a, b) REFERENCES a (id))",
+    "FOREIGN KEY and REFERENCES must name the same number of columns",
+  ],
+  ["CREATE TABLE t (a int CHECK (a > $1))", "CHECK t_a_check cannot take a parameter"],
+  ["SELECT id FROM a WHERE id = $0", "Parameter numbers start at "],
+  ["CREATE TABLE t (a int CHECK (z > 0))", "CHECK t_a_check refers to a column this table has no"],
+  [
+    "CREATE TABLE t (a int GENERATED ALWAYS AS (z + 1) STORED)",
+    "Generated column a refers to a column this table has no",
+  ],
+  ["CREATE TABLE t (a int, PRIMARY KEY (z))", "Constraint column is not declared: z"],
+  ["UPDATE a SET z.v = 1", "SET qualifier must name the target table: a"],
+  ["SELECT 1 FROM a JOIN b USING (z)", "Join column z is not a column of the join's left side"],
+  ["DELETE FROM a RETURNING z.id", "RETURNING qualifier must name the target table: a"],
+  ["CREATE TABLE t (a int CHECK (sum(a) > 0))", "aggregate functions are not allowed in check"],
+  [
+    "CREATE TABLE t (a int CHECK (rank() OVER () > 0))",
+    "window functions are not allowed in check constraints",
+  ],
+  ["UPDATE a SET v = sum(v)", "Aggregate functions are not allowed in UPDATE assignments"],
+  ["DELETE FROM a WHERE sum(v) > 1", "Aggregate functions are not allowed in mutation predicates"],
+  ["INSERT INTO a VALUES (sum(1), 2)", "aggregate functions are not allowed in VALUES"],
+  ["INSERT INTO a VALUES (v, 2)", 'column "v" does not exist'],
+  ["INSERT INTO a VALUES (b.v, 2)", 'missing FROM-clause entry for table "b"'],
+  ["SELECT id FROM a WHERE count(DISTINCT v) > 1", "DISTINCT aggregates are not allowed in WHERE"],
+  ["SELECT count(*) FROM a GROUP BY 1", "aggregate functions are not allowed in GROUP BY"],
+  ["SELECT rank() OVER () FROM a GROUP BY 1", "window functions are not allowed in GROUP BY"],
+  [
+    "SELECT v, rank() OVER (ORDER BY id) FROM a GROUP BY v",
+    "must use aggregates or GROUP BY expressions in a grouped query: ",
+  ],
+  [
+    "CREATE TABLE t (a int, b int GENERATED ALWAYS AS (sum(a)) STORED)",
+    "aggregate functions are not allowed in column generation expressions",
+  ],
+  [
+    "CREATE TABLE t (a int, b bigint GENERATED ALWAYS AS (rank() OVER ()) STORED)",
+    "window functions are not allowed in column generation expressions",
+  ],
+  [
+    "CREATE TABLE t (a int, b int GENERATED ALWAYS AS (a + $1) STORED)",
+    "A generated column cannot take a parameter",
+  ],
   // Refusals of SQL PostgreSQL runs.
+  ["SELECT id FROM a WHERE (id, (v, id)) = (1, (2, 3))", "Row constructors cannot nest"],
+  ["SELECT (1, 2) AS r", "A row constructor is only allowed in "],
+  ["SELECT 1 FROM a GROUP BY CUBE (id, v, id+1, id+2, id+3, id+4)", "CUBE supports at most "],
+  ["SELECT DISTINCT ON (1) * FROM a", "DISTINCT ON positions cannot be used with SELECT *"],
+  [
+    "SELECT n FROM a, generate_series(1, a.id) AS n",
+    "GENERATE_SERIES arguments cannot refer to table rows",
+  ],
+  [
+    "INSERT INTO k VALUES (1) ON CONFLICT (id) DO UPDATE SET id = 2",
+    "ON CONFLICT DO UPDATE cannot reassign the conflict key",
+  ],
   [
     "SELECT id FROM a GROUP BY id HAVING max(v) > (SELECT max(v) FROM b WHERE b.id = a.id)",
     "Correlated subqueries are supported only as top-level WHERE conditions",
@@ -352,7 +491,23 @@ describe("every pattern's code against PostgreSQL", () => {
     ).toEqual([
       String.raw`^Unknown table alias: `,
       String.raw`^SQL (?:nesting cannot exceed|plan exceeds maximum AST size) `,
+      String.raw`^(?:A SQL statement|SQL text) cannot exceed `,
       String.raw`^Ambiguous or missing column: `,
     ]);
+  });
+
+  it("gives 54000 to a statement past a limit on its size", () => {
+    const next = new LoweredDatabase();
+    for (const [sql, message] of [
+      [`SELECT ${"1,".repeat(MAX_SQL_TOKENS / 2)}1`, "A SQL statement cannot exceed "],
+      [`SELECT $${String(MAX_SQL_PARAMETERS + 1)}`, "A SQL statement cannot exceed "],
+      [`SELECT '${"x".repeat(MAX_SQL_TEXT_CHARACTERS)}'`, "SQL text cannot exceed "],
+    ] as const) {
+      const failure = expect.objectContaining({
+        sqlState: "54000",
+        message: expect.stringContaining(message) as string,
+      }) as unknown;
+      expect(() => next.lower(sql)).toThrow(failure);
+    }
   });
 });

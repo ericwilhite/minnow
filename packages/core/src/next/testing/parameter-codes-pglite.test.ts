@@ -379,3 +379,54 @@ for (const seed of seedsFor("next-parameter-codes", [0x5c01, 0x5c02]))
     expect(wrong).toEqual([]);
     reach.assertReached();
   }, 300_000);
+
+it("reads an array of empty arrays as the empty array, at any depth", async () => {
+  const shapes = [
+    [],
+    [[]],
+    [[], []],
+    [[[]], [[]]],
+    [[[], []]],
+    [[1]],
+    [
+      [1, 2],
+      [3, null],
+    ],
+    [[], [1]],
+    [[1], []],
+    [[], [[]]],
+  ];
+  for (const type of ["integer", "text", "double precision", "date"])
+    for (const value of shapes) {
+      const written = JSON.stringify(value);
+      const sql = `SELECT cardinality($1::${type}[])::integer AS n`;
+      // Dates and texts take the numbers as text.
+      const given = JSON.parse(
+        written.replace(/\d/gu, (digit) =>
+          type === "date" ? `"2024-01-0${digit}"` : type === "text" ? `"${digit}"` : digit,
+        ),
+      ) as never;
+      const expected = await pg.query<{ n: number }>(sql, [given]).then(
+        (result) => result.rows[0]?.n,
+        () => "refused",
+      );
+      const actual = await db.query(sql, [given]).then(
+        (result) => result.tuples()[0]?.[0],
+        () => "refused",
+      );
+      expect(actual, `${sql} ${written}`).toBe(expected);
+    }
+});
+
+it("refuses a full-text query that is no string with 22023, as it refuses other values", async () => {
+  await db.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)");
+  await db.execute("INSERT INTO notes VALUES (1, 'red moss')");
+  for (const sql of [
+    "SELECT id FROM notes WHERE MATCH(body) AGAINST $1",
+    "SELECT id FROM notes ORDER BY BM25(body) AGAINST $1",
+  ]) {
+    expect((await db.execute(sql, ["moss"])).tuples()).toEqual([[1]]);
+    for (const value of [5, true, null])
+      await expect(db.execute(sql, [value]), sql).rejects.toMatchObject({ sqlState: "22023" });
+  }
+});

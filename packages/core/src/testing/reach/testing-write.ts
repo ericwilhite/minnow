@@ -259,6 +259,8 @@ export const OWNER_TRANSACTION_MODE_STATES = [
   "release modes",
   "last read-only wins",
   "last read-write wins",
+  "write after rollback",
+  "write after release",
   "write prefix retained",
   "rollback snapshot boundary",
   "failed write snapshot",

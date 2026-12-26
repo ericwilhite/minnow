@@ -1063,6 +1063,9 @@ export const JSON_TABLE_VALUES_REACH = [
   "negative integer",
 ] as const;
 
+/** What a lax JSON_TABLE column path finds in nested JSON. */
+export const JSON_TABLE_PATHS_REACH = ["found", "missing", "into an array"] as const;
+
 /** JSON_TABLE NULL values carry declarations before UNION ALL resolves unknown constants. */
 export const JSON_TABLE_NULL_REACH = [
   "smallint",
@@ -1175,7 +1178,10 @@ export const JSON_VALIDATION_REACH = [
   "valid decimal",
 ] as const;
 
-/** The front end normalizes these values before lowering; do not credit an inexact execution. */
+/**
+ * Decimals in the JSON of a constant JSON_TABLE, which keep their spelling ("scale preserved by
+ * PG"), read directly or through a CTE; "typed refusal" is a document that comes from a row.
+ */
 export const JSON_MATERIALIZED_REACH = [
   "direct",
   "CTE",

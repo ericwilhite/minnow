@@ -105,17 +105,19 @@ describe("PG transaction mode regressions", () => {
       await finish(h);
     }
   });
-  it("a released child permits READ WRITE again before a snapshot; SHOW does not freeze modes", async () => {
+  it("a released child gives back READ WRITE; SHOW does not freeze modes", async () => {
     const h = await subject();
     const c = h.client;
     try {
       await c.query("BEGIN");
       await c.query("SAVEPOINT s");
       await c.query("SET TRANSACTION READ ONLY");
+      expect(h.writePath.writerBusy).toBe(false);
       await c.query("RELEASE s");
+      expect(h.writePath.writerBusy).toBe(true);
       await c.query("SHOW transaction_isolation");
       await c.query("SET TRANSACTION READ WRITE");
-      expect(h.writePath.writerBusy).toBe(true);
+      await c.query("INSERT INTO t VALUES (2)");
       await c.query("ROLLBACK");
       await c.query("SET TRANSACTION READ ONLY");
       await c.query("INSERT INTO t VALUES (2)");
@@ -166,6 +168,7 @@ it.each(seedsFor("next-owner-transaction-modes", [0x7a2501]))(
             isolation: fc.constantFrom("READ COMMITTED", "READ UNCOMMITTED", "REPEATABLE READ"),
             depth: fc.integer({ min: 0, max: 2 }),
             first: fc.constantFrom("none", "query", "modify", "ddl", "show"),
+            rollback: fc.boolean(),
             end: fc.constantFrom("COMMIT", "ROLLBACK"),
           }),
           async ({
@@ -176,6 +179,7 @@ it.each(seedsFor("next-owner-transaction-modes", [0x7a2501]))(
             isolation,
             depth,
             first,
+            rollback,
             end,
           }) => {
             const entered = new Set<string>();
@@ -261,8 +265,6 @@ it.each(seedsFor("next-owner-transaction-modes", [0x7a2501]))(
                     entered.add("write prefix retained");
                   }
                   if (depth > 0) {
-                    // Alternate restoration and release without changing the snapshot boundary.
-                    const rollback = change === "READ ONLY";
                     const close = `${rollback ? "ROLLBACK TO" : "RELEASE"} s0`;
                     await pg.exec(close);
                     await c.query(close);
@@ -275,6 +277,14 @@ it.each(seedsFor("next-owner-transaction-modes", [0x7a2501]))(
                       expect(await code(() => c.query(probe))).toBe(afterRollback);
                       if (afterRollback === "25001") entered.add("rollback snapshot boundary");
                     }
+                    // The access mode of the parent level is back.
+                    const write = "INSERT INTO t VALUES(3)";
+                    const written = await code(() => pg.query(write));
+                    expect(await code(() => c.query(write)), `${begin}; ${sql}; ${close}`).toBe(
+                      written,
+                    );
+                    if (written === "ok" && change === "READ ONLY")
+                      entered.add(rollback ? "write after rollback" : "write after release");
                   }
                 } else {
                   entered.add(expected === "25P02" ? "read-only refusal" : "mode refusal");
@@ -306,7 +316,7 @@ it.each(seedsFor("next-owner-transaction-modes", [0x7a2501]))(
                 ]);
                 expect(h.writePath.writerBusy).toBe(false);
               } finally {
-                await pg.exec("ROLLBACK; DROP TABLE IF EXISTS u; DELETE FROM t WHERE id=2");
+                await pg.exec("ROLLBACK; DROP TABLE IF EXISTS u; DELETE FROM t WHERE id > 1");
                 await finish(h);
               }
             }
