@@ -13,7 +13,6 @@ import {
   type TableReadRecipe,
 } from "../access/snapshot.js";
 import { selectedSegment } from "../exec/late-fetch.js";
-import { MemoryOutputs } from "../exec/memory-output.js";
 import { TableScan, memoryScanBufferBytes } from "../exec/table-scan.js";
 import { OutputArena } from "../exec/kernels/vectors.js";
 import type { ChunkReads } from "../exec/scan.js";
@@ -382,49 +381,6 @@ export class NativePrefixImages {
                 if (!table.columns.some((column) => column.id === id)) invalid();
                 this.#ids.push(id);
               }
-            if (segment.kind === "memory" && segment.readRow !== undefined) {
-              const types = this.#ids.map(
-                (id) => (table.columns.find((c) => c.id === id) ?? invalid()).type,
-              );
-              const outputs = new MemoryOutputs(types, sourceBudget);
-              try {
-                const chunk = Math.floor(position / MEMORY_CHUNK_ROWS);
-                const rowInChunk = position % MEMORY_CHUNK_ROWS;
-                const pending = segment.readRow(
-                  {
-                    columns: this.#ids,
-                    chunk,
-                    startRow: rowInChunk,
-                    maxRows: 1,
-                    targetBytes: 16384,
-                  },
-                  { budget: sourceBudget, pages: pin.pages, signal: stop },
-                  (needs) => outputs.prepare(needs),
-                );
-                const results = pending instanceof Promise ? await pending : pending;
-                this.#check(stop);
-                pin.checkRead();
-                if (results?.length !== this.#ids.length) invalid();
-                const vecs = new Array<Vector>(results.length);
-                for (let c = 0; c < results.length; c++) {
-                  const res = results[c];
-                  if (res?.firstRow !== rowInChunk || res.rowCount !== 1) invalid();
-                  vecs[c] = res.vector;
-                }
-                const oneBatch: Batch = { length: 1, selection: null, columns: vecs };
-                await this.#normalize(oneBatch, 0, stop, pin);
-                pin.checkRead();
-                const value = await visitor(
-                  { length: 1, selection: null, columns: this.#columns },
-                  0,
-                );
-                this.#check(stop);
-                pin.checkRead();
-                return value;
-              } finally {
-                outputs.close();
-              }
-            }
             if (segment.kind === "memory") {
               // The hint's transient sizing workspace retires before the complete read.
               // A larger step retries from a fresh source boundary, never a reserve loan

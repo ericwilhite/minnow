@@ -62,7 +62,6 @@ export interface AcceptedCommandHints {
   readonly follow?: boolean;
   readonly hasReferential?: boolean;
 }
-const INLINE_TARGET_CAPACITY = 8;
 interface Frame {
   readonly command: CommandToken;
   readonly budget: number;
@@ -76,10 +75,6 @@ interface Frame {
   uniqueCount: number;
   referencesCount: number;
   followTargetsCount: number;
-  inlineTableId: number;
-  readonly inlineTargets: Float64Array;
-  inlineCount: number;
-  spilledTargets: boolean;
   needsUnique: boolean;
   needsReferences: boolean;
   needsFollow: boolean;
@@ -200,10 +195,6 @@ export class RegistryCommands {
       uniqueCount: 0,
       referencesCount: 0,
       followTargetsCount: 0,
-      inlineTableId: 0,
-      inlineTargets: new Float64Array(INLINE_TARGET_CAPACITY),
-      inlineCount: 0,
-      spilledTargets: false,
       needsUnique: false,
       needsReferences: false,
       needsFollow: false,
@@ -296,48 +287,12 @@ export class RegistryCommands {
       signal.throwIfAborted();
       input.check();
     };
-    const frame = this.#frame(command);
+    this.#frame(command);
     signal.throwIfAborted();
     input.check();
     positive(tableId);
     if (!Number.isSafeInteger(rowId) || rowId < 0) invalid();
-    if (!frame.spilledTargets && !this.#pending) {
-      if (frame.inlineCount === 0) {
-        frame.inlineTableId = tableId;
-        frame.inlineTargets[0] = rowId;
-        frame.inlineCount = 1;
-        return Promise.resolve(false);
-      }
-      if (frame.inlineTableId === tableId) {
-        const targets = frame.inlineTargets;
-        const count = frame.inlineCount;
-        for (let i = 0; i < count; i++) {
-          if (targets[i] === rowId) return Promise.resolve(true);
-        }
-        if (count < INLINE_TARGET_CAPACITY) {
-          targets[count] = rowId;
-          frame.inlineCount = count + 1;
-          return Promise.resolve(false);
-        }
-      }
-    }
-    return this.#work(async () => {
-      if (!frame.spilledTargets) {
-        frame.spilledTargets = true;
-        const prevTable = frame.inlineTableId;
-        const prevCount = frame.inlineCount;
-        frame.inlineCount = 0;
-        for (let i = 0; i < prevCount; i++) {
-          await this.#putTargetInDirectory(
-            command.id,
-            prevTable,
-            frame.inlineTargets[i] ?? 0,
-            check,
-          );
-        }
-      }
-      return this.#putTargetInDirectory(command.id, tableId, rowId, check);
-    });
+    return this.#work(() => this.#putTargetInDirectory(command.id, tableId, rowId, check));
   }
   async #get(kind: number, id: number): Promise<DataView> {
     const record = this.#record;

@@ -94,7 +94,6 @@ export class NativeCommandExecution implements NativeCommandBoundary {
       throw new RangeError("Native execution must be admitted");
     try {
       this.#stop = ownedController();
-      this.#rootStop = sharedSignal([scope.signal, this.#stop.signal]);
       // At most three serial body frames: one action and its incremental check per frame,
       // plus the single image helper. No task/descriptor collection grows with row count.
       this.#jobs = Array.from({ length: 2 * scope.frames + 2 }, () => null);
@@ -123,6 +122,10 @@ export class NativeCommandExecution implements NativeCommandBoundary {
     const at = this.#jobs.indexOf(null);
     if (at < 0) invalid();
     const rootSignal = this.scope.signal;
+    const stop = this.#stop ?? invalid();
+    if (signal === rootSignal && this.#rootStop === null) {
+      this.#rootStop = sharedSignal([rootSignal, stop.signal]);
+    }
     const rootStop = this.#rootStop;
     const fastStop =
       rootStop !== null && (signal === rootSignal || signal === rootStop)
@@ -148,7 +151,6 @@ export class NativeCommandExecution implements NativeCommandBoundary {
       this.#jobs[at] = pending;
       return pending;
     }
-    const stop = this.#stop ?? invalid();
     // Cache combined signal for repeated long-lived caller signals (e.g. TriggerController).
     const combined = sharedSignal([signal, rootSignal, stop.signal]);
     const callerAbort = () => {
