@@ -190,3 +190,39 @@ it("tabs that migrate a new database at once all succeed", async () => {
     expect((await db.query("SELECT * FROM orders")).rows()).toEqual([{ id: 1, note: null }]);
   });
 });
+
+it("close() ends a transaction waiting for its turn, whatever the other tab does", async () => {
+  await withTabs(async (db, other) => {
+    let finish: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    let open: Promise<void> | undefined;
+    await new Promise<void>((begun) => {
+      open = db.transaction(async (tx) => {
+        await tx.execute("INSERT INTO t VALUES (3, 3)");
+        begun();
+        await held;
+      });
+    });
+    try {
+      const body = vi.fn(async () => Promise.resolve());
+      const waiting = expect(other.transaction(body)).rejects.toMatchObject({
+        code: "MINNOW_CLIENT_CLOSED",
+      });
+      // Answered, so the BEGIN issued before it has reached the owner.
+      await other.query("SELECT 1");
+      const closed = vi.fn();
+      void other.close().then(closed);
+      await vi.waitFor(() => {
+        expect(closed).toHaveBeenCalled();
+      }, 2_000);
+      await waiting;
+      expect(body).not.toHaveBeenCalled();
+    } finally {
+      finish();
+    }
+    await open;
+    expect((await db.query("SELECT count(*) AS n FROM t")).rows()).toEqual([{ n: 3 }]);
+  });
+});

@@ -130,8 +130,9 @@ for the semver and stored-format compatibility policy.
   `gen_random_uuid()`, `clock_timestamp()`, `nextval()`) is refused with `0A000` when the table has rows.
 - **Lost connections.** A statement from a transaction whose connection ended is now always refused with
   `SessionLostError` when it is retried. Before, it could run outside its transaction.
-- **`close()`.** `db.close()` drops a transaction that has not started yet, and its promise rejects. It
-  rejects with `StoreQuotaError` if commits with relaxed durability cannot be stored.
+- **`close()`.** `db.close()` drops a transaction that has not started yet, also one that waits for
+  another tab's transaction, and its promise rejects. `close()` rejects with `StoreQuotaError` if
+  commits with relaxed durability cannot be stored.
 - **Imports that were stored but reported as not stored.** If the imported database was stored but a
   later step failed, `importSnapshot()` now fails with `ImportPublishedError`
   (`MINNOW_IMPORT_PUBLISHED`, SQLSTATE `40003`, `mayHavePublished: true`, `retryable: false`). Before, it
