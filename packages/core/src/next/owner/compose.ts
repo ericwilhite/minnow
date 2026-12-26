@@ -2269,6 +2269,12 @@ class ComposedSession implements EngineSession {
       context.signal.throwIfAborted();
       return freed === true;
     };
+    // Not after a refusal: a transaction's COMMIT may be refused, and then nothing is tried again.
+    if (this.#tx === tx)
+      await writePath.flushCommittedRows?.(context.signal).catch((error: unknown) => {
+        context.signal.throwIfAborted();
+        if (!(error instanceof MemoryAdmissionError)) throw error;
+      });
     let reclaimed = false,
       waited = false;
     /** The refusal of a try that row by row would meet too (`TriggerBatches.refusalStands`). */

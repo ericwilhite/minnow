@@ -7416,6 +7416,37 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return reclaimed;
   }
 
+  /** `WritePath.flushCommittedRows`. */
+  async flushCommittedRows(signal: AbortSignal): Promise<void> {
+    if (this.#closed || this.#halted) return;
+    const committed: Array<{ readonly state: TableState; readonly memtable: Memtable }> = [];
+    let bytes = 0;
+    for (const state of this.#tables.values()) {
+      for (const memtable of state.view.memtables)
+        if (memtable.visibleRows(MAX_LSN) === memtable.rowCount) bytes += memtable.bytes;
+      const memtable = this.#liveContent(state);
+      if (memtable !== null && memtable.visibleRows(MAX_LSN) === memtable.rowCount)
+        committed.push({ state, memtable });
+    }
+    if (bytes < this.#governorCap / 8) return;
+    for (const { state, memtable } of committed) {
+      memtable.state = "frozen";
+      try {
+        this.#freezing(() => {
+          this.#setView(state, { ...state.view });
+        });
+      } catch {
+        // No memory for its pin: it stays as it was, and those frozen before it are flushed.
+        memtable.state = "live";
+        break;
+      }
+    }
+    this.#scheduleFlush();
+    await this.#commandLogMaintenance.wait(() => this.#appender.flush(), signal);
+    await this.#awaitFlushes(signal);
+    this.#check();
+  }
+
   async #withStatementCommitWait<T>(work: Promise<T>): Promise<T> {
     this.#statementCommitWaits++;
     try {
