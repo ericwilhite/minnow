@@ -29,7 +29,7 @@ import { describeExplain, explainDescriptionBytes } from "./explain-description.
 import { StatementRules } from "../exec/statement-rules.js";
 import { UnsupportedPlanError } from "../exec/errors.js";
 import { registerRowHooks, rowHooksFor } from "../exec/row-hooks.js";
-import { startingOver, type StartingOver } from "./starting-over.js";
+import { RunningReads, startingOver, type StartingOver } from "./starting-over.js";
 import { rowHookTables, rowTriggerHooks } from "./row-trigger-hooks.js";
 import type { FlatVector } from "../vector/vector.js";
 import type { PhysicalType } from "../types.js";
@@ -537,6 +537,7 @@ class ComposedEngine implements CatalogOwnerEngine {
   readonly #commitListeners = new Set<(tables: readonly number[]) => void>();
   #queryId = 0;
   #sessionId = 0;
+  readonly runningReads = new RunningReads();
 
   constructor(options: ComposeOptions) {
     attachConstEval(options.planner, evalConstScalar);
@@ -1797,9 +1798,12 @@ class ComposedSession implements EngineSession {
       };
     }
     const inReadOnly = this.#state === "open" && this.#modes.readOnly;
-    const pin = inReadOnly ? this.#transactionPin() : this.#writePath().pin(this.#pinOptions());
+    const takePin = () =>
+      inReadOnly ? this.#transactionPin() : this.#writePath().pin(this.#pinOptions());
+    let pin = takePin();
+    let resting = false;
     const releasePin = () => {
-      if (!inReadOnly) pin.release();
+      if (!inReadOnly && !resting) pin.release();
     };
     let execution: Execution | StartingOver;
     let activeLowered = lowered;
@@ -1810,7 +1814,7 @@ class ComposedSession implements EngineSession {
           : { lowered, params };
       activeLowered = active.lowered;
       const { plan } = active.lowered;
-      const start = () =>
+      const run = () =>
         this.#execute(
           plan,
           active.params,
@@ -1818,12 +1822,23 @@ class ComposedSession implements EngineSession {
           { snapshot: pin, statement: null },
           "atExecuted",
         );
-      // Only these ask for memory while they keep some. (A sequence's numbers are not taken twice.)
-      const asksLater = plan.initPlans.length > 0 || plan.ctePlans !== undefined;
-      execution =
-        asksLater && !this.#engine.prepare(plan).usesSequences
-          ? startingOver(start, context.signal)
-          : start();
+      execution = run();
+      // A sequence's numbers are not taken twice.
+      if (execution.state === "running" && !this.#engine.prepare(plan).usesSequences)
+        execution = startingOver(execution, {
+          start: () => {
+            if (resting) pin = takePin();
+            resting = false;
+            return pin.catalog.version === plan.catalogVersion ? run() : null;
+          },
+          rest: () => {
+            releasePin();
+            resting = true;
+          },
+          signal: context.signal,
+          running: this.#engine.runningReads,
+          endsByItself: context.pacedByCaller !== true,
+        });
     } catch (error) {
       releasePin();
       if (inReadOnly) this.#state = "failed";

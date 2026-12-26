@@ -451,7 +451,8 @@ for the semver and stored-format compatibility policy.
   wait for memory that would never be freed. They now finish, or fail with `MemoryAdmissionError`
   (`53200`). A large write that fires triggers or foreign-key actions also fails with it, within
   seconds, when it does not fit beside an open cursor; before, it could run for minutes. A read with several subqueries
-  right after a large write waits for the merge that follows it, and no longer fails. Plain
+  right after a large write waits for the merge that follows it, and no longer fails. Several large queries at once
+  no longer fail when large values do not fit side by side: one waits for the others. Plain
   `RangeError`s and other internal errors in this case are gone too. One wait remains: do not wait for a
   large query on a second connection inside a transaction. See
   [Memory](/docs/engine/memory).
