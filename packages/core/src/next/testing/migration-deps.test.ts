@@ -99,6 +99,43 @@ describe("renames and drops refuse dependent catalog objects", () => {
     }
   });
 
+  it.each([
+    ["a CHECK", {}, { checks: [{ name: "pos", sql: "qty > 0" }] }],
+    ["a CHECK over two columns", {}, { checks: [{ name: "pos", sql: "qty > z" }] }],
+    ["a generated column", { twice: column.integer().generatedSql("qty * 2") }, {}],
+  ])("refuses to drop or rename a column of %s in migrate() with 2BP01", async (_, more, rules) => {
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    try {
+      const rest = { id: column.integer(), z: column.integer(), ...more };
+      await db.migrate(schema([table("t", { ...rest, qty: column.integer() }, rules)]));
+      await db.execute("INSERT INTO t (id, z, qty) VALUES (1, 2, 5)");
+      const before = (await db.query("SELECT * FROM t")).rows();
+      const renamed = { ...rest, amount: column.integer().renamedFrom("qty") };
+      // With the object left out of the schema too: migrate() does not drop it by itself.
+      for (const next of [table("t", rest), table("t", renamed)])
+        await expect(db.migrate(schema([next]), { allowDestructive: true })).rejects.toMatchObject({
+          sqlState: "2BP01",
+        });
+      expect((await db.query("SELECT * FROM t")).rows()).toEqual(before);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("migrates to a schema without the column once SQL dropped it with its CHECK", async () => {
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    try {
+      const columns = { id: column.integer().unique(), z: column.integer() };
+      const checks = [{ name: "pos", sql: "qty > z" }];
+      await db.migrate(schema([table("t", { ...columns, qty: column.integer() }, { checks })]));
+      await db.execute("ALTER TABLE t DROP COLUMN qty");
+      expect((await db.migrate(schema([table("t", columns)]))).steps).toEqual([]);
+      await db.execute("INSERT INTO t VALUES (1, 100)");
+    } finally {
+      await db.close();
+    }
+  });
+
   it("refuses ALTER TABLE RENAME/DROP COLUMN and DROP TABLE when dependent objects exist", async () => {
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     try {

@@ -519,11 +519,6 @@ function lowerLiteral(expression: Extract<Expression, { kind: "literal" }>): Typ
       }
       case "date":
         return { expr: dateConstant(text), nullable: false, big: false };
-      case "json":
-      case "jsonb":
-        // JSON_TABLE literals have already crossed the shipped front end's
-        // normalizer. It cannot supply their original number spelling to the raw JSON core.
-        throw unsupported("function", "front-end materialized JSON without source spelling");
       case "interval": {
         return { expr: parseIntervalFromDomainValue(value), nullable: false, big: false };
       }
@@ -552,6 +547,22 @@ function lowerLiteral(expression: Extract<Expression, { kind: "literal" }>): Typ
     big: false,
     pending: { kind: "text", text: value },
   };
+}
+
+/** A JSON_TABLE cell's text as a value of its column: NULL where the type's input refuses it. */
+function jsonTableCell(input: Typed, type: PhysicalType, parameters: ParameterTypes): Typed {
+  try {
+    if (type.kind !== "json" || type.binary) return coerce(input, type, "assignment", parameters);
+    const { expr } = coerce(input, { kind: "json", binary: true }, "assignment", parameters);
+    const json: ScalarExpr =
+      expr.op === "literal"
+        ? { op: "literal", type, value: { ...expr.value, type } }
+        : { op: "cast", type, input: { op: "cast", type: { kind: "text" }, input: expr } };
+    return { expr: json, nullable: false, big: false };
+  } catch (error) {
+    if (!(error instanceof PlanningError) || !error.sqlState.startsWith("22")) throw error;
+    return { expr: nullLiteral(type), nullable: true, big: false };
+  }
 }
 
 function strictNullable(args: readonly Typed[]): boolean {
@@ -1464,6 +1475,8 @@ function lowerCall(
         throw new PlanningError("Malformed CAST", "42601");
       const type = castTargetType(target, state.catalog),
         input = lowerExpression(operand, scope, state);
+      if (target.kind === "literal" && target.jsonTable === true)
+        return jsonTableCell(input, type, state.parameters);
       // enum_out can change after a label rename. Assignment coercion is distinct:
       // PostgreSQL permits a generated TEXT column assigned an enum expression.
       if (input.expr.type.kind === "enum" && type.kind === "text") state.stable = true;

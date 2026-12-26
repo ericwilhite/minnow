@@ -1338,6 +1338,9 @@ export function isDestructiveStep(
   return step.kind === "drop-column" || step.kind === "drop-table" || step.kind === "drop-index";
 }
 
+/** A column that a key, an index, a CHECK or a generated column still uses cannot go or be renamed. */
+export class ColumnInUseError extends TypeError {}
+
 /**
  * A column can stop being projected without rewriting anything, but not while something else in
  * the catalog still points at it. Each of these would leave a constraint or key referring to a
@@ -1349,39 +1352,43 @@ function assertColumnDroppable(record: CatalogTable, column: CatalogColumn): voi
     record.uniqueKeyColumnId === column.id ||
     (record.primaryKeyColumnIds ?? []).includes(column.id)
   ) {
-    throw new TypeError(
+    throw new ColumnInUseError(
       `The unique key cannot be dropped: ${where}. Unique-key changes need the table recreated.`,
     );
   }
   for (const key of record.foreignKeys) {
     if (key.columns.includes(column.name)) {
-      throw new TypeError(`FOREIGN KEY ${key.name} still uses this column: ${where}`);
+      throw new ColumnInUseError(`FOREIGN KEY ${key.name} still uses this column: ${where}`);
     }
   }
   for (const index of record.indexes ?? []) {
     if (index.columns.some(({ name }) => name === column.name)) {
-      throw new TypeError(`Index ${index.name} still uses this column: ${where}`);
+      throw new ColumnInUseError(`Index ${index.name} still uses this column: ${where}`);
     }
   }
   for (const check of record.checks) {
     // A check whose columns the catalog cannot list is not a licence to drop what it names.
     if (check.columns === undefined) {
-      throw new TypeError(`CHECK ${check.name} cannot be re-read, so ${where} is not droppable`);
+      throw new ColumnInUseError(
+        `CHECK ${check.name} cannot be re-read, so ${where} is not droppable`,
+      );
     }
     if (check.columns.includes(column.name)) {
-      throw new TypeError(`CHECK ${check.name} still uses this column: ${where}`);
+      throw new ColumnInUseError(`CHECK ${check.name} still uses this column: ${where}`);
     }
   }
   for (const dependent of record.columns) {
     const generated = dependent.generatedValue;
     if (generated === undefined) continue;
     if (generated.columns === undefined) {
-      throw new TypeError(
+      throw new ColumnInUseError(
         `Generated column ${dependent.name} cannot be re-read, so ${where} is not droppable`,
       );
     }
     if (generated.columns.includes(column.name)) {
-      throw new TypeError(`Generated column ${dependent.name} still uses this column: ${where}`);
+      throw new ColumnInUseError(
+        `Generated column ${dependent.name} still uses this column: ${where}`,
+      );
     }
   }
 }
@@ -1397,28 +1404,30 @@ function assertColumnRenamable(
       const usesChild = owner.name === record.name && key.columns.includes(column.name);
       const usesParent = key.parentTable === record.name && key.parentColumns.includes(column.name);
       if (usesChild || usesParent) {
-        throw new TypeError(`FOREIGN KEY ${key.name} prevents renaming ${where}`);
+        throw new ColumnInUseError(`FOREIGN KEY ${key.name} prevents renaming ${where}`);
       }
     }
   }
   for (const check of record.checks) {
     if (check.columns === undefined) {
-      throw new TypeError(`CHECK ${check.name} cannot be re-read, so ${where} cannot be renamed`);
+      throw new ColumnInUseError(
+        `CHECK ${check.name} cannot be re-read, so ${where} cannot be renamed`,
+      );
     }
     if (check.columns.includes(column.name)) {
-      throw new TypeError(`CHECK ${check.name} prevents renaming ${where}`);
+      throw new ColumnInUseError(`CHECK ${check.name} prevents renaming ${where}`);
     }
   }
   for (const dependent of record.columns) {
     const generated = dependent.generatedValue;
     if (generated === undefined) continue;
     if (generated.columns === undefined) {
-      throw new TypeError(
+      throw new ColumnInUseError(
         `Generated column ${dependent.name} cannot be re-read, so ${where} cannot be renamed`,
       );
     }
     if (generated.columns.includes(column.name)) {
-      throw new TypeError(`Generated column ${dependent.name} prevents renaming ${where}`);
+      throw new ColumnInUseError(`Generated column ${dependent.name} prevents renaming ${where}`);
     }
   }
 }

@@ -176,6 +176,13 @@ export class BehindOwnWorkError extends MemoryAdmissionError {
   }
 }
 
+/** A refusal beside what other statements hold, which fits once they end. */
+export class BesideOthersError extends MemoryAdmissionError {
+  constructor(label: string, bytes: number, capacity: number, reason: string = OTHER_WORK_HOLDS) {
+    super(label, bytes, capacity, reason);
+  }
+}
+
 /** An owner's figure above what its grants hold (test builds only): `LentHoldings.retained`. */
 export class OwnerFigureContractError extends Error {
   readonly code = "MINNOW_OWNER_FIGURE_CONTRACT";
@@ -2841,8 +2848,7 @@ export class Governor implements MemoryGovernor {
       );
     const free = room(0);
     const otherWork = this.otherWorkHeldBytes(holdings) + this.#parkedPinsBeside(holdings);
-    if (otherWork > 0 && room(otherWork) >= bytes)
-      return new MemoryAdmissionError(label, bytes, free, OTHER_WORK_HOLDS);
+    if (otherWork > 0 && room(otherWork) >= bytes) return new BesideOthersError(label, bytes, free);
     const passing = this.#passingBytes;
     return passing > 0 && room(otherWork + passing) >= bytes
       ? new MemoryAdmissionError(label, bytes, free, STORAGE_FULL_HOLDS)
@@ -3784,7 +3790,7 @@ export class Governor implements MemoryGovernor {
     // INSERT of a 64 MiB value or a bulk UPDATE that could never fit.)
     if (bytes > bound) return deterministicAdmissionError(label, bytes, capacity);
     if (cause === "knot")
-      return new MemoryAdmissionError(
+      return new BesideOthersError(
         label,
         bytes,
         capacity,

@@ -46,6 +46,7 @@ import type {
 } from "../../plan/model.js";
 import { crossJoinPlan } from "../../plan/model.js";
 import { coerce, settle, type Typed } from "./coerce.js";
+import { relationKind } from "./ddl.js";
 import { PlanningError, unsupported } from "./errors.js";
 import {
   asBool,
@@ -54,7 +55,7 @@ import {
   type ExpressionState,
   type Scope,
 } from "./expressions.js";
-import { parseQuery, prepareQuery, statementCatalog } from "./frontend.js";
+import { blockOutputColumns, parseQuery, prepareQuery, statementCatalog } from "./frontend.js";
 import { lowerFrom, SOURCE_STRIDE, sourceOf, virtual, type FromClause } from "./from.js";
 import {
   mapColumns,
@@ -88,7 +89,13 @@ const column = (index: number, def: { readonly type: ColumnDef["type"] }): Scala
 
 function targetTable(name: string, builder: PlanBuilder): TableDef {
   const table = builder.catalog.tableByName(name);
-  if (table === undefined) throw new PlanningError(`relation "${name}" does not exist`, "42P01");
+  if (table === undefined) {
+    const kind = relationKind(builder.catalog, name);
+    if (kind === "view")
+      throw new PlanningError(`cannot write to view "${name}": a view is read-only`, "0A000");
+    if (kind !== undefined) throw new PlanningError(`"${name}" is not a table`, "42809");
+    throw new PlanningError(`relation "${name}" does not exist`, "42P01");
+  }
   return table;
 }
 
@@ -721,7 +728,8 @@ function prepareMutationSubqueries(
     );
   }
   const catalogColumns = statementCatalog(builder.catalog, builder.ctes).columns;
-  if (sources !== undefined) completeColumnLists(sources, (name) => catalogColumns.get(name));
+  if (sources !== undefined)
+    completeColumnLists(sources, (name) => catalogColumns.get(name), blockOutputColumns);
   const baseJoins: JoinPlan[] =
     sources === undefined ? [] : [crossJoinPlan(sources.base), ...sources.joins];
   const synthetic: CompiledQuery = {

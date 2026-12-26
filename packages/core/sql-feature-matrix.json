@@ -1119,7 +1119,7 @@
       "id": "transaction.session-settings",
       "status": "supported",
       "example": "SET search_path TO public",
-      "notes": "SET [SESSION | LOCAL] name TO value, SET TRANSACTION …, and RESET name are accepted and ignored: an embedded single-session engine has no search path, timeouts, encodings, or isolation levels to configure, and drivers and migration tools issue these on every connection. SET TIME ZONE accepts only UTC, because every datetime is an instant in UTC; another zone is refused rather than silently ignored."
+      "notes": "SET [SESSION | LOCAL] name TO value and RESET name are accepted and ignored: an embedded single-session engine has no search path, timeouts, or encodings to configure, and drivers and migration tools issue these on every connection. SET TRANSACTION sets the access mode and the isolation level of the transaction. SET TIME ZONE accepts only UTC, because every datetime is an instant in UTC; another zone is refused rather than silently ignored."
     },
     {
       "id": "transaction.show-setting",
@@ -1144,7 +1144,7 @@
       "status": "unsupported",
       "example": "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
       "error": "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE is not supported: the engine has one isolation level",
-      "notes": "Every transaction reads one snapshot and commits atomically, which satisfies READ UNCOMMITTED, READ COMMITTED, and REPEATABLE READ, so those levels are accepted in SET TRANSACTION and BEGIN. SERIALIZABLE promises more than that and is refused rather than silently downgraded."
+      "notes": "Every transaction reads one snapshot and commits atomically, which satisfies READ UNCOMMITTED, READ COMMITTED, and REPEATABLE READ, so those levels are accepted in SET TRANSACTION and BEGIN. The default is REPEATABLE READ, not READ COMMITTED as in PostgreSQL, and another level after the first statement of the transaction fails with 25001. SERIALIZABLE promises more than that and is refused rather than silently downgraded."
     },
     {
       "id": "function.char-length",
@@ -1664,7 +1664,7 @@
       "id": "json.table",
       "status": "supported",
       "example": "SELECT j.a FROM JSON_TABLE('{\"a\":1}', '$' COLUMNS (a INTEGER PATH '$.a')) AS j",
-      "notes": "Constant documents support $ and $[*] row paths. A document read from row data is refused (see json.table-correlated)."
+      "notes": "Constant documents support $ and $[*] row paths. A column takes a scalar's text as its type reads it, or the JSON itself for JSON and JSONB; a value the type cannot read is NULL, as in PostgreSQL (NULL ON ERROR). PASSING, WRAPPER, DEFAULT, ON EMPTY and ON ERROR clauses, FOR ORDINALITY, NESTED PATH, and CHAR(n) and array columns are refused. A path has member names and array indexes, and a column always has a PATH. A document read from row data is refused too (see json.table-correlated)."
     },
     {
       "id": "json.table-correlated",

@@ -97,6 +97,7 @@ const factories: Record<string, ErrorFactory> = {
   StoreConflictError: () => new clientBarrel.StoreConflictError("app"),
   StoreCorruptionError: () => new clientBarrel.StoreCorruptionError(),
   StoreLockedError: () => new clientBarrel.StoreLockedError("app", 5000),
+  StorageUnresponsiveError: () => new clientBarrel.StorageUnresponsiveError(30_000, "none"),
   StoreQuotaError: () => new clientBarrel.StoreQuotaError(),
   SupersededError: () => new clientBarrel.SupersededError(2),
   TransactionIdleTimeoutError: () => new clientBarrel.TransactionIdleTimeoutError(30_000),

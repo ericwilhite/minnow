@@ -112,11 +112,11 @@ for (const seed of seedsFor("merge-source", [0x3e6e, 0x3e6f]))
   }, 120_000);
 
 it("refuses a column list that is too long", async () => {
-  await expect(
-    db.execute(
-      "MERGE INTO target USING (VALUES (1, 2)) AS s(a, b, c) ON target.id = s.a WHEN MATCHED THEN DELETE",
-    ),
-  ).rejects.toThrow("Column alias list must match the derived table's column count");
+  const sql =
+    "MERGE INTO target USING (VALUES (1, 2)) AS s(a, b, c) ON target.id = s.a WHEN MATCHED THEN DELETE";
+  const message = 'table "s" has 2 columns available but 3 columns specified';
+  await expect(pg.query(sql)).rejects.toMatchObject({ code: "42P10", message });
+  await expect(db.execute(sql)).rejects.toMatchObject({ sqlState: "42P10", message });
 });
 
 it("INSERT VALUES without a column list fills the first columns", async () => {
