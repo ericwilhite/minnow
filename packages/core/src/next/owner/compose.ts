@@ -29,6 +29,7 @@ import { describeExplain, explainDescriptionBytes } from "./explain-description.
 import { StatementRules } from "../exec/statement-rules.js";
 import { UnsupportedPlanError } from "../exec/errors.js";
 import { registerRowHooks, rowHooksFor } from "../exec/row-hooks.js";
+import { startingOver, type StartingOver } from "./starting-over.js";
 import { rowHookTables, rowTriggerHooks } from "./row-trigger-hooks.js";
 import type { FlatVector } from "../vector/vector.js";
 import type { PhysicalType } from "../types.js";
@@ -1800,7 +1801,7 @@ class ComposedSession implements EngineSession {
     const releasePin = () => {
       if (!inReadOnly) pin.release();
     };
-    let execution: Execution;
+    let execution: Execution | StartingOver;
     let activeLowered = lowered;
     try {
       const active =
@@ -1808,13 +1809,21 @@ class ComposedSession implements EngineSession {
           ? relower(pin.catalog)
           : { lowered, params };
       activeLowered = active.lowered;
-      execution = this.#execute(
-        active.lowered.plan,
-        active.params,
-        context,
-        { snapshot: pin, statement: null },
-        "atExecuted",
-      );
+      const { plan } = active.lowered;
+      const start = () =>
+        this.#execute(
+          plan,
+          active.params,
+          context,
+          { snapshot: pin, statement: null },
+          "atExecuted",
+        );
+      // Only these ask for memory while they keep some. (A sequence's numbers are not taken twice.)
+      const asksLater = plan.initPlans.length > 0 || plan.ctePlans !== undefined;
+      execution =
+        asksLater && !this.#engine.prepare(plan).usesSequences
+          ? startingOver(start, context.signal)
+          : start();
     } catch (error) {
       releasePin();
       if (inReadOnly) this.#state = "failed";
@@ -1836,7 +1845,9 @@ class ComposedSession implements EngineSession {
       columns: activeLowered.columns,
       catalogVersion: activeLowered.plan.catalogVersion,
       get cleaned() {
-        return execution.settled?.() ?? execution.delivered;
+        return "delivered" in execution
+          ? (execution.settled?.() ?? execution.delivered)
+          : execution.settled();
       },
       done: inReadOnly ? this.#abortOnFailure(done) : done,
       reachedCommit: false,

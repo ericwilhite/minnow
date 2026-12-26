@@ -169,6 +169,13 @@ const VERIFY_OWNER_FIGURES =
 export const BEHIND_OWN_WORK =
   "waits behind a flush or merge that waits for memory: retry once open transactions end and open cursors close";
 
+/** A request that has the room, refused because it queues behind such work, which waits. */
+export class BehindOwnWorkError extends MemoryAdmissionError {
+  constructor(label: string, bytes: number, capacity: number) {
+    super(label, bytes, capacity, BEHIND_OWN_WORK);
+  }
+}
+
 /** An owner's figure above what its grants hold (test builds only): `LentHoldings.retained`. */
 export class OwnerFigureContractError extends Error {
   readonly code = "MINNOW_OWNER_FIGURE_CONTRACT";
@@ -3783,8 +3790,7 @@ export class Governor implements MemoryGovernor {
         capacity,
         "needs memory other waiting statements keep: retry once they finish",
       );
-    if (cause === "behind")
-      return new MemoryAdmissionError(label, bytes, capacity, BEHIND_OWN_WORK);
+    if (cause === "behind") return new BehindOwnWorkError(label, bytes, capacity);
     if (cause === "external") {
       // Who keeps it: open live queries (a cache's pinned bytes), open cursors waiting for their
       // caller (`waitForCaller`), or both.
