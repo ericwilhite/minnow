@@ -25,6 +25,7 @@ const TEST_ONLY = new Set([
   "write/directory-compat-api.ts",
   "write/directory-frozen.ts",
   "write/directory-current.test-support.ts",
+  "storage/legacy-0x-fixtures.test-support.ts",
 ]);
 function productionFiles(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {

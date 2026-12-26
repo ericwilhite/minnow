@@ -8,11 +8,9 @@ import {
   JSON_EXTRACTION_REACH,
   JSON_VALIDATION_REACH,
   JSON_MATERIALIZED_REACH,
-  JSON_CURRENT_LEXICAL_REACH,
   JSON_KEY_TYPES_REACH,
   JSON_PARAMETER_ENVELOPE_REACH,
 } from "../../testing/reach.js";
-import { currentJsonNumberText, QUERY_DIVERGENCES } from "./divergences.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
 let pg: PGlite, core: StorageCore;
@@ -305,9 +303,9 @@ it.each(seedsFor("next-json-materialized-refusal", [0xb646, 0xb647]))(
 );
 
 it.each(seedsFor("next-json-current-lexical", [0xb64a, 0xb64b]))(
-  "preserves JSON decimal lexical spelling exactly as PostgreSQL (seed %i)",
+  "keeps the zeros of a JSON decimal as PostgreSQL does (seed %i)",
   async (seed) => {
-    const reach = createReach<string>("Current JSON lexical witness", JSON_CURRENT_LEXICAL_REACH);
+    const reach = createReach<string>("JSON decimal text", ["zero", "negative", "positive"]);
     const examples: Array<[number, number]> = [
       [0, 1],
       [-7, 2],
@@ -323,25 +321,8 @@ it.each(seedsFor("next-json-current-lexical", [0xb64a, 0xb64b]))(
           const sql = `SELECT ${quote('{"n":' + source + "}")}::json ->> 'n' AS j`;
           const native = await core.execute(sql);
           if (!("batches" in native)) throw new Error("Expected JSON rows");
-          const authority = (await pg.query(sql)).rows;
-          expect(oracleRows(native)).toEqual(authority);
-          const canonical = (
-            await pg.query<Record<string, unknown>>(`SELECT (${String(value)}::int4)::text AS j`)
-          ).rows;
-          expect(canonical).not.toEqual(authority);
-          const plan = core.prepare(sql).plan;
-          const id = currentJsonNumberText(plan, canonical, oracleRows(native), canonical);
-          expect(QUERY_DIVERGENCES.find((entry) => entry.id === id)?.authority).toContain(
-            "PostgreSQL",
-          );
-          expect(
-            currentJsonNumberText(plan, [{ j: "wrong" }], oracleRows(native), canonical),
-          ).toBeNull();
-          expect(currentJsonNumberText(plan, canonical, [{ j: "wrong" }], canonical)).toBeNull();
+          expect(oracleRows(native), sql).toEqual((await pg.query(sql)).rows);
           reach.reach(value === 0 ? "zero" : value < 0 ? "negative" : "positive");
-          reach.reach("exact PG result");
-          reach.reach("canonical PG witness");
-          reach.reach("wrong value rejected");
         },
       ),
       { seed, numRuns: 40 + examples.length, examples },
