@@ -6,7 +6,7 @@
  *   publish makes the next generation current (`advance`).
  * - **Pins.** `pin()` holds the current generation's root for one query, read transaction or
  *   maintenance job. Pins are cheap and synchronous. `release` is idempotent.
- * - **Two-generation reclaim (lead ruling R8).** A publish that makes generation g current names
+ * - **Two-generation reclaim.** A publish that makes generation g current names
  *   the extents generation g−1 reached and g does not. They become reusable only when both hold:
  *   1. **the next publish (g+1) is durable.** Until then the other root slot still holds g−1, the
  *      root a reopen falls back to if g's slot is lost (a lying flush, or a torn write of g+1 that

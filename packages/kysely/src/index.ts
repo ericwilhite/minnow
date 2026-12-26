@@ -1,7 +1,5 @@
 export { MinnowDialect, type MinnowDialectConfig } from "./dialect.js";
-export { MinnowQueryCompiler } from "./compiler.js";
-export { MinnowKyselyDriver, type MinnowResultDecoding } from "./driver.js";
-export { MinnowKyselyIntrospector } from "./introspector.js";
+export type { MinnowResultDecoding } from "./driver.js";
 export { createKysely, type CreateKyselyConfig } from "./create-kysely.js";
 export { search, type KyselySearchColumn, type KyselySearchColumns } from "./search.js";
 export {

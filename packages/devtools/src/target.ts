@@ -247,11 +247,6 @@ export interface DevtoolsTarget {
   ): Promise<DevtoolsReindexReport>;
 }
 
-/**
- * Structural shape of a 1.0 `MinnowDatabase` / `MinnowDatabaseClient`. Accepted directly by
- * `createDevtools`, `mountMinnowDevtools`, and `<minnow-devtools>` and adapted internally into a
- * `DevtoolsTarget` so the panel can drive 1.0 engines without breaking 0.x callers.
- */
 type NativeParam = null | boolean | number | bigint | string | Uint8Array;
 
 function toNativeParam(value: unknown): NativeParam {
@@ -260,6 +255,10 @@ function toNativeParam(value: unknown): NativeParam {
   return value as NativeParam;
 }
 
+/**
+ * What the devtools use of a 1.0 `MinnowDatabase` or `MinnowDatabaseClient`. `createDevtools`,
+ * `mountMinnowDevtools`, and `<minnow-devtools>` accept it.
+ */
 export interface DevtoolsClient {
   describeCatalog(options?: { readonly signal?: AbortSignal }): Promise<DevtoolsCatalogDescription>;
   query(

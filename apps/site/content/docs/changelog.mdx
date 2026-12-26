@@ -36,24 +36,42 @@ for the semver and stored-format compatibility policy.
 **API names and types**
 
 - **Canonical 1.0 names (`@minnowdb/core`, `@minnowdb/devtools`).** The public API drops its
-  `Native` prefix. Rename on upgrade: `openNativeOwner` → `openOwner`,
-  `NativeBootOptions` → `OwnerBootOptions`, `NativeOwner` → `Owner`, `connectNativeClient` →
-  `connectClient`, `NativeClientConnectionOptions` → `ClientConnectionOptions`,
-  `connectNativeWorkerClient` → `connectWorkerClient`, `NativeWorkerClientOptions` →
-  `WorkerClientOptions`, `installNativeOwnerWorker` → `installOwnerWorker`, `NativeWorkerScope`
-  → `OwnerWorkerScope`, `installNativeBroker` → `installBroker`, `NativeLiveStore` → `LiveStore`,
-  `NativeKeyedLiveStore` → `KeyedLiveStore`, `NativeLiveOptions` → `LiveStoreOptions`,
-  `NativeLiveDriver` → `LiveDriver`, `NativeStoreSnapshot` → `LiveStoreSnapshot`,
-  `NativeLiveState` → `LiveState`, `NativeLiveSnapshot` → `LiveSnapshot`; in
+  `Native` prefix. Rename on upgrade: `NativeBootOptions` → `OwnerBootOptions`,
+  `connectNativeClient` → `connectClient`, `NativeClientConnectionOptions` →
+  `ClientConnectionOptions`, `connectNativeWorkerClient` → `connectWorkerClient`,
+  `NativeWorkerClientOptions` → `WorkerClientOptions`, `installNativeOwnerWorker` →
+  `installOwnerWorker`, `NativeWorkerScope` → `OwnerWorkerScope`, `installNativeBroker` →
+  `installBroker`, `NativeLiveStore` → `LiveStore`, `NativeKeyedLiveStore` → `KeyedLiveStore`,
+  `NativeLiveOptions` → `LiveStoreOptions`, `NativeLiveDriver` → `LiveDriver`,
+  `NativeStoreSnapshot` → `LiveStoreSnapshot`, `NativeLiveSnapshot` → `LiveSnapshot`; in
   `@minnowdb/devtools`, `NativeDevtoolsAttachable` → `DevtoolsClient`, `DevtoolsNativeResult` →
   `DevtoolsResult`, `DevtoolsNativeLiveStore` → `DevtoolsLiveStore`.
 - **Renamed field (`@minnowdb/core`).** The result of `classifyError()` now has `sqlState` instead of
   `sqlstate`, to match the errors.
-- **Removed exports (`@minnowdb/core`).** The deprecated `LiveQuery` type is gone (use `LiveStore`),
-  and so are the unused `ClientOptions` and `RelayLifecycle` types. `@minnowdb/core/schema` now
-  exports only the schema DSL, its row types, and `typedTable`; use `db.migrate()` instead of the
-  migration planner functions. The `@minnowdb/core/worker/*` entries no longer export page helpers
-  such as `deleteDatabase` and `listDatabases`; import them from `@minnowdb/core/storage/*`.
+- **Removed exports (`@minnowdb/core`, `@minnowdb/devtools`, `@minnowdb/kysely`).**
+  These names were internal. Use the replacement:
+  - `openNativeOwner`, `NativeOwner` → `MinnowDatabase.open()`, or `installOwnerWorker()` in a worker.
+  - `subscribeClientStatus(client, listener)` → `client.onStatusChange(listener)`.
+  - `DEFAULT_MEMORY_LIMIT_BYTES` → leave out `memoryLimitBytes`.
+  - `WritePathStats` → `StorageStats`. `LiveQuery` → `LiveStore`.
+  - `ClientLifecycle`, `ClientOptions`, `RelayLifecycle` → no replacement.
+  - `@minnowdb/core/schema-wire` and the migration planner functions of `@minnowdb/core/schema` →
+    `db.migrate()`. `@minnowdb/core/schema` now has only the schema DSL, its row types, and
+    `typedTable()`.
+  - `@minnowdb/core/live`: `NativeLiveState`, `LiveRows`, `LiveDelivery`, `LiveHandle`,
+    `liveValueBytes`, `sameLiveValue`, `prepareLiveError`, and the `LIVE_*` constants →
+    `db.liveQuery()`.
+  - `@minnowdb/core/snapshots`: `SnapshotClient`, `SnapshotOp`, `SnapshotRpc`, and
+    `SNAPSHOT_TRANSFER_BYTES` → `db.exportSnapshot()`, `db.importSnapshot()`, and their stream forms.
+  - `@minnowdb/core/json`: `parsePortableJson` → `parseJson`.
+  - `@minnowdb/core/storage/*`: `OPFS_NAMESPACE`, `INDEXEDDB_PREFIX`, and the `DEFAULT_*_MS` timeouts →
+    `listDatabases()`, `deleteDatabase()`, and their options.
+  - `@minnowdb/core/worker/*`: page helpers such as `deleteDatabase` and `listDatabases` → import them
+    from `@minnowdb/core/storage/*`.
+  - `@minnowdb/devtools`: `DevtoolsTarget` → `DevtoolsAttachable`. `elementName` → the text
+    `"minnow-devtools"`.
+  - `@minnowdb/kysely`: `MinnowKyselyDriver`, `MinnowKyselyIntrospector`, `MinnowQueryCompiler` →
+    `createKysely()` or `MinnowDialect`.
 - **`typedTable()` reads (`@minnowdb/core`).** `rows()` is replaced by `get(key)` and
   `all({ where, orderBy, limit })`. `update()` and `delete()` refuse duplicate keys.
 - **Core is a peer dependency (`@minnowdb/kysely`, `@minnowdb/react`, `@minnowdb/export`,

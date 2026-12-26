@@ -16,18 +16,18 @@
  *   or: await writer.abort()                   ─ everything it reserved is free again at once
  * ```
  *
- * ## The write path's storage dependency (lead ruling R7)
- * The write path (access/, track B3) reaches the data space only through this interface; it gets
+ * ## The write path's storage dependency
+ * The write path (`access/`) reaches the data space only through this interface; it gets
  * no `readData` adapter and keeps no free map of its own:
  * - **Reads:** `read` (leased, verified, cached, budget-charged) and `peek` (synchronous cache hit,
- *   for the end-to-end synchronous point-read path of ruling R6). The root: `root`.
+ *   for the end-to-end synchronous point-read path). The root: `root`.
  * - **Writes:** writers for memtable flushes, index runs, merges, catalog and ledger blobs.
  * - **Publish:** `publish(root, { writers, retired })`, the only way a root changes. The log stays
  *   on the session (`appendLog`, `flushLog`, `resetLog`…): the write path resets the log only after
  *   the publish that covers it has resolved.
  * - **Snapshots:** `pin(label)` under each access/ snapshot; `stats` for backpressure (garbage
  *   debt, oldest pin).
- * - **Startup** (storage/contract.ts "Startup order", rulings R13/R16.6): fence → store session →
+ * - **Startup** (storage/contract.ts "Startup order"): fence → store session →
  *   extent space (reads the current and previous roots' extent lists) → write path (the single log scan,
  *   truncation and replay) → spill sweep → ready. The space reads no log.
  *
@@ -38,12 +38,12 @@
  *   pages, or a chunk and its page directory); they are reclaimed together. Extents have no size
  *   cap.
  * - A **blob** (`BlobRef`) is a checksummed byte range inside one extent: what a reader asks for
- *   (a page, a group root, a directory). It carries its extent and its offset within it (ruling
- *   R15.1), so reclaim and the open walk take a blob's extent from the ref, never infer it from
+ *   (a page, a group root, a directory). It carries its extent and its offset within it,
+ *   so reclaim and the open walk take a blob's extent from the ref, never infer it from
  *   an address. Small blobs (metadata, small chunks) share packed extents by the format's packing
  *   rule (format/manifest.ts); they are reclaimed with their extent. The space computes every
  *   checksum it hands out.
- * - **Blobs are at most `MAX_BLOB_BYTES` (1 MiB, ruling R8).** A larger structure (a catalog, a
+ * - **Blobs are at most `MAX_BLOB_BYTES` (1 MiB).** A larger structure (a catalog, a
  *   long group list, an index run's entries) is split across several blobs by its format. So every
  *   blob fits one read slab, and no single read pins an unbounded buffer.
  *
@@ -72,7 +72,7 @@
  *   accepted). Validation reads only immutable current/new lists. New root extents must come
  *   from current or supplied sealed writers, never the lossy map's complement. Invalid
  *   retirements fail before native root publication (private preparation may already write).
- * - **Two-generation reclaim (ruling R8, reclaim.ts).** Space retired by the publish of generation
+ * - **Two-generation reclaim (`reclaim.ts`).** Space retired by the publish of generation
  *   g is reused only when the *next* publish (g+1) is durable **and** no pin below g remains.
  *   Until g+1 overwrites the other root slot, that slot holds g−1, the root a reopen falls back to
  *   if g's slot is lost; so the current and previous roots always read intact. The cost is that
@@ -108,11 +108,10 @@
  * - One cache of **encoded, verified blobs**, keyed by exact `(address, length, checksum)`, charged
  *   to the memory governor through its cache handle (`memory/governor.ts` `registerCache`). The
  *   governor evicts it before any grant grows or any operator spills; it has no size dial. Nothing
- *   decoded is cached here: decoded dictionaries and pages belong to the query that decoded them
- *   (ruling R5).
+ *   decoded is cached here: decoded dictionaries and pages belong to the query that decoded them.
  * - **Verify once.** A blob's xxHash32 is checked when its bytes come from storage; a mismatch is
  *   `StoreCorruptionError` naming the offset. Cached bytes are trusted.
- * - **Bounded per call (ruling R8).** One `read` asks for at most `MAX_READ_BYTES` (4 MiB) of
+ * - **Bounded per call.** One `read` asks for at most `MAX_READ_BYTES` (4 MiB) of
  *   blobs in total; more is a `RangeError` before any I/O (callers batch).
  * - **Coalesced misses.** A call plans its misses into slabs (slabs.ts: gaps ≤ 64 KiB, slabs ≤
  *   1 MiB, and a slab never exceeds 1 MiB because no blob does), reads each slab with one platform
@@ -122,7 +121,7 @@
  * - **Policy.** Segmented LRU: a blob read once enters a probation segment; a second read
  *   promotes it. A one-pass scan over a table larger than the cache churns only probation, so
  *   directories, roots, fences and hot pages stay. No hints, no dials.
- * - **Leases are charged to the reader (ruling R5).** Every byte a lease holds, cached or not, is
+ * - **Leases are charged to the reader.** Every byte a lease holds, cached or not, is
  *   charged to the caller's `budget` (its grant) until `release`; while any lease pins a blob, the
  *   cache does not charge it, and it is not evictable. So a slow reader's pins count against its
  *   own grant (spillable or not), never against the cache, and are bounded by `MAX_READ_BYTES` per
@@ -130,7 +129,7 @@
  *   the caller borrows a progress loan of that size and retries. On release, the cache charges the
  *   blob again or drops it if the governor has no room.
  * - `peek` serves a cached blob synchronously, with no lease and no charge, for the warm
- *   point-read path (owner-side ≤ 10 µs, ruling R6): the bytes are valid until the caller next
+ *   point-read path (owner-side ≤ 10 µs): the bytes are valid until the caller next
  *   yields. Cache buffers are never pooled or reused, so a peeked or leased array is never
  *   overwritten, only uncharged. The one exception is a one-pass read that asks for it
  *   (`ReadOptions.reuseBuffers`): its private buffer returns to a pool when the lease is
@@ -157,10 +156,8 @@
  * `budget` to `beginWrite`: each builder then stages up to 256 KiB of its own (charged to the
  * budget until its seal or abort) and writes its aligned prefix as that fills. Measured on OPFS
  * (200 columns × 8 pages of 32 KiB): own buffers bring Chromium and WebKit to parity with
- * sequential writes; Firefox stays ~18% over sequential (its per-call cost). Accepted (lead
- * ruling, 2026-11-05): larger per-column batching would break the page writer's ≤ 16 MiB
- * working-set target for 200 columns; revisit only if the browser perf lane shows flush cost
- * mattering end to end.
+ * sequential writes; Firefox stays ~18% over sequential (its per-call cost). Larger per-column
+ * batching would break the page writer's ≤ 16 MiB working-set target for 200 columns.
  *
  * ## Async, cancellation, errors
  * - Methods that touch storage are async; everything else (`beginWrite`, `open`, `pin`, `peek`,
@@ -213,7 +210,7 @@ export interface ExtentRef {
  * this is `StoreCorruptionError`).
  */
 export interface BlobRef {
-  /** The extent the blob lives in: its unit of reclaim (ruling R15.1). */
+  /** The extent the blob lives in: its unit of reclaim. */
   readonly extent: ExtentRef;
   /** Byte offset within `extent`. */
   readonly offset: number;
@@ -319,7 +316,7 @@ export type ReachableExtents = ((
 ) => AsyncIterable<ExtentRef | BlobRef> | Iterable<ExtentRef | BlobRef>) & {
   /** Emits nondecreasing offsets; startup validates this promise before reclaiming. */
   readonly ordered?: boolean;
-  /** R25's owned, immutable descriptors, admitted before return and stable until release.
+  /** Owned, immutable extent-list descriptors, admitted before return and stable until release.
    * The space may transfer the budget's existing credit and retain this lease beyond startup.
    */
   readonly openList?: (
@@ -340,8 +337,8 @@ export type ReachableExtents = ((
 
 export interface OpenSpaceOptions extends TaskWork {
   /**
-   * What each root reaches, as startup reads it: the root's extent list (ruling R25,
-   * extent-list.ts `listedExtents`), or a full walk where a root has no list.
+   * What each root reaches, as startup reads it: the root's extent list (`extent-list.ts`),
+   * or a full walk where a root has no list.
    */
   readonly reachable: ReachableExtents;
   /**
@@ -370,7 +367,7 @@ export interface OpenSpaceOptions extends TaskWork {
 /**
  * Opens the space over a freshly opened store session, before the write path's log scan
  * (storage/contract.ts "Startup order"): reads the current and previous roots, reads what each
- * reaches (its extent list, ruling R25), builds
+ * reaches (its extent list), builds
  * the free map, records what only the previous root reaches as generation-zero debt,
  * and returns the free tail. Native lists stream directly into the arena; admitted descriptor
  * leases remain immutable until the first publication/audit creates the private chains and
@@ -396,7 +393,7 @@ export interface ReadOptions {
    * Default true preserves ordinary cache admission. Overrides once/reuseBuffers geometry. */
   readonly retain?: boolean;
 
-  /** Charged for every byte the lease holds, cached or not, until `release` (ruling R5). */
+  /** Charged for every byte the lease holds, cached or not, until `release`. */
   readonly budget: ByteBudget;
   /** A label naming the call site (diagnostics and tests): no effect on the read. */
   readonly site?: string;
@@ -405,7 +402,7 @@ export interface ReadOptions {
    * A one-pass scan (a full export): blobs it misses stay private to its lease and are never
    * admitted to the cache, and its hits are not uses: while only one-pass leases pin a cached
    * blob, it keeps its segment, its place and its last use (it cannot be evicted meanwhile), so
-   * the scan does not evict, demote or reorder the hot working set (review B2-p2h #1). An
+   * the scan does not evict, demote or reorder the hot working set. An
    * ordinary use during such a pin counts as usual. Default false.
    */
   readonly once?: boolean;
@@ -469,7 +466,7 @@ export interface ExtentReader {
    * structure) to `ref`'s resident cache entry, charging `bytes` (the descriptor's own size) in
    * that entry; it is dropped with the entry. `of` is the array the descriptor views: it must be
    * the resident entry's own (the array `peek` and cache hits return), never a private copy of
-   * the same blob (a one-pass read's), else nothing is attached (review B2-p2g #3). False when
+   * the same blob (a one-pass read's), else nothing is attached. False when
    * the entry is not resident, is not `of`, already has one, or the charge is refused. The
    * descriptor must not copy the entry's bytes.
    */
@@ -530,7 +527,7 @@ export interface ExtentBuilder {
   /** Bytes appended so far. */
   readonly length: number;
   /**
-   * Adds `bytes` of capacity, synchronously (ruling R15.2), so a writer can stream a chunk whose
+   * Adds `bytes` of capacity, synchronously, so a writer can stream a chunk whose
    * size it only estimated (the page track's `GroupWriter`).
    * - Returns true when the space after the reservation was free and it grew in place: no cost.
    * - Returns false when it was not: a new segment is reserved elsewhere, appends continue into
@@ -575,7 +572,7 @@ export interface WriteOptions {
 }
 
 export interface PublishChange extends TaskWork {
-  /** Immutable, caller-admitted R25 descriptors, kept until publish settles. Avoids decoding
+  /** Immutable, caller-admitted extent-list descriptors, kept until publish settles. Avoids decoding
    * another root model under the ownership barrier. The write path supplies its prepared list. */
   readonly list?: ExtentList;
   /** Preparation-only callback/codec leases; no admission or loan is awaited under the barrier. */
@@ -591,7 +588,7 @@ export interface PublishChange extends TaskWork {
    * The ordinary before-minus-after proof still rejects any extent shared with the new root. */
   readonly retireCurrentRoot?: boolean;
   /**
-   * The store's durable root write, at its boundary (#71 r10 review P1 2): `attempting` runs
+   * The store's durable root write, at its boundary: `attempting` runs
    * synchronously immediately before the session's `publish` call and `durable` as soon as it
    * resolves (storage/contract.ts guarantee 1), with no I/O between either and the call. The
    * metadata work on both sides is outside: a fault there before `attempting` leaves the old root,

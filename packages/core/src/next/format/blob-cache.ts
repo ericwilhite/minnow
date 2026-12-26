@@ -1,9 +1,9 @@
 /**
  * A cache of values decoded from verified blobs, keyed by the blob (`(address, length,
- * checksum)`): parsed chunk directories (ruling R15.7), inflated gzip pages (R15.5), and any
+ * checksum)`): parsed chunk directories, inflated gzip pages, and any
  * other decoded metadata a holder wants to keep across readers (group roots, directory pages).
  *
- * Accounting follows the space's lease rule (R5):
+ * Accounting follows the space's lease rule:
  * - An entry a holder uses is **pinned**: its size is charged to that holder's budget (the holder
  *   charges it, before it decodes on a miss, or when a pin succeeds on a hit), not to the cache,
  *   and it cannot be evicted.
@@ -14,8 +14,8 @@
  *   cache by `oldestUnusedAt` (memory/governor.ts rule 6).
  * One holder may pin an entry several times; each `pin` or `admit` is undone by one `unpin`.
  *
- * A one-pass scan's pin (`{ once: true }`, storage/extents.ts `ReadOptions.once`) is not a use
- * (review B2-p2h #2): while every pin of an entry is one, the entry keeps its place in the
+ * A one-pass scan's pin (`{ once: true }`, storage/extents.ts `ReadOptions.once`) is not a use:
+ * while every pin of an entry is one, the entry keeps its place in the
  * eviction order and its `usedAt` (it is skipped while pinned), and the last such unpin charges it
  * again where it is. An ordinary pin meanwhile counts as usual. Unpin with the same option.
  */

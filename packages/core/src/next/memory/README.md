@@ -182,8 +182,13 @@ runs could free memory, the youngest waiting statement is refused.
   refused. A wrapper is named by the grants behind it (`accountsOf`).
 - **Waits that ask for nothing.** A statement that waits for a flush, a merge or older readers
   registers the wait (`waitForWork`). It must never wait for something its own query holds.
-- **What is left waiting.** A request without the turn waits for an open cursor, a live query or an
-  idle transaction. Those are their callers' to end; the transaction's idle timeout ends the last.
+- **What only a caller frees.** An open cursor that waits for its reader and a live query are not
+  running work: a request that waits for their memory is refused, `overCap: false` when it fits once
+  they are read or closed.
+- **What is left waiting.** A request without the turn waits for another connection's open
+  transaction while that transaction's caller has the next move. Its idle timeout ends the wait.
+- **Who is refused.** The youngest that lacks room. One that has room only waits for its place in
+  line, and is served once the one it waits behind has gone.
 - **Repeats must end.** An attempt that is refused metadata starts again from nothing. From its second
   refusal on, `MetadataBudget.retry` also gives it as much ahead as it has grown by so far, when
   that is free. Without this, a flush could start over for every few hundred bytes.

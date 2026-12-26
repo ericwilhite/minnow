@@ -7,7 +7,7 @@ import {
 } from "./options.js";
 import type { DevtoolsAttachable } from "./target.js";
 
-export const elementName = "minnow-devtools";
+const elementName = "minnow-devtools";
 
 /** Every attribute the element reads, so a change to any of them after connect takes effect. */
 const observedAttributes = [

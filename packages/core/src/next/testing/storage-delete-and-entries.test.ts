@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { InvalidStoreNameError, encodeStoreName } from "../store-name.js";
 import { MemoryAdmissionError } from "../memory-values.js";
 import {
+  DatetimeSyntaxError,
   formatDate,
   formatTimestamp,
   parseDate,
@@ -12,7 +13,6 @@ import {
   unixMillisFromTimestamp,
 } from "../temporal.js";
 import {
-  DEFAULT_DELETE_IN_USE_TIMEOUT_MS,
   OPFS_NAMESPACE,
   deleteOpfsDatabase,
   webLocks,
@@ -44,12 +44,8 @@ import { MinnowDatabase as LegacyMinnowDatabase } from "../../engine/database.js
 import { IndexedDbBlockStore } from "../../storage/indexeddb.js";
 import { LegacyDataError, StoreCorruptionError } from "../storage-errors.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
-import { DEFAULT_MEMORY_LIMIT_BYTES } from "../owner/native-boot.js";
 import { AmbiguousResultColumnError } from "../owner/result.js";
 import { LiveStore } from "../owner/live-store.js";
-import { LiveRows } from "../live/rows.js";
-import { LiveState } from "../live/state.js";
-import { SnapshotClient } from "../owner/snapshot-api.js";
 import { FakeLockRegistry } from "./fake-locks.js";
 import * as ownerErrors from "../owner/errors.js";
 import * as snapshotErrors from "../snapshot-errors.js";
@@ -296,10 +292,6 @@ describe("1.0 storage deletion helpers", () => {
         "createOpfsBackend",
         "installOwnerWorker",
       ]);
-      expect(opfsStorageEntry.OPFS_NAMESPACE).toBe(OPFS_NAMESPACE);
-      expect(opfsStorageEntry.DEFAULT_DELETE_IN_USE_TIMEOUT_MS).toBe(
-        DEFAULT_DELETE_IN_USE_TIMEOUT_MS,
-      );
     });
 
     it("refuses OPFS deletion while host or storage fence locks are held, waits for closing owner, and honors abort/validation", async () => {
@@ -510,10 +502,6 @@ describe("1.0 storage deletion helpers", () => {
         "installOwnerWorker",
         "openIndexedDb",
       ]);
-      expect(idbStorageEntry.INDEXEDDB_PREFIX).toBe(INDEXEDDB_PREFIX);
-      expect(idbStorageEntry.DEFAULT_DELETE_IN_USE_TIMEOUT_MS).toBe(
-        DEFAULT_DELETE_IN_USE_TIMEOUT_MS,
-      );
     });
 
     it("refuses IndexedDB deletion before calling deleteDatabase while a real backend lease is open, preserving data after close", async () => {
@@ -654,9 +642,6 @@ describe("1.0 storage deletion helpers", () => {
         "chooseBackend",
         "installOwnerWorker",
       ]);
-      expect(autoStorageEntry.DEFAULT_DELETE_IN_USE_TIMEOUT_MS).toBe(
-        DEFAULT_DELETE_IN_USE_TIMEOUT_MS,
-      );
     });
 
     it("holds the host lock across OPFS + IndexedDB deletion to exclude concurrent openers and validates timeout options", async () => {
@@ -1098,7 +1083,8 @@ describe("1.0 owner/entries barrel layer", () => {
     expect(clientEntry.AmbiguousResultColumnError).toBe(AmbiguousResultColumnError);
     expect(clientEntry.LiveStore).toBe(LiveStore);
 
-    // Temporal helpers (DECISIONS.md D1/C1)
+    // Conversions for the raw dates and timestamps of a ColumnView
+    expect(clientEntry.DatetimeSyntaxError).toBe(DatetimeSyntaxError);
     expect(clientEntry.parseTimestamp).toBe(parseTimestamp);
     expect(clientEntry.formatTimestamp).toBe(formatTimestamp);
     expect(clientEntry.timestampFromDate).toBe(timestampFromDate);
@@ -1155,23 +1141,14 @@ describe("1.0 owner/entries barrel layer", () => {
     // Root barrel (entries/index.ts)
     expect(rootEntry.MinnowDatabase).toBe(MinnowDatabase);
     expect(rootEntry.MinnowDatabaseClient).toBe(MinnowDatabaseClient);
-    expect(rootEntry.DEFAULT_MEMORY_LIMIT_BYTES).toBe(DEFAULT_MEMORY_LIMIT_BYTES);
-    expect(rootEntry.DEFAULT_MEMORY_LIMIT_BYTES).toBe(256 * 1024 * 1024);
     expect(rootEntry.StoreConflictError).toBe(StoreConflictError);
     expect(rootEntry.MemoryAdmissionError).toBe(MemoryAdmissionError);
-    expect(rootEntry.formatTimestamp).toBe(formatTimestamp);
 
     // Live barrel (entries/live.ts)
     expect(liveEntry.LiveStore).toBe(LiveStore);
-    expect(liveEntry.LiveState).toBe(LiveState);
-    expect(liveEntry.LiveRows).toBe(LiveRows);
     expect(liveEntry.MemoryAdmissionError).toBe(MemoryAdmissionError);
-    expect(typeof liveEntry.prepareLiveError).toBe("function");
-    expect(typeof liveEntry.sameLiveValue).toBe("function");
-    expect(typeof liveEntry.liveValueBytes).toBe("function");
 
     // Snapshots barrel (entries/snapshots.ts)
-    expect(snapshotsEntry.SnapshotClient).toBe(SnapshotClient);
     expect(snapshotsEntry.SnapshotFormatError).toBe(snapshotErrors.SnapshotFormatError);
     expect(snapshotsEntry.SnapshotVersionError).toBe(snapshotErrors.SnapshotVersionError);
     expect(snapshotsEntry.SnapshotBudgetError).toBe(snapshotErrors.SnapshotBudgetError);
