@@ -881,7 +881,7 @@ describe("step-down and version skew", () => {
   });
 });
 
-describe("review of increment 2 (B5-p2b-review-1)", () => {
+describe("failover and session isolation during owner handoff", () => {
   const seedTable = async (client: ProtocolClient) => {
     await client.query("CREATE TABLE t (id INT PRIMARY KEY, n INT, name TEXT)");
     await client.query("INSERT INTO t VALUES ($1, $2, $3)", [1, 0, "x"]);
@@ -1431,7 +1431,7 @@ describe("review of increment 2 (B5-p2b-review-1)", () => {
   });
 });
 
-describe("review 2 of increment 2 (B5-p2b-review-2)", () => {
+describe("prepared commit durability across owner loss", () => {
   it("2: a prepared COMMIT whose reply died with a durable commit is answered from the ledger", async () => {
     const w = world();
     const killOnSave = { armed: false };
@@ -1509,7 +1509,7 @@ function wiredClient(w: World, index: number) {
   return { client, drop, connect: () => client.connect(channel.port2), reconnectTo };
 }
 
-describe("review 3 of increment 2 (B5-p2b-review-3): pending requests resolve through the ledger", () => {
+describe("pending requests resolve through the ledger", () => {
   async function setup(settings: Readonly<Record<string, unknown>> = {}) {
     const w = world();
     const saves = { count: 0, killAt: Number.POSITIVE_INFINITY };
@@ -1541,7 +1541,7 @@ describe("review 3 of increment 2 (B5-p2b-review-3): pending requests resolve th
     return { w, a, wired, saves, killAtSave, failover };
   }
 
-  it("1: a durable autocommit after an unanswered COMMIT is answered from the ledger (the review's probe)", async () => {
+  it("1: a durable autocommit after an unanswered COMMIT is answered from the ledger", async () => {
     const { wired, saves, killAtSave, failover } = await setup();
     const c = wired.client;
     await c.begin(0);
@@ -1688,7 +1688,7 @@ describe("review 3 of increment 2 (B5-p2b-review-3): pending requests resolve th
   );
 });
 
-describe("B1 (B5-p2d review 1): after a reconnect, a session's state is the resolution of its whole unanswered sequence", () => {
+describe("after a reconnect, a session's state is the resolution of its whole unanswered sequence", () => {
   type Op = "begin" | "inc" | "commit" | "rollback";
   interface Step {
     readonly session: 0 | 1;
@@ -1926,7 +1926,7 @@ describe("p2d: a client notices that its owner was replaced", () => {
   });
 });
 
-describe("D1 (B5-p2d review 1): announcements are hints, checked before anything is torn down", () => {
+describe("announcements are hints, checked before anything is torn down", () => {
   /** A hosts with a table; b is connected with an open transaction on session 1. */
   async function liveTransaction(options: Parameters<typeof tab>[1] = {}) {
     const w = world();
@@ -2046,7 +2046,7 @@ describe("D1 (B5-p2d review 1): announcements are hints, checked before anything
   });
 });
 
-describe("D2 (B5-p2d review 2): a silent connection is probed, backed off, and eventually replaced", () => {
+describe("a silent connection is probed, backed off, and eventually replaced", () => {
   /**
    * The review's probe: a hosts; b connects through an owner whose posts to b's ports (old and
    * new) can be dropped, while the owner and its locks live. `hide()` makes `locks.query` absent,
@@ -2080,7 +2080,7 @@ describe("D2 (B5-p2d review 2): a silent connection is probed, backed off, and e
     return { w, a, b, host, drop, hide, connects };
   }
 
-  it("the review's probe at the production deadline: no rediscovery loop", async () => {
+  it("at the production deadline: no rediscovery loop", async () => {
     const { b, drop, hide, connects } = await silentOwner();
     hide();
     drop.on = true;
@@ -2870,7 +2870,7 @@ function discoveryChannel(): { port1: MessagePort; port2: MessagePort } {
 }
 
 /** Whole-attempt liveness, independent of whether individual discovery messages are answered. */
-describe("review P1: responsive discovery still has a deadline", () => {
+describe("responsive discovery still has a deadline", () => {
   const seeds = seedsFor("next-owner-discovery-bound", [0xd15c]);
   it.each(seeds)(
     "generated negative replies and failed handshakes (seed %i)",

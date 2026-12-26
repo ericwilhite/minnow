@@ -570,7 +570,7 @@ it("answers every form Neon's round 4 of #63 (9326c7a4) named, as PostgreSQL doe
     await compare(sql, undefined, true);
 });
 
-it("answers every form the round 4 review of #63 (74b63d1d) named, as PostgreSQL does", async () => {
+it("matches PostgreSQL SQLSTATEs on edge-case operator and cast forms (set 1)", async () => {
   // Every refusal's message is compared, not only its SQLSTATE.
   for (const sql of [
     // Round 10: the item-by-item rule for an IN list's columns (transformAExprIn) is the
@@ -643,7 +643,7 @@ it("answers every form the round 4 review of #63 (74b63d1d) named, as PostgreSQL
     await compare(sql, undefined, true, true);
 });
 
-it("answers every form the round 5 review of #63 (f964d3a1) named, as PostgreSQL does", async () => {
+it("matches PostgreSQL SQLSTATEs on edge-case operator and cast forms (set 2)", async () => {
   for (const sql of [
     // P1-1: under NOT, next/'s front-end passes still apply (upper-case names fold, USING and
     // NATURAL joins merge): the written operator is rebuilt over the current operands.

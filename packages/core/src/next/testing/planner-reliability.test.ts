@@ -731,7 +731,7 @@ describe("Council regressions (B2, B3, B4)", () => {
     }
   });
 
-  it("Round 2 Blocker 1: NATURAL JOIN and USING over derived tables / CTEs never prune join keys", async () => {
+  it("NATURAL JOIN and USING over derived tables / CTEs never prune join keys", async () => {
     const core = new StorageCore();
     await core.open();
     try {
@@ -790,7 +790,7 @@ describe("Council regressions (B2, B3, B4)", () => {
     }
   });
 
-  it("Round 3 Blocker: NATURAL JOIN in DML VALUES, RETURNING, and CREATE TABLE AS VALUES subqueries", async () => {
+  it("NATURAL JOIN in DML VALUES, RETURNING, and CREATE TABLE AS VALUES subqueries", async () => {
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     try {
       await db.execute("CREATE TABLE a (id integer PRIMARY KEY, k integer)");
@@ -888,7 +888,7 @@ describe("Council regressions (B2, B3, B4)", () => {
     );
   });
 
-  it("Round 4 Blockers 1-3: correlated EXISTS NATURAL JOIN, MERGE subqueries, and aliased inner table scoping", async () => {
+  it("correlated EXISTS NATURAL JOIN, MERGE subqueries, and aliased inner table scoping", async () => {
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     try {
       await db.execute("CREATE TABLE a (id integer PRIMARY KEY, k integer)");

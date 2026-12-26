@@ -72,7 +72,7 @@ async function pgSqlState(sql: string): Promise<string> {
   }
 }
 
-describe("Wave 10 Lane 3: planner and executor 1.0 parity", () => {
+describe("planner and executor 1.0 parity", () => {
   it("matches PGlite on GROUPING SETS over bool/uuid/jsonb, wrappers, empty tables, and explicit MIN(bool) 42883", async () => {
     const db = await openMinnow();
     try {

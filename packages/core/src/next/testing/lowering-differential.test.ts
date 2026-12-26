@@ -292,7 +292,7 @@ describe("lowering agrees with PostgreSQL (PGlite)", () => {
   });
 });
 
-describe("lowered table rules (R14.3)", () => {
+describe("lowered table rules", () => {
   it("are accepted by the executor's compileTableRules", async () => {
     const { compileTableRules } = await import("../exec/rules.js");
     const next = new LoweredDatabase();

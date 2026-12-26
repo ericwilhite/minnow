@@ -41,7 +41,7 @@ function all(rel: Rel): Rel[] {
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 
 describe("checkPlan traverses init plans and checks slot wiring", () => {
-  it("rejects a malformed init-plan body (review B6-p2b finding 7)", () => {
+  it("rejects a malformed init-plan body", () => {
     const { plan, check } = setup();
     const malformed = plan("SELECT (SELECT 1) AS x");
     const [init] = malformed.initPlans;
@@ -269,7 +269,7 @@ describe("checkPlan: the CTEs of a plan", () => {
   });
 });
 
-describe("checkPlan: slot producers and every expression position (review B6-p2b-2 finding 6)", () => {
+describe("checkPlan: slot producers and every expression position", () => {
   it("rejects a declared slot nothing fills (the init plan removed)", () => {
     const { plan, check } = setup();
     const unfilled = plan("SELECT (SELECT 1) AS x");
@@ -393,7 +393,7 @@ describe("checkPlan: slot producers and every expression position (review B6-p2b
   });
 });
 
-describe("checkPlan checks every aggregate against ir/functions.ts AGGREGATES (review B6-p2b-3 finding 2)", () => {
+describe("checkPlan checks every aggregate against ir/functions.ts AGGREGATES", () => {
   /** The review's plan: SUM's argument a lowered text literal, its result and outputs text. */
   function sumOfText(): { plan: PhysicalPlan; check: (plan: PhysicalPlan) => () => void } {
     const { plan, check } = setup();

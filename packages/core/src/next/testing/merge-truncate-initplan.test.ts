@@ -43,7 +43,7 @@ async function openPair(capBytes = 64 << 20) {
   return { owner, db, pg, both, execBoth, expectSameRows, expectSameExecRows, close };
 }
 
-describe("Wave 9 Lane 3: MERGE INTO", () => {
+describe("MERGE INTO", () => {
   it("matches PGlite on UPDATE, INSERT, DELETE, DO NOTHING, and multi-branch WHEN clauses", async () => {
     const h = await openPair();
     try {
@@ -311,7 +311,7 @@ describe("Wave 9 Lane 3: MERGE INTO", () => {
   });
 });
 
-describe("Wave 9 Lane 3: TRUNCATE and CTAS", () => {
+describe("TRUNCATE and CTAS", () => {
   it("executes TRUNCATE atomically with FK refusal, index clearing, and rollback/savepoint recovery", async () => {
     const h = await openPair();
     try {
@@ -406,7 +406,7 @@ describe("Wave 9 Lane 3: TRUNCATE and CTAS", () => {
   });
 });
 
-describe("Wave 9 Lane 3: initPlan scalar subqueries, WITH ... DML, and Upsert", () => {
+describe("initPlan scalar subqueries, WITH ... DML, and Upsert", () => {
   let shared: Awaited<ReturnType<typeof openPair>>;
 
   beforeAll(async () => {

@@ -732,7 +732,7 @@ describe("long-lived database maintenance and db.compact()", () => {
     }
   });
 
-  it("does not race with background index merge scheduling during db.compact() (Round 6 B1)", async () => {
+  it("does not race with background index merge scheduling during db.compact()", async () => {
     const owner = await publicOwner({ memtableRows: 64, capBytes: 64 << 20 });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     try {
@@ -771,7 +771,7 @@ describe("long-lived database maintenance and db.compact()", () => {
     }
   });
 
-  it("keeps compacted row groups byte-bounded so tight-cap scans succeed after db.compact() (Round 6 B2)", async () => {
+  it("keeps compacted row groups byte-bounded so tight-cap scans succeed after db.compact()", async () => {
     const backend = new MemoryBackend();
     const db = await MinnowDatabase.open({
       backend,
@@ -826,7 +826,7 @@ describe("long-lived database maintenance and db.compact()", () => {
     }
   });
 
-  it("converges without file blowup or tail-relocation ping-pong on repeated db.compact() (Round 6 B3)", async () => {
+  it("converges without file blowup or tail-relocation ping-pong on repeated db.compact()", async () => {
     const owner = await publicOwner({ memtableRows: 256, capBytes: 64 << 20 });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     try {
@@ -885,7 +885,7 @@ describe("long-lived database maintenance and db.compact()", () => {
     }
   });
 
-  it("terminates without livelocking on compressible and dictionary-encoded text in auto, explicit, and post-reopen compaction (Round 7 N1)", async () => {
+  it("terminates without livelocking on compressible and dictionary-encoded text in auto, explicit, and post-reopen compaction", async () => {
     const owner = await publicOwner({ memtableRows: 256, capBytes: 32 << 20 });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     try {
@@ -1010,7 +1010,7 @@ describe("long-lived database maintenance and db.compact()", () => {
     }
   });
 
-  it("never balloons or repeats work on FTS churn after DROP TABLE or small churned tables (Round 7 N2 & N3)", async () => {
+  it("never balloons or repeats work on FTS churn after DROP TABLE or small churned tables", async () => {
     const owner = await publicOwner({ memtableRows: 128, capBytes: 64 << 20 });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     try {
@@ -1103,7 +1103,7 @@ describe("long-lived database maintenance and db.compact()", () => {
     }
   });
 
-  it("keeps second idle db.compact() strictly monotonic with zero hidden I/O on flushed burst groups, narrow multi-index tables, and post-reopen dictionary tables (Round 8 R8-1 & Round 9)", async () => {
+  it("keeps second idle db.compact() strictly monotonic with zero hidden I/O on flushed burst groups, narrow multi-index tables, and post-reopen dictionary tables", async () => {
     const owner = await publicOwner({ memtableRows: 512, capBytes: 64 << 20 });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     try {
@@ -1280,7 +1280,7 @@ describe("long-lived database maintenance and db.compact()", () => {
     }
   });
 
-  it("pins R11-1 (mixed-compressibility reopen 0-rewrite) and R12-1 (compressible drip stability) at default memtableRows", async () => {
+  it("avoids rewrites on mixed-compressibility reopen and stays stable under compressible drips at default memtableRows", async () => {
     // Default memtableRows (65,536): exercises the real production smallCap (1,024 rows) where
     // compressed/dictionary 2 MiB decoded groups hold < 1,024 rows and small stored bytes.
     const owner = await publicOwner({
@@ -1399,7 +1399,7 @@ describe("long-lived database maintenance and db.compact()", () => {
     }
   }, 60_000);
 
-  it("pins R12-1 background auto-compaction stability on insert-only dictionary growth at default memtableRows (R13-2)", async () => {
+  it("keeps background auto-compaction stable on insert-only dictionary growth at default memtableRows", async () => {
     // Pins the background-planner half of R12-1 independently of explicit `db.compact()`:
     // 30 flushed bursts of 500 × 2 KiB dictionary-encoded rows (~1 MiB decoded, tiny stored
     // bytes) must NOT trigger background small-group rewrite storms when `decodedBytes` is

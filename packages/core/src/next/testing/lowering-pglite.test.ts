@@ -41,7 +41,7 @@ const BASE = [
   "INSERT INTO f VALUES (1, 1.5)",
 ];
 
-describe("lowering agrees with PostgreSQL on review B6-p2a's findings", () => {
+describe("lowering agrees with PostgreSQL on edge cases", () => {
   it("1: a VARCHAR key is never truncated into a false match", async () => {
     const next = await check(BASE, [
       { sql: "SELECT v FROM u WHERE v = 'abc'" },
@@ -117,7 +117,7 @@ describe("lowering agrees with PostgreSQL on review B6-p2a's findings", () => {
     ]);
   });
 
-  it("8: an explicit ::bigint renders bigint (R17.1)", async () => {
+  it("8: an explicit ::bigint renders bigint", async () => {
     await check(BASE, [
       {
         sql: "SELECT count(*)::bigint AS c, count(*) AS d, count(*) + 1 AS e FROM t",

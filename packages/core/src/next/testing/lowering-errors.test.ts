@@ -141,7 +141,7 @@ describe("lowering's errors carry PostgreSQL's SQLSTATE", () => {
   });
 });
 
-describe("transaction modes (ruling R11.2, review B6-p2b-2 findings 1 and 2)", () => {
+describe("transaction modes", () => {
   /** PostgreSQL's access mode after `begin` (on / off), or its SQLSTATE. */
   const pgMode = async (begin: string): Promise<string> => {
     try {
@@ -220,7 +220,7 @@ describe("transaction modes (ruling R11.2, review B6-p2b-2 findings 1 and 2)", (
   });
 });
 
-describe("HAVING names and frame offsets (review B6-p2b-3 finding 3)", () => {
+describe("HAVING names and frame offsets", () => {
   /** A fresh schema in both with `setup`; the lowered database. */
   const fixture = async (setup: readonly string[]): Promise<LoweredDatabase> => {
     await pg.exec("DROP SCHEMA IF EXISTS hf CASCADE; CREATE SCHEMA hf; SET search_path TO hf");
