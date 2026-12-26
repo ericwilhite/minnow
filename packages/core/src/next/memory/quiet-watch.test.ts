@@ -522,6 +522,64 @@ it("refuses the statement with the turn behind a request that goes first, though
   expect(await read).not.toBe("served");
 });
 
+/** Growth that a statement awaits, of a writer that says all it keeps stays. */
+const growth = (test: Awaited<ReturnType<typeof setup>>, bytes: number) => {
+  const { governor, writer } = test;
+  const lent = { grants: [writer], retained: () => WRITER };
+  const stop = new AbortController();
+  opened.push({
+    close: () => {
+      stop.abort(new Error("the case ended"));
+    },
+  });
+  return settled(
+    governor
+      .admitGroup({
+        label: "growth of the statement",
+        grants: [{ label: "part", minimumBytes: bytes, spillable: false }],
+        signal: stop.signal,
+        holdsCredit: holderChain(governor, "growth"),
+        owner: lent,
+        returns: () => [{ grant: writer, bytes: 0 }],
+        statementWaits: true,
+      })
+      .then((grants) => {
+        for (const grant of grants) grant.close();
+      }),
+  );
+};
+
+it("refuses the growth nothing can serve, not the readers behind it that ask again", async () => {
+  const test = await setup();
+  test.statement([]);
+  // The writer's storage is at work, and may give something back.
+  test.state.still = false;
+  const wait = growth(test, SHORT);
+  let refusals = 0;
+  const reader = (async () => {
+    while ((await test.ask("reader", 1, { holdings: () => ({ grants: [] }) })) !== "served") {
+      refusals++;
+      await pause(QUIET_TICK_MS / 5);
+    }
+  })();
+  expect(await after(wait)).toBe(PENDING);
+  expect(refusals).toBeGreaterThan(QUIET_TICKS);
+  test.state.still = true;
+  expect(await after(wait)).toMatchObject({ ...refused, overCap: true });
+  await reader;
+});
+
+it("refuses a waiting statement that keeps what awaited growth needs, not the growth", async () => {
+  const test = await setup();
+  const rows = await test.hold("reader's rows", 4 * MiB);
+  const wait = growth(test, SHORT - MiB);
+  const reader = test.ask("reader", MiB, { holdings: () => ({ grants: [rows] }) });
+  expect(await after(reader)).toMatchObject(refused);
+  expect(await after(wait, 0)).toBe(PENDING);
+  rows.close();
+  expect(await after(wait)).toBe("served");
+});
+
 it("watches nothing once the writer has closed", async () => {
   const { ask, unwatch } = await setup();
   unwatch();

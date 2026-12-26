@@ -116,7 +116,9 @@ who can be served after that. Those it never reaches are blocked by a knot.
 
 - The youngest member of a minimal knot is refused with `53200`, and the order runs again. A knot
   is refused, never left waiting.
-- Only a member of the knot is refused, never a bystander that waits behind it.
+- Only a member of the knot is refused, never a bystander that waits behind it. Growth that a
+  statement awaits, and that would not fit with every waiting statement gone either, is refused
+  before those behind it.
 - Each object counts once, as above.
 - The result "no knot" is kept only while every input the order reads is the same. Anything new that
   the order reads must become part of that comparison (`Governor.#knotInputs`).
