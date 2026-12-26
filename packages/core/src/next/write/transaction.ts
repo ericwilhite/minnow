@@ -143,6 +143,17 @@ import type {
 
 /** Rows of the smallest step an UPDATE or DELETE is cut into for memory (`#inSteps`). */
 const SMALL_STEP_ROWS = 256;
+/**
+ * A step of several rows the memory cap refused before it wrote anything: whoever chose its rows
+ * does them in halves (`#readStep`). It does not fail the statement; its cause does, where the
+ * rows cannot be cut further.
+ */
+class StepRefusedError extends Error {
+  constructor(override readonly cause: MemoryAdmissionError) {
+    super("A write step was refused memory", { cause });
+    this.name = "StepRefusedError";
+  }
+}
 
 /** Everything committed and pending (constraint checks see the whole transaction). */
 export const ALL = PENDING_BASE + MAX_STATEMENTS;
@@ -1401,6 +1412,15 @@ function rowReadRefusal(error: unknown, available: number): never {
   throw error;
 }
 
+/**
+ * Ends a statement that goes row by row for want of memory: past `rows` changes it is refused with
+ * `refusal`, what stopped it from running in batches.
+ */
+export interface RowLimit {
+  readonly rows: number;
+  readonly refusal: MemoryAdmissionError;
+}
+
 export class StatementImpl implements Statement {
   readonly #checkRefusal = (error: unknown): never =>
     checkRefusal(error, this.tx.hooks.governorFree?.() ?? 0);
@@ -1417,6 +1437,10 @@ export class StatementImpl implements Statement {
   waitSignal: AbortSignal | null = null;
   /** Rows it inserted and deleted (an update does both), its triggers' and actions' too. */
   changedRows = 0;
+  /** The most rows of a step: fewer once a step was refused memory (`#readStep`). */
+  stepRows = MEMORY_CHUNK_ROWS;
+  /** How many rows it may change before it ends with this refusal (`noteChanged`). */
+  rowLimit: RowLimit | null = null;
   /** The accounts of the native root that runs this statement (owner/native-command.ts). */
   rootGrants: (() => ReadonlyArray<import("../memory/governor.js").Grant>) | null = null;
   readonly #start: number;
@@ -1431,6 +1455,12 @@ export class StatementImpl implements Statement {
   readonly readOnly: boolean;
   /** Row triggers run in batches (access/modify.ts `TableRowTriggers`). */
   readonly triggers: StatementOptions["triggers"];
+
+  noteChanged(rows: number): void {
+    this.changedRows += rows;
+    if (this.rowLimit !== null && this.changedRows > this.rowLimit.rows)
+      throw this.rowLimit.refusal;
+  }
 
   get firesTriggers(): boolean {
     return this.triggers !== undefined;
@@ -1798,16 +1828,17 @@ export class StatementImpl implements Statement {
     this.#checkOpen();
     try {
       const result = work();
-      if (result instanceof Promise)
-        return result.catch((error: unknown) => {
-          this.#fail();
-          throw memoryRefusal(error);
-        });
+      if (result instanceof Promise) return result.catch((error: unknown) => this.#failed(error));
       return result;
     } catch (error) {
-      this.#fail();
-      throw memoryRefusal(error);
+      return this.#failed(error);
     }
+  }
+
+  #failed(error: unknown): never {
+    if (error instanceof StepRefusedError) throw error;
+    this.#fail();
+    throw memoryRefusal(error);
   }
 
   /**
@@ -4289,7 +4320,7 @@ export class TableWriterImpl implements TableWriter {
     step: object,
     prefix: StepPrefix | undefined,
   ): MaybePromise<void> {
-    return this.statement.tx.hooks.admit(
+    const admitted = this.statement.tx.hooks.admit(
       stepCharges.rowMetadata(this.#step, columns, plan) + (prefix?.bytes ?? 0),
       prefix === undefined
         ? () => stepCharges.stepCharge(this.#step, columns, plan)
@@ -4298,6 +4329,16 @@ export class TableWriterImpl implements TableWriter {
       plan.count,
       step,
     );
+    return prefix === undefined ? admitted : this.#first(admitted, plan.count);
+  }
+
+  /** The admission of the first step for `count` rows whose caller can cut them (`#readStep`). */
+  #first(admitted: MaybePromise<void>, count: number): MaybePromise<void> {
+    if (!(admitted instanceof Promise) || count <= SMALL_STEP_ROWS) return admitted;
+    return admitted.catch((error: unknown) => {
+      const refusal = memoryRefusal(error);
+      throw refusal instanceof MemoryAdmissionError ? new StepRefusedError(refusal) : error;
+    });
   }
 
   /** Runs an admitted step and ends its hold once it has stored its rows or failed
@@ -4336,7 +4377,7 @@ export class TableWriterImpl implements TableWriter {
   ): MaybePromise<void> {
     const tx = this.statement.tx,
       seq = this.statement.seq;
-    this.statement.changedRows += plan.count;
+    this.statement.noteChanged(plan.count);
     const rowIds: number[] | null = !command && this.def.foreignKeys.length > 0 ? [] : null;
     let done = 0;
     const next = (): MaybePromise<void> => {
@@ -5199,8 +5240,9 @@ export class TableWriterImpl implements TableWriter {
     generate: boolean,
   ): Promise<void> {
     this.statement.checkLegacyWrite();
-    for (let from = 0; from < rowIds.length; from += MEMORY_CHUNK_ROWS) {
-      const ids = rowIds.slice(from, from + MEMORY_CHUNK_ROWS);
+    for (let from = 0, size: number; from < rowIds.length; from += size) {
+      size = this.statement.stepRows;
+      const ids = rowIds.slice(from, from + size);
       const n = ids.length;
       const identity = new Uint16Array(n);
       for (let i = 0; i < n; i++) identity[i] = i;
@@ -5247,8 +5289,9 @@ export class TableWriterImpl implements TableWriter {
     generate: boolean,
   ): Promise<void> {
     this.statement.checkLegacyWrite();
-    for (let from = 0; from < rowIds.length; from += MEMORY_CHUNK_ROWS) {
-      const ids = rowIds.slice(from, from + MEMORY_CHUNK_ROWS);
+    for (let from = 0, size: number; from < rowIds.length; from += size) {
+      size = this.statement.stepRows;
+      const ids = rowIds.slice(from, from + size);
       const rows = new Uint16Array(ids.length);
       const sources = values.map((value) => {
         rows.fill(value.row);
@@ -5263,8 +5306,9 @@ export class TableWriterImpl implements TableWriter {
   /** A delete a foreign-key action writes (ON DELETE CASCADE). */
   async applyDelete(rowIds: readonly number[]): Promise<void> {
     this.statement.checkLegacyWrite();
-    for (let from = 0; from < rowIds.length; from += MEMORY_CHUNK_ROWS) {
-      const ids = rowIds.slice(from, from + MEMORY_CHUNK_ROWS);
+    for (let from = 0, size: number; from < rowIds.length; from += size) {
+      size = this.statement.stepRows;
+      const ids = rowIds.slice(from, from + size);
       const done = this.statement.guard(() => this.#delete(ids));
       if (done instanceof Promise) await done;
       await this.statement.fireTriggers();
@@ -5519,7 +5563,7 @@ export class TableWriterImpl implements TableWriter {
           bytes === 0
             ? SMALL_STEP_ROWS
             : Math.min(
-                MEMORY_CHUNK_ROWS,
+                this.statement.stepRows,
                 Math.max(SMALL_STEP_ROWS, Math.floor(BATCH_TARGET_BYTES / bytes)),
               );
         const to = Math.min(count, from + rows);
@@ -5543,7 +5587,7 @@ export class TableWriterImpl implements TableWriter {
     count: number,
     read: () => MaybePromise<T>,
     half: (from: number, to: number) => MaybePromise<void>,
-    write: (old: T) => MaybePromise<void>,
+    writeRows: (old: T) => MaybePromise<void>,
   ): MaybePromise<void> {
     const statement = this.statement;
     const use = (old: T): MaybePromise<void> => {
@@ -5556,12 +5600,29 @@ export class TableWriterImpl implements TableWriter {
             vector.data.layout === "varlen" ? (vector.data.offsets[count] ?? 0) : 0,
           );
       this.#oldRowBytes = Math.max(this.#oldRowBytes, 1, bytes / count);
-      return write(old);
+      return writeRows(old);
+    };
+    const halves = (): MaybePromise<void> => {
+      const middle = count >>> 1;
+      return statement.guard(() => statement.after(half(0, middle), () => half(middle, count)));
     };
     const refused = (error: unknown): MaybePromise<void> => {
       if (!(error instanceof MemoryAdmissionError) || count <= SMALL_STEP_ROWS) throw error;
-      const middle = count >>> 1;
-      return statement.guard(() => statement.after(half(0, middle), () => half(middle, count)));
+      return halves();
+    };
+    const unwritten = (error: unknown): MaybePromise<void> => {
+      if (!(error instanceof StepRefusedError)) throw error;
+      statement.stepRows = Math.min(statement.stepRows, Math.max(SMALL_STEP_ROWS, count >>> 1));
+      return halves();
+    };
+    const write = (rows: T): MaybePromise<void> => {
+      let written: MaybePromise<void>;
+      try {
+        written = use(rows);
+      } catch (error) {
+        return unwritten(error);
+      }
+      return written instanceof Promise ? written.catch(unwritten) : written;
     };
     let old: MaybePromise<T>;
     try {
@@ -5569,8 +5630,8 @@ export class TableWriterImpl implements TableWriter {
     } catch (error) {
       return refused(error);
     }
-    if (!(old instanceof Promise)) return use(old);
-    return old.then((rows) => statement.guard(() => use(rows)), refused);
+    if (!(old instanceof Promise)) return write(old);
+    return old.then((rows) => statement.guard(() => write(rows)), refused);
   }
 
   /** The columns of every index's key. */
@@ -5701,16 +5762,17 @@ export class TableWriterImpl implements TableWriter {
           const slice: stepCharges.DeleteStep = { ...removal, plan };
           const ids = rowIds.slice(plan.from, plan.from + plan.count);
           const step = {};
+          const admitted = this.statement.tx.hooks.admit(
+            stepCharges.deleteMetadata(this.#step, slice),
+            () => stepCharges.deleteGrowth(this.#step, slice, this.#markBytes(ids)),
+            this.statement.memoryWait(),
+            // Relief may publish the live memtable, so keep credit for a publication even if
+            // the existing receiver would take the tombstones before admission.
+            1,
+            step,
+          );
           const pending = settle(
-            this.statement.tx.hooks.admit(
-              stepCharges.deleteMetadata(this.#step, slice),
-              () => stepCharges.deleteGrowth(this.#step, slice, this.#markBytes(ids)),
-              this.statement.memoryWait(),
-              // Relief may publish the live memtable, so keep credit for a publication even if
-              // the existing receiver would take the tombstones before admission.
-              1,
-              step,
-            ),
+            at === 0 ? this.#first(admitted, removal.plan.count) : admitted,
             () => this.#stored(step, () => this.statement.guard(() => run(plan, at))),
           );
           if (pending instanceof Promise) return pending.then(next);
@@ -5792,7 +5854,7 @@ export class TableWriterImpl implements TableWriter {
   ): MaybePromise<void> {
     const tx = this.statement.tx;
     const ids = from === 0 && count === rowIds.length ? rowIds : rowIds.slice(from, from + count);
-    this.statement.changedRows += count;
+    this.statement.noteChanged(count);
     // A version deleted later in the statement (an update's old row) needs no foreign-key check.
     if (this.statement.childChecks.length > 0) {
       let deleted = this.statement.deleted.get(this.tableId);

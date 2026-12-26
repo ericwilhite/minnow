@@ -394,6 +394,7 @@ for the semver and stored-format compatibility policy.
   type, `NATURAL JOIN` works over subqueries and CTEs, `FETCH FIRST n ROWS WITH TIES` works with an ICU
   collation, and quotes and comments work in every definition and default. `QUOTE_LITERAL()` takes a
   value of any type, and an integer constant past `2^53` returns as a `bigint`.
+  `VALUES (NULL), (NULL), (3)` is a column of integers.
 - **Column lists after a source name (`@minnowdb/core`).** `FROM (SELECT ...) q(x)`, a `VALUES` list, a
   `LATERAL` subquery, and `WITH q(x) AS (...)` may name only the first columns, as in PostgreSQL. The
   others keep their names. `WITH RECURSIVE r ... FROM r q(x)` works, and too many names fail with
@@ -448,8 +449,11 @@ for the semver and stored-format compatibility policy.
 - **Waits without end under a small memory cap (`@minnowdb/core`).** Large `UPDATE`s, `DELETE`s, and
   upserts, and `COMMIT`, `nextval()`, `CREATE TABLE ... AS`, and `TRUNCATE` beside other statements, could
   wait for memory that would never be freed. They now finish, or fail with `MemoryAdmissionError`
-  (`53200`). Plain `RangeError`s and other internal errors in this case are gone too. One wait remains:
-  do not wait for a large query on a second connection inside a transaction. See
+  (`53200`). A large write that fires triggers or foreign-key actions also fails with it, within
+  seconds, when it does not fit beside an open cursor; before, it could run for minutes. A read with several subqueries
+  right after a large write waits for the merge that follows it, and no longer fails. Plain
+  `RangeError`s and other internal errors in this case are gone too. One wait remains: do not wait for a
+  large query on a second connection inside a transaction. See
   [Memory](/docs/engine/memory).
 - **Queries refused beside background work (`@minnowdb/core`).** A query or cursor over large values, read
   right after a large write, could fail with `53200` while Minnow merged data in the background and still

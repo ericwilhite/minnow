@@ -25,7 +25,7 @@ import {
   PARAMETER_SIZING_BYTES,
 } from "../exec/parameters.js";
 import { nativeParameterMinimumBytes } from "../exec/native-parameters.js";
-import { StatementImpl } from "../write/transaction.js";
+import { StatementImpl, type RowLimit } from "../write/transaction.js";
 import { pauseIfDue } from "../task.js";
 import { NativeCommandReach, nativeCommandReachBytes } from "./command-reach.js";
 import {
@@ -62,6 +62,8 @@ export interface NativeCommandRequest {
   readonly governor: NativeCommandRootScope["governor"];
   readonly execution: NativeCommandRootScope["execution"];
   readonly signal: AbortSignal;
+  /** Set where only a want of memory brings the statement here. */
+  readonly rowLimit?: RowLimit | null;
 }
 export interface NativeCommandResult {
   readonly rowCount: number;
@@ -287,6 +289,7 @@ async function executeNativeCommandAttempt(
     statement.rollback();
     throw new TypeError("Native commands require the native statement provider");
   }
+  statement.rowLimit = request.rowLimit ?? null;
   let credits: NativeRootCredits | null = null,
     reach: NativeCommandReach | null = null,
     root: NativeCommandRoot | null = null,

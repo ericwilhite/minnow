@@ -4314,6 +4314,30 @@ export function lowerSetOperation(
   if (first === undefined) throw new PlanningError("empty set operation", "XX000");
   let acc: LoweredRel = first;
   const chain = new SetChain(() => builder.id());
+  // PostgreSQL resolves each pair of a set operation: an unknown-typed constant (NULL, a
+  // string literal) of one side takes the other side's type, and two unknowns are text. So an
+  // arm's unknowns are resolved here, against its partner, never settled first.
+  const side = (rel: LoweredRel, position: number): Typed => {
+    const col = at(rel.columns, position);
+    return (
+      rel.pending?.[position] ?? {
+        expr: column(position, col.type),
+        nullable: col.nullable,
+        big: col.big,
+      }
+    );
+  };
+  // The rows of VALUES are typed together instead: unknowns above a typed value take its type.
+  const members = [first, ...rest];
+  const valueTypes =
+    values && rest.every(({ columns }) => columns.length === first.columns.length)
+      ? first.columns.map((_, position) =>
+          commonType(
+            members.map((member) => side(member, position)),
+            "VALUES",
+          ),
+        )
+      : null;
   for (const [index, next] of rest.entries()) {
     const op = union.ops[index] ?? "union";
     if (next.columns.length !== acc.columns.length)
@@ -4321,19 +4345,6 @@ export function lowerSetOperation(
         `each ${op.toUpperCase()} query must have the same number of columns`,
         "42601",
       );
-    // PostgreSQL resolves each pair of a set operation: an unknown-typed constant (NULL, a
-    // string literal) of one side takes the other side's type, and two unknowns are text. So an
-    // arm's unknowns are resolved here, against its partner, never settled first.
-    const side = (rel: LoweredRel, position: number): Typed => {
-      const col = at(rel.columns, position);
-      return (
-        rel.pending?.[position] ?? {
-          expr: column(position, col.type),
-          nullable: col.nullable,
-          big: col.big,
-        }
-      );
-    };
     if (
       op.startsWith("except") &&
       [...acc.columns, ...next.columns].some(
@@ -4342,9 +4353,11 @@ export function lowerSetOperation(
     )
       throw unsupported("setOp", "EXCEPT blank-padded CHAR equality");
     const context = values ? "VALUES" : (op.split(" ")[0] ?? op).toUpperCase();
-    const types = acc.columns.map((_, position) =>
-      commonType([side(acc, position), side(next, position)], context),
-    );
+    const types =
+      valueTypes ??
+      acc.columns.map((_, position) =>
+        commonType([side(acc, position), side(next, position)], context),
+      );
     const conform = (input: LoweredRel): LoweredRel => {
       const casts = input.columns.map((_, position) =>
         coerce(side(input, position), at(types, position), "implicit", builder.parameters),
