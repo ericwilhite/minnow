@@ -27,15 +27,12 @@
  * - Nothing moves below LIMIT, OFFSET, grouping sets, recursion, an ungrouped aggregate (one row
  *   for no input), or onto an outer join's null-extended input.
  */
+import { VOLATILE_OR_SEQUENCE_FUNCTIONS } from "../ir/functions.js";
 import type { CatalogView } from "../access/catalog.js";
 import type { Rel, ScalarExpr } from "../ir/ir.js";
 import { samePhysicalType, type PhysicalType } from "../types.js";
 import { accessPath } from "./access-path.js";
-import {
-  isNonThrowingPureExpr,
-  isPureNonVolatileExpr,
-  VOLATILE_FNS,
-} from "./aggregate-pushdown.js";
+import { isNonThrowingPureExpr, isPureNonVolatileExpr } from "./aggregate-pushdown.js";
 import type { Typed } from "./coerce.js";
 import { evalActiveScalarConst } from "./active-const-eval.js";
 import { columnsIn, mapColumns, TableRead, type PlanBuilder } from "./plan.js";
@@ -529,7 +526,10 @@ function hasConstantError(root: ScalarExpr, initSlots: ReadonlySet<number>): boo
     if (expr.op === "column" || expr.op === "param") return false;
     const operands = operandsOf(expr);
     const constants = operands.filter(constant);
-    if (constants.length === operands.length && !(expr.op === "call" && VOLATILE_FNS.has(expr.fn)))
+    if (
+      constants.length === operands.length &&
+      !(expr.op === "call" && VOLATILE_OR_SEQUENCE_FUNCTIONS.has(expr.fn))
+    )
       return true;
     for (const operand of constants) evaluate(operand);
     return false;

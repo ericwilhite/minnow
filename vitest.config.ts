@@ -71,6 +71,14 @@ export default defineConfig({
         find: /^@electric-sql\/pglite$/u,
         replacement: fileURLToPath(new URL("./scripts/pglite-snapshot.client.ts", import.meta.url)),
       },
+      // A property whose pinned examples leave no random run throws
+      // (scripts/fast-check-draws.client.ts).
+      {
+        find: /^fast-check$/u,
+        replacement: fileURLToPath(
+          new URL("./scripts/fast-check-draws.client.ts", import.meta.url),
+        ),
+      },
     ],
   },
   test: {
@@ -219,6 +227,11 @@ export default defineConfig({
         "packages/core/src/testing/reach-union.ts",
         "packages/core/src/testing/reach-unions.ts",
         "packages/core/src/testing/directory-compat-seeds.test-support.ts",
+        "packages/core/src/next/exec/agg/restored-fixture.test-support.ts",
+        "packages/core/src/next/exec/agg/operator.test-support.ts",
+        "packages/core/src/next/testing/json-pressure.test-support.ts",
+        "packages/core/src/next/testing/progress-pressure.test-support.ts",
+        "packages/react/src/worker-fixture.test.fixture.ts",
       ],
       /**
        * A ratchet, not a target. Each floor sits just under what the suite measured when it was

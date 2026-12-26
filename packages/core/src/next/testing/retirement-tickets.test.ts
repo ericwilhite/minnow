@@ -27,7 +27,7 @@ import {
   countingMemory,
   validateRetirements,
 } from "../storage/space-test-support.js";
-import { ScriptedMetadataPages } from "./metadata-test-support.js";
+import { ScriptedMetadataPages } from "../storage/metadata-test-support.js";
 import { METADATA_PAGE_BYTES, type DataRange } from "../storage/contract.js";
 import { SpaceFailedError } from "../storage-errors.js";
 import { encodeListPage, type ExtentListPage } from "../storage/extent-list.js";

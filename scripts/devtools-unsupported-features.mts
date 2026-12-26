@@ -4,8 +4,8 @@
  * feature the engine supports; the panel needs only the unsupported ones that carry an error
  * fragment, which is a few kilobytes. A devtools test fails when this file is stale.
  *
- *   npm run devtools:matrix          # rewrite the module
- *   npm run devtools:matrix -- check # exit non-zero when it is stale
+ *   pnpm run devtools:matrix          # rewrite the module
+ *   pnpm run devtools:matrix -- check # exit non-zero when it is stale
  */
 import { readFileSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -34,7 +34,7 @@ export function renderUnsupportedFeatures(features: readonly MatrixFeature[]): s
   const body = JSON.stringify(kept, null, 2);
   return [
     "// Generated from packages/core/sql-feature-matrix.json by scripts/devtools-unsupported-features.mts.",
-    "// Do not edit: run `npm run devtools:matrix` after the matrix changes.",
+    "// Do not edit: run `pnpm run devtools:matrix` after the matrix changes.",
     'import type { UnsupportedFeatureRecord } from "./feature-matrix.js";',
     "",
     "/** Every feature the engine records as unsupported, with the error fragment that names it. */",

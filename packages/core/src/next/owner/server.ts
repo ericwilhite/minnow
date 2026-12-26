@@ -18,13 +18,13 @@ import { OwnedAdminReply } from "./admin-reply.js";
  * Each incoming message is handled inside its `message` event. A request whose session is idle
  * starts at once, in that task; a point read the engine serves synchronously (`runNow`) is
  * admitted, run, settled and answered with one `postMessage` before the handler returns: no
- * promise, microtask or timer (ruling R6). Everything else continues asynchronously.
+ * promise, microtask or timer. Everything else continues asynchronously.
  *
  * ## Sessions
  * Requests of one session run one at a time, in arrival order (a FIFO per session). A session is
  * created on first use; session 0 is the connection's default session.
  *
- * ## Ledger (outcomes.ts; rulings R9, R12, R16, R18.2)
+ * ## Ledger (outcomes.ts)
  * The server derives each request's ledger identity (`ledgerScope`, `ledgerIdentity`) when the
  * request reaches the head of its session's queue, admits it, and once answered applies
  * `ledgerAction`: the write path records commits; the server records failures of would-be commits
@@ -32,7 +32,7 @@ import { OwnedAdminReply } from "./admin-reply.js";
  * resendable is never executed on a new connection: the ledger answers it, or it fails with
  * `SessionLostError`.
  *
- * ## Results (rulings R3, R16.5)
+ * ## Results
  * The server drains the executor's stream with `poll()` and posts what was queued in one message,
  * awaiting `next()` only when nothing is ready. Under strict durability a frame waits for
  * `engine.durable(frame.requiresLsn)` first. Posted frames stay charged until the client's
@@ -157,7 +157,7 @@ export interface OwnerServerOptions {
 
 export interface OwnerServerStats {
   readonly connections: number;
-  /** Requests answered inside their message event, with no await (ruling R6). */
+  /** Requests answered inside their message event, with no await. */
   readonly synchronous: number;
   readonly asynchronous: number;
   /** Frames posted and not yet released, across connections. */
@@ -351,7 +351,7 @@ export class OwnerServer {
     const connection = new Connection(this, port);
     this.#connections.add(connection);
     port.onmessage = (event: MessageEvent) => {
-      // A message is a task entry point: the worker's task clock starts here (ruling R23.5).
+      // A message is a task entry point: start the worker's task clock here.
       beginTask();
       connection.receive(event.data);
     };
@@ -793,8 +793,8 @@ class Connection {
 
   /**
    * Posts to the client. Result buffers are transferred, except below `TRANSFER_MIN_BYTES` in all,
-   * where cloning is cheaper (ruling R22.1). Explicit exports always transfer; either way
-   * frame credits stay charged until released, independently of export buffer returns.
+   * where cloning is cheaper. Explicit exports always transfer; either way frame credits stay
+   * charged until released, independently of export buffer returns.
    */
   post(
     message: OwnerMessage,
@@ -891,7 +891,7 @@ class Connection {
         this.end("bye");
         return;
       default:
-        // Releases riding on the request first (ruling R22.2): they free window for it.
+        // Apply releases riding on the request first so they free window space for it.
         if (message.releases !== undefined)
           for (const release of message.releases) this.#release(release.target, release.through);
         this.#request(message);
@@ -1155,14 +1155,14 @@ class Connection {
    * asked first, whatever the sender says, with admission's own checks (`RequestLedger.peek`) and
    * in its order: an expired request is expired here too, and a stale one is not answered. A
    * request whose outcome the ledger holds took effect, and is answered from it ("Exactly-once";
-   * a peer may deliver one request twice without `retry`, #93 round 9 review). A request whose
-   * original is still running has an effect no one knows yet: it waits for the original, then is
-   * answered from the ledger, or as an unknown effect if nothing was recorded; the refusal records
-   * nothing. Otherwise a request sent for the first time has run nowhere: "replacement in
-   * progress", nothing took effect. A resent one may already have run on its old connection (an
-   * autocommit write past its commit point commits there, #93 round 7 review, P1): an unknown
-   * effect, never "nothing took effect". A held outcome is answered from the ledger record
-   * (`#replay`), not from a plan: a failure as `RecordedFailureError`, a write that returned rows
+   * a peer may deliver the same request twice without `retry`). A request whose original is still
+   * running has an effect no one knows yet: it waits for the original, then is answered from the
+   * ledger, or as an unknown effect if nothing was recorded; the refusal records nothing.
+   * Otherwise a request sent for the first time has run nowhere: "replacement in progress",
+   * nothing took effect. A resent one may already have run on its old connection (an autocommit
+   * write past its commit point commits there): an unknown effect, never "nothing took effect". A
+   * held outcome is answered from the ledger record (`#replay`), not from a plan: a failure as
+   * `RecordedFailureError`, a write that returned rows
    * as `CommittedWithoutResultError` when rows were asked for, any other commit as `done` with its
    * recorded command tag and counts.
    */
@@ -1798,8 +1798,8 @@ class Connection {
     }
     const counts = outcome.counts;
     // Rows the caller asked for are not kept by the ledger: say so, never answer with none.
-    // Whether the statement returned rows is the outcome's own record, not the duplicate's plan:
-    // a column renamed since, or a prepared statement, may no longer plan (#93 round 9 review).
+    // Use the recorded outcome's `returning` flag rather than re-planning the duplicate, since a
+    // renamed column or dropped prepared statement may no longer plan.
     const wantedRows =
       (request.t === "statement" && request.result.wantRows && outcome.returning) ||
       (request.t === "write" && request.returning !== null && request.result.wantRows);
@@ -1891,7 +1891,7 @@ class Connection {
     const server = this.#server;
     const engine = server.engine;
     // Synchronous point-read fast path: avoids per-request AbortController, Running record,
-    // #running Map churn, and timer checks when `runNow` completes inside this task (ruling R6).
+    // #running Map churn, and timer checks when `runNow` completes inside this task.
     let continuedFromNow: Run | null = null;
     if (
       request.t === "statement" &&

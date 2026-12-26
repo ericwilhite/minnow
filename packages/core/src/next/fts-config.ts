@@ -2,7 +2,7 @@
 import { DurableFormatError } from "./durable-format.js";
 import { FTS_TOKENIZER_VERSION, FTS_RENDER_VERSION, FTS_SCORER_VERSION } from "./full-text.js";
 
-export const FTS_CONFIG_VERSION = 1;
+const FTS_CONFIG_VERSION = 1;
 /** Version1 selects the complete fixed configuration; individual limits are not tunable. */
 export interface FtsConfig {
   readonly version: number;

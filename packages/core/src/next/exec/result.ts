@@ -1,6 +1,6 @@
 /**
  * Streaming results: wire-ready columnar frames of bounded bytes, pulled by the owner under a
- * credit window, with no row-count cap (ruling R3: this is the one frame-accounting model).
+ * credit window, with no row-count cap (this is the single frame-accounting model).
  *
  * ## Frames and payloads
  * - A `ResultFrame` is a dense run of result rows. Its `payload` is plain data, safe for
@@ -15,7 +15,7 @@
  * - Columns keep their executor form (vector/vector.ts `VectorData`): exact int64 (`safe` f64 or
  *   BigInt64Array), decimal tiers, UTF-8 bytes, constants as one value. Types travel once, in the
  *   stream's `columns`. JS values and row objects are built by the client, on request.
- * - **The one wire definition** (ruling R16.5). The owner imports and re-exports these payload
+ * - **The one wire definition.** The owner imports and re-exports these payload
  *   types; nothing else defines result frames.
  * - **Dictionaries are per stream, deltas are per frame.** A dictionary column names a stream
  *   dictionary by id; its codes index that whole (cumulative) dictionary. A frame's
@@ -48,7 +48,7 @@
  * every sequence reservation used so far). Under strict durability the owner posts the frame only
  * after `writePath.durable(requiresLsn)`, which is null, so no await, when it is already durable.
  *
- * ## Completions and the RETURNING spool (rulings R2, R11, R16.8)
+ * ## Completions and the RETURNING spool
  * An execution has three completions: **executed** (`Execution.executed`: the plan ran; for DML
  * the statement ended), **committed** (the owner's `Execution.acknowledgeCommit()` after the
  * commit is acknowledged), **delivered** (`delivered`: every frame released, the result grant

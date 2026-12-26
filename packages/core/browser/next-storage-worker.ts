@@ -63,7 +63,6 @@ export type NextStorageRequest = {
   | { readonly op: "conformance"; readonly prefix: string }
   | { readonly op: "choose"; readonly name?: string }
   | { readonly op: "idb-scenarios" }
-  | { readonly op: "bench-idb"; readonly dir: string; readonly batching: boolean }
   | { readonly op: "publish-loop"; readonly dir: string; readonly rounds: number }
   | {
       readonly op: "verify";
@@ -83,15 +82,6 @@ export type NextStorageRequest = {
       readonly timeoutMs: number;
     }
   | { readonly op: "spill"; readonly dir: string }
-  | {
-      readonly op: "bench-builders";
-      readonly dir: string;
-      readonly columns: number;
-      readonly pagesPerColumn: number;
-      readonly pageBytes: number;
-      readonly alternating: boolean;
-      readonly buffered: boolean;
-    }
   | { readonly op: "remove"; readonly dir: string }
   | {
       readonly op: "heavy-open";
@@ -611,43 +601,6 @@ async function handle(request: NextStorageRequest): Promise<unknown> {
         indexedDB.deleteDatabase(name);
       }
     }
-    case "bench-idb": {
-      const backend = createIndexedDbBackend({
-        database: () => openIndexedDb(indexedDB, `next-test:${request.dir}`),
-        name: `next-test:${request.dir}`,
-        locks,
-        batching: request.batching,
-        serializeTransactions: serializeIdb,
-      });
-      const lease = await backend.acquire();
-      const session = await backend.open(lease);
-      const space = await openExtentSpace(session, {
-        reachable: jsonReachable,
-        budget: countingBudget(Infinity),
-        registerCache: () => countingMemory(Infinity),
-      });
-      // Bulk: 16 MiB as 32 KiB pages through 16 interleaved builders, then one publish.
-      let start = performance.now();
-      const writer = space.beginWrite("bench", { budget: countingBudget(Infinity) });
-      const builders = Array.from({ length: 16 }, () => writer.open(1 << 20));
-      const page = bytesOf(32_768, 3);
-      for (let index = 0; index < 32; index++)
-        for (const builder of builders) await builder.append([page]);
-      const blobs: BlobRef[] = [];
-      for (const builder of builders) blobs.push(...((await builder.seal())?.blobs ?? []));
-      await space.publish(encodeRoot({ round: 1, blobs }), { writers: [writer], retired: [] });
-      const bulkMs = performance.now() - start;
-      // Commits: 100 groups of 4 small log appends and one flush.
-      start = performance.now();
-      for (let group = 0; group < 100; group++) {
-        for (let frame = 0; frame < 4; frame++) await session.appendLog(bytesOf(200, frame));
-        await session.flushLog();
-      }
-      const commitMs = performance.now() - start;
-      await space.close();
-      await lease.release();
-      return { bulkMs, commitMs };
-    }
     case "conformance": {
       const results: Array<{ name: string; error: string | null }> = [];
       let index = 0;
@@ -768,35 +721,6 @@ async function handle(request: NextStorageRequest): Promise<unknown> {
       await service.close();
       await lease.release();
       return { pages: refs.length, inUse, after: service.bytesInUse };
-    }
-    case "bench-builders": {
-      const { space, lease } = await openSpace(request.dir);
-      const writer = space.beginWrite(
-        "bench",
-        request.buffered ? { budget: countingBudget(Infinity) } : {},
-      );
-      const capacity = request.pagesPerColumn * request.pageBytes;
-      const builders = Array.from({ length: request.columns }, () => writer.open(capacity));
-      const page = bytesOf(request.pageBytes, 7);
-      let start = performance.now();
-      if (request.alternating) {
-        for (let index = 0; index < request.pagesPerColumn; index++)
-          for (const builder of builders) await builder.append([page]);
-      } else {
-        for (const builder of builders)
-          for (let index = 0; index < request.pagesPerColumn; index++) await builder.append([page]);
-      }
-      const appendMs = performance.now() - start;
-      start = performance.now();
-      const blobs: BlobRef[] = [];
-      for (const builder of builders) blobs.push(...((await builder.seal())?.blobs ?? []));
-      const sealMs = performance.now() - start;
-      start = performance.now();
-      await space.publish(encodeRoot({ round: 1, blobs }), { writers: [writer], retired: [] });
-      const publishMs = performance.now() - start;
-      await space.close();
-      await lease.release();
-      return { appendMs, sealMs, publishMs, bytes: blobs.length * request.pageBytes };
     }
     case "heavy-open": {
       const started = performance.now();

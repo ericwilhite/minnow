@@ -39,7 +39,7 @@ export interface RelColumn extends Collating {
   readonly label?: string;
   readonly type: PhysicalType;
   readonly nullable: boolean;
-  /** Renders as a JS bigint (R17.1). */
+  /** Renders as a JS bigint. */
   readonly big: boolean;
 }
 
@@ -349,28 +349,6 @@ export class TableRead {
       },
     };
   }
-}
-
-/** A scope over a lowered relation's named columns (a derived table's output). */
-export function relationScope(columns: readonly RelColumn[], qualifiers: readonly string[]): Scope {
-  return {
-    column: (reference) => {
-      const name =
-        unqualified(reference, qualifiers) ??
-        (columns.some((c) => c.name === reference) ? reference : undefined);
-      if (name === undefined) return undefined;
-      const index = columns.findIndex((candidate) => candidate.name === name);
-      const found = columns[index];
-      if (found === undefined) return undefined;
-      return {
-        expr: column(index, found.type),
-        nullable: found.nullable,
-        big: found.big,
-        ...(found.record ? { record: true as const } : {}),
-        ...columnCollation(found),
-      };
-    },
-  };
 }
 
 export function andOf(conjuncts: readonly Typed[]): ScalarExpr | null {

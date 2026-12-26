@@ -17,6 +17,7 @@ import { samePhysicalType } from "../types.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import type { BoundParameters } from "./executor.js";
 import { ExecutionError, PlanStaleError } from "./errors.js";
+import { childrenOf } from "./recursive.js";
 import { TriggerBindingProgram, type OwnedTriggerBindings } from "./trigger-bindings.js";
 
 /** Opaque root-owned sealed input. Provider validates origin/liveness on apply AND retirement.
@@ -77,15 +78,7 @@ export function planUsesAnyIndex(rel: Rel, indexIds: ReadonlySet<number>): boole
     indexIds.has(rel.page.indexId)
   )
     return true;
-  if ("input" in rel && planUsesAnyIndex(rel.input, indexIds)) return true;
-  if ("base" in rel && planUsesAnyIndex(rel.base, indexIds)) return true;
-  if ("step" in rel && planUsesAnyIndex(rel.step, indexIds)) return true;
-  if ("left" in rel && "right" in rel)
-    return planUsesAnyIndex(rel.left, indexIds) || planUsesAnyIndex(rel.right, indexIds);
-  if (rel.op === "apply")
-    return planUsesAnyIndex(rel.outer, indexIds) || planUsesAnyIndex(rel.inner, indexIds);
-  if ("inputs" in rel) return rel.inputs.some((child) => planUsesAnyIndex(child, indexIds));
-  return false;
+  return childrenOf(rel).some((child) => planUsesAnyIndex(child, indexIds));
 }
 
 /** True when `plan` stays valid against `statement.catalog`, including after a mid-statement

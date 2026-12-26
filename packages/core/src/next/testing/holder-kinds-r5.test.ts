@@ -253,7 +253,7 @@ async function sweepCase(c: Case, bounded: boolean) {
       const chain = g.openHolderChain(kind === "K" ? "snapshot load" : "startup", "owner");
       ownerChains.push(chain);
       request = g.admitGroup({
-        label: kind === "K" ? "portable snapshot load" : "native owner startup",
+        label: kind === "K" ? "portable snapshot load" : "owner startup",
         grants,
         holdsCredit: chain,
         holdings: () =>

@@ -68,10 +68,10 @@ import type {
 import { samePhysicalType, type PhysicalType } from "../types.js";
 import { accessPath, estimatedDistinct } from "./access-path.js";
 import { atMostOneMatch, isNonThrowingPureExpr } from "./aggregate-pushdown.js";
+import { extractIndexConditions } from "./ordered-page.js";
 import type { Typed } from "./coerce.js";
 import { rowsOf, swapped } from "./nearest-rows.js";
 import { at, column, columnsIn, EQUALS, mapColumns, TableRead, type PlanBuilder } from "./plan.js";
-import { identity } from "./tree.js";
 
 type JoinRel = Extract<Rel, { op: "join" }>;
 type FilterRel = Extract<Rel, { op: "filter" }>;
@@ -1213,7 +1213,6 @@ function indexConditionsFor(
   columnIds: readonly number[],
   read: TableRead,
 ): readonly ScalarExpr[] | null {
-  const conditions: ScalarExpr[] = [];
   const constrained = new Set<number>();
   const keyColumn = (indexAt: number): ScalarExpr | null => {
     const id = columnIds[indexAt];
@@ -1224,72 +1223,8 @@ function indexConditionsFor(
     if (position === -1) position = read.use(def);
     return column(position, def.type);
   };
-  const compare = (
-    indexAt: number,
-    cmp: "=" | "<" | "<=" | ">" | ">=",
-    key: ScalarExpr,
-  ): boolean => {
-    const left = keyColumn(indexAt);
-    if (left === null) return false;
-    constrained.add(indexAt);
-    conditions.push({ op: "compare", cmp, left, right: key, collation: null, type: BOOL });
-    return true;
-  };
-  if (source.op === "keyLookup") {
-    const [first = []] = source.keys;
-    const several = source.arrayKeys === undefined && source.keys.length > 1;
-    const prefix = several ? first.slice(0, -1) : first;
-    if (!prefix.every((key, indexAt) => compare(indexAt, "=", key))) return null;
-    const last = keyColumn(prefix.length);
-    if (source.arrayKeys !== undefined) {
-      if (last === null) return null;
-      constrained.add(prefix.length);
-      conditions.push({
-        op: "call",
-        fn: "array_any",
-        args: [last, source.arrayKeys, EQUALS],
-        type: BOOL,
-      });
-    } else if (several) {
-      const list: ScalarExpr[] = [];
-      for (const tuple of source.keys) {
-        const key = tuple[prefix.length];
-        if (key === undefined || prefix.some((expr, indexAt) => expr !== tuple[indexAt]))
-          return null;
-        list.push(key);
-      }
-      if (last === null) return null;
-      constrained.add(prefix.length);
-      conditions.push({
-        op: "inList",
-        arg: last,
-        list,
-        negated: false,
-        collation: null,
-        type: BOOL,
-      });
-    }
-  } else {
-    const lower = source.lower?.keys ?? [];
-    const upper = source.upper?.keys ?? [];
-    let equal = 0;
-    for (; equal < Math.min(lower.length, upper.length); equal++) {
-      const [low, high] = [lower[equal], upper[equal]];
-      if (low === undefined || high === undefined || identity(low) !== identity(high)) break;
-      if (!compare(equal, "=", low)) return null;
-    }
-    if (equal === lower.length && source.lower?.inclusive === false) return null;
-    if (equal === upper.length && source.upper?.inclusive === false) return null;
-    for (const [keys, cmp, inclusive] of [
-      [lower, ">", source.lower?.inclusive],
-      [upper, "<", source.upper?.inclusive],
-    ] as const) {
-      if (keys.length > equal + 1) return null;
-      const key = keys[equal];
-      if (key !== undefined && !compare(equal, inclusive === true ? `${cmp}=` : cmp, key))
-        return null;
-    }
-  }
+  const conditions = extractIndexConditions(source, keyColumn, (at) => constrained.add(at));
+  if (conditions === null) return null;
   for (let indexAt = 0; indexAt < columnIds.length; indexAt++) {
     if (constrained.has(indexAt)) continue;
     const id = columnIds[indexAt];

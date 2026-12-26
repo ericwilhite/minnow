@@ -1,6 +1,4 @@
-/** Portable FTS definitions. Physical roots, build leases and coverage never belong here.
- * Authority: B7-fts-1.0-design.md and the agreed MCAT21/config26 field contract.
- */
+/** Portable FTS definitions. Physical roots, build leases and coverage never belong here. */
 import { StoreCorruptionError } from "../storage/contract.js";
 import { ftsSemantics, requireFtsSemantics, type FtsSemantics } from "../fts-config.js";
 

@@ -97,6 +97,44 @@ function newWalk(): Walk {
 }
 const SQLSTATE_PATTERN = /^[0-9A-Z]{5}$/u;
 
+type ErrorCtor = abstract new (...args: never[]) => Error;
+
+type OutcomeTemplate = readonly [
+  kind: ErrorKind,
+  retryable: boolean,
+  mayHavePublished: boolean,
+  connectionUsable: boolean,
+];
+
+const UNKNOWN_OUTCOME_USABLE: OutcomeTemplate = ["unknown-outcome", false, true, true];
+const UNKNOWN_OUTCOME_LOST: OutcomeTemplate = ["unknown-outcome", false, true, false];
+const SUPERSEDED: OutcomeTemplate = ["superseded", false, false, false];
+const CONNECTION_LOST_RETRYABLE: OutcomeTemplate = ["connection-lost", true, false, false];
+const CONNECTION_LOST_FATAL: OutcomeTemplate = ["connection-lost", false, false, false];
+const LOCKED: OutcomeTemplate = ["locked", false, false, false];
+const LEGACY_USABLE: OutcomeTemplate = ["legacy-data", false, false, true];
+const LEGACY_FATAL: OutcomeTemplate = ["legacy-data", false, false, false];
+const STORE_CONFLICT: OutcomeTemplate = ["store-conflict", false, false, false];
+const UNSUPPORTED_FORMAT_USABLE: OutcomeTemplate = ["unsupported-format", false, false, true];
+const UNSUPPORTED_FORMAT_FATAL: OutcomeTemplate = ["unsupported-format", false, false, false];
+const CORRUPTION_USABLE: OutcomeTemplate = ["corruption", false, false, true];
+const CORRUPTION_FATAL: OutcomeTemplate = ["corruption", false, false, false];
+const QUOTA_USABLE: OutcomeTemplate = ["quota", false, false, true];
+const QUOTA_FATAL: OutcomeTemplate = ["quota", false, false, false];
+const CLOSED: OutcomeTemplate = ["closed", false, false, false];
+const CANCELLED: OutcomeTemplate = ["cancelled", false, false, true];
+const TRANSIENT: OutcomeTemplate = ["transient", true, false, true];
+const CONSTRAINT: OutcomeTemplate = ["constraint", false, false, true];
+const SQL_ERROR: OutcomeTemplate = ["sql", false, false, true];
+const UNKNOWN_ERROR: OutcomeTemplate = ["unknown", false, false, true];
+
+function withSqlState(
+  [kind, retryable, mayHavePublished, connectionUsable]: OutcomeTemplate,
+  sqlState: string | null,
+): ErrorClassification {
+  return { kind, retryable, mayHavePublished, connectionUsable, sqlState };
+}
+
 function safeGet(record: object, key: string): unknown {
   try {
     return (record as Record<string, unknown>)[key];
@@ -105,7 +143,7 @@ function safeGet(record: object, key: string): unknown {
   }
 }
 
-function safeInstanceOf(error: unknown, ctor: abstract new (...args: never[]) => Error): boolean {
+function safeInstanceOf(error: unknown, ctor: ErrorCtor): boolean {
   try {
     return error instanceof ctor;
   } catch {
@@ -125,103 +163,14 @@ function readSqlState(record: object): string | null {
   return SQLSTATE_PATTERN.test(normalized) ? normalized : null;
 }
 
-function matchIdentity(
-  error: unknown,
-  record: object,
-  ctor: abstract new (...args: never[]) => Error,
-  name: string,
-  code?: string,
-): boolean {
-  if (safeInstanceOf(error, ctor)) return true;
-  if (safeGet(record, "name") === name) return true;
-  if (code !== undefined && safeGet(record, "code") === code) return true;
-  return false;
-}
-
 function classifySqlState(sqlState: string): ErrorClassification {
-  if (sqlState.startsWith("23")) {
-    return {
-      kind: "constraint",
-      retryable: false,
-      mayHavePublished: false,
-      connectionUsable: true,
-      sqlState,
-    };
-  }
-  if (sqlState === "40001" || sqlState === "40P01") {
-    return {
-      kind: "transient",
-      retryable: true,
-      mayHavePublished: false,
-      connectionUsable: true,
-      sqlState,
-    };
-  }
-  if (sqlState === "40003") {
-    return {
-      kind: "unknown-outcome",
-      retryable: false,
-      mayHavePublished: true,
-      connectionUsable: true,
-      sqlState,
-    };
-  }
-  if (sqlState === "57014") {
-    return {
-      kind: "cancelled",
-      retryable: false,
-      mayHavePublished: false,
-      connectionUsable: true,
-      sqlState,
-    };
-  }
-  if (sqlState.startsWith("53")) {
-    return {
-      kind: "transient",
-      retryable: true,
-      mayHavePublished: false,
-      connectionUsable: true,
-      sqlState,
-    };
-  }
-  return {
-    kind: "sql",
-    retryable: false,
-    mayHavePublished: false,
-    connectionUsable: true,
-    sqlState,
-  };
+  if (sqlState.startsWith("23")) return withSqlState(CONSTRAINT, sqlState);
+  if (sqlState === "40001" || sqlState === "40P01" || sqlState.startsWith("53"))
+    return withSqlState(TRANSIENT, sqlState);
+  if (sqlState === "40003") return withSqlState(UNKNOWN_OUTCOME_USABLE, sqlState);
+  if (sqlState === "57014") return withSqlState(CANCELLED, sqlState);
+  return withSqlState(SQL_ERROR, sqlState);
 }
-
-// Formats a newer build wrote. `UnsupportedPageLayoutError` is not one: the writer raises it for a
-// value it cannot store (SQLSTATE 0A000), never a reader for stored data.
-const UNSUPPORTED_FORMAT_NAMES = new Set<string>([
-  "DurableFormatError",
-  "UnsupportedCatalogError",
-  "UnsupportedEncodingError",
-]);
-
-const UNSUPPORTED_FORMAT_CODES = new Set<string>([
-  "MINNOW_FORMAT_UNSUPPORTED",
-  "MINNOW_CATALOG_UNSUPPORTED",
-  "MINNOW_UNSUPPORTED_ENCODING",
-]);
-
-const CORRUPTION_NAMES = new Set<string>([
-  "StoreCorruptionError",
-  "LogCorruptionError",
-  "ManifestCorruptionError",
-  "SpillCorruptionError",
-  "PageCorruptionError",
-  "StructuredValueCorruptionError",
-]);
-
-const CORRUPTION_CODES = new Set<string>([
-  "MINNOW_STORE_CORRUPT",
-  "MINNOW_LOG_CORRUPT",
-  "MINNOW_MANIFEST_CORRUPT",
-  "MINNOW_SPILL_CORRUPT",
-]);
 
 /** A ledger-recorded failure's classification by its code. A `Map`, so an inherited key
  * (`"constructor"`, `"__proto__"`) is never found; each answer is copied before it is returned. */
@@ -238,41 +187,11 @@ const RECORDED_CODE_CLASSIFICATIONS: ReadonlyMap<string, ErrorClassification> = 
     MINNOW_MEMORY_ADMISSION: classifySqlState("53200"),
     MINNOW_CANCELLED: classifySqlState("57014"),
     MINNOW_QUERY_CANCELLED: classifySqlState("57014"),
-    MINNOW_STORE_QUOTA: {
-      kind: "quota",
-      retryable: false,
-      mayHavePublished: false,
-      connectionUsable: true,
-      sqlState: null,
-    },
-    MINNOW_SPILL_QUOTA: {
-      kind: "quota",
-      retryable: false,
-      mayHavePublished: false,
-      connectionUsable: true,
-      sqlState: null,
-    },
-    MINNOW_PLANNING: {
-      kind: "sql",
-      retryable: false,
-      mayHavePublished: false,
-      connectionUsable: true,
-      sqlState: null,
-    },
-    MINNOW_SQL_COMPILE: {
-      kind: "sql",
-      retryable: false,
-      mayHavePublished: false,
-      connectionUsable: true,
-      sqlState: null,
-    },
-    MINNOW_PARAMETER_BIND: {
-      kind: "sql",
-      retryable: false,
-      mayHavePublished: false,
-      connectionUsable: true,
-      sqlState: null,
-    },
+    MINNOW_STORE_QUOTA: withSqlState(QUOTA_USABLE, null),
+    MINNOW_SPILL_QUOTA: withSqlState(QUOTA_USABLE, null),
+    MINNOW_PLANNING: withSqlState(SQL_ERROR, null),
+    MINNOW_SQL_COMPILE: withSqlState(SQL_ERROR, null),
+    MINNOW_PARAMETER_BIND: withSqlState(SQL_ERROR, null),
     MINNOW_DIVISION_BY_ZERO: classifySqlState("22012"),
     MINNOW_NUMERIC_OUT_OF_RANGE: classifySqlState("22003"),
     MINNOW_CARDINALITY: classifySqlState("21000"),
@@ -285,26 +204,265 @@ const RECORDED_CODE_CLASSIFICATIONS: ReadonlyMap<string, ErrorClassification> = 
     MINNOW_SAVEPOINT_NOT_FOUND: classifySqlState("3B001"),
     MINNOW_TRANSACTION_MODE: classifySqlState("25001"),
     MINNOW_SEQUENCE_STATE: classifySqlState("55000"),
-    MINNOW_TRANSACTION_IDLE_TIMEOUT: {
-      kind: "transient",
-      retryable: true,
-      mayHavePublished: false,
-      connectionUsable: true,
-      sqlState: "25P03",
-    },
+    MINNOW_TRANSACTION_IDLE_TIMEOUT: withSqlState(TRANSIENT, "25P03"),
     MINNOW_SEQUENCE_EXHAUSTED: classifySqlState("2200H"),
     MINNOW_DATETIME_SYNTAX: classifySqlState("22007"),
     MINNOW_INDEX_KEY_TOO_LONG: classifySqlState("54000"),
     MINNOW_VALUE_TOO_LARGE: classifySqlState("54000"),
-    MINNOW_PLAN_STALE: {
-      kind: "transient",
-      retryable: true,
-      mayHavePublished: false,
-      connectionUsable: true,
-      sqlState: "0A000",
-    },
+    MINNOW_PLAN_STALE: withSqlState(TRANSIENT, "0A000"),
   } satisfies Record<string, ErrorClassification>),
 );
+
+interface MatchContext {
+  readonly record: object;
+  readonly sqlState: string | null;
+  readonly code: unknown;
+  readonly effect: unknown;
+  readonly reason: unknown;
+  readonly reopenError: unknown;
+  readonly cause: unknown;
+  readonly walk: Walk;
+}
+
+type RuleHandler = (ctx: MatchContext) => ErrorClassification | null;
+type DirectRule = readonly [
+  ctors: readonly ErrorCtor[],
+  names: readonly string[],
+  codes: readonly string[],
+  result: OutcomeTemplate | RuleHandler,
+  defaultSqlState?: string,
+];
+
+/**
+ * Ordered direct-classification rules. Precedence matters for safety-critical unknown-outcome
+ * errors and for newer stored formats vs. corruption. `UnsupportedPageLayoutError` has no rule: the
+ * writer raises it for a value it cannot store, never a reader for stored data, so its own SQLSTATE
+ * (0A000) classifies it.
+ */
+const DIRECT_RULES: readonly DirectRule[] = [
+  // 1. Unknown-outcome / already-published-without-result errors (safety-critical).
+  [
+    [OutcomeUnknownError],
+    ["OutcomeUnknownError"],
+    ["MINNOW_OUTCOME_UNKNOWN"],
+    ({ reason, sqlState }) =>
+      withSqlState(reason === "expired" ? UNKNOWN_OUTCOME_USABLE : UNKNOWN_OUTCOME_LOST, sqlState),
+  ],
+  [
+    [ImportOutcomeUnknownError, ImportPublishedError],
+    ["ImportOutcomeUnknownError", "ImportPublishedError"],
+    ["MINNOW_IMPORT_OUTCOME_UNKNOWN", "MINNOW_IMPORT_PUBLISHED"],
+    UNKNOWN_OUTCOME_LOST,
+    "40003",
+  ],
+  [
+    [CommittedWithoutResultError, StatementWithoutResultError, RequestExpiredError],
+    ["CommittedWithoutResultError", "StatementWithoutResultError", "RequestExpiredError"],
+    [
+      "MINNOW_COMMITTED_WITHOUT_RESULT",
+      "MINNOW_STATEMENT_WITHOUT_RESULT",
+      "MINNOW_REQUEST_EXPIRED",
+    ],
+    UNKNOWN_OUTCOME_USABLE,
+  ],
+  [
+    [SessionLostError],
+    ["SessionLostError"],
+    ["MINNOW_SESSION_LOST"],
+    ({ effect, sqlState }) =>
+      withSqlState(effect === "none" ? TRANSIENT : UNKNOWN_OUTCOME_USABLE, sqlState),
+  ],
+  [
+    [OwnerUnreachableError],
+    ["OwnerUnreachableError"],
+    ["MINNOW_OWNER_UNREACHABLE"],
+    ({ effect, sqlState }) =>
+      withSqlState(effect === "none" ? CONNECTION_LOST_RETRYABLE : UNKNOWN_OUTCOME_LOST, sqlState),
+  ],
+  [
+    [WritePathFailedError, SpaceFailedError],
+    ["WritePathFailedError", "SpaceFailedError", "ReleaseUnsettledError"],
+    ["MINNOW_WRITE_PATH_FAILED", "MINNOW_SPACE_FAILED", "MINNOW_RELEASE_UNSETTLED"],
+    UNKNOWN_OUTCOME_LOST,
+  ],
+
+  // 2. Import proven NOT published.
+  [
+    [ImportNotPublishedError],
+    ["ImportNotPublishedError"],
+    ["MINNOW_IMPORT_NOT_PUBLISHED"],
+    ({ reopenError, cause, walk, sqlState }) => {
+      const connectionUsable = reopenError === undefined;
+      const causeClass = cause !== undefined ? classifyDirect(cause, walk, false) : null;
+      if (causeClass?.kind === "quota") {
+        return withSqlState(
+          connectionUsable ? QUOTA_USABLE : QUOTA_FATAL,
+          sqlState ?? causeClass.sqlState,
+        );
+      }
+      return {
+        kind: "transient",
+        retryable: connectionUsable,
+        mayHavePublished: false,
+        connectionUsable,
+        sqlState: sqlState ?? "58030",
+      };
+    },
+  ],
+
+  // 3. Connection-lost and superseded states.
+  [[SupersededError], ["SupersededError"], ["MINNOW_SUPERSEDED"], SUPERSEDED],
+  [
+    [ConnectionRefusedError],
+    ["ConnectionRefusedError"],
+    ["MINNOW_CONNECTION_REFUSED"],
+    ({ reason, sqlState }) =>
+      withSqlState(
+        reason === "superseded" || reason === "version" ? SUPERSEDED : CONNECTION_LOST_RETRYABLE,
+        sqlState,
+      ),
+  ],
+  [
+    [OwnerUnresponsiveError],
+    ["OwnerUnresponsiveError", "OwnershipLostError"],
+    ["MINNOW_OWNER_UNRESPONSIVE", "MINNOW_OWNERSHIP_LOST"],
+    CONNECTION_LOST_RETRYABLE,
+  ],
+  [
+    [DatabaseReplacedError],
+    ["DatabaseReplacedError", "ProtocolError"],
+    ["MINNOW_DATABASE_REPLACED", "MINNOW_PROTOCOL"],
+    CONNECTION_LOST_FATAL,
+  ],
+
+  // 4. Open/storage refusal categories: locked, legacy-data, store-conflict.
+  [[StoreLockedError], ["StoreLockedError"], ["MINNOW_STORE_LOCKED"], LOCKED],
+  [[LegacySnapshotError], ["LegacySnapshotError"], [], LEGACY_USABLE],
+  [[LegacyDataError], ["LegacyDataError"], ["MINNOW_LEGACY_DATA"], LEGACY_FATAL],
+  [[StoreConflictError], ["StoreConflictError"], ["MINNOW_STORE_CONFLICT"], STORE_CONFLICT],
+
+  // 5. Unsupported format (newer/incompatible database or snapshot) vs. corruption.
+  [
+    [SnapshotVersionError],
+    ["SnapshotVersionError"],
+    ["MINNOW_SNAPSHOT_VERSION"],
+    UNSUPPORTED_FORMAT_USABLE,
+  ],
+  [
+    [DurableFormatError],
+    ["DurableFormatError", "UnsupportedCatalogError", "UnsupportedEncodingError"],
+    ["MINNOW_FORMAT_UNSUPPORTED", "MINNOW_CATALOG_UNSUPPORTED", "MINNOW_UNSUPPORTED_ENCODING"],
+    UNSUPPORTED_FORMAT_FATAL,
+  ],
+  [[SnapshotFormatError], ["SnapshotFormatError"], ["MINNOW_SNAPSHOT_FORMAT"], CORRUPTION_USABLE],
+  [
+    [StoreCorruptionError, LogCorruptionError, ManifestCorruptionError],
+    [
+      "StoreCorruptionError",
+      "LogCorruptionError",
+      "ManifestCorruptionError",
+      "SpillCorruptionError",
+      "PageCorruptionError",
+      "StructuredValueCorruptionError",
+    ],
+    [
+      "MINNOW_STORE_CORRUPT",
+      "MINNOW_LOG_CORRUPT",
+      "MINNOW_MANIFEST_CORRUPT",
+      "MINNOW_SPILL_CORRUPT",
+    ],
+    CORRUPTION_FATAL,
+  ],
+
+  // 6. Quota and required persistent-storage refusals. Without persistence the same open fails the
+  // same way until the user grants it, and no store was opened: the connection is not usable.
+  [
+    [OriginPersistenceRequiredError],
+    ["OriginPersistenceRequiredError"],
+    ["MINNOW_ORIGIN_PERSISTENCE_REQUIRED"],
+    QUOTA_FATAL,
+  ],
+  [
+    [StoreQuotaError, SpillQuotaError],
+    ["StoreQuotaError", "SpillQuotaError", "QuotaExceededError"],
+    ["MINNOW_STORE_QUOTA", "MINNOW_SPILL_QUOTA"],
+    QUOTA_USABLE,
+  ],
+
+  // 7. Closed client/store.
+  [
+    [ClientClosedError],
+    ["ClientClosedError", "StoreClosedError", "WritePathClosedError"],
+    ["MINNOW_CLIENT_CLOSED", "MINNOW_STORE_CLOSED", "MINNOW_WRITE_PATH_CLOSED"],
+    CLOSED,
+  ],
+
+  // 8. Cancellation (including AbortSignal.timeout -> DOMException("TimeoutError")).
+  [
+    [CancelledError],
+    ["CancelledError", "QueryCancelledError", "AbortError", "TimeoutError"],
+    ["MINNOW_CANCELLED", "MINNOW_QUERY_CANCELLED"],
+    CANCELLED,
+  ],
+
+  // 9. Transient resource / idle-timeout / retryable conditions and compile errors.
+  [
+    [MemoryAdmissionError],
+    ["MemoryAdmissionError"],
+    ["MINNOW_MEMORY_ADMISSION"],
+    // A minimum above the cap (`overCap`) fails the same way on every retry: not retryable.
+    ({ record, sqlState }) =>
+      withSqlState(
+        safeGet(record, "overCap") === true ? SQL_ERROR : TRANSIENT,
+        sqlState ?? "53200",
+      ),
+  ],
+  [
+    [TransactionIdleTimeoutError],
+    ["TransactionIdleTimeoutError"],
+    ["MINNOW_TRANSACTION_IDLE_TIMEOUT"],
+    TRANSIENT,
+    "25P03",
+  ],
+  // PostgreSQL's SQLSTATE for a stale cached plan, also when a recorded failure kept only the code.
+  [[], ["PlanStaleError"], ["MINNOW_PLAN_STALE"], TRANSIENT, "0A000"],
+  [
+    [SnapshotSourceChangedError],
+    ["SnapshotSourceChangedError"],
+    ["MINNOW_SNAPSHOT_SOURCE_CHANGED"],
+    TRANSIENT,
+  ],
+  // The statement text is wrong: it fails the same way again, and nothing ran. The parser's
+  // `SqlCompileError` (engine/errors.ts) is matched by name/code, never imported, keeping the
+  // client bundle free of the SQL front end.
+  [[], ["SqlCompileError"], ["MINNOW_SQL_COMPILE"], SQL_ERROR],
+
+  // 10. Ledger-recorded failures carry only the original code.
+  [
+    [RecordedFailureError],
+    ["RecordedFailureError"],
+    [],
+    ({ code }) => {
+      if (typeof code === "string") {
+        const recorded = RECORDED_CODE_CLASSIFICATIONS.get(code);
+        if (recorded !== undefined) return { ...recorded };
+      }
+      return null;
+    },
+  ],
+];
+
+function matchesRule(
+  error: unknown,
+  name: unknown,
+  code: unknown,
+  [ctors, names, codes]: DirectRule,
+): boolean {
+  for (const ctor of ctors) if (safeInstanceOf(error, ctor)) return true;
+  if (typeof name === "string" && names.includes(name)) return true;
+  if (typeof code === "string" && codes.includes(code)) return true;
+  return false;
+}
 
 function findUnknownOutcomeInCause(error: unknown, walk: Walk): ErrorClassification | null {
   const seen = new Set<unknown>();
@@ -358,527 +516,13 @@ function classifyRecord(
   const reopenError = safeGet(record, "reopenError");
   const cause = safeGet(record, "cause");
 
-  // 1. Unknown-outcome / already-published-without-result errors (safety-critical).
-  if (
-    matchIdentity(
-      error,
-      record,
-      OutcomeUnknownError,
-      "OutcomeUnknownError",
-      "MINNOW_OUTCOME_UNKNOWN",
-    )
-  ) {
-    return {
-      kind: "unknown-outcome",
-      retryable: false,
-      mayHavePublished: true,
-      connectionUsable: reason === "expired",
-      sqlState,
-    };
-  }
-  if (
-    matchIdentity(
-      error,
-      record,
-      ImportOutcomeUnknownError,
-      "ImportOutcomeUnknownError",
-      "MINNOW_IMPORT_OUTCOME_UNKNOWN",
-    )
-  ) {
-    return {
-      kind: "unknown-outcome",
-      retryable: false,
-      mayHavePublished: true,
-      connectionUsable: false,
-      sqlState: sqlState ?? "40003",
-    };
-  }
-  if (
-    matchIdentity(
-      error,
-      record,
-      ImportPublishedError,
-      "ImportPublishedError",
-      "MINNOW_IMPORT_PUBLISHED",
-    )
-  ) {
-    return {
-      kind: "unknown-outcome",
-      retryable: false,
-      mayHavePublished: true,
-      connectionUsable: false,
-      sqlState: sqlState ?? "40003",
-    };
-  }
-  if (
-    matchIdentity(
-      error,
-      record,
-      CommittedWithoutResultError,
-      "CommittedWithoutResultError",
-      "MINNOW_COMMITTED_WITHOUT_RESULT",
-    ) ||
-    matchIdentity(
-      error,
-      record,
-      StatementWithoutResultError,
-      "StatementWithoutResultError",
-      "MINNOW_STATEMENT_WITHOUT_RESULT",
-    )
-  ) {
-    return {
-      kind: "unknown-outcome",
-      retryable: false,
-      mayHavePublished: true,
-      connectionUsable: true,
-      sqlState,
-    };
-  }
-  if (
-    matchIdentity(
-      error,
-      record,
-      RequestExpiredError,
-      "RequestExpiredError",
-      "MINNOW_REQUEST_EXPIRED",
-    )
-  ) {
-    return {
-      kind: "unknown-outcome",
-      retryable: false,
-      mayHavePublished: true,
-      connectionUsable: true,
-      sqlState,
-    };
-  }
-  if (matchIdentity(error, record, SessionLostError, "SessionLostError", "MINNOW_SESSION_LOST")) {
-    if (effect === "none") {
-      return {
-        kind: "transient",
-        retryable: true,
-        mayHavePublished: false,
-        connectionUsable: true,
-        sqlState,
-      };
+  for (const rule of DIRECT_RULES) {
+    if (!matchesRule(error, name, code, rule)) continue;
+    const [, , , result, defaultSqlState] = rule;
+    if (typeof result === "function") {
+      return result({ record, sqlState, code, effect, reason, reopenError, cause, walk });
     }
-    return {
-      kind: "unknown-outcome",
-      retryable: false,
-      mayHavePublished: true,
-      connectionUsable: true,
-      sqlState,
-    };
-  }
-  if (
-    matchIdentity(
-      error,
-      record,
-      OwnerUnreachableError,
-      "OwnerUnreachableError",
-      "MINNOW_OWNER_UNREACHABLE",
-    )
-  ) {
-    if (effect === "none") {
-      return {
-        kind: "connection-lost",
-        retryable: true,
-        mayHavePublished: false,
-        connectionUsable: false,
-        sqlState,
-      };
-    }
-    return {
-      kind: "unknown-outcome",
-      retryable: false,
-      mayHavePublished: true,
-      connectionUsable: false,
-      sqlState,
-    };
-  }
-  if (
-    matchIdentity(
-      error,
-      record,
-      WritePathFailedError,
-      "WritePathFailedError",
-      "MINNOW_WRITE_PATH_FAILED",
-    ) ||
-    matchIdentity(error, record, SpaceFailedError, "SpaceFailedError", "MINNOW_SPACE_FAILED") ||
-    name === "ReleaseUnsettledError" ||
-    code === "MINNOW_RELEASE_UNSETTLED"
-  ) {
-    return {
-      kind: "unknown-outcome",
-      retryable: false,
-      mayHavePublished: true,
-      connectionUsable: false,
-      sqlState,
-    };
-  }
-
-  // 2. Import proven NOT published.
-  if (
-    matchIdentity(
-      error,
-      record,
-      ImportNotPublishedError,
-      "ImportNotPublishedError",
-      "MINNOW_IMPORT_NOT_PUBLISHED",
-    )
-  ) {
-    const connectionUsable = reopenError === undefined;
-    const causeClass = cause !== undefined ? classifyDirect(cause, walk, false) : null;
-    if (causeClass?.kind === "quota") {
-      return {
-        kind: "quota",
-        retryable: false,
-        mayHavePublished: false,
-        connectionUsable,
-        sqlState: sqlState ?? causeClass.sqlState,
-      };
-    }
-    return {
-      kind: "transient",
-      retryable: connectionUsable,
-      mayHavePublished: false,
-      connectionUsable,
-      sqlState: sqlState ?? "58030",
-    };
-  }
-
-  // 3. Connection-lost and superseded states.
-  if (matchIdentity(error, record, SupersededError, "SupersededError", "MINNOW_SUPERSEDED")) {
-    return {
-      kind: "superseded",
-      retryable: false,
-      mayHavePublished: false,
-      connectionUsable: false,
-      sqlState,
-    };
-  }
-  if (
-    matchIdentity(
-      error,
-      record,
-      ConnectionRefusedError,
-      "ConnectionRefusedError",
-      "MINNOW_CONNECTION_REFUSED",
-    )
-  ) {
-    if (reason === "superseded" || reason === "version") {
-      return {
-        kind: "superseded",
-        retryable: false,
-        mayHavePublished: false,
-        connectionUsable: false,
-        sqlState,
-      };
-    }
-    return {
-      kind: "connection-lost",
-      retryable: true,
-      mayHavePublished: false,
-      connectionUsable: false,
-      sqlState,
-    };
-  }
-  if (
-    matchIdentity(
-      error,
-      record,
-      OwnerUnresponsiveError,
-      "OwnerUnresponsiveError",
-      "MINNOW_OWNER_UNRESPONSIVE",
-    ) ||
-    name === "OwnershipLostError" ||
-    code === "MINNOW_OWNERSHIP_LOST"
-  ) {
-    return {
-      kind: "connection-lost",
-      retryable: true,
-      mayHavePublished: false,
-      connectionUsable: false,
-      sqlState,
-    };
-  }
-  if (
-    matchIdentity(
-      error,
-      record,
-      DatabaseReplacedError,
-      "DatabaseReplacedError",
-      "MINNOW_DATABASE_REPLACED",
-    ) ||
-    name === "ProtocolError" ||
-    code === "MINNOW_PROTOCOL"
-  ) {
-    return {
-      kind: "connection-lost",
-      retryable: false,
-      mayHavePublished: false,
-      connectionUsable: false,
-      sqlState,
-    };
-  }
-
-  // 4. Open/storage refusal categories: locked, legacy-data, store-conflict.
-  if (matchIdentity(error, record, StoreLockedError, "StoreLockedError", "MINNOW_STORE_LOCKED")) {
-    return {
-      kind: "locked",
-      retryable: false,
-      mayHavePublished: false,
-      connectionUsable: false,
-      sqlState,
-    };
-  }
-  if (matchIdentity(error, record, LegacySnapshotError, "LegacySnapshotError")) {
-    return {
-      kind: "legacy-data",
-      retryable: false,
-      mayHavePublished: false,
-      connectionUsable: true,
-      sqlState,
-    };
-  }
-  if (matchIdentity(error, record, LegacyDataError, "LegacyDataError", "MINNOW_LEGACY_DATA")) {
-    return {
-      kind: "legacy-data",
-      retryable: false,
-      mayHavePublished: false,
-      connectionUsable: false,
-      sqlState,
-    };
-  }
-  if (
-    matchIdentity(error, record, StoreConflictError, "StoreConflictError", "MINNOW_STORE_CONFLICT")
-  ) {
-    return {
-      kind: "store-conflict",
-      retryable: false,
-      mayHavePublished: false,
-      connectionUsable: false,
-      sqlState,
-    };
-  }
-
-  // 5. Unsupported format (newer/incompatible database or snapshot) vs. corruption.
-  if (
-    matchIdentity(
-      error,
-      record,
-      SnapshotVersionError,
-      "SnapshotVersionError",
-      "MINNOW_SNAPSHOT_VERSION",
-    )
-  ) {
-    return {
-      kind: "unsupported-format",
-      retryable: false,
-      mayHavePublished: false,
-      connectionUsable: true,
-      sqlState,
-    };
-  }
-  if (
-    safeInstanceOf(error, DurableFormatError) ||
-    (typeof name === "string" && UNSUPPORTED_FORMAT_NAMES.has(name)) ||
-    (typeof code === "string" && UNSUPPORTED_FORMAT_CODES.has(code))
-  ) {
-    return {
-      kind: "unsupported-format",
-      retryable: false,
-      mayHavePublished: false,
-      connectionUsable: false,
-      sqlState,
-    };
-  }
-  if (
-    matchIdentity(
-      error,
-      record,
-      SnapshotFormatError,
-      "SnapshotFormatError",
-      "MINNOW_SNAPSHOT_FORMAT",
-    )
-  ) {
-    return {
-      kind: "corruption",
-      retryable: false,
-      mayHavePublished: false,
-      connectionUsable: true,
-      sqlState,
-    };
-  }
-  if (
-    safeInstanceOf(error, StoreCorruptionError) ||
-    safeInstanceOf(error, LogCorruptionError) ||
-    safeInstanceOf(error, ManifestCorruptionError) ||
-    (typeof name === "string" && CORRUPTION_NAMES.has(name)) ||
-    (typeof code === "string" && CORRUPTION_CODES.has(code))
-  ) {
-    return {
-      kind: "corruption",
-      retryable: false,
-      mayHavePublished: false,
-      connectionUsable: false,
-      sqlState,
-    };
-  }
-
-  // 6. Quota, and the browser's refusal of the persistent origin storage the application
-  // required: the same request fails the same way until the user grants persistence, and no
-  // store was opened, so the connection is not usable.
-  if (
-    matchIdentity(
-      error,
-      record,
-      OriginPersistenceRequiredError,
-      "OriginPersistenceRequiredError",
-      "MINNOW_ORIGIN_PERSISTENCE_REQUIRED",
-    )
-  ) {
-    return {
-      kind: "quota",
-      retryable: false,
-      mayHavePublished: false,
-      connectionUsable: false,
-      sqlState,
-    };
-  }
-  if (
-    matchIdentity(error, record, StoreQuotaError, "StoreQuotaError", "MINNOW_STORE_QUOTA") ||
-    matchIdentity(error, record, SpillQuotaError, "SpillQuotaError", "MINNOW_SPILL_QUOTA") ||
-    name === "QuotaExceededError"
-  ) {
-    return {
-      kind: "quota",
-      retryable: false,
-      mayHavePublished: false,
-      connectionUsable: true,
-      sqlState,
-    };
-  }
-
-  // 7. Closed client/store.
-  if (
-    matchIdentity(error, record, ClientClosedError, "ClientClosedError", "MINNOW_CLIENT_CLOSED") ||
-    name === "StoreClosedError" ||
-    code === "MINNOW_STORE_CLOSED" ||
-    name === "WritePathClosedError" ||
-    code === "MINNOW_WRITE_PATH_CLOSED"
-  ) {
-    return {
-      kind: "closed",
-      retryable: false,
-      mayHavePublished: false,
-      connectionUsable: false,
-      sqlState,
-    };
-  }
-
-  // 8. Cancellation (including AbortSignal.timeout -> DOMException("TimeoutError")).
-  if (
-    matchIdentity(error, record, CancelledError, "CancelledError", "MINNOW_CANCELLED") ||
-    name === "QueryCancelledError" ||
-    code === "MINNOW_QUERY_CANCELLED" ||
-    name === "AbortError" ||
-    name === "TimeoutError"
-  ) {
-    return {
-      kind: "cancelled",
-      retryable: false,
-      mayHavePublished: false,
-      connectionUsable: true,
-      sqlState,
-    };
-  }
-
-  // 9. Transient resource / idle-timeout / retryable conditions. A memory admission whose
-  // minimum is above the cap (`overCap`) fails the same way on every retry: not retryable.
-  if (
-    matchIdentity(
-      error,
-      record,
-      MemoryAdmissionError,
-      "MemoryAdmissionError",
-      "MINNOW_MEMORY_ADMISSION",
-    )
-  ) {
-    if (safeGet(record, "overCap") === true)
-      return {
-        kind: "sql",
-        retryable: false,
-        mayHavePublished: false,
-        connectionUsable: true,
-        sqlState: sqlState ?? "53200",
-      };
-    return {
-      kind: "transient",
-      retryable: true,
-      mayHavePublished: false,
-      connectionUsable: true,
-      sqlState: sqlState ?? "53200",
-    };
-  }
-  if (
-    matchIdentity(
-      error,
-      record,
-      TransactionIdleTimeoutError,
-      "TransactionIdleTimeoutError",
-      "MINNOW_TRANSACTION_IDLE_TIMEOUT",
-    )
-  ) {
-    return {
-      kind: "transient",
-      retryable: true,
-      mayHavePublished: false,
-      connectionUsable: true,
-      sqlState: sqlState ?? "25P03",
-    };
-  }
-  if (
-    matchIdentity(
-      error,
-      record,
-      SnapshotSourceChangedError,
-      "SnapshotSourceChangedError",
-      "MINNOW_SNAPSHOT_SOURCE_CHANGED",
-    ) ||
-    name === "PlanStaleError" ||
-    code === "MINNOW_PLAN_STALE"
-  ) {
-    return {
-      kind: "transient",
-      retryable: true,
-      mayHavePublished: false,
-      connectionUsable: true,
-      // PlanStaleError's own SQLSTATE (0A000), also for a recorded failure that keeps only the code.
-      sqlState:
-        sqlState ?? (name === "PlanStaleError" || code === "MINNOW_PLAN_STALE" ? "0A000" : null),
-    };
-  }
-
-  // The parser's `SqlCompileError` (engine/errors.ts): matched by name and code, never imported,
-  // so this module keeps the client bundle free of the SQL front end. The statement text is wrong;
-  // it fails the same way again, and nothing ran.
-  if (name === "SqlCompileError" || code === "MINNOW_SQL_COMPILE") {
-    return {
-      kind: "sql",
-      retryable: false,
-      mayHavePublished: false,
-      connectionUsable: true,
-      sqlState,
-    };
-  }
-
-  // 10. Ledger-recorded failures carry only the original code.
-  if (safeInstanceOf(error, RecordedFailureError) || name === "RecordedFailureError") {
-    if (typeof code === "string") {
-      const recorded = RECORDED_CODE_CLASSIFICATIONS.get(code);
-      if (recorded !== undefined) return { ...recorded };
-    }
-    return null;
+    return withSqlState(result, sqlState ?? defaultSqlState ?? null);
   }
 
   // Program limits without a SQLSTATE of their own on every path (PostgreSQL 54000,
@@ -936,11 +580,5 @@ export function classifyError(error: unknown): ErrorClassification {
     current = currentRecord === null ? undefined : safeGet(currentRecord, "cause");
   }
 
-  return {
-    kind: "unknown",
-    retryable: false,
-    mayHavePublished: false,
-    connectionUsable: true,
-    sqlState: null,
-  };
+  return withSqlState(UNKNOWN_ERROR, null);
 }

@@ -1,5 +1,5 @@
 // Generated from packages/core/sql-feature-matrix.json by scripts/devtools-unsupported-features.mts.
-// Do not edit: run `npm run devtools:matrix` after the matrix changes.
+// Do not edit: run `pnpm run devtools:matrix` after the matrix changes.
 import type { UnsupportedFeatureRecord } from "./feature-matrix.js";
 
 /** Every feature the engine records as unsupported, with the error fragment that names it. */

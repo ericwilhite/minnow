@@ -1,5 +1,4 @@
-/** Client-only native connector glue. Backend/worker/broker selection stays with the caller;
- * the public export map and defaults are a separate cutover step. */
+/** Client-only native connector glue. Backend/worker/broker selection stays with the caller. */
 import { ProtocolClient, type ProtocolClientOptions } from "./client.js";
 import {
   OwnerConnector,

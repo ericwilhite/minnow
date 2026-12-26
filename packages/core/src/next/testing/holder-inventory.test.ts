@@ -12,7 +12,6 @@ import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { column, schema, table } from "../../engine/schema.js";
-import { MemoryOpfs } from "../../testing/opfs-shim.js";
 import { SERVABLE_QUEUE_REACH } from "../../testing/reach.js";
 import {
   Governor,
@@ -27,14 +26,13 @@ import {
   holderReportOf,
   type HolderReport,
 } from "../memory/holder-reports.test-support.js";
-import { createLowerer } from "../lower/create.js";
 import { migrateCatalog } from "../owner/catalog-migration.js";
 import { openOwner } from "../owner/native-boot.js";
-import { openNativeOwnerEngine } from "../owner/native.js";
+import { ProtocolClient } from "../owner/client.js";
 import { NativeRootCredits } from "../owner/native-root-credits.js";
 import { SCRATCH_CONTROL_BYTES } from "../spill/scratch-ranges.js";
-import { createOpfsBackend } from "../storage/opfs.js";
-import { SimBackend, SimDisk, SimLocks } from "../storage/sim-disk.js";
+import { MemoryBackend } from "../storage/memory-store.js";
+import { SimBackend, SimDisk } from "../storage/sim-disk.js";
 import { WriteCredits } from "../write/credits.js";
 import type { WritePathImpl } from "../write/engine.js";
 import {
@@ -87,7 +85,11 @@ export const HOLDER_INVENTORY: readonly Row[] = [
     label: "complete grow",
     reports: ["owner work", "held grants and a lent owner"],
   },
-  { file: "write/credits.ts", label: "write owner minimum", reports: ["permanent only"] },
+  {
+    file: "write/credits.ts",
+    label: "write owner minimum",
+    reports: ["permanent only", "held grants and a lent owner"],
+  },
   { file: "write/snapshot-load.ts", label: "portable snapshot load", reports: ["kept bytes"] },
   {
     file: "owner/native-boot.ts",
@@ -95,16 +97,22 @@ export const HOLDER_INVENTORY: readonly Row[] = [
     reports: ["held grants and a lent owner"],
   },
   {
-    file: "owner/native.ts",
-    label: "native owner startup",
-    // Inside an import, it keeps the import's transport grant.
+    file: "owner/native-boot.ts",
+    label: "owner startup",
+    // Inside an import reopen, it keeps the import's funding grants beside permanent scratch control.
     reports: ["permanent only", "held grants and a lent owner"],
   },
   {
-    file: "owner/native.ts",
+    file: "owner/native-boot.ts",
     label: "snapshot publication check",
     // The import's funding (transport, spool credit), and at the publish attempt the load's grant,
     // held while the check waits (#71 r9 P1 2, r11).
+    reports: ["held grants and a lent owner"],
+  },
+  {
+    file: "owner/native-boot.ts",
+    label: "in-memory snapshot scratch",
+    // What the publication check names: an import into an in-memory store spools into the cap.
     reports: ["held grants and a lent owner"],
   },
 ];
@@ -495,19 +503,23 @@ const ROW_TESTS: Readonly<Record<string, () => Promise<void>>> = {
   },
 
   async "write owner minimum"() {
-    await nativeOwnerEngine(async (seen) => {
+    await nativeImportReopen(async (seen) => {
       const mine = checkRow(seen, row("write owner minimum"));
-      // What it keeps is a registered permanent holding (the owner's scratch control).
-      for (const request of mine)
+      // What it keeps is the registered permanent scratch control plus the import's funding.
+      for (const request of mine) {
         expect(request.permanent).toBeGreaterThanOrEqual(SCRATCH_CONTROL_BYTES);
+        expect(request.holdings?.grants.length ?? 0).toBeGreaterThan(0);
+      }
     });
   },
 
-  async "native owner startup"() {
-    await nativeOwnerEngine(async (seen) => {
-      const mine = checkRow(seen, row("native owner startup"));
-      for (const request of mine)
+  async "owner startup"() {
+    await nativeImportReopen(async (seen) => {
+      const mine = checkRow(seen, row("owner startup"));
+      for (const request of mine) {
         expect(request.permanent).toBeGreaterThanOrEqual(SCRATCH_CONTROL_BYTES);
+        expect(request.holdings?.grants.length ?? 0).toBeGreaterThan(0);
+      }
     });
   },
 
@@ -543,7 +555,7 @@ const ROW_TESTS: Readonly<Record<string, () => Promise<void>>> = {
       // one, not kept bytes too) fit in what was held (#71 r5).
       expect(kept + (request?.permanent ?? 0)).toBeLessThanOrEqual(request?.used ?? 0);
       // The reopen inside the import keeps the import's transport grant (#71 r5).
-      const startup = seen.filter((entry) => entry.label === "native owner startup");
+      const startup = seen.filter((entry) => entry.label === "owner startup");
       expect(startup.some((entry) => (entry.holdings?.grants.length ?? 0) > 0)).toBe(true);
     } finally {
       await source.close();
@@ -570,27 +582,52 @@ const ROW_TESTS: Readonly<Record<string, () => Promise<void>>> = {
       await target.close();
     }
   },
+
+  async "in-memory snapshot scratch"() {
+    const source = await snapshotOwner("OPFS", "inventory-scratch-source");
+    const target = await openOwner({
+      backend: new MemoryBackend(),
+      memoryLimitBytes: 64 << 20,
+    });
+    const pair = new MessageChannel(),
+      into = new ProtocolClient();
+    try {
+      const from = await source.current.connect();
+      await from.query("CREATE TABLE t (v INT)");
+      await from.query("INSERT INTO t VALUES (1)");
+      const archive = await from.exportSnapshot();
+      target.accept(pair.port1);
+      await into.connect(pair.port2);
+      const seen = recordHolders();
+      await into.importSnapshot(archive);
+      const mine = checkRow(seen, row("in-memory snapshot scratch"));
+      expect(mine.every((entry) => (entry.holdings?.grants.length ?? 0) > 0)).toBe(true);
+    } finally {
+      into.close();
+      pair.port1.close();
+      pair.port2.close();
+      await target.close();
+      await source.close();
+    }
+  },
 };
 
-/** A native owner engine opened (its reopen) over a persistent scratch, recorded. */
-async function nativeOwnerEngine(check: (seen: readonly Seen[]) => Promise<void>): Promise<void> {
-  const locks = new SimLocks(),
-    disk = new MemoryOpfs(),
-    backend = createOpfsBackend({ name: "inventory", directory: disk.root, locks }),
-    governor = new Governor(64 << 20),
-    lease = await backend.acquire();
-  const seen = recordHolders();
-  const engine = await openNativeOwnerEngine({
-    backend,
-    lease,
-    governor,
-    planner: createLowerer(),
-  });
+/** A shipped native owner running an import reopen over persistent scratch, recorded. */
+async function nativeImportReopen(check: (seen: readonly Seen[]) => Promise<void>): Promise<void> {
+  const source = await snapshotOwner("OPFS", "inventory-reopen-source"),
+    target = await snapshotOwner("OPFS", "inventory-reopen-target");
   try {
+    const from = await source.current.connect(),
+      into = await target.current.connect();
+    await from.query("CREATE TABLE t (v INT)");
+    await from.query("INSERT INTO t VALUES (1)");
+    const archive = await from.exportSnapshot();
+    const seen = recordHolders();
+    await into.importSnapshot(archive);
     await check(seen);
   } finally {
-    await engine.close();
-    await lease.release();
+    await source.close();
+    await target.close();
   }
 }
 

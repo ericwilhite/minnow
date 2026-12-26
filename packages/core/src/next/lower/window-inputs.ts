@@ -13,7 +13,7 @@ export function windowInputsOf(node: object): WindowInputs {
   return inputs.get(node) ?? empty;
 }
 
-export function rememberWindowInputs<T extends object>(node: T, value: WindowInputs): T {
+function rememberWindowInputs<T extends object>(node: T, value: WindowInputs): T {
   inputs.set(node, value);
   return node;
 }
@@ -42,7 +42,7 @@ function typedWindowShift(name: "LAG" | "LEAD", args: readonly Expression[]): Wi
   if (argument === undefined || argument.kind === "wildcard")
     throw new TypeError(`${name} requires a value argument`);
   const fallback = args[2];
-  // CASE supplies R19's common-type context without evaluating its unselected arm.
+  // CASE supplies the common-type context without evaluating its unselected arm.
   // Both forms list value before default, matching anycompatible's candidate order.
   const contextual = (selected: boolean): Expression => ({
     kind: "case",

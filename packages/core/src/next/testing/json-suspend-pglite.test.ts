@@ -11,22 +11,50 @@ import { MemoryBackend } from "../storage/memory-store.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { compileExpr } from "../exec/kernels/compile.js";
 import { OutputArena } from "../exec/kernels/vectors.js";
-import {
-  ensureRowExpressionHost,
-  setForcedRowYieldForTest,
-  type RowExpressionHost,
-} from "../exec/row-expr-host.js";
+import { ensureRowExpressionHost, RowExpressionHost, RowRequest } from "../exec/row-expr-host.js";
+import { Slice } from "../exec/slices.js";
 import type { SlicedEvalNode } from "../exec/kernels/json.js";
 import type { Batch, FlatVector, Selection } from "../vector/vector.js";
 import { PostgresPair } from "./postgres-pair.test-support.js";
 
 const reach = createReach("json suspend", JSON_SUSPEND_REACH);
 
-function withForcedYield<T>(every: number, fn: () => Promise<T>): Promise<T> {
-  setForcedRowYieldForTest(every);
-  return fn().finally(() => {
-    setForcedRowYieldForTest(0);
+function installForcedRowYield(every: number): () => void {
+  let tick = 0;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- bound via .call(this)
+  const origDue = Slice.prototype.due;
+  const dueSpy = vi.spyOn(Slice.prototype, "due").mockImplementation(function (this: Slice) {
+    return ++tick % every === 0 || origDue.call(this);
   });
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- bound via .call(this)
+  const origEval = RowExpressionHost.prototype.evaluate;
+  const evalSpy = vi.spyOn(RowExpressionHost.prototype, "evaluate").mockImplementation(function (
+    this: RowExpressionHost,
+    node: SlicedEvalNode,
+    batch: Batch,
+    rows: Selection | null,
+  ) {
+    if (this.volatileEpoch > 0 && !this.replaying && ++tick % every === 0) {
+      const req = new RowRequest(node);
+      req.batch = batch;
+      req.rows =
+        rows === null
+          ? null
+          : { rows: new Uint16Array(rows.rows.subarray(0, rows.count)), count: rows.count };
+      req.job = null;
+      throw req;
+    }
+    return origEval.call(this, node, batch, rows);
+  });
+  return () => {
+    evalSpy.mockRestore();
+    dueSpy.mockRestore();
+  };
+}
+
+function withForcedYield<T>(every: number, fn: () => Promise<T>): Promise<T> {
+  const restore = installForcedRowYield(every);
+  return fn().finally(restore);
 }
 
 function makeSeededRandom(seed: number): () => number {
@@ -74,7 +102,6 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  setForcedRowYieldForTest(0);
   await seqDb.close();
   await pair.close();
 });
@@ -440,7 +467,7 @@ it("volatile random() and gen_random_uuid() are never re-evaluated on suspension
     reach.reach("aborted suspending query");
     {
       const ac = new AbortController();
-      setForcedRowYieldForTest(1);
+      const restoreYield = installForcedRowYield(1);
       try {
         const promise = db.query(
           `SELECT id, d->>'a' AS a, d->'o'->>'k' AS k FROM v WHERE d->>'a' IS NOT NULL`,
@@ -450,7 +477,7 @@ it("volatile random() and gen_random_uuid() are never re-evaluated on suspension
         ac.abort();
         await expect(promise).rejects.toThrow();
       } finally {
-        setForcedRowYieldForTest(0);
+        restoreYield();
       }
       const after = await db.query<{ c: number | bigint }>(`SELECT count(*) AS c FROM v`);
       expect(Number(after.rows()[0]?.c)).toBe(200);
@@ -501,7 +528,8 @@ it("RowExpressionHost invalidates cached node output when the same node is evalu
   const selA: Selection = { rows: new Uint16Array([0, 2]), count: 2 };
   const selB: Selection = { rows: new Uint16Array([1, 3]), count: 2 };
 
-  host.evalOrSuspend(() => {
+  const previous = host.beginSuspendable();
+  try {
     const v1 = host.evaluate(node, batch, selA) as FlatVector;
     expect((v1.data as { values: Int32Array }).values[0]).toBe(1);
     expect((v1.data as { values: Int32Array }).values[2]).toBe(21);
@@ -562,7 +590,9 @@ it("RowExpressionHost invalidates cached node output when the same node is evalu
     expect(slotHex(1)).not.toBe("0".repeat(32));
     expect(slotHex(3)).not.toBe("0".repeat(32));
     expect((uBytes[16 + 6] ?? 0) & 0xf0).toBe(0x40);
-  });
+  } finally {
+    host.endSuspendable(previous);
+  }
 });
 
 it("reaches every declared JSON suspension state", () => {

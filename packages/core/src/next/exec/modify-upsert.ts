@@ -9,8 +9,9 @@ import { retryGuard } from "../memory/retry-guard.js";
 import type { PhysicalType } from "../types.js";
 import { BATCH_ROWS, type Batch, type Selection, type Vector } from "../vector/vector.js";
 import { varlenMatchesString } from "../vector/varlen.js";
+import { releaseIdle } from "./admission.js";
 import { ColumnStore } from "./column-store.js";
-import { compileExpr, PendingSequenceError, type CompileContext } from "./kernels/compile.js";
+import { compileExpr, type CompileContext } from "./kernels/compile.js";
 import {
   ExpressionMemoryError,
   isValidSlot,
@@ -20,7 +21,7 @@ import {
 } from "./kernels/vectors.js";
 import { ReturningProjector, requireReturningRules, type ModifyRel } from "./modify-returning.js";
 import type { Operator, Transfer } from "./pipeline.js";
-import { ensurePoolRoom, type RowExpressionHost } from "./row-expr-host.js";
+import { ensurePoolRoom, evalPoolWithRetry, type RowExpressionHost } from "./row-expr-host.js";
 import { rowHooksFor, type RowTriggerHooks } from "./row-hooks.js";
 import { PageBudgetError } from "../page/reader.js";
 import type { ChunkReads } from "./scan.js";
@@ -118,13 +119,56 @@ interface ClosedSetColSpec {
   readonly allowed: readonly string[];
 }
 
+function indexColumnKeyCost(
+  column: TableDef["columns"][number],
+):
+  | { readonly kind: "fixed"; readonly cost: number; readonly alwaysExceeds?: boolean }
+  | { readonly kind: "decimal" | "varlen" } {
+  switch (column.type.kind) {
+    case "bool":
+      return { kind: "fixed", cost: 1 };
+    case "int32":
+    case "int64":
+    case "float32":
+    case "float64":
+    case "timestamp":
+      return { kind: "fixed", cost: 16 };
+    case "uuid":
+      return { kind: "fixed", cost: 285 };
+    case "date":
+      return { kind: "fixed", cost: 155 };
+    case "time":
+      return { kind: "fixed", cost: 180 };
+    case "interval":
+      return { kind: "fixed", cost: 355 };
+    case "enum": {
+      let maxLabel = 0;
+      for (const label of column.type.labels) if (label.length > maxLabel) maxLabel = label.length;
+      // Worst-case JSON-escaped domain + name + label + rank upper bound.
+      const units = 38 + 6 * column.type.name.length + 6 * maxLabel;
+      return { kind: "fixed", cost: 5 * units + 5, alwaysExceeds: units > 16_384 };
+    }
+    case "decimal":
+      return { kind: "decimal" };
+    default:
+      return { kind: "varlen" };
+  }
+}
+
+function indexKeyLimitInfo(index: TableDef["indexes"][number]): {
+  readonly scalar: boolean;
+  readonly limit: number;
+} {
+  const scalar =
+    index.keyLimit === "scalar" ||
+    (index.keyLimit === undefined && index.role === "primary" && index.columnIds.length === 1);
+  return { scalar, limit: scalar || index.role === "primary" ? 16_384 : 65_536 };
+}
+
 function buildIndexLimitSpecs(table: TableDef): readonly IndexLimitSpec[] {
   const specs: IndexLimitSpec[] = [];
   for (const index of table.indexes) {
-    const scalar =
-      index.keyLimit === "scalar" ||
-      (index.keyLimit === undefined && index.role === "primary" && index.columnIds.length === 1);
-    const limit = scalar || index.role === "primary" ? 16_384 : 65_536;
+    const { scalar, limit } = indexKeyLimitInfo(index);
     let fixedCost = 0;
     let alwaysExceeds = false;
     const dynamicCols: Array<{ readonly pos: number; readonly kind: "varlen" | "decimal" }> = [];
@@ -132,45 +176,12 @@ function buildIndexLimitSpecs(table: TableDef): readonly IndexLimitSpec[] {
       const pos = table.columns.findIndex((column) => column.id === colId);
       const column = table.columns[pos];
       if (column === undefined) continue;
-      switch (column.type.kind) {
-        case "bool":
-          fixedCost += 1;
-          break;
-        case "int32":
-        case "int64":
-        case "float32":
-        case "float64":
-        case "timestamp":
-          fixedCost += 16;
-          break;
-        case "uuid":
-          fixedCost += 285;
-          break;
-        case "date":
-          fixedCost += 155;
-          break;
-        case "time":
-          fixedCost += 180;
-          break;
-        case "interval":
-          fixedCost += 355;
-          break;
-        case "enum": {
-          let maxLabel = 0;
-          for (const label of column.type.labels)
-            if (label.length > maxLabel) maxLabel = label.length;
-          // Worst-case JSON-escaped domain + name + label + rank upper bound.
-          const units = 38 + 6 * column.type.name.length + 6 * maxLabel;
-          if (units > 16_384) alwaysExceeds = true;
-          fixedCost += 5 * units + 5;
-          break;
-        }
-        case "decimal":
-          dynamicCols.push({ pos, kind: "decimal" });
-          break;
-        default:
-          dynamicCols.push({ pos, kind: "varlen" });
-          break;
+      const entry = indexColumnKeyCost(column);
+      if (entry.kind === "fixed") {
+        fixedCost += entry.cost;
+        if (entry.alwaysExceeds) alwaysExceeds = true;
+      } else {
+        dynamicCols.push({ pos, kind: entry.kind });
       }
     }
     if (alwaysExceeds || dynamicCols.length > 0 || (!scalar && fixedCost > limit)) {
@@ -203,10 +214,7 @@ function buildUpdateIndexLimitSpecs(
       }
     }
     if (!touchesAssigned) continue;
-    const scalar =
-      index.keyLimit === "scalar" ||
-      (index.keyLimit === undefined && index.role === "primary" && index.columnIds.length === 1);
-    const limit = scalar || index.role === "primary" ? 16_384 : 65_536;
+    const { scalar, limit } = indexKeyLimitInfo(index);
     let fixedCost = 0;
     let alwaysExceeds = false;
     let hasUnchangedDynamic = false;
@@ -219,46 +227,14 @@ function buildUpdateIndexLimitSpecs(
       const column = table.columns[pos];
       if (column === undefined) continue;
       const writeIdx = writeIdxByPos.get(pos);
-      switch (column.type.kind) {
-        case "bool":
-          fixedCost += 1;
-          break;
-        case "int32":
-        case "int64":
-        case "float32":
-        case "float64":
-        case "timestamp":
-          fixedCost += 16;
-          break;
-        case "uuid":
-          fixedCost += 285;
-          break;
-        case "date":
-          fixedCost += 155;
-          break;
-        case "time":
-          fixedCost += 180;
-          break;
-        case "interval":
-          fixedCost += 355;
-          break;
-        case "enum": {
-          let maxLabel = 0;
-          for (const label of column.type.labels)
-            if (label.length > maxLabel) maxLabel = label.length;
-          const units = 38 + 6 * column.type.name.length + 6 * maxLabel;
-          if (units > 16_384) alwaysExceeds = true;
-          fixedCost += 5 * units + 5;
-          break;
-        }
-        case "decimal":
-          if (writeIdx !== undefined) assignedDynamicCols.push({ writeIdx, kind: "decimal" });
-          else hasUnchangedDynamic = true;
-          break;
-        default:
-          if (writeIdx !== undefined) assignedDynamicCols.push({ writeIdx, kind: "varlen" });
-          else hasUnchangedDynamic = true;
-          break;
+      const entry = indexColumnKeyCost(column);
+      if (entry.kind === "fixed") {
+        fixedCost += entry.cost;
+        if (entry.alwaysExceeds) alwaysExceeds = true;
+      } else if (writeIdx !== undefined) {
+        assignedDynamicCols.push({ writeIdx, kind: entry.kind });
+      } else {
+        hasUnchangedDynamic = true;
       }
     }
     if (
@@ -523,8 +499,7 @@ export class UpsertWriter implements Operator {
     selection: Selection | null,
   ): Promise<void> {
     this.pool.trimStep();
-    const idle = this.grant.held - this.grant.allocated - this.grant.loaned;
-    if (idle > 0) this.grant.release(idle);
+    releaseIdle(this.grant);
     const input: Batch = { length: batchLength, selection, columns: tableCols };
     const inserted = this.scope
       ? await this.scope.withPrevalidated(this.table.id, () =>
@@ -552,12 +527,16 @@ export class UpsertWriter implements Operator {
     ];
     const evaluate: Batch = { length: 1, selection: null, columns: values };
     this.#sequenceAttempt.value += 1;
-    const guard = retryGuard("upsert expression");
-    let matched = true;
-    let need = 0;
-    for (;;) {
-      this.signal.throwIfAborted();
-      try {
+    const matched = await evalPoolWithRetry(
+      {
+        label: "upsert expression",
+        signal: this.signal,
+        arena: this.context.arena,
+        pool: this.pool,
+        grant: this.grant,
+        host: this.#rowHost,
+      },
+      async () => {
         if (this.#kernels.where) {
           const whereKernel = this.#kernels.where;
           const condition = this.#rowHost
@@ -566,28 +545,16 @@ export class UpsertWriter implements Operator {
           const data = flatOf(condition).data;
           if (data.layout !== "bool") throw new TypeError("Conflict WHERE must be boolean");
           if (!isValidSlot(condition, 0) || data.values[slotIndex(condition, 0)] !== 1) {
-            matched = false;
-            break;
+            return false;
           }
         }
         for (const [j, kernel] of this.#kernels.assignments.entries())
           values[2 * n + j] = this.#rowHost
             ? await this.#rowHost.evalAsync(() => kernel.evaluate(evaluate, null))
             : kernel.evaluate(evaluate, null);
-        break;
-      } catch (error) {
-        this.context.arena.retireVarlen();
-        if (error instanceof PendingSequenceError) {
-          await error.wait;
-          continue;
-        }
-        if (!(error instanceof ExpressionMemoryError)) throw error;
-        const denied = Math.max(error.bytes, this.#rowHost?.consumeDenied() ?? 0);
-        need = Math.max(need + Math.max(65536, denied), this.pool.room + denied);
-        guard.round(need);
-        await ensurePoolRoom(this.pool, this.grant, need, this.signal, this.#rowHost?.onRefuse);
-      }
-    }
+        return true;
+      },
+    );
     if (!matched) {
       this.scope?.retire(this.table.id);
       this.context.arena.retireVarlen();
@@ -644,8 +611,7 @@ export class UpsertWriter implements Operator {
       writes.push(value);
     }
     this.pool.trimStep();
-    const idle = this.grant.held - this.grant.allocated - this.grant.loaned;
-    if (idle > 0) this.grant.release(idle);
+    releaseIdle(this.grant);
     // The row just fetched is the update's old version: it need not read it again.
     const doUpdate = () =>
       Promise.resolve(
@@ -1051,8 +1017,7 @@ export class UpsertWriter implements Operator {
             }
             locatorVector.length = batch.length;
             this.pool.trimStep();
-            const idle = this.grant.held - this.grant.allocated - this.grant.loaned;
-            if (idle > 0) this.grant.release(idle);
+            releaseIdle(this.grant);
             // Do not mark prevalidated: TableWriter.update merges unassigned columns and validates
             // complete updated rows (including CHECKs) in one vectorized pass.
             let updated: number;

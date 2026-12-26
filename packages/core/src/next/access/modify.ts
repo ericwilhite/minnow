@@ -1,7 +1,7 @@
 /**
  * Writing rows: how the executor's `modify` operator (ir/ir.ts) hands INSERT, UPDATE, DELETE,
  * upsert (ON CONFLICT) and MERGE to the write path, how conflicts come back, and how RETURNING is
- * produced (owner: write path, track B3).
+ * produced.
  *
  * ## Division of labour
  * - **Executor:** evaluates every expression: values, defaults (lowering fills them), casts and
@@ -45,7 +45,7 @@
  * which undoes all of its writes (statement-level atomicity). Whether the transaction continues
  * is the session's policy, not the write path's.
  *
- * ## RETURNING (ruling R2)
+ * ## RETURNING
  * The write path never materializes RETURNING. The executor evaluates it over the rows it
  * supplied (insert, update: the assigned values plus old values it fetched through the view) or
  * fetched (delete: the old row), restricted to `written`, into a charged, spillable result spool.
@@ -194,8 +194,8 @@ export interface Statement {
   /**
    * While a query executes this statement, what the statement keeps held if one of its write
    * steps waits for memory: its query's grants, its writer's holdings, what only its snapshot
-   * keeps, its snapshots' pins by identity only (`StatementHoldings`: no figure, no retained input;
-   * #71 r8). Set by the executing query (exec/run.ts), restored when it closes. Without it, a
+   * keeps, its snapshots' pins by identity only (`StatementHoldings`: no figure, no retained
+   * input). Set by the executing query (exec/run.ts), restored when it closes. Without it, a
    * write step refuses rather than wait.
    */
   waitHoldings?: (() => StatementHoldings) | null;

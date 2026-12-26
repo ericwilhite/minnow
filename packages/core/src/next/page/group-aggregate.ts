@@ -17,11 +17,6 @@ export { ParseBudgetError } from "../format/manifest-codec.js";
 export type { ColumnChunk } from "../format/manifest.js";
 export { groupAggregateCoefficient } from "../format/group-aggregate.js";
 export type { GroupAggregateRecord } from "../format/group-aggregate.js";
-export interface GroupAggregateLease {
-  /** Borrowed coefficient bytes expire at release; never retain/transfer them. */
-  readonly value: GroupAggregateRecord;
-  release(): void;
-}
 export interface GroupAggregateReadOptions {
   readonly budget: ByteBudget;
   readonly signal?: AbortSignal;
@@ -39,56 +34,6 @@ export function groupAggregateMinimum(column: ColumnChunk): number {
     "Invalid aggregate blob length",
   );
   return ref.length + parseCharge(ref.length);
-}
-export async function readGroupAggregate(
-  pages: ExtentReader,
-  group: GroupRef,
-  column: ColumnChunk,
-  options: GroupAggregateReadOptions,
-): Promise<GroupAggregateLease | null> {
-  options.signal?.throwIfAborted();
-  const ref = column.aggregateSummary;
-  if (ref === null || group.deletions !== null || group.liveRowCount !== group.rowCount)
-    return null;
-  groupAggregateMinimum(column);
-  const lease = await pages.read([ref], {
-    budget: options.budget,
-    ...(options.signal === undefined ? {} : { signal: options.signal }),
-    ...(options.once === undefined ? {} : { once: options.once }),
-    ...(options.once === true ? { retain: false } : {}),
-  });
-  let release = true;
-  try {
-    options.signal?.throwIfAborted();
-    const bytes = lease.bytes[0];
-    valid(bytes?.length === ref.length, "Missing aggregate bytes");
-    const parsed = decodeGroupAggregateRecord(bytes, group.rowCount, column, options.budget);
-    let value: GroupAggregateRecord | null = parsed.value;
-    let owned: ReadLease | null = lease;
-    const charge = parsed.charge,
-      budget = options.budget;
-    const held: GroupAggregateLease = {
-      get value() {
-        if (value === null) throw new TypeError("Aggregate lease was released");
-        return value;
-      },
-      release() {
-        const givingBack = owned;
-        if (givingBack === null) return;
-        owned = null;
-        value = null;
-        try {
-          budget.free(charge);
-        } finally {
-          givingBack.release();
-        }
-      },
-    };
-    release = false;
-    return held;
-  } finally {
-    if (release) lease.release();
-  }
 }
 
 export interface GroupAggregateBatchLease {

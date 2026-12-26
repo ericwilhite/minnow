@@ -366,7 +366,7 @@ export function lowerMigrationStep(
     const defaultSql =
       nativeDefault !== undefined
         ? nativeDefaultSql(nativeDefault)
-        : defaultSqlOf(step.definition.defaultSpec, step.columnName);
+        : defaultSqlOf(step.definition.defaultSpec);
     const missing =
       step.nativeBackfill !== undefined
         ? nativeMissingVector(step.nativeBackfill, type)
@@ -425,7 +425,7 @@ export function lowerMigrationStep(
           const defaultSource = defaultSourceOf(step.defaultValue ?? undefined);
           columns[position] = {
             ...rest,
-            defaultSql: defaultSqlOf(step.defaultValue ?? undefined, column.name),
+            defaultSql: defaultSqlOf(step.defaultValue ?? undefined),
             ...(defaultSource === undefined ? {} : { defaultSource }),
           };
         }

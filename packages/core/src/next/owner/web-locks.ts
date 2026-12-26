@@ -35,8 +35,8 @@ export function webLocks(locks: WebLockManager): LockManagerLike {
   return {
     request(name, options): Promise<HeldLock> {
       return new Promise<HeldLock>((resolve, reject) => {
-        // Handed to the lock's holder: a plain controller, followed by the engine through its
-        // owned signal (#84 round 5 review, P2).
+        // Handed to the lock's holder: a plain controller followed by the engine through its owned
+        // signal.
         const lost = new AbortController();
         let granted = false;
         let release: () => void = () => undefined;

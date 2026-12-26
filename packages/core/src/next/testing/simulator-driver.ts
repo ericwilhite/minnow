@@ -7,7 +7,6 @@
 import type { SimulatedConnection, SimulationDriver } from "../../testing/interaction-simulator.js";
 import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
-import { listedGap } from "./next-parity-gaps.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
 /** `?` placeholders (the simulator's dialect) as `$1, $2, ...`, outside quoted text. */
@@ -63,7 +62,6 @@ export async function createNextDriver(
     keyForwarding: false,
     // PostgreSQL's DROP COLUMN takes the column's own indexes and constraints (lower/ddl.ts).
     dropColumnTakesOwnObjects: true,
-    listedGap: (error) => listedGap(error)?.id ?? null,
     open: async (): Promise<SimulatedConnection> => {
       let entry = await connect();
       return {

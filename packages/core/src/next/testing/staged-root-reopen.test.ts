@@ -18,9 +18,14 @@ import { SimBackend, SimLocks } from "../storage/sim-disk.js";
 
 const MiB = 1024 * 1024;
 const BEFORE = 1_000;
+/**
+ * The rows' text. A constant, because a statement with no free memory computes text row by row,
+ * each with its own small loan: most of the time would go there and not to the staged roots.
+ */
+const TEXT = "x".repeat(150);
 
 for (const [cap, rows, indexes] of [
-  [22, 180_000, ["a", "c, v"]],
+  [22, 300_000, ["a", "c, v"]],
   [22, 300_000, ["a", "c, v", "v", "a, v", "v, a"]],
 ] as const)
   it(`opens again at ${String(cap)} MiB after a refused INSERT, ${String(indexes.length)} indexes`, async () => {
@@ -52,7 +57,7 @@ for (const [cap, rows, indexes] of [
       for (const [k, columns] of indexes.entries())
         await db.execute(`CREATE INDEX t_${String(k)} ON t(${columns})`);
       const insert = (from: number, to: number) =>
-        `INSERT INTO t SELECT i, i % 1000, 1, repeat(chr(97 + i % 26), i % 200)
+        `INSERT INTO t SELECT i, i % 1000, 1, '${TEXT}'
          FROM generate_series(${String(from)}, ${String(to)}) s(i)`;
       await db.execute(insert(1, BEFORE));
       await expect(

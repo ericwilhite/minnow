@@ -1,6 +1,6 @@
 /**
  * What the request ledger (format/ledger.ts) keeps for each request the owner has answered, so a
- * duplicate or a retry gets the right thing (rulings R9, R12, R16.1, R16.2).
+ * duplicate or a retry gets the right thing.
  *
  * | Request                                                     | Ledger                                   | Retry gets          |
  * | ----------------------------------------------------------- | ---------------------------------------- | ------------------- |
@@ -30,8 +30,8 @@ import type { PlannedStatement } from "./engine.js";
 import type { Request, TransactionState } from "./protocol.js";
 
 /**
- * A session as the ledger keys `statement` outcomes: the contracts' `SessionRef` (format/ledger.ts,
- * ruling R16.1): the engine session id, unique within the client, and the connection's generation.
+ * A session as the ledger keys `statement` outcomes: `SessionRef` (format/ledger.ts): the engine
+ * session id, unique within the client, and the connection's generation.
  */
 export type LedgerSession = SessionRef;
 
@@ -118,7 +118,7 @@ export type LedgerAction =
 export function ledgerAction(request: AnsweredRequest): LedgerAction {
   if (request.commits) {
     if (!request.failed) return "writePath";
-    // Failing after the boundary means the write path failed (B3 `WritePathFailedError`): the
+    // Failing after the boundary means the write path failed (`WritePathFailedError`): the
     // outcome is unknown until the owner reopens it, whose replayed ledger answers the retry.
     // One that ended with its connection failed at nothing of its own: the client sends it again
     // for its result, not to learn that it was stopped.
@@ -145,8 +145,8 @@ export interface ArrivingRequest {
 }
 
 /**
- * The ledger scope of a request (ruling R18.2): `transaction` for a statement inside a transaction
- * the client opened (or opening one: `begin`, SQL `BEGIN`), `standalone` for everything else —
+ * The ledger scope of a request: `transaction` for a statement inside a transaction the client
+ * opened (or opening one: `begin`, SQL `BEGIN`), `standalone` for everything else —
  * autocommit writes and DDL, COMMIT and ROLLBACK, queries outside a transaction, prepares,
  * subscriptions, admin calls. A resent request that is not resendable belonged to a session's
  * state; unless it ends a transaction (whose COMMIT may have committed and must find its outcome)
@@ -166,7 +166,7 @@ export function ledgerScope(request: ArrivingRequest): "transaction" | "standalo
   return request.before === "idle" ? "standalone" : "transaction";
 }
 
-/** The ledger identity the owner derives for a request (ruling R18.2). */
+/** The ledger identity the owner derives for a request. */
 export function ledgerIdentity(
   clientId: string,
   header: {

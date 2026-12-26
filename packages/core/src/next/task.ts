@@ -6,7 +6,7 @@
 export const YIELD_INTERVAL_MS = 0.5;
 
 /**
- * When the current task began (ruling R23.5). The `YIELD_INTERVAL_MS` bound is on the worker's task, not on one
+ * When the current task began. The `YIELD_INTERVAL_MS` bound is on the worker's task, not on one
  * operator: the driver, every breaker, scans, aggregation, join, sort, top-k and window ask the
  * same clock whether `YIELD_INTERVAL_MS` has passed since the task began, and keep no slice start
  * of their own (per-operator starts let several operators in one task add up).
@@ -16,13 +16,12 @@ export const YIELD_INTERVAL_MS = 0.5;
  * work: `beginTask`). Never in `drive()`, an operator's entry or a resolved promise, which can
  * run mid-task. A missing stamp errs safe: the start is older, and work yields early.
  *
- * The worker's clock (`taskClock`) is event-loop state, like `lastTimerTurn`, not query scratch
- * (R23.1). Tests inject a clock (an operator's `now` option makes a private one over it) or call
+ * The worker's clock (`taskClock`) is event-loop state, like `lastTimerTurn`, not query scratch.
+ * Tests inject a clock (an operator's `now` option makes a private one over it) or call
  * `beginTask()` before a run they expect to be synchronous.
  */
 export class TaskClock {
   #start: number;
-  #alwaysDue = false;
   /** Tasks begun on this clock (a job checks a yield by it: join-keys.ts `KeyWork`). */
   epoch = 0;
   /** Yields that resumed work: long work moves on (`MemoryGovernor.watchQuiet`). Not a message's
@@ -42,30 +41,14 @@ export class TaskClock {
   }
   /** Whether `interval` ms have passed since the current task began. */
   due(interval = YIELD_INTERVAL_MS): boolean {
-    return this.#alwaysDue || this.now() - this.#start >= interval;
-  }
-  /** Test-only seam: forces `due()` to return `true` so every slice boundary yields. */
-  setAlwaysDueForTest(value: boolean): boolean {
-    const previous = this.#alwaysDue;
-    this.#alwaysDue = value;
-    return previous;
+    return this.now() - this.#start >= interval;
   }
 }
 
 /** The worker's task clock (see `TaskClock`). */
 export const taskClock = new TaskClock(() => performance.now());
 
-/** Test-only helper: runs `fn` with `taskClock.due()` forced true, always restoring prior state. */
-export async function withAlwaysDueClock<T>(fn: () => Promise<T>): Promise<T> {
-  const previous = taskClock.setAlwaysDueForTest(true);
-  try {
-    return await fn();
-  } finally {
-    taskClock.setAlwaysDueForTest(previous);
-  }
-}
-
-/** The owner's task entry points stamp the worker's clock (R23.5). */
+/** The owner's task entry points stamp the worker's clock. */
 export function beginTask(): void {
   taskClock.begin();
 }
@@ -133,13 +116,13 @@ export const TIMER_TURN_MS = 50;
  *   extra turn costs about 15 µs per yield.
  * - **Browsers and workers**: one shared `MessageChannel` message (no 4 ms timer clamp), except
  *   that once `TIMER_TURN_MS` has passed without a timer turn the yield is `setTimeout(…, 0)`.
- *   A user agent may service message tasks ahead of timers indefinitely (WebKit was seen to;
- *   review B5-p2d-1), so a query yielding only through messages could starve the owner's timers
+ *   A user agent may service message tasks ahead of timers indefinitely (observed in WebKit),
+ *   so a query yielding only through messages could starve the owner's timers
  *   (liveness, idle flush, transaction timeouts). Timers due before ours run before it, so every
  *   timer due by then has run when the work resumes: a due timer waits about `TIMER_TURN_MS`
  *   plus one slice at most, whatever the task-source order.
  * `#lastTimerTurn` is the worker's event-loop state, shared by every pipeline on it on purpose
- * (not query scratch, R23): one timer turn serves them all.
+ * (not query scratch): one timer turn serves them all.
  */
 export function createYieldTask(host: TaskHost): () => Promise<void> {
   type Resolver = () => void;
@@ -149,7 +132,7 @@ export function createYieldTask(host: TaskHost): () => Promise<void> {
   const immediate = host.setImmediate;
   return () =>
     new Promise<void>((resolved) => {
-      // A task begins as the yield resolves (R23.5), before anything awaiting it resumes.
+      // A task begins as the yield resolves, before anything awaiting it resumes.
       const resolve = () => {
         taskClock.begin();
         taskClock.resumed++;
@@ -199,7 +182,7 @@ export interface TaskWork {
   readonly yieldTask?: () => Promise<void>;
 }
 
-/** Does not stamp on entry or on resolved I/O. A missing owner stamp yields early (R23.5). */
+/** Does not stamp on entry or on resolved I/O. A missing owner stamp yields early. */
 export function pauseIfDue(work?: TaskWork): Promise<void> | undefined {
   work?.signal?.throwIfAborted();
   const clock = work?.clock ?? taskClock;

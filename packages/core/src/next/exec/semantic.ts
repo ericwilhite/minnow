@@ -28,8 +28,8 @@ function positiveBitLength(value: bigint): number {
 
 /**
  * NUMERIC total order (PostgreSQL: −Infinity < finite < +Infinity < NaN, with NaN = NaN)
- * without allocating strings in the common equal-scale or bounded-scale-difference cases
- * (review A1-5 finding 1): every zero is the same value whatever its scale; equal scales compare
+ * without allocating strings in the common equal-scale or bounded-scale-difference cases:
+ * every zero is the same value whatever its scale; equal scales compare
  * coefficients directly; small scale differences scale by cached powers of ten; huge scale
  * differences compare bit-length exponent bounds first and fall back to index-scanned digits
  * without regex or substring allocation. Nothing multiplies by unbounded scales, so

@@ -9,12 +9,13 @@ import type {
 import { DEFAULT_MIGRATION_LOCK_TABLE, DEFAULT_MIGRATION_TABLE } from "kysely/migration";
 
 function columnMetadata(column: CatalogColumnDescription): ColumnMetadata {
+  const autoIncrementing = column.autoIncrement || column.identity !== null;
   return {
     name: column.name,
     dataType: column.sqlType,
-    isAutoIncrementing: column.autoIncrement,
+    isAutoIncrementing: autoIncrementing,
     isNullable: column.nullable,
-    hasDefaultValue: column.defaultSql !== null || column.autoIncrement,
+    hasDefaultValue: column.defaultSql !== null || autoIncrementing,
   };
 }
 

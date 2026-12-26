@@ -13,7 +13,7 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   (election.ts `Broker`). After the handout the broker is off the path: the port connects the
  *   client straight to the owner worker.
  * - There is no SharedArrayBuffer. Result frames are **transferred** (frame.ts); batch-write input
- *   is cloned so the client can resend it (ruling R9).
+ *   is cloned so the client can resend it.
  *
  * ## Connection
  * 1. The client sends `hello`. The owner answers `welcome` or `refused`. Nothing else is sent
@@ -38,28 +38,27 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   reply.
  * - The owner may answer requests out of order. Requests on one session run in arrival order.
  *
- * ## Result frames and the window (ruling R3)
+ * ## Result frames and the window
  * - The owner pulls frames from the executor's result stream (exec/result.ts `ResultStream`) and
  *   posts each one as soon as it has it; frames already queued go out together in one message.
  *   The last frames ride in the terminal `done`, so a small result is one message.
  * - A frame stays charged to the owner until the client releases it: in the `releases` of its
  *   next request, or in a standalone `release { target, through }` when no request follows within
- *   `RELEASE_DELAY_MS` or the unreleased bytes reach half the request's window (ruling R22.2; the
- *   owner accepts both). The client releases a cursor frame when the caller takes it from the
- *   iterator, and a buffered result's frames as they arrive. Unreleased bytes reach the request's
- *   `windowBytes` and the executor pauses: a slow consumer costs one window, never a growing
- *   buffer.
+ *   `RELEASE_DELAY_MS` or the unreleased bytes reach half the request's window (the owner accepts
+ *   both). The client releases a cursor frame when the caller takes it from the iterator, and a
+ *   buffered result's frames as they arrive. Unreleased bytes reach the request's `windowBytes` and
+ *   the executor pauses: a slow consumer costs one window, never a growing buffer.
  * - Ordinary messages whose buffers total less than `TRANSFER_MIN_BYTES` (frame.ts) are cloned,
- *   larger ones transferred (ruling R22.1). Explicit streaming exports always transfer. Their
- *   credits return on handout as for cursors; only consumer `release()` sends `returnBuffers`.
- *   These one-use capabilities belong to their issuing connection, never to a replacement owner.
- *   Missing returns never block. Released views are detached and must not be accessed.
- * - RETURNING rows (ruling R2) are delivered only once the write is committed: for an autocommit
- *   write, after its commit is acknowledged per durability mode (strict: durable; relaxed:
- *   applied). Until then the executor keeps them in a charged, spillable spool and offers no
- *   frames; if the commit fails they are discarded and the client gets only the error. Inside an
- *   explicit transaction they flow when the statement has executed, before COMMIT, as in
- *   PostgreSQL (ruling R11). A plain SELECT streams at once.
+ *   larger ones transferred. Explicit streaming exports always transfer. Their credits return on
+ *   handout as for cursors; only consumer `release()` sends `returnBuffers`. These one-use
+ *   capabilities belong to their issuing connection, never to a replacement owner. Missing returns
+ *   never block. Released views are detached and must not be accessed.
+ * - RETURNING rows are delivered only once the write is committed: for an autocommit write, after
+ *   its commit is acknowledged per durability mode (strict: durable; relaxed: applied). Until then
+ *   the executor keeps them in a charged, spillable spool and offers no frames; if the commit
+ *   fails they are discarded and the client gets only the error. Inside an explicit transaction
+ *   they flow when the statement has executed, before COMMIT, as in PostgreSQL. A plain SELECT
+ *   streams at once.
  * - Under strict durability a frame is posted only once `writePath.durable(frame.requiresLsn)`
  *   holds (no wait in the common case: a read snapshot sees only durable commits).
  * - A stream whose request is not `live` (below) and whose frames stay unreleased for
@@ -70,7 +69,7 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   target's terminal reply, which always follows:
  *   - `error` with code `MINNOW_CANCELLED`: stopped, with no effect.
  *   - its normal reply: it finished first.
- * - **The commit boundary** (ruling R9) is the owner's call to the write path's `commit()`.
+ * - **The commit boundary** is the owner's call to the write path's `commit()`.
  *   Cancelling before it aborts the transaction; from that call on the request completes and its
  *   reply reports the commit. Explicit `COMMIT` and autocommit writes are the same here.
  * - `cancel { target, close: true }` ends a cursor or subscription early. Its terminal reply is
@@ -86,8 +85,7 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   (sequence.ts "Rules"). While they lie further apart than that, each request lists them
  *   (`unresolved`). A read-only cursor that has started streaming and up to 64 administration
  *   commands that still run are not among them.
- * - What a retry gets depends on the request (outcomes.ts `ledgerAction` decides; rulings R9,
- *   R12, R16.1, R16.2):
+ * - What a retry gets depends on the request (outcomes.ts `ledgerAction` decides):
  *   - **Commits are exactly-once** (an autocommit write or DDL, `COMMIT`): the write path records
  *     the committed outcome once durable (strict) or applied (relaxed); a retry gets it.
  *   - **Statements inside an open transaction** that change it (DML, DDL, savepoints, `BEGIN`,
@@ -102,7 +100,7 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   - **Failures** of requests that would have committed are recorded by the owner (in memory);
  *     a retry gets the same error. One that the end of its connection stopped before the commit
  *     boundary failed at nothing of its own: it is `settle`d, and a retry runs it.
- * - The ledger identity is derived by the owner (ruling R18.2), never sent: `sessionId` is the
+ * - The ledger identity is derived by the owner, never sent: `sessionId` is the
  *   request's session (`String(session)`), `generation` the request's, and `scope` comes from the
  *   routing table (outcomes.ts `ledgerScope`): `transaction` for a statement inside a transaction
  *   the client opened, `standalone` for everything else (autocommit writes and DDL, COMMIT,
@@ -132,8 +130,8 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   Such a refusal asks the ledger what admission would answer, without admitting: a request
  *   past the retry window is `RequestExpiredError` there too, and a duplicate whose original is
  *   still running waits for it and is answered from its outcome, never "nothing took effect".
- * - A session with an open transaction belongs to its connection generation (B5-p2b reviews 1
- *   to 3). What a request does to its session's transaction comes from authority: a prepared
+ * - A session with an open transaction belongs to its connection generation. What a request does
+ *   to its session's transaction comes from authority: a prepared
  *   statement's kind from this owner's `prepared` reply (`statementKind`), SQL text from the
  *   client's classifier, which follows the front end's lexer (sequence.ts
  *   `classifyStatementText`; multi-statement text is `unknown`). A request that may open, end or
@@ -157,7 +155,7 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   before its commit point. `unknown` otherwise: a statement of a transaction that may have
  *   committed after it (in memory only in the ledger), a multi-statement text, a cursor in a
  *   transaction whose frames were handed out, a result whose statement passed its commit point. *
- * ## Idle transactions (ruling R16.7)
+ * ## Idle transactions
  * - The owner rolls back a transaction left idle for `transactionIdleTimeoutMs` (default 30 s, as
  *   in 0.19): no request of its session running and none arriving. The timer starts when the
  *   session's last running request ends, and is cleared by any request on that session or any
@@ -208,7 +206,7 @@ import type { SnapshotOp } from "./snapshot-api.js";
  * - A newer client asks the owner to step aside (election.ts `SkewSignal`); an older client is
  *   superseded and reloads (0.19's `whenSuperseded` behaviour, engine/client.ts).
  *
- * ## Latency (ruling R6)
+ * ## Latency
  * Targets for a warm primary-key read from another tab, measured at the client from `query()` to
  * its resolution, in the browser perf lane:
  *
@@ -231,11 +229,11 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   durable commits.
  * - **Reply:** one message; `columns` omitted when the client already has them for that prepared
  *   statement and catalog version.
- * - **Under load:** cooperative loops yield on `YIELD_INTERVAL_MS` (0.5 ms, B4; scans check
- *   between batches), and the owner handles each message as its own task. On the R6 stand-in
- *   workload (`next-owner-latency.spec.ts`), loaded point-read p95 stays ~0.55–0.60 ms on Chromium
- *   and ~2.2 ms on WebKit (both well under the 5 ms target).
- * - On WebKit a busy main thread in the owner's page delays messages to its worker (probe 7):
+ * - **Under load:** cooperative loops yield on `YIELD_INTERVAL_MS` (0.5 ms; scans check between
+ *   batches), and the owner handles each message as its own task. On the latency stand-in workload
+ *   (`next-owner-latency.spec.ts`), loaded point-read p95 stays ~0.55–0.60 ms on Chromium and
+ *   ~2.2 ms on WebKit (both well under the 5 ms target).
+ * - On WebKit a busy main thread in the owner's page delays messages to its worker:
  *   outside these targets, documented.
  */
 import type { PhysicalType } from "../types.js";
@@ -257,10 +255,6 @@ export const DEFAULT_TRANSACTION_IDLE_TIMEOUT_MS = 30_000;
  *
  * 12 also lets a request list its client's unresolved seqs (`RequestHeader.unresolved`), and then be
  * further past `resolvedThrough` than the window: an owner without it refuses such a request.
- *
- * Until 1.0 ships, 1.0 takes one bump, 11 → 12, shared by PR #141 (above) and #84b (owner-enforced
- * request sequence), whichever lands second adding its meaning here without a further bump. A main
- * build between the two merges is unsupported against either neighbour; no build of it is deployed.
  */
 export const PROTOCOL_VERSION = 12;
 /**
@@ -315,7 +309,7 @@ export const MAX_SILENCE_BACKOFF_MS = 2_500;
 export const DEFAULT_UNRESPONSIVE_AFTER_MS = 10_000;
 /** Default result window: two frames of ~1 MiB, equal to the executor's `RESULT_WINDOW_BYTES`. */
 export const DEFAULT_RESULT_WINDOW_BYTES = 2 * 1024 * 1024;
-/** A release waits at most this long for a request to ride on (ruling R22.2). */
+/** A release waits at most this long for a request to ride on. */
 export const RELEASE_DELAY_MS = 10;
 /** A non-live stream with frames unreleased this long is abandoned. */
 export const ABANDONED_STREAM_MS = 30_000;
@@ -323,7 +317,7 @@ export const ABANDONED_STREAM_MS = 30_000;
 // --- Values ------------------------------------------------------------------------------------
 
 /**
- * A parameter or input value as it crosses the port (structured clone). DECISIONS.md types:
+ * A parameter or input value as it crosses the port (structured clone). Wire value types:
  * int8 takes `bigint` or a safe-integer `number`; TIMESTAMP takes ISO/PostgreSQL text or a `Date`
  * (exact to the ms); NUMERIC takes text or a number; JSON takes text; arrays are JS arrays.
  * The owner converts each value to its slot's type and fails with a bind error naming the
@@ -383,8 +377,8 @@ export interface RequestHeader {
   /** The generation of the connection the request was first sent on (≤ the current one). */
   readonly generation: number;
   /**
-   * Releases riding on this request (ruling R22.2): applied before the request runs, as if each
-   * had been a `release` signal. Absent or empty when none are pending.
+   * Releases riding on this request: applied before the request runs, as if each had been a
+   * `release` signal. Absent or empty when none are pending.
    */
   readonly releases?: ReadonlyArray<{ readonly target: number; readonly through: number }>;
   /**
@@ -459,7 +453,7 @@ export interface PrepareRequest extends RequestHeader {
 
 /**
  * Opens session `session` (client-chosen, ≥ 1) and its transaction. A read-write transaction
- * waits for the write path's single writer slot (B3, FIFO) and holds it until commit or
+ * waits for the write path's single writer slot (FIFO) and holds it until commit or
  * rollback; `readOnly` only pins a snapshot.
  */
 export interface BeginRequest extends RequestHeader {
@@ -686,7 +680,7 @@ export interface WireColumnMeta {
   /** The SQL type name as PostgreSQL prints it (`numeric(10,2)`, `timestamp with time zone`). */
   readonly sqlType: string;
   /**
-   * How row access renders an int64-family column: `bigint` (D2, every BIGINT) or `number`
+   * How row access renders an int64-family column: `bigint` (every BIGINT) or `number`
    * (COUNT, and SUM over int2/int4, which are exact-or-RangeError by construction).
    */
   readonly render: "bigint" | "number" | null;
@@ -895,16 +889,6 @@ export type OwnerMessage =
   | Diagnostic
   | DatabaseReplaced
   | { readonly t: "connectionReset" };
-
-/** Whether `message` is the last message about its seq. */
-export function isTerminal(message: OwnerMessage): boolean {
-  return (
-    message.t === "done" ||
-    message.t === "error" ||
-    message.t === "prepared" ||
-    message.t === "value"
-  );
-}
 
 // --- Parsing -----------------------------------------------------------------------------------
 

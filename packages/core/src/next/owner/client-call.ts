@@ -34,13 +34,12 @@ export function callResult<TRow = Row>(
   body: RequestBody,
   signal?: AbortSignal,
 ): Promise<Result<TRow>> {
-  // Clone BEFORE awaiting readiness or a terminal reply. Retries keep precisely this input;
-  // a user's later mutation cannot change the meaning of an unanswered write (R9).
+  // Clone BEFORE awaiting readiness or a terminal reply so retries keep this exact input and
+  // a caller's later mutation cannot alter an unanswered write.
   signal?.throwIfAborted();
   const input = localClone(body);
-  // Cloning can run the caller's code (a getter on its parameters), which may abort: the request
-  // takes the signal, so it is refused unsent if that happened, and is cancelled through it after
-  // (#84 round 4 review: an INSERT aborted during the clone was sent, and committed).
+  // Cloning can run caller code (such as a parameter getter) that aborts the signal; pass the
+  // signal through so an abort during cloning refuses the request unsent and cancels it after.
   const mutation = input.t === "statement" && input.queryOnly === false;
   const task = client.send(
     input,

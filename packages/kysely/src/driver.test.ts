@@ -9,7 +9,7 @@ import type {
 import { Kysely, sql } from "kysely";
 import { beforeEach, describe, expect, it } from "vitest";
 import { MinnowDialect } from "./dialect.js";
-import { decodedRows, isStreamableRawSql, MinnowKyselyDriver } from "./driver.js";
+import { decodeResultRows, isStreamableRawSql, MinnowKyselyDriver } from "./driver.js";
 
 interface PersonTable {
   id: number;
@@ -476,7 +476,7 @@ describe("buffered query cancellation", () => {
     await database.close();
   });
 
-  it("decodes rows via decodedRows and validates driver transaction arguments", async () => {
+  it("decodes rows via decodeResultRows and validates driver transaction arguments", async () => {
     const raw = [{ id: 1, total: "12.50", meta: '{"ok":true}', untouched: "x" }];
     const columns = [
       { name: "id", type: { kind: "int32", bits: 32 }, sqlType: "INT", nullable: false },
@@ -489,8 +489,17 @@ describe("buffered query cancellation", () => {
       { name: "meta", type: { kind: "json", binary: true }, sqlType: "JSONB", nullable: false },
       { name: "untouched", type: { kind: "text" }, sqlType: "TEXT", nullable: false },
     ] as const;
-    expect(decodedRows(raw, columns, {})).toBe(raw);
-    expect(decodedRows(raw, columns, { numeric: "number", json: "parse" })).toEqual([
+    const fakeResult = {
+      columns,
+      rowCount: raw.length,
+      rows: () => raw,
+      values: (c: number) => {
+        const col = columns[c];
+        return col === undefined ? [] : raw.map((row) => row[col.name]);
+      },
+    } as unknown as Parameters<typeof decodeResultRows>[0];
+    expect(decodeResultRows(fakeResult, {})).toBe(raw);
+    expect(decodeResultRows(fakeResult, { numeric: "number", json: "parse" })).toEqual([
       { id: 1, total: 12.5, meta: { ok: true }, untouched: "x" },
     ]);
 

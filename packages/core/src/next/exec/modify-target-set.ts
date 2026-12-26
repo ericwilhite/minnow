@@ -6,6 +6,7 @@ import type { SpillFile, SpillPageRef, SpillService } from "../spill/contract.js
 import { SpillCorruptionError } from "../spill/contract.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { ExpressionMemoryError } from "./kernels/vectors.js";
+import { DENY_ALL } from "../access/space.js";
 import type { MaybePromise } from "../access/key-index.js";
 import type { Grant, MemoryGovernor } from "../memory/governor.js";
 
@@ -131,10 +132,7 @@ export class ModifyTargetSet {
   }
   async #open(): Promise<SpillFile> {
     // Directory/bitmap buffers are prepaid; disable optional service write batching.
-    this.#opening ??= this.spill.create(this.queryId, {
-      allocate: () => false,
-      free: () => undefined,
-    });
+    this.#opening ??= this.spill.create(this.queryId, DENY_ALL);
     this.#file = await this.#opening;
     this.#check();
     return this.#file;

@@ -1,8 +1,4 @@
-import type {
-  LegacySnapshotSummary,
-  SnapshotExportProgress,
-  SnapshotLoadProgress,
-} from "../types.js";
+import type { SnapshotExportProgress, SnapshotLoadProgress } from "../types.js";
 import type { ConfirmLayer, ConfirmRequest } from "../confirm.js";
 import { messageOf } from "../errors.js";
 import { dateIsoString, dateMilliseconds } from "../date-value.js";
@@ -62,17 +58,15 @@ export function describeLoad(progress: SnapshotLoadProgress): string {
   return `wrote ${formatBytes(progress.totalBytes)}`;
 }
 
-/** Unified summary for either a 0.x snapshot (`createdAt`) or a 1.0 portable snapshot (`sourceLsn`). */
-export type DevtoolsSnapshotSummary =
-  | LegacySnapshotSummary
-  | {
-      readonly format: "portable-1.0";
-      readonly version: number;
-      readonly tableCount: number;
-      readonly rowCount: number;
-      readonly sourceLsn: number;
-      readonly byteLength: number;
-    };
+/** Summary for a 1.0 portable snapshot returned by `readSnapshotSummary`. */
+export interface DevtoolsSnapshotSummary {
+  readonly format: "portable-1.0";
+  readonly version: number;
+  readonly tableCount: number;
+  readonly rowCount: number;
+  readonly sourceLsn: number;
+  readonly byteLength: number;
+}
 
 /**
  * The confirmation copy. Everything shown here comes from the file's own header, which is read
@@ -80,25 +74,15 @@ export type DevtoolsSnapshotSummary =
  * is loaded.
  */
 export function confirmRestore(fileName: string, summary: DevtoolsSnapshotSummary): ConfirmRequest {
-  const facts: Array<[string, string]> =
-    "format" in summary
-      ? [
-          ["file", fileName],
-          ["size", formatBytes(summary.byteLength)],
-          ["version", String(summary.version)],
-          ["tables", String(summary.tableCount)],
-          ["rows", String(summary.rowCount)],
-          ["LSN", String(summary.sourceLsn)],
-          ["call", "importSnapshot(bytes)"],
-        ]
-      : [
-          ["file", fileName],
-          ["size", formatBytes(summary.byteLength)],
-          ["version", String(summary.version)],
-          ["tables", String(summary.tableCount)],
-          ["taken", summary.createdAt],
-          ["call", "importSnapshot(bytes)"],
-        ];
+  const facts: Array<[string, string]> = [
+    ["file", fileName],
+    ["size", formatBytes(summary.byteLength)],
+    ["version", String(summary.version)],
+    ["tables", String(summary.tableCount)],
+    ["rows", String(summary.rowCount)],
+    ["LSN", String(summary.sourceLsn)],
+    ["call", "importSnapshot(bytes)"],
+  ];
   return {
     title: "Restore this database from a snapshot",
     facts,

@@ -15,9 +15,9 @@ import {
  * ## Releases
  * A buffered result releases its frames as they arrive, a cursor a frame when the caller takes it.
  * Releases ride on the next request (`releases`), or go alone after `RELEASE_DELAY_MS` or once
- * half the window is unreleased (ruling R22.2). Either way the owner's window, not this
- * client, bounds what is in flight. Explicit exports use cursor credit timing, but return their
- * native buffers only when the consumer calls the frame handle's release().
+ * half the window is unreleased. Either way the owner's window, not this client, bounds what is in
+ * flight. Explicit exports use cursor credit timing, but return their native buffers only when the
+ * consumer calls the frame handle's release().
  *
  * ## Reconnect
  * `reconnect(port)` opens the next generation and resends, unchanged, every request without a
@@ -217,7 +217,7 @@ export interface ProtocolTask {
   sent(): boolean;
 }
 
-/** Internal bridge for B6's lossless decoder/external store. Delivery is backpressured until
+/** Internal bridge for the live store's lossless decoder/external store. Delivery is backpressured until
  * the consumer's promise settles. Resolve after atomic decode/install; reject before installation
  * to preserve the last accepted watermark. Downstream listener errors must be isolated separately.
  * Generation changes cancel old deliveries without replaying SQL.
@@ -555,11 +555,11 @@ export class ProtocolClient {
    */
   readonly #retiredSessions = new Set<number>();
   /**
-   * Why each session is lost, as the sequence numbers of its loss causes (B5-p2d review 1, B1): 0
-   * for a transaction open when a connection was lost, else an unanswered BEGIN or unknown
-   * request. A boundary the owner confirms left the session idle (a ROLLBACK, a COMMIT answered
-   * from the ledger) discharges only the causes before it; the session is lost while any cause
-   * remains. So a replayed COMMIT does not clear a later lost BEGIN.
+   * Why each session is lost, as the sequence numbers of its loss causes: 0 for a transaction open
+   * when a connection was lost, else an unanswered BEGIN or unknown request. A boundary the owner
+   * confirms left the session idle (a ROLLBACK, a COMMIT answered from the ledger) discharges only
+   * the causes before it; the session is lost while any cause remains. So a replayed COMMIT does
+   * not clear a later lost BEGIN.
    */
   readonly #lostCauses = new Map<number, number[]>();
   /** Whether the connector holds the liveness lock (re-announced on every new connection). */
@@ -614,15 +614,14 @@ export class ProtocolClient {
   /**
    * Whether requests may go on the current connection: its welcome came and the requests made
    * before it went first (`connect`, `reconnect`). Until then a request waits in `#pending`, so
-   * the owner receives a client's requests in issue order (#84 round 5 review, P1: an UPDATE
-   * issued during hello was posted at once and ran before the INSERT issued before it).
+   * the owner receives a client's requests in issue order.
    */
   #drained = false;
   /**
    * The requests waiting to be posted, in issue order: `#send` only adds here, and `#pump` alone
-   * posts, in this order, once the connection is ready (#84 round 6 review, P1: a request issued
-   * while an earlier one's parameters were being copied, or while a replaced connection's drain
-   * ran, was posted ahead of requests issued before it). A drain rebuilds it from `#pending`.
+   * posts, in this order, once the connection is ready, so a request issued during another's
+   * parameter copy or a connection drain cannot overtake earlier ones. A drain rebuilds it from
+   * `#pending`.
    */
   #outbox: Array<
     | { readonly pending: Pending; readonly retry: boolean }
@@ -882,7 +881,7 @@ export class ProtocolClient {
       // An unanswered BEGIN (or unknown text) that was sent may have opened a transaction there:
       // a cause at its place in the sequence, discharged only by a confirmed end after it. One
       // never sent opened nothing, on the first connection or a reconnect, and goes now like any
-      // other (#84 round 6 review, P1: a BEGIN issued during a reconnect was refused as lost).
+      // other.
       if (session !== null && (kind === "begin" || kind === "unknown") && pending.sent)
         this.#addCause(session, pending.seq);
       if (!pending.sent && session !== null && this.#isLost(session) && kind !== "rollback") {
@@ -963,8 +962,7 @@ export class ProtocolClient {
           pending.columnsFromServer = false;
           pending.sentKnownColumnsVersion = -1;
           pending.dictionaries = new StreamDictionaries();
-          // Formatted, with its cause: a kept rejection otherwise keeps this client (#84 round 9
-          // review, P3: 24 of 24 closed clients reachable while their callers kept the errors).
+          // Formatted, with its cause, so a retained rejection cannot keep this client reachable.
           const error = formatted(
             new OutcomeUnknownError("unresponsive", { cause: formatted(cause) }),
           );
@@ -1102,14 +1100,12 @@ export class ProtocolClient {
     // Releases name the old connection's streams, which ended with it.
     this.#takeReleases();
     this.#port?.close();
-    // A handshake still waiting on the port this one replaces ends now: its promise settles and
-    // its listener goes (#84 round 6 review, P2: 24 superseded handshakes never settled and kept
-    // 24 closed clients reachable).
+    // End any handshake still waiting on the replaced port so its promise settles and its abort
+    // listener is removed.
     const superseded = this.#welcome;
     this.#welcome = null;
-    // Its stack formatted at once: V8 keeps an unformatted stack's receivers, this client among
-    // them, for as long as the caller keeps the error (#84 round 7 review, P2: 24 kept
-    // supersession errors kept 24 closed clients).
+    // Format the stack immediately: V8 retains an unformatted stack's receivers (including this
+    // client) for as long as the caller holds the error.
     superseded?.reject(
       formatted(new OwnerUnreachableError("a newer connection replaced this handshake")),
     );
@@ -1121,8 +1117,8 @@ export class ProtocolClient {
       this.#receive(event.data as OwnerMessage);
     };
     if (signal?.aborted === true) {
-      // Refused before anything is registered: a listener left on the signal would keep this
-      // client reachable after it closes (#84 round 5 review, P2: 24 refused connects kept 24).
+      // Refuse before registering a listener on the signal, which would keep a closed client
+      // reachable.
       this.#port = null;
       port.close();
       const refused = new OwnerUnreachableError("the owner did not answer the handshake");
@@ -1147,8 +1143,8 @@ export class ProtocolClient {
         },
         reject: (error) => {
           ownedOrNone(signal)?.removeEventListener("abort", onAbort);
-          // Every handshake rejection formatted here, a refusal's and a failure's too (#84 round 8
-          // review, P3: 24 kept refusals kept 24 closed clients).
+          // Format every handshake rejection so retained refusals or failures do not retain this
+          // client.
           reject(formatted(error));
         },
       };
@@ -1455,10 +1451,9 @@ export class ProtocolClient {
     this.#preparedKinds.delete(id);
     this.#preparedColumns.delete(id);
     if (this.#closed) return;
-    // After the requests issued before it that use the handle have finished: the owner releases a
-    // handle at once, while an execution may still wait behind its session (#84 round 7 review,
-    // P2: a release posted at once overtook an execution issued before it, which then failed with
-    // "Prepared statement 1 does not exist"). A reconnect drops it with the handle.
+    // Defer until prior requests using the handle have finished: the owner releases a handle at
+    // once, while an execution may still wait behind its session. A reconnect drops it with the
+    // handle.
     const uses = new Set<number>();
     for (const pending of this.#pending.values())
       if ((pending.body as { prepared?: unknown }).prepared === id) uses.add(pending.seq);
@@ -1653,7 +1648,7 @@ export class ProtocolClient {
       queue.frames.length = 0;
       // When an AbortSignal cancel already went out, `cancel(seq, true)` is suppressed so the
       // abort is not downgraded to a clean close; release any unread frames already buffered here
-      // so the owner does not retain their `stream.posted` records indefinitely (Astra P2).
+      // so the owner does not retain their `stream.posted` records indefinitely.
       if (last !== undefined && this.#pending.get(seq)?.cancelRequested === true) {
         this.#queueRelease(seq, last.sequence, window, window);
       }
@@ -1817,7 +1812,7 @@ export class ProtocolClient {
     const abort = () => {
       if (this.#pending.has(pending.seq)) this.cancel(pending.seq);
     };
-    // Removed from the signal it was added to, looked up once (#84 round 6 review, P2).
+    // Look up the owned signal once so removal always targets the same signal.
     const owned = ownedSignal(signal);
     owned.addEventListener("abort", abort, { once: true });
     pending.cancelCleanup = () => {
@@ -1983,9 +1978,8 @@ export class ProtocolClient {
     options: RequestOptions = {},
     dequeued = false,
   ): ProtocolTask {
-    // Read once: a getter runs caller code, which may close this client. A later read that closed
-    // it bound a listener for the settled request on the caller's signal's follower, which nothing
-    // removed (#84 round 9 review, P3: 24 of 24 closed clients kept while the signal lived).
+    // Read once: a getter runs caller code that may close this client, so a second read could
+    // attach a listener on a signal that nothing later removes.
     const signal = options.signal;
     const transfer =
       options.transfer !== undefined && options.transfer.length > 0 ? [...options.transfer] : null;
@@ -2150,10 +2144,9 @@ export class ProtocolClient {
       };
       promise.then(closeCursor, closeCursor);
     }
-    // Registered before the caller's options are read: a getter on them runs caller code, which
-    // may release a prepared handle this request uses (held behind it, as it is pending) or close
-    // the client (which settles it). Read before, the release overtook the execution and failed
-    // it, and a request registered on the closed client stayed pending (#84 round 8 review, P3).
+    // Registered before reading caller options: a getter runs caller code that may release a
+    // prepared handle this request uses (held behind it, since it is pending) or close the client
+    // (which settles it).
     if ((body.t === "statement" && (kind === "other" || kind === "unknown")) || body.t === "admin")
       pending.mutation = options.mutation === true && !readOnly(body);
     if (this.#pending.get(seq) !== pending)
@@ -2328,10 +2321,8 @@ export class ProtocolClient {
   }
 
   #post(pending: Pending, retry: boolean): void {
-    // Cancelled before it was ever sent: it is not sent (its effect is none). The signal is read
-    // here too, not only through its listener (#84 round 3 review, P1: an INSERT cancelled
-    // before the first connection, behind a listener that stopped the event, committed once the
-    // owner connected).
+    // Skip requests cancelled before they were ever sent (no effect). Check the signal directly
+    // too, not only via its listener, in case an earlier listener stopped the abort event.
     if (!pending.sent && (pending.cancelRequested || pending.signal?.aborted === true)) {
       this.cancel(pending.seq);
       return;
@@ -2421,7 +2412,7 @@ export class ProtocolClient {
       this.cancel(pending.seq);
   }
 
-  // ---- releases (ruling R22.2) ----
+  // ---- releases ----
 
   /**
    * Queues the release of `target`'s frames through `through`. It rides on the next request; with
@@ -2473,9 +2464,8 @@ export class ProtocolClient {
         }
       if (!remaining) this.#retiredSessions.delete(pending.session);
     }
-    // A settled request leaves the queue now, not when the pump next runs: a disconnected client
-    // may never pump again, and the entry holds the request's body and signal (#84 round 7 review,
-    // P2: 64 cancelled offline INSERTs kept their signals and 64 KiB parameters past close).
+    // Remove a settled request from the outbox now rather than waiting for the next pump: a
+    // disconnected client may never pump again, and the entry retains the request body and signal.
     if (!pending.sent) {
       const at = this.#outbox.findIndex((entry) => entry.pending === pending);
       if (at >= 0) this.#outbox.splice(at, 1);
@@ -2729,8 +2719,7 @@ export class ProtocolClient {
    * reply, a broken frame, a reconnect, `close()`.
    */
   #fail(pending: Pending, error: Error): void {
-    // Formatted before the caller can keep it (`formatted`; #84 round 8 review, P3: 24 kept
-    // rejections of `close()` kept 24 closed clients).
+    // Format before the caller can keep the error so V8 does not retain this closed client.
     formatted(error);
     const reason: unknown =
       pending.signal?.aborted && "code" in error && error.code === "MINNOW_CANCELLED"

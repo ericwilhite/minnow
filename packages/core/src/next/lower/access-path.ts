@@ -1,17 +1,17 @@
 /**
- * How one table is read: `keyLookup` when a unique key is fixed by constants (a point read,
- * ruling R6), `indexRange` when an ordered index bounds the rows selectively, else `scan` with
+ * How one table is read: `keyLookup` when a unique key is fixed by constants (a point read),
+ * `indexRange` when an ordered index bounds the rows selectively, else `scan` with
  * the conjuncts as its filter.
  *
  * Works on typed conjuncts over the table read's own positions (plan.ts `TableRead`), so it sees
  * exactly what the executor will evaluate: a comparison PostgreSQL resolves by widening the
  * column (`int4_col = 5000000000` compares `int8`) is never a key, and a key or bound is the
- * constant itself at the column's base type (review B6-p2a finding 1). Only lossless access is
+ * constant itself at the column's base type. Only lossless access is
  * chosen; every conjunct an access path does not answer stays a filter.
  *
  * ## Ranges (ir.ts `indexRange`)
  * - Only `ordered` indexes (never an enum's `equality` index), and only comparisons under the
- *   default byte-order collation (C8): text bounds with an explicit COLLATE stay filters.
+ *   default byte-order collation: text bounds with an explicit COLLATE stay filters.
  * - The bounds are an equality prefix of the index's columns, then at most one range on the
  *   next column (`<`, `<=`, `>`, `>=`; BETWEEN is two of them).
  * - Chosen when the estimated fraction of rows is at most `INDEX_RANGE_MAX_FRACTION`
@@ -61,7 +61,7 @@ export const INDEX_RANGE_MAX_FRACTION = 0.05;
  * Non-unique `= ANY(array)` lookups fetch rows randomly per matched locator, so they only beat
  * a vectorized columnar scan when one key matches a tiny fraction of the table.
  */
-export const ARRAY_LOOKUP_MAX_KEY_FRACTION = 0.01;
+const ARRAY_LOOKUP_MAX_KEY_FRACTION = 0.01;
 
 const DEFAULT_EQ_SEL = 0.005;
 /**
@@ -227,7 +227,7 @@ export interface Facts {
 
 /**
  * Whether a comparison under `collation` is byte comparison, the only order and equality the
- * index keys encode (C8). This is exactly the executor's accepted set (exec/kernels/compare.ts
+ * index keys encode. This is exactly the executor's accepted set (exec/kernels/compare.ts
  * `checkComparable`, exec/kernels/compile.ts IN): a predicate under any other collation stays
  * in place, so the index never consumes it and the executor reports its typed refusal.
  */
@@ -586,7 +586,7 @@ function keyComparison(
       : expr.right.op === "column" && isKey(expr.left)
         ? [expr.right, expr.left, FLIPPED[expr.cmp]]
         : [null, null, null];
-  // Byte equality and order are index equality and order only under a byte collation (C8).
+  // Byte equality and order are index equality and order only under a byte collation.
   if (column === null || !sameBaseKind(column, key) || !byteCollation(expr.collation)) return null;
   return { position: column.index, cmp, key };
 }

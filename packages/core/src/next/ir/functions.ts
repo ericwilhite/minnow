@@ -1,12 +1,12 @@
 /**
  * The scalar functions and operators of the IR: every `call.fn` lowering may emit, with its
- * overloads (additive, ruling R17.5). Lowering resolves a SQL call against this table
+ * overloads. Lowering resolves a SQL call against this table
  * (PostgreSQL's func_select_candidate: lower/coerce.ts `resolveFunction`) and emits the chosen
  * overload's argument types exactly, inserting `cast` nodes. The executor implements a kernel per
  * overload and refuses any other (`UnsupportedPlanError`, stage "execute"). The table is data so
- * both sides read one list; growing it is additive. Ruling R19: this file is the one authority for
- * names, overloads, casts (implicit and explicit), strictness, volatility and preferred types;
- * the executor binds kernels to its entries.
+ * both sides read one list; this file is the single authority for names, overloads, casts
+ * (implicit and explicit), strictness, volatility and preferred types, and the executor binds
+ * kernels to its entries.
  *
  * ## Semantics shared by every entry
  * - **Strict** unless listed in `NON_STRICT_FUNCTIONS`: any NULL argument gives NULL, without
@@ -25,14 +25,14 @@
  * - Comparison, boolean logic, NULL tests, CASE, IN lists and LIKE are IR nodes, not calls.
  *   `compare` and `inList` take operands of one base type (lowering casts to the common type);
  *   type modifiers may differ and are ignored: a VARCHAR(2) column compares with a `text`
- *   constant by value, never by truncating the constant (review B6-p2a finding 1), and
+ *   constant by value, never by truncating the constant, and
  *   NUMERIC(10, 2) with unconstrained NUMERIC by value. A `keyLookup` or `indexRange` key may
  *   likewise differ from its column only in modifiers. So no comparison overloads are listed.
  *
  * ## Casts (`cast` nodes)
  * Exactly the pairs `explicitCastAllowed` accepts; any other explicit CAST is 42846 at lowering
  * (`CAST(true AS date)`, `CAST(1 AS date)`, `CAST(1::int8 AS bool)`, as PostgreSQL). Semantics
- * are PostgreSQL's (review finding 9):
+ * are PostgreSQL's:
  * - float4/float8 → integer rounds to nearest, **ties to even** (`rint`: 2.5 → 2, 3.5 → 4,
  *   −2.5 → −2); numeric → integer and numeric → numeric(p, s) round half away from zero
  *   (2.5 → 3); out of range is 22003; text is parsed by the type's input function (22P02);
@@ -384,6 +384,19 @@ export const VOLATILE_FUNCTIONS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * Calls an optimization must keep as written, once each and in place: the volatile functions, and
+ * those that read or set a sequence or the clock.
+ */
+export const VOLATILE_OR_SEQUENCE_FUNCTIONS: ReadonlySet<string> = new Set([
+  ...VOLATILE_FUNCTIONS,
+  "currval",
+  "lastval",
+  "setval",
+  "clock_timestamp",
+  "timeofday",
+]);
+
+/**
  * PostgreSQL's implicit casts among the table's types (`pg_cast` with castcontext `i`), as
  * from → to. Lowering inserts them to match an overload or a common type; anything else needs an
  * explicit CAST in the SQL.
@@ -403,7 +416,7 @@ export const IMPLICIT_CASTS: Readonly<Partial<Record<SqlType, readonly SqlType[]
 const NUMERIC_TYPES: readonly SqlType[] = ["int2", "int4", "int8", "float4", "float8", "numeric"];
 
 /** Explicit casts beyond numeric ↔ numeric and anything ↔ text (`pg_cast` among these types). */
-export const EXPLICIT_CASTS: Readonly<Partial<Record<SqlType, readonly SqlType[]>>> = {
+const EXPLICIT_CASTS: Readonly<Partial<Record<SqlType, readonly SqlType[]>>> = {
   bool: ["int4"],
   int4: ["bool"],
   date: ["timestamp", "timestamptz"],
@@ -533,7 +546,7 @@ export interface AggregateOverload {
   readonly within?: AggregateArg;
   /**
    * The result: a SQL type, T, an array of T, or an exact physical type where the IR fixes a
-   * modifier (`sum(int8)` is numeric with scale 0, R17.2).
+   * modifier (`sum(int8)` is numeric with scale 0).
    */
   readonly result: SqlType | "T" | "T[]" | PhysicalType;
 }
@@ -556,7 +569,7 @@ const FLOAT_VARIANCE: readonly AggregateOverload[] = [
 ];
 
 /**
- * Every aggregate the IR names, with its overloads (ruling R19: the one authority, read by
+ * Every aggregate the IR names, with its overloads (the single authority read by
  * lowering's typing and by the plan checker). As in PostgreSQL, `avg` of integers is numeric,
  * `avg` of floats is double precision, and `sum(int8)` is numeric with scale 0. There are no
  * `min` / `max` over bool, json, jsonb or uuid, as

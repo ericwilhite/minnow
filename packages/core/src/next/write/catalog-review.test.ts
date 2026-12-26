@@ -1,8 +1,8 @@
 import { need } from "./bytes.js";
 /** Storage admission follows the catalog contract, including dangling informational FKs. */
 import fc from "fast-check";
-import { afterEach, expect, it, vi } from "vitest";
-import { seedsFor } from "../../testing/seeds.js";
+import { afterAll, afterEach, expect, it, vi } from "vitest";
+import { seededExamples, seedsFor } from "../../testing/seeds.js";
 import {
   createReach,
   CATALOG_REVIEW_REACH,
@@ -163,9 +163,17 @@ for (const seed of seedsFor("next-catalog-review-shapes", [0xb76c, 0xb76d]))
     reach.assertReached();
   });
 
-for (const seed of seedsFor("next-catalog-informational-drop", [0xb76e, 0xb76f]))
+const informationalDropSeeds = seedsFor("next-catalog-informational-drop", [0xb76e, 0xb76f]);
+const informationalDropReach = createReach(
+  "informational FK lifecycle",
+  CATALOG_INFORMATIONAL_REACH,
+);
+afterAll(() => {
+  informationalDropReach.assertReached();
+});
+for (const seed of informationalDropSeeds)
   it(`reopens an informational reference after its parent drops (seed ${String(seed)})`, async () => {
-    const reach = createReach("informational FK lifecycle", CATALOG_INFORMATIONAL_REACH);
+    const reach = informationalDropReach;
     await fc.assert(
       fc.asyncProperty(
         fc.boolean(),
@@ -214,18 +222,13 @@ for (const seed of seedsFor("next-catalog-informational-drop", [0xb76e, 0xb76f])
           }
         },
       ),
-      {
-        seed,
-        numRuns: 4,
-        examples: [
-          [false, "memory"],
-          [true, "memory"],
-          [false, "sim"],
-          [true, "sim"],
-        ],
-      },
+      seededExamples(seed, informationalDropSeeds, 4, [
+        [false, "memory"],
+        [true, "memory"],
+        [false, "sim"],
+        [true, "sim"],
+      ]),
     );
-    reach.assertReached();
   }, 120000);
 
 it("carries and checks the WAL catalog predecessor instead of inventing a replay version", () => {
@@ -242,10 +245,18 @@ it("carries and checks the WAL catalog predecessor instead of inventing a replay
   expect(() => before.withVersion(3).apply(decoded, 17)).toThrow();
 });
 
-for (const seed of seedsFor("next-catalog-WAL-precondition", [0xb770, 0xb771]))
+const walPreconditionSeeds = seedsFor("next-catalog-WAL-precondition", [0xb770, 0xb771]);
+const walPreconditionReach = createReach(
+  "native catalog WAL preconditions",
+  CATALOG_WAL_VERSION_REACH,
+);
+afterAll(() => {
+  walPreconditionReach.assertReached();
+});
+for (const seed of walPreconditionSeeds)
   for (const streamed of [false, true])
     it(`checks native WAL versions before row effects ${streamed ? "streamed" : "ordinary"} seed ${String(seed)}`, async () => {
-      const reach = createReach("native catalog WAL preconditions", CATALOG_WAL_VERSION_REACH);
+      const reach = walPreconditionReach;
       await fc.assert(
         fc.asyncProperty(
           fc.integer({ min: 1, max: 4 }),
@@ -338,14 +349,9 @@ for (const seed of seedsFor("next-catalog-WAL-precondition", [0xb770, 0xb771]))
             }
           },
         ),
-        {
-          seed,
-          numRuns: 2,
-          examples: [
-            [1, "sim"],
-            [4, "memory"],
-          ],
-        },
+        seededExamples(seed, walPreconditionSeeds, 2, [
+          [1, "sim"],
+          [4, "memory"],
+        ]),
       );
-      reach.assertReached();
     }, 120000);

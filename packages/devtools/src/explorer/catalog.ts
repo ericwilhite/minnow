@@ -193,7 +193,7 @@ export function toCatalog(
   return [...listed, ...unlisted];
 }
 
-function sqlTypeToLogical(sqlType: string): ColumnType {
+export function sqlTypeToLogical(sqlType: string): ColumnType {
   const normalized = sqlType.trim().toLowerCase();
   if (normalized.endsWith("[]")) return "string";
   if (normalized === "boolean" || normalized === "bool") return "boolean";
