@@ -180,7 +180,7 @@ it("frees the governor after a failed close, so recovery can reopen", async () =
   const settled = vi.spyOn(path.sequences, "settled").mockRejectedValueOnce(failure);
   await expect(path.close()).rejects.toBe(failure);
   settled.mockRestore();
-  // owner/native.ts closes the storage and reopens a fresh write path on the same governor.
+  // owner/native-boot.ts closes the storage and reopens a fresh write path on the same governor.
   await failed.close().catch(() => undefined);
   const fresh = await storage(governor);
   try {

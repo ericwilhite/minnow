@@ -204,7 +204,7 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   intersection of the owner's and the client's lists; a side uses a capability only when it is
  *   in that intersection.
  * - A newer client asks the owner to step aside (election.ts `SkewSignal`); an older client is
- *   superseded and reloads (0.19's `whenSuperseded` behaviour, engine/client.ts).
+ *   superseded and reloads.
  *
  * ## Latency
  * Targets for a warm primary-key read from another tab, measured at the client from `query()` to

@@ -454,8 +454,8 @@ describe("backend choice", () => {
   });
 
   it("encodes legacy names using the frozen 0.x OPFS path encoding", () => {
-    // Frozen vectors from 0.x storage/opfs/files.ts `encodeSegment`: `[A-Za-z0-9_-]` and
-    // non-leading `.` pass through, empty string encodes as `%`, everything else as uppercase UTF-8 `%XX`.
+    // Frozen 0.x OPFS path encoding vectors: `[A-Za-z0-9_-]` and non-leading `.` pass through,
+    // empty string encodes as `%`, everything else as uppercase UTF-8 `%XX`.
     const vectors: ReadonlyArray<readonly [string, string]> = [
       ["", "%"],
       ["db", "db"],

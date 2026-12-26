@@ -1,11 +1,11 @@
 /**
  * Every engine holder (holder growth, `holdsCredit`) reports what it keeps while it waits, by one
  * of the kinds in memory/holder-reports.test-support.ts, so none holds credit nobody named
- * (memory/README.md "Holder inventory", #71 r5). Each site is a row of `HOLDER_INVENTORY`; the
- * source scan fails on a site without a row, and each row is checked through the real engine
- * wiring: the request the site makes reports its kind and what the engine really keeps, and, made
- * to wait under pressure, a turn-less reader queued beside it still has room (a nameless holder
- * leaves it none: #71 r4 E1).
+ * (memory/README.md "Holder inventory"). Each site is a row of `HOLDER_INVENTORY`; the source scan
+ * fails on a site without a row, and each row is checked through the real engine wiring: the
+ * request the site makes reports its kind and what the engine really keeps, and, made to wait
+ * under pressure, a turn-less reader queued beside it still has room (a nameless holder would
+ * leave it none).
  */
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
@@ -106,7 +106,7 @@ export const HOLDER_INVENTORY: readonly Row[] = [
     file: "owner/native-boot.ts",
     label: "snapshot publication check",
     // The import's funding (transport, spool credit), and at the publish attempt the load's grant,
-    // held while the check waits (#71 r9 P1 2, r11).
+    // held while the check waits.
     reports: ["held grants and a lent owner"],
   },
   {
@@ -119,8 +119,8 @@ export const HOLDER_INVENTORY: readonly Row[] = [
 
 /**
  * Sites that forward their caller's holder growth unchanged (its report included), and
- * `holdsCredit:` sites that are not holder growth: a session's `BeginOptions.holdsCredit` (#77's
- * turnstile flag: it holds a read pin while it waits for the turn).
+ * `holdsCredit:` sites that are not holder growth: a session's `BeginOptions.holdsCredit`
+ * turnstile flag (it holds a read pin while it waits for the turn).
  */
 const FORWARDING: Readonly<Record<string, number>> = {
   "exec/preparation.ts": 2,
@@ -174,7 +174,7 @@ it("lists every row in the README's holder inventory, by a known kind", () => {
 });
 
 /**
- * The suite itself proves the inventory complete (#71 r5): every suite runs with
+ * The suite itself proves the inventory complete: every suite runs with
  * `MINNOW_REQUIRE_HOLDER_REPORTS=1`, where holder growth that reports nothing of what it keeps,
  * and does not say `nameless`, is an invariant error before it queues. A site the scan above
  * cannot see (a shorthand `holdsCredit`, a shared spread) still fails wherever it runs.
@@ -249,8 +249,8 @@ function recordHolders(onSeen?: (request: Seen) => void): Seen[] {
     const permanent = governor.permanentBytes;
     const used = governor.usedBytes;
     // The writer's own work is probed outside a writing transaction: under pressure inside one,
-    // its growth's release of idle credit can deny the running statement's next metadata read
-    // (a separate finding, reported with #71 r5), which is not what this row checks.
+    // its growth's release of idle credit can deny the running statement's next metadata read,
+    // which is not what this row checks.
     const inside = label === "complete grow" && options.holdsCredit.transactionOpen;
     if (probed.has(label) || inside) {
       const request = { label, governor, report, holdings, permanent, used, probe: null };
@@ -450,7 +450,7 @@ const ROW_TESTS: Readonly<Record<string, () => Promise<void>>> = {
       // A statement's step hands its statement's holdings to the growth, which passes them
       // unchanged into its request (write/credits.ts `#growTo`; queued only when no idle account
       // funds it: testing/servable-holder-keeps.test.ts B2 makes it wait).
-      // The writer's holdings are one live object (#71 r10): what the step lends is read at the
+      // The writer's holdings are one live object: what the step lends is read at the
       // step, beside the writer's grants then.
       const steps: Array<{
         holdings: WaitingHoldings;
@@ -552,9 +552,9 @@ const ROW_TESTS: Readonly<Record<string, () => Promise<void>>> = {
       const kept = request?.holdings?.retainedInput?.() ?? 0;
       expect(kept).toBeGreaterThan(0);
       // Each byte once: its kept bytes beside the permanent holdings (the owner's spill credit is
-      // one, not kept bytes too) fit in what was held (#71 r5).
+      // one, not kept bytes too) fit in what was held.
       expect(kept + (request?.permanent ?? 0)).toBeLessThanOrEqual(request?.used ?? 0);
-      // The reopen inside the import keeps the import's transport grant (#71 r5).
+      // The reopen inside the import keeps the import's transport grant.
       const startup = seen.filter((entry) => entry.label === "owner startup");
       expect(startup.some((entry) => (entry.holdings?.grants.length ?? 0) > 0)).toBe(true);
     } finally {

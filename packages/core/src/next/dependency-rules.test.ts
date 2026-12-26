@@ -1,13 +1,13 @@
 /**
- * The module rules of the new core (next/README.md, "Dependency rules"), enforced so a stray
- * import fails CI instead of quietly coupling tracks:
+ * The module rules of the 1.0 core (next/README.md, "Dependency rules"), enforced so a stray
+ * import fails CI instead of quietly coupling layers:
  *
- * 1. Nothing outside `next/` imports `next/` until cut-over, except the test and tool code of
- *    `testing/`, which the package does not ship.
+ * 1. Nothing outside `next/` imports `next/`, except the test and tool code of `testing/`,
+ *    which the package does not ship.
  * 2. Inside `next/`, a module imports only the modules its layer allows (`ALLOWED`).
- * 3. Outside `next/`, non-test sources import the old code only as `import type`, except the
- *    modules that are bridges by design: `lower/` (calls the front end), `owner/` (the composition
- *    root) and `testing/` (the differential adapter).
+ * 3. Outside `next/`, non-test sources import shared frontend code only as `import type`, except
+ *    the modules that are bridges by design: `lower/` (calls the SQL front end), `owner/` (the
+ *    composition root) and `testing/` (the differential adapter).
  */
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
@@ -28,14 +28,13 @@ const ALLOWED: Readonly<Record<string, readonly string[]>> = {
   memory: [".", "vector"],
   keys: [".", "hash", "vector", "memory"],
   ir: [".", "vector"],
-  // Storage access contracts (track B3): the write path implements them; the executor, lowering
+  // Storage access contracts: the write path implements them; the executor, lowering
   // and the owner consume them.
   access: [".", "vector", "keys", "storage", "format", "memory"],
-  // Tracks — their layer, fixed now (write and lower are not written yet):
   exec: [".", "hash", "vector", "keys", "ir", "memory", "spill", "access", "page"],
   write: [".", "hash", "vector", "keys", "storage", "format", "memory", "access", "page"],
   lower: [".", "ir", "vector", "access"],
-  // B8 is an owner-adjacent consumer; owner references here are contracts only.
+  // Live queries are an owner-adjacent consumer; owner references here are contracts only.
   live: [".", "access", "memory", "storage", "owner"],
   owner: [
     "live",
@@ -84,9 +83,8 @@ const SHARED_LEAVES = new Set([
   join(SRC, "numeric-math.js"),
   // The pattern of LIKE and SIMILAR TO with a computed ESCAPE, the same in both engines.
   join(SRC, "like-escape.js"),
-  // The one seam for engine-made names (#109): it imports only display-names, so next/'s storage
-  // catalog mints the name of a foreign key's support index without loading the SQL front end
-  // (#111).
+  // The one seam for engine-made names: it imports only display-names, so next/'s storage
+  // catalog mints the name of a foreign key's support index without loading the SQL front end.
   join(SRC, "engine", "minted-names.js"),
   ...["semantics.js", "limits.js"].map((name) => join(SRC, "full-text", name)),
 ]);
