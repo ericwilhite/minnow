@@ -112,8 +112,15 @@ test("a commit that is stored without an answer is unknown, and is there once", 
   });
   await call(page, "setSilence", channel, "none");
   // The same page goes on: its client starts another owner by itself.
+  // The first try can still meet the old one, with an unknown outcome: then the row may be there.
   await expect
-    .poll(async () => (await insert(page, 100_003)).ok, { timeout: 60_000, intervals: [250] })
+    .poll(
+      async () => {
+        const { ok, error } = await insert(page, 100_003);
+        return ok || error === "UniqueViolationError";
+      },
+      { timeout: 60_000, intervals: [250] },
+    )
     .toBe(true);
   expect(await written(page)).toEqual([100_001, 100_002, 100_003]);
   expect(await call(page, "close")).toMatchObject({ ok: true });
