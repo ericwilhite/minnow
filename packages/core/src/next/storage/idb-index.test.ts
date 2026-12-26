@@ -143,7 +143,7 @@ describe("the in-memory index", () => {
     await session.writeData(0, filled(4096, 1));
     await session.appendLog(filled(10, 2));
     await session.flushLog();
-    // R25.5: data/log use persisted lookup; no resident per-record index is retained.
+    // Data and log use persisted lookup; no resident per-record index is retained.
     expect(charged).toBe(LOG_COALESCE_BYTES);
     await session.close();
     expect(charged).toBe(0);

@@ -52,7 +52,7 @@ describe("exact int64", () => {
     expect(int64At({ repr: "safe", values: safe }, 1)).toBe(-(2n ** 53n) + 1n);
   });
 
-  it("never throws on garbage under a null slot (review probe: NaN under a null)", () => {
+  it("never throws on garbage under a null slot (NaN under a null)", () => {
     const validity = allocateValidity(2);
     setValid(validity, 0, true);
     const target = new BigInt64Array(2);

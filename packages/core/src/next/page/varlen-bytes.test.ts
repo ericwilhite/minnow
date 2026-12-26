@@ -1,8 +1,7 @@
 /**
  * `varlenBytes` / `varlenBytesOf` (decode.ts): the bytes a varlen target needs, exact for every
- * page kind, and zero for pages with no varlen values (increment 6: a fixed-width page used to
- * walk its rows to compute a meaningless sum; dictionary pages now sum entry lengths in one loop
- * per code width).
+ * page kind, and zero for pages with no varlen values (fixed-width pages do not walk their rows;
+ * dictionary pages sum entry lengths in one loop per code width).
  */
 import { describe, expect, it } from "vitest";
 import { PageEncoding } from "../format/manifest.js";

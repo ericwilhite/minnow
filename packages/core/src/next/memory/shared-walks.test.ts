@@ -1,5 +1,5 @@
 /**
- * The governor's two shortcuts for a waiting statement's bound (#71 r10 perf), each checked
+ * The governor's two shortcuts for a waiting statement's bound, each checked
  * against bounds computed by hand; test builds also walk every statement in full beside them and
  * throw on a difference:
  * - for a statement lending an owner, with no holder queued and no grant named, the bound is read
@@ -107,7 +107,7 @@ it("gives statements lending an owner and statements lending none their own walk
   expect(g.servableNow({ grants: [], lent: owner })).toBe(ORDINARY - 2 * M);
   // R* (memory/README.md "Admission order (R*)"): the statement lending the owner keeps credit,
   // so the drain promotes it and serves it before a statement that keeps nothing; the safety order
-  // judges it so too (#77 r3 review finding 1: judged after this one, it held the owner's figure
+  // judges it so too (if judged after this one, it would hold the owner's figure
   // beside it, ORDINARY − 2 MiB). Once it is served, nothing it keeps is in the way.
   expect(g.servableNow({ grants: [] })).toBe(ORDINARY);
   finite.close();

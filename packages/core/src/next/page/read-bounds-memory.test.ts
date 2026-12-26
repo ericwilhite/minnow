@@ -1,4 +1,4 @@
-/** Lead's interim legacy interval limit: emitting fewer rows does not bound chunk() decode. */
+/** Emitting fewer rows does not bound chunk() decode for wide intervals. */
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";

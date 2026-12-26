@@ -285,7 +285,7 @@ it("verifies frozen legacy-0x fixture hashes and refuses frozen I8 and O13 datab
     expect(createHash("sha256").update(raw).digest("hex"), fileName).toBe(meta.sha256);
   }
 
-  // Real frozen I8 IndexedDB image written by the 0.x engine.
+  // Real frozen I8 IndexedDB image written by Minnow 0.x.
   {
     const factory = new IDBFactory();
     const name = "orders";
@@ -302,7 +302,7 @@ it("verifies frozen legacy-0x fixture hashes and refuses frozen I8 and O13 datab
     ]);
   }
 
-  // Real frozen O13 OPFS image written by the 0.x engine.
+  // Real frozen O13 OPFS image written by Minnow 0.x.
   {
     const shim = new MemoryOpfs();
     await hydrateLegacyOpfs(
@@ -559,7 +559,7 @@ for (const seed of seedsFor("next-legacy-refusal-partial", [0xb211, 0xb212])) {
             if (selected.length < entries.length) reach.reach("partial");
             if (!selected.some(([path]) => path.endsWith("/format.json"))) reach.reach("no marker");
           }
-          // Reviewer pin, inside every generated history: only the genuine O13 acknowledgement bytes survive.
+          // Pinned inside every generated history: only the genuine O13 acknowledgement bytes survive.
           const newest = frozen.find((fixture) => fixture.layoutFormatVersion === 13);
           const witness = newest?.files["minnowdb/native-fixture/wal-acknowledgements"];
           if (witness === undefined) throw new Error("Missing frozen acknowledgement witness");

@@ -15,8 +15,8 @@ import { validateStoreName, encodeStoreName } from "../store-name.js";
  *    Anything else (quota, an I/O error, a bug) propagates: falling back
  *    would open an empty IndexedDB store over a database that exists in OPFS.
  * 2. **Refuse 0.x data**, before anything is created:
- *    the old engine's OPFS directory `minnowdb/<name>` (its own segment encoding), or an IndexedDB
- *    database under the bare name holding the old engine's object stores. Either is a
+ *    Minnow 0.x's OPFS directory `minnowdb/<name>` (its own segment encoding), or an IndexedDB
+ *    database under the bare name holding Minnow 0.x's object stores. Either is a
  *    `LegacyDataError` naming what was found; the owner surfaces it, and deleting old data is an
  *    explicit call the application makes.
  * 3. **Never hide a database.** Choosing OPFS while this name's IndexedDB store exists (made when

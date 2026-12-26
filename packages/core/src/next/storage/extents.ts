@@ -555,7 +555,7 @@ export interface ExtentBuilder {
 
 // ── The space ──────────────────────────────────────────────────────────────────────────────────
 
-/** Options of `beginWrite` (an additive change after the Phase 1 freeze). */
+/** Options of `beginWrite`. */
 export interface WriteOptions {
   /** Prepaid ordinary funding for the writer's bounded ownership descriptors. Their charge
    * moves into native non-evictable memory and returns at publication/abort, independently of

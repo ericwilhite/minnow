@@ -367,7 +367,7 @@ describe("what may be a persisted key", () => {
     expect(indexKeyKind({ kind: "interval" })).toBe("ordered");
   });
 
-  it("never encodes JSON bytes as a key (review probe: '2' vs '10', '1' vs '1.0')", () => {
+  it("never encodes JSON bytes as a key ('2' vs '10', '1' vs '1.0')", () => {
     const json: PhysicalType = { kind: "json", binary: true };
     for (const text of ["2", "10", "1", "1.0"])
       expect(() => encodeEqualityKey([{ type: json, value: utf8(text) }])).toThrow(
@@ -670,7 +670,7 @@ describe("batched key memory", () => {
     { vector, direction: "asc" as const, nulls: "last" as const },
   ];
 
-  it("holds one oversized key alone at its exact size, charged, and shrinks on reset (review probe)", async () => {
+  it("holds one oversized key alone at its exact size, charged, and shrinks on reset", async () => {
     const governor = new Governor(64 * MiB);
     const grant = await governor.admit({ label: "keys", minimumBytes: 64 * 1024, spillable: true });
     const out = new KeyBatch(grant);
@@ -768,8 +768,8 @@ describe("batched key memory", () => {
   });
 });
 
-describe("key batch construction (review A1-4 follow-up)", () => {
-  it("holds nothing when its minimum cannot be admitted (review probe)", async () => {
+describe("key batch construction", () => {
+  it("holds nothing when its minimum cannot be admitted", async () => {
     const governor = new Governor(16 << 20);
     const grant = await governor.admit({ label: "keys", minimumBytes: 4096, spillable: false });
     expect(() => new KeyBatch(grant)).toThrow(RangeError);

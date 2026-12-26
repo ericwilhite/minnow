@@ -221,7 +221,7 @@ describe("session generations", () => {
   const inTransaction = (sequence: number, extra: Partial<RequestIdentity> = {}) =>
     request(sequence, { scope: "transaction", ...extra });
 
-  it("drops an ended generation's pending statements, so pruning forgets the client (review probe)", () => {
+  it("drops an ended generation's pending statements, so pruning forgets the client", () => {
     const ledger = new RequestLedger();
     expect(ledger.admit(inTransaction(1), T0).kind).toBe("execute");
     ledger.endSession("c1", "s1", 1, T0);

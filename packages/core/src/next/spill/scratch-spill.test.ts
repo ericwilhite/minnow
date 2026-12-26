@@ -238,7 +238,7 @@ describe("scratch spill service", () => {
     },
   );
 
-  it("keeps O(1) bookkeeping per flush: a sequential file is one coalesced run (review B1-p2b 3)", async () => {
+  it("keeps O(1) bookkeeping per flush: a sequential file is one coalesced run", async () => {
     const scratch = new FileScratch(
       new MemoryFile({ bytes: new Uint8Array(0), size: 0, holder: null }),
       () => undefined,
@@ -398,7 +398,7 @@ describe("scratch spill service", () => {
     expect(service.bytesInUse).toBe(0);
   });
 
-  it("shares one cleanup between concurrent close calls (review B1-p2b 4)", async () => {
+  it("shares one cleanup between concurrent close calls", async () => {
     let unblock!: () => void;
     const gate = new Promise<void>((resolve) => (unblock = resolve));
     const backing = new FileScratch(

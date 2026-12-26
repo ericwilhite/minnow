@@ -1,5 +1,5 @@
 /**
- * Who a knot's refusal may take (#77 review P1): only a member of the knot, never a bystander.
+ * Who a knot's refusal may take: only a member of the knot, never a bystander.
  *
  * Law (GOVERNOR-WAIT-POLICY point 5, memory/README.md "Admission order (R*)"): a request is
  * refused (53200) once it could never be served beside what waiting statements keep. A knot is a
@@ -177,10 +177,10 @@ function answer(p: Promise<unknown>): Promise<string> {
 }
 
 it("a knot's refusal names the waiting statements, also beside the write path's own lifetime holding", async () => {
-  // #89 r6 review P3-1: the reason was chosen by `permanentBytes > 0`, and every open write path
+  // The refusal reason must not key off `permanentBytes > 0` alone: every open write path
   // registers its own lifetime holding, so a knot of two statements (no reader, nothing held for
-  // good by anyone else) said "other sessions hold for good: retry once they end". The cause is
-  // the call site: a knot's youngest is refused for what the other waiting statements keep.
+  // good by anyone else) must name the other waiting statements, not "other sessions hold for good".
+  // The cause is the call site: a knot's youngest is refused for what the other waiting statements keep.
   for (const lifetime of [0, MiB]) {
     const g = new Governor(CAP);
     const unregister =
@@ -222,9 +222,9 @@ it("a knot's refusal names the waiting statements, also beside the write path's 
 });
 
 it("a refusal beside lifetime holdings never says another session holds, also once that holder closed", async () => {
-  // #89 r6 review P3-1: once the reader holding for good (R) had closed, a refusal beside the
-  // write path's own lifetime holding still said "other sessions hold for good: retry once they
-  // end": no other session held anything, and the engine's own holding never ends.
+  // Once the reader holding for good (R) has closed, a refusal beside the write path's own
+  // lifetime holding must not say "other sessions hold for good: retry once they end":
+  // no other session holds anything, and the engine's own holding never ends.
   const g = new Governor(CAP);
   const own = g.registerPermanent(() => 4 * MiB, "write path lifetime");
   const closeR = g.registerPermanent(() => 10 * MiB, "R");
@@ -252,10 +252,9 @@ it("a refusal beside lifetime holdings never says another session holds, also on
 });
 
 it("a knot of one names the lifetime holdings only when it would fit without them", async () => {
-  // #89 r7 review P3-3: a statement keeping 20 MiB of its own and asking 14 MiB more at a 32 MiB
-  // cap was told "needs memory held for good beside it" beside a 4 KiB lifetime holding (its
-  // shortfall is 2 MiB: it is refused without that holding too), and "needs memory other waiting
-  // statements keep" with none registered and nothing else waiting. Its own keeps are the cause.
+  // A statement keeping 20 MiB of its own and asking 14 MiB more at a 32 MiB cap has a 2 MiB
+  // shortfall (it is refused even without a 4 KiB lifetime holding, and with nothing else waiting).
+  // Its own keeps are the cause, not lifetime holdings or other waiting statements.
   // Beside 6 MiB held for good it is served up to 12 MiB, and 13 MiB is refused with or without
   // that holding: its own keeps again. (A knot of one the lifetime holdings cause is step-hold's
   // declared tight family: "needs memory held for good beside it".)

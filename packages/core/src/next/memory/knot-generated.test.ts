@@ -1,6 +1,6 @@
 /**
  * Generated histories of up to four waiting statements and queued maintenance for the knot check
- * (`Governor.#breakKnots`), #77 reviews P1 (round 1) and P2 (round 2). knot-bystander.test.ts and
+ * (`Governor.#breakKnots`). knot-bystander.test.ts and
  * knot-chain.test.ts hold the pinned histories.
  *
  * Each history: 0–2 finite holders; maybe a queued maintenance job (holder growth that holds
@@ -77,7 +77,7 @@ interface History {
   } | null;
   readonly cancel: number | null;
   /**
-   * Pins by identity over regions several statements share (#77 r3 review finding 5): a change
+   * Pins by identity over regions several statements share: a change
    * moves one statement's pin to other regions of the same size, so every statement's own pin and
    * the whole union may stay while the overlap, and so a knot, changes.
    */
@@ -126,9 +126,9 @@ const anyHistory: fc.Arbitrary<History> = fc
   );
 
 /**
- * Histories shaped toward a chain hanging off a knot (#77 r2 review (a)): S1 and S2 come to need
+ * Histories shaped toward a chain hanging off a knot: S1 and S2 come to need
  * each other's credit (a pin change), C needs one of theirs, D only C's. Sizes in units of the
- * cap 40, around the review's 100-unit history.
+ * cap 40.
  */
 const chainShaped: fc.Arbitrary<History> = fc
   .record({
@@ -201,7 +201,7 @@ const overlapShaped: fc.Arbitrary<History> = fc
   );
 
 /**
- * The review's overlap knot (F-cache-overlap): S0 keeps region 0, S1 and S2 share region 1; S2's
+ * Overlap knot: S0 keeps region 0, S1 and S2 share region 1; S2's
  * pin moves to region 0. Every pin's own size and the union of all stay; the pair S1, S2 now
  * keeps two regions, not one, and each asks what fits beside one: a knot of two forms.
  */

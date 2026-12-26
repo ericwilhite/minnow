@@ -1,5 +1,5 @@
 /**
- * Bounded fairness in the R* order (#77 r3 review findings 3 and 4), generated: two to four
+ * Bounded fairness in the R* order, generated: two to four
  * sessions keep credit (a grant and a snapshot pin, by identity, of one region every session
  * shares or of regions of their own) and issue small steps back to back; beside them wait a new
  * admission (a statement that keeps nothing) and a large session request. Both fit beside
@@ -14,9 +14,9 @@
  * `SESSION_BYPASS_LIMIT` + sessions steps were served past it. Every request settles and nothing
  * stays held.
  *
- * Counted shared, a pin every session keeps made the head "need" the session tier with each new
- * waiter (6 grants passed where the limit is 2, the review's F-bypass-pin); without aging, the
- * large request waited while 585 small steps were served (F-session-starve).
+ * Counted shared, a pin every session keeps would make the head "need" the session tier with each
+ * new waiter (bypassing the fairness limit); without aging, the large request would wait behind
+ * hundreds of small steps.
  *
  * The second property adds an open write transaction, and a large request that fits only once it
  * ends. Going first must not hold the transaction's own steps back: then neither would ever end.

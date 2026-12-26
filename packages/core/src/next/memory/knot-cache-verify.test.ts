@@ -25,7 +25,7 @@ afterEach(() => {
 it("throws when a cache hit skips a knot the order finds (a figure changed at an unread pin)", async () => {
   expect(process.env.MINNOW_VERIFY_KNOT_CACHE).toBe("1");
   // Within `LentHoldings.retained`'s contract (never more than its grants hold: test builds throw
-  // `OwnerFigureContractError` otherwise, #71 r10): a 30 MiB account at a 40 MiB cap.
+  // `OwnerFigureContractError` otherwise): a 30 MiB account at a 40 MiB cap.
   const g = new Governor(40 * M);
   const chain = g.openHolderChain("writer", "writer");
   chain.transactionOpen = true;

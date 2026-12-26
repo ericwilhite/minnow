@@ -73,7 +73,7 @@ describe("parsed page descriptors on cache entries", () => {
     reader.close();
   });
 
-  it("does not reuse a descriptor checked against a larger dictionary (review B2-p2d #1)", async () => {
+  it("does not reuse a descriptor checked against a larger dictionary", async () => {
     const encoder = new TextEncoder();
     const text = Array.from({ length: 4000 }, (_, row) =>
       encoder.encode(row % 2 === 1 ? "b" : "a"),
@@ -237,7 +237,7 @@ describe("parsed page descriptors on cache entries", () => {
     const before = memory.used;
     await reader.loadDictionary();
     // Cold, through a lease: the descriptor and the entry's header are charged to the cache while
-    // it is held (#70 round 9 review: the header stays with the entry, pinned or not).
+    // it is held (the header stays with the entry, pinned or not).
     expect(memory.used - before).toBe(ENTRY_OVERHEAD + PAGE_DESCRIPTOR_BYTES);
     reader.close();
     expect(memory.used - before).toBe(entry.length + ENTRY_OVERHEAD + PAGE_DESCRIPTOR_BYTES);

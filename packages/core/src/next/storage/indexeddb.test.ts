@@ -230,8 +230,7 @@ describe("simulated IndexedDB", () => {
   });
 });
 
-/** Each finding of review B1-p2c, kept as tests. */
-describe("review B1-p2c: IndexedDB epochs, fencing, batching and empty ranges", () => {
+describe("IndexedDB epochs, fencing, batching and empty ranges", () => {
   const setEpoch = (disk: SimDisk, value: unknown) =>
     simIndexedDb(disk).transaction(["meta"], "readwrite", "strict", (tx) => {
       tx.store("meta").put("epoch", value);

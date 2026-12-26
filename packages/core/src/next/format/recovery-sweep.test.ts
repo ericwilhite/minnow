@@ -479,7 +479,7 @@ async function workload(
 ): Promise<void> {
   requestSequence = 0;
   const commit = (b: Body, parts = 1) => toy.commit(b, parts, snapshots, acknowledged);
-  // Create and insert in one transaction (review A1-2 finding 4).
+  // Create and insert in one transaction.
   await commit(tx([{ kind: "createTable", tableId: 1 }, insert(1, 1, rows("a", 2))], true));
   await commit(tx([{ kind: "createTable", tableId: 2 }]));
   await commit(tx([insert(1, 1, ["m1"]), insert(2, 1, ["m2"])], true));
@@ -554,7 +554,7 @@ async function workload(
   );
   await toy.flushTable(3);
   // A large commit, then a DROP of its table, then a checkpoint covering the drop while the log
-  // still holds the large commit (review A1-4 finding 1); writes and reopens follow.
+  // still holds the large commit; writes and reopens follow.
   await commit(tx([{ kind: "createTable", tableId: 6 }, insert(6, 1, ["p"])]));
   const third = await toy.stage(6, 503, rows("Q", 9));
   await commit(

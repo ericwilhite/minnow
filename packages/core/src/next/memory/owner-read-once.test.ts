@@ -1,6 +1,6 @@
 /**
- * An owner's grant list is read once a pass, guarded, in the safety order too (#71 r11 review P3,
- * in R*): read again, unguarded, a throw escaped through an unrelated release.
+ * An owner's grant list is read once a pass, guarded, in the safety order too (R*):
+ * if read again unguarded, a throw would escape through an unrelated release.
  *
  * Law (the callback-fault contract, `GovernorCallbackError`; `LentHoldings.grants` may be computed
  * when read): a callback that throws refuses its own request, typed, and never escapes through

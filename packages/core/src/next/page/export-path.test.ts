@@ -1,5 +1,5 @@
 /**
- * Increment 9's export read path:
+ * The export read path:
  * - the writer starts every page, dictionary page and directory at an 8-byte offset of its
  *   extent (page/writer.ts `appendTo`), so pages read together into one buffer are viewed in
  *   place by typed arrays;
@@ -432,7 +432,7 @@ describe.each(SEEDS)("export read path (seed %i)", (seed) => {
           }
           const closed = (picks[1] ?? 0) % 3 === 0 ? readers.length - 1 : -1;
           const loads = readers.map((reader, k) => ({ reader, pages: wanted[k] ?? [] }));
-          // Readers named more than once, with overlapping pages (review B2-p2i #3): the
+          // Readers named more than once, with overlapping pages: the
           // requests merge, each page is installed once, and every charge comes back.
           for (const [k, reader] of readers.entries()) {
             const pages = wanted[k] ?? [];

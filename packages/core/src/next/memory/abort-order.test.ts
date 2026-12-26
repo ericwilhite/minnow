@@ -1,9 +1,8 @@
 /**
  * An admission whose signal aborts is withdrawn while it is still queued, even when an earlier
- * listener of that signal releases memory and its drain would serve it (#71 r9 review P2, "an
- * earlier listener can serve a queued request after its signal has aborted").
+ * listener of that signal releases memory and its drain would serve it.
  *
- * Law (lead ruling 2026-11-30, memory/README.md "Cancellation ends a reopen wait"; `waitOnly`):
+ * Law (memory/README.md "Cancellation ends a reopen wait"; `waitOnly`):
  * cancellation ends a wait, never an admission that fits: one that fits when it is made is served
  * even with its signal already aborted, one served before the abort is kept, and one still queued
  * when the abort arrives is withdrawn with the caller's reason. The governor checks the signal at

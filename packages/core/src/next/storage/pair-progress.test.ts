@@ -1,5 +1,5 @@
 /** Prepaid scalar pair fast paths must not create one scheduler turn or view per in-frame pair.
- * Authority: ExtentPairs.next/ExtentPairWriter.append's synchronous return contracts and R23.5.
+ * Authority: ExtentPairs.next/ExtentPairWriter.append's synchronous return contracts and cooperative yielding.
  * Actual native I/O and shared-clock boundaries still suspend; all ownership checks remain.
  */
 import fc from "fast-check";

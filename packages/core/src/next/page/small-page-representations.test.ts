@@ -1,6 +1,6 @@
 /** Small-page writes must preserve source values, even when out-of-bounds scalar stores
  * would silently disappear. Cases run independently: a throwing wide copy cannot hide a
- * completed, wrong safe-interval or decimal write (B2-p2m review #1).
+ * completed, wrong safe-interval or decimal write.
  */
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";

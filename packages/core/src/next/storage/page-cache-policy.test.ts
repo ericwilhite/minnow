@@ -1,5 +1,5 @@
 /**
- * The page cache's eviction policy under one-pass reads (review B2-p2h #1). Law
+ * The page cache's eviction policy under one-pass reads. Law
  * (storage/extents.ts `ReadOptions.once` / `PeekOptions.once`): a one-pass scan's hits are not
  * uses. Its pin must leave the entry's segment and recency exactly as they were, while an
  * ordinary use during that pin still counts.
@@ -157,8 +157,8 @@ describe.each(SEEDS)("one-pass reads leave the eviction order alone (seed %i)", 
   }, 120_000);
 });
 
-describe("one-pass reads leave the eviction order alone: the reviewer's cases", () => {
-  it("a once read of a demoted, formerly hot blob does not promote it again (the probe, inverted)", async () => {
+describe("one-pass reads leave the eviction order alone: pinned cases", () => {
+  it("a once read of a demoted, formerly hot blob does not promote it again", async () => {
     const pages = cache();
     const budget = countingBudget(Number.POSITIVE_INFINITY);
     for (const ref of refs.slice(0, 4)) (await pages.read([ref], { budget })).release();
