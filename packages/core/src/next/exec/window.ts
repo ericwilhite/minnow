@@ -3939,7 +3939,16 @@ class Evaluator implements Operator {
       const ends = scratch.ends.subarray(0, n);
       const framed = call.fn !== "lag" && call.fn !== "lead";
       if (framed || call.frame !== null)
-        yield* frameBounds(call.frame, ordered, peers, key, starts, ends, this.slice);
+        yield* frameBounds(
+          call.frame,
+          spec.functions,
+          ordered,
+          peers,
+          key,
+          starts,
+          ends,
+          this.slice,
+        );
       const exclude = call.frame?.exclude ?? "no-others";
       if (VALUE.has(call.fn)) {
         if (call.offsetValue !== undefined) continue;

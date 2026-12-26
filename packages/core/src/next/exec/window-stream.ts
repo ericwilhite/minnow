@@ -62,6 +62,8 @@ import {
   WINDOW_STEP_ROWS,
   floatRangeContains,
   membersOf,
+  negativeOffset,
+  readsEndFirst,
   WindowError,
   type Frame,
   type FrameBound,
@@ -150,6 +152,8 @@ function needsCount(call: StreamFunction, ordered: boolean): boolean {
 /** One INTERVAL frame bound's targets by ring row (window-interval.ts). */
 interface RowTargets {
   readonly next: IntervalTarget;
+  /** The first row that `next` overflowed at; `values` holds the target before it. */
+  overflowRow: number;
   values: Float64Array;
   /** Exact targets, live with `#keyBig`. */
   big: bigint[] | null;
@@ -162,6 +166,8 @@ interface CallState {
   /** A one-row NULL of the call's type (made once, for the gathers of NULL results). */
   nullValue?: Vector;
   readonly frame: Frame;
+  /** Which bound's error comes first on one row. */
+  readonly endFirst: boolean;
   readonly exact: boolean;
   /** SUM / AVG keep cumulative sums; COUNT only counts. */
   readonly sums: boolean;
@@ -305,6 +311,8 @@ export class PartitionStream {
   readonly #ranged: boolean;
   /** The first key's kind when a frame has an INTERVAL offset: `#key` then holds microseconds. */
   readonly #temporal: TemporalKey | null;
+  /** The first row whose date no timestamp can hold: an INTERVAL frame edge cannot pass it. */
+  #farRow = Number.POSITIVE_INFINITY;
   #defaultRow: WindowOwner<Uint16Array> | null = null;
   /** Bigint ring arrays live (each charged BIGINT_BYTES a ring slot). */
   #bigArrays = 0;
@@ -359,6 +367,7 @@ export class PartitionStream {
         call,
         decimal,
         frame,
+        endFirst: readsEndFirst(spec.functions, frame),
         exact: call.fn === "count" || call.fn === "count_star" || integral(type),
         sums: call.fn === "sum" || isFloat8Final(call.fn),
         extremes: call.fn === "min" || call.fn === "max",
@@ -400,6 +409,7 @@ export class PartitionStream {
                   index === 1,
                   spec.orderBy[0]?.direction === "desc",
                 ),
+                overflowRow: Number.POSITIVE_INFINITY,
                 values: new Float64Array(0),
                 big: null,
               },
@@ -844,7 +854,10 @@ export class PartitionStream {
         columns[this.#orderColumns[0] ?? 0] ?? nullConstant({ kind: "int32", bits: 32 }, 1),
         r,
       );
-      if (this.#temporal !== null) key.value = keyMicros(this.#temporal, key.value, key.big);
+      if (this.#temporal !== null) {
+        key.value = keyMicros(this.#temporal, key.value, key.big);
+        if (key.ok && Number.isNaN(key.value)) this.#farRow = Math.min(this.#farRow, j);
+      }
       this.#key[at] = key.value;
       this.#keyOk[at] = key.ok ? 1 : 0;
       if (this.#temporal !== null) this.#setTargets(at, key);
@@ -915,7 +928,11 @@ export class PartitionStream {
     for (const s of this.#calls)
       for (const target of s.targets) {
         if (target === null) continue;
-        if (key.ok) target.next.next(key.value, key.big);
+        if (key.ok) {
+          target.next.next(key.value, key.big);
+          if (target.next.overflowed)
+            target.overflowRow = Math.min(target.overflowRow, this.#base + at);
+        }
         target.values[at] = key.ok ? target.next.value : 0;
         exact ||= key.ok && pastSafe(target.next.value);
       }
@@ -978,11 +995,11 @@ export class PartitionStream {
       }
       const offset = b.offset;
       if (offset === null) throw new WindowError("frame offset must not be null", "22004");
-      if (
-        (frame.unit !== "range" || this.#keyOk[i - this.#base] === 1) &&
-        (offset < 0 || Number.isNaN(offset))
-      )
-        throw new WindowError("frame offset must not be negative or NaN", "22013");
+      if (frame.unit !== "range" || this.#keyOk[i - this.#base] === 1) {
+        if (b.interval !== undefined && Number.isNaN(this.#key[i - this.#base]))
+          throw targetOverflow();
+        if (offset < 0 || Number.isNaN(offset)) throw negativeOffset();
+      }
       const sign = b.kind === "preceding" ? -1 : 1;
       if (frame.unit === "rows") {
         const at = i + sign * offset;
@@ -1010,21 +1027,29 @@ export class PartitionStream {
         return st < 0 ? null : st;
       }
       const target = s.targets[end ? 1 : 0];
-      if (target !== null && target !== undefined)
-        return this.#targetBound(i, target, end, this.#groupStart(g), this.#groupEnd(g));
-      return this.#rangeBound(i, sign * offset, end, this.#groupStart(g), this.#groupEnd(g));
+      const edge =
+        target !== null && target !== undefined
+          ? this.#targetBound(i, target, end, this.#groupStart(g), this.#groupEnd(g))
+          : this.#rangeBound(i, sign * offset, end, this.#groupStart(g), this.#groupEnd(g));
+      // A search that ends at the ring's own edge found no row before it. `#keepFrom` drops rows
+      // that an edge can still reach only from the first peer group: the edge is before that.
+      if (this.#base > 0 && edge === (end ? this.#base - 1 : this.#base)) return end ? -1 : 0;
+      return edge;
     }
   }
 
   /**
    * Frame bounds of row i for a state: [s, e] (e may be n − 1 past the rows read when the
-   * count is known), or null when not known yet.
+   * count is known), or null when not known yet. PostgreSQL has settled the first bound, or
+   * raised its error, before it looks at the second.
    */
   #bounds(s: CallState, i: number): [number, number] | null {
-    const a = this.#bound(s, i, s.frame.start, false);
-    const b = this.#bound(s, i, s.frame.end, true);
-    if (a === null || b === null) return null;
-    return [a, b];
+    const { start, end } = s.frame;
+    const first = this.#bound(s, i, s.endFirst ? end : start, s.endFirst);
+    if (first === null) return null;
+    const second = this.#bound(s, i, s.endFirst ? start : end, !s.endFirst);
+    if (second === null) return null;
+    return s.endFirst ? [second, first] : [first, second];
   }
 
   /** `#rangeBound` for an INTERVAL offset: a search of the sorted keys for row i's own target. */
@@ -1039,8 +1064,13 @@ export class PartitionStream {
     if (this.#keyOk[at] !== 1) return end ? (pe < 0 ? null : pe) : ps;
     const target = targets.values[at] ?? 0;
     if (Number.isNaN(target)) throw targetOverflow();
+    const overflowed = i >= targets.overflowRow;
     // The row's own key: its peers' edge, whatever peers have left the ring.
-    if (target === this.#key[at] && !pastSafe(target)) return end ? (pe < 0 ? null : pe) : ps;
+    if (!overflowed && target === this.#key[at] && !pastSafe(target)) {
+      // PostgreSQL compares the row after the peers too.
+      if (end && pe + 1 === this.#farRow) throw targetOverflow();
+      return end ? (pe < 0 ? null : pe) : ps;
+    }
     const targetBig = targets.big?.[at] ?? 0n;
     const descending = this.spec.orderBy[0]?.direction === "desc";
     const nullLow = this.spec.orderBy[0]?.nulls === "first";
@@ -1058,7 +1088,7 @@ export class PartitionStream {
     };
     // The first ring row past the target (an end) or not before it (a start).
     let low = this.#base;
-    let high = this.#read;
+    let high = Math.min(this.#read, this.#farRow);
     while (low < high) {
       const middle = (low + high) >>> 1;
       const order = cmp(middle);
@@ -1066,8 +1096,29 @@ export class PartitionStream {
       else high = middle;
     }
     if (low >= this.#read && !this.#ended) return null;
+    // PostgreSQL compares row `low`, where the edge stops, with this row's own target.
+    if (low < this.#read && this.#keyOk[low - this.#base] === 1)
+      if (overflowed || low === this.#farRow) throw targetOverflow();
     if (end) return low - 1;
     return low >= this.#read ? this.#total() : low;
+  }
+
+  /** The first ring row of row j's peers. */
+  #peersFrom(j: number): number {
+    const at = j - this.#base;
+    const group = this.#group[at] ?? 0;
+    // Most groups are one row.
+    if (at === 0 || this.#group[at - 1] !== group) return j;
+    return Math.max(this.#base, this.#groupStart(group));
+  }
+
+  /** The last ring row of row j's peers. */
+  #peersTo(j: number): number {
+    const at = j - this.#base;
+    const group = this.#group[at] ?? 0;
+    if (j + 1 >= this.#read || this.#group[at + 1] !== group) return j;
+    const end = this.#groupEnd(group);
+    return end < 0 ? this.#read - 1 : Math.min(end, this.#read - 1);
   }
 
   /** RANGE offset bound of row i (keys sorted along the direction; NULLs frame their peers). */
@@ -1095,16 +1146,16 @@ export class PartitionStream {
             end,
           );
     // Find either side of i: offsets leave NaN/infinity peers unchanged, so the boundary
-    // need not lie on the side of i suggested by the offset's sign.
+    // need not lie on the side of i suggested by the offset's sign. Peers have one key.
     let j = i;
     if (end) {
-      while (j >= this.#base && !contains(j)) j--;
-      while (j + 1 < this.#read && contains(j + 1)) j++;
+      while (j >= this.#base && !contains(j)) j = this.#peersFrom(j) - 1;
+      while (j + 1 < this.#read && contains(j + 1)) j = this.#peersTo(j + 1);
       if (j + 1 >= this.#read && !this.#ended) return null;
       return j;
     }
-    while (j > this.#base && contains(j - 1)) j--;
-    while (j < this.#read && !contains(j)) j++;
+    while (j > this.#base && contains(j - 1)) j = this.#peersFrom(j - 1);
+    while (j < this.#read && !contains(j)) j = this.#peersTo(j) + 1;
     if (j >= this.#read) return this.#ended ? this.#total() : null;
     return j;
   }
@@ -1127,25 +1178,24 @@ export class PartitionStream {
       const v = (keys[j - this.#base] ?? 0n) * dir;
       return v < target ? -1 : v > target ? 1 : 0;
     };
-    const okAt = (j: number) => j >= this.#base;
     if (end) {
       if (delta >= 0) {
         let j = i;
-        while (j + 1 < this.#read && okAt(j + 1) && cmp(j + 1) <= 0) j++;
+        while (j + 1 < this.#read && cmp(j + 1) <= 0) j = this.#peersTo(j + 1);
         if (j + 1 >= this.#read && !this.#ended) return null;
         return j;
       }
       let j = i;
-      while (j >= this.#base && (!okAt(j) || cmp(j) > 0)) j--;
-      return j < this.#base ? this.#base - 1 : j;
+      while (j >= this.#base && cmp(j) > 0) j = this.#peersFrom(j) - 1;
+      return j;
     }
     if (delta <= 0) {
       let j = i;
-      while (j - 1 >= this.#base && okAt(j - 1) && cmp(j - 1) >= 0) j--;
+      while (j > this.#base && cmp(j - 1) >= 0) j = this.#peersFrom(j - 1);
       return j;
     }
     let j = i;
-    while (j < this.#read && (!okAt(j) || cmp(j) < 0)) j++;
+    while (j < this.#read && cmp(j) < 0) j = this.#peersTo(j) + 1;
     if (j >= this.#read) return this.#ended ? this.#total() : null;
     return j;
   }
@@ -1156,7 +1206,9 @@ export class PartitionStream {
     if (exclude === "no-others" || exclude === "current-row")
       return membersOf(exclude, i, a, b, i, i, out);
     const g = this.#groupOf(i);
-    const end = s.decimal !== null && !this.#ordered ? this.#decimalRows - 1 : this.#groupEnd(g);
+    let end = s.decimal !== null && !this.#ordered ? this.#decimalRows - 1 : this.#groupEnd(g);
+    // The rows read since an open group began are its peers, and the frame has no later one.
+    if (end < 0) end = this.#read - 1;
     return membersOf(exclude, i, a, b, this.#groupStart(g), end, out);
   }
 
@@ -1187,16 +1239,16 @@ export class PartitionStream {
       }
       const bounds = this.#bounds(s, i);
       if (bounds === null) return false;
-      if (s.decimal !== null) {
-        if (
-          this.#ordered &&
-          (s.frame.exclude === "group" || s.frame.exclude === "ties") &&
-          this.#groupEnd(this.#groupOf(i)) < 0
-        )
-          return false;
-        continue;
-      }
-      if (s.frame.exclude !== "no-others" && this.#groupEnd(this.#groupOf(i)) < 0) return false;
+      // Every row read since an open peer group began is in it: excluding the group needs its
+      // end only for a frame that goes on past the rows read.
+      if (
+        (s.frame.exclude === "group" || s.frame.exclude === "ties") &&
+        (s.decimal === null || this.#ordered) &&
+        bounds[1] >= this.#read &&
+        this.#groupEnd(this.#groupOf(i)) < 0
+      )
+        return false;
+      if (s.decimal !== null) continue;
       // A value function needs its member row itself (read, or the partition's last row).
       if (VALUE.has(fn) && !this.#ended) {
         const target = this.#target(s, i, bounds);
@@ -1208,6 +1260,19 @@ export class PartitionStream {
         return false;
     }
     return true;
+  }
+
+  /**
+   * The first row that a frame edge needs, now or for a later row, when its cumulative values
+   * are those of `row`. An edge not known yet (null) is past the rows read. An edge of whole peer
+   * groups that is before the partition needs no row now, and a later one needs none before the
+   * end of the first group.
+   */
+  #edgeRow(unit: Frame["unit"], row: number | null): number {
+    if (row === null) return this.#read;
+    if (row >= 0 || unit === "rows") return row;
+    const first = this.#groupEnd(0);
+    return first < 0 ? this.#read : first;
   }
 
   /** The earliest row any call needs for row i (the ring keeps rows from there). */
@@ -1238,12 +1303,14 @@ export class PartitionStream {
       // Indexed numeric input is not kept in the ring. ROWS bounds need only row addresses;
       // the current peer metadata remains live for EXCLUDE GROUP/TIES.
       if (s.decimal !== null && s.frame.unit === "rows") continue;
-      if (s.frame.exclude !== "no-others") keep = Math.min(keep, ps - 1);
+      const { exclude, unit } = s.frame;
       // An end behind the row (… PRECEDING): its row holds the cumulative values read for it.
-      if (s.frame.end.kind === "preceding") {
-        const end = this.#bound(s, i, s.frame.end, true);
-        keep = Math.min(keep, end ?? this.#base);
-      }
+      if (s.frame.end.kind === "preceding")
+        keep = Math.min(keep, this.#edgeRow(unit, this.#bound(s, i, s.frame.end, true)));
+      // Excluding or keeping one row, or a peer group, splits the frame at the row before it.
+      if (exclude === "current-row" || exclude === "ties") keep = Math.min(keep, i - 1);
+      if (exclude === "group" || exclude === "ties")
+        keep = Math.min(keep, this.#edgeRow("groups", ps - 1));
       if (s.frame.start.kind === "unbounded-preceding") continue;
       // A start ahead of the row needs nothing before it (but the row before, for differences).
       if (s.frame.start.kind === "following" && s.frame.unit === "rows") {
@@ -1251,10 +1318,9 @@ export class PartitionStream {
         continue;
       }
       // RANGE/GROUPS FOLLOWING can still start at an earlier peer (zero offsets, NaN
-      // or infinity). Retain its actual prefix boundary, not merely i - 1. An unknown
-      // start conservatively keeps everything read so far.
+      // or infinity). Retain its actual prefix boundary, not merely i - 1.
       const start = this.#bound(s, i, s.frame.start, false);
-      keep = Math.min(keep, start === null ? this.#base : start - 1);
+      keep = Math.min(keep, this.#edgeRow(unit, start === null ? null : start - 1));
     }
     return Math.max(this.#base, Math.min(Math.max(0, keep), this.#read));
   }
