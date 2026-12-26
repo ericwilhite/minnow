@@ -21,7 +21,7 @@ import {
 } from "../src/next/storage/opfs.js";
 import { openIndexedDb, type IdbDatabaseLike } from "../src/next/storage/idb-like.js";
 import { createIndexedDbBackend } from "../src/next/storage/indexeddb.js";
-import { chooseBackend } from "../src/next/storage/select.js";
+import { chooseBackend, encodeLegacySegment } from "../src/next/storage/select.js";
 import { runIdbScenarios } from "../src/next/storage/idb-scenarios.js";
 import { SimDisk } from "../src/next/storage/sim-disk.js";
 import { simIndexedDb } from "../src/next/storage/sim-idb.js";
@@ -62,6 +62,11 @@ export type NextStorageRequest = {
   | { readonly op: "listed-reopen-close" }
   | { readonly op: "conformance"; readonly prefix: string }
   | { readonly op: "choose"; readonly name?: string }
+  | {
+      readonly op: "seed-legacy-opfs";
+      readonly name: string;
+      readonly files: Record<string, string>;
+    }
   | { readonly op: "idb-scenarios" }
   | { readonly op: "publish-loop"; readonly dir: string; readonly rounds: number }
   | {
@@ -574,6 +579,38 @@ async function handle(request: NextStorageRequest): Promise<unknown> {
   store = request.store ?? "opfs";
   serializeIdb = request.serialize ?? true;
   switch (request.op) {
+    case "seed-legacy-opfs": {
+      const root = await navigator.storage.getDirectory();
+      const legacyNs = await root.getDirectoryHandle("minnowdb", { create: true });
+      const legacyDir = await legacyNs.getDirectoryHandle(encodeLegacySegment(request.name), {
+        create: true,
+      });
+      for (const [filePath, base64] of Object.entries(request.files)) {
+        const relative = filePath.replace(/^minnowdb\/native-fixture\//u, "");
+        const parts = relative.split("/");
+        let dir = legacyDir;
+        for (const segment of parts.slice(0, -1)) {
+          dir = await dir.getDirectoryHandle(segment, { create: true });
+        }
+        const fileName = parts.at(-1);
+        if (fileName === undefined) continue;
+        const binary = atob(base64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+        const fileHandle = (await dir.getFileHandle(fileName, {
+          create: true,
+        })) as unknown as OpfsFileHandleLike;
+        const sync = await fileHandle.createSyncAccessHandle();
+        try {
+          sync.truncate(0);
+          sync.write(bytes, { at: 0 });
+          sync.flush();
+        } finally {
+          sync.close();
+        }
+      }
+      return { ok: true };
+    }
     case "choose": {
       try {
         const chosen = await chooseBackend(request.name ?? `choose-${String(Date.now())}`);

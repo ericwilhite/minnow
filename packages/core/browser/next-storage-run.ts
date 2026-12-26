@@ -4,8 +4,6 @@ import { OPFS_FILE_NAMES } from "../src/next/storage/opfs.js";
  * Page side of the rebuild core's storage browser suite (browser-tests/next-storage.spec.ts):
  * spawns next-storage-worker.ts workers, kills them mid-publish, and verifies from fresh ones.
  */
-import { column, schema, table } from "../src/index.js";
-import { MinnowDatabaseClient } from "../src/engine/client.js";
 import type {
   ChaosExpect,
   ChaosInjection,
@@ -502,20 +500,36 @@ export async function runIdbDifferential(): Promise<{ real: unknown; simulated: 
 }
 
 /**
- * The pre-reset engine creates a database (in OPFS or IndexedDB) and writes a row; then
- * `chooseBackend` for the same name must refuse with `LegacyDataError` and create nothing.
+ * Hydrates a frozen 0.x database image (in OPFS or IndexedDB); then `chooseBackend` for the same
+ * name must refuse with `LegacyDataError` and create nothing.
  */
 export async function runLegacyDetection(kind: "opfs" | "indexeddb"): Promise<ChooseResult> {
   const name = `legacy-${kind}-${crypto.randomUUID()}`;
-  const store =
-    kind === "indexeddb" ? { kind: "indexeddb" as const, name } : { kind: "opfs" as const, name };
-  const client = new MinnowDatabaseClient(
-    new Worker(new URL("./legacy-worker.ts", import.meta.url), { type: "module" }),
-    { store },
-  );
-  await client.migrate(schema([table("notes", { id: column.integer().unique() })]));
-  await client.execute("INSERT INTO notes VALUES (1)");
-  await client.close({ terminateWorker: true });
+  if (kind === "opfs") {
+    const response = await fetch("/packages/core/format-fixtures/opfs-layout13.json");
+    if (!response.ok)
+      throw new Error(`Cannot fetch opfs-layout13.json (${String(response.status)})`);
+    const fixture = (await response.json()) as { files: Record<string, string> };
+    await withWorker((worker) =>
+      worker.call({ op: "seed-legacy-opfs", name, files: fixture.files }),
+    );
+  } else {
+    const response = await fetch("/packages/core/format-fixtures/block2-snapshot3.minnow");
+    if (!response.ok)
+      throw new Error(`Cannot fetch block2-snapshot3.minnow (${String(response.status)})`);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open(name, 8);
+      request.onupgradeneeded = () => {
+        for (const storeName of ["catalog", "manifests", "blocks"]) {
+          request.result.createObjectStore(storeName).put({ bytes }, "frozen-artifact");
+        }
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error ?? new Error("Cannot seed legacy IndexedDB"));
+    });
+    db.close();
+  }
   return runChoose(name);
 }
 

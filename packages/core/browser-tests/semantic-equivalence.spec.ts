@@ -18,7 +18,7 @@ for (const kind of ["indexeddb", "opfs"] as const) {
   });
 }
 
-// The dispose acknowledgement precedes OpfsBlockStore's asynchronous handle drain.
+// Closing an OPFS owner starts asynchronous handle drain.
 // Native locks and a checkpoint byte make termination-before-drain fail deterministically,
 // even on browsers which happen to release killed-worker file handles quickly.
 for (const seed of seedsFor("semantic-worker-cleanup", [47077, 47078])) {
