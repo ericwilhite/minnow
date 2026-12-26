@@ -152,6 +152,43 @@ describe("errors as values", () => {
     expect(error.message.length).toBeLessThan(2_000);
   });
 
+  it("asks for memory at a batch only for more error text than it holds from the start", () => {
+    const live: number[] = [];
+    const charge = {
+      allocate: (bytes: number) => live.push(bytes) > 0,
+      free: (bytes: number) => void live.push(-bytes),
+    };
+    const arena = new OutputArena(charge, 64);
+    const raising = (message: (row: number) => string): Compiled => ({
+      type: I32,
+      evaluate: (_, selection) => {
+        throw new ExecutionError(message(rowsIn(selection)[0] ?? 0), "NO", "22000");
+      },
+    });
+    const batch = batchOf([numbers(I32, Array<number>(64).fill(1))]);
+    const one = compileKept(
+      "keep_error",
+      "one",
+      () => raising(() => "\u20ac".repeat(9_000)),
+      arena,
+    );
+    const many = compileKept(
+      "keep_error",
+      "many",
+      () => raising((row) => String(row).repeat(500)),
+      arena,
+    );
+    const held = arena.bytes;
+    live.length = 0;
+    one.evaluate(batch, null);
+    expect(live).toEqual([]);
+    many.evaluate(batch, null);
+    expect(live).toHaveLength(1);
+    expect(arena.bytes).toBeGreaterThan(held + 40_000);
+    arena.retireVarlen();
+    expect(arena.bytes).toBe(held);
+  });
+
   it("computes a constant that raises for no active row", () => {
     const x = call("div", I32, col(0, I32), col(1, I32));
     const none = { rows: new Uint16Array(0), count: 0 };

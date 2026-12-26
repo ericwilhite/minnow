@@ -41,6 +41,8 @@ import {
 const TEXT: PhysicalType = { kind: "text" };
 /** Characters of a message that are kept: it may quote a whole value. */
 const MESSAGE_LENGTH = 1024;
+/** Bytes of text that every `keep_error` holds: enough for one error of any length. */
+const TEXT_BYTES = 4096;
 
 /** Whether `error` tells something about a row's values, not about the statement's means. */
 export const isDataError = (error: unknown): error is ExecutionError =>
@@ -200,11 +202,13 @@ class KeepValueNode implements Compiled {
 class KeepErrorNode implements Compiled {
   readonly type = TEXT;
   readonly #null = nullConstant(TEXT);
+  /** Bytes taken beside `TEXT_BYTES`. */
   #bytes = 0;
   constructor(
     readonly node: KeptNode,
     readonly arena: OutputArena,
   ) {
+    arena.take(TEXT_BYTES);
     arena.onVarlenRetire(() => {
       this.#release();
     });
@@ -235,8 +239,9 @@ class KeepErrorNode implements Compiled {
     const offsets = new Int32Array(texts.length + 1);
     for (const [k, text] of texts.entries()) offsets[k + 1] = (offsets[k] ?? 0) + utf8Length(text);
     const size = offsets[texts.length] ?? 0;
-    this.arena.take(size);
-    this.#bytes = size;
+    const more = Math.max(0, size - TEXT_BYTES);
+    if (more > 0) this.arena.take(more);
+    this.#bytes = more;
     const bytes = new Uint8Array(size);
     for (const [k, text] of texts.entries())
       encodeUtf8Into(text, bytes.subarray(offsets[k]), (offsets[k + 1] ?? 0) - (offsets[k] ?? 0));
