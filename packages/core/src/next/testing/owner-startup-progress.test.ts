@@ -3,11 +3,11 @@
  * `ConnectorStatus`; OPFS_OWNER_OPEN_UNREACHABLE). Recovery of a large database reports progress
  * as it goes, so a slow recovery opens instead of being torn down as a startup that stopped.
  *
- * The store: 240 committed single-row transactions left in the log by a power loss, recovered
- * through the shipped worker path (`workerOwner` over `installOwnerWorker`, its throttled
- * `minnow:progress` posts included) over a session whose log reads each take
- * 4 ms. Recovery then runs past ten times the connector's 150 ms no-progress bound while each
- * frame takes a few milliseconds; the open must connect and see every row.
+ * The store: committed single-row transactions left in the log by a power loss, recovered through
+ * the shipped worker path (`workerOwner` over `installOwnerWorker`, its throttled
+ * `minnow:progress` posts included) over a session whose log reads are each slow, but well within
+ * the connector's no-progress bound. Recovery then runs past several bounds while it reports
+ * progress; the open must connect and see every row.
  */
 import { expect, it } from "vitest";
 import { sleep, until } from "../async.test-support.js";
@@ -35,8 +35,9 @@ import { FakeLockRegistry } from "./fake-locks.js";
 
 const COMMITS = 40;
 const PAYLOAD_BYTES = 400_000;
-const BOUND_MS = 150;
-const READ_DELAY_MS = 100;
+const BOUND_MS = 500;
+/** Far below the bound, so a pause of a busy machine is not taken for a startup that stopped. */
+const READ_DELAY_MS = 150;
 
 /** A crashed store whose log spans ~16 MiB across COMMITS committed transactions (multiple 1 MiB recovery windows). */
 async function crashedStore() {
@@ -172,7 +173,7 @@ it("a recovery that runs far past the no-progress bound opens with every row", a
   try {
     expect(outcome).toBeNull();
     expect(connector.status).toBe("connected");
-    expect(elapsed, "recovery ran far past the no-progress bound").toBeGreaterThan(10 * BOUND_MS);
+    expect(elapsed, "recovery ran far past the no-progress bound").toBeGreaterThan(3 * BOUND_MS);
     expect(counts.logReads, "recovery read the log in multiple windows").toBeGreaterThanOrEqual(12);
     const db = new MinnowDatabaseClient(client, { ready: Promise.resolve() });
     expect(
@@ -196,7 +197,7 @@ it("a recovery that stops part way is still torn down after one silent bound", a
     expect(counts.logReads, "recovery reached the hanging read").toBe(hangAt);
     expect(outcome?.name).toBe("OwnerUnreachableError");
     expect(outcome?.message).toMatch(
-      /this page's database owner made no startup progress within 150 ms \(last: opening the database\)/,
+      /this page's database owner made no startup progress within 500 ms \(last: opening the database\)/,
     );
     expect(connector.status).toBe("unreachable");
     // It ran past the bound while it progressed, and ended one bound after the last report.

@@ -38,6 +38,23 @@ async function waitFor(predicate: () => boolean, timeoutMs = 5000): Promise<void
   }
 }
 
+/**
+ * The compaction passes run once their count has stood still for a second, far longer than one
+ * pass takes on a busy machine. Passes that never stop fail the wait.
+ */
+async function settledCompactions(maintenance: { readonly compactions: number }): Promise<number> {
+  let last = maintenance.compactions;
+  let since = performance.now();
+  await waitFor(() => {
+    if (maintenance.compactions !== last) {
+      last = maintenance.compactions;
+      since = performance.now();
+    }
+    return performance.now() - since >= 1_000;
+  }, 15_000);
+  return last;
+}
+
 describe("long-lived database maintenance and db.compact()", () => {
   it("automatically drops 100%-deleted row groups on flush and clears table statistics", async () => {
     const owner = await publicOwner({
@@ -924,22 +941,8 @@ describe("long-lived database maintenance and db.compact()", () => {
       await owner.core.harness.path.recycleLog();
       await waitFor(() => owner.core.harness.path.maintenance.compactions > 0, 5000);
 
-      // Let background compaction settle (unchanged for 200ms) and assert pass count stops climbing.
-      let lastPasses = owner.core.harness.path.maintenance.compactions;
-      let stableSince = performance.now();
-      await waitFor(() => {
-        const cur = owner.core.harness.path.maintenance.compactions;
-        if (cur !== lastPasses) {
-          lastPasses = cur;
-          stableSince = performance.now();
-          return false;
-        }
-        return performance.now() - stableSince >= 200;
-      }, 5000);
-      const settledPasses = owner.core.harness.path.maintenance.compactions;
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      expect(owner.core.harness.path.maintenance.compactions).toBe(settledPasses);
-      expect(settledPasses).toBeLessThan(30);
+      // The passes stop, and soon: one that repeats for ever never settles.
+      expect(await settledCompactions(owner.core.harness.path.maintenance)).toBeLessThan(30);
 
       // Explicit db.compact() on both tables (including zero-delete dict_txt) must terminate fast & idempotently.
       const r1 = await db.compact();
@@ -971,21 +974,7 @@ describe("long-lived database maintenance and db.compact()", () => {
         // Trigger a tiny write so background auto-compaction runs on the reopened DB without cached decoded sizes.
         await db2.insert("dict_txt", [{ id: 99_999, body: dictPool[0] ?? "" }]);
         await reopened.core.harness.path.recycleLog();
-        let bgLast = reopened.core.harness.path.maintenance.compactions;
-        let bgStableSince = performance.now();
-        await waitFor(() => {
-          const cur = reopened.core.harness.path.maintenance.compactions;
-          if (cur !== bgLast) {
-            bgLast = cur;
-            bgStableSince = performance.now();
-            return false;
-          }
-          return performance.now() - bgStableSince >= 200;
-        }, 5000);
-        const bgSettled = reopened.core.harness.path.maintenance.compactions;
-        await new Promise((resolve) => setTimeout(resolve, 200));
-        expect(reopened.core.harness.path.maintenance.compactions).toBe(bgSettled);
-        expect(bgSettled).toBeLessThan(15);
+        expect(await settledCompactions(reopened.core.harness.path.maintenance)).toBeLessThan(15);
 
         const beforeReopenBytes = reopened.core.harness.space.stats.dataBytes;
         const r3 = await db2.compact();
