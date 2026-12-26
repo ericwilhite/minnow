@@ -47,6 +47,13 @@ const legacyIdbSnapshots = JSON.parse(
     "utf8",
   ),
 ) as Readonly<Record<string, LegacyIdbFixture>>;
+/** Stores the published 0.x packages wrote, by package version (`manifest.json`). */
+const releasedWriters = JSON.parse(
+  gunzipSync(readFileSync(new URL("released-writers.json.gz", legacyDirectory))).toString("utf8"),
+) as {
+  readonly indexedDb: Readonly<Record<string, LegacyIdbFixture>>;
+  readonly opfs: Readonly<Record<string, LegacyOpfsFixture>>;
+};
 const files = readdirSync(directory);
 const snapshots = files.filter((name) => name.endsWith(".minnow"));
 const frozen = files
@@ -173,7 +180,8 @@ for (const seed of seedsFor("next-legacy-refusal", [0xb201, 0xb202])) {
         reach.beginHistory();
         reach.reach(sync ? "sync" : "no sync");
         for (let marker = 5; marker <= 13; marker++) {
-          // O5 and O11 have no frozen artifact: synthesized markers, explicitly NOT older-writer fixtures.
+          // Synthesized markers where no layout fixture exists: O5 is refused from a published
+          // writer's tree below, and O11 was never released.
           const fixture = frozen.find((item) => item.layoutFormatVersion === marker) ?? frozen[0];
           if (fixture === undefined) throw new Error("Missing frozen OPFS fixture");
           const shim = new MemoryOpfs();
@@ -243,8 +251,8 @@ for (const seed of seedsFor("next-legacy-refusal", [0xb201, 0xb202])) {
           const bytes = new Uint8Array(readFileSync(new URL(source, directory)));
           for (let version = 1; version <= 8; version++) {
             const factory = new IDBFactory();
-            // Synthetic native schema wrappers carry genuine frozen snapshot bytes. Native I1–I7
-            // images are not in the corpus; the separate test below uses the actual shipped I8 writer.
+            // Synthetic native schema wrappers carry genuine frozen snapshot bytes; the images the
+            // published packages wrote are refused in their own test below.
             const db = await native(factory, name, version, (database) => {
               for (const store of ["catalog", "manifests", "blocks"])
                 database
@@ -333,6 +341,56 @@ it("verifies frozen legacy-0x fixture hashes and refuses frozen I8 and O13 datab
     expect(await factory.databases()).toEqual([{ name, version: 8 }]);
   }
 });
+
+it.each(Object.entries(releasedWriters.indexedDb))(
+  "refuses the IndexedDB store @minnowdb/core %s wrote, and the same store under a later schema version, unchanged",
+  async (_version, fixture) => {
+    expect(fixture.records.blocks?.length).toBeGreaterThan(0);
+    for (const schemaVersion of [fixture.schemaVersion, 99]) {
+      const factory = new IDBFactory();
+      await hydrateLegacyIdb(factory, "orders", { ...fixture, schemaVersion });
+      const before = await image(factory, "orders");
+      await refused(() => openNext("orders", null, false, factory), "indexeddb");
+      await refused(async () => {
+        (await openIndexedDb(factory, "orders")).close();
+      }, "indexeddb");
+      expect(await image(factory, "orders")).toEqual(before);
+      expect(await factory.databases()).toEqual([{ name: "orders", version: schemaVersion }]);
+    }
+  },
+);
+
+it.each(Object.entries(releasedWriters.opfs))(
+  "refuses the OPFS store @minnowdb/core %s wrote, whole or cut to any one of its files, unchanged",
+  async (_version, fixture) => {
+    const paths = Object.keys(fixture.files);
+    expect(paths.length).toBeGreaterThan(1);
+    for (const kept of [paths, ...paths.map((path) => [path])]) {
+      const shim = new MemoryOpfs();
+      await hydrateLegacyOpfs((path, bytes) => shim.writeFileBytes(path, bytes), "orders", {
+        ...fixture,
+        files: Object.fromEntries(kept.map((path) => [path, fixture.files[path] ?? ""])),
+      });
+      const before = await tree(shim.root);
+      const fault = () => {
+        throw new Error("a refusal must not write or delete");
+      };
+      shim.setWriteFault(fault);
+      shim.setDeleteFault(fault);
+      const factory = new IDBFactory();
+      await refused(() => openNext("orders", shim, true, factory), "opfs");
+      const directory = await (
+        await shim.root.getDirectoryHandle("minnowdb")
+      ).getDirectoryHandle("orders");
+      await refused(
+        () => createOpfsBackend({ name: "orders", directory, locks: new SimLocks() }).acquire(),
+        "opfs",
+      );
+      expect(await tree(shim.root)).toEqual(before);
+      expect(await factory.databases()).toEqual([]);
+    }
+  },
+);
 
 it("opens fresh stores and an unrelated bare-name IDB, without leaving probe databases", async () => {
   const factory = new IDBFactory();

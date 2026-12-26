@@ -31,7 +31,6 @@ import {
   type LegacyIdbFixture,
 } from "../storage/legacy-0x-fixtures.test-support.js";
 import { readSnapshotSummary } from "../format/snapshot.js";
-import { MemoryBackend } from "../storage/memory-store.js";
 import { clientLockName, hostLockName, ownerLockName } from "../owner/election.js";
 import { deleteHostLockName } from "../storage/owner-identity.js";
 import {
@@ -1088,10 +1087,29 @@ describe("minnow-core:* IndexedDB databases are classified by layout, never by n
           bytes: new Uint8Array(readFileSync(new URL(name, formatFixturesDir))),
         })),
     ];
-    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    const factory: IDBFactory = new FakeIdbFactory();
+    const db = await MinnowDatabase.open({
+      backend: createIndexedDbBackend({
+        database: () => openIndexedDb(factory, `${INDEXEDDB_PREFIX}keep`),
+        name: "keep",
+        locks: webLocks(new FakeLockRegistry().context()),
+      }),
+    });
+    /** Every stored log record, page and root; "meta" holds the log header a flush rewrites. */
+    const stored = async () => {
+      const [, stores] = JSON.parse(await idbImage(factory, `${INDEXEDDB_PREFIX}keep`)) as [
+        number,
+        Array<[string, unknown, unknown]>,
+      ];
+      return stores.filter(([store]) => store !== "meta");
+    };
     try {
       await db.execute("CREATE TABLE keep (id INTEGER PRIMARY KEY, label TEXT NOT NULL)");
       await db.execute("INSERT INTO keep VALUES (1, 'intact')");
+      const before = await stored();
+      expect(before.map(([store]) => store)).toEqual(
+        expect.arrayContaining(["data", "log", "roots"]),
+      );
       for (const snap of legacySnapshots) {
         expect(() => readSnapshotSummary(snap.bytes), snap.name).toThrow(
           snapshotErrors.LegacySnapshotError,
@@ -1099,6 +1117,7 @@ describe("minnow-core:* IndexedDB databases are classified by layout, never by n
         await expect(db.importSnapshot(snap.bytes), snap.name).rejects.toBeInstanceOf(
           snapshotErrors.LegacySnapshotError,
         );
+        expect(await stored(), snap.name).toEqual(before);
       }
       expect((await db.query("SELECT id, label FROM keep ORDER BY id")).rows()).toEqual([
         { id: 1, label: "intact" },
