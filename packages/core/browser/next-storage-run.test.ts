@@ -168,7 +168,7 @@ const PAUSED = new Error("worker paused after postMessage, before its next instr
 
 const ACKED: ChaosState = { round: 1, identity: "1:acked", generation: 1, flushed: 0 };
 
-describe("the observation barrier (finding 1)", () => {
+describe("the observation barrier", () => {
   it("a failure posted before the kill is reported, delivered 200 ms later", async () => {
     scenario = (worker) => {
       worker.post({ chaos: "intent", intent: { step: "publish", sequence: 1 } });
@@ -257,7 +257,7 @@ describe("the observation barrier (finding 1)", () => {
   });
 });
 
-describe("inside storage needs an open platform request (finding 2)", () => {
+describe("inside storage needs an open platform request", () => {
   const killedAt = async (requests: boolean) => {
     scenario = (worker) => {
       // After the test armed its kill (serial mode answers intents until then).
@@ -336,7 +336,7 @@ describe("inside storage needs an open platform request (finding 2)", () => {
   });
 });
 
-describe("the failure-path regression kills once the failure is posted (finding 3)", () => {
+describe("failure-path kill waits until the failure is posted", () => {
   for (const mode of ["terminate", "page"] as const)
     it(`${mode}: the injected failure, posted before the kill and delivered after, is reported`, async () => {
       scenario = (worker) => {

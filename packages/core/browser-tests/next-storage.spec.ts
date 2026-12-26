@@ -998,7 +998,7 @@ test.describe("rebuild core storage graceful step-down (the WebKit IndexedDB wed
 });
 
 // Opt-in because building a million independently allocated group extents writes ~4 GB.
-test.describe("R25 list reopen (Gate A, opt-in)", () => {
+test.describe("extent list reopen (Gate A, opt-in)", () => {
   for (const kind of ["opfs", "indexeddb"] as const)
     for (const groups of [100_000, 1_000_000])
       test(`${kind}, ${String(groups)} groups`, async ({ page, browserName }, info) => {

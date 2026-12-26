@@ -478,7 +478,7 @@ describe("parsed directories are charged", () => {
   });
 });
 
-describe("contracts round 5: ColumnChunk.data is the chunk's range inside its extent", () => {
+describe("ColumnChunk.data is the chunk's range inside its extent", () => {
   it("packed chunks start at nonzero offsets and read correctly, cold, cached and by gather", async () => {
     const rows = 3000;
     const columns: Array<{ type: PhysicalType; values: TestValue[] }> = [

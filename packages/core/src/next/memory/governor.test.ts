@@ -119,7 +119,7 @@ describe("memory governor: admission and progress", () => {
   });
 });
 
-describe("synchronous admission (ruling R14, ported from rebuild/exec 3ad7c99)", () => {
+describe("synchronous admission", () => {
   it("tryAdmit admits synchronously when it fits and never jumps a queue", async () => {
     const governor = new Governor(16 * MiB);
     const usable = 16 * MiB - governor.reserveBytes;
@@ -418,7 +418,7 @@ describe("suballocation inside admitted minimums (rule 4)", () => {
   });
 });
 
-describe("loan races (review A1-3 finding 3)", () => {
+describe("loan races", () => {
   const ticks = async (count: number) => {
     for (let i = 0; i < count; i++) await Promise.resolve();
   };

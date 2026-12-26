@@ -76,7 +76,7 @@ describe("declared numeric type names for lowering", () => {
       expect({ ...column, declaredTypeName: undefined }, name).toEqual(plain[name]);
   });
 
-  it("records VARCHAR(n) and CHAR(n) widths (R17.4)", () => {
+  it("records VARCHAR(n) and CHAR(n) widths", () => {
     const columns = compileWithDeclaredTypes(() =>
       createdColumns(
         "CREATE TABLE w (a VARCHAR(20), b CHARACTER VARYING(5), c CHAR(3), d CHAR, e CHARACTER, " +

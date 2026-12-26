@@ -274,7 +274,7 @@ describe("manifest metadata end to end", () => {
   });
 });
 
-describe("the chunk directory cache (R15.7)", () => {
+describe("the chunk directory cache", () => {
   it("parses a directory once; later opens are synchronous hits, charged while held", async () => {
     const space = new MemoryExtentSpace();
     const { roots } = await writeTable(space, 1, 20_000);

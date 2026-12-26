@@ -117,7 +117,7 @@ describe("the reviewer's double-execute probe (R12)", () => {
     expect(duplicate).toEqual(first);
   });
 
-  it("would run it twice if the statement were settled (the defect R12 fixes)", () => {
+  it("re-runs a duplicate if a statement was settled instead of completed", () => {
     const ledger = new RequestLedger();
     const identity: RequestIdentity = { ...inTransaction, sequence: 2 };
     expect(ledger.admit(identity, 10).kind).toBe("execute");
@@ -186,7 +186,7 @@ describe("the reviewer's double-execute probe (R12)", () => {
   });
 });
 
-describe("IdleTransactionTimer (R16.7)", () => {
+describe("IdleTransactionTimer", () => {
   afterEach(() => {
     vi.useRealTimers();
   });

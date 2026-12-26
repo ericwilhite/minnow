@@ -145,7 +145,7 @@ function referenceXxHash32(bytes: Uint8Array, seed: number): number {
   return (hash ^ (hash >>> 16)) >>> 0;
 }
 
-describe("xxHash32 word reads (ruling R15.8)", () => {
+describe("xxHash32 word reads", () => {
   // Derived with the reference CLI (`xxhsum -H0`, xxHash 0.8.4, seed 0) from the sanity buffer:
   // lengths either side of WORD_READ_BYTES, a stripe boundary, and a 1 MiB + 5 blob.
   it.each([

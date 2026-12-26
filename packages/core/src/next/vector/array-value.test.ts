@@ -64,7 +64,7 @@ const shapes = fc.oneof(
     .map(([a, b]) => ({ dimensions: [a, b], lowerBounds: [1, 0] })),
 );
 
-describe("array stored values (review A1-3 finding 1)", () => {
+describe("array stored values", () => {
   it.each(SEEDS)("round-trips every supported element type exactly (seed %i)", (seed) => {
     const reach = createReach(`array visitor ${String(seed)}`, ARRAY_VISITOR_REACH);
     for (const [type, element] of ELEMENTS)

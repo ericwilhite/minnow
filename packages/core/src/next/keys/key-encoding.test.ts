@@ -355,7 +355,7 @@ describe("key encoding consistency (generated)", () => {
   });
 });
 
-describe("what may be a persisted key (lead ruling, review A1-2 finding 3)", () => {
+describe("what may be a persisted key", () => {
   it("refuses arrays and JSON at DDL and makes enum indexes equality-only", () => {
     expect(() => indexKeyKind({ kind: "array", element: { kind: "int32", bits: 32 } })).toThrow(
       UnindexableTypeError,
@@ -653,7 +653,7 @@ describe("batched key encoding", () => {
   });
 });
 
-describe("batched key memory (review A1-3 finding 4)", () => {
+describe("batched key memory", () => {
   const MiB = 1 << 20;
   const textVector = (values: Uint8Array[]): FlatVector => {
     const builder = new VarlenBuilder(values.length, unlimited);

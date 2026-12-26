@@ -30,7 +30,7 @@ const SQL_TYPES: readonly SqlType[] = [
   "bytea",
 ];
 
-describe("the IR function table (ruling R17.5)", () => {
+describe("the IR function table", () => {
   it("maps every SQL type to a physical type and back", () => {
     for (const type of SQL_TYPES) expect(sqlTypeOf(physicalTypeOfSql(type))).toBe(type);
   });

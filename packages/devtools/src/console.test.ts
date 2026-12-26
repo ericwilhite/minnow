@@ -374,7 +374,7 @@ describe("copy and download", () => {
   });
 });
 
-describe("audit regressions: live, download and destroy", () => {
+describe("live query limits, downloads, and destroy lifecycle", () => {
   it("follows a SELECT with its own LIMIT as written, never with a second LIMIT", async () => {
     const subscribe = vi.fn(async () => ({ close: vi.fn() }));
     const h = harness({ extra: { liveQueries: () => ({ subscribe, close: vi.fn() }) } });
