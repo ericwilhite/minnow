@@ -46,6 +46,7 @@ import type {
 } from "../../plan/model.js";
 import { crossJoinPlan } from "../../plan/model.js";
 import { coerce, settle, type Typed } from "./coerce.js";
+import { relationKind } from "./ddl.js";
 import { PlanningError, unsupported } from "./errors.js";
 import {
   asBool,
@@ -88,7 +89,13 @@ const column = (index: number, def: { readonly type: ColumnDef["type"] }): Scala
 
 function targetTable(name: string, builder: PlanBuilder): TableDef {
   const table = builder.catalog.tableByName(name);
-  if (table === undefined) throw new PlanningError(`relation "${name}" does not exist`, "42P01");
+  if (table === undefined) {
+    const kind = relationKind(builder.catalog, name);
+    if (kind === "view")
+      throw new PlanningError(`cannot write to view "${name}": a view is read-only`, "0A000");
+    if (kind !== undefined) throw new PlanningError(`"${name}" is not a table`, "42809");
+    throw new PlanningError(`relation "${name}" does not exist`, "42P01");
+  }
   return table;
 }
 

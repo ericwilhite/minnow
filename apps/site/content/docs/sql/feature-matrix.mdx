@@ -30,7 +30,11 @@ fails with an error that has a `sqlState`.
   `FROM`. In `generate_series(1, 2) AS q(x)`, `to_jsonb(q)` gives `{"x": 1}`, where PostgreSQL gives `1`.
 - `SELECT DISTINCT ON (2) *` is refused, and so is `SELECT DISTINCT ON (a) * ... ORDER BY 2`. Name the
   columns instead of using their positions.
-- `FIRST_VALUE`, `LAST_VALUE`, and `NTH_VALUE` need an `ORDER BY` inside `OVER (...)`.
+- `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, and `NTILE` need an `ORDER BY` inside `OVER (...)`, and the
+  number that `NTH_VALUE` and `NTILE` take is a constant.
+- The JSON aggregates (`JSON_AGG`, `JSONB_AGG`, `JSON_ARRAYAGG`, `JSON_OBJECTAGG`) do not work with
+  `OVER (...)`.
+- A row inside a row, as in `(a, (b, c)) = (1, (2, 3))`, is refused.
 - A whole row is a value only inside the JSON functions, and only in the query that has the table in its
   `FROM`: `to_jsonb(t)` works, `SELECT t`, `COUNT(t)`, and `to_jsonb(t.*)` do not.
 - A function name in double quotes (`"upper"('a')`) is refused.
@@ -52,5 +56,14 @@ fails with an error that has a `sqlState`.
 
 - `MERGE` has no `WHEN NOT MATCHED BY SOURCE`. Run a `DELETE ... WHERE NOT EXISTS (...)` beside it.
 - `CREATE TYPE ... AS ENUM ()` needs at least one value.
+- Views are read-only. An `INSERT`, `UPDATE`, or `DELETE` on a view fails with `0A000`.
+- A foreign key column has exactly the type of the key: an `INTEGER` column cannot reference a `BIGINT`
+  key, and `VARCHAR(10)` cannot reference `TEXT` (`42804`).
+- The name of a `UNIQUE` or `PRIMARY KEY` constraint after a column (`a INT CONSTRAINT x UNIQUE`) is
+  ignored. A `UNIQUE` constraint may have the name of a constraint or an index of another table.
+- `CREATE TABLE t ()` needs at least one column, and `RETURNING *` stands alone (`RETURNING *, id` is
+  refused).
+- `SET name = value` accepts every setting name and ignores it. Only `SET TIME ZONE` and
+  `SET TRANSACTION` do something.
 - An `INSERT` in a trigger body without a column list gives a value for every column. See
   [Triggers](/docs/sql/triggers#supported-syntax-and-rules).

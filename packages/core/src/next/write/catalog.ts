@@ -964,6 +964,7 @@ export class Catalog implements CatalogView {
         )
           throw new CatalogChangeError(
             `Foreign key ${input_.name} column types differ from the key`,
+            "42804",
           );
       });
       let supportIndexId: number | null = null;

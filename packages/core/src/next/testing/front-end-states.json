@@ -511,7 +511,22 @@
   },
   {
     "file": "query.ts",
+    "message": "GENERATE_SERIES takes a start, a stop, and an optional step",
+    "state": "42883"
+  },
+  {
+    "file": "query.ts",
+    "message": "GENERATE_SERIES over timestamps takes an INTERVAL step",
+    "state": "42883"
+  },
+  {
+    "file": "query.ts",
     "message": "GENERATE_SERIES takes integer or timestamp arguments",
+    "state": "42883"
+  },
+  {
+    "file": "query.ts",
+    "message": "GENERATE_SERIES over timestamps takes timestamps and an INTERVAL step",
     "state": "42883"
   },
   {
@@ -531,6 +546,11 @@
   },
   {
     "file": "query.ts",
+    "message": "Aggregate functions are not allowed in JOIN, WHERE, or GROUP BY",
+    "state": "42803"
+  },
+  {
+    "file": "query.ts",
     "message": "ON CONFLICT DO UPDATE expressions cannot contain aggregates",
     "state": "0A000"
   },
@@ -538,6 +558,21 @@
     "file": "query.ts",
     "message": "SQL nesting cannot exceed X levels",
     "state": "54001"
+  },
+  {
+    "file": "query.ts",
+    "message": "Duplicate CTE name: X",
+    "state": "42712"
+  },
+  {
+    "file": "query.ts",
+    "message": "Constraint columns must be unique",
+    "state": "42701"
+  },
+  {
+    "file": "query.ts",
+    "message": "CREATE TABLE has two PRIMARY KEYs",
+    "state": "42P16"
   },
   {
     "file": "query.ts",
@@ -551,8 +586,28 @@
   },
   {
     "file": "query.ts",
+    "message": "Constraint column is not declared: X",
+    "state": "42703"
+  },
+  {
+    "file": "query.ts",
+    "message": "CHECK X refers to a column this table has no: X",
+    "state": "42703"
+  },
+  {
+    "file": "query.ts",
+    "message": "Generated column X refers to a column this table has no: X",
+    "state": "42703"
+  },
+  {
+    "file": "query.ts",
     "message": "Generated column X cannot reference a generated column: X",
     "state": "42P17"
+  },
+  {
+    "file": "query.ts",
+    "message": "FOREIGN KEY and REFERENCES must name the same number of columns",
+    "state": "42830"
   },
   {
     "file": "query.ts",
@@ -568,6 +623,11 @@
     "file": "query.ts",
     "message": "SET DEFAULT is not supported; use SET NULL or CASCADE",
     "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "CHECK X cannot take a parameter",
+    "state": "42P02"
   },
   {
     "file": "query.ts",
@@ -621,8 +681,23 @@
   },
   {
     "file": "query.ts",
+    "message": "INSERT columns must be unique",
+    "state": "42701"
+  },
+  {
+    "file": "query.ts",
     "message": "ON CONFLICT ON CONSTRAINT is not supported; name the constraint's columns: ON CONFLICT (column, …)",
     "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "RETURNING qualifier must name the target table: X",
+    "state": "42P01"
+  },
+  {
+    "file": "query.ts",
+    "message": "RETURNING qualifier must name the target table: X ",
+    "state": "42P01"
   },
   {
     "file": "query.ts",
@@ -631,8 +706,18 @@
   },
   {
     "file": "query.ts",
+    "message": "MERGE source and target need distinct names",
+    "state": "42712"
+  },
+  {
+    "file": "query.ts",
     "message": "MERGE ... MATCHED BY SOURCE and BY TARGET are not supported",
     "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "Aggregate functions are not allowed in MERGE assignments",
+    "state": "42803"
   },
   {
     "file": "query.ts",
@@ -641,8 +726,23 @@
   },
   {
     "file": "query.ts",
+    "message": "Aggregate functions are not allowed in UPDATE assignments",
+    "state": "42803"
+  },
+  {
+    "file": "query.ts",
     "message": "Window functions are not allowed in UPDATE assignments",
     "state": "42P20"
+  },
+  {
+    "file": "query.ts",
+    "message": "SET qualifier must name the target table: X",
+    "state": "42703"
+  },
+  {
+    "file": "query.ts",
+    "message": "Aggregate functions are not allowed in mutation predicates",
+    "state": "42803"
   },
   {
     "file": "query.ts",
@@ -721,6 +821,16 @@
   },
   {
     "file": "query.ts",
+    "message": "A row IN list takes row constructors",
+    "state": "42883"
+  },
+  {
+    "file": "query.ts",
+    "message": "A row comparison takes a row on both sides",
+    "state": "42883"
+  },
+  {
+    "file": "query.ts",
     "message": "X array positions are integers",
     "state": "42883"
   },
@@ -731,6 +841,11 @@
   },
   {
     "file": "query.ts",
+    "message": "Parameter numbers start at $1: $X",
+    "state": "42P02"
+  },
+  {
+    "file": "query.ts",
     "message": "NOW takes no arguments",
     "state": "42883"
   },
@@ -738,6 +853,31 @@
     "file": "query.ts",
     "message": "SUBSTRING requires a string argument",
     "state": "42883"
+  },
+  {
+    "file": "query.ts",
+    "message": "window function X requires an OVER clause",
+    "state": "42809"
+  },
+  {
+    "file": "query.ts",
+    "message": "NTILE supports only a constant bucket count",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "NTILE requires a positive integer bucket count",
+    "state": "22014"
+  },
+  {
+    "file": "query.ts",
+    "message": "NTH_VALUE supports only a constant position",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "NTH_VALUE requires a positive integer position",
+    "state": "22016"
   },
   {
     "file": "query.ts",
@@ -752,7 +892,17 @@
   {
     "file": "query.ts",
     "message": "DISTINCT is only supported inside aggregate functions",
-    "state": "0A000"
+    "state": "42809"
+  },
+  {
+    "file": "query.ts",
+    "message": "STRING_AGG requires a value and delimiter",
+    "state": "42883"
+  },
+  {
+    "file": "query.ts",
+    "message": "X(DISTINCT) requires exactly one scalar argument",
+    "state": "42883"
   },
   {
     "file": "query.ts",
@@ -776,6 +926,16 @@
   },
   {
     "file": "query.ts",
+    "message": "X takes a string and optional trim characters",
+    "state": "42883"
+  },
+  {
+    "file": "query.ts",
+    "message": "OVERLAY requires a string, a replacement, a start, and a length",
+    "state": "42883"
+  },
+  {
+    "file": "query.ts",
     "message": "X takes no arguments",
     "state": "42883"
   },
@@ -796,13 +956,23 @@
   },
   {
     "file": "query.ts",
+    "message": "REPLACE requires a string, a search, and a replacement",
+    "state": "42883"
+  },
+  {
+    "file": "query.ts",
+    "message": "SUBSTR requires a string, a start, and an optional length",
+    "state": "42883"
+  },
+  {
+    "file": "query.ts",
     "message": "DATE_TRUNC requires a unit and a datetime argument",
     "state": "42883"
   },
   {
     "file": "query.ts",
     "message": "Unsupported DATE_TRUNC unit: X",
-    "state": "0A000"
+    "state": "22023"
   },
   {
     "file": "query.ts",
@@ -853,6 +1023,21 @@
     "file": "query.ts",
     "message": "ANY_VALUE ORDER BY is not supported",
     "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "X requires WITHIN GROUP (ORDER BY ...)",
+    "state": "42883"
+  },
+  {
+    "file": "query.ts",
+    "message": "X takes exactly one ORDER BY expression",
+    "state": "42883"
+  },
+  {
+    "file": "query.ts",
+    "message": "X cannot order by another aggregate",
+    "state": "42803"
   },
   {
     "file": "query.ts",
@@ -946,6 +1131,11 @@
   },
   {
     "file": "query.ts",
+    "message": "SELECT DISTINCT ON expressions must match initial ORDER BY expressions",
+    "state": "42P10"
+  },
+  {
+    "file": "query.ts",
     "message": "NATURAL FULL JOIN is not supported; name the shared columns: FULL JOIN … USING (columns)",
     "state": "0A000"
   },
@@ -963,6 +1153,16 @@
     "file": "query.ts",
     "message": "column reference \"X\" is ambiguous",
     "state": "42702"
+  },
+  {
+    "file": "query.ts",
+    "message": "DISTINCT aggregates are not allowed in WHERE",
+    "state": "42803"
+  },
+  {
+    "file": "query.ts",
+    "message": "DISTINCT aggregates are not allowed in GROUP BY",
+    "state": "42803"
   },
   {
     "file": "query.ts",
@@ -993,6 +1193,16 @@
     "file": "query.ts",
     "message": "Full-text MATCH and BM25 are not supported inside OVER(...)",
     "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "OVER(...) must use aggregates or GROUP BY expressions in a grouped query: X",
+    "state": "42803"
+  },
+  {
+    "file": "query.ts",
+    "message": "Join column X is not a column of the join's left side",
+    "state": "42703"
   },
   {
     "file": "query.ts",

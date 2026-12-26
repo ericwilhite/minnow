@@ -1348,6 +1348,9 @@ export function declaredTypesActive(): boolean {
   return recordDeclaredTypes;
 }
 
+/** PostgreSQL's longest VARCHAR(n) and CHAR(n) (MaxAttrSize). */
+const MAX_CHARACTER_LENGTH = 10_485_760;
+
 function declaredType(
   word: string,
   width?: number,
@@ -12565,7 +12568,9 @@ class Parser {
     const close = this.#peek();
     this.#expectPunctuation(")");
     if (hasAggregate(expression) || containsWindow(expression)) {
-      throw new TypeError(`CHECK ${fallbackName} takes a row condition, not an aggregate`);
+      throw new TypeError(
+        `${containsWindow(expression) ? "window" : "aggregate"} functions are not allowed in check constraints`,
+      );
     }
     if (containsParameter(expression)) {
       throw new TypeError(`CHECK ${fallbackName} cannot take a parameter`);
@@ -13162,19 +13167,33 @@ class Parser {
       }
     }
     if (mapped === "datetime") declaredType(word, width, multiWord);
+    const isVaryingChar = word === "VARCHAR" || (word === "CHARACTER" && multiWord);
+    const isFixedChar = word === "CHAR" || (word === "CHARACTER" && !multiWord);
+    if ((isVaryingChar || isFixedChar) && width !== undefined) {
+      const limit =
+        width < 1
+          ? "must be at least 1"
+          : width > MAX_CHARACTER_LENGTH
+            ? `cannot exceed ${String(MAX_CHARACTER_LENGTH)}`
+            : undefined;
+      if (limit !== undefined)
+        throw new SqlTypeModifierError(
+          `length for type ${isVaryingChar ? "varchar" : "char"} ${limit}`,
+          typeToken.start,
+          0,
+          "22023",
+        );
+    }
+    if (word === "FLOAT" && width !== undefined && (width < 1 || width > 53))
+      throw new SqlTypeModifierError(
+        `precision for type float must be ${width < 1 ? "at least 1 bit" : "less than 54 bits"}`,
+        typeToken.start,
+        0,
+        "22023",
+      );
     if (this.#punctuation("[")) {
       this.#expectPunctuation("]");
-      const isVaryingChar = word === "VARCHAR" || (word === "CHARACTER" && multiWord);
-      const isFixedChar = word === "CHAR" || (word === "CHARACTER" && !multiWord);
       if (isVaryingChar || isFixedChar) {
-        if (width !== undefined && width < 1) {
-          throw new SqlTypeModifierError(
-            `length for type ${isVaryingChar ? "varchar" : "char"} must be at least 1`,
-            typeToken.start,
-            0,
-            "22023",
-          );
-        }
         if (isFixedChar) {
           throw new TypeError(`Fixed-length ${word}[] array types are not supported`);
         }
@@ -13918,7 +13937,20 @@ class Parser {
       throw new TypeError(`${label} take a bare ? placeholder or a constant expression`);
     }
     if (hasAggregate(expression) || expressionColumns(expression).length > 0) {
-      throw new TypeError(`${label} must be constant expressions`);
+      const [column] = expressionColumns(expression);
+      if (recordDeclaredTypes && !hasAggregate(expression) && column !== undefined) {
+        const dot = column.indexOf(".");
+        throw new TypeError(
+          dot === -1
+            ? `column "${column}" does not exist`
+            : `missing FROM-clause entry for table "${column.slice(0, dot)}"`,
+        );
+      }
+      throw new TypeError(
+        recordDeclaredTypes
+          ? "aggregate functions are not allowed in VALUES"
+          : `${label} must be constant expressions`,
+      );
     }
     if (this.legacy === undefined) return { expression };
     // A scalar subquery is a value the statement reads when it runs, like the statement clock.
@@ -16864,6 +16896,8 @@ class Parser {
           );
         }
         this.#expectPunctuation(")");
+        if (recordDeclaredTypes && !this.#isKeyword("OVER") && !this.#isKeyword("FILTER"))
+          throw new TypeError(`window function ${upper.toLowerCase()} requires an OVER clause`);
         this.#keyword("OVER");
         const { partitionBy, orderBy, frame } = this.#overClause();
         if (frame !== undefined && !recordDeclaredTypes) {
@@ -16880,6 +16914,8 @@ class Parser {
       if (upper === "NTILE") {
         const bucketExpression = this.#expression();
         this.#expectPunctuation(")");
+        if (recordDeclaredTypes && bucketExpression.kind !== "literal")
+          throw new TypeError("NTILE supports only a constant bucket count");
         if (
           bucketExpression.kind !== "literal" ||
           typeof bucketExpression.value !== "number" ||
@@ -16911,6 +16947,8 @@ class Parser {
         if (upper === "NTH_VALUE") {
           this.#expectPunctuation(",");
           const nth = this.#expression();
+          if (recordDeclaredTypes && nth.kind !== "literal")
+            throw new TypeError("NTH_VALUE supports only a constant position");
           if (
             nth.kind !== "literal" ||
             typeof nth.value !== "number" ||
@@ -17108,9 +17146,8 @@ class Parser {
       let aggregateOrderBy: CompiledQuery["orderBy"] | undefined;
       if (!this.#punctuation(")")) {
         if (name === "STRING_AGG") {
-          args.push(this.#expression());
-          this.#expectPunctuation(",");
-          args.push(this.#expression());
+          args.push(...this.#expressionList());
+          if (args.length !== 2) throw new TypeError("STRING_AGG requires a value and delimiter");
           if (this.#isKeyword("ORDER")) aggregateOrderBy = this.#orderByClause();
         } else if (name === "JSON_ARRAYAGG") {
           args.push(this.#expression());
@@ -17130,7 +17167,7 @@ class Parser {
       if (distinct && (args.length !== distinctArity || args[0]?.kind === "wildcard")) {
         throw new TypeError(`${name}(DISTINCT) requires exactly one scalar argument`);
       }
-      if (name === "STRING_AGG" && args.length !== 2) {
+      if (name === "STRING_AGG" && args.length === 0) {
         throw new TypeError("STRING_AGG requires a value and delimiter");
       }
       if (
@@ -18781,7 +18818,9 @@ function resolveGroupByReferences(
         throw new TypeError(`GROUP BY ordinal is out of range: ${String(ordinal)}`);
       }
       if (hasAggregate(item.expression) || containsWindow(item.expression)) {
-        throw new TypeError("GROUP BY ordinals cannot name an aggregate or window column");
+        throw new TypeError(
+          `${containsWindow(item.expression) ? "window" : "aggregate"} functions are not allowed in GROUP BY`,
+        );
       }
       resolved.push(copyLowered(item.expression));
       continue;
