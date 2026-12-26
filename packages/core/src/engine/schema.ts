@@ -31,8 +31,8 @@ import { externalSqlDomainValue, normalizeSqlDomainValue } from "./sql-domains.j
  *
  * Nothing here parses SQL, so declaring tables on the main thread does not ship the compiler. The
  * engine checks the CHECK, DEFAULT, and generated expressions a declaration carries when
- * `migrate()` runs (see `schema-expressions.ts`), and the catalog it publishes lists the columns
- * each stored expression reads, which is what planning consults.
+ * `migrate()` runs, and the catalog it publishes lists the columns each stored expression reads,
+ * which is what planning consults.
  */
 
 export type SchemaColumnType = "boolean" | "number" | "string" | "datetime";
