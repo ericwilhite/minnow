@@ -4009,6 +4009,19 @@ const cteReadsOf = (source: object) => (source as { [CTE_READS]?: CteReads })[CT
 /** Whether `source` reads a CTE that is MATERIALIZED, or that the statement reads more than once. */
 export const readsWholeCte = (source: object): boolean => cteReadsOf(source)?.whole === true;
 
+/** On the block itself, so that a block made of one (`{ ...block, limit }`) keeps it. */
+const OF_EXISTS = Symbol("subquery of EXISTS");
+/** Marks `block`, and the blocks that hold its select list where the parser wrapped them. */
+function markOfExists(block: CompiledQuery): void {
+  (block as { [OF_EXISTS]?: true })[OF_EXISTS] = true;
+  const { alias, derived, windowed, union } = block.base;
+  if (!isMinted(alias)) return;
+  for (const inner of [derived, windowed?.block, ...(union?.blocks ?? [])])
+    if (inner !== undefined) markOfExists(inner);
+}
+/** Whether `block` is the subquery of an EXISTS, or was made from one. */
+export const isOfExists = (block: object): boolean => OF_EXISTS in block;
+
 const mutationBaseExcludedJoinsByBlock = new WeakMap<object, number>();
 
 /** Marks the first `count` joins of a synthetic UPDATE...FROM / DELETE...USING block so their
@@ -4339,6 +4352,7 @@ function cloneTreeValue(
   copyIdentifierSource(value, copy);
   copyExplicitSourceAlias(value, copy);
   markCteReads(copy, cteReadsOf(value));
+  if (isOfExists(value)) (copy as { [OF_EXISTS]?: true })[OF_EXISTS] = true;
   if (recordDeclaredTypes) {
     copyCatalogDeclarations(value, copy);
     copyDiscardedExists(value, copy, memo, budget);
@@ -16567,6 +16581,7 @@ class Parser {
       const block = this.#subqueryBody();
       // Existence needs at most one row, so cap the subquery unless it already limits itself.
       block.limit ??= 1;
+      if (recordDeclaredTypes) markOfExists(block);
       return { kind: "exists", block, negated: false };
     }
     if (

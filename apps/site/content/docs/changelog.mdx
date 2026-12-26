@@ -365,7 +365,8 @@ for the semver and stored-format compatibility policy.
   is not part of its result. A division by zero, an overflow, or a failed cast in a subquery counts
   only for rows with a match, as in PostgreSQL. For example, the average `100 / quantity` per customer
   works when an order without a customer has the quantity 0. The same holds for scalar subqueries,
-  `LATERAL`, and `SUM`, `AVG`, `STDDEV`, and `VARIANCE` over a join.
+  `LATERAL`, and `SUM`, `AVG`, `STDDEV`, and `VARIANCE` over a join. An error in a column of a view or
+  subquery that the query does not use no longer counts either.
 - **Error code of a repeated key (`@minnowdb/core`).** `jsonb_object_agg_unique()` over rows with both a
   repeated key and a `NULL` key now fails with `22023`, as in PostgreSQL, not `22030`.
 - **SQL that was refused (`@minnowdb/core`).** `INSERT INTO t SELECT ..., NULL` works for a column of any

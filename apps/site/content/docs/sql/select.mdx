@@ -324,7 +324,7 @@ WHERE ticket <= (SELECT MIN(ticket) + 0.01 FROM draw)
 ORDER BY ticket
 ```
 
-- **`MATERIALIZED` and `NOT MATERIALIZED`** do not change this, as in PostgreSQL. Without such a function, Minnow accepts both words and plans the query the same way.
+- **`MATERIALIZED` and `NOT MATERIALIZED`** do not change this, as in PostgreSQL. Without such a function they change no rows, but they decide which errors count. A CTE that is `MATERIALIZED`, or used more than once, is computed whole, so a division by zero in any of its rows can fail the query. For a CTE that is used once, or is `NOT MATERIALIZED`, only the rows that a join keeps count.
 - **Views and subqueries** are different: each use of a view, or each copy of a subquery, is computed separately and has its own random values.
 - **A CTE that nothing uses** is not computed, so it takes no numbers from a sequence.
 - **Memory:** the rows of a CTE that is used more than once are kept while the query runs. Rows that take more than a sixteenth of the memory cap go to temporary storage. If there is no room to read them back, the query fails with `53200`.

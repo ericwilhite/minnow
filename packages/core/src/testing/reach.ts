@@ -17331,6 +17331,13 @@ export const DROPPED_ROW_ERRORS_REACH = [
   "derived table, grouped by it",
   "condition on both sides",
   "CTE read once",
+  "unread column on the nullable side",
+  "unread column below two joins",
+  "unread column beside a window",
+  "unread column of UNION ALL",
+  "unread window functions",
+  "select list of EXISTS",
+  "select list of EXISTS with OFFSET",
   "join condition",
   "select list",
   "group key",
@@ -17363,6 +17370,8 @@ export const DROPPED_ROW_ERRORS_REACH = [
   "aggregate in a strict condition",
   "aggregate in LATERAL",
   "aggregate in the HAVING of LATERAL",
+  "aggregate in the select list of EXISTS",
+  "aggregate unread, in a derived table with GROUP BY",
 ] as const;
 
 /**

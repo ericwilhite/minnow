@@ -6,7 +6,7 @@
  */
 import { mint } from "../../engine/minted-names.js";
 import { KEEP_VALUE, KEPT_ERROR_SEPARATOR, RAISE_KEPT } from "../ir/functions.js";
-import type { AggregateCall, OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
+import type { AggregateCall, OutputColumn, Rel, ScalarExpr, WindowCall } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
 import { integerLiteral, textLiteral } from "./literals.js";
 import { at, column, required } from "./plan.js";
@@ -100,7 +100,7 @@ export const plainCall = (
 ): AggregateCall => ({ fn, args: [arg], distinct, filter, orderBy: [], type });
 
 /** A float total (SUM, AVG, a variance): the one aggregate over plain values that overflows. */
-export const overflows = ({ fn, args }: AggregateCall): boolean =>
+export const overflows = ({ fn, args }: AggregateCall | WindowCall): boolean =>
   TOTALS.has(fn) && (args[0]?.type.kind === "float64" || args[0]?.type.kind === "float32");
 
 /**

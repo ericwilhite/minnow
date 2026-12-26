@@ -109,6 +109,38 @@ const EXPRESSION_FORMS: Readonly<Record<string, (q: string) => string>> = {
      SELECT t.p, t.q FROM t JOIN s ON s.p = t.p ORDER BY 1, 2`,
   "CTE read once": (q) =>
     `WITH s AS (SELECT p, ${q} AS q FROM f) SELECT d.k, s.q FROM s JOIN d ON d.k = s.p ORDER BY 1, 2`,
+  // PostgreSQL leaves out the columns of a subquery that nothing reads,
+  "unread column on the nullable side": (q) =>
+    `SELECT d.k FROM d LEFT JOIN (SELECT p, ${q} AS q FROM f) s ON d.k = s.p ORDER BY 1`,
+  "unread column below two joins": (q) =>
+    `SELECT s.k FROM (SELECT d.k, f.q FROM d LEFT JOIN (SELECT p, ${q} AS q FROM f) f ON f.p = d.k) s
+     JOIN d ON d.k = s.k ORDER BY 1`,
+  "unread column beside a window": (q) =>
+    `SELECT s.p, s.n FROM (SELECT p, ${q} AS q, ROW_NUMBER() OVER (ORDER BY id) AS n FROM f
+     ORDER BY id LIMIT 99) s ORDER BY 2`,
+  "unread column of UNION ALL": (q) =>
+    `SELECT s.p FROM (SELECT p, (${q})::text AS q FROM f UNION ALL SELECT k, t FROM d) s ORDER BY 1`,
+  "unread window functions": (q) =>
+    `SELECT s.id FROM (SELECT id, SUM(v) OVER (PARTITION BY p) AS a,
+     COUNT(${q}) OVER (PARTITION BY p) AS b FROM f) s ORDER BY 1`,
+  // but not where the rows depend on them, or a volatile function.
+  "unread column of DISTINCT": (q) =>
+    `SELECT s.p FROM (SELECT DISTINCT p, ${q} AS q FROM f) s ORDER BY 1`,
+  "unread column of UNION": (q) =>
+    `SELECT s.p FROM (SELECT p, (${q})::text AS q FROM f UNION SELECT k, t FROM d) s ORDER BY 1`,
+  "unread column of a materialized CTE": (q) =>
+    `WITH s AS MATERIALIZED (SELECT p, ${q} AS q FROM f)
+     SELECT s.p FROM s JOIN d ON d.k = s.p ORDER BY 1`,
+  "unread column with a volatile function": (q) =>
+    `SELECT s.p FROM (SELECT p, (${q})::text || random() AS q FROM f) s ORDER BY 1`,
+  // EXISTS drops a plain select list, but keeps one below an OFFSET.
+  "select list of EXISTS": (q) =>
+    `SELECT d.k FROM d WHERE EXISTS (SELECT ${q} FROM f WHERE f.p = d.k) ORDER BY 1`,
+  "select list of EXISTS with OFFSET": (q) =>
+    `SELECT d.k FROM d WHERE EXISTS
+     (SELECT ${q} FROM f WHERE f.p = d.k ORDER BY f.id DESC OFFSET 1) ORDER BY 1`,
+  "select list of an uncorrelated EXISTS with OFFSET": (q) =>
+    `SELECT d.k FROM d WHERE EXISTS (SELECT ${q} FROM f ORDER BY f.id DESC OFFSET 0) ORDER BY 1`,
   // Every row needs its key: PostgreSQL raises for a row without a partner.
   "join key": (q) =>
     `SELECT d.k, s.q FROM (SELECT p, (${q})::text AS q FROM f) s JOIN d ON d.t = s.q ORDER BY 1, 2`,
@@ -194,6 +226,12 @@ const AGGREGATE_FORMS: Readonly<Record<string, (a: string) => string>> = {
   "in the HAVING of LATERAL": (a) =>
     `SELECT d.k, l.i FROM d CROSS JOIN LATERAL (SELECT f.id AS i FROM f WHERE f.p = d.k
      GROUP BY f.id HAVING (${a})::text <> 'q') l ORDER BY 1, 2`,
+  "in the select list of EXISTS": (a) =>
+    `SELECT d.k FROM d WHERE EXISTS (SELECT ${a} FROM f WHERE f.p = d.k) ORDER BY 1`,
+  "in the select list of an uncorrelated EXISTS": (a) =>
+    `SELECT d.k FROM d WHERE EXISTS (SELECT ${a} FROM f) ORDER BY 1`,
+  "unread, in a derived table with GROUP BY": (a) =>
+    `SELECT d.k FROM (SELECT f.p, ${a} AS a FROM f GROUP BY f.p) s JOIN d ON d.k = s.p ORDER BY 1`,
   // Computed whole in PostgreSQL: a group without a partner raises.
   "in a derived table with GROUP BY": (a) =>
     `SELECT d.k, s.a FROM (SELECT f.p, ${a} AS a FROM f GROUP BY f.p) s JOIN d ON d.k = s.p

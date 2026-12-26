@@ -69,6 +69,7 @@ import {
 import type { TableSource } from "../../plan/model.js";
 import { pushFilters } from "./filter-pushdown.js";
 import { keepDroppedErrors } from "./kept-errors.js";
+import { dropUnread } from "./unread.js";
 import { markKeyEnds } from "./key-ends.js";
 import { markNearestRows } from "./nearest-rows.js";
 import { placeCtes, SharedCtes } from "./shared-ctes.js";
@@ -234,7 +235,10 @@ function physicalPlan(
   const simplified = (rel: Rel): Rel =>
     optimizePlannerRewrites(
       keepDroppedErrors(
-        pushFilters(rel, { catalog, builder: plan.builder, initSlots }),
+        dropUnread(
+          pushFilters(rel, { catalog, builder: plan.builder, initSlots }),
+          new Set([...plan.builder.whole, ...plan.builder.selected]),
+        ),
         nextId,
         initSlots,
         plan.builder.whole,
