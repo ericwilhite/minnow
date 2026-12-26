@@ -490,11 +490,16 @@ function faultFrame(random: () => number): Frame {
   const frame = randomFrame(random, "range");
   const make = (b: FrameBound): FrameBound => {
     if (b.offset === null) return b;
-    const offset = OFFSETS[Math.floor(random() * OFFSETS.length)] ?? interval(0);
-    return { kind: b.kind, offset: intervalSign(offset, "timestamp"), interval: offset };
+    return temporalBound(b.kind, OFFSETS[Math.floor(random() * OFFSETS.length)] ?? interval(0));
   };
   return { ...frame, start: make(frame.start), end: make(frame.end) };
 }
+
+const temporalBound = (kind: FrameBound["kind"], offset: IntervalOffset): FrameBound => ({
+  kind,
+  offset: intervalSign(offset, "timestamp"),
+  interval: offset,
+});
 
 /** Functions of one window. Keys differ, so every one has a single right answer. */
 const FAULT_CALLS = (frame: Frame): readonly WindowFunctionSpec[] => [
@@ -526,7 +531,7 @@ describe("faulty window frames vs PostgreSQL", () => {
         let db = new PGlite();
         let refused = 0;
         try {
-          for (let count = 0; count < 900; count++) {
+          for (let count = 0; count < 940; count++) {
             reach.beginHistory();
             // PGlite refuses everything after some hundreds of errors.
             if (refused === 200) {
@@ -536,12 +541,20 @@ describe("faulty window frames vs PostgreSQL", () => {
             }
             const dates = random() < 0.3;
             const data = faultRows(random, dates);
-            const frame = faultFrame(random);
+            // The last rounds read the end first, past the range, with a negative start.
+            const endFirst = count >= 900;
+            const frame: Frame = endFirst
+              ? {
+                  ...faultFrame(random),
+                  start: temporalBound("preceding", interval(0, -1)),
+                  end: temporalBound("preceding", interval(3_504_000)),
+                }
+              : faultFrame(random);
             const calls = FAULT_CALLS(frame);
             const pick = <V>(items: readonly V[]): V =>
               items[Math.floor(random() * items.length)] as V;
             const functions = Array.from({ length: 1 + Math.floor(random() * 3) }, () =>
-              pick(calls),
+              pick(endFirst ? calls.filter((call) => call.fn === "last_value") : calls),
             );
             const descending = random() < 0.5;
             const nulls = random() < 0.5 ? "first" : "last";
@@ -625,15 +638,10 @@ describe("faulty window frames vs PostgreSQL", () => {
   it.each([false, true])("a late date before infinite dates (streamed %s)", async (streamed) => {
     const row = (key: Value, id: number): Row => [0, null, null, id, null, id, key, null];
     const data = [WINTER, PAST, ...Array.from({ length: 6 }, () => DATE_POS_INFINITY)].map(row);
-    const bound = (kind: "preceding" | "following", offset: IntervalOffset): FrameBound => ({
-      kind,
-      offset: intervalSign(offset, "date"),
-      interval: offset,
-    });
     const frame: Frame = {
       unit: "range",
-      start: bound("preceding", interval(0, -1)),
-      end: bound("following", {
+      start: temporalBound("preceding", interval(0, -1)),
+      end: temporalBound("following", {
         months: INT32_MAX,
         days: INT32_MAX,
         micros: INT64_MAX,

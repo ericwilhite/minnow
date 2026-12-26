@@ -1066,8 +1066,11 @@ export class PartitionStream {
     if (Number.isNaN(target)) throw targetOverflow();
     const overflowed = i >= targets.overflowRow;
     // The row's own key: its peers' edge, whatever peers have left the ring.
-    if (!overflowed && target === this.#key[at] && !pastSafe(target))
+    if (!overflowed && target === this.#key[at] && !pastSafe(target)) {
+      // PostgreSQL compares the row after the peers too.
+      if (end && pe + 1 === this.#farRow) throw targetOverflow();
       return end ? (pe < 0 ? null : pe) : ps;
+    }
     const targetBig = targets.big?.[at] ?? 0n;
     const descending = this.spec.orderBy[0]?.direction === "desc";
     const nullLow = this.spec.orderBy[0]?.nulls === "first";
