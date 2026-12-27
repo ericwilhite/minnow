@@ -31,6 +31,9 @@ import { StatementImpl } from "../write/transaction.js";
 
 vi.setConfig({ testTimeout: heavyTestTimeout(240_000) });
 
+/** A transaction waits here while the other databases run the same statement, also a slow one. */
+const transactionIdleTimeoutMs = 600_000;
+
 const reach = createReach("referential batches", REFERENTIAL_BATCH_REACH);
 type State = Parameters<typeof reach.reach>[0];
 afterAll(() => {
@@ -172,9 +175,15 @@ for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03,
       const label = `seed ${String(seed)} history ${String(history)}`;
       const chosen = CHOSEN[history];
       const backend = new MemoryBackend();
-      let batched = await MinnowDatabase.open({ backend });
-      const writer = await MinnowDatabase.open({ backend: new MemoryBackend() });
-      const single = await MinnowDatabase.open({ backend: new MemoryBackend() });
+      let batched = await MinnowDatabase.open({ backend, transactionIdleTimeoutMs });
+      const writer = await MinnowDatabase.open({
+        backend: new MemoryBackend(),
+        transactionIdleTimeoutMs,
+      });
+      const single = await MinnowDatabase.open({
+        backend: new MemoryBackend(),
+        transactionIdleTimeoutMs,
+      });
       const outside = (): Databases => ({ batched, writer, single });
       const ran: string[] = [];
       const all = async (on: Databases, sql: string, pgSql = sql): Promise<void> => {
@@ -500,7 +509,7 @@ for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03,
       expect((await batched.checkIntegrity()).ok, label).toBe(true);
       if (chance(0.3)) {
         await batched.close();
-        batched = await MinnowDatabase.open({ backend });
+        batched = await MinnowDatabase.open({ backend, transactionIdleTimeoutMs });
         reach.reach("reopened");
         await compare(outside(), "reopened", false);
       }

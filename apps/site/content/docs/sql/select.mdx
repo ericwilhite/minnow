@@ -238,6 +238,8 @@ JOIN products p ON p.product_id = i.product_id
 GROUP BY o.order_id, o.status
 ```
 
+A pair can also have a colon: `JSON_OBJECT('id': o.order_id)`.
+
 Correlated subqueries work inside `SELECT` lists too:
 
 ```sql

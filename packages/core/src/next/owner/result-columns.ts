@@ -80,126 +80,96 @@ export function columnView(type: PhysicalType, flat: WireFlat): ColumnView {
       };
   }
 }
+type ValueArray = Uint8Array | Int32Array | Float32Array | Float64Array | BigInt64Array;
+/** The one array of a fixed-width column that parts of it can be copied into whole, and its
+ * entries per row. Null for a column of several arrays, and for int64 stored as safe doubles. */
+function fixedWidth(data: VectorData): { values: ValueArray; perRow: number } | null {
+  switch (data.layout) {
+    case "bool":
+    case "i32":
+    case "f32":
+    case "f64":
+      return { values: data.values, perRow: 1 };
+    case "int64":
+      return data.values.repr === "int64" ? { values: data.values.values, perRow: 1 } : null;
+    case "fixed16":
+      return { values: data.bytes, perRow: 16 };
+    default:
+      return null;
+  }
+}
+const setValid = (validity: Uint32Array, row: number): void => {
+  validity[row >>> 5] = (validity[row >>> 5] ?? 0) | (1 << (row & 31));
+};
+/** The parts' first `rows` rows as one column, copied whole. Null when `materialize` must build it
+ * row by row, which also reports a malformed part. */
 export function concatFlatColumns(
   type: PhysicalType,
   totalLength: number,
   flats: ReadonlyArray<{ readonly flat: WireFlat; readonly rows: number }>,
 ): WireFlat | null {
-  if (flats.length === 0 || !Number.isInteger(totalLength) || totalLength < 0) return null;
+  if (flats.length === 0) return null;
   const layout = layoutOf(type);
-  if (
-    layout !== "bool" &&
-    layout !== "i32" &&
-    layout !== "f32" &&
-    layout !== "f64" &&
-    layout !== "fixed16" &&
-    layout !== "varlen" &&
-    layout !== "int64"
-  )
-    return null;
   let hasValidity = false;
   let totalVarlenBytes = 0;
   let totalRows = 0;
-  for (const part of flats) {
-    const n = part.rows;
-    if (!Number.isInteger(n) || n < 0 || n > part.flat.length) return null;
-    totalRows += n;
-    const src = part.flat.data;
-    if (src.layout !== layout) return null;
-    if (part.flat.validity !== null) {
-      if (n > 0 && (n - 1) >>> 5 >= part.flat.validity.length) return null;
+  for (const { flat, rows } of flats) {
+    const src = flat.data;
+    if (!Number.isInteger(rows) || rows < 0 || rows > flat.length || src.layout !== layout)
+      return null;
+    totalRows += rows;
+    if (flat.validity !== null) {
+      if (rows > flat.validity.length * 32) return null;
       hasValidity = true;
     }
-    if (n === 0) {
-      if (src.layout === "int64" && src.values.repr !== "int64") return null;
-      continue;
-    }
-    if (
-      src.layout === "bool" ||
-      src.layout === "i32" ||
-      src.layout === "f32" ||
-      src.layout === "f64"
-    ) {
-      if (src.values.length < n) return null;
-    } else if (src.layout === "fixed16") {
-      if (src.bytes.length < n * 16) return null;
-    } else if (src.layout === "int64") {
-      if (src.values.repr !== "int64" || src.values.values.length < n) return null;
-    } else {
+    if (src.layout === "varlen") {
       const { offsets, bytes } = src;
-      if (offsets.length <= n) return null;
       const base = offsets[0];
-      const end = offsets[n];
-      if (base === undefined || end === undefined || base < 0 || end < base || end > bytes.length)
-        return null;
+      const end = offsets[rows];
+      if (base === undefined || end === undefined || base < 0 || end > bytes.length) return null;
       let prev = base;
-      for (let i = 1; i <= n; i++) {
+      for (let i = 1; i <= rows; i++) {
         const cur = offsets[i];
-        if (cur === undefined || cur < prev || cur > end) return null;
+        if (cur === undefined || cur < prev) return null;
         prev = cur;
       }
       totalVarlenBytes += end - base;
+    } else {
+      const from = fixedWidth(src);
+      if (from === null || from.values.length < rows * from.perRow) return null;
     }
   }
   if (totalRows !== totalLength) return null;
-  let data: VectorData;
-  if (layout === "int64")
-    data = { layout, values: { repr: "int64", values: new BigInt64Array(totalLength) } };
-  else data = allocateData(type, totalLength, totalVarlenBytes);
+  const data = allocateData(type, totalLength, totalVarlenBytes, "int64");
+  const to = fixedWidth(data);
   const validity = hasValidity ? new Uint32Array(Math.ceil(totalLength / 32)) : null;
   let allValid = true;
   let rowOffset = 0;
   let byteOffset = 0;
-  for (const part of flats) {
-    const n = part.rows;
-    if (n === 0) continue;
-    const src = part.flat.data;
-    if (validity !== null) {
-      const srcVal = part.flat.validity;
-      if (srcVal === null) {
-        for (let i = 0; i < n; i++) {
-          const dst = rowOffset + i;
-          validity[dst >>> 5] = (validity[dst >>> 5] ?? 0) | (1 << (dst & 31));
-        }
-      } else {
-        for (let i = 0; i < n; i++) {
-          if ((((srcVal[i >>> 5] ?? 0) >>> (i & 31)) & 1) !== 0) {
-            const dst = rowOffset + i;
-            validity[dst >>> 5] = (validity[dst >>> 5] ?? 0) | (1 << (dst & 31));
-          } else {
-            allValid = false;
-          }
-        }
-      }
-    }
-    if (data.layout === "bool" && src.layout === "bool")
-      data.values.set(src.values.subarray(0, n), rowOffset);
-    else if (data.layout === "i32" && src.layout === "i32")
-      data.values.set(src.values.subarray(0, n), rowOffset);
-    else if (data.layout === "f32" && src.layout === "f32")
-      data.values.set(src.values.subarray(0, n), rowOffset);
-    else if (data.layout === "f64" && src.layout === "f64")
-      data.values.set(src.values.subarray(0, n), rowOffset);
-    else if (data.layout === "fixed16" && src.layout === "fixed16")
-      data.bytes.set(src.bytes.subarray(0, n * 16), rowOffset * 16);
-    else if (
-      data.layout === "int64" &&
-      src.layout === "int64" &&
-      data.values.repr === "int64" &&
-      src.values.repr === "int64"
-    )
-      data.values.values.set(src.values.values.subarray(0, n), rowOffset);
-    else if (data.layout === "varlen" && src.layout === "varlen") {
+  for (const { flat, rows } of flats) {
+    const src = flat.data;
+    if (validity !== null)
+      for (let i = 0; i < rows; i++)
+        if (flat.validity === null || (((flat.validity[i >>> 5] ?? 0) >>> (i & 31)) & 1) !== 0)
+          setValid(validity, rowOffset + i);
+        else allValid = false;
+    const from = fixedWidth(src);
+    if (to !== null && from !== null)
+      // The same layout, so the same kind of array on both sides.
+      (to.values as Uint8Array).set(
+        from.values.subarray(0, rows * from.perRow) as Uint8Array,
+        rowOffset * from.perRow,
+      );
+    if (data.layout === "varlen" && src.layout === "varlen") {
       const base = src.offsets[0] ?? 0;
-      const end = src.offsets[n] ?? 0;
-      if (end > base) data.bytes.set(src.bytes.subarray(base, end), byteOffset);
+      const end = src.offsets[rows] ?? 0;
+      data.bytes.set(src.bytes.subarray(base, end), byteOffset);
       const delta = byteOffset - base;
-      for (let i = 0; i < n; i++) data.offsets[rowOffset + i] = (src.offsets[i] ?? 0) + delta;
+      for (let i = 0; i <= rows; i++) data.offsets[rowOffset + i] = (src.offsets[i] ?? 0) + delta;
       byteOffset += end - base;
     }
-    rowOffset += n;
+    rowOffset += rows;
   }
-  if (data.layout === "varlen") data.offsets[totalLength] = byteOffset;
   return { form: "flat", length: totalLength, validity: allValid ? null : validity, data };
 }
 
@@ -210,60 +180,39 @@ export function materialize(
   length: number,
   slot: (row: number) => Slot,
 ): WireFlat {
+  const layout = layoutOf(type);
   let bytes = 0;
-  if (layoutOf(type) === "varlen")
+  if (layout === "varlen")
     for (let i = 0; i < length; i++) {
       const { flat, row } = slot(i);
       if (valid(flat, row) && flat.data.layout === "varlen")
         bytes += required(flat.data.offsets[row + 1]) - required(flat.data.offsets[row]);
     }
-  const layout = layoutOf(type);
-  let data: VectorData;
-  if (layout === "int64")
-    data = { layout, values: { repr: "int64", values: new BigInt64Array(length) } };
-  else if (layout === "decimal")
-    data = {
-      layout,
-      scale: null,
-      scales: new Uint16Array(length),
-      coefficients: { repr: "wide", values: Array<bigint>(length).fill(0n) },
-      specials: new Uint8Array(length),
-    };
-  else if (layout === "interval")
-    data = {
-      layout,
-      months: new Int32Array(length),
-      days: new Int32Array(length),
-      micros: { repr: "int64", values: new BigInt64Array(length) },
-    };
-  else data = allocateData(type, length, bytes);
+  // A decimal column of parts with different scales and coefficient sizes: the form that holds any.
+  const scales = new Uint16Array(layout === "decimal" ? length : 0);
+  const specials = new Uint8Array(scales.length);
+  const wide = Array<bigint>(scales.length).fill(0n);
+  const data: VectorData =
+    layout === "decimal"
+      ? { layout, scale: null, scales, coefficients: { repr: "wide", values: wide }, specials }
+      : allocateData(type, length, bytes, "int64");
+  // One number or byte a row, whichever array holds them.
+  const plain = "values" in data && data.layout !== "int64" ? (data.values as Float64Array) : null;
   const validity = new Uint32Array(Math.ceil(length / 32));
   let allValid = true,
     offset = 0;
   for (let i = 0; i < length; i++) {
     const { flat, row } = slot(i),
       source = flat.data;
-    if (!valid(flat, row)) {
-      allValid = false;
-    } else {
-      validity[i >>> 5] = (validity[i >>> 5] ?? 0) | (1 << (i & 31));
-      if (data.layout === "bool" && source.layout === "bool")
-        data.values[i] = required(source.values[row]);
-      else if (data.layout === "i32" && source.layout === "i32")
-        data.values[i] = required(source.values[row]);
-      else if (data.layout === "f64" && source.layout === "f64")
-        data.values[i] = required(source.values[row]);
-      else if (data.layout === "f32" && source.layout === "f32")
-        data.values[i] = required(source.values[row]);
-      else if (data.layout === "int64" && source.layout === "int64") {
-        if (data.values.repr !== "int64") throw new TypeError("Expected int64 destination");
-        data.values.values[i] = bigAt(source.values, row);
-      } else if (data.layout === "decimal" && source.layout === "decimal") {
-        if (data.coefficients.repr !== "wide") throw new TypeError("Expected wide destination");
-        required(data.specials)[i] = source.specials?.[row] ?? 0;
-        if (required(data.specials)[i] === 0)
-          data.coefficients.values[i] = coefficientAt(source, row);
-        required(data.scales)[i] = source.scale ?? required(required(source.scales)[row]);
+    if (!valid(flat, row)) allValid = false;
+    else {
+      setValid(validity, i);
+      if (plain !== null && source.layout === layout)
+        plain[i] = required((source as unknown as { values: Float64Array }).values[row]);
+      else if (source.layout === "decimal" && layout === "decimal") {
+        specials[i] = source.specials?.[row] ?? 0;
+        if (specials[i] === 0) wide[i] = coefficientAt(source, row);
+        scales[i] = source.scale ?? required(required(source.scales)[row]);
       } else if (data.layout === "varlen" && source.layout === "varlen") {
         const value = source.bytes.subarray(
           required(source.offsets[row]),
@@ -271,12 +220,13 @@ export function materialize(
         );
         data.bytes.set(value, offset);
         offset += value.length;
-      } else if (data.layout === "fixed16" && source.layout === "fixed16")
+      } else if (data.layout === "int64" && source.layout === "int64")
+        data.values.values[i] = bigAt(source.values, row);
+      else if (data.layout === "fixed16" && source.layout === "fixed16")
         data.bytes.set(source.bytes.subarray(row * 16, (row + 1) * 16), i * 16);
       else if (data.layout === "interval" && source.layout === "interval") {
         data.months[i] = required(source.months[row]);
         data.days[i] = required(source.days[row]);
-        if (data.micros.repr !== "int64") throw new TypeError("Expected int64 destination");
         data.micros.values[i] = bigAt(source.micros, row);
       } else throw new TypeError("Result column layout changed between frames");
     }

@@ -17,7 +17,7 @@ import { MinnowDatabaseClient } from "./database-client.js";
 import type { ClientStatus } from "./api.js";
 import { ProtocolClient } from "./client.js";
 import { ClientClosedError, DatabaseReplacedError, OwnerUnreachableError } from "./errors.js";
-import { createLocalChannel } from "./local-port.js";
+import { createLocalChannel } from "./local-channel.js";
 import { notBefore, RestartPace } from "./full-storage-timing.js";
 import { openOwner, type Owner, type OwnerBootOptions } from "./native-boot.js";
 import { isTerminalStartupError } from "./startup-errors.js";

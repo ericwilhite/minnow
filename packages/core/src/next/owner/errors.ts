@@ -34,8 +34,6 @@ import { PlanningError } from "../planning-error.js";
 import { MemoryAdmissionError } from "../memory-values.js";
 import { InvalidStoreNameError } from "../store-name.js";
 import { DatetimeSyntaxError } from "../temporal.js";
-import { ManifestCorruptionError } from "../format/bytes.js";
-import { LogCorruptionError } from "../format/log-frame.js";
 /**
  * Errors of the owner/client boundary, and how any error crosses the port.
  *
@@ -66,6 +64,8 @@ import {
   DatabaseIdentityExhaustedError,
   DurableFormatError,
   IndexKeyLimitError,
+  LogCorruptionError,
+  ManifestCorruptionError,
   OriginPersistenceRequiredError,
   OwnerUnresponsiveError,
   RequestExpiredError,

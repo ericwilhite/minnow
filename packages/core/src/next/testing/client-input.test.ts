@@ -10,7 +10,7 @@ import { COLUMNAR_PACK_THRESHOLD, writeColumns } from "../owner/client-input.js"
 import { MinnowDatabase } from "../owner/database.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { ProtocolClient } from "../owner/client.js";
-import { createLocalChannel } from "../owner/local-port.js";
+import { createLocalChannel } from "../owner/local-channel.js";
 
 /** What an input that is no batch of rows is refused with. */
 const MISSHAPEN = expect.objectContaining({

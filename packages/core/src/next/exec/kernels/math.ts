@@ -9,14 +9,8 @@
  * - numeric_var_pop … numeric_stddev_samp: the finals of the exact variance aggregates
  */
 import type { PhysicalType } from "../../types.js";
-import {
-  INT16_MIN,
-  INT32_MAX,
-  INT32_MIN,
-  INT64_MAX,
-  INT64_MIN,
-  decimalToFloat,
-} from "../../types.js";
+import { INT16_MIN, INT32_MAX, INT32_MIN, INT64_MAX, INT64_MIN } from "../../types.js";
+import { decimalToFloat } from "../../numeric.js";
 import {
   numericExp,
   numericLn,

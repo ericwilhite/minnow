@@ -7,7 +7,8 @@
  * casts and `$1` parameter binding share one parsing contract and PostgreSQL SQLSTATEs.
  */
 import type { PhysicalType } from "../../types.js";
-import { applyDecimalTypmod, integerInput, numericInput } from "../../types.js";
+import { integerInput } from "../../types.js";
+import { applyDecimalTypmod, numericInput } from "../../numeric.js";
 import {
   DATE_MAX,
   DATE_MIN,
