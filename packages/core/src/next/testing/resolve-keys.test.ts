@@ -1,5 +1,5 @@
 /** `resolveKeys`: which values are keys, in batches of every size, and what the call holds. */
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MinnowDatabase } from "../owner/database.js";
 import type { KeyInput } from "../owner/api.js";
 import { MemoryBackend } from "../storage/memory-store.js";
@@ -54,6 +54,21 @@ it("keeps no memory, and none of its snapshot once it has answered", async () =>
   for (let round = 0; round < 20; round++)
     expect(await db.resolveKeys("t", [...long, "old"])).toEqual([...long, "new"]);
   await expect.poll(used).toBeLessThanOrEqual(before);
+});
+
+it("inflates no page to find a key once the forwards are compacted", async () => {
+  await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+  const ids = Array.from({ length: 5_000 }, (_, k) => k);
+  await db.insert("t", { columns: { id: Int32Array.from(ids) } });
+  await db.execute("UPDATE t SET id = id + 10000");
+  await db.compact();
+  const inflate = vi.spyOn(globalThis, "DecompressionStream");
+  try {
+    expect(await db.resolveKeys("t", [7, 4_000])).toEqual([10_007, 14_000]);
+    expect(inflate).not.toHaveBeenCalled();
+  } finally {
+    inflate.mockRestore();
+  }
 });
 
 it("in a read-only transaction answers from the transaction's snapshot", async () => {

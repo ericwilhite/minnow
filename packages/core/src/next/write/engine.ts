@@ -13374,6 +13374,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
     }
   }
 
+  /** Key forwards are read one at a time, and each read of a gzip page inflates all of it. */
+  #gzips(table: TableDef): boolean {
+    return this.#compactionPolicy.gzip && table.id !== KEY_FORWARDS_TABLE_ID;
+  }
+
   /** Effective byte cap per compacted output group, bounded by governorCap / 16 so scans fit on tight caps. */
   #effectiveMaxGroupBytes(): number {
     return Math.min(
@@ -13797,7 +13802,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
               targetGroupRows: this.#compactionPolicy.targetGroupRows,
               maxGroupBytes: this.#effectiveMaxGroupBytes(),
               requireGroupReduction,
-              gzip: this.#compactionPolicy.gzip,
+              gzip: this.#gzips(def),
               encodeDelta: (keyDelta, chk, ws, w, out) =>
                 encodeDelta(keyDelta, Infinity, null, chk, ws, w, out),
               outputs,
@@ -14364,7 +14369,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             budget: this.#metadataBudget,
             def,
             group: expectedGroup,
-            gzip: this.#compactionPolicy.gzip,
+            gzip: this.#gzips(def),
             check: () => this.#check(),
             ...(signal === undefined ? {} : { signal }),
           });
