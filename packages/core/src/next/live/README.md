@@ -26,6 +26,14 @@ follows are recorded by `write/live-rekeys.ts`.
 - **Retirement:** Owner close and snapshot import drain every run's `cleaned` (`Execution.settled()`)
   fence before closing or admitting replacement so cancelled scans and diagnostic scratch never leak.
 
+## Results that did not change
+
+- `sameLiveResult` (`live/equal.ts`, tested by `testing/live-equal.test.ts`) compares two results by value, since a commit can move a value
+  to another place in the frames. The owner does not send a result equal to the retained one. The
+  page does not decode one equal to the last it installed: a ready store keeps its snapshot, version
+  included, and notifies nobody; after loading or an error it publishes the same rows again.
+- `LiveStore.refresh()` of a ready store shows no `"loading"`. A failover does.
+
 ## Rekey continuity
 
 - Accepted `UPDATE` OLD/NEW primary-key images and `DELETE` retirement markers flow through

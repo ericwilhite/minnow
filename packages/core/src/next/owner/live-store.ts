@@ -13,6 +13,7 @@ import { scalarValue } from "./result-values.js";
 import type { KeyChange, LiveKey } from "../live/rows.js";
 import { decodeResult, resultCell } from "./result.js";
 import { captureLiveParams } from "./live-params.js";
+import { sameLiveResult } from "../live/equal.js";
 import { liveMetadataBytes, liveResultBytes, type LiveResultBytes } from "./live-bytes.js";
 import { LiveState, type LiveSnapshot } from "../live/state.js";
 import {
@@ -83,6 +84,25 @@ const STORE_RESULT_BYTES = 2048;
 /** A row's places in the list of rows and in the decode's. */
 const ROW_PLACE_BYTES = 16;
 
+/** What a keyed snapshot says about rows that all stayed as they were. */
+function sameRows<R>(rows: readonly R[], version: number, reset: boolean): RowsSnapshot<R> {
+  return Object.freeze({
+    rows,
+    version,
+    reset,
+    changes: Object.freeze([]),
+    keyChanges: Object.freeze([]),
+    patch: Object.freeze(
+      reset
+        ? { type: "reset" as const, rows }
+        : {
+            type: "patch" as const,
+            retained: Int32Array.from(rows, (_, index) => index),
+            changedRows: Object.freeze([]),
+          },
+    ),
+  });
+}
 /** A binary value with a buffer of its own, not a view into the frame it came in. */
 function ownBinary(value: unknown): unknown {
   if (value instanceof Uint8Array) return value.slice();
@@ -142,6 +162,8 @@ export class LiveStore<R extends object = Row> {
   #keyed: LiveRows<R> | null;
   #details: RowsSnapshot<R> | null = null;
   #result: Result | null = null;
+  /** The encoded form of `#result`, to compare the next one with. */
+  #input: ClientResult | null = null;
   #cell: LiveSnapshot<R> | null = null;
   #snapshot: LiveStoreSnapshot<R> | null = null;
   #handle: ClientLiveHandle | null = null;
@@ -151,6 +173,8 @@ export class LiveStore<R extends object = Row> {
   #closed = false;
   #replacement: DatabaseReplacedError | null = null;
   #starting = false;
+  /** While `refresh()` asks for the query to run again (`onLoading` comes in the same turn). */
+  #refreshing = false;
   #working = false;
   #resuming = false;
   #closing: Promise<void> | null = null;
@@ -362,7 +386,8 @@ export class LiveStore<R extends object = Row> {
     this.#abort = ownedController();
     this.#gcToken.abort = this.#abort;
     previous?.abort(LIVE_ABORT_REASON);
-    this.#state.loading();
+    // A query that is shown and only runs again keeps its rows and stays ready.
+    if (!this.#refreshing || this.#state.getSnapshot().status !== "ready") this.#state.loading();
   }
   #settle(): void {
     this.#wait?.resolve();
@@ -388,6 +413,7 @@ export class LiveStore<R extends object = Row> {
     this.#diagnostic = 0;
     this.#details = null;
     this.#result = null;
+    this.#input = null;
     this.#cell = null;
     this.#snapshot = null;
     this.#stop();
@@ -476,6 +502,15 @@ export class LiveStore<R extends object = Row> {
     delivery: Parameters<ClientLiveOptions["onResult"]>[3],
   ): Promise<void> {
     if (!this.#current(token, signal)) return;
+    if (
+      this.#input !== null &&
+      delivery.keyChanges.every((effect) => effect.table !== this.#options.table) &&
+      sameLiveResult(this.#input, input)
+    ) {
+      this.#unchanged(input.summary.lsn ?? 0, delivery.reset);
+      if (this.#current(token)) this.#settle();
+      return;
+    }
     const decode = this.#options.decode;
     // The frames are kept for the snapshot's `result`, the rows apart from them.
     const count = liveResultBytes(input.columns, input.frames);
@@ -566,6 +601,7 @@ export class LiveStore<R extends object = Row> {
         this.#retained = held;
         // Canonical labels/values remain raw even when the adapter changes R.
         this.#result = result as unknown as Result;
+        this.#input = input;
         this.#cell = null;
         this.#snapshot = null;
       };
@@ -587,20 +623,7 @@ export class LiveStore<R extends object = Row> {
         if (unchanged) {
           // LiveRows reuses its snapshot on equal rows. A new canonical publication must
           // describe an identity transition, rather than re-emitting that old snapshot's diff.
-          const indices = new Int32Array(reconciled.rows.length);
-          for (let i = 0; i < indices.length; i++) indices[i] = i;
-          this.#details = Object.freeze({
-            ...reconciled,
-            version,
-            reset: false,
-            changes: Object.freeze([]),
-            keyChanges: Object.freeze([]),
-            patch: Object.freeze({
-              type: "patch" as const,
-              retained: indices,
-              changedRows: Object.freeze([]),
-            }),
-          });
+          this.#details = sameRows(reconciled.rows, version, false);
         } else this.#details = reconciled;
         if (!this.#current(token, signal)) return;
         install(kept);
@@ -641,6 +664,18 @@ export class LiveStore<R extends object = Row> {
     } finally {
       if (!retained) this.#free(bytes);
     }
+  }
+  /**
+   * A result with the values of the last one. A ready snapshot stays as it is, its version too, and
+   * nobody is notified. After loading or an error the same rows are published again.
+   */
+  #unchanged(version: number, reset: boolean): void {
+    const { status, rows } = this.#state.getSnapshot();
+    if (status === "ready") return;
+    if (this.#keyed !== null) this.#details = sameRows(rows, version, reset);
+    this.#cell = null;
+    this.#snapshot = null;
+    this.#state.ready(rows, version, reset, true);
   }
   /**
    * The rows of a delivery that only this store decodes: kept as they are, apart from what they
@@ -689,7 +724,14 @@ export class LiveStore<R extends object = Row> {
     this.#wait = { promise, resolve };
     try {
       if (this.#handle === null) this.#start();
-      else if (this.#state.getSnapshot().status !== "loading") this.#handle.refresh();
+      else if (this.#state.getSnapshot().status !== "loading") {
+        this.#refreshing = true;
+        try {
+          this.#handle.refresh();
+        } finally {
+          this.#refreshing = false;
+        }
+      }
     } catch (error) {
       this.#error(error);
     }
@@ -800,6 +842,7 @@ export class LiveStore<R extends object = Row> {
       this.#retained = 0;
       this.#details = null;
       this.#result = null;
+      this.#input = null;
       this.#state.close();
       this.#cell = null;
       this.#snapshot = null;
@@ -807,6 +850,7 @@ export class LiveStore<R extends object = Row> {
     this.#closed = true;
     this.#details = null;
     this.#result = null;
+    this.#input = null;
     this.#cell = null;
     this.#snapshot = null;
     this.#stop();

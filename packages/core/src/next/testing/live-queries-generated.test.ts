@@ -6,10 +6,14 @@
  * their `patch` rebuilds the rows from the previous snapshot. So after each commit, every live
  * result equals the same statement run afresh, whatever way the statement reads the table and
  * whatever way the commit reached it: a trigger body, a cascade, a rekey, a schema change.
+ *
+ * And they hear of nothing else (the same page, "When a result does not change"): after a commit or
+ * a `refresh()` that leaves a result as it was, the store has the same snapshot and told nobody.
  */
 import { afterAll, expect, it, vi } from "vitest";
 import { createReach } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
+import { sameLiveValue } from "../live/rows.js";
 import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import type { LiveStore } from "../owner/live-store.js";
@@ -63,6 +67,8 @@ const LOUD = [
   "upsert",
   "update by key",
   "update by predicate",
+  "update of a column few select",
+  "update to the same values",
   "batch update",
   "delete by key",
   "delete by predicate",
@@ -82,7 +88,12 @@ const reach = createReach("live queries generated", [
   "row kept by a patch",
   "row moved by a patch",
   "commit from the other tab",
+  "own decoder",
+  "result kept by a commit to its table",
+  "result kept by a refresh",
 ]);
+/** They commit more than once, so a result can change and change back. */
+const SEVERAL_COMMITS: readonly string[] = ["delete a referenced parent", "column dropped"];
 afterAll(() => reach.assertReached());
 
 /** Another tab on the owner. */
@@ -118,7 +129,7 @@ for (const seed of seedsFor("next-live-queries-generated", [0x11fe01, 0x11fe02, 
     try {
       for (const sql of [
         "CREATE TABLE c (id INTEGER PRIMARY KEY, name TEXT NOT NULL, tier TEXT)",
-        `CREATE TABLE o (id INTEGER PRIMARY KEY, status TEXT NOT NULL, total INTEGER NOT NULL,
+        `CREATE TABLE o (id INTEGER PRIMARY KEY, status TEXT NOT NULL, total INTEGER NOT NULL, note TEXT,
           cust INTEGER REFERENCES c (id) ON DELETE SET NULL ON UPDATE CASCADE)`,
         `CREATE TABLE g (id INTEGER PRIMARY KEY, w INTEGER NOT NULL,
           oid INTEGER REFERENCES o (id) ON DELETE CASCADE ON UPDATE CASCADE)`,
@@ -132,7 +143,7 @@ for (const seed of seedsFor("next-live-queries-generated", [0x11fe01, 0x11fe02, 
           SELECT h.id, h.total FROM chosen h JOIN c ON c.id = h.cust WHERE c.tier = 'gold'`,
         `INSERT INTO c SELECT i, 'c' || i, CASE i % 2 WHEN 0 THEN 'gold' END
           FROM generate_series(1, 5) i`,
-        `INSERT INTO o SELECT i, CASE i % 2 WHEN 0 THEN 'open' ELSE 'paid' END, i * 7 % 30, i % 5 + 1
+        `INSERT INTO o SELECT i, CASE i % 2 WHEN 0 THEN 'open' ELSE 'paid' END, i * 7 % 30, 'a', i % 5 + 1
           FROM generate_series(1, 12) i`,
         "INSERT INTO g SELECT i, i, i % 12 + 1 FROM generate_series(1, 12) i",
       ])
@@ -141,7 +152,12 @@ for (const seed of seedsFor("next-live-queries-generated", [0x11fe01, 0x11fe02, 
       for (const [name, sql] of Object.entries(SHAPES)) {
         const params = sql.includes("$1") ? ["open"] : [];
         const keyed = /^SELECT (?:o\.)?(?:id\b|\* FROM (?:o|chosen)\b)/u.test(sql);
-        const store: LiveStore<LiveRow> = db.liveQuery(sql, params, keyed ? { key: "id" } : {});
+        const decodes = random() < 0.3;
+        if (decodes) reach.reach("own decoder");
+        const store: LiveStore<LiveRow> = db.liveQuery<LiveRow>(sql, params, {
+          ...(keyed ? { key: "id" as const } : {}),
+          ...(decodes ? { decode: (result) => result.rows() } : {}),
+        });
         const one: Watched = { name, sql, params, store, replica: [], notified: 0 };
         store.subscribe(() => {
           const now = store.getSnapshot();
@@ -225,6 +241,10 @@ for (const seed of seedsFor("next-live-queries-generated", [0x11fe01, 0x11fe02, 
             return by.execute(`UPDATE o SET total = ${n} WHERE id = ${id}`);
           case "update by predicate":
             return by.execute("UPDATE o SET total = total + 3 WHERE status = 'open'");
+          case "update of a column few select":
+            return by.execute(`UPDATE o SET note = note || '${n}' WHERE id % 3 = ${id} % 3`);
+          case "update to the same values":
+            return by.execute("UPDATE o SET total = total, status = status WHERE id % 2 = 0");
           case "batch update":
             return by.update("o", [{ id: Number(id), status: "open", total: int(30) }]);
           case "delete by key":
@@ -293,17 +313,39 @@ for (const seed of seedsFor("next-live-queries-generated", [0x11fe01, 0x11fe02, 
         const other = random() < 0.5;
         const silent = (SILENT as readonly string[]).includes(kind);
         await quiet();
-        const before = watched.map((one) => one.notified);
+        const before = watched.map((one) => ({
+          notified: one.notified,
+          snapshot: one.store.getSnapshot(),
+        }));
+        const unheard = (after: string, all: boolean) => {
+          for (const [at, one] of watched.entries()) {
+            const then = before[at];
+            const now = one.store.getSnapshot();
+            const kept = sameLiveValue(now.rows, then?.snapshot.rows);
+            if (all) expect(kept, `${one.name} after ${after}`).toBe(true);
+            if (!kept) continue;
+            expect(now, `${one.name} after ${after}`).toBe(then?.snapshot);
+            expect(one.notified, `${one.name} after ${after}`).toBe(then?.notified);
+            if (!all) reach.reach("result kept by a commit to its table");
+          }
+        };
         await change(kind, tabs[other ? 1 : 0]);
         reach.reach(kind);
         if (other) reach.reach("commit from the other tab");
         await current(kind);
-        if (!silent) continue;
         await quiet();
-        expect(
-          watched.filter((one, at) => one.notified !== before[at]).map((one) => one.name),
-          `notified by: ${kind}`,
-        ).toEqual([]);
+        if (!SEVERAL_COMMITS.includes(kind)) unheard(kind, silent);
+        if (random() < 0.8) continue;
+        const shown = watched.map((one) => ({
+          notified: one.notified,
+          snapshot: one.store.getSnapshot(),
+        }));
+        await Promise.all(watched.map((one) => one.store.refresh()));
+        for (const [at, one] of watched.entries()) {
+          expect(one.store.getSnapshot(), `${one.name} after refresh`).toBe(shown[at]?.snapshot);
+          expect(one.notified, `${one.name} after refresh`).toBe(shown[at]?.notified);
+        }
+        reach.reach("result kept by a refresh");
       }
     } finally {
       await Promise.all(watched.map((one) => one.store.close()));

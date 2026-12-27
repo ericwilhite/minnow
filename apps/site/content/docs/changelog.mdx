@@ -246,6 +246,10 @@ written by 0.x or a beta are refused and left unchanged.
 - **Smaller default memory cap on phones (`@minnowdb/core`).** The default `memoryLimitBytes` is
   64 MiB on devices that report 2 GB of memory or less, 128 MiB at 4 GB or less, and 256 MiB
   otherwise. A value you pass always wins.
+- **No renders for results that did not change (`@minnowdb/core`).** A commit to a column your live query
+  does not select, or a `store.refresh()` with the same result, keeps the snapshot and calls no
+  subscriber. A live query that is `ready` stays `ready` while `refresh()` runs it again. See
+  [when a result does not change](/docs/extensions/live-queries#when-a-result-does-not-change).
 - **Much more room for live queries (`@minnowdb/core`).** Live queries failed with
   `MemoryAdmissionError` at ordinary sizes, such as 20 queries of 3,000 rows, because the page counted
   up to 20 times what a row really takes. It now counts close to the real size, keeps each row once
