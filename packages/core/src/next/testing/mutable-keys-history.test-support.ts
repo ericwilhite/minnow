@@ -41,6 +41,8 @@ export interface Step {
   /** What it adds to the campaign's reach, once it was accepted. */
   readonly reaches: readonly string[];
   readonly model: (model: KeyModel) => Outcome;
+  /** `mergeKey` tells no number of rows. */
+  readonly uncounted?: true;
   readonly engine: (on: SqlExecutor) => Promise<Result | null>;
 }
 
@@ -651,6 +653,7 @@ export class History {
       text: `mergeKey(${table.name}, ${show(from)}, ${show(to)})`,
       reaches: twice ? ["merge repeated"] : ["merged"],
       model: (m) => m.merge(table.name, from, to),
+      uncounted: true,
       engine: async (on) => {
         await on.mergeKey(table.name, this.world.input(table, from), this.world.input(table, to));
         return null;

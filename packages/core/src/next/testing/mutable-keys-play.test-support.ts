@@ -322,7 +322,9 @@ export async function play(
       );
       for (const state of allowed) reach(`refused ${state}`);
     } else {
-      expect(answer, label(step.text)).toEqual(outcome);
+      expect(answer, label(step.text)).toEqual(
+        step.uncounted === true ? { affected: expect.any(Number) as number } : outcome,
+      );
       for (const state of step.reaches) reach(state);
     }
   };
