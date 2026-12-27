@@ -591,8 +591,7 @@ export class QueryRuntime {
       }
     }
     if (hasLiveMemoryScan && this.#readStep !== null) bytes += this.#readBytes;
-    if (this.#recipeGrants !== null)
-      for (const grant of this.#recipeGrants) bytes += grant.held;
+    if (this.#recipeGrants !== null) for (const grant of this.#recipeGrants) bytes += grant.held;
     return bytes;
   }
   /** Smaller result minima return credit to shared admission. Keep speculative
@@ -2346,6 +2345,23 @@ export class QueryRuntime {
         }
       }
     }
+    return total;
+  }
+
+  /** Bytes held by this statement's own grants and snapshot pins (excluding writer-account grants
+   * whose permanent share is in `permanentBytes` and whose memtables/idle credit flush on relief). */
+  get ownGrantHeldBytes(): number {
+    const holdings = this.waitingHoldings();
+    const seen = new Set<Grant>();
+    let total = 0;
+    for (const grant of holdings.grants) {
+      if (!seen.has(grant)) {
+        seen.add(grant);
+        total += grant.held;
+      }
+    }
+    const set = holdings.pins?.();
+    if (set !== undefined) total += Math.max(0, set.space.union([set]));
     return total;
   }
 

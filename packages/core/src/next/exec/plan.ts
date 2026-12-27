@@ -2922,17 +2922,39 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 sizingBytes: runtime.sizingBytes,
                 capBytes: runtime.governor.capBytes,
                 usedBytes: () => runtime.governor.usedBytes,
-                onRefuse: (bytes, ownNeed, borrowBytes, singleRowPayloadBytes) => {
-                  // For a single-row INSERT/UPSERT/UPDATE batch, the write path unavoidably holds
-                  // both the batch vector (1x) and the memtable + step growth (2x) simultaneously
-                  // (`write/step-charge.ts`). Including that 3x single-row floor prevents an
-                  // impossible insert (e.g. 32 MiB @ 64 MiB) from reporting `overCap: false` while
-                  // a cursor is parked.
-                  const writeRowFloor =
+                onRefuse: (
+                  bytes,
+                  ownNeed,
+                  borrowBytes,
+                  singleRowPayloadBytes,
+                  singleRowColumnPayloads,
+                  singleRowBatchBytes,
+                ) => {
+                  // For a single-row INSERT/UPSERT/UPDATE batch, the write path holds the
+                  // statement's other grants, the batch vector, and the memtable step charge
+                  // simultaneously (`write/step-charge.ts`). Computing that exact floor prevents
+                  // an impossible write from reporting `overCap: false` while a cursor is parked.
+                  const exactStepFloor =
                     singleRowPayloadBytes > 0 &&
                     runtime.plan.root.op === "modify" &&
                     runtime.plan.root.kind !== "delete"
-                      ? singleRowPayloadBytes * 3
+                      ? (runtime.request.statement?.singleRowWriteFloor?.(
+                          runtime.plan.root.tableId,
+                          runtime.plan.root.kind === "update" ? [] : singleRowColumnPayloads,
+                        ) ?? 0)
+                      : 0;
+                  const stepFloor =
+                    exactStepFloor > 0
+                      ? exactStepFloor
+                      : singleRowPayloadBytes > 0 &&
+                          runtime.plan.root.op === "modify" &&
+                          runtime.plan.root.kind !== "delete"
+                        ? singleRowPayloadBytes * 2
+                        : 0;
+                  const batchHeld = Math.max(minimum, singleRowBatchBytes);
+                  const writeRowFloor =
+                    stepFloor > 0
+                      ? runtime.ownGrantHeldBytes - grant.held + batchHeld + stepFloor
                       : 0;
                   return throwExpressionAdmissionError(
                     runtime,
@@ -2943,6 +2965,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     borrowBytes,
                     false,
                     writeRowFloor,
+                    false,
                   );
                 },
                 signal: runtime.signal,
@@ -5483,11 +5506,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             }
             const callIndex = column - planner.rel.groupBy.length;
             const call = planner.rel.aggregates[callIndex];
-            if (
-              call &&
-              (call.fn === "min" || call.fn === "max") &&
-              call.args[0]?.op === "column"
-            ) {
+            if (call && (call.fn === "min" || call.fn === "max") && call.args[0]?.op === "column") {
               const bytes = columns[call.args[0].index];
               const savedCall = cut.phase.callBytes?.[callIndex] ?? 0;
               return bytes !== undefined && bytes >= 0 ? Math.max(bytes, savedCall) : undefined;

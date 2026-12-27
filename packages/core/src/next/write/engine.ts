@@ -7248,6 +7248,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return (this.#writerHoldings ??= this.#makeWriterHoldings());
   }
 
+  nonRowRetainedBytes(): number {
+    return (
+      this.#credits.nonRowRetainedWhileOpen(this.#ownWorkIdle(), this.#stayingMetadataBytes()) +
+      (this.#holder !== null && this.#rollbackSpare === 0 ? pinBytes(STATE_PIN) : 0)
+    );
+  }
+
   maintenanceRunning(): boolean {
     return (
       this.#flushing.size > 0 ||

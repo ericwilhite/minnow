@@ -209,6 +209,9 @@ export interface Statement {
   /** The executing query's cancellation, set and restored with `waitHoldings`: a write step's
    * memory wait ends with it. */
   waitSignal?: AbortSignal | null;
+  /** Minimum memtable step charge to store one row whose columns carry `columnPayloads` bytes
+   * (in table column order). Used to classify single-row batch-input refusals. */
+  singleRowWriteFloor?(tableId: number, columnPayloads: readonly number[]): number;
 }
 
 export interface TableWriteOptions {
