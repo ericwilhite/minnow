@@ -161,6 +161,7 @@ import {
   expandingJsonExpression,
   nativeTextExpression,
   slicedJsonInspect,
+  someChildExpr,
 } from "../ir/json-expression.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { layoutOf, samePhysicalType, type PhysicalType } from "../types.js";
@@ -318,27 +319,13 @@ import { windowSuppliesOrder } from "./window-order.js";
 /** Whether `expr` can allocate variable-width intermediate/output buffers at runtime. */
 function variableWidthExpr(expr: ScalarExpr): boolean {
   if (jsonExpression(expr)) return true;
-  if (
-    expr.op !== "column" &&
-    expr.op !== "literal" &&
-    expr.op !== "param" &&
-    layoutOf(expr.type) === "varlen"
-  )
-    return true;
-  for (const value of Object.values(expr)) {
-    if (value === null || typeof value !== "object" || ArrayBuffer.isView(value)) continue;
-    for (const item of Array.isArray(value) ? value : [value]) {
-      if (item === null || typeof item !== "object") continue;
-      if ("op" in item && variableWidthExpr(item as ScalarExpr)) return true;
-      if (
-        "then" in item &&
-        (variableWidthExpr((item as { then: ScalarExpr }).then) ||
-          variableWidthExpr((item as { when: ScalarExpr }).when))
-      )
-        return true;
-    }
-  }
-  return false;
+  const hasVarlenComputed = (node: ScalarExpr): boolean =>
+    (node.op !== "column" &&
+      node.op !== "literal" &&
+      node.op !== "param" &&
+      layoutOf(node.type) === "varlen") ||
+    someChildExpr(node, hasVarlenComputed);
+  return hasVarlenComputed(expr);
 }
 
 /**
@@ -2922,17 +2909,39 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 sizingBytes: runtime.sizingBytes,
                 capBytes: runtime.governor.capBytes,
                 usedBytes: () => runtime.governor.usedBytes,
-                onRefuse: (bytes, ownNeed, borrowBytes, singleRowPayloadBytes) => {
-                  // For a single-row INSERT/UPSERT/UPDATE batch, the write path unavoidably holds
-                  // both the batch vector (1x) and the memtable + step growth (2x) simultaneously
-                  // (`write/step-charge.ts`). Including that 3x single-row floor prevents an
-                  // impossible insert (e.g. 32 MiB @ 64 MiB) from reporting `overCap: false` while
-                  // a cursor is parked.
-                  const writeRowFloor =
+                onRefuse: (
+                  bytes,
+                  ownNeed,
+                  borrowBytes,
+                  singleRowPayloadBytes,
+                  singleRowColumnPayloads,
+                  singleRowBatchBytes,
+                ) => {
+                  // For a single-row INSERT/UPSERT/UPDATE batch, the write path holds the
+                  // statement's other grants, the batch vector, and the memtable step charge
+                  // simultaneously (`write/step-charge.ts`). Computing that exact floor prevents
+                  // an impossible write from reporting `overCap: false` while a cursor is parked.
+                  const exactStepFloor =
                     singleRowPayloadBytes > 0 &&
                     runtime.plan.root.op === "modify" &&
                     runtime.plan.root.kind !== "delete"
-                      ? singleRowPayloadBytes * 3
+                      ? (runtime.request.statement?.singleRowWriteFloor?.(
+                          runtime.plan.root.tableId,
+                          runtime.plan.root.kind === "update" ? [] : singleRowColumnPayloads,
+                        ) ?? 0)
+                      : 0;
+                  const stepFloor =
+                    exactStepFloor > 0
+                      ? exactStepFloor
+                      : singleRowPayloadBytes > 0 &&
+                          runtime.plan.root.op === "modify" &&
+                          runtime.plan.root.kind !== "delete"
+                        ? singleRowPayloadBytes * 2
+                        : 0;
+                  const batchHeld = Math.max(minimum, singleRowBatchBytes);
+                  const writeRowFloor =
+                    stepFloor > 0
+                      ? runtime.ownGrantHeldBytes - grant.held + batchHeld + stepFloor
                       : 0;
                   return throwExpressionAdmissionError(
                     runtime,
@@ -2943,6 +2952,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     borrowBytes,
                     false,
                     writeRowFloor,
+                    false,
                   );
                 },
                 signal: runtime.signal,
@@ -5470,6 +5480,26 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             }
             return resultColumnBytes.get(source)?.get(column) ?? null;
           },
+          saved(id, column) {
+            const cut = phases.get(runtime)?.resume;
+            if (cut?.kind !== "aggregate" || cut.rel !== id) return undefined;
+            const planner = aggregatePlanners.get(id);
+            const columns = cut.phase.columnBytes;
+            if (!planner || !columns) return undefined;
+            const key = planner.rel.groupBy[column];
+            if (key !== undefined) {
+              const bytes = columns[key];
+              return bytes !== undefined && bytes >= 0 ? bytes : undefined;
+            }
+            const callIndex = column - planner.rel.groupBy.length;
+            const call = planner.rel.aggregates[callIndex];
+            if (call && (call.fn === "min" || call.fn === "max") && call.args[0]?.op === "column") {
+              const bytes = columns[call.args[0].index];
+              const savedCall = cut.phase.callBytes?.[callIndex] ?? 0;
+              return bytes !== undefined && bytes >= 0 ? Math.max(bytes, savedCall) : undefined;
+            }
+            return undefined;
+          },
         });
         if (width === null) return null;
         widths.push(width);
@@ -6448,7 +6478,23 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 aggregateChoices.get(runtime)?.set(cut.rel, restore);
                 const planner = aggregatePlanners.get(cut.rel);
                 if (planner)
-                  runtime.aggregateProgress(cut.rel, restore.kind, aggregateLayout(planner.rel));
+                  runtime.aggregateProgress(
+                    cut.rel,
+                    restore.kind,
+                    aggregateProgressLayout(
+                      planner.rel,
+                      (source, column) =>
+                        boundedSourceRows.get(sourceOf(source))?.get(column) ?? null,
+                      cut.phase.columnBytes === undefined
+                        ? undefined
+                        : {
+                            columns: cut.phase.columnBytes,
+                            ...(cut.phase.callBytes === undefined
+                              ? {}
+                              : { calls: cut.phase.callBytes }),
+                          },
+                    ),
+                  );
               }
               semanticActive = remaining;
               configureJson(next, cut);

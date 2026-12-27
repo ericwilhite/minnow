@@ -568,6 +568,32 @@ export class QueryRuntime {
   setHasMemorySegmentScan(value: boolean): void {
     this.#hasMemorySegmentScan = value;
   }
+  /** Bytes this runtime currently holds for unpublished memory segments that a flush can release. */
+  get memoryScanHeldBytes(): number {
+    let bytes = 0;
+    let hasLiveMemoryScan = false;
+    if (this.#readBounds !== null && this.#operatorGrants !== null) {
+      const seen = new Set<Grant>();
+      for (const [id, bound] of this.#readBounds) {
+        if (bound.hasMemorySegment !== true) continue;
+        const grants = this.#operatorGrants.get(id);
+        if (grants === undefined) continue;
+        for (const grant of grants) {
+          for (const account of accountsOf(grant)) {
+            if (seen.has(account)) continue;
+            seen.add(account);
+            if (account.held > 0) {
+              bytes += account.held;
+              hasLiveMemoryScan = true;
+            }
+          }
+        }
+      }
+    }
+    if (hasLiveMemoryScan && this.#readStep !== null) bytes += this.#readBytes;
+    if (this.#recipeGrants !== null) for (const grant of this.#recipeGrants) bytes += grant.held;
+    return bytes;
+  }
   /** Smaller result minima return credit to shared admission. Keep speculative
    * operator growth at its previous target instead of spending that saving on
    * a larger failed projection/hash attempt. No credit is held here: other
@@ -2322,6 +2348,23 @@ export class QueryRuntime {
     return total;
   }
 
+  /** Bytes held by this statement's own grants and snapshot pins (excluding writer-account grants
+   * whose permanent share is in `permanentBytes` and whose memtables/idle credit flush on relief). */
+  get ownGrantHeldBytes(): number {
+    const holdings = this.waitingHoldings();
+    const seen = new Set<Grant>();
+    let total = 0;
+    for (const grant of holdings.grants) {
+      if (!seen.has(grant)) {
+        seen.add(grant);
+        total += grant.held;
+      }
+    }
+    const set = holdings.pins?.();
+    if (set !== undefined) total += Math.max(0, set.space.union([set]));
+    return total;
+  }
+
   /** The result grant is tracked but survives pipeline disposal until result delivery. */
   resultGrant(grant: Grant): void {
     this.#meter(grant, undefined, this.#atomicResult === null);
@@ -3654,13 +3697,14 @@ export function throwExpressionAdmissionError(
   );
   const available = Math.min(physicalFree, ordinaryFree + effectiveProgress);
   const boundedBlocked = !allowBoundedExtra && grant instanceof ReservedGrant && grant.bounded;
+  const flushReclaimable = flushServes ? runtime.memoryScanHeldBytes : 0;
   if (
     boundedBlocked ||
     ownNeed > grantCap ||
     statementFloor > grantCap ||
     (otherWork === 0 && evictableCache === 0) ||
-    (!flushServes &&
-      (ownStatementNeed > grantCap || available + evictableCache + otherWork < borrowBytes))
+    ownStatementNeed - flushReclaimable > grantCap ||
+    available + evictableCache + otherWork + flushReclaimable < borrowBytes
   ) {
     if (!boundedBlocked && passing > 0) {
       const permanentWithoutPassing = Math.max(0, permanent - passing);
@@ -3675,9 +3719,8 @@ export function throwExpressionAdmissionError(
       if (
         ownNeed <= grantCapWithoutPassing &&
         statementFloor <= grantCapWithoutPassing &&
-        (flushServes ||
-          (ownStatementNeed <= grantCapWithoutPassing &&
-            available + evictableCache + otherWork + passing >= borrowBytes))
+        ownStatementNeed - flushReclaimable <= grantCapWithoutPassing &&
+        available + evictableCache + otherWork + flushReclaimable + passing >= borrowBytes
       ) {
         throw new MemoryAdmissionError(label, bytes, available, STORAGE_FULL_HOLDS);
       }

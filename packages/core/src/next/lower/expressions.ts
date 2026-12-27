@@ -75,6 +75,7 @@ import {
   type Collated,
   type Collating,
 } from "./collation.js";
+import { someChildExpr } from "../ir/json-expression.js";
 import { ChainFolder } from "./chains.js";
 import {
   lowerDocumentCall,
@@ -743,21 +744,7 @@ function hasCommonType(values: readonly Typed[]): boolean {
 /** Whether `expr` reads a column (of any query level: the front end moves an enclosing
  * query's values into the block reading them, so none is told apart here). */
 function readsColumn(expr: ScalarExpr): boolean {
-  if (expr.op === "column") return true;
-  for (const value of Object.values(expr) as unknown[]) {
-    if (Array.isArray(value)) {
-      for (const element of value as unknown[])
-        if (typeof element === "object" && element !== null) {
-          if ("op" in element && readsColumn(element as ScalarExpr)) return true;
-          if ("when" in element) {
-            const branch = element as { when: ScalarExpr; then: ScalarExpr };
-            if (readsColumn(branch.when) || readsColumn(branch.then)) return true;
-          }
-        }
-    } else if (typeof value === "object" && value !== null && "op" in value && "type" in value)
-      if (readsColumn(value as ScalarExpr)) return true;
-  }
-  return false;
+  return expr.op === "column" || someChildExpr(expr, readsColumn);
 }
 
 /** The front end's rewrite marks (engine/json-call-sources.ts `RewriteForm`). */
@@ -1456,18 +1443,52 @@ function lowerCall(
       );
     }
     case "DATE_ADD": {
-      const [value, , elapsed] = args;
-      const source = elapsed === undefined ? undefined : intervalArithmeticSource(elapsed);
-      if (source === undefined || value === undefined)
+      const [firstValue, , firstElapsed] = args;
+      const firstSource =
+        firstElapsed === undefined ? undefined : intervalArithmeticSource(firstElapsed);
+      if (firstSource === undefined || firstValue === undefined)
         throw unsupported("function", "date_add without operator provenance");
-      return callFunction(
-        source.subtract ? "sub" : "add",
-        [
-          lowerExpression(value, scope, state),
-          { expr: parseNativeInterval(source.text), nullable: false, big: false },
-        ],
-        state,
-      );
+      // A chain of `+ INTERVAL` / `- INTERVAL` steps nests DATE_ADD on the left; unwind it
+      // iteratively and fold via ChainFolder so long chains stay shallow and linear.
+      const steps: Array<{ readonly text: string; readonly subtract: boolean }> = [firstSource];
+      let base: Expression = firstValue;
+      while (
+        base.kind === "call" &&
+        base.name === "DATE_ADD" &&
+        scope.match?.(base) === undefined &&
+        decorrelatedOriginOf(base) === undefined
+      ) {
+        const [innerValue, , innerElapsed] = base.arguments;
+        const innerSource =
+          innerElapsed === undefined ? undefined : intervalArithmeticSource(innerElapsed);
+        if (innerSource === undefined || innerValue === undefined) break;
+        steps.push(innerSource);
+        base = innerValue;
+      }
+      if (steps.length === 1) {
+        return callFunction(
+          firstSource.subtract ? "sub" : "add",
+          [
+            lowerExpression(base, scope, state),
+            { expr: parseNativeInterval(firstSource.text), nullable: false, big: false },
+          ],
+          state,
+        );
+      }
+      const folder = new ChainFolder();
+      let current = lowerExpression(base, scope, state);
+      for (let i = steps.length - 1, stepIndex = 0; i >= 0; i--, stepIndex++) {
+        const step = steps[i];
+        if (step === undefined) continue;
+        current = callFunction(
+          step.subtract ? "sub" : "add",
+          [current, { expr: parseNativeInterval(step.text), nullable: false, big: false }],
+          state,
+        );
+        if (stepIndex % CHAIN_STEPS === CHAIN_STEPS - 1)
+          current = { ...current, expr: folder.shallow(current.expr) };
+      }
+      return { ...current, expr: folder.finish(current.expr) };
     }
     case "CAST": {
       const [operand, target] = args;

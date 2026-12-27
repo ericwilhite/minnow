@@ -192,6 +192,7 @@ for (const seed of seedsFor("text-output-pressure", [47069, 47070]))
           numRuns: 12,
           examples: [
             ["array", 2000000, 16, "pinned", false],
+            ["array", 119997, 12, "pinned", true],
             ["array", 100000, 12, "ordinary", true],
             ["array", 100000, 16, "cancel", true],
             ["numeric", 80000, 12, "pinned", true],

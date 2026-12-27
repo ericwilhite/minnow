@@ -1061,6 +1061,35 @@ function columnValueAt(col: BatchInputColumn, row: number): ParameterValue {
   }
 }
 
+function exactSingleRowColumnBytes(
+  type: PhysicalType,
+  col: BatchInputColumn,
+  row: number,
+  payload: number,
+): number {
+  const validity = isColumnValidAt(col, row) ? 0 : 4;
+  switch (type.kind) {
+    case "bool":
+      return validity + 1;
+    case "int32":
+    case "float32":
+    case "date":
+    case "locator":
+      return validity + 4;
+    case "int64":
+    case "float64":
+    case "time":
+    case "timestamp":
+      return validity + 8;
+    case "uuid":
+    case "interval":
+    case "decimal":
+      return validity + 16;
+    default:
+      return validity + 8 + payload;
+  }
+}
+
 export interface BatchInputSourceOptions {
   readonly types: readonly PhysicalType[];
   readonly input: BatchInput;
@@ -1074,6 +1103,8 @@ export interface BatchInputSourceOptions {
     ownNeed: number,
     borrowBytes: number,
     singleRowPayloadBytes: number,
+    singleRowColumnPayloads: readonly number[],
+    singleRowBatchBytes: number,
   ) => never;
   readonly signal: AbortSignal;
   readonly stopped: () => boolean;
@@ -1093,6 +1124,8 @@ export class BatchInputSource implements BatchSource {
         ownNeed: number,
         borrowBytes: number,
         singleRowPayloadBytes: number,
+        singleRowColumnPayloads: readonly number[],
+        singleRowBatchBytes: number,
       ) => never)
     | undefined;
   readonly #signal: AbortSignal;
@@ -1101,6 +1134,8 @@ export class BatchInputSource implements BatchSource {
   #heldBytes = 0;
   #aborted = false;
   #currentSingleRowPayload = 0;
+  #currentSingleRowColumns: readonly number[] = [];
+  #currentSingleRowBatchBytes = 0;
 
   constructor(options: BatchInputSourceOptions) {
     this.#types = options.types;
@@ -1170,11 +1205,20 @@ export class BatchInputSource implements BatchSource {
   #throwAdmissionError(
     bytes: number,
     singleRowPayloadBytes = this.#currentSingleRowPayload,
+    singleRowColumnPayloads = this.#currentSingleRowColumns,
+    singleRowBatchBytes = this.#currentSingleRowBatchBytes,
   ): never {
     const ownNeed = this.#grant.allocated + bytes;
     const borrowBytes = Math.max(0, bytes - allocatableFree(this.#grant));
     if (this.#onRefuse !== undefined)
-      this.#onRefuse(bytes, ownNeed, borrowBytes, singleRowPayloadBytes);
+      this.#onRefuse(
+        bytes,
+        ownNeed,
+        borrowBytes,
+        singleRowPayloadBytes,
+        singleRowColumnPayloads,
+        singleRowBatchBytes,
+      );
     if (ownNeed > this.#sizingBytes) {
       throw deterministicAdmissionError("batch input", ownNeed, this.#sizingBytes);
     }
@@ -1283,31 +1327,42 @@ export class BatchInputSource implements BatchSource {
     // Reserve memory for the chosen batch; under tight caps shrink to 1 row with exact sizing before refusing 53200.
     let reserved = await this.#tryCharge(estimated);
     let singleRowPayload = 0;
+    let singleRowColumns: number[] = [];
+    let singleRowBatchBytes = 0;
     if (!reserved) {
       count = 1;
       estimated = 16;
+      singleRowColumns = new Array<number>(width);
       for (let c = 0; c < width; c++) {
         const type = this.#types[c];
         const col = this.#input.columns[c];
         if (type === undefined || col === undefined)
           throw new TypeError("Missing batch input column");
         const payload = exactCellPayloadBytes(type, col, start);
+        singleRowColumns[c] = payload;
+        singleRowBatchBytes += exactSingleRowColumnBytes(type, col, start, payload);
         estimated += estimateCellBytes(type, col, start, payload);
         singleRowPayload += payload;
       }
       reserved = await this.#tryCharge(estimated, true);
     } else if (count === 1) {
+      singleRowColumns = new Array<number>(width);
       for (let c = 0; c < width; c++) {
         const type = this.#types[c];
         const col = this.#input.columns[c];
         if (type === undefined || col === undefined)
           throw new TypeError("Missing batch input column");
-        singleRowPayload += exactCellPayloadBytes(type, col, start);
+        const payload = exactCellPayloadBytes(type, col, start);
+        singleRowColumns[c] = payload;
+        singleRowBatchBytes += exactSingleRowColumnBytes(type, col, start, payload);
+        singleRowPayload += payload;
       }
     }
     this.#currentSingleRowPayload = singleRowPayload;
+    this.#currentSingleRowColumns = singleRowColumns;
+    this.#currentSingleRowBatchBytes = singleRowBatchBytes;
     if (!reserved) {
-      this.#throwAdmissionError(estimated, singleRowPayload);
+      this.#throwAdmissionError(estimated, singleRowPayload, singleRowColumns, singleRowBatchBytes);
     }
 
     // Release the conservative estimate as we replace it with exact per-column buffer charges.

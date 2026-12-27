@@ -58,43 +58,64 @@ const BOUNDED_TEXTCAT_BYTES = 8192;
  * kind, a `varchar(n)` cast, a TEXT-to-TEXT cast of a bounded input, and `textcat` of two
  * bounded operands.
  */
+const boundedTextCache = new WeakMap<ScalarExpr, number | null>();
+
 function boundedTextBytes(expr: ScalarExpr): number | null {
   if (expr.type.kind !== "text") return null;
+  const cached = boundedTextCache.get(expr);
+  if (cached !== undefined) return cached;
+  let result: number | null;
   switch (expr.op) {
     case "literal": {
       const data = expr.value.data;
-      if (data.layout !== "varlen") return null;
-      return Math.max(0, (data.offsets[1] ?? 0) - (data.offsets[0] ?? 0));
+      result =
+        data.layout !== "varlen"
+          ? null
+          : Math.max(0, (data.offsets[1] ?? 0) - (data.offsets[0] ?? 0));
+      break;
     }
     case "column":
-      return expr.type.maxLength === undefined ? null : 4 * expr.type.maxLength;
+      result = expr.type.maxLength === undefined ? null : 4 * expr.type.maxLength;
+      break;
     case "cast": {
-      if (expr.jsonCanonical) return null;
-      if (expr.type.maxLength !== undefined) {
-        if (expr.type.fixed === true) return null;
-        const input = expr.input.type.kind;
-        return input === "text" ||
-          isBoundedTextInput(expr.input.type) ||
-          input in TEMPORAL_TEXT_WIDTH
-          ? 4 * expr.type.maxLength
-          : null;
+      if (expr.jsonCanonical) {
+        result = null;
+      } else if (expr.type.maxLength !== undefined) {
+        if (expr.type.fixed === true) {
+          result = null;
+        } else {
+          const input = expr.input.type.kind;
+          result =
+            input === "text" || isBoundedTextInput(expr.input.type) || input in TEMPORAL_TEXT_WIDTH
+              ? 4 * expr.type.maxLength
+              : null;
+        }
+      } else {
+        const from = expr.input.type.kind;
+        if (isBoundedTextInput(expr.input.type)) result = BOUNDED_TEXT_WIDTH;
+        else {
+          const temporal = TEMPORAL_TEXT_WIDTH[from];
+          result = temporal ?? (from === "text" ? boundedTextBytes(expr.input) : null);
+        }
       }
-      const from = expr.input.type.kind;
-      if (isBoundedTextInput(expr.input.type)) return BOUNDED_TEXT_WIDTH;
-      const temporal = TEMPORAL_TEXT_WIDTH[from];
-      if (temporal !== undefined) return temporal;
-      return from === "text" ? boundedTextBytes(expr.input) : null;
+      break;
     }
     case "call": {
-      if (expr.fn !== "textcat" || expr.args.length !== 2) return null;
-      const [left, right] = expr.args;
-      const a = left === undefined ? null : boundedTextBytes(left);
-      const b = right === undefined ? null : boundedTextBytes(right);
-      return a === null || b === null ? null : a + b;
+      if (expr.fn !== "textcat" || expr.args.length !== 2) {
+        result = null;
+      } else {
+        const [left, right] = expr.args;
+        const a = left === undefined ? null : boundedTextBytes(left);
+        const b = right === undefined ? null : boundedTextBytes(right);
+        result = a === null || b === null ? null : a + b;
+      }
+      break;
     }
     default:
-      return null;
+      result = null;
   }
+  boundedTextCache.set(expr, result);
+  return result;
 }
 
 /** `a || b` over two TEXT operands whose rows are small enough for a synchronous kernel. */
@@ -134,20 +155,38 @@ function unboundedTextOutputCast(expr: ScalarExpr): boolean {
 }
 
 /** Whether any direct child `ScalarExpr` of `expr` (including CASE branches) satisfies `test`. */
-function someChildExpr(expr: ScalarExpr, test: (child: ScalarExpr) => boolean): boolean {
-  for (const value of Object.values(expr)) {
-    if (value === null || typeof value !== "object" || ArrayBuffer.isView(value)) continue;
-    for (const child of Array.isArray(value) ? value : [value]) {
-      if (child === null || typeof child !== "object") continue;
-      if ("op" in child && test(child as ScalarExpr)) return true;
-      if (
-        "then" in child &&
-        (test((child as { then: ScalarExpr }).then) || test((child as { when: ScalarExpr }).when))
-      )
-        return true;
+export function someChildExpr(expr: ScalarExpr, test: (child: ScalarExpr) => boolean): boolean {
+  switch (expr.op) {
+    case "column":
+    case "literal":
+    case "param":
+      return false;
+    case "cast":
+      return test(expr.input);
+    case "not":
+    case "isNull":
+      return test(expr.arg);
+    case "compare":
+    case "distinctFrom":
+      return test(expr.left) || test(expr.right);
+    case "like":
+      return test(expr.arg) || test(expr.pattern);
+    case "and":
+    case "or":
+    case "call": {
+      for (const arg of expr.args) if (test(arg)) return true;
+      return false;
+    }
+    case "inList": {
+      if (test(expr.arg)) return true;
+      for (const item of expr.list) if (test(item)) return true;
+      return false;
+    }
+    case "case": {
+      for (const branch of expr.branches) if (test(branch.when) || test(branch.then)) return true;
+      return expr.otherwise !== null && test(expr.otherwise);
     }
   }
-  return false;
 }
 
 /** Whether `expr` contains a `jsonb_contains` call that yields cooperatively via `RowExpressionHost`. */
@@ -156,41 +195,37 @@ export function slicedJsonInspect(expr: ScalarExpr): boolean {
   return someChildExpr(expr, slicedJsonInspect);
 }
 
+/** Whether `expr` itself (ignoring descendants) requires the resumable JSON/varlen host. */
+export function isOwnJsonExpression(expr: ScalarExpr): boolean {
+  if (unboundedTextOutputCast(expr)) return true;
+  if (expr.op === "cast") {
+    if (expr.jsonCanonical) return false;
+    if (expr.type.kind === "text" && expr.input.type.kind === "json" && expr.input.type.binary)
+      return true;
+    if (expr.type.kind === "json" && expr.input.type.kind === "text") return true;
+    return false;
+  }
+  if (expr.op === "case") return expr.type.kind === "json";
+  if (expr.op === "call") {
+    const fn = expr.fn;
+    if (
+      (fn === "textcat" || fn === "array_cat" || fn === "array_append" || fn === "array_prepend") &&
+      !boundedTextcat(expr)
+    )
+      return true;
+    if (fn === "coalesce" && expr.type.kind === "json") return true;
+    if (
+      !BATCH_JSON_FUNCTIONS.has(fn) &&
+      (fn.startsWith("json_") || fn.startsWith("jsonb_") || fn === "to_json" || fn === "to_jsonb")
+    )
+      return true;
+  }
+  return false;
+}
+
 /** Such expressions need the owner even when a CASE/COALESCE only relays a JSON column. */
 export function jsonExpression(expr: ScalarExpr): boolean {
-  if (unboundedTextOutputCast(expr)) return true;
-
-  if (
-    expr.op === "call" &&
-    ["textcat", "array_cat", "array_append", "array_prepend"].includes(expr.fn) &&
-    !boundedTextcat(expr)
-  )
-    return true;
-  if (expr.op === "cast" && expr.jsonCanonical) return jsonExpression(expr.input);
-  if (
-    (expr.op === "case" || (expr.op === "call" && expr.fn === "coalesce")) &&
-    expr.type.kind === "json"
-  )
-    return true;
-  if (
-    expr.op === "cast" &&
-    expr.type.kind === "text" &&
-    expr.input.type.kind === "json" &&
-    expr.input.type.binary
-  )
-    return true;
-  if (expr.op === "cast" && expr.type.kind === "json" && expr.input.type.kind === "text")
-    return true;
-  if (
-    expr.op === "call" &&
-    !BATCH_JSON_FUNCTIONS.has(expr.fn) &&
-    (expr.fn.startsWith("json_") ||
-      expr.fn.startsWith("jsonb_") ||
-      expr.fn === "to_json" ||
-      expr.fn === "to_jsonb")
-  )
-    return true;
-  return someChildExpr(expr, jsonExpression);
+  return isOwnJsonExpression(expr) || someChildExpr(expr, jsonExpression);
 }
 
 /** Binary JSON canonicalization can expand; its frame needs checkpoint/re-admission. */

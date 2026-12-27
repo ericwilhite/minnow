@@ -77,6 +77,7 @@ import type { WriteEvent } from "../access/statement-command.js";
 import { int64At } from "../vector/int64.js";
 import { compareBytes, varlenMatchesString } from "../vector/varlen.js";
 import {
+  allocateFlat,
   BATCH_TARGET_BYTES,
   dataBytes,
   type Batch,
@@ -84,6 +85,7 @@ import {
   type Selection,
   type Vector,
 } from "../vector/vector.js";
+import { pinBytes } from "../storage/root-pins.js";
 import type { ByteWriter } from "./bytes.js";
 import { Catalog, encodeLogged, type LoggedChange } from "./catalog.js";
 import {
@@ -181,6 +183,8 @@ export interface EngineHooks {
   statementEnded?(): void;
   /** The write owner's holdings, kept for whichever statement holds the writer turn. */
   writerHoldings?(): LentHoldings;
+  /** Non-row writer holdings that stay beside a write step after relief flushes memtables. */
+  nonRowRetainedBytes?(): number;
   /** What the governor has free above its reserve now (a constraint check's refusal reports it). */
   governorFree?(): number;
   closeNativeStep?(statement: StatementImpl): Promise<void>;
@@ -1502,6 +1506,44 @@ export class StatementImpl implements Statement {
 
   triggerGrants(): ReadonlyArray<import("../memory/governor.js").Grant> {
     return this.triggers?.grants ?? [];
+  }
+
+  singleRowWriteFloor(tableId: number, columnPayloads: readonly number[]): number {
+    const def = this.catalog.table(tableId);
+    if (def === undefined) return 0;
+    if (columnPayloads.length !== def.columns.length) return 0;
+    const hooks = this.tx.hooks;
+    const { indexById } = tableDefMeta(def);
+    const dummyColumns: FlatVector[] = new Array<FlatVector>(def.columns.length);
+    for (let c = 0; c < def.columns.length; c++) {
+      const col = need(def.columns[c]);
+      const vec = allocateFlat(col.type, 1);
+      if (vec.data.layout === "varlen") {
+        vec.data.offsets[0] = 0;
+        vec.data.offsets[1] = columnPayloads[c] ?? 0;
+      }
+      dummyColumns[c] = vec;
+    }
+    const step: StepTable = {
+      def,
+      invalid: (indexId) => this.catalog.index(indexId)?.invalid === true,
+      live: () => hooks.state().tables.get(def.id)?.memtables.at(-1),
+      memtableRows: hooks.memtableRows,
+      key: (input, columnId) => need(input[need(indexById.get(columnId))]),
+    };
+    const oneRow: RowPlan = { rows: null, from: 0, count: 1 };
+    const meta = stepCharges.rowMetadata(step, dummyColumns, oneRow);
+    const withLive = stepCharges.stepCharge(step, dummyColumns, oneRow);
+    const fresh =
+      step.live() === undefined
+        ? withLive
+        : stepCharges.stepCharge({ ...step, live: () => undefined }, dummyColumns, oneRow);
+    return (
+      meta +
+      Math.min(withLive, fresh) +
+      2 * pinBytes("current state") +
+      (hooks.nonRowRetainedBytes?.() ?? 0)
+    );
   }
 
   /**

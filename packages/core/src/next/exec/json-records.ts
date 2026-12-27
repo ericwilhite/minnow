@@ -135,27 +135,34 @@ export class JsonRecords {
     if (!writer) throw new Error("JSON records detached");
     let payload = 0,
       extra = 0,
-      varlen = 0;
+      varlen = 0,
+      copies = 0;
     for (const [column, value] of columns.entries()) {
-      if (!isValidSlot(value, row)) continue;
-      const [flat, slot] = slotOf(value, row),
-        d = flat.data;
-      payload = align(payload);
-      if (d.layout === "varlen") {
-        const length = (d.offsets[slot + 1] ?? 0) - (d.offsets[slot] ?? 0);
-        payload += length;
-        varlen += length;
-        this.#bound(column, length);
-      } else {
-        const wide =
-          d.layout === "decimal" && d.coefficients.repr === "wide"
-            ? bigintBytes(d.coefficients.values[slot] ?? 0n)
-            : 0;
-        payload += 512 + wide;
-        this.#bound(column, 512 + wide);
-        extra += wide ? wide + 8 : 0;
+      const before = payload;
+      if (isValidSlot(value, row)) {
+        const [flat, slot] = slotOf(value, row),
+          d = flat.data;
+        payload = align(payload);
+        if (d.layout === "varlen") {
+          const length = (d.offsets[slot + 1] ?? 0) - (d.offsets[slot] ?? 0);
+          payload += length;
+          varlen += length;
+          this.#bound(column, length);
+        } else {
+          const wide =
+            d.layout === "decimal" && d.coefficients.repr === "wide"
+              ? bigintBytes(d.coefficients.values[slot] ?? 0n)
+              : 0;
+          payload += 512 + wide;
+          this.#bound(column, 512 + wide);
+          extra += wide ? wide + 8 : 0;
+        }
       }
+      copies +=
+        Math.max(0, (this.deliveryCopies?.[column] ?? 1) - 1) *
+        (Math.max(64, payload - before) + 288);
     }
+    this.#deliveryPayload = Math.max(this.#deliveryPayload, payload + extra + copies);
     if (payload > 0x7fffffff || extra > 0x7fffffff)
       throw new Error("JSON checkpoint row exceeds its native offset range");
     this.#payload = Math.max(this.#payload, payload);
@@ -362,6 +369,7 @@ export class JsonRecords {
     target.#batches ||= this.#batches;
     target.#payload = Math.max(target.#payload, this.#payload);
     target.#extra = Math.max(target.#extra, this.#extra);
+    target.#deliveryPayload = Math.max(target.#deliveryPayload, this.#deliveryPayload);
     for (const [column, bytes] of this.#columnBytes.entries()) target.#bound(column, bytes);
   }
   async read(

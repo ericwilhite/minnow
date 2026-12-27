@@ -7984,6 +7984,8 @@ interface ConstEvalMemo {
   readonly foldable: Map<Expression, boolean>;
   readonly costs: Map<Expression, number>;
   readonly hasColOrParam: Map<Expression, boolean>;
+  readonly hasVolatile: Map<Expression, boolean>;
+  readonly hasNonImmutable: Map<Expression, boolean>;
   readonly simplifiedBool: Map<Expression, Array<Expression | undefined>>;
   readonly syntacticBool: Map<Expression, boolean>;
   readonly safeRewriteBool: Map<Expression, boolean | null | undefined>;
@@ -7999,6 +8001,8 @@ function createConstEvalMemo(): ConstEvalMemo {
     foldable: new Map(),
     costs: new Map(),
     hasColOrParam: new Map(),
+    hasVolatile: new Map(),
+    hasNonImmutable: new Map(),
     simplifiedBool: new Map(),
     syntacticBool: new Map(),
     safeRewriteBool: new Map(),
@@ -8131,10 +8135,37 @@ const NON_IMMUTABLE_CONST_FNS = new Set([
   "TO_TIMESTAMP",
 ]);
 
-function expressionHasNonImmutableConstCall(expression: Expression): boolean {
-  if (expression.kind === "call" && NON_IMMUTABLE_CONST_FNS.has(expression.name)) return true;
-  if (expression.kind === "subquery" || expression.kind === "exists") return false;
-  return childExpressions(expression).some(expressionHasNonImmutableConstCall);
+function expressionHasNonImmutableConstCall(expression: Expression, memo?: ConstEvalMemo): boolean {
+  const cached = memo?.hasNonImmutable.get(expression);
+  if (cached !== undefined) return cached;
+  let result: boolean;
+  if (expression.kind === "call" && NON_IMMUTABLE_CONST_FNS.has(expression.name)) result = true;
+  else if (expression.kind === "subquery" || expression.kind === "exists") result = false;
+  else
+    result = someChildExpression(expression, (child) =>
+      expressionHasNonImmutableConstCall(child, memo),
+    );
+  memo?.hasNonImmutable.set(expression, result);
+  return result;
+}
+
+function expressionHasVolatileMemo(expression: Expression, memo: ConstEvalMemo): boolean {
+  const cached = memo.hasVolatile.get(expression);
+  if (cached !== undefined) return cached;
+  let result: boolean;
+  if (
+    expression.kind === "call" &&
+    (volatileScalarFunctionNames.has(expression.name) ||
+      EXTRA_VOLATILE_OR_SEQUENCE_NAMES.has(expression.name))
+  ) {
+    result = true;
+  } else if (expression.kind === "subquery" || expression.kind === "exists") {
+    result = blockHasVolatileOrSequenceCall(expression.block);
+  } else {
+    result = someChildExpression(expression, (child) => expressionHasVolatileMemo(child, memo));
+  }
+  memo.hasVolatile.set(expression, result);
+  return result;
 }
 
 function tryEvalSafeConstant(expression: Expression, memo: ConstEvalMemo): AstConstResult {
@@ -8144,8 +8175,8 @@ function tryEvalSafeConstant(expression: Expression, memo: ConstEvalMemo): AstCo
   let computed: AstConstResult;
   if (
     expressionHasColumnOrParam(expr, memo) ||
-    expressionHasVolatileOrSequenceCall(expr) ||
-    expressionHasNonImmutableConstCall(expr)
+    expressionHasVolatileMemo(expr, memo) ||
+    expressionHasNonImmutableConstCall(expr, memo)
   ) {
     computed = { ok: false, mayError: false };
   } else if (activeConstEval !== undefined) {
@@ -8329,10 +8360,7 @@ function isFoldableConstant(expression: Expression, memo: ConstEvalMemo): boolea
   let computed = false;
   if (expr.kind === "literal" || expr.kind === "parameter") {
     computed = true;
-  } else if (
-    !expressionHasColumnOrParam(expr, memo) &&
-    !expressionHasVolatileOrSequenceCall(expr)
-  ) {
+  } else if (!expressionHasColumnOrParam(expr, memo) && !expressionHasVolatileMemo(expr, memo)) {
     const ev = tryEvalSafeConstant(expr, memo);
     computed = ev.ok;
   }
