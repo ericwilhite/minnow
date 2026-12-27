@@ -57,7 +57,8 @@ fails with an error that has a `sqlState`.
 **Statements**
 
 - `MERGE` has no `WHEN NOT MATCHED BY SOURCE`. Run a `DELETE ... WHERE NOT EXISTS (...)` beside it.
-- `ON CONFLICT ... DO UPDATE` cannot set a column of the conflict key. Change the key with an `UPDATE`.
+- `ON CONFLICT ... DO UPDATE` cannot set a column of the conflict key or of the primary key, not even to
+  the value it has. Change the key with an `UPDATE`.
 - A transaction is `REPEATABLE READ` unless you set another level. PostgreSQL starts with
   `READ COMMITTED`. `SERIALIZABLE` is refused.
 - `DROP TABLE ... CASCADE` and `DROP COLUMN ... CASCADE` are refused. Drop what depends on it first.

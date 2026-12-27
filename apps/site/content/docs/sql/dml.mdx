@@ -48,7 +48,8 @@ RETURNING product_id, name, unit_price
 ```
 
 Use `ON CONFLICT DO NOTHING` to silently ignore conflicting rows. The assignments and the condition of
-`DO UPDATE` cannot contain a subquery.
+`DO UPDATE` cannot contain a subquery, and cannot set a column of the conflict key or of the primary
+key (`0A000`): change a key with an `UPDATE`.
 
 ## Update
 

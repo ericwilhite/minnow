@@ -2251,7 +2251,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 )
               )
                 throw new UnsupportedPlanError(
-                  "ON CONFLICT DO UPDATE cannot reassign the conflict key",
+                  "ON CONFLICT DO UPDATE that sets a column of the primary key or of the conflict key: change the key with an UPDATE",
                 );
             }
             return then(
