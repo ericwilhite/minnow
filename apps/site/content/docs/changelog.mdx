@@ -457,6 +457,9 @@ for the semver and stored-format compatibility policy.
   first row without one. A trigger body may set a reference to the value it has while its parent is
   being deleted. With `RETURNING`, `ON CONFLICT`, or `MERGE`, the foreign keys of what a trigger body
   writes are checked when that body ends, not when the statement does.
+  `UPDATE p SET id = id + 1` no longer fails with `23505` where a unique column references `id` with
+  `ON UPDATE CASCADE`. A large `UPDATE` or `DELETE` that fires no trigger, and whose foreign-key actions
+  break a rule, fails several times faster.
 - **Schema changes (`@minnowdb/core`).** `ADD COLUMN` with a computed default fills the existing rows.
   When two tabs changed one table at the same time, one change could be lost with its data; both are
   now kept. `migrate()` no longer takes a value from `ADD COLUMN ... DEFAULT` for a backfill and fails.

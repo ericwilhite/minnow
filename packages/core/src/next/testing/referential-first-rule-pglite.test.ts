@@ -9,19 +9,19 @@
  * is in the queue. A failed statement leaves nothing behind.
  *
  * Generated: up to three foreign keys to two keys of a parent, in any order and with any modes; a
- * grandchild; rules of the children that only some rows break (NOT NULL, CHECK, a unique key, a
- * reference whose parent is not there, a default without a parent); what the statement's own rows
- * break; a trigger of the parent; UPDATE of one or both keys, or DELETE. And rows that an INSERT or an
- * UPDATE gives several references, of which some have no parent. Every way of running the statement
- * must name the same rule.
+ * grandchild; rules of the children that only some rows break (NOT NULL, CHECK, a unique key, one
+ * reference or two whose parent is not there, a default without a parent); what the statement's own
+ * rows break, of two unique keys a different row each; a trigger of the parent; UPDATE of one or both
+ * keys, or DELETE. And rows that an INSERT or an UPDATE gives several references, of which some have
+ * no parent. Every way of running the statement must name the same rule.
  *
  * Limits: Minnow checks the unique keys of one write after it wrote all its rows, so a CHECK of a
- * later row is named before a repeated key of an earlier one, among the statement's own rows and among
- * the children of one parent row: neither has both here. A key without ON UPDATE follows its parent, which PostgreSQL does
- * not have; it is compared with ON UPDATE CASCADE where no trigger makes the native commands run,
- * which move the children of all rows together. A statement that PostgreSQL refuses because two rows
- * hold a key for a moment is key-shift-pglite.test.ts's; the order of thousands of rows is
- * referential-order.test.ts's.
+ * later row is named before a repeated key of an earlier one, among the statement's own rows and,
+ * by native commands, among the children of one parent row: neither has both here. A key without
+ * ON UPDATE follows its parent, which PostgreSQL does not have; it is compared with ON UPDATE CASCADE
+ * where no trigger makes the native commands run, which move the children of all rows together. A
+ * statement that PostgreSQL refuses because two rows hold a key for a moment is
+ * key-shift-pglite.test.ts's; the order of thousands of rows is referential-order.test.ts's.
  */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -55,7 +55,7 @@ afterEach(async () => {
 
 type Outcome = { readonly rows: number } | { readonly state: string; readonly rule: string };
 /** The names given below. A primary key and NOT NULL have names of each engine's own. */
-const NAMED = /^(k\d|own|(must|one|to)_[a-z])$/;
+const NAMED = /^(k\d|own|(must|one|to|by)_[a-z])$/;
 const outcome = (work: Promise<{ readonly affectedRows?: number | null }>): Promise<Outcome> =>
   work.then(
     ({ affectedRows }) => ({ rows: affectedRows ?? 0 }),
@@ -108,6 +108,7 @@ for (const seed of seedsFor("next-referential-first-rule", [0xfc01, 0xfc02, 0xfc
     const pick = (n: number): number => Math.floor(random() * n);
     const chance = (p: number): boolean => random() < p;
     const one = <T>(values: readonly T[]): T => values[pick(values.length)] as T;
+    const other = mulberry32(seed ^ 0x2b1e);
 
     for (let history = 0; history < 60; history++) {
       reach.beginHistory();
@@ -120,7 +121,7 @@ for (const seed of seedsFor("next-referential-first-rule", [0xfc01, 0xfc02, 0xfc
         await pg.exec(pgSql);
         await db.execute(sql);
       };
-      await pg.exec("DROP TABLE IF EXISTS g, c, d, a, q, log CASCADE");
+      await pg.exec("DROP TABLE IF EXISTS g, c, d, a, q, r, log CASCADE");
 
       // ── The definitions ─────────────────────────────────────────────────────────────────────
       const deletes = chance(0.4);
@@ -157,6 +158,7 @@ for (const seed of seedsFor("next-referential-first-rule", [0xfc01, 0xfc02, 0xfc
         await both(text("mine"), text("theirs"));
       };
       await both("CREATE TABLE q (id INT PRIMARY KEY)");
+      await both("CREATE TABLE r (id INT PRIMARY KEY)");
       const checked = chance(0.2);
       const parentRules = checked ? ["CONSTRAINT must_a CHECK (id < 1000 OR v <> 4)"] : [];
       await table(
@@ -182,6 +184,8 @@ for (const seed of seedsFor("next-referential-first-rule", [0xfc01, 0xfc02, 0xfc
       const moved = "(x IS NULL OR x >= 1000 OR x = 0)";
       const children = two !== null || chance(0.7) ? ["c", "d"] : ["c"];
       if (children.length > 1 && chance(0.5)) children.reverse();
+      /** Children whose reference is one to `r` too, which no moved row has. */
+      const also = new Set(children.filter(() => other() < 0.2));
       const grand = two === null && chance(0.5);
       for (const child of children) {
         const again = child === "c" && chance(0.4);
@@ -201,6 +205,7 @@ for (const seed of seedsFor("next-referential-first-rule", [0xfc01, 0xfc02, 0xfc
                 `CONSTRAINT to_${child} FOREIGN KEY (z) REFERENCES q (id)`,
               ]
             : []),
+          ...(also.has(child) ? [`CONSTRAINT by_${child} FOREIGN KEY (x) REFERENCES r (id)`] : []),
         ];
         const fallback = one([" DEFAULT 0", " DEFAULT 0", " DEFAULT 77", " DEFAULT 3", ""]);
         await table(
@@ -230,6 +235,7 @@ for (const seed of seedsFor("next-referential-first-rule", [0xfc01, 0xfc02, 0xfc
 
       // ── The rows ─────────────────────────────────────────────────────────────────────────────
       await both("INSERT INTO q SELECT n FROM generate_series(0, 9) s(n)");
+      await both(`INSERT INTO r SELECT n FROM generate_series(0, ${String(PARENTS)}) s(n)`);
       await both(
         `INSERT INTO a VALUES ${Array.from({ length: PARENTS + 1 }, (_, n) => `(${String(n)}, ${String(100 + n)}, ${String(pick(6))}, ${String(pick(10))})`).join(", ")}`,
       );
@@ -280,9 +286,10 @@ for (const seed of seedsFor("next-referential-first-rule", [0xfc01, 0xfc02, 0xfc
           !checked && chance(0.15)
             ? "CASE WHEN id % 5 = 4 THEN 2000 ELSE id + 1000 END"
             : "id + 1000";
+        const repeats = `CASE WHEN id % 4 = ${String(Math.floor(other() * 4))} THEN 3000 ELSE u + 1000 END`;
         const sets = [
           ...(chance(0.8) ? [`id = ${to}`] : []),
-          ...(chance(0.6) ? ["u = u + 1000"] : []),
+          ...(chance(0.6) ? [`u = ${other() < 0.2 && !checked ? repeats : "u + 1000"}`] : []),
           ...(chance(0.3) ? [`x = CASE WHEN v = ${String(pick(6))} THEN 88 ELSE x END`] : []),
         ];
         const sql = deletes
@@ -300,6 +307,14 @@ for (const seed of seedsFor("next-referential-first-rule", [0xfc01, 0xfc02, 0xfc
         }
         if ("state" in postgres) reach.reach(REFUSED[postgres.state] ?? "accepted");
         else reach.reach("accepted");
+        if (
+          "rule" in postgres &&
+          /^(to|by)_/.test(postgres.rule) &&
+          also.has(postgres.rule.slice(3))
+        )
+          reach.reach("a moved row that has two references");
+        if (sql.includes("2000") && sql.includes("3000") && "rule" in postgres)
+          if (postgres.state === "23505") reach.reach("two unique keys of the statement's rows");
         if (fired) reach.reach("a trigger of the parent");
         if (grand) reach.reach("grandchildren");
         reach.reach(deletes ? "DELETE" : "UPDATE");

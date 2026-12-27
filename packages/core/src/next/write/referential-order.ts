@@ -16,7 +16,10 @@ export interface ActionPlan {
   readonly writes: boolean;
   /** How many rules could refuse the statement: with two, which one does depends on the order. */
   readonly refusals: number;
-  /** The keys that refuse, or whose action leads to a refusal (where not `ordered`). */
+  /**
+   * The keys that refuse, whose action leads to a refusal, or without whose action another row would
+   * be refused (where not `ordered`).
+   */
   readonly refusing: ReadonlySet<number>;
   /** There are such keys, and each only asks about the rows the statement itself deleted. */
   readonly asksFirst: boolean;
@@ -158,13 +161,28 @@ function planOf(
         : [];
     });
   for (const parent of parents) removed(parent);
+  /** Tables whose rows the statement itself updated. */
+  const updated = new Set<number>();
   for (const { id, indexes } of catalog.tables)
-    if (indexes.some((index) => moved.has(index.id)))
+    if (indexes.some((index) => moved.has(index.id))) {
+      updated.add(id);
       for (const key of keysOfParent(catalog, id))
         if (moved.has(key.fk.parentIndexId)) follows(key, true);
+    }
 
   const all = [...steps.values()];
-  const refusing = new Set(all.filter((step) => refusalsOf(step) > 0));
+  /** Whether a reference that something else wrote may need this step to find its parent. */
+  const mends = (step: Step): boolean =>
+    step.does === "assigns" &&
+    step.filled.size > 0 &&
+    (updated.has(step.child.id) ||
+      all.some(
+        (other) =>
+          other !== step &&
+          other.child.id === step.child.id &&
+          step.key.columnIds.some((id) => other.assigned.has(id)),
+      ));
+  const refusing = new Set(all.filter((step) => refusalsOf(step) > 0 || mends(step)));
   for (let size = -1; size !== refusing.size;) {
     size = refusing.size;
     for (const step of all) if (step.next.some((next) => refusing.has(next))) refusing.add(step);
@@ -244,9 +262,19 @@ function refusalsOf({ key, does, child, assigned, filled }: Step): number {
   );
 }
 
+/**
+ * Whether the two actions of one foreign key never meet, for a MERGE that deletes parents and moves
+ * others: they reach the children of different keys. RESTRICT does not see that a row which took the
+ * key brought its children along, and a default may be a key that moves.
+ */
+function staysApart({ onDelete, onUpdate }: ForeignKeyDef): boolean {
+  return onDelete !== "restrict" && onDelete !== "setDefault" && onUpdate !== "setDefault";
+}
+
 /** Whether what `step` does to a row of its table depends on `other` having met that row first. */
 function meets(step: Step, other: Step): boolean {
   if (step.child.id !== other.child.id) return false;
+  if (step.key === other.key && staysApart(step.key)) return false;
   const { does } = step;
   if (does === other.does && does !== "assigns") return false;
   if (does === "asks" || other.does === "asks") return true;

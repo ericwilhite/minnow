@@ -379,7 +379,7 @@ interface History {
   readonly leftKiB?: number;
   /** The table updated is a foreign-key parent: c references each row the step writes (ON DELETE
    * RESTRICT), and the statement also deletes a row of t c does not reference, so its end runs the
-   * parent-side check of c's index (`#actions`). With "cascade" or "setNull", c's foreign key has
+   * parent-side check of c's index (`#rounds`). With "cascade" or "setNull", c's foreign key has
    * that action and one row of c references the deleted row: the check's action writes
    * c. */
   readonly parentDelete?: true | "cascade" | "setNull";
@@ -2522,7 +2522,7 @@ for (const [holder, shape] of RELIEF)
     }
   }, 60_000);
 
-// A statement that deletes a parent's row runs the parent-side check at its end (`#actions`:
+// A statement that deletes a parent's row runs the parent-side check at its end (`#checkWritten`:
 // `#deleted` or `#inOrder` reads the children's index for the key); its refused read is inside the
 // check's mapping: 53200, typed, not the untyped ReadDeniedError, before the statement's effect is
 // kept. Forced: the children's index read refuses only under those two, alone and beside R.
@@ -2596,7 +2596,7 @@ it("refuses a parent-side foreign-key check's read at the statement's end, typed
   }
 }, 60_000);
 
-// The 53200 mapping covers the check's own reads only. Around all of `#actions`, a cascade's or SET
+// The 53200 mapping covers the check's own reads only. Around all of `#checkWritten`, a cascade's or SET
 // NULL's child write refused memory would be answered "statement constraint check … other sessions
 // hold", alone too. Forced: the child write (`#deleted`'s `applyDelete` or `applyUpdate`) is
 // refused as its old rows' read is (untyped). Alone, the statement's end

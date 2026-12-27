@@ -192,17 +192,32 @@ A statement that changes many rows pays its fixed costs once for each step, not 
 
 - The actions of all changed parent rows run together at the end of the statement when each table they
   write is written through one foreign key only. A table that references itself goes row by row.
-- As with triggers, a batch that meets a broken rule is undone and the row by row run decides the
-  error. That run settles each parent row in its turn, on the ordinary writer as well.
+- As with triggers, a batch that meets a broken rule is undone. Where a trigger fires, the row by row run
+  decides the error. Where none does, the ordinary writer finds it: it takes the rows many at a time, and
+  half as many after each refusal, down to the row that is refused. So such a refusal costs about as
+  much as the statement would, or up to ten times that where the rows go one at a time. When the memory
+  for that is refused twice, the statement goes row by row for 1,024 changed rows at most, and ends with
+  the rule that the batch met.
 - The error names the rule that PostgreSQL meets first: the unique keys of all written rows, then row by
   row the foreign keys in the order they were made, of an `UPDATE` with the references its rows hold.
   What a turn's own writes call for waits behind every turn that waits already.
-- A statement without triggers or a named `ON UPDATE` mode takes those turns many rows at a time, and half
-  as many after each refusal, down to the row that is refused.
-- Two orders are Minnow's own. The unique keys of one write are checked once it wrote all its rows, key
-  by key. So a `CHECK` of a later row, or an older unique key that a later row repeats, is named before
-  a repeated key of an earlier row, among the statement's own rows and among the children of one parent
-  row. And the native commands move the children of all rows together for a key without `ON UPDATE`.
+- One action may change what another one finds. The rows of such a statement go one at a time, but for
+  parents that left (`#turn`).
+- A `MERGE` deletes some parents and writes others. Where that order matters, both kinds take their turns
+  in the order of the rows.
+- Two orders are Minnow's own. The unique keys of one write are checked once it wrote all its rows. So a
+  `CHECK` of a later row is named before a repeated key of an earlier row, among the statement's own rows
+  and, by native commands, among the children of one parent row. And the native commands move the children
+  of all rows together for a key without `ON UPDATE`.
+- Unique keys hold when a statement ends, also those of children that follow a shifted key
+  (`UPDATE p SET id = id + 1`), where each row of the child table, and of the tables that follow it, is
+  written once: through one foreign key and by no trigger. Elsewhere a named `ON UPDATE` action goes
+  parent by parent, and two children may not hold one key for a moment: `23505`, as in PostgreSQL.
+- A deleted key that another row of the same statement takes keeps its children, whatever `CASCADE` or
+  `SET NULL` say. Only `MERGE` can do that. PostgreSQL deletes or clears them.
+- An `UPDATE` that leaves a reference as it was does not check it. PostgreSQL does if the same
+  transaction wrote the row before, and only the native commands do so too. It shows where triggers
+  update a child row again after its parent left: PostgreSQL then refuses the `DELETE` (`23503`).
 - `NO ACTION` asks whether another row took the key. `RESTRICT` does not.
 
 ### FK action provenance

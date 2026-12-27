@@ -1,6 +1,6 @@
 /**
  * ON DELETE SET DEFAULT and the actions ON UPDATE names, run for all parent rows of a statement
- * together (write/transaction.ts `#actions`), against PostgreSQL (PGlite) and against the same
+ * together (write/transaction.ts `#checkWritten`), against PostgreSQL (PGlite) and against the same
  * engine running them parent by parent, on the ordinary writer (owner/row-trigger-hooks.ts) and by
  * its own commands (owner/referential-mutations.ts).
  *

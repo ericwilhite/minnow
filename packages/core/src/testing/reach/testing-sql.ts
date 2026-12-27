@@ -450,6 +450,20 @@ export const REFERENTIAL_ORDER_REACH = [
   "chunk shrunk",
 ] as const;
 
+/** next/testing/merge-children-pglite.test.ts: statements that change parents, and how they end. */
+export const MERGE_CHILDREN_REACH = [
+  "MERGE",
+  "UPDATE",
+  "ON CONFLICT DO UPDATE",
+  "rows that reference themselves",
+  "accepted",
+  "refused",
+  "a trigger of the parent",
+  "more keys changed than one write takes",
+  "deletes and changes parents",
+  "deletes and changes, refused",
+] as const;
+
 /** next/testing/referential-first-rule-pglite.test.ts: the rule named, and by which path. */
 export const REFERENTIAL_FIRST_RULE_REACH = [
   "UPDATE",
@@ -463,6 +477,8 @@ export const REFERENTIAL_FIRST_RULE_REACH = [
   "grandchildren",
   "a trigger of the parent",
   "a later key without its parent in an earlier row",
+  "a moved row that has two references",
+  "two unique keys of the statement's rows",
   "as the engine chooses",
   "on the ordinary writer",
   "by native commands",

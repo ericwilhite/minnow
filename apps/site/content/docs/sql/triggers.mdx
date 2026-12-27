@@ -121,7 +121,8 @@ The slowest case is a body that fires another trigger, or a foreign-key action t
 then takes several milliseconds.
 
 A statement that fails also runs its triggers row by row, to report the error of the first row that
-fails.
+fails. Without triggers, a failed statement takes about as long as one that works, or up to ten times as
+long when two foreign keys change the same child table.
 
 When memory is short, Minnow uses smaller groups of rows. If that is not enough and the statement
 changes more than about a thousand rows, it fails with SQLSTATE `53200` and changes nothing, instead of
