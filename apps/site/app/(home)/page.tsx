@@ -63,7 +63,7 @@ export default function HomePage() {
       <section className="mx-auto grid w-full max-w-[112rem] gap-12 px-4 pt-12 pb-20 sm:px-6 lg:grid-cols-[minmax(18rem,0.7fr)_minmax(0,1.3fr)] lg:gap-14 lg:px-8 lg:pt-16 xl:gap-20 2xl:px-12">
         <header className="lg:pt-8">
           <p className="text-sm font-semibold tracking-wide text-fd-primary uppercase">
-            Minnow 1.0 beta
+            Minnow 1.0
           </p>
           <h1 className="mt-4 text-balance text-4xl leading-[1.05] font-semibold tracking-tight sm:text-5xl xl:text-6xl">
             A browser native SQL database
@@ -81,7 +81,7 @@ export default function HomePage() {
               Read the docs
             </Link>
             <code className="rounded-lg border border-fd-border px-4 py-2 text-sm">
-              npm install @minnowdb/core@beta
+              npm install @minnowdb/core
             </code>
           </div>
 

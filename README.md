@@ -4,20 +4,16 @@
 IndexedDB storage — with no server, no WebAssembly binary, and no `SharedArrayBuffer` headers.
 
 ```bash
-npm install @minnowdb/core@beta
+npm install @minnowdb/core
 ```
 
 Visit [minnowdb.com](https://minnowdb.com) for the full documentation, a live SQL and TypeScript
 console, and browser benchmarks.
 
-> **1.0 beta & stored-format reset:** Minnow 1.0 is currently in beta (`1.0.0-beta.3`, published
-> under npm's `@beta` dist-tag while `latest` stays on `0.x`). Opening a 0.x database name with 1.0
-> refuses immediately with `LegacyDataError` without touching your 0.x data. During the 1.0 beta,
-> the stored format may still change between beta builds. A database written by a beta with a
-> different format is refused unchanged with `DurableFormatError`; it is **not** upgraded. Export a
-> snapshot with the beta that wrote it and import it into the new build. Automatic on-open upgrades
-> start with databases written by `1.0.0` GA. See
-> [Moving data from a beta](https://minnowdb.com/docs/reference/versioning/#moving-data-from-a-beta)
+> **Upgrading to 1.0:** 1.0 starts a new stored format. It does not open databases written by 0.x or
+> by the 1.0 betas: it refuses them (`LegacyDataError` or `DurableFormatError`) and leaves their data
+> unchanged. From `1.0.0` on, later releases upgrade your databases automatically when they open.
+> See [Moving data from a beta](https://minnowdb.com/docs/reference/versioning/#moving-data-from-a-beta)
 > and the [Changelog](https://minnowdb.com/docs/changelog/).
 
 ## Why Minnow

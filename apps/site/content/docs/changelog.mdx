@@ -7,7 +7,16 @@ Release notes are listed newest first. Each entry names the packages published f
 commit; an omitted package did not change. See [Support & versioning](/docs/reference/versioning)
 for the semver and stored-format compatibility policy.
 
-## Unreleased
+## 1.0.0 — December 27, 2026
+
+Release packages: `@minnowdb/core@1.0.0`, `@minnowdb/kysely@1.0.0`, `@minnowdb/react@1.0.0`,
+`@minnowdb/devtools@1.0.0`, `@minnowdb/export@1.0.0`.
+
+Minnow 1.0 is out of beta: `npm install @minnowdb/core` now installs it. The notes below list what
+changed since `1.0.0-beta.3`. If you come from 0.x, also read the notes of
+[beta.1](#100-beta1--december-16-2026), which has the new engine and its breaking changes. The stored
+format is final: databases written by `1.0.0` upgrade automatically in every later release. Databases
+written by 0.x or a beta are refused and left unchanged.
 
 ### Before you upgrade
 
