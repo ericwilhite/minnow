@@ -172,7 +172,25 @@ function hidesAlias(plan: CompiledQuery): boolean {
   return found;
 }
 
-/** The entry `alias` names at `level`, and the entries of that alias it passes over. */
+/**
+ * The entries of the queries from `level` up to `until`, without it, that share their alias with
+ * an entry of a query further out. A name that is read across them moves between those queries.
+ */
+function repeatedBelow(level: Level, until: Level): readonly TableSource[] {
+  if (level === until || level.outer === until) return [];
+  const repeated: TableSource[] = [];
+  const further = new Set<string>();
+  const below: Level[] = [];
+  for (let at: Level | undefined = level; at !== undefined && at !== until; at = at.outer)
+    below.push(at);
+  for (const { all } of below.reverse()) {
+    repeated.push(...all.filter(({ alias }) => further.has(alias)));
+    for (const { alias } of all) further.add(alias);
+  }
+  return repeated;
+}
+
+/** The entry `alias` names at `level`, and the entries it passes over that need another alias. */
 function entryNamed(
   alias: string,
   level: Level,
@@ -180,7 +198,7 @@ function entryNamed(
   const passed: TableSource[] = [];
   for (let at: Level | undefined = level; at !== undefined; at = at.outer) {
     const source = at.visible.find((entry) => entry.alias === alias);
-    if (source !== undefined) return { source, passed };
+    if (source !== undefined) return { source, passed: [...passed, ...repeatedBelow(level, at)] };
     passed.push(...at.all.filter((entry) => entry.alias === alias));
   }
   return undefined;
@@ -198,7 +216,11 @@ function passedByColumn(
     for (const source of at.visible) {
       const names = sourceNames(source, columnsOf);
       if (names === undefined) return [];
-      if (names.includes(name)) return below.filter(({ alias }) => alias === source.alias);
+      if (names.includes(name))
+        return [
+          ...below.filter(({ alias }) => alias === source.alias),
+          ...repeatedBelow(level, at),
+        ];
     }
     below.push(...at.all);
   }

@@ -108,6 +108,12 @@ export const NAME_PINS: Readonly<Record<string, readonly Pin[]>> = {
     "SELECT p.* FROM (SELECT * FROM p) p GROUP BY p.id",
     "SELECT p.*, count(*) AS n FROM p, q GROUP BY ROLLUP (p.id)",
   ],
+  "an alias of two queries below the row that is read": [
+    "SELECT x.id FROM q x WHERE EXISTS (SELECT count(*) FROM (SELECT x.id AS a FROM p) p WHERE EXISTS (SELECT 1 FROM (SELECT x.id AS a FROM p) r) GROUP BY p.a)",
+    "SELECT id FROM q WHERE EXISTS (SELECT count(*) FROM (SELECT q.id AS a FROM p) p WHERE EXISTS (SELECT 1 FROM (SELECT q.id AS a FROM p) r) GROUP BY p.a)",
+    "SELECT x.id FROM q x WHERE EXISTS (SELECT count(*) FROM (SELECT x.id AS a FROM p) p WHERE EXISTS (SELECT 1 FROM (SELECT x.k AS a FROM p) r WHERE r.a = 2) GROUP BY p.a)",
+    "SELECT x.id FROM q x WHERE EXISTS (SELECT 1 FROM (SELECT p.k AS a FROM p WHERE p.k = x.k) p WHERE EXISTS (SELECT 1 FROM (SELECT x.id AS a FROM p) p WHERE p.a = 2))",
+  ],
   "LATERAL sees what is to its left": [
     "SELECT p.id, x.a FROM p LEFT JOIN LATERAL (SELECT v AS a FROM e WHERE v < a ORDER BY v LIMIT 1) x ON true",
     "SELECT p.id, x.a FROM p, LATERAL (SELECT v AS a FROM e WHERE v < a) x",
