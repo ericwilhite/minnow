@@ -1,13 +1,12 @@
 import { deepStrictEqual } from "node:assert/strict";
 import { expect, it, vi } from "vitest";
-import { heavyTestTimeout } from "../testing/heavy-test-timeout.js";
 import { createReach } from "../../testing/reach.js";
 import { SimLocks } from "../storage/sim-disk.js";
 import { openDirectory } from "./directory-compat-api.js";
 import { DirectoryFiles } from "./directory-fixture-files.js";
 import { currentDirectoryFixture, expected, partition } from "./directory-current.test-support.js";
 
-vi.setConfig({ testTimeout: heavyTestTimeout(120_000) });
+vi.setConfig({ testTimeout: process.env.CI === undefined ? 120_000 : 300_000 });
 
 /** Every tail 0 to 4095 and the carry into a full page, in ranges a test each can finish. */
 const TAILS = [0, 1024, 2048, 3072].map((from) => {
