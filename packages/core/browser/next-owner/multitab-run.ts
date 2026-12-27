@@ -93,7 +93,13 @@ export async function pointReads(count: number): Promise<number> {
 
 export async function open(
   name: string,
-  options: { store: Store; broker: boolean | string; settings?: Record<string, unknown> },
+  options: {
+    store: Store;
+    broker: boolean | string;
+    settings?: Record<string, unknown>;
+    /** The version of Minnow, page and worker (default: this build's). */
+    engine?: number;
+  },
 ): Promise<Outcome & { hosting: boolean }> {
   const s: State = {
     db: null as unknown as MinnowDatabaseClient,
@@ -101,6 +107,7 @@ export async function open(
     stopped: [],
     scriptMs: null,
   };
+  const version = options.engine === undefined ? {} : { engine: options.engine };
   s.db = connectWorkerClient({
     database: name,
     locks: navigator.locks,
@@ -133,7 +140,8 @@ export async function open(
       });
       return worker;
     },
-    settings: { memoryLimitBytes: 256 * 1024 * 1024, ...options.settings },
+    settings: { memoryLimitBytes: 256 * 1024 * 1024, ...version, ...options.settings },
+    protocolOptions: version,
   });
   state = s;
   const outcome = await timed(async () => {

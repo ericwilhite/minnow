@@ -96,6 +96,7 @@ import {
   type Request,
   type StatementSummary,
   type StepDown,
+  type Successor,
   type TransactionState,
   type Welcome,
   type WireColumnMeta,
@@ -108,6 +109,7 @@ import {
   type StatementKind,
 } from "./sequence.js";
 import { recyclingFrame } from "./recycling-frame.js";
+import { ENGINE_VERSION } from "./engine-version.js";
 import { postOwnedMessage, type ProtocolPort } from "./local-port.js";
 
 /** Maximum SQL text length eligible for the client's idle session-0 column-metadata cache. */
@@ -161,6 +163,8 @@ export interface ProtocolClientOptions {
   /** The optional features this client offers (default `PROTOCOL_CAPABILITIES`). */
   readonly capabilities?: readonly string[];
   readonly build?: string;
+  /** This client's build (default `ENGINE_VERSION`; other values are for skew tests). */
+  readonly engine?: number;
   readonly livenessLock?: string;
   readonly now?: () => number;
   /** Client-only domain prototypes; copied once. Owner error identities cannot be overridden. */
@@ -540,6 +544,8 @@ export class ProtocolClient {
   readonly #errors: ErrorRegistry;
   /** The newest protocol this client speaks (its hello's `protocol` and `maxProtocol`). */
   readonly protocol: number;
+  /** This client's build (its hello's `engine`). */
+  readonly engine: number;
   /** The oldest protocol this client speaks (its hello's `minProtocol`). */
   readonly minProtocol: number;
   /** The optional features this client offers in its hello. */
@@ -662,6 +668,12 @@ export class ProtocolClient {
   /** Acquires the liveness lock and announces `liveness { held: true }` before posting pins. */
   ensureLiveness: (() => Promise<boolean>) | null = null;
   onStepDown: ((reason: StepDown["reason"]) => void) | null = null;
+  /** Whether to leave an owner that would welcome this client, before anything is sent to it. */
+  declines: ((welcome: Welcome) => boolean) | null = null;
+  /** The newer build the last owner made way for, or null. */
+  successor: Successor | null = null;
+  /** The last owner's build (`Welcome.engine`), 0 before the first welcome. */
+  ownerEngine = 0;
   /** Optional handler for `connectionReset` (e.g. local in-page owner reattach). */
   onConnectionReset: (() => void) | null = null;
   /** Stops reconnecting: replacement requires a fresh client, never transparent replay. */
@@ -671,6 +683,7 @@ export class ProtocolClient {
   constructor(options: ProtocolClientOptions = {}) {
     this.clientId = options.clientId ?? randomClientId();
     this.#build = options.build ?? "test";
+    this.engine = options.engine ?? ENGINE_VERSION;
     this.livenessLock = options.livenessLock ?? `client:${this.clientId}`;
     this.#now = options.now ?? Date.now;
     this.protocol = options.protocol ?? PROTOCOL_VERSION;
@@ -1156,6 +1169,7 @@ export class ProtocolClient {
         maxProtocol: this.protocol,
         capabilities: this.capabilities,
         build: this.#build,
+        engine: this.engine,
         clientId: this.clientId,
         livenessLock: this.livenessLock,
         previousOwnerId: this.#ownerId,
@@ -2411,6 +2425,24 @@ export class ProtocolClient {
       this.cancel(pending.seq);
   }
 
+  /**
+   * The owner did not start this request (`Held`), or never got it (`StepDown.through`). One first
+   * sent to it counts as never sent and goes to the next owner as new; an earlier owner may have run
+   * a resent one, which stays a resend.
+   */
+  #unsend(pending: Pending): void {
+    if (pending.sentOn !== this.#generation || pending.generation !== this.#generation) return;
+    pending.sent = false;
+    pending.sentOn = 0;
+    if (pending.cancelRequested || pending.signal?.aborted === true) {
+      this.cancel(pending.seq);
+    } else if (pending.bodyTransferred) {
+      // Its buffers went to that owner. It belongs to a transaction, which cannot go on without it.
+      if (pending.session !== null) this.#addCause(pending.session, pending.seq);
+      this.#fail(pending, new SessionLostError("transaction", pending.seq, "none"));
+    }
+  }
+
   // ---- releases ----
 
   /**
@@ -2838,6 +2870,13 @@ export class ProtocolClient {
           this.#markDatabaseReplaced();
           return;
         }
+        this.successor = null;
+        this.ownerEngine = message.engine ?? 0;
+        if (this.declines?.(message) === true) {
+          this.#port?.postMessage({ t: "bye" });
+          this.#refuseHandshake(new ConnectionRefusedError("steppingDown", negotiated));
+          return;
+        }
         this.#negotiatedProtocol = negotiated;
         // Only what this client offered: an owner naming anything else grants nothing more.
         this.#negotiatedCapabilities = Array.isArray(message.capabilities)
@@ -2880,6 +2919,7 @@ export class ProtocolClient {
           this.#markDatabaseReplaced();
           return;
         }
+        this.successor = message.successor ?? null;
         this.#refuseHandshake(new ConnectionRefusedError(message.reason, message.ownerProtocol));
         return;
       case "live": {
@@ -3165,6 +3205,11 @@ export class ProtocolClient {
         );
         return;
       }
+      case "held": {
+        const pending = this.#pending.get(message.seq);
+        if (pending !== undefined) this.#unsend(pending);
+        return;
+      }
       case "sessionAborted":
         // The idle timeout rolled the transaction back: no cursor holds it any longer (#heldBy).
         this.#unholdSession(message.session);
@@ -3196,6 +3241,10 @@ export class ProtocolClient {
         return;
       }
       case "stepDown": {
+        this.successor = message.successor ?? null;
+        if (typeof message.through === "number")
+          for (const pending of [...this.#pending.values()])
+            if (pending.seq > message.through) this.#unsend(pending);
         // An owner stepping down before it read our hello (its quiesce ended the connection
         // ungreeted) answers nothing else: the handshake is refused as its hello would be.
         this.#refuseHandshake(
@@ -3204,6 +3253,9 @@ export class ProtocolClient {
             this.protocol,
           ),
         );
+        // The connection ends here: what is asked from now on waits for the next one.
+        this.#port?.close();
+        this.#port = null;
         this.onStepDown?.(message.reason);
         return;
       }

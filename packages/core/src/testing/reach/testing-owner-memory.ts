@@ -365,12 +365,16 @@ export const BROKER_RESTART_STATES = [
   "broker died without a word",
 ] as const;
 
-/** Tabs of builds whose brokers have different URLs (owner-election.test.ts). */
+/** Tabs of builds with their own brokers, engines and protocols (owner-election.test.ts). */
 export const OWNER_BUILD_STATES = [
   "a tab of another build",
   "a later build hosts",
   "three builds at once",
   "the owner's tab goes, another build's stays",
+  "one engine",
+  "rising engines",
+  "a new protocol",
+  "an older protocol is superseded",
 ] as const;
 
 /** Discovery must finish despite responsive negative replies, failed hellos or stuck startup. */

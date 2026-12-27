@@ -203,8 +203,12 @@ import type { SnapshotOp } from "./snapshot-api.js";
  * - Optional features are named capabilities (`PROTOCOL_CAPABILITIES`). The `welcome` carries the
  *   intersection of the owner's and the client's lists; a side uses a capability only when it is
  *   in that intersection.
- * - A newer client asks the owner to step aside (election.ts `SkewSignal`); an older client is
- *   superseded and reloads.
+ * - The newest build runs the database, also when the ranges overlap: a client with a higher
+ *   `engine` than its owner's asks it to step aside (election.ts `SkewSignal`). The owner then
+ *   names the `Successor` in `refused` and `stepDown`, and starts nothing new: it answers each
+ *   request it does not start with `held`. Each client decides for itself whether it can follow.
+ * - Fields and messages a side does not know are ignored, and an unknown `refused` or `stepDown`
+ *   reason means "connect again".
  *
  * ## Latency
  * Targets for a warm primary-key read from another tab, measured at the client from `query()` to
@@ -353,6 +357,17 @@ export interface Hello {
   readonly maxProtocol?: number;
   /** The optional features this client supports (`PROTOCOL_CAPABILITIES`); absent means none. */
   readonly capabilities?: readonly string[];
+  /** The client's `ENGINE_VERSION`; absent means 0. */
+  readonly engine?: number;
+}
+
+/** The newer build an owner makes way for, as that build described itself. */
+export interface Successor {
+  /** The newest and the oldest protocol it speaks. */
+  readonly protocol: number;
+  readonly minProtocol: number;
+  /** Its `ENGINE_VERSION`. */
+  readonly engine: number;
 }
 
 export interface RequestHeader {
@@ -639,6 +654,8 @@ export interface Welcome {
   /** The negotiated capabilities: those both sides listed, in the owner's order. */
   readonly capabilities?: readonly string[];
   readonly build: string;
+  /** The owner's `ENGINE_VERSION`; absent means 0. */
+  readonly engine?: number;
   /** Random per owner worker; changes on every election. */
   readonly ownerId: string;
   /** The storage fence epoch this owner holds. */
@@ -659,7 +676,8 @@ export interface Refused {
    * - `version`: the client's and the owner's protocol ranges are disjoint; `ownerProtocol` (the
    *   owner's newest version) and `ownerMinProtocol` say which side is newer.
    * - `steppingDown`: this owner is leaving; reconnect through the broker.
-   * - `superseded`: a newer build owns (or is taking) the database; this client must reload.
+   * - `superseded`: the owner makes way for `successor`. A client that shares a protocol with it
+   *   connects again; one that does not must reload.
    * - `staleGeneration`: this client already connected with this generation or a newer one; the
    *   hello belongs to an ended connection.
    */
@@ -670,6 +688,8 @@ export interface Refused {
   /** The oldest version the owner speaks; absent means `ownerProtocol`. */
   readonly ownerMinProtocol?: number;
   readonly ownerBuild: string;
+  /** With `superseded`. */
+  readonly successor?: Successor;
 }
 
 /** Output column metadata, sent once per statement (or omitted, see `knownColumnsVersion`). */
@@ -842,6 +862,22 @@ export interface SessionAborted {
 export interface StepDown {
   readonly t: "stepDown";
   readonly reason: "freeze" | "pagehide" | "hidden" | "superseded" | "closing" | "lockLost";
+  /**
+   * The highest request `seq` the owner read on this connection. One first sent on it after that
+   * never arrived. Absent means unknown.
+   */
+  readonly through?: number;
+  /** With `superseded`, as in `Refused`. */
+  readonly successor?: Successor;
+}
+
+/**
+ * The owner makes way for a newer build and did not start this request: nothing of it took effect
+ * on this connection. It gets no other answer here; the client sends it to the next owner.
+ */
+export interface Held {
+  readonly t: "held";
+  readonly seq: number;
 }
 
 /**
@@ -886,6 +922,7 @@ export type OwnerMessage =
   | Alive
   | SessionAborted
   | StepDown
+  | Held
   | Diagnostic
   | DatabaseReplaced
   | { readonly t: "connectionReset" };

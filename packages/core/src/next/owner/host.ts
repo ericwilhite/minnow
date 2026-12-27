@@ -78,6 +78,7 @@ import {
   type SkewSignal,
 } from "./election.js";
 import { ChannelPort } from "./channel-port.js";
+import { ENGINE_VERSION } from "./engine-version.js";
 import type { OwnerEngine } from "./engine.js";
 import { OwnerUnreachableError, isFatalWriteFailure, toWireError } from "./errors.js";
 import {
@@ -275,6 +276,8 @@ async function startHost<F>(
       : typeof init.settings.protocol === "number"
         ? protocol
         : MIN_PROTOCOL_VERSION;
+  const engineVersion =
+    typeof init.settings.engine === "number" ? init.settings.engine : ENGINE_VERSION;
   let acquired: Awaited<ReturnType<typeof acquireFenced<F>>>;
   let engine: OwnerEngine;
   deps.progress?.("acquiring storage");
@@ -394,6 +397,7 @@ async function startHost<F>(
     build: init.build,
     protocol,
     minProtocol,
+    engineVersion,
     ...(typeof idle === "number" ? { transactionIdleTimeoutMs: idle } : {}),
     ...(typeof init.settings.aliveIntervalMs === "number"
       ? { aliveIntervalMs: init.settings.aliveIntervalMs }
@@ -745,6 +749,7 @@ async function startHost<F>(
           protocol,
           minProtocol,
           build: init.build,
+          engine: engineVersion,
           ownerId,
           epoch,
           answer: true,
@@ -765,11 +770,20 @@ async function startHost<F>(
           brokersNamed.add(signal.broker);
           deps.post({ t: "minnow:reattachBroker", instance: signal.broker });
         }
+      } else if (
+        signal?.t === "supersede" &&
+        stopped === null &&
+        server.successor === null &&
+        [signal.protocol, signal.minProtocol, signal.engine].every(Number.isSafeInteger) &&
+        (signal.engine > engineVersion || signal.minProtocol > protocol)
+      ) {
+        const successor = {
+          protocol: signal.protocol,
+          minProtocol: signal.minProtocol,
+          engine: signal.engine,
+        };
+        void server.handOver(successor).then(() => stop("superseded", true));
       }
-      // Only a client that cannot talk to this owner (its oldest version is newer than this
-      // owner's newest) supersedes it; an overlapping range negotiates instead.
-      else if (signal?.t === "supersede" && (signal.minProtocol ?? signal.protocol) > protocol)
-        void stop("superseded", true);
     };
 
   lossWatches.push(
@@ -797,6 +811,7 @@ async function startHost<F>(
     protocol,
     minProtocol,
     build: init.build,
+    engine: engineVersion,
     ownerId,
     epoch,
   } satisfies SkewSignal);

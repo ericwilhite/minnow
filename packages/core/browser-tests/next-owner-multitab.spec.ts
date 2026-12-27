@@ -615,3 +615,44 @@ test("F17 two builds with brokers of their own and a tab without SharedWorker sh
   expect((await call(last, "query", "SELECT n FROM t WHERE id = 1")).rows).toEqual([{ n: 4 }]);
   record("F17-builds", { openedB, openedC, latency, freed, first, inFlight, second });
 });
+
+test("F18 a newer build takes the database over from open tabs, and an older one gets it back", async ({
+  page,
+  context,
+}) => {
+  const name = dbName("handover");
+  const a = await seeded(page, name, "one");
+  const b = await tab(await context.newPage());
+  await call(b, "open", name, { store, broker: "one" });
+  await call(b, "openLive", 1, "SELECT n FROM t WHERE id = 1");
+  await call(a, "holdTransaction", "tx", ["UPDATE t SET n = n + 100 WHERE id = 1"]);
+  const c = await tab(await context.newPage());
+  const opening = call(c, "open", name, { store, broker: "two", engine: 1_001_000 });
+  await c.waitForTimeout(500);
+  // Asked for while the older owner makes way.
+  await call(b, "send", "w", "UPDATE t SET n = n + 10 WHERE id = 1");
+  await b.waitForTimeout(200);
+  expect(await call(b, "settled", "w")).toBe(false);
+  await call(a, "release", "tx");
+  const opened = await opening;
+  expect(opened, JSON.stringify(opened)).toMatchObject({ ok: true, hosting: true });
+  const during = await call(b, "settle", "w");
+  const held = await call(a, "settle", "tx");
+  const older = await call(a, "execute", "UPDATE t SET n = n + 1 WHERE id = 1");
+  for (const write of [during, held, older])
+    expect(write, JSON.stringify(write)).toMatchObject({ ok: true });
+  expect((await call(c, "query", "SELECT n FROM t WHERE id = 1")).rows).toEqual([{ n: 111 }]);
+  expect(await call(b, "liveStates", JSON.stringify([{ n: 111 }]), 5_000)).toEqual({ current: 1 });
+  // An older tab that comes now joins.
+  const d = await tab(await context.newPage());
+  expect(await call(d, "open", name, { store, broker: "one" })).toMatchObject({
+    ok: true,
+    hosting: false,
+  });
+  await c.close();
+  const back = await call(b, "execute", "UPDATE t SET n = n + 1 WHERE id = 1");
+  expect(back, JSON.stringify(back)).toMatchObject({ ok: true });
+  expect(back.ms).toBeLessThan(8_000);
+  expect((await call(a, "query", "SELECT n FROM t WHERE id = 1")).rows).toEqual([{ n: 112 }]);
+  record("F18-handover", { opened, during, held, older, back });
+});

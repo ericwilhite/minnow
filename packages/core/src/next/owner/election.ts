@@ -95,14 +95,20 @@
  * ## Version skew (`compareProtocolRanges`)
  * - The owner refuses a `hello` whose protocol range shares no version with its own
  *   (protocol.ts "Version skew"); overlapping ranges negotiate the highest common version.
- * - A newer client asks the owner to step aside (`SkewSignal` `supersede` on the BroadcastChannel
- *   `minnow:<db>`). The owner steps down with reason `superseded`; its clients (the older build)
- *   are superseded and reload, at most once a minute (0.19's `whenSuperseded`). The newer client
- *   then elects itself.
- * - An older client is superseded at once and never hosts again in that page.
+ * - The newest build hosts. A client that may host and finds an owner with a lower
+ *   `ENGINE_VERSION`, or one it shares no protocol with, asks it to step aside (`SkewSignal`
+ *   `supersede` on the BroadcastChannel `minnow:<db>`), once per owner. Only a strictly newer build
+ *   asks, so builds never hand the database back and forth.
+ * - The asked owner finishes what it started (server.ts `handOver`), holds everything else for the
+ *   next owner, and steps down with reason `superseded`, naming its `Successor`. A client that
+ *   shares a protocol with the successor connects again, and leaves the election to the client
+ *   that asked for `HANDOVER_YIELD_MS`. One that does not is superseded and never hosts again in that page.
+ * - When the newest build's last tab closes, an older one hosts again.
  * - A newer client whose broker cannot see a live owner (the older build uses another broker
  *   script) finds it by asking on the BroadcastChannel (`whoOwns`), then sends `supersede`.
  */
+
+import type { Successor } from "./protocol.js";
 
 /** One attempt of a client's broker request waits this long before it is sent again. */
 export const BROKER_REQUEST_TIMEOUT_MS = 1_000;
@@ -118,6 +124,19 @@ export const randomId = (): string => {
   crypto.getRandomValues(bytes);
   return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 };
+
+/** A client that asked an older owner to step aside looks this often whether it has. */
+export const HANDOVER_RETRY_MS = 100;
+/** How long the other clients leave the election to the one that asked the owner to leave. */
+export const HANDOVER_YIELD_MS = 2_000;
+/**
+ * What an owner that hands over waits for: a transaction or cursor whose caller asks nothing of
+ * it, `idleMs`; anything that runs, `runningMs` (a large batch write must not be lost to a
+ * deploy); a commit past its commit point, always. Shorter in tests.
+ */
+export const handoverTiming = { idleMs: 3_000, runningMs: 10_000 };
+/** How long clients wait for an owner that is handing over before they report it unreachable. */
+export const HANDOVER_BOUND_MS = 60_000;
 
 /** The broker message format version, independent of `PROTOCOL_VERSION`. */
 export const BROKER_PROTOCOL = 1;
@@ -369,6 +388,8 @@ export type SkewSignal =
       /** The oldest protocol the owner speaks; absent means `protocol`. */
       readonly minProtocol?: number;
       readonly build: string;
+      /** The owner's `ENGINE_VERSION`; absent means 0. */
+      readonly engine?: number;
       readonly ownerId: string;
       /**
        * The owner's fence epoch (storage/contract.ts `OwnerLease.epoch`: strictly increasing
@@ -382,11 +403,10 @@ export type SkewSignal =
       readonly answer?: true;
     }
   /**
-   * From a newer client: owners whose newest protocol is below the client's oldest
-   * (`minProtocol`, absent means `protocol`) step aside. An owner whose range overlaps the
-   * client's keeps owning: they can talk.
+   * From a client of a newer build: an owner with a lower `engine`, or whose newest protocol is
+   * below the client's oldest, steps aside. Any other owner keeps owning.
    */
-  | { readonly t: "supersede"; readonly protocol: number; readonly minProtocol?: number }
+  | ({ readonly t: "supersede" } & Successor)
   /**
    * From a client that shares no broker with the owner: the owner answers on the BroadcastChannel
    * `link` (`LinkAnswer`) and serves it there. `v` is the client's `BROKER_PROTOCOL`, which

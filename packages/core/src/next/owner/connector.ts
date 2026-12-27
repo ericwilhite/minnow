@@ -19,8 +19,10 @@ import { validateStoreName } from "../store-name.js";
  * 3. `unreachable` (a live host registered with another broker, or still starting): ask on the
  *    skew channel who owns, supersede it if it is older. An owner that names another broker than
  *    ours is asked for a connection itself, as in step 2 without a broker. Else retry.
- * 4. Refused for `version`: a newer client asks the older owner to step aside (`supersede`) and
- *    retries; an older client is superseded (`onSuperseded`) and stops.
+ * 4. An owner of an older build, or one that shares no protocol with this newer client: ask it to
+ *    step aside (`supersede`), and retry until it has; meanwhile it answers `superseded`, naming
+ *    its successor. An older client connects to the successor, or, if it shares no protocol with
+ *    it, is superseded (`onSuperseded`) and stops. See election.ts "Version skew".
  *
  * ## The handshake
  * Bounded and watched: it is abandoned when the host lock is granted to a watch (the owner died
@@ -31,7 +33,8 @@ import { validateStoreName } from "../store-name.js";
  * - While requests are in flight it watches the host lock, which the owner itself holds: a grant
  *   means the owner died (a closed tab, a terminated or crashed worker, this page's own worker
  *   included). The connector reconnects, electing itself if it may, and the client resends.
- * - `stepDown` from the owner: reconnect, or stop when superseded.
+ * - `stepDown` from the owner: reconnect, or stop when superseded by a build this one cannot
+ *   talk to.
  * - A watch only sees an owner's absence, not its replacement: a client whose owner died while
  *   it was idle (no watch) keeps a dead port, and its next request's watch queues behind the
  *   successor's live host lock. So a new owner announces itself, with its fence epoch, on the
@@ -79,6 +82,9 @@ import {
   BROKER_REQUEST_BOUND_MS,
   BROKER_REQUEST_TIMEOUT_MS,
   DEAD_OWNER_HANDSHAKE_MS,
+  HANDOVER_BOUND_MS,
+  HANDOVER_RETRY_MS,
+  HANDOVER_YIELD_MS,
   HANDSHAKE_TIMEOUT_MS,
   LIVENESS_IDLE_RELEASE_MS,
   NO_BROKER_HOST_WAIT_MS,
@@ -123,6 +129,7 @@ import {
   SILENCE_DEADLINE_MS,
   SILENT_PROBES_LIMIT,
   type StepDown,
+  type Welcome,
 } from "./protocol.js";
 import { watchLock } from "./web-locks.js";
 import { webLocks, type WebLockManager } from "../web-locks.js";
@@ -323,7 +330,18 @@ export class OwnerConnector {
   readonly #announcements: BroadcastChannel | null;
   /** An owner this context is starting (not yet ready), or the host-lock wait before it. */
   #starting: Starting | null = null;
-  #ownerProtocol: number | null = null;
+  /** The last older owner this context asked to step aside: one that stays is used as it is. */
+  #askedToLeave: string | null = null;
+  /** It asked an owner to step aside since its last connection: the election is its own to win. */
+  #asked = false;
+  /** Since when it waits for an owner that makes way, or null (`#renewAttemptClock`). */
+  #handoverSince: number | null = null;
+  /** This page's owner runs an older build than the page (a stale worker file): ask nobody. */
+  #hostsOlder = false;
+  /** Another client asked the owner to step aside: the next election is that client's to win. */
+  #ownerMakesWay = false;
+  /** Until when it leaves the election to that client (`performance.now()`). */
+  #yieldUntil = 0;
   #connecting: Promise<void> | null = null;
   #attempt: AbortController | null = null;
   #attemptWait: Promise<never> | null = null;
@@ -398,6 +416,7 @@ export class OwnerConnector {
     this.#client.onStepDown = (reason) => {
       this.#ownerLeft(reason);
     };
+    this.#client.declines = (welcome) => this.#replaces(welcome);
     this.#client.onActivity = () => {
       this.#activity();
     };
@@ -904,6 +923,14 @@ export class OwnerConnector {
         await this.#untilClosed(this.#nextRegistration(retryMs));
         continue;
       }
+      if (this.#ownerMakesWay && !this.#asked)
+        this.#yieldUntil = performance.now() + HANDOVER_YIELD_MS;
+      this.#ownerMakesWay = false;
+      const yields = this.#yieldUntil - performance.now();
+      if (yields > 0) {
+        await this.#untilClosed(this.#nextRegistration(Math.min(yields, HANDOVER_RETRY_MS)));
+        continue;
+      }
       if (await this.#host()) return;
     }
   }
@@ -956,7 +983,12 @@ export class OwnerConnector {
       done();
       this.#throwIfClosed();
       this.#everConnected = true;
-      this.#ownerProtocol = this.#client.negotiatedProtocol ?? welcome.protocol;
+      this.#asked = false;
+      this.#ownerMakesWay = false;
+      this.#yieldUntil = 0;
+      this.#handoverSince = null;
+      if (this.#hosting !== null && (welcome.engine ?? 0) < this.#client.engine)
+        this.#hostsOlder = true;
       this.#fresh = false;
       this.#deadOwnerId = null;
       this.#deadOwnerSince = null;
@@ -985,15 +1017,16 @@ export class OwnerConnector {
       if (error.reason === "version") {
         if (compareProtocol(this.#client.protocol, error.ownerProtocol) === "clientNewer") {
           this.#supersedeOlderOwner();
-          await this.#nextRegistration(this.#options.retryMs ?? 1_000);
+          await this.#untilClosed(this.#nextRegistration(HANDOVER_RETRY_MS));
           return false;
         }
         this.#superseded(error.ownerProtocol);
         return true;
       }
       if (error.reason === "superseded") {
-        this.#superseded(error.ownerProtocol);
-        return true;
+        if (this.#supersededBySuccessor()) return true;
+        await this.#untilClosed(this.#nextRegistration(HANDOVER_RETRY_MS));
+        return false;
       }
       // steppingDown or staleGeneration: try again.
       await this.#untilClosed(this.#nextRegistration(10));
@@ -1518,15 +1551,69 @@ export class OwnerConnector {
 
   // ---- skew ----
 
+  /** Whether to ask the owner that sent `welcome` to step aside, and not to use it. Asks it. */
+  #replaces(welcome: Welcome): boolean {
+    if (
+      (welcome.engine ?? 0) >= this.#client.engine ||
+      welcome.ownerId === this.#askedToLeave ||
+      this.#announcements === null ||
+      this.#hosting !== null ||
+      this.#hostsOlder ||
+      this.#options.startOwner === null ||
+      !canHost(this.#options.context())
+    )
+      return false;
+    this.#askedToLeave = welcome.ownerId;
+    this.#supersedeOlderOwner();
+    return true;
+  }
+
   #supersedeOlderOwner(): void {
+    this.#asked = true;
+    this.#renewAttemptClock();
     const channel = openChannel(skewChannelName(this.#options.database));
     if (channel === null) return;
     channel.postMessage({
       t: "supersede",
       protocol: this.#client.protocol,
       minProtocol: this.#client.minProtocol,
+      engine: this.#client.engine,
     } satisfies SkewSignal);
     channel.close();
+  }
+
+  /**
+   * The owner makes way for a newer build. True if this client is superseded with it: it shares
+   * no protocol with the successor. Else it waits for the next owner, and leaves the election to
+   * whoever asked.
+   */
+  #supersededBySuccessor(): boolean {
+    const { successor, protocol, minProtocol } = this.#client;
+    if (
+      successor !== null &&
+      compareProtocolRanges(
+        { min: minProtocol, max: protocol },
+        { min: successor.minProtocol, max: successor.protocol },
+      ) === "clientOlder"
+    ) {
+      this.#superseded(successor.protocol);
+      return true;
+    }
+    this.#ownerMakesWay = true;
+    this.#renewAttemptClock();
+    return false;
+  }
+
+  /**
+   * The owner that makes way answers, so this attempt goes on for as long as what it finishes may
+   * take: a full budget again, until `HANDOVER_BOUND_MS` after the first answer.
+   */
+  #renewAttemptClock(): void {
+    this.#handoverSince ??= performance.now();
+    if (performance.now() - this.#handoverSince > HANDOVER_BOUND_MS) return;
+    if (this.#attemptBudget.armedAt === null) return;
+    this.#attemptBudget.remaining = this.#options.brokerBoundMs ?? BROKER_REQUEST_BOUND_MS;
+    this.#resumeAttemptClock();
   }
 
   /**
@@ -1600,11 +1687,7 @@ export class OwnerConnector {
 
   #ownerLeft(reason: StepDown["reason"]): void {
     if (this.#status === "closed" || this.#status === "superseded") return;
-    // An owner of our own protocol stepping aside for a newer build: we are the older build.
-    if (reason === "superseded" && this.#ownerProtocol === this.#client.protocol) {
-      this.#superseded(this.#client.protocol + 1);
-      return;
-    }
+    if (reason === "superseded" && this.#supersededBySuccessor()) return;
     this.#stopWatch();
     if (this.#silenceTimer !== null) {
       clearTimeout(this.#silenceTimer);
@@ -1685,6 +1768,9 @@ export class OwnerConnector {
    */
   async #announced(signal: SkewSignal | null): Promise<void> {
     if (signal === null) return;
+    // The owner's locks may be free before its `stepDown` arrives here, so this counts too.
+    if (signal.t === "supersede" && signal.engine > this.#client.ownerEngine)
+      this.#ownerMakesWay = true;
     if (signal.t === "terminated") this.#ownerTerminated(signal.ownerId);
     // A context that waits for an owner may have no broker, or another one than the owner's: then
     // nothing but this tells it. An answer to `whoOwns` is no news: waking for it would ask again.

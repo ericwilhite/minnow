@@ -253,8 +253,10 @@ written by 0.x or a beta are refused and left unchanged.
   64 MiB on devices that report 2 GB of memory or less, 128 MiB at 4 GB or less, and 256 MiB
   otherwise. A value you pass always wins.
 - **Mixed versions in open tabs (`@minnowdb/core`).** Tabs running different Minnow builds now agree
-  on a protocol version they both support. A newer build replaces an older one only when they share
-  none, and a tab whose version is not supported is told at once instead of timing out.
+  on a protocol version they both support, and a tab whose version is not supported is told at once
+  instead of timing out. The newest build runs the database: an older tab finishes its running work,
+  hands the database over, and goes on as a client of the newer tab. See
+  [Different builds](/docs/engine/workers#different-builds).
 - **Trees and graphs with `WITH RECURSIVE` (`@minnowdb/core`).** The recursive part can join the rows of
   the previous step with tables, subqueries, and other CTEs, and use `EXISTS` and `IN`. `UNION` without
   `ALL` drops rows already found, so a walk over a cyclic graph ends. Columns can be `TEXT`, `NUMERIC`,
