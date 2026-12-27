@@ -1,5 +1,5 @@
 /** Immutable catalog reach for one admitted command. No stored SQL is parsed here. */
-import type { CatalogView } from "../access/catalog.js";
+import { followsOnly, type CatalogView } from "../access/catalog.js";
 import type { TriggerEvent } from "../access/trigger-def.js";
 import type { Rel } from "../ir/ir.js";
 export interface RuleReach {
@@ -99,11 +99,11 @@ export function statementRuleReach(
         } else {
           const index = own.indexes.find((i) => i.id === fk.parentIndexId);
           if (assigned !== null && !index?.columnIds.some((id) => assigned.has(id))) continue;
-          // The existing executor implements enforced, omitted-update follow only.
-          // Explicit modes and informational follow need the bounded RI driver.
-          if (fk.onUpdate !== "follow" || !fk.enforced) unsupportedReferentialActions = true;
+          if (!fk.enforced && !followsOnly(fk)) continue;
+          // The existing executor implements omitted-update follow only.
+          // Explicit modes need the bounded RI driver.
+          if (fk.onUpdate !== "follow") unsupportedReferentialActions = true;
           // Conservative reach until the RI driver consumes exact action descriptors.
-          // Informational follow references also need their child's row rules.
           const columns = [
             ...fk.columnIds,
             ...child.columns.filter((c) => c.generatedSql !== null).map((c) => c.id),

@@ -220,6 +220,34 @@ export function compareBytes(
 }
 
 /**
+ * Writes `base + i` to `out[at …]` for each value `i` of `[from, to)` whose bytes are `value`, and
+ * returns how many. Compared from the end: values of one column often start alike.
+ */
+export function findBytes(
+  bytes: Uint8Array,
+  offsets: Int32Array | Uint8Array | Uint16Array | Uint32Array,
+  value: Uint8Array,
+  from: number,
+  to: number,
+  out: Uint16Array,
+  at: number,
+  base: number,
+): number {
+  const size = value.length;
+  let count = 0;
+  let end = offsets[from] ?? 0;
+  for (let i = from; i < to; i++) {
+    const start = end;
+    end = offsets[i + 1] ?? 0;
+    if (end - start !== size) continue;
+    let k = size - 1;
+    while (k >= 0 && bytes[start + k] === value[k]) k--;
+    if (k < 0) out[at + count++] = base + i;
+  }
+  return count;
+}
+
+/**
  * Slot `index` as a JS string — the output boundary only. Short ASCII takes a loop without the
  * decoder call; anything else goes through a fatal TextDecoder (stored text is valid UTF-8, so a
  * failure is corruption, not data).
