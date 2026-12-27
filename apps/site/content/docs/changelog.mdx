@@ -382,6 +382,11 @@ written by 0.x or a beta are refused and left unchanged.
 
 - **A query that never ended (`@minnowdb/core`).** A query that built several `JSON_OBJECT` values
   beside about 70 or more text columns could hang the database, even on empty tables. It now returns.
+- **Two tabs at the same moment (`@minnowdb/core`).** With strict durability, a statement that met
+  another tab's commit before it was stored could be answered too early. `CREATE TABLE IF NOT EXISTS`
+  succeeded and the next query failed with `relation "..." does not exist`. After a duplicate key, or a
+  write that changed nothing, the next query could miss the other tab's rows. Such an answer now waits
+  until the commit is stored, and the next query sees what it rested on. No stored data was wrong.
 - **Wrong totals over a join (`@minnowdb/core`).** In all three betas, an aggregate over a join could
   return a wrong result when it read exactly two columns of one table, an `INTEGER` and a
   `DOUBLE PRECISION`. No stored value was wrong.
