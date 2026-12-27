@@ -210,8 +210,6 @@ export interface EngineSession {
    * transaction's snapshot where PostgreSQL's extended-protocol Parse does, for what it analyses.
    */
   prepared(text: string, planned: PlannedStatement | null): void;
-  /** This session's last commit LSN: relaxed read-your-writes pins at least this (`atLeastLsn`). */
-  readonly lastCommitLsn: number | null;
   /**
    * Runs `statement` to completion synchronously when the executor finishes inside `execute`
    * (`state === "executed"` on return, frames ready in `poll()`), or returns null without
