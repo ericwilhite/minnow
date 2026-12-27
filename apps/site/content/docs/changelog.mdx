@@ -440,6 +440,8 @@ written by 0.x or a beta are refused and left unchanged.
 - **`ORDER BY` a quoted column of `*` (`@minnowdb/core`).** `SELECT p.* FROM c JOIN p ... ORDER BY "Id"`
   failed with `42702` when `c` has an `"Id"` too. The name means the column of the select list, as it
   does without quotes.
+- **`*` with a grouped primary key (`@minnowdb/core`).** `SELECT p.*, count(*) FROM p ... GROUP BY p.id`
+  works when `id` is the whole primary key of `p`, and so does `SELECT *`. They failed with `42803`.
 - **Columns with a dot in the name (`@minnowdb/core`).** `CHECK` constraints and generated columns take
   such a quoted column (`"net.total" INT CHECK ("net.total" > 0)`), and so does `DISTINCT` over groups
   or windows. An unknown quoted name now fails with `42703` also when it has a space, and a `CHECK`

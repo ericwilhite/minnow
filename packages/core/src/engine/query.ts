@@ -3660,6 +3660,16 @@ export function extendGroupByWithKeyDependents(
           if (!referenced.has(idKey)) referenced.set(idKey, expression);
           return;
         }
+        if (expression.kind === "wildcard") {
+          if (insideAggregate || (expression.table ?? source.alias) !== source.alias) return;
+          for (const column of columns) {
+            const grouped = block.groupBy.some((expr) =>
+              groupMatchesSourceColumn(expr, source, columns, column),
+            );
+            if (!grouped) collect(qualifiedColumnExpr(source.alias, column), false);
+          }
+          return;
+        }
         if (expression.kind === "subquery" || expression.kind === "exists") {
           for (const read of outsideColumns(expression.block)) collect(read, insideAggregate);
           return;

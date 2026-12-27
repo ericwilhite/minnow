@@ -91,6 +91,23 @@ export const NAME_PINS: Readonly<Record<string, readonly Pin[]>> = {
     // An expression reads the tables, not the outputs.
     'SELECT p.* FROM q JOIN p ON p.id = q.k ORDER BY "id" + 1 LIMIT 2',
   ],
+  "a star over a table whose primary key is grouped": [
+    "SELECT p.*, count(*) AS n FROM q JOIN p ON p.id = q.k GROUP BY p.id",
+    'SELECT p.*, count(*) AS n FROM q JOIN p ON p.id = q.k GROUP BY p.id ORDER BY n DESC, "a"',
+    "SELECT * FROM p GROUP BY id ORDER BY a",
+    "SELECT * FROM q JOIN p ON p.id = q.k GROUP BY p.id, q.id",
+    "SELECT * FROM q JOIN p USING (id) GROUP BY q.id, p.id",
+    "SELECT * FROM q NATURAL JOIN p GROUP BY q.id, p.id",
+    "SELECT DISTINCT p.* FROM p LEFT JOIN q ON q.k = p.id GROUP BY p.id",
+    "SELECT p.*, row_number() OVER (ORDER BY p.a) AS r FROM p GROUP BY p.id",
+    'SELECT "t.u".* FROM "t.u" GROUP BY "t.u".id',
+    "SELECT q.id, (SELECT count(*) FROM (SELECT p.* FROM p WHERE p.k = q.k GROUP BY p.id) z) FROM q",
+    // A table without its key in GROUP BY, or with it in only some of the grouping sets.
+    "SELECT * FROM q JOIN p ON p.id = q.k GROUP BY p.id",
+    "SELECT p.* FROM p GROUP BY p.k",
+    "SELECT p.* FROM (SELECT * FROM p) p GROUP BY p.id",
+    "SELECT p.*, count(*) AS n FROM p, q GROUP BY ROLLUP (p.id)",
+  ],
   "LATERAL sees what is to its left": [
     "SELECT p.id, x.a FROM p LEFT JOIN LATERAL (SELECT v AS a FROM e WHERE v < a ORDER BY v LIMIT 1) x ON true",
     "SELECT p.id, x.a FROM p, LATERAL (SELECT v AS a FROM e WHERE v < a) x",
