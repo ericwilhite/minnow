@@ -73,6 +73,26 @@ it("a retired key of its own keeps the generated columns", async () => {
   await db.close();
 });
 
+it("a retired key beside another conflict target is refused, whatever the action", async () => {
+  const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  await db.execute("CREATE TABLE t (id INT PRIMARY KEY, u INT UNIQUE, v INT)");
+  await db.execute("INSERT INTO t VALUES (1, 1, 1), (2, 7, 7)");
+  await db.execute("UPDATE t SET id = 5 WHERE id = 1");
+  const upsert = (u: number, action: string) =>
+    db.execute(`INSERT INTO t VALUES (1, ${String(u)}, 3) ON CONFLICT (u) DO ${action}`);
+  const refused = async () => {
+    for (const action of ["UPDATE SET v = excluded.v", "NOTHING"])
+      await expect(upsert(2, action)).rejects.toMatchObject({ sqlState: "23505" });
+  };
+  await refused();
+  await db.execute("DELETE FROM t WHERE id = 5");
+  await refused();
+  // A row that has the value is the one updated, whatever key was proposed.
+  await upsert(7, "UPDATE SET v = excluded.v");
+  expect((await db.query("SELECT * FROM t")).tuples()).toEqual([[2, 7, 3]]);
+  await db.close();
+});
+
 it("a computed NUMERIC key is followed whatever its digits are held in", async () => {
   const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
   try {

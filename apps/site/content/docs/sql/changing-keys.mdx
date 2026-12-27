@@ -80,7 +80,7 @@ Generated columns are computed again, and `CHECK`s are checked again, in the row
 | ------------------------------------------------------- | ------------------------------------------- |
 | `SELECT`, `UPDATE`, `DELETE` with `WHERE order_id = -1` | Uses row `900001`                           |
 | `db.update()`, `db.delete()`                            | Uses row `900001`                           |
-| `db.upsert()`, `INSERT ... ON CONFLICT DO UPDATE`       | Updates row `900001`, never adds a second   |
+| `db.upsert()`, `ON CONFLICT (order_id) DO UPDATE`       | Updates row `900001`, never adds a second   |
 | `INSERT ... ON CONFLICT DO NOTHING`                     | Skips the row                               |
 | A plain `INSERT` of an order with the key `-1`          | Fails with `UniqueViolationError` (`23505`) |
 | An `UPDATE` that sets the key of an order to `-1`       | Fails with `UniqueViolationError` (`23505`) |
@@ -91,6 +91,10 @@ A row whose key changes several times is found by each key it had. Each old key 
 An old key stays with its row after the row is deleted. It finds nothing then, but `INSERT` still
 refuses it. If you upsert the old key, the new row gets the current key. If the server later sends
 the row again with the key `900001`, `-1` finds it.
+
+`ON CONFLICT` follows an old key only when the primary key is its conflict target. With another
+unique column as the target, as in `ON CONFLICT (order_number)`, and no conflict on that column, the
+old key is refused like in a plain `INSERT`.
 
 ### Where Minnow looks for old keys
 

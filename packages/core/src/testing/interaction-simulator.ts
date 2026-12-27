@@ -527,6 +527,8 @@ export const INTERACTION_REACH_STATES = [
   "rekey-refused",
   /** A retired key read back on another connection. */
   "retired-key-read",
+  /** An upsert on another unique column that was refused for its retired key. */
+  "retired-key-proposed",
   /** An upsert refused on a unique value its conflict target does not cover. */
   "unique-refused",
   /** An accepted ADD or DROP COLUMN on a table holding rows. */
@@ -2770,9 +2772,9 @@ class ShadowModel {
    * `INSERT ... ON CONFLICT (target) DO UPDATE | DO NOTHING`. A row holding the proposal's
    * non-null target values is updated under its own key, the proposal's key ignored; with no such
    * row the proposal inserts, and any other collision is an error. A targetless `DO NOTHING`
-   * skips a proposal that collides on the key or on any unique constraint, or whose key is
-   * retired, also when that row was deleted (docs: sql/changing-keys). Else a retired proposal key
-   * names the key its row moved to, whether or not that row still exists.
+   * skips a proposal that collides on the key or on any unique constraint. A retired proposal key
+   * (docs: sql/changing-keys) collides too, also when its row was deleted: the key is no target
+   * here, so it is not followed.
    */
   upsertUnique(
     name: string,
@@ -2781,10 +2783,7 @@ class ShadowModel {
     assignments: readonly UpsertAssignment[] | null,
   ): { count: number; refusal: Refusal } {
     const table = this.table(name);
-    // Like every INSERT ... ON CONFLICT, the proposal's key is followed through its forwards
-    // first: a retired key proposes the row at the key it moved to.
-    const resolved: PlanRow = { ...row, id: this.resolve(name, idOf(row)) };
-    const proposal = this.#stored(name, completeRow(table.definition, resolved));
+    const proposal = this.#stored(name, completeRow(table.definition, row));
     const holderOf = (columns: readonly string[]): PlanRow | undefined =>
       [...table.rows.values()].find((stored) =>
         columns.every((column) => {
@@ -2793,13 +2792,13 @@ class ShadowModel {
         }),
       );
     const inserted = (): { count: number; refusal: Refusal } => {
-      const refusal = this.insert(name, [resolved]);
+      const refusal = this.insert(name, [row]);
       return { count: refusal === undefined ? 1 : 0, refusal };
     };
     if (target === null) {
       const collides =
         table.forwards.has(idOf(row)) ||
-        table.rows.has(idOf(proposal)) ||
+        table.rows.has(idOf(row)) ||
         this.uniqueSets(name).some((columns) => holderOf(columns) !== undefined);
       return collides ? { count: 0, refusal: undefined } : inserted();
     }
@@ -4528,6 +4527,7 @@ class PlanRunner {
     const columns = this.#model.columns(interaction.table);
     const before = this.#model.sorted(interaction.table);
     const sql = renderUpsertUnique(interaction, columns);
+    const retired = this.#model.table(interaction.table).forwards.has(idOf(interaction.row));
     const { count, refusal } = this.#model.upsertUnique(
       interaction.table,
       interaction.row,
@@ -4538,6 +4538,7 @@ class PlanRunner {
     const rowsBefore = `\n  model rows before: ${canonicalRows(before, columns)}`;
     if (refusal !== undefined) {
       this.#reach("unique-refused");
+      if (retired) this.#reach("retired-key-proposed");
       this.#expectRefusal(refusal, outcome, "upsert-arbiter: a refused upsert", rowsBefore);
     } else {
       if (outcome.error !== undefined) {
