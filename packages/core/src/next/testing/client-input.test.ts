@@ -6,7 +6,14 @@ import { describe, expect, it, vi } from "vitest";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 import { column, INT, tableInput } from "../write/test-support.js";
-import { COLUMNAR_PACK_THRESHOLD, writeColumns } from "../owner/client-input.js";
+import {
+  COLUMNAR_PACK_THRESHOLD,
+  writeColumns,
+  writeColumnsSliced,
+} from "../owner/client-input.js";
+import { BatchInputSource } from "../exec/batch-input.js";
+import { Governor } from "../memory/governor.js";
+import { flatOf } from "../exec/kernels/vectors.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { ProtocolClient } from "../owner/client.js";
@@ -1549,5 +1556,187 @@ describe("writeColumns client-side columnar packing", () => {
       local.port2.close();
       await owner.close();
     }
+  });
+
+  it("packs >32-column rows in a single pass, slices wide batches cooperatively, and preserves session order", async () => {
+    const colCount = 64;
+    const rowCount = 600; // 600 * 64 = 38,400 cells >= SLICED_CELL_THRESHOLD
+    const names = Array.from({ length: colCount }, (_, c) => `c${String(c)}`);
+    const makeRow = (r: number) => {
+      const row: Record<string, string | number | null> = {};
+      for (let c = 0; c < colCount; c++) {
+        const key = names[c] ?? "";
+        row[key] = c === 0 ? r : (r + c) % 3 === 0 ? null : `v${String(c)}_${String(r)}`;
+      }
+      return row;
+    };
+    const rows = Array.from({ length: rowCount }, (_, r) => makeRow(r));
+
+    const syncOut = writeColumns(rows);
+    expect(syncOut.names).toEqual(names);
+    expect(syncOut.rowCount).toBe(rowCount);
+    expect(syncOut.columns[0]?.kind).toBe("i32");
+    expect(syncOut.columns[1]?.kind).toBe("utf8");
+
+    // Deterministic slicing check: simulate >12 ms elapsed per check so cooperative yields trigger.
+    let fakeNow = 0;
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => {
+      fakeNow += 20;
+      return fakeNow;
+    });
+    try {
+      const pending = writeColumnsSliced(rows);
+      expect(pending).toBeInstanceOf(Promise);
+      const slicedOut = await pending;
+      expect(slicedOut.names).toEqual(syncOut.names);
+      expect(slicedOut.rowCount).toBe(syncOut.rowCount);
+      expect(slicedOut.columns).toEqual(syncOut.columns);
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    // Abort mid-pack stops before completing all rows.
+    const ac = new AbortController();
+    let calls = 0;
+    const abortNowSpy = vi.spyOn(performance, "now").mockImplementation(() => {
+      calls++;
+      if (calls === 2) ac.abort();
+      return calls * 20;
+    });
+    try {
+      await expect(writeColumnsSliced(rows, ac.signal)).rejects.toThrow(/abort/i);
+    } finally {
+      abortNowSpy.mockRestore();
+    }
+
+    // Session ordering: inside a transaction, a query issued immediately after a wide sliced insert
+    // (without awaiting) must wait until the insert is enqueued on the wire and see all rows.
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    try {
+      const colDefs = names
+        .map((name, c) => (c === 0 ? `${name} INT PRIMARY KEY` : `${name} TEXT`))
+        .join(", ");
+      await db.execute(`CREATE TABLE wide_ord (${colDefs})`);
+      await db.transaction(async (tx) => {
+        const insertPromise = tx.insert("wide_ord", rows);
+        const countPromise = tx.query("SELECT COUNT(*)::int AS n FROM wide_ord");
+        const [inserted, counted] = await Promise.all([insertPromise, countPromise]);
+        expect(inserted.affectedRows).toBe(rowCount);
+        expect(counted.rows()).toEqual([{ n: rowCount }]);
+      });
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("bulk-copies compact nullable utf8 columns in #encodeText while preserving NUL and non-empty NULL handling", async () => {
+    const decodeColumn = async (
+      col: {
+        readonly kind: "utf8";
+        readonly bytes: Uint8Array;
+        readonly offsets: Int32Array;
+        readonly validity: Uint32Array | null;
+      },
+      rowCount: number,
+    ): Promise<Array<string | null>> => {
+      const governor = new Governor(8 << 20);
+      const grant = await governor.admit({
+        label: "test-encode-text",
+        minimumBytes: 2 << 20,
+        spillable: true,
+      });
+      const ac = new AbortController();
+      const dec = new TextDecoder();
+      const source = new BatchInputSource({
+        types: [{ kind: "text" }],
+        input: { columns: [col], rowCount },
+        grant,
+        minimum: 65536,
+        sizingBytes: 65536,
+        capBytes: 8 << 20,
+        usedBytes: () => governor.usedBytes,
+        signal: ac.signal,
+        stopped: () => false,
+      });
+      try {
+        const out: Array<string | null> = [];
+        for (;;) {
+          const item = await source.next();
+          if (item === null) break;
+          const firstCol = item.batch.columns[0];
+          if (firstCol === undefined) throw new Error("missing column");
+          const vec = flatOf(firstCol);
+          if (vec.data.layout !== "varlen") throw new Error("expected varlen");
+          for (let i = 0; i < item.batch.length; i++) {
+            const valid =
+              vec.validity === null || (((vec.validity[i >>> 5] ?? 0) >>> (i & 31)) & 1) !== 0;
+            out.push(
+              valid
+                ? dec.decode(vec.data.bytes.subarray(vec.data.offsets[i], vec.data.offsets[i + 1]))
+                : null,
+            );
+          }
+          item.transfer?.release();
+        }
+        return out;
+      } finally {
+        source.release();
+        grant.close();
+      }
+    };
+
+    const enc = new TextEncoder();
+    // 1. Compact nullable utf8 (empty slices on NULLs) -> hits bulk copy path.
+    const compactBytes = enc.encode("alphaomega");
+    const compactOffsets = Int32Array.from([0, 5, 5, 10, 10]);
+    const compactValidity = Uint32Array.from([0b0101]); // rows 0 and 2 valid; 1 and 3 NULL
+    expect(
+      await decodeColumn(
+        {
+          kind: "utf8",
+          bytes: compactBytes,
+          offsets: compactOffsets,
+          validity: compactValidity,
+        },
+        4,
+      ),
+    ).toEqual(["alpha", null, "omega", null]);
+
+    // 2. NUL byte inside a NULL slot with non-empty slice -> must NOT throw 22021 and compacts out.
+    const nulInNullBytes = Uint8Array.from([...enc.encode("ok"), 0, 65, ...enc.encode("yes")]);
+    const nulInNullOffsets = Int32Array.from([0, 2, 4, 7]);
+    const nulInNullValidity = Uint32Array.from([0b101]); // row 1 (containing 0x00) is NULL
+    expect(
+      await decodeColumn(
+        {
+          kind: "utf8",
+          bytes: nulInNullBytes,
+          offsets: nulInNullOffsets,
+          validity: nulInNullValidity,
+        },
+        3,
+      ),
+    ).toEqual(["ok", null, "yes"]);
+
+    // 3. NUL byte inside a valid slot -> throws SQLSTATE 22021 (both nullable and non-null).
+    const nulInValidBytes = Uint8Array.from([...enc.encode("a"), 0, ...enc.encode("b")]);
+    const nulInValidOffsets = Int32Array.from([0, 3]);
+    await expect(
+      decodeColumn(
+        { kind: "utf8", bytes: nulInValidBytes, offsets: nulInValidOffsets, validity: null },
+        1,
+      ),
+    ).rejects.toMatchObject({ sqlState: "22021" });
+    await expect(
+      decodeColumn(
+        {
+          kind: "utf8",
+          bytes: nulInValidBytes,
+          offsets: nulInValidOffsets,
+          validity: Uint32Array.from([1]),
+        },
+        1,
+      ),
+    ).rejects.toMatchObject({ sqlState: "22021" });
   });
 });

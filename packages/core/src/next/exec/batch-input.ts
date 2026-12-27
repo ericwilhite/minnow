@@ -1695,9 +1695,16 @@ export class BatchInputSource implements BatchSource {
       await this.#requireCharge((count + 1) * 4 + totalBytes);
       const offsets = new Int32Array(count + 1);
       const bytes = new Uint8Array(totalBytes);
+      const sliceBytes = col.bytes.subarray(baseOffset, endOffset);
       if (validity === null) {
-        checkUtf8NoNul(col.bytes, baseOffset, endOffset, colIndex);
-        if (totalBytes > 0) bytes.set(col.bytes.subarray(baseOffset, endOffset), 0);
+        if (sliceBytes.includes(0)) {
+          throw new ParameterBindError(
+            'invalid byte sequence for encoding "UTF8": 0x00',
+            colIndex,
+            "22021",
+          );
+        }
+        if (totalBytes > 0) bytes.set(sliceBytes, 0);
         for (let i = 0; i <= count; i++) {
           offsets[i] = (col.offsets[start + i] ?? baseOffset) - baseOffset;
         }
@@ -1708,6 +1715,33 @@ export class BatchInputSource implements BatchSource {
           validity,
           data: { layout: "varlen", bytes, offsets },
         };
+      }
+      if (!sliceBytes.includes(0)) {
+        // Fast path: no NUL bytes anywhere in [baseOffset, endOffset). If NULL slots carry empty
+        // slices (always true for packed inputs), bulk-copy once instead of per-row subarrays.
+        let compact = true;
+        for (let i = 0; i < count; i++) {
+          if (
+            !validAt(i) &&
+            (col.offsets[start + i] ?? baseOffset) !== (col.offsets[start + i + 1] ?? baseOffset)
+          ) {
+            compact = false;
+            break;
+          }
+        }
+        if (compact) {
+          if (totalBytes > 0) bytes.set(sliceBytes, 0);
+          for (let i = 0; i <= count; i++) {
+            offsets[i] = (col.offsets[start + i] ?? baseOffset) - baseOffset;
+          }
+          return {
+            form: "flat",
+            type,
+            length: count,
+            validity,
+            data: { layout: "varlen", bytes, offsets },
+          };
+        }
       }
       let cursor = 0;
       for (let i = 0; i < count; i++) {
