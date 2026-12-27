@@ -10,7 +10,7 @@
  * and the executing query did not: the governor took it for other work that runs, and the
  * statement's own read waited for it for good, with every later writer behind it.
  */
-import { expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 import type { Grant } from "../memory/governor.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { MinnowDatabase } from "../owner/database.js";
@@ -21,6 +21,12 @@ import { StatementImpl } from "../write/transaction.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
 const MiB = 1024 * 1024;
+
+// Set anew before each test, never after one: a test that timed out still runs beside the next.
+beforeEach(() => {
+  bodyRowsTuning.enabled = true;
+  triggerBatchTuning.enabled = true;
+});
 
 /** "done", its SQLSTATE, or "waits for good" when nothing in the governor moves for 3 s. */
 async function endOf(
@@ -200,7 +206,6 @@ for (const [cap, takenBack] of [
         ).tuples()[0],
       ).toEqual(takenBack ? [36_001, kept + 20_001, 16_001, 16_000] : [20_000, old, 1, 0]);
     } finally {
-      bodyRowsTuning.enabled = true;
       stop.abort();
       await db.close();
       await owner.close();
@@ -428,7 +433,6 @@ for (const rule of [
       ]);
       expect((await db.query("SELECT id::int FROM again")).tuples()).toEqual([[1]]);
     } finally {
-      triggerBatchTuning.enabled = true;
       vi.restoreAllMocks();
       await db.close();
       await owner.close();
