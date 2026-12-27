@@ -21,6 +21,7 @@
  */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { createReach, REFERENTIAL_BATCH_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabase } from "../owner/database.js";
@@ -28,7 +29,7 @@ import { TriggerBatches, triggerBatchTuning, triggerBatchWork } from "../owner/t
 import { MemoryBackend } from "../storage/memory-store.js";
 import { StatementImpl } from "../write/transaction.js";
 
-vi.setConfig({ testTimeout: 240_000 });
+vi.setConfig({ testTimeout: heavyTestTimeout(240_000) });
 
 const reach = createReach("referential batches", REFERENTIAL_BATCH_REACH);
 type State = Parameters<typeof reach.reach>[0];

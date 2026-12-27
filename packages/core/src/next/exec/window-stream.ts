@@ -26,7 +26,9 @@
  * resident limit.
  */
 import { isValidSlot, slotOf } from "./kernels/vectors.js";
-import { NumericOutOfRangeError, noRoom } from "./errors.js";
+import { DeferredInitPlanError } from "./kernels/compile.js";
+import { noRoom } from "./errors.js";
+import { expressionDataError } from "./expression-errors.js";
 import { isFloat8Final, WindowFloat, type Float8Final } from "./window-float.js";
 import { bigintBytes, MemoryAdmissionError } from "../memory/governor.js";
 import type { DecimalResult } from "./kernels/decimal-div.js";
@@ -75,6 +77,7 @@ const NTH_LIMIT = 4096;
 interface StreamFunction {
   readonly offsetValue?: (batch: Batch) => Vector;
   readonly defaultValue?: (batch: Batch) => Vector;
+  readonly plainDefault?: true;
   readonly fn: string;
   readonly arg: number | null;
   readonly amount?: number | { readonly column: number } | null;
@@ -220,6 +223,8 @@ export interface StreamHost {
   readonly slice: Slice;
   /** Stop only after a successfully delivered prefix. */
   readonly stopped?: () => boolean;
+  /** Runs a subquery that a default turned out to read. */
+  readonly resolveInitPlan?: (slot: number) => Promise<void>;
   /** Pushes `count` dense rows (payload columns then one column per function). */
   push(columns: Vector[], count: number): SlicedJob<void>;
   /** A numeric function's results as a vector of its type. */
@@ -1360,11 +1365,13 @@ export class PartitionStream {
             this.#decimalChunk(run, arg, row),
           );
     }));
-    const hasLazyDefault = this.#calls.some((s) => s.call.defaultValue !== undefined);
+    const hasVolatileDefault = this.#calls.some(
+      (s) => s.call.defaultValue !== undefined && s.call.plainDefault !== true,
+    );
     const usesDefault = (row: number): boolean =>
-      hasLazyDefault &&
+      hasVolatileDefault &&
       this.#calls.some((s) => {
-        if (s.call.defaultValue === undefined) return false;
+        if (s.call.defaultValue === undefined || s.call.plainDefault === true) return false;
         const offset = typeof s.call.amount === "number" ? s.call.amount : 1;
         const target = s.call.fn === "lag" ? row - offset : row + offset;
         return target < 0 || target >= this.#total();
@@ -1559,7 +1566,24 @@ export class PartitionStream {
                   continue;
                 }
                 if (VALUE.has(s.call.fn)) {
-                  const need = this.#value(s, f, j, ranges);
+                  let need: number;
+                  try {
+                    need = this.#value(s, f, j, ranges);
+                  } catch (error) {
+                    if (
+                      !(error instanceof DeferredInitPlanError) ||
+                      this.host.resolveInitPlan === undefined
+                    )
+                      throw error;
+                    if (outRows === 0) {
+                      // Then the same function again.
+                      yield this.host.resolveInitPlan(error.slot);
+                      f--;
+                      continue;
+                    }
+                    // The subquery may raise an error: the rows before this one go down first.
+                    need = 0;
+                  }
                   if (need >= 0) {
                     gatherNeed = need;
                     refusedCall = f;
@@ -1581,7 +1605,7 @@ export class PartitionStream {
                 if (computation !== undefined) yield* computation;
               }
             } catch (error) {
-              if (!(error instanceof NumericOutOfRangeError)) throw error;
+              if (!expressionDataError(error)) throw error;
               yield* flush();
               if (this.host.stopped?.()) return;
               throw error;

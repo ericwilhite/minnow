@@ -14,6 +14,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, afterEach, beforeEach, it as test } from "vitest";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 
 /** How long the next test waits for the body of one that ran into its limit. */
 const STOP_MS = 30_000;
@@ -39,6 +40,11 @@ export interface OwnPglite {
     ) => (name: string, body: (row: T) => Promise<void>, timeout?: number) => void;
     readonly fails: Declare;
   };
+}
+
+/** A test's own limit, never below what CI grants every other test. */
+function least(limit: number | undefined): number | undefined {
+  return limit === undefined ? undefined : heavyTestTimeout(limit);
 }
 
 /** `prepare` fills each new database; `timeout` bounds starting and filling one. */
@@ -103,14 +109,14 @@ export function ownPglite(
     pg,
     it: Object.assign<Declare, Pick<OwnPglite["it"], "each" | "fails">>(
       (name, body, limit) => {
-        test(name, () => own(body), limit);
+        test(name, () => own(body), least(limit));
       },
       {
         each: (table) => (name, body, limit) => {
-          test.each([...table])(name, (row) => own(() => body(row)), limit);
+          test.each([...table])(name, (row) => own(() => body(row)), least(limit));
         },
         fails: (name, body, limit) => {
-          test.fails(name, () => own(body), limit);
+          test.fails(name, () => own(body), least(limit));
         },
       },
     ),

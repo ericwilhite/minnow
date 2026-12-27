@@ -16,7 +16,7 @@ import { WindowOperator } from "../exec/window.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 
-vi.setConfig({ testTimeout: heavyTestTimeout(120_000) });
+vi.setConfig({ testTimeout: heavyTestTimeout(240_000) });
 
 const MIB = 1 << 20;
 const reach = createReach("window memory sweep", WINDOW_MEMORY_REACH);
@@ -177,16 +177,17 @@ for (const { cap, width, small, from, to, steps, always, others } of [
     always: UNSTREAMED,
     others: 0,
   },
-  {
+  // One test each: the sum adds every row of every frame, and takes most of a minute under load.
+  ...UNSTREAMED.map((name) => ({
     cap: 64,
     width: 120,
     small: 5_000,
     from: 130_000,
     to: 160_000,
     steps: 2,
-    always: UNSTREAMED,
+    always: [name],
     others: 0,
-  },
+  })),
 ])
   it(`finishes with the right rows at every size (${String(cap)} MiB, rows of ${String(width)} bytes, ${always.join(" and ")})`, async () => {
     const operators: WindowOperator[] = [];

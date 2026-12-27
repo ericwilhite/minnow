@@ -836,11 +836,15 @@ function strictTextCompute(fn: string): TextCompute {
             return codePointsOf(readText(a0, row)).reverse().join("");
           case "repeat": {
             if (!a1) throw new TypeError("repeat requires two arguments");
-            const src = readText(a0, row);
+            const src = readBytes(a0, row);
             const n = readInt32(a1, row);
             if (n <= 0 || src.length === 0) return "";
-            checkTextLimit(utf8ByteLength(src) * n, fn);
-            return src.repeat(n);
+            checkTextLimit(src.length * n, fn);
+            const out = new Uint8Array(src.length * n);
+            out.set(src);
+            // Each step doubles what is written; the last one is cut at the end.
+            for (let at = src.length; at < out.length; at *= 2) out.copyWithin(at, 0, at);
+            return out;
           }
           case "initcap":
             return pgInitcap(readText(a0, row));

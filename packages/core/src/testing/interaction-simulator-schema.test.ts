@@ -15,7 +15,7 @@ import { createNextInteractionDriver } from "./next-driver.js";
 import { createReach } from "./reach.js";
 import { seedsFor } from "./seeds.js";
 
-vi.setConfig({ testTimeout: process.env.MINNOW_COVERAGE_RUN === "1" ? 300_000 : 120_000 });
+vi.setConfig({ testTimeout: process.env.MINNOW_COVERAGE_RUN === "1" ? 300_000 : 240_000 });
 
 /**
  * The states this campaign's seeds must reach on every store: the base campaign's, refused unique

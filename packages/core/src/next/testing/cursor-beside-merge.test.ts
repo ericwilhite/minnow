@@ -9,6 +9,7 @@ import { afterAll, expect, it } from "vitest";
 import { createReach } from "../../testing/reach.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { COMMIT_MINIMUM_BYTES } from "../write/commit-buffers.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
 const MIB = 1 << 20;
@@ -88,7 +89,7 @@ it.each([
     }
     expect(governor.usedBytes).toBe(0);
   },
-  15_000,
+  heavyTestTimeout(15_000),
 );
 
 it("a query beside a merge gets the row memory and the commit's window, and a write gets them back", async () => {

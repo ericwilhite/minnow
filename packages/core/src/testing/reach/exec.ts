@@ -1233,6 +1233,15 @@ export const WINDOW_SHIFT_DELIVERY_REACH = [
   "NULL values",
   "page boundary",
   "default after demand",
+  "plain default",
+  "plain offset",
+  "multiple functions",
+  "multiple partitions",
+  "error before demand",
+  "negative offset",
+  "zero offset",
+  "NULL offset",
+  "offset larger than partition",
 ] as const;
 
 /** Volatile defaults execute exactly once for each demanded out-of-range target. */
@@ -1246,6 +1255,10 @@ export const WINDOW_VOLATILE_DEFAULT_REACH = [
   "no default evaluation",
   "default evaluation",
   "dictionary offset validity",
+  "volatile offset with non-volatile default",
+  "non-volatile offset with volatile default",
+  "multiple functions",
+  "multiple partitions",
 ] as const;
 
 /** Window output gathered from partitions of mixed sizes (exec/window.ts `#packed`). */

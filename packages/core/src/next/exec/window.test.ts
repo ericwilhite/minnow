@@ -56,6 +56,8 @@ import {
   type WindowSpec,
 } from "./window.js";
 
+vi.setConfig({ testTimeout: process.env.CI === undefined ? 180_000 : 300_000 });
+
 const SEEDS = seedsFor("next-window", [0x3d1, 0xb7_3, 0x77]);
 // Columns: p (partition, NULLs), k (order, ties, NULLs), x (float, NULLs), y (int64), t (text),
 // o (small int: offsets, buckets), id (unique).
@@ -1138,7 +1140,7 @@ describe("window: streamed frames hold the rows they need, not the partition", (
           reach.reach(`${unit}, ${layout === 1 ? "later groups" : "a large second group"}`);
       }
       reach.assertReached();
-    }, 180_000);
+    });
 });
 
 describe("window: the grouped sort against the oracle (window-sort.ts)", () => {

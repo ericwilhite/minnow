@@ -37,6 +37,27 @@ import { positionalToNumbered } from "./oracle.js";
 
 type InjectedFaultPoint = Exclude<FaultPointName, "crash">;
 
+/**
+ * fake-indexeddb keeps every transaction of a database and looks through all of them for each new
+ * one: a long plan spends most of its time there. Drops those that finished, which it skips.
+ */
+function forgetFinishedTransactions(factory: IDBFactory, name: string): void {
+  const { transactions } = (factory as unknown as FakeDatabases)._databases.get(name) ?? {};
+  if (transactions === undefined) throw new TypeError("fake-indexeddb keeps its state elsewhere");
+  const push = Array.prototype.push.bind(transactions);
+  transactions.push = (...added) => {
+    if (transactions.length >= 64)
+      push(...transactions.splice(0).filter(({ _state }) => _state !== "finished"));
+    return push(...added);
+  };
+}
+interface FakeDatabases {
+  readonly _databases: ReadonlyMap<
+    string,
+    { readonly transactions: Array<{ readonly _state: string }> }
+  >;
+}
+
 /** Creates an isolated 1.0 storage backend for Node tests (memory, fake-indexeddb, or MemoryOpfs). */
 export async function createNextBackend(kind: StoreKind): Promise<StorageBackend> {
   const name = `test-${crypto.randomUUID()}`;
@@ -46,7 +67,11 @@ export async function createNextBackend(kind: StoreKind): Promise<StorageBackend
     const factory = new IDBFactory();
     return createIndexedDbBackend({
       name,
-      database: () => openIndexedDb(factory, name),
+      database: async () => {
+        const database = await openIndexedDb(factory, name);
+        forgetFinishedTransactions(factory, name);
+        return database;
+      },
       locks,
     });
   }

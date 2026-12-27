@@ -5,11 +5,14 @@
  * limits: "Memory"). Before builds wrote sorted pieces this was refused with 53200, and a store
  * whose log ended with such a CREATE INDEX could not open under that cap.
  */
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { MinnowDatabase } from "../owner/database.js";
 import type { StorageBackend } from "../storage/contract.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { SimBackend, SimDisk } from "../storage/sim-disk.js";
+
+vi.setConfig({ testTimeout: heavyTestTimeout(120_000) });
 
 /** Counts the bytes read of the store's data from the next open on; `stored` is its size. */
 function watchReads(backend: MemoryBackend): { bytes: number; stored: () => Promise<number> } {
@@ -72,7 +75,7 @@ it("an index larger than the memory cap is built, read, and built again at open"
     expect(reads.bytes, `${String(mb)} MB`).toBeLessThan(3 * stored);
     await db.close();
   }
-}, 120_000);
+});
 
 it.each<[string, () => StorageBackend]>([
   ["memory", () => new MemoryBackend()],
@@ -112,5 +115,5 @@ it.each<[string, () => StorageBackend]>([
       await db.close();
     }
   },
-  120_000,
+  heavyTestTimeout(120_000),
 );

@@ -1,12 +1,15 @@
 /** PostgreSQL plans a SELECT CTE when its reference count is positive, even from an unused referrer. */
 import { PGlite } from "@electric-sql/pglite";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { createReach, ROW_LOCK_GRAPH_STATES } from "../../testing/reach.js";
 import { GRAPH_DDL, rowLockGraphs } from "../../testing/row-locking-graphs.test.fixture.js";
 import { clonePlanTree } from "../../engine/query.js";
 import { parseQuery, prepareQuery } from "../lower/frontend.js";
 import { LoweredDatabase } from "./lowering-harness.js";
 import { pgOutcome, nextOutcome } from "./pglite-oracle.js";
+
+vi.setConfig({ testTimeout: heavyTestTimeout(120_000) });
 let pg = new PGlite();
 const next = new LoweredDatabase();
 const plain = new LoweredDatabase();
@@ -67,4 +70,4 @@ it("preserves refcounted CTE graph locks, views and strongest intent before exec
   }
   expect(failures.join("\n")).toBe("");
   reach.assertReached();
-}, 120_000);
+});
