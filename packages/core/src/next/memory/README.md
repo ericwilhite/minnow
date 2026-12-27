@@ -79,6 +79,8 @@ statement for something its own statement does not need.
   With no ordinary room left, that one step is lent from the reserve if it can be at once.
   The loan is at most 64 KiB, since a cursor may wait for its reader while it holds it. After a row
   that had to borrow, a projection borrows once for as many rows as fit in that.
+  A write that still lacks the room waits for it in the session tier, beside all it keeps, as its row
+  reads do (`QueryRuntime.waitForRequiredStep`). A read does not: it starts over.
 - **What is kept for the next write.** The writer keeps room for the next write's rows and for its
   commit. While no transaction is open and no write runs, both are idle, though a flush, a merge, a
   compaction or a log recycle runs: those use the metadata and merge credit. So a required step, and

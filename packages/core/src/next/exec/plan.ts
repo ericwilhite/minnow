@@ -370,6 +370,11 @@ async function growRequiredStep(
     const loan = await runtime.borrowForRequiredStep(grant, bytes, runtime.signal);
     if (loan !== null) return loan;
   }
+  if (await runtime.waitForRequiredStep(grant, bytes)) {
+    if (!(grant instanceof ReservedGrant && grant.bounded)) return null;
+    const waited = await runtime.growRequiredExtra(grant, bytes, runtime.signal);
+    if (waited !== null) return waited;
+  }
   throwExpressionAdmissionError(
     runtime,
     grant,

@@ -656,6 +656,38 @@ export class QueryRuntime {
     return await grant.borrowRequired(missing, signal);
   }
   /**
+   * Waits for what `grant` lacks of `bytes` for a required step of a write, as the write's row
+   * reads do: beside all that the statement keeps, and refused where nothing could serve it. False
+   * then, and for a read, which starts over instead (`owner/starting-over.ts`).
+   */
+  async waitForRequiredStep(grant: Grant, bytes: number): Promise<boolean> {
+    const { statement } = this.request;
+    if (statement === null) return false;
+    let account = grant;
+    while (account instanceof DeferredGrant && account.inner !== null) account = account.inner;
+    if (account instanceof ReservedGrant) account = account.extra;
+    const minimumBytes = bytes - allocatableFree(grant);
+    if (minimumBytes <= 0) return true;
+    const { label } = grant;
+    const start = performance.now();
+    let credit: Grant | undefined;
+    try {
+      [credit] = await this.governor.admitGroup({
+        label,
+        grants: [{ label, minimumBytes, spillable: false }],
+        signal: this.signal,
+        holdings: () => statement.waitingHoldings?.() ?? this.heldWhileWaiting(),
+      });
+      return credit !== undefined && this.governor.transferCredit(credit, account, minimumBytes);
+    } catch (error) {
+      if (error instanceof MemoryAdmissionError) return false;
+      throw error;
+    } finally {
+      credit?.close();
+      this.#wait += performance.now() - start;
+    }
+  }
+  /**
    * The capacity this query sizes its working set for: batch targets, operator minima and the
    * choice of spilling alternatives. The whole cap, except where the governor says less is
    * available to it (a native body query sees what its root can afford beside the writer's
@@ -2718,7 +2750,9 @@ export class QueryRuntime {
         )
           return Promise.resolve(false);
         const before = grant.held;
-        return reclaim.call(grant, bytes, signal, required).then((ok) => {
+        return reclaim.call(grant, bytes, signal, required).then(async (freed) => {
+          const waits = !freed && required === true && account && this.#requiredStepDepth === 0;
+          const ok = freed || (waits && (await this.waitForRequiredStep(grant, bytes)));
           if (grant.held !== before) observe();
           return ok;
         });
