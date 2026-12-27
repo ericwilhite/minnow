@@ -11427,26 +11427,30 @@ export class HashJoin {
       // A pair of rows is gathered while the page's step is held, so the step covers both. The one
       // row of a single-row table is lent to the output as it is, and needs no room there.
       const pinProbe = level.parts === null;
+      // Rows that go on to partitions of their own pair up without the step where the pool holds
+      // the floor of the full buffers.
       const pairReserve =
-        (shared.probeGatherColumns.length === 0
-          ? 0
-          : shared.probeOut.stepBytesForTiers(
-              shared.runTiers.get(probe),
-              shared.probeGatherColumns,
-            ) +
-            oneRowVarlenReserve(
-              varlenCount(this.spec.probeTypes, shared.probeGatherColumns),
-              ref.length,
-              shared.probeOut.targetBytes,
-            )) +
-        (shared.gatherColumns.length === 0 || level.store.rows <= 1
-          ? 0
-          : shared.buildPart.stepBytesFromStore(level.store, shared.gatherColumns) +
-            oneRowVarlenReserve(
-              varlenCount(shared.buildTypes, shared.gatherColumns),
-              level.maxBuildPage,
-              shared.buildPart.targetBytes,
-            ));
+        pinProbe || shared.buffers !== FULL_BUFFERS
+          ? (shared.probeGatherColumns.length === 0
+              ? 0
+              : shared.probeOut.stepBytesForTiers(
+                  shared.runTiers.get(probe),
+                  shared.probeGatherColumns,
+                ) +
+                oneRowVarlenReserve(
+                  varlenCount(this.spec.probeTypes, shared.probeGatherColumns),
+                  ref.length,
+                  shared.probeOut.targetBytes,
+                )) +
+            (shared.gatherColumns.length === 0 || level.store.rows <= 1
+              ? 0
+              : shared.buildPart.stepBytesFromStore(level.store, shared.gatherColumns) +
+                oneRowVarlenReserve(
+                  varlenCount(shared.buildTypes, shared.gatherColumns),
+                  level.maxBuildPage,
+                  shared.buildPart.targetBytes,
+                ))
+          : 0;
       const pageStep =
         ref.length +
         (chunk === null && level.parts !== null
