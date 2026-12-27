@@ -410,6 +410,13 @@ function* rowBounds(
         found.set(column, 4 * type.maxLength);
         continue;
       }
+      const rows = runtime.storedRows(rel.tableId);
+      if (rows === 0) {
+        found.set(column, 0);
+        continue;
+      }
+      // A few rows are bounded by the pages that hold them, whose directories are read anyway.
+      const few = rows !== null && rows < BATCH_ROWS;
       const bound = yield* readValue(
         boundSource(
           runtime.sourceView(),
@@ -421,6 +428,7 @@ function* rowBounds(
             // One row's values: a memtable reports its widest row, a stored group its widest
             // out-of-line value. Neither reads a value.
             batchRows: 1,
+            ...(few ? { singleValueBound: true, coarseValue: true } : {}),
             stagingBytes: 0,
             windowBytes: 0,
             rows: null,
@@ -433,7 +441,12 @@ function* rowBounds(
       );
       // `progress` is four copies of that value. A stored group keeps values up to
       // `LARGE_VALUE_BYTES` in its pages without recording how wide they are.
-      found.set(column, Math.max(bound.progress / 4, LARGE_VALUE_BYTES));
+      found.set(
+        column,
+        few && bound.valueBytes !== undefined
+          ? bound.valueBytes
+          : Math.max(bound.progress / 4, LARGE_VALUE_BYTES),
+      );
     }
   }
   measured = true;

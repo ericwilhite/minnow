@@ -554,6 +554,11 @@ written by 0.x or a beta are refused and left unchanged.
 - **Joins with a text condition under memory pressure (`@minnowdb/core`).** A join condition that builds
   text, such as `a.s = 'x' || b.n::text`, could fail with `53200` for a few bytes while other queries
   held the memory. It now uses the room the join has reserved.
+- **Queries with many joins were refused for memory (`@minnowdb/core`).** One wide table, or one JSON
+  object built from a joined row, made every operator of the query reserve room for its widest row.
+  Some queries with 15 or more joins then failed with `53200` over small and even empty tables. Each
+  operator now reserves room for the rows it reads, and a scan of a small table no longer reserves a
+  whole batch.
 - **Waits without end under a small memory cap (`@minnowdb/core`).** Large `UPDATE`s, `DELETE`s, and
   upserts, and `COMMIT`, `nextval()`, `CREATE TABLE ... AS`, and `TRUNCATE` beside other statements, could
   wait for memory that would never be freed. They now finish, or fail with `MemoryAdmissionError`

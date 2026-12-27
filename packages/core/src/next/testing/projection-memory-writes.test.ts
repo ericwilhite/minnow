@@ -559,9 +559,9 @@ describe("projection expression memory classification and warm-cache eviction", 
               db.execute("INSERT INTO u(id, txt) VALUES (2, repeat('a', 10485760)) RETURNING id"),
           },
           {
-            name: "VALUES temp 24M expression",
+            name: "VALUES temp 30M expression",
             run: () =>
-              db.execute("INSERT INTO u(id, txt) VALUES (3, length(repeat('a', 25165824))::text)"),
+              db.execute("INSERT INTO u(id, txt) VALUES (3, length(repeat('a', 31457280))::text)"),
           },
           {
             name: "INSERT 3M RETURNING 4 cols",
@@ -599,11 +599,11 @@ describe("projection expression memory classification and warm-cache eviction", 
       );
       await db.execute("INSERT INTO u(id, txt) VALUES (1, repeat('a', 10485760))");
       await db.execute("INSERT INTO u(id, txt) VALUES (2, repeat('a', 10485760)) RETURNING id");
-      await db.execute("INSERT INTO u(id, txt) VALUES (3, length(repeat('a', 25165824))::text)");
+      await db.execute("INSERT INTO u(id, txt) VALUES (3, length(repeat('a', 31457280))::text)");
       const row3 = [...(await db.query("SELECT txt FROM u WHERE id = 3"))] as Array<{
         txt: string;
       }>;
-      expect(row3).toEqual([{ txt: "25165824" }]);
+      expect(row3).toEqual([{ txt: "31457280" }]);
 
       // Succeed or refuse transient (NEVER overCap: true) while parked.
       const cur4 = db.cursor("SELECT id, body FROM pad", [], { frameRows: 18 });

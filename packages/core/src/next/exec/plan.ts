@@ -171,6 +171,7 @@ import type { ByteCharge } from "../vector/varlen.js";
 import { layoutOf, samePhysicalType, type PhysicalType } from "../types.js";
 import {
   BATCH_ROWS,
+  dataBytes,
   type Batch,
   type FlatVector,
   type Selection,
@@ -186,6 +187,7 @@ import {
 } from "./agg/hybrid.js";
 import { RestoredAggregateOperator, restoredMinimum, restoredLoans } from "./agg/restored.js";
 import { LARGE_VALUE_BYTES } from "../page/large-value.js";
+import { scratchBytes } from "../page/select.js";
 import { acquirePhasePool } from "./phase-pool.js";
 import { AggregateOperator, type AggregateOptions } from "./agg/aggregate.js";
 import {
@@ -275,8 +277,10 @@ import {
   throwExpressionAdmissionError,
   type QueryRuntime,
   type Program,
+  type ExpressionEnvelope,
   type OperatorIdentity,
 } from "./run.js";
+import { operatorInputs } from "./operator-inputs.js";
 import { lateSortShape, type LateSortShape } from "./late-sort.js";
 import { pagedTable, pageLocators } from "./ordered-page.js";
 import { LateFetchOperator, ORDINAL_TYPE } from "./late-fetch.js";
@@ -291,7 +295,12 @@ import {
   remapWindowFunction,
   literalWindowAmount,
 } from "./window-input.js";
-import { TableScan, EncodedTableScan, memoryScanBufferBytes } from "./table-scan.js";
+import {
+  TableScan,
+  EncodedTableScan,
+  memoryScanBufferBytes,
+  scanScratchBytes,
+} from "./table-scan.js";
 import {
   orderedSort,
   distinctColumns,
@@ -384,9 +393,23 @@ async function growRequiredStep(
   );
 }
 
+/** A value of variable width in the target of a small table: most rows are far narrower. */
+const ROOMY_VALUE_BYTES = 512;
+/** What a small table's scan may hold of `rows` rows: a batch of them all, and beside it each
+ * column's page decoder (a lane of floats, the rows compared after decoding, a dictionary's
+ * matches). */
+function smallTableBytes(rows: number, input: readonly PhysicalType[]): number {
+  const decoder = 8 * rows + scratchBytes(rows) + ((rows + 31) >>> 5) * 4;
+  return input.reduce(
+    (sum, type) =>
+      sum + decoder + rows * (layoutOf(type) === "varlen" ? ROOMY_VALUE_BYTES : dataBytes(type, 1)),
+    4096,
+  );
+}
 /** Retained rows choose a real byte target, not an asserted value-width bound. That target is an
  * estimate and may split a batch in two, so a source kept without need (`fullBatches`) reads its
- * ordinary batches. */
+ * ordinary batches. Any other table takes no more than the rows it holds need: a scan of a few
+ * rows needs no whole batch. */
 function sourceTarget(
   runtime: QueryRuntime,
   tableId: number,
@@ -394,9 +417,13 @@ function sourceTarget(
 ): number {
   const rows = runtime.residentSourceRows(tableId),
     cap = runtime.sizingBytes;
+  let target = batchTargetFor(cap, 4);
+  const stored = runtime.storedRows(tableId);
+  if (stored !== null && stored < BATCH_ROWS)
+    target = Math.min(target, smallTableBytes(stored, input));
   return rows === null || runtime.fullBatches
-    ? batchTargetFor(cap, 4)
-    : indexReadTarget(input, cap, rows);
+    ? target
+    : Math.min(target, indexReadTarget(input, cap, rows));
 }
 type Stop = () => boolean;
 /** `context` for a stage whose rows go to a consumer that is done once any of `stops` is. */
@@ -3132,6 +3159,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 (filter) => filter.abort(undefined),
               );
         const filterCache = arrayQuantifiedCacheSpec(filter);
+        // The scan's own lists of positions, and the filter's.
+        const scratch = scanScratchBytes(rel.emitLocator) + BATCH_ROWS * 8;
         // TableScan may compile both its disk residual predicate and its memory-segment predicate.
         fixed(
           rel,
@@ -3140,7 +3169,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             filterCache.literalBytes * 2 +
             keySlotCache(filterCache, 2, runtime.governor.capBytes) +
             sourceTarget(runtime, rel.tableId, input) +
-            BATCH_ROWS * 16,
+            scratch,
           rel.id,
           0,
           arrayCacheParamExtra(filterCache, 2),
@@ -3153,7 +3182,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             runtime,
             rel,
             input,
-            kernelBytes * 2 + arrayCache + target + BATCH_ROWS * 16,
+            kernelBytes * 2 + arrayCache + target + scratch,
             BATCH_ROWS,
             (context, grant, retire) => ({ context, grant, retire }),
             ({ context, grant, retire }) =>
@@ -5861,6 +5890,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       }
       return 0;
     });
+    /** What each aggregate that restores its rows makes of them. */
+    const expressions = new Map<number, ExpressionEnvelope>();
     const hasAggregateProgress = [
       ...aggregatePlanners.keys(),
       ...[...jsonAggregateRecipes.values()].filter((p) => p.loans > 1).map((p) => p.rel.id),
@@ -5883,9 +5914,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       const literalBytes = Math.max(LARGE_VALUE_BYTES, operatorLiteralBytes);
       const jsonLiteralBytes = operatorLiteralBytes;
       if (hasCompoundProgress) runtime.operatorLiteralProgress(operatorLiteralBytes);
-      let inline = 0,
-        sourceMultiplicity = 1,
-        inputMultiplicity = 1;
+      let widest: ExpressionEnvelope = { bytes: 0, multiplicity: 1, sourceMultiplicity: 1 };
       for (const planner of [
         ...aggregatePlanners.values(),
         ...[...jsonAggregateRecipes.values()].filter((p) => p.loans > 1),
@@ -5922,15 +5951,18 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           json && planner.rel.groupBy.length > 0
             ? 2048 + 2560 * planner.rel.groupBy.length + (512 << 10)
             : 0;
-        inline = Math.max(inline, 4 * multiplicity * variable + keyWorkspace);
+        const bytes = 4 * multiplicity * variable + keyWorkspace;
         // The source hint already bounds all selected columns together. Only a
         // repeated key position duplicates that whole prefix; extra inline/literal
         // and parameter output is added separately by the runtime.
-        inputMultiplicity = Math.max(inputMultiplicity, multiplicity);
-        sourceMultiplicity = Math.max(sourceMultiplicity, multiplicity);
+        expressions.set(planner.rel.id, { bytes, multiplicity, sourceMultiplicity: multiplicity });
+        widest = {
+          bytes: Math.max(widest.bytes, bytes),
+          multiplicity: Math.max(widest.multiplicity, multiplicity),
+          sourceMultiplicity: Math.max(widest.sourceMultiplicity, multiplicity),
+        };
       }
-      if (hasAggregateProgress)
-        runtime.progressEnvelope(inline, inputMultiplicity, sourceMultiplicity);
+      if (hasAggregateProgress) runtime.progressEnvelope(widest);
     }
     const entries = admissions
       .filter(
@@ -7108,12 +7140,27 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             fts.extra(runtime, entry.rel.id);
         }
         runtime.sourceBounds(bounds);
+        const documents = (bytes: number): number =>
+          hasInputSizedJson ? Math.max(bytes, 4 * jsonConstants) * jsonProgressColumns : bytes;
         runtime.readMinimum(
           io,
-          hasInputSizedJson
-            ? Math.max(progress, 4 * jsonConstants) * jsonProgressColumns
-            : progress,
+          documents(progress),
           expansionProgressBytes(runtime, progress),
+          operatorInputs(plan.root, {
+            lookup: (rel) => recursiveLookups.get(rel.id),
+            progress: (rel) => {
+              const own = bounds.get(rel.id),
+                late = bounds.get(sourceOf(rel.id));
+              return own === undefined && late === undefined
+                ? null
+                : Math.max(own?.progress ?? 0, late?.progress ?? 0);
+            },
+            buildsJson: (rel) => (jsonWorkspaces.get(rel.id) ?? 0) > 0,
+            documents,
+            widens: (rel) => expansionStepBytes(runtime, rel.id) > 0,
+            widened: (bytes) => expansionProgressBytes(runtime, bytes),
+            expressions: (rel) => expressions.get(rel.id) ?? null,
+          }),
         );
         // Judge the chosen native lanes, not dormant external helpers. Selection
         // happens once on the ordinary path; only a sizing retry repeats it.

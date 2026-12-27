@@ -606,7 +606,7 @@ function rowRefused(bytes: number, why: string): MemoryAdmissionError {
 }
 
 /** The scan's fixed scratch: position lists, selections and (with `emitLocator`) locators. */
-function scratchBytes(emitLocator: boolean): number {
+export function scanScratchBytes(emitLocator: boolean): number {
   // The constant placeholder owns one boolean slot beside the five position lists.
   return 1 + 5 * BATCH_ROWS * Uint16Array.BYTES_PER_ELEMENT + (emitLocator ? BATCH_ROWS * 8 : 0);
 }
@@ -808,7 +808,7 @@ export class TableScan implements BatchSource {
         : new ScanMemory(options.outputBudget, options.outputBuffers);
     this.#targets = this.#types.map((type) => new ColumnTarget(type, BATCH_ROWS, this.#memory));
     // The scratch is charged before it is built (a refusal throws, holding nothing).
-    const scratch = scratchBytes(options.emitLocator);
+    const scratch = scanScratchBytes(options.emitLocator);
     this.#memory.take(scratch);
     try {
       const scratchBuf = new ArrayBuffer(BATCH_ROWS * 10);

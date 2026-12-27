@@ -651,7 +651,11 @@ it.each(seedsFor("next-phase-progress-envelope", [0xb4d9, 0xb4da]))(
             );
           const result = new DeferredGrant("phase result");
           runtime.atomicResult(result, 64);
-          runtime.progressEnvelope(65536, multiple);
+          runtime.progressEnvelope({
+            bytes: 65536,
+            multiplicity: multiple,
+            sourceMultiplicity: multiple,
+          });
           runtime.readMinimum(0, source);
           const entries = [{ rel: { id: 9, op: "aggregate" as const }, minimum: 64, loanSlots: 1 }];
           const progress = source * multiple + 65536;

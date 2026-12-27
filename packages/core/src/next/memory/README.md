@@ -58,6 +58,11 @@ statement for something its own statement does not need.
 
 ## Execution admission
 
+- **The minimum of a plan.** An operator reserves room for a step over the widest row that can reach
+  it, not over the widest of the plan (`exec/operator-inputs.ts`). A scan of a small table reserves
+  what the rows it holds need, not a whole batch (`sourceTarget` in `exec/plan.ts`). So what a plan
+  asks for grows with what each of its operators reads, and one wide table does not make every join
+  above the others pay for it.
 - **Read steps.** A step's complete minimum is admitted before it allocates, and opening the readers
   it needs is part of the step. An admitted execution never asks for memory that another execution
   keeps: it spills, or goes on within its minimum.

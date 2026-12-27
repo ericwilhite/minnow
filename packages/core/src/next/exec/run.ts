@@ -103,6 +103,23 @@ function progressCopies(rel: OperatorIdentity): number {
 /** Operators that borrow the memory of one row that does not fit their buffers. */
 const STEP_OPERATORS = ["sort", "aggregate", "join", "window", "setOp", "modify", "jsonRows"];
 
+/** Bytes of values that an aggregate's input expressions make, beyond the sources' own. */
+export interface ExpressionEnvelope {
+  readonly bytes: number;
+  /** Copies of a repeated group key in one row: of a parameter's value, and of a source's. */
+  readonly multiplicity: number;
+  readonly sourceMultiplicity: number;
+}
+/** The rows that can reach one operator: those of the sources and aggregates under it. */
+export interface OperatorInputs {
+  /** The largest `ReadBound.progress` under it. */
+  readonly progress: number;
+  /** Null without an aggregate in or under it. */
+  readonly expressions: ExpressionEnvelope | null;
+  /** The step of a row that a projection under it widened (exec/expansion.ts), else 0. */
+  readonly expanded: number;
+}
+
 interface Reservation {
   readonly rel: OperatorIdentity;
   readonly minimum: number;
@@ -545,7 +562,11 @@ export class QueryRuntime {
   #window = 0;
   #readBytes = 0;
   #progressBytes = 0;
+  /** The least row envelope of a statement whose parameters are parsed as JSON documents. */
+  #documentProgress = 0;
   #savedProgressBytes = 0;
+  #savedSteps: ReadonlyMap<number, number> | null = null;
+  #operatorInputs: ReadonlyMap<number, OperatorInputs> | null = null;
   #resultProgressOverride: number | null = null;
   #resultOwnedMinimum = false;
   #resultCopies = 1;
@@ -807,13 +828,17 @@ export class QueryRuntime {
               ? this.#operatorLiteralBytes + 4096 + 256 * this.plan.columns.length
               : 0,
           ),
-          this.#resultCopies,
-          this.#resultCopySourceProgress ?? this.#progressBytes,
-          this.#resultCopies,
-          // Payload bounds exclude the binding-only UTF16 slice. Delivery must
-          // independently fund frame metadata, fixed arrays, arena overlap and
-          // promotions, including each field's minimum 64-byte arena.
-          resultRowOverheadBytes(this.plan.columns.length) + 64 * this.plan.columns.length,
+          {
+            read: this.#resultCopySourceProgress ?? this.#planRead(),
+            saved: this.#savedProgressBytes,
+            expressions: this.#expressions,
+            copies: this.#resultCopies,
+            // Payload bounds exclude the binding-only UTF16 slice. Delivery must
+            // independently fund frame metadata, fixed arrays, arena overlap and
+            // promotions, including each field's minimum 64-byte arena.
+            fixedBytes:
+              resultRowOverheadBytes(this.plan.columns.length) + 64 * this.plan.columns.length,
+          },
         )
       : // A JSON checkpoint bounds its complete serialized row, including repeated aliases.
         // Only an input/source envelope needs the separate logical copy multiplier.
@@ -883,10 +908,26 @@ export class QueryRuntime {
   finishFastReservation(): void {
     if (this.governor instanceof PreparationGovernor) this.governor.finish();
   }
-  readMinimum(bytes: number, progress: number, savedProgress = 0): void {
+  /**
+   * The read step and the row envelope of the plan. `inputs` narrows the envelope of each operator
+   * it names to what reaches that operator; the others get the plan's.
+   */
+  readMinimum(
+    bytes: number,
+    progress: number,
+    savedProgress = 0,
+    inputs: ReadonlyMap<number, OperatorInputs> | null = null,
+  ): void {
     this.#readBytes = bytes;
     this.#progressBytes = progress;
     this.#savedProgressBytes = savedProgress;
+    this.#operatorInputs = inputs;
+    // A phase restores rows its operators already had room for: each keeps its own step, unless
+    // the rows turned out to need more than any of them had.
+    this.#savedSteps =
+      savedProgress > 0 && savedProgress <= this.retainedProgressEnvelope()
+        ? this.#operatorProgress
+        : null;
   }
   readPages(pages: Snapshot["pages"]): Snapshot["pages"] {
     return this.#readBytes === 0
@@ -918,17 +959,33 @@ export class QueryRuntime {
   residentSourceRows(tableId: number): number | null {
     return this.#sourceRecipes?.get(tableId)?.table.liveRowCount ?? null;
   }
+  #storedRows: Map<number, number | null> | null = null;
+  /**
+   * The rows the table's segments hold, deleted ones included; null when it takes a read to know.
+   * As the first caller found it: the sizing and the read of a scan take the same target, whatever
+   * becomes cached between them.
+   */
+  storedRows(tableId: number): number | null {
+    const kept = this.#storedRows?.get(tableId);
+    if (kept !== undefined) return kept;
+    const rows = this.#knownRows(tableId, (table) => table.storedRowCount ?? null);
+    (this.#storedRows ??= new Map()).set(tableId, rows);
+    return rows;
+  }
   /** Exact live row count when available synchronously from a retained or cached table view. */
   knownSourceRows(tableId: number): number | null {
-    const retained = this.#sourceRecipes?.get(tableId)?.table.liveRowCount;
-    if (retained !== undefined) return retained;
+    return this.#knownRows(tableId, (table) => table.liveRowCount);
+  }
+  #knownRows(tableId: number, count: (table: TableSnapshot) => number | null): number | null {
+    const retained = this.#sourceRecipes?.get(tableId)?.table;
+    if (retained !== undefined) return count(retained);
     try {
       const table = this.view.table(tableId, { budget: DENY_ALL });
       if (table instanceof Promise) {
         void table.catch(() => undefined);
         return null;
       }
-      return table.liveRowCount;
+      return count(table);
     } catch {
       return null;
     }
@@ -1190,10 +1247,7 @@ export class QueryRuntime {
   sourceSafeFloatMask(id: number): number {
     return this.#readBounds?.get(id)?.safeFloatMask ?? 0;
   }
-  #expressionProgress = 0;
-  #expressionMultiplicity = 1;
-  #sourceMultiplicity = 1;
-  #parameterProgress = false;
+  #expressions: ExpressionEnvelope | null = null;
   #operatorLiteralBytes = 0;
   #operatorParameterColumns: Map<number, number> | null = null;
   #operatorCopies: Map<number, number> | null = null;
@@ -1213,12 +1267,9 @@ export class QueryRuntime {
   aggregateSharedStep(rel: OperatorIdentity): boolean {
     return this.#sharedAggregateSteps?.has(rel.id) === true;
   }
-  /** Complete variable-output envelope; ordinary project/filter leave it at zero. */
-  progressEnvelope(bytes: number, multiplicity = 1, sourceMultiplicity = multiplicity): void {
-    this.#expressionProgress = bytes;
-    this.#expressionMultiplicity = multiplicity;
-    this.#sourceMultiplicity = sourceMultiplicity;
-    this.#parameterProgress = true;
+  /** Complete variable-output envelope of the plan's aggregates; other plans have none. */
+  progressEnvelope(expressions: ExpressionEnvelope): void {
+    this.#expressions = expressions;
   }
   #helperOnlyProgress: Set<number> | null = null;
   /** This parent allocates fixed shares; all of its borrowers are explicit helpers. */
@@ -1251,25 +1302,32 @@ export class QueryRuntime {
   #stepBytes(
     inputs: number,
     largestInput: number,
-    copies = 1,
-    readProgress = this.#progressBytes,
-    savedCopies = copies,
-    fixedBytes = 0,
+    of: {
+      readonly read: number;
+      readonly saved: number;
+      readonly expressions: ExpressionEnvelope | null;
+      readonly copies?: number;
+      readonly savedCopies?: number;
+      readonly fixedBytes?: number;
+    },
   ): number {
+    const { read, saved, expressions, copies = 1, savedCopies = copies, fixedBytes = 0 } = of;
     // ReadBound.progress already covers a complete source prefix, not one cell.
     // Add newly materialized inline/literal/owned-parameter columns; multiply only
     // for repeated group-key positions, never again for the number of source columns.
-    const current = this.#parameterProgress
-      ? readProgress * this.#sourceMultiplicity +
-        this.#expressionProgress +
-        4 * inputs * this.#expressionMultiplicity
-      : Math.max(readProgress, largestInput);
+    const current =
+      expressions === null
+        ? Math.max(read, largestInput)
+        : read * expressions.sourceMultiplicity +
+          expressions.bytes +
+          4 * inputs * expressions.multiplicity;
     // Fixed frame construction costs are funded once per step, whichever payload
     // envelope (a retired producer's saved step or the current one) dominates.
-    return Math.max(
-      MAX_BLOB_BYTES,
-      Math.max(savedCopies * this.#savedProgressBytes, copies * current) + fixedBytes,
-    );
+    return Math.max(MAX_BLOB_BYTES, Math.max(savedCopies * saved, copies * current) + fixedBytes);
+  }
+  /** The plan's whole read envelope: what an operator of unknown inputs, and the result, can get. */
+  #planRead(): number {
+    return Math.max(this.#progressBytes, this.#documentProgress);
   }
   #operatorStepBytes(
     rel: OperatorIdentity,
@@ -1279,15 +1337,17 @@ export class QueryRuntime {
   ): number {
     const copies = this.#operatorCopies?.get(rel.id) ?? progressCopies(rel);
     const columns = this.#columnProgress?.get(rel.id)?.(slots, largestInput);
+    const own =
+      this.#operatorInputs?.get(rel.id) ?? this.#operatorInputs?.get(rel.profileAs?.id ?? -1);
+    const read =
+      own === undefined ? this.#planRead() : Math.max(own.progress, this.#documentProgress);
+    const expressions = own === undefined ? this.#expressions : own.expressions;
+    const saved = this.#savedSteps?.get(rel.id) ?? own?.expanded ?? this.#savedProgressBytes;
     if (columns !== undefined && columns !== null)
       return Math.ceil(
-        Math.max(
-          MAX_BLOB_BYTES,
-          this.#savedProgressBytes,
-          copies * (this.#progressBytes / 4 + columns.row + columns.repeated),
-        ),
+        Math.max(MAX_BLOB_BYTES, saved, copies * (read / 4 + columns.row + columns.repeated)),
       );
-    if (copies === 1) return this.#stepBytes(inputs, largestInput);
+    if (copies === 1) return this.#stepBytes(inputs, largestInput, { read, saved, expressions });
     // ReadBound.progress and the aggregate expression/parameter envelope already
     // cover FOUR copies. A raw parameter largestSlot does not. Normalize those
     // units before applying this operator's compound bound, and never multiply
@@ -1297,11 +1357,15 @@ export class QueryRuntime {
       Math.max(
         copies * variableColumns * this.#operatorLiteralBytes,
         this.#stepBytes(
-          Math.max(inputs, (largestInput * variableColumns) / this.#expressionMultiplicity),
+          Math.max(inputs, (largestInput * variableColumns) / (expressions?.multiplicity ?? 1)),
           largestInput * variableColumns,
-          this.#parameterProgress ? copies / 4 : copies,
-          this.#parameterProgress ? this.#progressBytes : this.#progressBytes / 4,
-          1,
+          {
+            read: expressions === null ? read / 4 : read,
+            saved,
+            expressions,
+            copies: expressions === null ? copies : copies / 4,
+            savedCopies: 1,
+          },
         ),
       ),
     );
@@ -1422,8 +1486,8 @@ export class QueryRuntime {
       return (
         inputs + entries.reduce((sum, entry) => sum + entry.minimum + extraFor(entry.rel.id), 0)
       );
-    const priorProgress = this.#progressBytes;
-    if (jsonParams.minProgress > this.#progressBytes) this.#progressBytes = jsonParams.minProgress;
+    const priorDocuments = this.#documentProgress;
+    this.#documentProgress = Math.max(priorDocuments, jsonParams.minProgress);
     try {
       let protectedBytes = 0;
       for (const entry of entries) {
@@ -1465,7 +1529,7 @@ export class QueryRuntime {
         result
       );
     } finally {
-      this.#progressBytes = priorProgress;
+      this.#documentProgress = priorDocuments;
     }
   }
 
@@ -1623,8 +1687,7 @@ export class QueryRuntime {
     const jsonParams = this.#jsonParameterWidth(effectiveSlotBytes, effectiveLargest);
     if (jsonSizing !== null && jsonSizing.paramSlots.size > 0) {
       jsonSizing.onWidth(jsonParams.width);
-      if (jsonParams.minProgress > this.#progressBytes)
-        this.#progressBytes = jsonParams.minProgress;
+      this.#documentProgress = Math.max(this.#documentProgress, jsonParams.minProgress);
     }
     const atomic = this.#atomicResult !== null;
     const progress = (rel: OperatorIdentity) =>
@@ -2435,7 +2498,9 @@ export class QueryRuntime {
       this.#readStep = null;
       this.#readBytes = 0;
       this.#progressBytes = 0;
+      this.#documentProgress = 0;
       this.#savedProgressBytes = 0;
+      this.#operatorInputs = null;
       this.#reserved?.clear();
       this.#phaseParts?.clear();
       // Peak statistics are scalar now. Do not retain closed grant wrappers, their
