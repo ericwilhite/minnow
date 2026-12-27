@@ -512,8 +512,10 @@ interface WindowWaiter {
 /** In issue order. A waiter leaves it once it is about to be sent, or never will be. */
 type WaiterQueue = Set<WindowWaiter>;
 
+/** Taken as this module loads: fake timers installed later (`vi.useFakeTimers()`) do not hold it. */
+const timeout = setTimeout;
 /** Lets the page's other work run first: a message, a timer, its reload. */
-export const nextTask = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+export const nextTask = (): Promise<void> => new Promise((resolve) => timeout(resolve, 0));
 export class ProtocolClient {
   readonly clientId: string;
   readonly #build: string;
