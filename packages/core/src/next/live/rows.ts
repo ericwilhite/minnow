@@ -116,80 +116,76 @@ export function sameLiveValue(left: unknown, right: unknown): boolean {
   return leftCount === rightCount;
 }
 
-function bytesOf(value: unknown): number {
-  if (typeof value === "string") return stringBytes(value);
-  if (typeof value === "bigint") return bigintBytes(value);
+/** An object's header and its place in the array or field that holds it. */
+const OBJECT_BYTES = 88;
+/** A field of an object with up to this many is a slot; a wider one may be a hash table entry. */
+const NARROW_FIELDS = 16;
+const FIELD_BYTES = 8;
+const WIDE_FIELD_BYTES = 72;
+/** A typed array or buffer without its bytes. */
+const BINARY_BYTES = 384;
+/** A row's entry in the key index. */
+const INDEX_BYTES = 64;
+/** One entry of a snapshot's `changes`, and one of its patch's `changedRows`. */
+const CHANGE_BYTES = 80;
+const CHANGED_ROW_BYTES = 64;
+
+const fieldsBytes = (count: number): number =>
+  OBJECT_BYTES + Math.max(4, count) * (count > NARROW_FIELDS ? WIDE_FIELD_BYTES : FIELD_BYTES);
+
+/**
+ * Heap a value keeps, as an upper bound for V8 with 8-byte pointers. Field names are not counted:
+ * the engine keeps each name once. `trusted` rows are the engine's own plain objects.
+ */
+function bytesOf(value: unknown, trusted = false): number {
+  if (typeof value === "string") return 16 + stringBytes(value);
+  if (typeof value === "bigint") return 16 + bigintBytes(value);
   if (value === null || typeof value !== "object") return 16;
   // structuredClone retains intrinsic backing capacity, including shadowed properties.
   if (value instanceof ArrayBuffer || ArrayBuffer.isView(value))
-    return 128 + liveBinaryCapacity(value);
+    return BINARY_BYTES + liveBinaryCapacity(value);
   if (value instanceof Date) {
     dateMilliseconds(value);
     return 128;
   }
-  const prototype = Object.getPrototypeOf(value) as object | null;
-  if (!Array.isArray(value) && prototype !== Object.prototype && prototype !== null)
-    throw new TypeError("Live rows need plain records for object values");
-  let bytes = 128;
+  if (!trusted) {
+    const prototype = Object.getPrototypeOf(value) as object | null;
+    if (!Array.isArray(value) && prototype !== Object.prototype && prototype !== null)
+      throw new TypeError("Live rows need plain records for object values");
+  }
+  let bytes = 0;
+  let count = 0;
   for (const key in value) {
     if (!Object.hasOwn(value, key)) continue;
+    count++;
+    if (trusted) {
+      bytes += bytesOf((value as Record<string, unknown>)[key], true);
+      continue;
+    }
     const field = Object.getOwnPropertyDescriptor(value, key);
     if (field === undefined || !Object.hasOwn(field, "value"))
       throw new TypeError("Live rows need data properties");
-    bytes += stringBytes(key) + bytesOf(field.value);
+    bytes += bytesOf(field.value);
   }
-  return bytes;
+  return (
+    bytes + (Array.isArray(value) ? OBJECT_BYTES + 2 * FIELD_BYTES * count : fieldsBytes(count))
+  );
 }
 
-/** Fast byte sizing for canonical NativeResult rows (plain objects with own data properties). */
-function trustedBytesOf(value: unknown): number {
-  if (typeof value === "string") return stringBytes(value);
-  if (typeof value === "bigint") return bigintBytes(value);
-  if (value === null || typeof value !== "object") return 16;
-  if (value instanceof ArrayBuffer || ArrayBuffer.isView(value))
-    return 128 + liveBinaryCapacity(value);
-  if (value instanceof Date) {
-    dateMilliseconds(value);
-    return 128;
-  }
-  let bytes = 128;
-  if (Array.isArray(value)) {
-    for (const item of value) bytes += 40 + trustedBytesOf(item);
-    return bytes;
-  }
-  const rec = value as Record<string, unknown>;
-  for (const key in rec) {
-    if (Object.hasOwn(rec, key)) bytes += stringBytes(key) + trustedBytesOf(rec[key]);
-  }
-  return bytes;
-}
-
-export interface MeasuredLiveRows {
-  readonly total: number;
-  readonly perRow: readonly number[];
-}
-
-export function measureLiveRows(rows: readonly unknown[], trusted = false): MeasuredLiveRows {
-  const len = rows.length;
-  const perRow = new Array<number>(len);
+/** Heap of an array of rows and everything in them (`bytesOf`). */
+export function measureLiveRows(rows: readonly unknown[], trusted = false): number {
   let total = 128;
-  if (trusted) {
-    for (let i = 0; i < len; i++) {
-      const rowBytes = trustedBytesOf(rows[i]);
-      perRow[i] = rowBytes;
-      total += 40 + rowBytes;
+  for (let i = 0; i < rows.length; i++) {
+    if (trusted) {
+      total += bytesOf(rows[i], true);
+      continue;
     }
-  } else {
-    for (let i = 0; i < len; i++) {
-      const field = Object.getOwnPropertyDescriptor(rows, i);
-      if (field === undefined || !Object.hasOwn(field, "value"))
-        throw new TypeError("Live rows need data properties");
-      const rowBytes = bytesOf(field.value);
-      perRow[i] = rowBytes;
-      total += 40 + rowBytes;
-    }
+    const field = Object.getOwnPropertyDescriptor(rows, i);
+    if (field === undefined || !Object.hasOwn(field, "value"))
+      throw new TypeError("Live rows need data properties");
+    total += bytesOf(field.value);
   }
-  return { total, perRow };
+  return total;
 }
 
 /** Deep-clones an already-validated live row value without crossing C++ structuredClone for scalar records. */
@@ -202,90 +198,168 @@ export function cloneLiveValue<T>(value: T): T {
     for (let i = 0; i < value.length; i++) out[i] = cloneLiveValue(value[i]);
     return out as unknown as T;
   }
-  const src = value as Record<string, unknown>;
-  const out: Record<string, unknown> = {};
-  for (const key in src) {
-    if (!Object.hasOwn(src, key)) continue;
-    const cloned = cloneLiveValue(src[key]);
-    if (key === "__proto__") {
-      Object.defineProperty(out, key, {
-        value: cloned,
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
-    } else {
-      out[key] = cloned;
-    }
+  // The spread keeps the field slots of a wide row, which named assignment turns into a hash table.
+  const out: Record<string, unknown> = { ...(value as Record<string, unknown>) };
+  for (const key in out) {
+    const field = out[key];
+    // `out` has every key as its own property, so this never reaches a prototype's setter.
+    if (field !== null && typeof field === "object") out[key] = cloneLiveValue(field);
   }
+  for (const symbol of Object.getOwnPropertySymbols(out)) Reflect.deleteProperty(out, symbol);
   return out as T;
 }
 
 export { bytesOf as liveValueBytes };
 
+/** The budget of one live query. */
+export interface LiveBudget extends ByteBudget {
+  /** The error for `bytes` it just refused: it knows whether waiting can help. */
+  refusal?(label: string, bytes: number): Error;
+}
+export const liveRefusal = (budget: LiveBudget, label: string, bytes: number): Error =>
+  budget.refusal?.(label, bytes) ?? new MemoryAdmissionError(label, bytes, 0);
+
+/** What the new rows of one delivery hold, apart from the row objects. */
+export interface DeliveredValues {
+  /** No row and no value of an earlier delivery is kept beside them. */
+  readonly replaces: boolean;
+  /** Characters of the text that they share: any one row keeps all of it. */
+  readonly sharedText: number;
+  /** Everything else, each value once. */
+  readonly values: number;
+}
+
+/** The rows of one delivery. The store keeps what `row` returns as it is and freezes it. */
+export interface LiveRowSource<R> {
+  readonly length: number;
+  /** Heap of one row object, without its values. */
+  readonly rowBytes: number;
+  key(index: number): unknown;
+  /**
+   * Row `index`: `last` itself when that has the same values. `last` is row `lastIndex` of the
+   * rows before this delivery. A new row takes over from it every value that stayed the same.
+   */
+  row(index: number, last: R | undefined, lastIndex: number): R;
+  /** Heap of the values of `row`, as if it shared none of them. */
+  measure(row: R): number;
+  /** After the last `row`. */
+  finish(): DeliveredValues;
+}
+/** Charges bytes to the delivery, or throws the refusal. */
+export type Charge = (bytes: number) => void;
+
+/** Rows of a source outside the engine: checked, and copied when they changed. */
+export function clonedLiveRows<R extends object>(
+  input: readonly R[],
+  key: PropertyKey | null,
+  charge: Charge,
+): LiveRowSource<R> {
+  measureLiveRows(input);
+  let values = 0,
+    kept = false;
+  const at = (index: number): R => {
+    const value = input[index];
+    if (value === undefined) throw new TypeError("Sparse live result");
+    return value;
+  };
+  return {
+    length: input.length,
+    // `bytesOf` counts a row whole.
+    rowBytes: 0,
+    key: (index) => (at(index) as Record<PropertyKey, unknown>)[key ?? ""],
+    row(index, last) {
+      const value = at(index);
+      if (last !== undefined && sameLiveValue(last, value)) {
+        kept = true;
+        return last;
+      }
+      const bytes = bytesOf(value);
+      charge(bytes);
+      values += bytes;
+      return cloneLiveValue(value);
+    },
+    measure: (row) => bytesOf(row, true),
+    finish: () => ({ replaces: !kept, sharedText: 0, values }),
+  };
+}
+
+/**
+ * Heap of the values that a store's rows hold, kept up to date without a walk over every row.
+ * Values are added when a delivery decodes them; those no row holds any more are only found by a
+ * recount, which comes when there may be many of them.
+ */
+export class HeldValues {
+  #sharedText = 0;
+  #values = 0;
+  #recountAbove = 0;
+  #rows = 0;
+  get bytes(): number {
+    return this.#sharedText + this.#values;
+  }
+  /** `previous`: rows that stay beside `rows` until the next delivery. */
+  install<R>(
+    delivered: DeliveredValues,
+    rows: readonly R[],
+    previous: readonly R[],
+    measure: (row: R) => number,
+  ): void {
+    if (delivered.replaces) {
+      this.#sharedText = delivered.sharedText;
+      this.#values = delivered.values;
+      this.#recountAt(this.#values + 2 * this.#sharedText, rows.length);
+      return;
+    }
+    this.#values += delivered.values;
+    if (this.#values <= this.#recountAbove && rows.length * 2 >= this.#rows) return;
+    let apart = 0;
+    for (const row of rows) apart += measure(row);
+    for (const row of previous) apart += measure(row);
+    this.#values = Math.min(this.#values, apart);
+    this.#recountAt(apart, rows.length);
+  }
+  #recountAt(values: number, rows: number): void {
+    this.#recountAbove = 4096 + values * 1.25;
+    this.#rows = rows;
+  }
+}
+
+interface RowsDelivery {
+  readonly reset?: boolean;
+  readonly keyChanges?: readonly KeyChange[];
+}
+type OpenSource = (charge: Charge) => LiveRowSource<object>;
+type ApplySource = (
+  open: OpenSource,
+  version: number,
+  delivery: RowsDelivery,
+) => RowsSnapshot<object>;
+const applySource = new WeakMap<object, ApplySource>();
+
+/** Package-internal: rows of a source that charges what it decodes as it goes. */
+export function applyLiveRowSource<R extends object>(
+  target: LiveRows<R>,
+  open: (charge: Charge) => LiveRowSource<R>,
+  version: number,
+  delivery: RowsDelivery,
+): RowsSnapshot<R> {
+  const apply = applySource.get(target);
+  if (apply === undefined) throw new TypeError("Expected live rows");
+  return apply(open, version, delivery) as RowsSnapshot<R>;
+}
+
 /** A charged retained key index and snapshot; no delivery queue. On refusal, the old baseline
  * remains intact. The caller owns any snapshots it retains after replacement or close(). */
-function sameRowByKeys(
-  left: Record<string, unknown>,
-  right: Record<string, unknown>,
-  keys: readonly string[],
-): boolean {
-  for (const k of keys) {
-    const lv = left[k];
-    const rv = right[k];
-    if (!Object.is(lv, rv) && !sameLiveValue(lv, rv)) return false;
-  }
-  return true;
-}
-
-function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
-  return true;
-}
-
-type FastApply = (
-  input: readonly object[],
-  version: number,
-  delivery: {
-    readonly reset?: boolean;
-    readonly keyChanges?: readonly KeyChange[];
-    readonly measured?: MeasuredLiveRows;
-    readonly columns?: readonly string[];
-  },
-) => RowsSnapshot<object>;
-
-const fastApplyHandlers = new WeakMap<object, FastApply>();
-
-/** Package-internal fast path passing pre-measured row bytes and canonical column names. */
-export function applyLiveRowsMeasured<R extends object>(
-  target: LiveRows<R>,
-  input: readonly R[],
-  version: number,
-  delivery: {
-    readonly reset?: boolean;
-    readonly keyChanges?: readonly KeyChange[];
-    readonly measured?: MeasuredLiveRows;
-    readonly columns?: readonly string[];
-  },
-): RowsSnapshot<R> {
-  const fn = fastApplyHandlers.get(target);
-  if (fn === undefined) return target.apply(input, version, delivery);
-  return fn(input, version, delivery) as RowsSnapshot<R>;
-}
-
 export class LiveRows<R extends object> {
   #snapshot: RowsSnapshot<R> | null = null;
   #index = new Map<KeyToken, number>();
   #dateKeys: Map<number, symbol> | null = null;
-  #columns: readonly string[] | null = null;
-  #rowBytes: readonly number[] = [];
-  #rowsBytes = 128;
+  readonly #values = new HeldValues();
+  /** `LiveRowSource.rowBytes` of the snapshot's rows. */
+  #rowBytes = 0;
   #bytes = 0;
   #closed = false;
   constructor(
-    readonly budget: ByteBudget,
+    readonly budget: LiveBudget,
     readonly key: LiveKeyOf<R>,
     readonly options: { readonly table?: string; readonly maxRows?: number } = {},
   ) {
@@ -294,10 +368,10 @@ export class LiveRows<R extends object> {
       (!Number.isSafeInteger(options.maxRows) || options.maxRows < 1)
     )
       throw new RangeError("A live window needs a positive integer limit");
-    if (!budget.allocate(512)) throw new MemoryAdmissionError("live row metadata", 512, 0);
+    if (!budget.allocate(512)) throw liveRefusal(budget, "live row metadata", 512);
     this.#bytes = 512;
-    fastApplyHandlers.set(this, (input, version, delivery) =>
-      this.#apply(input as readonly R[], version, delivery),
+    applySource.set(this, (open, version, delivery) =>
+      this.#apply(open as unknown as (charge: Charge) => LiveRowSource<R>, version, delivery),
     );
   }
   getSnapshot(): RowsSnapshot<R> | null {
@@ -320,45 +394,40 @@ export class LiveRows<R extends object> {
     version: number,
     delivery: { readonly reset?: boolean; readonly keyChanges?: readonly KeyChange[] } = {},
   ): RowsSnapshot<R> {
-    return this.#apply(input, version, delivery);
+    return this.#apply((charge) => clonedLiveRows(input, this.key, charge), version, delivery);
   }
   #apply(
-    input: readonly R[],
+    open: (charge: Charge) => LiveRowSource<R>,
     version: number,
-    delivery: {
-      readonly reset?: boolean;
-      readonly keyChanges?: readonly KeyChange[];
-      readonly measured?: MeasuredLiveRows;
-      readonly columns?: readonly string[];
-    },
+    delivery: RowsDelivery,
   ): RowsSnapshot<R> {
     if (this.#closed) throw new Error("Live rows are closed");
-    if (this.options.maxRows !== undefined && input.length > this.options.maxRows)
-      throw new RangeError("Live query exceeded its window limit");
     const keyChanges = delivery.keyChanges ?? [];
-    const measured = delivery.measured ?? measureLiveRows(input, false);
-    const keyChangesBytes = keyChanges.length === 0 ? 128 : bytesOf(keyChanges);
-    const bytes =
-      2048 +
-      6 * measured.total +
-      // Diffs retain deleted/updated previous rows after the old baseline is released.
-      6 * this.#rowsBytes +
-      6 * keyChangesBytes +
-      input.length * 1024 +
-      this.#index.size * 256;
-    if (!this.budget.allocate(bytes))
-      throw new MemoryAdmissionError("live row reconciliation", bytes, 0);
+    const keyChangesBytes = keyChanges.length === 0 ? 0 : bytesOf(keyChanges);
+    // The old rows stay charged until the new ones are installed: what a delivery charges is only
+    // what it adds.
+    let bytes = 0;
+    const charge: Charge = (more) => {
+      if (!this.budget.allocate(more))
+        throw liveRefusal(this.budget, "live row reconciliation", more);
+      bytes += more;
+    };
     try {
+      const source = open(charge);
+      const count = source.length;
+      if (this.options.maxRows !== undefined && count > this.options.maxRows)
+        throw new RangeError("Live query exceeded its window limit");
+      // Key changes stay in the snapshot as a filtered list of the same notices.
+      const fixed = 1024 + 2 * keyChangesBytes + count * (INDEX_BYTES + 2 * FIELD_BYTES);
+      charge(fixed);
       const prevSnapshot = this.#snapshot;
       const reset = prevSnapshot === null || delivery.reset === true;
       const prevRows = prevSnapshot?.rows ?? [];
-      const prevRowBytes = this.#rowBytes;
       const prevIndex = this.#index;
       const index = new Map<KeyToken, number>();
-      const rows = new Array<R>(input.length);
-      const nextRowBytes = new Array<number>(input.length);
+      const rows = new Array<R>(count);
       const changes: Array<RowChange<R>> = [];
-      const retained = new Int32Array(input.length).fill(-1);
+      const retained = new Int32Array(count).fill(-1);
       const changedRows: Array<{ index: number; row: R }> = [];
       let nextDateKeys: Map<number, symbol> | null =
         this.#dateKeys !== null ? new Map<number, symbol>() : null;
@@ -447,19 +516,9 @@ export class LiveRows<R extends object> {
       const hasMovesOrRetires =
         (movedKeys !== null && movedKeys.size > 0) ||
         (retiredOrigins !== null && retiredOrigins.size > 0);
-      const fastKeys =
-        !reset &&
-        delivery.columns !== undefined &&
-        this.#columns !== null &&
-        sameStringArray(this.#columns, delivery.columns)
-          ? delivery.columns
-          : null;
-      let nextRowsBytes = 128;
       let matchedCount = 0;
-      for (let at = 0; at < input.length; at++) {
-        const value = input[at];
-        if (value === undefined) throw new TypeError("Sparse live result");
-        const id = resolveToken(value[keyProp]);
+      for (let at = 0; at < count; at++) {
+        const id = resolveToken(source.key(at));
         if (index.has(id)) throw new TypeError("Duplicate live result key");
         const origin = origins !== null ? origins.get(id) : undefined;
         let oldIndex: number | undefined;
@@ -477,26 +536,16 @@ export class LiveRows<R extends object> {
           }
         }
         const oldRow = oldIndex !== undefined ? prevRows[oldIndex] : undefined;
-        const same =
-          oldRow !== undefined &&
-          (fastKeys !== null
-            ? sameRowByKeys(
-                oldRow as Record<string, unknown>,
-                value as Record<string, unknown>,
-                fastKeys,
-              )
-            : sameLiveValue(oldRow, value));
-        const row = same ? oldRow : Object.freeze(cloneLiveValue(value));
-        const rowBytes =
-          same && oldIndex !== undefined
-            ? (prevRowBytes[oldIndex] ?? 0)
-            : (measured.perRow[at] ?? 0);
-        nextRowBytes[at] = rowBytes;
-        nextRowsBytes += 40 + rowBytes;
+        const row = source.row(at, oldRow, oldIndex ?? -1);
+        const same = row === oldRow;
         rows[at] = row;
-        index.set(id, at);
+        // The row's own text: the source's may be another copy of it.
+        index.set(typeof id === "string" ? (row[keyProp] as string) : id, at);
         if (same && oldIndex !== undefined) retained[at] = oldIndex;
-        else changedRows.push({ index: at, row });
+        else {
+          charge(CHANGED_ROW_BYTES + CHANGE_BYTES);
+          changedRows.push({ index: at, row });
+        }
         if (reset) continue;
         if (oldRow === undefined || oldIndex === undefined)
           changes.push({ type: "insert", row, index: at });
@@ -512,7 +561,8 @@ export class LiveRows<R extends object> {
           });
         else {
           if (!same) changes.push({ type: "update", row, previous: oldRow, index: at });
-          if (oldIndex !== at)
+          if (oldIndex !== at) {
+            charge(CHANGE_BYTES);
             changes.push({
               type: "move",
               key: row[keyProp] as LiveKey,
@@ -520,10 +570,14 @@ export class LiveRows<R extends object> {
               from: oldIndex,
               to: at,
             });
+          }
         }
       }
+      const delivered = source.finish();
+      for (const { row } of changedRows) Object.freeze(row);
       const deletions: Array<RowChange<R>> = [];
       if (!reset && matched !== null && matchedCount < prevRows.length) {
+        charge((prevRows.length - matchedCount) * CHANGE_BYTES);
         for (let i = 0; i < prevRows.length; i++) {
           if (matched[i] === 0) {
             const oldRow = prevRows[i];
@@ -566,12 +620,23 @@ export class LiveRows<R extends object> {
       this.#snapshot = snapshot;
       this.#index = index;
       this.#dateKeys = nextDateKeys;
-      this.#columns = delivery.columns ?? null;
-      this.#rowBytes = nextRowBytes;
-      this.#rowsBytes = nextRowsBytes;
-      const previousBytes = this.#bytes;
-      this.#bytes = bytes;
-      this.budget.free(previousBytes);
+      const previous: R[] = [];
+      for (const change of allChanges) if ("previous" in change) previous.push(change.previous);
+      // Values that only the previous rows hold leave the count with the next delivery.
+      const replaced = delivered.replaces && !reset ? this.#values.bytes : 0;
+      this.#values.install(delivered, rows, previous, (row) => source.measure(row));
+      const held =
+        fixed +
+        source.rowBytes * count +
+        this.#rowBytes * previous.length +
+        this.#values.bytes +
+        replaced +
+        allChanges.length * CHANGE_BYTES +
+        changedRows.length * CHANGED_ROW_BYTES;
+      this.#rowBytes = source.rowBytes;
+      const release = this.#bytes + bytes - held;
+      this.#bytes = held;
+      this.budget.free(release);
       return snapshot;
     } catch (error) {
       this.budget.free(bytes);
@@ -584,9 +649,6 @@ export class LiveRows<R extends object> {
     this.#snapshot = null;
     this.#index.clear();
     this.#dateKeys = null;
-    this.#columns = null;
-    this.#rowBytes = [];
-    this.#rowsBytes = 128;
     this.budget.free(this.#bytes);
     this.#bytes = 0;
   }
