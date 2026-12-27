@@ -26,6 +26,7 @@
  */
 import type { AggregateCall, PhysicalPlan, Rel, ScalarExpr } from "../ir/ir.js";
 import { expandingJsonExpression, jsonExpression } from "../ir/json-expression.js";
+import { operandsOf } from "../ir/operands.js";
 import { LARGE_VALUE_BYTES } from "../page/large-value.js";
 import { boundSource, readValue } from "../page/read-bounds.js";
 import { utf8Length } from "../utf8.js";
@@ -51,44 +52,21 @@ const STEP_BYTES = 1 << 20;
 /** PostgreSQL's longest NUMERIC text: 131,072 digits, 16,383 decimals, a sign and a point. */
 const NUMERIC_TEXT_BYTES = 131_072 + 16_383 + 2;
 
+/** Types whose values can be any width. */
+const WIDE_KINDS = new Set(["text", "bytes", "json", "array", "decimal", "enum"]);
+
+/** `of`, worked out once per expression: a chain's parts would each walk it again. */
+function memoized<T>(of: (expr: ScalarExpr) => T): (expr: ScalarExpr) => T {
+  const known = new Map<ScalarExpr, { readonly value: T }>();
+  return (expr) => {
+    let hit = known.get(expr);
+    if (hit === undefined) known.set(expr, (hit = { value: of(expr) }));
+    return hit.value;
+  };
+}
+
 const siteExprs = (site: Site): readonly ScalarExpr[] =>
   site.op === "project" ? site.exprs : [site.predicate];
-
-function childExprsOf(expr: ScalarExpr, out: ScalarExpr[] = []): ScalarExpr[] {
-  switch (expr.op) {
-    case "column":
-    case "literal":
-    case "param":
-      return out;
-    case "cast":
-      out.push(expr.input);
-      return out;
-    case "not":
-    case "isNull":
-      out.push(expr.arg);
-      return out;
-    case "compare":
-    case "distinctFrom":
-      out.push(expr.left, expr.right);
-      return out;
-    case "like":
-      out.push(expr.arg, expr.pattern);
-      return out;
-    case "and":
-    case "or":
-    case "call":
-      for (const arg of expr.args) out.push(arg);
-      return out;
-    case "inList":
-      out.push(expr.arg);
-      for (const item of expr.list) out.push(item);
-      return out;
-    case "case":
-      for (const branch of expr.branches) out.push(branch.when, branch.then);
-      if (expr.otherwise !== null) out.push(expr.otherwise);
-      return out;
-  }
-}
 
 /**
  * The projections and filters of `root` that evaluate an expanding expression. In a plan with
@@ -139,7 +117,7 @@ export function makesValues(site: Site): boolean {
     (expr.op !== "column" &&
       expr.op !== "literal" &&
       ["text", "bytes", "json", "array"].includes(expr.type.kind)) ||
-    childExprsOf(expr).some(visit);
+    operandsOf(expr).some(visit);
   return siteExprs(site).some(visit);
 }
 
@@ -291,6 +269,14 @@ function batchColumnBytes(
 
 type TableRel = Extract<Rel, { op: "scan" | "keyLookup" | "indexRange" | "fetch" }>;
 
+/** The widest row each site handles, by relation id. */
+interface RowBounds {
+  /** Every value the site's expressions compute for it: infinite without a bound. */
+  readonly rows: ReadonlyMap<number, number>;
+  /** The columns a projection delivers. */
+  readonly outputs: ReadonlyMap<number, number>;
+}
+
 /**
  * The bytes of the widest row each site's expressions can produce, or null when an expanding
  * expression has no bound or one above this execution's limit.
@@ -301,10 +287,7 @@ function* rowBounds(
   sites: readonly Site[],
   /** The plan is direct whatever its values are: assume a recursion's are short. */
   only: boolean,
-): SlicedJob<{
-  readonly rows: ReadonlyMap<number, number>;
-  readonly outputs: ReadonlyMap<number, number>;
-} | null> {
+): SlicedJob<RowBounds | null> {
   const limit = runtime.sizingBytes / DIRECT_SHARE;
   const native = runtime.nativeParameters;
   const wanted = new Map<TableRel, Set<number>>();
@@ -371,70 +354,45 @@ function* rowBounds(
     ...(only ? { recursive: LARGE_VALUE_BYTES } : {}),
     expanded: (expr, input, sizes) => {
       const bytesOf = (arg: ScalarExpr): number =>
-        ["text", "bytes", "json", "array", "decimal", "enum"].includes(arg.type.kind)
+        WIDE_KINDS.has(arg.type.kind)
           ? (expressionInputBytes(arg, input, sizes) ?? Infinity)
           : FIXED_TEXT_BYTES;
       return expandedBytes(expr, bytesOf);
     },
   });
   const sizes = sizesIn(new Set(), new Set());
-  const counts = sites.some((site) => siteExprs(site).some(expandingJsonExpression))
-    ? expandingJsonExpression
-    : jsonExpression;
-  const variableKind = (kind: string): boolean =>
-    kind === "text" ||
-    kind === "bytes" ||
-    kind === "json" ||
-    kind === "array" ||
-    kind === "decimal" ||
-    kind === "enum";
-  const size = (): {
-    readonly rows: Map<number, number>;
-    readonly outputs: Map<number, number>;
-  } | null => {
+  const counts = memoized(
+    sites.some((site) => siteExprs(site).some(expandingJsonExpression))
+      ? expandingJsonExpression
+      : jsonExpression,
+  );
+  const size = (): RowBounds | null => {
     const rows = new Map<number, number>();
     const outputs = new Map<number, number>();
-    const countsMemo = new Map<ScalarExpr, boolean>();
-    const memoCounts = (expr: ScalarExpr): boolean => {
-      const hit = countsMemo.get(expr);
-      if (hit !== undefined) return hit;
-      const result = counts(expr);
-      countsMemo.set(expr, result);
-      return result;
-    };
     for (const site of sites) {
-      const bytesMemo = new Map<ScalarExpr, number | null>();
-      const memoBytes = (expr: ScalarExpr): number | null => {
-        const hit = bytesMemo.get(expr);
-        if (hit !== undefined) return hit;
-        const result = expressionInputBytes(expr, site.input, sizes);
-        bytesMemo.set(expr, result);
-        return result;
-      };
+      const bytesOf = memoized((expr) => expressionInputBytes(expr, site.input, sizes) ?? Infinity);
       // Infinite once an expression has no bound or a large one.
       let row = 0;
       const visit = (expr: ScalarExpr): void => {
-        if ((row === Infinity && !only) || !memoCounts(expr)) return;
+        if (row === Infinity || !counts(expr)) return;
         // Every expanding part holds its own output until the row is delivered.
-        const bytes = memoBytes(expr) ?? Infinity;
-        if (only) row = row === Infinity || !Number.isFinite(bytes) ? Infinity : row + bytes;
-        else row = bytes <= limit ? row + bytes : Infinity;
-        for (const child of childExprsOf(expr)) visit(child);
+        const bytes = bytesOf(expr);
+        row += bytes <= limit ? bytes : Infinity;
+        operandsOf(expr).forEach(visit);
       };
       siteExprs(site).forEach(visit);
       if (!only && row > 2 * limit) return null;
-      rows.set(site.id, only ? Math.min(limit, row) : row);
-      if (site.op === "project") {
-        // Downstream operators receive only the projected columns, never intermediate operands.
-        let delivered = 0;
-        for (const expr of site.exprs) {
-          if (!variableKind(expr.type.kind)) continue;
-          const bytes = memoBytes(expr);
-          if (bytes !== null && Number.isFinite(bytes)) delivered += bytes;
-          else if (memoCounts(expr)) delivered += limit;
-        }
-        outputs.set(site.id, only ? Math.min(limit, delivered) : delivered);
+      rows.set(site.id, row);
+      if (site.op !== "project") continue;
+      let delivered = 0;
+      for (const expr of site.exprs) {
+        if (!WIDE_KINDS.has(expr.type.kind)) continue;
+        const bytes = bytesOf(expr);
+        // What a source reads without a bound is in its own read's step.
+        if (bytes !== Infinity) delivered += bytes;
+        else if (counts(expr)) delivered += limit;
       }
+      outputs.set(site.id, delivered);
     }
     return { rows, outputs };
   };
@@ -490,28 +448,35 @@ function hasJoin(rel: Rel): boolean {
   return "input" in rel ? hasJoin(rel.input) : false;
 }
 
-/** Widest row any projection in `rel` delivers. A unary projection's output already accounts for
- * any expanded columns it carries from its input, so stacked projections take their maximum
- * rather than summing; a join combines columns from both sides. */
-function deliveredBytes(rel: Rel, outputs: ReadonlyMap<number, number>): number {
-  const own = rel.op === "project" ? (outputs.get(rel.id) ?? 0) : 0;
-  if ("left" in rel && "right" in rel)
-    return deliveredBytes(rel.left, outputs) + deliveredBytes(rel.right, outputs);
-  if ("inputs" in rel)
-    return rel.inputs.reduce((most, input) => Math.max(most, deliveredBytes(input, outputs)), 0);
-  if (rel.op === "recursive")
-    return Math.max(deliveredBytes(rel.base, outputs), deliveredBytes(rel.step, outputs));
-  return Math.max(own, "input" in rel ? deliveredBytes(rel.input, outputs) : 0);
+/**
+ * Expanded bytes in the widest row `rel` delivers, given each projection's. `stacked` combines a
+ * projection's with those of the rows it reads.
+ */
+function deliveredBytes(
+  rel: Rel,
+  projected: ReadonlyMap<number, number>,
+  stacked: (own: number, input: number) => number,
+): number {
+  const of = (input: Rel): number => deliveredBytes(input, projected, stacked);
+  if ("left" in rel && "right" in rel) return of(rel.left) + of(rel.right);
+  if ("inputs" in rel) return rel.inputs.reduce((most, input) => Math.max(most, of(input)), 0);
+  if (rel.op === "recursive") return Math.max(of(rel.base), of(rel.step));
+  const own = rel.op === "project" ? (projected.get(rel.id) ?? 0) : 0;
+  return stacked(own, "input" in rel ? of(rel.input) : 0);
 }
 
-const chosen = new WeakMap<
-  QueryRuntime,
-  {
-    readonly rows: ReadonlyMap<number, number>;
-    readonly delivered: number;
-    readonly joined: boolean;
-  }
->();
+/** What a direct plan sets aside for one row of its projections and filters. */
+interface Reserve {
+  /** Each site's step, by relation id. */
+  readonly rows: ReadonlyMap<number, number>;
+  /** Expanded bytes in the widest delivered row. */
+  readonly delivered: number;
+  /** An operator's step holds the stored row beside the delivered one. */
+  readonly besideSource: boolean;
+  /** The step of an operator that only reads an expanded value. */
+  readonly computes: number;
+}
+const chosen = new WeakMap<QueryRuntime, { readonly reserve: Reserve; readonly least: Reserve }>();
 
 /**
  * Bytes a direct projection or filter admits (0 in any other plan): its widest row, and room
@@ -519,13 +484,16 @@ const chosen = new WeakMap<
  * input may take every other free byte. With room for one row only, the projection would then
  * deliver one-row batches for the rest of the query. An operator that only reads an expanded value
  * (`md5(max(a || b))`) needs room for its own result for the same reason: `computes` admits it one
- * delivered row (capped at one direct share so wide-only plans still grow on demand).
+ * delivered row.
  */
 export function expansionStepBytes(runtime: QueryRuntime, rel: number, computes = false): number {
-  const row = chosen.get(runtime)?.rows.get(rel) ?? 0;
-  const share = Math.floor(runtime.sizingBytes / DIRECT_SHARE);
-  if (row === 0) return computes ? Math.min(share, expansionDeliveredBytes(runtime)) : 0;
-  return Math.max(row, Math.min(BATCH_ROWS * row, share, STEP_BYTES));
+  const reserve = chosen.get(runtime)?.reserve;
+  const row = reserve?.rows.get(rel) ?? 0;
+  if (row === 0) return computes ? (reserve?.computes ?? 0) : 0;
+  return Math.max(
+    row,
+    Math.min(BATCH_ROWS * row, Math.floor(runtime.sizingBytes / DIRECT_SHARE), STEP_BYTES),
+  );
 }
 
 /** `JsonWorkspace.quick`: a fourth of a batch's step, or less under a small cap. */
@@ -535,22 +503,33 @@ export function expansionQuickBytes(runtime: QueryRuntime): number {
 
 /** Expanded bytes in the widest row a direct plan's projections deliver (0 for other plans). */
 export function expansionDeliveredBytes(runtime: QueryRuntime): number {
-  return chosen.get(runtime)?.delivered ?? 0;
+  return chosen.get(runtime)?.reserve.delivered ?? 0;
 }
 
 /**
  * The step a direct plan's operators and result need for one delivered row: four copies, the
  * measure `ReadBound.progress` (`sourceProgress`) uses for stored values. 0 for any other plan.
- * Because a projection's delivered row already includes source columns it passes through or
- * concatenates, single-branch plans take the maximum with `sourceProgress`; joins add it so an
- * unprojected side is still funded beside the projected one.
  */
 export function expansionProgressBytes(runtime: QueryRuntime, sourceProgress: number): number {
+  const reserve = chosen.get(runtime)?.reserve;
+  if (reserve === undefined || reserve.delivered === 0) return 0;
+  const delivered = 4 * reserve.delivered;
+  return reserve.besideSource ? sourceProgress + delivered : Math.max(sourceProgress, delivered);
+}
+
+/** Whether `tightenExpansion` would change anything: never in a plan that is not direct. */
+export function expansionTightens(runtime: QueryRuntime): boolean {
   const picked = chosen.get(runtime);
-  if (picked === undefined || picked.delivered === 0) return 0;
-  return picked.joined
-    ? sourceProgress + 4 * picked.delivered
-    : Math.max(sourceProgress, 4 * picked.delivered);
+  return picked !== undefined && picked.reserve !== picked.least;
+}
+
+/**
+ * Sets less aside from now on, for a plan whose first reserve is over what admission can grant:
+ * its operators then grow for the rest.
+ */
+export function tightenExpansion(runtime: QueryRuntime): void {
+  const picked = chosen.get(runtime);
+  if (picked !== undefined) chosen.set(runtime, { reserve: picked.least, least: picked.least });
 }
 
 /** The least a direct plan's reservation asks for, with this execution's parameters. */
@@ -590,17 +569,28 @@ export function chooseExpansion(
     batched: Program,
     otherwise: (() => MaybePromise<void>) | null,
   ): MaybePromise<void> => {
-    const run = (
-      bounds: {
-        readonly rows: ReadonlyMap<number, number>;
-        readonly outputs: ReadonlyMap<number, number>;
-      } | null,
-    ): MaybePromise<void> => {
+    const run = (bounds: RowBounds | null): MaybePromise<void> => {
       if (bounds === null && otherwise !== null) return otherwise();
       const limit = Math.floor(runtime.sizingBytes / DIRECT_SHARE);
-      const rows = bounds?.rows ?? new Map(candidates.map((site) => [site.id, limit]));
-      const outputs = bounds?.outputs ?? rows;
-      chosen.set(runtime, { rows, delivered: deliveredBytes(plan.root, outputs), joined });
+      const short = new Map(candidates.map((site) => [site.id, limit]));
+      const { rows, outputs } = bounds ?? { rows: short, outputs: short };
+      // A plan that is direct with wide values too admits them as the widest small ones.
+      const roomy = [...rows.values()].every((row) => row <= 2 * limit) ? rows : short;
+      const computed = deliveredBytes(plan.root, roomy, (own, input) => own + input);
+      const atMost = (widths: ReadonlyMap<number, number>) =>
+        new Map([...widths].map(([id, bytes]) => [id, Math.min(limit, bytes)]));
+      const delivered = deliveredBytes(plan.root, atMost(outputs), Math.max);
+      chosen.set(runtime, {
+        reserve: { rows: roomy, delivered: computed, besideSource: true, computes: computed },
+        // A projection's columns include those it carries from its input, but not the other side
+        // of a join.
+        least: {
+          rows: atMost(rows),
+          delivered,
+          besideSource: joined,
+          computes: Math.min(limit, delivered),
+        },
+      });
       return batched(runtime, sink);
     };
     const rows = runSliced(

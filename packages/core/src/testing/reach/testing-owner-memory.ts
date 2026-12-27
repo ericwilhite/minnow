@@ -3034,6 +3034,16 @@ export const REFUSAL_LABEL_REACH = [
   "retried on the first owner",
 ] as const;
 
+/** Grouped min() and max() over computed text at small caps (next/testing/grouped-wide-text-cap). */
+export const GROUPED_WIDE_TEXT_REACH = [
+  "answered",
+  "never fits",
+  "small cap",
+  "larger cap",
+  "beside other recent rows",
+  "stored rows",
+] as const;
+
 /** Forced-yield DML differential suite (`forced-yield-dml`). */
 export const FORCED_YIELD_DML_REACH = [
   "forced-yield bulk insert with concurrent flush and merge",

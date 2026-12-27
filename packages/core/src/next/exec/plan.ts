@@ -52,6 +52,8 @@ import {
   expansionProgressBytes,
   expansionQuickBytes,
   expansionStepBytes,
+  expansionTightens,
+  tightenExpansion,
   makesValues,
   expansionSites,
   sitesUnderAggregates,
@@ -6591,12 +6593,21 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         runtime.sizingBytes,
         runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ?? Infinity,
       );
+    /** What to run in place of a recipe over what admission can ever grant, if there is anything. */
+    const smallerProgram = (least: () => number, other: Program | null): Program | null => {
+      const smaller = options.spooled ?? other;
+      // Most statements have neither, and `servableCap` is not cheap.
+      if (smaller === null && !expansionTightens(runtime)) return null;
+      if (least() <= servableCap()) return null;
+      if (smaller === null) tightenExpansion(runtime);
+      return smaller ?? genericProgram;
+    };
     if (sources.length === 0) {
       for (const entry of entries) entry.minimum += fts.extra(runtime, entry.rel.id);
 
       runtime.readMinimum(0, 0, expansionProgressBytes(runtime, 0));
-      if (options.spooled !== undefined && expansionMinimumBytes(runtime, entries) > servableCap())
-        return options.spooled(runtime, sink);
+      const smaller = smallerProgram(() => expansionMinimumBytes(runtime, entries), null);
+      if (smaller !== null) return smaller(runtime, sink);
       if (!hasJson) return execute();
       const width = jsonConstants + 1;
       // Literal documents also bound result copies; no storage read contributes that size.
@@ -7253,12 +7264,14 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       // The optional recipe must fit what admission can ever grant this statement
       // (`servableNow`: the cap less lifetime holdings), not only the nominal cap. Above that
       // it would be refused where the ordinary recipe is served.
-      const smaller = options.spooled ?? (aggregatePlanners.size === 0 ? fallback : null);
-      const least =
-        options.spooled === undefined
-          ? runtime.minimumBytes(entries)
-          : expansionMinimumBytes(runtime, entries);
-      if (smaller !== null && least > servableCap()) {
+      const smaller = smallerProgram(
+        () =>
+          options.spooled === undefined
+            ? runtime.minimumBytes(entries)
+            : expansionMinimumBytes(runtime, entries),
+        aggregatePlanners.size === 0 ? fallback : null,
+      );
+      if (smaller !== null) {
         runtime.sourceBounds(new Map());
         runtime.readMinimum(0, 0);
         return yield* readValue(smaller(runtime, sink));
