@@ -3,19 +3,17 @@
  * (`exec/batch-input.ts`).
  */
 import { describe, expect, it, vi } from "vitest";
+import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 import { column, INT, tableInput } from "../write/test-support.js";
-import {
-  COLUMNAR_PACK_THRESHOLD,
-  writeColumns,
-  writeColumnsSliced,
-} from "../owner/client-input.js";
+import { COLUMNAR_PACK_THRESHOLD, writeColumns } from "../owner/client-input.js";
 import { BatchInputSource } from "../exec/batch-input.js";
 import { Governor } from "../memory/governor.js";
 import { flatOf } from "../exec/kernels/vectors.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
+import type { Param } from "../owner/api.js";
 import { ProtocolClient } from "../owner/client.js";
 import { createLocalChannel } from "../owner/local-port.js";
 
@@ -1558,9 +1556,9 @@ describe("writeColumns client-side columnar packing", () => {
     }
   });
 
-  it("packs >32-column rows in a single pass, slices wide batches cooperatively, and preserves session order", async () => {
+  it("packs >32-column rows synchronously in a single pass and preserves session order", async () => {
     const colCount = 64;
-    const rowCount = 600; // 600 * 64 = 38,400 cells >= SLICED_CELL_THRESHOLD
+    const rowCount = 600;
     const names = Array.from({ length: colCount }, (_, c) => `c${String(c)}`);
     const makeRow = (r: number) => {
       const row: Record<string, string | number | null> = {};
@@ -1577,40 +1575,10 @@ describe("writeColumns client-side columnar packing", () => {
     expect(syncOut.rowCount).toBe(rowCount);
     expect(syncOut.columns[0]?.kind).toBe("i32");
     expect(syncOut.columns[1]?.kind).toBe("utf8");
+    expect(syncOut.owned).toBe(true);
 
-    // Deterministic slicing check: simulate >12 ms elapsed per check so cooperative yields trigger.
-    let fakeNow = 0;
-    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => {
-      fakeNow += 20;
-      return fakeNow;
-    });
-    try {
-      const pending = writeColumnsSliced(rows);
-      expect(pending).toBeInstanceOf(Promise);
-      const slicedOut = await pending;
-      expect(slicedOut.names).toEqual(syncOut.names);
-      expect(slicedOut.rowCount).toBe(syncOut.rowCount);
-      expect(slicedOut.columns).toEqual(syncOut.columns);
-    } finally {
-      nowSpy.mockRestore();
-    }
-
-    // Abort mid-pack stops before completing all rows.
-    const ac = new AbortController();
-    let calls = 0;
-    const abortNowSpy = vi.spyOn(performance, "now").mockImplementation(() => {
-      calls++;
-      if (calls === 2) ac.abort();
-      return calls * 20;
-    });
-    try {
-      await expect(writeColumnsSliced(rows, ac.signal)).rejects.toThrow(/abort/i);
-    } finally {
-      abortNowSpy.mockRestore();
-    }
-
-    // Session ordering: inside a transaction, a query issued immediately after a wide sliced insert
-    // (without awaiting) must wait until the insert is enqueued on the wire and see all rows.
+    // Session ordering: inside a transaction, a query issued immediately after a wide insert
+    // (without awaiting) must see all rows.
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     try {
       const colDefs = names
@@ -1739,4 +1707,548 @@ describe("writeColumns client-side columnar packing", () => {
       ),
     ).rejects.toMatchObject({ sqlState: "22021" });
   });
+
+  it("captures wide row batches synchronously at call time against immediate and next-task mutations, refills, and truncation", async () => {
+    const colCount = 130;
+    const rowCount = 5_000;
+    const names = Array.from({ length: colCount }, (_, c) => `c${String(c)}`);
+    const colDefs = names
+      .map((name, c) => {
+        if (c === 0) return `${name} INT PRIMARY KEY`;
+        if (c === 1) return `${name} TIMESTAMPTZ`;
+        if (c === 2) return `${name} INTEGER[]`;
+        if (c === 3) return `${name} JSONB`;
+        return `${name} TEXT`;
+      })
+      .join(", ");
+
+    const makeRows = (prefix: string) =>
+      Array.from({ length: rowCount }, (_, r) => {
+        const row: Record<string, Param> = {};
+        for (let c = 0; c < colCount; c++) {
+          const key = names[c] ?? "";
+          if (c === 0) row[key] = r;
+          else if (c === 1) row[key] = new Date(1_700_000_000_000 + r * 1_000);
+          else if (c === 2) row[key] = [r & 0xff, (r >> 8) & 0xff];
+          else if (c === 3) row[key] = JSON.stringify({ tag: `${prefix}_${String(r)}` });
+          else row[key] = `${prefix}_${String(c)}_${String(r)}`;
+        }
+        return row;
+      });
+
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    try {
+      await db.execute(`CREATE TABLE snap_mut (${colDefs})`);
+      await db.execute(`CREATE TABLE snap_refill (${colDefs})`);
+      await db.execute(`CREATE TABLE snap_trunc (${colDefs})`);
+
+      // 1. Mutate primitive, Date, Uint8Array, and JSON object right after call AND in next task.
+      const rows1 = makeRows("orig");
+      const p1 = db.insert("snap_mut", rows1);
+      for (let r = 0; r < rowCount; r++) {
+        const row = rows1[r];
+        if (!row) continue;
+        row.c5 = `mut_sync_${String(r)}`;
+        (row.c1 as Date).setTime(0);
+        (row.c2 as number[])[0] = 0xfe;
+        row.c3 = JSON.stringify({ tag: "mut_sync_json" });
+      }
+      setTimeout(() => {
+        for (let r = 0; r < rowCount; r++) {
+          const row = rows1[r];
+          if (!row) continue;
+          row.c5 = `mut_next_${String(r)}`;
+          (row.c1 as Date).setTime(86_400_000);
+          (row.c2 as number[])[1] = 0xed;
+          row.c3 = JSON.stringify({ tag: "mut_next_json" });
+        }
+      }, 0);
+      expect((await p1).affectedRows).toBe(rowCount);
+      const check1 = (
+        await db.query(
+          "SELECT COUNT(*)::int AS total, SUM(CASE WHEN c5 LIKE 'orig_5_%' THEN 1 ELSE 0 END)::int AS orig_text, SUM(CASE WHEN c1 >= TIMESTAMPTZ '2023-01-01T00:00:00Z' THEN 1 ELSE 0 END)::int AS orig_date, SUM(CASE WHEN c3->>'tag' LIKE 'orig_%' THEN 1 ELSE 0 END)::int AS orig_json FROM snap_mut",
+        )
+      ).rows()[0];
+      expect(check1).toEqual({
+        total: rowCount,
+        orig_text: rowCount,
+        orig_date: rowCount,
+        orig_json: rowCount,
+      });
+      const sampleBytes = (
+        await db.query("SELECT c2 FROM snap_mut WHERE c0 IN (0, 1, 255, 4999) ORDER BY c0")
+      ).rows();
+      expect(sampleBytes.map((r) => r.c2)).toEqual([
+        [0, 0],
+        [1, 0],
+        [255, 0],
+        [4999 & 0xff, (4999 >> 8) & 0xff],
+      ]);
+
+      // 1b. Byte array (`Uint8Array`) column via catalog bytes type: mutate right after call & next task.
+      const owner = await publicOwner();
+      const bdb = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+      try {
+        await owner.core.write((s) =>
+          s.changeCatalog({
+            kind: "createTable",
+            table: tableInput(
+              "snap_bytes",
+              [
+                column("id", INT, false),
+                column("raw", { kind: "bytes" }, true),
+                ...Array.from({ length: 62 }, (_, i) =>
+                  column(`t${String(i)}`, { kind: "text" }, true),
+                ),
+              ],
+              { primaryKey: [0] },
+            ),
+          }),
+        );
+        const bRows = Array.from({ length: 600 }, (_, r) => {
+          const row: Record<string, Param> = {
+            id: r,
+            raw: Uint8Array.of(r & 0xff, (r >> 8) & 0xff),
+          };
+          for (let c = 0; c < 62; c++) row[`t${String(c)}`] = `b_${String(c)}_${String(r)}`;
+          return row;
+        });
+        const bp = bdb.insert("snap_bytes", bRows);
+        for (const row of bRows) {
+          (row.raw as Uint8Array)[0] = 0xaa;
+          row.t5 = "mutated_bytes_row";
+        }
+        setTimeout(() => {
+          for (const row of bRows) (row.raw as Uint8Array)[1] = 0xbb;
+        }, 0);
+        expect((await bp).affectedRows).toBe(600);
+        const gotBytes = (
+          await bdb.query("SELECT id, raw, t5 FROM snap_bytes WHERE id IN (0, 1, 599) ORDER BY id")
+        ).rows();
+        expect(
+          gotBytes.map((r) => ({ id: r.id, raw: Array.from(r.raw as Uint8Array), t5: r.t5 })),
+        ).toEqual([
+          { id: 0, raw: [0, 0], t5: "b_5_0" },
+          { id: 1, raw: [1, 0], t5: "b_5_1" },
+          { id: 599, raw: [599 & 0xff, (599 >> 8) & 0xff], t5: "b_5_599" },
+        ]);
+      } finally {
+        await bdb.close();
+        await owner.close();
+      }
+
+      // 2. Refill the array with the next page right after call AND in next task.
+      const rows2 = makeRows("page1");
+      const p2 = db.insert("snap_refill", rows2);
+      const nextPage = makeRows("page2");
+      for (let r = 0; r < rowCount; r++) {
+        const nextRow = nextPage[r];
+        if (nextRow !== undefined) rows2[r] = nextRow;
+      }
+      setTimeout(() => {
+        for (const row of rows2) {
+          row.c5 = "page3";
+        }
+      }, 0);
+      expect((await p2).affectedRows).toBe(rowCount);
+      expect(
+        (
+          await db.query(
+            "SELECT SUM(CASE WHEN c5 LIKE 'page1_5_%' THEN 1 ELSE 0 END)::int AS kept FROM snap_refill",
+          )
+        ).rows()[0],
+      ).toEqual({ kept: rowCount });
+
+      // 3. Truncate caller array (`rows.length = 0`) right after call.
+      const rows3 = makeRows("trunc");
+      const p3 = db.insert("snap_trunc", rows3);
+      rows3.length = 0;
+      expect((await p3).affectedRows).toBe(rowCount);
+      expect((await db.query("SELECT COUNT(*)::int AS n FROM snap_trunc")).rows()[0]).toEqual({
+        n: rowCount,
+      });
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("preserves exact call order and call-time params across unawaited wide writes, transactions, cursors, and close", async () => {
+    const colCount = 130;
+    const rowCount = 5_000;
+    const names = Array.from({ length: colCount }, (_, c) => `c${String(c)}`);
+    const colDefs = names
+      .map((name, c) => (c === 0 ? `${name} INT PRIMARY KEY` : `${name} TEXT`))
+      .join(", ");
+    const makeWide = (offset: number) =>
+      Array.from({ length: rowCount }, (_, r) => {
+        const row: Record<string, Param> = {};
+        for (let c = 0; c < colCount; c++) {
+          row[names[c] ?? ""] = c === 0 ? offset + r : `v_${String(c)}_${String(offset + r)}`;
+        }
+        return row;
+      });
+
+    // 1. Unawaited wide insert followed by db.transaction(), query() with mutated params, and tx.cursor().
+    const backend = new MemoryBackend();
+    const db = await MinnowDatabase.open({ backend });
+    try {
+      await db.execute(`CREATE TABLE ord_wide (${colDefs})`);
+
+      const ins = db.insert("ord_wide", makeWide(0));
+      const params: Param[] = ["kept-param", new Date(1_700_000_000_000), [7, 8]];
+      const qParams = db.query(
+        "SELECT $1::text AS s, $2::timestamptz AS d, $3::int[] AS a",
+        params,
+      );
+      params[0] = "mutated-sync";
+      (params[1] as Date).setTime(0);
+      (params[2] as number[])[0] = 99;
+      setTimeout(() => {
+        params[0] = "mutated-next";
+      }, 0);
+      const txCount = db.transaction(async (tx) => {
+        const c1 = (await tx.query("SELECT COUNT(*)::int AS n FROM ord_wide")).rows()[0]?.n;
+        // Unawaited wide tx.insert followed immediately by tx.cursor() must not race with cursor hold.
+        const txIns = tx.insert("ord_wide", makeWide(rowCount));
+        const cur = tx.cursor("SELECT COUNT(*)::int AS n FROM ord_wide");
+        let c2 = 0;
+        for await (const chunk of cur) {
+          for (const r of chunk.rows()) c2 = Number(r.n);
+        }
+        await txIns;
+        return { c1, c2 };
+      });
+
+      const [insRes, qRes, txRes] = await Promise.all([ins, qParams, txCount]);
+      expect(insRes.affectedRows).toBe(rowCount);
+      const paramRow = qRes.rows()[0];
+      expect(paramRow?.s).toBe("kept-param");
+      expect(new Date(paramRow?.d as unknown as string | number | Date).getTime()).toBe(
+        1_700_000_000_000,
+      );
+      expect(paramRow?.a).toEqual([7, 8]);
+      expect(txRes).toEqual({ c1: rowCount, c2: rowCount * 2 });
+
+      // 2. Unawaited wide insert immediately followed by db.close() must commit, not fail with ClientClosedError.
+      const trailing = db.insert("ord_wide", makeWide(rowCount * 2));
+      const closing = db.close();
+      const [trailingRes] = await Promise.all([trailing, closing]);
+      expect(trailingRes.affectedRows).toBe(rowCount);
+    } finally {
+      await db.close();
+    }
+
+    // Reopen on the same MemoryBackend to verify the trailing write persisted before close().
+    const reopened = await MinnowDatabase.open({ backend });
+    try {
+      expect((await reopened.query("SELECT COUNT(*)::int AS n FROM ord_wide")).rows()[0]).toEqual({
+        n: rowCount * 3,
+      });
+    } finally {
+      await reopened.close();
+    }
+  });
+
+  it("accepts returning: null without throwing", async () => {
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    try {
+      await db.execute("CREATE TABLE ret_null (id INT PRIMARY KEY, v TEXT)");
+      const res = await db.insert("ret_null", [{ id: 1, v: "a" }], {
+        returning: null,
+      } as unknown as Parameters<typeof db.insert>[2]);
+      expect(res.affectedRows).toBe(1);
+      expect(res.rows()).toEqual([]);
+    } finally {
+      await db.close();
+    }
+  });
+
+  for (const seed of seedsFor("next-client-unawaited-order", [0x9c01, 0x9c02, 0x9c03])) {
+    it(`preserves call order across mixed unawaited client operations (seed ${String(seed)})`, async () => {
+      const rng = mulberry32(seed);
+      const int = (lo: number, hi: number) => lo + Math.floor(rng() * (hi - lo + 1));
+      const colCount = 70;
+      const wideRows = 600; // 42,000 cells (> 32,768)
+      const names = Array.from({ length: colCount }, (_, c) => `c${String(c)}`);
+      const colDefs = names
+        .map((name, c) => (c === 0 ? `${name} INT PRIMARY KEY` : `${name} TEXT`))
+        .join(", ");
+
+      const makeBatch = (startId: number, count: number, tag: string) =>
+        Array.from({ length: count }, (_, r) => {
+          const row: Record<string, Param> = {};
+          for (let c = 0; c < colCount; c++) {
+            row[names[c] ?? ""] = c === 0 ? startId + r : `${tag}_${String(c)}_${String(r)}`;
+          }
+          return row;
+        });
+
+      const backend = new MemoryBackend();
+      const db = await MinnowDatabase.open({ backend });
+      try {
+        await db.execute(`CREATE TABLE mix_ord (${colDefs})`);
+        const prepared = await db.prepare(
+          "SELECT COUNT(*)::int AS n, COALESCE(MAX(c0), -1)::int AS mx FROM mix_ord WHERE c0 >= $1",
+        );
+
+        // Phase 1: unawaited wide insert immediately followed by unawaited db.transaction()
+        // containing mixed unawaited tx.insert, tx.upsert, tx.query, tx.execute, tx.cursor, tx.prepare.
+        const model = new Map<number, string>();
+        let nextId = 1;
+        {
+          const start = nextId;
+          const leadRows = makeBatch(start, wideRows, "lead");
+          nextId += wideRows;
+          for (let r = 0; r < wideRows; r++) model.set(start + r, `lead_1_${String(r)}`);
+          const leadIns = db.insert("mix_ord", leadRows);
+          if (leadRows[0] !== undefined) leadRows[0].c1 = "mutated_lead";
+          leadRows.length = 0;
+          const expectedAtTxStart = model.size;
+
+          const txP = db.transaction(async (tx) => {
+            const txPrepared = await tx.prepare(
+              "SELECT COUNT(*)::int AS n FROM mix_ord WHERE c0 >= $1",
+            );
+            const txChecks: Array<Promise<void>> = [];
+            // First read inside transaction must see the preceding unawaited wide insert.
+            txChecks.push(
+              tx.query("SELECT COUNT(*)::int AS n FROM mix_ord").then((res) => {
+                expect(res.rows()[0]?.n).toBe(expectedAtTxStart);
+              }),
+            );
+            for (let step = 0; step < 8; step++) {
+              const op = int(0, 5);
+              if (op === 0) {
+                const s = nextId;
+                const rows = makeBatch(s, wideRows, `txins${String(step)}`);
+                nextId += wideRows;
+                for (let r = 0; r < wideRows; r++)
+                  model.set(s + r, `txins${String(step)}_1_${String(r)}`);
+                const p = tx.insert("mix_ord", rows);
+                if (rows[0] !== undefined) rows[0].c1 = "mutated_txins";
+                rows.length = 0;
+                txChecks.push(
+                  p.then((res) => {
+                    expect(res.affectedRows).toBe(wideRows);
+                  }),
+                );
+              } else if (op === 1) {
+                const overlap = Math.min(150, model.size);
+                const s = Math.max(1, nextId - overlap);
+                const rows = makeBatch(s, wideRows, `txups${String(step)}`);
+                nextId = Math.max(nextId, s + wideRows);
+                for (let r = 0; r < wideRows; r++)
+                  model.set(s + r, `txups${String(step)}_1_${String(r)}`);
+                const p = tx.upsert("mix_ord", rows);
+                if (rows[0] !== undefined) rows[0].c1 = "mutated_txups";
+                txChecks.push(
+                  p.then((res) => {
+                    expect(res.affectedRows).toBe(wideRows);
+                  }),
+                );
+              } else if (op === 2) {
+                const threshold = int(1, nextId);
+                let expected = 0;
+                for (const id of model.keys()) if (id >= threshold) expected++;
+                const params: Param[] = [threshold];
+                const p = tx.query("SELECT COUNT(*)::int AS n FROM mix_ord WHERE c0 >= $1", params);
+                params[0] = 999_999_999;
+                txChecks.push(
+                  p.then((res) => {
+                    expect(res.rows()[0]?.n).toBe(expected);
+                  }),
+                );
+              } else if (op === 3) {
+                const id = nextId++;
+                const tag = `txex_${String(step)}`;
+                model.set(id, tag);
+                const params: Param[] = [id, tag];
+                const p = tx.execute("INSERT INTO mix_ord (c0, c1) VALUES ($1, $2)", params);
+                params[1] = "mutated_txex";
+                txChecks.push(
+                  p.then((res) => {
+                    expect(res.affectedRows).toBe(1);
+                  }),
+                );
+              } else if (op === 4) {
+                const threshold = int(1, nextId);
+                let expected = 0;
+                for (const id of model.keys()) if (id >= threshold) expected++;
+                const params: Param[] = [threshold];
+                const p = txPrepared.query(params);
+                params[0] = 999_999_999;
+                txChecks.push(
+                  p.then((res) => {
+                    expect(res.rows()[0]?.n).toBe(expected);
+                  }),
+                );
+              } else {
+                // tx.cursor() right after unawaited wide tx writes must not race with cursor hold.
+                // Drain the cursor before issuing further statements on the same transaction.
+                const expected = model.size;
+                const params: Param[] = [0];
+                const cur = tx.cursor(
+                  "SELECT COUNT(*)::int AS n FROM mix_ord WHERE c0 >= $1",
+                  params,
+                );
+                params[0] = 999_999_999;
+                let got = 0;
+                for await (const chunk of cur) {
+                  for (const row of chunk.rows()) got = Number(row.n);
+                }
+                expect(got).toBe(expected);
+              }
+            }
+            await Promise.all(txChecks);
+            txPrepared.close();
+          });
+
+          const [leadRes] = await Promise.all([leadIns, txP]);
+          expect(leadRes.affectedRows).toBe(wideRows);
+        }
+
+        // Phase 2: unawaited session-0 pipeline mixing wide insert, wide upsert, execute(SELECT),
+        // execute(INSERT), prepared.execute, and standalone query/cursor with mutated params.
+        const checks: Array<Promise<void>> = [];
+        for (let step = 0; step < 10; step++) {
+          const op = int(0, 5);
+          if (op === 0) {
+            const start = nextId;
+            const rows = makeBatch(start, wideRows, `ins${String(step)}`);
+            nextId += wideRows;
+            for (let r = 0; r < wideRows; r++)
+              model.set(start + r, `ins${String(step)}_1_${String(r)}`);
+            const p = db.insert("mix_ord", rows);
+            if (rows[0] !== undefined) rows[0].c1 = "mutated_immediately";
+            rows.length = 0;
+            checks.push(
+              p.then((res) => {
+                expect(res.affectedRows).toBe(wideRows);
+              }),
+            );
+          } else if (op === 1) {
+            const overlap = Math.min(200, model.size);
+            const start = Math.max(1, nextId - overlap);
+            const rows = makeBatch(start, wideRows, `ups${String(step)}`);
+            nextId = Math.max(nextId, start + wideRows);
+            for (let r = 0; r < wideRows; r++)
+              model.set(start + r, `ups${String(step)}_1_${String(r)}`);
+            const p = db.upsert("mix_ord", rows);
+            for (let r = 0; r < 10; r++) {
+              const row = rows[r];
+              if (row !== undefined) row.c1 = "mutated_upsert";
+            }
+            checks.push(
+              p.then((res) => {
+                expect(res.affectedRows).toBe(wideRows);
+              }),
+            );
+          } else if (op === 2) {
+            const threshold = model.size > 0 ? int(1, nextId) : 0;
+            let expectedFiltered = 0;
+            for (const id of model.keys()) if (id >= threshold) expectedFiltered++;
+            const params: Param[] = [threshold, `tag_${String(step)}`];
+            const p = db.execute(
+              "SELECT COUNT(*)::int AS n, $2::text AS tag FROM mix_ord WHERE c0 >= $1",
+              params,
+            );
+            params[0] = 999_999_999;
+            params[1] = "mutated_sync";
+            setTimeout(() => {
+              params[1] = "mutated_next";
+            }, 0);
+            checks.push(
+              p.then((res) => {
+                expect(res.rows()[0]).toEqual({ n: expectedFiltered, tag: `tag_${String(step)}` });
+              }),
+            );
+          } else if (op === 3) {
+            const id = nextId++;
+            const tag = `ex_${String(step)}`;
+            model.set(id, tag);
+            const params: Param[] = [id, tag];
+            const p = db.execute("INSERT INTO mix_ord (c0, c1) VALUES ($1, $2)", params);
+            params[1] = "mutated_exec";
+            checks.push(
+              p.then((res) => {
+                expect(res.affectedRows).toBe(1);
+              }),
+            );
+          } else if (op === 4) {
+            const threshold = nextId > 1 ? int(1, nextId) : 0;
+            let expectedCount = 0;
+            let expectedMax = -1;
+            for (const id of model.keys()) {
+              if (id >= threshold) {
+                expectedCount++;
+                if (id > expectedMax) expectedMax = id;
+              }
+            }
+            const params: Param[] = [threshold];
+            const p = prepared.execute(params);
+            params[0] = 999_999_999;
+            checks.push(
+              p.then((res) => {
+                expect(res.rows()[0]).toEqual({ n: expectedCount, mx: expectedMax });
+              }),
+            );
+          } else {
+            const tag = `q_${String(step)}`;
+            const qParams: Param[] = [tag];
+            const qp = db.query("SELECT $1::text AS tag", qParams);
+            qParams[0] = "mutated_query";
+            const cParams: Param[] = [tag];
+            const cur = db.cursor("SELECT $1::text AS tag", cParams);
+            cParams[0] = "mutated_cursor";
+            checks.push(
+              (async () => {
+                const qRes = await qp;
+                expect(qRes.rows()[0]?.tag).toBe(tag);
+                const tags: unknown[] = [];
+                for await (const chunk of cur) {
+                  for (const row of chunk.rows()) tags.push(row.tag);
+                }
+                expect(tags).toEqual([tag]);
+              })(),
+            );
+          }
+        }
+
+        await Promise.all(checks);
+
+        // Phase 3: trailing unawaited wide insert + execute(SELECT) immediately followed by close():
+        // both must finish in order and commit cleanly instead of failing with ClientClosedError.
+        const tailStart = nextId;
+        const tailRows = makeBatch(tailStart, wideRows, "tail");
+        for (let r = 0; r < wideRows; r++) model.set(tailStart + r, `tail_1_${String(r)}`);
+        const tailP = db.insert("mix_ord", tailRows);
+        tailRows.length = 0;
+        const tailExpected = model.size;
+        const tailParams: Param[] = [0];
+        const tailQueryP = db.execute(
+          "SELECT COUNT(*)::int AS n FROM mix_ord WHERE c0 >= $1",
+          tailParams,
+        );
+        tailParams[0] = 999_999_999;
+        const closeP = db.close();
+
+        const [tailRes, tailQueryRes] = await Promise.all([tailP, tailQueryP, closeP]);
+        expect(tailRes.affectedRows).toBe(wideRows);
+        expect(tailQueryRes.rows()[0]?.n).toBe(tailExpected);
+
+        const reopened = await MinnowDatabase.open({ backend });
+        try {
+          const stored = (await reopened.query("SELECT c0, c1 FROM mix_ord ORDER BY c0")).rows();
+          expect(stored).toHaveLength(model.size);
+          for (const row of stored) {
+            expect(row.c1).toBe(model.get(Number(row.c0)));
+          }
+        } finally {
+          await reopened.close();
+        }
+      } finally {
+        await db.close();
+      }
+    });
+  }
 });

@@ -694,6 +694,90 @@ it("skips batch halving when an updated composite index keeps an unassigned dyna
   }
 });
 
+it("evaluates ON CONFLICT WHERE in batch when an updated composite index keeps an unassigned dynamic column", async () => {
+  const db = await MinnowDatabase.open({
+    backend: new MemoryBackend(),
+    memoryLimitBytes: 32 << 20,
+  });
+  try {
+    await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    const ddl =
+      "CREATE TABLE u_where (id INT PRIMARY KEY, tenant TEXT, a TEXT, v INT CHECK (v >= 0), slug TEXT GENERATED ALWAYS AS (coalesce(a, '') || '-' || id::text) STORED, UNIQUE (tenant, slug))";
+    await db.execute(ddl);
+    await pg.exec(ddl);
+    const seed =
+      "INSERT INTO u_where (id, tenant, a, v) SELECT x, 'ten-' || (x % 10)::text, 'v0-' || x::text, 100 FROM generate_series(1, 200) AS s(x)";
+    await db.execute(seed);
+    await pg.exec(seed);
+
+    let batchReadRows = 0;
+    let singleRowUpdates = 0;
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- forwarded with its receiver
+    const { read, update } = TableWriterImpl.prototype;
+    vi.spyOn(TableWriterImpl.prototype, "read").mockImplementation(function (
+      this: TableWriterImpl,
+      locators,
+    ) {
+      batchReadRows += locators.length;
+      return read.call(this, locators);
+    });
+    vi.spyOn(TableWriterImpl.prototype, "update").mockImplementation(function (
+      this: TableWriterImpl,
+      batch,
+      transfer,
+      prefetched,
+    ) {
+      const count = batch.selection?.count ?? batch.length;
+      if (count === 1) singleRowUpdates += 1;
+      return update.call(this, batch, transfer, prefetched);
+    });
+
+    // 1. WHERE skips every row: one batched read evaluates WHERE, zero row-by-row updates.
+    const skipSql =
+      "INSERT INTO u_where (id, tenant, a, v) SELECT x, 'ignored', 'v1-' || x::text, 50 FROM generate_series(1, 200) AS s(x) ON CONFLICT (id) DO UPDATE SET a = excluded.a, v = excluded.v WHERE u_where.v < excluded.v";
+    const skipActual = await db.execute(skipSql);
+    const skipExpected = await pg.query(skipSql);
+    expect(skipActual.affectedRows).toBe(skipExpected.affectedRows);
+    expect(skipActual.affectedRows).toBe(0);
+    expect(batchReadRows).toBe(200);
+    expect(singleRowUpdates).toBe(0);
+
+    // 2. WHERE matches 12 of 200 rows: one batched read, only the 12 matching rows run row by row.
+    batchReadRows = 0;
+    singleRowUpdates = 0;
+    const partialSql =
+      "INSERT INTO u_where (id, tenant, a, v) SELECT x, 'ignored', 'v2-' || x::text, CASE WHEN x <= 12 THEN 200 ELSE 50 END FROM generate_series(1, 200) AS s(x) ON CONFLICT (id) DO UPDATE SET a = excluded.a, v = excluded.v WHERE u_where.v < excluded.v";
+    const partialActual = await db.execute(partialSql);
+    const partialExpected = await pg.query(partialSql);
+    expect(partialActual.affectedRows).toBe(partialExpected.affectedRows);
+    expect(partialActual.affectedRows).toBe(12);
+    expect(batchReadRows).toBe(200);
+    expect(singleRowUpdates).toBe(12);
+
+    // 3. First-failing-row error precedence: row 1 matches WHERE and fails CHECK (23514),
+    // while row 50 would throw division by zero (22012) in WHERE. Row 1's error must win.
+    const errSql =
+      "INSERT INTO u_where (id, tenant, a, v) VALUES (1, 'ig', 'bad', -1), (50, 'ig', 'zero', 0) ON CONFLICT (id) DO UPDATE SET a = excluded.a, v = excluded.v WHERE (CASE WHEN excluded.id = 50 THEN 1 / excluded.v ELSE 1 END) > 0";
+    const errActual = await db.execute(errSql).then(
+      ({ affectedRows }) => ({ affectedRows }),
+      (error: unknown) => ({ error: (error as { sqlState?: string }).sqlState ?? error }),
+    );
+    const errExpected = await pg.query(errSql).then(
+      ({ affectedRows }) => ({ affectedRows }),
+      (error: unknown) => ({ error: (error as { code?: string }).code }),
+    );
+    expect(errActual).toEqual(errExpected);
+    expect(errActual).toEqual({ error: "23514" });
+
+    const checkSql = "SELECT id, tenant, a, v, slug FROM u_where ORDER BY id";
+    expect((await db.query(checkSql)).tuples()).toEqual(
+      (await pg.query<unknown[]>(checkSql, [], { rowMode: "array" })).rows,
+    );
+  } finally {
+    await db.close();
+  }
+});
+
 it("retains proposed generated values in a live store across update retirements (borrow fence)", async () => {
   // BoundTableRules.retireGenerated() closes each generated column's ColumnStore and frees its
   // pool charge. Poisoning closed ColumnStore backing buffers verifies that UpsertWriter never

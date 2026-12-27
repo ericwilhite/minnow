@@ -63,7 +63,7 @@ import { resultColumn } from "./api.js";
 import { assertSqlArgs, ProtocolClient, type ProtocolTask } from "./client.js";
 import { callResult, callTask, cancelledReason, type RequestBody } from "./client-call.js";
 import { clientCursor } from "./client-cursor.js";
-import { writeColumnsSliced, type PreparedWriteColumns } from "./client-input.js";
+import { writeColumns } from "./client-input.js";
 import { ClientClosedError } from "./errors.js";
 import { SessionLostError } from "../errors.js";
 import { storageUnresponsive } from "../storage-errors.js";
@@ -370,8 +370,6 @@ class ClientSql implements SqlExecutor {
   ) {}
   /** Per-transaction composite cache so entries are reclaimed when the transaction ends. */
   readonly #pairs = sharedSignalCache();
-  /** Pending sliced batch-write preparation that must enqueue on the wire before later calls. */
-  #sending: Promise<void> | null = null;
   private signal(signal?: AbortSignal): AbortSignal | undefined {
     if (this.scopeSignal === undefined) return signal;
     if (signal === undefined || signal === this.scopeSignal) return this.scopeSignal;
@@ -403,19 +401,7 @@ class ClientSql implements SqlExecutor {
     options: CallOptions = {},
   ): Promise<Result<TRow>> {
     this.check();
-    const signal = this.signal(options.signal);
-    if (this.#sending !== null) {
-      const prior = this.#sending;
-      return this.track(
-        (async () => {
-          await prior;
-          this.check();
-          signal?.throwIfAborted();
-          return callResult<TRow>(this.shared.protocol, body, signal);
-        })(),
-      );
-    }
-    return this.track(callResult<TRow>(this.shared.protocol, body, signal));
+    return this.track(callResult<TRow>(this.shared.protocol, body, this.signal(options.signal)));
   }
   async query<TRow = Row>(
     sql: string,
@@ -578,80 +564,57 @@ class ClientSql implements SqlExecutor {
         : undefined;
     const signal = this.signal(options.signal);
     signal?.throwIfAborted();
-    // Refuses shared memory in what it reads, each property once (client-input.ts).
-    const preparedOrPromise = writeColumnsSliced(rows, signal);
-    const submit = (prepared: PreparedWriteColumns): Promise<Result> => {
-      const rawBody = {
-        t: "write" as const,
-        session: this.session,
-        table,
-        op,
-        names: prepared.names,
-        columns: prepared.columns,
-        rowCount: prepared.rowCount,
-        returning: options.returning === undefined ? null : [...options.returning],
-        ignoreConflicts: options.ignoreConflicts ?? false,
-        ...(conflictWhere === undefined ? {} : { conflictWhere: localClone(conflictWhere) }),
-        result: {
-          windowBytes: DEFAULT_RESULT_WINDOW_BYTES,
-          frameRows: null,
-          wantRows: true,
-          buffered: true,
-        },
-      };
-      this.check();
-      signal?.throwIfAborted();
-      // The one copy of the caller's input: the request owns it (`owned`), so an in-process port
-      // delivers it without a second copy, and a caller that changes its rows or typed arrays after
-      // this call cannot change what is written. When `prepared.owned` is true, every column buffer
-      // and array was already freshly allocated with zero caller references.
-      const input =
-        prepared.owned === true
-          ? rawBody
-          : prepared.transfer.length > 0
-            ? localClone(rawBody, prepared.transfer)
-            : localClone(rawBody);
-      const wireTransfer = collectColumnTransfer(input.columns);
-      const task = this.shared.protocol.send(
-        input,
-        signal === undefined
-          ? wireTransfer.length > 0
-            ? { transfer: wireTransfer, owned: true }
-            : { owned: true }
-          : wireTransfer.length > 0
-            ? { signal, transfer: wireTransfer, owned: true }
-            : { signal, owned: true },
-      );
-      return task.promise.then(decodeResult<Row>, (error: unknown) => {
-        throw cancelledReason(error, signal);
-      });
+    // Captures every caller cell synchronously before returning (refusing shared memory, reading
+    // each property once), so later mutations or concurrent calls observe exact call-time order.
+    const prepared = writeColumns(rows);
+    const returning = options.returning == null ? null : [...options.returning];
+    const returningOwned =
+      returning === null || returning.every((item) => typeof item === "string");
+    const rawBody = {
+      t: "write" as const,
+      session: this.session,
+      table,
+      op,
+      names: prepared.names,
+      columns: prepared.columns,
+      rowCount: prepared.rowCount,
+      returning,
+      ignoreConflicts: options.ignoreConflicts === true,
+      ...(conflictWhere === undefined ? {} : { conflictWhere: localClone(conflictWhere) }),
+      result: {
+        windowBytes: DEFAULT_RESULT_WINDOW_BYTES,
+        frameRows: null,
+        wantRows: true,
+        buffered: true,
+      },
     };
-    if (!(preparedOrPromise instanceof Promise) && this.#sending === null) {
-      return this.track(submit(preparedOrPromise));
-    }
-    const prior = this.#sending;
-    let release = (): void => undefined;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    this.#sending = gate;
-    const clearGate = () => {
-      if (this.#sending === gate) this.#sending = null;
-      release();
-    };
+    this.check();
+    signal?.throwIfAborted();
+    // The one copy of the caller's input: the request owns it (`owned`), so an in-process port
+    // delivers it without a second copy, and a caller that changes its rows or typed arrays after
+    // this call cannot change what is written. When `prepared.owned` is true, every column buffer
+    // and array was already freshly allocated with zero caller references.
+    const input =
+      prepared.owned === true && returningOwned
+        ? rawBody
+        : prepared.transfer.length > 0
+          ? localClone(rawBody, prepared.transfer)
+          : localClone(rawBody);
+    const wireTransfer = collectColumnTransfer(input.columns);
+    const task = this.shared.protocol.send(
+      input,
+      signal === undefined
+        ? wireTransfer.length > 0
+          ? { transfer: wireTransfer, owned: true }
+          : { owned: true }
+        : wireTransfer.length > 0
+          ? { signal, transfer: wireTransfer, owned: true }
+          : { signal, owned: true },
+    );
     return this.track(
-      (async () => {
-        try {
-          const prepared = await preparedOrPromise;
-          if (prior !== null) await prior;
-          const resultPromise = submit(prepared);
-          clearGate();
-          return await resultPromise;
-        } catch (error) {
-          clearGate();
-          throw error;
-        }
-      })(),
+      task.promise.then(decodeResult<Row>, (error: unknown) => {
+        throw cancelledReason(error, signal);
+      }),
     );
   }
   insert(table: string, rows: WriteInput, options: InsertOptions = {}): Promise<Result> {

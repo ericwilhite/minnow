@@ -402,6 +402,12 @@ export class UpsertWriter implements Operator {
   readonly #hasOrderSensitiveConstraints: boolean;
   readonly #updatesArbiter: boolean;
   readonly #canBatchUpdate: boolean;
+  /**
+   * True when an updated composite index key cannot be size-checked in batch (e.g. keeps an
+   * unassigned dynamic column), but WHERE can still be evaluated in batch so skipped rows avoid
+   * row-by-row fetches and only matching rows fall through without halving.
+   */
+  readonly #canBatchWhere: boolean;
   /** Rows an update computes together: fewer once they took too much memory. */
   #togetherRows = BATCH_ROWS;
   /** Positions of the old row's columns the update reads. */
@@ -559,10 +565,11 @@ export class UpsertWriter implements Operator {
         spec.hasUnchangedDynamic ||
         (!spec.scalar && spec.fixedCost > spec.limit),
     );
-    this.#canBatchUpdate =
-      !hasVolatileOrSequence &&
-      !hasUncheckableUpdateIndexKey &&
-      (context.params.pendingInitSlots?.size ?? 0) === 0;
+    const canBatchExpr =
+      !hasVolatileOrSequence && (context.params.pendingInitSlots?.size ?? 0) === 0;
+    this.#canBatchUpdate = canBatchExpr && !hasUncheckableUpdateIndexKey;
+    this.#canBatchWhere =
+      canBatchExpr && hasUncheckableUpdateIndexKey && this.#kernels.where !== null;
   }
   push(batch: Batch, transfer?: Transfer): "blocked" {
     this.#pending = this.#write(batch).finally(() => transfer?.release());
@@ -644,19 +651,68 @@ export class UpsertWriter implements Operator {
    * the first failing row's, and the rows before it are written.
    */
   async #updateRows(proposed: Batch, rows: Uint16Array): Promise<void> {
-    const together = this.#canBatchUpdate && rows.length > 1 && rows.length <= this.#togetherRows;
-    if (together && (await this.#updateTogether(proposed, rows))) return;
-    if (this.#canBatchUpdate && rows.length > ROW_BY_ROW) {
-      const half = rows.length >>> 1;
-      await this.#updateRows(proposed, rows.subarray(0, half));
-      await this.#updateRows(proposed, rows.subarray(half));
-      return;
+    if (this.#canBatchWhere && rows.length > 1 && this.#togetherRows > 1) {
+      if (rows.length > this.#togetherRows) {
+        const half = rows.length >>> 1;
+        await this.#updateRows(proposed, rows.subarray(0, half));
+        await this.#updateRows(proposed, rows.subarray(half));
+        return;
+      }
+      const matched = await this.#filterMatchingRows(proposed, rows);
+      if (matched !== null) {
+        for (const row of matched) {
+          this.signal.throwIfAborted();
+          const locator = this.#batchConflicts.locators[row] ?? -1;
+          const values = proposed.columns.map((column) => sortRowView(column, row));
+          if (await this.#updateExistingRow(values, locator)) this.#updatedLocators.add(locator);
+        }
+        return;
+      }
+      if (rows.length > ROW_BY_ROW) {
+        const half = rows.length >>> 1;
+        await this.#updateRows(proposed, rows.subarray(0, half));
+        await this.#updateRows(proposed, rows.subarray(half));
+        return;
+      }
+    } else {
+      const together = this.#canBatchUpdate && rows.length > 1 && rows.length <= this.#togetherRows;
+      if (together && (await this.#updateTogether(proposed, rows))) return;
+      if (this.#canBatchUpdate && rows.length > ROW_BY_ROW) {
+        const half = rows.length >>> 1;
+        await this.#updateRows(proposed, rows.subarray(0, half));
+        await this.#updateRows(proposed, rows.subarray(half));
+        return;
+      }
     }
     for (const row of rows) {
       this.signal.throwIfAborted();
       const locator = this.#batchConflicts.locators[row] ?? -1;
       const values = proposed.columns.map((column) => sortRowView(column, row));
       if (await this.#updateExistingRow(values, locator)) this.#updatedLocators.add(locator);
+    }
+  }
+  /** Evaluates WHERE for `rows` together and returns matching row indices, or null to retry smaller. */
+  async #filterMatchingRows(proposed: Batch, rows: Uint16Array): Promise<Uint16Array | null> {
+    this.signal.throwIfAborted();
+    const charge = { bytes: 0 };
+    try {
+      let updates: Updates | null;
+      try {
+        updates = await this.#compute(proposed, rows, charge, true);
+      } catch (error) {
+        if (this.signal.aborted) throw error;
+        if (rowValueError(error)) return null;
+        updates = null;
+      }
+      if (updates === null) {
+        this.#togetherRows = rows.length >>> 1;
+        return null;
+      }
+      const { selection } = updates;
+      return selection.count === 0 ? new Uint16Array(0) : selection.rows.slice(0, selection.count);
+    } finally {
+      this.pool.free(charge.bytes);
+      this.context.arena.retireVarlen();
     }
   }
   /** Computes all of `rows` and then writes them, or gives false with nothing written. */
@@ -768,6 +824,7 @@ export class UpsertWriter implements Operator {
     proposed: Batch,
     rows: Uint16Array,
     charge: { bytes: number },
+    whereOnly = false,
   ): Promise<Updates | null> {
     const n = this.table.columns.length;
     const { length } = proposed;
@@ -826,7 +883,7 @@ export class UpsertWriter implements Operator {
           selection = { rows: this.#matchedRows, count };
         }
         const values: Vector[] = [];
-        if (selection.count > 0)
+        if (!whereOnly && selection.count > 0)
           for (const kernel of assignments)
             values.push(await this.#evaluate(kernel, input, selection));
         const old = { locators, columnIds: this.#columnIds, values: read };

@@ -1,6 +1,5 @@
 /** Input shape conversion only. SQL types are bound and validated by the owner. */
 import { ParameterBindError } from "../exec/errors.js";
-import { yieldTask } from "../task.js";
 import { encodeUtf8Into, utf8Length } from "../utf8.js";
 import type { WriteInput, ColumnarInput, Param, ValidityBytes } from "./api.js";
 import type { WireInputColumn } from "./frame.js";
@@ -8,14 +7,22 @@ import { refuseSharedView } from "./local-clone.js";
 
 /** Row count at or above which plain row-object and plain columnar batches pack homogeneous columns into typed buffers. */
 export const COLUMNAR_PACK_THRESHOLD = 64;
-/** Cell count (rows * columns) at or above which async callers cooperatively slice row packing. */
-const SLICED_CELL_THRESHOLD = 32_768;
-/** Max synchronous packing slice before yielding to the page/worker event loop (well under 50 ms). */
-const PACK_SLICE_MS = 12;
 
 const INT64_MIN = -9223372036854775808n;
 const INT64_MAX = 9223372036854775807n;
 const INT32_MAX_BYTES = 0x7fffffff;
+
+// eslint-disable-next-line @typescript-eslint/unbound-method -- Intrinsic, called with its receiver.
+const intrinsicGetTime = Date.prototype.getTime;
+
+function plainDateMs(val: unknown): number {
+  if (!(val instanceof Date) || Object.getPrototypeOf(val) !== Date.prototype) return Number.NaN;
+  try {
+    return intrinsicGetTime.call(val);
+  } catch {
+    return Number.NaN;
+  }
+}
 
 /** The rows or columns of a batch write do not have a shape the write can take (08P01). */
 const inputError = (message: string) => new ParameterBindError(message, null);
@@ -336,7 +343,8 @@ function initRowColFromFirstValue(
   if (typeof val === "string") {
     const validity = r > 0 ? new Uint32Array(Math.ceil(rowCount / 32)) : null;
     const offsets = new Int32Array(rowCount + 1);
-    const initialCap = Math.min(1 << 20, Math.max(256, rowCount * 8));
+    const estBytes = Math.max(8, Math.min(64, val.length + 4));
+    const initialCap = Math.min(1 << 20, Math.max(256, rowCount * estBytes));
     col.validity = validity;
     col.offsets = offsets;
     col.bytes = new Uint8Array(initialCap);
@@ -369,18 +377,16 @@ function initRowColFromFirstValue(
     demoteRowColToValues(col, r, val, rowCount);
     return;
   }
-  if (val instanceof Date && Object.getPrototypeOf(val) === Date.prototype) {
-    const ms = val.getTime();
-    if (Number.isFinite(ms)) {
-      const validity = r > 0 ? new Uint32Array(Math.ceil(rowCount / 32)) : null;
-      if (validity !== null) validity[r >>> 5] = (validity[r >>> 5] ?? 0) | (1 << (r & 31));
-      const f64 = new Float64Array(rowCount);
-      f64[r] = ms;
-      col.validity = validity;
-      col.f64 = f64;
-      col.kind = COL_DATE;
-      return;
-    }
+  const ms = plainDateMs(val);
+  if (Number.isFinite(ms)) {
+    const validity = r > 0 ? new Uint32Array(Math.ceil(rowCount / 32)) : null;
+    if (validity !== null) validity[r >>> 5] = (validity[r >>> 5] ?? 0) | (1 << (r & 31));
+    const f64 = new Float64Array(rowCount);
+    f64[r] = ms;
+    col.validity = validity;
+    col.f64 = f64;
+    col.kind = COL_DATE;
+    return;
   }
   demoteRowColToValues(col, r, val, rowCount);
 }
@@ -451,12 +457,8 @@ function writeRowColCell(col: RowColWriter, r: number, val: Param, rowCount: num
       return;
     }
     case COL_DATE: {
-      if (
-        val instanceof Date &&
-        Object.getPrototypeOf(val) === Date.prototype &&
-        col.f64 !== null
-      ) {
-        const ms = val.getTime();
+      if (col.f64 !== null) {
+        const ms = plainDateMs(val);
         if (Number.isFinite(ms)) {
           col.f64[r] = ms;
           const validity = col.validity;
@@ -670,50 +672,6 @@ function packRowsSinglePass(
     packSinglePassRow(rows, r, cols, names, colCount, rowCount, objProtoHasEnum);
   }
   return finalizeSinglePass(cols, names, rowCount, colCount, transfer);
-}
-
-async function packRowsSinglePassSliced(
-  rows: ReadonlyArray<Readonly<Record<string, Param>>>,
-  first: Readonly<Record<string, Param>>,
-  names: string[],
-  colCount: number,
-  objProtoHasEnum: boolean,
-  transfer: Set<ArrayBuffer>,
-  signal?: AbortSignal,
-): Promise<PreparedWriteColumns> {
-  const rowCount = rows.length;
-  let sliceStart = performance.now();
-  const cols = initSinglePassCols(rows, first, names, colCount, objProtoHasEnum);
-  for (let r = 1; r < rowCount; r++) {
-    if ((r & 63) === 0 && performance.now() - sliceStart >= PACK_SLICE_MS) {
-      await yieldTask();
-      signal?.throwIfAborted();
-      sliceStart = performance.now();
-    }
-    packSinglePassRow(rows, r, cols, names, colCount, rowCount, objProtoHasEnum);
-  }
-  if (performance.now() - sliceStart >= PACK_SLICE_MS) {
-    await yieldTask();
-    signal?.throwIfAborted();
-    sliceStart = performance.now();
-  }
-  const columns = new Array<WireInputColumn>(colCount);
-  let owned = true;
-  for (let c = 0; c < colCount; c++) {
-    if ((c & 15) === 0 && c > 0 && performance.now() - sliceStart >= PACK_SLICE_MS) {
-      await yieldTask();
-      signal?.throwIfAborted();
-      sliceStart = performance.now();
-    }
-    const col = cols[c] ?? createRowColWriter();
-    if (col.kind === COL_VALUES) owned = false;
-    columns[c] = finalizeRowCol(col, rowCount, transfer);
-  }
-  if (performance.now() - sliceStart >= PACK_SLICE_MS) {
-    await yieldTask();
-    signal?.throwIfAborted();
-  }
-  return { names, rowCount, columns, transfer: [...transfer], owned };
 }
 
 function packArrayNumericColumn(
@@ -932,7 +890,7 @@ function packArrayDateColumn(
   firstValue: Date,
   transfer: Set<ArrayBuffer>,
 ): WireInputColumn {
-  const firstMs = firstValue.getTime();
+  const firstMs = plainDateMs(firstValue);
   if (!Number.isFinite(firstMs)) return { kind: "values", values: column };
   const rowCount = column.length;
   let validity = firstIndex > 0 ? new Uint32Array(Math.ceil(rowCount / 32)) : null;
@@ -947,13 +905,11 @@ function packArrayDateColumn(
       validity ??= allocateValidityPrefix(rowCount, r);
       continue;
     }
-    if (val instanceof Date && Object.getPrototypeOf(val) === Date.prototype) {
-      const ms = val.getTime();
-      if (Number.isFinite(ms)) {
-        if (validity !== null) validity[r >>> 5] = (validity[r >>> 5] ?? 0) | (1 << (r & 31));
-        f64[r] = ms;
-        continue;
-      }
+    const ms = plainDateMs(val);
+    if (Number.isFinite(ms)) {
+      if (validity !== null) validity[r >>> 5] = (validity[r >>> 5] ?? 0) | (1 << (r & 31));
+      f64[r] = ms;
+      continue;
     }
     return { kind: "values", values: column };
   }
@@ -1098,36 +1054,4 @@ export function writeColumns(input: WriteInput): PreparedWriteColumns {
     else encoded.push({ kind: "i64", values, validity });
   }
   return { names, columns: encoded, rowCount: resolvedRowCount, transfer: [...transferSet] };
-}
-
-/**
- * Cooperative variant of `writeColumns`: returns synchronously for small/columnar batches and
- * slices wide/large row-object batches into <= `PACK_SLICE_MS` tasks so the main thread stays
- * responsive (no > 50 ms long tasks).
- */
-export function writeColumnsSliced(
-  input: WriteInput,
-  signal?: AbortSignal,
-): PreparedWriteColumns | Promise<PreparedWriteColumns> {
-  if (Array.isArray(input) && input.length >= COLUMNAR_PACK_THRESHOLD) {
-    const first: unknown = input[0];
-    if (first === null || first === undefined) {
-      throw missingRow();
-    }
-    const names = Object.keys(first);
-    const colCount = names.length;
-    if (colCount > 0 && input.length * colCount >= SLICED_CELL_THRESHOLD) {
-      const objProtoHasEnum = hasEnumerableObjectProtoProps();
-      return packRowsSinglePassSliced(
-        input as ReadonlyArray<Readonly<Record<string, Param>>>,
-        first as Readonly<Record<string, Param>>,
-        names,
-        colCount,
-        objProtoHasEnum,
-        new Set<ArrayBuffer>(),
-        signal,
-      );
-    }
-  }
-  return writeColumns(input);
 }
