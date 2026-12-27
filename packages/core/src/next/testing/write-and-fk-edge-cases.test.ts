@@ -1,6 +1,7 @@
 /**
  * Write-path, foreign-key, change-feed, point-probe, and columnar-append invariants.
  */
+import type { KeyChangeRun } from "../access/key-changes.js";
 import { describe, expect, it } from "vitest";
 import { ChangeFeed, CHANGE_FEED_BYTES } from "../access/changes.js";
 import { ftsDef } from "../access/fts-def.js";
@@ -545,45 +546,42 @@ describe("ChangeFeed.install drops pending and history on reset or owner mismatc
       },
       0,
     );
-    const rekey = {
-      lsn: 0,
+    const run: KeyChangeRun = {
       tableId: 1,
-      fromRowId: 1,
-      toRowId: 2,
-      keyChanged: true,
-      kind: "update" as const,
       table: "items",
       columns: [{ name: "id", type: INT }],
-      from: [new Uint8Array([1, 2, 3, 4])],
-      to: [new Uint8Array([5, 6, 7, 8])],
-      bytes: 64,
+      ordinals: null,
+      count: 1,
+      from: new Uint8Array([1, 2, 3, 4]),
+      to: new Uint8Array([5, 6, 7, 8]),
+    };
+    const rekey = () => {
+      expect(feed.hold(64)).toBe(true);
+      return { kind: "rekeys", rekeys: { runs: [run], bytes: 64 } };
     };
 
     // Normal install stores rekey in history.
-    feed.prepare("tx1", [{ kind: "deletes", tableId: 1, liveRekeys: [rekey] }]);
+    feed.prepare("tx1", [rekey()]);
     feed.install("tx1", 10);
-    expect(feed.historyBytes).toBe(64);
+    expect(feed.rekeyBytes).toBe(64);
     expect(feed.rekeysSince(9, 10).rekeys.length).toBe(1);
 
     // Case 1: #rekeyReset is true (rekey followed by catalog DDL in same tx).
-    feed.prepare("tx2", [
-      { kind: "deletes", tableId: 1, liveRekeys: [{ ...rekey }] },
-      { kind: "catalog" },
-    ]);
+    feed.prepare("tx2", [rekey(), { kind: "catalog" }]);
     feed.install("tx2", 20);
-    expect(feed.historyBytes).toBe(0);
+    expect(feed.rekeyBytes).toBe(0);
     expect(bytes).toBe(CHANGE_FEED_BYTES);
     expect(feed.rekeysSince(10, 20)).toEqual({ reset: true, rekeys: [] });
     expect(feed.rekeysSince(20, 20)).toEqual({ reset: false, rekeys: [] });
 
     // Re-populate history, then prepare tx4 and install with mismatched owner "wrong".
-    feed.prepare("tx3", [{ kind: "deletes", tableId: 1, liveRekeys: [{ ...rekey }] }]);
+    feed.prepare("tx3", [rekey()]);
     feed.install("tx3", 30);
-    expect(feed.historyBytes).toBe(64);
+    expect(feed.rekeyBytes).toBe(64);
 
-    feed.prepare("tx4", [{ kind: "deletes", tableId: 1, liveRekeys: [{ ...rekey }] }]);
+    feed.prepare("tx4", [rekey()]);
     feed.install("wrong", 40);
-    expect(feed.historyBytes).toBe(0);
+    expect(feed.rekeyBytes).toBe(0);
     expect(bytes).toBe(CHANGE_FEED_BYTES);
     expect(feed.rekeysSince(30, 40)).toEqual({ reset: true, rekeys: [] });
 

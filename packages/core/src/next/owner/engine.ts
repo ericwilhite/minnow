@@ -1,3 +1,5 @@
+import type { MaybePromise } from "../access/key-index.js";
+import type { KeyChangeView } from "../live/key-stream.js";
 import type { LiveRuntime } from "../live/runtime.js";
 import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
 /**
@@ -229,6 +231,8 @@ export interface EngineSession {
     keys: readonly WireValue[],
     context: RunContext,
   ): Promise<OwnedAdminReply<ResolvedKeys>>;
+  /** The last key change its transaction's snapshot shows (access/key-changes.ts). */
+  lastKeyChange?(): MaybePromise<number>;
   /** Runs `statement` (re-planned by the engine if the catalog moved). */
   run(statement: PlannedStatement, params: readonly WireValue[], context: RunContext): Run;
   /** A batch write (protocol.ts `WriteRequest`); RETURNING follows the completions above. */
@@ -280,6 +284,8 @@ export interface OwnerEngine {
   /** Exclusive replacement barrier: drain live execution and detach the old publication feed. */
   retireLive?(): Promise<void>;
   readonly snapshots?: OwnerSnapshotOperations | undefined;
+  /** Recorded key changes at the newest commit; absent on test doubles. */
+  keyChanges?(): KeyChangeView;
   /** Durable database incarnation; owner changes alone do not change it. */
   readonly databaseId: bigint;
   /** A connection-owned, governor-charged cache, closed when that connection ends. */

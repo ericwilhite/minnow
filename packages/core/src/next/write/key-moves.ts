@@ -14,11 +14,14 @@
  */
 import type { TableDef } from "../access/catalog.js";
 import { KEY_FORWARDS_TABLE_ID, type ForwardingClock } from "../access/key-forwards.js";
+import type { ChangeFeed, StatementRekeys } from "../access/changes.js";
+import { keyChangeBytes, KeyChangeRuns } from "../access/key-changes.js";
 import type { MaybePromise } from "../access/key-index.js";
 import { UniqueViolationError, uniqueViolationNames } from "../access/modify.js";
 import { yieldTask, taskClock } from "../task.js";
 import type { FlatVector, Vector } from "../vector/vector.js";
-import { need } from "./bytes.js";
+import { byteString, need } from "./bytes.js";
+import { primaryColumns } from "./key-changes.js";
 import {
   eachKey,
   encodeKeyValues,
@@ -43,6 +46,8 @@ import type { SnapshotImpl } from "./view.js";
 const STEP_FORWARDS = 512;
 /** Bytes of keys written in one step (a key may be 16 KiB). */
 const STEP_BYTES = 256 * 1024;
+/** A changed key that no forward records, besides its bytes. */
+const WATCHED_KEY_BYTES = 256;
 /** Expired forwards a recording statement clears beyond twice those it adds. */
 const CLEANED_FORWARDS = 64;
 
@@ -58,6 +63,22 @@ export interface MovingStatement {
   /** How many live rows hold a primary key. */
   holders(table: TableDef, key: Uint8Array): MaybePromise<number>;
   readonly forwardWriter: ForwardWriter;
+  /** Where changed keys go that no forward records; null when nobody watches commits. */
+  watch(): WatchedKeys | null;
+}
+
+export interface WatchedKeys {
+  readonly feed: Pick<ChangeFeed, "hold" | "release">;
+  /** Belongs to the statement until it ends. */
+  readonly rekeys: StatementRekeys;
+}
+
+/** A row's key when the statement began, and now. */
+interface WatchedKey {
+  readonly table: TableDef;
+  readonly fromKey: Uint8Array;
+  readonly from: Uint8Array;
+  to: Uint8Array;
 }
 
 /** Writes rows of the forwards table in the statement; each call is one step. */
@@ -93,6 +114,8 @@ export class KeyMoves {
   /** The last ordinal of a forward it took from a key that is free again. */
   #lost = 0;
   #written = false;
+  /** With a retention of 0, by the ref of the key a row has now; undefined before the first. */
+  #watched: (WatchedKeys & { readonly keys: Map<string, WatchedKey> }) | null | undefined;
 
   constructor(statement: MovingStatement, clock: ForwardingClock) {
     this.#statement = statement;
@@ -104,8 +127,9 @@ export class KeyMoves {
     return (this.#before ??= this.#statement.forwardView(this.#statement.view));
   }
 
+  /** Whether `finish` has work. */
   get wrote(): boolean {
-    return this.#written;
+    return this.#written || this.#watched != null;
   }
 
   get #follows(): boolean {
@@ -296,7 +320,10 @@ export class KeyMoves {
     // A row this statement wrote already left the key it began with when it was first written.
     const repeated = ({ rowId }: ChangedKey) => rowId > lastRow;
     if (this.stored.any || this.#written) await this.#moveEnds(table, changes, repeated);
-    if (!this.#follows) return;
+    if (!this.#follows) {
+      this.#watch(table, changes, repeated);
+      return;
+    }
     const expiresAt = Math.min(Number.MAX_SAFE_INTEGER, this.clock.now + this.clock.retentionMs);
     const added = changes
       .filter((change) => !repeated(change))
@@ -310,6 +337,57 @@ export class KeyMoves {
         expiresAt,
       }));
     await this.#steps(added, sizeOf, (part) => this.#writer().insert(part));
+  }
+
+  /** Holds changed keys for live results, which follow their rows without forwards too. */
+  #watch(table: TableDef, changes: ChangedKeys, repeated: (change: ChangedKey) => boolean): void {
+    if (this.#watched === undefined) {
+      const watched = this.#statement.watch();
+      this.#watched = watched === null ? null : { ...watched, keys: new Map() };
+    }
+    if (this.#watched === null || this.#watched.rekeys.runs === null) return;
+    const { feed, keys, rekeys } = this.#watched;
+    // Keys may change hands within one batch: all leave before any arrives.
+    const left = changes.map((change) => {
+      const name = byteString(change.fromRef);
+      const known = repeated(change) ? keys.get(name) : undefined;
+      if (known !== undefined) keys.delete(name);
+      return known;
+    });
+    for (const [k, { fromKey, from, to, toRef }] of changes.entries()) {
+      let key = left[k];
+      if (key === undefined) {
+        const bytes = WATCHED_KEY_BYTES + 2 * (from.length + to.length);
+        if (!feed.hold(bytes)) {
+          feed.release(rekeys.bytes);
+          rekeys.bytes = 0;
+          rekeys.runs = null;
+          keys.clear();
+          return;
+        }
+        rekeys.bytes += bytes;
+        key = { table, fromKey, from, to };
+      }
+      key.to = to;
+      keys.set(byteString(toRef), key);
+    }
+  }
+
+  /** The keys that no row holds any more, as `finish` keeps forwards. */
+  async #endWatch(): Promise<void> {
+    if (this.#watched == null || this.#watched.rekeys.runs === null) return;
+    const { feed, keys, rekeys } = this.#watched;
+    const runs = new KeyChangeRuns();
+    for (const { table, fromKey, from, to } of keys.values()) {
+      if ((await this.#statement.holders(table, fromKey)) === 0)
+        runs.add(table, () => primaryColumns(table), { from, to });
+      if (taskClock.due()) await yieldTask();
+    }
+    keys.clear();
+    rekeys.runs = runs.end();
+    const kept = Math.min(rekeys.bytes, rekeys.runs.length === 0 ? 0 : keyChangeBytes(rekeys.runs));
+    feed.release(rekeys.bytes - kept);
+    rekeys.bytes = kept;
   }
 
   /** The forwards that end at a row's old key end at its new one. */
@@ -356,6 +434,7 @@ export class KeyMoves {
 
   /** After the statement's last row and its checks. */
   async finish(): Promise<void> {
+    await this.#endWatch();
     if (!this.#written) return;
     const before = await this.#start();
     let { last } = before;

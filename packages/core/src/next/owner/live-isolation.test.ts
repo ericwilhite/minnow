@@ -8,7 +8,7 @@ it("bundles page live decoding, reconciliation and diagnostics without native wr
       sourcefile: "page-live-entry.ts",
       resolveDir: import.meta.dirname,
       contents: `
-        export { decodeLiveColumn } from "./live-column.js";
+        export { decodeLiveColumn } from "./live-keys.js";
         export { LiveRows } from "../live/rows.js";
         export { LiveState } from "../live/state.js";
         export { prepareLiveError } from "../live/errors.js";

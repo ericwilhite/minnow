@@ -1343,7 +1343,7 @@ export function gatherExactColumn(
 
 /** A NUMERIC whose digits, read as one integer, pass 128 bits (2^127 − 1: 39 digits) has no stored
  * form yet; PostgreSQL stores it. */
-function pastInt128(): UnsupportedPlanError {
+export function pastInt128(): UnsupportedPlanError {
   return new UnsupportedPlanError(
     "storing a NUMERIC value whose digits, without the decimal point, pass 2^127 − 1 (39 digits)",
     { construct: "numeric-past-128-bits" },

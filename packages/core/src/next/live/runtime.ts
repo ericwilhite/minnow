@@ -3,12 +3,9 @@
  * its complete cohort synchronously, executes at most eight at once and delivers together.
  */
 import { ownedController } from "../signals.js";
-import {
-  CHANGE_LISTENER_BYTES,
-  type ChangeFeed,
-  type CommittedChange,
-  type RekeyEffect,
-} from "../access/changes.js";
+import { CHANGE_LISTENER_BYTES, type ChangeFeed, type CommittedChange } from "../access/changes.js";
+import { keyChangeBytes, type KeyChangeRun } from "../access/key-changes.js";
+import { KEY_FORWARDS_TABLE_ID } from "../access/key-forwards.js";
 import { MemoryAdmissionError, stringBytes, type MemoryGovernor } from "../memory/governor.js";
 import { deterministicAdmissionError } from "../memory-values.js";
 import {
@@ -23,6 +20,7 @@ import type { FramePayload } from "../owner/frame.js";
 import type { WireColumnMeta, WireValue } from "../owner/protocol.js";
 import type { WireError } from "../owner/errors.js";
 import { prepareLiveError } from "./errors.js";
+import { KeyStream, type KeyStreamPeer } from "./key-stream.js";
 import {
   LIVE_ERROR_SCRATCH_BYTES,
   LIVE_REFUSAL_GRACE_MS,
@@ -33,7 +31,13 @@ export interface LiveDelivery {
   readonly version: number;
   readonly lsn: number;
   readonly reset: boolean;
-  readonly rekeys: readonly RekeyEffect[];
+  /**
+   * Keys changed since the last acknowledged result where no forwards are stored (retention 0), so
+   * that the page can follow its rows. Nobody is told of them as key changes.
+   */
+  readonly rekeys: readonly KeyChangeRun[];
+  /** The last key change the result shows: the connection's stream sent it before. */
+  readonly keysThrough: number;
   readonly columns: readonly WireColumnMeta[];
   readonly frames: readonly FramePayload[];
 }
@@ -115,6 +119,8 @@ class Entry {
     readonly error: (error: WireError, version: number) => void,
     readonly ended: () => void,
     readonly metadata: number,
+    /** The key changes of its connection, if that asked for them. */
+    readonly keys: () => KeyStream | null,
   ) {
     this.params = params;
   }
@@ -213,6 +219,8 @@ class Entry {
   }
 }
 const EMPTY_CAPTURE: readonly never[] = Object.freeze([]);
+/** A connection's key stream: its record, and the views it reads. */
+const KEY_STREAM_BYTES = 4096;
 /** The runtime's own base charge, held from construction until close. */
 const LIVE_RUNTIME_BASE_BYTES = 512;
 const F64_SCRATCH = new Float64Array(1);
@@ -466,10 +474,14 @@ function scheduleTurnTask(callback: () => void): () => void {
   };
 }
 
+/** The query would show key changes that its connection has no room for yet. */
+const waitsForKeys = (entry: Entry): boolean => entry.keys()?.waits === true;
+
 export class LiveRuntime {
   readonly #entries = new Set<Entry>();
   readonly #totals = new LiveTotals();
   readonly #byTable = new Map<number, Set<Entry>>();
+  readonly #keyStreams = new Set<KeyStream>();
   readonly #cache;
   readonly #stop: () => void;
   readonly #poll: ReturnType<typeof setInterval>;
@@ -547,8 +559,10 @@ export class LiveRuntime {
       throw error;
     }
     this.#poll = setInterval(() => {
+      for (const stream of this.#keyStreams) stream.poll(performance.now());
       if (this.#seen !== feed.probe() && !feed.hasPendingDispatch()) {
         this.#seen = feed.probe();
+        for (const stream of this.#keyStreams) stream.poke();
         for (const entry of this.#entries) {
           entry.dirty = true;
           entry.dependenciesKnown = false;
@@ -670,6 +684,7 @@ export class LiveRuntime {
     deliver: Entry["deliver"],
     error: Entry["error"],
     ended: Entry["ended"],
+    keys: Entry["keys"] = () => null,
   ): LiveHandle {
     if (this.#closed) throw new Error("Live runtime is closed");
     // Entry state and the bounded cohort/launcher continuations coexist with diagnostic scratch.
@@ -688,6 +703,7 @@ export class LiveRuntime {
         error,
         ended,
         metadata,
+        keys,
       );
       // Parameter capture is consumer code too; it cannot publish after retirement.
       // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- capture may have reentered close.
@@ -726,10 +742,57 @@ export class LiveRuntime {
       close: () => this.#closeEntry(entry),
     };
   }
+  /**
+   * Streams the key changes that follow `after` (null: the newest commit's) to one connection. The
+   * caller closes it.
+   */
+  openKeyStream(peer: KeyStreamPeer, after: number | null): KeyStream {
+    if (this.#closed) throw new Error("Live runtime is closed");
+    const { engine } = this;
+    if (engine.keyChanges === undefined) throw new TypeError("This engine records no key changes");
+    const view = engine.keyChanges.bind(engine);
+    this.#charge(KEY_STREAM_BYTES, "key changes");
+    let open = true;
+    const end = () => {
+      if (!open) return;
+      open = false;
+      this.#keyStreams.delete(stream);
+      this.#free(KEY_STREAM_BYTES);
+      this.#schedule();
+    };
+    const stream = new KeyStream(
+      {
+        view,
+        durable: (lsn) => engine.durable(lsn),
+        charge: (bytes) => {
+          if (this.#used + bytes > this.#limit || !this.#cache.charge(bytes)) return false;
+          this.#used += bytes;
+          return true;
+        },
+        free: (bytes) => {
+          this.#free(bytes);
+        },
+        resumed: () => {
+          this.#schedule(true);
+        },
+        ended: end,
+      },
+      peer,
+      after,
+    );
+    this.#keyStreams.add(stream);
+    stream.poke();
+    return stream;
+  }
   #invalidate(event: CommittedChange): void {
     if (event.lsn === this.#seen) return;
     const missed = event.previousLsn !== this.#seen;
     this.#seen = event.lsn;
+    if (missed || event.keyChanges) {
+      for (const stream of this.#keyStreams) stream.poke();
+      // A query that names a key depends on what that key leads to.
+      for (const entry of this.#byTable.get(KEY_FORWARDS_TABLE_ID) ?? []) entry.dirty = true;
+    }
     if (missed || event.catalog || event.replacement || event.unknown) {
       for (const entry of this.#entries) {
         entry.dirty = true;
@@ -763,7 +826,7 @@ export class LiveRuntime {
     if (!immediate && this.#cancelScheduledTask !== null) return;
     let hasReady = false;
     for (const entry of this.#entries) {
-      if (entry.dirty && entry.waiting === null) {
+      if (entry.dirty && entry.waiting === null && !waitsForKeys(entry)) {
         hasReady = true;
         break;
       }
@@ -914,7 +977,7 @@ export class LiveRuntime {
     // Per-entry metadata prepays this bounded cohort and eight worker continuations.
     const cohort: Entry[] = [];
     for (const entry of this.#entries) {
-      if (entry.dirty && entry.waiting === null) cohort.push(entry);
+      if (entry.dirty && entry.waiting === null && !waitsForKeys(entry)) cohort.push(entry);
     }
     const lsn = this.feed.probe();
     for (const entry of cohort) {
@@ -1058,6 +1121,7 @@ export class LiveRuntime {
         }
       };
       await Promise.all(Array.from({ length: Math.min(8, cohort.length) }, worker));
+      if (this.#keyStreams.size > 0) await this.#sendKeys(cohort);
       // All affected queries publish in one synchronous turn.
       for (const entry of cohort) {
         if (entry.closed) continue;
@@ -1070,7 +1134,6 @@ export class LiveRuntime {
         if (result === null) continue;
         const unchanged =
           !entry.errored &&
-          result.rekeys.length === 0 &&
           !result.reset &&
           (entry.retained !== null
             ? equal(entry.retained.columns, result.columns) &&
@@ -1152,6 +1215,23 @@ export class LiveRuntime {
       this.#sweeping = false;
       this.#schedule(true);
     }
+  }
+  /**
+   * Sends the key changes the results show before them. A result whose stream has no room for them
+   * is dropped: its query runs again when the stream goes on (`waitsForKeys`).
+   */
+  async #sendKeys(cohort: readonly Entry[]): Promise<void> {
+    await Promise.all(
+      cohort.map(async (entry) => {
+        const stage = entry.stage;
+        if (stage === null || (await entry.keys()?.sent(stage.keysThrough)) !== false) return;
+        if (entry.closed) return;
+        this.#free(entry.stageBytes);
+        entry.stageBytes = 0;
+        entry.stage = null;
+        entry.dirty = true;
+      }),
+    );
   }
   async #execute(
     entry: Entry,
@@ -1265,18 +1345,20 @@ export class LiveRuntime {
         if (snapshotDurable !== null) await snapshotDurable;
         entry.abort.signal.throwIfAborted();
       }
-      const historyCharge = 2048 + 2 * this.feed.historyBytes;
+      const keysThrough = (await session.lastKeyChange?.()) ?? 0;
+      const history = this.feed.rekeysSince(entry.acknowledgedLsn ?? -1, snapshotLsn);
+      const historyCharge = 2048 + 2 * keyChangeBytes(history.rekeys);
       this.#charge(
         historyCharge,
         "live result history",
         entry.metadata + entry.dependencyBytes + bytes,
       );
       bytes += historyCharge;
-      const history = this.feed.rekeysSince(entry.acknowledgedLsn ?? -1, snapshotLsn);
       entry.stage = {
         version: ++this.#version,
         lsn: snapshotLsn,
         ...history,
+        keysThrough,
         columns: plan.columns,
         frames,
       };
@@ -1345,6 +1427,7 @@ export class LiveRuntime {
     this.#unregisterLifetime?.();
     this.#unregisterLifetime = null;
     for (const entry of this.#entries) this.#closeEntry(entry);
+    for (const stream of this.#keyStreams) stream.close();
     this.#free(512);
     // Running cleanup still owns cache charges; unregister only removes eviction callbacks.
     this.#cache.unregister?.();

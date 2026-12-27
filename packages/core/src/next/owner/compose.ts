@@ -38,7 +38,9 @@ import { batchInputMinimumBytes } from "../exec/batch-input.js";
 import { keyTypes } from "../write/key-forwards.js";
 import { need } from "../write/bytes.js";
 import { keyUses, rewritten, withViews, type KeyUses } from "../lower/key-uses.js";
-import type { KeyForwards } from "../access/key-forwards.js";
+import { KEY_FORWARDS_TABLE_ID, type KeyForwards } from "../access/key-forwards.js";
+import type { MaybePromise } from "../access/key-index.js";
+import type { KeyChangeView } from "../live/key-stream.js";
 import { describeCatalog, catalogDescriptionBytes } from "./catalog-description.js";
 import { describeExplain, explainDescriptionBytes } from "./explain-description.js";
 import { StatementRules } from "../exec/statement-rules.js";
@@ -919,6 +921,19 @@ class ComposedEngine implements CatalogOwnerEngine {
     return prepared;
   }
 
+  keyChanges(): KeyChangeView {
+    const path = this.#options.writePath;
+    const pin = path.pin({ label: "key changes" });
+    return {
+      lsn: pin.observedLsn,
+      last: () => path.keyChanges.last(pin),
+      after: (ordinal, options) => path.keyChanges.after(pin, ordinal, options),
+      release: () => {
+        pin.release();
+      },
+    };
+  }
+
   durable(lsn: number): Promise<void> | null {
     if (this.#options.writePath.durability === "relaxed") return null;
     return this.#options.writePath.durable(lsn);
@@ -957,7 +972,13 @@ class ComposedEngine implements CatalogOwnerEngine {
 
   readSet(statement: PlannedStatement): readonly number[] {
     const lowered = statement.lowered;
-    return lowered.kind === "query" || lowered.kind === "modify" ? lowered.reads : [];
+    if (lowered.kind !== "query" && lowered.kind !== "modify") return [];
+    const { catalog, followsKeys } = this.#options.writePath;
+    // Also before there is a forward: the first one may concern it.
+    const follows =
+      followsKeys &&
+      (catalog.version !== statement.catalogVersion || this.keyUses(statement, catalog) !== null);
+    return follows ? [...lowered.reads, KEY_FORWARDS_TABLE_ID] : lowered.reads;
   }
 
   #live: LiveRuntime | null = null;
@@ -1228,6 +1249,7 @@ class ComposedEngine implements CatalogOwnerEngine {
       // The committed catalog's rules go with the engine, whether or not the write path closed.
       this.#rules.close();
       this.#plans.close();
+      this.#keyUses.close();
       for (const cache of this.#sessionPlans) cache.close();
       this.#sessionPlans.clear();
       await this.#options.closeStorage?.();
@@ -1506,6 +1528,11 @@ class ComposedSession implements EngineSession {
     if (this.#state !== "open") return;
     this.#snapshotTaken = true;
     if (this.#modes.readOnly && this.#tx === null) this.#transactionPin();
+  }
+
+  lastKeyChange(): MaybePromise<number> {
+    const pin = this.#readPin;
+    return pin === null ? 0 : this.#writePath().keyChanges.last(pin);
   }
 
   pinSnapshot(): void {

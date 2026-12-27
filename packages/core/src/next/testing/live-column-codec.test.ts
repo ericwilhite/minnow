@@ -10,7 +10,7 @@ import {
   OBJECT_OVERHEAD_BYTES,
 } from "../memory-values.js";
 import * as nativeMemory from "../memory/governor.js";
-import { decodeLiveColumn } from "../owner/live-column.js";
+import { decodeLiveColumn } from "../owner/live-keys.js";
 import { ProtocolError } from "../owner/protocol.js";
 import { StoreCorruptionError } from "../storage/contract.js";
 import type { PhysicalType } from "../types.js";

@@ -41,7 +41,6 @@ import {
 import { need } from "./bytes.js";
 import { WriteCredits } from "./credits.js";
 import { WritePathImpl } from "./engine.js";
-import type { Grant } from "../memory/governor.js";
 import { ViewIndex } from "./view.js";
 import { KeyDelta } from "./key-hash.js";
 import { MarkTable } from "./mark-table.js";
@@ -901,7 +900,7 @@ const changeStores = fc.record({
   lateIndex: fc.boolean(),
   /** The rows flushed to durable groups before the changes. */
   flushed: fc.boolean(),
-  /** A change feed is open: updates and deletes capture their primary keys' re-keys. */
+  /** A change feed is open. */
   rekeys: fc.boolean(),
   changes: fc.array(change, { minLength: 1, maxLength: 4 }),
 });
@@ -1149,16 +1148,6 @@ async function changeHistory(s: ChangeStore): Promise<string[]> {
           readTally.kind = `${c.kind}, ${String(located.length)} rows`;
         }
       }
-      const undo = (tx as unknown as { undo: Undo[] }).undo;
-      if (
-        undo.some(
-          (entry) =>
-            entry.kind === "deletes" &&
-            Array.isArray(entry.liveRekeys) &&
-            entry.liveRekeys.some((effect) => effect !== null && effect !== "reset"),
-        )
-      )
-        writerSteps.reach("a re-key capture taken");
       await (
         await tx.commit(null)
       ).durable;
@@ -1255,30 +1244,6 @@ for (const seed of seedsFor("next-live-key-writer-steps", [0x7c11, 0x7c12, 0x7c1
   }, 1_800_000);
 
 /**
- * Seed 0x7c11's counterexample, pinned: a one-row DELETE with a change feed open. Its re-key
- * capture took 13,366 B from the row account on demand inside the delete's step, 2,362 B past the
- * step's hold; the capture's capped need is now reserved beside the step (`#reserveRekeys`).
- */
-it("keeps a one-row DELETE's live re-key capture within its step's hold", async () => {
-  writerSteps.beginHistory();
-  expect(
-    await changeHistory({
-      keyWidth: 1,
-      widths: [1000],
-      rows: 1,
-      memtableRows: undefined,
-      referenced: false,
-      cascade: false,
-      ordered: false,
-      lateIndex: false,
-      flushed: false,
-      rekeys: true,
-      changes: [{ kind: "delete", count: 1, width: 0 }],
-    }),
-  ).toEqual([]);
-}, 60_000);
-
-/**
  * A DELETE of more parents than are put in row order in place, whose two keys each refuse nothing:
  * the lists that merge the two keys' checks are the statement's own working memory, and held too.
  */
@@ -1352,174 +1317,6 @@ it("holds what puts a large DELETE's checks of two referenced keys in row order"
     await h.close();
   }
 }, 60_000);
-
-const reservations = fc.record({
-  kind: fc.constantFrom<"delete" | "update">("delete", "update"),
-  rows: fc.integer({ min: 1, max: 40 }),
-  keyWidth: fc.integer({ min: 1, max: 64 }),
-  /** Once the change's step is admitted, the row account keeps only that step's hold, the
-   * writer's idle accounts are spent, and another holder takes every free byte. */
-  squeeze: fc.boolean(),
-});
-
-/**
- * A live re-key capture is optional and never delays or fails a write: its capped need is reserved
- * beside its step when the memory is there at once (`EngineHooks.reserveBeside`, which never waits),
- * and the capture taken; otherwise the step runs alone and every row resets, as a refused capture
- * always has. The write is the same either way, and nothing waits for the capture.
- */
-for (const seed of seedsFor("next-live-rekey-reservation", [0x7c21, 0x7c22]))
-  it(`takes a live re-key capture beside its step, or resets its rows when the memory is not there (seed ${String(seed)})`, async () => {
-    await fc.assert(
-      fc.asyncProperty(reservations, async (s) => {
-        writerSteps.beginHistory();
-        const h = new Harness("strict", "sim", undefined, undefined, { merges: { mode: "off" } });
-        const path = await h.open();
-        const governor = h.governor;
-        const engine = WritePathImpl.prototype as unknown as {
-          admit: (...args: unknown[]) => unknown;
-          stepStored: (step?: object) => void;
-          reserveBeside: (bytes: number) => boolean;
-        };
-        const credits = WriteCredits.prototype as unknown as {
-          holdRowsWhileWaiting: (this: WriteCredits, bytes: number) => () => void;
-        };
-        const saved = {
-          admit: engine.admit,
-          stepStored: engine.stepStored,
-          reserveBeside: engine.reserveBeside,
-          hold: credits.holdRowsWhileWaiting,
-        };
-        // The newest step hold's floor on the row account (`WriteCredits.rowWaitFloor`).
-        let floor = 0;
-        let tookAll = false;
-        let other: Grant | null = null;
-        const undo: Array<() => void> = [];
-        const reserved: boolean[] = [];
-        const ease = () => {
-          other?.close();
-          other = null;
-          for (const step of undo.splice(0)) step();
-        };
-        try {
-          void path.changes;
-          let t = 0;
-          await autocommit(path, async (st) => {
-            t =
-              (
-                await st.changeCatalog({
-                  kind: "createTable",
-                  table: tableInput("t", [column("id", TEXT, false), column("n", INT)]),
-                })
-              ).id ?? 0;
-          });
-          const ids = Array.from({ length: s.rows }, (_, r) => r);
-          await autocommit(path, (st) =>
-            st
-              .table(t)
-              .insert(
-                batch(texts(ids.map((r) => `${String(r)}:`.padEnd(s.keyWidth, "k"))), ints(ids)),
-                null,
-              ),
-          );
-          const n = need(path.catalog.table(t)?.columns[1]).id;
-          const tx = await path.begin();
-          const st = tx.statement({ rules });
-          const located = (await locatedRowsOf(st.view, t, 1)).map((row) => row.locator);
-          let squeezed = false;
-          credits.holdRowsWhileWaiting = function (bytes) {
-            floor = this.rows.allocated + this.rows.loaned + bytes;
-            return saved.hold.call(this, bytes);
-          };
-          engine.admit = function (this: unknown, ...args: unknown[]) {
-            const admitted = saved.admit.apply(this, args);
-            const squeeze = () => {
-              if (!s.squeeze || squeezed) return;
-              squeezed = true;
-              const [rows, , commits, merge] = path.writerHoldings().grants;
-              const beyond = need(rows).held - floor;
-              if (beyond > 0) need(rows).release(beyond);
-              for (const grant of [commits, merge]) {
-                if (grant === undefined) continue;
-                const idle = grant.held - grant.allocated - grant.loaned;
-                if (idle > 0 && grant.allocate(idle)) undo.push(() => grant.free(idle));
-              }
-              other = governor.tryAdmit({
-                label: "another holder",
-                minimumBytes: governor.capBytes - governor.reserveBytes - governor.usedBytes,
-                spillable: false,
-              });
-              tookAll = other !== null;
-            };
-            if (admitted instanceof Promise) return admitted.then(squeeze);
-            squeeze();
-            return admitted;
-          };
-          engine.stepStored = function (this: unknown, step?: object) {
-            saved.stepStored.call(this, step);
-            ease();
-          };
-          engine.reserveBeside = function (this: unknown, bytes: number) {
-            const result = saved.reserveBeside.call(this, bytes);
-            reserved.push(result);
-            return result;
-          };
-          const waitsBefore = path.maintenance.rowWaits;
-          try {
-            if (s.kind === "delete") await st.table(t).delete(batch(locators(located, t)), null);
-            else
-              await st
-                .table(t, { assigned: [n] })
-                .update(batch(locators(located, t), ints(ids.map((r) => r + 1))), null);
-            await st.end();
-          } catch (error) {
-            st.rollback();
-            tx.rollback();
-            throw error;
-          }
-          // Every row's capture; a record whose rows were reset together says so once.
-          const captures = (tx as unknown as { undo: Undo[] }).undo.flatMap((entry): unknown[] => {
-            if (entry.kind !== "deletes") return [];
-            const { liveRekeys } = entry;
-            return entry.rowIds.map((_, k) =>
-              typeof liveRekeys === "string" ? liveRekeys : liveRekeys?.[k],
-            );
-          });
-          await (
-            await tx.commit(null)
-          ).durable;
-          expect(path.maintenance.rowWaits - waitsBefore, "nothing waited").toBe(0);
-          expect(captures).toHaveLength(s.rows);
-          if (s.squeeze) {
-            expect(tookAll, "another holder took every free byte").toBe(true);
-            expect(reserved, "the reservation was refused at once").toEqual([false]);
-            expect(captures.every((capture) => capture === "reset")).toBe(true);
-            writerSteps.reach("a re-key reservation refused, the rows reset");
-          } else {
-            expect(reserved, "the reservation was taken").toEqual([true]);
-            expect(captures[0], "the first row's capture").not.toBe("reset");
-            writerSteps.reach("a re-key capture taken");
-          }
-          const view = path.pin();
-          try {
-            const now = (await rowsOf(view, t)).map((row) => Number(row[1])).sort((a, b) => a - b);
-            expect(now).toEqual(s.kind === "delete" ? [] : ids.map((r) => r + 1));
-          } finally {
-            view.release();
-          }
-          expect(path.failure).toBeNull();
-        } finally {
-          engine.admit = saved.admit;
-          engine.stepStored = saved.stepStored;
-          engine.reserveBeside = saved.reserveBeside;
-          credits.holdRowsWhileWaiting = saved.hold;
-          ease();
-          await h.close();
-        }
-      }),
-      { seed, numRuns: 12 },
-    );
-  }, 600_000);
 
 /**
  * The writer goes back to its first 4 KiB once a step's keys are used (write/transaction.ts
@@ -1800,56 +1597,6 @@ for (const route of ["an index's key", "a foreign key's child key"] as const)
       await h.close();
     }
   }, 120_000);
-
-/**
- * A re-key (write/live-rekeys.ts `captureRekey`, while a change feed is open) encodes a deleted or
- * updated row's primary key into the same live key batch, without `#encode`: it too leaves the
- * writer at its first 4 KiB. A DELETE of a row whose text primary key is 12,000 characters grew it
- * to 16 KiB, which stayed allocated between statements (16,644 B for its resident 4,356).
- */
-it("keeps no grown key writer after a re-key", async () => {
-  const h = new Harness("strict", "sim", undefined, undefined, { merges: { mode: "off" } });
-  try {
-    const path = await h.open();
-    void path.changes;
-    let table = 0;
-    await autocommit(path, async (st) => {
-      table =
-        (
-          await st.changeCatalog({
-            kind: "createTable",
-            table: tableInput("t", [column("k", TEXT, false), column("v", INT)]),
-          })
-        ).id ?? 0;
-    });
-    const key = "k".repeat(12_000);
-    await autocommit(path, (st) => st.table(table).insert(batch(texts([key]), ints([1])), null));
-    const view = path.pin();
-    const out = { probes: new Int32Array(1), locators: new Float64Array(1), count: 0 };
-    const keys = new KeyBatch({ allocate: () => true, free: () => undefined });
-    try {
-      encodeKeyBatch(
-        "equality",
-        [{ vector: texts([key]), direction: "asc", nulls: "first" }],
-        { length: 1, selection: null },
-        keys,
-      );
-      await view.index(table, path.catalog.table(table)?.primaryKey ?? 0).probe(keys, out);
-    } finally {
-      keys.close();
-      view.release();
-    }
-    expect(out.count, "the row is found").toBe(1);
-    await autocommit(path, (st) =>
-      st.table(table).delete(batch(locators([out.locators[0] ?? 0], table)), null),
-    );
-    expect(path.keys.retainedBytes, "what the batch keeps between statements").toBe(
-      path.keys.residentBytes,
-    );
-  } finally {
-    await h.close();
-  }
-}, 60_000);
 
 it("reaches the live key batch states it checks", () => {
   reach.assertReached();

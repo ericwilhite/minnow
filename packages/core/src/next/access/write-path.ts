@@ -313,6 +313,8 @@ export interface WritePath {
    * follows none (`keyForwardRetentionMs` 0).
    */
   keyForwards(snapshot: Snapshot): KeyForwards | null;
+  /** Whether it follows old keys at all (`keyForwardRetentionMs` above 0). */
+  readonly followsKeys: boolean;
   /** Whether a snapshot may have some: false in a database that never changed a key. */
   readonly hasKeyForwards: boolean;
   /** Waits for the writer slot (FIFO) and for backpressure. */

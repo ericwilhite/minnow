@@ -1,6 +1,5 @@
 import { sharedSignal } from "../signals.js";
-import { captureRekey, LIVE_REKEY_TRANSACTION_BYTES, rekeyBytes } from "./live-rekeys.js";
-import type { RekeyEffect } from "../access/changes.js";
+import type { ChangeFeed, StatementRekeys } from "../access/changes.js";
 import { ftsMutationScan } from "./fts-undo.js";
 import type { FtsClaimSeal } from "./fts-renderer.js";
 import { pauseIfDue, sortInSlices, taskClock, yieldTask } from "../task.js";
@@ -206,7 +205,8 @@ export interface EngineHooks {
   readonly forwarding?: { readonly retentionMs: number; now(): number };
   /** Gives the forwards table its storage, once. */
   ensureForwards?(): void;
-  readonly liveRekeys?: boolean;
+  /** The feed of commits, once somebody watches it. */
+  readonly watched?: ChangeFeed | null;
   prepareNativeStep?(
     statement: StatementImpl,
     bytes: number,
@@ -300,9 +300,6 @@ export interface EngineHooks {
    * (`step`), it ends nothing once a later step was admitted: a statement rolled back while its step
    * was admitted reaches here after the next statement's step began. */
   stepStored?(step?: object): void;
-  /** Holds `bytes` more beside the admitted step, or a native command's prepared row step, when
-   * they fit at once; false otherwise (never waits). */
-  reserveBeside?(bytes: number): boolean;
   /** Begins the step `step` of `bytes` rows when they fit at once; false otherwise (never waits):
    * for working memory its statement can do without. `stepStored` ends it, as any other. */
   admitAtOnce?(bytes: number, step: object): boolean;
@@ -402,6 +399,13 @@ export type Undo =
       readonly statement: number;
       readonly sequenceId: number;
       readonly previous: TxSequenceOverlay | undefined;
+    }
+  | {
+      /** Keys a statement changed, for the feed: undone by giving their memory back. */
+      readonly kind: "rekeys";
+      readonly statement: number;
+      readonly rekeys: StatementRekeys;
+      readonly feed: ChangeFeed | null | undefined;
     };
 
 /** What a commit's `publishedRows` effect names for one table (the engine's staging). */
@@ -440,13 +444,6 @@ function checkBatchValues(batch: Batch, first: number, names: (k: number) => str
   }
 }
 
-/** What a live re-key capture may still take (`left`), and an UPDATE's scratch, both allocated in
- * the row account by the step that reserved them (`#reserveRekeys`). */
-interface RekeyCredit {
-  left: number;
-  scratch: number;
-}
-
 /** Work an insert's first step runs before its rows, admitted with them: an UPDATE chunk's delete
  * half and parent-key checks (`#update`). `growth` prices the delete and insert together. */
 interface StepPrefix {
@@ -482,7 +479,6 @@ export class TransactionImpl implements WriteTransaction {
   /** Count of `"delta"` undo entries lacking `uniformOwn: true` (`#ownPutsOrOthers` O(1) fast path). */
   nonUniformDeltaUndos = 0;
   #ftsUndoBytes = 0;
-  liveRekeyBytes = 0;
   /** Per table id: number of catalog undo entries in `undo` touching that table (O(1) staging epoch). */
   readonly tableCatalogEpoch = new Map<number, number>();
   /** Per memtable: single catalog epoch of its tx rows/indexDeltas, or -1 if mixed across epochs. */
@@ -746,12 +742,6 @@ export class TransactionImpl implements WriteTransaction {
     else if (entry.kind === "catalog") this.#catalogUndos--;
     else if (entry.kind === "freeze" && entry.created.built !== null)
       this.#touchedBuilds.delete(entry.created.built);
-    if (entry.kind === "deletes" && Array.isArray(entry.liveRekeys))
-      for (const effect of entry.liveRekeys as ReadonlyArray<RekeyEffect | "reset" | null>) {
-        if (effect === null || effect === "reset") continue;
-        this.hooks.shared.budget.free(effect.bytes);
-        this.liveRekeyBytes -= effect.bytes;
-      }
     if (entry.kind === "delta" && entry.uniformOwn !== true) this.nonUniformDeltaUndos--;
     undoEntry(this, entry);
     if (entry.kind === "rows" && entry.ftsKeyed !== undefined) this.releaseFtsRowUndo();
@@ -838,8 +828,6 @@ export class TransactionImpl implements WriteTransaction {
       this.#touchedBuilds.clear();
       this.nonUniformDeltaUndos = 0;
       this.stageRefused = null;
-      this.hooks.shared.budget.free(this.liveRekeyBytes);
-      this.liveRekeyBytes = 0;
       this.hooks.shared.budget.free(this.#ftsUndoBytes);
       this.#ftsUndoBytes = 0;
       this.state = "committed";
@@ -1265,6 +1253,9 @@ function undoEntry(tx: TransactionImpl, entry: Undo): void {
       break;
     case "sequenceReset":
       tx.hooks.undoSequenceReset(entry.sequenceId, entry.previous);
+      break;
+    case "rekeys":
+      entry.feed?.release(entry.rekeys.bytes);
       break;
   }
 }
@@ -2001,6 +1992,13 @@ export class StatementImpl implements Statement {
           nonUnique(need(primaryIndex(table))),
           statement.current().internalTable(table.id),
         ).countRange(key, 0, key.length),
+      watch: () => {
+        const feed = statement.tx.hooks.watched;
+        // Somebody may watch before this transaction commits: their results then start over.
+        const rekeys: StatementRekeys = { runs: feed == null ? null : [], bytes: 0 };
+        statement.tx.pushUndo({ kind: "rekeys", statement: statement.ordinal, rekeys, feed });
+        return feed == null ? null : { feed, rekeys };
+      },
       get forwardWriter() {
         statement.tx.hooks.ensureForwards?.();
         return statement.nativeForwards ?? statement.table(KEY_FORWARDS_TABLE_ID).forwards;
@@ -2009,7 +2007,7 @@ export class StatementImpl implements Statement {
   }
 
   get changesWatched(): boolean {
-    return this.tx.hooks.liveRekeys !== false;
+    return this.tx.hooks.watched != null;
   }
 
   get catalog(): Catalog {
@@ -4750,7 +4748,6 @@ export class TableWriterImpl implements TableWriter {
       }
     }
     signal.throwIfAborted();
-    const liveStart = this.statement.tx.undo.length;
     if (oldRowId !== null) {
       const pin = this.statement.readOwn();
       try {
@@ -4790,126 +4787,9 @@ export class TableWriterImpl implements TableWriter {
       );
     }
     signal.throwIfAborted();
-    // Its prepared row step is still held (`reserveCommandRows`): the capture's credit is reserved
-    // beside it (`WriteCredits.extendRowStep`).
-    if (event !== "insert" && old && oldRowId !== null) {
-      const credit = this.#reserveRekeys(1, 0);
-      try {
-        if (event === "update" && next)
-          this.#captureLiveRekeys(
-            old.columns,
-            next.columns,
-            [oldRowId],
-            liveStart,
-            [need<number>(inserted)],
-            "update",
-            credit,
-          );
-        if (event === "delete")
-          this.#captureLiveRekeys(
-            old.columns,
-            old.columns,
-            [oldRowId],
-            liveStart,
-            [oldRowId],
-            "delete",
-            credit,
-          );
-      } finally {
-        this.#retireRekeys(credit);
-      }
-    }
     if (event !== "insert" && this.tableId !== KEY_FORWARDS_TABLE_ID)
       this.statement.noteFtsMutation(this.tableId, event);
     return inserted;
-  }
-
-  #captureLiveRekeys(
-    old: readonly Vector[],
-    next: readonly Vector[],
-    rowIds: readonly number[],
-    start: number,
-    nextRowIds: readonly number[] | null,
-    kind: "update" | "delete",
-    credit: RekeyCredit | null,
-  ): void {
-    const tx = this.statement.tx;
-    if (!tx.hooks.liveRekeys) return;
-    // From the credit its step reserved and allocated (`#reserveRekeys`), never the row account:
-    // what it captures stays allocated there until the transaction ends (`undoTo`, `commit`).
-    const budget = {
-      allocate: (bytes: number) => {
-        if (credit === null || bytes > credit.left) return false;
-        if (tx.liveRekeyBytes + bytes > LIVE_REKEY_TRANSACTION_BYTES) return false;
-        credit.left -= bytes;
-        tx.liveRekeyBytes += bytes;
-        return true;
-      },
-      free: (bytes: number) => {
-        tx.liveRekeyBytes -= bytes;
-        if (credit !== null) credit.left += bytes;
-      },
-    };
-    // The records this chunk's steps made, in its row order.
-    let row = 0;
-    for (let at = start; at < tx.undo.length && row < rowIds.length; at++) {
-      const record = tx.undo[at];
-      if (record?.kind !== "deletes" || record.tableId !== this.tableId) continue;
-      if (nextRowIds === null || credit === null) {
-        record.liveRekeys = "reset";
-        row += record.rowIds.length;
-        continue;
-      }
-      const effects: Array<RekeyEffect | "reset" | null> = [];
-      record.liveRekeys = effects;
-      // One row past the bound resets the whole transaction's history (access/changes.ts), so no
-      // row after it is worth its two encoded keys.
-      let last: RekeyEffect | "reset" | null = null;
-      for (let k = 0; k < record.rowIds.length; k++, row++) {
-        if (last !== "reset")
-          last = captureRekey(
-            this.def,
-            old,
-            next,
-            row,
-            need(rowIds[row]),
-            need(nextRowIds[row]),
-            this.#keys,
-            budget,
-            kind,
-          );
-        effects.push(last);
-      }
-    }
-  }
-
-  /**
-   * The credit a live re-key capture of `rows` rows draws from (`#captureLiveRekeys`), with an
-   * UPDATE's `scratch` (its new row ids): held beside the running step and allocated there
-   * (`EngineHooks.reserveBeside`), so the capture grows nothing outside one (LIVE_KEY_WRITER_UNSTEPPED:
-   * it grew the row account on demand, up to `LIVE_REKEY_TRANSACTION_BYTES` a transaction). The
-   * capped need: what the rows can capture or the transaction's cap has left, whichever is less.
-   * Null, so every row resets, when no change feed is open (no capture runs), or the step's
-   * memory cannot take it at once. `#retireRekeys` gives back what it did not keep. The accepted
-   * effects still count against the transaction's memory until rollback or commit.
-   */
-  #reserveRekeys(rows: number, scratch: number): RekeyCredit | null {
-    const tx = this.statement.tx;
-    if (!tx.hooks.liveRekeys) return null;
-    const capture = Math.min(
-      rows * rekeyBytes(this.def),
-      Math.max(0, LIVE_REKEY_TRANSACTION_BYTES - tx.liveRekeyBytes),
-    );
-    const bytes = capture + scratch;
-    if (tx.hooks.reserveBeside?.(bytes) !== true) return null;
-    if (!tx.hooks.shared.budget.allocate(bytes)) return null;
-    return { left: capture, scratch };
-  }
-
-  #retireRekeys(credit: RekeyCredit | null): void {
-    if (credit === null) return;
-    this.statement.tx.hooks.shared.budget.free(credit.left + credit.scratch);
-    credit.left = credit.scratch = 0;
   }
 
   #checkShape(columns: readonly Vector[], offset: number, columnIds: readonly number[]): void {
@@ -5218,13 +5098,11 @@ export class TableWriterImpl implements TableWriter {
     replaced?: ReplacedRows,
     /** Work the rows' first step runs before them, charged with it (`#update`'s delete half). */
     prefix?: StepPrefix,
-    /** Optional work once the last step has stored its rows, before its hold is released. */
-    finished?: () => void,
   ): MaybePromise<void> {
     this.statement.checkLegacyWrite();
     return this.statement.after(this.#advanceIdentities(columns, rows, count), () =>
       this.statement.after(this.#prepareKeyLimits(this.def.indexes, columns, rows, 0, count), () =>
-        this.#insertPreparedRows(columns, rows, count, replaced, prefix, finished),
+        this.#insertPreparedRows(columns, rows, count, replaced, prefix),
       ),
     );
   }
@@ -5235,13 +5113,8 @@ export class TableWriterImpl implements TableWriter {
     count: number,
     replaced?: ReplacedRows,
     prefix?: StepPrefix,
-    finished?: () => void,
   ): MaybePromise<void> {
-    const runStep = (
-      plan: RowPlan,
-      stepPrefix: StepPrefix | undefined,
-      stepFinished: (() => void) | undefined,
-    ): MaybePromise<void> => {
+    const runStep = (plan: RowPlan, stepPrefix: StepPrefix | undefined): MaybePromise<void> => {
       const step = {};
       return settle(
         this.#admitStep(columns, plan, step, stepPrefix),
@@ -5252,12 +5125,7 @@ export class TableWriterImpl implements TableWriter {
           this.#stored(step, () =>
             this.statement.guard(() => {
               const prefixed = stepPrefix?.run();
-              const doInsert = () => {
-                const stored = this.#insertRows(columns, plan, false, undefined, 0, replaced);
-                return stepFinished === undefined
-                  ? stored
-                  : this.statement.after(stored, stepFinished);
-              };
+              const doInsert = () => this.#insertRows(columns, plan, false, undefined, 0, replaced);
               return prefixed instanceof Promise
                 ? prefixed.then(() => this.statement.guard(doInsert))
                 : doInsert();
@@ -5273,7 +5141,7 @@ export class TableWriterImpl implements TableWriter {
         count <= 1 ||
         !stepCharges.wideKeys(this.#step, columns, plan)
       ) {
-        return runStep(plan, prefix, finished);
+        return runStep(plan, prefix);
       }
     }
     // Keep ordinary batches unchanged. Wide borrowed input is admitted and staged in byte
@@ -5300,7 +5168,7 @@ export class TableWriterImpl implements TableWriter {
           // The first slice's step carries the prefix.
           const first = prefix;
           prefix = undefined;
-          const pending = runStep(plan, first, offset === count ? finished : undefined);
+          const pending = runStep(plan, first);
           if (pending instanceof Promise) return pending.then(next);
           if (offset < count && taskClock.due(WRITE_SLICE_MS)) return yieldTask().then(next);
         }
@@ -6530,8 +6398,6 @@ export class TableWriterImpl implements TableWriter {
       : rules?.generate(batch, columnIds);
     return this.statement.after(generated, () =>
       this.statement.after(this.#validate(columns, all, rowIds.length, columnIds), () => {
-        const tx = this.statement.tx;
-        const liveStart = tx.undo.length;
         const removal: stepCharges.DeleteStep = {
           old,
           next: columns,
@@ -6587,38 +6453,6 @@ export class TableWriterImpl implements TableWriter {
                   },
                   run: () => remove(removal.plan),
                 },
-            tx.hooks.liveRekeys
-              ? () => {
-                  // No optional credit is taken before the last mandatory row slice. Recover the
-                  // new row ids from the append undo instead of retaining scratch across slices.
-                  const credit = this.#reserveRekeys(rowIds.length, 64 + 16 * rowIds.length);
-                  try {
-                    const nextRowIds = credit === null ? null : new Array<number>(rowIds.length);
-                    if (nextRowIds !== null) {
-                      let at = rowIds.length;
-                      // A contiguous append may have extended an undo entry from an earlier chunk.
-                      // The log above that entry can hold one entry for each row updated before.
-                      for (let i = this.#lastRowsUndo; i >= 0 && at > 0; i--) {
-                        const entry = tx.undo[i];
-                        if (entry?.kind !== "rows" || entry.tableId !== this.tableId) continue;
-                        for (let j = entry.count - 1; j >= 0 && at > 0; j--)
-                          nextRowIds[--at] = entry.memtable.firstRowId + entry.before + j;
-                      }
-                    }
-                    this.#captureLiveRekeys(
-                      old,
-                      columns,
-                      rowIds,
-                      liveStart,
-                      nextRowIds,
-                      "update",
-                      credit,
-                    );
-                  } finally {
-                    this.#retireRekeys(credit);
-                  }
-                }
-              : undefined,
           ),
         );
         return this.statement.after(added, () => {
@@ -6864,7 +6698,6 @@ export class TableWriterImpl implements TableWriter {
           plan: { rows: null, from: 0, count: rowIds.length },
           referenced: this.#referenced,
         };
-        const liveStart = this.statement.tx.undo.length;
         const slices = this.#deleteSlices(removal);
         const removed = this.#deleteSteps(removal, rowIds, slices, (plan, k) =>
           this.statement.after(
@@ -6896,15 +6729,8 @@ export class TableWriterImpl implements TableWriter {
                           next: null,
                         });
                 }
-              if (k < slices.length - 1) return;
-              // Every row's re-key, in the last step, once all its tombstones are in.
-              const credit = this.#reserveRekeys(rowIds.length, 0);
-              try {
-                this.#captureLiveRekeys(old, old, rowIds, liveStart, rowIds, "delete", credit);
-              } finally {
-                this.#retireRekeys(credit);
-              }
-              if (rowIds.length > 0) this.statement.noteFtsMutation(this.tableId, "delete");
+              if (k === slices.length - 1 && rowIds.length > 0)
+                this.statement.noteFtsMutation(this.tableId, "delete");
             },
           ),
         );
