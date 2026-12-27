@@ -797,7 +797,7 @@ export class UpsertWriter implements Operator {
     const updated = this.scope
       ? await this.scope.withPrevalidated(this.table.id, update)
       : await update();
-    if (updated > 0) this.#hooks?.after("update", current, next);
+    if (updated > 0) await this.#hooks?.after("update", current, next);
     const affected = [...next, ...proposed.slice(n)];
     if (this.#project) await this.#project.emit({ length: 1, selection: null, columns: affected });
     this.context.arena.retireVarlen();
@@ -840,7 +840,7 @@ export class UpsertWriter implements Operator {
       const kind = this.#conflicts.kinds[0];
       if (kind === ConflictKind.none) {
         await this.#insertRun(proposed.slice(0, n), proposed, 1, null);
-        this.#hooks?.after("insert", null, proposed.slice(0, n));
+        await this.#hooks?.after("insert", null, proposed.slice(0, n));
         this.context.arena.retireVarlen();
         this.scope?.retire(this.table.id);
       } else {

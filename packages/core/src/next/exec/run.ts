@@ -656,13 +656,14 @@ export class QueryRuntime {
     return await grant.borrowRequired(missing, signal);
   }
   /**
-   * Waits for what `grant` lacks of `bytes` for a required step of a write, as the write's row
-   * reads do: beside all that the statement keeps, and refused where nothing could serve it. False
-   * then, and for a read, which starts over instead (`owner/starting-over.ts`).
+   * Waits for what `grant` lacks of `bytes` for a required step of a write or of a query that runs
+   * for one, as the write's row reads do: beside all that the statement keeps, and refused where
+   * nothing could serve it. False then, and for a read outside a write, which starts over instead
+   * (`owner/starting-over.ts`).
    */
   async waitForRequiredStep(grant: Grant, bytes: number): Promise<boolean> {
+    if (writerOf(this.request) === null) return false;
     const { statement } = this.request;
-    if (statement === null) return false;
     let account = grant;
     while (account instanceof DeferredGrant && account.inner !== null) account = account.inner;
     if (account instanceof ReservedGrant) account = account.extra;
@@ -676,7 +677,7 @@ export class QueryRuntime {
         label,
         grants: [{ label, minimumBytes, spillable: false }],
         signal: this.signal,
-        holdings: () => statement.waitingHoldings?.() ?? this.heldWhileWaiting(),
+        holdings: () => statement?.waitingHoldings?.() ?? this.heldWhileWaiting(),
       });
       return credit !== undefined && this.governor.transferCredit(credit, account, minimumBytes);
     } catch (error) {

@@ -434,8 +434,8 @@ written by 0.x or a beta are refused and left unchanged.
   until the commit is stored, and the next query sees what it rested on. No stored data was wrong.
 - **Small writes beside loading live queries (`@minnowdb/core`).** An `upsert()` of one row could be
   refused with a retryable memory error (`53200`) while two or more live queries were loading, even
-  on tiny tables. So could the key and foreign key checks of other writes, and a write inside a
-  transaction beside many live queries. They now wait for memory, as the rest of the write already did.
+  on tiny tables. So could the key and foreign key checks of other writes, a write inside a
+  transaction beside many live queries, and a write that fires row triggers. They now wait for memory, as the rest of the write already did.
 - **Wrong totals over a join (`@minnowdb/core`).** In all three betas, an aggregate over a join could
   return a wrong result when it read exactly two columns of one table, an `INTEGER` and a
   `DOUBLE PRECISION`. No stored value was wrong.

@@ -6,7 +6,7 @@
  * nothing could serve is refused with 53200. PostgreSQL: a statement has its effect once, or none.
  *
  * Another holder takes every free byte whenever the statement reads its next rows, or whenever one
- * of its steps takes room for a wide value.
+ * of its steps takes room.
  */
 import { afterEach, expect, it, vi } from "vitest";
 import { BatchInputSource } from "../exec/batch-input.js";
@@ -94,12 +94,12 @@ function starve<K extends string>(
 const undo: Array<() => void> = [];
 const starveRows = (governor: Governor, ms: number) =>
   starve(governor, ms, BatchInputSource.prototype, "next");
-const starveSteps = (governor: Governor, ms: number) => {
+const starveSteps = (governor: Governor, ms: number, least = 32_768) => {
   const grant = governor.tryAdmit({ label: "any grant", minimumBytes: 1, spillable: true });
   if (grant === null) throw new Error("nothing is free");
   grant.close();
   const prototype = Object.getPrototypeOf(grant) as Pick<Grant, "allocate">;
-  return starve(governor, ms, prototype, "allocate", (bytes: number) => bytes >= 32_768);
+  return starve(governor, ms, prototype, "allocate", (bytes: number) => bytes >= least);
 };
 
 afterEach(() => {
@@ -110,9 +110,10 @@ const WIDE = "w".repeat(200_000);
 const row = (id: number, pad: string) => ({ id, pad });
 const rowsOf = async (db: MinnowDatabaseClient, sql: string) => (await db.query(sql)).tuples();
 
+type Db = Pick<MinnowDatabaseClient, "execute" | "insert" | "upsert">;
 const WRITES = {
-  insert: (db: Pick<MinnowDatabaseClient, "insert">) => db.insert("t", [row(1, WIDE)]),
-  upsert: (db: Pick<MinnowDatabaseClient, "upsert">) => db.upsert("t", [row(1, WIDE)]),
+  insert: (db: Db) => db.insert("t", [row(1, WIDE)]),
+  upsert: (db: Db) => db.upsert("t", [row(1, WIDE)]),
 } as const;
 const names = Object.keys(WRITES) as Array<keyof typeof WRITES>;
 
@@ -227,6 +228,52 @@ for (const [sql, rows] of Object.entries(STEPS))
       expect(taken).toBeGreaterThan(0);
       expect(await rowsOf(db, "SELECT id, length(pad) FROM t ORDER BY id")).toEqual(rows);
       expect(await rowsOf(db, "SELECT id FROM log")).toEqual([[-1]]);
+    } finally {
+      await close();
+    }
+  });
+
+// Statements that go row by row: what their AFTER triggers keep, and a body that runs a query.
+const ROW_BY_ROW = {
+  "UPDATE with a body that asks": (tx: Db) => tx.execute("UPDATE s SET pad = 'new' WHERE id <= 40"),
+  "upsert of old rows": (tx: Db) =>
+    tx.upsert(
+      "s",
+      Array.from({ length: 40 }, (_, i) => row(i + 1, "new")),
+    ),
+  MERGE: (tx: Db) =>
+    tx.execute(
+      "MERGE INTO s USING t ON s.id = t.id AND t.id <= 40 WHEN MATCHED THEN UPDATE SET pad = 'new'",
+    ),
+} as const;
+for (const [name, write] of Object.entries(ROW_BY_ROW))
+  it(`row triggers: ${name}`, async () => {
+    const { db, governor, close } = await open();
+    try {
+      for (const table of ["s", "t"]) {
+        await db.execute(`CREATE TABLE ${table} (id INT PRIMARY KEY, pad TEXT)`);
+        await db.execute(
+          `INSERT INTO ${table} SELECT i, 'old' || i FROM generate_series(1, 3000) x(i)`,
+        );
+      }
+      await db.execute("CREATE TABLE log (id INT, was TEXT, others INT)");
+      await db.execute(
+        `CREATE TRIGGER seen AFTER UPDATE ON s FOR EACH ROW
+         BEGIN INSERT INTO log VALUES (NEW.id, OLD.pad, (SELECT count(*)::int FROM t)); END`,
+      );
+      await db.compact();
+      let taken = 0;
+      await db.transaction(async (tx) => {
+        await tx.execute("INSERT INTO log VALUES (-1, '', 0)");
+        const other = starveSteps(governor, 100, 1024);
+        await write(tx);
+        ({ taken } = other);
+      });
+      expect(taken).toBeGreaterThan(0);
+      expect(await rowsOf(db, "SELECT count(*)::int FROM s WHERE pad = 'new'")).toEqual([[40]]);
+      expect(await rowsOf(db, "SELECT * FROM log WHERE id > 0 ORDER BY id")).toEqual(
+        Array.from({ length: 40 }, (_, i) => [i + 1, `old${String(i + 1)}`, 3000]),
+      );
     } finally {
       await close();
     }

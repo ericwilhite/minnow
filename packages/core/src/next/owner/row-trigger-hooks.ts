@@ -340,10 +340,22 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
   // One row's OLD and NEW views; what AFTER bodies need later is added as it is noted.
   const base = 4096 + 2 * SORT_ROW_VIEW_BYTES * table.columns.length;
   const memory = new FreeMemory(governor.tryAdmit({ label, minimumBytes: base, spillable: true }));
-  if (!memory.allocate(base)) {
-    memory.close();
-    throw new MemoryAdmissionError(label, base, 0, "found no free memory for the trigger rows");
-  }
+  /** Waits for what is not free, beside all that the statement keeps, as its row reads do. */
+  const take = async (bytes: number): Promise<void> => {
+    if (memory.allocate(bytes)) return;
+    const missing =
+      bytes - (memory.grant === null ? 0 : memory.grant.held - memory.grant.allocated);
+    const [credit] = await governor.admitGroup({
+      label,
+      grants: [{ label, minimumBytes: missing, spillable: true }],
+      signal,
+      holdings: () => statement.waitingHoldings(),
+    });
+    if (credit === undefined) throw new TypeError("Missing trigger row memory");
+    memory.add(credit, governor);
+    if (!memory.allocate(bytes)) throw new TypeError("Trigger row memory was not kept");
+  };
+  let ready = memory.allocate(base);
   // Per statement, per catalog view: the triggers that fire for one event and timing, in firing
   // order, and each body's plan. Every row fires the same bodies, so planning once per body
   // instead of once per row is the same plan. A statement whose catalog view changes (a sequence
@@ -510,22 +522,14 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
   const noted: Array<
     { readonly body: TriggerBody; readonly values: readonly WireValue[] } | References
   > = [];
-  const note = (entry: (typeof noted)[number], bytes: number): void => {
-    if (!memory.allocate(bytes)) {
-      const held = memory.grant?.held ?? 0;
-      throw new MemoryAdmissionError(
-        label,
-        held + bytes,
-        held,
-        "found no free memory for the rows of its AFTER triggers",
-      );
-    }
+  const note = async (entry: (typeof noted)[number], bytes: number): Promise<void> => {
+    if (!memory.allocate(bytes)) await take(bytes);
     noted.push(entry);
   };
   /** The foreign keys of the row just written wait for their turn. */
-  const noteReferences = (): void => {
+  const noteReferences = async (): Promise<void> => {
     const references = statement.takeReferences();
-    if (references !== null) note(references, NOTED_BYTES);
+    if (references !== null) await note(references, NOTED_BYTES);
   };
   let rows = 0;
   return {
@@ -546,6 +550,10 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
     before: async (event, oldRow, newRow) => {
       const pause = pauseIfDue({ signal });
       if (pause !== undefined) await pause;
+      if (!ready) {
+        await take(base);
+        ready = true;
+      }
       for (const { statements } of triggersFor(event, "before"))
         for (const body of statements)
           await runBody(
@@ -559,21 +567,21 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
             ),
           );
     },
-    after: (event, oldRow, newRow) => {
+    after: async (event, oldRow, newRow) => {
       let references = true;
       for (const { name, statements } of triggersFor(event, "after")) {
         if (references && compareNames(name, REFERENTIAL_TRIGGER) > 0) {
           references = false;
-          noteReferences();
+          await noteReferences();
         }
         for (const body of statements) {
           const values = body.bindings.map(({ source, columnId }) =>
             readBinding(table, source === "old" ? oldRow : newRow, columnId),
           );
-          note({ body, values }, notedBytes(values));
+          await note({ body, values }, notedBytes(values));
         }
       }
-      if (references) noteReferences();
+      if (references) await noteReferences();
     },
     flushAfter: async () => {
       // UNIQUE is not a trigger: every row met it before the first of these runs.
@@ -588,8 +596,11 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
         const pause = pauseIfDue({ signal });
         if (pause !== undefined) await pause;
         if ("body" in entry) await runBody(entry.body, entry.values);
-        else if (inTurn) await statement.turn(entry, (next) => note(next, NOTED_BYTES));
-        else if (together) {
+        else if (inTurn) {
+          const called: References[] = [];
+          await statement.turn(entry, (next) => called.push(next));
+          for (const next of called) await note(next, NOTED_BYTES);
+        } else if (together) {
           together = false;
           await statement.settle(NOTHING_UNCHECKED);
         }
