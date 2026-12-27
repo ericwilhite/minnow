@@ -185,6 +185,8 @@ import {
   chargeFixedPass,
   closeHybridPhase,
   type HybridPhase,
+  HYBRID_IO_BYTES,
+  LEAST_HYBRID_IO_BYTES,
 } from "./agg/hybrid.js";
 import { RestoredAggregateOperator, restoredMinimum, restoredLoans } from "./agg/restored.js";
 import { LARGE_VALUE_BYTES } from "../page/large-value.js";
@@ -333,6 +335,12 @@ import { windowSuppliesOrder } from "./window-order.js";
 
 /** Joins keep their full buffers while the plan's minimum is at most the room divided by this. */
 const FULL_JOIN_SHARE = 16;
+
+/** The most bytes a number of `type` takes as a decimal; null: its type sets no limit. */
+function declaredDecimalBytes(type: PhysicalType): number | null {
+  if (type.kind === "int32" || type.kind === "int64") return 32;
+  return type.kind === "decimal" && type.precision !== null ? 16 + type.precision : null;
+}
 
 /** Whether `expr` can allocate variable-width intermediate/output buffers at runtime. */
 function variableWidthExpr(expr: ScalarExpr): boolean {
@@ -1938,7 +1946,6 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       shape: NonNullable<ReturnType<typeof dictionaryHashShape>>;
     }
   >();
-  const hybridIo = 2 << 20;
   type Cut =
     | { readonly kind: "aggregate"; readonly rel: number; readonly phase: HybridPhase }
     | { readonly kind: "json"; readonly rel: number; readonly phase: JsonPhase };
@@ -1954,14 +1961,20 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       const type = aggregate.input.output[key]?.type;
       if (type === undefined) return null;
       if (type.kind === "uuid") continue;
-      const bytes = columnBytes[key] ?? -1;
+      const bytes = declaredDecimalBytes(type) ?? columnBytes[key] ?? -1;
       if (bytes < 0) return null;
       row += bytes;
     }
     for (const [index, call] of aggregate.aggregates.entries()) {
-      // The rows still to come can make a longer value than any seen: only an extreme of a column
-      // is as wide as its widest input.
+      // The rows still to come can make a longer value than any seen. An extreme of a column is as
+      // wide as its widest input, and a sum has at most 19 digits more than the numbers it adds.
       const [arg] = call.args;
+      if (call.type.kind === "decimal") {
+        const bytes = arg === undefined ? null : declaredDecimalBytes(arg.type);
+        if (bytes === null || !["sum", "avg", "min", "max"].includes(call.fn)) return null;
+        row += bytes + 64;
+        continue;
+      }
       if (!simpleAggregateType(call.type) && call.type.kind !== "uuid") return null;
       if (call.type.kind === "text" || call.type.kind === "bytes") {
         const bytes = arg?.op === "column" ? (columnBytes[arg.index] ?? -1) : -1;
@@ -4115,7 +4128,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                   // Only this producer phase exists now. The sorted restore graph
                   // is atomically admitted after eviction retires these grants; reserving
                   // its dormant sort lanes here would inflate a memory-fitting hash minimum.
-                  minimum: hashMinimum + hybridIo,
+                  minimum: hashMinimum + HYBRID_IO_BYTES,
                   loans: 2,
                 }
               : null,
@@ -4194,7 +4207,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     ),
                     hashMinimum: aggregatePlanners.get(rel.id)?.hashMinimum ?? 0,
                     progressBytes: runtime.operatorStep(rel),
-                    ioMinimum: hybridIo,
+                    ioMinimum: strategy.minimum - (aggregatePlanners.get(rel.id)?.hashMinimum ?? 0),
                     spill: runtime.request.spill,
                     queryId: runtime.request.queryId,
                     signal: runtime.signal,
@@ -6385,6 +6398,13 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         best.minimum = external.minimum;
         best.loanSlots = external.loans;
       }
+      if (runtime.minimumBytes(entries) > Math.min(unusedRoom(), servableCap()))
+        for (const entry of entries) {
+          const prior = choices.get(entry.rel.id);
+          if (prior?.kind !== "hybrid") continue;
+          entry.minimum = prior.minimum - HYBRID_IO_BYTES + LEAST_HYBRID_IO_BYTES;
+          choices.set(entry.rel.id, { ...prior, minimum: entry.minimum });
+        }
       starChoices.delete(runtime);
       if (runtime.request.statement === null)
         for (const planner of starPlanners.values()) {

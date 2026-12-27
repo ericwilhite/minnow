@@ -3401,6 +3401,7 @@ export const OPERATOR_MINIMUM_REACH = [
   "join",
   "join on text it builds",
   "widened after a phase",
+  "the least cap",
   "a later phase",
   "semi join",
   "window",

@@ -18,7 +18,7 @@ import { createReach, OPERATOR_MINIMUM_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { HybridAggregateOperator } from "../exec/agg/hybrid.js";
 import { QueryRuntime } from "../exec/run.js";
-import { Governor } from "../memory/governor.js";
+import { Governor, MemoryAdmissionError } from "../memory/governor.js";
 import { BATCH_ROWS } from "../vector/vector.js";
 import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
@@ -253,9 +253,11 @@ it.each(
         distinct: fc.constantFrom(3, 60, 700, 100_000),
         stored: fc.boolean(),
         statistics: fc.boolean(),
+        // Under the default cap, or the least one the statement runs under.
+        least: fc.boolean(),
       }),
       fc.array(nested, { minLength: 14, maxLength: 14 }),
-      async ({ rows, deleted, distinct, stored, statistics }, statements) => {
+      async ({ rows, deleted, distinct, stored, statistics, least }, statements) => {
         const core = await new StorageCore().open(),
           prepare = core.executor.prepare.bind(core.executor);
         let governor = new Governor(256 << 20);
@@ -317,23 +319,29 @@ it.each(
             reach.beginHistory();
             const sql = AROUND[around](inner);
             const expected = bag((await pg.query(sql)).rows);
-            governor = new Governor(256 << 20);
-            seen.refused = 0;
-            seen.held = false;
-            seen.phases = 0;
-            seen.wider = null;
-            vi.spyOn(governor, "grow").mockImplementation(() => {
-              seen.refused++;
-              return false;
-            });
-            const where = `${sql} [${String(rows)} rows, ${String(deleted)} of ten deleted, ${String(distinct)} keys${stored ? ", stored" : ""}${statistics ? ", statistics" : ""}]`;
-            let actual: string[];
-            try {
-              const result = await core.execute(sql);
-              if (!("batches" in result)) throw new Error("Expected rows");
-              actual = bag(oracleRows(result));
-            } catch (error) {
-              throw new Error(`${String(error)}: ${where}`, { cause: error });
+            let where = "",
+              actual: string[] | null = null;
+            for (let cap = least ? 1 << 20 : 256 << 20; actual === null;) {
+              governor = new Governor(cap);
+              seen.refused = 0;
+              seen.held = false;
+              seen.phases = 0;
+              seen.wider = null;
+              vi.spyOn(governor, "grow").mockImplementation(() => {
+                seen.refused++;
+                return false;
+              });
+              where = `${sql} [${String(rows)} rows, ${String(deleted)} of ten deleted, ${String(distinct)} keys${stored ? ", stored" : ""}${statistics ? ", statistics" : ""}, ${String(cap)} bytes]`;
+              try {
+                const result = await core.execute(sql);
+                if (!("batches" in result)) throw new Error("Expected rows");
+                actual = bag(oracleRows(result));
+              } catch (error) {
+                // Refused before it began. A larger cap may allow another plan, which needs more.
+                if (!least || !(error instanceof MemoryAdmissionError) || !error.overCap)
+                  throw new Error(`${String(error)}: ${where}`, { cause: error });
+                cap += error.bytes - error.capacity;
+              }
             }
             expect(governor.usedBytes, where).toBe(0);
             expect(core.spill.bytesInUse, where).toBe(0);
@@ -343,6 +351,7 @@ it.each(
             // None of these rows is wider than its operators were admitted for.
             expect(wider, `a later phase takes a longer step: ${where}`).toBeNull();
             if (phases > 0) reach.reach("a later phase");
+            if (least) reach.reach("the least cap");
             if (refused > 0 || shape === "filtered scan") reach.reach(shape);
             if (held) reach.reach("a hash aggregate that cannot hand over");
             if (stored && deleted > 0 && rows < BATCH_ROWS)

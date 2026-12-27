@@ -1616,6 +1616,7 @@ export const FTS_QUERY_REACH = [
 /** A fixed-width hash pass with nothing but its minimum (next/exec/agg/hybrid-fixed-minimum.test.ts). */
 export const HYBRID_FIXED_MINIMUM_REACH = [
   "groups set aside",
+  "groups set aside through the least buffers",
   "a large dictionary",
   "refused below its minimum",
   "a bool key",

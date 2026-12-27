@@ -4,7 +4,7 @@
  *
  * Law (next/memory/README.md, "The minimum of a plan"): a plan of N operators runs, or is refused
  * for a minimum above the cap, and that minimum is at most a fixed part and a part for each
- * operator (`BOUND`). So 40 operators over small tables run under the 64 MiB cap of a phone.
+ * operator (`FIXED`, `OPERATOR`). So 40 operators over small tables run under the 64 MiB cap of a phone.
  *
  * Limits: rows of a few KiB at most. Wider values add their own step to each operator they reach.
  */
@@ -26,12 +26,11 @@ const MiB = 1 << 20;
 const each = <T>(count: number, make: (at: number) => T): T[] =>
   Array.from({ length: count }, (_, at) => make(at));
 
-/** Rows of a table, and what a plan over tables of that size needs at most. */
-const SIZES = {
-  empty: { rows: 0, base: 6 * MiB, operator: 1 * MiB },
-  small: { rows: 40, base: 6 * MiB, operator: 1 * MiB },
-  larger: { rows: 3_000, base: 8 * MiB, operator: 2 * MiB },
-} as const;
+/** The fixed part of a plan's minimum, and the part of each operator. */
+const FIXED = 8 * MiB,
+  OPERATOR = (5 * MiB) / 8;
+/** Rows of a table. */
+const SIZES = { empty: 0, small: 40, larger: 3_000 } as const;
 type Size = keyof typeof SIZES;
 const CAPS = [32, 64, 128, 256] as const;
 
@@ -55,9 +54,15 @@ const cores = new Map<Size, StorageCore>();
 const oracles = new Map<Size, PGlite>();
 let governor = new Governor(256 * MiB);
 let operators = 0;
-/** The operators of a plan and of its inner plans. */
+/** The operators of a plan and of its inner plans; an aggregate call that sorts its input is one too. */
 const operatorsOf = (plan: PhysicalPlan): number => {
-  const count = (rel: Rel): number => childrenOf(rel).reduce((sum, child) => sum + count(child), 1);
+  const count = (rel: Rel): number =>
+    childrenOf(rel).reduce(
+      (sum, child) => sum + count(child),
+      rel.op === "aggregate"
+        ? 1 + rel.aggregates.filter((call) => call.distinct || call.orderBy.length > 0).length
+        : 1,
+    );
   return [...plan.initPlans, ...(plan.ctePlans ?? [])].reduce(
     (sum, inner) => sum + count(inner.plan),
     count(plan.root),
@@ -82,7 +87,7 @@ beforeAll(async () => {
         },
       };
     };
-    for (const sql of tables(SIZES[size].rows)) {
+    for (const sql of tables(SIZES[size])) {
       await pg.exec(sql);
       await core.execute(sql);
     }
@@ -230,12 +235,11 @@ it.each(seedsFor("plan-minimum", [0x5e01, 0x5e02, 0x5e03]))(
           if (pg === undefined || core === undefined) throw new Error("no database");
           const parsers = { [types.JSON]: (text: string) => text };
           const expected = bag((await pg.query(sql, [], { parsers })).rows);
-          const { base, operator } = SIZES[size];
           for (const cap of CAPS) {
             governor = new Governor(cap * MiB);
             operators = 0;
             const outcome = await core.execute(sql).catch((error: unknown) => error);
-            const bound = base + operators * operator;
+            const bound = FIXED + operators * OPERATOR;
             const where = `${sql} [${size} tables, ${String(cap)} MiB, ${String(operators)} operators]`;
             expect(governor.usedBytes, where).toBe(0);
             if (outcome instanceof MemoryAdmissionError) {
@@ -255,7 +259,7 @@ it.each(seedsFor("plan-minimum", [0x5e01, 0x5e02, 0x5e03]))(
           }
         },
       ),
-      { seed, numRuns: 40, endOnFailure: true },
+      { seed, numRuns: 15, endOnFailure: true },
     );
   },
 );

@@ -64,6 +64,10 @@ interface HybridContext {
   readonly progressBytes?: number;
 }
 
+/** The buffers for rows that leave memory, which hold whole blocks of what is written. */
+export const HYBRID_IO_BYTES = 2 << 20;
+/** The least of them, for a plan of many aggregates: each row written still has its step's room. */
+export const LEAST_HYBRID_IO_BYTES = 512 << 10;
 /** An output batch's size: a pass keeps twice this free for it, so the rest can hold groups. */
 const OUTPUT_TARGET_BYTES = 256 << 10;
 /** Pool room the write buffers leave: one step's keys, staging page, encoder and directory. */
@@ -314,6 +318,7 @@ export class HybridAggregateOperator implements Operator {
     if (shared.resume) {
       this.#directory = shared.resume.directory;
       this.#directory.attach(this.#io, this.#ioPool);
+      this.#fillPool();
       this.#output = shared.resume.output;
       this.#level = shared.resume.level;
       for (const pending of shared.resume.pending) this.#stack.push(pending);
@@ -349,7 +354,13 @@ export class HybridAggregateOperator implements Operator {
       },
     );
   }
+  /** Rows begin to leave memory: takes the room of the usual buffers, if the grant has it. */
+  #fillPool(): void {
+    const missing = HYBRID_IO_BYTES - this.shared.ioMinimum;
+    if (missing > 0) this.#ioPool.grow(missing);
+  }
   #dir(): TapeDirectory {
+    if (this.#directory === null) this.#fillPool();
     return (this.#directory ??= new TapeDirectory(this.#io, this.#ioPool));
   }
   #measureInput(batch: Batch): void {

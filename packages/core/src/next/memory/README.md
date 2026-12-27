@@ -64,6 +64,18 @@ statement for something its own statement does not need.
   asks for grows with what each of its operators reads, and one wide table does not make every join
   above the others pay for it. Groups, distinct rows and windows that a statement repeats are one
   part of its plan with several readers (`lower/shared-rows.ts`), so they reserve once.
+- **In turn.** A join reads its build side to the end before its probe side, and a set operation one
+  input after the other. The operators under such inputs take their shares of one grant, one input
+  after the other, so the plan reserves for the largest input and not for the sum
+  (`exec/turns.ts`).
+- **Smaller before refused.** Where the usual buffers would take a large part of the room, the joins
+  of a plan start with small ones, which grow with the rows that come (`HashJoinSpec.compact`).
+  Where a plan is still over its room, its scans take smaller batches. The room is what is free
+  beside other statements, not only the cap. Only the smallest form of a plan is refused:
+  `testing/plan-minimum-pglite.test.ts` holds it to a fixed part and a part for each operator.
+- **Inner plans.** A subquery that is refused beside the plan that waits for its value is refused by
+  its own statement. The outer plan gives its memory back and starts over with the subquery computed
+  first, unless it has given a row or taken a number of a sequence (`InnerPlanRefused`).
 - **Read steps.** A step's complete minimum is admitted before it allocates, and opening the readers
   it needs is part of the step. An admitted execution never asks for memory that another execution
   keeps: it spills, or goes on within its minimum. Where an aggregate hands its spilled groups to a
