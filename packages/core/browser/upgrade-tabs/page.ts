@@ -10,6 +10,8 @@ export interface TabConfig {
   readonly work?: "idle" | "write" | "transaction";
   readonly transactionMs?: number;
   readonly whenSuperseded?: "reload" | "prompt";
+  /** Sends a last request as the page goes away, as analytics do; the server never answers it. */
+  readonly lastRequest?: boolean;
 }
 
 export interface Report {
@@ -124,6 +126,8 @@ export function runTab(driver: Driver): void {
     openLive: async () => (await driver.openLive?.()) ?? "not supported",
   };
   (globalThis as { minnowTab?: TabHandle }).minnowTab = handle;
+  if (config.lastRequest === true)
+    addEventListener("pagehide", () => navigator.sendBeacon("/unanswered", tab));
   emit("load");
   void (async () => {
     for (;;) {

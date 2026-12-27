@@ -119,6 +119,8 @@ export class Site {
   readonly reports: Report[] = [];
   /** Tabs a stale cache keeps on one build. */
   readonly stale = new Map<string, Build>();
+  /** Requests to `/unanswered` that arrived; they stay open until the site closes. */
+  unanswered = 0;
   /** Tabs whose next load, and only that, comes from a stale cache. */
   readonly staleOnce = new Map<string, Build>();
   /** Files that answer 404. */
@@ -147,6 +149,10 @@ export class Site {
           this.reports.push(JSON.parse(body) as Report);
           response.writeHead(204).end();
         });
+        return;
+      }
+      if (url.pathname === "/unanswered") {
+        this.unanswered++;
         return;
       }
       if (url.pathname === "/") {

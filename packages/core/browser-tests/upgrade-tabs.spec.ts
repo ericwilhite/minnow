@@ -110,6 +110,37 @@ for (const store of ["opfs", "indexeddb"] as const) {
     });
   });
 
+  // WebKit without its commit 900818e2cd (August 2026) ends the page processes of the other tabs
+  // here if they use a SharedWorker: the closed tab's process ran it, and the open request keeps
+  // WebKit counting the worker's ports as that process's when it starts the worker elsewhere.
+  test(`${store}: closing the first of three tabs with a request open restarts no other tab`, async ({
+    context,
+  }) => {
+    await withApp(context, store, current, async (app) => {
+      await app.open("first", { work: "write", lastRequest: true });
+      await app.answers("first", current);
+      const others = ["second", "third"];
+      for (const tab of others) {
+        await app.open(tab, { work: "write" });
+        await app.answers(tab, current);
+      }
+      const closed = Date.now();
+      await app.close("first");
+      await expect.poll(() => app.site.unanswered).toBe(1);
+      // A page that is started again loads within half a second and then answers as before, so
+      // the check waits for later answers and compares the pages that gave them.
+      await app.answersAfter(others, closed + 2_000);
+      const pages = others.map(
+        (tab) => new Set(app.site.of(tab, "answer").map(({ load }) => load)),
+      );
+      expect(
+        pages.map(({ size }) => size),
+        "pages that answered in the second and third tab",
+      ).toEqual([1, 1]);
+      await app.audit("third", [current]);
+    });
+  });
+
   test(`${store}: an incompatible later release takes over; three old tabs reload once each`, async ({
     context,
   }) => {
