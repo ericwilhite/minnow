@@ -173,6 +173,9 @@ written by 0.x or a beta are refused and left unchanged.
   `DevtoolsResult`, `DevtoolsNativeLiveStore` → `DevtoolsLiveStore`.
 - **Renamed field (`@minnowdb/core`).** The result of `classifyError()` now has `sqlState` instead of
   `sqlstate`, to match the errors.
+- **`protocolOptions` (`@minnowdb/core`).** It no longer takes `protocol`, `minProtocol`,
+  `capabilities`, `engine`, `appVersion`, and `minAppVersion`, which were for tests. Pass `appVersion` and
+  `minAppVersion` beside it.
 - **Removed exports (`@minnowdb/core`, `@minnowdb/devtools`, `@minnowdb/kysely`).**
   These names were internal. Use the replacement:
   - `openNativeOwner`, `NativeOwner` → `MinnowDatabase.open()`, or `installOwnerWorker()` in a worker.
@@ -375,7 +378,8 @@ written by 0.x or a beta are refused and left unchanged.
   newer build, or for the format it stored, reloads by itself at most once a minute
   (`whenSuperseded`, `onSuperseded`). `appVersion` and `minAppVersion` do the same for a change of
   your own that older tabs cannot work with, such as a renamed column. A tab whose worker file a
-  deploy removed from the server lets another tab run the database, or reloads. See
+  deploy removed from the server lets another tab run the database, or reloads: `SupersededError` then
+  has the `reason` `"workerUnavailable"`. See
   [Different builds](/docs/engine/workers#different-builds).
 - **Trees and graphs with `WITH RECURSIVE` (`@minnowdb/core`).** The recursive part can join the rows of
   the previous step with tables, subqueries, and other CTEs, and use `EXISTS` and `IN`. `UNION` without
