@@ -15,7 +15,7 @@ import type { Grant } from "../memory/governor.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { bodyRowsTuning } from "../owner/body-rows.js";
-import { TriggerBatches } from "../owner/trigger-batches.js";
+import { TriggerBatches, triggerBatchTuning } from "../owner/trigger-batches.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { StatementImpl } from "../write/transaction.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
@@ -387,3 +387,51 @@ it("ON DELETE SET DEFAULT beside an open cursor runs in batches once idle memory
     await db.close();
   }
 }, 30_000);
+
+/**
+ * Row by row, the memory of a rule is reserved before it runs, and what a rule builds can be larger.
+ * While other work holds the rest of the memory it cannot grow either: the rule then waits for the
+ * room it asked for and is computed again.
+ */
+for (const rule of [
+  "CHECK (upper(name || CAST(k AS TEXT)) <> 'x')",
+  "label TEXT GENERATED ALWAYS AS (upper(name) || CAST(k AS TEXT)) STORED",
+])
+  it(`waits for the memory of long text beside triggers of triggers: ${rule.slice(0, 5)}`, async () => {
+    const owner = await publicOwner({ capBytes: 24 * MiB });
+    const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+    const { governor } = owner.core.harness;
+    try {
+      triggerBatchTuning.enabled = false;
+      for (const sql of [
+        "CREATE TABLE log (id INT PRIMARY KEY)",
+        "CREATE TABLE again (id INT)",
+        "CREATE TABLE p (id INT PRIMARY KEY, k INT UNIQUE)",
+        `CREATE TABLE c (id INT PRIMARY KEY, k INT, name TEXT, ${rule}, FOREIGN KEY (k) REFERENCES p (k) ON UPDATE CASCADE)`,
+        "INSERT INTO p VALUES (1, 1)",
+        "INSERT INTO c (id, k, name) VALUES (1, 1, repeat('é', 30000))",
+        "CREATE TRIGGER a AFTER UPDATE ON c FOR EACH ROW BEGIN INSERT INTO log VALUES (NEW.id); END",
+        "CREATE TRIGGER b AFTER INSERT ON log FOR EACH ROW BEGIN INSERT INTO again VALUES (NEW.id); END",
+      ])
+        await db.execute(sql);
+      const grow = governor.grow.bind(governor);
+      let refusals = 0;
+      vi.spyOn(governor, "grow").mockImplementation((grant, ...rest) => {
+        if (grant.label !== "native root rules") return grow(grant, ...rest);
+        refusals++;
+        return false;
+      });
+      await db.execute("UPDATE p SET k = 2");
+      expect(refusals).toBeGreaterThan(0);
+      expect((await db.query("SELECT k::int, length(name)::int FROM c")).tuples()).toEqual([
+        [2, 30_000],
+      ]);
+      expect((await db.query("SELECT id::int FROM again")).tuples()).toEqual([[1]]);
+    } finally {
+      triggerBatchTuning.enabled = true;
+      vi.restoreAllMocks();
+      await db.close();
+      await owner.close();
+    }
+    expect(governor.usedBytes).toBe(0);
+  });
