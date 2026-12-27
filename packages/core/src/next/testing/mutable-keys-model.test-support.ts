@@ -77,7 +77,7 @@ export const keyOf = (row: Row, columns: readonly string[]): Key | null => {
   const key = columns.map((column) => row[column] ?? null);
   return key.includes(null) ? null : (key as number[]);
 };
-const withKey = (row: Row, columns: readonly string[], key: Key | null): Row => ({
+export const withKey = (row: Row, columns: readonly string[], key: Key | null): Row => ({
   ...row,
   ...Object.fromEntries(columns.map((column, at) => [column, key?.[at] ?? null])),
 });
@@ -225,22 +225,41 @@ export class KeyModel {
     this.changes.push({ table: name, from, to, statement: this.#statements });
   }
 
-  /** `skip` is ON CONFLICT DO NOTHING; `replace` is an upsert, for the rows `guard` accepts. */
+  /**
+   * `skip` is ON CONFLICT DO NOTHING; `replace` is an upsert, for the rows `guard` accepts. With
+   * `on` the statement names that unique column instead of the key: `replace` then sets `v`.
+   */
   insert(
     name: string,
     given: readonly Row[],
     conflict: "refuse" | "skip" | "replace" = "refuse",
     guard: (row: Row) => boolean = () => true,
+    on: string | null = null,
   ): Outcome {
     const table = this.table(name);
     return this.#statement(() => {
       const touched = new Set<string>();
       let affected = 0;
       for (const row of given) {
+        if (on !== null) {
+          const value = row[on] ?? null;
+          const held = value === null ? undefined : this.all(name).find((one) => one[on] === value);
+          if (held !== undefined && conflict === "skip") continue;
+          if (value !== null && conflict === "replace") {
+            if (touched.has(String(value))) this.#refused.add("21000");
+            touched.add(String(value));
+          }
+          if (held !== undefined) {
+            if (!guard(held)) continue;
+            affected++;
+            this.#update(table, [[held, { ...held, v: row.v ?? null }]]);
+            continue;
+          }
+        }
         const asGiven = sure(keyOf(row, table.key));
         const stored = this.#currentReferences(table, row);
         const key = sure(keyOf(stored, table.key));
-        if (conflict === "replace") {
+        if (conflict === "replace" && on === null) {
           const at = this.current(name, asGiven);
           if (touched.has(token(at))) this.#refused.add("21000");
           touched.add(token(at));
@@ -254,7 +273,7 @@ export class KeyModel {
         }
         const taken =
           this.takes(name, asGiven) || this.takes(name, key) || this.#repeats(table, stored);
-        if (taken && conflict === "skip") continue;
+        if (taken && conflict === "skip" && on === null) continue;
         if (taken) this.#refused.add("23505");
         affected++;
         this.#insertRow(table, stored);

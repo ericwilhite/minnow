@@ -389,7 +389,24 @@ export class History {
       seen.add(at);
       rows.push(this.#row(table, key));
     }
-    return this.#insert(table, rows, conflict, guard, this.#way());
+    const on = table.unique[0];
+    if (on === undefined || conflict === "refuse" || !draw.chance(0.5))
+      return this.#insert(table, rows, conflict, guard, this.#way());
+    // Every row finds its value, or most do not: a retired key without a conflict refuses them all.
+    // As with keys, no two rows for one value where there is a guard.
+    const found = draw.chance(0.6);
+    let values = this.model
+      .all(table.name)
+      .map((row) => row[on] ?? null)
+      .filter((value) => value !== null);
+    const given = rows.map((row) => {
+      if (values.length === 0 || !(found || draw.chance(0.3))) return row;
+      const value = draw.one(values);
+      if (guard !== null || found) values = values.filter((other) => other !== value);
+      return { ...row, [on]: value };
+    });
+    const action = guard === null ? draw.one(["skip", "replace"] as const) : conflict;
+    return this.#insert(table, given, action, guard, this.#way("batch"), on);
   }
   #insert(
     table: Shaped,
@@ -397,6 +414,8 @@ export class History {
     conflict: "refuse" | "skip" | "replace",
     guard: number | null,
     way: Way,
+    /** The unique column that ON CONFLICT names instead of the key. */
+    on: string | null = null,
   ): Step {
     const columns = columnsOf(table);
     const others = columns.filter((column) => !table.key.includes(column));
@@ -404,13 +423,15 @@ export class History {
       (row) => this.model.retired(table.name, sure(keyOf(row, table.key))) !== null,
     );
     const reaches = [
-      ...(retired && conflict !== "refuse" ? [`${conflict} by a retired key`] : []),
-      ...(retired && guard !== null ? ["guarded upsert by a retired key"] : []),
+      ...(retired && conflict !== "refuse"
+        ? [`${conflict} by a retired key${on === null ? "" : ", on another column"}`]
+        : []),
+      ...(retired && guard !== null && on === null ? ["guarded upsert by a retired key"] : []),
       ...(way === "batch" ? [`batch ${conflict}`] : []),
       ...this.#writesOld(table, rows),
     ];
     const model = (m: KeyModel): Outcome =>
-      m.insert(table.name, rows, conflict, (row) => guard === null || sure(row.v) < guard);
+      m.insert(table.name, rows, conflict, (row) => guard === null || sure(row.v) < guard, on);
     if (way === "batch")
       return {
         text: `${conflict === "replace" ? "upsert" : "insert"}(${table.name}, ${show(rows)}, ${conflict}${guard === null ? "" : ` where v < ${String(guard)}`})`,
@@ -439,8 +460,11 @@ export class History {
           conflict === "refuse"
             ? ""
             : conflict === "skip"
-              ? " ON CONFLICT DO NOTHING"
-              : ` ON CONFLICT (${table.key.join(", ")}) DO UPDATE SET ${others
+              ? ` ON CONFLICT${on === null ? "" : ` (${on})`} DO NOTHING`
+              : ` ON CONFLICT (${on ?? table.key.join(", ")}) DO UPDATE SET ${(on === null
+                  ? others
+                  : ["v"]
+                )
                   .map((column) => `${column} = excluded.${column}`)
                   .join(", ")}${guard === null ? "" : ` WHERE ${table.name}.v < ${String(guard)}`}`
         }`;
