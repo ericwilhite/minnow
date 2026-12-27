@@ -383,7 +383,7 @@ for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03,
         const work = { ...triggerBatchWork };
         const reference = await rowByRow(() => outcome(on.single.execute(sql)));
         expect(native, context).toEqual(reference);
-        const settled = vi.spyOn(StatementImpl.prototype, "settled");
+        const settled = vi.spyOn(StatementImpl.prototype, "settleUnique");
         const written = await onItsWriter(() => outcome(on.writer.execute(sql)));
         if (settled.mock.calls.length > 0 && !own && statement !== "none") {
           if (!deletes) reach.reach(`on the ordinary writer, ON UPDATE ${updated}`);

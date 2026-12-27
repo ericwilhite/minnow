@@ -53,6 +53,10 @@ const SUITES: Suite[] = [
     file: "packages/core/src/next/testing/referential-batches-pglite.test.ts",
   },
   {
+    name: "next-referential-first-rule",
+    file: "packages/core/src/next/testing/referential-first-rule-pglite.test.ts",
+  },
+  {
     name: "next-referential-order",
     file: "packages/core/src/next/testing/referential-order-pglite.test.ts",
   },

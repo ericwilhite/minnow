@@ -85,6 +85,8 @@ Minnow follows PostgreSQL's trigger and referential-action ordering:
 1. `BEFORE` triggers fire in alphabetical (UTF-8 byte) order by trigger name.
 2. The row write happens and constraints (`NOT NULL`, `CHECK`, `UNIQUE`, `PRIMARY KEY`) are checked.
 3. `AFTER` triggers and foreign-key referential actions (`CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT` / `NO ACTION`) run in the PostgreSQL `AFTER` queue, ordered by trigger name (`RI_ConstraintTrigger_*` for foreign keys).
+   When an `UPDATE` or `DELETE` breaks more than one rule, the error names the first one in this order: row by row, and for each row its foreign keys in the order they were created.
+   One step differs from PostgreSQL: among rows that are written together, a broken `CHECK` or `NOT NULL` is named before a repeated unique key, even when the repeated key is in an earlier row.
 4. Trigger names starting with `RI_ConstraintTrigger_` are reserved by the engine (attempting to create one fails with SQLSTATE `42939`).
 
 ## Nesting depth & safety
