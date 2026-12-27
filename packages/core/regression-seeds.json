@@ -29,7 +29,8 @@
     "The same run found tests that were wrong where the engine was right: write-differential 770110 a key moved and named again in one step; volatile-cte 770106/770108 a recursion that met a MERGE key twice; window-numeric 770101-770104 the sign of a zero among peers; sequence-sql 770102/770103/770105 aggregates without ORDER BY; text-output 770108 a number past the stored NUMERIC limit.",
     "Interaction simulator over next/ seeds 5-12 of base, constraints, schema changes and full text once failed on read-queues-behind-own-write: a read on a session queued behind that session's own write waiting for the writer turn.",
     "Next-write merge seeds 203 and 204 preserve compaction flushing a table beside a scheduled flush of the same frozen memtable: 204 failed on CI (oldest Node 3/7) with an ExtentSinkError, 203 wrote every index entry of the memtable twice. The ordering is forced in compaction-flush-race.test.ts. Seeds 920005 and 920015 preserve compact() cutting into a sorted run of more than 16 pieces, which it then rewrote on every pass without ever finishing.",
-    "next-regex seed 699002079 divides a match between parts without a group side by side: a group after them took text that belongs to them. next-catalog-expression-types 699002079/1648900830 name a CHECK's column with a dot."
+    "next-regex seed 699002079 divides a match between parts without a group side by side: a group after them took text that belongs to them. next-catalog-expression-types 699002079/1648900830 name a CHECK's column with a dot.",
+    "Seeds where a test was wrong and the engine right: executor-late-sort 699002079 a winner that is still in memory; live-queries-generated 699002079 one id for two parents; native-credit 1640936306 a buffer of no bytes; follow-nested-after 1648900830 a repeated key before the failing body."
   ],
   "suites": {
     "next-execution-retirement": [8850, 8851],
@@ -88,6 +89,10 @@
     "next-operator-sqlstate": [770107, 770108],
     "next-plain-input": [],
     "next-catalog-expression-types": [699002079, 1648900830],
+    "next-executor-late-sort": [699002079],
+    "next-follow-nested-after": [1648900830],
+    "next-live-queries-generated": [699002079],
+    "next-native-credit": [1640936306],
     "next-quoted-names": [],
     "next-quoted-schema-names": [],
     "next-kysely-names": [],

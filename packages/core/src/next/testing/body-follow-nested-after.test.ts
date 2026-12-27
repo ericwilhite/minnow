@@ -151,7 +151,9 @@ for (const seed of seedsFor("next-follow-nested-after", [0xb703, 0xb704]))
                     `CREATE OR REPLACE FUNCTION nested_f${String(i)}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ${t.body}; RETURN NEW; END $$; CREATE TRIGGER ${t.name} ${t.timing} UPDATE ON ${t.table} FOR EACH ROW EXECUTE FUNCTION nested_f${String(i)}()`,
                   );
                 expected = state(await failure(() => pg.exec(mutation)));
-                expect(expected).toBe("22012");
+                // A body's division by zero, or the repeated group of the second child where only a
+                // later child has a body that fails.
+                expect(["22012", "23505"]).toContain(expected);
                 reach.reach("explicit PG action unchanged");
               }
               const error = await failure(async () => {

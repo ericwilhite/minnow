@@ -224,7 +224,7 @@ for (const seed of seedsFor("next-native-credit", [0xc2ed]))
               } else if (action.op === "cache") {
                 const buffer = cached.values().next().value;
                 if (buffer !== undefined) {
-                  expect(buffer[0]).toBe(0x5a);
+                  expect(buffer[0] ?? 0x5a).toBe(0x5a);
                   cached.delete(buffer);
                   cache.release(buffer.byteLength);
                 }

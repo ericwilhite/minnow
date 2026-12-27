@@ -234,7 +234,7 @@ for (const seed of seedsFor("next-live-queries-generated", [0x11fe01, 0x11fe02, 
           case "rekey with cascade":
             return by.execute(`UPDATE o SET id = ${String(nextId++)} WHERE id = ${id}`);
           case "delete a referenced parent":
-            await by.execute(`INSERT INTO c VALUES (${String(nextId)}, 'new', 'gold')`);
+            await by.execute(`INSERT INTO c VALUES (${String(nextId++)}, 'new', 'gold')`);
             return by.execute(
               `DELETE FROM c WHERE id = (SELECT min(cust) FROM o WHERE cust IS NOT NULL)`,
             );

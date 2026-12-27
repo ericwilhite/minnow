@@ -63,6 +63,19 @@ const SUITES: Suite[] = [
     file: "packages/core/src/next/testing/catalog-expression-types.test.ts",
   },
   {
+    name: "next-executor-late-sort",
+    file: "packages/core/src/next/testing/executor-late-sort.test.ts",
+  },
+  {
+    name: "next-follow-nested-after",
+    file: "packages/core/src/next/testing/body-follow-nested-after.test.ts",
+  },
+  {
+    name: "next-live-queries-generated",
+    file: "packages/core/src/next/testing/live-queries-generated.test.ts",
+  },
+  { name: "next-native-credit", file: "packages/core/src/next/memory/native-credit.test.ts" },
+  {
     name: "next-referential-batches",
     file: "packages/core/src/next/testing/referential-batches-pglite.test.ts",
   },
