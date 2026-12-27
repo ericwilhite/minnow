@@ -717,6 +717,105 @@ describe.each([
   });
 });
 
+it.each(["CASCADE", "NO ACTION", "RESTRICT", "SET NULL", "SET DEFAULT"])(
+  "a NOT ENFORCED reference follows, whatever ON UPDATE says: %s",
+  async (action) => {
+    await run(
+      "CREATE TABLE p (id INTEGER PRIMARY KEY)",
+      `CREATE TABLE c (n INTEGER PRIMARY KEY, id INTEGER DEFAULT 5
+        REFERENCES p (id) ON UPDATE ${action} NOT ENFORCED)`,
+      "INSERT INTO p VALUES (-1), (2), (3)",
+      "INSERT INTO c VALUES (1, -1), (2, 2), (3, 3)",
+      "UPDATE p SET id = 9 WHERE id = -1",
+      "UPDATE p SET id = CASE id WHEN 2 THEN 3 ELSE 2 END WHERE id IN (2, 3)",
+    );
+    expect(await rows("SELECT n, id FROM c ORDER BY n")).toEqual([
+      [1, 9],
+      [2, 3],
+      [3, 2],
+    ]);
+    expect(await rows("SELECT n FROM c WHERE id = -1")).toEqual([[1]]);
+  },
+);
+
+describe.each(["", " NOT ENFORCED"])("a retired key that a parent%s gives back", (reference) => {
+  const lines = (action = ""): Promise<void> =>
+    run(
+      "CREATE TABLE p (id INTEGER PRIMARY KEY)",
+      `CREATE TABLE d (r INTEGER DEFAULT 2 REFERENCES p (id)${action}${reference}, line INTEGER,
+        v INTEGER, PRIMARY KEY (r, line))`,
+      "INSERT INTO p VALUES (1), (2), (3)",
+    );
+  const swap = "UPDATE p SET id = 3 - id WHERE id IN (1, 2)";
+
+  it("by mergeKey, to a line that was moved from the target to the source", async () => {
+    await lines();
+    await run("INSERT INTO d VALUES (2, 1, 10)", "UPDATE d SET r = 1 WHERE r = 2 AND line = 1");
+    expect(await db.resolveKey("d", [2, 1])).toEqual([1, 1]);
+    await db.mergeKey("p", 1, 2);
+    expect(await rows("SELECT * FROM d")).toEqual([[2, 1, 10]]);
+    expect(
+      await db.resolveKeys("d", [
+        [1, 1],
+        [2, 1],
+      ]),
+    ).toEqual([
+      [2, 1],
+      [2, 1],
+    ]);
+  });
+  it("by a swap, to a line that the same swap moved away before", async () => {
+    await lines();
+    await run("INSERT INTO d VALUES (1, 1, 10)", swap);
+    expect(await rows("SELECT * FROM d WHERE r = 1 AND line = 1")).toEqual([[2, 1, 10]]);
+    await run(swap);
+    expect(await rows("SELECT * FROM d")).toEqual([[1, 1, 10]]);
+    await reload();
+    expect(await rows("SELECT * FROM d WHERE r = 2 AND line = 1")).toEqual([[1, 1, 10]]);
+    expect(await rows("SELECT * FROM d WHERE r = 1 AND line = 1")).toEqual([[1, 1, 10]]);
+  });
+  it("to another line, which the key names from then on", async () => {
+    await lines();
+    await run(
+      "INSERT INTO d VALUES (1, 1, 10), (3, 1, 30)",
+      "UPDATE d SET line = 5 WHERE v = 10",
+      "UPDATE p SET id = 4 - id WHERE id IN (1, 3)",
+    );
+    expect(await rows("SELECT * FROM d ORDER BY v")).toEqual([
+      [3, 5, 10],
+      [1, 1, 30],
+    ]);
+    expect(await rows("SELECT v FROM d WHERE r = 1 AND line = 1")).toEqual([[30]]);
+    expect(await rows("SELECT v FROM d WHERE r = 1 AND line = 5")).toEqual([[10]]);
+  });
+  it("but not one that the statement itself sets", async () => {
+    await lines();
+    await run("INSERT INTO d VALUES (1, 1, 10)", swap);
+    expect(await refusal(db.execute("UPDATE d SET r = 1 WHERE v = 10"))).toBe("23505");
+    expect(await refusal(db.execute("INSERT INTO d VALUES (1, 1, 11)"))).toBe("23505");
+    expect(await rows("SELECT * FROM d")).toEqual([[2, 1, 10]]);
+  });
+  if (reference === "")
+    it("by ON DELETE SET DEFAULT, to a line that had the default before", async () => {
+      await lines(" ON DELETE SET DEFAULT");
+      await run(
+        "INSERT INTO d VALUES (2, 1, 10)",
+        "UPDATE d SET r = 1 WHERE v = 10",
+        "DELETE FROM p WHERE id = 1",
+      );
+      expect(await rows("SELECT * FROM d")).toEqual([[2, 1, 10]]);
+      expect(
+        await db.resolveKeys("d", [
+          [1, 1],
+          [2, 1],
+        ]),
+      ).toEqual([
+        [2, 1],
+        [2, 1],
+      ]);
+    });
+});
+
 describe("a child key that contains its reference", () => {
   beforeEach(() =>
     run(
