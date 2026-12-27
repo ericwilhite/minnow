@@ -211,3 +211,33 @@ it.each(CASES)("$name: the next read sees what it rested on", async (test) => {
     await tabs.close();
   }
 });
+
+it.each([
+  ["DROP TABLE t", "SELECT * FROM t", ["id", "v"], [[1, 1]]],
+  ["ALTER TABLE t ADD COLUMN w INTEGER", "SELECT * FROM t", ["id", "v"], [[1, 1]]],
+  ["CREATE TABLE u (id INTEGER PRIMARY KEY)", "SELECT * FROM u", [], "42P01"],
+  ["UPDATE t SET v = 2", "SELECT * FROM t", ["id", "v"], [[1, 1]]],
+] as const)("%s: a query sees the tables as they were until it is stored", async (...test) => {
+  const [other, read, columns, rows] = test;
+  const tabs = await twoTabs();
+  try {
+    for (const sql of [TABLE, "INSERT INTO t VALUES (1, 1)"]) await tabs.first.query(sql);
+    const flush = tabs.hold();
+    const commit = tabs.first.query(other);
+    await flush.reached;
+    const answered = tabs.second.query(read).then(
+      (result) => ({ columns: result.columns.map(({ name }) => name), rows: result.rows() }),
+      (error: unknown) => ({ columns: [], rows: stateOf(error) }),
+    );
+    // It rests on nothing that is not stored, so it does not wait either.
+    const seen = await Promise.race([
+      answered,
+      new Promise((resolve) => setTimeout(resolve, 5_000, "waited for the commit")),
+    ]);
+    flush.release();
+    await commit;
+    expect(seen).toEqual({ columns, rows });
+  } finally {
+    await tabs.close();
+  }
+});
