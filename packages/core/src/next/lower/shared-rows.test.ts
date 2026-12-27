@@ -95,6 +95,21 @@ describe("subplans that several operators need", () => {
       [],
     ],
     [
+      "aggregates that may raise, over other rows of a group",
+      `SELECT ${["id>0", "id<9"].map((rows) => `(SELECT max(a) FROM (SELECT string_agg(s,',') FILTER (WHERE ${rows}) a FROM o GROUP BY k) x)`).join()}`,
+      [],
+    ],
+    [
+      "the first row of each group",
+      twice("SELECT DISTINCT ON (k) k a,s b FROM o ORDER BY k,id"),
+      ["filter 3"],
+    ],
+    [
+      "the first row of each group, one use of which needs only the first",
+      "WITH c AS (SELECT DISTINCT ON (k) k,s FROM o ORDER BY k,id) SELECT count(*) FROM c x WHERE EXISTS (SELECT 1 FROM c)",
+      [],
+    ],
+    [
       "another constant",
       "SELECT (SELECT sum(m) FROM o WHERE k=1),(SELECT sum(m) FROM o WHERE k=2)",
       [],

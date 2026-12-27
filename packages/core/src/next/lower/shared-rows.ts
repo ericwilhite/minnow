@@ -12,13 +12,13 @@
  *   an error is computed only where every use reads it, or a use would fail for another's.
  * - A use that a rewrite narrowed (a filter pushed below the grouping) keeps its own plan.
  *
- * Only an aggregation, a DISTINCT or a window with an order or partitions is shared: each reads its
- * whole input before it is done, so running it whole costs its uses little. A scan, a filter and a
+ * Only an aggregation, which a DISTINCT is too, or a window with an order or partitions is shared:
+ * each reads its whole input before it is done, so running it whole costs its uses little. A scan, a filter and a
  * join are cheaper to run again, with that use's own filters, than to keep.
  *
  * Running a plan to its end must not show. An aggregation reads its whole input before its first
- * row. A DISTINCT, and a window whose arguments can raise, do not: a use that may stop early
- * (`LIMIT`, `EXISTS`) keeps its own plan. A filter on a rank bounds the rows its window keeps
+ * row. A window whose arguments can raise does not: a use that may stop early (`LIMIT`, `EXISTS`)
+ * keeps its own plan. A filter on a rank bounds the rows its window keeps
  * (exec/window-topk-plan.ts), so the two are shared together or not at all.
  *
  * Never shared: a volatile function, a slot that changes within the statement (an `apply`
@@ -42,7 +42,7 @@ const VOLATILE: ReadonlySet<string> = new Set([
 
 type Aggregate = Extract<Rel, { op: "aggregate" }>;
 type Window = Extract<Rel, { op: "window" }>;
-type Shareable = Extract<Rel, { op: "aggregate" | "distinct" | "window" | "filter" }>;
+type Shareable = Extract<Rel, { op: "aggregate" | "window" | "filter" }>;
 
 /** Whether the executor may bound a rank by `expr` (exec/window-topk-plan.ts). */
 const isLimit = (expr: ScalarExpr, placeholders: number): boolean =>
@@ -109,8 +109,6 @@ function isShareable(rel: Rel, stops: boolean, placeholders: number): rel is Sha
   switch (rel.op) {
     case "aggregate":
       return true;
-    case "distinct":
-      return !stops;
     case "window":
       return isOrdered(rel) && !(stops && rel.functions.some(({ args }) => args.some(canRaise)));
     case "filter": {
