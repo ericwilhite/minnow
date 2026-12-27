@@ -24,7 +24,7 @@ import { scanIndexHolders } from "./index-scan.js";
 import { SMALL_COMMIT_BYTES, type BufferAllocator } from "./commit-buffers.js";
 import {
   CatalogChangeError,
-  followsOnly,
+  updateAction,
   type CatalogChange,
   type ForeignKeyDef,
   type IndexDef,
@@ -1280,7 +1280,6 @@ function referencedIndexes(catalog: Catalog, tableId: number): ReferencedIndexes
     tables = new Map<number, ReferencedIndexes>();
     for (const table of catalog.tables)
       for (const fk of table.foreignKeys) {
-        if (!fk.enforced && !followsOnly(fk)) continue;
         let indexes = tables.get(fk.parentTableId);
         if (indexes === undefined)
           tables.set(fk.parentTableId, (indexes = { enforced: new Set(), followed: new Set() }));
@@ -4057,7 +4056,7 @@ export class StatementImpl implements Statement {
       const index =
         support === null ? null : this.keyIndex(nonUnique(support), view.internalTable(child.id));
       const scanned = support === null ? await this.#scanChildren(reference, mine) : null;
-      const mode = this.runsReferentialActions ? fk.onUpdate : "follow";
+      const mode = this.runsReferentialActions ? updateAction(fk) : "follow";
       const same = this.#sameForEveryChild(child, fk, mode, mine);
       let moved = this.#moved?.get(child.id);
       if (this.#moved !== null && moved === undefined)

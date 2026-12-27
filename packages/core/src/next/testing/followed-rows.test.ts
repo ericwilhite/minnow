@@ -128,3 +128,49 @@ it("a NUMERIC key that contains its reference is found by the parent's old key",
   expect((await db.query("SELECT * FROM c")).tuples()).toEqual([["6.00", 1, 2]]);
   await db.close();
 });
+
+for (const [triggers, statements] of Object.entries(TRIGGERS))
+  for (const keyForwardRetentionMs of [undefined, 0])
+    it.each(["CASCADE", "NO ACTION", "RESTRICT", "SET NULL", "SET DEFAULT"])(
+      `a NOT ENFORCED reference follows whatever ON UPDATE says, ${triggers}, retention ${String(keyForwardRetentionMs)}: %s`,
+      async (action) => {
+        const db = await MinnowDatabase.open({
+          backend: new MemoryBackend(),
+          ...(keyForwardRetentionMs === undefined ? {} : { keyForwardRetentionMs }),
+        });
+        for (const sql of [
+          "CREATE TABLE p (id INT PRIMARY KEY)",
+          `CREATE TABLE node (id INT PRIMARY KEY, up INT DEFAULT 5 REFERENCES p (id)
+             ON UPDATE ${action} NOT ENFORCED, twice INT, next INT)`,
+          "CREATE TABLE log (id INT, up INT, twice INT, next INT)",
+          ...statements,
+          "INSERT INTO p VALUES (-1), (2), (3), (4)",
+          "INSERT INTO node (id, up) VALUES (1, -1), (2, 2), (3, 3), (4, 4)",
+          "UPDATE p SET id = 9 WHERE id = -1",
+          "UPDATE p SET id = 5 - id WHERE id IN (2, 3)",
+          // Deleting a parent leaves the row as it is.
+          "DELETE FROM p WHERE id = 4",
+        ])
+          await db.execute(sql);
+        const rows = async (sql: string) => (await db.query(sql)).tuples();
+        expect(await rows("SELECT id, up FROM node ORDER BY id")).toEqual([
+          [1, 9],
+          [2, 3],
+          [3, 2],
+          [4, 4],
+        ]);
+        expect(await rows("SELECT id, up FROM log ORDER BY id")).toEqual(
+          statements.length === 0
+            ? []
+            : [
+                [1, 9],
+                [2, 3],
+                [3, 2],
+              ],
+        );
+        if (keyForwardRetentionMs === undefined)
+          expect(await rows("SELECT id FROM node WHERE up = -1")).toEqual([[1]]);
+        expect(await db.checkIntegrity()).toMatchObject({ ok: true });
+        await db.close();
+      },
+    );

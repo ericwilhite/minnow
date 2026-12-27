@@ -1,6 +1,6 @@
 /** Common admitted primary continuation for root/body/RI writes. Discovery and rule
  * programs are immutable root preparation; no independent governor admission or end. */
-import type { IndexDef, TableDef } from "../access/catalog.js";
+import { updateAction, type IndexDef, type TableDef } from "../access/catalog.js";
 import { layoutOf } from "../types.js";
 import { indexLimitViolation } from "../write/index-limits.js";
 import type {
@@ -421,11 +421,7 @@ export class NativeRows {
     if (row.event !== "insert")
       for (const child of scope.statement.catalog.tables)
         for (const fk of child.foreignKeys) {
-          if (
-            fk.parentTableId !== table.id ||
-            (!fk.enforced && !(row.event === "update" && fk.onUpdate === "follow"))
-          )
-            continue;
+          if (fk.parentTableId !== table.id || (!fk.enforced && row.event === "delete")) continue;
           if (
             row.event === "update" &&
             !(await scope.checks.parentKeyChanged(row, fk.parentIndexId, signal))
@@ -434,7 +430,7 @@ export class NativeRows {
           await add(
             fk.id,
             row.event === "delete" ? "parentDelete" : "parentUpdate",
-            row.event === "delete" ? fk.onDelete : fk.onUpdate,
+            row.event === "delete" ? fk.onDelete : updateAction(fk),
           );
         }
   }

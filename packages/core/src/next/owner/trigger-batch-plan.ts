@@ -35,7 +35,7 @@
  * asked for references. What depends on the keys themselves is decided there.
  */
 import {
-  followsOnly,
+  updateAction,
   type CatalogView,
   type ForeignKeyDef,
   type IndexDef,
@@ -250,7 +250,8 @@ function explicitActions(source: TriggerBatchSource, { writes, asked }: Reach): 
     )
       rowByRow();
     const parentWrite = writes.find((write) => write.tableId === key.parentTableId);
-    if ((parentWrite?.event === "delete" ? key.onDelete : key.onUpdate) !== "setDefault") continue;
+    if ((parentWrite?.event === "delete" ? key.onDelete : updateAction(key)) !== "setDefault")
+      continue;
     const own = source.defaults(child);
     defaults.set(
       key.id,
@@ -324,10 +325,9 @@ function rowWrites(
           if (key.onDelete === "setDefault") explicit = true;
         } else {
           if (columns?.some((id) => write.assigned.has(id)) === false) continue;
-          if (!key.enforced && !followsOnly(key)) continue;
-          if (key.onUpdate !== "follow") explicit = true;
+          if (updateAction(key) !== "follow") explicit = true;
         }
-        const action = removed ? key.onDelete : key.onUpdate;
+        const action = removed ? key.onDelete : updateAction(key);
         if (action === "restrict" || action === "noAction") {
           asked.add(child.id);
           continue;

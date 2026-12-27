@@ -1,7 +1,12 @@
 /** Original follow inputs bind by scalar RI ID. Queued entries never change, and every
  * range shares the root directory. Source capture is a checkpoint, not an AFTER drain. */
 import { ownedController, withLinkedSignal } from "../signals.js";
-import type { CatalogView, ForeignKeyDef, TableDef } from "../access/catalog.js";
+import {
+  updateAction,
+  type CatalogView,
+  type ForeignKeyDef,
+  type TableDef,
+} from "../access/catalog.js";
 import type {
   CommandToken,
   ReferentialEntry,
@@ -21,7 +26,7 @@ export function registryFollowingBytes(catalog: CatalogView, frames = 3): number
   if (!Number.isInteger(frames) || frames < 1 || frames > 3) invalid();
   let keys = 0;
   for (const table of catalog.tables)
-    for (const fk of table.foreignKeys) if (fk.onUpdate === "follow") keys++;
+    for (const fk of table.foreignKeys) if (updateAction(fk) === "follow") keys++;
   const bytes = REGISTRY_FOLLOWING_BYTES + 256 + 8 * keys + frames * (256 + 8 * keys);
   if (!Number.isSafeInteger(bytes)) invalid();
   return bytes;
@@ -89,11 +94,12 @@ export class RegistryFollowing {
       this.#record = new Uint8Array(128);
       let keys = 0;
       for (const table of scope.catalog.tables)
-        for (const fk of table.foreignKeys) if (fk.onUpdate === "follow") keys++;
+        for (const fk of table.foreignKeys) if (updateAction(fk) === "follow") keys++;
       this.#keys = new Float64Array(keys);
       let at = 0;
       for (const table of scope.catalog.tables)
-        for (const fk of table.foreignKeys) if (fk.onUpdate === "follow") this.#keys[at++] = fk.id;
+        for (const fk of table.foreignKeys)
+          if (updateAction(fk) === "follow") this.#keys[at++] = fk.id;
       this.#keys.sort();
       for (let n = 0; n < (scope.frames ?? 3); n++)
         this.#groups.push({ command: null, heads: new Float64Array(keys) });
@@ -140,7 +146,7 @@ export class RegistryFollowing {
     for (const child of this.scope.catalog.tables)
       for (const fk of child.foreignKeys)
         if (fk.id === entry.fkId) {
-          if (fk.onUpdate !== "follow") invalid();
+          if (updateAction(fk) !== "follow") invalid();
           return { child, fk };
         }
     return invalid();
@@ -472,7 +478,7 @@ export class RegistryFollowing {
     const above = new Set<number>(),
       keys = [...others, fk];
     for (const key of keys) {
-      if (key.onUpdate === "follow") return true;
+      if (updateAction(key) === "follow") return true;
       if (above.has(key.parentTableId)) continue;
       above.add(key.parentTableId);
       const parent = this.scope.catalog.table(key.parentTableId) ?? invalid();
@@ -518,7 +524,9 @@ export class RegistryFollowing {
     // (The walk meets what it adds.)
     for (const parent of below)
       for (const child of tables)
-        if (child.foreignKeys.some((fk) => fk.parentTableId === parent.id && !asks(fk.onUpdate)))
+        if (
+          child.foreignKeys.some((fk) => fk.parentTableId === parent.id && !asks(updateAction(fk)))
+        )
           below.add(child);
     apart = [...below].every((each) => this.#isWrittenOnce(each));
     this.#apart.set(table.id, apart);
@@ -531,7 +539,7 @@ export class RegistryFollowing {
     // (A cycle of foreign keys meets this answer.)
     this.#writtenOnce.set(table.id, false);
     const { catalog } = this.scope,
-      writers = table.foreignKeys.filter((fk) => !asks(fk.onDelete) || !asks(fk.onUpdate)),
+      writers = table.foreignKeys.filter((fk) => !asks(fk.onDelete) || !asks(updateAction(fk))),
       parent = writers[0] && catalog.table(writers[0].parentTableId),
       once =
         writers.length < 2 &&
