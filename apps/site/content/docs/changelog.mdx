@@ -518,6 +518,12 @@ written by 0.x or a beta are refused and left unchanged.
 - **Subqueries in `FROM` inside `EXISTS` (`@minnowdb/core`).** Two forms failed with `42703`: an outer
   column read by the subqueries in `FROM` of two nested queries, when an alias was used twice, and a
   nested `EXISTS (SELECT p.x ...)` over a `WITH`, where `p.x` came from a subquery in `FROM`.
+- **`JSON_OBJECT` with a colon (`@minnowdb/core`).** `JSON_OBJECT('id': o.id, 'total': o.total)` works, as
+  in PostgreSQL 16, beside `'id' VALUE o.id`. The key may be a column named `key`, with a colon or with
+  `VALUE`. A `:` in a wrong place, such as `:name`, now fails with `42601`, not `0A000`.
+- **`date_add` and `date_subtract` (`@minnowdb/core`).** `date_add(placed_at, INTERVAL '1 month')` failed with
+  `0A000`. Both functions now work as in PostgreSQL 16 and return a `TIMESTAMPTZ`. A third argument, the
+  time zone, is refused with `0A000`.
 - **Columns with a dot in the name (`@minnowdb/core`).** `CHECK` constraints and generated columns take
   such a quoted column (`"net.total" INT CHECK ("net.total" > 0)`), and so does `DISTINCT` over groups
   or windows. An unknown quoted name now fails with `42703` also when it has a space, and a `CHECK`

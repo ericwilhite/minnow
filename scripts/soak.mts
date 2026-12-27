@@ -37,6 +37,14 @@ const SUITES: Suite[] = [
     file: "packages/core/src/next/testing/escape-strings-pglite.test.ts",
   },
   { name: "next-except-spill", file: "packages/core/src/next/testing/except-spill-pglite.test.ts" },
+  {
+    name: "json-object-pairs-pglite",
+    file: "packages/core/src/next/testing/json-object-pairs-pglite.test.ts",
+  },
+  {
+    name: "temporal-date-add-pglite",
+    file: "packages/core/src/next/testing/temporal-functions-pglite.test.ts",
+  },
   { name: "next-index-build", file: "packages/core/src/next/testing/index-build-pglite.test.ts" },
   { name: "next-name-scopes", file: "packages/core/src/next/testing/name-scopes-pglite.test.ts" },
   {
