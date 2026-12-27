@@ -7,21 +7,17 @@
 import type { TableDef } from "../access/catalog.js";
 import type { KeyForwards } from "../access/key-forwards.js";
 import { flatBytes } from "../exec/agg/values.js";
-import { BatchInputSource, batchInputMinimumBytes, checkInputTypes } from "../exec/batch-input.js";
+import { batchInputMinimumBytes, checkInputTypes } from "../exec/batch-input.js";
 import { ExecutionError } from "../exec/errors.js";
 import type { WireFlat } from "../exec/result.js";
 import { resultColumn } from "../lower/result.js";
-import {
-  MemoryAdmissionError,
-  type Grant,
-  type MemoryGovernor,
-  type WaitingHoldings,
-} from "../memory/governor.js";
+import type { Grant, MemoryGovernor, WaitingHoldings } from "../memory/governor.js";
 import type { PhysicalType } from "../types.js";
 import { BATCH_ROWS, type Vector } from "../vector/vector.js";
 import { need } from "../write/bytes.js";
 import { withRows } from "../write/key-forwards.js";
 import { OwnedAdminReply } from "./admin-reply.js";
+import { chargeTo, inputSource } from "./follow-keys.js";
 import type { ResolvedKeys, WireValue } from "./protocol.js";
 
 export interface ResolveKeysOptions {
@@ -97,20 +93,15 @@ async function addPart(
 ): Promise<void> {
   const { governor, signal } = options;
   const values = rows.map((row) => need(cells(options.keys[row] ?? null, types.length)));
-  const source = new BatchInputSource({
+  const source = inputSource(
     types,
-    input: {
+    {
       columns: types.map((_, c) => ({ kind: "values", values: values.map((key) => need(key[c])) })),
       rowCount: rows.length,
     },
-    grant,
-    minimum: 0,
-    sizingBytes: governor.capBytes,
-    capBytes: governor.capBytes,
-    usedBytes: () => governor.usedBytes,
-    signal,
-    stopped: () => false,
-  });
+    { governor, grant, signal },
+  );
+  const charge = chargeTo(grant, governor);
   let done = 0;
   try {
     for (;;) {
@@ -130,13 +121,7 @@ async function addPart(
       if (item === null) return;
       const { columns, length } = item.batch;
       const current = await currentKeys(columns, length, options);
-      const bytes = 4 * length + current.reduce((sum, column) => sum + flatBytes(column), 0);
-      if (!grant.allocate(bytes) && !(grant.tryGrow(bytes) && grant.allocate(bytes)))
-        throw new MemoryAdmissionError(
-          "resolved keys",
-          governor.usedBytes + bytes,
-          governor.capBytes,
-        );
+      charge.allocate(4 * length + current.reduce((sum, column) => sum + flatBytes(column), 0));
       parts.push({
         rows: Uint32Array.from(rows.slice(done, done + length)),
         columns: current.map(({ validity, data }): WireFlat => ({

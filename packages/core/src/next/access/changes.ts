@@ -35,8 +35,6 @@ export interface CommittedChange {
   readonly catalog: boolean;
   /** Key forwards were written (key-changes.ts); also true when `unknown`. */
   readonly keyChanges: boolean;
-  /** Rows were updated or deleted, not only inserted; also true when `unknown`. */
-  readonly rewrites: boolean;
   readonly replacement: boolean;
   /** Globally dirty, never an empty set of effects. */
   readonly unknown: boolean;
@@ -113,7 +111,6 @@ export class ChangeFeed {
     tableCount: 0,
     catalog: false,
     keyChanges: false,
-    rewrites: false,
     replacement: false,
     unknown: false,
   };
@@ -126,7 +123,6 @@ export class ChangeFeed {
     tableCount: 0,
     catalog: false,
     keyChanges: false,
-    rewrites: false,
     replacement: false,
     unknown: false,
   };
@@ -137,7 +133,6 @@ export class ChangeFeed {
     tableCount: 0,
     catalog: false,
     keyChanges: false,
-    rewrites: false,
     replacement: false,
     unknown: false,
   };
@@ -240,7 +235,7 @@ export class ChangeFeed {
     this.#prepared = owner;
     this.#event.tableCount = 0;
     this.#event.catalog = this.#event.replacement = this.#event.unknown = false;
-    this.#event.keyChanges = this.#event.rewrites = false;
+    this.#event.keyChanges = false;
     const rekeys: StatementRekeys[] = [];
     for (const entry of undo) {
       if (entry.tableId === KEY_FORWARDS_TABLE_ID) {
@@ -255,7 +250,6 @@ export class ChangeFeed {
       switch (entry.kind) {
         case "rows":
         case "deletes":
-          if (entry.kind === "deletes") this.#event.rewrites = true;
           if (entry.tableId === undefined) this.#widen();
           else {
             let found = false;
@@ -285,7 +279,7 @@ export class ChangeFeed {
     this.#prepareRekeys(rekeys);
   }
   #widen(): void {
-    this.#event.unknown = this.#event.keyChanges = this.#event.rewrites = true;
+    this.#event.unknown = this.#event.keyChanges = true;
   }
   /** Only field writes: no allocation, IO, observer callout or validation after publication. */
   install(owner: unknown, lsn: number): void {
@@ -388,7 +382,6 @@ export class ChangeFeed {
       tableCount: number;
       catalog: boolean;
       keyChanges: boolean;
-      rewrites: boolean;
       replacement: boolean;
       unknown: boolean;
     },
@@ -398,7 +391,6 @@ export class ChangeFeed {
     into.tableCount = from.tableCount;
     into.catalog = from.catalog;
     into.keyChanges = from.keyChanges;
-    into.rewrites = from.rewrites;
     into.replacement = from.replacement;
     into.unknown = from.unknown;
     for (let i = 0; i < from.tableCount; i++) into.tables[i] = from.tables[i] ?? 0;
@@ -423,7 +415,6 @@ export class ChangeFeed {
       into.lsn = from.lsn;
       into.catalog ||= from.catalog;
       into.keyChanges ||= from.keyChanges;
-      into.rewrites ||= from.rewrites;
       into.replacement ||= from.replacement;
       into.unknown ||= from.unknown;
       for (let i = 0; i < from.tableCount; i++) {

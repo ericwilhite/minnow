@@ -15,6 +15,7 @@
  * goes on from `through` and reports nothing for the gap.
  */
 import type { PhysicalType } from "../types.js";
+import type { FlatVector } from "../vector/vector.js";
 import type { MaybePromise } from "./key-index.js";
 import type { Snapshot } from "./snapshot.js";
 
@@ -28,14 +29,16 @@ export interface KeyChangeRun {
   /** Of every change, rising; null where none is stored (retention 0). */
   readonly ordinals: Float64Array | null;
   readonly count: number;
-  /**
-   * The old keys one after another: of every column a u32 length (little-endian) and a lossless
-   * one-row image.
-   */
-  readonly from: Uint8Array;
+  /** The old keys, a vector of each key column as result frames hold them. */
+  readonly from: readonly KeyVector[];
   /** The keys their statements gave the rows, also when a row has moved again since. */
-  readonly to: Uint8Array;
+  readonly to: readonly KeyVector[];
+  /** Memory of the run, and of a copy of it in a message. */
+  readonly bytes: number;
 }
+
+/** Without a NULL. */
+export type KeyVector = Omit<FlatVector, "type">;
 
 export interface KeyChangePage {
   /** The page is complete through this ordinal. */
@@ -53,72 +56,8 @@ export interface KeyChangeOptions {
   readonly signal?: AbortSignal;
 }
 
-interface OpenRun extends Pick<KeyChangeRun, "tableId" | "table" | "columns"> {
-  readonly ordinals: number[];
-  readonly from: Uint8Array[];
-  readonly to: Uint8Array[];
-}
-
-/** Puts changes of one table that follow each other together. */
-export class KeyChangeRuns {
-  readonly #runs: KeyChangeRun[] = [];
-  #open: OpenRun | null = null;
-
-  /** `columns` is asked for once a run. */
-  add(
-    table: { readonly id: number; readonly name: string },
-    columns: () => KeyChangeRun["columns"],
-    change: { readonly ordinal?: number; readonly from: Uint8Array; readonly to: Uint8Array },
-  ): void {
-    let open = this.#open;
-    if (open?.tableId !== table.id) {
-      this.end();
-      open = this.#open = {
-        tableId: table.id,
-        table: table.name,
-        columns: columns(),
-        ordinals: [],
-        from: [],
-        to: [],
-      };
-    }
-    if (change.ordinal !== undefined) open.ordinals.push(change.ordinal);
-    open.from.push(change.from);
-    open.to.push(change.to);
-  }
-
-  end(): readonly KeyChangeRun[] {
-    const open = this.#open;
-    this.#open = null;
-    if (open !== null)
-      this.#runs.push({
-        ...open,
-        ordinals: open.ordinals.length === 0 ? null : Float64Array.from(open.ordinals),
-        count: open.from.length,
-        from: joined(open.from),
-        to: joined(open.to),
-      });
-    return this.#runs;
-  }
-}
-
-function joined(parts: readonly Uint8Array[]): Uint8Array {
-  const all = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
-  let at = 0;
-  for (const part of parts) {
-    all.set(part, at);
-    at += part.length;
-  }
-  return all;
-}
-
-/** Memory of runs, and of a copy of them in a message. */
 export const keyChangeBytes = (runs: readonly KeyChangeRun[]): number =>
-  runs.reduce(
-    (sum, { columns, from, ordinals, to }) =>
-      sum + 1024 + 256 * columns.length + from.length + to.length + (ordinals?.byteLength ?? 0),
-    0,
-  );
+  runs.reduce((sum, { bytes }) => sum + bytes, 0);
 
 /** Reads recorded key changes at a snapshot. The cost is the changes read, not those stored. */
 export interface KeyChanges {

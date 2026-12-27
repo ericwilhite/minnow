@@ -11,17 +11,20 @@ import {
   UniqueViolationError,
   type Statement,
 } from "../access/modify.js";
+import type { KeyVector } from "../access/key-changes.js";
 import type { WriteTransaction } from "../access/write-path.js";
-import { decodeColumn } from "./columns.js";
 import { exportSnapshot } from "./snapshot-capture.js";
 import { loadSnapshot } from "./snapshot-load.js";
 import { snapshotTestTarget } from "./snapshot-test-support.js";
 import { createReach, WRITE_KEY_MOVES_STATES } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
+import { KEY_FORWARDS_TABLE_ID } from "../access/key-forwards.js";
+import { StoreCorruptionError } from "../storage-errors.js";
 import type { PhysicalType } from "../types.js";
 import type { FlatVector } from "../vector/vector.js";
 import type { WritePathImpl } from "./engine.js";
 import { eachKey, forwardsAt, keyRef } from "./key-forwards.js";
+import type { StatementImpl } from "./transaction.js";
 import {
   autocommit,
   batch,
@@ -518,8 +521,8 @@ class World {
           expect(run.table).toBe("p");
           expect(run.count).toBe(1);
           expect(run.ordinals?.[0]).toBeGreaterThan(ordinal);
-          const value = (key: Uint8Array) =>
-            kind.read(plain(decodeColumn(key.subarray(4), kind.type)));
+          const value = ([key]: readonly KeyVector[]) =>
+            key === undefined ? null : kind.read(plain({ ...key, type: kind.type }));
           seen.push({ from: value(run.from), to: value(run.to) } as Notice);
         }
         ordinal = page.through;
@@ -572,5 +575,34 @@ describe("key forwards", () => {
     expect([...short.subarray(0, 5)]).toEqual([0, 0, 0, 7, 0]);
     expect([...long.subarray(0, 5)]).toEqual([0, 0, 0, 7, 1]);
     expect([short.length, long.length]).toEqual([205, 37]);
+  });
+
+  it("refuses a forward of a kind it does not know, and checkIntegrity reports it", async () => {
+    const harness = new Harness();
+    harness.keyForwarding = { now: () => 0, retentionMs: DAY };
+    try {
+      const path = await harness.open();
+      const table = await create(path, tableInput("p", [column("id", INT, false)]));
+      await autocommit(path, (statement) => statement.table(table).insert(batch(ints([1])), null));
+      await autocommit(path, (statement) => rekey(statement, INTEGERS, table, [[1, 2]]));
+      const before = path.pin();
+      const [forward] = await forwardsAt(before).byOrdinal([1]);
+      before.release();
+      if (forward === undefined) throw new Error("No forward was stored");
+      const fromRef = forward.fromRef.slice();
+      fromRef[4] = 3;
+      await autocommit(path, (statement) => {
+        const { forwards } = (statement as StatementImpl).table(KEY_FORWARDS_TABLE_ID);
+        return forwards.update([{ old: forward, next: { ...forward, fromRef } }]);
+      });
+      const report = await path.checkIntegrity();
+      expect(report.ok).toBe(false);
+      expect(report.issues).toEqual(["A key forward of an unknown kind"]);
+      const view = path.pin();
+      await expect(path.keyChanges.after(view, 0)).rejects.toThrow(StoreCorruptionError);
+      view.release();
+    } finally {
+      await harness.close();
+    }
   });
 });

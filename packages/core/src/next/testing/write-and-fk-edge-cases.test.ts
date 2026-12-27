@@ -552,8 +552,9 @@ describe("ChangeFeed.install drops pending and history on reset or owner mismatc
       columns: [{ name: "id", type: INT }],
       ordinals: null,
       count: 1,
-      from: new Uint8Array([1, 2, 3, 4]),
-      to: new Uint8Array([5, 6, 7, 8]),
+      from: [],
+      to: [],
+      bytes: 64,
     };
     const rekey = () => {
       expect(feed.hold(64)).toBe(true);

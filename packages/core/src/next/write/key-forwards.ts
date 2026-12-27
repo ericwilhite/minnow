@@ -38,9 +38,8 @@ import {
   coefficientAt,
   scaleAt,
   specialAt,
+  type DecimalData,
   type FlatVector,
-  type Int64Values,
-  type Int128Values,
   type Vector,
 } from "../vector/vector.js";
 import { INT128_MAX, INT128_MIN, setInt128 } from "../vector/int128.js";
@@ -105,12 +104,19 @@ const LEDGER_REF = new Uint8Array(4);
 const BYTES: PhysicalType = { kind: "bytes" };
 const INT64: PhysicalType = { kind: "int64" };
 
+/** What a ref holds after its table's id: a key, a long key's digest, or a spent one's ordinal. */
+const INLINE = 0;
+const DIGEST = 1;
+const SPENT = 2;
+/** (The ledger's ref has none.) */
+const refKind = (ref: Uint8Array): number => ref[4] ?? INLINE;
+
 export function keyRef(tableId: number, key: Uint8Array): Uint8Array {
   const inline = key.length <= INLINE_KEY_BYTES;
   const name = inline ? key : sha256(key);
   const ref = new Uint8Array(5 + name.length);
   new DataView(ref.buffer).setUint32(0, tableId);
-  ref[4] = inline ? 0 : 1;
+  ref[4] = inline ? INLINE : DIGEST;
   ref.set(name, 5);
   return ref;
 }
@@ -124,8 +130,7 @@ export function spentRef(tableId: number, ordinal: number): Uint8Array {
   view.setBigUint64(5, BigInt(ordinal));
   return ref;
 }
-const SPENT = 2;
-export const isSpent = (ref: Uint8Array): boolean => ref[4] === SPENT;
+export const isSpent = (ref: Uint8Array): boolean => refKind(ref) === SPENT;
 
 export const refTable = (ref: Uint8Array): number =>
   new DataView(ref.buffer, ref.byteOffset, ref.byteLength).getUint32(0);
@@ -143,65 +148,17 @@ export function sameValue(a: Vector, b: Vector): boolean {
 export const sameBytes = (a: Uint8Array, b: Uint8Array): boolean =>
   a.length === b.length && a.every((byte, k) => byte === b[k]);
 
-/** Writes one value the same way whatever its vector's numbers are held in. */
-function encodeValue(slot: SourceSlot, out: ByteWriter): void {
-  const { flat, index } = slot;
-  const data = need(flat).data;
-  if (data.layout === "int64") {
-    const { repr, values } = data.values;
-    const value = repr === "safe" ? (values[index] ?? 0) : (values[index] ?? 0n);
-    encodeColumn(
-      { ...one(need(flat).type), data: { layout: "int64", values: integer(value) } },
-      0,
-      1,
-      out,
-    );
-  } else if (data.layout === "decimal") {
-    const special = specialAt(data, index);
-    const value = special === 0 ? coefficientAt(data, index) : 0n;
-    if (value < INT128_MIN || value > INT128_MAX) throw pastInt128();
-    let coefficients: Int64Values | Int128Values;
-    if (BigInt.asIntN(64, value) === value) coefficients = integer(value);
-    else {
-      coefficients = { repr: "int128", limbs: new Uint32Array(4) };
-      setInt128(coefficients.limbs, 0, value);
-    }
-    encodeColumn(
-      {
-        ...one(need(flat).type),
-        data: {
-          layout: "decimal",
-          scale: scaleAt(data, index),
-          scales: null,
-          coefficients,
-          specials: special === 0 ? null : Uint8Array.of(special),
-        },
-      },
-      0,
-      1,
-      out,
-    );
-  } else encodeColumn({ ...need(flat), validity: null }, index, 1, out);
-}
-
-const one = (type: PhysicalType) => ({ form: "flat", type, length: 1, validity: null }) as const;
-const integer = (value: number | bigint): Int64Values =>
-  Number.isSafeInteger(Number(value))
-    ? { repr: "safe", values: Float64Array.of(Number(value)) }
-    : { repr: "int64", values: BigInt64Array.of(BigInt(value)) };
-
-/** Lossless one-row images of row `row` of the key columns `vectors`. */
+/** Lossless one-row images of row `row` of the key columns `vectors`: equal values, equal bytes. */
 export function encodeKeyValues(vectors: readonly Vector[], row: number): Uint8Array {
   const out = new ByteWriter(32 * vectors.length);
-  const slot: SourceSlot = { flat: null, index: -1 };
   for (const vector of vectors) {
-    sourceSlot(vector, row, slot);
-    if (slot.index < 0) throw new TypeError("A primary key holds no NULL");
+    const value = oneRow(vector, row);
+    const { data } = value;
+    if (data.layout === "decimal" && data.coefficients.repr === "wide") throw pastInt128();
     const at = out.length;
     out.u32(0);
-    encodeValue(slot, out);
-    const length = out.length - at - 4;
-    out.view.setUint32(at, length, true);
+    encodeColumn(value, 0, 1, out);
+    out.view.setUint32(at, out.length - at - 4, true);
   }
   return out.bytes.slice(0, out.length);
 }
@@ -433,17 +390,21 @@ export class ForwardView implements KeyForwards {
     for (let from = 0; from < rowIds.length; from += READ_FORWARDS) {
       const part = rowIds.slice(from, from + READ_FORWARDS);
       const columns = await this.read(this.table, part, ALL_COLUMNS);
-      for (const [row, rowId] of part.entries())
+      for (const [row, rowId] of part.entries()) {
+        const fromRef = need(bytesAt(columns[ForwardColumn.fromRef], row));
+        if (refKind(fromRef) > SPENT)
+          throw new StoreCorruptionError("A key forward of an unknown kind");
         found.push({
           rowId,
           ordinal: numberAt(columns[ForwardColumn.ordinal], row),
-          fromRef: need(bytesAt(columns[ForwardColumn.fromRef], row)),
+          fromRef,
           from: need(bytesAt(columns[ForwardColumn.fromValues], row)),
           toRef: need(bytesAt(columns[ForwardColumn.toRef], row)),
           to: need(bytesAt(columns[ForwardColumn.toValues], row)),
           noticedTo: bytesAt(columns[ForwardColumn.noticedTo], row),
           expiresAt: numberAt(columns[ForwardColumn.expiresAt], row),
         });
+      }
     }
     return found;
   }
@@ -518,7 +479,7 @@ export class ForwardView implements KeyForwards {
 
   /** A digested ref says only that two keys are probably one. */
   #names(tableId: number, ref: Uint8Array, values: Uint8Array, key: Uint8Array): boolean {
-    if (ref[4] === 0) return true;
+    if (refKind(ref) === INLINE) return true;
     return sameBytes(key, this.keyOf(tableId, values));
   }
 
@@ -551,7 +512,9 @@ export class ForwardView implements KeyForwards {
       const columns = await this.read(this.table, part, REF_COLUMN);
       for (const row of part.keys()) {
         const ref = need(bytesAt(columns[ForwardColumn.fromRef], row));
-        filter.add(ref[4] === 0 ? xxHash32(ref, 0, 5, ref.length) : DIGESTED);
+        const kind = refKind(ref);
+        if (kind !== SPENT)
+          filter.add(kind === INLINE ? xxHash32(ref, 0, 5, ref.length) : DIGESTED);
       }
     }
     this.#filters.set(tableId, filter);
@@ -707,51 +670,69 @@ export function withRows(
   length: number,
   replaced: ReadonlyMap<number, Vector>,
 ): FlatVector {
-  const { type } = vector;
-  const at = (row: number, out: SourceSlot): void => {
+  return gathered(vector.type, length, (row, out) => {
     const other = replaced.get(row);
     if (other === undefined) sourceSlot(vector, row, out);
     else sourceSlot(other, 0, out);
-  };
+  });
+}
+
+/** `length` values, each from the slot `at` gives, held the same way whatever holds them there. */
+export function gathered(
+  type: PhysicalType,
+  length: number,
+  at: (row: number, out: SourceSlot) => void,
+): FlatVector {
   if (layoutOf(type) !== "decimal") return gatherExactColumn(type, length, at);
   const validity = new Uint32Array(Math.ceil(length / 32));
   const scales = new Uint16Array(length);
   const specials = new Uint8Array(length);
   const values = new Array<bigint>(length).fill(0n);
   const slot: SourceSlot = { flat: null, index: -1 };
+  let valid = 0;
   for (let row = 0; row < length; row++) {
     at(row, slot);
     const data = slot.flat?.data;
     if (slot.index < 0 || data?.layout !== "decimal") continue;
+    valid++;
     validity[row >>> 5] = (validity[row >>> 5] ?? 0) | (1 << (row & 31));
     scales[row] = scaleAt(data, slot.index);
     specials[row] = specialAt(data, slot.index);
-    values[row] = coefficientAt(data, slot.index);
+    if (specials[row] === 0) values[row] = coefficientAt(data, slot.index);
   }
   return {
     form: "flat",
     type,
     length,
-    validity,
+    validity: valid === length ? null : validity,
     data: {
       layout: "decimal",
       scale: null,
       scales,
-      coefficients: { repr: "wide", values },
-      specials,
+      coefficients: coefficientsOf(values),
+      specials: specials.some((special) => special !== 0) ? specials : null,
     },
   };
 }
 
-/** Row `row` of a vector as a one-row vector. */
-export function oneRow(vector: Vector, row: number): Vector {
-  const slot: SourceSlot = { flat: null, index: -1 };
-  sourceSlot(vector, row, slot);
-  if (slot.index < 0) throw new TypeError("A key holds no NULL here");
-  const writer = new ByteWriter(64);
-  encodeValue(slot, writer);
-  return decodeColumn(writer.bytes.slice(0, writer.length), vector.type);
+function coefficientsOf(values: bigint[]): DecimalData["coefficients"] {
+  if (values.every((value) => Number.isSafeInteger(Number(value))))
+    return { repr: "safe", values: Float64Array.from(values, Number) };
+  if (values.every((value) => BigInt.asIntN(64, value) === value))
+    return { repr: "int64", values: BigInt64Array.from(values) };
+  if (values.some((value) => value < INT128_MIN || value > INT128_MAX))
+    return { repr: "wide", values };
+  const limbs = new Uint32Array(4 * values.length);
+  for (const [row, value] of values.entries()) setInt128(limbs, row, value);
+  return { repr: "int128", limbs };
 }
+
+/** Row `row` of a vector as a one-row vector. */
+export const oneRow = (vector: Vector, row: number): FlatVector =>
+  gathered(vector.type, 1, (_, out) => {
+    sourceSlot(vector, row, out);
+    if (out.index < 0) throw new TypeError("A key holds no NULL here");
+  });
 
 export interface HeldReference {
   readonly parent: TableDef;

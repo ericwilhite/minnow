@@ -13,6 +13,7 @@ import { REKEY_BYTES } from "../access/changes.js";
 import { STREAM_PART_BYTES, STREAM_WINDOW_BYTES, KeyStream } from "../live/key-stream.js";
 import { LIVE_UNACKED_DROP_MS } from "../live/constants.js";
 import type { KeyChange } from "../owner/api.js";
+import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { readKeyChanges } from "../owner/live-keys.js";
 import { PROTOCOL_VERSION, type Live, type OwnerMessage } from "../owner/protocol.js";
 import type { OwnerServer } from "../owner/server.js";
@@ -272,6 +273,48 @@ describe("the stream of key changes", () => {
     );
   });
 
+  it("gives keys of every type as a query returns them", async () => {
+    const rows = 600;
+    const kinds: ReadonlyArray<readonly [string, (n: string) => string]> = [
+      ["INTEGER", (n) => n],
+      ["BIGINT", (n) => `9007199254740993 * (${n} % 2) + ${n}`],
+      ["TEXT", (n) => `repeat('é', ${n} % 7) || ${n}`],
+      [
+        "UUID",
+        (n) => `CAST('00000000-0000-4000-8000-' || lpad(CAST(${n} AS TEXT), 12, '0') AS UUID)`,
+      ],
+      ["DATE", (n) => `DATE '2020-01-01' + ${n}`],
+      ["TIMESTAMP", (n) => `TIMESTAMP '1969-12-01 00:00:00.123456' + ${n} * INTERVAL '1 hour'`],
+      ["NUMERIC", (n) => `${n} / 8.0`],
+      ["NUMERIC(38, 4)", (n) => `10000000000000000000000000000000.5 * (${n} % 2) + ${n}`],
+      ["DOUBLE PRECISION", (n) => `CAST(${n} AS DOUBLE PRECISION) / 7`],
+      ["BOOLEAN", (n) => `${n} % 2 = 0`],
+    ];
+    await withOwner(async ({ server, client }, sql) => {
+      const columns = kinds.map((_, c) => `k${String(c)}`);
+      const names = columns.join(", ");
+      const values = (n: string) => kinds.map(([, value]) => value(n)).join(", ");
+      await sql(
+        `CREATE TABLE t (n INTEGER, ${kinds.map(([type], c) => `k${String(c)} ${type}`).join(", ")}, PRIMARY KEY (${names}))`,
+        `INSERT INTO t SELECT i, ${values("i")} FROM generate_series(1, ${String(rows)}) AS s (i)`,
+      );
+      const db = new MinnowDatabaseClient(client, { ready: Promise.resolve() });
+      const keys = async () => (await db.query(`SELECT ${names} FROM t ORDER BY n`)).tuples();
+      const page = new Page(server).open();
+      await until(() => page.opened !== null);
+      const before = await keys();
+      await sql(
+        `UPDATE t SET ${columns.map((name, c) => `${name} = ${kinds[c]?.[1]("(n + 1000)") ?? ""}`).join(", ")}`,
+      );
+      await until(() => page.changes.length === rows);
+      const after = await keys();
+      const told = new Map(page.changes.map(({ from, to }) => [String(from), { from, to }]));
+      for (const [k, from] of before.entries())
+        expect(told.get(String(from))).toEqual({ from, to: after[k] });
+      page.close();
+    });
+  });
+
   it("tells a later page of keys that a parent gave back since", async () => {
     await withOwner(async ({ server }, sql) => {
       await sql(
@@ -410,8 +453,9 @@ describe("the stream of key changes", () => {
       columns: [],
       ordinals: Float64Array.of(1),
       count: 1,
-      from: new Uint8Array(4),
-      to: new Uint8Array(4),
+      from: [],
+      to: [],
+      bytes: 1024,
     };
     const stream = new KeyStream(
       {

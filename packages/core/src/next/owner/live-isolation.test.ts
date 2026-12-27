@@ -8,7 +8,7 @@ it("bundles page live decoding, reconciliation and diagnostics without native wr
       sourcefile: "page-live-entry.ts",
       resolveDir: import.meta.dirname,
       contents: `
-        export { decodeLiveColumn } from "./live-keys.js";
+        export { readKeyChanges } from "./live-keys.js";
         export { LiveRows } from "../live/rows.js";
         export { LiveState } from "../live/state.js";
         export { prepareLiveError } from "../live/errors.js";
@@ -22,7 +22,7 @@ it("bundles page live decoding, reconciliation and diagnostics without native wr
     metafile: true,
   });
   const inputs = Object.keys(result.metafile.inputs);
-  expect(inputs.some((name) => name.endsWith("/vector/column-codec.ts"))).toBe(true);
+  expect(inputs.some((name) => name.endsWith("/vector/column-codec.ts"))).toBe(false);
   expect(inputs.some((name) => name.endsWith("/memory-values.ts"))).toBe(true);
   expect(
     inputs.filter((name) => /\/next\/(?:exec|write|page|lower|storage|memory|spill)\//u.test(name)),

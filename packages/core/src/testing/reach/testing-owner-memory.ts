@@ -2262,33 +2262,6 @@ export const CLOSED_DISK_FINGERPRINT_REACH = [
   "queued truncate",
 ] as const;
 
-/** The shared native/page column grammar preserves representations and error boundaries. */
-export const LIVE_COLUMN_CODEC_REACH = [
-  "bool",
-  "i32",
-  "f32",
-  "f64",
-  "i64-safe",
-  "i64-wide",
-  "decimal-safe",
-  "decimal-i64",
-  "decimal-i128",
-  "decimal-mixed",
-  "text",
-  "enum",
-  "fixed16",
-  "interval",
-  "date",
-  "time",
-  "timestamp",
-  "shared definitions",
-  "nullable",
-  "all valid",
-  "unaligned input",
-  "same encoded bytes",
-  "typed malformed refusal",
-] as const;
-
 export const LIVE_STORE_BINDING_REACH = [
   "captured options",
   "unchanged delivery clears notices",

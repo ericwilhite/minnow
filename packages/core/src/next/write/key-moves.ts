@@ -16,13 +16,13 @@
 import type { TableDef } from "../access/catalog.js";
 import { KEY_FORWARDS_TABLE_ID, type ForwardingClock } from "../access/key-forwards.js";
 import type { ChangeFeed, StatementRekeys } from "../access/changes.js";
-import { keyChangeBytes, KeyChangeRuns } from "../access/key-changes.js";
+import { keyChangeBytes } from "../access/key-changes.js";
 import type { MaybePromise } from "../access/key-index.js";
 import { UniqueViolationError, uniqueViolationNames } from "../access/modify.js";
 import { yieldTask, taskClock } from "../task.js";
 import type { FlatVector, Vector } from "../vector/vector.js";
 import { byteString, need } from "./bytes.js";
-import { primaryColumns } from "./key-changes.js";
+import { KeyChangeRuns } from "./key-changes.js";
 import {
   eachKey,
   encodeKeyValues,
@@ -469,8 +469,7 @@ export class KeyMoves {
     const { feed, keys, rekeys } = this.#watched;
     const runs = new KeyChangeRuns();
     for (const { table, fromKey, from, to } of keys.values()) {
-      if ((await this.#statement.holders(table, fromKey)) === 0)
-        runs.add(table, () => primaryColumns(table), { from, to });
+      if ((await this.#statement.holders(table, fromKey)) === 0) runs.add(table, { from, to });
       if (taskClock.due()) await yieldTask();
     }
     keys.clear();

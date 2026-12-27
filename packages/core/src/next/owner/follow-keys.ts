@@ -112,8 +112,8 @@ export function valueReader(type: PhysicalType): (vector: Vector, row: number) =
   };
 }
 
-/** Allocates in the grant as it grows. */
-function chargeTo(grant: Grant, governor: MemoryGovernor): ByteCharge {
+/** Allocates in the grant, which grows as it must. */
+export function chargeTo(grant: Grant, governor: MemoryGovernor): ByteCharge {
   return {
     allocate(bytes) {
       if (grant.allocate(bytes) || (grant.tryGrow(bytes) && grant.allocate(bytes))) return true;

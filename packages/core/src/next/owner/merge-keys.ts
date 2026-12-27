@@ -13,7 +13,14 @@ import type { TableDef } from "../access/catalog.js";
 import type { PhysicalType } from "../types.js";
 import type { Vector } from "../vector/vector.js";
 import { need } from "../write/bytes.js";
-import { keyColumns, keyTypes, oneRow, primaryIndex, rowKey } from "../write/key-forwards.js";
+import {
+  keyColumns,
+  keyTypes,
+  oneRow,
+  primaryIndex,
+  rowKey,
+  sameBytes,
+} from "../write/key-forwards.js";
 import { followersOf } from "../write/referential-order.js";
 import type { StatementImpl } from "../write/transaction.js";
 import { MissingKeyError } from "./errors.js";
@@ -87,7 +94,7 @@ export async function takeSource(
   const sourceKey = rowKey(current[0] ?? from, 0);
   const targetKey = rowKey(current[1] ?? to, 0);
   const sourceRow = await statement.rowOfKey(table, sourceKey);
-  if (isSameKey(sourceKey, targetKey)) {
+  if (sameBytes(sourceKey, targetKey)) {
     // A source that was followed here is merged: what is missing is its target.
     if (sourceRow === null)
       throw current[0] === null ? missing(table, from, "from") : missing(table, to, "to");
@@ -181,16 +188,13 @@ function movesTarget(
   const primary = need(primaryIndex(table)).columnIds;
   const next = keyColumns(table, parentColumns, target);
   return (
-    isSameKey(rowKey(named, 0), rowKey(keyColumns(table, parentColumns, source), 0)) &&
+    sameBytes(rowKey(named, 0), rowKey(keyColumns(table, parentColumns, source), 0)) &&
     fk.columnIds.some(
       (id, k) =>
-        primary.includes(id) && !isSameKey(rowKey([need(named[k])], 0), rowKey([need(next[k])], 0)),
+        primary.includes(id) && !sameBytes(rowKey([need(named[k])], 0), rowKey([need(next[k])], 0)),
     )
   );
 }
-
-const isSameKey = (left: Uint8Array, right: Uint8Array): boolean =>
-  left.length === right.length && left.every((byte, k) => byte === right[k]);
 
 interface Reference {
   readonly columns: ReadonlyArray<TableDef["columns"][number]>;

@@ -173,10 +173,6 @@ const SUITES: Suite[] = [
     name: "next-live-snapshot-import",
     file: "packages/core/src/next/testing/live-snapshot-import.test.ts",
   },
-  {
-    name: "next-live-column-codec",
-    file: "packages/core/src/next/testing/live-column-codec.test.ts",
-  },
   { name: "next-live-row-binary", file: "packages/core/src/next/live/rows-binary.test.ts" },
   { name: "next-live-row-identity", file: "packages/core/src/next/live/rows-identity.test.ts" },
   { name: "next-live-row-backing", file: "packages/core/src/next/live/rows-backing.test.ts" },
