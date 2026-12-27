@@ -500,6 +500,22 @@ written by 0.x or a beta are refused and left unchanged.
 - **Quoted names in nested subqueries (`@minnowdb/core`).** With `SELECT *` or `SELECT c.*`, a quoted
   column such as `p."Id"` failed with `42702` when two of the queries around it had a `p`. It is a
   column of the nearest one, as in PostgreSQL.
+- **A `WITH` inside a subquery (`@minnowdb/core`).** A CTE there may read a column of the queries
+  around its `WITH`. When a subquery read that CTE and a table in between had the same alias, or the
+  same column name, the CTE took the value from that table: `SELECT`, `UPDATE` and `DELETE` could
+  match the wrong rows. It now reads the column that PostgreSQL reads. A CTE that names a table which
+  only its reader has in `FROM` fails with `42P01` or `42703`.
+- **`ORDER BY` a quoted column of `*` (`@minnowdb/core`).** `SELECT p.* FROM c JOIN p ... ORDER BY "Id"`
+  failed with `42702` when `c` has an `"Id"` too. The name means the column of the select list, as it
+  does without quotes.
+- **`*` with a grouped primary key (`@minnowdb/core`).** `SELECT p.*, count(*) FROM p ... GROUP BY p.id`
+  works when `id` is the whole primary key of `p`, and so does `SELECT *`. They failed with `42803`.
+- **Subqueries in `INSERT ... VALUES` (`@minnowdb/core`).** A value such as
+  `(SELECT max(n) FROM c WHERE EXISTS (SELECT 1 FROM p WHERE p.id = c.id))` works, in a trigger body
+  too. A subquery inside a value's subquery failed with `0A000` when it read the row around it.
+- **Subqueries in `FROM` inside `EXISTS` (`@minnowdb/core`).** Two forms failed with `42703`: an outer
+  column read by the subqueries in `FROM` of two nested queries, when an alias was used twice, and a
+  nested `EXISTS (SELECT p.x ...)` over a `WITH`, where `p.x` came from a subquery in `FROM`.
 - **Columns with a dot in the name (`@minnowdb/core`).** `CHECK` constraints and generated columns take
   such a quoted column (`"net.total" INT CHECK ("net.total" > 0)`), and so does `DISTINCT` over groups
   or windows. An unknown quoted name now fails with `42703` also when it has a space, and a `CHECK`
