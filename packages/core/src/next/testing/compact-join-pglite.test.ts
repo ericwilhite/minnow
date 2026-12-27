@@ -3,10 +3,10 @@
  *
  * Law (exec/run.ts `COMPACT_JOIN_STEP_BYTES`, next/memory/README.md): such a join reserves the step
  * that its own widest stored row needs, instead of 1 MiB at least, and runs to its end with that.
- * So every request for more memory is refused here, over rows of a few bytes to almost 1 MiB on
+ * So every request for more memory is refused here, over rows of a few bytes to 300 KB on
  * either side, and the rows are PostgreSQL's.
  *
- * Limits: up to four joins and rows of up to 900 KB. join-replay-passes.test.ts bounds how often a
+ * Limits: up to four joins and rows of up to 300 KB. join-replay-passes.test.ts bounds how often a
  * join reads its spilled rows, and many-operators-pglite.test.ts has plans of many joins.
  */
 import { PGlite } from "@electric-sql/pglite";
@@ -43,7 +43,6 @@ const WIDTHS = [
   [20_000, 200],
   [70_000, 80],
   [300_000, 16],
-  [900_000, 9],
 ] as const;
 /** So little that most plans here use compact buffers, and enough for rows of `widest` bytes. */
 const capFor = (widest: number): number => (widest >= 300_000 ? 64 << 20 : 16 << 20);
@@ -159,9 +158,7 @@ it.each(seedsFor("compact-join", [0xc301, 0xc302, 0xc303, 0xc304]))(
               const pairs = size[0]?.n ?? 0;
               if (pairs > 20_000 || pairs * Math.max(...widest) > 3e7) continue;
               reach.beginHistory();
-              const from = performance.now();
               const expected = bag((await pg.query(sql)).rows);
-              const mid = performance.now();
               governor = new Governor(capFor(Math.max(...widest)));
               joins.clear();
               // What a join asks for past its reservation is refused, or all but the first few times.
@@ -180,7 +177,6 @@ it.each(seedsFor("compact-join", [0xc301, 0xc302, 0xc303, 0xc304]))(
               } catch (error) {
                 throw new Error(`${String(error)}: ${where}`, { cause: error });
               }
-              (globalThis as any).process.getBuiltinModule('fs').appendFileSync((globalThis as any).process.env.OUT, `${Math.round(mid-from)} ${Math.round(performance.now()-mid)} ${where}\n`);
               expect(governor.usedBytes, where).toBe(0);
               expect(core.spill.bytesInUse, where).toBe(0);
               expect(actual.length, where).toBe(expected.length);

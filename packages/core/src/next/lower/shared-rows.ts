@@ -13,8 +13,8 @@
  * - A use that a rewrite narrowed (a filter pushed below the grouping) keeps its own plan.
  *
  * Only an aggregation, which a DISTINCT is too, or a window with an order or partitions is shared:
- * each reads its whole input before it is done, so running it whole costs its uses little. A scan, a filter and a
- * join are cheaper to run again, with that use's own filters, than to keep.
+ * each reads its whole input before it is done, so running it whole costs its uses little. A scan,
+ * a filter and a join are cheaper to run again, with that use's own filters, than to keep.
  *
  * Running a plan to its end must not show. An aggregation reads its whole input before its first
  * row. A window whose arguments can raise does not: a use that may stop early (`LIMIT`, `EXISTS`)
