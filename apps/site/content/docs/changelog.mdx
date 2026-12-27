@@ -378,6 +378,10 @@ for the semver and stored-format compatibility policy.
   - Conditions with a subquery on renamed columns, or on a column with a dot in its name.
   - Groups in a regular expression after optional parts without a group:
     `substring('ab' from 'a*(?:ab)?(b)?')` is `NULL`. This also changes `\1` in `regexp_replace()`.
+  - A quoted column that spells another column with its table, such as `"orders.total"` beside
+    `orders.total`. `MATCH`, `BM25`, `DISTINCT ON`, `percentile_cont()`, `percentile_disc()`, and
+    `mode()` read the other one.
+  - `row_to_json(q)` of a subquery `q` with a dot in its name, which left out columns.
   - `DELETE ... USING` and `UPDATE ... FROM` with a column list (`USING q AS z (a, b)`).
   - An inner join followed by a `FULL JOIN`, and filters that moved across a `FULL JOIN` or past
     `random()` or `nextval()`.
@@ -409,6 +413,11 @@ for the semver and stored-format compatibility policy.
   collation, and quotes and comments work in every definition and default. `QUOTE_LITERAL()` takes a
   value of any type, and an integer constant past `2^53` returns as a `bigint`.
   `VALUES (NULL), (NULL), (3)` is a column of integers.
+- **Columns with a dot in the name (`@minnowdb/core`).** `CHECK` constraints and generated columns take
+  such a quoted column (`"net.total" INT CHECK ("net.total" > 0)`), and so does `DISTINCT` over groups
+  or windows. An unknown quoted name now fails with `42703` also when it has a space, and a `CHECK`
+  that names another table fails with `42P01`. In `ON CONFLICT DO UPDATE`, such a column needs its
+  table or `excluded` before it, like every other column: `"net.total"` alone fails with `42702`.
 - **Column lists after a source name (`@minnowdb/core`).** `FROM (SELECT ...) q(x)`, a `VALUES` list, a
   `LATERAL` subquery, and `WITH q(x) AS (...)` may name only the first columns, as in PostgreSQL. The
   others keep their names. `WITH RECURSIVE r ... FROM r q(x)` works, and too many names fail with

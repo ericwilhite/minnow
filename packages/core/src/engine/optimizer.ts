@@ -1,6 +1,9 @@
 import {
   copyIdentifierSource,
+  entryName,
   identifierSource,
+  namesEntry,
+  referenceParts,
   rememberIdentifierSource,
 } from "./identifier-sources.js";
 import {
@@ -1047,7 +1050,7 @@ function runJoinScopeAndCorrelation(
             return;
           }
           // The alias of a source in scope is its whole row (`expandRowReferences`).
-          if (allKnown && findScopeByAlias(chain, col) === undefined && !named(col)) {
+          if (allKnown && findScopeByAlias(chain, entryName(col)) === undefined && !named(col)) {
             throw new TypeError(`column "${col}" does not exist`);
           }
         }
@@ -2533,7 +2536,7 @@ function columnPartsOf(column: Extract<Expression, { kind: "column" }>): {
 } {
   const src = identifierSource(column);
   if (src !== undefined) return src;
-  const parts = column.reference.split(".");
+  const parts = referenceParts(column);
   return { parts, quoted: parts.map(() => false) };
 }
 
@@ -5341,8 +5344,7 @@ function inlineDerivedProjection(
 ): Expression {
   const rewrite = (node: Expression): Expression => {
     if (node.kind === "column") {
-      const idSrc = identifierSource(node);
-      const parts = idSrc !== undefined ? idSrc.parts : node.reference.split(".");
+      const parts = referenceParts(node);
       if (parts.length > 2) return node;
       if (parts.length === 2 && parts[0] !== alias) return node;
       const name = parts.length === 2 ? (parts[1] ?? "") : (parts[0] ?? "");
@@ -5592,7 +5594,7 @@ function decorrelateGeneralScalar(
       derived: CompiledQuery,
     ): boolean => {
       if (expr.kind === "column") {
-        const parts = expr.reference.split(".");
+        const parts = referenceParts(expr);
         if (parts.length === 2 && parts[0] !== derivedAlias) return false;
         const name = parts.length === 2 ? (parts[1] ?? "") : (parts[0] ?? "");
         const match = derived.select.find((item) => derivedOutputLabel(item.alias) === name);
@@ -5821,7 +5823,7 @@ function decorrelateGeneralScalar(
       replaceExpressionReferences(clonePlanTree(key.outer), replacements),
     );
     const keysReadBase = keys.every((key) => {
-      const parts = key.inner.kind === "column" ? key.inner.reference.split(".") : [];
+      const parts = key.inner.kind === "column" ? referenceParts(key.inner) : [];
       return parts.length === 1 || parts[0] === rows.base.alias;
     });
     if (keys.length > 0 && (!keysReadBase || keys.some((key) => key.operator !== "="))) {
@@ -5891,8 +5893,7 @@ function decorrelateGeneralScalar(
   ): Expression | undefined => {
     const wd = shape.windowDerived;
     if (wd === undefined) return undefined;
-    const idSrc = identifierSource(expression);
-    const parts = idSrc !== undefined ? idSrc.parts : expression.reference.split(".");
+    const parts = referenceParts(expression);
     if (parts.length > 2) return undefined;
     if (parts.length === 2 && parts[0] !== wd.alias) return undefined;
     const name = parts.length === 2 ? (parts[1] ?? "") : (parts[0] ?? "");
@@ -6152,9 +6153,7 @@ function decorrelateGeneralScalar(
       const matchedPairs: ProbeKeyPair[] = [];
       for (const pair of keyPairs) {
         if (pair.inner.kind !== "column") continue;
-        const parts = pair.inner.reference.split(".");
-        // A name with a dot of its own cannot be taken apart here.
-        if (parts.length > 2) continue;
+        const parts = referenceParts(pair.inner);
         if (parts.length === 2 && parts[0] !== source.alias) continue;
         if (parts.length === 1 && !singleSource) continue;
         const colName = parts.length === 2 ? (parts[1] ?? "") : (parts[0] ?? "");
@@ -6177,8 +6176,7 @@ function decorrelateGeneralScalar(
           const sig = encodeQueryIdentity(innerExpr);
           if (!derived.groupBy.some((g) => encodeQueryIdentity(g) === sig)) continue;
         }
-        const innerParts = innerExpr.reference.split(".");
-        if (innerParts.length > 2) continue;
+        const innerParts = referenceParts(innerExpr);
         if (innerParts.length === 2 && innerParts[0] !== derived.base.alias) continue;
         if (innerParts.length === 1 && derived.joins.length > 0) continue;
         matchedPairs.push({
@@ -6233,7 +6231,7 @@ function decorrelateGeneralScalar(
       ) {
         const directBasePairs = rootKeyPairs.filter((pair) => {
           if (pair.inner.kind !== "column") return false;
-          const parts = pair.inner.reference.split(".");
+          const parts = referenceParts(pair.inner);
           return parts.length === 2 && parts[0] === rows.base.alias;
         });
         if (directBasePairs.length > 0) {
@@ -10570,7 +10568,7 @@ function probeOuterReferencesStructured(
   }
   for (const ref of references) {
     if (ref.source?.parts.length === 1) continue;
-    const parts = ref.source !== undefined ? ref.source.parts : ref.reference.split(".");
+    const parts = ref.source?.parts ?? referenceParts(ref);
     const alias = parts.length === 2 ? parts[0] : undefined;
     if (alias === undefined || !scope.has(alias)) {
       throw new TypeError(
@@ -10689,7 +10687,7 @@ function correlationComparison(
       if (outerScope.has(alias)) return "outer";
       return undefined;
     }
-    const parts = expr.reference.split(".");
+    const parts = referenceParts(expr);
     // An unqualified reference resolves inside the subquery, as it always has.
     if (parts.length !== 2) return "inner";
     const alias = parts[0] ?? "";
@@ -11166,8 +11164,7 @@ function rewriteForInner(
   }
   if (expression.kind === "wildcard" || expression.kind === "window") return undefined;
   if (expression.kind === "column") {
-    const idSrc = identifierSource(expression);
-    const parts = idSrc !== undefined ? idSrc.parts : expression.reference.split(".");
+    const parts = referenceParts(expression);
     if (parts.length > 2) return undefined;
     if (parts.length === 2 && parts[0] !== source.alias) return undefined;
     if (parts.length === 1 && !singleSource) return undefined;
@@ -11375,7 +11372,7 @@ function referencedOutputAliases(
     if (expression.kind === "column") {
       // A deferred whole row is expanded only after a pending wildcard has bound.
       // Its declaration cannot be pruned before that expansion names every field.
-      if (expression.reference === source.alias) {
+      if (namesEntry(expression, source.alias)) {
         state.provable = false;
         return;
       }
@@ -11386,8 +11383,7 @@ function referencedOutputAliases(
         state.provable = false;
         return;
       }
-      const idSrc = identifierSource(expression);
-      const parts = idSrc !== undefined ? idSrc.parts : expression.reference.split(".");
+      const parts = referenceParts(expression);
       if (parts.length > 2) {
         state.provable = false;
         return;

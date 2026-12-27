@@ -6458,3 +6458,69 @@ export const DML_CONFORMANCE_STATES = [
   "refused batches",
   "refused statement",
 ] as const;
+
+/** What a drawn name of a table or a column holds. */
+const NAME_KINDS_REACH = [
+  "relation: plain",
+  "relation: dot",
+  "relation: qualified",
+  "relation: space",
+  "relation: quote",
+  "relation: upper case",
+  "column: plain",
+  "column: dot",
+  "column: qualified",
+  "column: space",
+  "column: quote",
+  "column: upper case",
+] as const;
+
+/** The statements and definitions that read quoted names (next/testing/quoted-names-pglite.test.ts). */
+export const QUOTED_NAME_FORMS = [
+  "rows a CHECK refuses",
+  "a CHECK that names no column of its table",
+  "storage opened again",
+  "a column renamed",
+  "columns added and dropped",
+  "an index",
+  "ON CONFLICT",
+  "a foreign key",
+  "a trigger",
+  "a view",
+  "a join",
+  "UPDATE FROM and DELETE USING",
+  "a value from no row",
+  "DISTINCT over groups and windows",
+  "DISTINCT ON",
+  "a window ordered by a qualified name",
+  "an ordered-set aggregate",
+  "a row as JSON",
+  "full text",
+  "grouping sets",
+] as const;
+export const QUOTED_NAMES_REACH = [...QUOTED_NAME_FORMS, ...NAME_KINDS_REACH] as const;
+
+/** The same kinds of names in the schema DSL (next/testing/quoted-names-pglite.test.ts). */
+export const QUOTED_SCHEMA_NAMES_REACH = [
+  "a CHECK refuses a row",
+  "a column added to a stored table",
+  "read by a typed table",
+  ...NAME_KINDS_REACH,
+] as const;
+
+/** And through Kysely's builders (packages/kysely/src/quoted-names-pglite.test.ts). */
+export const KYSELY_NAMES_REACH = [
+  "a CHECK refuses a row",
+  "a conflict",
+  "a join",
+  "relation: plain",
+  "relation: space",
+  "relation: quote",
+  "relation: upper case",
+  "column: plain",
+  "column: dot",
+  "column: qualified",
+  "column: space",
+  "column: quote",
+  "column: upper case",
+] as const;

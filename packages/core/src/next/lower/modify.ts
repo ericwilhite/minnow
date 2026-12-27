@@ -9,7 +9,11 @@
  * UPDATE … FROM and DELETE … USING join the target with their sources (lower/from.ts; a row
  * matched twice is updated once, `onRepeat: "first"`); MERGE is `lowerMerge`.
  */
-import { entryName, rememberIdentifierSource } from "../../engine/identifier-sources.js";
+import {
+  entryName,
+  referenceParts,
+  rememberIdentifierSource,
+} from "../../engine/identifier-sources.js";
 import { separateAliases } from "../../engine/alias-scopes.js";
 import { mint, NUL } from "../../engine/minted-names.js";
 import { quoteSqlIdentifier } from "../../engine/sql-quote.js";
@@ -468,12 +472,15 @@ function conflictClause(
     big: def.type.kind === "int64",
   }));
   // An unqualified name is both the target's and EXCLUDED's column: PostgreSQL's SQLSTATE 42702.
+  const columnParts = (parts: readonly string[]): Typed | undefined => {
+    const target = own.columnParts?.(parts);
+    if (parts.length === 1 && target !== undefined)
+      throw new PlanningError(`column reference "${parts[0] ?? ""}" is ambiguous`, "42702");
+    return excluded.columnParts?.(parts) ?? target;
+  };
   const scope: Scope = {
-    column: (reference) => {
-      if (!reference.includes(".") && own.column(reference) !== undefined)
-        throw new PlanningError(`column reference "${reference}" is ambiguous`, "42702");
-      return excluded.column(reference) ?? own.column(reference);
-    },
+    columnParts,
+    column: (reference) => columnParts(referenceParts({ reference })),
   };
   const assigned: Array<{ def: ColumnDef; value: Typed }> = [];
   const keyColumnIds = new Set(

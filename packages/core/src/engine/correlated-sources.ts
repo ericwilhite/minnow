@@ -15,7 +15,7 @@
  */
 import type { CompiledQuery, Expression, Predicate, TableSource } from "../plan/model.js";
 import { crossJoinPlan } from "../plan/model.js";
-import { identifierSource, rememberIdentifierSource } from "./identifier-sources.js";
+import { referenceParts, rememberIdentifierSource } from "./identifier-sources.js";
 import {
   asExpression,
   keySource,
@@ -123,8 +123,7 @@ export function needsResolvedNames(
   if (joinAliases(block, enclosing).length > 0) return true;
   const inside = new Set([...enclosing, ...allSources(block).map(({ alias }) => alias)]);
   const waits = (expression: Expression): boolean => {
-    if (expression.kind === "column")
-      return (identifierSource(expression)?.parts ?? expression.reference.split(".")).length === 1;
+    if (expression.kind === "column") return referenceParts(expression).length === 1;
     if (expression.kind === "subquery" || expression.kind === "exists")
       return needsResolvedNames(expression.block, inside);
     return childExpressions(expression).some(waits);

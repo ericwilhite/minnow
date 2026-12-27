@@ -15,8 +15,7 @@
  * set operation).
  *
  * Left out, refused by Minnow whatever the names (filed): a scalar subquery planned as an init plan
- * (0A000), `CREATE TABLE … AS` of a block with no FROM, `GROUP BY ()`, and a grouped column
- * qualified by a relation name holding a dot (QUOTED_DOT_GROUPED_REFERENCE: 42803).
+ * (0A000), `CREATE TABLE … AS` of a block with no FROM, and `GROUP BY ()`.
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
@@ -135,7 +134,6 @@ const READS = new Set([
   "self join",
   "insert select",
 ]);
-const QUALIFIED_GROUPED = new Set(["grouped by the table's name", "grouping the table's name"]);
 const GROUPED = new Set([
   "grouped by the table's name",
   "grouping the table's name",
@@ -177,29 +175,22 @@ async function next(sql: string): Promise<string> {
   }
 }
 
-const history = fc
-  .record({
-    // "(dual)" a third of the time: the one name the parser once told a source by.
-    name: fc.oneof(
-      { weight: 1, arbitrary: fc.constant("(dual)") },
-      { weight: 2, arbitrary: fc.constantFrom(...NAMES) },
-    ),
-    // x two fifths of the time: a plain name, also written bare.
-    column: fc.oneof(
-      { weight: 2, arbitrary: fc.constant("x") },
-      { weight: 3, arbitrary: fc.constantFrom(...COLUMNS) },
-    ),
-    // A plain column name written bare or quoted: the engine binds the two by different passes.
-    bare: fc.boolean(),
-    values: fc.array(fc.constantFrom(1, 2, 3), { maxLength: 3 }),
-    shapes: fc.array(fc.constantFrom(...Object.keys(SHAPES)), { minLength: 1, maxLength: 2 }),
-  })
-  // QUOTED_DOT_GROUPED_REFERENCE (filed, pre-existing): a grouped column qualified by a relation
-  // name holding a dot is 42803 in Minnow, whatever else the name is.
-  .filter(
-    ({ name, shapes }) =>
-      !(name.includes(".") && shapes.some((shape) => QUALIFIED_GROUPED.has(shape))),
-  );
+const history = fc.record({
+  // "(dual)" a third of the time: the one name the parser once told a source by.
+  name: fc.oneof(
+    { weight: 1, arbitrary: fc.constant("(dual)") },
+    { weight: 2, arbitrary: fc.constantFrom(...NAMES) },
+  ),
+  // x two fifths of the time: a plain name, also written bare.
+  column: fc.oneof(
+    { weight: 2, arbitrary: fc.constant("x") },
+    { weight: 3, arbitrary: fc.constantFrom(...COLUMNS) },
+  ),
+  // A plain column name written bare or quoted: the engine binds the two by different passes.
+  bare: fc.boolean(),
+  values: fc.array(fc.constantFrom(1, 2, 3), { maxLength: 3 }),
+  shapes: fc.array(fc.constantFrom(...Object.keys(SHAPES)), { minLength: 1, maxLength: 2 }),
+});
 
 for (const seed of seedsFor("next-relation-names", [0xd0a1, 0xd0a2]))
   it(`reads a relation named like what the parser makes as PostgreSQL (seed ${String(seed)})`, async () => {

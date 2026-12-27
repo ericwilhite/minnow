@@ -1,5 +1,6 @@
 import {
   identifierSource,
+  referenceParts,
   rememberIdentifierSource,
   copyIdentifierSource,
   entryName,
@@ -2580,14 +2581,6 @@ export function clonePlanRoot<T>(value: T): T {
  */
 function copyLowered<T>(value: T): T {
   return asLoweredCopy(() => clonePlanTree(value));
-}
-
-/** The `structuredClone` copy of an ordered-set aggregate's sort expression, metered alike. */
-function copyLoweredStructured<T>(value: T): T {
-  return asLoweredCopy(() => {
-    chargeSubtree(value);
-    return structuredClone(value);
-  });
 }
 
 /** Test-only counts of whole-plan copies and cloned AST nodes. */
@@ -5474,10 +5467,26 @@ function validateGrouping(plan: CompiledQuery): void {
 }
 
 /** The column references inside one expression; a subquery contributes none (its own scope). */
-export function expressionColumns(expression: Expression): string[] {
-  if (expression.kind === "column") return [expression.reference];
+export function columnsIn(expression: Expression): Array<Extract<Expression, { kind: "column" }>> {
+  if (expression.kind === "column") return [expression];
   // A subquery or EXISTS resolves inside its own scope before the enclosing block binds.
-  return childExpressions(expression).flatMap(expressionColumns);
+  return childExpressions(expression).flatMap(columnsIn);
+}
+
+/** `columnsIn` as they are shown: `a.b` may be the column b of a, or a column named "a.b". */
+export function expressionColumns(expression: Expression): string[] {
+  return columnsIn(expression).map(({ reference }) => reference);
+}
+
+/** The columns of a row of `table` that an expression names, with or without the table's name. */
+function rowColumnNames(expression: Expression, table: string): string[] {
+  return columnsIn(expression).map((column) => {
+    const [first = "", name] = referenceParts(column);
+    if (name === undefined) return first;
+    if (first !== entryName(table))
+      throw new TypeError(`missing FROM-clause entry for table "${first}"`);
+    return name;
+  });
 }
 
 export function expressionAliases(expression: Expression): Set<string> {
@@ -6225,8 +6234,7 @@ class Parser {
       if (!declared.has(name)) throw new TypeError(`Constraint column is not declared: ${name}`);
     }
     for (const check of checks) {
-      for (const reference of expressionColumns(compileCheckExpression(check.sql, check.name))) {
-        const column = reference.split(".").at(-1) ?? reference;
+      for (const column of rowColumnNames(compileCheckExpression(check.sql, check.name), table)) {
         if (!declared.has(column)) {
           throw new TypeError(
             `CHECK ${check.name} refers to a column this table has no: ${column}`,
@@ -6243,16 +6251,7 @@ class Parser {
         column.generatedValue.sql,
         `generated ${table}.${column.name}`,
       );
-      const exactNames = (node: Expression): string[] =>
-        node.kind === "column"
-          ? [
-              identifierSource(node)?.parts.at(-1) ??
-                node.reference.split(".").at(-1) ??
-                node.reference,
-            ]
-          : childExpressions(node).flatMap(exactNames);
-      const references = exactNames(expression);
-      for (const referencedName of references) {
+      for (const referencedName of rowColumnNames(expression, table)) {
         const referenced = columns.find(({ name }) => name === referencedName);
         if (referenced === undefined) {
           throw new TypeError(
@@ -7359,7 +7358,7 @@ class Parser {
       }
       let column: string | undefined;
       if (expression.kind === "column") {
-        const parts = identifierSource(expression)?.parts ?? expression.reference.split(".");
+        const parts = referenceParts(expression);
         if (parts.length === 1) column = parts[0];
         else if (parts.length === 2 && (parts[0] === entryName(table) || parts[0] === alias))
           column = parts[1];
@@ -7736,13 +7735,13 @@ class Parser {
     if (containsParameter(expression)) {
       throw new TypeError(`${label} take a bare ? placeholder or a constant expression`);
     }
-    const [column] = expressionColumns(expression);
+    const [column] = columnsIn(expression);
     if (!hasAggregate(expression) && column !== undefined) {
-      const dot = column.indexOf(".");
+      const [first = "", ...rest] = referenceParts(column);
       throw new TypeError(
-        dot === -1
-          ? `column "${column}" does not exist`
-          : `missing FROM-clause entry for table "${column.slice(0, dot)}"`,
+        rest.length === 0
+          ? `column "${first}" does not exist`
+          : `missing FROM-clause entry for table "${first}"`,
       );
     }
     throw new TypeError("aggregate functions are not allowed in VALUES");
@@ -10924,9 +10923,15 @@ class Parser {
     }
     const columns: Expression[] = [];
     for (;;) {
-      let reference = this.#identifier();
-      if (this.#punctuation(".")) reference += `.${this.#identifier()}`;
-      columns.push({ kind: "column", reference });
+      const quoted = [this.#peek().quoted === true];
+      let parts = [this.#identifier()];
+      if (this.#punctuation(".")) {
+        quoted.push(this.#peek().quoted === true);
+        parts = [...parts.map(entryName), this.#identifier()];
+      }
+      const column: Expression = { kind: "column", reference: parts.join(".") };
+      if (quoted.some(Boolean)) rememberIdentifierSource(column, parts, quoted);
+      columns.push(column);
       if (!this.#punctuation(",")) break;
     }
     this.#expectPunctuation(")");
@@ -11021,7 +11026,7 @@ class Parser {
     return {
       kind: "call",
       name,
-      arguments: [copyLoweredStructured(sorted.expression), ...direct],
+      arguments: [copyLowered(sorted.expression), ...direct],
       aggregateOrderBy: [sorted],
     };
   }
@@ -12651,21 +12656,21 @@ function assertDistinctOnLeadsOrder(
   // different sources even when the column names agree.
   const bareColumns = (expression: Expression): Expression =>
     expression.kind === "column"
-      ? { kind: "column", reference: expression.reference.split(".").at(-1) ?? "" }
+      ? columnNamed(referenceParts(expression).at(-1) ?? "")
       : mapChildExpressions(expression, bareColumns);
-  const qualifier = (reference: string) => {
-    const dot = reference.lastIndexOf(".");
-    return dot === -1 ? undefined : reference.slice(0, dot);
-  };
+  const qualifiers = (expression: Expression): Array<string | undefined> =>
+    columnsIn(expression).map((column) => {
+      const parts = referenceParts(column);
+      return parts.length === 1 ? undefined : parts[0];
+    });
   const same = (left: Expression, right: Expression) => {
     if (encodeQueryIdentity(bareColumns(left)) !== encodeQueryIdentity(bareColumns(right)))
       return false;
     // Same shape, so the references pair up in order.
-    const rightColumns = expressionColumns(right);
-    return expressionColumns(left).every((reference, index) => {
-      const a = qualifier(reference);
-      const b = qualifier(rightColumns[index] ?? "");
-      return a === undefined || b === undefined || a === b;
+    const others = qualifiers(right);
+    return qualifiers(left).every((qualifier, index) => {
+      const other = others[index];
+      return qualifier === undefined || other === undefined || qualifier === other;
     });
   };
   const keys = distinctOn.map(resolve);
@@ -13017,7 +13022,7 @@ function lowerSelectBlock(
         joins: [],
         select: inner.select.map((item) =>
           rowSelectItem(item, {
-            expression: { kind: "column", reference: item.alias },
+            expression: columnNamed(item.alias),
           }),
         ),
         distinct: true,
@@ -14357,7 +14362,7 @@ function orderNeedsHiddenColumn(expression: Expression, parts: SelectBlockParts)
 export function expressionSignatureWithIdentifiers(expression: Expression): string {
   const id = encodeQueryIdentity(expression);
   if (expression.kind === "column") {
-    const parts = identifierSource(expression)?.parts ?? expression.reference.split(".");
+    const parts = referenceParts(expression);
     return `${id}${NUL}id:${parts.join(NUL)}`;
   }
   const children = childExpressions(expression);
@@ -14781,7 +14786,7 @@ function orderedSetOverGroups(
     argument: {
       kind: "call",
       name,
-      arguments: [copyLoweredStructured(argument), ...partitionBy],
+      arguments: [copyLowered(argument), ...partitionBy],
       aggregateOrderBy: [{ expression: argument, direction: "asc" }],
     },
   };
@@ -14978,7 +14983,7 @@ function desugarWindows(
       const isUnqualified =
         idSource !== undefined ? idSource.parts.length === 1 : !reference.includes(".");
       if (isUnqualified) return order;
-      const bare = reference.split(".").at(-1) ?? reference;
+      const bare = referenceParts(orderExpr).at(-1);
       const selectedIndex = select.findIndex(
         (item) =>
           (item.expression.kind === "column" &&
@@ -15614,11 +15619,7 @@ function subqueryLabel(expression: Expression): string | undefined {
 
 function defaultAlias(expression: Expression): string {
   if (expression.kind === "column")
-    return (
-      identifierSource(expression)?.parts.at(-1) ??
-      expression.reference.split(".").at(-1) ??
-      expression.reference
-    );
+    return referenceParts(expression).at(-1) ?? expression.reference;
   if (
     expression.kind === "call" &&
     (expression.name === "CAST" || expression.name === "MINNOW_ARRAY_CAST")

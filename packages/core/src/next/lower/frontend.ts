@@ -2,6 +2,7 @@ import { isMinted, mint, NUL } from "../../engine/minted-names.js";
 import {
   entryName,
   identifierSource,
+  referenceParts,
   rememberIdentifierSource,
 } from "../../engine/identifier-sources.js";
 import { bindViewSources, viewSources } from "./view-sources.js";
@@ -35,7 +36,7 @@ import {
   expandSourceColumnAliases,
   expandViewSources,
   expandRowLockCteViews,
-  expressionColumns,
+  columnsIn,
   extendGroupByWithKeyDependents,
   foldIdentifierCase,
   isAnonymousExpressionItem,
@@ -1168,19 +1169,20 @@ function checkHavingNames(
   if (known.some((columns) => columns === undefined)) return;
   const merged = new Set(plan.joins.flatMap((join) => join.using ?? []));
   for (const predicate of plan.having)
-    for (const reference of [predicate.left, predicate.right].flatMap(expressionColumns)) {
-      const dot = reference.indexOf(".");
-      if (dot === -1) {
-        const owners = known.filter((columns) => columns?.includes(reference) === true).length;
-        if (owners === 0) throw new TypeError(`column "${reference}" does not exist`);
-        if (owners > 1 && !merged.has(reference))
-          throw new TypeError(`column reference "${reference}" is ambiguous`);
+    for (const column of [predicate.left, predicate.right].flatMap(columnsIn)) {
+      const { reference } = column;
+      const [first = "", name] = referenceParts(column);
+      if (name === undefined) {
+        const owners = known.filter((columns) => columns?.includes(first) === true).length;
+        if (owners === 0) throw new TypeError(`column "${first}" does not exist`);
+        if (owners > 1 && !merged.has(first))
+          throw new TypeError(`column reference "${first}" is ambiguous`);
         continue;
       }
-      const qualifier = reference.slice(0, dot);
+      const qualifier = first;
       const index = sources.findIndex((source) => (source.alias || source.table) === qualifier);
       if (index === -1) throw new TypeError(`missing FROM-clause entry for table "${qualifier}"`);
-      if (known[index]?.includes(reference.slice(dot + 1)) !== true)
+      if (known[index]?.includes(name) !== true)
         throw new TypeError(`column ${reference} does not exist`);
     }
 }
