@@ -4,7 +4,9 @@
  *
  * Law: PostgreSQL's rows, RETURNING rows, row counts and SQLSTATEs. A FOR EACH ROW trigger fires
  * once per row, in row order; each firing sees what the earlier ones wrote (`lab` and `seq` keep
- * that order). A failed statement leaves nothing behind.
+ * that order). A failed statement leaves nothing behind. PostgreSQL plans each body without its
+ * values (`plan_cache_mode`): with them, it fails while it plans on an expression that no row would
+ * ever need, and its documentation (4.2.14) calls such early evaluation an artefact of planning.
  *
  * Every history runs in five ways that must all agree with PostgreSQL: as the engine chooses, and
  * without batches (1) computing the rows, (2) computing them while memory is refused now and then,
@@ -48,6 +50,7 @@ type State = Parameters<typeof reach.reach>[0];
 let pg: PGlite;
 beforeAll(async () => {
   pg = await PGlite.create();
+  await pg.exec("SET plan_cache_mode = force_generic_plan");
 }, 60_000);
 afterAll(async () => {
   await pg.close();
