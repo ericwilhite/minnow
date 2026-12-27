@@ -161,6 +161,7 @@ import {
   expandingJsonExpression,
   nativeTextExpression,
   slicedJsonInspect,
+  someChildExpr,
 } from "../ir/json-expression.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { layoutOf, samePhysicalType, type PhysicalType } from "../types.js";
@@ -318,27 +319,13 @@ import { windowSuppliesOrder } from "./window-order.js";
 /** Whether `expr` can allocate variable-width intermediate/output buffers at runtime. */
 function variableWidthExpr(expr: ScalarExpr): boolean {
   if (jsonExpression(expr)) return true;
-  if (
-    expr.op !== "column" &&
-    expr.op !== "literal" &&
-    expr.op !== "param" &&
-    layoutOf(expr.type) === "varlen"
-  )
-    return true;
-  for (const value of Object.values(expr)) {
-    if (value === null || typeof value !== "object" || ArrayBuffer.isView(value)) continue;
-    for (const item of Array.isArray(value) ? value : [value]) {
-      if (item === null || typeof item !== "object") continue;
-      if ("op" in item && variableWidthExpr(item as ScalarExpr)) return true;
-      if (
-        "then" in item &&
-        (variableWidthExpr((item as { then: ScalarExpr }).then) ||
-          variableWidthExpr((item as { when: ScalarExpr }).when))
-      )
-        return true;
-    }
-  }
-  return false;
+  const hasVarlenComputed = (node: ScalarExpr): boolean =>
+    (node.op !== "column" &&
+      node.op !== "literal" &&
+      node.op !== "param" &&
+      layoutOf(node.type) === "varlen") ||
+    someChildExpr(node, hasVarlenComputed);
+  return hasVarlenComputed(expr);
 }
 
 /**

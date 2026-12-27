@@ -269,28 +269,48 @@ export function bindCall(
   args: readonly PhysicalType[],
 ): Extract<Binding, { kernel: CallKernel }> {
   const overloads = FUNCTIONS[fn];
-  const signature = `${fn}(${args.map((type) => sqlTypeOf(type) ?? type.kind).join(", ")})`;
+  const signature = () => `${fn}(${args.map((type) => sqlTypeOf(type) ?? type.kind).join(", ")})`;
   if (overloads === undefined)
     throw new UnsupportedPlanError(`the function ${fn}, which ir/functions.ts does not list`, {
       construct: "function",
     });
-  const overload = overloads.find((candidate) => {
+  let overload: (typeof overloads)[number] | undefined;
+  for (const candidate of overloads) {
     const slots = candidate.args;
-    // Every "T" argument is one type (lowering casts them to it).
-    const variables = args.filter((_, k) => (slots[k] ?? slots[slots.length - 1]) === "T");
-    if (variables.some((type) => type.kind !== variables[0]?.kind)) return false;
+    const last = slots[slots.length - 1];
     if (candidate.variadic === true) {
-      const last = slots[slots.length - 1];
-      if (last === undefined || args.length < slots.length) return false;
-      return args.every((type, k) => matches(slots[k] ?? last, type));
+      if (last === undefined || args.length < slots.length) continue;
+    } else if (slots.length !== args.length) {
+      continue;
     }
-    return (
-      slots.length === args.length &&
-      slots.every((slot, k) => args[k] !== undefined && matches(slot, args[k]))
-    );
-  });
+    let varKind: PhysicalType["kind"] | undefined;
+    let ok = true;
+    for (let k = 0; k < args.length; k++) {
+      const arg = args[k];
+      const slot = k < slots.length ? slots[k] : last;
+      if (arg === undefined || slot === undefined) {
+        ok = false;
+        break;
+      }
+      if (slot === "T") {
+        // Every "T" argument is one type (lowering casts them to it).
+        if (varKind === undefined) varKind = arg.kind;
+        else if (arg.kind !== varKind) {
+          ok = false;
+          break;
+        }
+      } else if (!matches(slot, arg)) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      overload = candidate;
+      break;
+    }
+  }
   if (overload === undefined)
-    throw new UnsupportedPlanError(`${signature}: no such overload in ir/functions.ts`, {
+    throw new UnsupportedPlanError(`${signature()}: no such overload in ir/functions.ts`, {
       construct: "function",
     });
   const entry = FUNCTION_BINDINGS[fn];
@@ -301,19 +321,24 @@ export function bindCall(
         ? entry.overloads[overloadKey(overload)]
         : entry;
   if (binding === undefined)
-    throw new UnsupportedPlanError(`${signature}: no kernel binding`, { construct: "function" });
+    throw new UnsupportedPlanError(`${signature()}: no kernel binding`, { construct: "function" });
   if ("refused" in binding)
-    throw new UnsupportedPlanError(`${signature}: ${binding.refused}`, {
+    throw new UnsupportedPlanError(`${signature()}: ${binding.refused}`, {
       construct: binding.construct,
     });
   if (binding.kinds !== undefined) {
-    const variable = args.find(
-      (_, k) => (overload.args[k] ?? overload.args[overload.args.length - 1]) === "T",
-    );
-    if (variable !== undefined && !binding.kinds.has(variable.kind))
-      throw new UnsupportedPlanError(`${signature} over ${variable.kind}`, {
-        construct: "function",
-      });
+    const slots = overload.args;
+    const last = slots[slots.length - 1];
+    for (let k = 0; k < args.length; k++) {
+      if ((k < slots.length ? slots[k] : last) === "T") {
+        const variable = args[k];
+        if (variable !== undefined && !binding.kinds.has(variable.kind))
+          throw new UnsupportedPlanError(`${signature()} over ${variable.kind}`, {
+            construct: "function",
+          });
+        break;
+      }
+    }
   }
   return binding;
 }

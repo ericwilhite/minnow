@@ -54,16 +54,40 @@ const NUMERIC_TEXT_BYTES = 131_072 + 16_383 + 2;
 const siteExprs = (site: Site): readonly ScalarExpr[] =>
   site.op === "project" ? site.exprs : [site.predicate];
 
-function childExprsOf(value: object, out: ScalarExpr[] = []): ScalarExpr[] {
-  for (const child of Object.values(value)) {
-    if (child === null || typeof child !== "object" || ArrayBuffer.isView(child)) continue;
-    for (const item of Array.isArray(child) ? (child as unknown[]) : [child as unknown]) {
-      if (item === null || typeof item !== "object") continue;
-      if ("op" in item) out.push(item as ScalarExpr);
-      else if ("then" in item) childExprsOf(item, out);
-    }
+function childExprsOf(expr: ScalarExpr, out: ScalarExpr[] = []): ScalarExpr[] {
+  switch (expr.op) {
+    case "column":
+    case "literal":
+    case "param":
+      return out;
+    case "cast":
+      out.push(expr.input);
+      return out;
+    case "not":
+    case "isNull":
+      out.push(expr.arg);
+      return out;
+    case "compare":
+    case "distinctFrom":
+      out.push(expr.left, expr.right);
+      return out;
+    case "like":
+      out.push(expr.arg, expr.pattern);
+      return out;
+    case "and":
+    case "or":
+    case "call":
+      for (const arg of expr.args) out.push(arg);
+      return out;
+    case "inList":
+      out.push(expr.arg);
+      for (const item of expr.list) out.push(item);
+      return out;
+    case "case":
+      for (const branch of expr.branches) out.push(branch.when, branch.then);
+      if (expr.otherwise !== null) out.push(expr.otherwise);
+      return out;
   }
-  return out;
 }
 
 /**
@@ -370,13 +394,29 @@ function* rowBounds(
   } | null => {
     const rows = new Map<number, number>();
     const outputs = new Map<number, number>();
+    const countsMemo = new Map<ScalarExpr, boolean>();
+    const memoCounts = (expr: ScalarExpr): boolean => {
+      const hit = countsMemo.get(expr);
+      if (hit !== undefined) return hit;
+      const result = counts(expr);
+      countsMemo.set(expr, result);
+      return result;
+    };
     for (const site of sites) {
+      const bytesMemo = new Map<ScalarExpr, number | null>();
+      const memoBytes = (expr: ScalarExpr): number | null => {
+        const hit = bytesMemo.get(expr);
+        if (hit !== undefined) return hit;
+        const result = expressionInputBytes(expr, site.input, sizes);
+        bytesMemo.set(expr, result);
+        return result;
+      };
       // Infinite once an expression has no bound or a large one.
       let row = 0;
       const visit = (expr: ScalarExpr): void => {
-        if ((row === Infinity && !only) || !counts(expr)) return;
+        if ((row === Infinity && !only) || !memoCounts(expr)) return;
         // Every expanding part holds its own output until the row is delivered.
-        const bytes = expressionInputBytes(expr, site.input, sizes) ?? Infinity;
+        const bytes = memoBytes(expr) ?? Infinity;
         if (only) row = row === Infinity || !Number.isFinite(bytes) ? Infinity : row + bytes;
         else row = bytes <= limit ? row + bytes : Infinity;
         for (const child of childExprsOf(expr)) visit(child);
@@ -389,9 +429,9 @@ function* rowBounds(
         let delivered = 0;
         for (const expr of site.exprs) {
           if (!variableKind(expr.type.kind)) continue;
-          const bytes = expressionInputBytes(expr, site.input, sizes);
+          const bytes = memoBytes(expr);
           if (bytes !== null && Number.isFinite(bytes)) delivered += bytes;
-          else if (counts(expr)) delivered += limit;
+          else if (memoCounts(expr)) delivered += limit;
         }
         outputs.set(site.id, only ? Math.min(limit, delivered) : delivered);
       }
