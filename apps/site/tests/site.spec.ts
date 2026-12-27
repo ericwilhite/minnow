@@ -7,7 +7,7 @@ import { expect, test, webkit, type Page } from "@playwright/test";
 
 /**
  * Playwright's default ephemeral context is private-browsing storage, and Safari's private
- * browsing has no OPFS — so the one test that materializes an OPFS dataset gives WebKit a
+ * browsing has no OPFS — so tests that materialize OPFS datasets give WebKit a
  * persistent context, the storage a real Safari visitor has. (On real private browsing the
  * page still runs; the OPFS column reports its failure and the other columns proceed.)
  */
@@ -28,17 +28,117 @@ const benchmarkTest = test.extend<{ page: Page }>({
 
 test("the home page builds a database in the browser and answers a query", async ({ page }) => {
   await page.goto("/");
-  await expect(page.locator("h1")).toHaveText("A browser native SQL database");
+  await expect(page.locator("h1")).toHaveText("A columnar SQL database for the browser.");
+  await expect(page.getByRole("tablist", { name: "Console language" })).toHaveCount(0);
+  expect(await page.evaluate(() => window.scrollY)).toBe(0);
+  await expect(page.getByRole("link", { name: "Read the docs" })).toBeInViewport();
+  await page.getByRole("link", { name: "See benchmarks" }).click();
+  await expect(page).toHaveURL(/#benchmark$/);
+  const comparison = page.getByRole("region", { name: "Browser benchmark" });
+  await expect(page.locator("#benchmark").getByRole("heading")).toHaveText(
+    "Minnow vs. other browser databases",
+  );
+  await expect(comparison.locator('[data-engine="minnow"] tr td:first-of-type')).toHaveText([
+    "50k",
+    "500k",
+  ]);
+  await expect(comparison.getByRole("table", { name: "Query time" })).toBeVisible();
+  await expect(comparison.getByText(/Recorded on/)).toBeVisible();
+  const more = comparison.getByRole("button", { name: "See more", exact: true });
+  const less = comparison.getByRole("button", { name: "See less", exact: true });
+  await expect(comparison.locator("td strong")).toHaveCount(24);
+  await expect(comparison.locator('[data-engine="indexeddb"]')).toHaveCount(0);
+  const longest = comparison.locator('[data-engine="sqlite"] tr:last-child td strong').first();
+  const width = () =>
+    longest.evaluate(
+      (element) => element.previousElementSibling?.firstElementChild?.getBoundingClientRect().width,
+    );
+  const before = await width();
+  await expect(less).toBeVisible();
+  await expect(comparison.getByText("4 of 6")).toBeVisible();
+  await more.click();
+  await expect(more).toBeHidden();
+  await expect(less).toBeVisible();
+  await expect(comparison.locator("td strong")).toHaveCount(36);
+  expect(await width()).toBeLessThan(Number(before));
+  await expect(comparison.getByRole("button", { name: "Download and run locally" })).toBeVisible();
+  const growth = comparison.getByRole("switch", { name: "Show growth" });
+  await growth.check();
+  await expect(comparison.locator("tbody tr:first-child td strong").first()).toHaveText("1.0×");
+  await expect(comparison.locator("tbody tr:last-child td strong").first()).toHaveText(
+    /^\d+\.\d×$/,
+  );
+  await growth.uncheck();
+  await expect(comparison.locator("td strong").first()).toContainText("ms");
+  const metrics = comparison.getByRole("group", { name: "Compare measurements" });
+  await expect(metrics.getByRole("button")).toHaveText(["Query time", "Memory", "Bundle size"]);
+  const labels = comparison.locator("tbody th");
+  await expect(labels).toHaveText([
+    /^Minnow/,
+    /^DuckDB-Wasm/,
+    /^SQLite Wasm/,
+    /^PGlite/,
+    /^Turso Wasm/,
+    /^IndexedDB/,
+  ]);
+  for (const name of ["Memory", "Bundle size"]) {
+    await comparison.getByRole("button", { name, exact: true }).click();
+    await expect(comparison.getByRole("table", { name })).toBeVisible();
+    await expect(comparison.getByRole("heading")).toHaveCount(0);
+    await expect(comparison.locator("td strong")).toHaveCount(name === "Memory" ? 12 : 6);
+    if (name === "Bundle size") {
+      await expect(comparison.locator('[data-engine="indexeddb"] strong')).toHaveText("0 B");
+      await expect(labels.first()).toContainText("IndexedDB");
+    }
+    const values = (await comparison.locator("tbody tr:last-child strong").allTextContents()).map(
+      (value) => Number.parseFloat(value),
+    );
+    expect(values).toEqual([...values].sort((a, b) => a - b));
+    await expect(comparison.locator("td strong").last()).toContainText("MiB");
+    const all = await labels.allTextContents();
+    await less.click();
+    await expect(labels).toHaveCount(5);
+    expect(await labels.allTextContents()).toEqual(all.slice(0, -1));
+    await more.click();
+    await expect(labels).toHaveCount(6);
+  }
+  await comparison.getByRole("button", { name: "Query time", exact: true }).click();
+  await less.click();
+  await expect(comparison.locator("td strong")).toHaveCount(30);
+  for (const count of [4, 3, 2]) {
+    await less.click();
+    await expect(labels).toHaveCount(count);
+    if (count === 4) expect(await width()).toBe(before);
+    await expect(comparison.locator("td strong")).toHaveCount(count * 6);
+    await expect(more).toBeVisible();
+  }
+  await expect(less).toBeHidden();
+  await expect(labels).toHaveText([/^Minnow/, /^DuckDB-Wasm/]);
+  await more.click();
+  await expect(labels).toHaveCount(6);
+  await expect(more).toBeHidden();
+  await comparison.getByText("SQL and method").click();
+  await expect(comparison.locator("pre")).toHaveCount(3);
+  await expect(page.getByRole("tablist", { name: "Console language" })).toHaveCount(0);
+  expect(page.workers()).toHaveLength(0);
+  await page.getByRole("link", { name: "Console", exact: true }).click();
+  await expect(page).toHaveURL(/#console$/);
+  const chart = page.getByRole("region", { name: "Monthly revenue query" });
+  await expect(chart.getByRole("status")).toContainText(/ms.*completed orders/s, {
+    timeout: 120_000,
+  });
+  const months = chart.getByRole("slider");
+  await expect(months).toHaveAttribute("aria-valuetext", /Dec 2025/);
+  await months.press("Home");
+  await expect(months).toHaveAttribute("aria-valuetext", /Jan 2023/);
+  await chart.getByRole("button", { name: "Time it again" }).click();
+  await expect(months).toHaveAttribute("aria-valuetext", /Dec 2025/);
   // The devtools mark their own host element, whatever the page wraps it in.
   const panel = page.locator("[data-minnow-devtools]");
 
-  // The dataset is generated and loaded into IndexedDB before the console appears.
+  // The worker has generated the dataset and saved it to OPFS or IndexedDB.
   const run = panel.getByRole("button", { name: "Run", exact: true });
   await expect(run).toBeVisible({ timeout: 120_000 });
-
-  // Landing must leave the reader at the top of the hero: the console does not take focus while
-  // it builds. Checked before anything is clicked, since clicking scrolls the button into view.
-  expect(await page.evaluate(() => window.scrollY)).toBe(0);
 
   await run.click();
   // The seeded query groups three years of orders by month.
@@ -47,13 +147,255 @@ test("the home page builds a database in the browser and answers a query", async
   });
 });
 
+test("each benchmark tab shows its own leaders at the current row limit", async ({ page }) => {
+  await page.goto("/#benchmark");
+  const chart = page.getByRole("region", { name: "Browser benchmark" });
+  const button = (name: string) => chart.getByRole("button", { name, exact: true });
+  const ids = () =>
+    chart
+      .locator("tbody")
+      .evaluateAll((rows) => rows.map((row) => row.getAttribute("data-engine")));
+  await button("Bundle size").click();
+  await expect(chart.locator("tbody")).toHaveCount(4);
+  await expect(chart.locator("tbody th").first()).toContainText("IndexedDB");
+  await button("Run queries locally").click();
+  await expect(page.getByRole("checkbox", { name: "Include IndexedDB" })).not.toBeChecked();
+  await page.getByRole("button", { name: "Cancel" }).click();
+
+  // Compare every shortened list with that metric's complete ranking, even after a new capture.
+  await button("See more").click();
+  const full = [];
+  for (const name of ["Bundle size", "Memory", "Query time"]) {
+    await button(name).click();
+    full.push({ name, order: await ids() });
+  }
+  for (const count of [5, 4, 3, 2]) {
+    await button("See less").click();
+    for (const { name, order } of full) {
+      await button(name).click();
+      const shown = await ids();
+      expect(shown).toHaveLength(count);
+      expect(shown).toContain("minnow");
+      expect(shown[0]).toBe(order[0]);
+      expect(shown.filter((id) => id !== "minnow")).toEqual(
+        order.filter((id) => id !== "minnow").slice(0, count - 1),
+      );
+    }
+  }
+  await expect(button("See less")).toBeHidden();
+  await button("See more").click();
+  await expect(chart.locator("tbody")).toHaveCount(6);
+});
+
+benchmarkTest("the homepage keeps recorded and local query times separate", async ({ page }) => {
+  await page.goto("/#benchmark");
+  const panel = page.getByRole("region", { name: "Browser benchmark" });
+  const table = panel.getByRole("table");
+  await panel.getByRole("button", { name: "See more" }).click();
+  const recorded = await table.innerText();
+  await panel.getByRole("button", { name: "Download and run locally" }).click();
+  const options = page.getByRole("dialog", { name: "Run in this browser" });
+  await expect(options.getByRole("radio", { name: /Small/ })).toBeChecked();
+  const pglite = options.getByRole("checkbox", { name: "Include PGlite" });
+  await expect(options.getByRole("checkbox", { name: "Include IndexedDB" })).toBeChecked();
+  await expect(pglite).not.toBeChecked();
+  await options.getByRole("radio", { name: /Large/ }).check();
+  await expect(options.getByText(/PGlite used up to/)).toBeVisible();
+  await pglite.check();
+  await options.getByRole("radio", { name: /Small/ }).check();
+  await expect(pglite).not.toBeChecked();
+  await pglite.check();
+  expect(page.workers()).toHaveLength(0);
+  await options.getByRole("button", { name: /Run benchmark/ }).click();
+  await expect(panel.getByText(/Your browser/)).toBeVisible();
+  await expect(panel.getByRole("status")).toHaveText("All 18 results verified", {
+    timeout: 180_000,
+  });
+  await expect(table.locator("td strong")).toHaveCount(18);
+  await expect(panel.getByRole("heading")).toHaveCount(0);
+  await expect(panel.getByText(/Your browser/)).toContainText("50,000 rows");
+  const leftovers = () =>
+    page.evaluate(async () => {
+      const names = (await indexedDB.databases()).map(({ name }) => name);
+      for await (const name of (await navigator.storage.getDirectory()).keys()) names.push(name);
+      return names.filter((name) => name && /minnow-home-|mdb-v1-minnow-|mdb-dataset-/.test(name));
+    });
+  expect(await leftovers()).toEqual([]);
+  const local = await table.innerText();
+  await panel.getByRole("button", { name: "Show recorded results" }).click();
+  await expect(table).toHaveText(recorded, { useInnerText: true });
+  await panel.getByRole("button", { name: "Show my results" }).click();
+  await expect(table).toHaveText(local, { useInnerText: true });
+  await panel.getByRole("button", { name: "Run again" }).click();
+  await options.getByRole("button", { name: /Run benchmark/ }).click();
+  await panel.getByRole("button", { name: "Stop", exact: true }).click();
+  await expect(panel.getByRole("status")).toHaveText("Comparison stopped.", { timeout: 30_000 });
+  expect(await leftovers()).toEqual([]);
+  await panel.getByRole("button", { name: "Show recorded results" }).click();
+  await expect(table).toHaveText(recorded, { useInnerText: true });
+});
+
+benchmarkTest(
+  "the default local run skips PGlite and never requests its assets",
+  async ({ page, browserName }) => {
+    // Firefox doesn't surface a worker's dynamic imports to page.on("request").
+    // Inspect the engine requests directly as well, before the worker sees them.
+    await page.addInitScript(() => {
+      const engines: string[] = [];
+      window.Worker = class extends Worker {
+        override postMessage(
+          message: unknown,
+          options?: Transferable[] | StructuredSerializeOptions,
+        ) {
+          const request = message as { operation?: string; payload?: { engine?: string } } | null;
+          if (request?.operation === "homeReads" && request.payload?.engine) {
+            engines.push(request.payload.engine);
+            document.documentElement.dataset.homeEngines = engines.join(",");
+          }
+          if (Array.isArray(options)) super.postMessage(message, options);
+          else super.postMessage(message, options);
+        }
+      };
+    });
+    const assets: string[] = [];
+    page.on("request", (request) => {
+      if (request.url().includes("/vendor/")) assets.push(request.url());
+    });
+    await page.goto("/#benchmark");
+    const panel = page.getByRole("region", { name: "Browser benchmark" });
+    await panel.getByRole("button", { name: "Download and run locally" }).click();
+    await expect(page.getByRole("checkbox", { name: "Include IndexedDB" })).not.toBeChecked();
+    await page.getByRole("button", { name: "Cancel" }).click();
+    expect(assets).toEqual([]);
+    await panel.getByRole("button", { name: "Download and run locally" }).click();
+    await page.getByRole("button", { name: /Run benchmark/ }).click();
+    await expect(panel.getByRole("status")).toHaveText("All 12 results verified", {
+      timeout: 120_000,
+    });
+    await expect(panel.locator("td strong")).toHaveCount(12);
+    await expect(page.locator("html")).toHaveAttribute(
+      "data-home-engines",
+      "minnow,sqlite,duckdb,turso",
+    );
+    await expect(panel.locator('[data-engine="turso"] td strong')).toHaveCount(3);
+    await panel.getByRole("button", { name: "See more" }).click();
+    await expect(panel.locator('[data-engine="pglite"]')).toContainText("Skipped");
+    await expect(panel.locator('[data-engine="indexeddb"]')).toContainText("Skipped");
+    await panel.getByRole("button", { name: "See less" }).click();
+    if (browserName !== "firefox")
+      expect(assets.some((url) => url.includes("/vendor/turso/"))).toBe(true);
+    expect(assets.some((url) => url.includes("/vendor/pglite/"))).toBe(false);
+  },
+);
+
+test("the homepage can stop a worker stalled during download", async ({ page }) => {
+  await page.addInitScript(() => {
+    // A nested Wasm worker can fail to send either a response or a cancellation acknowledgement.
+    Worker.prototype.postMessage = () => {
+      document.documentElement.setAttribute("data-stalled-worker", "");
+    };
+  });
+  await page.goto("/#benchmark");
+  const panel = page.getByRole("region", { name: "Browser benchmark" });
+  await panel.getByRole("button", { name: "Download and run locally" }).click();
+  await page.getByRole("button", { name: /Run benchmark/ }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-stalled-worker", "");
+  await panel.getByRole("button", { name: "Stop", exact: true }).click();
+  await expect(panel.getByRole("status")).toHaveText("Comparison stopped.", { timeout: 10000 });
+  await panel.getByRole("button", { name: "Show recorded results" }).click();
+  await expect(panel.locator("td strong")).toHaveCount(24);
+});
+
+test("the homepage minnow follows a pointer and blows a heart when tapped", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.goto("/");
+  await expect(page.getByRole("button", { name: "Pause animation" })).toBeEnabled();
+  const fish = page.getByRole("button", { name: "Play with the minnow" });
+  const look = () => fish.locator("g[data-pupil]").evaluate((el) => el.getAttribute("transform"));
+  await fish.hover({ position: { x: 15, y: 50 } });
+  await expect.poll(look).toMatch(/^translate\(-/);
+  await fish.hover();
+  await expect.poll(look).toMatch(/^translate\([0-9]/);
+  await fish.click();
+  await expect(fish.locator("[data-heart]")).toBeVisible();
+  await expect(fish.locator("[data-heart]")).toHaveCount(0);
+});
+
+test("the minnow dives into the fishing pond and returns to the surface", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.goto("/");
+  const fish = page.locator("[data-start] > div");
+  await expect(fish).toBeInViewport();
+  await page.getByRole("button", { name: "Pause animation" }).click();
+  await page.evaluate(() => window.scrollBy(0, 280));
+  await expect(page.getByRole("button", { name: "Play animation" })).toBeVisible();
+  await expect(fish).toHaveCSS("translate", "none");
+  await expect(fish).toHaveCSS("scale", "none");
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.getByRole("button", { name: "Play animation" }).click();
+  const heading = () =>
+    fish.evaluate((el: HTMLElement) => parseFloat(el.style.getPropertyValue("--tilt")));
+  await page.evaluate(() => window.scrollTo(0, 310));
+  await expect.poll(heading).toBeLessThan(0);
+  await expect
+    .poll(() =>
+      fish.evaluate((el: HTMLElement) => parseFloat(el.style.translate.split(" ")[1] ?? "")),
+    )
+    .toBeGreaterThan(300);
+  await page.evaluate(() => window.scrollTo(0, 180));
+  await expect.poll(heading).toBeGreaterThan(0);
+  await expect(page.locator("[data-bank] svg[data-diagram]")).toHaveCount(5);
+  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+  const pond = page.getByRole("region", { name: "Minnow tank" });
+  await expect(pond.locator("canvas")).toBeInViewport();
+  await expect(fish).toBeHidden();
+  await pond.locator("canvas").hover();
+  await expect(pond.locator("[data-net]")).toHaveAttribute("data-net", "in");
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await expect(fish).toBeInViewport();
+});
+
+test("the mobile homepage keeps the pond in view when the console finishes loading", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.goto("/");
+  await expect(page.getByRole("button", { name: "Pause animation" })).toBeEnabled();
+  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+  await expect(
+    page.getByRole("region", { name: "Monthly revenue query" }).getByRole("slider"),
+  ).toBeVisible({ timeout: 120_000 });
+  await expect(page.getByRole("region", { name: "Minnow tank" }).locator("canvas")).toBeInViewport({
+    ratio: 0.95,
+  });
+});
+
+test("the mobile homepage respects reduced motion and fits the screen", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto("/");
+  await expect(page.getByRole("button", { name: "Pause animation" })).toBeHidden();
+  await page.evaluate(() => window.scrollTo(0, 350));
+  await expect(page.locator("[data-start] > div")).toHaveCSS("translate", "none");
+  const chart = page.getByRole("region", { name: "Browser benchmark" });
+  await chart.getByRole("button", { name: "Top products" }).click();
+  await expect(chart.locator("td:visible strong")).toHaveCount(8);
+  await chart.getByRole("button", { name: "See less" }).click();
+  await expect(chart.locator("td:visible strong")).toHaveCount(6);
+  await chart.getByRole("button", { name: "See more" }).click();
+  await expect(chart.locator("td:visible strong")).toHaveCount(12);
+  await expect(chart.getByRole("columnheader", { name: "Top products" })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+});
+
 test("the docs overview uses the product headline", async ({ page }) => {
   await page.goto("/docs/");
   await expect(page.locator("h1")).toHaveText("A browser native SQL database");
 });
 
 test("the console reopens an existing database instead of rebuilding it", async ({ page }) => {
-  await page.goto("/");
+  await page.goto("/#console");
   await expect(page.locator("[data-minnow-devtools] .statusbar").first()).toBeVisible({
     timeout: 120_000,
   });
@@ -70,7 +412,7 @@ test("the console reopens an existing database instead of rebuilding it", async 
   ).toEqual([620, 620]);
 
   await page.reload();
-  await expect(page.getByText("this database was already on your machine")).toBeVisible({
+  await expect(page.getByText("Minnow reopened your data from browser storage.")).toBeVisible({
     timeout: 60_000,
   });
 });
@@ -115,7 +457,7 @@ test("the 1.0 playground starts cleanly and never erases pre-existing 0.x Indexe
     [...legacyNames],
   );
 
-  await page.goto("/");
+  await page.goto("/#console");
   await expect(page.locator("[data-minnow-devtools] .statusbar").first()).toBeVisible({
     timeout: 120_000,
   });
@@ -160,7 +502,7 @@ test("the 1.0 playground starts cleanly and never erases pre-existing 0.x Indexe
 });
 
 test("the TypeScript tab checks a snippet against the schema and runs it", async ({ page }) => {
-  await page.goto("/");
+  await page.goto("/#console");
   await expect(page.getByRole("button", { name: "Run", exact: true })).toBeVisible({
     timeout: 120_000,
   });
@@ -217,7 +559,7 @@ test("the TypeScript tab checks a snippet against the schema and runs it", async
 test("the TypeScript editor completes and hovers from the playground's schema", async ({
   page,
 }) => {
-  await page.goto("/");
+  await page.goto("/#console");
   await expect(page.getByRole("button", { name: "Run", exact: true })).toBeVisible({
     timeout: 120_000,
   });
@@ -320,7 +662,7 @@ test("the TypeScript editor completes and hovers from the playground's schema", 
  * `product_id` flipped the whole page mid-word.
  */
 test("typing in either console does not trip the site's theme shortcut", async ({ page }) => {
-  await page.goto("/");
+  await page.goto("/#console");
   await expect(page.getByRole("button", { name: "Run", exact: true })).toBeVisible({
     timeout: 120_000,
   });
@@ -496,7 +838,9 @@ benchmarkTest(
   },
 );
 
-test("the benchmarks route is cross-origin isolated", async ({ page }) => {
+test("the homepage and benchmarks route are cross-origin isolated", async ({ page }) => {
+  await page.goto("/");
+  expect(await page.evaluate(() => window.crossOriginIsolated)).toBe(true);
   await page.goto("/benchmarks/");
   expect(await page.evaluate(() => window.crossOriginIsolated)).toBe(true);
   // And the rest of the site is not, so ordinary pages keep their cross-origin subresources.
@@ -673,12 +1017,12 @@ test("search reads the index the build wrote", async ({ page }) => {
 });
 
 test("the embedded console scrolls under the site header", async ({ page }) => {
-  await page.goto("/");
+  await page.goto("/#console");
   await expect(page.getByRole("button", { name: "Run", exact: true })).toBeVisible({
     timeout: 120_000,
   });
   await page.evaluate(() => {
-    window.scrollTo(0, 400);
+    document.querySelector("[data-minnow-devtools]")?.scrollIntoView();
   });
 
   // An inline panel is part of the document, not an overlay: whatever the devtools stack inside

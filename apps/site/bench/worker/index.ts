@@ -9,6 +9,7 @@
  */
 import { failure, parseRequest, success } from "../protocol";
 import { datasetCreate, datasetDelete, datasetList, validateCreatePayload } from "./datasets";
+import { runHomeReads } from "./home-reads";
 import { runFeatureSuite, validateFeaturePayload } from "./feature-suite";
 import { runLiveSuite, validateLivePayload } from "./live-suite";
 import { runQuery, validateRunQueryPayload } from "./run-query";
@@ -56,6 +57,16 @@ async function runRequest(raw: unknown): Promise<void> {
       case "runQuery": {
         const payload = validateRunQueryPayload(request.payload);
         self.postMessage(success(request.requestId, await runQuery(payload)));
+        return;
+      }
+      case "homeReads": {
+        try {
+          self.postMessage(
+            success(request.requestId, await runHomeReads(request.requestId, request.payload)),
+          );
+        } finally {
+          cancelledRuns.delete(request.requestId);
+        }
         return;
       }
       case "suiteReference": {

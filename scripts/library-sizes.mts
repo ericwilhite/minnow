@@ -51,8 +51,8 @@ export const ENGINES: EngineSpec[] = [
     name: "PGlite",
     packageName: "@electric-sql/pglite",
     entry: "@electric-sql/pglite",
-    runtimeAssets: ["dist/pglite.wasm", "dist/pglite.data"],
-    note: "The loader, the PostgreSQL Wasm build, and the packed data directory it unpacks on first run.",
+    runtimeAssets: ["dist/pglite.wasm", "dist/initdb.wasm", "dist/pglite.data"],
+    note: "The loader, PostgreSQL and initdb Wasm builds, and the packed data directory.",
   },
   {
     id: "duckdb",
@@ -61,6 +61,14 @@ export const ENGINES: EngineSpec[] = [
     entry: "@duckdb/duckdb-wasm",
     runtimeAssets: ["dist/duckdb-browser-eh.worker.js", "dist/duckdb-eh.wasm"],
     note: "The client bundle (with apache-arrow), the EH worker script, and the single-threaded EH Wasm build it instantiates.",
+  },
+  {
+    id: "turso",
+    name: "Turso Wasm",
+    packageName: "@tursodatabase/database-wasm",
+    entry: "@tursodatabase/database-wasm/bundle",
+    runtimeAssets: [],
+    note: "The standalone browser bundle includes the Wasm module and OPFS worker.",
   },
 ];
 

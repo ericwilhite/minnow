@@ -12,6 +12,7 @@
  * checker is a large download, and a visitor who never opens it never fetches it.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
+import { SalesChart } from "./sales-chart";
 import type { MinnowDatabaseClient } from "@minnowdb/core/client";
 import { PLAYGROUND_DATABASE, isLoaded, loadRetailDataset } from "@/lib/dataset/load";
 import { retailSizes } from "@/lib/dataset/retail";
@@ -43,7 +44,13 @@ function format(value: number): string {
   return value.toLocaleString("en-US");
 }
 
-export function PlaygroundConsole({ height = 620 }: { height?: number }) {
+export function PlaygroundConsole({
+  height = 620,
+  showSales = false,
+}: {
+  height?: number;
+  showSales?: boolean;
+}) {
   const client = useRef<MinnowDatabaseClient | undefined>(undefined);
   const [status, setStatus] = useState<Status>({ kind: "starting" });
   const [scale, setScale] = useState(0.25);
@@ -175,8 +182,8 @@ export function PlaygroundConsole({ height = 620 }: { height?: number }) {
     if (next === "typescript") setEverTyped(true);
   }, []);
 
-  return (
-    <div className="not-prose flex flex-col gap-3">
+  const editor = (
+    <div className="not-prose flex flex-col gap-3" data-controls="">
       <div className="flex flex-wrap items-center gap-2 text-sm">
         <div
           role="tablist"
@@ -280,9 +287,17 @@ export function PlaygroundConsole({ height = 620 }: { height?: number }) {
 
       <p className="text-xs text-fd-muted-foreground">
         {status.kind === "ready" && !status.fresh
-          ? "Opened from browser storage — this database was already on your machine."
-          : "Everything here runs in your browser. The data is generated locally and persisted in OPFS (or IndexedDB), so a reload opens it instantly."}
+          ? "Minnow reopened your data from browser storage."
+          : "Minnow generates the sample data here and saves it in OPFS or IndexedDB."}
       </p>
     </div>
+  );
+
+  if (!showSales || status.kind !== "ready") return editor;
+  return (
+    <>
+      <SalesChart client={status.client} />
+      {editor}
+    </>
   );
 }

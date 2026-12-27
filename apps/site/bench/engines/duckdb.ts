@@ -350,7 +350,7 @@ export const duckdbDriver: EngineDriver = {
 
     return withBenchmarkCleanup<EngineMaterialization>(
       async () => {
-        const entities = commerceEntities;
+        const entities = context.entities ?? commerceEntities;
         for (const entity of entities) {
           await instance.connection.query(createTableSql(entity));
         }

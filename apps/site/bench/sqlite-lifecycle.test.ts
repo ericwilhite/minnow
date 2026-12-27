@@ -46,6 +46,7 @@ it("removes the database and sidecars through public OPFS and reports deletion f
   await sqliteDriver.deleteDataset(materialization);
   expect(removeEntry.mock.calls.map(([name]) => name)).toEqual([
     "mdb-dataset-audit.sqlite3",
+    "mdb-dataset-audit.sqlite3-journal",
     "mdb-dataset-audit.sqlite3-wal",
     "mdb-dataset-audit.sqlite3-shm",
   ]);

@@ -126,7 +126,7 @@ export const pgliteDriver: EngineDriver = {
     let indexStoredBytes: number | null;
     return withBenchmarkCleanup<EngineMaterialization>(
       async () => {
-        const entities = commerceEntities;
+        const entities = context.entities ?? commerceEntities;
         for (const entity of entities) await database.exec(createTableSql(entity));
         let completedRows = 0;
         for (const entity of entities) {

@@ -103,7 +103,7 @@ export const sqliteDriver: EngineDriver = {
     let dataStoredBytes: number;
     let indexStoredBytes: number;
     try {
-      const entities = commerceEntities;
+      const entities = context.entities ?? commerceEntities;
       for (const entity of entities) database.exec(createTableSql(entity));
       let completedRows = 0;
       for (const entity of entities) {
@@ -124,6 +124,8 @@ export const sqliteDriver: EngineDriver = {
             insertMs += performance.now() - insertStarted;
             completedRows += rowCount;
             context.report(`SQLite Wasm · ${entity.name}`, completedRows);
+            // Let the worker process cancellation messages between synchronous transactions.
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
           }
         } finally {
           statement.finalize();
@@ -285,7 +287,8 @@ export const sqliteDriver: EngineDriver = {
   async deleteDataset(materialization: EngineMaterialization): Promise<void> {
     const sqlite = await sqliteContext();
     const path = materialization.storageName;
-    if (materialization.vfs === "sah-pool") {
+    // Cancellation during load has no completed materialization yet. Use the active VFS.
+    if ((materialization.vfs ?? sqlite.vfs) === "sah-pool") {
       const pool =
         sqlite.pool ??
         (await sqlite.sqlite3.installOpfsSAHPoolVfs({
@@ -297,7 +300,7 @@ export const sqliteDriver: EngineDriver = {
       return;
     }
     const root = await navigator.storage.getDirectory();
-    for (const file of [path, `${path}-wal`, `${path}-shm`]) {
+    for (const file of [path, `${path}-journal`, `${path}-wal`, `${path}-shm`]) {
       try {
         await root.removeEntry(file.replace(/^\//, ""));
       } catch (error) {

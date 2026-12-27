@@ -8,6 +8,12 @@ function engine(id: string): EngineSpec {
 }
 
 describe("compressed download budgets", () => {
+  it("counts Turso's standalone browser bundle with its inline Wasm and worker", async () => {
+    const turso = await measure(engine("turso"));
+    expect(turso.assets).toHaveLength(1);
+    expect(turso.totalGzipBytes).toBeGreaterThan(1024 * 1024);
+  });
+
   it("bounds the 1.0 engine plus OPFS backend and stays well below PGlite", async () => {
     const [minnow, pglite] = await Promise.all([
       measure(engine("minnow")),
@@ -15,6 +21,7 @@ describe("compressed download budgets", () => {
     ]);
 
     expect(pglite.assets.map((asset) => asset.name)).toContain("pglite.wasm");
+    expect(pglite.assets.map((asset) => asset.name)).toContain("initdb.wasm");
     // 1.0.0-beta.2 measured: 1,202.45 KiB gz (1,231,308 B) after OLAP planner/executor
     // optimizations (CSE, aggregate pushdown, PrimitiveDistinct, fused hash-join probes,
     // governed OPFS scratch cache, vectorized client packing).

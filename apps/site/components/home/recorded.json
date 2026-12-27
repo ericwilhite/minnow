@@ -1,0 +1,398 @@
+{
+  "recordedAt": "2026-12-27T18:05:01.427Z",
+  "cpu": "Apple M5 Pro",
+  "os": "macOS 26.6.2",
+  "browser": "Chromium 151.0.7922.34",
+  "runs": 3,
+  "sql": {
+    "q4": "SELECT c.customer_id, c.segment, SUM(p.captured_amount) AS revenue FROM customers c JOIN orders o ON o.customer_id = c.customer_id JOIN payments p ON p.order_id = o.order_id WHERE p.status = 'captured' GROUP BY c.customer_id, c.segment ORDER BY revenue DESC, c.customer_id LIMIT 20",
+    "q5": "SELECT p.category, SUM(i.quantity * i.unit_price * (1 - i.discount_pct)) AS net_revenue FROM order_items i JOIN products p ON p.product_id = i.product_id GROUP BY p.category ORDER BY net_revenue DESC",
+    "q7": "WITH product_revenue AS (SELECT p.category AS category, i.product_id AS product_id, SUM(i.quantity * i.unit_price) AS revenue FROM order_items i JOIN products p ON p.product_id = i.product_id GROUP BY p.category, i.product_id), ranked AS (SELECT category, product_id, revenue, DENSE_RANK() OVER (PARTITION BY category ORDER BY ROUND(CAST(revenue AS NUMERIC), 4) DESC, product_id) AS rank FROM product_revenue) SELECT category, product_id, revenue, rank FROM ranked WHERE rank <= 3 ORDER BY category, rank"
+  },
+  "results": {
+    "small": {
+      "minnow": {
+        "rows": 50000,
+        "samples": 7,
+        "version": "1.0.0-beta.3",
+        "persistence": "IndexedDB · 1.0 WAL + columnar extents",
+        "queries": [
+          {
+            "id": "q4",
+            "verified": true,
+            "ms": 1.5058333079020183,
+            "mediansMs": [1.4524999856948853, 1.5575000047683716, 1.5074999332427979]
+          },
+          {
+            "id": "q5",
+            "verified": true,
+            "ms": 1.315833330154419,
+            "mediansMs": [1.4075000286102295, 1.253749966621399, 1.2862499952316284]
+          },
+          {
+            "id": "q7",
+            "verified": true,
+            "ms": 2.2433334986368814,
+            "mediansMs": [2.0250000953674316, 2.570000171661377, 2.135000228881836]
+          }
+        ]
+      },
+      "sqlite": {
+        "rows": 50000,
+        "samples": 7,
+        "version": "3.53.0",
+        "persistence": "OPFS VFS · persistent SQLite file",
+        "queries": [
+          {
+            "id": "q4",
+            "verified": true,
+            "ms": 3.56250007947286,
+            "mediansMs": [3.555000066757202, 3.557500123977661, 3.575000047683716]
+          },
+          {
+            "id": "q5",
+            "verified": true,
+            "ms": 10.585000038146973,
+            "mediansMs": [10.555000305175781, 10.634999752044678, 10.565000057220459]
+          },
+          {
+            "id": "q7",
+            "verified": true,
+            "ms": 14.833333333333334,
+            "mediansMs": [14.849999904632568, 14.755000114440918, 14.894999980926514]
+          }
+        ]
+      },
+      "duckdb": {
+        "rows": 50000,
+        "samples": 7,
+        "version": "1.32.0 (v1.4.3)",
+        "persistence": "OPFS · persistent DuckDB file + WAL (CHECKPOINT on load/close; flushed on close)",
+        "queries": [
+          {
+            "id": "q4",
+            "verified": true,
+            "ms": 1.1327778498331706,
+            "mediansMs": [1.1933334668477376, 1.1066667238871257, 1.0983333587646484]
+          },
+          {
+            "id": "q5",
+            "verified": true,
+            "ms": 1.044166664282481,
+            "mediansMs": [1.037500023841858, 1.0456249713897705, 1.0493749976158142]
+          },
+          {
+            "id": "q7",
+            "verified": true,
+            "ms": 1.8372222052680123,
+            "mediansMs": [1.7983333269755046, 1.9216666221618652, 1.7916666666666667]
+          }
+        ]
+      },
+      "pglite": {
+        "rows": 50000,
+        "samples": 7,
+        "version": "0.5.5",
+        "persistence": "IndexedDB VFS · persistent PostgreSQL data directory · relaxed flush on reads, strict on writes",
+        "queries": [
+          {
+            "id": "q4",
+            "verified": true,
+            "ms": 3.5399999618530273,
+            "mediansMs": [3.5500001907348633, 3.549999713897705, 3.5199999809265137]
+          },
+          {
+            "id": "q5",
+            "verified": true,
+            "ms": 8.09833319981893,
+            "mediansMs": [8.144999980926514, 8.139999866485596, 8.009999752044678]
+          },
+          {
+            "id": "q7",
+            "verified": true,
+            "ms": 10.25333340962728,
+            "mediansMs": [10.40500020980835, 10.28499984741211, 10.070000171661377]
+          }
+        ]
+      },
+      "turso": {
+        "rows": 50000,
+        "samples": 7,
+        "version": "0.8.4",
+        "persistence": "OPFS",
+        "queries": [
+          {
+            "id": "q4",
+            "verified": true,
+            "ms": 6.738333384195964,
+            "mediansMs": [6.680000305175781, 6.864999771118164, 6.670000076293945]
+          },
+          {
+            "id": "q5",
+            "verified": true,
+            "ms": 13.585000038146973,
+            "mediansMs": [13.559999942779541, 13.644999980926514, 13.550000190734863]
+          },
+          {
+            "id": "q7",
+            "verified": true,
+            "ms": 21.504999955495197,
+            "mediansMs": [21.375, 21.649999618530273, 21.490000247955322]
+          }
+        ]
+      },
+      "indexeddb": {
+        "rows": 50000,
+        "samples": 7,
+        "version": "JavaScript",
+        "persistence": "IndexedDB · one object per row",
+        "queries": [
+          {
+            "id": "q4",
+            "verified": true,
+            "ms": 21.201666673024494,
+            "mediansMs": [21.65000009536743, 21.429999828338623, 20.52500009536743]
+          },
+          {
+            "id": "q5",
+            "verified": true,
+            "ms": 43.76833327611288,
+            "mediansMs": [44.44999980926514, 44.41499996185303, 42.44000005722046]
+          },
+          {
+            "id": "q7",
+            "verified": true,
+            "ms": 43.490000089009605,
+            "mediansMs": [43.68499994277954, 44.78999996185303, 41.99500036239624]
+          }
+        ]
+      }
+    },
+    "large": {
+      "minnow": {
+        "rows": 500000,
+        "samples": 7,
+        "version": "1.0.0-beta.3",
+        "persistence": "IndexedDB · 1.0 WAL + columnar extents",
+        "queries": [
+          {
+            "id": "q4",
+            "verified": true,
+            "ms": 4.208333333333333,
+            "mediansMs": [3.8650002479553223, 4.294999599456787, 4.465000152587891]
+          },
+          {
+            "id": "q5",
+            "verified": true,
+            "ms": 5.931666533152263,
+            "mediansMs": [6.170000076293945, 6.029999732971191, 5.59499979019165]
+          },
+          {
+            "id": "q7",
+            "verified": true,
+            "ms": 7.488333225250244,
+            "mediansMs": [7.369999885559082, 7.559999942779541, 7.534999847412109]
+          }
+        ]
+      },
+      "sqlite": {
+        "rows": 500000,
+        "samples": 7,
+        "version": "3.53.0",
+        "persistence": "OPFS VFS · persistent SQLite file",
+        "queries": [
+          {
+            "id": "q4",
+            "verified": true,
+            "ms": 34.65500005086263,
+            "mediansMs": [34.760000228881836, 34.50500011444092, 34.69999980926514]
+          },
+          {
+            "id": "q5",
+            "verified": true,
+            "ms": 117.40999984741211,
+            "mediansMs": [117.07499980926514, 116.96000003814697, 118.19499969482422]
+          },
+          {
+            "id": "q7",
+            "verified": true,
+            "ms": 162.26666673024496,
+            "mediansMs": [161.97499990463257, 162.18000030517578, 162.6449999809265]
+          }
+        ]
+      },
+      "duckdb": {
+        "rows": 500000,
+        "samples": 7,
+        "version": "1.32.0 (v1.4.3)",
+        "persistence": "OPFS · persistent DuckDB file + WAL (CHECKPOINT on load/close; flushed on close)",
+        "queries": [
+          {
+            "id": "q4",
+            "verified": true,
+            "ms": 5.996666590372722,
+            "mediansMs": [6, 5.974999904632568, 6.014999866485596]
+          },
+          {
+            "id": "q5",
+            "verified": true,
+            "ms": 7.516666730244954,
+            "mediansMs": [7.480000019073486, 7.570000171661377, 7.5]
+          },
+          {
+            "id": "q7",
+            "verified": true,
+            "ms": 12.763333479563395,
+            "mediansMs": [12.705000400543213, 12.875, 12.710000038146973]
+          }
+        ]
+      },
+      "pglite": {
+        "rows": 500000,
+        "samples": 7,
+        "version": "0.5.5",
+        "persistence": "IndexedDB VFS · persistent PostgreSQL data directory · relaxed flush on reads, strict on writes",
+        "queries": [
+          {
+            "id": "q4",
+            "verified": true,
+            "ms": 32.34833335876465,
+            "mediansMs": [32.25500011444092, 32.260000228881836, 32.52999973297119]
+          },
+          {
+            "id": "q5",
+            "verified": true,
+            "ms": 82.43833335240681,
+            "mediansMs": [83.09499979019165, 81.375, 82.84500026702881]
+          },
+          {
+            "id": "q7",
+            "verified": true,
+            "ms": 270.1916667620341,
+            "mediansMs": [269.67000007629395, 269.65000009536743, 271.2550001144409]
+          }
+        ]
+      },
+      "turso": {
+        "rows": 500000,
+        "samples": 7,
+        "version": "0.8.4",
+        "persistence": "OPFS",
+        "queries": [
+          {
+            "id": "q4",
+            "verified": true,
+            "ms": 73.99666674931844,
+            "mediansMs": [73.30499982833862, 75.18000030517578, 73.50500011444092]
+          },
+          {
+            "id": "q5",
+            "verified": true,
+            "ms": 172.48333342870077,
+            "mediansMs": [172.125, 170.99499988555908, 174.3300004005432]
+          },
+          {
+            "id": "q7",
+            "verified": true,
+            "ms": 274.4250000317891,
+            "mediansMs": [273.43499994277954, 272.7350001335144, 277.1050000190735]
+          }
+        ]
+      },
+      "indexeddb": {
+        "rows": 500000,
+        "samples": 7,
+        "version": "JavaScript",
+        "persistence": "IndexedDB · one object per row",
+        "queries": [
+          {
+            "id": "q4",
+            "verified": true,
+            "ms": 224.77166668574014,
+            "mediansMs": [223.2350001335144, 225.6449999809265, 225.43499994277954]
+          },
+          {
+            "id": "q5",
+            "verified": true,
+            "ms": 469.9616665840149,
+            "mediansMs": [468.88500022888184, 473.4099998474121, 467.58999967575073]
+          },
+          {
+            "id": "q7",
+            "verified": true,
+            "ms": 468.6550000508626,
+            "mediansMs": [466.93499994277954, 473.1399998664856, 465.89000034332275]
+          }
+        ]
+      }
+    }
+  },
+  "sampleIntervalMs": 100,
+  "memoryMetric": "renderer RSS increase",
+  "memory": {
+    "small": {
+      "minnow": [
+        { "baselineBytes": 76627968, "peakBytes": 266764288, "samples": 5 },
+        { "baselineBytes": 76759040, "peakBytes": 266846208, "samples": 5 },
+        { "baselineBytes": 76742656, "peakBytes": 264028160, "samples": 5 }
+      ],
+      "sqlite": [
+        { "baselineBytes": 76677120, "peakBytes": 260128768, "samples": 8 },
+        { "baselineBytes": 76759040, "peakBytes": 260308992, "samples": 8 },
+        { "baselineBytes": 76709888, "peakBytes": 260472832, "samples": 8 }
+      ],
+      "duckdb": [
+        { "baselineBytes": 76677120, "peakBytes": 497287168, "samples": 13 },
+        { "baselineBytes": 76709888, "peakBytes": 497254400, "samples": 13 },
+        { "baselineBytes": 76709888, "peakBytes": 497909760, "samples": 13 }
+      ],
+      "pglite": [
+        { "baselineBytes": 76644352, "peakBytes": 1079443456, "samples": 39 },
+        { "baselineBytes": 76726272, "peakBytes": 1525415936, "samples": 39 },
+        { "baselineBytes": 76726272, "peakBytes": 1349779456, "samples": 39 }
+      ],
+      "turso": [
+        { "baselineBytes": 76677120, "peakBytes": 375554048, "samples": 13 },
+        { "baselineBytes": 76611584, "peakBytes": 374947840, "samples": 13 },
+        { "baselineBytes": 76709888, "peakBytes": 374063104, "samples": 13 }
+      ],
+      "indexeddb": [
+        { "baselineBytes": 76726272, "peakBytes": 332644352, "samples": 32 },
+        { "baselineBytes": 76726272, "peakBytes": 340393984, "samples": 33 },
+        { "baselineBytes": 76660736, "peakBytes": 312066048, "samples": 32 }
+      ]
+    },
+    "large": {
+      "minnow": [
+        { "baselineBytes": 76709888, "peakBytes": 438517760, "samples": 16 },
+        { "baselineBytes": 76660736, "peakBytes": 456032256, "samples": 16 },
+        { "baselineBytes": 76726272, "peakBytes": 435847168, "samples": 17 }
+      ],
+      "sqlite": [
+        { "baselineBytes": 76742656, "peakBytes": 487014400, "samples": 51 },
+        { "baselineBytes": 76709888, "peakBytes": 492814336, "samples": 51 },
+        { "baselineBytes": 76775424, "peakBytes": 492617728, "samples": 51 }
+      ],
+      "duckdb": [
+        { "baselineBytes": 76660736, "peakBytes": 636534784, "samples": 22 },
+        { "baselineBytes": 76709888, "peakBytes": 631603200, "samples": 22 },
+        { "baselineBytes": 76611584, "peakBytes": 643923968, "samples": 23 }
+      ],
+      "pglite": [
+        { "baselineBytes": 76693504, "peakBytes": 1565622272, "samples": 112 },
+        { "baselineBytes": 76709888, "peakBytes": 1559052288, "samples": 112 },
+        { "baselineBytes": 76693504, "peakBytes": 1516486656, "samples": 112 }
+      ],
+      "turso": [
+        { "baselineBytes": 76660736, "peakBytes": 559185920, "samples": 103 },
+        { "baselineBytes": 76759040, "peakBytes": 561659904, "samples": 103 },
+        { "baselineBytes": 76726272, "peakBytes": 560988160, "samples": 104 }
+      ],
+      "indexeddb": [
+        { "baselineBytes": 76677120, "peakBytes": 743129088, "samples": 737 },
+        { "baselineBytes": 76693504, "peakBytes": 736231424, "samples": 743 },
+        { "baselineBytes": 76677120, "peakBytes": 707657728, "samples": 742 }
+      ]
+    }
+  }
+}

@@ -8,6 +8,7 @@
  * less motion. `simulation.ts` holds everything that moves.
  */
 import { useEffect, useRef, useState } from "react";
+import { basePath } from "@/lib/versions";
 import { MINNOW } from "../logo";
 import {
   clamp,
@@ -129,7 +130,18 @@ function drawWeed(
   ctx.globalAlpha = 1;
 }
 
-function drawFish(ctx: CanvasRenderingContext2D, fish: Fish, colour: string, eye: string) {
+interface Sprite {
+  body: HTMLImageElement;
+  tail: HTMLImageElement;
+}
+
+function drawFish(
+  ctx: CanvasRenderingContext2D,
+  fish: Fish,
+  colour: string,
+  eye: string,
+  sprite?: Sprite,
+) {
   const shape = minnowPaths();
   const scale = fish.length / MINNOW.length;
   const beat = clamp(Math.hypot(fish.vx, fish.vy) / fish.dash, 0, 1);
@@ -142,6 +154,20 @@ function drawFish(ctx: CanvasRenderingContext2D, fish: Fish, colour: string, eye
   const facing = Math.abs(fish.facing) < 0.08 ? (fish.facing < 0 ? -0.08 : 0.08) : fish.facing;
   ctx.scale(facing, 1);
   ctx.rotate(fish.angle);
+  if (sprite?.body.naturalWidth && sprite.tail.naturalWidth) {
+    // Both layers share an 88 by 44 grid. The illustrated fish faces left.
+    ctx.scale(-fish.length / 88, fish.length / 88);
+    ctx.translate(-44, -22);
+    ctx.save();
+    ctx.translate(65, 22);
+    ctx.rotate(swing);
+    ctx.translate(-65, -22);
+    ctx.drawImage(sprite.tail, 0, 0);
+    ctx.restore();
+    ctx.drawImage(sprite.body, 0, 0);
+    ctx.restore();
+    return;
+  }
   ctx.scale(scale, scale);
   ctx.translate(-MINNOW.center.x, -MINNOW.center.y);
   ctx.fillStyle = colour;
@@ -289,8 +315,10 @@ function drawWater(ctx: CanvasRenderingContext2D, world: World, colours: Palette
   ctx.globalAlpha = 1;
 }
 
-function draw(ctx: CanvasRenderingContext2D, world: World, colours: Palette) {
-  drawWater(ctx, world, colours);
+function draw(ctx: CanvasRenderingContext2D, world: World, colours: Palette, sprite?: Sprite) {
+  // The homepage provides its own continuous riverbed. The 404 page has a standalone tank.
+  if (sprite) ctx.clearRect(0, 0, world.w, world.h);
+  else drawWater(ctx, world, colours);
 
   for (const weed of WEEDS) if (!weed.front) drawWeed(ctx, world, weed, colours.weedBack, 0.55);
 
@@ -322,7 +350,7 @@ function draw(ctx: CanvasRenderingContext2D, world: World, colours: Palette) {
   ctx.shadowColor = colours.floor;
   ctx.shadowBlur = world.hero.length * 0.28;
   ctx.shadowOffsetY = world.hero.length * 0.08;
-  drawFish(ctx, world.hero, colours.fish, colours.eye);
+  drawFish(ctx, world.hero, colours.fish, colours.eye, sprite);
   ctx.restore();
 
   // The near stand last, so the fish can pass behind it.
@@ -331,7 +359,7 @@ function draw(ctx: CanvasRenderingContext2D, world: World, colours: Palette) {
   if (world.net.depth > 0.01) drawNet(ctx, world.net, colours.net, colours.foam);
 }
 
-export function HeroPond() {
+export function HeroPond({ paused = false, river = false }: { paused?: boolean; river?: boolean }) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const worldRef = useRef<World | null>(null);
@@ -344,6 +372,7 @@ export function HeroPond() {
     const ctx = canvas.getContext("2d");
     if (ctx === null) return;
 
+    const sprite = river ? { body: new Image(), tail: new Image() } : undefined;
     let colours = readPalette(wrap);
     let frame = 0;
     let last = 0;
@@ -367,7 +396,7 @@ export function HeroPond() {
 
     const paint = () => {
       const world = worldRef.current;
-      if (world !== null) draw(ctx, world, colours);
+      if (world !== null) draw(ctx, world, colours, sprite);
     };
 
     const render = (now: number) => {
@@ -378,12 +407,12 @@ export function HeroPond() {
       const dt = last === 0 ? 1 / 60 : Math.min((now - last) / 1000, 1 / 20);
       last = now;
       step(world, dt);
-      draw(ctx, world, colours);
+      draw(ctx, world, colours, sprite);
       frame = requestAnimationFrame(render);
     };
 
     const start = () => {
-      if (running || still.matches || !visible || !onScreen) return;
+      if (running || paused || still.matches || !visible || !onScreen) return;
       running = true;
       last = 0;
       frame = requestAnimationFrame(render);
@@ -394,6 +423,11 @@ export function HeroPond() {
       cancelAnimationFrame(frame);
     };
 
+    if (sprite) {
+      sprite.body.onload = sprite.tail.onload = paint;
+      sprite.body.src = `${basePath}/minnow-body.svg`;
+      sprite.tail.src = `${basePath}/minnow-tail.svg`;
+    }
     size();
     paint();
 
@@ -437,13 +471,14 @@ export function HeroPond() {
 
     return () => {
       stop();
+      if (sprite) sprite.body.onload = sprite.tail.onload = null;
       resizes.disconnect();
       shows.disconnect();
       themes.disconnect();
       still.removeEventListener("change", onMotion);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, []);
+  }, [paused, river]);
 
   const aim = (event: React.PointerEvent<HTMLDivElement>) => {
     const world = worldRef.current;

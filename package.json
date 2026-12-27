@@ -91,6 +91,7 @@
     "@minnowdb/react": ">=1.0.0-beta.2 <2.0.0",
     "@playwright/test": "^1.62.1",
     "@sqlite.org/sqlite-wasm": "^3.53.0-build1",
+    "@tursodatabase/database-wasm": "0.8.4",
     "@types/node": "^26.2.0",
     "@vitest/coverage-v8": "^4.1.11",
     "apache-arrow": "^17.0.0",

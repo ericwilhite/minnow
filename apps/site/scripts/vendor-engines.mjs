@@ -22,6 +22,7 @@ const require = createRequire(path.join(here, "../package.json"));
 const vendor = path.join(here, "../public/vendor");
 
 const PACKAGES = [
+  { name: "@tursodatabase/database-wasm", from: "bundle", to: "turso", files: ["main.es.js"] },
   { name: "@sqlite.org/sqlite-wasm", from: "dist", to: "sqlite" },
   { name: "@electric-sql/pglite", from: "dist", to: "pglite" },
   {

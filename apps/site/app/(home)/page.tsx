@@ -1,177 +1,217 @@
 import Link from "next/link";
-import { Playground } from "@/components/playground/playground";
-import { HeroPond } from "@/components/pond/pond";
+import { Comparison } from "@/components/home/comparison";
+import { River, Swimmer } from "@/components/home/river";
+import {
+  Columns,
+  SharedTabs,
+  LiveQuery,
+  Search,
+  Compatibility,
+} from "@/components/home/illustrations";
+import { Install } from "@/components/home/install";
+import { RetailDemo } from "@/components/playground/playground";
+import { buildVersion } from "@/lib/versions";
+import styles from "./home.module.css";
 
-const HOME_LINKS = [
-  {
-    href: "/docs",
-    title: "Get started",
-    body: "Install Minnow and run your first query",
-  },
-  {
-    href: "/docs/sql/feature-matrix",
-    title: "SQL compatibility",
-    body: "See every supported PostgreSQL form",
-  },
-  {
-    href: "/docs/adapters",
-    title: "Client adapters",
-    body: "Use Kysely with Minnow's SQL engine",
-  },
-  {
-    href: "/docs/comparison",
-    title: "Why Minnow",
-    body: "Compare the browser database options",
-  },
-  {
-    href: "/benchmarks",
-    title: "Live benchmarks",
-    body: "Run every suite in your own browser",
-  },
-];
-
-const FEATURES = [
-  {
-    title: "PostgreSQL-style SQL",
-    body: "Use familiar parameters, joins, CTEs, windows, grouping sets, upserts, RETURNING, triggers, exact decimals, JSON, arrays, enums, and savepoints.",
-  },
-  {
-    title: "Direct SQL or Kysely",
-    body: "Use the engine's direct SQL API or connect Kysely through its PostgreSQL compiler. Both paths use the same engine and data.",
-  },
-  {
-    title: "Columnar and durable",
-    body: "Compressed columns make scans and aggregates efficient. IndexedDB and OPFS keep writes durable and publish each commit atomically.",
-  },
-  {
-    title: "No server or Wasm",
-    body: "Minnow is plain JavaScript, about 1.2 MiB gzipped with the engine and OPFS adapter. There is no database process, Wasm module, compile delay, or special hosting setup.",
-  },
-  {
-    title: "Safe across workers and tabs",
-    body: "Run queries off the UI thread. Snapshot reads stay consistent while other tabs write, and live queries refresh after relevant commits.",
-  },
-  {
-    title: "Search without index setup",
-    body: "Run full-text MATCH and BM25 queries on any column. Minnow builds and maintains the full-text index in the background when it helps.",
-  },
-];
+function Arrow() {
+  return (
+    <svg
+      width="19"
+      height="19"
+      viewBox="0 0 20 20"
+      aria-hidden="true"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d="M3 10h14m-6-6 6 6-6 6" />
+    </svg>
+  );
+}
 
 export default function HomePage() {
   return (
-    <main className="flex flex-1 flex-col">
-      <section className="mx-auto grid w-full max-w-[112rem] gap-12 px-4 pt-12 pb-20 sm:px-6 lg:grid-cols-[minmax(18rem,0.7fr)_minmax(0,1.3fr)] lg:gap-14 lg:px-8 lg:pt-16 xl:gap-20 2xl:px-12">
-        <header className="lg:pt-8">
-          <p className="text-sm font-semibold tracking-wide text-fd-primary uppercase">
-            Minnow 1.0 beta
-          </p>
-          <h1 className="mt-4 text-balance text-4xl leading-[1.05] font-semibold tracking-tight sm:text-5xl xl:text-6xl">
-            A browser native SQL database
-          </h1>
-          <p className="mt-6 max-w-xl text-pretty text-lg leading-8 text-fd-muted-foreground">
-            Durable, columnar application data with no server and no WebAssembly module. Query it
-            directly with SQL or through Kysely.
-          </p>
-
-          <div className="mt-7 flex flex-wrap items-center gap-3">
-            <Link
-              href="/docs"
-              className="rounded-lg bg-fd-primary px-4 py-2 font-medium text-fd-primary-foreground"
-            >
-              Read the docs
+    <River>
+      <section className={styles.hero} aria-labelledby="headline">
+        <div className={styles.wrap}>
+          <div className={styles.copy}>
+            <Link className={styles.release} href="/docs/changelog">
+              <span aria-hidden="true" />
+              Minnow {buildVersion.version}
+              <svg
+                width="12"
+                height="12"
+                viewBox="0 0 12 12"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                aria-hidden="true"
+              >
+                <path d="M2 10 10 2M3 2h7v7" />
+              </svg>
             </Link>
-            <code className="rounded-lg border border-fd-border px-4 py-2 text-sm">
-              npm install @minnowdb/core@beta
-            </code>
-          </div>
-
-          <nav aria-label="Explore Minnow" className="mt-10 border-y border-fd-border">
-            <ul className="divide-y divide-fd-border">
-              {HOME_LINKS.map((item) => (
-                <li key={item.href} className="py-3.5 leading-7">
-                  <Link
-                    href={item.href}
-                    className="font-semibold text-fd-primary underline decoration-fd-primary/35 underline-offset-4 hover:decoration-fd-primary"
-                  >
-                    {item.title}
-                  </Link>
-                  <span className="text-fd-muted-foreground"> — {item.body}</span>
-                </li>
-              ))}
-            </ul>
-          </nav>
-        </header>
-
-        <section id="console" className="min-w-0 scroll-mt-20" aria-labelledby="console-title">
-          <div className="mb-4">
-            <p className="text-sm font-medium text-fd-primary">The real thing</p>
-            <h2 id="console-title" className="mt-1 text-2xl font-semibold tracking-tight">
-              Query a live database
-            </h2>
-          </div>
-          <Playground />
-        </section>
-      </section>
-
-      <section className="border-t border-fd-border bg-fd-muted/45">
-        <div className="mx-auto w-full max-w-6xl px-4 py-20 sm:px-6 lg:px-8">
-          <div className="max-w-3xl">
-            <p className="text-sm font-medium text-fd-primary">
-              The whole database, in the browser
+            <h1 id="headline">
+              A columnar SQL
+              <br /> database for
+              <br /> the <em>browser.</em>
+            </h1>
+            <p>
+              Run PostgreSQL-style queries on local data. Minnow runs in plain JavaScript, with no
+              server or WebAssembly required.
             </p>
-            <h2 className="mt-3 text-balance text-3xl font-semibold tracking-tight sm:text-4xl">
-              Familiar tools for local data that needs to last.
-            </h2>
-          </div>
-
-          <div className="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            {FEATURES.map((feature) => (
-              <div
-                key={feature.title}
-                className="rounded-xl border border-fd-border bg-fd-card p-5"
-              >
-                <h3 className="mb-1.5 font-semibold">{feature.title}</h3>
-                <p className="text-sm leading-6 text-fd-muted-foreground">{feature.body}</p>
-              </div>
-            ))}
-          </div>
-
-          <div className="mt-8 rounded-xl border border-fd-border bg-fd-card p-6 text-left sm:p-8">
-            <p className="mb-2 text-sm font-medium text-fd-primary">Clear compatibility</p>
-            <h2 className="text-balance text-2xl font-semibold tracking-tight">
-              Know which PostgreSQL features work
-            </h2>
-            <p className="mt-3 max-w-3xl text-sm leading-6 text-fd-muted-foreground">
-              Every documented SQL form has a runnable example and a PostgreSQL classification.
-              Supported reads and writes are compared with PGlite, and every deliberate difference
-              or exclusion is listed plainly.
-            </p>
-            <div className="mt-5 flex flex-wrap gap-3">
-              <Link
-                href="/docs/sql/feature-matrix"
-                className="rounded-lg bg-fd-primary px-4 py-2 text-sm font-medium text-fd-primary-foreground"
-              >
-                See PostgreSQL compatibility
+            <div className={styles.actions}>
+              <a href="#benchmark" className={styles.primary}>
+                See benchmarks <Arrow />
+              </a>
+              <Link href="/docs" className={styles.docs}>
+                Read the docs
               </Link>
-              <Link
-                href="/docs/conformance"
-                className="rounded-lg border border-fd-border px-4 py-2 text-sm font-medium hover:bg-fd-accent"
-              >
-                See how it is tested
-              </Link>
+              <Install />
             </div>
           </div>
+          <div data-shoal="" className={styles.shoal}>
+            <svg viewBox="0 0 500 420" fill="currentColor" aria-hidden="true">
+              <defs>
+                <path
+                  id="fry"
+                  d="M0 5h2V3h3V2h8v1h4v2h2V4h2V2h2v3h-1v2h1v3h-2V8h-2V7h-3v2h-4v1H6V9H3V8H1V7H0Z"
+                />
+              </defs>
+              <g opacity=".5">
+                <use href="#fry" x="240" y="34" />
+                <use href="#fry" transform="translate(292 50) scale(1.4)" />
+                <use href="#fry" transform="translate(316 12) scale(.72)" />
+                <use href="#fry" x="350" y="38" />
+                <use href="#fry" transform="translate(390 66) scale(.62)" />
+              </g>
+              <g opacity=".32">
+                <use href="#fry" transform="translate(48 348) scale(-1.2 1.2)" />
+                <use href="#fry" transform="translate(95 370) scale(-.76 .76)" />
+                <use href="#fry" transform="translate(12 386) scale(-.86 .86)" />
+                <use href="#fry" transform="translate(-14 364) scale(-.6 .6)" />
+              </g>
+            </svg>
+            <Swimmer />
+          </div>
+        </div>
+        <nav className={styles.explore} aria-label="Explore Minnow">
+          <Link href="/docs/adapters">Kysely adapter</Link>
+          <Link href="/docs/comparison">Compare databases</Link>
+          <Link href="/docs/reference/versioning">Beta &amp; storage changes</Link>
+        </nav>
+        <a className={styles.down} href="#benchmark">
+          Scroll to dive
+          <svg width="20" height="17" viewBox="0 0 12 10" fill="currentColor" aria-hidden="true">
+            <path id="chevron" d="M0 0h3v2h2v1h2V2h2V0h3v2h-2v2H8v1H4V4H2V2H0Z" />
+            <use href="#chevron" y="5" opacity=".55" />
+          </svg>
+        </a>
+      </section>
+
+      <section className={styles.demo} aria-labelledby="benchmark-title" id="benchmark">
+        <div className={styles.wrap}>
+          <span className={styles.kicker}>Benchmarks</span>
+          <h2 id="benchmark-title">Minnow vs. other browser databases</h2>
+          <Comparison />
         </div>
       </section>
 
-      <section
-        className="mx-auto w-full max-w-[112rem] px-4 py-20 sm:px-6 lg:px-8 2xl:px-12"
-        aria-label="Minnow tank"
-      >
-        <div className="h-[220px] sm:h-[280px] md:h-[340px]">
-          <HeroPond />
+      <section className={styles.details} aria-label="Inside Minnow">
+        <div className={styles.wrap}>
+          <article className={styles.story} data-bank="">
+            <Columns />
+            <div>
+              <span className={styles.kicker}>Columnar storage</span>
+              <h2>Just the columns you ask for.</h2>
+              <p>
+                To add up every sale, Minnow can read a single compressed column of order totals. It
+                skips payment methods, dates and all the other fields in each row.
+              </p>
+              <Link href="/benchmarks">
+                Compare database engines <Arrow />
+              </Link>
+            </div>
+          </article>
+          <article className={styles.story} data-bank="">
+            <SharedTabs />
+            <div>
+              <span className={styles.kicker}>Shared storage</span>
+              <h2>One database across tabs.</h2>
+              <p>
+                Import orders in one tab while another reads the last committed snapshot. A worker
+                handles the database and saves changes in the browser’s private file system or
+                IndexedDB.
+              </p>
+              <Link href="/docs/engine/workers">
+                See how tabs share a worker <Arrow />
+              </Link>
+            </div>
+          </article>
+          <article className={styles.story} data-bank="">
+            <LiveQuery />
+            <div>
+              <span className={styles.kicker}>Live queries</span>
+              <h2>A query you can subscribe to.</h2>
+              <p>
+                Show pending orders on a dashboard. When a tab commits a change to the orders table,
+                Minnow runs the query again and sends your app the new list.
+              </p>
+              <Link href="/docs/extensions/live-queries">
+                Subscribe to a query <Arrow />
+              </Link>
+            </div>
+          </article>
+          <article className={styles.story} data-bank="">
+            <Search />
+            <div>
+              <span className={styles.kicker}>Full-text search</span>
+              <h2>Rank results right in SQL.</h2>
+              <p>
+                Search for “copper” across product names and brands with MATCH. Sort the results by
+                relevance with BM25, then filter by price in the same query.
+              </p>
+              <Link href="/docs/sql/full-text-search">
+                Explore full-text search <Arrow />
+              </Link>
+            </div>
+          </article>
+          <article className={styles.story} data-bank="">
+            <Compatibility />
+            <div>
+              <span className={styles.kicker}>SQL support</span>
+              <h2>Know which PostgreSQL features work.</h2>
+              <p>
+                Minnow supports a subset of PostgreSQL syntax, including window functions, recursive
+                queries and upserts. Check the examples to see where behavior differs.
+              </p>
+              <Link href="/docs/sql/feature-matrix">
+                See PostgreSQL compatibility <Arrow />
+              </Link>
+              <Link href="/docs/conformance">
+                See how it is tested <Arrow />
+              </Link>
+            </div>
+          </article>
         </div>
       </section>
-    </main>
+
+      <section className={styles.demo} aria-labelledby="console-title" id="console">
+        <div className={styles.wrap}>
+          <header className={styles.intro}>
+            <span className={styles.kicker}>Live console</span>
+            <h2 id="console-title">Now try your own query.</h2>
+            <p>
+              Explore three years of sales from a sample coffee retailer. Write SQL or switch to
+              TypeScript. Both editors share one local database.
+            </p>
+          </header>
+          <div className={styles.editor} data-panel="">
+            <RetailDemo />
+          </div>
+        </div>
+      </section>
+    </River>
   );
 }

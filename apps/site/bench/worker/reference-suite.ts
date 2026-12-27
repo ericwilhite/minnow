@@ -7,9 +7,14 @@ import { benchmarkErrorMessage } from "../cleanup";
  * back from any engine — the same inputs every engine received.
  */
 import type { Value } from "@minnowdb/core";
-type DatabaseRow = Record<string, Value | Date>;
+export type DatabaseRow = Record<string, Value | Date>;
 import { commerceEntities, generateEntityBatch, type EntityDefinition } from "../benchmark";
-import { loadDriver, requireMaterialization, type EngineSession } from "../engines/session";
+import {
+  loadDriver,
+  requireMaterialization,
+  type EngineSession,
+  type PreparedStatement,
+} from "../engines/session";
 import type {
   EngineId,
   ReferenceEngineMeasurement,
@@ -73,7 +78,7 @@ export interface ReferenceQueryContext {
   returnedOrderIds: ReadonlySet<number>;
 }
 
-const SAMPLE_COUNT = 7;
+export const SAMPLE_COUNT = 7;
 
 export function validateReferencePayload(value: unknown): ReferenceSuitePayload {
   return validateDatasetSuitePayload(value);
@@ -90,17 +95,33 @@ function generateTableRows(entity: EntityDefinition, scale: number): DatabaseRow
   );
 }
 
+export function referenceAnswer(
+  definition: ReferenceQueryDefinition,
+  scale: number,
+  entities: readonly EntityDefinition[] = commerceEntities,
+) {
+  const tables = new Map(
+    definition.tables.map((name) => {
+      const entity = entities.find((candidate) => candidate.name === name);
+      if (entity === undefined) throw new Error(`Unknown table: ${name}`);
+      return [name, generateTableRows(entity, scale)] as const;
+    }),
+  );
+  const oracleResult = definition.oracle(tables);
+  return canonicalTuples(oracleResult, definition.project);
+}
+
 export async function runReferenceSuite(
   requestId: string,
   payload: ReferenceSuitePayload,
 ): Promise<ReferenceSuiteResult> {
   const record = await getDataset(payload.datasetId);
-  const entities = commerceEntities;
-  const entityByName = new Map(entities.map((entity) => [entity.name, entity]));
-  const orderRows = entityByName.get("orders")?.rows(record.scale) ?? 0;
+  const { engines } = payload;
+  const orderRows =
+    commerceEntities.find((entity) => entity.name === "orders")?.rows(record.scale) ?? 0;
   const definitions = referenceQueryDefinitions(orderRows);
   const sessions = new Map<EngineId, EngineSession | Error>();
-  for (const engine of payload.engines) {
+  for (const engine of engines) {
     try {
       requireMaterialization(record, engine);
       const driver = await loadDriver(engine);
@@ -109,7 +130,7 @@ export async function runReferenceSuite(
       sessions.set(engine, error instanceof Error ? error : new Error(String(error)));
     }
   }
-  const totalSteps = definitions.length * (1 + payload.engines.length);
+  const totalSteps = definitions.length * (1 + engines.length);
   let completed = 0;
   const queries: ReferenceQueryReport[] = [];
   await withBenchmarkCleanup(
@@ -122,19 +143,10 @@ export async function runReferenceSuite(
           total: totalSteps,
           message: `Computing oracle · ${definition.name}`,
         });
-        const tables = new Map(
-          definition.tables.map((name) => {
-            const entity = entityByName.get(name);
-            if (entity === undefined) throw new Error(`Unknown table: ${name}`);
-            return [name, generateTableRows(entity, record.scale)] as const;
-          }),
-        );
-        const oracleResult = definition.oracle(tables);
-        const oracleTuples = canonicalTuples(oracleResult, definition.project);
-        tables.clear();
+        const oracleTuples = referenceAnswer(definition, record.scale);
         completed += 1;
         const engineMeasurements: ReferenceEngineMeasurement[] = [];
-        for (const engine of payload.engines) {
+        for (const engine of engines) {
           assertNotCancelled(requestId);
           progress(requestId, {
             phase: "queries",
@@ -168,7 +180,7 @@ export async function runReferenceSuite(
           sql: definition.sql,
           tables: definition.tables,
           expectedRows: definition.expectedRows,
-          oracleRows: oracleResult.length,
+          oracleRows: oracleTuples.length,
           ...(definition.surfaceGap === undefined ? {} : { surfaceGap: definition.surfaceGap }),
           engines: engineMeasurements,
         });
@@ -191,7 +203,7 @@ export async function runReferenceSuite(
   );
   const totalMsByEngine: Partial<Record<EngineId, number>> = {};
   const supportedByEngine: Partial<Record<EngineId, number>> = {};
-  for (const engine of payload.engines) {
+  for (const engine of engines) {
     const measurements = queries.flatMap((query) =>
       query.engines.filter((measurement) => measurement.engine === engine),
     );
@@ -212,12 +224,12 @@ export async function runReferenceSuite(
     scale: record.scale,
     secondaryIndexes: record.secondaryIndexes,
     sampleCount: SAMPLE_COUNT,
-    engines: payload.engines,
+    engines,
     queries,
     totalMsByEngine,
     supportedByEngine,
     ...suiteCoverage(
-      payload.engines,
+      engines,
       definitions.map((definition) => definition.id),
       queries,
     ),
@@ -231,21 +243,40 @@ export async function measureOnSession(
   oracleTuples: readonly unknown[][],
 ): Promise<ReferenceEngineMeasurement> {
   const sql = definition.engineSql?.[engine] ?? definition.sql;
+  return { engine, ...(await measureRead(() => session.prepare(sql), definition, oracleTuples)) };
+}
+
+async function measureOnce(run: () => Promise<void>) {
+  const start = performance.now();
+  await run();
+  const ms = performance.now() - start;
+  return { medianMs: ms, p95Ms: ms, batchSize: 1 };
+}
+
+export async function measureRead(
+  prepare: () => Promise<PreparedStatement>,
+  definition: ReferenceQueryDefinition,
+  oracleTuples: readonly unknown[][],
+  options?: { single: boolean; checkCancelled: () => void },
+): Promise<Omit<ReferenceEngineMeasurement, "engine">> {
   try {
     const prepareStarted = performance.now();
-    const prepared = await session.prepare(sql);
+    const prepared = await prepare();
     const prepareMs = performance.now() - prepareStarted;
     return await withBenchmarkCleanup(
       async () => {
         let rows = await prepared.execute();
-        const { medianMs, p95Ms, batchSize } = await measureRepeated(async () => {
+        const execute = async () => {
+          options?.checkCancelled();
           rows = await prepared.execute();
-        }, SAMPLE_COUNT);
+        };
+        const { medianMs, p95Ms, batchSize } = options?.single
+          ? await measureOnce(execute)
+          : await measureRepeated(execute, SAMPLE_COUNT);
         const tuples = canonicalTuples(rows, (row) =>
           definition.columns.map((column) => row[column]),
         );
         return {
-          engine,
           supported: true,
           prepareMs,
           medianMs,
@@ -265,7 +296,6 @@ export async function measureOnSession(
     );
   } catch (error) {
     return {
-      engine,
       supported: false,
       error: benchmarkErrorMessage(error),
       prepareMs: 0,
@@ -294,7 +324,7 @@ export function buildReferenceQueryContext(
   const ordersById = indexRows(tables, "orders", "order_id");
   const returnedItemIds = numericKeySet(tables, "returns", "item_id");
   const returnedOrderIds = new Set<number>();
-  for (const item of rows(tables, "order_items")) {
+  for (const item of returnedItemIds.size ? rows(tables, "order_items") : []) {
     if (returnedItemIds.has(numberField(item, "item_id"))) {
       returnedOrderIds.add(numberField(item, "order_id"));
     }

@@ -1,24 +1,24 @@
 {
   "schemaVersion": 1,
   "kind": "library-sizes",
-  "measuredAt": "2026-12-17T18:03:29.617Z",
+  "measuredAt": "2026-12-27T17:39:12.026Z",
   "method": "Each engine's browser entry bundled with esbuild (ESM, minified, production), plus the Wasm and data files it fetches at run time. Gzip is level 9.",
   "engines": [
     {
       "id": "minnow",
       "name": "Minnow",
       "package": "@minnowdb/core",
-      "version": "1.0.0-beta.2",
+      "version": "1.0.0-beta.3",
       "note": "The 1.0 engine plus its OPFS durable backend. Plain JavaScript; no Wasm or runtime data files to fetch.",
       "assets": [
         {
           "name": "JavaScript (bundled, minified)",
-          "bytes": 4046084,
-          "gzipBytes": 1231994
+          "bytes": 4063252,
+          "gzipBytes": 1237080
         }
       ],
-      "totalBytes": 4046084,
-      "totalGzipBytes": 1231994
+      "totalBytes": 4063252,
+      "totalGzipBytes": 1237080
     },
     {
       "id": "sqlite",
@@ -46,7 +46,7 @@
       "name": "PGlite",
       "package": "@electric-sql/pglite",
       "version": "0.5.5",
-      "note": "The loader, the PostgreSQL Wasm build, and the packed data directory it unpacks on first run.",
+      "note": "The loader, PostgreSQL and initdb Wasm builds, and the packed data directory.",
       "assets": [
         {
           "name": "JavaScript (bundled, minified)",
@@ -59,13 +59,18 @@
           "gzipBytes": 3439412
         },
         {
+          "name": "initdb.wasm",
+          "bytes": 395059,
+          "gzipBytes": 147332
+        },
+        {
           "name": "pglite.data",
           "bytes": 6293225,
           "gzipBytes": 2139915
         }
       ],
-      "totalBytes": 16985070,
-      "totalGzipBytes": 5720692
+      "totalBytes": 17380129,
+      "totalGzipBytes": 5868024
     },
     {
       "id": "duckdb",
@@ -92,6 +97,22 @@
       ],
       "totalBytes": 35242758,
       "totalGzipBytes": 7919358
+    },
+    {
+      "id": "turso",
+      "name": "Turso Wasm",
+      "package": "@tursodatabase/database-wasm",
+      "version": "0.8.4",
+      "note": "The standalone browser bundle includes the Wasm module and OPFS worker.",
+      "assets": [
+        {
+          "name": "JavaScript (bundled, minified)",
+          "bytes": 15861832,
+          "gzipBytes": 5551924
+        }
+      ],
+      "totalBytes": 15861832,
+      "totalGzipBytes": 5551924
     }
   ]
 }

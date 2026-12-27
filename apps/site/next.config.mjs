@@ -2,9 +2,9 @@ import { createMDX } from "fumadocs-mdx/next";
 
 /**
  * The docs site is a static export: Vercel serves `out/` as plain files, with the cross-origin
- * isolation headers the benchmarks page needs coming from the `vercel.json` beside this file.
+ * isolation headers the homepage and benchmarks need coming from the `vercel.json` beside this file.
  *
- * Isolation is scoped to the benchmarks route on purpose: `require-corp` blocks every
+ * Only pages that run benchmarks need isolation. Turso uses shared Wasm memory. `require-corp` blocks every
  * cross-origin subresource on any page it covers, and applying it site-wide would be a standing
  * constraint on pages that gain nothing from it. The build's own assets under `/_next/` and the
  * vendored engines under `/vendor/` still need CORP and COEP, because a module worker spawned
@@ -24,13 +24,13 @@ import { createMDX } from "fumadocs-mdx/next";
  * synchronous-access-handle pool. Numbers read in development would be a different browser's.
  */
 const developmentHeaders = [
-  {
-    source: "/benchmarks/:path*",
+  ...["/", "/benchmarks/:path*"].map((source) => ({
+    source,
     headers: [
       { key: "Cross-Origin-Opener-Policy", value: "same-origin" },
       { key: "Cross-Origin-Embedder-Policy", value: "require-corp" },
     ],
-  },
+  })),
   {
     // An isolated document may only load subresources that opt in — its own worker included.
     source: "/:path*",
