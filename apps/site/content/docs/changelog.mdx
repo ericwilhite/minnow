@@ -31,6 +31,18 @@ written by 0.x or a beta are refused and left unchanged.
 - **Changed primary keys.** The old key no longer finds the row. Replace old keys that your app still
   holds. See [rekeying offline records](/docs/sql/dml#rekeying-offline-records).
 - **No result cache.** Each `db.query()` runs its query again. Use `db.liveQuery()` to keep a result.
+- **Mixed types in SQL.** Minnow now follows PostgreSQL's rules, and refuses some SQL that 0.x ran. If
+  your app stores SQL that its users wrote, run it once against the new version before you ship.
+
+  | SQL                                                                   | Now                    | Write instead               |
+  | --------------------------------------------------------------------- | ---------------------- | --------------------------- |
+  | `text_value >= CURRENT_DATE`, which 0.x ran in some queries           | `42883`                | `text_value::DATE >= ...`   |
+  | `ROUND(x, 2)` and `MOD(x, 2)` of a `DOUBLE PRECISION`                 | `42883`                | `ROUND(x::NUMERIC, 2)`      |
+  | `MAX` or `MIN` of a `BOOLEAN`                                         | `42883`                | `BOOL_OR(x)`, `BOOL_AND(x)` |
+  | `COALESCE(int_column, '')` and `CASE ... THEN int_column ELSE '' END` | `22P02`                | `COALESCE(x::TEXT, '')`     |
+  | `COALESCE(int_column, text_column)`, and `CASE` with such branches    | `42804`                | cast one side               |
+  | An `INTEGER` times or divided by a decimal, such as `quantity * 1.5`  | `NUMERIC`, as a string | `(...)::DOUBLE PRECISION`   |
+  | A very large or small `DOUBLE PRECISION` as text                      | `1e+15`, `1e-07`       | `TO_CHAR(...)`              |
 
 **Stored data**
 
