@@ -113,6 +113,20 @@ describe("onKeyChanges", () => {
     expect(heard.slice(0, -1)).toEqual([change(-1, 7)]);
   });
 
+  it("a key that a child leaves and gets back with its parent is told each time", async () => {
+    await first.execute("CREATE TABLE p (id INTEGER PRIMARY KEY)");
+    await first.execute(`CREATE TABLE d (r INTEGER REFERENCES p (id), line INTEGER,
+      PRIMARY KEY (r, line))`);
+    await first.execute("INSERT INTO p VALUES (1), (2)");
+    await first.execute("INSERT INTO d VALUES (1, 1)");
+    const { heard } = await listen(second);
+    for (let k = 0; k < 3; k++) await first.execute("UPDATE p SET id = 3 - id");
+    await quiet(heard);
+    const there = { table: "d", from: [1, 1], to: [2, 1] };
+    const back = { table: "d", from: [2, 1], to: [1, 1] };
+    expect(heard.slice(0, -1)).toEqual([there, back, there]);
+  });
+
   it("a rollback says nothing, and two rekeys in one transaction are two changes", async () => {
     const { heard } = await listen(second);
     await first

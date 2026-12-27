@@ -84,7 +84,7 @@ export function definitions(tables: readonly Shaped[], postgres = false): string
             `FOREIGN KEY (${columns.join(", ")}) REFERENCES ${to}${
               enforced
                 ? ` ON DELETE ${onDelete}${onUpdate !== "FOLLOW" ? ` ON UPDATE ${onUpdate}` : postgres ? " ON UPDATE CASCADE" : ""}`
-                : " NOT ENFORCED"
+                : `${onUpdate === "FOLLOW" ? "" : ` ON UPDATE ${onUpdate}`} NOT ENFORCED`
             }`,
         ),
       ].join(", ")})`,

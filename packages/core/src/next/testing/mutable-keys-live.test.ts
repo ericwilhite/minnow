@@ -306,6 +306,10 @@ for (const seed of seedsFor("next-mutable-keys-live", [0x4c01, 0x4c02, 0x4c03]))
 
         const changedAt = new Map<string, number>();
         const held = new Map<string, string>();
+        let begun = false;
+        // An owner that starts brings every result anew, maybe in more than one turn and only during
+        // the next step.
+        let starting = 0;
         const peer = new EnginePeer(world);
         await play(
           draw,
@@ -316,16 +320,25 @@ for (const seed of seedsFor("next-mutable-keys-live", [0x4c01, 0x4c02, 0x4c03]))
           { steps: 18, asked: 0 },
           {
             reach: (state) => {
+              if (["close", "kill", "power loss"].includes(state)) starting = 2;
               if ((MUTABLE_KEYS_LIVE_REACH as readonly string[]).includes(state))
                 reach.reach(state as State);
             },
-            before: () => {
+            before: async () => {
+              if (!begun)
+                for (const one of watched) {
+                  const fresh = (await world.db.query<LiveRow>(one.sql, one.params)).rows();
+                  await settled(errors, () => {
+                    expect(one.rows, `${one.name} at first`).toEqual(fresh);
+                  });
+                }
+              begun = true;
               turns = new Set();
               // What a tab missed while it was cut off reaches it from the next owner.
-              if (!draw.chance(0.15)) return Promise.resolve(false);
+              if (!draw.chance(0.15)) return false;
               world.cutOff(1);
               peer.alone = true;
-              return Promise.resolve(true);
+              return true;
             },
             committed: async (changes, wasCutOff) => {
               expected.add(changes);
@@ -369,7 +382,9 @@ for (const seed of seedsFor("next-mutable-keys-live", [0x4c01, 0x4c02, 0x4c03]))
                 );
                 one.checked = rows;
               }
-              if (!wasCutOff) expect(turns.size, "turns of one commit").toBeLessThanOrEqual(1);
+              if (wasCutOff) starting = 2;
+              if (starting > 0) starting--;
+              else expect(turns.size, "turns of one commit").toBeLessThanOrEqual(1);
               if (watched.length < 12 && draw.chance(0.4)) {
                 const table = draw.one(tables);
                 const key = history.any(table);
