@@ -65,7 +65,7 @@ export class RunningReads {
 
 export interface Read {
   /** Runs it. Null when the database has changed so that it is another statement now. */
-  start(): Execution | null;
+  start(): Execution | null | Promise<Execution | null>;
   /** It holds nothing until the next `start`. */
   rest(): void;
   readonly signal: AbortSignal;
@@ -88,6 +88,7 @@ export function startingOver(current: Execution, read: Read): StartingOver {
   const stopped = new Promise<void>((resolve) => {
     stop = resolve;
   });
+  const isCancelled = () => cancelled !== null;
   const begin = (execution: Execution) => {
     current = execution;
     if (read.endsByItself) running.add(execution);
@@ -112,10 +113,11 @@ export function startingOver(current: Execution, read: Read): StartingOver {
       }
       if (cancelled !== null) throw cancelled;
       if (signal.aborted) throw new QueryCancelledError(signal.reason);
-      const next = read.start();
+      const next = await read.start();
       if (next !== null) {
         begin(next);
         if (paced) next.results.pacedByCaller?.();
+        if (isCancelled()) next.results.cancel(cancelled);
       }
       if (endTurn !== null)
         if (next === null || !read.endsByItself) endTurn();

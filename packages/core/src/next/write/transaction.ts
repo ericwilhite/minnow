@@ -47,6 +47,7 @@ import {
   foreignKeyViolationNames,
   uniqueViolationNames,
   type ConflictOutput,
+  type FollowedOptions,
   type PrefetchedRows,
   type ReferentialActions,
   type Statement,
@@ -65,6 +66,19 @@ import {
   statementBound,
   PENDING_BASE,
 } from "../access/snapshot.js";
+import {
+  ForwardColumn,
+  KEY_FORWARDS_TABLE,
+  KEY_FORWARDS_TABLE_ID,
+} from "../access/key-forwards.js";
+import {
+  ForwardView,
+  forwardColumns,
+  primaryIndex,
+  withRows,
+  type KeyRow,
+} from "./key-forwards.js";
+import { KeyMoves, type ForwardWriter, type MovingStatement } from "./key-moves.js";
 import {
   TransactionStateError,
   type CommitReceipt,
@@ -188,6 +202,10 @@ export interface RowsWait {
 
 /** What transactions need from the write path. */
 export interface EngineHooks {
+  /** Key forwarding (write/key-moves.ts); absent, no statement reads or records forwards. */
+  readonly forwarding?: { readonly retentionMs: number; now(): number };
+  /** Gives the forwards table its storage, once. */
+  ensureForwards?(): void;
   readonly liveRekeys?: boolean;
   prepareNativeStep?(
     statement: StatementImpl,
@@ -1253,6 +1271,7 @@ function undoEntry(tx: TransactionImpl, entry: Undo): void {
 
 const RESOLVED: Promise<void> = Promise.resolve();
 const NEVER_DISCARDED = (): boolean => false;
+const NO_ROWS: ReadonlyMap<number, Vector> = new Map();
 
 /** A table's indexes that foreign keys name: enforced ones, and those that only follow. */
 interface ReferencedIndexes {
@@ -1618,10 +1637,12 @@ export class StatementImpl implements Statement {
   readonly readOnly: boolean;
   /** Row triggers run in batches (access/modify.ts `TableRowTriggers`). */
   readonly triggers: StatementOptions["triggers"];
+  readonly #skipsTriggers: boolean;
   /** Foreign-key actions that name a mode; null where they are the owner's to run. */
   readonly actions: ReferentialActions | null;
 
-  noteChanged(rows: number): void {
+  noteChanged(rows: number, tableId: number): void {
+    if (tableId === KEY_FORWARDS_TABLE_ID) return;
     this.changedRows += rows;
     if (this.rowLimit !== null && this.changedRows > this.rowLimit.rows)
       throw this.rowLimit.refusal;
@@ -1629,7 +1650,7 @@ export class StatementImpl implements Statement {
 
   get firesTriggers(): boolean {
     // (With `refusal` there are none to fire.)
-    return this.triggers !== undefined || this.refusal !== null;
+    return this.triggers !== undefined || this.refusal !== null || this.#skipsTriggers;
   }
 
   get runsReferentialActions(): boolean {
@@ -1813,6 +1834,14 @@ export class StatementImpl implements Statement {
     }
   }
 
+  readonly #withRoom = <T>(read: () => MaybePromise<T>): MaybePromise<T> =>
+    this.readWithBudget(read);
+
+  /** The index `def` of `table`: a lookup that is refused memory waits for room. */
+  keyIndex(def: IndexDef, table: TableSnapshotImpl): ViewIndex {
+    return new ViewIndex(def, table, this.#withRoom);
+  }
+
   /**
    * Reads stored rows `rowIds` of `table` for UPDATE, DELETE, or index backfill. When `unchanged`
    * is provided (UPDATE), those columns keep their old values in the staged new rows, so UPDATE
@@ -1896,6 +1925,8 @@ export class StatementImpl implements Statement {
     this.readOnly = options.readOnly === true;
     this.triggers = options.triggers;
     this.actions = options.actions ?? null;
+    this.#forwardingTime = options.forwardingTime;
+    this.#skipsTriggers = options.skipsTriggers === true;
     this.#start = tx.undo.length;
     this.#startCatalog = tx.catalog;
   }
@@ -1925,6 +1956,56 @@ export class StatementImpl implements Statement {
       holdings: () => this.waitingHoldings(),
     });
     return this.#track(this.#view);
+  }
+
+  readonly #forwardingTime: number | undefined;
+  #moves: KeyMoves | null | undefined;
+
+  /** What it does with key forwards; null where the write path keeps none. */
+  get moves(): KeyMoves | null {
+    if (this.#moves !== undefined) return this.#moves;
+    const { forwarding } = this.tx.hooks;
+    if (forwarding === undefined) return (this.#moves = null);
+    return (this.#moves = new KeyMoves(this.#moving(), {
+      now: this.#forwardingTime ?? forwarding.now(),
+      retentionMs: forwarding.retentionMs,
+    }));
+  }
+
+  /** Whether a forward may have been stored when it began (without a view, if there is none now). */
+  get forwardsStored(): boolean {
+    return (
+      this.tx.hooks.state().tables.has(KEY_FORWARDS_TABLE_ID) && this.moves?.stored.any === true
+    );
+  }
+
+  /** How key forwards are written: through a native root's row credit, or as any rows. */
+  nativeForwards: ForwardWriter | null = null;
+
+  #moving(): MovingStatement {
+    // eslint-disable-next-line @typescript-eslint/no-this-alias -- The getters below name it.
+    const statement = this;
+    return {
+      get view() {
+        return statement.view;
+      },
+      current: () => statement.current(),
+      forwardView: (view) =>
+        new ForwardView(view, statement.catalog, (table, rowIds, columnIds) =>
+          statement.readRowColumns(table, rowIds, columnIds),
+        ),
+      lastRowBefore: (tableId) =>
+        statement.view.state.tables.has(tableId) ? lastRowId(statement.view, tableId) : -1,
+      holders: (table, key) =>
+        new ViewIndex(
+          nonUnique(need(primaryIndex(table))),
+          statement.current().internalTable(table.id),
+        ).countRange(key, 0, key.length),
+      get forwardWriter() {
+        statement.tx.hooks.ensureForwards?.();
+        return statement.nativeForwards ?? statement.table(KEY_FORWARDS_TABLE_ID).forwards;
+      },
+    };
   }
 
   get changesWatched(): boolean {
@@ -2151,6 +2232,29 @@ export class StatementImpl implements Statement {
     return this.#track(view);
   }
 
+  /** The row that has a primary key (equality bytes), or null. */
+  async rowOfKey(table: TableDef, key: Uint8Array): Promise<number | null> {
+    const found: number[] = [];
+    const view = this.current().internalTable(table.id);
+    const done = this.keyIndex(need(primaryIndex(table)), view).resolve(key, found);
+    if (done instanceof Promise) await done;
+    return found[0] ?? null;
+  }
+
+  /**
+   * Takes away the row that `mergeKey` merges into another, and records the forward. (`old`,
+   * `next`: the key columns of both.) It fires nothing, and its references do not count: the
+   * caller moves them next.
+   */
+  async takeMerged(table: TableDef, rowId: number, old: KeyRow, next: KeyRow): Promise<void> {
+    const waiting = this.parentChecks.length;
+    const removed = this.table(table.id).deleteRow(rowId);
+    if (removed instanceof Promise) await removed;
+    this.parentChecks.length = waiting;
+    const keys = this.moves?.changed(table, old, next, [rowId]) ?? null;
+    if (keys !== null) await this.moves?.moved(table, keys);
+  }
+
   table(tableId: number, options: TableWriteOptions = {}): TableWriterImpl {
     if (this.readOnly) throw new TransactionStateError("A read-only statement cannot write");
     if (this.#state !== "open") throw new TransactionStateError(`The statement is ${this.#state}`);
@@ -2310,12 +2414,22 @@ export class StatementImpl implements Statement {
               }
               if (entry.op === "createIndex") built.push(entry.index);
             }
-            if (built.length === 0) return { id };
-            return this.#backfills(built).then(() => ({ id }));
+            const dropped = logged.flatMap((entry) =>
+              entry.op === "dropTable" ? [entry.tableId] : [],
+            );
+            const done = (): MaybePromise<{ readonly id: number | null }> =>
+              built.length === 0 ? { id } : this.#backfills(built).then(() => ({ id }));
+            return dropped.length === 0 || !this.forwardsStored
+              ? done()
+              : this.after(this.#forget(dropped), done);
           }),
         ),
       );
     });
+  }
+
+  async #forget(dropped: readonly number[]): Promise<void> {
+    for (const tableId of dropped) await this.moves?.forget(tableId);
   }
 
   #validateAlter(before: Catalog, next: Catalog, tableId: number): MaybePromise<void> {
@@ -2480,6 +2594,10 @@ export class StatementImpl implements Statement {
         ? AbortSignal.any([this.#signal, signal])
         : (signal ?? this.#signal);
     const finish = (): MaybePromise<void> =>
+      this.#moves?.wrote === true && this.#commands === null
+        ? this.guard(() => this.after(this.#moves?.finish(), close))
+        : close();
+    const close = (): MaybePromise<void> =>
       this.guard(() => {
         this.tx.hooks.checkNativeStepReady?.(this);
         this.#releaseViews();
@@ -2634,7 +2752,7 @@ export class StatementImpl implements Statement {
       const table = current.internalTable(tableId);
       const def = table.def.indexes.find((index) => index.id === indexId);
       if (def === undefined) return 0;
-      return new ViewIndex(nonUnique(def), table).countRange(key, 0, key.length);
+      return this.keyIndex(nonUnique(def), table).countRange(key, 0, key.length);
     };
     /** Per stored segment that holds a row without its parent: which of its rows are gone. */
     const deletions = new Map<Segment, DeletionVector | null>();
@@ -2702,7 +2820,7 @@ export class StatementImpl implements Statement {
   async #secondHolder(view: SnapshotImpl, { tableId, indexId, key }: Suspect): Promise<number> {
     const table = view.internalTable(tableId);
     const def = need(table.def.indexes.find((index) => index.id === indexId));
-    const rows = await new ViewIndex(nonUnique(def), table).holders(key, false);
+    const rows = await this.keyIndex(nonUnique(def), table).holders(key, false);
     let first = Infinity;
     let second = Infinity;
     for (const row of rows)
@@ -3802,7 +3920,7 @@ export class StatementImpl implements Statement {
       if (readers?.has(indexId) === true) return readers.get(indexId) ?? null;
       const parent = current.internalTable(tableId);
       const def = parent.def.indexes.find((index) => index.id === indexId);
-      const reader = def === undefined ? null : new ViewIndex(nonUnique(def), parent);
+      const reader = def === undefined ? null : this.keyIndex(nonUnique(def), parent);
       (readers ??= new Map()).set(indexId, reader);
       return reader;
     };
@@ -3819,7 +3937,7 @@ export class StatementImpl implements Statement {
       mutation = this.#acted;
       let reader = readers.get(support.id);
       if (reader === undefined) {
-        reader = new ViewIndex(nonUnique(support), current.internalTable(child.id));
+        reader = this.keyIndex(nonUnique(support), current.internalTable(child.id));
         readers.set(support.id, reader);
       }
       return reader;
@@ -3932,7 +4050,7 @@ export class StatementImpl implements Statement {
       if (mine.length === 0) continue;
       const support = supportOf(reference);
       const index =
-        support === null ? null : new ViewIndex(nonUnique(support), view.internalTable(child.id));
+        support === null ? null : this.keyIndex(nonUnique(support), view.internalTable(child.id));
       const scanned = support === null ? await this.#scanChildren(reference, mine) : null;
       const mode = this.runsReferentialActions ? fk.onUpdate : "follow";
       const same = this.#sameForEveryChild(child, fk, mode, mine);
@@ -4062,11 +4180,8 @@ export class StatementImpl implements Statement {
     const check = this.#keyAmong(values, checks);
     if (check === undefined) return;
     const view = this.current();
-    const { rows, release } = await this.#children(
-      key,
-      check,
-      view,
-      () => new ViewIndex(nonUnique(key.support), view.internalTable(key.child.id)),
+    const { rows, release } = await this.#children(key, check, view, () =>
+      this.keyIndex(nonUnique(key.support), view.internalTable(key.child.id)),
     );
     const held = rows.length > 0;
     release();
@@ -4225,7 +4340,7 @@ export class StatementImpl implements Statement {
     const key = parent.def.indexes.find((index) => index.id === check.indexId);
     if (key === undefined) return false;
     try {
-      const reader = new ViewIndex(nonUnique(key), parent);
+      const reader = this.keyIndex(nonUnique(key), parent);
       return (await reader.countRange(check.key, 0, check.key.length)) > 0;
     } catch (error) {
       return this.#checkRefusal(error);
@@ -4520,6 +4635,7 @@ export class TableWriterImpl implements TableWriter {
     const { enforced, followed } = referencedIndexes(statement.catalog, def.id);
     this.#referenced = enforced;
     this.#followed = followed;
+    this.#keyed = def.primaryKey !== null || def.foreignKeys.length > 0;
     const hooks = statement.tx.hooks;
     this.#step = {
       def,
@@ -4703,7 +4819,8 @@ export class TableWriterImpl implements TableWriter {
         this.#retireRekeys(credit);
       }
     }
-    if (event !== "insert") this.statement.noteFtsMutation(this.tableId, event);
+    if (event !== "insert" && this.tableId !== KEY_FORWARDS_TABLE_ID)
+      this.statement.noteFtsMutation(this.tableId, event);
     return inserted;
   }
 
@@ -4943,23 +5060,116 @@ export class TableWriterImpl implements TableWriter {
         batch.columns.every((vector) => vector.form === "flat");
       const rows = contiguous ? null : activeRows(batch);
       const count = rows?.length ?? batch.length;
-      const done = (): MaybePromise<number> =>
-        this.#writeSliceDue(count) ? yieldTask().then(() => count) : count;
-      return this.statement.after(this.#validate(batch.columns, rows, batch.length, null), () => {
-        const pending = this.insertRows(batch.columns, rows, count);
-        if (written !== null) {
-          if (rows === null) for (let k = 0; k < count; k++) written.rows[k] = k;
-          else written.rows.set(rows);
-          written.count = count;
-        }
-        const { triggers } = this.statement;
-        if (triggers === undefined) return settle(pending, done);
-        return this.statement.after(pending, () => {
-          triggers.capture(this.tableId, "insert", null, batch.columns, rows, count);
-          return this.statement.after(this.statement.fireTriggers(), done);
-        });
+      if (this.#keyed && this.statement.forwardsStored)
+        return this.statement.after(this.#followedInsert(batch), (followed) =>
+          this.#insert(followed, rows, count, written),
+        );
+      return this.#insert(batch, rows, count, written);
+    });
+  }
+
+  #insert(
+    batch: Batch,
+    rows: Uint16Array | null,
+    count: number,
+    written: Selection | null,
+  ): MaybePromise<number> {
+    const done = (): MaybePromise<number> =>
+      this.#writeSliceDue(count) ? yieldTask().then(() => count) : count;
+    return this.statement.after(this.#validate(batch.columns, rows, batch.length, null), () => {
+      const pending = this.insertRows(batch.columns, rows, count);
+      if (written !== null) {
+        if (rows === null) for (let k = 0; k < count; k++) written.rows[k] = k;
+        else written.rows.set(rows);
+        written.count = count;
+      }
+      const { triggers } = this.statement;
+      if (triggers === undefined) return settle(pending, done);
+      return this.statement.after(pending, () => {
+        triggers.capture(this.tableId, "insert", null, batch.columns, rows, count);
+        return this.statement.after(this.statement.fireTriggers(), done);
       });
     });
+  }
+
+  /** Whether a stored forward can concern this table's rows. */
+  readonly #keyed: boolean;
+
+  followed(rows: Batch, { update, retired }: FollowedOptions = {}): MaybePromise<Batch> {
+    if (!this.#keyed || !this.statement.forwardsStored) return rows;
+    if (this.def.foreignKeys.length === 0 && retired !== "follow") return rows;
+    return this.statement.guard(() => this.#replaced(rows, update ?? null, retired ?? "refuse"));
+  }
+
+  /** `rows` with current keys (`followed`); what is generated from them is in vectors of its own. */
+  async #replaced(
+    rows: Batch,
+    update: FollowedOptions["update"] | null,
+    retired: "refuse" | "follow" | "keep",
+  ): Promise<Batch> {
+    const { length, selection } = rows;
+    const replaced = await need(this.statement.moves).follow(
+      this.def,
+      rows.columns,
+      length,
+      selection === null ? null : selection.rows.subarray(0, selection.count),
+      update == null ? null : new Set(update.assigned),
+      update?.old ?? null,
+      retired,
+    );
+    if (replaced === null) return rows;
+    const { columns: defs } = this.def;
+    const own = (vector: Vector) => withRows(vector, length, NO_ROWS);
+    const columns = rows.columns.map(
+      (vector, c) =>
+        replaced.get(c) ?? (need(defs[c]).generatedSql === null ? vector : own(vector)),
+    );
+    if (defs.every(({ generatedSql }) => generatedSql === null)) return { ...rows, columns };
+    const rules = this.statement.rules(this.tableId);
+    const changed = [...replaced.keys()].map((c) => need(defs[c]).id);
+    const followed: Batch = { ...rows, columns };
+    const generated = rules.generateAsync
+      ? rules.generateAsync(followed, changed)
+      : rules.generate(followed, changed);
+    if (generated instanceof Promise) await generated;
+    // The rules reuse their buffers.
+    return {
+      ...rows,
+      columns: columns.map((vector, c) =>
+        need(defs[c]).generatedSql === null ? vector : own(vector),
+      ),
+    };
+  }
+
+  /** Rows about to be inserted (`#replaced`), whose primary keys must not be retired. */
+  async #followedInsert(batch: Batch): Promise<Batch> {
+    const followed = await this.#replaced(batch, null, "refuse");
+    const rows = batch.selection?.rows.subarray(0, batch.selection.count) ?? null;
+    const count = rows?.length ?? batch.length;
+    await need(this.statement.moves).claim(this.def, followed.columns, rows, count, null);
+    return followed;
+  }
+
+  /** The forwards table's rows, written as steps of the statement (`KeyMoves`). */
+  get forwards(): ForwardWriter {
+    const ids = KEY_FORWARDS_TABLE.columns.map(({ id }) => id);
+    return {
+      insert: (rows) =>
+        this.statement.guard(() => this.insertRows(forwardColumns(rows), null, rows.length)),
+      update: (rows) =>
+        this.statement.guard(() => {
+          const columns = forwardColumns(rows.map(({ next }) => next));
+          const moved = [ForwardColumn.toRef, ForwardColumn.toValues, ForwardColumn.noticedTo];
+          const at = Uint16Array.from(rows, (_, k) => k);
+          return this.#update(
+            rows.map(({ old }) => old.rowId),
+            moved.map((c) => need(ids[c])),
+            moved.map((c) => ({ vector: need(columns[c]), rows: at })),
+            false,
+          );
+        }),
+      delete: (rows) => this.statement.guard(() => this.#delete(rows.map(({ rowId }) => rowId))),
+    };
   }
 
   /** A typed schema's identity column follows the values written into it: its sequence continues
@@ -5162,7 +5372,7 @@ export class TableWriterImpl implements TableWriter {
   ): MaybePromise<void> {
     const tx = this.statement.tx,
       seq = this.statement.seq;
-    this.statement.noteChanged(plan.count);
+    this.statement.noteChanged(plan.count, this.tableId);
     const rowIds: number[] | null = !command && this.def.foreignKeys.length > 0 ? [] : null;
     let done = 0;
     const next = (): MaybePromise<void> => {
@@ -5351,7 +5561,7 @@ export class TableWriterImpl implements TableWriter {
       const parentIndex = parent?.indexes.find((index) => index.id === fk.parentIndexId);
       if (parentIndex === undefined) continue;
       const parentSnapshot = current.internalTable(fk.parentTableId);
-      const parentView = new ViewIndex(nonUnique(parentIndex), parentSnapshot);
+      const parentView = this.statement.keyIndex(nonUnique(parentIndex), parentSnapshot);
       const index: IndexDef = { ...parentIndex, tableId: childTableId, columnIds: fk.columnIds };
       for (const { keys, offset, count: part } of this.#encode(index, columns, null, count)) {
         for (let k = 0; k < part; k++) {
@@ -5789,7 +5999,7 @@ export class TableWriterImpl implements TableWriter {
   /** The existing batch checker, with the single-key proof outside its hot body. */
   #suspect(index: IndexDef, delta: KeyDelta, from: number, to: number): Promise<void> | undefined {
     const current = this.statement.current();
-    const reader = new ViewIndex(nonUnique(index), current.internalTable(this.tableId));
+    const reader = this.statement.keyIndex(nonUnique(index), current.internalTable(this.tableId));
     // The batch's key range, compared in the arena (views only for the two bounds).
     const bytes = delta.keyArena();
     let low = delta.keyOf(from);
@@ -6249,121 +6459,186 @@ export class TableWriterImpl implements TableWriter {
           }
           return gatherExactFlatVector(column.type, source.vector, source.rows);
         });
-        const all = Uint16Array.from({ length: rowIds.length }, (_, k) => k);
-        const rules = this.statement.rules(this.tableId);
-        const generated = generate
-          ? rules.generateAsync
-            ? rules.generateAsync({ length: rowIds.length, columns, selection: null }, columnIds)
-            : rules.generate({ length: rowIds.length, columns, selection: null }, columnIds)
-          : undefined;
-        return this.statement.after(generated, () =>
-          this.statement.after(this.#validate(columns, all, rowIds.length, columnIds), () => {
-            const tx = this.statement.tx;
-            const liveStart = tx.undo.length;
-            const removal: stepCharges.DeleteStep = {
-              old,
-              next: columns,
-              plan: { rows: null, from: 0, count: rowIds.length },
-              referenced: this.#handedOn(columnIds, generate),
-              kept: new Set(this.#keptIndexes(columnIds, generate).map((index) => index.id)),
-            };
-            // Every old version is tombstoned before any new version is inserted (unique-key swaps,
-            // trigger and change-feed order, arbiters against old versions rely on it). A delete half
-            // whose tombstone keys fit one step runs, with its parent-key checks, in its insert half's
-            // (first) step, admitted for all of them before any allocates (LIVE_KEY_WRITER_UNSTEPPED):
-            // never refused between its halves. A wider one runs as its own steps (`#deleteSlices`),
-            // all before the first insert slice.
-            const slices = this.#deleteSlices(removal);
-            const remove = (plan: RowPlan): MaybePromise<void> =>
-              this.statement.after(
-                this.#deleteRows(
-                  this.statement.current().internalTable(this.tableId),
-                  rowIds,
-                  old,
-                  plan.from,
-                  plan.count,
-                ),
-                () => {
-                  this.#parentChecksForChange(removal, columns, rowIds, plan.from, plan.count);
-                },
-              );
-            const combined: stepCharges.DeleteStep = { ...removal, combined: true };
-            const deleted =
-              slices.length === 1 ? undefined : this.#deleteSteps(removal, rowIds, slices, remove);
-            const added = this.statement.after(deleted, () =>
-              this.insertRows(
-                columns,
-                all,
-                all.length,
-                {
-                  rowIds,
-                  old,
-                  sameKeys: this.#sameKeys(columnIds, generate),
-                  assigns: (columnId) => this.#assigns(columnIds, generate, columnId),
-                  acts: generate,
-                },
-                slices.length > 1
-                  ? undefined
-                  : {
-                      bytes: stepCharges.deleteMetadata(this.#step, combined),
-                      growth: (plan) => {
-                        const marks = this.#markBytes(rowIds);
-                        return (
-                          stepCharges.deleteGrowth(this.#step, combined, marks) +
-                          stepCharges.updateInsertGrowth(this.#step, columns, plan, combined, marks)
-                        );
-                      },
-                      run: () => remove(removal.plan),
-                    },
-                tx.hooks.liveRekeys
-                  ? () => {
-                      // No optional credit is taken before the last mandatory row slice. Recover the
-                      // new row ids from the append undo instead of retaining scratch across slices.
-                      const credit = this.#reserveRekeys(rowIds.length, 64 + 16 * rowIds.length);
-                      try {
-                        const nextRowIds =
-                          credit === null ? null : new Array<number>(rowIds.length);
-                        if (nextRowIds !== null) {
-                          let at = rowIds.length;
-                          // A contiguous append may have extended an undo entry from an earlier chunk.
-                          // The log above that entry can hold one entry for each row updated before.
-                          for (let i = this.#lastRowsUndo; i >= 0 && at > 0; i--) {
-                            const entry = tx.undo[i];
-                            if (entry?.kind !== "rows" || entry.tableId !== this.tableId) continue;
-                            for (let j = entry.count - 1; j >= 0 && at > 0; j--)
-                              nextRowIds[--at] = entry.memtable.firstRowId + entry.before + j;
-                          }
-                        }
-                        this.#captureLiveRekeys(
-                          old,
-                          columns,
-                          rowIds,
-                          liveStart,
-                          nextRowIds,
-                          "update",
-                          credit,
-                        );
-                      } finally {
-                        this.#retireRekeys(credit);
-                      }
-                    }
-                  : undefined,
-              ),
-            );
-            return this.statement.after(added, () => {
-              if (rowIds.length > 0) this.statement.noteFtsMutation(this.tableId, "update");
-              this.statement.triggers?.capture(
-                this.tableId,
-                "update",
-                old,
-                columns,
-                null,
-                rowIds.length,
-              );
-            });
-          }),
+        const written = (
+          columns: FlatVector[],
+          columnIds: readonly number[],
+          generate: boolean,
+        ): MaybePromise<void> => this.#updateRows(rowIds, columnIds, old, columns, generate);
+        if (!this.#keyed || !this.statement.forwardsStored)
+          return written(columns, columnIds, generate);
+        return this.statement.after(
+          this.#followedUpdate(columnIds, old, columns, rowIds.length),
+          (followed) =>
+            followed === null
+              ? written(columns, columnIds, generate)
+              : written(followed.columns, followed.columnIds, true),
         );
       },
+    );
+  }
+
+  /**
+   * An update's new rows with current keys for the old ones that the foreign keys it assigns name;
+   * null when there are none. A foreign key it assigns in part names a key with its other columns,
+   * so more columns than assigned may change. Refuses a primary key that is retired.
+   */
+  async #followedUpdate(
+    columnIds: readonly number[],
+    old: readonly FlatVector[],
+    columns: readonly FlatVector[],
+    length: number,
+  ): Promise<{ columns: FlatVector[]; columnIds: readonly number[] } | null> {
+    const moves = need(this.statement.moves);
+    const batch: Batch = { length, columns, selection: null };
+    const next = await this.#replaced(batch, { old, assigned: columnIds }, "refuse");
+    const changed =
+      next === batch
+        ? columnIds
+        : this.def.columns.flatMap(({ id, generatedSql }, c) =>
+            columnIds.includes(id) || (generatedSql === null && next.columns[c] !== columns[c])
+              ? [id]
+              : [],
+          );
+    if (primaryIndex(this.def)?.columnIds.some((id) => changed.includes(id)) === true)
+      await moves.claim(this.def, next.columns, null, length, old);
+    return next === batch ? null : { columns: next.columns as FlatVector[], columnIds: changed };
+  }
+
+  #moved(
+    old: readonly Vector[],
+    next: readonly Vector[],
+    rowIds: readonly number[],
+  ): MaybePromise<void> {
+    const { moves } = this.statement;
+    const keys = moves?.changed(this.def, old, next, rowIds) ?? null;
+    return keys === null ? undefined : moves?.moved(this.def, keys);
+  }
+
+  /** Writes complete new versions (`columns`) of rows `rowIds`, which were `old`. */
+  #updateRows(
+    rowIds: readonly number[],
+    columnIds: readonly number[],
+    old: FlatVector[],
+    columns: FlatVector[],
+    generate: boolean,
+  ): MaybePromise<void> {
+    const all = Uint16Array.from({ length: rowIds.length }, (_, k) => k);
+    const rules = generate ? this.statement.rules(this.tableId) : null;
+    const batch: Batch = { length: rowIds.length, columns, selection: null };
+    const generated = rules?.generateAsync
+      ? rules.generateAsync(batch, columnIds)
+      : rules?.generate(batch, columnIds);
+    return this.statement.after(generated, () =>
+      this.statement.after(this.#validate(columns, all, rowIds.length, columnIds), () => {
+        const tx = this.statement.tx;
+        const liveStart = tx.undo.length;
+        const removal: stepCharges.DeleteStep = {
+          old,
+          next: columns,
+          plan: { rows: null, from: 0, count: rowIds.length },
+          referenced: this.#handedOn(columnIds, generate),
+          kept: new Set(this.#keptIndexes(columnIds, generate).map((index) => index.id)),
+        };
+        // Every old version is tombstoned before any new version is inserted (unique-key swaps,
+        // trigger and change-feed order, arbiters against old versions rely on it). A delete half
+        // whose tombstone keys fit one step runs, with its parent-key checks, in its insert half's
+        // (first) step, admitted for all of them before any allocates (LIVE_KEY_WRITER_UNSTEPPED):
+        // never refused between its halves. A wider one runs as its own steps (`#deleteSlices`),
+        // all before the first insert slice.
+        const slices = this.#deleteSlices(removal);
+        const remove = (plan: RowPlan): MaybePromise<void> =>
+          this.statement.after(
+            this.#deleteRows(
+              this.statement.current().internalTable(this.tableId),
+              rowIds,
+              old,
+              plan.from,
+              plan.count,
+            ),
+            () => {
+              this.#parentChecksForChange(removal, columns, rowIds, plan.from, plan.count);
+            },
+          );
+        const combined: stepCharges.DeleteStep = { ...removal, combined: true };
+        const deleted =
+          slices.length === 1 ? undefined : this.#deleteSteps(removal, rowIds, slices, remove);
+        const added = this.statement.after(deleted, () =>
+          this.insertRows(
+            columns,
+            all,
+            all.length,
+            {
+              rowIds,
+              old,
+              sameKeys: this.#sameKeys(columnIds, generate),
+              assigns: (columnId) => this.#assigns(columnIds, generate, columnId),
+              acts: generate,
+            },
+            slices.length > 1
+              ? undefined
+              : {
+                  bytes: stepCharges.deleteMetadata(this.#step, combined),
+                  growth: (plan) => {
+                    const marks = this.#markBytes(rowIds);
+                    return (
+                      stepCharges.deleteGrowth(this.#step, combined, marks) +
+                      stepCharges.updateInsertGrowth(this.#step, columns, plan, combined, marks)
+                    );
+                  },
+                  run: () => remove(removal.plan),
+                },
+            tx.hooks.liveRekeys
+              ? () => {
+                  // No optional credit is taken before the last mandatory row slice. Recover the
+                  // new row ids from the append undo instead of retaining scratch across slices.
+                  const credit = this.#reserveRekeys(rowIds.length, 64 + 16 * rowIds.length);
+                  try {
+                    const nextRowIds = credit === null ? null : new Array<number>(rowIds.length);
+                    if (nextRowIds !== null) {
+                      let at = rowIds.length;
+                      // A contiguous append may have extended an undo entry from an earlier chunk.
+                      // The log above that entry can hold one entry for each row updated before.
+                      for (let i = this.#lastRowsUndo; i >= 0 && at > 0; i--) {
+                        const entry = tx.undo[i];
+                        if (entry?.kind !== "rows" || entry.tableId !== this.tableId) continue;
+                        for (let j = entry.count - 1; j >= 0 && at > 0; j--)
+                          nextRowIds[--at] = entry.memtable.firstRowId + entry.before + j;
+                      }
+                    }
+                    this.#captureLiveRekeys(
+                      old,
+                      columns,
+                      rowIds,
+                      liveStart,
+                      nextRowIds,
+                      "update",
+                      credit,
+                    );
+                  } finally {
+                    this.#retireRekeys(credit);
+                  }
+                }
+              : undefined,
+          ),
+        );
+        return this.statement.after(added, () => {
+          if (this.tableId === KEY_FORWARDS_TABLE_ID) return undefined;
+          if (rowIds.length > 0) this.statement.noteFtsMutation(this.tableId, "update");
+          this.statement.triggers?.capture(
+            this.tableId,
+            "update",
+            old,
+            columns,
+            null,
+            rowIds.length,
+          );
+          return primaryIndex(this.def)?.columnIds.some((id) =>
+            this.#assigns(columnIds, generate, id),
+          )
+            ? this.#moved(old, columns, rowIds)
+            : undefined;
+        });
+      }),
     );
   }
 
@@ -6564,6 +6839,13 @@ export class TableWriterImpl implements TableWriter {
     const keys = this.#keyColumnDefs();
     if (fired == null) return keys;
     return this.def.columns.filter((column) => fired.has(column.id) || keys.includes(column));
+  }
+
+  deleteRow(rowId: number): MaybePromise<void> {
+    return this.statement.guard(() => {
+      this.statement.beginMutation();
+      return this.#delete([rowId]);
+    });
   }
 
   /** Deletes current rows `rowIds` (≤ a chunk) and queues the keys they free for FK actions. */
@@ -6767,7 +7049,7 @@ export class TableWriterImpl implements TableWriter {
   ): MaybePromise<void> {
     const tx = this.statement.tx;
     const ids = from === 0 && count === rowIds.length ? rowIds : rowIds.slice(from, from + count);
-    this.statement.noteChanged(count);
+    this.statement.noteChanged(count, this.tableId);
     // Tombstones go to the newest memtable, full or not (no freeze just for them).
     // When no live memtable exists yet, record a rollback freeze entry so statement or
     // transaction rollback drops the emptied memtable and returns all its delta memory.
@@ -7014,9 +7296,15 @@ export class TableWriterImpl implements TableWriter {
               return encodeMore();
             }),
         );
+        const retired =
+          this.statement.forwardsStored && indexes.some(({ id }) => id === this.def.primaryKey)
+            ? this.statement.moves?.retiredRows(this.def, batch.columns, rows, rows.length)
+            : undefined;
         return this.statement.after(encoded, () =>
-          settle(this.#decideConflicts(batch, indexes, rows, keyed, out), () =>
-            this.#writeSliceDue(rows.length) ? yieldTask() : undefined,
+          this.statement.after(retired, (taken) =>
+            settle(this.#decideConflicts(batch, indexes, rows, keyed, taken, out), () =>
+              this.#writeSliceDue(rows.length) ? yieldTask() : undefined,
+            ),
           ),
         );
       });
@@ -7029,12 +7317,13 @@ export class TableWriterImpl implements TableWriter {
     indexes: readonly IndexDef[],
     rows: Uint16Array,
     keyed: readonly Uint8Array[][],
+    retired: ReadonlySet<number> | undefined,
     out: ConflictOutput,
   ): MaybePromise<void> {
     const current = this.statement.current();
     const table = current.internalTable(this.tableId);
     const view = this.statement.view.internalTable(this.tableId);
-    const viewIndexes = indexes.map((index) => new ViewIndex(index, table));
+    const viewIndexes = indexes.map((index) => this.statement.keyIndex(index, table));
     const noNulls = indexes.map((index) =>
       index.columnIds.every((id) => {
         const vector = batch.columns[this.#columnIndex(id)];
@@ -7049,6 +7338,12 @@ export class TableWriterImpl implements TableWriter {
     const decide = (k: number, from = 0, resolved = false): MaybePromise<void> => {
       for (; k < rows.length; k++) {
         const row = rows[k] ?? 0;
+        if (retired?.has(row) === true) {
+          out.kinds[row] = ConflictKind.statement;
+          out.locators[row] = -1;
+          out.indexIds[row] = need(this.def.primaryKey);
+          continue;
+        }
         if (from === 0) out.kinds[row] = ConflictKind.none;
         for (let i = from; i < indexCount; i++) {
           const index = need(indexes[i]);

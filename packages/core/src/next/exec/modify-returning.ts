@@ -1,6 +1,7 @@
 /** Mutation-phase kernels: complete scoped row rules, then RETURNING only for accepted writes. */
 import type { TableDef } from "../access/catalog.js";
-import type { Statement } from "../access/modify.js";
+import type { MaybePromise } from "../access/key-index.js";
+import type { Statement, TableWriter } from "../access/modify.js";
 import {
   CheckViolationError,
   ClosedSetViolationError,
@@ -62,41 +63,71 @@ export interface WriteShape {
   readonly width: number;
   /** Position in the table of each assigned column. */
   readonly assigned: readonly number[];
+  /** The generated columns: the input has no value for one that is assigned. */
+  readonly generated: ReadonlySet<number>;
 }
 export const writeShape = (rel: ModifyRel, table: TableDef): WriteShape => ({
   kind: rel.kind,
   ...returningShape(rel),
   assigned: rel.assigned.map((id) => table.columns.findIndex((column) => column.id === id)),
+  generated: new Set(
+    table.columns.flatMap(({ generatedSql }, at) => (generatedSql === null ? [] : [at])),
+  ),
 });
 /**
  * What the writer takes for `batch`, and the affected rows. `complete` computes the generated
- * columns of whole rows and checks their rules.
+ * columns of whole rows and checks their rules. `followed`: `followedRows` of the batch.
  */
 export async function completeWrite(
-  { kind, start, width, assigned }: WriteShape,
+  shape: WriteShape,
   batch: Batch,
   complete: ((rows: Batch) => Promise<readonly Vector[]>) | null,
+  followed: readonly Vector[] | null,
 ): Promise<{ columns: readonly Vector[]; affected: readonly Vector[] }> {
-  const write = batch.columns.slice(0, kind === "insert" ? width : start);
-  const affected = kind === "insert" ? [...batch.columns] : batch.columns.slice(start);
-  if (kind === "update" && width > 0)
-    for (const [j, position] of assigned.entries()) {
-      const value = batch.columns[j + 1];
-      if (position < 0 || !value) throw new TypeError("Missing affected assignment");
-      affected[position] = value;
-    }
+  const { kind, start, width, assigned, generated } = shape;
+  const affected = affectedRows(shape, batch);
+  if (followed !== null) affected.splice(0, width, ...followed);
+  const write = kind === "insert" ? affected.slice(0, width) : batch.columns.slice(0, start);
   if (kind === "delete" || width === 0 || complete === null) return { columns: write, affected };
   const rows = await complete({ ...batch, columns: affected.slice(0, width) });
   const done = [...rows, ...affected.slice(width)];
   if (kind === "insert") return { columns: rows, affected: done };
   const locator = batch.columns[0];
   if (!locator) throw new TypeError("Missing update locator");
-  const values = assigned.map((position) => {
-    const value = rows[position];
+  const values = assigned.map((position, j) => {
+    // The writer follows the assigned references itself: one assigned in part changes others.
+    const given = followed !== null && !generated.has(position);
+    const value = given ? batch.columns[j + 1] : rows[position];
     if (!value) throw new TypeError("Missing completed assignment");
     return value;
   });
   return { columns: [locator, ...values], affected: done };
+}
+/** The new rows with the columns after them (RETURNING's); a delete's old ones. */
+function affectedRows({ kind, start, width, assigned }: WriteShape, batch: Batch): Vector[] {
+  const rows = kind === "insert" ? [...batch.columns] : batch.columns.slice(start);
+  if (kind === "update" && width > 0)
+    for (const [j, position] of assigned.entries()) {
+      const value = batch.columns[j + 1];
+      if (position < 0 || !value) throw new TypeError("Missing affected assignment");
+      rows[position] = value;
+    }
+  return rows;
+}
+/** The batch's new rows as they will be stored (`TableWriter.followed`), where they differ. */
+export function followedRows(
+  writer: TableWriter,
+  shape: WriteShape,
+  batch: Batch,
+  assigned: readonly number[],
+): MaybePromise<readonly Vector[] | null> {
+  const { kind, start, width } = shape;
+  if (writer.followed === undefined || kind === "delete" || width === 0) return null;
+  const rows: Batch = { ...batch, columns: affectedRows(shape, batch).slice(0, width) };
+  const old = batch.columns.slice(start, start + width);
+  const followed = writer.followed(rows, kind === "update" ? { update: { old, assigned } } : {});
+  const changed = (next: Batch) => (next === rows ? null : next.columns);
+  return followed instanceof Promise ? followed.then(changed) : changed(followed);
 }
 export const returningMetadata = (rel: ModifyRel): number =>
   2048 + 64 * rel.input.output.length + 4 * MODIFY_ROWS;
@@ -270,12 +301,15 @@ export class ReturningWriter implements Operator {
         for (let k = 0; k < count; k++)
           this.#part.rows[k] = batch.selection?.rows[from + k] ?? from + k;
         this.#part.count = count;
+        const own: Batch = { ...batch, selection: this.#part };
+        const rows = followedRows(this.#writer, this.#shape, own, this.rel.assigned);
+        const followed = rows instanceof Promise ? await rows : rows;
         if (this.#hooks !== undefined) {
-          const { old, next } = this.#images(batch);
+          const { old, next } = this.#images(batch, followed ?? undefined);
           await this.#hooks.before(this.rel.kind as RowHookEvent, old, next);
         }
         try {
-          prepared = await this.#prepare({ ...batch, selection: this.#part });
+          prepared = await this.#prepare(own, followed);
           break;
         } catch (error) {
           if (count === 1) throw error;
@@ -327,7 +361,7 @@ export class ReturningWriter implements Operator {
       from += count;
     }
   }
-  /** The one row at hand for its triggers: OLD as read, NEW as proposed or as `written`. */
+  /** The one row at hand for its triggers: OLD as read, NEW as proposed or as `written` says. */
   #images(
     batch: Batch,
     written?: readonly Vector[],
@@ -347,7 +381,10 @@ export class ReturningWriter implements Operator {
       }
     return { old, next };
   }
-  #prepare(batch: Batch): Promise<{ columns: readonly Vector[]; affected: readonly Vector[] }> {
+  #prepare(
+    batch: Batch,
+    followed: readonly Vector[] | null,
+  ): Promise<{ columns: readonly Vector[]; affected: readonly Vector[] }> {
     const { scope } = this;
     const generated = this.rel.deferGenerated === true;
     if (!scope && generated && this.rel.kind !== "delete")
@@ -359,6 +396,7 @@ export class ReturningWriter implements Operator {
         ? (rows) =>
             scope.prepare(this.table.id, rows, generated, this.pool, this.grant, this.signal)
         : null,
+      followed,
     );
   }
   ready() {

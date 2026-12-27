@@ -2545,3 +2545,19 @@ export const WRITE_TASK_SLICING_REACH = [
   "unique violation past suspect yield boundary",
   "non-uniform backfill delta rejected from staging",
 ] as const;
+
+/** Stored key forwards against their model (`write/key-moves.test.ts`). */
+export const WRITE_KEY_MOVES_STATES = [
+  "chain",
+  "swap",
+  "expired",
+  "old key resolved",
+  "reference followed",
+  "retired key refused",
+  "row of a forward deleted",
+  "savepoint rollback",
+  "crash",
+  "reopen",
+  "export and import",
+  "changes lost",
+] as const;

@@ -102,6 +102,7 @@ import {
   ProtocolError,
   STORAGE_FULL_CONTEXT,
   helloProtocolRange,
+  isSessionAdminOp,
   negotiateCapabilities,
   negotiateProtocol,
   parseClientMessage,
@@ -286,7 +287,7 @@ const engineHealthError = (engine: OwnerEngine): Error | null => {
 /**
  * What a request loses with its connection: administration that names no session (`compact`,
  * `reindex`) depends on no transaction, so only its result; everything else, an inspection bound to
- * a session included (`describeCatalog`, `explain`), the transaction it ran in.
+ * a session included (`isSessionAdminOp`), the transaction it ran in.
  */
 const lostWith = (request: Request): "result" | "transaction" =>
   request.t === "admin" && request.session === undefined ? "result" : "transaction";
@@ -1248,10 +1249,7 @@ class Connection {
       });
       return;
     }
-    if (
-      request.t === "admin" &&
-      (request.op === "describeCatalog" || request.op === "explain") !== (session !== null)
-    ) {
+    if (request.t === "admin" && isSessionAdminOp(request.op) !== (session !== null)) {
       this.post({
         t: "error",
         seq: request.seq,
@@ -1282,7 +1280,7 @@ class Connection {
     if (
       (request.t === "prepare" && session === null) ||
       request.t === "subscribe" ||
-      (request.t === "admin" && request.op !== "describeCatalog" && request.op !== "explain")
+      (request.t === "admin" && !isSessionAdminOp(request.op))
     ) {
       // Session-free requests do not wait behind a session.
       void this.#serveOne(request, null);
@@ -2069,6 +2067,7 @@ class Connection {
                 names: request.names,
                 columns: request.columns,
                 rowCount: request.rowCount,
+                ...(request.keys === undefined ? {} : { keys: request.keys }),
                 ignoreConflicts: request.ignoreConflicts,
                 ...(request.conflictWhere === undefined
                   ? {}

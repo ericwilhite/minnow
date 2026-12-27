@@ -32,6 +32,7 @@ import {
   type NativeDefaultSource,
 } from "./native-defaults.js";
 import { NativeCommandChecks, commandCheckMinimumBytes } from "./command-checks.js";
+import { NativeKeyMoves } from "./native-key-moves.js";
 import { NativeRows, nativeRowMinimumBytes, type NativeRowScope } from "./native-rows.js";
 import { NativeReferentialChecks, NATIVE_REFERENTIAL_CHECK_BYTES } from "./referential-checks.js";
 import {
@@ -408,9 +409,16 @@ export class NativeCommandRoot {
       closeRoot: () => this.#shutdownCommands(),
     });
     this.#primary = this.#own(primary, (v) => v.close());
+    const keyMoves = new NativeKeyMoves({
+      statement: scope.statement,
+      primary,
+      images,
+      releaseIdleStep: () => this.scope.funding.releaseIdleStep(),
+    });
     const rows = this.#own(
         new NativeRows({
           statement: scope.statement,
+          keyMoves,
           primary,
           commands,
           images,
@@ -476,6 +484,9 @@ export class NativeCommandRoot {
           charge,
           signal,
           abortRoot: (r) => this.#abort(r),
+          beforeRetire: async (command) => {
+            if (command.id === this.#controller?.root.id) await keyMoves.finish(command);
+          },
           runReferential: (e, h, s) => actions.run(e, h, s),
         }),
         (v) => v.close(),

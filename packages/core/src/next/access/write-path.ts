@@ -62,6 +62,8 @@ import type { ChangeFeed } from "./changes.js";
  * **No-effect transactions** (nothing written, or everything rolled back) write no frame:
  * `receipt.wrote` is false, `lsn` is the base LSN. The owner then settles the request without an
  * outcome (format/ledger.ts `settle`); a retry runs again, which is correct for a no-op.
+ * `receipt.durable` resolves once the base LSN is stored: under strict durability "nothing to do"
+ * is an answer about commits that may not be yet.
  *
  * Reads of published or staged chunks, including recovered lazy groups, load pages and then
  * their out-of-line values before decoding (page/large-value.ts). The fold reuses group metadata;
@@ -95,8 +97,8 @@ import type { ChangeFeed } from "./changes.js";
  *   A write transaction reads at `appliedLsn` (to serialize after the previous writer).
  * - **Relaxed:** the owner acknowledges after `commit` resolves; `pin` sees `appliedLsn`. A crash
  *   can lose the newest acknowledged commits (never reorder them).
- * - `pin({ atLeastLsn })` raises a read snapshot's bound to a client's own last commit, for
- *   read-your-writes when that commit is not yet durable (relaxed).
+ * - `pin({ atLeastLsn })` raises a read snapshot's bound to the last commit a client's answers
+ *   rested on, so a client never sees less than before: its own commits, and those its writes met.
  *
  * ## Delivery (the rule the owner and executor follow)
  * Under strict durability, nothing derived from a view (rows, RETURNING, counts, sequence values)
@@ -221,6 +223,7 @@ import type { StatValue } from "../types.js";
 import type { Int64Values } from "../vector/vector.js";
 import type { CatalogView } from "./catalog.js";
 import type { Statement, StatementOptions } from "./modify.js";
+import type { KeyForwards } from "./key-forwards.js";
 import type { Snapshot } from "./snapshot.js";
 import type { ExtentList } from "../storage/extent-list.js";
 import type { ExtentRef } from "../storage/extents.js";
@@ -234,7 +237,7 @@ export type CommitRequest = NonNullable<CommitFrameBody["request"]>;
 export interface PinOptions {
   /** Diagnostic label (client and query), reported with old pins in `stats()`. */
   readonly label?: string;
-  /** Raise the bound to at least this LSN (≤ `appliedLsn`): a client's own last commit. */
+  /** Raise the bound to at least this LSN (≤ `appliedLsn`): the last commit a client saw. */
   readonly atLeastLsn?: number;
 }
 
@@ -254,7 +257,7 @@ export interface WritePath {
   /** Native committed effects; optional only for legacy test doubles. */
   readonly changes?: ChangeFeed;
   /** Rekeys and merges with a stored forward; absent on test doubles without them. */
-  readonly keyChanges?: KeyChanges;
+  readonly keyChanges: KeyChanges;
   /** Durable database incarnation. Ordinary owner changes/checkpoints preserve it. */
   readonly databaseId: bigint;
   /** Owner installs renderer2; missing capability makes writes invalidate, never reinterpret cells. */
@@ -284,8 +287,10 @@ export interface WritePath {
   flushCommittedRows?(signal: AbortSignal): Promise<void>;
   readonly appliedLsn: number;
   readonly durableLsn: number;
-  /** The latest committed catalog. */
+  /** The latest committed catalog; under strict durability, the latest stored one. */
   readonly catalog: CatalogView;
+  /** The catalog of `pin({ atLeastLsn })`: a statement is planned against what it will read. */
+  catalogFor(atLeastLsn: number): CatalogView;
   /** See "Ledger": the owner admits, records failures and settles; the write path records commits. */
   readonly ledger: RequestLedger;
   /** Sequences, for every caller (inside a transaction or not: they are not transactional). */
@@ -303,6 +308,13 @@ export interface WritePath {
 
   /** A read snapshot (synchronous, O(1)). The caller releases it. */
   pin(options?: PinOptions): Snapshot;
+  /**
+   * The forwards stored at a snapshot of this write path; null when there are none, or this owner
+   * follows none (`keyForwardRetentionMs` 0).
+   */
+  keyForwards(snapshot: Snapshot): KeyForwards | null;
+  /** Whether a snapshot may have some: false in a database that never changed a key. */
+  readonly hasKeyForwards: boolean;
   /** Waits for the writer slot (FIFO) and for backpressure. */
   begin(options?: BeginOptions): Promise<WriteTransaction>;
   /** Resolves when every frame with LSN ≤ `lsn` is durable; null if that is already so. */
@@ -396,7 +408,7 @@ export interface CommitReceipt {
   /** The commit's LSN, or the base LSN when nothing was written. */
   readonly lsn: number;
   /**
-   * Resolves when the commit is durable (at once when nothing was written). Rejects when a close
+   * Resolves when the commit, or with nothing written the base LSN, is durable. Rejects when a close
    * lost it, also when first asked after that close.
    */
   readonly durable: Promise<void>;
@@ -600,8 +612,13 @@ export interface CompactReport {
 
 export interface WritePathOptions {
   readonly durability: Durability;
-  /** Device clock in ms (the ledger's clock); injectable for tests. */
+  /** Device clock in ms (the ledger's and the key forwards' clock); injectable for tests. */
   readonly now?: () => number;
+  /**
+   * How long the old key of a rekeyed or merged row leads to it, in ms. 0 (the default): no key is
+   * followed and none is recorded; stored forwards still keep up with their rows.
+   */
+  readonly keyForwardRetentionMs?: number;
   readonly signal?: AbortSignal;
 }
 

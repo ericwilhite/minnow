@@ -91,8 +91,12 @@ export interface StatementOptions {
   readonly signal?: AbortSignal;
   /** Fires the row triggers of every table the statement writes, foreign-key actions included. */
   readonly triggers?: TableRowTriggers;
+  /** No row it writes fires a trigger (the target row of `mergeKey`). */
+  readonly skipsTriggers?: boolean;
   /** Runs the foreign-key actions that name a mode too. */
   readonly actions?: ReferentialActions | null;
+  /** When it runs, for key forwards (`ForwardingClock.now`); absent, it reads the clock itself. */
+  readonly forwardingTime?: number;
 }
 
 /**
@@ -166,7 +170,7 @@ export interface Statement {
    * may take long; `rules` validates new CHECKs. Later statements see the new catalog.
    */
   changeCatalog(change: CatalogChange): MaybePromise<{ readonly id: number | null }>;
-  /** The statement fires its row triggers itself (`StatementOptions.triggers`). */
+  /** The statement fires its row triggers itself, or skips them (`StatementOptions`). */
   readonly firesTriggers?: boolean;
   /** It runs explicit foreign-key actions itself too (`StatementOptions.actions`). */
   readonly runsReferentialActions?: boolean;
@@ -264,9 +268,28 @@ export interface TableWriter {
    * ON CONFLICT: for each active proposed row, whether its key on one of `arbiters` (index ids,
    * tried in order; an empty list means every unique index, for a bare `DO NOTHING`) is already
    * taken by a live row, considering everything written so far in the transaction, including this
-   * statement. Writes nothing. See `ConflictOutput`.
+   * statement. A retired primary key is taken too. Writes nothing. See `ConflictOutput`.
    */
   conflicts(batch: Batch, arbiters: readonly number[], out: ConflictOutput): MaybePromise<void>;
+  /**
+   * Complete proposed rows (every column, catalog order) as they will be stored: with the current
+   * keys in place of the retired ones their foreign keys name, and what is generated from them.
+   * `rows` itself when there are none. For a caller that shows or checks rows before it writes them;
+   * the writer does the same to what it is given.
+   */
+  followed?(rows: Batch, options?: FollowedOptions): MaybePromise<Batch>;
+}
+
+export interface FollowedOptions {
+  /** An update's rows as they were, and the columns it assigns. */
+  readonly update?: { readonly old: readonly Vector[]; readonly assigned: readonly number[] };
+  /**
+   * What becomes of a retired primary key. By default a row whose key holds a replaced reference is
+   * refused when the key was retired as given; any other is refused when it is written. `follow`:
+   * the row gets the key's current name (an upsert by primary key). `keep`: it stays as given, for
+   * `conflicts` to find.
+   */
+  readonly retired?: "follow" | "keep";
 }
 
 export const ConflictKind = {
@@ -275,7 +298,8 @@ export const ConflictKind = {
   /** A row that existed before this statement holds it: `locators[k]` (DO UPDATE / DO NOTHING). */
   existing: 1,
   /**
-   * A row this statement wrote holds it. It is not in the statement's view, so it has no locator:
+   * A row this statement wrote holds it, or it is a retired primary key, which leads to a row of
+   * another key. It is not in the statement's view, so it has no locator:
    * `locators[k]` is -1 and the kind decides alone. DO UPDATE must raise
    * `CardinalityViolationError`; DO NOTHING skips.
    */

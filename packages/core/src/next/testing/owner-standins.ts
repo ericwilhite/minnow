@@ -22,6 +22,7 @@
  * tests using this synthetic write path must explicitly inject its matching synthetic executor.
  * `storage-core.ts` exercises the real executor over the real write path and extent storage.
  */
+import type { KeyChanges } from "../access/key-changes.js";
 import {
   CatalogChangeError,
   type CatalogChange,
@@ -322,6 +323,15 @@ export interface StandinWritePathOptions {
 
 export class StandinWritePath implements WritePath {
   readonly databaseId = 1n;
+  /** The stand-in keeps no key forwards. */
+  readonly hasKeyForwards = false;
+  keyForwards(): null {
+    return null;
+  }
+  readonly keyChanges: KeyChanges = {
+    last: () => 0,
+    after: () => Promise.resolve({ through: 0, more: false, gap: false, changes: [] }),
+  };
   /** The stand-in admits no write growth, so owner holdings change nothing. */
   retainOwnerHoldings(): () => void {
     return () => undefined;
@@ -400,7 +410,15 @@ export class StandinWritePath implements WritePath {
   }
 
   get catalog(): CatalogView {
-    return catalogOf(this.applied);
+    return this.catalogFor(0);
+  }
+
+  catalogFor(atLeastLsn: number): CatalogView {
+    return catalogOf(this.#readsStored(atLeastLsn) ? this.#durable : this.applied);
+  }
+
+  #readsStored(atLeastLsn: number): boolean {
+    return this.durability === "strict" && atLeastLsn <= this.durableLsn;
   }
 
   /** Whether a transaction holds the writer slot. */
@@ -431,7 +449,7 @@ export class StandinWritePath implements WritePath {
   };
 
   pin(options: PinOptions = {}): Snapshot {
-    const strict = this.durability === "strict" && (options.atLeastLsn ?? 0) <= this.durableLsn;
+    const strict = this.#readsStored(options.atLeastLsn ?? 0);
     this.pins++;
     const state = strict ? this.#durable : this.applied;
     return new StandinSnapshot(state, strict ? this.durableLsn : this.appliedLsn, "read", () => {

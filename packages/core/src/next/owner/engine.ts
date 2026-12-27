@@ -70,16 +70,17 @@ import type { ResultFrame, ResultStream } from "../exec/result.js";
 import type { ReturnPool } from "../exec/return-pool.js";
 import type { PhysicalType } from "../types.js";
 import type { ParameterizedPlan, ParameterizedText } from "../lower/parameterize.js";
-import type { WireInputColumn } from "./frame.js";
 import type { LedgerSession, OwnerLedger } from "./outcomes.js";
 import type { LoweredStatement } from "./planner.js";
 import type {
+  BatchWrite,
   StatementSummary,
   TransactionState,
   WireColumnMeta,
-  WireUpsertConflictWhere,
   WireValue,
+  ResolvedKeys,
 } from "./protocol.js";
+import type { OwnedAdminReply } from "./admin-reply.js";
 
 /** A statement planned for the current catalog version. Cached; shared across connections. */
 export interface PlannedStatement {
@@ -210,8 +211,6 @@ export interface EngineSession {
    * transaction's snapshot where PostgreSQL's extended-protocol Parse does, for what it analyses.
    */
   prepared(text: string, planned: PlannedStatement | null): void;
-  /** This session's last commit LSN: relaxed read-your-writes pins at least this (`atLeastLsn`). */
-  readonly lastCommitLsn: number | null;
   /**
    * Runs `statement` to completion synchronously when the executor finishes inside `execute`
    * (`state === "executed"` on return, frames ready in `poll()`), or returns null without
@@ -224,22 +223,16 @@ export interface EngineSession {
     params: readonly WireValue[],
     context: RunContext,
   ): SyncRun | { readonly continued: Run } | null;
+  /** The current keys of `keys` of `table`, as this session sees them; absent on test doubles. */
+  resolveKeys?(
+    table: string,
+    keys: readonly WireValue[],
+    context: RunContext,
+  ): Promise<OwnedAdminReply<ResolvedKeys>>;
   /** Runs `statement` (re-planned by the engine if the catalog moved). */
   run(statement: PlannedStatement, params: readonly WireValue[], context: RunContext): Run;
   /** A batch write (protocol.ts `WriteRequest`); RETURNING follows the completions above. */
-  write(
-    input: {
-      readonly table: string;
-      readonly op: "insert" | "upsert" | "update" | "delete";
-      readonly names: readonly string[];
-      readonly columns: readonly WireInputColumn[];
-      readonly rowCount: number;
-      readonly ignoreConflicts: boolean;
-      readonly conflictWhere?: WireUpsertConflictWhere | null;
-      readonly returning: readonly string[] | null;
-    },
-    context: RunContext,
-  ): Run;
+  write(input: BatchWrite, context: RunContext): Run;
   /**
    * Read-write: waits for the write path's writer slot (FIFO). Read-only: opens the transaction
    * synchronously, without a snapshot: its first statement that needs one takes it

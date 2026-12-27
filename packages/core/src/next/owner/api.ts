@@ -67,7 +67,7 @@ export type Row = Record<string, Value>;
 export type KeyValue = string | number | bigint | boolean | Uint8Array;
 /** A primary key: its column's value, or for a composite key one value per column in key order. */
 export type Key = KeyValue | readonly KeyValue[];
-/** A primary key as a caller names it: `Key`, where a date or time column also takes a `Date`. */
+/** A primary key as a caller names it: `Key`, where a timestamp column also takes a `Date`. */
 export type KeyInput = KeyValue | Date | ReadonlyArray<KeyValue | Date>;
 
 /**
@@ -412,8 +412,8 @@ export interface MinnowClient extends SqlExecutor, SnapshotApi {
    * client, in commit order and each once. A change arrives no later than the live results of its
    * commit. Several commits may arrive in one call. Await it before the first write to observe. The
    * subscription outlives a reconnect and a change of owner, and then delivers what was committed
-   * meanwhile; it ends with the returned function or `close()`. Swaps and shifts retire no key and
-   * are not reported.
+   * meanwhile; it ends with the returned function or `close()`. A key that stays in use is not
+   * reported: of a shift (1 to 2, 2 to 3) only key 1 is, and of a swap neither.
    */
   onKeyChanges(
     listener: (changes: readonly KeyChange[]) => void,

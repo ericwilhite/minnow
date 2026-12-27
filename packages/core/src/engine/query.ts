@@ -1843,6 +1843,63 @@ function parseCreateTrigger(text: string, tokens: Token[]): CompiledStatement {
  * INSERT ... VALUES, UPDATE ... SET, and DELETE FROM parse into mutation statements. Any other
  * leading keyword fails explicitly.
  */
+/** Where an expression is in the parsed text. */
+export interface OperandSpan {
+  readonly start: number;
+  readonly end: number;
+  /** It is the condition of a FILTER. */
+  readonly filter?: true;
+}
+
+export interface ParsedOperands {
+  /** The statement without its end; every span is in it. */
+  readonly text: string;
+  readonly statement: { readonly query: CompiledQuery } | { readonly write: CompiledStatement };
+  /** The place of an operand; none for a node that the parser made itself. */
+  span(node: object): OperandSpan | undefined;
+  readonly placeholders: readonly PlaceholderSpan[];
+}
+interface PlaceholderSpan extends OperandSpan {
+  readonly index: number;
+}
+
+/** Kept while `parseOperands` parses. */
+let operandSpans: WeakMap<object, OperandSpan> | null = null;
+/** By where each begins: the parser may read a part of the text twice. */
+let placeholderSpans = new Map<number, PlaceholderSpan>();
+
+/**
+ * A query or a data change as it is written, before any rewrite, and where the operands of its
+ * comparisons are in its text (next/lower/key-uses.ts).
+ */
+export function parseOperands(sql: string): ParsedOperands {
+  const { text } = normalizeSql(sql);
+  const spans = new WeakMap<object, OperandSpan>();
+  const placeholders = new Map<number, PlaceholderSpan>();
+  operandSpans = spans;
+  placeholderSpans = placeholders;
+  try {
+    const [first] = tokenize(text);
+    const keyword =
+      first?.kind === "identifier" && first.quoted !== true ? first.text.toUpperCase() : "";
+    const write = ["INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE"].includes(keyword)
+      ? compileStatement(text)
+      : keyword === "WITH"
+        ? new Parser(tokenize(text)).parseStatementWithCtes()
+        : undefined;
+    return {
+      text,
+      statement:
+        write === undefined ? { query: new Parser(tokenize(text), text).parse(text) } : { write },
+      span: (node) => spans.get(node),
+      placeholders: [...placeholders.values()].sort((a, b) => a.start - b.start),
+    };
+  } finally {
+    operandSpans = null;
+    placeholderSpans = new Map();
+  }
+}
+
 export function compileStatement(sql: string): CompiledStatement {
   validateSqlSource(sql);
   const { text, offset } = normalizeSql(sql);
@@ -2634,6 +2691,8 @@ function cloneTreeValue(
   }
   copyJsonCall(value, copy);
   copyIdentifierSource(value, copy);
+  const span = operandSpans?.get(value);
+  if (span !== undefined) operandSpans?.set(copy, span);
   copyExplicitSourceAlias(value, copy);
   markCteReads(copy, cteReadsOf(value));
   if (isOfExists(value)) (copy as { [OF_EXISTS]?: true })[OF_EXISTS] = true;
@@ -7428,6 +7487,7 @@ class Parser {
         alias: entryName(sourceAlias),
         sql: this.text.slice(open.start + 1, close.start).trim(),
       };
+      operandSpans?.set(source, { start: open.start + 1, end: close.start });
     } else {
       const name = this.#identifier();
       source = { alias: entryName(this.#sourceAlias() ?? name), table: name };
@@ -9746,7 +9806,9 @@ class Parser {
       this.#expectPunctuation("(");
       if (this.#queryAhead()) {
         const block = this.#subqueryBody();
-        const items = left.kind === "list" ? undefined : constantValues(block);
+        // `parseOperands` reads what is written: a subquery's rows are no constants of the text.
+        const items =
+          left.kind === "list" || operandSpans !== null ? undefined : constantValues(block);
         const right: Expression =
           items === undefined ? { kind: "subquery", block } : { kind: "list", items };
         return { kind: "condition", operator, left, right };
@@ -9804,7 +9866,18 @@ class Parser {
   }
 
   #additive(minimumPrecedence = 0): Expression {
-    return this.#operators(this.#primary(), minimumPrecedence);
+    if (operandSpans === null) return this.#operators(this.#primary(), minimumPrecedence);
+    const start = this.#peek().start;
+    const operand = this.#operators(this.#primary(), minimumPrecedence);
+    operandSpans.set(operand, { start, end: this.tokens[this.#index - 1]?.end ?? start });
+    return operand;
+  }
+
+  /** The condition of `FILTER (WHERE …)`. */
+  #filterCondition(): Expression {
+    const condition = this.#expression();
+    operandSpans?.set(condition, { start: 0, end: 0, filter: true });
+    return condition;
   }
 
   /** The name after COLLATE. PostgreSQL's own collations are in the schema pg_catalog. */
@@ -9969,6 +10042,13 @@ class Parser {
   }
 
   #parameterExpression(): Extract<Expression, { kind: "parameter" }> {
+    const { start, end } = this.#peek();
+    const parameter = this.#numberedParameter();
+    if (operandSpans !== null) placeholderSpans.set(start, { index: parameter.index, start, end });
+    return parameter;
+  }
+
+  #numberedParameter(): Extract<Expression, { kind: "parameter" }> {
     const token = this.#take("parameter");
     if (token.text === "") {
       if (this.#highestNumberedParameter > 0) {
@@ -10829,7 +10909,7 @@ class Parser {
         this.#keyword("FILTER");
         this.#expectPunctuation("(");
         this.#keyword("WHERE");
-        const condition = this.#expression();
+        const condition = this.#filterCondition();
         this.#expectPunctuation(")");
         if (hasAggregate(condition)) {
           throw new TypeError("aggregate functions are not allowed in FILTER");
@@ -11011,7 +11091,7 @@ class Parser {
       this.#keyword("FILTER");
       this.#expectPunctuation("(");
       this.#keyword("WHERE");
-      const condition = this.#expression();
+      const condition = this.#filterCondition();
       this.#expectPunctuation(")");
       if (hasAggregate(condition))
         throw new TypeError("aggregate functions are not allowed in FILTER");

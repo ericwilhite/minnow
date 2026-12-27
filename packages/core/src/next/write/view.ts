@@ -13,7 +13,7 @@ import { xxHash32 } from "../hash/xxhash32.js";
 import { GroupRead } from "../page/group-read.js";
 import { MarkTable } from "./mark-table.js";
 import { markTablesPeak } from "./step-charge.js";
-import { MemoryReads } from "./memory-read.js";
+import { isBudgetRefusal, MemoryReads } from "./memory-read.js";
 import { missingScalar, missingVector } from "./missing-value.js";
 import { planIndexRange, prepareResidentIndexRange } from "./range-plan.js";
 import { StreamingRangeCursor } from "./range-cursor.js";
@@ -1729,6 +1729,9 @@ export function otherIndexLayersEndBefore(
   return true;
 }
 
+/** Runs `read` until it is not refused memory, waiting for room between; else throws 53200. */
+export type ReadWithRoom = <T>(read: () => MaybePromise<T>) => MaybePromise<T>;
+
 export class ViewIndex implements IndexReader {
   /** Row ids a newer layer tombstoned (made on the first tombstone). */
   #deadRows: Set<number> | null = null;
@@ -1738,9 +1741,14 @@ export class ViewIndex implements IndexReader {
     return (this.#deadRows ??= new Set());
   }
 
+  /**
+   * `withRoom`: reads again once the caller has room for a read that was refused memory
+   * (`StatementImpl.readWithBudget`). Without it, the refusal is the caller's.
+   */
   constructor(
     readonly def: IndexDef,
     readonly table: TableSnapshotImpl,
+    readonly withRoom?: ReadWithRoom,
   ) {}
 
   /**
@@ -1789,7 +1797,37 @@ export class ViewIndex implements IndexReader {
   readonly #hashes = { first: 0, second: 0 };
   #ctx: MutableResolveContext | null = null;
 
+  /** Resolves the key `bytes[start … end)` into `#hits`, again with room where it was refused. */
   #begin(
+    bytes: Uint8Array,
+    start: number,
+    end: number,
+    hash?: number,
+    bloomHash?: number,
+  ): Promise<void> | undefined {
+    const { withRoom } = this;
+    if (withRoom === undefined) return this.#attempt(bytes, start, end, hash, bloomHash);
+    let done: Promise<void> | undefined;
+    try {
+      done = this.#attempt(bytes, start, end, hash, bloomHash);
+    } catch (error) {
+      return this.#withRoomAfter(error, withRoom, bytes, start, end);
+    }
+    return done?.catch((error: unknown) => this.#withRoomAfter(error, withRoom, bytes, start, end));
+  }
+
+  async #withRoomAfter(
+    refusal: unknown,
+    withRoom: ReadWithRoom,
+    bytes: Uint8Array,
+    start: number,
+    end: number,
+  ): Promise<void> {
+    if (!isBudgetRefusal(refusal)) throw refusal;
+    await withRoom(() => this.#attempt(bytes, start, end));
+  }
+
+  #attempt(
     bytes: Uint8Array,
     start: number,
     end: number,
@@ -2397,6 +2435,8 @@ export class ViewIndex implements IndexReader {
 
   /** Every live (key, rowId) in `range`, resolved, sorted by key then row id. */
   async collect(range: KeyRange): Promise<Array<{ key: Uint8Array; rowId: number }>> {
+    if (this.withRoom !== undefined)
+      return this.withRoom(() => new ViewIndex(this.def, this.table).collect(range));
     if (this.def.invalid === true) throw new IndexUnavailableError(this.def.id);
     const snapshot = this.table.snapshot;
     snapshot.checkRead();

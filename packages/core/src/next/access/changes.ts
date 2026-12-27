@@ -5,6 +5,7 @@ import type { PhysicalType } from "../types.js";
  */
 import type { ByteBudget } from "../storage/extents.js";
 import { MemoryAdmissionError } from "../memory/governor.js";
+import { KEY_FORWARDS_TABLE_ID } from "./key-forwards.js";
 
 /** One bounded accepted primary-key UPDATE, in commit/statement/row order. Columns use the
  * existing lossless native column encoding; the facade decodes them with its normal decoder. */
@@ -31,7 +32,7 @@ export interface CommittedChange {
   readonly tables: readonly number[];
   readonly tableCount: number;
   readonly catalog: boolean;
-  /** Key changes were recorded (key-changes.ts); also true when `unknown`. */
+  /** Key forwards were written (key-changes.ts); also true when `unknown`. */
   readonly keyChanges: boolean;
   readonly replacement: boolean;
   /** Globally dirty, never an empty set of effects. */
@@ -239,6 +240,10 @@ export class ChangeFeed {
     this.#event.catalog = this.#event.replacement = this.#event.unknown = false;
     this.#event.keyChanges = false;
     for (const entry of undo) {
+      if (entry.tableId === KEY_FORWARDS_TABLE_ID) {
+        this.#event.keyChanges = true;
+        continue;
+      }
       if (entry.kind === "deletes") {
         const rekeys = entry.liveRekeys;
         if (rekeys == null || rekeys === "reset") this.#rekeyReset = true;
@@ -250,13 +255,14 @@ export class ChangeFeed {
       switch (entry.kind) {
         case "rows":
         case "deletes":
-          if (entry.tableId === undefined) this.#event.unknown = true;
+          if (entry.tableId === undefined) this.#event.unknown = this.#event.keyChanges = true;
           else {
             let found = false;
             for (let i = 0; i < this.#event.tableCount; i++)
               if (this.#tables[i] === entry.tableId) found = true;
             if (!found) {
-              if (this.#event.tableCount === CHANGE_TABLE_LIMIT) this.#event.unknown = true;
+              if (this.#event.tableCount === CHANGE_TABLE_LIMIT)
+                this.#event.unknown = this.#event.keyChanges = true;
               else this.#tables[this.#event.tableCount++] = entry.tableId;
             }
           }
@@ -272,7 +278,7 @@ export class ChangeFeed {
         case "indexDelta":
           break;
         default:
-          this.#event.unknown = true;
+          this.#event.unknown = this.#event.keyChanges = true;
           this.#rekeyReset = true;
       }
     }
@@ -282,7 +288,7 @@ export class ChangeFeed {
     if (this.#prepared !== owner) {
       this.#event.tableCount = 0;
       this.#event.unknown = true;
-      this.#event.catalog = true;
+      this.#event.catalog = this.#event.keyChanges = true;
       this.#rekeyReset = true;
     }
     if (this.#rekeyReset) {
@@ -425,6 +431,7 @@ export class ChangeFeed {
     this.#floor = lsn;
     this.#event.tableCount = 0;
     this.#event.catalog = this.#event.replacement = this.#event.unknown = true;
+    this.#event.keyChanges = true;
     this.#event.previousLsn = this.#event.lsn;
     this.#event.lsn = lsn;
     this.#prepared = null;

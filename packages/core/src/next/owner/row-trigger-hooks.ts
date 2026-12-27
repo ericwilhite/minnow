@@ -27,7 +27,7 @@ import {
   slotIndex,
   validAt,
 } from "../exec/kernels/vectors.js";
-import { completeWrite, writeShape } from "../exec/modify-returning.js";
+import { completeWrite, followedRows, writeShape } from "../exec/modify-returning.js";
 import type { RowTriggerHooks } from "../exec/row-hooks.js";
 import { SORT_ROW_VIEW_BYTES } from "../exec/sort-row.js";
 import type { StatementRules } from "../exec/statement-rules.js";
@@ -487,14 +487,15 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
             one.rows[0] = batch.selection?.rows[k] ?? k;
             const own = { ...batch, selection: one };
             count += await rules.writeOwn(written.id, generated, async (complete) => {
-              const { columns } = await completeWrite(shape, own, complete);
+              const followed = await followedRows(writer, shape, own, root.assigned);
+              const { columns } = await completeWrite(shape, own, complete, followed);
               return rules.withPrevalidated(written.id, async () =>
                 writer[kind]({ ...own, columns }, null),
               );
             });
           }
         } else {
-          const { columns } = await completeWrite(shape, batch, null);
+          const { columns } = await completeWrite(shape, batch, null, null);
           count = await writer[kind]({ ...batch, columns }, null);
         }
         if (count > 0 && kind !== "insert") statement.noteFtsMutation(written.id, kind);

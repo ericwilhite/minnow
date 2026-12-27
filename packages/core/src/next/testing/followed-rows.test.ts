@@ -1,0 +1,74 @@
+/** A row written with a retired key in a reference is stored as if it had been written with the current one. */
+import { expect, it } from "vitest";
+import { MinnowDatabase } from "../owner/database.js";
+import { MemoryBackend } from "../storage/memory-store.js";
+
+const TRIGGERS = {
+  "no trigger": [],
+  "a row trigger": [
+    `CREATE TRIGGER seen AFTER UPDATE ON node FOR EACH ROW BEGIN
+       INSERT INTO log VALUES (NEW.id, NEW.up, NEW.twice, NEW.next);
+     END`,
+  ],
+} as const;
+
+/** Each sets `up` of row 3 to the retired key 1. */
+const WRITES: Readonly<Record<string, (db: MinnowDatabase) => Promise<unknown>>> = {
+  UPDATE: (db) => db.execute("UPDATE node SET up = 1 WHERE id = 3"),
+  "UPDATE of more columns": (db) => db.execute("UPDATE node SET v = 3, up = 1 WHERE id = 3"),
+  "UPDATE with RETURNING": async (db) => {
+    const result = await db.execute("UPDATE node SET up = 1 WHERE id = 3 RETURNING *");
+    expect(result.rows()).toEqual([{ id: 3, up: 9, v: 3, twice: 6, next: 10 }]);
+  },
+  "UPDATE FROM": (db) =>
+    db.execute("UPDATE node SET up = s.k FROM (SELECT 1 AS k) AS s WHERE node.id = 3"),
+  "ON CONFLICT DO UPDATE": (db) =>
+    db.execute(
+      "INSERT INTO node (id, up, v) VALUES (3, 1, 3) ON CONFLICT (id) DO UPDATE SET up = excluded.up",
+    ),
+  MERGE: (db) =>
+    db.execute(
+      `MERGE INTO node AS t USING (SELECT 3 AS id, 1 AS up) AS s ON t.id = s.id
+       WHEN MATCHED THEN UPDATE SET up = s.up`,
+    ),
+  "update()": (db) => db.update("node", [{ id: 3, up: 1 }]),
+  "upsert()": (db) => db.upsert("node", [{ id: 3, up: 1, v: 3 }]),
+};
+
+for (const [triggers, statements] of Object.entries(TRIGGERS))
+  for (const [name, write] of Object.entries(WRITES))
+    it(`${name} keeps the generated columns, ${triggers}`, async () => {
+      const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+      await db.execute(
+        `CREATE TABLE node (
+           id INT PRIMARY KEY, up INT REFERENCES node (id), v INT,
+           twice INT GENERATED ALWAYS AS (id * 2) STORED,
+           next INT GENERATED ALWAYS AS (up + 1) STORED)`,
+      );
+      await db.execute("CREATE TABLE log (id INT, up INT, twice INT, next INT)");
+      await db.execute("INSERT INTO node (id, up, v) VALUES (1, NULL, 1), (3, NULL, 3)");
+      await db.execute("UPDATE node SET id = 9 WHERE id = 1");
+      for (const sql of statements) await db.execute(sql);
+      await write(db);
+      const result = await db.query("SELECT * FROM node WHERE id = 3");
+      expect(result.rows()).toEqual([{ id: 3, up: 9, v: 3, twice: 6, next: 10 }]);
+      expect((await db.query("SELECT * FROM log")).tuples()).toEqual(
+        statements.length === 0 ? [] : [[3, 9, 6, 10]],
+      );
+      await db.close();
+    });
+
+it("a retired key of its own keeps the generated columns", async () => {
+  const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  await db.execute(
+    `CREATE TABLE node (id INT PRIMARY KEY, up INT REFERENCES node (id), v INT,
+       twice INT GENERATED ALWAYS AS (id * 2) STORED)`,
+  );
+  await db.execute("INSERT INTO node (id, v) VALUES (1, 1)");
+  await db.execute("UPDATE node SET id = 9 WHERE id = 1");
+  await db.update("node", [{ id: 1, up: 9 }]);
+  await db.upsert("node", [{ id: 1, up: 1, v: 2 }]);
+  const result = await db.query("SELECT * FROM node");
+  expect(result.rows()).toEqual([{ id: 9, up: 9, v: 2, twice: 18 }]);
+  await db.close();
+});
