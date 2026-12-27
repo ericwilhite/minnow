@@ -495,7 +495,7 @@ it("commits UPDATE t SET v = v + 1 over 200,000 rows within a 32 MiB cap and pre
     const check = await client.query("SELECT COUNT(*) AS c, SUM(v) AS s FROM t200k");
     expect(check.rows()).toEqual([[200_000, (200_000 * 200_001) / 2]]);
   });
-}, 60_000);
+});
 
 it("commits 60,000-row INSERT ... SELECT ... ON CONFLICT DO UPDATE within a 22 MiB cap", async () => {
   const prevStall = Governor.stallAfterMs;
@@ -528,4 +528,4 @@ it("commits 60,000-row INSERT ... SELECT ... ON CONFLICT DO UPDATE within a 22 M
     client.close();
     await owner.close();
   }
-}, 60_000);
+});

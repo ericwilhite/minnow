@@ -14,13 +14,16 @@
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { planCloneStats } from "../../engine/query.js";
 import { FULL_JOIN_PREFIX_REACH, SHARED_PREFIX_REACH, createReach } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabase } from "../owner/entries/index.js";
 import { MemoryBackend } from "../owner/entries/storage/memory.js";
 import { resultCell } from "../owner/result.js";
+
+vi.setConfig({ testTimeout: heavyTestTimeout(60_000) });
 
 type State = (typeof SHARED_PREFIX_REACH)[number];
 
@@ -520,7 +523,7 @@ describe("a chain of LATERAL sources over a shared prefix", () => {
     await matches(
       `SELECT count(*), sum(x.c), sum(y.c) FROM (VALUES ${rows.join(", ")}) v(k, s) ${step("x")} ${step("y")}`,
     );
-  }, 60_000);
+  });
 
   const seeds = seedsFor("next-shared-prefix", [0x5a1, 0x5a2, 0x5a3]);
   it.each(seeds)(

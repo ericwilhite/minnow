@@ -9,7 +9,8 @@
  * reopen replayed from the log and a flush then replaced, or stored rows only.
  */
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { createReach, REFUSAL_LABEL_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { column, schema, table } from "../../engine/schema.js";
@@ -17,6 +18,8 @@ import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { openOwner } from "../owner/native-boot.js";
 import { MemoryBackend } from "../storage/memory-store.js";
+
+vi.setConfig({ testTimeout: heavyTestTimeout(240_000) });
 
 const MIB = 1024 * 1024;
 const shape = schema([
@@ -122,4 +125,4 @@ for (const seed of seedsFor("next-refusal-label", [16_016, 16_017]))
       { seed, numRuns: 40 },
     );
     reach.assertReached();
-  }, 240_000);
+  });

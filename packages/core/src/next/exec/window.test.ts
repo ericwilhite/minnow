@@ -10,6 +10,7 @@ import { runSliced, Slice } from "./slices.js";
  * (tight grants spill the sort and big partitions), with and without backpressure.
  */
 import { afterAll, describe, expect, it, vi } from "vitest";
+import { heavyTestTimeout } from "../testing/heavy-test-timeout.js";
 import {
   createReach,
   WINDOW_PACKING_REACH,
@@ -55,6 +56,8 @@ import {
   type WindowFunctionSpec,
   type WindowSpec,
 } from "./window.js";
+
+vi.setConfig({ testTimeout: heavyTestTimeout(180_000) });
 
 const SEEDS = seedsFor("next-window", [0x3d1, 0xb7_3, 0x77]);
 // Columns: p (partition, NULLs), k (order, ties, NULLs), x (float, NULLs), y (int64), t (text),
@@ -1138,7 +1141,7 @@ describe("window: streamed frames hold the rows they need, not the partition", (
           reach.reach(`${unit}, ${layout === 1 ? "later groups" : "a large second group"}`);
       }
       reach.assertReached();
-    }, 180_000);
+    });
 });
 
 describe("window: the grouped sort against the oracle (window-sort.ts)", () => {

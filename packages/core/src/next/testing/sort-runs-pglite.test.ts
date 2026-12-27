@@ -19,6 +19,7 @@
  */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { createReach, SORT_RUNS_SWEEP_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { Governor, MemoryAdmissionError, bigintBytes } from "../memory/governor.js";
@@ -1425,7 +1426,7 @@ describe("sort run batching, exact reserves, and balanced merges across cap swee
       }
       reach.reach("one-row wide decimal page observed and merged");
     },
-    180_000,
+    heavyTestTimeout(180_000),
   );
 
   it.each(seedsFor("sort-runs-page-budget", [9101, 9203]))(
