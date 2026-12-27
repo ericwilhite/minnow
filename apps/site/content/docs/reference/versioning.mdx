@@ -34,6 +34,64 @@ Every published entry point is checked against a committed declaration snapshot 
   `DurableFormatError` (`MINNOW_FORMAT_UNSUPPORTED`). A snapshot archive from a newer Minnow is refused
   with `SnapshotVersionError` (`MINNOW_SNAPSHOT_VERSION`), and the existing database stays untouched.
 
+## Moving from 0.x with tabs open
+
+When you deploy 1.0, tabs of your 0.x build are still open. The two versions keep separate stores, so
+neither can damage the other's. A 0.x tab goes on with its own store until it reloads, and a 1.0 tab
+does not see what it writes there.
+
+**To move your users' data,** let the last 0.x release send or export it. 1.0 cannot read a 0.x store.
+
+**To delete the old store,** call `deleteLegacyDatabase(name)`. What it does about open 0.x tabs is
+your choice:
+
+| `openTabs`           | What happens while a 0.x tab is open                                                                                                                                                                                                      |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `"refuse"` (default) | Nothing is deleted, and no tab is disturbed. The call fails with `LegacyDatabaseInUseError` after 1 second. Good for a clean-up in the background: try again at the next start.                                                           |
+| `"ask"`              | The tabs (0.19.0 and later) finish their work and reload, which loads your 1.0 build. With `whenSuperseded: "prompt"` they let go, and your 0.x app asks for the reload. The call waits up to 10 seconds, then fails with the same error. |
+
+```ts
+import { deleteLegacyDatabase, LegacyDatabaseInUseError } from "@minnowdb/core/storage/auto";
+
+try {
+  await deleteLegacyDatabase("my-app");
+} catch (error) {
+  if (!(error instanceof LegacyDatabaseInUseError)) throw error;
+  // An old tab is open. The old store is unchanged: try again later.
+}
+```
+
+- **After the error the old store is unchanged.** Nothing is deleted later either. Change the wait with
+  `inUseTimeoutMs`.
+- **An IndexedDB store can be refused because of another database.** 0.x does not say which IndexedDB
+  database a tab uses. With `"refuse"`, any open 0.x tab of your site that may use IndexedDB counts.
+- **`"ask"` leaves an empty store in the place of the old one.** Without it, an old page that loads
+  once more (from a cache) would start a new empty 0.x database, and its user would write into that. With
+  it, 0.x reports that a newer version is needed. 1.0 ignores this empty store, and
+  `deleteDatabase(name)` removes it.
+- **In Safari before version 26, call `"ask"` in a worker.** Its pages cannot write the files of OPFS.
+
+**To go back to 0.x after `"ask"`,** the 0.x build must first remove that empty store. Run this once
+before it opens the database. It leaves a real store alone:
+
+```ts
+async function removeMinnowMarker(name: string) {
+  const found = (await indexedDB.databases()).find((database) => database.name === name);
+  if (found?.version === 1_000_000) indexedDB.deleteDatabase(name);
+  try {
+    // For a name with characters other than A-Z, a-z, 0-9, ".", "_" and "-", use its folder name in OPFS.
+    const stores = await (await navigator.storage.getDirectory()).getDirectoryHandle("minnowdb");
+    const marker = await (await stores.getDirectoryHandle(name)).getFileHandle("format.json");
+    const { formatVersion } = JSON.parse(await (await marker.getFile()).text());
+    if (formatVersion === 1_000_000) await stores.removeEntry(name, { recursive: true });
+  } catch (error) {
+    if ((error as Error).name !== "NotFoundError") throw error;
+  }
+}
+```
+
+After `"refuse"` there is nothing to undo: the 0.x build starts with an empty database.
+
 ## Moving data from a beta
 
 `1.0.0` cannot read a beta database, so export the data while your app still runs the beta that wrote

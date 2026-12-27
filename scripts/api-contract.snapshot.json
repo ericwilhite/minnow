@@ -3023,7 +3023,14 @@
               "name": "deleteLegacyDatabase",
               "kind": "value",
               "declarations": [
-                "export declare function deleteLegacyDatabase(name: string, platform?: StoragePlatform, options?: DeleteDatabaseOptions): Promise<boolean>;"
+                "export declare function deleteLegacyDatabase(name: string, platform?: StoragePlatform, options?: DeleteLegacyDatabaseOptions): Promise<boolean>;"
+              ]
+            },
+            {
+              "name": "DeleteLegacyDatabaseOptions",
+              "kind": "type",
+              "declarations": [
+                "export interface DeleteLegacyDatabaseOptions {\n    readonly signal?: AbortSignal;\n    readonly openTabs?: \"refuse\" | \"ask\";\n    readonly inUseTimeoutMs?: number;\n}"
               ]
             },
             {
@@ -3031,6 +3038,13 @@
               "kind": "value",
               "declarations": [
                 "export declare function ensureOriginPersistence(policy?: OriginPersistencePolicy, storageManager?: PersistenceStorageManager | undefined): Promise<OriginPersistenceStatus>;"
+              ]
+            },
+            {
+              "name": "LegacyDatabaseInUseError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class LegacyDatabaseInUseError extends MinnowError {\n    readonly code = \"MINNOW_LEGACY_DATABASE_IN_USE\";\n    readonly name = \"LegacyDatabaseInUseError\";\n    readonly store: \"opfs\" | \"indexeddb\";\n    constructor(store: \"opfs\" | \"indexeddb\", databaseName: string, options?: ErrorOptions);\n}"
               ]
             },
             {

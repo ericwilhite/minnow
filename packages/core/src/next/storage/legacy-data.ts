@@ -10,13 +10,32 @@ export function isLegacyIndexedDb(stores: readonly string[]): boolean {
   return ["catalog", "manifests", "blocks"].every((store) => stores.includes(store));
 }
 
-/** Missing databases are aborted during creation, so this probe leaves no database behind. */
-export function indexedDbStores(
+/** The object stores of a database, or null when there is none (`indexedDbShape`). */
+export async function indexedDbStores(
   factory: IDBFactory,
   name: string,
   timeoutMs?: number,
-): Promise<string[] | null> {
-  const probe = new Promise<string[] | null>((resolve, reject) => {
+): Promise<readonly string[] | null> {
+  return (await indexedDbShape(factory, name, timeoutMs))?.stores ?? null;
+}
+
+interface IndexedDbShape {
+  readonly version: number;
+  readonly stores: readonly string[];
+}
+
+/** Somebody else's version change of the database runs or waits: nobody can open it until it ends. */
+export class IndexedDbBusyError extends Error {
+  override readonly name = "IndexedDbBusyError";
+}
+
+/** Missing databases are aborted during creation, so this probe leaves no database behind. */
+export function indexedDbShape(
+  factory: IDBFactory,
+  name: string,
+  timeoutMs?: number,
+): Promise<IndexedDbShape | null> {
+  const probe = new Promise<IndexedDbShape | null>((resolve, reject) => {
     let missing = false;
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -32,7 +51,11 @@ export function indexedDbStores(
     if (timeoutMs !== undefined) {
       timer = setTimeout(() => {
         finish(() => {
-          reject(new Error(`IndexedDB ${name} probe timed out after ${String(timeoutMs)}ms`));
+          reject(
+            new IndexedDbBusyError(
+              `IndexedDB ${name} probe timed out after ${String(timeoutMs)}ms`,
+            ),
+          );
         });
       }, timeoutMs);
     }
@@ -43,10 +66,11 @@ export function indexedDbStores(
     };
     request.onsuccess = () => {
       const database = request.result;
+      const { version } = database;
       const stores = Array.from(database.objectStoreNames as ArrayLike<string>);
       database.close(); // Also close a late success after onblocked or timeout rejected.
       finish(() => {
-        resolve(stores);
+        resolve({ version, stores });
       });
     };
     request.onerror = (event) => {
@@ -63,16 +87,52 @@ export function indexedDbStores(
     };
     request.onblocked = () => {
       finish(() => {
-        reject(new Error(`IndexedDB ${name} is blocked by another connection`));
+        reject(new IndexedDbBusyError(`IndexedDB ${name} is blocked by another connection`));
       });
     };
   });
   return timeoutMs === undefined ? answered(probe, "none") : probe;
 }
 
+/** Whether an IndexedDB database is the marker of `deleteLegacyDatabase` (`LEGACY_MARKER_VERSION`). */
+export async function isLegacyIndexedDbMarker(factory: IDBFactory, name: string): Promise<boolean> {
+  try {
+    const shape = await indexedDbShape(factory, name, 1_000);
+    return shape?.version === LEGACY_MARKER_VERSION && shape.stores.length === 0;
+  } catch (error) {
+    // Tabs of 0.x are asked to let go of it: it is a 0.x store still.
+    if (error instanceof IndexedDbBusyError) return false;
+    throw error;
+  }
+}
+
 export async function refuseLegacyIndexedDb(factory: IDBFactory, name: string): Promise<void> {
   const stores = await indexedDbStores(factory, name);
   if (stores !== null && isLegacyIndexedDb(stores)) throw new LegacyDataError("indexeddb", name);
+}
+
+/**
+ * The version of the empty store that `deleteLegacyDatabase` with `openTabs: "ask"` leaves in the
+ * place of a 0.x store: the IndexedDB schema version, and the `formatVersion` in the OPFS
+ * directory's `format.json`. Every 0.x reads it as the store of a newer build and refuses it.
+ */
+export const LEGACY_MARKER_VERSION = 1_000_000;
+export const LEGACY_MARKER_FILE = "format.json";
+
+/** Whether a 0.x OPFS directory was given up for good: what else is in it is no database. */
+export async function isLegacyOpfsMarker(directory: {
+  getFileHandle?(name: string): Promise<{ getFile?(): Promise<{ text?(): Promise<string> }> }>;
+}): Promise<boolean> {
+  try {
+    const file = await (await directory.getFileHandle?.(LEGACY_MARKER_FILE))?.getFile?.();
+    const marker = JSON.parse((await file?.text?.()) ?? "null") as {
+      formatVersion?: unknown;
+    } | null;
+    return marker?.formatVersion === LEGACY_MARKER_VERSION;
+  } catch {
+    // Missing, held or torn: 0.x data, whatever it is.
+    return false;
+  }
 }
 
 /** Files and directories only Minnow 0.x OPFS layouts (O5–O13) ever created. */
