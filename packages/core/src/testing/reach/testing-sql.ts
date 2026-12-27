@@ -6621,3 +6621,12 @@ export const PHASE_WIDE_ROWS_REACH = [
   "projection over a document",
   "a value of 1 MB and more",
 ] as const;
+
+/** What start-over-pglite.test.ts must reach: inner plans that found no memory beside their reader. */
+export const START_OVER_REACH = [
+  "one plan computed first",
+  "several plans computed first",
+  "beside a scalar subquery",
+  "beside a set subquery",
+  "beside a shared subquery",
+] as const;
