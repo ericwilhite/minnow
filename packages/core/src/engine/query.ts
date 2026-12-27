@@ -1,5 +1,6 @@
 import {
   identifierSource,
+  referenceParts,
   rememberIdentifierSource,
   copyIdentifierSource,
   entryName,
@@ -2580,14 +2581,6 @@ export function clonePlanRoot<T>(value: T): T {
  */
 function copyLowered<T>(value: T): T {
   return asLoweredCopy(() => clonePlanTree(value));
-}
-
-/** The `structuredClone` copy of an ordered-set aggregate's sort expression, metered alike. */
-function copyLoweredStructured<T>(value: T): T {
-  return asLoweredCopy(() => {
-    chargeSubtree(value);
-    return structuredClone(value);
-  });
 }
 
 /** Test-only counts of whole-plan copies and cloned AST nodes. */
@@ -5474,10 +5467,26 @@ function validateGrouping(plan: CompiledQuery): void {
 }
 
 /** The column references inside one expression; a subquery contributes none (its own scope). */
-export function expressionColumns(expression: Expression): string[] {
-  if (expression.kind === "column") return [expression.reference];
+export function columnsIn(expression: Expression): Array<Extract<Expression, { kind: "column" }>> {
+  if (expression.kind === "column") return [expression];
   // A subquery or EXISTS resolves inside its own scope before the enclosing block binds.
-  return childExpressions(expression).flatMap(expressionColumns);
+  return childExpressions(expression).flatMap(columnsIn);
+}
+
+/** `columnsIn` as they are shown: `a.b` may be the column b of a, or a column named "a.b". */
+export function expressionColumns(expression: Expression): string[] {
+  return columnsIn(expression).map(({ reference }) => reference);
+}
+
+/** The columns of a row of `table` that an expression names, with or without the table's name. */
+function rowColumnNames(expression: Expression, table: string): string[] {
+  return columnsIn(expression).map((column) => {
+    const [first = "", name] = referenceParts(column);
+    if (name === undefined) return first;
+    if (first !== entryName(table))
+      throw new TypeError(`missing FROM-clause entry for table "${first}"`);
+    return name;
+  });
 }
 
 export function expressionAliases(expression: Expression): Set<string> {
@@ -6225,8 +6234,7 @@ class Parser {
       if (!declared.has(name)) throw new TypeError(`Constraint column is not declared: ${name}`);
     }
     for (const check of checks) {
-      for (const reference of expressionColumns(compileCheckExpression(check.sql, check.name))) {
-        const column = reference.split(".").at(-1) ?? reference;
+      for (const column of rowColumnNames(compileCheckExpression(check.sql, check.name), table)) {
         if (!declared.has(column)) {
           throw new TypeError(
             `CHECK ${check.name} refers to a column this table has no: ${column}`,
@@ -6243,16 +6251,7 @@ class Parser {
         column.generatedValue.sql,
         `generated ${table}.${column.name}`,
       );
-      const exactNames = (node: Expression): string[] =>
-        node.kind === "column"
-          ? [
-              identifierSource(node)?.parts.at(-1) ??
-                node.reference.split(".").at(-1) ??
-                node.reference,
-            ]
-          : childExpressions(node).flatMap(exactNames);
-      const references = exactNames(expression);
-      for (const referencedName of references) {
+      for (const referencedName of rowColumnNames(expression, table)) {
         const referenced = columns.find(({ name }) => name === referencedName);
         if (referenced === undefined) {
           throw new TypeError(
@@ -7359,7 +7358,7 @@ class Parser {
       }
       let column: string | undefined;
       if (expression.kind === "column") {
-        const parts = identifierSource(expression)?.parts ?? expression.reference.split(".");
+        const parts = referenceParts(expression);
         if (parts.length === 1) column = parts[0];
         else if (parts.length === 2 && (parts[0] === entryName(table) || parts[0] === alias))
           column = parts[1];
@@ -7736,13 +7735,13 @@ class Parser {
     if (containsParameter(expression)) {
       throw new TypeError(`${label} take a bare ? placeholder or a constant expression`);
     }
-    const [column] = expressionColumns(expression);
+    const [column] = columnsIn(expression);
     if (!hasAggregate(expression) && column !== undefined) {
-      const dot = column.indexOf(".");
+      const [first = "", ...rest] = referenceParts(column);
       throw new TypeError(
-        dot === -1
-          ? `column "${column}" does not exist`
-          : `missing FROM-clause entry for table "${column.slice(0, dot)}"`,
+        rest.length === 0
+          ? `column "${first}" does not exist`
+          : `missing FROM-clause entry for table "${first}"`,
       );
     }
     throw new TypeError("aggregate functions are not allowed in VALUES");
@@ -7940,7 +7939,8 @@ class Parser {
 
   /**
    * The constant row count of a LIMIT, FETCH FIRST or OFFSET. PostgreSQL reads it as a bigint: a
-   * fraction rounds, and NULL is no bound (null here).
+   * fraction rounds, and NULL is no bound (null here). One past a bigint is infinite here:
+   * `#tailClauses` refuses it, as it does a negative one.
    */
   #rowCount(): number | null {
     if (this.#isKeyword("NULL")) {
@@ -7953,10 +7953,13 @@ class Parser {
     const token = this.#take("number");
     const count = Math.round(Number(token.text));
     // 2^63 - 1 and 2^63 are one double, so the digits decide between them.
-    if (count > 2 ** 63 || (count === 2 ** 63 && token.text !== "9223372036854775807"))
-      throw new TypeError("bigint out of range");
-    // No table holds more rows than the largest exact number. `#tailClauses` refuses a negative one.
-    return Math.min(count, Number.MAX_SAFE_INTEGER) * (negative ? -1 : 1);
+    const past =
+      count > 2 ** 63 ||
+      (count === 2 ** 63 &&
+        token.text !== "9223372036854775807" &&
+        !(negative && token.text === "9223372036854775808"));
+    // No table holds more rows than the largest exact number.
+    return (past ? Infinity : Math.min(count, Number.MAX_SAFE_INTEGER)) * (negative ? -1 : 1);
   }
 
   /** The standard fetch clause: FETCH FIRST|NEXT [n] ROW|ROWS ONLY, a spelling of LIMIT. */
@@ -8066,6 +8069,9 @@ class Parser {
     const tail: BlockTail = this.#isKeyword("OFFSET")
       ? { ...this.#offsetClause(), ...rowLimit() }
       : { ...rowLimit(), ...this.#offsetClause() };
+    // After both are read: FETCH FIRST NULL ROWS WITH TIES is refused before either range is.
+    if ([tail.limit, tail.offset].some((count) => Math.abs(count ?? 0) === Infinity))
+      throw new TypeError("bigint out of range");
     if (tail.offset !== undefined && tail.offset < 0)
       throw new TypeError("OFFSET must not be negative");
     if (tail.limit !== undefined && tail.limit < 0)
@@ -8310,7 +8316,7 @@ class Parser {
       })),
     };
     const rowNumberAlias = mint("distinct on row");
-    const innerSelect: SelectItem[] = [...parts.select];
+    const innerSelect = withPrivateNames(parts.select);
     const aliased = new Map(
       parts.select
         .filter((item) => item.expression.kind !== "wildcard")
@@ -8336,12 +8342,17 @@ class Parser {
                 item.expression.kind !== "wildcard" &&
                 encodeQueryIdentity(item.expression) === encodeQueryIdentity(expression),
             );
-      let alias = output?.alias;
-      if (alias === undefined) {
-        alias = mint("distinct on order", index);
+      let target: Expression;
+      if (output === undefined) {
+        const alias = mint("distinct on order", index);
         innerSelect.push({ expression, alias });
+        target = { kind: "column", reference: alias };
+      } else {
+        target = columnNamed(output.alias);
+        // The output an expression is, whatever other output has its name.
+        if (name === undefined) resolvedOrderTargets.add(target);
       }
-      outerOrderBy.push({ ...order, expression: columnNamed(alias) });
+      outerOrderBy.push({ ...order, expression: target });
     });
     innerSelect.push({
       expression: {
@@ -8373,7 +8384,10 @@ class Parser {
         sql: "(distinct on)",
         base: parts.base,
         joins: parts.joins,
-        select: innerSelect.filter((item) => !late.has(item)),
+        select: innerSelect.filter((_, index) => {
+          const written = parts.select[index];
+          return written === undefined || !late.has(written);
+        }),
         distinct: false,
         predicates: parts.predicates,
         groupBy: parts.groupBy,
@@ -8384,10 +8398,12 @@ class Parser {
       this.nextDerivedSequence,
     );
     const outerAlias = mint("distinct on");
-    const outerSelect: SelectItem[] = parts.select.map((item) =>
+    const outerSelect: SelectItem[] = parts.select.map((item, index) =>
       item.expression.kind === "wildcard" || late.has(item)
         ? item
-        : rowSelectItem(item, { expression: columnNamed(item.alias) }),
+        : rowSelectItem(item, {
+            expression: { kind: "column", reference: innerSelect[index]?.alias ?? item.alias },
+          }),
     );
     return assembleBlock(
       {
@@ -10924,9 +10940,15 @@ class Parser {
     }
     const columns: Expression[] = [];
     for (;;) {
-      let reference = this.#identifier();
-      if (this.#punctuation(".")) reference += `.${this.#identifier()}`;
-      columns.push({ kind: "column", reference });
+      const quoted = [this.#peek().quoted === true];
+      let parts = [this.#identifier()];
+      if (this.#punctuation(".")) {
+        quoted.push(this.#peek().quoted === true);
+        parts = [...parts.map(entryName), this.#identifier()];
+      }
+      const column: Expression = { kind: "column", reference: parts.join(".") };
+      if (quoted.some(Boolean)) rememberIdentifierSource(column, parts, quoted);
+      columns.push(column);
       if (!this.#punctuation(",")) break;
     }
     this.#expectPunctuation(")");
@@ -11021,7 +11043,7 @@ class Parser {
     return {
       kind: "call",
       name,
-      arguments: [copyLoweredStructured(sorted.expression), ...direct],
+      arguments: [copyLowered(sorted.expression), ...direct],
       aggregateOrderBy: [sorted],
     };
   }
@@ -12651,21 +12673,21 @@ function assertDistinctOnLeadsOrder(
   // different sources even when the column names agree.
   const bareColumns = (expression: Expression): Expression =>
     expression.kind === "column"
-      ? { kind: "column", reference: expression.reference.split(".").at(-1) ?? "" }
+      ? columnNamed(referenceParts(expression).at(-1) ?? "")
       : mapChildExpressions(expression, bareColumns);
-  const qualifier = (reference: string) => {
-    const dot = reference.lastIndexOf(".");
-    return dot === -1 ? undefined : reference.slice(0, dot);
-  };
+  const qualifiers = (expression: Expression): Array<string | undefined> =>
+    columnsIn(expression).map((column) => {
+      const parts = referenceParts(column);
+      return parts.length === 1 ? undefined : parts[0];
+    });
   const same = (left: Expression, right: Expression) => {
     if (encodeQueryIdentity(bareColumns(left)) !== encodeQueryIdentity(bareColumns(right)))
       return false;
     // Same shape, so the references pair up in order.
-    const rightColumns = expressionColumns(right);
-    return expressionColumns(left).every((reference, index) => {
-      const a = qualifier(reference);
-      const b = qualifier(rightColumns[index] ?? "");
-      return a === undefined || b === undefined || a === b;
+    const others = qualifiers(right);
+    return qualifiers(left).every((qualifier, index) => {
+      const other = others[index];
+      return qualifier === undefined || other === undefined || qualifier === other;
     });
   };
   const keys = distinctOn.map(resolve);
@@ -13003,7 +13025,10 @@ function lowerSelectBlock(
     // DISTINCT over a grouped, aggregated, or windowed block applies to that block's output:
     // run the block as written inside a derived table and take the distinct rows of it,
     // carrying the ORDER BY and paging outward, which is where they act in PostgreSQL too.
-    const inner = assembleBlock({ ...parts, distinct: false, orderBy: [] }, nextSequence);
+    const inner = assembleBlock(
+      { ...parts, select: withPrivateNames(select), distinct: false, orderBy: [] },
+      nextSequence,
+    );
     delete inner.limit;
     delete inner.offset;
     delete inner.limitParameter;
@@ -13015,9 +13040,10 @@ function lowerSelectBlock(
         sql,
         base: source,
         joins: [],
-        select: inner.select.map((item) =>
+        select: inner.select.map((item, index) =>
           rowSelectItem(item, {
             expression: { kind: "column", reference: item.alias },
+            alias: select[index]?.alias ?? item.alias,
           }),
         ),
         distinct: true,
@@ -14357,7 +14383,7 @@ function orderNeedsHiddenColumn(expression: Expression, parts: SelectBlockParts)
 export function expressionSignatureWithIdentifiers(expression: Expression): string {
   const id = encodeQueryIdentity(expression);
   if (expression.kind === "column") {
-    const parts = identifierSource(expression)?.parts ?? expression.reference.split(".");
+    const parts = referenceParts(expression);
     return `${id}${NUL}id:${parts.join(NUL)}`;
   }
   const children = childExpressions(expression);
@@ -14424,21 +14450,9 @@ function assembleOrderByExpressionBlock(
     deferredDistinctOrderErrors.add(block);
     return block;
   }
-  // Once hidden columns exist, the visible projection is wrapped in a derived table. Visible
-  // output names such as `people.id` are legal result labels but are not legal internal column
-  // references there — the dot would be read as the vanished `people` source qualifier. Carry
-  // every visible value through a private dot-free name and restore its public label outside.
-  const visibleInner = parts.select.map((item, index) => {
-    const renamed = item.alias.includes(".");
-    const mapped = rowSelectItem(item, {
-      alias: renamed ? mint("order visible", index + 1) : item.alias,
-    });
-    if (renamed) {
-      const sep = item.alias.indexOf(NUL);
-      orderVisibleAliases.set(mapped, sep > 0 ? item.alias.slice(0, sep) : item.alias);
-    }
-    return mapped;
-  });
+  // Once hidden columns exist, the visible projection is wrapped in a derived table, which gives
+  // each output its own name back.
+  const visibleInner = withPrivateNames(parts.select);
   const visibleAlias = new Map(
     parts.select.map(
       (item, index) => [item.alias, visibleInner[index]?.alias ?? item.alias] as const,
@@ -14560,6 +14574,24 @@ export function transparentProjectionSource(
   }
   if (aliases.length === 0) return undefined;
   return { inner, aliases };
+}
+
+/**
+ * `select` for a block that another one wraps and reads by name. An output with a dot in its name
+ * gets a private name, because a reference would take the dot for a qualifier's. So does every
+ * output beside a `*`, which the wrapper's own `*` would otherwise return again. GROUP BY and
+ * ORDER BY still find them by the names they were written with.
+ */
+function withPrivateNames(select: readonly SelectItem[]): SelectItem[] {
+  const besideStar = select.some(({ expression }) => expression.kind === "wildcard");
+  return select.map((item, index) => {
+    if (item.expression.kind === "wildcard" || !(besideStar || item.alias.includes(".")))
+      return rowSelectItem(item, {});
+    const mapped = rowSelectItem(item, { alias: mint("order visible", index + 1) });
+    const sep = item.alias.indexOf(NUL);
+    orderVisibleAliases.set(mapped, sep > 0 ? item.alias.slice(0, sep) : item.alias);
+    return mapped;
+  });
 }
 
 /** Names a derived (subquery or expanded CTE) source under the shared sequence. */
@@ -14781,7 +14813,7 @@ function orderedSetOverGroups(
     argument: {
       kind: "call",
       name,
-      arguments: [copyLoweredStructured(argument), ...partitionBy],
+      arguments: [copyLowered(argument), ...partitionBy],
       aggregateOrderBy: [{ expression: argument, direction: "asc" }],
     },
   };
@@ -14978,7 +15010,7 @@ function desugarWindows(
       const isUnqualified =
         idSource !== undefined ? idSource.parts.length === 1 : !reference.includes(".");
       if (isUnqualified) return order;
-      const bare = reference.split(".").at(-1) ?? reference;
+      const bare = referenceParts(orderExpr).at(-1);
       const selectedIndex = select.findIndex(
         (item) =>
           (item.expression.kind === "column" &&
@@ -15614,11 +15646,7 @@ function subqueryLabel(expression: Expression): string | undefined {
 
 function defaultAlias(expression: Expression): string {
   if (expression.kind === "column")
-    return (
-      identifierSource(expression)?.parts.at(-1) ??
-      expression.reference.split(".").at(-1) ??
-      expression.reference
-    );
+    return referenceParts(expression).at(-1) ?? expression.reference;
   if (
     expression.kind === "call" &&
     (expression.name === "CAST" || expression.name === "MINNOW_ARRAY_CAST")

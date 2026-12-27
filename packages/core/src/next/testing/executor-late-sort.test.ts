@@ -91,6 +91,7 @@ it.each(seedsFor("next-executor-late-sort", [0xd101, 0xd102]))(
       await core.harness.path.quiesce();
       await core.writeBatch("insertBatch", "m", rows);
       await core.writeBatch("insertBatch", "x", rows.slice(1152));
+      const firstRows = new Set<unknown>(rows.slice(0, 1152).map(({ id }) => id));
       // Use the ordinary writer's physical locators; the SQL oracles delete by the same ids.
       const deleted = core.harness.path.catalog.tableByName("d");
       if (!deleted) throw new Error("deleted fixture table");
@@ -199,10 +200,15 @@ it.each(seedsFor("next-executor-late-sort", [0xd101, 0xd102]))(
               expect(sorts.every((op) => op.rowsOut === expected.length)).toBe(true);
               expect(profile.pipelines).toBe(expected.length > 0 ? 2 : 1);
               const project = profile.operators.find((op) => op.op === "project");
-              if ((state === 1 || state === 2 || state === 4) && expected.length > 0) {
+              // Only a winner in a stored segment has pages to read: x keeps its last rows in memory.
+              const storedWinner =
+                state === 1 ||
+                state === 4 ||
+                (state === 2 && expected.some(({ id }) => firstRows.has(id)));
+              if (storedWinner && expected.length > 0) {
                 expect(project?.pagesRead).toBeGreaterThan(0);
                 reach.reach("payload-pages");
-              }
+              } else expect(project?.pagesRead ?? 0).toBe(0);
             } else {
               expect(sorts).toHaveLength(limit === 0 ? 0 : 1);
               reach.reach(limit === 0 ? "zero" : "control");

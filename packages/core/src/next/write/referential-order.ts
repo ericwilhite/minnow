@@ -1,23 +1,25 @@
 /**
- * How the foreign-key actions of a DELETE may run (transaction.ts `#actions`).
+ * How the foreign-key actions of a statement may run (transaction.ts `#checkWritten`).
  *
- * PostgreSQL runs them row by row: for each deleted parent row its foreign keys in the order they
- * were made, and then, in turn, what those actions' own writes call for. Writing the children
- * of many parent rows together is much faster, and ends the same unless one action changes what
- * another one finds. Which of the two it is follows from the definitions alone, so it is asked once
- * per catalog.
+ * PostgreSQL runs them row by row: for each parent row its foreign keys in the order they were
+ * made, and then, in turn, what those actions' own writes call for. Writing the children of many
+ * parent rows together is much faster, and ends the same unless one action changes what another one
+ * finds. Which of the two it is follows from the definitions alone, so it is asked once per catalog.
  */
-import type { ForeignKeyDef, TableDef } from "../access/catalog.js";
+import { followsOnly, type ForeignKeyDef, type TableDef } from "../access/catalog.js";
 import type { Catalog } from "./catalog.js";
 
-export interface DeletePlan {
+export interface ActionPlan {
   /** An action may change what another one finds: only PostgreSQL's order gives its rows. */
   readonly ordered: boolean;
   /** An action writes: a RESTRICT or NO ACTION only asks. */
   readonly writes: boolean;
   /** How many rules could refuse the statement: with two, which one does depends on the order. */
   readonly refusals: number;
-  /** The keys that refuse, or whose action leads to one that does (where not `ordered`). */
+  /**
+   * The keys that refuse, whose action leads to a refusal, or without whose action another row would
+   * be refused (where not `ordered`).
+   */
   readonly refusing: ReadonlySet<number>;
   /** There are such keys, and each only asks about the rows the statement itself deleted. */
   readonly asksFirst: boolean;
@@ -30,6 +32,8 @@ interface Step {
   readonly does: "asks" | "deletes" | "assigns";
   /** The columns it writes, with the generated ones, which any assignment may move. */
   readonly assigned: ReadonlySet<number>;
+  /** Of these, the columns that may get anything but a NULL. */
+  readonly filled: ReadonlySet<number>;
   /** The steps its writes call for. */
   next: readonly Step[];
 }
@@ -47,47 +51,89 @@ export const deleteOrderWork = {
   chunkShrunk: 0,
 };
 
-const plans = new WeakMap<Catalog, Map<string, DeletePlan>>();
+const plans = new WeakMap<Catalog, Map<string, ActionPlan>>();
 
-/** The plan of a statement that deleted rows of `parents`. */
-export function deletePlan(catalog: Catalog, parents: Iterable<number>): DeletePlan {
+/**
+ * The plan of a statement that deleted rows of the tables `parents` and changed keys of the indexes
+ * `moved`.
+ */
+export function actionPlan(
+  catalog: Catalog,
+  parents: Iterable<number>,
+  moved: Iterable<number> = [],
+): ActionPlan {
   let known = plans.get(catalog);
-  if (known === undefined) plans.set(catalog, (known = new Map<string, DeletePlan>()));
-  const ids = [...parents].sort((a, b) => a - b);
-  const name = ids.join(",");
+  if (known === undefined) plans.set(catalog, (known = new Map<string, ActionPlan>()));
+  const tables = [...parents].sort((a, b) => a - b);
+  const indexes = [...moved].sort((a, b) => a - b);
+  const name = `${tables.join(",")}:${indexes.join(",")}`;
   let plan = known.get(name);
-  if (plan === undefined) known.set(name, (plan = planOf(catalog, ids)));
+  if (plan === undefined) known.set(name, (plan = planOf(catalog, tables, new Set(indexes))));
   return plan;
 }
 
-/** The enforced foreign keys that reference `parentId`, in the order they were made. */
-export function keysOfParent(
-  catalog: Catalog,
-  parentId: number,
-): ReadonlyArray<{ readonly child: TableDef; readonly fk: ForeignKeyDef }> {
-  return catalog.tables
-    .flatMap((child) => child.foreignKeys.map((fk) => ({ child, fk })))
-    .filter(({ fk }) => fk.enforced && fk.parentTableId === parentId && fk.supportIndexId !== null)
-    .sort((a, b) => a.fk.id - b.fk.id);
+interface KeyOfParent {
+  readonly child: TableDef;
+  readonly fk: ForeignKeyDef;
+}
+const parentKeys = new WeakMap<Catalog, Map<number, readonly KeyOfParent[]>>();
+
+/**
+ * The foreign keys that act when a key of `parentId` changes, in the order they were made: the
+ * enforced ones, and those NOT ENFORCED that follow it (`followsOnly`).
+ */
+export function followersOf(catalog: Catalog, parentId: number): readonly KeyOfParent[] {
+  let known = parentKeys.get(catalog);
+  if (known === undefined)
+    parentKeys.set(catalog, (known = new Map<number, readonly KeyOfParent[]>()));
+  let keys = known.get(parentId);
+  if (keys === undefined) {
+    keys = catalog.tables
+      .flatMap((child) => child.foreignKeys.map((fk) => ({ child, fk })))
+      .filter(({ fk }) => fk.parentTableId === parentId && (fk.enforced || followsOnly(fk)))
+      .sort((a, b) => a.fk.id - b.fk.id);
+    known.set(parentId, keys);
+  }
+  return keys;
 }
 
-function planOf(catalog: Catalog, parents: readonly number[]): DeletePlan {
+const enforcedKeys = new WeakMap<readonly KeyOfParent[], readonly KeyOfParent[]>();
+
+/** The enforced ones of them: only these act when a row of `parentId` leaves. */
+export function keysOfParent(catalog: Catalog, parentId: number): readonly KeyOfParent[] {
+  const all = followersOf(catalog, parentId);
+  let keys = enforcedKeys.get(all);
+  if (keys === undefined)
+    enforcedKeys.set(
+      all,
+      (keys = all.filter(({ fk }) => fk.enforced && fk.supportIndexId !== null)),
+    );
+  return keys;
+}
+
+function planOf(
+  catalog: Catalog,
+  parents: readonly number[],
+  moved: ReadonlySet<number>,
+): ActionPlan {
   const steps = new Map<string, Step>();
-  const reach = (key: ForeignKeyDef, child: TableDef, does: Step["does"]): Step => {
-    const name = `${String(key.id)}:${does}`;
+  const reach = (key: ForeignKeyDef, child: TableDef, does: Step["does"], clears = false): Step => {
+    const name = `${String(key.id)}:${does}:${String(clears)}`;
     const known = steps.get(name);
     if (known !== undefined) return known;
+    const assigned = does === "assigns" ? assignedBy(child, key) : NOTHING;
     const step: Step = {
       key,
       child,
       does,
-      assigned: does === "assigns" ? assignedBy(child, key) : NOTHING,
+      assigned,
+      filled: clears ? new Set([...assigned].filter((id) => isGenerated(child, id))) : assigned,
       next: [],
     };
     // Before what follows from it: foreign keys may form a cycle.
     steps.set(name, step);
     if (does === "deletes") step.next = removed(child.id);
-    else if (does === "assigns") step.next = rekeyed(child, step.assigned);
+    else if (does === "assigns") step.next = rekeyed(child, step.assigned, step.filled);
     return step;
   };
   const removed = (tableId: number): Step[] =>
@@ -100,26 +146,58 @@ function planOf(catalog: Catalog, parents: readonly number[]): DeletePlan {
           : fk.onDelete === "restrict" || fk.onDelete === "noAction"
             ? "asks"
             : "assigns",
+        fk.onDelete === "setNull",
       ),
     );
-  const rekeyed = (parent: TableDef, assigned: ReadonlySet<number>): Step[] =>
-    keysOfParent(catalog, parent.id)
-      .filter(({ fk }) =>
-        parent.indexes
-          .find((index) => index.id === fk.parentIndexId)
-          ?.columnIds.some((id) => assigned.has(id)),
-      )
-      .map(({ child, fk }) =>
-        reach(
+  /** `filled`: the parent's columns that may have got anything but a NULL. */
+  const follows = ({ child, fk }: KeyOfParent, filled: boolean): Step =>
+    fk.onUpdate === "restrict" || fk.onUpdate === "noAction"
+      ? reach(fk, child, "asks")
+      : reach(
           fk,
           child,
-          fk.onUpdate === "restrict" || fk.onUpdate === "noAction" ? "asks" : "assigns",
-        ),
-      );
+          "assigns",
+          fk.onUpdate === "setNull" || (fk.onUpdate !== "setDefault" && !filled),
+        );
+  const rekeyed = (
+    parent: TableDef,
+    assigned: ReadonlySet<number>,
+    filled: ReadonlySet<number>,
+  ): Step[] =>
+    followersOf(catalog, parent.id).flatMap((key) => {
+      const columns = parent.indexes.find(({ id }) => id === key.fk.parentIndexId)?.columnIds ?? [];
+      return columns.some((id) => assigned.has(id))
+        ? [
+            follows(
+              key,
+              columns.some((id) => filled.has(id)),
+            ),
+          ]
+        : [];
+    });
   for (const parent of parents) removed(parent);
+  /** Tables whose rows the statement itself updated. */
+  const updated = new Set<number>();
+  for (const { id, indexes } of catalog.tables)
+    if (indexes.some((index) => moved.has(index.id))) {
+      updated.add(id);
+      for (const key of followersOf(catalog, id))
+        if (moved.has(key.fk.parentIndexId)) follows(key, true);
+    }
 
   const all = [...steps.values()];
-  const refusing = new Set(all.filter((step) => refusalsOf(step) > 0));
+  /** Whether a reference that something else wrote may need this step to find its parent. */
+  const mends = (step: Step): boolean =>
+    step.does === "assigns" &&
+    step.filled.size > 0 &&
+    (updated.has(step.child.id) ||
+      all.some(
+        (other) =>
+          other !== step &&
+          other.child.id === step.child.id &&
+          step.key.columnIds.some((id) => other.assigned.has(id)),
+      ));
+  const refusing = new Set(all.filter((step) => refusalsOf(step) > 0 || mends(step)));
   for (let size = -1; size !== refusing.size;) {
     size = refusing.size;
     for (const step of all) if (step.next.some((next) => refusing.has(next))) refusing.add(step);
@@ -135,6 +213,9 @@ function planOf(catalog: Catalog, parents: readonly number[]): DeletePlan {
 
 const NOTHING: ReadonlySet<number> = new Set();
 
+const isGenerated = ({ columns }: TableDef, columnId: number): boolean =>
+  columns.some(({ id, generatedSql }) => id === columnId && generatedSql !== null);
+
 function assignedBy(child: TableDef, key: ForeignKeyDef): ReadonlySet<number> {
   const generated = child.columns.filter(({ generatedSql }) => generatedSql !== null);
   return new Set([...key.columnIds, ...generated.map(({ id }) => id)]);
@@ -144,7 +225,8 @@ function assignedBy(child: TableDef, key: ForeignKeyDef): ReadonlySet<number> {
  * Whether an ON DELETE SET NULL action on `child` may be batched across a chunk of parent rows
  * without risking a mid-chunk refusal or changing what another foreign key on `child` finds:
  * - none of its assigned columns (nor any generated column) is NOT NULL or checked by a CHECK;
- * - no UNIQUE index of `child` holds a generated column (which could map NULL to a constant);
+ * - no UNIQUE index or foreign key of `child` holds a generated column (which could map NULL to a
+ *   constant);
  * - no other foreign key in `siblingKeys` on `child` reads any assigned column.
  */
 export function canBatchSetNull(
@@ -161,7 +243,9 @@ export function canBatchSetNull(
   );
   if (
     generated.size > 0 &&
-    child.indexes.some((index) => index.unique && index.columnIds.some((id) => generated.has(id)))
+    [...child.indexes.filter(({ unique }) => unique), ...child.foreignKeys].some(({ columnIds }) =>
+      columnIds.some((id) => generated.has(id)),
+    )
   )
     return false;
   for (const other of siblingKeys) {
@@ -171,19 +255,41 @@ export function canBatchSetNull(
   return true;
 }
 
-/** The rules of its own table that a step can break, or the one it is. */
-function refusalsOf({ does, child, assigned }: Step): number {
+/**
+ * The rules of its own table that a step can break, or the one it is. A NULL breaks no unique key and
+ * needs no parent. A key that follows its parent finds it; what a default names may not be there.
+ */
+function refusalsOf({ key, does, child, assigned, filled }: Step): number {
   if (does === "asks") return 1;
   if (does === "deletes") return 0;
+  const writes = ({ columnIds }: { readonly columnIds: readonly number[] }): boolean =>
+    columnIds.some((id) => filled.has(id));
   return (
     child.checks.filter(({ columnIds }) => columnIds.some((id) => assigned.has(id))).length +
-    child.columns.filter(({ id, nullable }) => !nullable && assigned.has(id)).length
+    child.columns.filter(({ id, nullable }) => !nullable && assigned.has(id)).length +
+    child.indexes.filter((index) => index.unique && writes(index)).length +
+    child.foreignKeys.filter(
+      (other) =>
+        other.enforced &&
+        writes(other) &&
+        (other.id !== key.id || key.onDelete === "setDefault" || key.onUpdate === "setDefault"),
+    ).length
   );
+}
+
+/**
+ * Whether the two actions of one foreign key never meet, for a MERGE that deletes parents and moves
+ * others: they reach the children of different keys. RESTRICT does not see that a row which took the
+ * key brought its children along, and a default may be a key that moves.
+ */
+function staysApart({ onDelete, onUpdate }: ForeignKeyDef): boolean {
+  return onDelete !== "restrict" && onDelete !== "setDefault" && onUpdate !== "setDefault";
 }
 
 /** Whether what `step` does to a row of its table depends on `other` having met that row first. */
 function meets(step: Step, other: Step): boolean {
   if (step.child.id !== other.child.id) return false;
+  if (step.key === other.key && staysApart(step.key)) return false;
   const { does } = step;
   if (does === other.does && does !== "assigns") return false;
   if (does === "asks" || other.does === "asks") return true;

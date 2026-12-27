@@ -290,6 +290,7 @@ it.each(seedsFor("next-sizing-reads", [0x51e1, 0x51e2]))(
         numRuns: 20,
         examples: [
           [["mixed", "int"], 4000, 700, false, false, false],
+          [["mixed"], 4611, 891, false, false, false],
           [["prose", "phrases", "words"], 5000, 800, true, false, false],
           [["large", "nulls"], 5000, 100, false, false, false],
         ],

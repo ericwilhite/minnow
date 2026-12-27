@@ -28,7 +28,9 @@ export class MinnowDatabase extends MinnowDatabaseClient {
     pace.started();
     let owner = await openOwner(options);
     let activeChannel = createLocalChannel();
-    const client = new ProtocolClient();
+    const client = new ProtocolClient(
+      options.memoryLimitBytes === undefined ? {} : { liveMemoryBytes: options.memoryLimitBytes },
+    );
     const statusListeners = new Set<(status: ClientStatus) => void>();
     let currentStatus: ClientStatus = "ready";
     let closed = false;

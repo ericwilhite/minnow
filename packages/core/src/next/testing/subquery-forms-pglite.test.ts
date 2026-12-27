@@ -218,8 +218,23 @@ it.each(seedsFor("next-subquery-forms-live", [0x5c01, 0x5c02]))(
       const statements = new SubqueryStatements(seed);
       const both = bothOf((sql) => db.execute(sql));
       await load(statements, both);
-      const watched = Array.from({ length: 15 }, (_, at) => {
-        const { sql, parameters } = statements.next(WATCHED[at % WATCHED.length] ?? "where");
+      /** The next statement that can be watched: both databases refuse one with an ambiguous name. */
+      const watchable = async (place: (typeof WATCHED)[number]): Promise<Statement> => {
+        for (;;) {
+          const statement = statements.next(place);
+          const { sql, parameters } = statement;
+          const { state } = await inPostgres(sql, parameters);
+          if (state === undefined) return statement;
+          expect(state, sql).toBe("42702");
+          await expect(db.query(sql, [...parameters]), sql).rejects.toMatchObject({
+            sqlState: state,
+          });
+        }
+      };
+      const chosen: Statement[] = [];
+      for (let at = 0; at < 15; at += 1)
+        chosen.push(await watchable(WATCHED[at % WATCHED.length] ?? "where"));
+      const watched = chosen.map(({ sql, parameters }) => {
         const store = db.liveQuery<Record<string, unknown>>(sql, [...parameters]);
         return { sql, parameters, store, stop: store.subscribe(() => undefined), rows: "" };
       });

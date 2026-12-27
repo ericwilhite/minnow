@@ -1,6 +1,7 @@
 /** Expressions that use the shared resumable variable-output evaluation frame. */
 import type { PhysicalType } from "../types.js";
 import type { ScalarExpr } from "./ir.js";
+import { operandsOf } from "./operands.js";
 
 /**
  * Input kinds whose PostgreSQL output text has a small fixed bound, so `x::text` runs as one
@@ -59,6 +60,17 @@ const BOUNDED_TEXTCAT_BYTES = 8192;
  * bounded operands.
  */
 function boundedTextBytes(expr: ScalarExpr): number | null {
+  let bytes = textBytes.get(expr);
+  if (bytes === undefined) {
+    bytes = measureTextBytes(expr);
+    textBytes.set(expr, bytes);
+  }
+  return bytes;
+}
+/** What `boundedTextBytes` found, so that a deep concatenation is measured once. */
+const textBytes = new WeakMap<ScalarExpr, number | null>();
+
+function measureTextBytes(expr: ScalarExpr): number | null {
   if (expr.type.kind !== "text") return null;
   switch (expr.op) {
     case "literal": {
@@ -133,31 +145,17 @@ function unboundedTextOutputCast(expr: ScalarExpr): boolean {
   return from.kind === "array" || from.kind === "bytes";
 }
 
-/** Whether any direct child `ScalarExpr` of `expr` (including CASE branches) satisfies `test`. */
-function someChildExpr(expr: ScalarExpr, test: (child: ScalarExpr) => boolean): boolean {
-  for (const value of Object.values(expr)) {
-    if (value === null || typeof value !== "object" || ArrayBuffer.isView(value)) continue;
-    for (const child of Array.isArray(value) ? value : [value]) {
-      if (child === null || typeof child !== "object") continue;
-      if ("op" in child && test(child as ScalarExpr)) return true;
-      if (
-        "then" in child &&
-        (test((child as { then: ScalarExpr }).then) || test((child as { when: ScalarExpr }).when))
-      )
-        return true;
-    }
-  }
-  return false;
-}
-
 /** Whether `expr` contains a `jsonb_contains` call that yields cooperatively via `RowExpressionHost`. */
 export function slicedJsonInspect(expr: ScalarExpr): boolean {
   if (expr.op === "call" && expr.fn === "jsonb_contains") return true;
-  return someChildExpr(expr, slicedJsonInspect);
+  return operandsOf(expr).some(slicedJsonInspect);
 }
 
-/** Such expressions need the owner even when a CASE/COALESCE only relays a JSON column. */
-export function jsonExpression(expr: ScalarExpr): boolean {
+/**
+ * Whether `expr` itself, whatever its operands are, runs in the resumable frame. A CASE or COALESCE
+ * does even when it only relays a JSON column.
+ */
+export function runsInFrame(expr: ScalarExpr): boolean {
   if (unboundedTextOutputCast(expr)) return true;
 
   if (
@@ -166,7 +164,7 @@ export function jsonExpression(expr: ScalarExpr): boolean {
     !boundedTextcat(expr)
   )
     return true;
-  if (expr.op === "cast" && expr.jsonCanonical) return jsonExpression(expr.input);
+  if (expr.op === "cast" && expr.jsonCanonical) return false;
   if (
     (expr.op === "case" || (expr.op === "call" && expr.fn === "coalesce")) &&
     expr.type.kind === "json"
@@ -181,16 +179,19 @@ export function jsonExpression(expr: ScalarExpr): boolean {
     return true;
   if (expr.op === "cast" && expr.type.kind === "json" && expr.input.type.kind === "text")
     return true;
-  if (
+  return (
     expr.op === "call" &&
     !BATCH_JSON_FUNCTIONS.has(expr.fn) &&
     (expr.fn.startsWith("json_") ||
       expr.fn.startsWith("jsonb_") ||
       expr.fn === "to_json" ||
       expr.fn === "to_jsonb")
-  )
-    return true;
-  return someChildExpr(expr, jsonExpression);
+  );
+}
+
+/** Whether `expr` or a part of it runs in the resumable frame. */
+export function jsonExpression(expr: ScalarExpr): boolean {
+  return runsInFrame(expr) || operandsOf(expr).some(jsonExpression);
 }
 
 /** Binary JSON canonicalization can expand; its frame needs checkpoint/re-admission. */
@@ -241,12 +242,12 @@ export function expandingJsonExpression(expr: ScalarExpr): boolean {
     expr.args[0].type.binary
   )
     return true;
-  return someChildExpr(expr, expandingJsonExpression);
+  return operandsOf(expr).some(expandingJsonExpression);
 }
 
 /** New scalar/array output functions serialize native TEXT before a phase is sealed.
  * Completed native rows need their measured delivery copies, not JSON conversion scratch. */
 export function nativeTextExpression(expr: ScalarExpr): boolean {
   if (unboundedTextOutputCast(expr)) return true;
-  return someChildExpr(expr, nativeTextExpression);
+  return operandsOf(expr).some(nativeTextExpression);
 }

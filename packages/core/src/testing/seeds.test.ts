@@ -121,6 +121,7 @@ describe("regression seeds", () => {
   });
 
   it("runs a suite's defaults first and then every seed recorded for it", () => {
+    vi.stubEnv("MINNOW_SEED", "");
     const recorded = regressionSeeds.suites["next-write-merges"] ?? [];
     // The registry is the fixture here; an empty entry would make the check vacuous.
     expect(recorded.length).toBeGreaterThan(0);

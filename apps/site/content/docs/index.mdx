@@ -5,11 +5,11 @@ description: Run PostgreSQL-style SQL over durable browser-local data with no se
 
 Minnow is a columnar SQL database built for the browser. It stores data locally in OPFS or IndexedDB and runs PostgreSQL-style queries right on the user's device — no server round trips, no WebAssembly binary, and no `SharedArrayBuffer` headers to configure.
 
-<Callout title="Minnow 1.0 is in beta (1.0.0-beta.3)">
-  Install the 1.0 beta with `npm install @minnowdb/core@beta`. The stored format may still change
-  during beta, and a database written by a beta with a different format is refused, not upgraded.
-  Automatic on-open upgrades start with databases written by `1.0.0` GA. See [Moving data from a
-  beta](/docs/reference/versioning#moving-data-from-a-beta).
+<Callout title="Upgrading to 1.0">
+  Minnow 1.0 starts a new stored format. It does not open databases written by 0.x or by the 1.0
+  betas: it refuses them with `LegacyDataError` or `DurableFormatError` and leaves their data
+  unchanged. From `1.0.0` on, later releases upgrade your databases automatically when they open.
+  See [Stored-data upgrade guarantee](/docs/reference/versioning#stored-data-upgrade-guarantee).
 </Callout>
 
 ```ts

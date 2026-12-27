@@ -13,7 +13,6 @@
 import { compileFtsMatch } from "./fts.js";
 import { compileLike } from "./like.js";
 import { compileBoundedTextcat, compileConcat, textcatOperands } from "./concat.js";
-import { ftsExpression } from "../../ir/fts-expression.js";
 import {
   KEEP_ERROR,
   KEEP_VALUE,
@@ -21,7 +20,8 @@ import {
   VOLATILE_FUNCTIONS,
   VOLATILE_OR_SEQUENCE_FUNCTIONS,
 } from "../../ir/functions.js";
-import { boundedTextcat, jsonExpression } from "../../ir/json-expression.js";
+import { boundedTextcat, runsInFrame } from "../../ir/json-expression.js";
+import { operandsOf } from "../../ir/operands.js";
 import { identity } from "../../ir/join-range.js";
 import { compileIntervalExtract } from "./interval-extract.js";
 import { compileCalendarAdd } from "./calendar-add.js";
@@ -140,21 +140,7 @@ function walkSequenceCalls(expr: ScalarExpr, counts: { total: number; nextval: n
     counts.total += 1;
     if (expr.fn === "nextval") counts.nextval += 1;
   }
-  for (const value of Object.values(expr)) {
-    if (value === null || typeof value !== "object") continue;
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        if (item === null || typeof item !== "object") continue;
-        if ("op" in item) walkSequenceCalls(item as ScalarExpr, counts);
-        else if ("when" in item && "then" in item) {
-          walkSequenceCalls((item as { when: ScalarExpr }).when, counts);
-          walkSequenceCalls((item as { then: ScalarExpr }).then, counts);
-        }
-      }
-    } else if ("op" in value) {
-      walkSequenceCalls(value as ScalarExpr, counts);
-    }
-  }
+  for (const operand of operandsOf(expr)) walkSequenceCalls(operand, counts);
 }
 
 const sequenceCallCache = new WeakMap<
@@ -297,29 +283,30 @@ const SINGLE_KINDS: ReadonlySet<PhysicalType["kind"]> = new Set([
   "uuid",
 ] as const);
 
-/** A computed fixed-width value that is the same in every row. */
-function computedConstant(expr: ScalarExpr): boolean {
-  const constant = (part: ScalarExpr): boolean => {
-    switch (part.op) {
-      case "literal":
-      case "param":
-        return true;
-      case "cast":
-        return part.jsonCanonical !== true && constant(part.input);
-      case "call":
-        return !VOLATILE_FUNCTIONS.has(part.fn) && part.args.every(constant);
-      default:
-        return false;
-    }
-  };
-  return (
-    (expr.op === "cast" || expr.op === "call") &&
-    SINGLE_KINDS.has(expr.type.kind) &&
-    constant(expr) &&
-    !jsonExpression(expr) &&
-    !ftsExpression(expr)
-  );
+/** What `isConstant` found, so that a deep expression is walked once, not once for each level. */
+const constants = new WeakMap<ScalarExpr, boolean>();
+
+/** Whether `expr` has one value for every row and is computed here, not in the resumable frame. */
+function isConstant(expr: ScalarExpr): boolean {
+  if (expr.op === "literal" || expr.op === "param") return true;
+  if (expr.op !== "cast" && expr.op !== "call") return false;
+  let constant = constants.get(expr);
+  if (constant === undefined) {
+    const ownRows =
+      expr.op === "cast"
+        ? expr.jsonCanonical === true
+        : VOLATILE_FUNCTIONS.has(expr.fn) || expr.fn === "fts_match";
+    constant = !ownRows && !runsInFrame(expr) && operandsOf(expr).every(isConstant);
+    constants.set(expr, constant);
+  }
+  return constant;
 }
+
+/** A computed fixed-width value that is the same in every row. */
+const computedConstant = (expr: ScalarExpr): boolean =>
+  (expr.op === "cast" || expr.op === "call") &&
+  SINGLE_KINDS.has(expr.type.kind) &&
+  isConstant(expr);
 
 class ParamNode implements Compiled {
   readonly #vector: { form: "constant"; type: PhysicalType; length: number; value: FlatVector };

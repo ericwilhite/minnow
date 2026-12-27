@@ -1,19 +1,12 @@
 ---
 title: Support & versioning
-description: Semantic versioning, 1.0 beta status, browser support, and stored-format upgrade guarantees.
+description: Semantic versioning, browser support, and stored-format upgrade guarantees.
 ---
-
-<Callout title="Minnow 1.0 is in beta (1.0.0-beta.3)">
-  Install the 1.0 beta from npm with the `@beta` dist-tag (`npm install @minnowdb/core@beta`). The
-  `latest` tag stays on `0.x` until `1.0.0` GA.
-</Callout>
 
 ## Semantic versioning
 
 All `@minnowdb/*` packages follow standard semver:
 
-- **Beta prereleases (`1.0.0-beta.x`):** Published under the npm `beta` dist-tag while we iterate
-  toward `1.0.0` GA.
 - **Major (`1.x` → `2.x`):** Shared across all five packages when a breaking public API change is
   made.
 - **Minor (`1.0` → `1.1`):** Backwards-compatible new features; individual companion packages can
@@ -28,14 +21,12 @@ Every published entry point is checked against a committed declaration snapshot 
 - **1.0 starts a fresh stored-format chain.** Minnow 1.0 does not convert 0.x databases: if you open
   a database name containing 0.x data, 1.0 refuses immediately with `LegacyDataError`
   (`MINNOW_LEGACY_DATA`) without mutating a single byte of the 0.x store.
-- **During the 1.0 beta (`1.0.0-beta.x`).** The on-disk stored format may still change between beta
-  builds as we finalize 1.0. A database written by a beta with a different format is **not** upgraded.
-  Opening it fails with `DurableFormatError` (`MINNOW_FORMAT_UNSUPPORTED`) and leaves its data
-  unchanged. See [Moving data from a beta](#moving-data-from-a-beta).
-- **Automatic upgrades from `1.0.0` GA onward.** Starting with the final `1.0.0` release, every
-  future stored-format change upgrades databases written by `1.0.0` or later automatically on open —
-  you never need a manual export/import to upgrade between supported releases. This guarantee does
-  not cover databases written by a beta.
+- **Automatic upgrades from `1.0.0` on.** Every later stored-format change upgrades databases written
+  by `1.0.0` or a later release when they open. You never need a manual export and import to move
+  between released versions.
+- **Betas are not covered.** A database written by `1.0.0-beta.1` through `1.0.0-beta.3` is **not**
+  upgraded. Opening it fails with `DurableFormatError` (`MINNOW_FORMAT_UNSUPPORTED`) and leaves its
+  data unchanged. See [Moving data from a beta](#moving-data-from-a-beta).
 - **Forward protection.** If an older build opens a database written by a newer incompatible format,
   it refuses cleanly with `DurableFormatError` (`MINNOW_FORMAT_UNSUPPORTED`) without mutating the
   store, even when the newer build added files the older one does not know. A snapshot archive from
@@ -44,12 +35,12 @@ Every published entry point is checked against a committed declaration snapshot 
 
 ## Moving data from a beta
 
-A build with a different stored format cannot read a beta database, so export the data while your
-app still runs the beta that wrote it:
+`1.0.0` cannot read a beta database, so export the data while your app still runs the beta that wrote
+it:
 
 1. With the old beta, call `exportSnapshot()` and keep the bytes somewhere safe, such as a
    downloaded file or your server.
-2. Install the new build. Delete the old database with `deleteDatabase()`, or pick a new database
+2. Install `1.0.0`. Delete the old database with `deleteDatabase()`, or pick a new database
    name.
 3. Open the database and call `importSnapshot()` with the saved bytes.
 4. Close that client and open a new one. The import replaces the database, so the client that ran

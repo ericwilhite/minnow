@@ -50,6 +50,7 @@ import { lowerRecursive, WORK_TABLE_ROWS } from "./recursive.js";
 import type { TableDef } from "../access/catalog.js";
 import type { ExecutorCosts } from "../ir/costs.js";
 import type { Rel, ScalarExpr } from "../ir/ir.js";
+import { operandsOf } from "../ir/operands.js";
 import { samePhysicalType, type PhysicalType } from "../types.js";
 import type { CompiledQuery, Expression, JoinPlan, TableSource } from "../../plan/model.js";
 import { isCrossJoinPlan } from "../../plan/model.js";
@@ -2026,81 +2027,26 @@ function hasTrailingLikeEscape(expr: ScalarExpr): boolean {
   return slashes % 2 === 1;
 }
 
-function scanScalarDeps(expr: ScalarExpr): {
+interface ScalarDeps {
   readonly hasCol: boolean;
   readonly hasVolatile: boolean;
-} {
-  switch (expr.op) {
-    case "literal":
-      return { hasCol: false, hasVolatile: false };
-    case "param":
-    case "column":
-      return { hasCol: true, hasVolatile: false };
-    case "call": {
-      let hasCol = false;
-      let hasVolatile = VOLATILE_OR_SEQUENCE_FUNCTIONS.has(expr.fn);
-      for (const arg of expr.args) {
-        const d = scanScalarDeps(arg);
-        hasCol ||= d.hasCol;
-        hasVolatile ||= d.hasVolatile;
-      }
-      return { hasCol, hasVolatile };
-    }
-    case "not":
-    case "isNull":
-      return scanScalarDeps(expr.arg);
-    case "cast":
-      return scanScalarDeps(expr.input);
-    case "and":
-    case "or": {
-      let hasCol = false;
-      let hasVolatile = false;
-      for (const arg of expr.args) {
-        const d = scanScalarDeps(arg);
-        hasCol ||= d.hasCol;
-        hasVolatile ||= d.hasVolatile;
-      }
-      return { hasCol, hasVolatile };
-    }
-    case "compare":
-    case "distinctFrom": {
-      const l = scanScalarDeps(expr.left);
-      const r = scanScalarDeps(expr.right);
-      return { hasCol: l.hasCol || r.hasCol, hasVolatile: l.hasVolatile || r.hasVolatile };
-    }
-    case "case": {
-      let hasCol = false;
-      let hasVolatile = false;
-      for (const branch of expr.branches) {
-        const w = scanScalarDeps(branch.when);
-        const t = scanScalarDeps(branch.then);
-        hasCol ||= w.hasCol || t.hasCol;
-        hasVolatile ||= w.hasVolatile || t.hasVolatile;
-      }
-      if (expr.otherwise !== null) {
-        const o = scanScalarDeps(expr.otherwise);
-        hasCol ||= o.hasCol;
-        hasVolatile ||= o.hasVolatile;
-      }
-      return { hasCol, hasVolatile };
-    }
-    case "like": {
-      const a = scanScalarDeps(expr.arg);
-      const p = scanScalarDeps(expr.pattern);
-      return { hasCol: a.hasCol || p.hasCol, hasVolatile: a.hasVolatile || p.hasVolatile };
-    }
-    case "inList": {
-      const a = scanScalarDeps(expr.arg);
-      let hasCol = a.hasCol;
-      let hasVolatile = a.hasVolatile;
-      for (const item of expr.list) {
-        const d = scanScalarDeps(item);
-        hasCol ||= d.hasCol;
-        hasVolatile ||= d.hasVolatile;
-      }
-      return { hasCol, hasVolatile };
-    }
+}
+/** What `scanScalarDeps` found, so that a deep expression is walked once. */
+const scalarDeps = new WeakMap<ScalarExpr, ScalarDeps>();
+
+function scanScalarDeps(expr: ScalarExpr): ScalarDeps {
+  let deps = scalarDeps.get(expr);
+  if (deps === undefined) {
+    const operands = operandsOf(expr).map(scanScalarDeps);
+    deps = {
+      hasCol: expr.op === "param" || expr.op === "column" || operands.some((one) => one.hasCol),
+      hasVolatile:
+        (expr.op === "call" && VOLATILE_OR_SEQUENCE_FUNCTIONS.has(expr.fn)) ||
+        operands.some((one) => one.hasVolatile),
+    };
+    scalarDeps.set(expr, deps);
   }
+  return deps;
 }
 
 /**

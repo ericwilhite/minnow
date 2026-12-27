@@ -2291,7 +2291,7 @@ export const LIVE_COLUMN_CODEC_REACH = [
 
 export const LIVE_STORE_BINDING_REACH = [
   "captured options",
-  "unchanged delivery clears notices",
+  "unchanged result repeats no notice",
   "iterator start reset",
   "iterator gap reset",
   "iterator late reset",
@@ -2475,6 +2475,7 @@ export const NATIVE_PREPARATION_SCALING_REACH = [
   "select column chain",
   "nested parentheses",
   "CASE arms",
+  "CASE arms in a condition",
   "IN list",
   "row IN list",
   "row NOT IN list",
@@ -3031,6 +3032,16 @@ export const REFUSAL_LABEL_REACH = [
   "never fits",
   "retried after a reopen",
   "retried on the first owner",
+] as const;
+
+/** Grouped min() and max() over computed text at small caps (next/testing/grouped-wide-text-cap). */
+export const GROUPED_WIDE_TEXT_REACH = [
+  "answered",
+  "never fits",
+  "small cap",
+  "larger cap",
+  "beside other recent rows",
+  "stored rows",
 ] as const;
 
 /** Forced-yield DML differential suite (`forced-yield-dml`). */

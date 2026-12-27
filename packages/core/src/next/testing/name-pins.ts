@@ -21,6 +21,16 @@ export const PIN_ROWS: readonly string[] = [
 ];
 
 export const NAME_PINS: Readonly<Record<string, readonly Pin[]>> = {
+  "an alias of two queries around a quoted name": [
+    'SELECT q.* FROM q JOIN p ON p."id" = q."k" WHERE EXISTS (SELECT 1 FROM p WHERE p."id" = q."id" AND EXISTS (SELECT 1 FROM p z WHERE z."k" = p."id"))',
+    'SELECT * FROM q LEFT JOIN p ON p."id" = q."k" WHERE EXISTS (SELECT 1 FROM p WHERE p."id" = q."id" AND EXISTS (SELECT 1 FROM p z WHERE z."k" = p."id"))',
+    'SELECT q.*, (SELECT max(p."a") FROM p WHERE EXISTS (SELECT 1 FROM e z WHERE z."id" = p."k")) AS m FROM q JOIN p ON p."id" = q."id"',
+    'SELECT x.* FROM p x WHERE EXISTS (SELECT 1 FROM e x WHERE EXISTS (SELECT 1 FROM q z WHERE z."id" = x."v" - 4))',
+    // The nearest entry of the name lacks the column: no further query is asked for it.
+    'SELECT x.* FROM p x WHERE EXISTS (SELECT 1 FROM e x WHERE EXISTS (SELECT 1 FROM q z WHERE z."id" = x."a"))',
+    'SELECT x.* FROM p x WHERE EXISTS (SELECT 1 FROM e x WHERE EXISTS (SELECT 1 FROM q z WHERE z."id" * 10 = "a"))',
+    'SELECT x.* FROM p x WHERE EXISTS (SELECT 1 FROM e y, q y WHERE EXISTS (SELECT 1 FROM q z WHERE z."id" = y."id"))',
+  ],
   "LATERAL inside a subquery": [
     "DELETE FROM q WHERE EXISTS (SELECT 1 FROM p, LATERAL (SELECT v FROM e WHERE e.k = p.k) x WHERE p.k = q.k) RETURNING id",
     "INSERT INTO q VALUES (50, (SELECT count(*) FROM p, LATERAL (SELECT v FROM e WHERE e.k = p.k) x)) RETURNING id, k",

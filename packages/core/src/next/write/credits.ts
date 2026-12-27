@@ -663,11 +663,19 @@ export class WriteCredits {
   ): number {
     if (!ownWorkIdle) return 0;
     const rows = Math.max(0, Math.min(stayingRows, this.rows.held - rowsLifetime));
-    const idle = (grant: Grant, floor: number) =>
-      Math.max(0, Math.min(grant.held, floor) - grant.allocated - grant.loaned);
     const rowFloor = Math.min(this.rows.held, Math.max(this.#rowMinimum, this.#rowsKept));
     return (
       Math.max(rowFloor - rowsLifetime - (this.#rowWait > 0 ? returningRows : 0), rows) +
+      this.nonRowRetainedWhileOpen(ownWorkIdle, stayingMetadata)
+    );
+  }
+
+  /** The part of `retainedWhileOpen` that is not rows: metadata, commit and merge forecasts. */
+  nonRowRetainedWhileOpen(ownWorkIdle = true, stayingMetadata = 0): number {
+    if (!ownWorkIdle) return 0;
+    const idle = (grant: Grant, floor: number) =>
+      Math.max(0, Math.min(grant.held, floor) - grant.allocated - grant.loaned);
+    return (
       // Allocated, so never beside the idle term's bytes: the account holds both.
       Math.max(0, Math.min(stayingMetadata, this.metadata.allocated)) +
       idle(this.metadata, this.#metadataFloor()) +

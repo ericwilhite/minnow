@@ -16,25 +16,32 @@
  * PostgreSQL itself: a statement it accepts gives the same rows. Only what it refuses for its order
  * of the unique checks (23505) is compared with the two steps.
  *
- * Limits: parent by parent, a child whose own unique key is the reference may meet the key of a
- * child that has not moved yet: PostgreSQL's 23505. What triggers write is not compared where
- * PostgreSQL refuses the statement, as they fire twice in its two steps; those cases are pinned, as
- * are two composite keys that share a column. SET DEFAULT is not generated: PostgreSQL checks the
- * default after each of the two steps.
+ * The third generated test follows keys that change to ones no row holds, where the reference is NOT
+ * ENFORCED too and the tables have rules that build text, NUMERIC or JSON.
+ *
+ * Limits: a child with a unique key that two foreign keys or a trigger write is not generated: named
+ * actions refuse it as PostgreSQL does (23505). What triggers write is not compared where PostgreSQL
+ * refuses the statement, as they fire twice in its two steps; those cases are pinned, as are two
+ * composite keys that share a column. SET DEFAULT is not generated: PostgreSQL checks the default after
+ * each of the two steps.
  */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
-import { createReach, KEY_SHIFT_REACH } from "../../testing/reach.js";
+import { createReach, KEY_FOLLOW_REACH, KEY_SHIFT_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabase } from "../owner/database.js";
+import { NativePrefixImages } from "../owner/prefix-images.js";
 import { TriggerBatches, triggerBatchTuning, triggerBatchWork } from "../owner/trigger-batches.js";
 import { MemoryBackend } from "../storage/memory-store.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 
-vi.setConfig({ testTimeout: 120_000 });
+vi.setConfig({ testTimeout: heavyTestTimeout(240_000) });
 
 const reach = createReach("key shifts", KEY_SHIFT_REACH);
+const followed = createReach("followed keys", KEY_FOLLOW_REACH);
 afterAll(() => {
   reach.assertReached();
+  followed.assertReached();
 });
 
 let pg: PGlite;
@@ -195,10 +202,6 @@ it.each(seedsFor("key-shift-pglite", [4401, 4402, 4403, 4404]))(
         }
         const fallbacks = triggerBatchWork.fallbacks;
         const actual = await stateOf(db.execute(sql));
-        if (actual === "23505" && expected === null && !together && grandchild) {
-          reach.reach("refused by the child's own key, parent by parent");
-          break;
-        }
         expect(actual, label()).toBe(expected);
         for (const table of tables) {
           const query = `SELECT * FROM ${table} ORDER BY id`;
@@ -378,6 +381,578 @@ it.each(seedsFor("key-shift-pglite any keys", [5501, 5502, 5503]))(
     }
   },
 );
+
+/** The key types of the third test: the key of a number, and of an integer expression. */
+const KEYS = {
+  TEXT: { of: (n) => `'k${String(n)}'`, from: (n) => `'k' || CAST(${n} AS TEXT)` },
+  INT: { of: String, from: (n) => n },
+  // Past the integers a double holds.
+  BIGINT: {
+    of: (n) => String(9007199254750000n + BigInt(n)),
+    from: (n) => `9007199254750000 + ${n}`,
+  },
+  "NUMERIC(12,2)": { of: (n) => `${String(n)}.25`, from: (n) => `${n} + 0.25` },
+  UUID: {
+    of: (n) => `'00000000-0000-4000-8000-${String(n).padStart(12, "0")}'`,
+    from: (n) => `CAST('00000000-0000-4000-8000-' || LPAD(CAST(${n} AS TEXT), 12, '0') AS UUID)`,
+  },
+  DATE: {
+    of: (n) => `'${new Date(Date.UTC(2000, 0, 1 + n)).toISOString().slice(0, 10)}'`,
+    from: (n) => `DATE '2000-01-01' + (${n})`,
+  },
+} as const satisfies Record<
+  string,
+  { readonly of: (n: number) => string; readonly from: (n: string) => string }
+>;
+
+/** The text of a key column in a rule. PostgreSQL has none for a DATE there: it depends on a setting. */
+const textOf = (column: string, type: keyof typeof KEYS): string =>
+  `CAST(${column}${type === "DATE" ? " - DATE '2000-01-01'" : ""} AS TEXT)`;
+
+/** The rules of the third test: what a table computes or checks beside its key column `k`. */
+const RULES = {
+  "generated text": (type) =>
+    `label TEXT GENERATED ALWAYS AS (name || ':' || ${textOf("k", type)}) STORED`,
+  "generated NUMERIC": () => "cost NUMERIC(12,3) GENERATED ALWAYS AS (amount * 1.5) STORED",
+  "generated JSON": () => "part JSONB GENERATED ALWAYS AS (body -> 'a') STORED",
+  "generated from the key": (type) =>
+    `flag INT GENERATED ALWAYS AS (CASE WHEN k = ${KEYS[type].of(10_100)} THEN 1 ELSE 0 END) STORED`,
+  "CHECK of the key": (type) => `CHECK (k <> ${KEYS[type].of(10_013)})`,
+  "CHECK that builds text": (type) =>
+    `CHECK (upper(name || ${textOf("k", type)}) NOT LIKE 'N%0013')`,
+  "CHECK of a NUMERIC": () => "CHECK (amount * 2 < 5000.5)",
+} as const satisfies Record<string, (type: keyof typeof KEYS) => string>;
+type Rule = keyof typeof RULES;
+const FOLLOWS = ["NOT ENFORCED", "", "ON UPDATE CASCADE"] as const;
+const SETS = ["ON UPDATE SET NULL", "ON UPDATE SET DEFAULT"] as const;
+
+/**
+ * Children that follow a changed key: the reference is NOT ENFORCED, has no ON UPDATE clause, or
+ * cascades, and the rows written on the way have rules that build text, NUMERIC or JSON. Some of the
+ * children set their key NULL or to its default instead.
+ *
+ * Law: docs, sql/dml.mdx "Rekeying offline records": all three follow alike. So PostgreSQL's rows
+ * for ON UPDATE CASCADE are expected of each. References to parents that never existed are only
+ * possible NOT ENFORCED; PostgreSQL holds them in a key added NOT VALID.
+ */
+it.each(seedsFor("key-shift-pglite rules that build values", [6601, 6602, 6603, 6604]))(
+  "children follow a changed key beside rules that build values (seed %i)",
+  async (seed) => {
+    const random = mulberry32(seed);
+    const below = (n: number): number => Math.floor(random() * n);
+    const chance = (p: number): boolean => random() < p;
+    const pick = <T>(of: readonly T[]): T => of[below(of.length)] as T;
+    const cleared = "DROP TABLE IF EXISTS c3, c2, c1, p, log, again, s CASCADE";
+    for (let history = 0; history < 25; history++) {
+      followed.beginHistory();
+      const type = pick<keyof typeof KEYS>([
+        "TEXT",
+        ...(Object.keys(KEYS) as Array<keyof typeof KEYS>),
+      ]);
+      const { of: key, from: keyOf } = KEYS[type];
+      const many = history % 25 === 24;
+      const parents = many ? 1_500 : 1 + below(12);
+      const rulesOf = (table: "parent" | "child"): string =>
+        (Object.keys(RULES) as Rule[])
+          .filter(() => chance(0.25))
+          .map((rule) => {
+            followed.reach(`${rule} of the ${table}`);
+            return `, ${RULES[rule](type)}`;
+          })
+          .join("");
+      const columns = "name TEXT, amount NUMERIC(10,2), body JSONB";
+      const isPrimary = chance(0.5);
+      const identity = isPrimary
+        ? `id INT, k ${type} PRIMARY KEY`
+        : `id INT PRIMARY KEY, k ${type} UNIQUE`;
+      const self = chance(0.2);
+      const ofReference = self && chance(0.5);
+      const names = self ? [] : ["c1", "c2", "c3"].slice(0, 1 + below(3));
+      /** Per table that references: the table it names, and how. */
+      const links = (self ? ["p"] : names).map((table, at) => ({
+        table,
+        column: self ? "up" : "k",
+        // A grandchild references the key its parent took over.
+        parent: self || at === 0 || chance(0.7) ? "p" : "c1",
+        mode: pick<(typeof FOLLOWS)[number] | (typeof SETS)[number]>(FOLLOWS),
+        isLoose: false,
+      }));
+      const heirs = links.some(({ parent }) => parent === "c1");
+      for (const link of links)
+        if (!self && !(heirs && link.table === "c1") && chance(0.2)) link.mode = pick(SETS);
+      // The key of `c1` is then its reference as well.
+      const isKey = heirs && chance(0.5);
+      const clause = ({ column, parent, mode }: (typeof links)[number]): string =>
+        `FOREIGN KEY (${column}) REFERENCES ${parent} (k) ${mode}`;
+      const tables = [
+        {
+          name: "p",
+          sql: `CREATE TABLE p (${identity}${self ? `, up ${type}` : ""}${ofReference ? `, above TEXT GENERATED ALWAYS AS (${textOf("k", type)} || '<' || ${textOf("up", type)}) STORED` : ""}, ${columns}${rulesOf("parent")}`,
+        },
+        ...names.map((name) => ({
+          name,
+          sql: `CREATE TABLE ${name} (${name === "c1" && isKey ? `id INT, k ${type} PRIMARY KEY` : `id INT PRIMARY KEY, k ${type} DEFAULT ${key(19)}${name === "c1" && heirs ? " UNIQUE" : ""}`}, ${columns}${rulesOf("child")}`,
+        })),
+      ];
+      const audited = tables.map(({ name }) => name).filter(() => chance(0.2));
+      const chained = audited.length > 0 && chance(0.3);
+      const logs = [
+        "CREATE TABLE log (n INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, what TEXT)",
+        "CREATE TABLE again (n INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, what TEXT)",
+        `CREATE TABLE s (o INT PRIMARY KEY, n ${type})`,
+      ];
+      const triggers = [
+        ...audited.map((table) => ({
+          table,
+          event: "UPDATE",
+          body: `INSERT INTO log (what) VALUES ('${table}' || CAST(NEW.id AS TEXT) || CAST(OLD.k AS TEXT) || CAST(NEW.k AS TEXT))`,
+        })),
+        ...(chained
+          ? [{ table: "log", event: "INSERT", body: "INSERT INTO again (what) VALUES (NEW.what)" }]
+          : []),
+      ];
+      const isLong = !many && chance(0.15);
+      const values = (at: number, k: string): string =>
+        `(${String(at)}, ${k}, 'n${isLong && chance(0.3) ? "é".repeat(30_000) : chance(0.5) ? "" : "é"}', ${String(below(2000))}.25, '{"a": ${String(below(9))}}')`;
+      const fillers = (count: number, k: (at: number) => string): string =>
+        Array.from({ length: count }, (_, at) => values(at, k(at))).join(", ");
+      const fill = [
+        // No statement changes the parent of the default key.
+        `INSERT INTO p (id, k, name, amount, body) VALUES ${values(-1, key(19))}, ${fillers(parents, (at) => key(at + 20))}`,
+        ...(self
+          ? [
+              `UPDATE p SET up = ${keyOf(`20 + (id * 7) % ${String(parents)}`)} WHERE id % 4 < 3 AND id >= 0`,
+            ]
+          : links.map((link) => {
+              const isOne = link.table === "c1" && heirs;
+              // The keys of `c1` below it are those of the parents.
+              const count = isOne ? parents : 1 + below(many ? 2_000 : 30);
+              return `INSERT INTO ${link.table} (id, k, name, amount, body) VALUES ${fillers(
+                count,
+                (at) => {
+                  if (isOne) return key(at + 20);
+                  if (chance(0.1)) return "NULL";
+                  if (link.mode === "NOT ENFORCED" && chance(0.15)) {
+                    link.isLoose = true;
+                    return key(5_000 + below(5));
+                  }
+                  return key(20 + below(parents));
+                },
+              )}`;
+            })),
+      ];
+      const ddl = tables.map(({ name, sql }) => {
+        const keys = links.filter(({ table }) => table === name).map((link) => `, ${clause(link)}`);
+        return `${sql}${keys.join("")})`;
+      });
+      const indexes = links.flatMap(({ table, column }) =>
+        chance(0.35)
+          ? [`CREATE INDEX i_${table} ON ${table} (${column}${chance(0.4) ? ", id" : ""})`]
+          : [],
+      );
+      const minnowTriggers = triggers.map(
+        ({ table, event, body }, at) =>
+          `CREATE TRIGGER t${String(at)} AFTER ${event} ON ${table} FOR EACH ROW BEGIN ${body}; END`,
+      );
+
+      await pg.exec(cleared);
+      for (const sql of [...logs, ...tables.map(({ sql }) => `${sql})`), ...fill])
+        await pg.exec(sql);
+      for (const link of links)
+        await pg.exec(
+          `ALTER TABLE ${link.table} ADD FOREIGN KEY (${link.column}) REFERENCES ${link.parent} (k) ${link.mode.startsWith("ON") ? link.mode : "ON UPDATE CASCADE"} NOT VALID`,
+        );
+      for (const [at, { table, event, body }] of triggers.entries())
+        await pg.exec(
+          `CREATE OR REPLACE FUNCTION f${String(at)}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ${body}; RETURN NULL; END $$;
+           CREATE TRIGGER t${String(at)} AFTER ${event} ON ${table} FOR EACH ROW EXECUTE FUNCTION f${String(at)}()`,
+        );
+
+      const way = pick(["together", "together", "ordinary writer", "native commands"] as const);
+      triggerBatchTuning.enabled = way !== "native commands";
+      vi.restoreAllMocks();
+      if (way === "ordinary writer")
+        vi.spyOn(TriggerBatches.prototype, "attach").mockImplementation(() => {
+          throw new Error("no batches");
+        });
+      const isTight = chance(0.3);
+      const db = await MinnowDatabase.open({
+        backend: new MemoryBackend(),
+        ...(isTight ? { memory: { capBytes: 24 * 2 ** 20 } } : {}),
+      });
+      for (const sql of [...logs, ...ddl, ...indexes, ...fill, ...minnowTriggers])
+        await db.execute(sql);
+      const isStored = chance(0.5);
+      if (isStored) await db.compact();
+      const ran: string[] = [];
+      const label = (): string =>
+        `seed ${String(seed)}, history ${String(history)}, ${way}\n${[...ddl, ...indexes, ...fill, ...minnowTriggers, ...ran].join(";\n").slice(0, 6_000)}`;
+      for (let round = 0; round < 3; round++) {
+        // No row holds the new keys. One that ends in 0013 breaks a rule; the first keys never do.
+        const base = (round + 1) * 10_000 + (chance(0.25) ? 13 - below(parents) : 100);
+        const next = keyOf(`id + ${String(base)}`);
+        const one = `id = ${String(below(parents))}`;
+        const where =
+          many && way !== "together"
+            ? one // Row by row, each key reads the whole child.
+            : pick([one, one, "id % 2 = 0", "id >= 0"]);
+        const call = pick(["SQL", "SQL", "db.update()", "a transaction", "rolled back"] as const);
+        // (RETURNING is refused where a statement's actions fire triggers: sql/triggers.mdx.)
+        const returns =
+          audited.length === 0 && links.every(({ mode }) => !mode.startsWith("ON")) && chance(0.3);
+        // (MERGE is refused where a cascade, or a trigger of a child, comes with the changed key.)
+        const merges =
+          !chained &&
+          links.every(({ mode }) => !mode.startsWith("ON")) &&
+          audited.every((table) => table === "p" && !self);
+        const form = pick([
+          "UPDATE",
+          "UPDATE",
+          "UPDATE FROM",
+          merges ? "MERGE" : "UPDATE",
+        ] as const);
+        const sql = {
+          UPDATE: `UPDATE p SET k = ${next} WHERE ${where}`,
+          "UPDATE FROM": "UPDATE p SET k = s.n FROM s WHERE p.id = s.o",
+          MERGE: "MERGE INTO p USING s ON p.id = s.o WHEN MATCHED THEN UPDATE SET k = s.n",
+        }[form];
+        const source = ["DELETE FROM s", `INSERT INTO s SELECT id, ${next} FROM p WHERE ${where}`];
+        // A statement that changes no key, whatever references the table.
+        const other = pick(
+          chained && audited.includes("p")
+            ? (["UPDATE"] as const)
+            : (["UPDATE", "MERGE", "INSERT"] as const),
+        );
+        const unrelated = {
+          UPDATE: `UPDATE p SET amount = amount + 1 WHERE ${where}`,
+          MERGE:
+            "MERGE INTO p USING s ON p.id = s.o WHEN MATCHED THEN UPDATE SET amount = amount + 1",
+          INSERT: `INSERT INTO p (id, k, amount) SELECT id, k, 7 FROM p WHERE ${where} ON CONFLICT (k) DO UPDATE SET amount = p.amount + 1`,
+        }[other];
+        for (const setup of [...source, unrelated]) {
+          ran.push(setup);
+          await pg.exec(setup);
+          expect(await stateOf(db.execute(setup)), label()).toBeNull();
+        }
+        ran.push(`${sql} -- ${call}`);
+        const before = await pg.query<{ id: number }>(
+          `SELECT id FROM p WHERE ${where} ORDER BY id`,
+        );
+        const run = async (): Promise<string | null> => {
+          if (call === "db.update()" && !isPrimary)
+            return stateOf(
+              db.update(
+                "p",
+                (await db.execute("SELECT o, n FROM s ORDER BY o"))
+                  .tuples()
+                  .map(([id = null, k = null]) => ({ id, k })),
+              ),
+            );
+          if (call === "a transaction" || call === "rolled back")
+            return stateOf(
+              db.transaction(async (tx) => {
+                await tx.execute(sql);
+                if (call === "rolled back") throw Object.assign(new Error(), { code: "undone" });
+              }),
+            );
+          if (!returns || form === "MERGE") return stateOf(db.execute(sql));
+          let rows: unknown[][] = [];
+          const state = await stateOf(
+            db.execute(`${sql} RETURNING p.id`).then((result) => (rows = result.tuples())),
+          );
+          if (state === null) {
+            expect(
+              rows.map(([id]) => Number(id)).sort((a, b) => a - b),
+              label(),
+            ).toEqual(before.rows.map(({ id }) => id));
+            followed.reach("RETURNING");
+          }
+          return state;
+        };
+        const refused = await stateOf(
+          pg.exec(call === "rolled back" ? `BEGIN; ${sql}; ROLLBACK` : sql),
+        );
+        if (refused !== null) await pg.exec("ROLLBACK");
+        expect(await run(), label()).toBe(refused ?? (call === "rolled back" ? "undone" : null));
+        const read = [
+          ...tables.map(({ name }) => ({ name, order: "id" })),
+          { name: "log", order: "what" },
+          { name: "again", order: "what" },
+        ];
+        for (const { name, order } of read) {
+          const list = ["log", "again"].includes(name)
+            ? "what"
+            : [
+                ...["id", "k", ...(self ? ["up"] : []), "name", "amount"],
+                ...["above", "label", "cost", "part", "flag"].filter((column) =>
+                  tables.some((table) => table.name === name && table.sql.includes(`, ${column} `)),
+                ),
+              ]
+                .map((column) => `CAST(${column} AS TEXT)`)
+                .join(", ");
+          const query = `SELECT ${list} FROM ${name} ORDER BY ${order === "what" ? `what COLLATE "C"` : order}`;
+          expect((await db.execute(query)).tuples(), `${label()}\n${name}`).toEqual(
+            (await pg.query<unknown[]>(query, [], { rowMode: "array" })).rows,
+          );
+        }
+        if (refused !== null) {
+          followed.reach("refused by a CHECK");
+          continue;
+        }
+        if (before.rows.length === 0) continue;
+        for (const { mode, isLoose } of links) {
+          followed.reach(mode === "" ? "without a clause" : mode);
+          if (isLoose) followed.reach("references without a parent");
+        }
+        if (call !== "db.update()" || !isPrimary) followed.reach(call);
+        if (call !== "db.update()" || isPrimary) followed.reach(form);
+        followed.reach(`${other} of no key`);
+        followed.reach(way);
+        followed.reach(`${type} key`);
+        followed.reach(isStored ? "stored children" : "children in memory");
+        if (isTight) followed.reach("a small memory limit");
+        if (self) followed.reach("a table that references itself");
+        if (ofReference) followed.reach("text built of a key and a reference to it");
+        if (isKey) followed.reach("a key that is a reference");
+        if (links.length > 1) followed.reach("several children");
+        if (heirs) followed.reach("grandchildren");
+        if (many) followed.reach("more than one write");
+        if (isLong) followed.reach("long text");
+        if (audited.length > 0) followed.reach("a trigger");
+        if (audited.length > 1) followed.reach("triggers of several tables");
+        if (chained) followed.reach("a trigger that fires another");
+        const loose = links.filter(({ mode }) => mode === "NOT ENFORCED");
+        for (const { table } of loose)
+          followed.reach(
+            indexes.some((index) => index.includes(` ON ${table} `))
+              ? "NOT ENFORCED, found by an index"
+              : "NOT ENFORCED, found without an index",
+          );
+      }
+      expect((await db.checkIntegrity()).ok, label()).toBe(true);
+      await db.close();
+    }
+    await pg.exec(cleared);
+  },
+);
+
+/**
+ * Without an index the children are found in the stored column, whose statistics and dictionary say
+ * what to skip. Law: an index changes no result, so `d`, which has one, says what `c` must hold.
+ */
+it.each([
+  { spread: "in runs", parents: 300, of: "g / 70" },
+  { spread: "scattered", parents: 300, of: "(g * 7) % 300" },
+  { spread: "almost unique", parents: 20_000, of: "(g * 7919) % 20000" },
+])("finds stored children without an index as with one, $spread", async ({ parents, of }) => {
+  for (const [type, { from }] of Object.entries(KEYS)) {
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    const series = (n: number): string => `FROM generate_series(0, ${String(n - 1)}) s(g)`;
+    await db.execute(`CREATE TABLE p (id INT PRIMARY KEY, k ${type} UNIQUE)`);
+    await db.execute(`INSERT INTO p SELECT g, ${from("g")} ${series(parents)}`);
+    for (const table of ["c", "d"]) {
+      await db.execute(
+        `CREATE TABLE ${table} (id INT PRIMARY KEY, k ${type} REFERENCES p (k) NOT ENFORCED)`,
+      );
+      if (table === "d") await db.execute("CREATE INDEX d_k ON d (k)");
+      await db.execute(
+        `INSERT INTO ${table} SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE ${from(of)} END ${series(20_000)}`,
+      );
+    }
+    await db.compact();
+    // Rows that left, and rows not stored yet.
+    for (const table of ["c", "d"]) {
+      await db.execute(`DELETE FROM ${table} WHERE id % 13 = 5`);
+      await db.execute(`UPDATE ${table} SET k = ${from("41")} WHERE id % 1999 = 1`);
+    }
+    for (const [at, where] of [
+      "id = 41",
+      "id BETWEEN 280 AND 289",
+      "id IN (0, 7, 150)",
+      "id = 41",
+    ].entries()) {
+      const before = await db.execute(
+        `SELECT count(*)::int FROM d WHERE k IN (SELECT k FROM p WHERE ${where})`,
+      );
+      expect(before.tuples()[0]?.[0], `${type}: ${where}`).toBeGreaterThan(0);
+      await db.execute(`UPDATE p SET k = ${from(`id + ${String(30_000 + at)}`)} WHERE ${where}`);
+      const [c, d] = [
+        (await db.execute("SELECT id, k FROM c ORDER BY id")).tuples(),
+        (await db.execute("SELECT id, k FROM d ORDER BY id")).tuples(),
+      ];
+      expect(c, `${type}: ${where}`).toEqual(d);
+      expect(
+        (
+          await db.execute(
+            "SELECT count(*)::int FROM c WHERE k IS NOT NULL AND k NOT IN (SELECT k FROM p)",
+          )
+        ).tuples(),
+        `${type}: ${where}`,
+      ).toEqual([[0]]);
+    }
+    await db.close();
+  }
+});
+
+it.each(["", "CREATE INDEX c_k ON c (k, id)", "CREATE INDEX c_k ON c (id, k)"])(
+  "finds children beside a trigger that fires another by an index that starts with the reference: %s",
+  async (index) => {
+    const scanned = vi.spyOn(NativePrefixImages.prototype, "visit");
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    for (const sql of [
+      "CREATE TABLE p (id INT PRIMARY KEY, k INT UNIQUE)",
+      "CREATE TABLE c (id INT PRIMARY KEY, k INT REFERENCES p (k) NOT ENFORCED)",
+      "CREATE TABLE log (id INT PRIMARY KEY)",
+      "CREATE TABLE again (id INT)",
+      "CREATE TRIGGER a AFTER UPDATE ON c FOR EACH ROW BEGIN INSERT INTO log VALUES (NEW.id); END",
+      "CREATE TRIGGER b AFTER INSERT ON log FOR EACH ROW BEGIN INSERT INTO again VALUES (NEW.id); END",
+      "INSERT INTO p SELECT g, g FROM generate_series(1, 9) s(g)",
+      "INSERT INTO c SELECT g, g % 10 FROM generate_series(1, 200) s(g)",
+      ...(index === "" ? [] : [index]),
+    ])
+      await db.execute(sql);
+    scanned.mockClear();
+    await db.execute("UPDATE p SET k = k + 100 WHERE k < 3");
+    const read = async (sql: string): Promise<unknown> => (await db.query(sql)).tuples();
+    expect(await read("SELECT count(*)::int, sum(k)::int FROM c WHERE k > 100")).toEqual([
+      [40, 20 * 101 + 20 * 102],
+    ]);
+    expect(await read("SELECT count(*)::int FROM again")).toEqual([[40]]);
+    // Each of the 200 rows is read for each key without the index, and only the 40 children with it.
+    const reads = scanned.mock.calls.length;
+    if (index.includes("(k, id)")) expect(reads).toBeLessThan(200);
+    else expect(reads).toBeGreaterThanOrEqual(400);
+    await db.close();
+  },
+);
+
+const UUIDS = [1, 2, 9].map((n) => KEYS.UUID.of(n));
+const COPY = (key: string): string => `GENERATED ALWAYS AS (${key} || ':x') STORED`;
+/** Statements that change a key, or none, beside rules that compare or build such values. */
+it.each([
+  {
+    name: "text built of another column of the parent",
+    tables: [
+      `CREATE TABLE p (id TEXT PRIMARY KEY, client TEXT, label TEXT ${COPY("client")})`,
+      "CREATE TABLE c (n INT PRIMARY KEY, id TEXT, FOREIGN KEY (id) REFERENCES p (id) NOT ENFORCED)",
+    ],
+    rows: ["INSERT INTO p (id, client) VALUES ('tmp', 'tmp')", "INSERT INTO c VALUES (1, 'tmp')"],
+    sql: "UPDATE p SET id = '500' WHERE id = 'tmp'",
+  },
+  {
+    name: "text built of the reference",
+    tables: [
+      "CREATE TABLE p (id TEXT PRIMARY KEY)",
+      `CREATE TABLE c (n INT PRIMARY KEY, id TEXT, label TEXT ${COPY("id")}, FOREIGN KEY (id) REFERENCES p (id) NOT ENFORCED)`,
+    ],
+    rows: ["INSERT INTO p VALUES ('tmp')", "INSERT INTO c (n, id) VALUES (1, 'tmp')"],
+    sql: "UPDATE p SET id = '500' WHERE id = 'tmp'",
+  },
+  ...["ON UPDATE CASCADE", "NOT ENFORCED"].map((mode) => ({
+    name: `a table that references itself, ${mode}`,
+    tables: [
+      `CREATE TABLE p (id TEXT PRIMARY KEY, up TEXT, label TEXT ${COPY("id")}, above TEXT ${COPY("up")}, FOREIGN KEY (up) REFERENCES p (id) ${mode})`,
+    ],
+    rows: ["INSERT INTO p (id, up) VALUES ('a', 'a'), ('b', 'a'), ('c', 'b'), ('d', NULL)"],
+    sql: "UPDATE p SET id = id || '9'",
+  })),
+  {
+    name: "a grandchild below a key that is a reference",
+    tables: [
+      `CREATE TABLE p (id TEXT PRIMARY KEY, label TEXT ${COPY("id")})`,
+      `CREATE TABLE c (id TEXT PRIMARY KEY, label TEXT ${COPY("id")}, FOREIGN KEY (id) REFERENCES p (id) ON UPDATE CASCADE)`,
+      `CREATE TABLE d (n INT PRIMARY KEY, id TEXT, label TEXT ${COPY("id")}, FOREIGN KEY (id) REFERENCES c (id) ON UPDATE CASCADE)`,
+    ],
+    rows: [
+      "INSERT INTO p (id) VALUES ('a'), ('b')",
+      "INSERT INTO c (id) VALUES ('a'), ('b')",
+      "INSERT INTO d (n, id) VALUES (1, 'a'), (2, 'b'), (3, 'a')",
+    ],
+    sql: "UPDATE p SET id = '500' WHERE id = 'a'",
+  },
+  ...["p", "c"].map((table) => ({
+    name: `a CHECK that compares a UUID in ${table}`,
+    tables: [
+      `CREATE TABLE p (id UUID PRIMARY KEY${table === "p" ? `, CHECK (id <> ${String(UUIDS[2])})` : ""})`,
+      `CREATE TABLE c (n INT PRIMARY KEY, id UUID${table === "c" ? `, CHECK (id <> ${String(UUIDS[2])})` : ""}, FOREIGN KEY (id) REFERENCES p (id) ON UPDATE CASCADE)`,
+    ],
+    rows: [
+      `INSERT INTO p VALUES (${String(UUIDS[0])})`,
+      `INSERT INTO c VALUES (1, ${String(UUIDS[0])})`,
+    ],
+    sql: `UPDATE p SET id = ${String(UUIDS[1])}`,
+  })),
+  {
+    name: "a NUMERIC key with a grandchild",
+    tables: [
+      "CREATE TABLE p (id NUMERIC(12,2) PRIMARY KEY)",
+      "CREATE TABLE c (id NUMERIC(12,2) PRIMARY KEY, FOREIGN KEY (id) REFERENCES p (id) ON UPDATE CASCADE)",
+      "CREATE TABLE d (n INT PRIMARY KEY, id NUMERIC(12,2), FOREIGN KEY (id) REFERENCES c (id) ON UPDATE CASCADE)",
+    ],
+    rows: [
+      "INSERT INTO p VALUES (1), (2), (3.5)",
+      "INSERT INTO c VALUES (1), (3.5)",
+      "INSERT INTO d VALUES (1, 1), (2, 3.5)",
+    ],
+    sql: "UPDATE p SET id = id + 1.25",
+  },
+  ...["NOT ENFORCED", "", "ON UPDATE CASCADE"].flatMap((mode) =>
+    [
+      "MERGE INTO p USING (SELECT 1 AS k) s ON p.id = s.k WHEN MATCHED THEN UPDATE SET v = 2",
+      "INSERT INTO p VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET v = 2",
+    ].map((sql) => ({
+      name: `${sql.slice(0, 6)} that changes no key above a child with a trigger, ${mode}`,
+      tables: [
+        "CREATE TABLE p (id INT PRIMARY KEY, v INT)",
+        `CREATE TABLE c (n INT PRIMARY KEY, id INT, FOREIGN KEY (id) REFERENCES p (id) ${mode})`,
+      ],
+      rows: ["INSERT INTO p VALUES (1, 1)", "INSERT INTO c VALUES (1, 1)"],
+      sql,
+      trigger: true,
+    })),
+  ),
+])("$name", async ({ tables, rows, sql, ...more }) => {
+  const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  const cleared = "DROP TABLE IF EXISTS d, c, p CASCADE";
+  await pg.exec(cleared);
+  for (const table of tables) {
+    await db.execute(table);
+    await pg.exec(
+      table.replace(/(REFERENCES \w+ \(id\)) (?:NOT ENFORCED)?(?=\))/u, "$1 ON UPDATE CASCADE"),
+    );
+  }
+  for (const row of rows) {
+    await db.execute(row);
+    await pg.exec(row);
+  }
+  if ("trigger" in more) {
+    await db.execute("CREATE TABLE log (n INT)");
+    await db.execute(
+      "CREATE TRIGGER t AFTER UPDATE ON c FOR EACH ROW BEGIN INSERT INTO log VALUES (NEW.n); END",
+    );
+  }
+  await db.execute(sql);
+  await pg.exec(sql);
+  for (const name of tables.map((table) => /TABLE (\w+)/u.exec(table)?.[1] ?? "")) {
+    const columns = /\((.*)\)/u.exec(
+      tables.find((table) => table.includes(`TABLE ${name} `)) ?? "",
+    );
+    const list = ["n", "id", "up", "v", "label", "above"]
+      .filter((column) =>
+        (columns?.[1] ?? "").split(", ").some((part) => part.startsWith(`${column} `)),
+      )
+      .map((column) => `CAST(${column} AS TEXT)`)
+      .join(", ");
+    const query = `SELECT ${list} FROM ${name} ORDER BY 1`;
+    expect((await db.execute(query)).tuples(), name).toEqual(
+      (await pg.query<unknown[]>(query, [], { rowMode: "array" })).rows,
+    );
+  }
+  await pg.exec(cleared);
+  if ("trigger" in more) expect((await db.execute("SELECT n FROM log")).tuples()).toEqual([]);
+  expect((await db.checkIntegrity()).ok).toBe(true);
+  await db.close();
+});
 
 const PARENT = "CREATE TABLE p (id INT PRIMARY KEY, k INT UNIQUE)";
 it.each([

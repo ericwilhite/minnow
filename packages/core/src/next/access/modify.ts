@@ -209,6 +209,9 @@ export interface Statement {
   /** The executing query's cancellation, set and restored with `waitHoldings`: a write step's
    * memory wait ends with it. */
   waitSignal?: AbortSignal | null;
+  /** The least the writer holds while it stores one row whose columns carry `columnPayloads`
+   * bytes, in table column order. Null when they are not the table's columns. */
+  singleRowWriteFloor?(tableId: number, columnPayloads: readonly number[]): number | null;
 }
 
 export interface TableWriteOptions {

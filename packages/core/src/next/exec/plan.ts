@@ -52,6 +52,8 @@ import {
   expansionProgressBytes,
   expansionQuickBytes,
   expansionStepBytes,
+  expansionTightens,
+  tightenExpansion,
   makesValues,
   expansionSites,
   sitesUnderAggregates,
@@ -143,6 +145,7 @@ import {
 import { retryGuard } from "../memory/retry-guard.js";
 import {
   RowExpressionHost,
+  KeyStepCharge,
   allocatableFree,
   ensureRowExpressionHost,
   grantGrow,
@@ -160,8 +163,10 @@ import {
   jsonExpression,
   expandingJsonExpression,
   nativeTextExpression,
+  runsInFrame,
   slicedJsonInspect,
 } from "../ir/json-expression.js";
+import { operandsOf } from "../ir/operands.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { layoutOf, samePhysicalType, type PhysicalType } from "../types.js";
 import {
@@ -317,28 +322,12 @@ import { windowSuppliesOrder } from "./window-order.js";
 
 /** Whether `expr` can allocate variable-width intermediate/output buffers at runtime. */
 function variableWidthExpr(expr: ScalarExpr): boolean {
-  if (jsonExpression(expr)) return true;
-  if (
-    expr.op !== "column" &&
-    expr.op !== "literal" &&
-    expr.op !== "param" &&
-    layoutOf(expr.type) === "varlen"
-  )
-    return true;
-  for (const value of Object.values(expr)) {
-    if (value === null || typeof value !== "object" || ArrayBuffer.isView(value)) continue;
-    for (const item of Array.isArray(value) ? value : [value]) {
-      if (item === null || typeof item !== "object") continue;
-      if ("op" in item && variableWidthExpr(item as ScalarExpr)) return true;
-      if (
-        "then" in item &&
-        (variableWidthExpr((item as { then: ScalarExpr }).then) ||
-          variableWidthExpr((item as { when: ScalarExpr }).when))
-      )
-        return true;
-    }
-  }
-  return false;
+  const computed = expr.op !== "column" && expr.op !== "literal" && expr.op !== "param";
+  return (
+    runsInFrame(expr) ||
+    (computed && layoutOf(expr.type) === "varlen") ||
+    operandsOf(expr).some(variableWidthExpr)
+  );
 }
 
 /**
@@ -359,8 +348,7 @@ async function growRequiredStep(
     const extraLoan = await runtime.growRequiredExtra(grant, bytes, runtime.signal);
     if (extraLoan !== null) return extraLoan;
   } else {
-    const ok = await runtime.reclaimForRequiredStep(grant, bytes, runtime.signal);
-    if (ok && allocatableFree(grant) >= bytes) return null;
+    await runtime.reclaimForRequiredStep(grant, bytes, runtime.signal);
   }
   const afterFree = allocatableFree(grant);
   if (afterFree >= bytes) return null;
@@ -381,6 +369,11 @@ async function growRequiredStep(
     }
     const loan = await runtime.borrowForRequiredStep(grant, bytes, runtime.signal);
     if (loan !== null) return loan;
+  }
+  if (await runtime.waitForRequiredStep(grant, bytes)) {
+    if (!(grant instanceof ReservedGrant && grant.bounded)) return null;
+    const waited = await runtime.growRequiredExtra(grant, bytes, runtime.signal);
+    if (waited !== null) return waited;
   }
   throwExpressionAdmissionError(
     runtime,
@@ -1115,6 +1108,7 @@ function setupWindow(
   rel: Extract<Rel, { op: "window" }>,
   input: readonly PhysicalType[],
   scalarAmounts: boolean,
+  initSlots: ReadonlySet<number>,
 ) {
   const amounts = rel.functions.map((call) =>
     scalarAmounts ? literalWindowAmount(call.args[call.fn === "ntile" ? 0 : 1]) : undefined,
@@ -1131,8 +1125,21 @@ function setupWindow(
     }),
   );
   const keys = keyProjection(input, exprs);
-  const functions = (context: CompileContext, validating: boolean): WindowFunctionSpec[] =>
-    rel.functions.map((call, index) => {
+  const functions = (context: CompileContext, validating: boolean): WindowFunctionSpec[] => {
+    const lazy = (expr: ScalarExpr) => {
+      const compiled = compileExpr(expr, context);
+      const plain = !exprContainsVolatile(expr);
+      // A volatile expression runs once: whatever subquery it reads is run before it.
+      const reads = plain ? [] : [...initSlots].filter((slot) => readsSlot(expr, slot));
+      const value = (batch: Batch): Vector => {
+        for (const slot of reads)
+          if (context.params.pendingInitSlots?.has(slot) === true)
+            throw new DeferredInitPlanError(slot);
+        return compiled.evaluate(batch, batch.selection);
+      };
+      return { plain, value };
+    };
+    return rel.functions.map((call, index) => {
       const args = positions[index] ?? [];
       const arg =
         call.fn === "ntile" ? null : args[0] === undefined ? null : at(keys.indexes, args[0]);
@@ -1144,11 +1151,13 @@ function setupWindow(
         (call.fn === "lag" || call.fn === "lead") &&
         offset !== undefined &&
         scalarAmount === undefined
-          ? compileExpr(offset, context)
+          ? lazy(offset)
           : null;
       const lazyDefault =
-        fallback !== undefined && fallback.op !== "literal" && fallback.op !== "param"
-          ? compileExpr(fallback, context)
+        fallback !== undefined &&
+        fallback.op !== "literal" &&
+        (fallback.op !== "param" || initSlots.has(fallback.slot))
+          ? lazy(fallback)
           : null;
       const frameBound = (bound: WindowFrameBound): FrameBound => {
         const expr = bound.offset;
@@ -1214,7 +1223,10 @@ function setupWindow(
         arg,
         type: call.type,
         ...(lazyOffset !== null
-          ? { offsetValue: (batch: Batch) => lazyOffset.evaluate(batch, batch.selection) }
+          ? {
+              offsetValue: lazyOffset.value,
+              ...(lazyOffset.plain ? { plainOffset: true as const } : {}),
+            }
           : amountAt === undefined
             ? {}
             : amountAt === -1 && scalarAmount !== undefined
@@ -1223,8 +1235,8 @@ function setupWindow(
         ...(lazyDefault === null
           ? {}
           : {
-              defaultValue: (batch: Batch) => lazyDefault.evaluate(batch, batch.selection),
-              ...(fallback?.op === "column" ? { plainDefault: true as const } : {}),
+              defaultValue: lazyDefault.value,
+              ...(lazyDefault.plain ? { plainDefault: true as const } : {}),
             }),
         fallback:
           fallback === undefined || lazyDefault !== null
@@ -1242,6 +1254,7 @@ function setupWindow(
               },
       };
     });
+  };
   return { ...keys, functions, orderBy: order(rel.orderBy, keys.indexes) };
 }
 
@@ -1667,6 +1680,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     });
     return wrap(new Set());
   };
+  const initSlots = new Set(compiledInitPlans.map((init) => init.slot));
   const volatileInitSlots = new Set<number>();
   for (const init of compiledInitPlans) {
     if (relContainsVolatile(init.originalRoot, volatileInitSlots)) {
@@ -2902,18 +2916,27 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 sizingBytes: runtime.sizingBytes,
                 capBytes: runtime.governor.capBytes,
                 usedBytes: () => runtime.governor.usedBytes,
-                onRefuse: (bytes, ownNeed, borrowBytes, singleRowPayloadBytes) => {
-                  // For a single-row INSERT/UPSERT/UPDATE batch, the write path unavoidably holds
-                  // both the batch vector (1x) and the memtable + step growth (2x) simultaneously
-                  // (`write/step-charge.ts`). Including that 3x single-row floor prevents an
-                  // impossible insert (e.g. 32 MiB @ 64 MiB) from reporting `overCap: false` while
-                  // a cursor is parked.
-                  const writeRowFloor =
-                    singleRowPayloadBytes > 0 &&
-                    runtime.plan.root.op === "modify" &&
-                    runtime.plan.root.kind !== "delete"
-                      ? singleRowPayloadBytes * 3
-                      : 0;
+                onRefuse: (bytes, ownNeed, borrowBytes, row) => {
+                  // A write of one row holds the statement's other grants, the row's batch and
+                  // the memtable step at once (`write/step-charge.ts`). Where they never fit
+                  // together, closing a cursor cannot help.
+                  let writeRowFloor = 0;
+                  const { root } = runtime.plan;
+                  if (row !== null && root.op === "modify" && root.kind !== "delete") {
+                    const step =
+                      (root.kind === "update"
+                        ? null
+                        : runtime.request.statement?.singleRowWriteFloor?.(
+                            root.tableId,
+                            row.payloads,
+                          )) ?? 2 * row.payloads.reduce((sum, bytes) => sum + bytes, 0);
+                    if (step > 0)
+                      writeRowFloor =
+                        runtime.ownGrantHeldBytes -
+                        grant.held +
+                        Math.max(minimum, row.batchBytes) +
+                        step;
+                  }
                   return throwExpressionAdmissionError(
                     runtime,
                     grant,
@@ -2923,6 +2946,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     borrowBytes,
                     false,
                     writeRowFloor,
+                    false,
                   );
                 },
                 signal: runtime.signal,
@@ -4272,7 +4296,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 input,
                 rel.keys.map((key) => key.expr),
               )
-            : setupWindow(rel, input, true);
+            : setupWindow(rel, input, true, initSlots);
         const physical = windowInputLayout(keys.exprs, inputBindings(rel.input), true);
         const sortKeys = rel.op === "sort" ? order(rel.keys, keys.indexes.map(physical.index)) : [];
         if (
@@ -4394,7 +4418,14 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             if (windowSpec === null) throw new TypeError("missing window specification");
             breaker = new WindowOperator(
               windowSpec,
-              { ...shared, stopped: () => stops.some((stop) => stop()) },
+              {
+                ...shared,
+                stopped: () => stops.some((stop) => stop()),
+                retireVarlen: () => context.arena.retireVarlen(),
+                ...(context.resolveInitPlan === undefined
+                  ? {}
+                  : { resolveInitPlan: context.resolveInitPlan }),
+              },
               output,
             );
           }
@@ -4646,9 +4677,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 : [...lk.types, ...rk.types];
           // Isolate variable join-key expression arenas and step loans from HashJoin's grant so
           // HashJoin allocations into `grant.extra` can never collide with a key step loan's repay().
-          const keyArena = hasVariableKey
-            ? new OutputArena(context.arena.charge, BATCH_ROWS)
-            : null;
+          const keyCharge = hasVariableKey ? new KeyStepCharge(context.arena.charge) : null;
+          const keyArena = keyCharge !== null ? new OutputArena(keyCharge, BATCH_ROWS) : null;
           const keyRowHost =
             keyArena !== null
               ? new RowExpressionHost(keyArena, {
@@ -4660,6 +4690,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           const setKeyGrant = (dedicated: Grant) => {
             keyGrant = dedicated;
             keyRowHost?.useVariableGrant(dedicated);
+            keyCharge?.useGrant(dedicated);
           };
           const keyProgress =
             runtime !== undefined && grant !== null && keyRowHost !== null
@@ -5451,6 +5482,26 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               return 0;
             }
             return resultColumnBytes.get(source)?.get(column) ?? null;
+          },
+          saved(id, column) {
+            const cut = phases.get(runtime)?.resume;
+            if (cut?.kind !== "aggregate" || cut.rel !== id) return undefined;
+            const planner = aggregatePlanners.get(id);
+            const columns = cut.phase.columnBytes;
+            if (!planner || !columns) return undefined;
+            const key = planner.rel.groupBy[column];
+            if (key !== undefined) {
+              const bytes = columns[key];
+              return bytes !== undefined && bytes >= 0 ? bytes : undefined;
+            }
+            const callIndex = column - planner.rel.groupBy.length;
+            const call = planner.rel.aggregates[callIndex];
+            if (call && (call.fn === "min" || call.fn === "max") && call.args[0]?.op === "column") {
+              const bytes = columns[call.args[0].index];
+              const savedCall = cut.phase.callBytes?.[callIndex] ?? 0;
+              return bytes !== undefined && bytes >= 0 ? Math.max(bytes, savedCall) : undefined;
+            }
+            return undefined;
           },
         });
         if (width === null) return null;
@@ -6430,7 +6481,23 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 aggregateChoices.get(runtime)?.set(cut.rel, restore);
                 const planner = aggregatePlanners.get(cut.rel);
                 if (planner)
-                  runtime.aggregateProgress(cut.rel, restore.kind, aggregateLayout(planner.rel));
+                  runtime.aggregateProgress(
+                    cut.rel,
+                    restore.kind,
+                    aggregateProgressLayout(
+                      planner.rel,
+                      (source, column) =>
+                        boundedSourceRows.get(sourceOf(source))?.get(column) ?? null,
+                      cut.phase.columnBytes === undefined
+                        ? undefined
+                        : {
+                            columns: cut.phase.columnBytes,
+                            ...(cut.phase.callBytes === undefined
+                              ? {}
+                              : { calls: cut.phase.callBytes }),
+                          },
+                    ),
+                  );
               }
               semanticActive = remaining;
               configureJson(next, cut);
@@ -6541,12 +6608,21 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         runtime.sizingBytes,
         runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ?? Infinity,
       );
+    /** What to run in place of a recipe over what admission can ever grant, if there is anything. */
+    const smallerProgram = (least: () => number, other: Program | null): Program | null => {
+      const smaller = options.spooled ?? other;
+      // Most statements have neither, and `servableCap` is not cheap.
+      if (smaller === null && !expansionTightens(runtime)) return null;
+      if (least() <= servableCap()) return null;
+      if (smaller === null) tightenExpansion(runtime);
+      return smaller ?? genericProgram;
+    };
     if (sources.length === 0) {
       for (const entry of entries) entry.minimum += fts.extra(runtime, entry.rel.id);
 
       runtime.readMinimum(0, 0, expansionProgressBytes(runtime, 0));
-      if (options.spooled !== undefined && expansionMinimumBytes(runtime, entries) > servableCap())
-        return options.spooled(runtime, sink);
+      const smaller = smallerProgram(() => expansionMinimumBytes(runtime, entries), null);
+      if (smaller !== null) return smaller(runtime, sink);
       if (!hasJson) return execute();
       const width = jsonConstants + 1;
       // Literal documents also bound result copies; no storage read contributes that size.
@@ -7203,12 +7279,14 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       // The optional recipe must fit what admission can ever grant this statement
       // (`servableNow`: the cap less lifetime holdings), not only the nominal cap. Above that
       // it would be refused where the ordinary recipe is served.
-      const smaller = options.spooled ?? (aggregatePlanners.size === 0 ? fallback : null);
-      const least =
-        options.spooled === undefined
-          ? runtime.minimumBytes(entries)
-          : expansionMinimumBytes(runtime, entries);
-      if (smaller !== null && least > servableCap()) {
+      const smaller = smallerProgram(
+        () =>
+          options.spooled === undefined
+            ? runtime.minimumBytes(entries)
+            : expansionMinimumBytes(runtime, entries),
+        aggregatePlanners.size === 0 ? fallback : null,
+      );
+      if (smaller !== null) {
         runtime.sourceBounds(new Map());
         runtime.readMinimum(0, 0);
         return yield* readValue(smaller(runtime, sink));
@@ -7539,6 +7617,10 @@ function exprContainsVolatile(expr: ScalarExpr, volatileInitSlots?: ReadonlySet<
       (node.op === "param" && volatileInitSlots?.has(node.slot) === true) ||
       (node.op === "call" && VOLATILE_OR_SEQUENCE_FUNCTIONS.has(node.fn)),
   );
+}
+
+function readsSlot(expr: ScalarExpr, slot: number): boolean {
+  return visitScalarExpr(expr, (node) => node.op === "param" && node.slot === slot);
 }
 
 function collectExprColumns(expr: ScalarExpr, out: Set<number>): void {

@@ -8,13 +8,22 @@ import { PostgresPair } from "./postgres-pair.test-support.js";
 const count = fc.constantFrom(
   ...["NULL", "NULL", "0", "1", "2", "5", "+3", "0.4", "0.5", "1.5", "2.5", "1e1", "100001"],
   ...["250000000", "9223372036854775807", "9223372036854775808", "-0", "-0.4", "-0.5", "-1"],
+  "-9223372036854775808",
 );
-const tail = fc.record({
+const written = fc.record({
   limit: fc.option(fc.oneof(count, fc.constantFrom("ALL", "$1")), { nil: null, freq: 5 }),
   offset: fc.option(fc.oneof(count, fc.constant("$2")), { nil: null }),
   form: fc.constantFrom("LIMIT", "LIMIT", "FETCH", "TIES"),
   offsetFirst: fc.boolean(),
 });
+/** A NULL count that WITH TIES refuses, beside an OFFSET that is refused too, or is not. */
+const nullTies = fc.record({
+  limit: fc.constant("NULL"),
+  offset: fc.constantFrom("9223372036854775808", "1e30", "-9223372036854775809", "-1", "1", null),
+  form: fc.constant("TIES"),
+  offsetFirst: fc.boolean(),
+});
+const tail = fc.oneof({ weight: 60, arbitrary: written }, { weight: 1, arbitrary: nullTies });
 const parameter = fc.constantFrom(null, 0, 1, 3, 200_000, -1);
 
 const seeds = seedsFor("next-row-count", [0x8d01, 0x8d02]);
@@ -66,6 +75,8 @@ it.each(seeds)(
             );
             if (code !== null) {
               reach.reach(code);
+              if (code === "2201W" && limit === "NULL" && Math.abs(Number(offset)) >= 2 ** 63)
+                reach.reach("a NULL count before an OFFSET out of range");
               return;
             }
             if (limit !== null) reach.reach(`${fetch ? form : "LIMIT"} ${limit}`);
@@ -73,7 +84,7 @@ it.each(seeds)(
             if (rows !== "" && skip !== "" && offsetFirst) reach.reach("OFFSET first");
           },
         ),
-        { seed, numRuns: 1500 },
+        { seed, numRuns: 3000 },
       );
       reach.assertReached();
     } finally {

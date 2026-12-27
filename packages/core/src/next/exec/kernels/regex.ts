@@ -245,6 +245,56 @@ function nodeHasGroup(node: Node): boolean {
   }
 }
 
+/** A part every match of which has the same number of characters: one, or none. */
+const fixedWidth = ({ kind }: Node): boolean => kind === "character" || kind === "assert";
+
+/**
+ * The tree PostgreSQL divides a match by. Its parser (`parsebranch` in regcomp.c) keeps neighbours
+ * without a group as one part of a sequence, and that part takes the longest text it can as a
+ * whole: in `a*(?:ab)?(b)?` the first two take "ab" together, where one by one `a*` would take "a"
+ * and leave "b" to the group. A part repeated `{0}` matches nothing, sets no group, and does not
+ * stand between its neighbours.
+ *
+ * Only neighbours between two parts whose width varies are joined. Beside a part of fixed width
+ * the longest whole and the longest first part are the same division.
+ */
+function joinUngrouped(node: Node): Node {
+  switch (node.kind) {
+    case "character":
+    case "assert":
+      return node;
+    case "group":
+    case "repeat":
+      return { ...node, child: joinUngrouped(node.child) };
+    case "alternative":
+      return { kind: "alternative", children: node.children.map(joinUngrouped) };
+    case "sequence": {
+      const children: Node[] = [];
+      let run: Node[] = [];
+      const endRun = (): void => {
+        const fixed = run.map(fixedWidth),
+          first = fixed.indexOf(false),
+          last = fixed.lastIndexOf(false);
+        const joined: Node = { kind: "sequence", children: run.slice(first, last + 1) };
+        const parts =
+          first === last ? run : run.slice(0, first).concat(joined, run.slice(last + 1));
+        for (const part of parts) children.push(part);
+        run = [];
+      };
+      for (const part of node.children) {
+        if (part.kind === "repeat" && part.max === 0) continue;
+        const joined = joinUngrouped(part);
+        if (nodeHasGroup(joined)) {
+          endRun();
+          children.push(joined);
+        } else run.push(joined);
+      }
+      endRun();
+      return { kind: "sequence", children };
+    }
+  }
+}
+
 function compileNfa(
   root: Node,
   withGroups: boolean,
@@ -1068,6 +1118,7 @@ export class PosixRegex {
     }
 
     this.groupCount = groups;
+    if (groups > 0) root = joinUngrouped(root);
     this.#root = root;
     this.#slots = 2 * (groups + 1);
     const compiled = compileNfa(root, true);

@@ -6,7 +6,10 @@
  * Law: PostgreSQL's rows, row order of an append-only table, row counts and SQLSTATEs. A FOR EACH
  * ROW trigger fires once per row, in row order, and each firing sees what the earlier ones wrote:
  * `trace` columns keep that order, counters and conditions depend on it, and the first row that
- * fails decides the error. A failed statement leaves nothing behind.
+ * fails decides the error. A failed statement leaves nothing behind. PostgreSQL plans each body
+ * without its values (`plan_cache_mode`): with them, it fails while it plans on an expression that
+ * no row would ever need, and its documentation (4.2.14) calls such early evaluation an artefact of
+ * planning.
  *
  * Generated: the triggers (timing, event, one to three bodies each, conditions), the foreign key's
  * action, the batch size, the rows, a generated column of a table they write, subqueries of a
@@ -39,6 +42,7 @@ afterAll(() => {
 let pg: PGlite;
 beforeAll(async () => {
   pg = await PGlite.create();
+  await pg.exec("SET plan_cache_mode = force_generic_plan");
 }, 60_000);
 afterAll(() => pg.close());
 afterEach(() => {
@@ -232,10 +236,9 @@ for (const seed of seedsFor("next-trigger-batches", [0x7b01, 0x7b02, 0x7b03, 0x7
               states: [...update, "condition on the event alone"],
             };
           case 10:
-            // (Over a column of the target: PostgreSQL folds a division of constants, and so
-            // refuses it, before it looks whether a row is there at all.)
+            // (It fails only where the key finds a row.)
             return {
-              sql: `UPDATE stats SET total = total + (n + 100 - n) / (${at("v")} - 7), ${trace} ${key}`,
+              sql: `UPDATE stats SET total = total + 100 / (${at("v")} - 7), ${trace} ${key}`,
               states: update,
             };
           case 11:

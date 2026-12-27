@@ -49,12 +49,57 @@ const SUITES: Suite[] = [
   },
   { name: "next-plain-input", file: "packages/core/src/next/testing/plain-input.test.ts" },
   {
+    name: "next-quoted-names",
+    file: "packages/core/src/next/testing/quoted-names-pglite.test.ts",
+  },
+  {
+    name: "next-quoted-schema-names",
+    file: "packages/core/src/next/testing/quoted-names-pglite.test.ts",
+  },
+  { name: "next-kysely-names", file: "packages/kysely/src/quoted-names-pglite.test.ts" },
+  { name: "next-regex", file: "packages/core/src/next/testing/regex-pglite.test.ts" },
+  { name: "next-regex-bytes", file: "packages/core/src/next/exec/kernels/regex-bytes.test.ts" },
+  { name: "next-row-count", file: "packages/core/src/next/testing/row-count-pglite.test.ts" },
+  {
+    name: "next-subquery-forms-live",
+    file: "packages/core/src/next/testing/subquery-forms-pglite.test.ts",
+  },
+  {
+    name: "next-catalog-expression-types",
+    file: "packages/core/src/next/testing/catalog-expression-types.test.ts",
+  },
+  {
+    name: "next-executor-late-sort",
+    file: "packages/core/src/next/testing/executor-late-sort.test.ts",
+  },
+  {
+    name: "next-follow-nested-after",
+    file: "packages/core/src/next/testing/body-follow-nested-after.test.ts",
+  },
+  {
+    name: "next-live-queries-generated",
+    file: "packages/core/src/next/testing/live-queries-generated.test.ts",
+  },
+  { name: "next-native-credit", file: "packages/core/src/next/memory/native-credit.test.ts" },
+  {
     name: "next-referential-batches",
     file: "packages/core/src/next/testing/referential-batches-pglite.test.ts",
   },
   {
+    name: "next-referential-first-rule",
+    file: "packages/core/src/next/testing/referential-first-rule-pglite.test.ts",
+  },
+  {
     name: "next-referential-order",
     file: "packages/core/src/next/testing/referential-order-pglite.test.ts",
+  },
+  {
+    name: "next-merge-children",
+    file: "packages/core/src/next/testing/merge-children-pglite.test.ts",
+  },
+  {
+    name: "next-trigger-body-rows",
+    file: "packages/core/src/next/testing/trigger-body-rows-pglite.test.ts",
   },
   { name: "next-shared-rows", file: "packages/core/src/next/testing/shared-rows-pglite.test.ts" },
   { name: "next-to-char", file: "packages/core/src/next/testing/to-char-pglite.test.ts" },

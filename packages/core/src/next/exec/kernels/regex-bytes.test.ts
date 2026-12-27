@@ -46,15 +46,50 @@ const times = fc.constantFrom(
   "{2,}",
   "{0}",
 );
-const { pattern } = fc.letrec<{ pattern: string; branch: string; piece: string }>((tie) => ({
+/** A pattern, and how many instructions its program has before the last one, which matches. */
+interface Sized {
+  readonly source: string;
+  readonly size: number;
+}
+/** The most instructions a program may have and get automata (regex-dfa.ts). */
+const MOST_INSTRUCTIONS = 1024;
+/** The fewest and the most times of each quantifier. */
+const TIMES: Readonly<Record<string, readonly [number, number]>> = {
+  "": [1, 1],
+  "*": [0, Infinity],
+  "+": [1, Infinity],
+  "?": [0, 1],
+  "{2}": [2, 2],
+  "{0,2}": [0, 2],
+  "{1,3}": [1, 3],
+  "{2,}": [2, Infinity],
+  "{0}": [0, 0],
+};
+/** `source` repeated: a copy for each time it must match, then a choice with each further copy. */
+function repeated(source: string, size: number, quantifier: string): Sized {
+  const [least, most] = TIMES[quantifier] ?? [1, 1];
+  const further = most === Infinity ? 1 : most - least;
+  return { source: source + quantifier, size: least * size + further * (size + 1) };
+}
+const joined = (parts: readonly Sized[], between: string, choices: number): Sized => ({
+  source: parts.map(({ source }) => source).join(between),
+  size: parts.reduce((sum, { size }) => sum + size, choices),
+});
+const { pattern } = fc.letrec<{ pattern: Sized; branch: Sized; piece: Sized }>((tie) => ({
   piece: fc.oneof(
     { maxDepth: 3, withCrossShrink: true },
-    fc.tuple(atom, times).map(([a, t]) => (/^([$^]|\\[ymMAZ])$/u.test(a) ? a : a + t)),
-    fc.tuple(tie("pattern"), times).map(([p, t]) => `(${p})${t}`),
-    fc.tuple(tie("pattern"), times).map(([p, t]) => `(?:${p})${t}`),
+    fc
+      .tuple(atom, times)
+      .map(([a, t]) => repeated(a, a === "(?:)" ? 0 : 1, /^([$^]|\\[ymMAZ])$/u.test(a) ? "" : t)),
+    fc.tuple(tie("pattern"), times).map(([p, t]) => repeated(`(${p.source})`, p.size, t)),
+    fc.tuple(tie("pattern"), times).map(([p, t]) => repeated(`(?:${p.source})`, p.size, t)),
   ),
-  branch: fc.array(tie("piece"), { minLength: 1, maxLength: 4 }).map((parts) => parts.join("")),
-  pattern: fc.array(tie("branch"), { minLength: 1, maxLength: 2 }).map((parts) => parts.join("|")),
+  branch: fc
+    .array(tie("piece"), { minLength: 1, maxLength: 4 })
+    .map((parts) => joined(parts, "", 0)),
+  pattern: fc
+    .array(tie("branch"), { minLength: 1, maxLength: 2 })
+    .map((parts) => joined(parts, "|", parts.length - 1)),
 }));
 /** `é` and `ǩ` end in the same byte of a code point. */
 const value = fc
@@ -77,12 +112,14 @@ it.each(seedsFor("next-regex-bytes", [0x2e61, 0x2e62]))(
         pattern,
         fc.constantFrom("", "", "i", "n", "w"),
         fc.array(value, { minLength: 1, maxLength: 6 }),
-        (source, flags, values) => {
+        ({ source, size }, flags, values) => {
           reach.beginHistory();
           const regex = new PosixRegex(source, flags),
             matcher = automataIfAny(regex);
+          // Only a program beyond the limit has no automata.
+          expect(matcher === null, source).toBe(size + 1 > MOST_INSTRUCTIONS);
           if (matcher === null) {
-            refusals++;
+            reach.reach("program too long");
             return;
           }
           for (const input of values) {

@@ -173,6 +173,13 @@ async function openTab(
   };
 }
 
+/**
+ * Firefox logs a load that a page's end cut short, Playwright's own worker script among them: a
+ * crash that lands while a worker starts reports that script, whatever the page did.
+ */
+const PLAYWRIGHT_WORKER_ERROR =
+  '[JavaScript Error: "NS_BINDING_ABORTED: " {file: "chrome://juggler/';
+
 for (const store of ["indexeddb", "opfs"] as const satisfies readonly StoreKind[]) {
   for (const campaign of ["complete", "crash"] as const) {
     test(`${store}: the ${campaign} seeded interaction plan holds across real tabs`, async ({
@@ -191,7 +198,7 @@ for (const store of ["indexeddb", "opfs"] as const satisfies readonly StoreKind[
         open: async () => {
           const page = await storageContext.newPage();
           page.on("console", (message) => {
-            if (message.type() === "error") {
+            if (message.type() === "error" && !message.text().startsWith(PLAYWRIGHT_WORKER_ERROR)) {
               pageDiagnostics.push({ source: "console", message: message.text() });
             }
           });

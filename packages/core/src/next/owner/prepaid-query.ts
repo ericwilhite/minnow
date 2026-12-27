@@ -59,7 +59,15 @@ export class PrepaidQueryGovernor implements MemoryGovernor {
   #stop: AbortController;
   #closing: Promise<void> | null = null;
   readonly #signal: AbortSignal;
-  constructor(readonly scope: PrepaidQueryScope) {
+  #refusedBytes = 0;
+  /**
+   * `floor`: source bytes to have before the first producer starts, where an earlier run of the
+   * same query was refused a required step (`refusedBytes`).
+   */
+  constructor(
+    readonly scope: PrepaidQueryScope,
+    readonly floor = 0,
+  ) {
     scope.signal.throwIfAborted();
     if (!scope.metadata.allocate(PREPAID_QUERY_BYTES))
       throw new RangeError("Native query metadata must be admitted");
@@ -75,6 +83,13 @@ export class PrepaidQueryGovernor implements MemoryGovernor {
   }
   get capBytes() {
     return this.scope.governor.capBytes;
+  }
+  /** The source bytes the query needed at once when a required step was refused; 0 if none was. */
+  get refusedBytes(): number {
+    return this.#refusedBytes;
+  }
+  refused(missing: number): void {
+    this.#refusedBytes = Math.max(this.#refusedBytes, size(this.#held + missing));
   }
   get sizingBytes() {
     return this.scope.sizingBytes?.() ?? this.scope.governor.capBytes;
@@ -197,11 +212,12 @@ export class PrepaidQueryGovernor implements MemoryGovernor {
       try {
         this.#check(signal);
         linked.check();
-        if (this.scope.source.held - this.scope.source.allocated < total) {
+        const wanted = this.#held === 0 ? Math.max(total, this.floor) : total;
+        if (this.scope.source.held - this.scope.source.allocated < wanted) {
           // Source recipes or phase metadata can be retained, but a live producer cannot
           // request another working set while keeping its admitted minimum.
           if (this.#held !== 0) throw new TypeError("Native producer must retire before admission");
-          await this.scope.prepare(total, signal);
+          await this.scope.prepare(wanted, signal);
           this.#check(signal);
           linked.check();
         }
@@ -341,8 +357,11 @@ class PrepaidShare implements Grant {
     signal?.throwIfAborted();
     return this.#held - this.#used >= bytes || this.tryGrow(bytes - (this.#held - this.#used));
   }
-  reclaimRoom(bytes: number, signal?: AbortSignal): Promise<boolean> {
-    return this.makeRoom(bytes, signal);
+  async reclaimRoom(bytes: number, signal?: AbortSignal, required = false): Promise<boolean> {
+    if (await this.makeRoom(bytes, signal)) return true;
+    if (required && this.source && this.spillable && !this.#closed)
+      this.owner.refused(bytes - (this.#held - this.#used));
+    return false;
   }
   release(bytes: number): void {
     size(bytes);

@@ -568,6 +568,32 @@ export class QueryRuntime {
   setHasMemorySegmentScan(value: boolean): void {
     this.#hasMemorySegmentScan = value;
   }
+  /** Bytes this runtime currently holds for unpublished memory segments that a flush can release. */
+  get memoryScanHeldBytes(): number {
+    let bytes = 0;
+    let hasLiveMemoryScan = false;
+    if (this.#readBounds !== null && this.#operatorGrants !== null) {
+      const seen = new Set<Grant>();
+      for (const [id, bound] of this.#readBounds) {
+        if (bound.hasMemorySegment !== true) continue;
+        const grants = this.#operatorGrants.get(id);
+        if (grants === undefined) continue;
+        for (const grant of grants) {
+          for (const account of accountsOf(grant)) {
+            if (seen.has(account)) continue;
+            seen.add(account);
+            if (account.held > 0) {
+              bytes += account.held;
+              hasLiveMemoryScan = true;
+            }
+          }
+        }
+      }
+    }
+    if (hasLiveMemoryScan && this.#readStep !== null) bytes += this.#readBytes;
+    if (this.#recipeGrants !== null) for (const grant of this.#recipeGrants) bytes += grant.held;
+    return bytes;
+  }
   /** Smaller result minima return credit to shared admission. Keep speculative
    * operator growth at its previous target instead of spending that saving on
    * a larger failed projection/hash attempt. No credit is held here: other
@@ -628,6 +654,46 @@ export class QueryRuntime {
     )
       return null;
     return await grant.borrowRequired(missing, signal);
+  }
+  /**
+   * Waits for what `grant` lacks of `bytes` for a required step of a write or of a query that runs
+   * for one, as the write's row reads do: beside all that the statement keeps, and refused where
+   * nothing could serve it. False then, and for a read outside a write, which starts over instead
+   * (`owner/starting-over.ts`).
+   */
+  async waitForRequiredStep(grant: Grant, bytes: number): Promise<boolean> {
+    if (writerOf(this.request) === null) return false;
+    const { statement } = this.request;
+    const account = accountOf(grant);
+    if (allocatableFree(grant) >= bytes) return true;
+    // What is free here would be asked back while this waits: it is given back now and waited for
+    // with the rest.
+    releaseIdle(account);
+    const minimumBytes = bytes - allocatableFree(grant);
+    const { label } = grant;
+    const start = performance.now();
+    let credit: Grant | undefined;
+    try {
+      [credit] = await this.governor.admitGroup({
+        label,
+        grants: [{ label, minimumBytes, spillable: false }],
+        signal: this.signal,
+        holdings: () => statement?.waitingHoldings?.() ?? this.heldWhileWaiting(),
+      });
+      // Moving the credit and closing its grant serve the queue, which asks for idle memory.
+      account.keepForStep?.();
+      return (
+        credit !== undefined &&
+        this.governor.transferCredit(credit, account, minimumBytes) &&
+        allocatableFree(grant) >= bytes
+      );
+    } catch (error) {
+      if (error instanceof MemoryAdmissionError) return false;
+      throw error;
+    } finally {
+      credit?.close();
+      this.#wait += performance.now() - start;
+    }
   }
   /**
    * The capacity this query sizes its working set for: batch targets, operator minima and the
@@ -2302,24 +2368,16 @@ export class QueryRuntime {
 
   /** Bytes currently held by this statement's own accounted grants (and lent writer, if any). */
   get ownHeldBytes(): number {
-    const holdings = this.waitingHoldings();
-    const seen = new Set<Grant>();
-    let total = 0;
-    for (const grant of holdings.grants) {
-      if (!seen.has(grant)) {
-        seen.add(grant);
-        total += grant.held;
-      }
-    }
-    if (holdings.lent !== undefined) {
-      for (const grant of holdings.lent.grants) {
-        if (!seen.has(grant)) {
-          seen.add(grant);
-          total += grant.held;
-        }
-      }
-    }
-    return total;
+    const { grants, lent } = this.waitingHoldings();
+    return heldBy(new Set([...grants, ...(lent?.grants ?? [])]));
+  }
+
+  /** `ownHeldBytes` without the writer's, which a write counts by itself, but with the space only
+   * this statement's snapshot keeps. */
+  get ownGrantHeldBytes(): number {
+    const { grants, pins } = this.waitingHoldings();
+    const set = pins?.();
+    return heldBy(new Set(grants)) + (set === undefined ? 0 : Math.max(0, set.space.union([set])));
   }
 
   /** The result grant is tracked but survives pipeline disposal until result delivery. */
@@ -2700,7 +2758,9 @@ export class QueryRuntime {
         )
           return Promise.resolve(false);
         const before = grant.held;
-        return reclaim.call(grant, bytes, signal, required).then((ok) => {
+        return reclaim.call(grant, bytes, signal, required).then(async (freed) => {
+          const waits = !freed && required === true && account && this.#requiredStepDepth === 0;
+          const ok = freed || (waits && (await this.waitForRequiredStep(grant, bytes)));
           if (grant.held !== before) observe();
           return ok;
         });
@@ -2716,6 +2776,13 @@ export class QueryRuntime {
     };
     observe();
   }
+}
+
+/** The grant that holds what a step allocates from `grant`. */
+function accountOf(grant: Grant): Grant {
+  let account = grant;
+  while (account instanceof DeferredGrant && account.inner !== null) account = account.inner;
+  return account instanceof ReservedGrant ? account.extra : account;
 }
 
 /**
@@ -3438,8 +3505,16 @@ export function initPlanRequest(
       if (value !== undefined) subParameters.push(value);
     }
   }
+  const { statement } = parent.request;
   return {
     ...baseRequest,
+    ...(statement === null
+      ? {}
+      : {
+          // It runs for the write, and waits as the write does: beside all that it keeps.
+          writerHoldings: () => writerOf(parent.request),
+          outerGrants: () => [...(statement.waitingHoldings?.().grants ?? [])],
+        }),
     parameters: subParameters,
     snapshot: parent.view,
     statement: null,
@@ -3598,6 +3673,12 @@ export async function runInnerPlan(
   }
 }
 
+function heldBy(grants: ReadonlySet<Grant>): number {
+  let bytes = 0;
+  for (const grant of grants) bytes += grant.held;
+  return bytes;
+}
+
 export const memoryExceeded = (message: string) =>
   new ExecutionError(`${message}: out of memory`, "MINNOW_MEMORY_EXCEEDED", "53200");
 
@@ -3654,13 +3735,14 @@ export function throwExpressionAdmissionError(
   );
   const available = Math.min(physicalFree, ordinaryFree + effectiveProgress);
   const boundedBlocked = !allowBoundedExtra && grant instanceof ReservedGrant && grant.bounded;
+  const flushReclaimable = flushServes ? runtime.memoryScanHeldBytes : 0;
   if (
     boundedBlocked ||
     ownNeed > grantCap ||
     statementFloor > grantCap ||
     (otherWork === 0 && evictableCache === 0) ||
-    (!flushServes &&
-      (ownStatementNeed > grantCap || available + evictableCache + otherWork < borrowBytes))
+    ownStatementNeed - flushReclaimable > grantCap ||
+    available + evictableCache + otherWork + flushReclaimable < borrowBytes
   ) {
     if (!boundedBlocked && passing > 0) {
       const permanentWithoutPassing = Math.max(0, permanent - passing);
@@ -3675,9 +3757,8 @@ export function throwExpressionAdmissionError(
       if (
         ownNeed <= grantCapWithoutPassing &&
         statementFloor <= grantCapWithoutPassing &&
-        (flushServes ||
-          (ownStatementNeed <= grantCapWithoutPassing &&
-            available + evictableCache + otherWork + passing >= borrowBytes))
+        ownStatementNeed - flushReclaimable <= grantCapWithoutPassing &&
+        available + evictableCache + otherWork + flushReclaimable + passing >= borrowBytes
       ) {
         throw new MemoryAdmissionError(label, bytes, available, STORAGE_FULL_HOLDS);
       }

@@ -671,13 +671,13 @@
   },
   {
     "file": "query.ts",
-    "message": "bigint out of range",
-    "state": "22003"
+    "message": "row count cannot be null in FETCH FIRST ... WITH TIES clause",
+    "state": "2201W"
   },
   {
     "file": "query.ts",
-    "message": "row count cannot be null in FETCH FIRST ... WITH TIES clause",
-    "state": "2201W"
+    "message": "bigint out of range",
+    "state": "22003"
   },
   {
     "file": "query.ts",

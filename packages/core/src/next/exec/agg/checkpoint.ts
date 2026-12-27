@@ -25,13 +25,25 @@ export class GroupCheckpoint {
   readonly #states = new Map<number, Lane>();
   readonly #members = new Map<number, Lane>();
   readonly #values = new Map<number, Lane>();
+  readonly #keyBytes: Float64Array;
+  readonly #callBytes = new Map<number, number>();
   #groups = 0;
   #written = false;
   calls: readonly CheckpointCall[] = [];
   constructor(
     readonly directory: TapeDirectory,
     readonly keyCount: number,
-  ) {}
+  ) {
+    this.#keyBytes = new Float64Array(keyCount);
+  }
+  /** Widest saved grouping key at position `c`. */
+  keyBytes(c: number): number {
+    return this.#keyBytes[c] ?? 0;
+  }
+  /** Widest saved state or membership row payload for aggregate call `call`. */
+  callBytes(call: number): number {
+    return this.#callBytes.get(call) ?? 0;
+  }
   #lane(map: Map<number, Lane>, call: number): Lane {
     let lane = map.get(call);
     if (!lane) {
@@ -44,8 +56,11 @@ export class GroupCheckpoint {
     const keys = hash.groupTable;
     if (this.keyCount > 0 && !keys) throw new Error("Missing checkpoint keys");
     if (keys)
-      for (let c = 0; c < this.keyCount; c++)
-        row.value(keys.keyBytes(c, group, 1), () => keys.emitKey(c, group, 1));
+      for (let c = 0; c < this.keyCount; c++) {
+        const bytes = keys.keyBytes(c, group, 1);
+        if (bytes > (this.#keyBytes[c] ?? 0)) this.#keyBytes[c] = bytes;
+        row.value(bytes, () => keys.emitKey(c, group, 1));
+      }
   }
   async #append(lane: Lane, row: StateRow): Promise<void> {
     const io = this.directory.io;
@@ -68,19 +83,28 @@ export class GroupCheckpoint {
     if (!lane.tape.write) throw new Error("Missing checkpoint writer");
     await lane.tape.write(page, 1);
   }
-  async #row(charge: ByteCharge, fill: (row: StateRow) => void, lane: Lane): Promise<void> {
+  async #row(
+    charge: ByteCharge,
+    fill: (row: StateRow) => void,
+    lane: Lane,
+    call = -1,
+  ): Promise<void> {
     const io = this.directory.io;
     // Release the previous page's temporary capacity BEFORE measuring the next row.
     io.pages.shrinkIf(true);
     io.pool.settle();
     const measured = new StateRow(charge, true);
     let bytes: number;
+    let payloadBytes: number;
     try {
       fill(measured);
       bytes = measured.byteLength;
+      payloadBytes = measured.payloadBytes;
     } finally {
       measured.close();
     }
+    if (call >= 0 && payloadBytes > (this.#callBytes.get(call) ?? 0))
+      this.#callBytes.set(call, payloadBytes);
     // Complete native row + encoding/page growth + field/buffer headers. The numeric
     // inspection scratch was charged even during measurement; emitters were not called.
     await io.need(3 * bytes + 65536);
@@ -170,9 +194,11 @@ export class GroupCheckpoint {
         } finally {
           measured.close();
         }
+        if (item.call >= 0 && payloadBytes > (this.#callBytes.get(item.call) ?? 0))
+          this.#callBytes.set(item.call, payloadBytes);
         if (payloadBytes > BATCH_ROW_MAX_BYTES) {
           await flushAndClose();
-          await this.#row(charge, item.fill, lane);
+          await this.#row(charge, item.fill, lane, item.call);
           activeCall = item.call;
           activeLane = lane;
           continue;
@@ -221,6 +247,7 @@ export class GroupCheckpoint {
             if (call >= 0) hash.saveCall(call, group, row);
           },
           lane,
+          call,
         );
       }
     }

@@ -45,6 +45,7 @@ import { OwnedAdminReply } from "./admin-reply.js";
  * ledger (`endSession`).
  */
 import { RequestExpiredError, SessionLostError, DatabaseReplacedError } from "../errors.js";
+import { Fifo } from "../fifo.js";
 import { LIVENESS_IDLE_RELEASE_MS } from "./election.js";
 import { beginTask } from "../exec/pipeline.js";
 import { QueryCancelledError } from "../exec/errors.js";
@@ -198,7 +199,7 @@ interface Stream {
   readonly results: ResultStream;
   readonly session: number | null;
   /** Posted, unreleased, in sequence order (retains no payload buffers). */
-  readonly posted: PostedFrame[];
+  readonly posted: Fifo<PostedFrame>;
   finished: boolean;
   live: boolean;
   lastActivityMs: number;
@@ -681,7 +682,7 @@ class Connection {
       if (running.run?.reachedCommit !== true) this.#abortRunning(running, running.lost);
     }
     for (const [seq, stream] of this.#streams) {
-      for (const frame of stream.posted.splice(0)) frame.release();
+      for (const frame of stream.posted.takeAll()) frame.release();
       if (this.#running.get(seq)?.run?.reachedCommit !== true)
         stream.results.cancel(new SessionLostError("result", seq));
     }
@@ -807,7 +808,7 @@ class Connection {
 
   get outstandingFrames(): number {
     let count = 0;
-    for (const stream of this.#streams.values()) count += stream.posted.length;
+    for (const stream of this.#streams.values()) count += stream.posted.size;
     return count;
   }
 
@@ -2324,7 +2325,7 @@ class Connection {
     if (!request.result.wantRows) for (const frame of run.frames) frame.release();
     const transfer: ArrayBuffer[] = [];
     const payloads: FramePayload[] = [];
-    const posted: PostedFrame[] = [];
+    const posted = new Fifo<PostedFrame>();
     for (const frame of frames) {
       payloads.push(frame.payload);
       posted.push({
@@ -2334,7 +2335,7 @@ class Connection {
       });
       for (const b of frame.transfer) transfer.push(b);
     }
-    if (posted.length > 0)
+    if (posted.size > 0)
       this.#streams.set(request.seq, {
         results: noStream,
         session: request.session,
@@ -2383,7 +2384,7 @@ class Connection {
     const stream: Stream = {
       results: run.results,
       session: running.session,
-      posted: [],
+      posted: new Fifo(),
       finished: false,
       live: running.live,
       lastActivityMs: this.#server.now(),
@@ -2515,7 +2516,7 @@ class Connection {
       if (running.closeEarly) {
         for (const frame of pending) frame.release();
         pending = [];
-        for (const frame of stream.posted.splice(0)) frame.release();
+        for (const frame of stream.posted.takeAll()) frame.release();
         this.#streams.delete(request.seq);
         stream.finished = true;
         this.#finishLedger(request, planned, before, session, outcome, false, null, run);
@@ -2555,7 +2556,7 @@ class Connection {
       if (running.closeEarly) {
         // A cursor closed early: a normal end. The client discarded unread frames, so release all
         // posted frames immediately and remove the stream entry.
-        for (const frame of stream.posted.splice(0)) frame.release();
+        for (const frame of stream.posted.takeAll()) frame.release();
         this.#streams.delete(request.seq);
         run.results.cancel();
         // The session's next request starts once this one ends: only after its run has ended
@@ -2616,9 +2617,9 @@ class Connection {
         error: toWireError(this.#mapError(failure, running)),
       });
       if (running.cancelled) {
-        for (const frame of stream.posted.splice(0)) frame.release();
+        for (const frame of stream.posted.takeAll()) frame.release();
       }
-      if (stream.posted.length === 0) {
+      if (stream.posted.size === 0) {
         this.#streams.delete(request.seq);
         this.#sweepIfNeeded();
         this.#watchIfNeeded();
@@ -2651,7 +2652,7 @@ class Connection {
         bytes: frame.byteLength,
         release: () => frame.release(),
       });
-    if (stream.posted.length === 0) this.#streams.delete(request.seq);
+    if (stream.posted.size === 0) this.#streams.delete(request.seq);
     // A finished stream with frames outstanding stays watched (live) or swept (not live).
     this.#sweepIfNeeded();
     this.#watchIfNeeded();
@@ -2780,7 +2781,7 @@ class Connection {
       // Finished: closing it frees the frames the client will never take.
       const stream = this.#streams.get(target);
       if (stream?.finished === true) {
-        for (const frame of stream.posted.splice(0)) frame.release();
+        for (const frame of stream.posted.takeAll()) frame.release();
         this.#streams.delete(target);
         this.#sweepIfNeeded();
         this.#watchIfNeeded();
@@ -2803,7 +2804,7 @@ class Connection {
     if (close && running.cancelled) {
       const stream = this.#streams.get(target);
       if (stream !== undefined) {
-        for (const frame of stream.posted.splice(0)) frame.release();
+        for (const frame of stream.posted.takeAll()) frame.release();
         if (stream.finished) this.#streams.delete(target);
       }
       this.#sweepIfNeeded();
@@ -2815,7 +2816,7 @@ class Connection {
       running.closeEarly = true;
       const stream = this.#streams.get(target);
       if (stream !== undefined) {
-        for (const frame of stream.posted.splice(0)) frame.release();
+        for (const frame of stream.posted.takeAll()) frame.release();
         stream.results.cancel(new CancelledError());
       }
       this.#sweepIfNeeded();
@@ -2840,10 +2841,16 @@ class Connection {
     const stream = this.#streams.get(target);
     if (stream === undefined) return;
     stream.lastActivityMs = this.#server.now();
-    while (stream.posted.length > 0 && (stream.posted[0]?.sequence ?? Infinity) <= through)
-      stream.posted.shift()?.release();
+    for (
+      let frame = stream.posted.peek();
+      frame !== undefined && frame.sequence <= through;
+      frame = stream.posted.peek()
+    ) {
+      stream.posted.take();
+      frame.release();
+    }
     if (stream.session !== null) this.#sessions.get(stream.session)?.timer.touch();
-    if (stream.finished && stream.posted.length === 0) {
+    if (stream.finished && stream.posted.size === 0) {
       this.#streams.delete(target);
       this.#watchIfNeeded();
     }
@@ -2881,7 +2888,7 @@ class Connection {
     for (const running of this.#running.values()) if (running.live) return true;
     // Frames posted to a live client hold the executor's charge: keep watching until released.
     for (const stream of this.#streams.values())
-      if (stream.live && stream.posted.length > 0) return true;
+      if (stream.live && stream.posted.size > 0) return true;
     // Only a client that declared its lock held is watched for its sessions: an undeclared lock is
     // not held, and its grant would end a healthy client.
     if (this.#livenessHeld)
@@ -2946,7 +2953,7 @@ class Connection {
     if (this.#snapshots?.active === true && !this.#livenessHeld) return true;
     if (this.#streams.size > 0) {
       for (const stream of this.#streams.values()) {
-        if (!stream.live && stream.posted.length > 0) return true;
+        if (!stream.live && stream.posted.size > 0) return true;
       }
     }
     if (this.#inspectionReplies.size > 0) {
@@ -2988,9 +2995,8 @@ class Connection {
     for (const [seq, reply] of this.#inspectionReplies)
       if (!reply.live && now - reply.postedAt >= limit) this.#releaseInspection(seq);
     for (const [seq, stream] of this.#streams) {
-      if (stream.live || stream.posted.length === 0 || now - stream.lastActivityMs < limit)
-        continue;
-      for (const frame of stream.posted.splice(0)) frame.release();
+      if (stream.live || stream.posted.size === 0 || now - stream.lastActivityMs < limit) continue;
+      for (const frame of stream.posted.takeAll()) frame.release();
       const running = this.#running.get(seq);
       // "Nothing took effect" only for a run stopped here before its commit point; a statement
       // that finished or committed may have changed data (an autocommit write's RETURNING).
@@ -3043,7 +3049,7 @@ class Connection {
       this.#abortRunning(running, running.lost);
     }
     for (const [seq, stream] of this.#streams) {
-      for (const frame of stream.posted.splice(0)) frame.release();
+      for (const frame of stream.posted.takeAll()) frame.release();
       const running = this.#running.get(seq);
       if (running?.run?.reachedCommit !== true)
         stream.results.cancel(

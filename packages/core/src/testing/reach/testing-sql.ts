@@ -376,7 +376,6 @@ export const KEY_SHIFT_REACH = [
   "two foreign keys over two columns",
   "a grandchild",
   "a trigger",
-  "refused by the child's own key, parent by parent",
   "two keys over one column",
   "two keys that share a column",
   "a row that two keys change",
@@ -386,6 +385,66 @@ export const KEY_SHIFT_REACH = [
   "accepted by PostgreSQL, with a trigger",
   "refused by PostgreSQL, with a trigger",
   "refused by a unique key",
+] as const;
+
+/** The third test of key-shift-pglite.test.ts: which references followed, beside which rules. */
+export const KEY_FOLLOW_REACH = [
+  "generated text of the parent",
+  "generated NUMERIC of the parent",
+  "generated JSON of the parent",
+  "generated from the key of the parent",
+  "CHECK of the key of the parent",
+  "CHECK that builds text of the parent",
+  "CHECK of a NUMERIC of the parent",
+  "generated text of the child",
+  "generated NUMERIC of the child",
+  "generated JSON of the child",
+  "generated from the key of the child",
+  "CHECK of the key of the child",
+  "CHECK that builds text of the child",
+  "CHECK of a NUMERIC of the child",
+  "NOT ENFORCED",
+  "without a clause",
+  "ON UPDATE CASCADE",
+  "NOT ENFORCED, found by an index",
+  "NOT ENFORCED, found without an index",
+  "references without a parent",
+  "ON UPDATE SET NULL",
+  "ON UPDATE SET DEFAULT",
+  "TEXT key",
+  "INT key",
+  "BIGINT key",
+  "NUMERIC(12,2) key",
+  "UUID key",
+  "DATE key",
+  "stored children",
+  "children in memory",
+  "a small memory limit",
+  "a table that references itself",
+  "text built of a key and a reference to it",
+  "several children",
+  "grandchildren",
+  "a key that is a reference",
+  "more than one write",
+  "long text",
+  "a trigger",
+  "triggers of several tables",
+  "a trigger that fires another",
+  "SQL",
+  "db.update()",
+  "a transaction",
+  "rolled back",
+  "UPDATE",
+  "UPDATE FROM",
+  "MERGE",
+  "UPDATE of no key",
+  "MERGE of no key",
+  "INSERT of no key",
+  "RETURNING",
+  "refused by a CHECK",
+  "together",
+  "ordinary writer",
+  "native commands",
 ] as const;
 
 /** next/testing/trigger-body-rows-pglite.test.ts: bodies whose rows were computed without a query. */
@@ -449,6 +508,46 @@ export const REFERENTIAL_ORDER_REACH = [
   "filtered in chunk",
   "mid-chunk barrier",
   "chunk shrunk",
+] as const;
+
+/** next/testing/merge-children-pglite.test.ts: statements that change parents, and how they end. */
+export const MERGE_CHILDREN_REACH = [
+  "MERGE",
+  "UPDATE",
+  "ON CONFLICT DO UPDATE",
+  "rows that reference themselves",
+  "accepted",
+  "refused",
+  "a trigger of the parent",
+  "more keys changed than one write takes",
+  "deletes and changes parents",
+  "deletes and changes, refused",
+] as const;
+
+/** next/testing/referential-first-rule-pglite.test.ts: the rule named, and by which path. */
+export const REFERENTIAL_FIRST_RULE_REACH = [
+  "UPDATE",
+  "DELETE",
+  "accepted",
+  "refused by RESTRICT",
+  "refused by NOT NULL",
+  "refused by a foreign key",
+  "refused by a unique key",
+  "refused by a CHECK",
+  "grandchildren",
+  "a trigger of the parent",
+  "a later key without its parent in an earlier row",
+  "a moved row that has two references",
+  "two unique keys of the statement's rows",
+  "a row that moves with its parent and sets its other reference: accepted",
+  "a row that moves with its parent and sets its other reference: refused for the other key",
+  "a body writes what an action wrote: accepted",
+  "a body writes what an action wrote: refused for the other key",
+  "a body writes what an action wrote, with a generated reference: accepted",
+  "a body writes what an action wrote, with a generated reference: refused for the other key",
+  "as the engine chooses",
+  "on the ordinary writer",
+  "by native commands",
 ] as const;
 
 export const SORT_ADMISSION_ERROR_REACH = [
@@ -2267,6 +2366,25 @@ export const WINDOW_OFFSET_DEMAND_REACH = [
   "zero demand",
   "error demanded",
   "error after demand",
+  "column offset",
+  "expression offset",
+  "NULL offset",
+  "negative offset",
+  "zero offset",
+  "offset larger than partition",
+  "default error demanded",
+  "default error after demand",
+  "volatile offset with non-volatile default",
+  "non-volatile offset with volatile default",
+  "multiple functions",
+  "multiple partitions",
+  "text values",
+  "numeric values",
+  "spilled cap",
+  "resident cap",
+  "cancelled cursor",
+  "subquery",
+  "error after small partitions",
 ] as const;
 
 /** Partition/order reuse must preserve global ordering and incremental frame demand. */
@@ -2606,6 +2724,10 @@ export const REGEX_REACH = [
   "word boundary",
   "pattern past ASCII",
   "pattern from a column",
+  "parts without a group side by side",
+  "a group repeated no times between them",
+  "a group in a group",
+  "a group repeated",
   "grouping key",
   "spooled plan",
 ] as const;
@@ -5705,7 +5827,7 @@ export const ROW_COUNT_REACH = [
     ].map((count) => `${clause} ${count}`),
   ),
   ...["LIMIT ALL", "LIMIT $1", "FETCH $1", "OFFSET $2", "OFFSET first", "TIES $1"],
-  ...["2201W", "2201X", "22003"],
+  ...["2201W", "2201X", "22003", "a NULL count before an OFFSET out of range"],
 ] as const;
 
 /** next/testing/aggregate-order-pglite.test.ts: each aggregate over each kind of input. */
@@ -6461,4 +6583,70 @@ export const DML_CONFORMANCE_STATES = [
   "batches",
   "refused batches",
   "refused statement",
+] as const;
+
+/** What a drawn name of a table or a column holds. */
+const NAME_KINDS_REACH = [
+  "relation: plain",
+  "relation: dot",
+  "relation: qualified",
+  "relation: space",
+  "relation: quote",
+  "relation: upper case",
+  "column: plain",
+  "column: dot",
+  "column: qualified",
+  "column: space",
+  "column: quote",
+  "column: upper case",
+] as const;
+
+/** The statements and definitions that read quoted names (next/testing/quoted-names-pglite.test.ts). */
+export const QUOTED_NAME_FORMS = [
+  "rows a CHECK refuses",
+  "a CHECK that names no column of its table",
+  "storage opened again",
+  "a column renamed",
+  "columns added and dropped",
+  "an index",
+  "ON CONFLICT",
+  "a foreign key",
+  "a trigger",
+  "a view",
+  "a join",
+  "UPDATE FROM and DELETE USING",
+  "a value from no row",
+  "DISTINCT over groups and windows",
+  "DISTINCT ON",
+  "a window ordered by a qualified name",
+  "an ordered-set aggregate",
+  "a row as JSON",
+  "full text",
+  "grouping sets",
+] as const;
+export const QUOTED_NAMES_REACH = [...QUOTED_NAME_FORMS, ...NAME_KINDS_REACH] as const;
+
+/** The same kinds of names in the schema DSL (next/testing/quoted-names-pglite.test.ts). */
+export const QUOTED_SCHEMA_NAMES_REACH = [
+  "a CHECK refuses a row",
+  "a column added to a stored table",
+  "read by a typed table",
+  ...NAME_KINDS_REACH,
+] as const;
+
+/** And through Kysely's builders (packages/kysely/src/quoted-names-pglite.test.ts). */
+export const KYSELY_NAMES_REACH = [
+  "a CHECK refuses a row",
+  "a conflict",
+  "a join",
+  "relation: plain",
+  "relation: space",
+  "relation: quote",
+  "relation: upper case",
+  "column: plain",
+  "column: dot",
+  "column: qualified",
+  "column: space",
+  "column: quote",
+  "column: upper case",
 ] as const;

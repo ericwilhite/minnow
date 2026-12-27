@@ -51,6 +51,10 @@ const variable = (e: ScalarExpr) =>
 export function aggregateProgressLayout(
   rel: Extract<Rel, { op: "aggregate" }>,
   source?: (id: number, column: number) => number | null,
+  measured?: {
+    readonly columns?: readonly number[];
+    readonly calls?: readonly number[];
+  },
 ): AggregateProgressLayout {
   const column = (input: Rel, index: number): Width => {
     const c = input.output[index];
@@ -125,17 +129,34 @@ export function aggregateProgressLayout(
     }
     return { op: "unknown" };
   };
+  const measuredBytes = (index: number): number | null => {
+    const bytes = measured?.columns?.[index] ?? -1;
+    const type = rel.input.output[index]?.type;
+    return bytes >= 0 && type && simpleAggregateType(type) ? bytes : null;
+  };
+  const input = rel.input.output.map((_, index): Width => {
+    const bytes = measuredBytes(index);
+    return bytes === null ? column(rel.input, index) : { op: "bytes", bytes };
+  });
   return {
     simple: rel.input.output.every((c) => simpleAggregateType(c.type)),
-    input: rel.input.output.map((_, i) => column(rel.input, i)),
-    keys: rel.groupBy.map((i) => column(rel.input, i)),
-    calls: rel.aggregates.map((call) => ({
-      width: call.args[0] ? expr(call.args[0], rel.input) : zero,
-      variable: call.args[0] ? variable(call.args[0]) : false,
-      distinct: externalCallDistinct(call),
-      orderedRestore: externalCallDistinct(call) && call.fn !== "count",
-      minimum: externalCallMinimum(call),
-    })),
+    input,
+    keys: rel.groupBy.map((index) => input[index] ?? { op: "unknown" }),
+    calls: rel.aggregates.map((call, index) => {
+      const arg = call.args[0];
+      const known = arg?.op === "column" ? measuredBytes(arg.index) : null;
+      let width: Width = zero;
+      if (known !== null)
+        width = { op: "bytes", bytes: Math.max(known, measured?.calls?.[index] ?? 0) };
+      else if (arg) width = expr(arg, rel.input);
+      return {
+        width,
+        variable: arg ? variable(arg) : false,
+        distinct: externalCallDistinct(call),
+        orderedRestore: externalCallDistinct(call) && call.fn !== "count",
+        minimum: externalCallMinimum(call),
+      };
+    }),
   };
 }
 function bytes(width: Width, slots: readonly number[] | undefined): number | null {

@@ -269,7 +269,7 @@ export function bindCall(
   args: readonly PhysicalType[],
 ): Extract<Binding, { kernel: CallKernel }> {
   const overloads = FUNCTIONS[fn];
-  const signature = `${fn}(${args.map((type) => sqlTypeOf(type) ?? type.kind).join(", ")})`;
+  const signature = () => `${fn}(${args.map((type) => sqlTypeOf(type) ?? type.kind).join(", ")})`;
   if (overloads === undefined)
     throw new UnsupportedPlanError(`the function ${fn}, which ir/functions.ts does not list`, {
       construct: "function",
@@ -290,7 +290,7 @@ export function bindCall(
     );
   });
   if (overload === undefined)
-    throw new UnsupportedPlanError(`${signature}: no such overload in ir/functions.ts`, {
+    throw new UnsupportedPlanError(`${signature()}: no such overload in ir/functions.ts`, {
       construct: "function",
     });
   const entry = FUNCTION_BINDINGS[fn];
@@ -301,9 +301,9 @@ export function bindCall(
         ? entry.overloads[overloadKey(overload)]
         : entry;
   if (binding === undefined)
-    throw new UnsupportedPlanError(`${signature}: no kernel binding`, { construct: "function" });
+    throw new UnsupportedPlanError(`${signature()}: no kernel binding`, { construct: "function" });
   if ("refused" in binding)
-    throw new UnsupportedPlanError(`${signature}: ${binding.refused}`, {
+    throw new UnsupportedPlanError(`${signature()}: ${binding.refused}`, {
       construct: binding.construct,
     });
   if (binding.kinds !== undefined) {
@@ -311,7 +311,7 @@ export function bindCall(
       (_, k) => (overload.args[k] ?? overload.args[overload.args.length - 1]) === "T",
     );
     if (variable !== undefined && !binding.kinds.has(variable.kind))
-      throw new UnsupportedPlanError(`${signature} over ${variable.kind}`, {
+      throw new UnsupportedPlanError(`${signature()} over ${variable.kind}`, {
         construct: "function",
       });
   }

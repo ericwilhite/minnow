@@ -72,9 +72,10 @@ it.each(seedsFor("next-json-row-batch", [0xba7c, 0xba7d]))(
         fc.constantFrom(0, 3, 40),
         fc.boolean(),
         fc.constantFrom(1, 1, 3, 300),
+        fc.constantFrom(INT, TEXT),
         fc.nat({ max: 2 }),
         fc.nat({ max: 0xffff }),
-        async (count, width, unusual, batched, copies, source, salt) => {
+        async (count, width, unusual, batched, copies, extra, source, salt) => {
           reach.beginHistory();
           let state = salt * 2 + 1;
           const random = (below: number) => {
@@ -93,8 +94,9 @@ it.each(seedsFor("next-json-row-batch", [0xba7c, 0xba7d]))(
             ];
           };
           const input = Array.from({ length: count }, (_, id) => row(id));
-          // More columns leave a page less room for rows, and at last none.
-          const types = [...TYPES, ...Array.from({ length: copies - 1 }, () => INT)];
+          // More columns leave a page less room for rows, and at last none. A text column takes
+          // room even for no rows.
+          const types = [...TYPES, ...Array.from({ length: copies - 1 }, () => extra)];
           const governor = new Governor(16 << 20),
             spill = new MemorySpillService();
           const grant = await governor.admit({
@@ -118,7 +120,10 @@ it.each(seedsFor("next-json-row-batch", [0xba7c, 0xba7d]))(
             new JsonRecords(io, spill, types, undefined, batched),
           ] as const;
           const write = async (target: JsonRecords, values: Row) => {
-            const cells = [...values, ...Array.from({ length: copies - 1 }, () => 5)];
+            const cells = [
+              ...values,
+              ...Array.from({ length: copies - 1 }, () => (extra === INT ? 5 : "")),
+            ];
             const columns = cells.map((value, c) => cell(types[c] ?? INT, value, 1));
             if (source === 0) return target.write(columns, 1);
             // A group's key comes from a batch, its finished values one by one.
@@ -159,7 +164,7 @@ it.each(seedsFor("next-json-row-batch", [0xba7c, 0xba7d]))(
             else if (unusual === 0 && width <= 300 && source !== 2)
               expect(alone + together).toBeLessThan(40);
             reach.reach(batched ? "batched" : "not batched");
-            if (copies === 300) reach.reach("many columns");
+            if (copies === 300) reach.reach(extra === INT ? "many columns" : "many text columns");
             if (count > half && half > 0) reach.reach("copied, then more rows");
             if (together > 0 && alone > 0) reach.reach("small rows and others");
             if (input.some((cells) => cells[1] === null)) reach.reach("NULL");
@@ -179,7 +184,7 @@ it.each(seedsFor("next-json-row-batch", [0xba7c, 0xba7d]))(
           }
         },
       ),
-      { seed, numRuns: 40, examples: [[0, 0, 0, true, 1, 0, 0]] },
+      { seed, numRuns: 40, examples: [[0, 0, 0, true, 1, INT, 0, 0]] },
     );
     reach.assertReached();
   },

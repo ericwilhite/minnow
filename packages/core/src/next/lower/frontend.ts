@@ -2,6 +2,7 @@ import { isMinted, mint, NUL } from "../../engine/minted-names.js";
 import {
   entryName,
   identifierSource,
+  referenceParts,
   rememberIdentifierSource,
 } from "../../engine/identifier-sources.js";
 import { bindViewSources, viewSources } from "./view-sources.js";
@@ -35,7 +36,7 @@ import {
   expandSourceColumnAliases,
   expandViewSources,
   expandRowLockCteViews,
-  expressionColumns,
+  columnsIn,
   extendGroupByWithKeyDependents,
   foldIdentifierCase,
   isAnonymousExpressionItem,
@@ -399,7 +400,10 @@ export function prepareNestedQuery(
   return prepared;
 }
 
-/** Bind quoted names by their original parts before string-based qualification. */
+/**
+ * Bind quoted names by their original parts before string-based qualification. `outerSources` are
+ * the entries of the queries around `plan`, the nearest query's first.
+ */
 function bindQuotedIdentifiers(
   plan: CompiledQuery,
   columnsOf: (name: string) => readonly string[] | undefined,
@@ -430,7 +434,7 @@ function bindQuotedIdentifiers(
     if (join === undefined) continue;
     const inherited =
       join.lateral === true
-        ? [...outerSources, plan.base, ...plan.joins.slice(0, i)]
+        ? [plan.base, ...plan.joins.slice(0, i), ...outerSources]
         : outerSources;
     bindSource(join, inherited);
   }
@@ -473,7 +477,7 @@ function bindQuotedIdentifiers(
       bindQuotedIdentifiers(
         expression.block,
         columnsOf,
-        [...outerSources, ...sources],
+        [...sources, ...outerSources],
         allowUnresolvedOuter,
       );
       return;
@@ -512,22 +516,16 @@ function bindQuotedIdentifiers(
       };
       if (candidates.length === 0) {
         if (source.parts.length >= 2 && outerSources.length > 0) {
-          const outerCandidates = outerSources.filter(matchAlias);
-          if (outerCandidates.length > 0) {
-            const outerMatches = outerCandidates.flatMap((entry) =>
-              findColumnOrdinals(names(entry), name).map((ordinal) => ({ entry, ordinal })),
-            );
-            if (outerMatches.length > 1) {
+          // The nearest query with an entry of that name hides the ones around it.
+          const entry = outerSources.find(matchAlias);
+          if (entry !== undefined) {
+            const columns = names(entry);
+            const found = findColumnOrdinals(columns, name).length;
+            if (found > 1)
               throw new PlanningError(`column reference "${name}" is ambiguous`, "42702");
-            }
-            const outerMatch = outerMatches[0];
-            if (outerMatch !== undefined) {
-              expression.reference = `${outerMatch.entry.alias}.${name}`;
-              return;
-            }
-            if (outerCandidates.every((entry) => names(entry) !== undefined)) {
+            if (found === 1) expression.reference = `${entry.alias}.${name}`;
+            else if (columns !== undefined)
               throw new PlanningError(`column "${name}" does not exist`, "42703");
-            }
             return;
           }
         }
@@ -1168,19 +1166,20 @@ function checkHavingNames(
   if (known.some((columns) => columns === undefined)) return;
   const merged = new Set(plan.joins.flatMap((join) => join.using ?? []));
   for (const predicate of plan.having)
-    for (const reference of [predicate.left, predicate.right].flatMap(expressionColumns)) {
-      const dot = reference.indexOf(".");
-      if (dot === -1) {
-        const owners = known.filter((columns) => columns?.includes(reference) === true).length;
-        if (owners === 0) throw new TypeError(`column "${reference}" does not exist`);
-        if (owners > 1 && !merged.has(reference))
-          throw new TypeError(`column reference "${reference}" is ambiguous`);
+    for (const column of [predicate.left, predicate.right].flatMap(columnsIn)) {
+      const { reference } = column;
+      const [first = "", name] = referenceParts(column);
+      if (name === undefined) {
+        const owners = known.filter((columns) => columns?.includes(first) === true).length;
+        if (owners === 0) throw new TypeError(`column "${first}" does not exist`);
+        if (owners > 1 && !merged.has(first))
+          throw new TypeError(`column reference "${first}" is ambiguous`);
         continue;
       }
-      const qualifier = reference.slice(0, dot);
+      const qualifier = first;
       const index = sources.findIndex((source) => (source.alias || source.table) === qualifier);
       if (index === -1) throw new TypeError(`missing FROM-clause entry for table "${qualifier}"`);
-      if (known[index]?.includes(reference.slice(dot + 1)) !== true)
+      if (known[index]?.includes(name) !== true)
         throw new TypeError(`column ${reference} does not exist`);
     }
 }

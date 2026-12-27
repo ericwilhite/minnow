@@ -1,4 +1,5 @@
 import { ownedSignal, ownedOrNone } from "../signals.js";
+import { defaultMemoryLimitBytes } from "./memory-limit.js";
 import type { RekeyEffect } from "../access/changes.js";
 import {
   SnapshotClient,
@@ -58,6 +59,7 @@ import {
  * the liveness lock (`liveness { held: true }`) before anything else is sent on it.
  */
 import { SessionLostError, DatabaseReplacedError } from "../errors.js";
+import { Fifo } from "../fifo.js";
 import { StoreQuotaError, quotaRefusal } from "../storage-errors.js";
 import type { PhysicalType } from "../types.js";
 import { decodeUtf8 } from "../vector/varlen.js";
@@ -164,6 +166,8 @@ export interface ProtocolClientOptions {
   readonly now?: () => number;
   /** Client-only domain prototypes; copied once. Owner error identities cannot be overridden. */
   readonly errorRegistry?: ErrorRegistry;
+  /** What all live results of this client may keep on the page; by the device when omitted. */
+  readonly liveMemoryBytes?: number;
 }
 
 /**
@@ -355,7 +359,7 @@ interface Pending {
 
 /** Frames waiting for a cursor consumer. Metadata can arrive before a result ends. */
 class CursorQueue {
-  readonly frames: FramePayload[] = [];
+  readonly frames = new Fifo<FramePayload>();
   done: StatementSummary | null = null;
   error: Error | null = null;
   wake: (() => void) | null = null;
@@ -667,7 +671,11 @@ export class ProtocolClient {
   onDatabaseReplaced: ((error: DatabaseReplacedError) => void) | null = null;
   onOwnerError: ((event: { kind: string; context: string; error: Error }) => void) | null = null;
 
+  /** `ProtocolClientOptions.liveMemoryBytes`, for the live stores of this client. */
+  readonly liveMemoryBytes: number;
+
   constructor(options: ProtocolClientOptions = {}) {
+    this.liveMemoryBytes = options.liveMemoryBytes ?? defaultMemoryLimitBytes();
     this.clientId = options.clientId ?? randomClientId();
     this.#build = options.build ?? "test";
     this.livenessLock = options.livenessLock ?? `client:${this.clientId}`;
@@ -980,8 +988,7 @@ export class ProtocolClient {
               );
               pending.cursor.rejectColumns(error);
             } else {
-              this.#releaseFrames(pending, pending.cursor.frames);
-              pending.cursor.frames.length = 0;
+              this.#releaseFrames(pending, pending.cursor.frames.takeAll());
             }
             pending.cursor.error = error;
             pending.cursor.wake?.();
@@ -1644,8 +1651,7 @@ export class ProtocolClient {
       this.#unhold(queue);
       if (queue.stopped) return;
       queue.stopped = true;
-      const last = queue.frames.at(-1);
-      queue.frames.length = 0;
+      const last = queue.frames.takeAll().at(-1);
       // When an AbortSignal cancel already went out, `cancel(seq, true)` is suppressed so the
       // abort is not downgraded to a clean close; release any unread frames already buffered here
       // so the owner does not retain their `stream.posted` records indefinitely.
@@ -1668,7 +1674,7 @@ export class ProtocolClient {
       next: async (): Promise<IteratorResult<FramePayload>> => {
         for (;;) {
           if (queue.stopped) return { value: undefined, done: true };
-          const frame = queue.frames.shift();
+          const frame = queue.frames.take();
           if (frame !== undefined) {
             release(frame);
             return { value: frame, done: false };
@@ -1865,7 +1871,7 @@ export class ProtocolClient {
         pulling = true;
         try {
           for (;;) {
-            const frame = queue.frames.shift();
+            const frame = queue.frames.take();
             if (frame !== undefined) {
               const handle = queue.handles.get(frame);
               if (!handle) throw new Error("Missing export frame handle");
@@ -1902,7 +1908,7 @@ export class ProtocolClient {
   }
 
   #discardExport(queue: ExportQueue, seq: number, window: number, credit = true): void {
-    for (const frame of queue.frames.splice(0)) {
+    for (const frame of queue.frames.takeAll()) {
       const bytes = payloadBytes(frame);
       queue.handles.get(frame)?.release();
       queue.handles.delete(frame);
@@ -2740,8 +2746,7 @@ export class ProtocolClient {
       } else if (pending.cancelRequested) {
         // The caller aborted this cursor via AbortSignal: release any buffered unread frames now
         // so they do not stay pinned on the owner if the caller never calls cursor.close().
-        const last = pending.cursor.frames.at(-1);
-        pending.cursor.frames.length = 0;
+        const last = pending.cursor.frames.takeAll().at(-1);
         if (last !== undefined && pending.sentOn === this.#generation) {
           const window =
             "result" in pending.body

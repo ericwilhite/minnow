@@ -1,6 +1,6 @@
 /**
  * ON DELETE SET DEFAULT and the actions ON UPDATE names, run for all parent rows of a statement
- * together (write/transaction.ts `#actions`), against PostgreSQL (PGlite) and against the same
+ * together (write/transaction.ts `#checkWritten`), against PostgreSQL (PGlite) and against the same
  * engine running them parent by parent, on the ordinary writer (owner/row-trigger-hooks.ts) and by
  * its own commands (owner/referential-mutations.ts).
  *
@@ -21,6 +21,7 @@
  */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { createReach, REFERENTIAL_BATCH_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabase } from "../owner/database.js";
@@ -28,7 +29,7 @@ import { TriggerBatches, triggerBatchTuning, triggerBatchWork } from "../owner/t
 import { MemoryBackend } from "../storage/memory-store.js";
 import { StatementImpl } from "../write/transaction.js";
 
-vi.setConfig({ testTimeout: 240_000 });
+vi.setConfig({ testTimeout: heavyTestTimeout(240_000) });
 
 const reach = createReach("referential batches", REFERENTIAL_BATCH_REACH);
 type State = Parameters<typeof reach.reach>[0];
@@ -382,7 +383,7 @@ for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03,
         const work = { ...triggerBatchWork };
         const reference = await rowByRow(() => outcome(on.single.execute(sql)));
         expect(native, context).toEqual(reference);
-        const settled = vi.spyOn(StatementImpl.prototype, "settled");
+        const settled = vi.spyOn(StatementImpl.prototype, "settleUnique");
         const written = await onItsWriter(() => outcome(on.writer.execute(sql)));
         if (settled.mock.calls.length > 0 && !own && statement !== "none") {
           if (!deletes) reach.reach(`on the ordinary writer, ON UPDATE ${updated}`);

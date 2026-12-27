@@ -233,7 +233,7 @@ export class AggregateOperator implements Operator {
   readonly #interval: number;
   /** The worker's task clock, or a test's: no slice start of its own. */
   readonly #clock: TaskClock;
-  readonly #target: number;
+  #target: number;
   /** Bytes the operator took from the arena (gids, selections), returned on a failed build. */
   #arenaBytes = 0;
   #emitted = 0;
@@ -1055,6 +1055,16 @@ export class AggregateOperator implements Operator {
     return Math.min(peak, 2 * widest);
   }
 
+  /** Makes output batches small enough for `outputGrowthBytes` to be at most `bytes`. False, and
+   * nothing changes, when one group's results already need more. */
+  shrinkOutput(bytes: number): boolean {
+    const target = Math.floor(bytes / 2);
+    const groups = this.#finishedGroups ?? this.groupCount;
+    for (let g = 0; g < groups; g++) if (this.#outputBytes(g, 1) > target) return false;
+    this.#target = Math.min(this.#target, target);
+    return true;
+  }
+
   /** An upper bound of the bytes the output batch of selected single-key group ids allocates. */
   #outputBytesIds(ids: Int32Array): number {
     let bytes = 0;
@@ -1115,6 +1125,10 @@ export class AggregateOperator implements Operator {
               0,
             );
           let bytes = needed();
+          while (n > 1 && bytes > this.#target) {
+            n = Math.max(1, n >>> 1);
+            bytes = needed();
+          }
           while (!this.#outputCharge.allocate(bytes)) {
             if (n === 1) throw noRoom("aggregate", bytes, "a group's sort keys");
             n = Math.max(1, n >>> 1);

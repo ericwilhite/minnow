@@ -467,7 +467,7 @@ export function substitute(expr: ScalarExpr, exprs: readonly ScalarExpr[]): Scal
     : mapOperands(expr, (operand) => substitute(operand, exprs));
 }
 
-/** `expr` over `map` of each operand (tree.ts `operandsOf`); a column, literal or param as it is. */
+/** `expr` over `map` of each operand (ir/operands.ts); a column, literal or param as it is. */
 export function mapOperands(
   expr: ScalarExpr,
   map: (operand: ScalarExpr) => ScalarExpr,

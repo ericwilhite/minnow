@@ -93,10 +93,8 @@ describe("live query scheduling latency and unkeyed suppression", () => {
         ]);
         const notificationsAfterInit = notifications;
 
-        // Updating `hidden` advances the committed version while unkeyed `decode` projects
-        // identical rows: the store publishes a new snapshot with the advanced `version` (so
-        // callers tracking `version` observe commit progression) while reusing the exact frozen
-        // `rows` array reference (`snapshot.rows === initialSnap.rows`).
+        // The query selects `hidden`, so its result changes and the store publishes a new `version`
+        // and `result`. `decode` leaves `hidden` out: the rows stay the same array.
         await client.query("UPDATE items SET hidden = 2 WHERE id = 1");
         await publicationTurn();
         await until(() => {

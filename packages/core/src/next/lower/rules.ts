@@ -4,7 +4,7 @@
  * expressions inlined into insert and update plans.
  */
 import type { CatalogView, ColumnDef, TableDef } from "../access/catalog.js";
-import { entryName, identifierSource } from "../../engine/identifier-sources.js";
+import { entryName, referenceParts } from "../../engine/identifier-sources.js";
 import { expressionObjects } from "./expression-objects.js";
 import type { ScalarExpr } from "../ir/ir.js";
 import type { TableRuleExpressions } from "../ir/rules.js";
@@ -86,7 +86,7 @@ export function ruleReferences(
   expression: Expression,
 ): Array<{ name: string; qualifier: string | undefined }> {
   if (expression.kind === "column") {
-    const parts = identifierSource(expression)?.parts ?? expression.reference.split(".");
+    const parts = referenceParts(expression);
     return [
       {
         name: parts.at(-1) ?? "",

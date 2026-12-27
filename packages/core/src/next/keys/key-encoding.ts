@@ -616,6 +616,43 @@ export function equalityKeyEnd(key: Uint8Array, types: readonly PhysicalType[]):
   return at;
 }
 
+/**
+ * The value of an equality key's first component, of a column of `type`; null for a type whose
+ * values do not read back from their keys as stored (floats, decimals, intervals).
+ */
+export function firstKeyValue(
+  key: Uint8Array,
+  type: PhysicalType,
+): boolean | bigint | Uint8Array | null {
+  const end = equalityKeyEnd(key, [type]);
+  if (end < 0) return null;
+  const view = new DataView(key.buffer, key.byteOffset, key.byteLength);
+  switch (type.kind) {
+    case "bool":
+      return key[1] === 1;
+    case "int32":
+    case "date":
+      return BigInt(view.getUint32(1)) - 0x8000_0000n;
+    case "int64":
+    case "time":
+    case "timestamp":
+      return view.getBigUint64(1) - (1n << 63n);
+    case "uuid":
+      return key.slice(1, end);
+    case "text":
+    case "bytes":
+    case "enum": {
+      const out = new Uint8Array(end - 3);
+      let length = 0;
+      // A zero byte is stored as `0x00 0xFF`.
+      for (let at = 1; at < end - 2; at += key[at] === 0 ? 2 : 1) out[length++] = key[at] ?? 0;
+      return out.subarray(0, length);
+    }
+    default:
+      return null;
+  }
+}
+
 /** Offsets a `KeyBatch` starts with. */
 const FIRST_OFFSETS = 65;
 

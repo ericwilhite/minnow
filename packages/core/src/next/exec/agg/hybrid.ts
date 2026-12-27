@@ -39,6 +39,7 @@ import { ParameterCheckpoint } from "../parameter-checkpoint.js";
 import { ColumnStore } from "../column-store.js";
 import { FrozenGroups } from "./frozen-groups.js";
 import { FANOUT, HashPartitions } from "./hash-partitions.js";
+import { simpleAggregateType } from "./parameter-copies.js";
 import { TapeDirectory, HashTape } from "./hash-tape.js";
 
 type AggregateRel = Extract<Rel, { op: "aggregate" }>;
@@ -186,6 +187,10 @@ export interface HybridPhase {
   readonly frozen: boolean;
   readonly minimum: number;
   readonly progressBytes: number;
+  /** Widest observed byte width per input column on spilled/checkpointed rows (-1 when unknown). */
+  readonly columnBytes?: readonly number[];
+  /** Widest observed byte width per aggregate call state on spilled/checkpointed rows. */
+  readonly callBytes?: readonly number[];
   readonly profile: HybridAggregateOperator["profile"];
 }
 export async function closeHybridPhase(phase: HybridPhase): Promise<void> {
@@ -227,6 +232,9 @@ export class HybridAggregateOperator implements Operator {
   #phaseMinimum = 0;
   #evicted = false;
   #transferred = false;
+  readonly #columnBytes: Float64Array;
+  readonly #callBytes: Float64Array;
+  readonly #varlenColumns: readonly number[];
   #restore: Promise<void> | null = null;
   #savedParameters: ParameterCheckpoint | null = null;
   /** Rows this pass reads in all when known (a spilled run's), and those it has read. */
@@ -254,6 +262,21 @@ export class HybridAggregateOperator implements Operator {
     readonly options: AggregateOptions = {},
   ) {
     this.#grants = new SortGrants(shared.grant, shared.extras);
+    this.#columnBytes = new Float64Array(context.input.length);
+    this.#callBytes = new Float64Array(rel.aggregates.length);
+    const varlenColumns: number[] = [];
+    for (let c = 0; c < context.input.length; c++) {
+      const type = context.input[c];
+      if (!type || !simpleAggregateType(type)) {
+        this.#columnBytes[c] = -1;
+      } else {
+        this.#columnBytes[c] = shared.resume?.columnBytes?.[c] ?? 0;
+        if (type.kind === "text" || type.kind === "bytes") varlenColumns.push(c);
+      }
+    }
+    this.#varlenColumns = varlenColumns;
+    for (let i = 0; i < rel.aggregates.length; i++)
+      this.#callBytes[i] = shared.resume?.callBytes?.[i] ?? 0;
     this.#hashGrant = this.#grants.fork(shared.hashMinimum, 0);
     const ioGrant = this.#grants.fork(shared.ioMinimum, 1);
     this.#ioPool = new Pool(new Charge(ioGrant), shared.ioMinimum);
@@ -329,7 +352,49 @@ export class HybridAggregateOperator implements Operator {
   #dir(): TapeDirectory {
     return (this.#directory ??= new TapeDirectory(this.#io, this.#ioPool));
   }
+  #measureInput(batch: Batch): void {
+    if (this.#varlenColumns.length === 0) return;
+    const selection = batch.selection;
+    const count = selection?.count ?? batch.length;
+    for (const c of this.#varlenColumns) {
+      const vec = batch.columns[c];
+      if (!vec) continue;
+      let max = this.#columnBytes[c] ?? 0;
+      if (vec.form === "flat" && vec.data.layout === "varlen") {
+        const offsets = vec.data.offsets;
+        if (selection === null) {
+          if ((offsets[count] ?? 0) - (offsets[0] ?? 0) <= max) continue;
+          for (let i = 0; i < count; i++) {
+            const len = (offsets[i + 1] ?? 0) - (offsets[i] ?? 0);
+            if (len > max) max = len;
+          }
+        } else {
+          const rows = selection.rows;
+          for (let i = 0; i < count; i++) {
+            const r = rows[i] ?? 0;
+            const len = (offsets[r + 1] ?? 0) - (offsets[r] ?? 0);
+            if (len > max) max = len;
+          }
+        }
+      } else if (vec.form === "constant" && vec.value.data.layout === "varlen") {
+        const len = (vec.value.data.offsets[1] ?? 0) - (vec.value.data.offsets[0] ?? 0);
+        if (len > max) max = len;
+      } else if (vec.form === "dictionary" && vec.dictionary.data.layout === "varlen") {
+        const offsets = vec.dictionary.data.offsets;
+        const codes = vec.codes;
+        const rows = selection?.rows ?? null;
+        for (let i = 0; i < count; i++) {
+          const r = rows === null ? i : (rows[i] ?? 0);
+          const code = codes[r] ?? 0;
+          const len = (offsets[code + 1] ?? 0) - (offsets[code] ?? 0);
+          if (len > max) max = len;
+        }
+      }
+      this.#columnBytes[c] = max;
+    }
+  }
   async #write(tape: HashTape, batch: Batch): Promise<void> {
+    if (tape !== this.#output) this.#measureInput(batch);
     this.#staging ??= new ColumnStore(
       batch.columns.map((c) => c.type),
       this.#ioPool,
@@ -368,6 +433,21 @@ export class HybridAggregateOperator implements Operator {
       this.#resident || (this.rel.groupBy.length === 0 ? 1 : 0),
       this.#ioPool,
     );
+    for (let c = 0; c < this.rel.groupBy.length; c++) {
+      const col = this.rel.groupBy[c];
+      if (col !== undefined && (this.#columnBytes[col] ?? -1) >= 0) {
+        const bytes = this.#checkpoint.keyBytes(c);
+        if (bytes > (this.#columnBytes[col] ?? 0)) this.#columnBytes[col] = bytes;
+      }
+    }
+    for (let i = 0; i < this.rel.aggregates.length; i++) {
+      const bytes = this.#checkpoint.callBytes(i);
+      if (bytes > (this.#callBytes[i] ?? 0)) this.#callBytes[i] = bytes;
+      const arg = this.rel.aggregates[i]?.args[0];
+      if (arg?.op === "column" && (this.#columnBytes[arg.index] ?? -1) >= 0) {
+        if (bytes > (this.#columnBytes[arg.index] ?? 0)) this.#columnBytes[arg.index] = bytes;
+      }
+    }
     this.profile.evictions++;
     this.#phaseMinimum = Math.max(this.shared.hashMinimum + 4096, minimum);
     this.#suffix = new HashTape(this.#dir());
@@ -778,7 +858,9 @@ export class HybridAggregateOperator implements Operator {
       // into partition-key resize or row staging on this same I/O account.
       frozen.releaseBorrow();
       if (spilled > 0) {
-        await parts.write({ ...batch, selection: { rows: newRows, count: spilled } });
+        const spilledBatch = { ...batch, selection: { rows: newRows, count: spilled } };
+        this.#measureInput(spilledBatch);
+        await parts.write(spilledBatch);
         this.profile.spilledRows += spilled;
         this.profile.spilledBytes = this.#files.written;
       }
@@ -853,12 +935,21 @@ export class HybridAggregateOperator implements Operator {
     }
     this.#stack.push({ run: merged, level });
   }
+  /** Funds the finished groups' output, in smaller batches where the grant has no more room:
+   * saving the groups and restoring them by a sort costs more than either. */
+  async #prepareOutput(): Promise<boolean> {
+    const { signal } = this.#controller;
+    const fund = () =>
+      this.#workspace.prepare(this.#workspace.used + this.#hash.outputGrowthBytes(), signal);
+    if (await fund()) return true;
+    const room = this.#workspace.admitted - this.#workspace.used;
+    return this.#hash.shrinkOutput(room) && (await fund());
+  }
   async #endPass(): Promise<HashTape[]> {
     const runs = (await this.#parts?.finish()) ?? [];
     this.#releaseOutputRoom();
-    const peak = this.#workspace.used + this.#hash.outputGrowthBytes();
-    if (!this.shared.fixed && !(await this.#workspace.prepare(peak, this.#controller.signal))) {
-      await this.#evict(null, peak);
+    if (!this.shared.fixed && !(await this.#prepareOutput())) {
+      await this.#evict(null, this.#workspace.used + this.#hash.outputGrowthBytes());
       return [];
     }
     this.#workspace.keepFunded();
@@ -944,6 +1035,8 @@ export class HybridAggregateOperator implements Operator {
         frozen: this.#parts !== null || (this.shared.resume?.frozen ?? false),
         minimum: this.#phaseMinimum,
         progressBytes: this.shared.progressBytes ?? 0,
+        columnBytes: Array.from(this.#columnBytes),
+        callBytes: Array.from(this.#callBytes),
         profile: { ...this.profile },
       };
       await this.shared.handoff(phase);
