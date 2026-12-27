@@ -1436,7 +1436,7 @@
       "id": "json.object",
       "status": "supported",
       "example": "SELECT JSON_OBJECT('a' VALUE 1, 'detail' VALUE JSON_OBJECT('name' VALUE 'Acme')) AS document",
-      "notes": "Defaults to NULL ON NULL and WITHOUT UNIQUE KEYS. NULL keys are rejected. JSON-producing arguments embed as documents rather than escaped strings; ordinary text remains a string. The explicit NULL/ABSENT and UNIQUE KEYS clauses are not supported. The result is a JSON value, in PostgreSQL's text form; cast it to JSONB for the canonical form."
+      "notes": "A pair is written 'k' VALUE v or 'k': v. Defaults to NULL ON NULL and WITHOUT UNIQUE KEYS. NULL keys are rejected. JSON-producing arguments embed as documents rather than escaped strings; ordinary text remains a string. The explicit NULL/ABSENT and UNIQUE KEYS clauses are not supported. The result is a JSON value, in PostgreSQL's text form; cast it to JSONB for the canonical form."
     },
     {
       "id": "json.array",

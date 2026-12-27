@@ -38,6 +38,10 @@ const SUITES: Suite[] = [
   },
   { name: "next-except-spill", file: "packages/core/src/next/testing/except-spill-pglite.test.ts" },
   {
+    name: "json-object-pairs-pglite",
+    file: "packages/core/src/next/testing/json-object-pairs-pglite.test.ts",
+  },
+  {
     name: "temporal-date-add-pglite",
     file: "packages/core/src/next/testing/temporal-functions-pglite.test.ts",
   },

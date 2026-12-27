@@ -11204,7 +11204,7 @@ class Parser {
 
   /**
    * JSON_OBJECT (T811) in both spellings: the standard's `KEY 'k' VALUE v` (with KEY optional)
-   * and the flat `'k', v` pair list. Both become one call whose arguments alternate key and
+   * or `'k': v`, and the flat `'k', v` pair list. Both become one call whose arguments alternate key and
    * value, so the evaluator has a single shape to read.
    */
   #jsonObject(source: string): Expression {
@@ -11219,10 +11219,13 @@ class Parser {
     const args: Expression[] = [];
     if (!this.#punctuation(")")) {
       for (;;) {
-        if (this.#isKeyword("KEY")) this.#keyword("KEY");
+        const named = this.#jsonKeyWord();
+        if (named) this.#keyword("KEY");
         args.push(this.#expression());
         if (this.#isKeyword("VALUE")) {
           this.#keyword("VALUE");
+          args.push(this.#expression());
+        } else if (!named && this.#punctuation(":")) {
           args.push(this.#expression());
         } else {
           form = "JSON_OBJECT_ARRAY";
@@ -11236,6 +11239,26 @@ class Parser {
     const call: Expression = { kind: "call", name: "JSON_OBJECT", arguments: args };
     rememberJsonCall(call, form);
     return call;
+  }
+
+  /**
+   * Whether the word KEY of `KEY 'k' VALUE v` is next, and not a column with that name:
+   * `key: v`, `key VALUE v` and `key || 'x' VALUE v` read the column.
+   */
+  #jsonKeyWord(): boolean {
+    if (!this.#isKeyword("KEY")) return false;
+    const starts = (token: Token | undefined): boolean =>
+      token !== undefined &&
+      token.kind !== "eof" &&
+      (token.kind === "operator" || token.kind === "punctuation"
+        ? /^[-+(]$/u.test(token.text)
+        : true);
+    const isValue = (token: Token | undefined): boolean =>
+      token?.kind === "identifier" && token.quoted !== true && /^value$/iu.test(token.text);
+    const [first, second, third] = this.tokens.slice(this.#index + 1, this.#index + 4);
+    if (!isValue(first)) return starts(first);
+    // `KEY value VALUE v` has a column named value; in `key VALUE value` it is the last word.
+    return !starts(second) || (isValue(second) && starts(third));
   }
 
   /**
@@ -16329,9 +16352,11 @@ function tokenize(sql: string): Token[] {
           // PostgreSQL's postfix cast, `expression::type`.
           push({ kind: "operator", text: "::", start: index, end: index + 2 });
           index += 2;
-          continue;
+        } else {
+          push({ kind: "punctuation", text: ":", start: index, end: index + 1 });
+          index += 1;
         }
-        break;
+        continue;
       default:
         break;
     }

@@ -90,6 +90,7 @@
     "next-merge-children": [],
     "next-name-scopes": [],
     "next-name-scopes-wide": [],
+    "json-object-pairs-pglite": [],
     "temporal-date-add-pglite": [],
     "next-repeated-names": [],
     "next-operator-sqlstate": [770107, 770108],
