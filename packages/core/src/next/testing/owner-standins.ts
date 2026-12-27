@@ -324,13 +324,14 @@ export interface StandinWritePathOptions {
 export class StandinWritePath implements WritePath {
   readonly databaseId = 1n;
   /** The stand-in keeps no key forwards. */
+  readonly followsKeys = false;
   readonly hasKeyForwards = false;
   keyForwards(): null {
     return null;
   }
   readonly keyChanges: KeyChanges = {
     last: () => 0,
-    after: () => Promise.resolve({ through: 0, more: false, gap: false, changes: [] }),
+    after: () => Promise.resolve({ through: 0, more: false, gap: false, runs: [] }),
   };
   /** The stand-in admits no write growth, so owner holdings change nothing. */
   retainOwnerHoldings(): () => void {

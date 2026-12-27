@@ -8,17 +8,28 @@ import { OwnerServer } from "../owner/server.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import { Governor } from "../memory/governor.js";
 import { Harness } from "../write/test-support.js";
+import { readKeyChanges } from "../owner/live-keys.js";
+import type { ClientLiveDelivery } from "../owner/client.js";
 
 /** Native notification dispatch is a task after commit bookkeeping. Cross that boundary before
  * interpreting a momentarily idle runtime as completion of the just-committed invalidation. */
 export const publicationTurn = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
 export const until = (check: () => boolean): Promise<void> => pollUntil(check, 10_000, 2);
+/** For `setup`: no key change is stored. */
+export const WITHOUT_FORWARDS = { now: () => Date.now(), retentionMs: 0 };
+/** The integer keys that a delivery says changed (retention 0). */
+export function changedKeys({ rekeys, reset }: ClientLiveDelivery) {
+  const changes = rekeys.flatMap((run) => readKeyChanges(run));
+  return { reset, from: changes.map(({ from }) => from), to: changes.map(({ to }) => to) };
+}
 export async function setup(
   cap?: number,
   configure?: (engine: ReturnType<typeof composeEngine>, governor: Governor) => void,
+  keyForwarding?: Harness["keyForwarding"],
 ) {
   const h = new Harness("strict", "memory");
+  if (keyForwarding !== undefined) h.keyForwarding = keyForwarding;
   if (cap !== undefined) Object.defineProperty(h, "governor", { value: new Governor(cap) });
   await h.open();
   const spill = new MemorySpillService();
@@ -28,6 +39,7 @@ export async function setup(
     governor: h.governor,
     spill,
     reads: chunkReads,
+    ...(h.keyForwarding === null ? {} : { now: h.keyForwarding.now }),
   });
   configure?.(engine, h.governor);
   let server = new OwnerServer(engine, { ownerId: "live-1", epoch: 1, build: "test" });
@@ -64,6 +76,7 @@ export async function setup(
         governor: h.governor,
         spill,
         reads: chunkReads,
+        ...(h.keyForwarding === null ? {} : { now: h.keyForwarding.now }),
       });
       configure?.(engine, h.governor);
       server = new OwnerServer(engine, { ownerId: "live-2", epoch: 2, build: "test" });

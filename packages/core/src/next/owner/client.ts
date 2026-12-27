@@ -1,5 +1,5 @@
 import { ownedSignal, ownedOrNone } from "../signals.js";
-import type { RekeyEffect } from "../access/changes.js";
+import type { KeyChangeRun } from "../access/key-changes.js";
 import {
   SnapshotClient,
   type SnapshotExportOptions,
@@ -224,12 +224,18 @@ export interface ProtocolTask {
  * to preserve the last accepted watermark. Downstream listener errors must be isolated separately.
  * Generation changes cancel old deliveries without replaying SQL.
  */
+/** Of a live result (protocol.ts `Live`). */
+export interface ClientLiveDelivery {
+  readonly reset: boolean;
+  readonly keysThrough: number;
+  readonly rekeys: readonly KeyChangeRun[];
+}
 export interface ClientLiveOptions {
   onResult(
     result: ClientResult,
     version: number,
     generation: number,
-    delivery: { readonly reset: boolean; readonly keyChanges: readonly RekeyEffect[] },
+    delivery: ClientLiveDelivery,
   ): void | Promise<void>;
   onError(error: Error): void | Promise<void>;
   onLoading?(): void;
@@ -247,7 +253,7 @@ type QueuedLiveDelivery =
       readonly result: ClientResult;
       readonly version: number;
       readonly token: number;
-      readonly delivery: { readonly reset: boolean; readonly keyChanges: readonly RekeyEffect[] };
+      readonly delivery: ClientLiveDelivery;
     }
   | {
       readonly kind: "error";
@@ -1319,7 +1325,7 @@ export class ProtocolClient {
     state: ClientLiveState,
     result: ClientResult,
     version: number,
-    delivery: { readonly reset: boolean; readonly keyChanges: readonly RekeyEffect[] },
+    delivery: ClientLiveDelivery,
   ): void {
     this.#queueLive(state, { kind: "result", result, version, delivery, token: state.token });
   }
@@ -2899,7 +2905,11 @@ export class ProtocolClient {
             state,
             makeResult(message.columns ?? [], message.frames, summary, dictionaries),
             message.version,
-            { reset: message.reset ?? false, keyChanges: message.keyChanges ?? [] },
+            {
+              reset: message.reset ?? false,
+              keysThrough: message.keysThrough ?? 0,
+              rekeys: message.rekeys ?? [],
+            },
           );
         } catch (error) {
           this.#liveError(state, error, message.version);
@@ -3092,7 +3102,8 @@ export class ProtocolClient {
             if (state !== undefined)
               this.#deliverLive(state, result, message.liveVersion, {
                 reset: message.liveReset ?? true,
-                keyChanges: message.keyChanges ?? [],
+                keysThrough: message.keysThrough ?? 0,
+                rekeys: [],
               });
           }
         } else pending.cursor?.wake?.();

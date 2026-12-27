@@ -72,3 +72,24 @@ it("a retired key of its own keeps the generated columns", async () => {
   expect(result.rows()).toEqual([{ id: 9, up: 9, v: 2, twice: 18 }]);
   await db.close();
 });
+
+it("a computed NUMERIC key is followed whatever its digits are held in", async () => {
+  const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  try {
+    await db.execute("CREATE TABLE p (k NUMERIC PRIMARY KEY, id INT)");
+    await db.execute("CREATE TABLE c (n INT PRIMARY KEY, k NUMERIC REFERENCES p (k))");
+    const wide = "12345678901234567890123456789.25";
+    await db.execute(`INSERT INTO p VALUES (1, 1), (2.50, 2), (${wide}, 3), ('NaN', 4)`);
+    await db.execute("UPDATE p SET k = CASE id WHEN 4 THEN 8 ELSE k + 30100 + 0.25 END");
+    const now = ["30101.25", "30102.75", "12345678901234567890123486889.50", "8"];
+    expect(await db.resolveKeys("p", ["1", "2.50", wide, "NaN"])).toEqual(now);
+    await db.execute(`INSERT INTO c VALUES (1, 1), (2, 2.5), (3, ${wide}), (4, 'NaN')`);
+    expect((await db.query("SELECT k FROM c ORDER BY n")).tuples()).toEqual(now.map((k) => [k]));
+    // The same key with another scale.
+    await db.execute("UPDATE p SET k = k * 1.0 WHERE id = 1");
+    expect((await db.query("SELECT k FROM p WHERE k = 1")).tuples()).toEqual([["30101.250"]]);
+    expect((await db.checkIntegrity()).ok).toBe(true);
+  } finally {
+    await db.close();
+  }
+});

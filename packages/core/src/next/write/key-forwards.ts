@@ -38,14 +38,18 @@ import {
   scaleAt,
   specialAt,
   type FlatVector,
+  type Int64Values,
+  type Int128Values,
   type Vector,
 } from "../vector/vector.js";
+import { INT128_MAX, INT128_MIN, setInt128 } from "../vector/int128.js";
 import { ByteReader, ByteWriter, byteString, need } from "./bytes.js";
 import {
   decodeColumn,
   encodeColumn,
   gatherExactColumn,
   isNullAt,
+  pastInt128,
   sourceSlot,
   type SourceSlot,
 } from "./columns.js";
@@ -121,6 +125,53 @@ export function sameValue(a: Vector, b: Vector): boolean {
 export const sameBytes = (a: Uint8Array, b: Uint8Array): boolean =>
   a.length === b.length && a.every((byte, k) => byte === b[k]);
 
+/** Writes one value the same way whatever its vector's numbers are held in. */
+function encodeValue(slot: SourceSlot, out: ByteWriter): void {
+  const { flat, index } = slot;
+  const data = need(flat).data;
+  if (data.layout === "int64") {
+    const { repr, values } = data.values;
+    const value = repr === "safe" ? (values[index] ?? 0) : (values[index] ?? 0n);
+    encodeColumn(
+      { ...one(need(flat).type), data: { layout: "int64", values: integer(value) } },
+      0,
+      1,
+      out,
+    );
+  } else if (data.layout === "decimal") {
+    const special = specialAt(data, index);
+    const value = special === 0 ? coefficientAt(data, index) : 0n;
+    if (value < INT128_MIN || value > INT128_MAX) throw pastInt128();
+    let coefficients: Int64Values | Int128Values;
+    if (BigInt.asIntN(64, value) === value) coefficients = integer(value);
+    else {
+      coefficients = { repr: "int128", limbs: new Uint32Array(4) };
+      setInt128(coefficients.limbs, 0, value);
+    }
+    encodeColumn(
+      {
+        ...one(need(flat).type),
+        data: {
+          layout: "decimal",
+          scale: scaleAt(data, index),
+          scales: null,
+          coefficients,
+          specials: special === 0 ? null : Uint8Array.of(special),
+        },
+      },
+      0,
+      1,
+      out,
+    );
+  } else encodeColumn({ ...need(flat), validity: null }, index, 1, out);
+}
+
+const one = (type: PhysicalType) => ({ form: "flat", type, length: 1, validity: null }) as const;
+const integer = (value: number | bigint): Int64Values =>
+  Number.isSafeInteger(Number(value))
+    ? { repr: "safe", values: Float64Array.of(Number(value)) }
+    : { repr: "int64", values: BigInt64Array.of(BigInt(value)) };
+
 /** Lossless one-row images of row `row` of the key columns `vectors`. */
 export function encodeKeyValues(vectors: readonly Vector[], row: number): Uint8Array {
   const out = new ByteWriter(32 * vectors.length);
@@ -130,7 +181,7 @@ export function encodeKeyValues(vectors: readonly Vector[], row: number): Uint8A
     if (slot.index < 0) throw new TypeError("A primary key holds no NULL");
     const at = out.length;
     out.u32(0);
-    encodeColumn(slot.flat, slot.index, 1, out);
+    encodeValue(slot, out);
     const length = out.length - at - 4;
     out.view.setUint32(at, length, true);
   }
@@ -675,7 +726,7 @@ export function oneRow(vector: Vector, row: number): Vector {
   sourceSlot(vector, row, slot);
   if (slot.index < 0) throw new TypeError("A key holds no NULL here");
   const writer = new ByteWriter(64);
-  encodeColumn(slot.flat, slot.index, 1, writer);
+  encodeValue(slot, writer);
   return decodeColumn(writer.bytes.slice(0, writer.length), vector.type);
 }
 

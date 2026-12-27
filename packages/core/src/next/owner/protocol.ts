@@ -1,5 +1,5 @@
 import { MinnowError } from "../../minnow-error.js";
-import type { RekeyEffect } from "../access/changes.js";
+import type { KeyChangeRun } from "../access/key-changes.js";
 import type { SnapshotOp } from "./snapshot-api.js";
 /**
  * The owner/client wire protocol: every message that crosses the MessagePort between a client
@@ -536,15 +536,16 @@ export interface SubscribeRequest extends RequestHeader {
 }
 
 /**
- * Opens a stream of key changes (rekeys and merges, every table), answered with
- * `keyChangesOpened`, then `keyChanges` for each commit that recorded some. Ends with
- * `cancel { close: true }` or `error`.
+ * Opens the connection's stream of key changes (rekeys and merges, every table), one at most:
+ * answered with `keyChangesOpened`, then `keyChanges` for the commits that recorded some, each
+ * acknowledged with `liveAck` (`version`: its `through`). A client that shows key changes with live
+ * results opens it before it subscribes. Ends with `cancel { close: true }`, `liveEnded` or `error`.
  */
 export interface KeyChangesOpenRequest extends RequestHeader {
   readonly t: "keyChangesOpen";
   /**
    * The last ordinal this client delivered from the same database: later changes that are still
-   * stored are sent first. Omit it to start with the next commit.
+   * stored are sent first. Omit it to start with the next commit, and after `databaseReplaced`.
    */
   readonly after?: number;
 }
@@ -602,6 +603,7 @@ export type Request =
   | EndRequest
   | WriteRequest
   | SubscribeRequest
+  | KeyChangesOpenRequest
   | AdminRequest;
 
 export interface Cancel {
@@ -640,7 +642,7 @@ export interface Liveness {
 
 /**
  * The client has taken live update `version` of subscription `target`: its frames are released
- * and one more update may follow.
+ * and one more update may follow. For the stream of key changes, `version` is the `through` it took.
  */
 export interface LiveAck {
   readonly t: "liveAck";
@@ -798,7 +800,8 @@ export interface Done {
   /** Initial live result acknowledgement token; the request slot itself is settled. */
   readonly liveVersion?: number;
   readonly liveReset?: boolean;
-  readonly keyChanges?: readonly RekeyEffect[];
+  /** As on `Live`. */
+  readonly keysThrough?: number;
   readonly t: "done";
   readonly seq: number;
   readonly columns: readonly WireColumnMeta[] | null;
@@ -859,7 +862,17 @@ export interface Failure {
  */
 export interface Live {
   readonly reset?: boolean;
-  readonly keyChanges?: readonly RekeyEffect[];
+  /**
+   * The ordinal of the last key change its snapshot shows. The connection's `keyChanges` stream has
+   * sent everything up to it before this message, so the key changes of this result are those after
+   * the `keysThrough` of the last result the client installed. They are complete also with `reset`.
+   */
+  readonly keysThrough?: number;
+  /**
+   * With `keyForwardRetentionMs: 0` only, where nothing is told as a key change: the keys changed
+   * since the last acknowledged result, so that a keyed diff can name a `rekey`.
+   */
+  readonly rekeys?: readonly KeyChangeRun[];
   /** Snapshot LSN, distinct from the per-subscription acknowledgement token. */
   readonly lsn?: number;
   readonly t: "live";
@@ -869,16 +882,11 @@ export interface Live {
   readonly frames: readonly FramePayload[];
 }
 
-/** One key change (access/key-changes.ts), values encoded as in a query result's columns. */
-export interface WireKeyChange {
-  readonly ordinal: number;
-  readonly table: string;
-  readonly columns: ReadonlyArray<{ readonly name: string; readonly type: PhysicalType }>;
-  readonly from: readonly Uint8Array[];
-  readonly to: readonly Uint8Array[];
-}
-
-/** The answer to `keyChangesOpen`: every change after `through` will be sent. */
+/**
+ * The answer to `keyChangesOpen`: every change after `through` will be sent. When `through` is above
+ * the `after` asked for, the changes in between have expired: the client goes on from `through` and
+ * reports nothing for the gap. When it is below, the client lowers its watermark to it.
+ */
 export interface KeyChangesOpened {
   readonly t: "keyChangesOpened";
   readonly seq: number;
@@ -886,14 +894,16 @@ export interface KeyChangesOpened {
 }
 
 /**
- * Key changes in ordinal order, complete through `through`. In the turn of one commit it precedes
- * the live results of that commit.
+ * Key changes in ordinal order, complete through `through` (live-keys.ts `readKeyChanges`). A commit
+ * with many comes in several parts. They precede the live results that show the same commit.
  */
 export interface KeyChangesUpdate {
   readonly t: "keyChanges";
   readonly seq: number;
   readonly through: number;
-  readonly changes: readonly WireKeyChange[];
+  /** Changes before `through` expired before they were sent: `runs` is empty. */
+  readonly gap: boolean;
+  readonly runs: readonly KeyChangeRun[];
 }
 
 export interface LiveEnded {
@@ -963,6 +973,8 @@ export type OwnerMessage =
   | Reply
   | Live
   | LiveEnded
+  | KeyChangesOpened
+  | KeyChangesUpdate
   | Alive
   | SessionAborted
   | StepDown
@@ -990,6 +1002,7 @@ const CLIENT_KINDS = new Set<string>([
   "rollback",
   "write",
   "subscribe",
+  "keyChangesOpen",
   "admin",
   "cancel",
   "release",
@@ -1009,6 +1022,7 @@ const HEADER_KINDS = new Set<string>([
   "rollback",
   "write",
   "subscribe",
+  "keyChangesOpen",
   "admin",
 ]);
 
@@ -1144,6 +1158,11 @@ export function parseClientMessage(value: unknown): ClientMessage {
     throw new ProtocolError("Prepare text must be a string");
   if (kind === "subscribe" && typeof (value as { text?: unknown }).text !== "string")
     throw new ProtocolError("Subscribe text must be a string");
+  if (kind === "keyChangesOpen") {
+    const { after } = value as { after?: unknown };
+    if (after !== undefined && !(Number.isSafeInteger(after) && (after as number) >= 0))
+      throw new ProtocolError("keyChangesOpen needs an ordinal or none");
+  }
   if (kind === "hello" && (value as Partial<Hello>).protocol === undefined)
     throw new ProtocolError("Hello without a protocol version");
   if (kind === "returnBuffers") {

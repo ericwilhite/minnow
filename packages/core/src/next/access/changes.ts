@@ -1,29 +1,30 @@
-import type { PhysicalType } from "../types.js";
 /** Native publication feed. Events are borrowed until the listener returns; never retain them.
  * A missed event is recovered with probe(): any gap requires global invalidation. The fixed
  * table frontier deliberately widens to unknown instead of allocating transaction-sized state.
  */
 import type { ByteBudget } from "../storage/extents.js";
 import { MemoryAdmissionError } from "../memory/governor.js";
+import type { KeyChangeRun } from "./key-changes.js";
 import { KEY_FORWARDS_TABLE_ID } from "./key-forwards.js";
 
-/** One bounded accepted primary-key UPDATE, in commit/statement/row order. Columns use the
- * existing lossless native column encoding; the facade decodes them with its normal decoder. */
-export interface RekeyEffect {
+/**
+ * The keys one statement changed, for live results that follow their rows while no forwards are
+ * stored (`keyForwardRetentionMs: 0`). Its transaction holds it until the commit.
+ */
+export interface StatementRekeys {
+  /** Null: more than the feed keeps, so live results start over. */
+  runs: readonly KeyChangeRun[] | null;
+  /** Held in the feed (`ChangeFeed.hold`). */
+  bytes: number;
+}
+interface CommitRekeys {
   lsn: number;
-  readonly tableId: number;
-  readonly fromRowId: number;
-  readonly toRowId: number;
-  readonly keyChanged: boolean;
-  readonly kind: "update" | "delete";
-  readonly table: string;
-  readonly columns: ReadonlyArray<{ readonly name: string; readonly type: PhysicalType }>;
-  readonly from: readonly Uint8Array[];
-  readonly to: readonly Uint8Array[];
+  readonly runs: readonly KeyChangeRun[];
   readonly bytes: number;
 }
+/** Commits whose changed keys are kept, and the memory of all of them. */
 export const REKEY_HISTORY_LIMIT = 64;
-export const REKEY_HISTORY_BYTES = 256 * 1024;
+export const REKEY_BYTES = 1024 * 1024;
 
 export interface CommittedChange {
   /** Previous publication in this feed, excluding sequence/log-fragment LSN gaps. */
@@ -164,18 +165,15 @@ export class ChangeFeed {
       else this.#schedule();
     }
   };
-  readonly #history: Array<RekeyEffect | null> = Array.from(
-    { length: REKEY_HISTORY_LIMIT },
-    () => null,
-  );
-  readonly #pending: Array<RekeyEffect | null> = Array.from(
+  readonly #history: Array<CommitRekeys | null> = Array.from(
     { length: REKEY_HISTORY_LIMIT },
     () => null,
   );
   #historyCount = 0;
   #historyBytes = 0;
-  #pendingCount = 0;
-  #pendingBytes = 0;
+  #pending: CommitRekeys | null = null;
+  /** `StatementRekeys.bytes` of open transactions. */
+  #heldBytes = 0;
   #rekeyReset = false;
   #floor = 0;
   #prepared: unknown = null;
@@ -229,8 +227,7 @@ export class ChangeFeed {
     undo: Iterable<{
       readonly kind: string;
       readonly tableId?: number;
-      /** Of a "deletes" entry: every row's, or "reset" for all of them. */
-      readonly liveRekeys?: "reset" | ReadonlyArray<RekeyEffect | "reset" | null> | null;
+      readonly rekeys?: StatementRekeys;
     }>,
   ): void {
     this.#dropPending();
@@ -239,18 +236,16 @@ export class ChangeFeed {
     this.#event.tableCount = 0;
     this.#event.catalog = this.#event.replacement = this.#event.unknown = false;
     this.#event.keyChanges = false;
+    const rekeys: StatementRekeys[] = [];
     for (const entry of undo) {
       if (entry.tableId === KEY_FORWARDS_TABLE_ID) {
         this.#event.keyChanges = true;
         continue;
       }
-      if (entry.kind === "deletes") {
-        const rekeys = entry.liveRekeys;
-        if (rekeys == null || rekeys === "reset") this.#rekeyReset = true;
-        else
-          for (const effect of rekeys)
-            if (effect === null || effect === "reset") this.#rekeyReset = true;
-            else this.#prepareRekey(effect);
+      if (entry.rekeys !== undefined) {
+        if (entry.rekeys.runs === null) this.#rekeyReset = true;
+        else rekeys.push(entry.rekeys);
+        continue;
       }
       switch (entry.kind) {
         case "rows":
@@ -282,6 +277,7 @@ export class ChangeFeed {
           this.#rekeyReset = true;
       }
     }
+    this.#prepareRekeys(rekeys);
   }
   /** Only field writes: no allocation, IO, observer callout or validation after publication. */
   install(owner: unknown, lsn: number): void {
@@ -297,74 +293,83 @@ export class ChangeFeed {
       this.#dropHistory();
       this.#rekeyReset = false;
     } else {
-      for (let i = 0; i < this.#pendingCount; i++) {
-        const effect = this.#pending[i];
-        if (effect !== null && effect !== undefined) {
-          effect.lsn = lsn;
-          this.#history[this.#historyCount++] = effect;
-          this.#pending[i] = null;
-        }
+      const pending = this.#pending;
+      if (pending !== null) {
+        pending.lsn = lsn;
+        this.#history[this.#historyCount++] = pending;
+        this.#historyBytes += pending.bytes;
+        this.#pending = null;
       }
-      this.#historyBytes += this.#pendingBytes;
-      this.#pendingBytes = this.#pendingCount = 0;
     }
     this.#event.previousLsn = this.#event.lsn;
     this.#event.lsn = lsn;
     this.#prepared = null;
   }
-  get historyBytes(): number {
-    return this.#historyBytes;
+  get rekeyBytes(): number {
+    return this.#historyBytes + this.#heldBytes + (this.#pending?.bytes ?? 0);
+  }
+  /** Takes `bytes` for changed keys of an open transaction, older commits' if it must. */
+  hold(bytes: number): boolean {
+    if (this.#closed) return false;
+    if (this.rekeyBytes + bytes > REKEY_BYTES) this.#forgetHistory();
+    if (this.rekeyBytes + bytes > REKEY_BYTES) return false;
+    try {
+      if (!this.budget.allocate(bytes)) return false;
+    } catch {
+      return false;
+    }
+    this.#heldBytes += bytes;
+    return true;
+  }
+  release(bytes: number): void {
+    if (this.#closed) return;
+    this.#heldBytes -= bytes;
+    this.budget.free(bytes);
   }
   /** What the listener cells hold (`observe`): each its subscriber's. */
   get listenerBytes(): number {
     return CHANGE_LISTENER_BYTES * this.#listeners.size;
   }
-  /** Caller funds the bounded returned descriptor array before calling. */
-  rekeysSince(after: number, through: number): { reset: boolean; rekeys: readonly RekeyEffect[] } {
+  /** The keys changed in commits after `after`, in order. Caller funds the returned array. */
+  rekeysSince(
+    after: number,
+    through: number,
+  ): { readonly reset: boolean; readonly rekeys: readonly KeyChangeRun[] } {
     if (after < this.#floor) return { reset: true, rekeys: [] };
-    const rekeys: RekeyEffect[] = [];
+    const rekeys: KeyChangeRun[] = [];
     for (let i = 0; i < this.#historyCount; i++) {
-      const effect = this.#history[i];
-      if (effect && effect.lsn > after && effect.lsn <= through) rekeys.push(effect);
+      const commit = this.#history[i];
+      if (commit && commit.lsn > after && commit.lsn <= through) rekeys.push(...commit.runs);
     }
     return { reset: false, rekeys };
   }
   #dropPending(): void {
-    for (let i = 0; i < this.#pendingCount; i++) this.#pending[i] = null;
-    this.budget.free(this.#pendingBytes);
-    this.#pendingBytes = this.#pendingCount = 0;
+    if (this.#pending === null) return;
+    this.budget.free(this.#pending.bytes);
+    this.#pending = null;
   }
   #dropHistory(): void {
     for (let i = 0; i < this.#historyCount; i++) this.#history[i] = null;
     this.budget.free(this.#historyBytes);
     this.#historyBytes = this.#historyCount = 0;
   }
-  #prepareRekey(effect: RekeyEffect): void {
-    if (
-      this.#pendingCount >= REKEY_HISTORY_LIMIT ||
-      this.#pendingBytes + effect.bytes > REKEY_HISTORY_BYTES
-    ) {
-      this.#rekeyReset = true;
-      return;
+  /** Results older than the last commit start over. */
+  #forgetHistory(): void {
+    if (this.#historyCount === 0) return;
+    this.#floor = this.#event.lsn;
+    this.#dropHistory();
+  }
+  /** Takes over what the committing transaction holds. */
+  #prepareRekeys(statements: readonly StatementRekeys[]): void {
+    let bytes = 0;
+    for (const statement of statements) {
+      bytes += statement.bytes;
+      statement.bytes = 0;
     }
-    if (
-      this.#historyCount + this.#pendingCount >= REKEY_HISTORY_LIMIT ||
-      this.#historyBytes + this.#pendingBytes + effect.bytes > REKEY_HISTORY_BYTES
-    ) {
-      this.#floor = this.#event.lsn;
-      this.#dropHistory();
-    }
-    try {
-      if (!this.budget.allocate(effect.bytes)) {
-        this.#rekeyReset = true;
-        return;
-      }
-    } catch {
-      this.#rekeyReset = true;
-      return;
-    }
-    this.#pending[this.#pendingCount++] = effect;
-    this.#pendingBytes += effect.bytes;
+    if (bytes === 0) return;
+    this.#heldBytes -= bytes;
+    if (this.#historyCount === REKEY_HISTORY_LIMIT) this.#forgetHistory();
+    this.#pending = { lsn: 0, runs: statements.flatMap(({ runs }) => runs ?? []), bytes };
   }
   #copy(
     from: CommittedChange,
@@ -445,6 +450,8 @@ export class ChangeFeed {
     this.#queuedPublication = false;
     this.#dropPending();
     this.#dropHistory();
+    this.budget.free(this.#heldBytes);
+    this.#heldBytes = 0;
     this.budget.free(CHANGE_LISTENER_BYTES * this.#listeners.size);
     if (!this.#dispatching) this.budget.free(CHANGE_FEED_BYTES);
     this.#listeners.clear();

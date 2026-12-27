@@ -1,6 +1,7 @@
 import { ownedController, ownedSignal } from "../signals.js";
 import { NEVER_ABORTED_SIGNAL } from "../exec/run.js";
 import { postOwnedMessage } from "./local-port.js";
+import type { KeyStream } from "../live/key-stream.js";
 import type { LiveHandle } from "../live/runtime.js";
 import {
   SnapshotConnection,
@@ -636,6 +637,7 @@ class Connection {
   readonly #voidedSeqs = new Set<number>();
   readonly #streams = new Map<number, Stream>();
   readonly #live = new Map<number, LiveHandle>();
+  #keyStream: { readonly seq: number; readonly stream: KeyStream } | null = null;
   readonly #inspectionReplies = new Map<
     number,
     { reply: OwnedAdminReply<unknown>; live: boolean; postedAt: number }
@@ -672,6 +674,7 @@ class Connection {
     this.#drainingForRestore = true;
     for (const handle of this.#live.values()) handle.close();
     this.#live.clear();
+    this.#closeKeyChanges();
     for (const queued of this.#queued.values()) queued.cancelled = true;
     for (const [seq, running] of this.#running) {
       if (seq === except) continue;
@@ -901,7 +904,9 @@ class Connection {
         this.#watchIfNeeded();
         return;
       case "liveAck":
-        this.#live.get(message.target)?.ack(message.version, message.accepted !== false);
+        if (this.#keyStream?.seq === message.target)
+          this.#keyStream.stream.acknowledge(message.version);
+        else this.#live.get(message.target)?.ack(message.version, message.accepted !== false);
         return;
       case "ping":
         this.post({ t: "alive" });
@@ -1280,6 +1285,7 @@ class Connection {
     if (
       (request.t === "prepare" && session === null) ||
       request.t === "subscribe" ||
+      request.t === "keyChangesOpen" ||
       (request.t === "admin" && !isSessionAdminOp(request.op))
     ) {
       // Session-free requests do not wait behind a session.
@@ -1954,10 +1960,11 @@ class Connection {
       }
       return;
     }
-    if (request.t === "subscribe") {
+    if (request.t === "subscribe" || request.t === "keyChangesOpen") {
       try {
         engine.ledger.settle(this.clientId, request.seq);
-        this.#subscribeLive(request);
+        if (request.t === "subscribe") this.#subscribeLive(request);
+        else this.#openKeyChanges(request);
       } catch (error) {
         this.#finishLedger(request, planned, before, session, null, true, error);
         this.post({
@@ -2179,7 +2186,7 @@ class Connection {
             frames: result.frames,
             liveVersion: result.version,
             liveReset: result.reset,
-            keyChanges: result.rekeys,
+            keysThrough: result.keysThrough,
             summary: {
               command: "SELECT",
               rowCount: result.frames.reduce((n, frame) => n + frame.rowCount, 0),
@@ -2198,7 +2205,8 @@ class Connection {
             version: result.version,
             lsn: result.lsn,
             reset: result.reset,
-            keyChanges: result.rekeys,
+            keysThrough: result.keysThrough,
+            ...(result.rekeys.length === 0 ? {} : { rekeys: result.rekeys }),
             columns: result.columns,
             frames: result.frames,
           });
@@ -2214,6 +2222,7 @@ class Connection {
         this.#updateAlive();
         this.post({ t: "liveEnded", seq: request.seq, reason: "unacknowledged" });
       },
+      () => this.#keyStream?.stream ?? null,
     );
     // A cache admission can retire this peer before its handle has reached the map.
     if (this.#state === "closed" || this.#server.steppingDown !== null) {
@@ -2221,6 +2230,47 @@ class Connection {
       return;
     }
     this.#live.set(request.seq, handle);
+    this.#watchIfNeeded();
+    this.#updateAlive();
+  }
+
+  #openKeyChanges(request: Extract<Request, { t: "keyChangesOpen" }>): void {
+    const runtime = this.#server.engine.live;
+    if (runtime === undefined) throw new TypeError("Native live runtime is unavailable");
+    this.#closeKeyChanges();
+    const { seq } = request;
+    const ended = () => {
+      if (this.#keyStream?.seq === seq) this.#closeKeyChanges();
+    };
+    const stream = runtime.openKeyStream(
+      {
+        opened: (through) => {
+          this.post({ t: "keyChangesOpened", seq, through });
+        },
+        send: ({ gap, runs, through }) => {
+          this.post({ t: "keyChanges", seq, through, gap, runs });
+        },
+        failed: (error) => {
+          ended();
+          this.post({ t: "error", seq, error: toWireError(forRequest(error, "none")) });
+        },
+        dropped: () => {
+          ended();
+          this.post({ t: "liveEnded", seq, reason: "unacknowledged" });
+        },
+      },
+      request.after ?? null,
+    );
+    this.#keyStream = { seq, stream };
+    this.#watchIfNeeded();
+    this.#updateAlive();
+  }
+
+  #closeKeyChanges(): void {
+    const open = this.#keyStream;
+    if (open === null) return;
+    this.#keyStream = null;
+    open.stream.close();
     this.#watchIfNeeded();
     this.#updateAlive();
   }
@@ -2758,6 +2808,11 @@ class Connection {
   // ---- signals ----
 
   #cancel(target: number, close: boolean): void {
+    if (this.#keyStream?.seq === target) {
+      this.#closeKeyChanges();
+      this.post({ t: "liveEnded", seq: target, reason: "unknown" });
+      return;
+    }
     const live = this.#live.get(target);
     if (live !== undefined) {
       live.close();
@@ -2878,9 +2933,14 @@ class Connection {
 
   // ---- liveness, heartbeats, abandoned streams ----
 
+  /** Commits are told to this client as they happen. */
+  get #watches(): boolean {
+    return this.#live.size > 0 || this.#keyStream !== null;
+  }
+
   /** Whether this client's liveness matters now: live requests, live frames, open transactions. */
   #livenessNeeded(): boolean {
-    if (this.#livenessHeld && this.#live.size > 0) return true;
+    if (this.#livenessHeld && this.#watches) return true;
     if (this.#livenessHeld && this.#snapshots?.active === true) return true;
     if (this.#inspectionReplies.size !== 0)
       for (const reply of this.#inspectionReplies.values()) if (reply.live) return true;
@@ -2935,14 +2995,14 @@ class Connection {
   #updateAlive(): void {
     const interval = this.#server.options.aliveIntervalMs ?? ALIVE_INTERVAL_MS;
     if (
-      (this.#running.size > 0 || this.#live.size > 0) &&
+      (this.#running.size > 0 || this.#watches) &&
       this.#aliveTimer === null &&
       this.#state === "open"
     ) {
       this.#aliveTimer = setInterval(() => {
         this.post({ t: "alive" });
       }, interval);
-    } else if (this.#running.size === 0 && this.#live.size === 0 && this.#aliveTimer !== null) {
+    } else if (this.#running.size === 0 && !this.#watches && this.#aliveTimer !== null) {
       clearInterval(this.#aliveTimer);
       this.#aliveTimer = null;
     }
@@ -3026,6 +3086,7 @@ class Connection {
     this.#state = "closed";
     for (const handle of this.#live.values()) handle.close();
     this.#live.clear();
+    this.#closeKeyChanges();
     if (this.#snapshots !== undefined) {
       const snapshots = this.#snapshots;
       this.#snapshots = undefined;

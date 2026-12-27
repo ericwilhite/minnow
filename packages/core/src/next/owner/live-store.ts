@@ -8,9 +8,8 @@ import {
   type ClientLiveHandle,
   type ClientResult,
 } from "./client.js";
-import { decodeLiveColumn } from "./live-column.js";
-import { scalarValue } from "./result-values.js";
-import type { LiveKey, RowKeyChange } from "../live/rows.js";
+import { keyChangeBytes } from "../access/key-changes.js";
+import { readKeyChanges } from "./live-keys.js";
 import { decodeResult } from "./result.js";
 import { captureLiveParams } from "./live-params.js";
 import { payloadBytes } from "./frame.js";
@@ -461,7 +460,7 @@ export class LiveStore<R extends object = Row> {
     let bytes =
       4096 +
       6 * liveValueBytes(input.columns) +
-      delivery.keyChanges.reduce((sum, effect) => sum + 16 * effect.bytes, 0) +
+      8 * keyChangeBytes(delivery.rekeys) +
       input.frames.reduce(
         (sum, frame) =>
           sum + 32 * payloadBytes(frame) + frame.rowCount * (input.columns.length + 1) * 128,
@@ -510,37 +509,11 @@ export class LiveStore<R extends object = Row> {
       }
       if (!this.#current(token, signal)) return;
       const version = input.summary.lsn ?? 0;
-      let reset = delivery.reset;
-      const changes: RowKeyChange[] = [];
-      for (const effect of delivery.keyChanges) {
-        if (effect.table !== this.#options.table) continue;
-        if (effect.columns.length !== 1) {
-          reset = true;
-          continue;
-        }
-        const column = effect.columns[0];
-        if (column === undefined) throw new TypeError("Missing native rekey metadata");
-        const decode = (values: readonly Uint8Array[]): Exclude<LiveKey, Date> => {
-          const bytes = values[0];
-          if (bytes === undefined) throw new TypeError("Missing native rekey column");
-          const value = scalarValue(
-            { ...column, sqlType: "", nullable: false, render: null },
-            decodeLiveColumn(bytes, column.type).data,
-            0,
-          );
-          if (value === null || typeof value === "object")
-            throw new TypeError("Unsupported native rekey scalar");
-          return value;
-        };
-        changes.push({
-          table: effect.table,
-          kind: effect.kind,
-          fromRowId: effect.fromRowId,
-          toRowId: effect.toRowId,
-          from: decode(effect.from),
-          to: decode(effect.to),
-        });
-      }
+      const { reset } = delivery;
+      const { table } = this.#options;
+      const changes = delivery.rekeys
+        .filter((run) => run.table === table)
+        .flatMap((run) => readKeyChanges(run));
       const install = () => {
         this.#free(this.#diagnostic);
         this.#diagnostic = 0;

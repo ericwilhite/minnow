@@ -514,12 +514,13 @@ class World {
       for (;;) {
         const page = await path.keyChanges.after(view, ordinal, { maxBytes: 1 });
         gap ||= page.gap;
-        for (const change of page.changes) {
-          expect(change.ordinal).toBeGreaterThan(ordinal);
-          expect(change.table).toBe("p");
-          const value = (images: readonly Uint8Array[]) =>
-            kind.read(plain(decodeColumn(images[0] ?? new Uint8Array(0), kind.type)));
-          seen.push({ from: value(change.from), to: value(change.to) } as Notice);
+        for (const run of page.runs) {
+          expect(run.table).toBe("p");
+          expect(run.count).toBe(1);
+          expect(run.ordinals?.[0]).toBeGreaterThan(ordinal);
+          const value = (key: Uint8Array) =>
+            kind.read(plain(decodeColumn(key.subarray(4), kind.type)));
+          seen.push({ from: value(run.from), to: value(run.to) } as Notice);
         }
         ordinal = page.through;
         if (!page.more) break;

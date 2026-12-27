@@ -4940,7 +4940,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return (
       metadata +
       this.#lifetimeReaderBytes() +
-      (this.#changes === null ? 0 : CHANGE_FEED_BYTES + this.#changes.historyBytes) +
+      (this.#changes === null ? 0 : CHANGE_FEED_BYTES + this.#changes.rekeyBytes) +
       (this.#currentPin === null ? 0 : (this.#statePins.get(this.#state)?.pin.bytes ?? 0))
     );
   }
@@ -5876,26 +5876,6 @@ export class WritePathImpl implements WritePath, EngineHooks {
         : (known?.need ?? this.#stepNeed(bytes, growth));
     if (!this.#headroom(need)) return false;
     if (step !== undefined) this.#holdNeed(need, true);
-    return true;
-  }
-
-  /**
-   * Holds `bytes` more beside the admitted step's hold, or beside a native command's prepared row
-   * step (`WriteCredits.extendRowStep`), when the governor grants them at once: never a wait, so
-   * a live re-key capture (`#reserveRekeys` in write/transaction.ts) can skip its work if they do
-   * not fit now. False when they do not fit now, or no step is admitted.
-   */
-  reserveBeside(bytes: number): boolean {
-    if (bytes <= 0) return true;
-    this.#check();
-    if (this.#stepHold === null) return this.#credits.extendRowStep(bytes);
-    const rows = this.#credits.rows;
-    const held = Math.max(0, this.#credits.rowWaitFloor - rows.allocated - rows.loaned);
-    if (!this.#headroom(held + bytes)) return false;
-    const previous = this.#stepHold;
-    this.#stepHold = this.#credits.holdRowsWhileWaiting(held + bytes);
-    this.#stepNeedAt = null;
-    previous();
     return true;
   }
 
@@ -6900,15 +6880,18 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   readonly keyChanges = keyChanges;
 
+  get followsKeys(): boolean {
+    return this.forwarding.retentionMs !== 0;
+  }
+
   get hasKeyForwards(): boolean {
-    return this.forwarding.retentionMs !== 0 && this.#tables.has(KEY_FORWARDS_TABLE_ID);
+    return this.followsKeys && this.#tables.has(KEY_FORWARDS_TABLE_ID);
   }
 
   keyForwards(snapshot: Snapshot): KeyForwards | null {
     if (!(snapshot instanceof SnapshotImpl)) throw new TypeError("Not a snapshot of this database");
     // Asked for every read: without a stored forward nothing is made.
-    if (this.forwarding.retentionMs === 0 || !snapshot.state.tables.has(KEY_FORWARDS_TABLE_ID))
-      return null;
+    if (!this.followsKeys || !snapshot.state.tables.has(KEY_FORWARDS_TABLE_ID)) return null;
     const forwards = forwardsAt(snapshot);
     return forwards.any ? forwards : null;
   }
@@ -7755,8 +7738,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   #changes: ChangeFeed | null = null;
-  get liveRekeys(): boolean {
-    return this.#changes !== null;
+  /** The feed, once somebody watches it. */
+  get watched(): ChangeFeed | null {
+    return this.#changes;
   }
   /** Lazily funded before registration; the native writer is the only publication authority. */
   get changes(): ChangeFeed {

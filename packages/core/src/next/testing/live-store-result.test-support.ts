@@ -25,7 +25,7 @@ export class MetadataClient extends ProtocolClient {
             },
             1,
             1,
-            { reset: true, keyChanges: [] },
+            { reset: true, keysThrough: 0, rekeys: [] },
           ),
         ).catch((error: unknown) =>
           options.onError(error instanceof Error ? error : new Error(String(error))),
