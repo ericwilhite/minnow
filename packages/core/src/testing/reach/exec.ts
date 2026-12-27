@@ -1465,6 +1465,7 @@ export const JSON_ROW_BATCH_REACH = [
   "batched",
   "not batched",
   "many columns",
+  "many text columns",
   "copied, then more rows",
   "small rows and others",
   "streamed from memory",

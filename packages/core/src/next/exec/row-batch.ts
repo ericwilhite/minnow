@@ -62,7 +62,9 @@ export class RowBatch {
   /** Null when the rows are too wide to share a page, or the pool has no room for a batch. */
   static create(types: readonly PhysicalType[], pool: Pool): RowBatch | null {
     let rows = MOST_ROWS;
-    while (columnStoreFixedBytes(types, rows, ARENA_BYTES) > FIXED_BYTES) rows >>= 1;
+    // Many text columns do not fit even with no rows.
+    while (rows >= LEAST_ROWS && columnStoreFixedBytes(types, rows, ARENA_BYTES) > FIXED_BYTES)
+      rows >>= 1;
     if (rows < LEAST_ROWS || types.length === 0) return null;
     if (pool.lastingRoom < BATCHED_ROW_BYTES || !pool.allocate(BATCHED_ROW_BYTES)) return null;
     return new RowBatch(types, pool, rows);

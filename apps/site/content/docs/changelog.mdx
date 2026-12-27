@@ -380,6 +380,8 @@ written by 0.x or a beta are refused and left unchanged.
 
 ### Fixed
 
+- **A query that never ended (`@minnowdb/core`).** A query that built several `JSON_OBJECT` values
+  beside about 70 or more text columns could hang the database, even on empty tables. It now returns.
 - **Wrong totals over a join (`@minnowdb/core`).** In all three betas, an aggregate over a join could
   return a wrong result when it read exactly two columns of one table, an `INTEGER` and a
   `DOUBLE PRECISION`. No stored value was wrong.
@@ -429,6 +431,9 @@ written by 0.x or a beta are refused and left unchanged.
   value of any type, and an integer constant past `2^53` returns as a `bigint`.
   `VALUES (NULL), (NULL), (3)` is a column of integers. `DISTINCT ON`, and `DISTINCT` over groups or
   windows, may return two columns of the same name.
+- **Quoted names in nested subqueries (`@minnowdb/core`).** With `SELECT *` or `SELECT c.*`, a quoted
+  column such as `p."Id"` failed with `42702` when two of the queries around it had a `p`. It is a
+  column of the nearest one, as in PostgreSQL.
 - **Columns with a dot in the name (`@minnowdb/core`).** `CHECK` constraints and generated columns take
   such a quoted column (`"net.total" INT CHECK ("net.total" > 0)`), and so does `DISTINCT` over groups
   or windows. An unknown quoted name now fails with `42703` also when it has a space, and a `CHECK`

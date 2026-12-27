@@ -400,7 +400,10 @@ export function prepareNestedQuery(
   return prepared;
 }
 
-/** Bind quoted names by their original parts before string-based qualification. */
+/**
+ * Bind quoted names by their original parts before string-based qualification. `outerSources` are
+ * the entries of the queries around `plan`, the nearest query's first.
+ */
 function bindQuotedIdentifiers(
   plan: CompiledQuery,
   columnsOf: (name: string) => readonly string[] | undefined,
@@ -431,7 +434,7 @@ function bindQuotedIdentifiers(
     if (join === undefined) continue;
     const inherited =
       join.lateral === true
-        ? [...outerSources, plan.base, ...plan.joins.slice(0, i)]
+        ? [plan.base, ...plan.joins.slice(0, i), ...outerSources]
         : outerSources;
     bindSource(join, inherited);
   }
@@ -474,7 +477,7 @@ function bindQuotedIdentifiers(
       bindQuotedIdentifiers(
         expression.block,
         columnsOf,
-        [...outerSources, ...sources],
+        [...sources, ...outerSources],
         allowUnresolvedOuter,
       );
       return;
@@ -513,22 +516,16 @@ function bindQuotedIdentifiers(
       };
       if (candidates.length === 0) {
         if (source.parts.length >= 2 && outerSources.length > 0) {
-          const outerCandidates = outerSources.filter(matchAlias);
-          if (outerCandidates.length > 0) {
-            const outerMatches = outerCandidates.flatMap((entry) =>
-              findColumnOrdinals(names(entry), name).map((ordinal) => ({ entry, ordinal })),
-            );
-            if (outerMatches.length > 1) {
+          // The nearest query with an entry of that name hides the ones around it.
+          const entry = outerSources.find(matchAlias);
+          if (entry !== undefined) {
+            const columns = names(entry);
+            const found = findColumnOrdinals(columns, name).length;
+            if (found > 1)
               throw new PlanningError(`column reference "${name}" is ambiguous`, "42702");
-            }
-            const outerMatch = outerMatches[0];
-            if (outerMatch !== undefined) {
-              expression.reference = `${outerMatch.entry.alias}.${name}`;
-              return;
-            }
-            if (outerCandidates.every((entry) => names(entry) !== undefined)) {
+            if (found === 1) expression.reference = `${entry.alias}.${name}`;
+            else if (columns !== undefined)
               throw new PlanningError(`column "${name}" does not exist`, "42703");
-            }
             return;
           }
         }
