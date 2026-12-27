@@ -194,6 +194,15 @@ A statement that changes many rows pays its fixed costs once for each step, not 
   write is written through one foreign key only. A table that references itself goes row by row.
 - As with triggers, a batch that meets a broken rule is undone and the row by row run decides the
   error. That run settles each parent row in its turn, on the ordinary writer as well.
+- The error names the rule that PostgreSQL meets first: the unique keys of all written rows, then row by
+  row the foreign keys in the order they were made, of an `UPDATE` with the references its rows hold.
+  What a turn's own writes call for waits behind every turn that waits already.
+- A statement without triggers or a named `ON UPDATE` mode takes those turns many rows at a time, and half
+  as many after each refusal, down to the row that is refused.
+- Two orders are Minnow's own. The unique keys of one write are checked once it wrote all its rows, key
+  by key. So a `CHECK` of a later row, or an older unique key that a later row repeats, is named before
+  a repeated key of an earlier row, among the statement's own rows and among the children of one parent
+  row. And the native commands move the children of all rows together for a key without `ON UPDATE`.
 - `NO ACTION` asks whether another row took the key. `RESTRICT` does not.
 
 ### FK action provenance

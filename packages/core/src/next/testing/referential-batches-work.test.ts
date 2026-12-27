@@ -84,6 +84,29 @@ for (const [action, statement, query, expected] of CASES)
     expect(await rows(query)).toEqual(expected);
   });
 
+it("finds the refused one of many parent rows in a few writes, not one for each", async () => {
+  const parents = 6000;
+  // Both keys refuse the last row, d's first: it is the older one.
+  for (const sql of [
+    "CREATE TABLE p (id INT PRIMARY KEY)",
+    "CREATE TABLE d (id INT PRIMARY KEY, pid INT REFERENCES p (id) ON DELETE CASCADE, CONSTRAINT must_d CHECK (id <> 6000 OR pid = 6000))",
+    "CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES p (id) ON DELETE CASCADE, CONSTRAINT must_c CHECK (id <> 6000 OR pid = 6000))",
+    `INSERT INTO p SELECT g FROM generate_series(1, ${String(parents)}) s(g)`,
+    `INSERT INTO d SELECT g, g FROM generate_series(1, ${String(parents)}) s(g)`,
+    `INSERT INTO c SELECT g, g FROM generate_series(1, ${String(parents)}) s(g)`,
+  ])
+    await db.execute(sql);
+  const written = vi.spyOn(TableWriterImpl.prototype, "applyFollowBatch");
+  await expect(db.execute("UPDATE p SET id = id + 100000")).rejects.toMatchObject({
+    sqlState: "23514",
+    constraintName: "must_d",
+  });
+  // Up to it 4,096 rows at a time, and from there half as many each time.
+  expect(written.mock.calls.length).toBeGreaterThan(0);
+  expect(written.mock.calls.length).toBeLessThan(80);
+  expect(await rows("SELECT count(*), min(pid), max(pid) FROM c")).toEqual([[parents, 1, parents]]);
+});
+
 it("a cancelled statement stops between two writes of its actions and leaves nothing", async () => {
   await family("ON DELETE SET DEFAULT", 6_000);
   const stop = new AbortController();

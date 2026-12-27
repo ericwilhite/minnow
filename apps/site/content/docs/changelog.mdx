@@ -452,8 +452,11 @@ for the semver and stored-format compatibility policy.
 - **Foreign keys (`@minnowdb/core`).** With `ON UPDATE CASCADE`, children stay with their own parent when
   an `UPDATE` moves keys between rows. When a `DELETE` reaches a table through two foreign keys, the
   actions run in PostgreSQL's order; before, a `CASCADE` could delete rows that a `RESTRICT` key
-  protects. With `RETURNING`, `ON CONFLICT`, or `MERGE`, the foreign keys of what a trigger body writes
-  are checked when that body ends, not when the statement does.
+  protects. An `UPDATE` or `DELETE` that breaks two rules fails with the error of the rule that
+  PostgreSQL meets first, for example `23505` and not `23503`. A missing parent is reported for the
+  first row without one. A trigger body may set a reference to the value it has while its parent is
+  being deleted. With `RETURNING`, `ON CONFLICT`, or `MERGE`, the foreign keys of what a trigger body
+  writes are checked when that body ends, not when the statement does.
 - **Schema changes (`@minnowdb/core`).** `ADD COLUMN` with a computed default fills the existing rows.
   When two tabs changed one table at the same time, one change could be lost with its data; both are
   now kept. `migrate()` no longer takes a value from `ADD COLUMN ... DEFAULT` for a backfill and fails.

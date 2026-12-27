@@ -451,6 +451,24 @@ export const REFERENTIAL_ORDER_REACH = [
   "chunk shrunk",
 ] as const;
 
+/** next/testing/referential-first-rule-pglite.test.ts: the rule named, and by which path. */
+export const REFERENTIAL_FIRST_RULE_REACH = [
+  "UPDATE",
+  "DELETE",
+  "accepted",
+  "refused by RESTRICT",
+  "refused by NOT NULL",
+  "refused by a foreign key",
+  "refused by a unique key",
+  "refused by a CHECK",
+  "grandchildren",
+  "a trigger of the parent",
+  "a later key without its parent in an earlier row",
+  "as the engine chooses",
+  "on the ordinary writer",
+  "by native commands",
+] as const;
+
 export const SORT_ADMISSION_ERROR_REACH = [
   "ordinary room exhausted",
   "repeated SQL projection",
