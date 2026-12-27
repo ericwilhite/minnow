@@ -380,6 +380,8 @@ written by 0.x or a beta are refused and left unchanged.
 
 ### Fixed
 
+- **A query that never ended (`@minnowdb/core`).** A query that built several `JSON_OBJECT` values
+  beside about 70 or more text columns could hang the database, even on empty tables. It now returns.
 - **Wrong totals over a join (`@minnowdb/core`).** In all three betas, an aggregate over a join could
   return a wrong result when it read exactly two columns of one table, an `INTEGER` and a
   `DOUBLE PRECISION`. No stored value was wrong.
