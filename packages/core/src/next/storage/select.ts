@@ -14,7 +14,9 @@ import { validateStoreName, encodeStoreName } from "../store-name.js";
  *    that persists is taken as the private mode's refusal.
  *    Anything else (quota, an I/O error, a bug) propagates: falling back
  *    would open an empty IndexedDB store over a database that exists in OPFS.
- * 2. **Refuse 0.x data**, before anything is created:
+ * 2. **Refuse 0.x data**, before anything is created and only while this database has no 1.0
+ *    store: a tab that still runs 0.x makes a 0.x store beside an existing one, and that must not
+ *    lock the users of the 1.0 store out. What counts as 0.x data:
  *    Minnow 0.x's OPFS directory `minnowdb/<name>` (its own segment encoding), or an IndexedDB
  *    database under the bare name holding Minnow 0.x's object stores. Either is a
  *    `LegacyDataError` naming what was found; the owner surfaces it, and deleting old data is an
@@ -32,7 +34,7 @@ import { validateStoreName, encodeStoreName } from "../store-name.js";
  */
 import type { StorageBackend } from "./contract.js";
 import type { LockManagerLike } from "./fence.js";
-import { idbLayout, openIndexedDb } from "./idb-like.js";
+import { idbLayout, inspectIndexedDb, openIndexedDb } from "./idb-like.js";
 import {
   createIndexedDbBackend,
   DEFAULT_IDB_DELETE_BLOCKED_MS,
@@ -53,6 +55,7 @@ import { answered } from "../silence.js";
 import {
   createOpfsBackend,
   OPFS_NAMESPACE,
+  opfsStoreExists,
   removeOpfsDatabaseUnlocked,
   type OpfsDirectoryLike,
   type OpfsRootDirectoryLike,
@@ -298,36 +301,38 @@ export async function chooseBackend(
   const opfsRefused = root !== null ? (syncHandles ? null : "unsupported") : probed.refused;
   let factory = readIndexedDbFactory(platform);
 
-  // 2. Pre-reset data, anywhere this context can see, before anything is created.
-  if (root !== null) {
-    const legacy = await child(root, LEGACY_OPFS_NAMESPACE);
-    const segment = encodeLegacySegment(name);
-    const store = legacy === null ? null : await child(legacy, segment);
-    if (store !== null && !(await isLegacyOpfsMarker(store)))
-      throw new LegacyDataError("opfs", `${LEGACY_OPFS_NAMESPACE}/${segment}`);
-  }
+  // 2. This database, if there is one already; else pre-reset data, anywhere this context can see,
+  // before anything is created.
+  const ownNamespace = root === null ? null : await child(root, OPFS_NAMESPACE);
+  const segment = encodeStoreName(name);
+  const inOpfs = ownNamespace === null ? null : await child(ownNamespace, segment);
+  let exists = inOpfs !== null && (await opfsStoreExists(inOpfs as unknown as OpfsDirectoryLike));
+  let inIndexedDb: Awaited<ReturnType<typeof inspectIndexedDb>> = null;
   if (factory !== undefined) {
     try {
-      await refuseLegacyIndexedDb(factory, name);
+      inIndexedDb = await inspectIndexedDb(factory, `${INDEXEDDB_PREFIX}${name}`);
+      exists ||= inIndexedDb?.published === true;
     } catch (error) {
       if (IDB_REFUSALS.has(errorName(error))) factory = undefined;
       else throw error;
     }
   }
+  if (!exists && root !== null) {
+    const legacy = await child(root, LEGACY_OPFS_NAMESPACE);
+    const old = encodeLegacySegment(name);
+    const store = legacy === null ? null : await child(legacy, old);
+    if (store !== null && !(await isLegacyOpfsMarker(store)))
+      throw new LegacyDataError("opfs", `${LEGACY_OPFS_NAMESPACE}/${old}`);
+  }
+  if (!exists && factory !== undefined) await refuseLegacyIndexedDb(factory, name);
 
   // 3–4. OPFS, unless that would hide this database's IndexedDB store; else IndexedDB or memory,
   // unless that would hide this database's visible OPFS store.
   if (root !== null && syncHandles) {
     const persistentLocks = requirePersistentLocks(resolvedLocks, "opfs");
-    if (
-      factory !== undefined &&
-      (await indexedDbStores(factory, `${INDEXEDDB_PREFIX}${name}`)) !== null
-    )
-      throw new StoreConflictError(`${INDEXEDDB_PREFIX}${name}`);
+    if (inIndexedDb !== null) throw new StoreConflictError(`${INDEXEDDB_PREFIX}${name}`);
     const namespace = await root.getDirectoryHandle(OPFS_NAMESPACE, { create: true });
-    const directory = await namespace.getDirectoryHandle(encodeStoreName(name), {
-      create: true,
-    });
+    const directory = await namespace.getDirectoryHandle(segment, { create: true });
     return {
       kind: "opfs",
       backend: createOpfsBackend({
@@ -338,13 +343,8 @@ export async function chooseBackend(
       opfsRefused: null,
     };
   }
-  if (root !== null) {
-    const namespace = await child(root, OPFS_NAMESPACE);
-    const segment = encodeStoreName(name);
-    const existingOpfs = namespace === null ? null : await child(namespace, segment);
-    if (existingOpfs !== null && (await opfsStoreHasData(existingOpfs)))
-      throw new StoreConflictError(`${OPFS_NAMESPACE}/${segment}`);
-  }
+  if (inOpfs !== null && (await opfsStoreHasData(inOpfs)))
+    throw new StoreConflictError(`${OPFS_NAMESPACE}/${segment}`);
   if (factory !== undefined) {
     const persistentLocks = requirePersistentLocks(resolvedLocks, "indexeddb");
     const idbFactory = factory;

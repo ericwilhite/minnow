@@ -20,7 +20,8 @@ Every published entry point is checked against a committed declaration snapshot 
 
 - **1.0 starts a fresh stored-format chain.** Minnow 1.0 does not convert 0.x databases: if you open
   a database name containing 0.x data, 1.0 refuses immediately with `LegacyDataError`
-  (`MINNOW_LEGACY_DATA`) without mutating a single byte of the 0.x store.
+  (`MINNOW_LEGACY_DATA`) without mutating a single byte of the 0.x store. Once the name has a 1.0
+  database, that one always opens, even if a tab that still runs 0.x makes a 0.x store of the same name.
 - **Automatic upgrades from `1.0.0` on.** Every later stored-format change upgrades databases written
   by `1.0.0` or a later release when they open. You never need a manual export and import to move
   between released versions.
@@ -38,7 +39,8 @@ Every published entry point is checked against a committed declaration snapshot 
 
 When you deploy 1.0, tabs of your 0.x build are still open. The two versions keep separate stores, so
 neither can damage the other's. A 0.x tab goes on with its own store until it reloads, and a 1.0 tab
-does not see what it writes there.
+does not see what it writes there. A 0.x tab can also start a new, empty 0.x store beside your 1.0
+database, for example after you deleted the old one. The 1.0 database is not affected.
 
 **To move your users' data,** let the last 0.x release send or export it. 1.0 cannot read a 0.x store.
 

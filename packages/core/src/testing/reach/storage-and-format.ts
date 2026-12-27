@@ -21,6 +21,9 @@ export const LEGACY_DELETE_REACH = [
   "indexeddb refused",
 ] as const;
 
+/** A 0.x store beside a 1.0 creation that ended early. */
+export const LEGACY_BESIDE_REACH = ["refused", "opened"] as const;
+
 export const LEGACY_REFUSAL_REACH = {
   opfs: ["O5", "O6", "O7", "O8", "O9", "O10", "O11", "O12", "O13", "sync", "no sync", "pre-marker"],
   idb: ["I1", "I2", "I3", "I4", "I5", "I6", "I7", "I8"],

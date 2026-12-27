@@ -30,7 +30,7 @@ interface FakeDirectory {
   getFileHandle(
     name: string,
     options?: { create?: boolean },
-  ): Promise<{ createSyncAccessHandle(): Promise<object>; getFile(): Promise<{ size: number }> }>;
+  ): Promise<{ createSyncAccessHandle(): Promise<object>; getFile(): Promise<Blob> }>;
   removeEntry(name: string, options?: { recursive?: boolean }): Promise<void>;
   entries(): AsyncIterableIterator<[string, { readonly kind: "directory" | "file" }]>;
   keys(): AsyncIterableIterator<string>;
@@ -60,7 +60,7 @@ function directory(): FakeDirectory {
       }
       return {
         createSyncAccessHandle: async () => ({}),
-        getFile: async () => ({ size: fileSizes.get(name) ?? 0 }),
+        getFile: async () => new Blob([new Uint8Array(fileSizes.get(name) ?? 0)]),
       };
     },
     removeEntry: async (name) => {
@@ -81,6 +81,15 @@ function directory(): FakeDirectory {
   };
 }
 
+/** The request that counts the roots of a database that has one. */
+function oneRoot(): object {
+  const request = { result: 1, onsuccess: () => undefined };
+  queueMicrotask(() => {
+    request.onsuccess();
+  });
+  return request;
+}
+
 /** An IDBFactory whose `open` fires upgradeneeded for a missing database and honours its abort. */
 function factory(databases: Map<string, string[]>): IDBFactory {
   return {
@@ -89,7 +98,11 @@ function factory(databases: Map<string, string[]>): IDBFactory {
       queueMicrotask(() => {
         const stores = databases.get(name);
         if (stores !== undefined) {
-          request.result = { objectStoreNames: stores, close: () => undefined };
+          request.result = {
+            objectStoreNames: stores,
+            close: () => undefined,
+            transaction: () => ({ objectStore: () => ({ count: () => oneRoot() }) }),
+          };
           (request.onsuccess as () => void)();
           return;
         }
@@ -386,7 +399,7 @@ describe("backend choice", () => {
       chooseBackend("db", { indexedDB: transientUnknownIdb }, new SimLocks()),
     ).rejects.toThrow("UnknownError");
 
-    // Conflict probe failure (after legacy probe succeeded) MUST also reject rather than assuming absent.
+    // A failure of the second probe (after the first succeeded) MUST also reject rather than assuming absent.
     let openCalls = 0;
     const flakyConflictIdb = {
       open() {

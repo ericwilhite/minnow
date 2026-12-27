@@ -21,7 +21,7 @@ Paste this block into your repository's `AGENTS.md` or cursor/assistant rules so
 ## Version, Install & Storage Policy
 
 - Install with `npm install @minnowdb/core` (and `@minnowdb/kysely`, `@minnowdb/react`, `@minnowdb/devtools`, `@minnowdb/export`). Keep all `@minnowdb/*` packages on the same major version.
-- Opening a 0.x database name with 1.0 refuses immediately with `LegacyDataError` (`MINNOW_LEGACY_DATA`) without mutating the 0.x store. A database written by a 1.0 beta is refused unchanged with `DurableFormatError` (`MINNOW_FORMAT_UNSUPPORTED`) and is never upgraded automatically: export a portable snapshot with the beta that wrote it, then `deleteDatabase(name)` (or use a new name), open, `importSnapshot(bytes)`, and reconnect with a new client. Databases written by `1.0.0` or later upgrade automatically on open.
+- Opening a 0.x database name with 1.0 refuses immediately with `LegacyDataError` (`MINNOW_LEGACY_DATA`) without mutating the 0.x store. If the name already has a 1.0 database, that one opens and the 0.x store is ignored. A database written by a 1.0 beta is refused unchanged with `DurableFormatError` (`MINNOW_FORMAT_UNSUPPORTED`) and is never upgraded automatically: export a portable snapshot with the beta that wrote it, then `deleteDatabase(name)` (or use a new name), open, `importSnapshot(bytes)`, and reconnect with a new client. Databases written by `1.0.0` or later upgrade automatically on open.
 
 ## Environment & Setup
 

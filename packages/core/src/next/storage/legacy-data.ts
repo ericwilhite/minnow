@@ -29,13 +29,29 @@ export class IndexedDbBusyError extends Error {
   override readonly name = "IndexedDbBusyError";
 }
 
-/** Missing databases are aborted during creation, so this probe leaves no database behind. */
 export function indexedDbShape(
   factory: IDBFactory,
   name: string,
   timeoutMs?: number,
 ): Promise<IndexedDbShape | null> {
-  const probe = new Promise<IndexedDbShape | null>((resolve, reject) => {
+  const shape = ({ version, objectStoreNames }: IDBDatabase): IndexedDbShape => ({
+    version,
+    stores: Array.from(objectStoreNames as ArrayLike<string>),
+  });
+  return probeIndexedDb(factory, name, shape, timeoutMs);
+}
+
+/**
+ * What `read` says of an IndexedDB database, or null when there is none. Missing databases are
+ * aborted during creation, so this probe leaves no database behind.
+ */
+export function probeIndexedDb<T>(
+  factory: IDBFactory,
+  name: string,
+  read: (database: IDBDatabase) => T | Promise<T>,
+  timeoutMs?: number,
+): Promise<T | null> {
+  const probe = new Promise<T | null>((resolve, reject) => {
     let missing = false;
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -66,12 +82,15 @@ export function indexedDbShape(
     };
     request.onsuccess = () => {
       const database = request.result;
-      const { version } = database;
-      const stores = Array.from(database.objectStoreNames as ArrayLike<string>);
-      database.close(); // Also close a late success after onblocked or timeout rejected.
+      const answer = (async () => read(database))();
       finish(() => {
-        resolve({ version, stores });
+        resolve(answer);
       });
+      // Also a late success, after onblocked or the timeout rejected.
+      const close = () => {
+        database.close();
+      };
+      answer.then(close, close);
     };
     request.onerror = (event) => {
       if (missing) {
