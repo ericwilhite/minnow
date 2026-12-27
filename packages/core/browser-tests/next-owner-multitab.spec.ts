@@ -656,3 +656,24 @@ test("F18 a newer build takes the database over from open tabs, and an older one
   expect((await call(a, "query", "SELECT n FROM t WHERE id = 1")).rows).toEqual([{ n: 112 }]);
   record("F18-handover", { opened, during, held, older, back });
 });
+
+test("F19 a page that cannot read a newer build's store reloads once, and then says so", async ({
+  page,
+}) => {
+  const name = dbName("reload");
+  const a = await seeded(page, name, true);
+  await call(a, "close");
+  expect(await call(a, "storeNewerFormat", name, store)).toBeGreaterThan(0);
+  let loads = 0;
+  a.on("load", () => loads++);
+  // The reload ends this call.
+  await call(a, "open", name, { store, broker: true }).catch(() => undefined);
+  await expect.poll(() => loads, { timeout: 10_000 }).toBe(1);
+  // It got the old page again, as a stale cache serves it.
+  const again = await call(a, "open", name, { store, broker: true });
+  expect(again, JSON.stringify(again)).toMatchObject({ ok: false, error: "SupersededError" });
+  await a.waitForTimeout(1_000);
+  expect((await call(a, "status")).status).toBe("superseded");
+  expect(loads).toBe(1);
+  record("F19-reload", { again });
+});

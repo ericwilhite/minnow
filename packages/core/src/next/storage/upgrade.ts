@@ -191,6 +191,7 @@ export function planFormatUpgradePath<Host, Staged>(
   if (from < registry.baseline)
     throw new DurableFormatError(
       `Stored format ${String(from)} predates the first supported 1.0 format ${String(registry.baseline)}`,
+      "older",
     );
   if (to > registry.latest)
     throw new DurableFormatError(
@@ -230,6 +231,7 @@ function checkState<Host, Staged>(
   if (root < registry.baseline)
     throw new DurableFormatError(
       `Stored format ${String(root)} predates the first supported 1.0 format ${String(registry.baseline)}`,
+      "older",
     );
   if (barrier < root)
     throw new StoreCorruptionError(

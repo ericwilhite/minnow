@@ -24,6 +24,7 @@ function requireLogHeader(bytes: Uint8Array, ErrorType: FormatErrorType): void {
       magic === LOG_HEADER.magic
         ? `Log header version ${String(version)} is not supported (this build reads version ${String(LOG_HEADER.version)})`
         : "Unknown log header identity",
+      magic === LOG_HEADER.magic && version < LOG_HEADER.version ? "older" : "newer",
     );
   requireHeader("logHeader", bytes, ErrorType);
 }

@@ -1008,7 +1008,7 @@ describe.each(["opfs", "indexeddb"] as const)("the frozen 1.0 %s image", (backen
       expect(edited).not.toBe(pristine);
       const refusal = await rejection(copy.open());
       expect(refusal).toBeInstanceOf(DurableFormatError);
-      expect(refusal).toMatchObject({ code: "MINNOW_FORMAT_UNSUPPORTED" });
+      expect(refusal).toMatchObject({ code: "MINNOW_FORMAT_UNSUPPORTED", writtenBy: "newer" });
       expect(refusal.message).toMatch(message);
       // Not one byte changed, the epoch fence included.
       expect(await copy.image()).toBe(edited);
@@ -1024,6 +1024,23 @@ describe.each(["opfs", "indexeddb"] as const)("the frozen 1.0 %s image", (backen
         await db.close();
       }
     }, 60_000);
+
+  it("refuses a beta's store as an older format, writing nothing", async () => {
+    const copy = await copyOf(backend);
+    // What the 1.0 betas wrote: reader and writer 15, manifest 18.
+    for (const file of ["root-0", "root-1"] as const)
+      await copy.edit(file, (bytes) => {
+        if (bytes.length === 0) return;
+        rootField(11, 16, 1)(bytes);
+        rootField(16, 15, 4)(bytes);
+        rootField(20, 15, 4)(bytes);
+      });
+    const edited = await copy.image();
+    const refusal = await rejection(copy.open());
+    expect(refusal).toBeInstanceOf(DurableFormatError);
+    expect(refusal).toMatchObject({ code: "MINNOW_FORMAT_UNSUPPORTED", writtenBy: "older" });
+    expect(await copy.image()).toBe(edited);
+  });
 
   for (const remove of backend === "opfs" ? [false, true] : [false])
     it(`refuses both root slots ${remove ? "removed" : backend === "opfs" ? "emptied" : "deleted"} over an intact log, then opens whole once they are back`, async () => {

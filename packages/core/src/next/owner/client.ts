@@ -662,6 +662,8 @@ export class ProtocolClient {
   #databaseId: bigint | null = null;
   #replaced: DatabaseReplacedError | null = null;
   #superseded: SupersededError | null = null;
+  /** Live queries of a superseded client that were not told yet (`endLives`). */
+  readonly #supersededLives: ClientLiveState[] = [];
   onSessionAborted: ((session: number) => void) | null = null;
   /** Called whenever requests in flight or pins change (the connector's liveness and watcher). */
   onActivity: (() => void) | null = null;
@@ -1054,13 +1056,14 @@ export class ProtocolClient {
   }
 
   /**
-   * Marks this client permanently superseded by a newer owner protocol: fails pending
+   * Marks this client permanently superseded by a newer build: fails pending
    * non-mutations and live subscriptions with `SupersededError`, preserves unknown-outcome
-   * classification for already-sent writes/transactions, and refuses all future calls.
+   * classification for already-sent writes/transactions, and refuses all future calls. With
+   * `keepLives` live queries keep their last result until `endLives`: the page is to reload.
    */
-  markSuperseded(ownerProtocol: number): SupersededError {
+  markSuperseded(cause: SupersededError, keepLives = false): SupersededError {
     if (this.#superseded !== null) return this.#superseded;
-    const error = formatted(new SupersededError(ownerProtocol));
+    const error = formatted(cause);
     this.#superseded = error;
     this.#liveBySeq.clear();
     for (const live of [...this.#live]) {
@@ -1069,8 +1072,9 @@ export class ProtocolClient {
       live.pendingRestart = false;
       live.queued = null;
       live.params = EMPTY_LIVE_PARAMS;
-      this.#liveError(live, error);
+      this.#supersededLives.push(live);
     }
+    if (!keepLives) this.endLives();
     this.#welcome?.reject(error);
     this.#welcome = null;
     for (const pending of [...this.#pending.values()].sort((a, b) => a.seq - b.seq)) {
@@ -1099,6 +1103,11 @@ export class ProtocolClient {
     }
     this.onActivity?.();
     return error;
+  }
+
+  /** Ends the live queries of a superseded client with its error (`markSuperseded`). */
+  endLives(): void {
+    for (const live of this.#supersededLives.splice(0)) this.#liveError(live, this.#superseded);
   }
 
   #open(port: ProtocolPort, signal?: AbortSignal): Promise<Welcome> {

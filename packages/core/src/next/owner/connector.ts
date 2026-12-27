@@ -112,10 +112,12 @@ import { SilenceWatch } from "../silence.js";
 import {
   ClientClosedError,
   ConnectionRefusedError,
+  DurableFormatError,
   OutcomeUnknownError,
   OwnerUnreachableError,
   OwnerUnresponsiveError,
   StoreQuotaError,
+  SupersededError,
   fromWireError,
   ownerErrorRegistry,
 } from "./errors.js";
@@ -190,6 +192,8 @@ export interface ConnectorOptions {
   readonly build?: string;
   /** Called once when a newer build owns the database: this context must reload. */
   readonly onSuperseded?: () => void;
+  /** Whether the page then reloads by itself: until it has, its live queries keep their result. */
+  readonly reloads?: () => boolean;
   /** How long to wait for a `registered` announcement before trying again. */
   readonly retryMs?: number;
   /** Bound on the handshake (default `HANDSHAKE_TIMEOUT_MS`). */
@@ -490,6 +494,10 @@ export class OwnerConnector {
         if (this.#status === "connecting") {
           this.#storageFullAt = error instanceof StoreQuotaError ? performance.now() : null;
           this.#fullStarts = this.#storageFullAt === null ? 0 : this.#fullStarts + 1;
+          if (error instanceof DurableFormatError && error.writtenBy === "newer") {
+            this.#superseded(new SupersededError("storedFormat", { cause: error }));
+            return;
+          }
           if (isTerminalStartupError(error)) {
             const detail = new OwnerUnreachableError(error.message);
             this.#status = "unreachable";
@@ -1020,7 +1028,7 @@ export class OwnerConnector {
           await this.#untilClosed(this.#nextRegistration(HANDOVER_RETRY_MS));
           return false;
         }
-        this.#superseded(error.ownerProtocol);
+        this.#superseded(new SupersededError("protocol"));
         return true;
       }
       if (error.reason === "superseded") {
@@ -1596,7 +1604,7 @@ export class OwnerConnector {
         { min: successor.minProtocol, max: successor.protocol },
       ) === "clientOlder"
     ) {
-      this.#superseded(successor.protocol);
+      this.#superseded(new SupersededError("protocol"));
       return true;
     }
     this.#ownerMakesWay = true;
@@ -1665,11 +1673,11 @@ export class OwnerConnector {
     );
     if (relation === "compatible") return owner;
     if (relation === "clientNewer") this.#supersedeOlderOwner();
-    else this.#superseded(owner.protocol);
+    else this.#superseded(new SupersededError("protocol"));
     return null;
   }
 
-  #superseded(ownerProtocol: number): void {
+  #superseded(error: SupersededError): void {
     if (this.#status === "superseded") return;
     this.#status = "superseded";
     this.#stopWatch();
@@ -1678,7 +1686,7 @@ export class OwnerConnector {
     this.#disarmUnresponsive();
     // A reload prompt is not completion of queued SQL. Preserve sent/never-sent effects even
     // when no compatible connection can ever be made by this client version.
-    this.#client.markSuperseded(ownerProtocol);
+    this.#client.markSuperseded(error, this.#options.reloads?.() === true);
     this.#notifyState();
     this.#options.onSuperseded?.();
   }

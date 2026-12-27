@@ -48,6 +48,14 @@ export function nextIdentity(previous: OwnerIdentity, takeover: boolean): OwnerI
  */
 export const OLDEST_SUPPORTED_READER_VERSION = DURABLE_READER_VERSION;
 export const OLDEST_SUPPORTED_WRITER_VERSION = DURABLE_WRITER_VERSION;
+/** Whether a record needing `reader` and `writer` is from before the oldest version this build opens. */
+export function predatesSupport(reader: number, writer: number): boolean {
+  return (
+    reader <= DURABLE_READER_VERSION &&
+    writer <= DURABLE_WRITER_VERSION &&
+    (reader < OLDEST_SUPPORTED_READER_VERSION || writer < OLDEST_SUPPORTED_WRITER_VERSION)
+  );
+}
 /** A capability outside the supported range, older or newer, is a format refusal, never damage. */
 export function requireIdentityCapabilities(identity: OwnerIdentity): void {
   const reader = identity.reader,
@@ -56,9 +64,10 @@ export function requireIdentityCapabilities(identity: OwnerIdentity): void {
     throw new DurableFormatError(
       `Native fence requires reader ${String(reader)} / writer ${String(writer)}`,
     );
-  if (reader < OLDEST_SUPPORTED_READER_VERSION || writer < OLDEST_SUPPORTED_WRITER_VERSION)
+  if (predatesSupport(reader, writer))
     throw new DurableFormatError(
       `Native fence was written by an unsupported older build (reader ${String(reader)} / writer ${String(writer)}; this build opens reader ${String(OLDEST_SUPPORTED_READER_VERSION)}–${String(DURABLE_READER_VERSION)} / writer ${String(OLDEST_SUPPORTED_WRITER_VERSION)}–${String(DURABLE_WRITER_VERSION)})`,
+      "older",
     );
 }
 export function encodeOwnerIdentity(identity: OwnerIdentity): Uint8Array {

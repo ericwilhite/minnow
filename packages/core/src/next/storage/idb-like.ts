@@ -176,6 +176,7 @@ export async function openIndexedDb(factory: IDBFactory, name: string): Promise<
           layout === "native"
             ? new DurableFormatError(
                 `IndexedDB "${name}" holds native schema version ${String(event.oldVersion)}, which this build (schema ${String(IDB_VERSION)}) does not upgrade`,
+                "older",
               )
             : (indexedDbLayoutRefusal(name, layout, "open") ??
               new StoreCorruptionError(`IndexedDB "${name}" has an unrecognized layout`));

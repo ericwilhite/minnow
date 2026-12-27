@@ -372,18 +372,24 @@ export class CancelledError extends MinnowError {
 }
 
 /**
- * A newer build of the app owns the database, or is taking it over: this client's build can no
- * longer talk to it. In `whenSuperseded: "reload"` mode the page reloads (at most once a minute);
- * otherwise every call fails with this until the page reloads. (0.19: `StorageConnectionClosedError`
- * with `reason: "superseded"`.)
+ * A newer build of the app has the database, and this page's build can no longer use it. With
+ * `whenSuperseded: "reload"` the page reloads by itself, at most once a minute; otherwise every
+ * call fails with this until the page reloads.
  */
 export class SupersededError extends MinnowError {
   readonly code = "MINNOW_SUPERSEDED";
   override readonly name = "SupersededError";
-  readonly ownerProtocol: number;
-  constructor(ownerProtocol: number) {
-    super("A newer build of this app owns the database; reload the page");
-    this.ownerProtocol = ownerProtocol;
+  /**
+   * - `protocol`: the newer build runs the database, and the two share no wire protocol version.
+   * - `storedFormat`: the newer build stored the database in a format this one cannot read.
+   */
+  readonly reason: "protocol" | "storedFormat";
+  constructor(reason: "protocol" | "storedFormat", options?: ErrorOptions) {
+    super(
+      `A newer build of this app ${reason === "protocol" ? "runs" : "has stored"} the database; reload the page`,
+      options,
+    );
+    this.reason = reason;
   }
 }
 

@@ -164,6 +164,21 @@ export function execute(sql: string, params: unknown[] = []): Promise<Outcome> {
   return timed(() => current().db.execute(sql, params as never));
 }
 
+/** The database as a later build stores it; no tab may have it open. Returns the roots changed. */
+export async function storeNewerFormat(name: string, store: Store): Promise<number> {
+  const url = new URL("./newer-format-worker.ts", import.meta.url);
+  const worker = new Worker(url, { type: "module" });
+  const answer = new Promise<{ raised?: number; error?: string }>((resolve) => {
+    worker.onmessage = (event: MessageEvent<{ raised?: number; error?: string }>) =>
+      resolve(event.data);
+  });
+  worker.postMessage({ name, store });
+  const { raised, error } = await answer;
+  worker.terminate();
+  if (raised === undefined) throw new Error(error);
+  return raised;
+}
+
 /** Starts a statement without waiting; `settle(key)` reads its outcome. */
 export function send(key: string, sql: string, params: unknown[] = []): void {
   pending.set(

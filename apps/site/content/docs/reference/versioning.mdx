@@ -28,10 +28,11 @@ Every published entry point is checked against a committed declaration snapshot 
   upgraded. Opening it fails with `DurableFormatError` (`MINNOW_FORMAT_UNSUPPORTED`) and leaves its
   data unchanged. See [Moving data from a beta](#moving-data-from-a-beta).
 - **Forward protection.** If an older build opens a database written by a newer incompatible format,
-  it refuses cleanly with `DurableFormatError` (`MINNOW_FORMAT_UNSUPPORTED`) without mutating the
-  store, even when the newer build added files the older one does not know. A snapshot archive from
-  a newer Minnow is refused with `SnapshotVersionError` (`MINNOW_SNAPSHOT_VERSION`), and the
-  existing database stays untouched.
+  it refuses without changing the store, even when the newer build added files the older one does not
+  know. A page then [reloads by itself](/docs/engine/workers#a-tab-that-is-too-old). If that does
+  not bring the newer build, its calls fail with `SupersededError`. `MinnowDatabase.open()` fails with
+  `DurableFormatError` (`MINNOW_FORMAT_UNSUPPORTED`). A snapshot archive from a newer Minnow is refused
+  with `SnapshotVersionError` (`MINNOW_SNAPSHOT_VERSION`), and the existing database stays untouched.
 
 ## Moving data from a beta
 

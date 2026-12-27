@@ -10,7 +10,23 @@ import {
 import { MinnowDatabaseClient, type ClientLifecycle } from "./database-client.js";
 import { ClientClosedError, OwnerUnreachableError } from "./errors.js";
 import type { ClientStatus } from "./api.js";
-export interface ClientConnectionOptions extends Omit<ConnectorOptions, "client"> {
+import { claimReload, reloadTiming, type SupersededPage } from "./superseded-page.js";
+
+export interface ClientConnectionOptions extends Omit<
+  ConnectorOptions,
+  "client" | "onSuperseded" | "reloads"
+> {
+  /**
+   * What to do once a newer build of the app has the database and this one cannot use it any more.
+   * `"reload"` (default) reloads the page, at most once a minute. `"prompt"` leaves that to you.
+   * Outside a page (a worker) nothing reloads.
+   */
+  readonly whenSuperseded?: "reload" | "prompt";
+  /**
+   * Called once when that happens. `reloading` says whether the page reloads by itself; if not,
+   * ask the user to reload: every call fails with `SupersededError` until then.
+   */
+  readonly onSuperseded?: (event: { readonly reloading: boolean }) => void;
   readonly protocolOptions?: ProtocolClientOptions;
   readonly onOwnerError?: ProtocolClient["onOwnerError"];
   /** Called whenever the derived `ClientStatus` transitions to a different value. */
@@ -24,7 +40,23 @@ export interface ClientConnectionOptions extends Omit<ConnectorOptions, "client"
  * Worker, use `connectWorkerClient`.
  */
 export function connectClient(options: ClientConnectionOptions): MinnowDatabaseClient {
-  const { protocolOptions, onOwnerError, onStatusChange, lifecycleTarget, ...input } = options;
+  const {
+    protocolOptions,
+    onOwnerError,
+    onStatusChange,
+    lifecycleTarget,
+    whenSuperseded = "reload",
+    onSuperseded,
+    ...input
+  } = options;
+  const target =
+    lifecycleTarget === undefined
+      ? typeof window === "undefined"
+        ? null
+        : window
+      : lifecycleTarget;
+  const page: SupersededPage | null = target;
+  let reloading = false;
   const settings = input.settings === undefined ? undefined : structuredClone(input.settings);
   const protocol = new ProtocolClient({
     ...protocolOptions,
@@ -92,6 +124,14 @@ export function connectClient(options: ClientConnectionOptions): MinnowDatabaseC
           }
           return handle;
         };
+  /** An owner this page hosted has released the storage by now: it says so only after that. */
+  const reload = (): void => {
+    page?.location.reload();
+    // The page may stay: its `beforeunload` handler can let the user keep it.
+    setTimeout(() => {
+      protocol.endLives();
+    }, reloadTiming.staysMs);
+  };
   let connector: OwnerConnector;
   try {
     connector = new OwnerConnector({
@@ -99,18 +139,25 @@ export function connectClient(options: ClientConnectionOptions): MinnowDatabaseC
       ...(settings === undefined ? {} : { settings }),
       client: protocol,
       startOwner,
+      reloads: () => {
+        reloading =
+          whenSuperseded === "reload" && page !== null && claimReload(page, input.database);
+        return reloading;
+      },
+      onSuperseded: () => {
+        try {
+          onSuperseded?.({ reloading });
+        } catch (error) {
+          reportListenerError(error);
+        }
+        if (reloading) reload();
+      },
     });
   } catch (error) {
     protocol.close();
     throw error;
   }
   let unlisten: () => void = () => undefined;
-  const target =
-    lifecycleTarget === undefined
-      ? typeof window === "undefined"
-        ? null
-        : window
-      : lifecycleTarget;
   try {
     if (target !== null) unlisten = relayPageLifecycle(connector, target);
   } catch (error) {

@@ -30,6 +30,7 @@ import {
 } from "../durable-format.js";
 import { StoreCorruptionError } from "./contract.js";
 import { inspectEvery } from "./durable-header.js";
+import { predatesSupport } from "./owner-identity.js";
 import { xxHash32 } from "../hash/xxhash32.js";
 
 const MAGIC = DURABLE_FORMATS.rootSlot.magic; // "MNRT"
@@ -72,7 +73,16 @@ export function decodeRootSlot(bytes: Uint8Array | null, borrow = false): RootSl
   if (view.getUint32(HEADER + length, true) !== xxHash32(bytes, 0, 0, HEADER + length)) return null;
   if (length < ROOT_SLOT_CAPABILITY_BYTES)
     throw new StoreCorruptionError("A root slot lacks its complete capability extension");
-  requireHeader("rootSlot", bytes, DurableFormatError);
+  try {
+    requireHeader("rootSlot", bytes, DurableFormatError);
+  } catch (error) {
+    if (predatesSupport(view.getUint32(16, true), view.getUint32(20, true)))
+      throw new DurableFormatError(
+        `${(error as DurableFormatError).message}: an unsupported older build wrote it`,
+        "older",
+      );
+    throw error;
+  }
   if (view.getUint32(4, true) === 0 && (view.getUint32(8, true) & 0x1fffff) === 0)
     throw new StoreCorruptionError("A root slot has sequence zero");
   return {

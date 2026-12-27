@@ -30,7 +30,7 @@ Inspect `db.status` at any time:
 | `"ready"`        | Connected and serving queries.                                                                                                                                                                                                                                                                                                                 |
 | `"reconnecting"` | Previous owner stepped down or crashed; automatically moving to a new owner.                                                                                                                                                                                                                                                                   |
 | `"unresponsive"` | No owner responded within `unresponsiveAfterMs`, or full storage kept one from starting. Reads and unsent requests fail with `OwnerUnreachableError`, or with `StoreQuotaError` when storage is full; writes already sent fail with `OutcomeUnknownError`. Minnow connects again at the next request, or by itself while a live query is open. |
-| `"superseded"`   | A newer build that this one cannot talk to runs the database; this tab must reload.                                                                                                                                                                                                                                                            |
+| `"superseded"`   | A newer build has the database, and this one is too old to use it. The page [reloads by itself](#a-tab-that-is-too-old).                                                                                                                                                                                                                       |
 | `"closed"`       | `db.close()` was called.                                                                                                                                                                                                                                                                                                                       |
 
 ## Different builds
@@ -43,7 +43,31 @@ After you deploy, a new tab can open while tabs of the old build are still open.
 - **What has to be cut short changes nothing.** A transaction or cursor then fails with `SessionLostError` and `effect: "none"`, which `classifyError()` reports as retryable. A single statement outside a transaction runs again on the new owner by itself.
 - **When the newest build's last tab closes, an older one takes over again.**
 
-An older tab can be too old to talk to the new build. Each build speaks a range of wire protocol versions, and two tabs need one in common. A tab without one becomes `"superseded"`: it cannot reach the database again until it reloads.
+### A tab that is too old
+
+A tab becomes `"superseded"` when it can no longer use the database:
+
+- it shares no wire protocol version with the newer build that runs the database, or
+- a newer build stored the database in a format that this one cannot read. It refuses such a database without changing it.
+
+By default the page then **reloads**, which loads the new build:
+
+- Calls that are still open fail first, each with an error that says whether it may have been stored. New calls fail with `SupersededError`. Live queries keep their last rows until the reload.
+- A page reloads for this at most once a minute. If the reload gets the old build again (a stale cache, a server that is not up to date), the tab stays `"superseded"` instead of reloading for ever.
+- Only a page can reload. A client in a worker just becomes `"superseded"`.
+
+To choose the moment yourself, use `whenSuperseded: "prompt"`:
+
+```ts
+const db = connectWorkerClient({
+  // ...
+  whenSuperseded: "prompt",
+  onSuperseded: ({ reloading }) => {
+    // Also called in "reload" mode; `reloading` is false when the page stays.
+    if (!reloading) showReloadBanner();
+  },
+});
+```
 
 Pass `build` in your connection options to label which build of your app each tab runs.
 
