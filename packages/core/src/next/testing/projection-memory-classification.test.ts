@@ -513,4 +513,57 @@ describe("projection expression memory classification and warm-cache eviction", 
     expect(await run128(22, false)).toMatchObject(DETERMINISTIC);
     expect(await run128(22, true)).toMatchObject(DETERMINISTIC);
   });
+
+  it("reports overCap: true when a projection exceeds the cap beside a small unflushed memtable and small cursor", async () => {
+    Governor.stallAfterMs = null;
+    const other = table("u", { id: column.integer(), body: column.text() }, { primaryKey: ["id"] });
+    const backend = new MemoryBackend();
+    const open = async () => {
+      const owner = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
+      const ch = new MessageChannel();
+      owner.accept(ch.port2);
+      const proto = new ProtocolClient();
+      await proto.connect(ch.port1);
+      const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+      return {
+        db,
+        close: async () => {
+          proto.close();
+          ch.port1.close();
+          ch.port2.close();
+          await owner.close();
+        },
+      };
+    };
+    let opened = await open();
+    try {
+      await opened.db.migrate(schema([t, other]));
+      await opened.db.insert("u", [
+        { id: 1, body: "z" },
+        { id: 2, body: "y" },
+      ]);
+      await opened.close();
+      opened = await open();
+      await opened.db.insert("t", [{ id: 1, n: 0, body: "a" }]);
+      const cursor = opened.db.queryCursor("SELECT id, body FROM u ORDER BY id", [], {
+        frameRows: 1,
+      });
+      await cursor.next();
+      try {
+        const res = await timed(
+          "impossible outer projection beside small unflushed memtable and small cursor",
+          opened.db.query(
+            `SELECT id, length(x) + length(repeat(body, ${String(40 * MiB)})) AS l
+             FROM (SELECT id, body, repeat(body, ${String(20 * MiB)}) AS x FROM t OFFSET 0) q`,
+          ),
+        );
+        expect(res.error).toMatchObject(DETERMINISTIC);
+        expect(classifyError(res.error)).toMatchObject({ retryable: false });
+      } finally {
+        await cursor.close();
+      }
+    } finally {
+      await opened.close();
+    }
+  });
 });

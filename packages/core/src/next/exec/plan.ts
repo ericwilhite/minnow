@@ -5470,6 +5470,30 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             }
             return resultColumnBytes.get(source)?.get(column) ?? null;
           },
+          saved(id, column) {
+            const cut = phases.get(runtime)?.resume;
+            if (cut?.kind !== "aggregate" || cut.rel !== id) return undefined;
+            const planner = aggregatePlanners.get(id);
+            const columns = cut.phase.columnBytes;
+            if (!planner || !columns) return undefined;
+            const key = planner.rel.groupBy[column];
+            if (key !== undefined) {
+              const bytes = columns[key];
+              return bytes !== undefined && bytes >= 0 ? bytes : undefined;
+            }
+            const callIndex = column - planner.rel.groupBy.length;
+            const call = planner.rel.aggregates[callIndex];
+            if (
+              call &&
+              (call.fn === "min" || call.fn === "max") &&
+              call.args[0]?.op === "column"
+            ) {
+              const bytes = columns[call.args[0].index];
+              const savedCall = cut.phase.callBytes?.[callIndex] ?? 0;
+              return bytes !== undefined && bytes >= 0 ? Math.max(bytes, savedCall) : undefined;
+            }
+            return undefined;
+          },
         });
         if (width === null) return null;
         widths.push(width);
@@ -6448,7 +6472,23 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 aggregateChoices.get(runtime)?.set(cut.rel, restore);
                 const planner = aggregatePlanners.get(cut.rel);
                 if (planner)
-                  runtime.aggregateProgress(cut.rel, restore.kind, aggregateLayout(planner.rel));
+                  runtime.aggregateProgress(
+                    cut.rel,
+                    restore.kind,
+                    aggregateProgressLayout(
+                      planner.rel,
+                      (source, column) =>
+                        boundedSourceRows.get(sourceOf(source))?.get(column) ?? null,
+                      cut.phase.columnBytes === undefined
+                        ? undefined
+                        : {
+                            columns: cut.phase.columnBytes,
+                            ...(cut.phase.callBytes === undefined
+                              ? {}
+                              : { calls: cut.phase.callBytes }),
+                          },
+                    ),
+                  );
               }
               semanticActive = remaining;
               configureJson(next, cut);
