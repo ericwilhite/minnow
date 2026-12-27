@@ -330,7 +330,7 @@
       "status": "supported",
       "setup": ["INSERT INTO keyed (name, score, bonus) VALUES ('temp', 5, NULL)"],
       "example": "UPDATE keyed SET name = 'kept' WHERE name = 'temp'",
-      "notes": "Changing a primary key rekeys the row: every declared reference to it moves in the same commit. The old key no longer finds the row and is free for a new one."
+      "notes": "Changing a primary key rekeys the row: every declared reference to it moves in the same commit. For 10 days (keyForwardRetentionMs) the old key still finds the row, and an INSERT of it is refused. With keyForwardRetentionMs: 0 the old key finds nothing and is free, as in PostgreSQL."
     },
     {
       "id": "mutation.delete-keyed",
@@ -2372,7 +2372,7 @@
       "id": "ddl.foreign-key-on-update",
       "status": "supported",
       "example": "CREATE TABLE child (id INTEGER PRIMARY KEY, parent TEXT REFERENCES keyed (name) ON UPDATE CASCADE)",
-      "notes": "A reference always follows its parent's rekey, in the same commit, so ON UPDATE CASCADE states what happens anyway. Unlike PostgreSQL, a reference declared without an ON UPDATE clause follows too, instead of refusing the key change."
+      "notes": "A reference with ON UPDATE CASCADE changes with its parent's key, in the same commit. Unlike PostgreSQL, a reference declared without an ON UPDATE clause follows too, instead of refusing the key change."
     },
     {
       "id": "ddl.foreign-key-on-update-restrict",
@@ -2384,7 +2384,7 @@
       "id": "ddl.foreign-key-not-enforced",
       "status": "supported",
       "example": "CREATE TABLE loose_child (id INTEGER PRIMARY KEY, parent TEXT REFERENCES keyed (name) NOT ENFORCED)",
-      "notes": "The relationship is kept without requiring the parent row to exist, for a table that holds only part of its parent's rows. It still follows a rekey of the parent, and takes no ON DELETE action."
+      "notes": "The relationship is kept without requiring the parent row to exist, for a table that holds only part of its parent's rows. It always follows a rekey of the parent, whatever its ON UPDATE says, and takes no ON DELETE action."
     },
     {
       "id": "ddl.deferrable-constraints",

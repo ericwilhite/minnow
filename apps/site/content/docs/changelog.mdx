@@ -28,8 +28,9 @@ written by 0.x or a beta are refused and left unchanged.
   refuses it with a `TypeError`.
 - **Errors in a transaction.** After a statement fails inside `db.transaction()`, later statements fail
   with `25P02` and nothing is committed, even if your callback catches the error. Use a savepoint to go on.
-- **Changed primary keys.** The old key no longer finds the row. Replace old keys that your app still
-  holds. See [rekeying offline records](/docs/sql/dml#rekeying-offline-records).
+- **Changed primary keys.** An old key finds its row for 10 days, as in 0.x. Two things differ: a foreign
+  key with an `ON UPDATE` action now does what the action says, and `mergeKey()` with a missing row fails
+  with the new `MissingKeyError`. See [changing primary keys](/docs/sql/changing-keys).
 - **No result cache.** Each `db.query()` runs its query again. Use `db.liveQuery()` to keep a result.
 - **Mixed types in SQL.** Minnow now follows PostgreSQL's rules, and refuses some SQL that 0.x ran. If
   your app stores SQL that its users wrote, run it once against the new version before you ship.
@@ -46,7 +47,7 @@ written by 0.x or a beta are refused and left unchanged.
 
 **Stored data**
 
-- **New stored format (`@minnowdb/core`).** The stored format is now `16` (manifest `19`). Databases
+- **New stored format (`@minnowdb/core`).** The stored format is now `17` (manifest `19`). Databases
   written by `1.0.0-beta.1` through `1.0.0-beta.3` are **not** upgraded: opening one fails with
   `DurableFormatError` and leaves its data unchanged. To keep the data, call `exportSnapshot()` while
   your app still runs the beta that wrote it. Then install this build, remove the old database with
@@ -226,6 +227,13 @@ written by 0.x or a beta are refused and left unchanged.
 
 ### Added
 
+- **Old keys keep working (`@minnowdb/core`).** After an `UPDATE` changes a primary key, the old key
+  finds the row for 10 days, so an app can replace the temporary key of an offline row while forms,
+  queues, and other tabs still hold it. `resolveKey()` and `resolveKeys()` give the current key,
+  `onKeyChanges()` tells about every change, `mergeKey()` joins a temporary row with the server's row,
+  and `db.update(table, { keys, changes })` changes many keys at once. The betas did not have this.
+  An `INSERT` of an old key is refused while it works. Set `keyForwardRetentionMs: 0` for the way of the
+  betas, which is PostgreSQL's. See [changing primary keys](/docs/sql/changing-keys).
 - **`db.compact()` (`@minnowdb/core`).** `db.compact({ tableName, signal })` rewrites tables with many
   deleted rows, merges index data, empties the log, and shrinks the OPFS files after a large delete or
   `DROP TABLE`. Tables with a full-text index only get back row groups in which every row was deleted.

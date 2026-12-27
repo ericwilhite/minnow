@@ -1,6 +1,6 @@
 /**
  * A child whose primary key holds its reference gets the key its parent gives it, also one it had
- * before. Only a retired key that a statement sets itself is refused (docs: guides/changing-keys).
+ * before. Only a retired key that a statement sets itself is refused (docs: sql/changing-keys).
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { readSnapshotSummary } from "../format/snapshot.js";

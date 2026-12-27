@@ -1948,7 +1948,7 @@ class ComposedSession implements EngineSession {
     return this.#planAt(text, catalog);
   }
 
-  // ---- Statements that name a row by an old key (docs: guides/changing-keys) ----
+  // ---- Statements that name a row by an old key (docs: sql/changing-keys) ----
 
   /** Whether the only key a query names is the primary key it looks its row up by. */
   #findsByKey({ plan }: LoweredQuery, { uses }: KeyUses, catalog: CatalogView): boolean {

@@ -1,6 +1,6 @@
 /**
  * Where a statement compares a primary or foreign key with a constant, and the statement with the
- * current keys in place of the retired ones (docs: guides/changing-keys).
+ * current keys in place of the retired ones (docs: sql/changing-keys).
  *
  * The statement is read as it was written, before the front end rewrites it, and a retired key is
  * replaced in its text. So everything after the parse (a predicate implied through a join, a

@@ -37,11 +37,11 @@ Minnow does not cache query results: `db.query()` runs the query each time you c
 
 `store.getSnapshot()` always returns a stable object with one of three statuses:
 
-| Status      | Fields                                   | Meaning                                                                                     |
-| ----------- | ---------------------------------------- | ------------------------------------------------------------------------------------------- |
-| `"loading"` | `rows: []`                               | Initial query is in flight.                                                                 |
-| `"ready"`   | `rows: readonly R[]`, `version`, `reset` | Latest committed snapshot is available (plus `changes`, `patch`, `keyChanges` when keyed).  |
-| `"error"`   | `rows`, `version`, `error: unknown`      | Query failed (for example, a table was dropped or a snapshot import replaced the database). |
+| Status      | Fields                                   | Meaning                                                                                           |
+| ----------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `"loading"` | `rows: []`                               | Initial query is in flight.                                                                       |
+| `"ready"`   | `rows: readonly R[]`, `version`, `reset` | Latest committed snapshot is available (plus `changes` and `patch` when keyed, and `keyChanges`). |
+| `"error"`   | `rows`, `version`, `error: unknown`      | Query failed (for example, a table was dropped or a snapshot import replaced the database).       |
 
 ## Keyed updates & structural sharing
 
@@ -54,6 +54,8 @@ const ordersLive = db.liveQuery<{ order_id: number; status: string; total: strin
   { key: "order_id" },
 );
 ```
+
+A row can also change its primary key, for example when an offline row gets its server key. Add `table: "orders"`, the table that the key belongs to, and the row is reported as one `"rekey"` change. Every snapshot also lists the changed keys in `keyChanges`. See [Changing primary keys](/docs/sql/changing-keys#live-queries).
 
 ## Async iteration
 

@@ -1,7 +1,7 @@
 /**
  * One history with every kind of stored key change, read back after a reopen of each store, and
  * once more when all but one have expired. The answers are the documented rules (docs:
- * guides/changing-keys).
+ * sql/changing-keys).
  */
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { afterEach, expect, it, vi } from "vitest";
