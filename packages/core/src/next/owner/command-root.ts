@@ -55,6 +55,7 @@ export interface NativeRootFunding {
   prepareMetadata(bytes: number, signal: AbortSignal): Promise<void>;
   prepareSource(bytes: number, signal: AbortSignal): Promise<void>;
   prepareRules: NativeRowScope["prepareRules"];
+  readonly moreRuleRoom?: NativeRowScope["moreRuleRoom"];
   releaseIdleStep(): void;
   /** The root's last native step, before its statement ends: returns idle credit, then lets the
    * writer fund the statement-end work (FTS) beside the root's remaining bytes. A funding port
@@ -431,6 +432,7 @@ export class NativeCommandRoot {
           releaseIdleStep: () => this.scope.funding.releaseIdleStep(),
           prepareRules: (table, images, phase, signal) =>
             this.scope.funding.prepareRules(table, images, phase, signal),
+          moreRuleRoom: scope.funding.moreRuleRoom,
         }),
         (v) => v.close(),
       ),

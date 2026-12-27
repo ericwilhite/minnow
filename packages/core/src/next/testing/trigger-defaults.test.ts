@@ -153,7 +153,7 @@ for (const batches of [true, false])
       expect(await rows("SELECT count(*)::int FROM a")).toEqual([[3]]);
     });
 
-    it("refuses rules that build values beside triggers of triggers, and stores nothing", async () => {
+    it("checks rules that build values beside triggers of triggers, and stores nothing they refuse", async () => {
       await run(
         "CREATE TABLE a (id INT PRIMARY KEY, x TEXT)",
         "CREATE TABLE b (id INT PRIMARY KEY, x TEXT CHECK (x NOT LIKE 'z%'))",
@@ -162,9 +162,13 @@ for (const batches of [true, false])
         "INSERT INTO a VALUES (1, 'q')",
         "CREATE TRIGGER tb AFTER INSERT ON b FOR EACH ROW BEGIN INSERT INTO d VALUES (NEW.id); END",
       );
-      await refused("INSERT INTO a VALUES (2, 'q')", "0A000");
+      await refused("INSERT INTO a VALUES (2, 'q'), (3, 'z')", "23514");
       expect(await rows("SELECT id FROM a")).toEqual([[1]]);
       expect(await rows("SELECT id FROM b")).toEqual([[1]]);
+      expect(await rows("SELECT id FROM d")).toEqual([]);
+      await run("INSERT INTO a VALUES (2, 'q')");
+      expect(await rows("SELECT id FROM b ORDER BY id")).toEqual([[1], [2]]);
+      expect(await rows("SELECT id FROM d")).toEqual([[2]]);
     });
 
     it("needs a value for every column in an INSERT without a column list", async () => {

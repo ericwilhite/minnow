@@ -49,6 +49,7 @@ import {
 } from "./native-preparation-bound.js";
 import { withCopyMeter, type CopyMeter } from "../../engine/copy-meter.js";
 import { MemoryAdmissionError } from "../memory/governor.js";
+import type { ByteCharge } from "../vector/varlen.js";
 import type { TriggerBody } from "../access/trigger-def.js";
 import type { StatementPlanner, PlannerContext } from "./planner.js";
 
@@ -90,60 +91,40 @@ function refuse(feature: string): never {
 export const rowHooksRefusal = (clause: string): string =>
   `${clause} with cascaded or nested triggers, or with a BEFORE trigger that writes rows referencing the table`;
 
-const GROWING = ["array", "json", "decimal", "text", "bytes", "enum"];
-const growing = (expr: ScalarExpr): boolean => GROWING.includes(expr.type.kind);
-function refuseRule(): never {
-  refuse(rowHooksRefusal("A CHECK or generated column that builds text, NUMERIC or JSON values,"));
-}
-/** Fixed-width kernels are fully probed by tableRuleMinimumBytes. Borrowed varlen
- * leaves may be compared without decoding/copying; growing rule kernels need a
- * separate immutable output bound before an image is borrowed, not a retry under it. */
-function fixedRule(expr: ScalarExpr): void {
-  if (["array", "json", "decimal"].includes(expr.type.kind)) refuseRule();
-  if (expr.op === "column" || expr.op === "literal") return;
-  if (growing(expr)) refuseRule();
+const BUILT = ["array", "json", "decimal", "text", "bytes", "enum"];
+const builds = (expr: ScalarExpr): boolean => BUILT.includes(expr.type.kind);
+/**
+ * Whether `expr` needs memory that depends on the row, beside what `tableRuleMinimumBytes` counts:
+ * it builds text, NUMERIC, JSON or arrays, or matches a pattern. Text that is only compared is read
+ * where it is.
+ */
+function grows(expr: ScalarExpr): boolean {
   switch (expr.op) {
-    case "call":
-    case "and":
-    case "or":
-      for (const child of expr.args) fixedRule(child);
-      break;
+    case "column":
+    case "literal":
+      return ["array", "json", "decimal"].includes(expr.type.kind);
     case "compare":
     case "distinctFrom":
-      fixedRule(expr.left);
-      fixedRule(expr.right);
-      break;
-    case "cast":
-      if (["text", "bytes", "enum"].includes(expr.input.type.kind)) refuseRule();
-      fixedRule(expr.input);
-      break;
+      return grows(expr.left) || grows(expr.right);
     case "not":
     case "isNull":
-      fixedRule(expr.arg);
-      break;
+      return grows(expr.arg);
     case "inList":
-      fixedRule(expr.arg);
-      for (const child of expr.list) fixedRule(child);
-      break;
+      return grows(expr.arg) || expr.list.some(grows);
+    case "and":
+    case "or":
+    case "call":
+      return builds(expr) || expr.args.some(grows);
+    case "cast":
+      return builds(expr) || builds(expr.input) || grows(expr.input);
     case "case":
-      for (const branch of expr.branches) {
-        fixedRule(branch.when);
-        fixedRule(branch.then);
-      }
-      if (expr.otherwise) fixedRule(expr.otherwise);
-      break;
-    case "like": // Pattern compilation may allocate decoded strings proportional to input.
-    case "param":
-      refuseRule();
-  }
-}
-export function qualify(program: TableRules): void {
-  const p = tableRuleProgram(program);
-  if (!p) return;
-  for (const check of p.checks) fixedRule(check.condition);
-  for (const generated of p.generated) {
-    if (growing(generated.expr)) refuseRule();
-    fixedRule(generated.expr);
+      return (
+        builds(expr) ||
+        expr.branches.some(({ when, then }) => grows(when) || grows(then)) ||
+        (expr.otherwise !== null && grows(expr.otherwise))
+      );
+    default:
+      return true;
   }
 }
 function minimum(binding: Pick<Binding, "table" | "program">): number {
@@ -457,7 +438,6 @@ async function executeNativeCommandAttempt(
           meter.charge(rulePreparationBound(table));
           const expr = withCopyMeter(meter, () => request.planner.lowerTableRules(table, catalog)),
             program = compileTableRules(table, catalog.version, expr);
-          qualify(program);
           const rows: Array<NativeRootPreparation["defaults"][number]> = [];
           for (const column of table.columns)
             if (column.generatedSql === null)
@@ -529,16 +509,36 @@ async function executeNativeCommandAttempt(
     }
     const bound = await parameters.bind(paid.parameters, request.execution.statementTime);
 
+    // What a rule builds has the size its row gives it: refused memory, it is computed again from
+    // the start with room for all it asked for (native-rows.ts).
+    let ruleRoom = prepared.ruleBytes,
+      refusedRoom = 0;
+    const ruleCharge: ByteCharge = {
+      allocate(bytes) {
+        if (paid.rules.allocate(bytes)) return true;
+        refusedRoom = Math.max(refusedRoom, paid.rules.allocated + bytes);
+        return false;
+      },
+      free: (bytes) => {
+        paid.rules.free(bytes);
+      },
+    };
     for (const binding of bindings)
       binding.rules = tableRuleProgram(binding.program)
-        ? bindTableRules(binding.program, paid.rules, { capacity: 1, signal })
-        : bindColumnRules(binding.table, paid.rules, { capacity: 1, signal });
+        ? bindTableRules(binding.program, ruleCharge, { capacity: 1, signal })
+        : bindColumnRules(binding.table, ruleCharge, { capacity: 1, signal });
     root = await NativeCommandRoot.create({
       ...preparation,
       statement,
       tables: bindings.map((binding) => {
         if (!binding.rules) throw new TypeError("Missing native rule binding");
-        return { table: binding.table, rules: binding.rules };
+        return {
+          table: binding.table,
+          rules: binding.rules,
+          growingChecks:
+            tableRuleProgram(binding.program)?.checks.some(({ condition }) => grows(condition)) ===
+            true,
+        };
       }),
       governor,
       signal,
@@ -548,7 +548,13 @@ async function executeNativeCommandAttempt(
         source: paid.source,
         prepareMetadata: (n, s) => paid.prepareMetadata(n, s),
         prepareSource: (n, s) => paid.prepareSource(n, s),
-        prepareRules: (_table, _image, _phase, s) => paid.protectRules(prepared.ruleBytes, s),
+        prepareRules: (_table, _image, _phase, s) => paid.protectRules(ruleRoom, s),
+        moreRuleRoom: () => {
+          if (refusedRoom <= ruleRoom) return false;
+          ruleRoom = Math.max(refusedRoom, Math.min(2 * ruleRoom, governor.capBytes >>> 2));
+          refusedRoom = 0;
+          return true;
+        },
         releaseIdleStep: () => paid.releaseIdleStep(),
         prepareEnd: (s) => paid.prepareEnd(s),
         sourceRoom: () => paid.sourceRoom,
