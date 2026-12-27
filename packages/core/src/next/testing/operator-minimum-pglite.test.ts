@@ -6,7 +6,9 @@
  *
  * `spill-differential.test.ts` refuses memory at random points, over wide rows and few key types.
  * What a minimum must cover depends on the key types, the aggregates and the plan around the
- * operator (a nested plan cannot hand an aggregate over to a later phase), so those vary here.
+ * operator (a nested plan cannot hand an aggregate over to a later phase), so those vary here. So
+ * does the size of the table, down to one row, and how many of its rows are deleted: a scan asks
+ * for what the rows of a small table need, and reads the pages of all it stores.
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
@@ -16,6 +18,7 @@ import { createReach, OPERATOR_MINIMUM_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { HybridAggregateOperator } from "../exec/agg/hybrid.js";
 import { Governor } from "../memory/governor.js";
+import { BATCH_ROWS } from "../vector/vector.js";
 import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
 
@@ -104,6 +107,19 @@ const equal = (on: readonly Column[]): string => on.map((c) => `a.${c}=b.${c}`).
 const ordered = (on: readonly Column[]): string =>
   on.map((c) => (c === "s" ? 's COLLATE "C"' : c)).join(",");
 
+/** A condition on one column: a comparison with the value of some key, or a test for NULL. */
+const condition = fc
+  .tuple(
+    fc.constantFrom(...ALL),
+    fc.constantFrom("=", "<>", "<", ">=", "IN", "IS NULL", "IS NOT NULL"),
+    fc.array(fc.nat(60), { minLength: 1, maxLength: 4 }),
+  )
+  .map(([c, op, of]) => {
+    const values = of.map((k) => `(${COLUMNS[c][1].replaceAll("$k", String(k))})`);
+    if (op.startsWith("IS")) return `${c} ${op}`;
+    return op === "IN" ? `${c} IN (${values.join(",")})` : `${c} ${op} ${values[0] ?? ""}`;
+  });
+
 /** `$x` is the row around the statement, or a constant. */
 interface Statement {
   readonly shape: (typeof OPERATOR_MINIMUM_REACH)[number];
@@ -140,10 +156,22 @@ const statement: fc.Arbitrary<Statement> = fc.oneof(
       shape: "window",
       sql: `SELECT ${list(["id", `(${call} OVER (PARTITION BY ${on.join(",")} ORDER BY id))::float8`])} FROM t WHERE id%5<>$x`,
     })),
-  fc.tuple(keys, fc.option(fc.integer({ min: 1, max: 300 }))).map(([on, limit]): Statement => ({
-    shape: "ORDER BY",
-    sql: `SELECT id o0 FROM t WHERE id%5<>$x ORDER BY ${on.map((c, k) => (c === "s" ? 's COLLATE "C"' : c) + (k % 2 === 0 ? "" : " DESC")).join(",")},id${limit === null ? "" : ` LIMIT ${String(limit)}`}`,
-  })),
+  fc
+    .tuple(
+      fc.uniqueArray(fc.constantFrom(...ALL), { maxLength: ALL.length }),
+      fc.array(condition, { minLength: 1, maxLength: 4 }),
+      fc.constantFrom("AND", "OR"),
+    )
+    .map(([read, conditions, by]): Statement => ({
+      shape: "filtered scan",
+      sql: `SELECT ${list(["id", ...read.map((c) => shown(c))])} FROM t WHERE id%5<>$x AND (${conditions.join(` ${by} `)})`,
+    })),
+  fc
+    .tuple(keys, fc.option(fc.integer({ min: 1, max: 300 })), keys)
+    .map(([on, limit, read]): Statement => ({
+      shape: "ORDER BY",
+      sql: `SELECT ${list(["id", ...read.map((c) => shown(c))])} FROM t WHERE id%5<>$x ORDER BY ${on.map((c, k) => (c === "s" ? 's COLLATE "C"' : c) + (k % 2 === 0 ? "" : " DESC")).join(",")},id${limit === null ? "" : ` LIMIT ${String(limit)}`}`,
+    })),
   fc.tuple(keys, fc.constantFrom("UNION", "EXCEPT", "INTERSECT")).map(([on, op]): Statement => ({
     shape: "set operation",
     sql: `SELECT ${list(on.map((c) => shown(c)))} FROM (SELECT ${on.join(",")} FROM t WHERE id%5<>$x ${op} SELECT ${on.join(",")} FROM t WHERE id%3<2) q`,
@@ -173,14 +201,16 @@ it.each(
   await fc.assert(
     fc.asyncProperty(
       fc.record({
-        rows: fc.constantFrom(10, 300, 2_500),
+        rows: fc.oneof(fc.constantFrom(10, 300, 2_500), fc.integer({ min: 1, max: 2_100 })),
+        // Of ten rows, how many are deleted.
+        deleted: fc.constantFrom(0, 0, 3, 9),
         // 700: a dictionary of many entries where the rows are stored.
         distinct: fc.constantFrom(3, 60, 700, 100_000),
         stored: fc.boolean(),
         statistics: fc.boolean(),
       }),
       fc.array(nested, { minLength: 14, maxLength: 14 }),
-      async ({ rows, distinct, stored, statistics }, statements) => {
+      async ({ rows, deleted, distinct, stored, statistics }, statements) => {
         const core = await new StorageCore().open(),
           prepare = core.executor.prepare.bind(core.executor);
         let governor = new Governor(256 << 20);
@@ -213,6 +243,11 @@ it.each(
             await pg.exec(sql);
           }
           if (stored) await core.harness.path.quiesce();
+          if (deleted > 0) {
+            const sql = `DELETE FROM t WHERE id%10<${String(deleted)}`;
+            await core.execute(sql);
+            await pg.exec(sql);
+          }
           for (const [{ shape, sql: inner }, around] of statements) {
             reach.beginHistory();
             const sql = AROUND[around](inner);
@@ -224,7 +259,7 @@ it.each(
               seen.refused++;
               return false;
             });
-            const where = `${sql} [${String(rows)} rows, ${String(distinct)} keys${stored ? ", stored" : ""}${statistics ? ", statistics" : ""}]`;
+            const where = `${sql} [${String(rows)} rows, ${String(deleted)} of ten deleted, ${String(distinct)} keys${stored ? ", stored" : ""}${statistics ? ", statistics" : ""}]`;
             let actual: string[];
             try {
               const result = await core.execute(sql);
@@ -238,8 +273,10 @@ it.each(
             expect(actual, where).toEqual(expected);
             reach.reach(around);
             const { refused, held } = settled();
-            if (refused > 0) reach.reach(shape);
+            if (refused > 0 || shape === "filtered scan") reach.reach(shape);
             if (held) reach.reach("a hash aggregate that cannot hand over");
+            if (stored && deleted > 0 && rows < BATCH_ROWS)
+              reach.reach("a small stored table with deleted rows");
           }
         } finally {
           vi.restoreAllMocks();

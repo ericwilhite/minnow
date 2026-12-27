@@ -267,7 +267,7 @@ class BoundedTextcat implements Compiled {
       const size = this.#bytes.length;
       this.#bytes = EMPTY;
       this.#data.bytes = EMPTY;
-      if (size > 0) arena.give(size);
+      if (size > 0) arena.giveVarlen(size);
     });
   }
   evaluate(batch: Batch, selection: Selection | null): Vector {
@@ -280,8 +280,8 @@ class BoundedTextcat implements Compiled {
     const total = writer.bound;
     if (this.#bytes.length < total) {
       const size = this.#arena.exactVarlenGrowth ? total : Math.max(total, 2 * this.#bytes.length);
-      this.#arena.take(size);
-      if (this.#bytes.length > 0) this.#arena.give(this.#bytes.length);
+      this.#arena.takeVarlen(size);
+      if (this.#bytes.length > 0) this.#arena.giveVarlen(this.#bytes.length);
       this.#bytes = new Uint8Array(size);
       this.#data.bytes = this.#bytes;
     }

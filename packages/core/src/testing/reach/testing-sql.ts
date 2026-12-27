@@ -3370,6 +3370,8 @@ export const SCAN_INTERVAL_REACH = [
 
 /** next/testing/operator-minimum-pglite.test.ts: each operator with no more than its minimum. */
 export const OPERATOR_MINIMUM_REACH = [
+  "filtered scan",
+  "a small stored table with deleted rows",
   "GROUP BY",
   "one group",
   "DISTINCT",

@@ -551,6 +551,9 @@ written by 0.x or a beta are refused and left unchanged.
   makes sure that what it found is on disk.
 - **Repeated sequence values (`@minnowdb/core`).** After a storage error at one exact moment, `nextval()`
   and generated keys could give out the same values again. They no longer do.
+- **Joins with a text condition under memory pressure (`@minnowdb/core`).** A join condition that builds
+  text, such as `a.s = 'x' || b.n::text`, could fail with `53200` for a few bytes while other queries
+  held the memory. It now uses the room the join has reserved.
 - **Waits without end under a small memory cap (`@minnowdb/core`).** Large `UPDATE`s, `DELETE`s, and
   upserts, and `COMMIT`, `nextval()`, `CREATE TABLE ... AS`, and `TRUNCATE` beside other statements, could
   wait for memory that would never be freed. They now finish, or fail with `MemoryAdmissionError`

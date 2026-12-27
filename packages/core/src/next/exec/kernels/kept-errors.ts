@@ -214,7 +214,7 @@ class KeepErrorNode implements Compiled {
     });
   }
   #release(): void {
-    if (this.#bytes > 0) this.arena.give(this.#bytes);
+    if (this.#bytes > 0) this.arena.giveVarlen(this.#bytes);
     this.#bytes = 0;
   }
   evaluate(batch: Batch, rows: Selection | null): Vector {
@@ -240,7 +240,7 @@ class KeepErrorNode implements Compiled {
     for (const [k, text] of texts.entries()) offsets[k + 1] = (offsets[k] ?? 0) + utf8Length(text);
     const size = offsets[texts.length] ?? 0;
     const more = Math.max(0, size - TEXT_BYTES);
-    if (more > 0) this.arena.take(more);
+    if (more > 0) this.arena.takeVarlen(more);
     this.#bytes = more;
     const bytes = new Uint8Array(size);
     for (const [k, text] of texts.entries())

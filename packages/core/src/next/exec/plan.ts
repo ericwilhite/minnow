@@ -145,6 +145,7 @@ import {
 import { retryGuard } from "../memory/retry-guard.js";
 import {
   RowExpressionHost,
+  StepCharge,
   allocatableFree,
   ensureRowExpressionHost,
   grantGrow,
@@ -3529,7 +3530,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 })
               : null;
           if (rowHost !== null && grant !== undefined && rel.op === "filter") {
-            rowHost.useSyncProgressFallback(grant);
+            rowHost.useStep(new StepCharge(grant));
           }
           const progress =
             runtime && grant
@@ -4568,8 +4569,11 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 grow: grant ? grantGrow(grant) : undefined,
               })
             : null;
-          if (predicateRowHost !== null && grant !== null)
-            predicateRowHost.useSyncProgressFallback(grant);
+          if (predicateRowHost !== null && grant !== null) {
+            const step = new StepCharge(grant);
+            context.arena.varlenCharge = step;
+            predicateRowHost.useStep(step);
+          }
           const predicateContext = { ...context, input: predicateTypes };
           const conditionOptions = {
             host: predicateRowHost,
