@@ -5,7 +5,8 @@
  * never open storage) do not load the whole registry or run its native profile check at module
  * initialization. durable-format.ts composes `DURABLE_CODECS` and `DURABLE_FORMATS` from these very
  * objects, so the registry, its vocabulary fingerprint and every native profile guard see exactly
- * the same values: a change here is a change to the durable vocabulary.
+ * the same values: a change here is a change to the durable vocabulary. That module also freezes
+ * them; a freeze here would keep this whole module in every bundle that reads one constant of it.
  */
 import { DurableFormatError } from "./errors.js";
 
@@ -109,22 +110,6 @@ export const VALUE_CODECS = {
   decimalRepr: [0, 1, 2],
 } as const;
 
-/** Native catalog format 1 constants. */
-export const CATALOG_NATIVE_GRAMMAR = {
-  version: 1,
-  recordVersion: 1,
-  expressionDialect: 1,
-  rootMagic: 0x5452434d,
-  pageMagic: 0x4750434d,
-  streamMagic: 0x5441434d,
-  changeMagic: 0x4748434d,
-  pageBytes: 256 * 1024,
-  fanOut: 64,
-  maximumDepth: 8,
-  maximumEnumLabels: 65536,
-  maximumEnumLabelBytes: 63,
-} as const;
-
 /** Value header layouts; `DURABLE_FORMATS` carries each under the same name. */
 export const VALUE_FORMATS = {
   arrayValue: {
@@ -200,12 +185,3 @@ export function requireValueHeader(
 ): void {
   requireFields(format, VALUE_FORMATS[format].fields, bytes, ErrorType);
 }
-
-export function freezeDeep(value: object): void {
-  for (const child of Object.values(value) as unknown[])
-    if (typeof child === "object" && child !== null) freezeDeep(child);
-  Object.freeze(value);
-}
-freezeDeep(VALUE_CODECS);
-freezeDeep(VALUE_FORMATS);
-Object.freeze(CATALOG_NATIVE_GRAMMAR);

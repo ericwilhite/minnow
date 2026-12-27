@@ -66,10 +66,9 @@ for (const seed of seedsFor("next-live-store-reset", [8904, 8905]))
               unsubscribe = store.subscribe(() => undefined);
               const runtime = target.current.engine.live;
               if (runtime === undefined) throw new Error("Missing native runtime");
-              let refresh: Promise<void> | undefined;
               if (outstanding) {
                 hold = true;
-                refresh = store.refresh();
+                await into.query("UPDATE t SET payload = 'held'");
                 await until(() => decoding);
                 expect(store.getSnapshot().rows).toEqual([{ id: key, payload: "old" }]);
               }
@@ -100,7 +99,6 @@ for (const seed of seedsFor("next-live-store-reset", [8904, 8905]))
                 expect(aborted).toBe(true);
                 reach.reach("pending decoder aborted");
               }
-              await refresh;
               await store.refresh();
               await publicationTurn();
               expect(store.getSnapshot()).toBe(terminal);

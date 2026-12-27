@@ -1743,6 +1743,8 @@ function lowerCall(
   if (arrayCall !== undefined) return arrayCall;
   const document = lowerDocumentCall(name, lowered, state.parameters, callIn(state));
   if (document !== undefined) return document;
+  if (name === "MINNOW_DATE_ADD") return dateArithmetic("date_add", lowered, state);
+  if (name === "DATE_SUBTRACT") return dateArithmetic("date_subtract", lowered, state);
   const fn = isDatePart(expression) ? "date_part" : FUNCTION_NAMES[name];
   if (fn === undefined) throw unsupported("function", name.toLowerCase());
   if (fn === "date_trunc" || fn === "extract") {
@@ -1790,6 +1792,39 @@ function lowerCall(
   if (fn === "regexp_substr" || fn === "json_value" || fn === "json_query")
     return { ...callFunction(fn, lowered, state), nullable: true };
   return callFunction(caseFunction(fn, lowered[0]), lowered, state);
+}
+
+/**
+ * `date_add(value, interval)` and `date_subtract(value, interval)`: `value ± interval`, with the
+ * value as a TIMESTAMPTZ whatever datetime it is, as PostgreSQL's implicit casts make it.
+ */
+function dateArithmetic(
+  fn: "date_add" | "date_subtract",
+  args: readonly Typed[],
+  state: ExpressionState,
+): Typed {
+  const [value, interval, zone] = args;
+  const takes = (arg: Typed | undefined, type: PhysicalType): arg is Typed =>
+    arg !== undefined && (arg.pending !== undefined || canImplicitlyCast(arg.expr.type, type));
+  const instant: PhysicalType = { kind: "timestamp", zoned: true };
+  if (!takes(value, instant) || !takes(interval, { kind: "interval" }))
+    throw new PlanningError(
+      `function ${fn}(${args.map(nameOf).join(", ")}) does not exist`,
+      "42883",
+    );
+  if (zone !== undefined)
+    throw new PlanningError(
+      `${fn} with a time zone is not supported: every datetime is an instant in UTC`,
+      "0A000",
+    );
+  return callFunction(
+    fn === "date_add" ? "add" : "sub",
+    [
+      coerce(value, instant, "implicit", state.parameters),
+      coerce(interval, { kind: "interval" }, "implicit", state.parameters),
+    ],
+    state,
+  );
 }
 
 /** One front-end expression as a typed IR expression (pending values stay pending). */

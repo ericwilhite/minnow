@@ -4,7 +4,7 @@
  * matching PostgreSQL 18.
  */
 import type { PhysicalType } from "../../types.js";
-import { decimalToFloat, floatToDecimal } from "../../types.js";
+import { decimalToFloat, floatToDecimal } from "../../numeric.js";
 import {
   DATE_NEG_INFINITY,
   DATE_POS_INFINITY,

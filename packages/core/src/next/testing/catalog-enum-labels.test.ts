@@ -5,7 +5,7 @@ import { afterAll, expect, it } from "vitest";
 import { seededExamples, seedsFor } from "../../testing/seeds.js";
 import { CATALOG_ENUM_LABELS_REACH, createReach } from "../../testing/reach.js";
 import { LoweredDatabase } from "./lowering-harness.js";
-import { ENUM_LABEL_LIMIT } from "../types.js";
+import { ENUM_LABEL_LIMIT } from "../catalog-grammar.js";
 import { Catalog } from "../write/catalog.js";
 import { lowerDdl } from "../lower/ddl.js";
 const enumLabelSeeds = seedsFor("next-catalog-enum-labels", [0xb792, 0xb793]);

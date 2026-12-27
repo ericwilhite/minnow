@@ -32,7 +32,7 @@ import {
   type PageView,
   ValueNotLoadedError,
 } from "./decode.js";
-import { compareBytes } from "../vector/varlen.js";
+import { compareBytes, findBytes } from "../vector/varlen.js";
 import { ValueTag as IMPORTED_ValueTag } from "./format.js";
 import { type CompiledPredicate, firstReaching } from "./predicate.js";
 
@@ -945,8 +945,18 @@ function varlenPage(
   let longest = 0;
   for (const { low, high } of compiled.bytes)
     longest = Math.max(longest, low?.value.length ?? 0, high?.value.length ?? 0);
-  const list = byteList(compiled);
   let count = 0;
+  const only = equality && compiled.bytes.length === 1 ? b0?.low?.value : undefined;
+  if (only !== undefined && rows === null && view.large === null) {
+    const found = findBytes(data, offsets, only, from, to, out, at, first);
+    if (validity === null) return found;
+    for (let k = at; k < at + found; k++) {
+      const row = out[k] ?? 0;
+      if (bit(validity, row - first)) out[at + count++] = row;
+    }
+    return count;
+  }
+  const list = byteList(compiled);
   for (let k = from; k < to; k++) {
     const row = rows === null ? k : (rows[k] ?? 0) - first;
     if (validity !== null && !bit(validity, row)) continue;

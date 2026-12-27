@@ -25,6 +25,8 @@ import { scanIndexHolders } from "./index-scan.js";
 import { SMALL_COMMIT_BYTES, type BufferAllocator } from "./commit-buffers.js";
 import {
   CatalogChangeError,
+  followsOnly,
+  supportIndexOf,
   type CatalogChange,
   type ForeignKeyDef,
   type IndexDef,
@@ -73,7 +75,8 @@ import {
   type WriteTransaction,
 } from "../access/write-path.js";
 import type { BodyEffect } from "../format/log-frame.js";
-import { encodeKeyBatch, KeyBatch, type KeyColumn } from "../keys/key-encoding.js";
+import { encodeKeyBatch, firstKeyValue, KeyBatch, type KeyColumn } from "../keys/key-encoding.js";
+import { LARGE_VALUE_BYTES } from "../page/large-value.js";
 import { layoutOf, samePhysicalType } from "../types.js";
 import type { WriteEvent } from "../access/statement-command.js";
 import { int64At } from "../vector/int64.js";
@@ -115,7 +118,13 @@ import type { Held } from "../format/reachable.js";
 import type { MarkTable } from "./mark-table.js";
 import * as stepCharges from "./step-charge.js";
 import { FTS_ROW_UNDO_BYTES, type RowPlan, type StepTable } from "./step-charge.js";
-import { KnownReadBytes, readRowColumns, readRows, scanProjectedSegments } from "./rows.js";
+import {
+  KnownReadBytes,
+  readRowColumns,
+  readRows,
+  scanProjectedSegments,
+  type SoughtRows,
+} from "./rows.js";
 import type { TxSequenceOverlay } from "./sequences.js";
 import { validateAlterNullability } from "./alter-validation.js";
 import type { Shared, ViewPinSpace, WriteState } from "./state.js";
@@ -142,6 +151,7 @@ import {
   actionPlan,
   canBatchSetNull,
   deleteOrderWork,
+  followersOf,
   keysOfParent,
   type ActionPlan,
 } from "./referential-order.js";
@@ -1245,25 +1255,30 @@ function undoEntry(tx: TransactionImpl, entry: Undo): void {
 const RESOLVED: Promise<void> = Promise.resolve();
 const NEVER_DISCARDED = (): boolean => false;
 
-const NONE: ReadonlySet<number> = new Set();
-/** Per catalog (immutable): table id → its indexes other tables' enforced foreign keys name. */
-const referencedOf = new WeakMap<Catalog, Map<number, ReadonlySet<number>>>();
+/** A table's indexes that foreign keys name: enforced ones, and those that only follow. */
+interface ReferencedIndexes {
+  readonly enforced: Set<number>;
+  readonly followed: Set<number>;
+}
+const NOT_REFERENCED: ReferencedIndexes = { enforced: new Set(), followed: new Set() };
+/** Per catalog (immutable), by table id. */
+const referencedOf = new WeakMap<Catalog, Map<number, ReferencedIndexes>>();
 
-function referencedIndexes(catalog: Catalog, tableId: number): ReadonlySet<number> {
+function referencedIndexes(catalog: Catalog, tableId: number): ReferencedIndexes {
   let tables = referencedOf.get(catalog);
   if (tables === undefined) {
-    const built = new Map<number, Set<number>>();
+    tables = new Map<number, ReferencedIndexes>();
     for (const table of catalog.tables)
       for (const fk of table.foreignKeys) {
-        if (!fk.enforced) continue;
-        let indexes = built.get(fk.parentTableId);
-        if (indexes === undefined) built.set(fk.parentTableId, (indexes = new Set()));
-        indexes.add(fk.parentIndexId);
+        if (!fk.enforced && !followsOnly(fk)) continue;
+        let indexes = tables.get(fk.parentTableId);
+        if (indexes === undefined)
+          tables.set(fk.parentTableId, (indexes = { enforced: new Set(), followed: new Set() }));
+        (fk.enforced ? indexes.enforced : indexes.followed).add(fk.parentIndexId);
       }
-    tables = built;
     referencedOf.set(catalog, tables);
   }
-  return tables.get(tableId) ?? NONE;
+  return tables.get(tableId) ?? NOT_REFERENCED;
 }
 
 /** An index definition read as non-unique (constraint checks count every live row). */
@@ -1348,6 +1363,29 @@ const childKey = ({ child, fk }: Pick<ChildKey, "child" | "fk">): ChildKey => ({
   fk,
   support: need(child.indexes.find((index) => index.id === fk.supportIndexId)),
 });
+
+/**
+ * What a scan of the children looks for: a first column with a value of one of the changed keys.
+ * Null where that is not read from the keys, or a value is too long to be compared as stored.
+ */
+function soughtRows(
+  parent: TableDef,
+  { columnIds }: IndexDef,
+  checks: readonly ParentCheck[],
+  pause: () => MaybePromise<void>,
+): SoughtRows | null {
+  const indexId = need(checks[0]).indexId;
+  const first = need(parent.indexes.find(({ id }) => id === indexId)).columnIds[0];
+  const { type } = need(parent.columns.find(({ id }) => id === first));
+  const values: Array<boolean | bigint | Uint8Array> = [];
+  for (const { key } of checks) {
+    const value = firstKeyValue(key, type);
+    if (value === null || (value instanceof Uint8Array && value.length > LARGE_VALUE_BYTES))
+      return null;
+    values.push(value);
+  }
+  return { columnId: need(columnIds[0]), predicate: { op: "in", values }, pause };
+}
 
 /** Whether the action of a key writes a NULL where the column takes none (23502). */
 const leavesNull = ({ child, fk }: ChildKey): boolean =>
@@ -3116,7 +3154,7 @@ export class StatementImpl implements Statement {
         canBatchSetNull:
           !isSelfRef && canBatchSetNull(ck.child, ck.fk, byChild.get(ck.child.id) ?? []),
         parentIndexUnique: parentIndex?.unique === true && parentIndex.invalid !== true,
-        childHasRefs: keysOfParent(this.tx.catalog, ck.child.id).length > 0,
+        childHasRefs: followersOf(this.tx.catalog, ck.child.id).length > 0,
         isSelfRef,
       };
     });
@@ -3876,16 +3914,17 @@ export class StatementImpl implements Statement {
     /** A key of the one row that refuses it, after the ones before have acted. */
     let refusal: Error | null = null;
     const keys = [...new Set(checks.map(({ parentTableId }) => parentTableId))]
-      .flatMap((parentId) => keysOfParent(this.tx.catalog, parentId))
+      .flatMap((parentId) => followersOf(this.tx.catalog, parentId))
       .filter(({ fk }) => only?.has(fk.id) !== false);
     for (const [at, reference] of keys.entries()) {
       if (refusal !== null) break;
       const { child, fk } = reference;
       const mine = checks.filter((check) => check.indexId === fk.parentIndexId);
       if (mine.length === 0) continue;
-      const key = childKey(reference);
-      const { support } = key;
-      const index = this.keyIndex(nonUnique(support), view.internalTable(child.id));
+      const support = supportIndexOf(child, fk);
+      const index =
+        support === null ? null : this.keyIndex(nonUnique(support), view.internalTable(child.id));
+      const scanned = support === null ? await this.#scanChildren(reference, mine) : null;
       const mode = this.runsReferentialActions ? fk.onUpdate : "follow";
       const same = this.#sameForEveryChild(child, fk, mode, mine);
       let moved = this.#moved?.get(child.id);
@@ -3896,17 +3935,15 @@ export class StatementImpl implements Statement {
       if (mode === "setDefault" && this.triggers === undefined) {
         let asked = defaults.get(child.id);
         if (asked === undefined) defaults.set(child.id, (asked = []));
-        asked.push(() => this.#defaultLeft(key, need(same), mine));
+        asked.push(() => this.#defaultLeft(childKey(reference), need(same), mine));
       }
       for (const check of mine) {
         const pause = pauseIfDue(this.#signal === undefined ? undefined : { signal: this.#signal });
         if (pause !== undefined) await pause;
-        const { rows: children, release } = await this.#children(
-          { child, fk, support },
-          check,
-          view,
-          () => index,
-        );
+        const { rows: children, release } =
+          support === null
+            ? { rows: scanned?.get(check) ?? [], release: () => undefined }
+            : await this.#children({ child, fk, support }, check, view, () => need(index));
         try {
           if (children.length === 0) continue;
           if (mode === "restrict" || mode === "noAction") {
@@ -4119,6 +4156,55 @@ export class StatementImpl implements Statement {
     return isHeldResult(held)
       ? { rows: held.value, release: () => held.release() }
       : { rows: held, release: () => undefined };
+  }
+
+  /**
+   * The child rows that hold the key of each of `checks`, where no index finds them: one pass over
+   * the referencing columns for all of them, which skips stored data without such a value.
+   */
+  async #scanChildren(
+    { child, fk }: Pick<ChildKey, "child" | "fk">,
+    checks: readonly ParentCheck[],
+  ): Promise<Map<ParentCheck, readonly number[]>> {
+    const parent = need(this.tx.catalog.table(fk.parentTableId));
+    const key = need(parent.indexes.find(({ id }) => id === fk.parentIndexId));
+    const index: IndexDef = { ...key, tableId: child.id, columnIds: fk.columnIds };
+    const writer = new TableWriterImpl(this, child, {});
+    const wanted = new Map<string, number[]>();
+    const found = new Map<ParentCheck, readonly number[]>();
+    for (const check of checks) {
+      const name = byteString(check.key);
+      let rows = wanted.get(name);
+      if (rows === undefined) wanted.set(name, (rows = []));
+      found.set(check, rows);
+    }
+    const only = wanted.size === 1 ? need(checks[0]).key : null;
+    const pause = (): MaybePromise<void> =>
+      this.guard(() =>
+        pauseIfDue(this.#signal === undefined ? undefined : { signal: this.#signal }),
+      );
+    // Not the view of the checks: it was made before the statement's last rows.
+    const view = this.#fresh();
+    try {
+      await scanProjectedSegments(
+        view.internalTable(child.id),
+        new Set(fk.columnIds),
+        (read) => this.readWithBudget(read),
+        (vectors, rows, rowIds, count) =>
+          this.guard(() => {
+            writer.findKeys(index, vectors, rows, count, wanted, only, (at) =>
+              typeof rowIds === "number" ? rowIds + at : need(rowIds[at]),
+            );
+            return pause();
+          }),
+        soughtRows(parent, index, checks, pause),
+      );
+    } catch (error) {
+      return this.#checkRefusal(error);
+    } finally {
+      view.releaseInternal();
+    }
+    return found;
   }
 
   /** Whether a row of the parent holds the key that left it: another row took it. */
@@ -4401,8 +4487,10 @@ export class TableWriterImpl implements TableWriter {
   #lastRowsCommand = 0;
   /** Coalesces taskClock.due() checks across repeated 1-row upsert/update calls. */
   #singleClockTick = 0;
-  /** Indexes of other tables' foreign keys that reference this table's keys. */
+  /** This table's indexes that enforced foreign keys name. */
   readonly #referenced: ReadonlySet<number>;
+  /** Those that foreign keys name which only follow a changed key. */
+  readonly #followed: ReadonlySet<number>;
 
   constructor(
     readonly statement: StatementImpl,
@@ -4417,7 +4505,9 @@ export class TableWriterImpl implements TableWriter {
       options.inputView === undefined ? null : statement.writerView(options.inputView);
     this.#onRepeat = options.onRepeat ?? "error";
     this.#uniqueTargets = options.uniqueTargets === true;
-    this.#referenced = referencedIndexes(statement.catalog, def.id);
+    const { enforced, followed } = referencedIndexes(statement.catalog, def.id);
+    this.#referenced = enforced;
+    this.#followed = followed;
     const hooks = statement.tx.hooks;
     this.#step = {
       def,
@@ -5198,6 +5288,43 @@ export class TableWriterImpl implements TableWriter {
     }
   }
 
+  /**
+   * Adds the rows whose key is among `wanted` (`only`: the one that is) to its list. `rows` and
+   * `count` choose the rows of `columns`; `idOf` gives the row id of each.
+   */
+  findKeys(
+    index: IndexDef,
+    columns: readonly Vector[],
+    rows: Uint16Array | null,
+    count: number,
+    wanted: ReadonlyMap<string, number[]>,
+    only: Uint8Array | null,
+    idOf: (at: number) => number,
+  ): void {
+    const held = only === null ? null : need(wanted.get(byteString(only)));
+    const length = columns[0]?.length ?? count;
+    for (const { keys, offset, count: part } of this.#encode(
+      index,
+      columns,
+      rows,
+      length,
+      0,
+      count,
+    ))
+      for (let k = 0; k < part; k++) {
+        if (only === null) wanted.get(byteString(keys.key(k)))?.push(idOf(offset + k));
+        else {
+          const from = keys.offsets[k] ?? 0;
+          const to = keys.offsets[k + 1] ?? 0;
+          if (
+            to - from === only.length &&
+            compareBytes(keys.writer.bytes, from, to, only, 0, to - from) === 0
+          )
+            held?.push(idOf(offset + k));
+        }
+      }
+  }
+
   async validateForeignKeys(
     fks: readonly ForeignKeyDef[],
     columns: readonly Vector[],
@@ -5956,7 +6083,7 @@ export class TableWriterImpl implements TableWriter {
     // ones, until the statement ends. Borrow otherwise; the caller's buffers live until the
     // update settles.
     if (
-      this.#referenced.size === 0 &&
+      this.#handedOn(this.#assigned, false).size === 0 &&
       found.length === prefetched.locators.length &&
       values.every((vector) => vector.form === "flat")
     )
@@ -6125,7 +6252,7 @@ export class TableWriterImpl implements TableWriter {
               old,
               next: columns,
               plan: { rows: null, from: 0, count: rowIds.length },
-              referenced: this.#referenced,
+              referenced: this.#handedOn(columnIds, generate),
               kept: new Set(this.#keptIndexes(columnIds, generate).map((index) => index.id)),
             };
             // Every old version is tombstoned before any new version is inserted (unique-key swaps,
@@ -6145,7 +6272,7 @@ export class TableWriterImpl implements TableWriter {
                   plan.count,
                 ),
                 () => {
-                  this.#parentChecksForChange(old, columns, rowIds, plan.from, plan.count);
+                  this.#parentChecksForChange(removal, columns, rowIds, plan.from, plan.count);
                 },
               );
             const combined: stepCharges.DeleteStep = { ...removal, combined: true };
@@ -6231,11 +6358,29 @@ export class TableWriterImpl implements TableWriter {
   /** Whether a foreign key references a key that holds this column. */
   #isReferenced(columnId: number): boolean {
     return (
-      this.#referenced.size > 0 &&
+      this.#referenced.size + this.#followed.size > 0 &&
       this.def.indexes.some(
-        (index) => this.#referenced.has(index.id) && index.columnIds.includes(columnId),
+        (index) =>
+          (this.#referenced.has(index.id) || this.#followed.has(index.id)) &&
+          index.columnIds.includes(columnId),
       )
     );
+  }
+
+  /**
+   * The indexes whose old and new keys an update assigning `columnIds` keeps for the foreign keys
+   * that name them. One that only NOT ENFORCED keys name is among them where the update writes it.
+   */
+  #handedOn(columnIds: readonly number[], generate: boolean): ReadonlySet<number> {
+    if (this.#followed.size === 0) return this.#referenced;
+    const written = this.def.indexes.filter(
+      (index) =>
+        this.#followed.has(index.id) &&
+        index.columnIds.some((id) => this.#assigns(columnIds, generate, id)),
+    );
+    return written.length === 0
+      ? this.#referenced
+      : new Set([...this.#referenced, ...written.map(({ id }) => id)]);
   }
 
   /**
@@ -6561,7 +6706,7 @@ export class TableWriterImpl implements TableWriter {
 
   /** For rows whose referenced key changed (an UPDATE), the old key must not be left referenced. */
   #parentChecksForChange(
-    old: readonly Vector[],
+    { old, referenced, kept }: stepCharges.DeleteStep,
     next: readonly Vector[],
     rowIds: readonly number[],
     from = 0,
@@ -6569,7 +6714,7 @@ export class TableWriterImpl implements TableWriter {
   ): void {
     const count = rowIds.length;
     for (const index of this.def.indexes) {
-      if (!this.#referenced.has(index.id)) continue;
+      if (!referenced.has(index.id) || kept?.has(index.id) === true) continue;
       const oldKeys: Uint8Array[] = [];
       for (const { keys, count: part } of this.#encode(index, old, null, count, from, take))
         for (let k = 0; k < part; k++) oldKeys.push(keys.key(k).slice());

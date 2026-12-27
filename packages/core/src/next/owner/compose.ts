@@ -9,7 +9,6 @@ import {
   checkPlan,
   executeNativeCommand,
   NativeRefusal,
-  qualify,
   rowHooksRefusal,
 } from "./native-command.js";
 import { triggerBatchPlan, type TriggerBatchPlan } from "./trigger-batch-plan.js";
@@ -679,7 +678,7 @@ class ComposedEngine implements CatalogOwnerEngine {
     }
     const plans = bodies;
     try {
-      const batches = triggerBatchPlan(plan, {
+      return triggerBatchPlan(plan, {
         catalog,
         rules,
         defaults: (table) => this.#options.planner.lowerTableRules(table, catalog).defaults ?? [],
@@ -697,10 +696,6 @@ class ComposedEngine implements CatalogOwnerEngine {
           return lowered;
         },
       });
-      // Row rules the row path refuses are refused here too, by that path.
-      for (const id of batches?.tables ?? [])
-        if (catalog.table(id)?.checks.length !== 0) qualify(rules(id));
-      return batches;
     } catch {
       return null; // Whatever it is, the row path meets it again and says so.
     }

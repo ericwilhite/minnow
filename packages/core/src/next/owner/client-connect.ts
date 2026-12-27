@@ -26,7 +26,12 @@ export interface ClientConnectionOptions extends Omit<ConnectorOptions, "client"
 export function connectClient(options: ClientConnectionOptions): MinnowDatabaseClient {
   const { protocolOptions, onOwnerError, onStatusChange, lifecycleTarget, ...input } = options;
   const settings = input.settings === undefined ? undefined : structuredClone(input.settings);
+  // The owner checks its settings; the page takes a usable limit from them.
+  const limit = settings?.memoryLimitBytes;
   const protocol = new ProtocolClient({
+    ...(Number.isSafeInteger(limit) && (limit as number) > 0
+      ? { liveMemoryBytes: limit as number }
+      : {}),
     ...protocolOptions,
     ...(input.build === undefined ? {} : { build: input.build }),
   });

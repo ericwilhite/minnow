@@ -744,6 +744,46 @@ export class QueryRuntime {
     return await grant.borrowRequired(missing, signal);
   }
   /**
+   * Waits for what `grant` lacks of `bytes` for a required step of a write or of a query that runs
+   * for one, as the write's row reads do: beside all that the statement keeps, and refused where
+   * nothing could serve it. False then, and for a read outside a write, which starts over instead
+   * (`owner/starting-over.ts`).
+   */
+  async waitForRequiredStep(grant: Grant, bytes: number): Promise<boolean> {
+    if (writerOf(this.request) === null) return false;
+    const { statement } = this.request;
+    const account = accountOf(grant);
+    if (allocatableFree(grant) >= bytes) return true;
+    // What is free here would be asked back while this waits: it is given back now and waited for
+    // with the rest.
+    releaseIdle(account);
+    const minimumBytes = bytes - allocatableFree(grant);
+    const { label } = grant;
+    const start = performance.now();
+    let credit: Grant | undefined;
+    try {
+      [credit] = await this.governor.admitGroup({
+        label,
+        grants: [{ label, minimumBytes, spillable: false }],
+        signal: this.signal,
+        holdings: () => statement?.waitingHoldings?.() ?? this.heldWhileWaiting(),
+      });
+      // Moving the credit and closing its grant serve the queue, which asks for idle memory.
+      account.keepForStep?.();
+      return (
+        credit !== undefined &&
+        this.governor.transferCredit(credit, account, minimumBytes) &&
+        allocatableFree(grant) >= bytes
+      );
+    } catch (error) {
+      if (error instanceof MemoryAdmissionError) return false;
+      throw error;
+    } finally {
+      credit?.close();
+      this.#wait += performance.now() - start;
+    }
+  }
+  /**
    * The capacity this query sizes its working set for: batch targets, operator minima and the
    * choice of spilling alternatives. The whole cap, except where the governor says less is
    * available to it (a native body query sees what its root can afford beside the writer's
@@ -1172,11 +1212,11 @@ export class QueryRuntime {
         const { tableId } = item.value;
         if (this.#sourceRecipes?.has(tableId) === true) continue;
         const table = this.view.table(tableId, { budget: DENY_ALL });
-        const apply = (table: TableSnapshot): MaybePromise<boolean> => {
-          const work = install(tableId, table);
-          return work instanceof Promise ? work.then(next) : next();
-        };
-        return table instanceof Promise ? table.then(apply) : apply(table);
+        const work =
+          table instanceof Promise
+            ? table.then((loaded) => install(tableId, loaded))
+            : install(tableId, table);
+        if (work instanceof Promise) return work.then(next);
       }
       return changed;
     };
@@ -3011,7 +3051,9 @@ export class QueryRuntime {
         )
           return Promise.resolve(false);
         const before = grant.held;
-        return reclaim.call(grant, bytes, signal, required).then((ok) => {
+        return reclaim.call(grant, bytes, signal, required).then(async (freed) => {
+          const waits = !freed && required === true && account && this.#requiredStepDepth === 0;
+          const ok = freed || (waits && (await this.waitForRequiredStep(grant, bytes)));
           if (grant.held !== before) observe();
           return ok;
         });
@@ -3027,6 +3069,13 @@ export class QueryRuntime {
     };
     observe();
   }
+}
+
+/** The grant that holds what a step allocates from `grant`. */
+function accountOf(grant: Grant): Grant {
+  let account = grant;
+  while (account instanceof DeferredGrant && account.inner !== null) account = account.inner;
+  return account instanceof ReservedGrant ? account.extra : account;
 }
 
 /**
@@ -3824,8 +3873,16 @@ export function initPlanRequest(
       if (value !== undefined) subParameters.push(value);
     }
   }
+  const { statement } = parent.request;
   return {
     ...baseRequest,
+    ...(statement === null
+      ? {}
+      : {
+          // It runs for the write, and waits as the write does: beside all that it keeps.
+          writerHoldings: () => writerOf(parent.request),
+          outerGrants: () => [...(statement.waitingHoldings?.().grants ?? [])],
+        }),
     parameters: subParameters,
     snapshot: parent.view,
     statement: null,

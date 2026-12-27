@@ -344,9 +344,11 @@ it("does not try again after an error that every open would meet", async () => {
 });
 
 it("closes at once while it waits to try a reopen again", async () => {
-  const { world, db, seen } = await failedOwner((open) => {
-    if (open <= 12) throw passing(); // The twelfth try waits for the thirteenth: 1 s and more.
+  let failing = true;
+  const { world, db, seen } = await failedOwner(() => {
+    if (failing) throw passing();
   });
+  // By the tenth try, the wait for the next one is far longer than a close may take.
   await expect.poll(() => seen.opens, { timeout: 10_000, interval: 5 }).toBeGreaterThanOrEqual(10);
   const waiting = answered(ids(db));
   const since = performance.now();
@@ -356,7 +358,7 @@ it("closes at once while it waits to try a reopen again", async () => {
   const opens = seen.opens;
   await new Promise((resolve) => setTimeout(resolve, 50));
   expect(seen.opens, "no try after the close").toBe(opens);
-  seen.opens = 100;
+  failing = false;
   const again = await world.page();
   expect(await ids(again)).toEqual(OLD);
   await again.close();

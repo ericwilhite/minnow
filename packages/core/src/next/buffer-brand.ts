@@ -52,11 +52,8 @@ function read<T>(getter: Getter<T> | null, value: unknown): T | undefined {
  * more than copying a small protocol message. Captured once at module load, like the accessors, so
  * a later change to `util.types` changes nothing here.
  */
-interface HostBrandChecks {
-  readonly isArrayBuffer: (value: unknown) => boolean;
-  readonly isSharedArrayBuffer: (value: unknown) => boolean;
-  readonly isAnyArrayBuffer: (value: unknown) => boolean;
-}
+type BrandCheck = "isArrayBuffer" | "isSharedArrayBuffer" | "isAnyArrayBuffer";
+type HostBrandChecks = Readonly<Record<BrandCheck, (value: unknown) => boolean>>;
 
 function hostBrandChecks(): HostBrandChecks | null {
   try {
@@ -65,43 +62,23 @@ function hostBrandChecks(): HostBrandChecks | null {
         process?: { getBuiltinModule?: (id: string) => unknown };
       }
     ).process;
-    const getBuiltinModule = host?.getBuiltinModule;
-    if (typeof getBuiltinModule !== "function") return null;
-    const types = (getBuiltinModule.call(host, "node:util") as { types?: unknown } | undefined)
-      ?.types as Partial<Record<keyof HostBrandChecks, unknown>> | undefined;
-    const isArrayBuffer = types?.isArrayBuffer;
-    const isSharedArrayBuffer = types?.isSharedArrayBuffer;
-    const isAnyArrayBuffer = types?.isAnyArrayBuffer;
-    if (
-      typeof isArrayBuffer !== "function" ||
-      typeof isSharedArrayBuffer !== "function" ||
-      typeof isAnyArrayBuffer !== "function"
-    )
-      return null;
-    const checks: HostBrandChecks = {
-      isArrayBuffer: (value) => isArrayBuffer.call(types, value) === true,
-      isSharedArrayBuffer: (value) => isSharedArrayBuffer.call(types, value) === true,
-      isAnyArrayBuffer: (value) => isAnyArrayBuffer.call(types, value) === true,
-    };
+    const types = (host?.getBuiltinModule?.("node:util") as { types?: HostBrandChecks } | undefined)
+      ?.types;
+    if (types === undefined) return null;
+    const { isArrayBuffer, isSharedArrayBuffer, isAnyArrayBuffer } = types;
     // Trust them only if they agree with the intrinsic accessors on every kind of value they will
     // be asked about: a shimmed or partial `util` falls back to the accessors.
-    const plain = new ArrayBuffer(1);
-    const shared = typeof SharedArrayBuffer === "function" ? new SharedArrayBuffer(1) : null;
-    const disguised = Object.setPrototypeOf(new ArrayBuffer(1), Object.prototype) as object;
-    const agrees =
-      checks.isArrayBuffer(plain) &&
-      checks.isAnyArrayBuffer(plain) &&
-      !checks.isSharedArrayBuffer(plain) &&
-      checks.isArrayBuffer(disguised) &&
-      !checks.isArrayBuffer({}) &&
-      !checks.isAnyArrayBuffer({ length: 1 }) &&
-      !checks.isSharedArrayBuffer({}) &&
-      !checks.isAnyArrayBuffer(new Uint8Array(1)) &&
-      (shared === null ||
-        (checks.isSharedArrayBuffer(shared) &&
-          checks.isAnyArrayBuffer(shared) &&
-          !checks.isArrayBuffer(shared)));
-    return agrees ? checks : null;
+    const agree = (value: unknown, plain: boolean, shared: boolean): boolean =>
+      isArrayBuffer(value) === plain &&
+      isSharedArrayBuffer(value) === shared &&
+      isAnyArrayBuffer(value) === (plain || shared);
+    return agree(new ArrayBuffer(1), true, false) &&
+      agree(Object.setPrototypeOf(new ArrayBuffer(1), Object.prototype), true, false) &&
+      agree({ length: 1 }, false, false) &&
+      agree(new Uint8Array(1), false, false) &&
+      (typeof SharedArrayBuffer !== "function" || agree(new SharedArrayBuffer(1), false, true))
+      ? { isArrayBuffer, isSharedArrayBuffer, isAnyArrayBuffer }
+      : null;
   } catch {
     return null;
   }

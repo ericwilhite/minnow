@@ -312,7 +312,7 @@ export class ReturningWriter implements Operator {
         written;
       if (this.#hooks !== undefined && written > 0) {
         const { old, next } = this.#images(batch, prepared.affected);
-        this.#hooks.after(kind, old, next);
+        await this.#hooks.after(kind, old, next);
       }
       const project = this.#project;
       if (project && this.#written.count > 0) {
