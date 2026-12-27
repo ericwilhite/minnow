@@ -10,7 +10,8 @@ import { WindowOperator, windowMinimumBytes, type WindowFunctionSpec } from "./w
 import { LimitOperator } from "./limit.js";
 import { drive, yieldTask, type Operator } from "./pipeline.js";
 import { Charge } from "./spill-pool.js";
-import { compileExpr } from "./kernels/compile.js";
+import { compileExpr, DeferredInitPlanError } from "./kernels/compile.js";
+import { ExecutionError } from "./errors.js";
 import { OutputArena } from "./kernels/vectors.js";
 import { call, col, lit, numbers } from "./kernels/test-support.js";
 
@@ -334,3 +335,91 @@ for (const seed of seedsFor("next-window-shift-delivery", [0xb7a2, 0xb7a3]))
       await pg.close();
     }
   }, 120000);
+
+for (const streamRows of [1, 10_000])
+  it(`runs the subquery a default reads at its first row, once (${streamRows === 1 ? "streamed" : "resident"})`, async () => {
+    // lead(x, 3, default) over 24 rows: the last three rows read the default.
+    const rows = Array.from({ length: 24 }, (_, id): [number] => [id]);
+    for (const fails of [false, true])
+      for (const volatile of [false, true])
+        for (const limit of [21, null]) {
+          const governor = new Governor(64 << 20);
+          const spill = new MemorySpillService();
+          const grant = await governor.admit({
+            label: "subquery default",
+            minimumBytes: windowMinimumBytes([INT], 2) + 65536,
+            spillable: true,
+          });
+          const arena = new OutputArena(new Charge(grant), 2048);
+          const sink = new CollectSink();
+          const take = limit === null ? null : new LimitOperator(limit, 0, arena, sink);
+          let value: number | null = null;
+          let runs = 0;
+          let calls = 0;
+          const actor = new WindowOperator(
+            {
+              types: [INT],
+              partitionBy: [],
+              orderBy: [{ column: 0, direction: "asc", nulls: "last", collation: null }],
+              streamRows,
+              functions: [
+                {
+                  fn: "lead",
+                  arg: 0,
+                  amount: 3,
+                  type: INT,
+                  frame: null,
+                  defaultValue: (batch) => {
+                    calls += batch.selection?.count ?? batch.length;
+                    return numbers(INT, Array<number>(batch.length).fill(calls));
+                  },
+                  ...(volatile ? {} : { plainDefault: true as const }),
+                },
+                {
+                  fn: "lead",
+                  arg: 0,
+                  amount: 3,
+                  type: INT,
+                  frame: null,
+                  defaultValue: (batch) => {
+                    if (value === null) throw new DeferredInitPlanError(4);
+                    return numbers(INT, Array<number>(batch.length).fill(value));
+                  },
+                  plainDefault: true,
+                },
+              ],
+            },
+            {
+              grant,
+              spill,
+              queryId: 1,
+              stopped: () => take?.done === true,
+              resolveInitPlan: async (slot) => {
+                expect(slot).toBe(4);
+                runs++;
+                await yieldTask();
+                if (fails) throw new ExecutionError("division by zero", "TEST", "22012");
+                value = 77;
+              },
+            },
+            take ?? sink,
+          );
+          const label = JSON.stringify({ fails, volatile, limit });
+          const outcome = drive(new ArraySource(batchesOf([INT], rows)), actor);
+          if (fails && limit === null)
+            await expect(outcome, label).rejects.toMatchObject({ sqlState: "22012" });
+          else await outcome;
+          actor.abort(Error("test complete"));
+          await actor.closed;
+          arena.close();
+          expect(governor.usedBytes).toBe(0);
+          if (streamRows === 1) expect(actor.profile.streamedPartitions).toBe(1);
+          const done = limit !== null || fails ? 21 : 24;
+          expect(
+            sink.rows.map((row) => row[2]),
+            label,
+          ).toEqual(rows.slice(0, done).map(([id]) => (id < 21 ? id + 3 : 77)));
+          expect(runs, label).toBe(limit === null ? 1 : 0);
+          if (volatile) expect(calls, label).toBe(limit !== null ? 0 : fails ? 1 : 3);
+        }
+  });

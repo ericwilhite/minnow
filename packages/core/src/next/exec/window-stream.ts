@@ -26,6 +26,7 @@
  * resident limit.
  */
 import { isValidSlot, slotOf } from "./kernels/vectors.js";
+import { DeferredInitPlanError } from "./kernels/compile.js";
 import { noRoom } from "./errors.js";
 import { expressionDataError } from "./expression-errors.js";
 import { isFloat8Final, WindowFloat, type Float8Final } from "./window-float.js";
@@ -222,6 +223,8 @@ export interface StreamHost {
   readonly slice: Slice;
   /** Stop only after a successfully delivered prefix. */
   readonly stopped?: () => boolean;
+  /** Runs a subquery that a default turned out to read. */
+  readonly resolveInitPlan?: (slot: number) => Promise<void>;
   /** Pushes `count` dense rows (payload columns then one column per function). */
   push(columns: Vector[], count: number): SlicedJob<void>;
   /** A numeric function's results as a vector of its type. */
@@ -1563,7 +1566,24 @@ export class PartitionStream {
                   continue;
                 }
                 if (VALUE.has(s.call.fn)) {
-                  const need = this.#value(s, f, j, ranges);
+                  let need: number;
+                  try {
+                    need = this.#value(s, f, j, ranges);
+                  } catch (error) {
+                    if (
+                      !(error instanceof DeferredInitPlanError) ||
+                      this.host.resolveInitPlan === undefined
+                    )
+                      throw error;
+                    if (outRows === 0) {
+                      // Then the same function again.
+                      yield this.host.resolveInitPlan(error.slot);
+                      f--;
+                      continue;
+                    }
+                    // The subquery may raise an error: the rows before this one go down first.
+                    need = 0;
+                  }
                   if (need >= 0) {
                     gatherNeed = need;
                     refusedCall = f;

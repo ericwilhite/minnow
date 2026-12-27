@@ -281,6 +281,48 @@ for (const seed of seedsFor("next-window-offset-demand", [0xb7a4, 0xb7a5]))
             "SELECT id,lag(id,10/(5-id),nextval('s_def')::int) OVER(ORDER BY id) a FROM w LIMIT 2",
           );
 
+          // A subquery runs at the first row that reads it, after what comes before it in that row,
+          // and once. One that fails says nothing about the rows before.
+          const first = 2 + Math.floor(random() * 20);
+          const failing = "(SELECT 1/(count(*)::int-24) FROM w)";
+          for (const over of ["ORDER BY id", "PARTITION BY p ORDER BY id"])
+            for (const [amount, fallback] of [
+              [`CASE WHEN id>=${String(first)} THEN ${failing} ELSE 1 END`, "id"],
+              ["1", `CASE WHEN id>=${String(first)} THEN ${failing} ELSE id END`],
+              ["(SELECT count(*)::int-22 FROM w)", "(SELECT max(id) FROM w)"],
+              ["id%3", "(SELECT max(id) FROM w)+id"],
+              ["50", "(nextval('s_def')+(SELECT max(id) FROM w))::int"],
+              ["(SELECT nextval('s_off')::int)", "(SELECT nextval('s_def')::int)+id"],
+              ["(nextval('s_off')%2)::int", `id+${failing}`],
+            ])
+              for (const tail of ["", `LIMIT ${String(first)}`, `LIMIT ${String(first + 1)}`]) {
+                reach.beginHistory();
+                reach.reach("subquery");
+                await compareVolatile(
+                  `SELECT id,lag(id,${String(amount)},${String(fallback)}) OVER(${over}) v FROM w ${tail}`,
+                );
+              }
+
+          // Rows of small partitions that wait to go down together do so before a later row fails.
+          for (const failure of [failing, `100/(${String(first)}-id)`])
+            for (const args of [
+              `CASE WHEN id>=${String(first)} THEN ${failure} ELSE 1 END,7`,
+              `1,CASE WHEN id>=${String(first)} THEN ${failure} ELSE 7 END`,
+            ]) {
+              reach.beginHistory();
+              reach.reach("error after small partitions");
+              let before = 0;
+              await expect(
+                (async () => {
+                  for await (const frame of db.queryCursor(
+                    `SELECT id,lag(id,${args}) OVER(PARTITION BY id ORDER BY id) v FROM w`,
+                  ))
+                    before += frame.rows().length;
+                })(),
+              ).rejects.toMatchObject({ sqlState: "22012" });
+              expect(before, args).toBe(first);
+            }
+
           // Cancelled cursor: earlier rows arrive before a failing offset on a later row.
           reach.beginHistory();
           reach.reach(capMib <= 64 ? "spilled cap" : "resident cap");
@@ -337,6 +379,38 @@ for (const seed of seedsFor("next-window-offset-demand", [0xb7a4, 0xb7a5]))
       await pg.close();
     }
   }, 180000);
+
+it.each([22, 64])(
+  "evaluates offsets and defaults that do not fit for a whole batch at once (%i MiB)",
+  async (capMib) => {
+    const db = await MinnowDatabase.open({
+      backend: new MemoryBackend(),
+      memoryLimitBytes: capMib * MIB,
+    });
+    try {
+      await db.execute("CREATE TABLE t(id INT PRIMARY KEY, p INT, txt TEXT)");
+      await db.execute(
+        "INSERT INTO t SELECT g, g % 7, repeat('w', g % 900) FROM generate_series(1, 2000) g",
+      );
+      // About 130 MB of text for the whole table; the outer length() drops each one again.
+      const wide = "repeat(txt, 150)";
+      for (const over of ["ORDER BY id", "PARTITION BY p ORDER BY id"])
+        for (const [value, expected] of [
+          [`length(lag(txt, 5000, ${wide}) OVER (${over}))`, (id: number) => (id % 900) * 150],
+          [`lag(id, 5000 + length(${wide}), id * 2) OVER (${over})`, (id: number) => id * 2],
+        ] as const) {
+          const rows = (
+            await db.query<{ id: number; v: number }>(`SELECT id, ${value}::int AS v FROM t`)
+          ).rows();
+          expect(rows).toHaveLength(2000);
+          expect(rows.filter(({ id, v }) => v !== expected(id))).toEqual([]);
+        }
+    } finally {
+      await db.close();
+    }
+  },
+  120000,
+);
 
 it("delivers large non-volatile offset and lazy-default window results in large frames", async () => {
   const ROWS = 20_000;

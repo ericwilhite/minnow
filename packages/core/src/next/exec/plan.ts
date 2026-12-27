@@ -1115,7 +1115,7 @@ function setupWindow(
   rel: Extract<Rel, { op: "window" }>,
   input: readonly PhysicalType[],
   scalarAmounts: boolean,
-  volatileInitSlots?: ReadonlySet<number>,
+  initSlots: ReadonlySet<number>,
 ) {
   const amounts = rel.functions.map((call) =>
     scalarAmounts ? literalWindowAmount(call.args[call.fn === "ntile" ? 0 : 1]) : undefined,
@@ -1132,8 +1132,21 @@ function setupWindow(
     }),
   );
   const keys = keyProjection(input, exprs);
-  const functions = (context: CompileContext, validating: boolean): WindowFunctionSpec[] =>
-    rel.functions.map((call, index) => {
+  const functions = (context: CompileContext, validating: boolean): WindowFunctionSpec[] => {
+    const lazy = (expr: ScalarExpr) => {
+      const compiled = compileExpr(expr, context);
+      const plain = !exprContainsVolatile(expr);
+      // A volatile expression runs once: whatever subquery it reads is run before it.
+      const reads = plain ? [] : [...initSlots].filter((slot) => readsSlot(expr, slot));
+      const value = (batch: Batch): Vector => {
+        for (const slot of reads)
+          if (context.params.pendingInitSlots?.has(slot) === true)
+            throw new DeferredInitPlanError(slot);
+        return compiled.evaluate(batch, batch.selection);
+      };
+      return { plain, value };
+    };
+    return rel.functions.map((call, index) => {
       const args = positions[index] ?? [];
       const arg =
         call.fn === "ntile" ? null : args[0] === undefined ? null : at(keys.indexes, args[0]);
@@ -1145,11 +1158,13 @@ function setupWindow(
         (call.fn === "lag" || call.fn === "lead") &&
         offset !== undefined &&
         scalarAmount === undefined
-          ? compileExpr(offset, context)
+          ? lazy(offset)
           : null;
       const lazyDefault =
-        fallback !== undefined && fallback.op !== "literal" && fallback.op !== "param"
-          ? compileExpr(fallback, context)
+        fallback !== undefined &&
+        fallback.op !== "literal" &&
+        (fallback.op !== "param" || initSlots.has(fallback.slot))
+          ? lazy(fallback)
           : null;
       const frameBound = (bound: WindowFrameBound): FrameBound => {
         const expr = bound.offset;
@@ -1216,10 +1231,8 @@ function setupWindow(
         type: call.type,
         ...(lazyOffset !== null
           ? {
-              offsetValue: (batch: Batch) => lazyOffset.evaluate(batch, batch.selection),
-              ...(offset !== undefined && !exprContainsVolatile(offset, volatileInitSlots)
-                ? { plainOffset: true as const }
-                : {}),
+              offsetValue: lazyOffset.value,
+              ...(lazyOffset.plain ? { plainOffset: true as const } : {}),
             }
           : amountAt === undefined
             ? {}
@@ -1229,10 +1242,8 @@ function setupWindow(
         ...(lazyDefault === null
           ? {}
           : {
-              defaultValue: (batch: Batch) => lazyDefault.evaluate(batch, batch.selection),
-              ...(fallback !== undefined && !exprContainsVolatile(fallback, volatileInitSlots)
-                ? { plainDefault: true as const }
-                : {}),
+              defaultValue: lazyDefault.value,
+              ...(lazyDefault.plain ? { plainDefault: true as const } : {}),
             }),
         fallback:
           fallback === undefined || lazyDefault !== null
@@ -1250,6 +1261,7 @@ function setupWindow(
               },
       };
     });
+  };
   return { ...keys, functions, orderBy: order(rel.orderBy, keys.indexes) };
 }
 
@@ -1675,6 +1687,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     });
     return wrap(new Set());
   };
+  const initSlots = new Set(compiledInitPlans.map((init) => init.slot));
   const volatileInitSlots = new Set<number>();
   for (const init of compiledInitPlans) {
     if (relContainsVolatile(init.originalRoot, volatileInitSlots)) {
@@ -4279,7 +4292,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 input,
                 rel.keys.map((key) => key.expr),
               )
-            : setupWindow(rel, input, true, volatileInitSlots);
+            : setupWindow(rel, input, true, initSlots);
         const physical = windowInputLayout(keys.exprs, inputBindings(rel.input), true);
         const sortKeys = rel.op === "sort" ? order(rel.keys, keys.indexes.map(physical.index)) : [];
         if (
@@ -4405,6 +4418,9 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 ...shared,
                 stopped: () => stops.some((stop) => stop()),
                 retireVarlen: () => context.arena.retireVarlen(),
+                ...(context.resolveInitPlan === undefined
+                  ? {}
+                  : { resolveInitPlan: context.resolveInitPlan }),
               },
               output,
             );
@@ -7541,6 +7557,10 @@ function exprContainsVolatile(expr: ScalarExpr, volatileInitSlots?: ReadonlySet<
       (node.op === "param" && volatileInitSlots?.has(node.slot) === true) ||
       (node.op === "call" && VOLATILE_OR_SEQUENCE_FUNCTIONS.has(node.fn)),
   );
+}
+
+function readsSlot(expr: ScalarExpr, slot: number): boolean {
+  return visitScalarExpr(expr, (node) => node.op === "param" && node.slot === slot);
 }
 
 function collectExprColumns(expr: ScalarExpr, out: Set<number>): void {

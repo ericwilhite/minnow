@@ -2284,6 +2284,8 @@ export const WINDOW_OFFSET_DEMAND_REACH = [
   "spilled cap",
   "resident cap",
   "cancelled cursor",
+  "subquery",
+  "error after small partitions",
 ] as const;
 
 /** Partition/order reuse must preserve global ordering and incremental frame demand. */
