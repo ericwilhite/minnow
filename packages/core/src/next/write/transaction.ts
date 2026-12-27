@@ -5721,10 +5721,20 @@ export class TableWriterImpl implements TableWriter {
     replacedFrom: number,
   ): void {
     const total = columns[0]?.length ?? from + take;
+    if (!this.def.foreignKeys.some(({ enforced }) => enforced)) return;
+    /**
+     * The last version from before the statement. A later one may wait for its own check, which does
+     * not look at versions that are gone: the one that replaces it is checked for all it holds.
+     */
+    const before = replaced === undefined ? 0 : lastRowId(this.statement.view, this.tableId);
+    const isOwn = (at: number): boolean => (replaced?.rowIds[replacedFrom + at] ?? 0) > before;
+    let anyOwn = false;
+    if (replaced !== undefined) for (let at = 0; at < take && !anyOwn; at++) anyOwn = isOwn(at);
     for (const fk of this.def.foreignKeys) {
       if (!fk.enforced) continue;
       // PostgreSQL checks no reference that an UPDATE left as it was.
-      if (replaced !== undefined && !fk.columnIds.some(replaced.assigns)) continue;
+      const assigned = replaced === undefined || fk.columnIds.some(replaced.assigns);
+      if (!assigned && !anyOwn) continue;
       const parent = this.statement.catalog.table(fk.parentTableId);
       const parentIndex = parent?.indexes.find((index) => index.id === fk.parentIndexId);
       if (parentIndex === undefined) continue;
@@ -5755,9 +5765,12 @@ export class TableWriterImpl implements TableWriter {
             row = rows === null ? from + at : (rows[from + at] ?? 0);
           if (this.#hasNullKey(index, columns, row)) continue;
           const key = keys.key(k);
-          const was = held?.[at];
-          if (was !== undefined && compareBytes(key, 0, key.length, was, 0, was.length) === 0)
-            continue;
+          if (!anyOwn || !isOwn(at)) {
+            if (!assigned) continue;
+            const was = held?.[at];
+            if (was !== undefined && compareBytes(key, 0, key.length, was, 0, was.length) === 0)
+              continue;
+          }
           this.statement.childChecks.push({
             childTableId: this.tableId,
             rowId: rowIds[at] ?? 0,

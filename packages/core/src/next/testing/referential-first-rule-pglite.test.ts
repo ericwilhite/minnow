@@ -412,3 +412,53 @@ it("does not ask for a reference that an UPDATE sets to what it was", async () =
     await db.close();
   }
 });
+
+it.each([
+  [
+    "a table that references itself: no trigger, and its rows follow their parent",
+    [
+      "CREATE TABLE r (id INT PRIMARY KEY)",
+      "CREATE TABLE a (id INT PRIMARY KEY, up INT REFERENCES a (id), x INT CONSTRAINT k1 REFERENCES r (id))",
+      "INSERT INTO r VALUES (1)",
+      "INSERT INTO a SELECT n, 1, 1 FROM generate_series(1, 5000) s(n)",
+    ],
+    null,
+    "UPDATE a SET id = id + 10000, x = 99 WHERE id < 3",
+  ],
+  [
+    "a trigger body that updates what SET NULL wrote",
+    [
+      "CREATE TABLE p (id INT PRIMARY KEY)",
+      "CREATE TABLE r (id INT PRIMARY KEY)",
+      "CREATE TABLE a (id INT PRIMARY KEY, up INT REFERENCES p (id) ON DELETE SET NULL, x INT GENERATED ALWAYS AS (CASE WHEN up IS NULL THEN 5 END) STORED CONSTRAINT k1 REFERENCES r (id), v INT)",
+      "INSERT INTO p VALUES (1), (2), (3)",
+      "INSERT INTO a (id, up, v) VALUES (11, 1, 0), (12, 2, 0)",
+    ],
+    "UPDATE a SET v = v + 1",
+    "DELETE FROM p WHERE id < 3",
+  ],
+])(
+  "leaves no row without its parent where one statement writes it twice: %s",
+  async (_, setup, body, sql) => {
+    const trigger = 'CREATE TRIGGER "z" AFTER DELETE ON p FOR EACH ROW';
+    // PostgreSQL has no key that follows without ON UPDATE.
+    for (const text of setup)
+      await pg.exec(text.replace("REFERENCES a (id)", "REFERENCES a (id) ON UPDATE CASCADE"));
+    if (body !== null)
+      await pg.exec(
+        `CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ${body}; RETURN NULL; END $$; ${trigger} EXECUTE FUNCTION f()`,
+      );
+    expect(await outcome(pg.query(sql))).toEqual({ state: "23503", rule: "k1" });
+    for (const way of WAYS) {
+      const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+      for (const text of setup) await db.execute(text);
+      if (body !== null) await db.execute(`${trigger} BEGIN ${body}; END`);
+      const end = await by(way, () => outcome(db.execute(sql)));
+      const orphans =
+        "SELECT count(*)::int FROM a LEFT JOIN r ON r.id = a.x WHERE a.x IS NOT NULL AND r.id IS NULL";
+      expect((await db.query(orphans)).tuples(), way).toEqual([[0]]);
+      expect(end, way).toEqual({ state: "23503", rule: "k1" });
+      await db.close();
+    }
+  },
+);
