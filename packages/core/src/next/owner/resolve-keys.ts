@@ -20,7 +20,7 @@ import {
 import type { PhysicalType } from "../types.js";
 import { BATCH_ROWS, type Vector } from "../vector/vector.js";
 import { need } from "../write/bytes.js";
-import { withRows } from "../write/key-moves.js";
+import { withRows } from "../write/key-forwards.js";
 import { OwnedAdminReply } from "./admin-reply.js";
 import type { ResolvedKeys, WireValue } from "./protocol.js";
 

@@ -63,35 +63,41 @@ export interface WriteShape {
   readonly width: number;
   /** Position in the table of each assigned column. */
   readonly assigned: readonly number[];
+  /** The generated columns: the input has no value for one that is assigned. */
+  readonly generated: ReadonlySet<number>;
 }
 export const writeShape = (rel: ModifyRel, table: TableDef): WriteShape => ({
   kind: rel.kind,
   ...returningShape(rel),
   assigned: rel.assigned.map((id) => table.columns.findIndex((column) => column.id === id)),
+  generated: new Set(
+    table.columns.flatMap(({ generatedSql }, at) => (generatedSql === null ? [] : [at])),
+  ),
 });
 /**
  * What the writer takes for `batch`, and the affected rows. `complete` computes the generated
  * columns of whole rows and checks their rules. `followed`: `followedRows` of the batch.
  */
 export async function completeWrite(
-  { kind, start, width, assigned }: WriteShape,
+  shape: WriteShape,
   batch: Batch,
   complete: ((rows: Batch) => Promise<readonly Vector[]>) | null,
   followed: readonly Vector[] | null,
 ): Promise<{ columns: readonly Vector[]; affected: readonly Vector[] }> {
-  const affected = affectedRows({ kind, start, width, assigned }, batch);
+  const { kind, start, width, assigned, generated } = shape;
+  const affected = affectedRows(shape, batch);
   if (followed !== null) affected.splice(0, width, ...followed);
   const write = kind === "insert" ? affected.slice(0, width) : batch.columns.slice(0, start);
   if (kind === "delete" || width === 0 || complete === null) return { columns: write, affected };
   const rows = await complete({ ...batch, columns: affected.slice(0, width) });
   const done = [...rows, ...affected.slice(width)];
   if (kind === "insert") return { columns: rows, affected: done };
-  // The writer follows the assigned references itself: one assigned in part changes others.
-  if (followed !== null) return { columns: write, affected: done };
   const locator = batch.columns[0];
   if (!locator) throw new TypeError("Missing update locator");
-  const values = assigned.map((position) => {
-    const value = rows[position];
+  const values = assigned.map((position, j) => {
+    // The writer follows the assigned references itself: one assigned in part changes others.
+    const given = followed !== null && !generated.has(position);
+    const value = given ? batch.columns[j + 1] : rows[position];
     if (!value) throw new TypeError("Missing completed assignment");
     return value;
   });

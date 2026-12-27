@@ -70,14 +70,13 @@ import type { ResultFrame, ResultStream } from "../exec/result.js";
 import type { ReturnPool } from "../exec/return-pool.js";
 import type { PhysicalType } from "../types.js";
 import type { ParameterizedPlan, ParameterizedText } from "../lower/parameterize.js";
-import type { WireInputColumn } from "./frame.js";
 import type { LedgerSession, OwnerLedger } from "./outcomes.js";
 import type { LoweredStatement } from "./planner.js";
 import type {
+  BatchWrite,
   StatementSummary,
   TransactionState,
   WireColumnMeta,
-  WireUpsertConflictWhere,
   WireValue,
   ResolvedKeys,
 } from "./protocol.js";
@@ -233,19 +232,7 @@ export interface EngineSession {
   /** Runs `statement` (re-planned by the engine if the catalog moved). */
   run(statement: PlannedStatement, params: readonly WireValue[], context: RunContext): Run;
   /** A batch write (protocol.ts `WriteRequest`); RETURNING follows the completions above. */
-  write(
-    input: {
-      readonly table: string;
-      readonly op: "insert" | "upsert" | "update" | "delete";
-      readonly names: readonly string[];
-      readonly columns: readonly WireInputColumn[];
-      readonly rowCount: number;
-      readonly ignoreConflicts: boolean;
-      readonly conflictWhere?: WireUpsertConflictWhere | null;
-      readonly returning: readonly string[] | null;
-    },
-    context: RunContext,
-  ): Run;
+  write(input: BatchWrite, context: RunContext): Run;
   /**
    * Read-write: waits for the write path's writer slot (FIFO). Read-only: opens the transaction
    * synchronously, without a snapshot: its first statement that needs one takes it

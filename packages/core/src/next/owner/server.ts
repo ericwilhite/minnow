@@ -2067,6 +2067,7 @@ class Connection {
                 names: request.names,
                 columns: request.columns,
                 rowCount: request.rowCount,
+                ...(request.keys === undefined ? {} : { keys: request.keys }),
                 ignoreConflicts: request.ignoreConflicts,
                 ...(request.conflictWhere === undefined
                   ? {}

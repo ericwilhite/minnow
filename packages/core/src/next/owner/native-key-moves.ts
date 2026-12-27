@@ -14,10 +14,11 @@ import {
   forwardColumns,
   primaryIndex,
   sameValue,
+  withRows,
   type KeyRow,
   type NewForward,
 } from "../write/key-forwards.js";
-import { withRows, type ChangedKeys, type ForwardWriter } from "../write/key-moves.js";
+import type { ChangedKeys, ForwardWriter } from "../write/key-moves.js";
 import { inputBytes } from "../write/step-charge.js";
 import type { NativePrimaryAdapter } from "../write/primary-command.js";
 import type { StatementImpl } from "../write/transaction.js";

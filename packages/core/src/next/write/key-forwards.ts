@@ -12,7 +12,7 @@
  * Where a primary key's columns hold a foreign key (`(order_id, line)`), a parent's rekey changes
  * the child's key too. A key is looked up as given first. Without a forward, the references in it
  * are followed, and the result once more; that result is the key's current name even when no
- * forward leads to it.
+ * forward leads to it. The key where a forward ends is followed in the same way.
  *
  * ## Cost
  * One index probe a key, and one read for all rows found. A large batch reads the table's retired
@@ -31,11 +31,24 @@ import { StoreCorruptionError } from "../storage-errors.js";
 import { sha256 } from "../hash/sha256.js";
 import { xxHash32 } from "../hash/xxhash32.js";
 import { encodeEqualityKey, encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
-import type { PhysicalType } from "../types.js";
+import { layoutOf, type PhysicalType } from "../types.js";
 import { int64At } from "../vector/int64.js";
-import type { FlatVector, Vector } from "../vector/vector.js";
-import { ByteReader, ByteWriter, need } from "./bytes.js";
-import { decodeColumn, encodeColumn, isNullAt, sourceSlot, type SourceSlot } from "./columns.js";
+import {
+  coefficientAt,
+  scaleAt,
+  specialAt,
+  type FlatVector,
+  type Vector,
+} from "../vector/vector.js";
+import { ByteReader, ByteWriter, byteString, need } from "./bytes.js";
+import {
+  decodeColumn,
+  encodeColumn,
+  gatherExactColumn,
+  isNullAt,
+  sourceSlot,
+  type SourceSlot,
+} from "./columns.js";
 import { readRowColumns } from "./rows.js";
 import type { SnapshotImpl, TableSnapshotImpl, ViewIndex } from "./view.js";
 
@@ -510,6 +523,10 @@ export class ForwardView implements KeyForwards {
   /**
    * The current key of every row whose key columns `columns` (in key order) name a row of `table`
    * by an old key, as one-row vectors, by row.
+   *
+   * A key is followed as given; one without a forward has the references in it replaced, and is
+   * followed as it then reads. So is the key where a forward ends: it stays behind when its
+   * references move while no row holds it.
    */
   async resolve(
     { id: tableId }: Pick<TableDef, "id">,
@@ -523,38 +540,78 @@ export class ForwardView implements KeyForwards {
     if (!this.any) return current;
     const table = need(this.catalog.table(tableId));
     const types = keyTypes(table);
-    const add = (row: number, forward: StoredForward | undefined): boolean => {
-      if (forward === undefined || forward.expiresAt <= now) return false;
-      current.set(row, decodeKeyValues(forward.to, types));
-      return true;
-    };
-    for (const [row, forward] of await this.retired(table.id, columns, rows, count))
-      add(row, forward);
+    const ends = (forward: StoredForward | null | undefined): readonly Vector[] | null =>
+      forward == null || forward.expiresAt <= now ? null : decodeKeyValues(forward.to, types);
+    for (const [row, forward] of await this.retired(table.id, columns, rows, count)) {
+      const key = ends(forward);
+      if (key !== null) current.set(row, key);
+    }
     const held = referencesInKey(this.catalog, table).filter(
       ({ parent }) => !within.has(parent.id),
     );
     if (held.length === 0) return current;
     const inside = new Set(within).add(table.id);
+    const length =
+      rows === null ? count : 1 + rows.subarray(0, count).reduce((a, b) => (a > b ? a : b), 0);
+    const passed = new Map<number, Set<string>>();
+    let active = rows;
+    let size = count;
+    while (size > 0) {
+      const keys =
+        current.size === 0
+          ? columns
+          : columns.map((vector, c) =>
+              withRows(
+                vector,
+                length,
+                new Map([...current].map(([row, key]) => [row, need(key[c])])),
+              ),
+            );
+      const renamed = await this.#replaceReferences(held, keys, active, size, now, inside);
+      const again = [...renamed].map(([row, key]) => ({ row, key, name: rowKey(key, 0) }));
+      const forwards = await this.from(
+        table.id,
+        again.map(({ name }) => name),
+      );
+      const onward: number[] = [];
+      for (const [k, { row, key, name }] of again.entries()) {
+        const next = ends(forwards[k]);
+        const seen = passed.get(row) ?? new Set();
+        passed.set(row, seen);
+        // A parent that took the key of a deleted one can lead back to where this began.
+        const known = seen.size;
+        if (next === null || seen.add(byteString(name)).size === known) current.set(row, key);
+        else {
+          current.set(row, next);
+          onward.push(row);
+        }
+      }
+      active = Uint16Array.from(onward.sort((a, b) => a - b));
+      size = active.length;
+    }
+    return current;
+  }
+
+  /** The keys of the rows with the current references in them, where one was retired. */
+  async #replaceReferences(
+    held: readonly HeldReference[],
+    columns: readonly Vector[],
+    rows: Uint16Array | null,
+    count: number,
+    now: number,
+    within: ReadonlySet<number>,
+  ): Promise<Map<number, Vector[]>> {
     const renamed = new Map<number, Vector[]>();
     for (const { parent, positions } of held) {
       const part = positions.map((position) => need(columns[position]));
-      const parents = await this.resolve(parent, part, rows, count, now, inside);
-      for (const [row, key] of parents) {
-        if (current.has(row)) continue;
+      for (const [row, key] of await this.resolve(parent, part, rows, count, now, within)) {
         let whole = renamed.get(row);
         if (whole === undefined)
           renamed.set(row, (whole = columns.map((vector) => oneRow(vector, row))));
         for (const [k, position] of positions.entries()) whole[position] = need(key[k]);
       }
     }
-    const again = [...renamed].map(([row, key]) => ({ row, key, name: rowKey(key, 0) }));
-    const forwards = await this.from(
-      table.id,
-      again.map(({ name }) => name),
-    );
-    for (const [k, { row, key }] of again.entries())
-      if (!add(row, forwards[k] ?? undefined)) current.set(row, key);
-    return current;
+    return renamed;
   }
 }
 
@@ -569,6 +626,48 @@ export const forwardsAt = (view: SnapshotImpl): ForwardView =>
   new ForwardView(view, view.catalog, (table, rowIds, columnIds) =>
     readRowColumns(table, rowIds, columnIds),
   );
+
+/** The first `length` values of `vector`, with others in the rows `replaced` names. */
+export function withRows(
+  vector: Vector,
+  length: number,
+  replaced: ReadonlyMap<number, Vector>,
+): FlatVector {
+  const { type } = vector;
+  const at = (row: number, out: SourceSlot): void => {
+    const other = replaced.get(row);
+    if (other === undefined) sourceSlot(vector, row, out);
+    else sourceSlot(other, 0, out);
+  };
+  if (layoutOf(type) !== "decimal") return gatherExactColumn(type, length, at);
+  const validity = new Uint32Array(Math.ceil(length / 32));
+  const scales = new Uint16Array(length);
+  const specials = new Uint8Array(length);
+  const values = new Array<bigint>(length).fill(0n);
+  const slot: SourceSlot = { flat: null, index: -1 };
+  for (let row = 0; row < length; row++) {
+    at(row, slot);
+    const data = slot.flat?.data;
+    if (slot.index < 0 || data?.layout !== "decimal") continue;
+    validity[row >>> 5] = (validity[row >>> 5] ?? 0) | (1 << (row & 31));
+    scales[row] = scaleAt(data, slot.index);
+    specials[row] = specialAt(data, slot.index);
+    values[row] = coefficientAt(data, slot.index);
+  }
+  return {
+    form: "flat",
+    type,
+    length,
+    validity,
+    data: {
+      layout: "decimal",
+      scale: null,
+      scales,
+      coefficients: { repr: "wide", values },
+      specials,
+    },
+  };
+}
 
 /** Row `row` of a vector as a one-row vector. */
 export function oneRow(vector: Vector, row: number): Vector {

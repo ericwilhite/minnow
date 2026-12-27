@@ -26,8 +26,13 @@ import type { ByteCharge } from "../vector/varlen.js";
 import { BATCH_ROWS, type Batch, type FlatVector, type Vector } from "../vector/vector.js";
 import { need } from "../write/bytes.js";
 import { sourceSlot, type SourceSlot } from "../write/columns.js";
-import { followedReferences, keyTypes, oneRow, primaryIndex } from "../write/key-forwards.js";
-import { withRows } from "../write/key-moves.js";
+import {
+  followedReferences,
+  keyTypes,
+  oneRow,
+  primaryIndex,
+  withRows,
+} from "../write/key-forwards.js";
 import type { WireValue } from "./protocol.js";
 import { scalarValue } from "./result-values.js";
 
@@ -83,7 +88,7 @@ export function keyLiteral({ type, value }: CurrentKey): string {
   const text =
     value instanceof Uint8Array
       ? `\\x${[...value].map((byte) => byte.toString(16).padStart(2, "0")).join("")}`
-      : String(value as string | number | bigint | boolean);
+      : String(value);
   const quoted = `'${text.replaceAll("'", "''")}'`;
   // A quoted value compared with an enum is one of its labels, whatever schema names the type.
   return type.kind === "enum" ? quoted : `CAST(${quoted} AS ${sqlTypeName(type)})`;
@@ -96,14 +101,14 @@ function parametersIn(expr: ScalarExpr, slots = new Set<number>()): ReadonlySet<
 }
 
 /** Reads values of `type` as a query returns them, which a parameter and a batch take back. */
-function valueReader(type: PhysicalType): (vector: Vector, row: number) => WireValue {
+export function valueReader(type: PhysicalType): (vector: Vector, row: number) => WireValue {
   const slot: SourceSlot = { flat: null, index: -1 };
-  const meta = resultColumn({ name: "key", type, nullable: false }, true);
+  const meta = resultColumn({ name: "key", type, nullable: false }, type.kind === "int64");
   return (vector, row) => {
     sourceSlot(vector, row, slot);
-    if (slot.flat === null || slot.index < 0) return null;
+    if (slot.index < 0) return null;
     const value = scalarValue(meta, slot.flat.data, slot.index);
-    return (value instanceof Uint8Array ? value.slice() : value) as WireValue;
+    return value instanceof Uint8Array ? value.slice() : value;
   };
 }
 
@@ -124,7 +129,7 @@ function chargeTo(grant: Grant, governor: MemoryGovernor): ByteCharge {
   };
 }
 
-function inputSource(
+export function inputSource(
   types: readonly PhysicalType[],
   input: BatchInput,
   { governor, grant, signal }: Pick<FollowKeysOptions, "governor" | "grant" | "signal">,
@@ -276,9 +281,7 @@ class Follower {
     const array = this.#value(constant.value);
     if (array === null || type.kind !== "array") return;
     // Every member of an array of several dimensions counts.
-    const members = (valueReader(type)(array, 0) as readonly WireValue[]).flat(
-      Infinity as 1,
-    ) as WireValue[];
+    const members = (valueReader(type)(array, 0) as readonly WireValue[]).flat(Infinity as 1);
     this.#charge.allocate(2 * VALUE_BYTES * members.length);
     const input = {
       columns: [{ kind: "values" as const, values: members }],

@@ -70,3 +70,68 @@ it("in a read-only transaction answers from the transaction's snapshot", async (
   );
   await expect.poll(() => db.resolveKey("t", -1)).toBe(1);
 });
+
+it("follows on from where a forward ends once the references in that key have moved", async () => {
+  await db.execute("CREATE TABLE p (id INTEGER PRIMARY KEY)");
+  await db.execute(
+    "CREATE TABLE c (id INTEGER REFERENCES p (id), line INTEGER, v INTEGER, PRIMARY KEY (id, line))",
+  );
+  await db.execute("INSERT INTO p VALUES (-1)");
+  await db.execute("INSERT INTO c VALUES (-1, 3, 1)");
+  await db.execute("UPDATE p SET id = 9 WHERE id = -1");
+  await db.execute("DELETE FROM c");
+  await db.execute("UPDATE p SET id = 10 WHERE id = 9");
+  const keys = [
+    [-1, 3],
+    [9, 3],
+    [-1, 4],
+    [7, 3],
+  ];
+  const resolved = () => db.resolveKeys("c", keys);
+  expect(await resolved()).toEqual([
+    [10, 3],
+    [10, 3],
+    [10, 4],
+    [7, 3],
+  ]);
+  for (const v of [2, 3])
+    await db.execute(
+      "INSERT INTO c VALUES (-1, 3, $1) ON CONFLICT (id, line) DO UPDATE SET v = excluded.v",
+      [v],
+    );
+  await db.upsert("c", [{ id: -1, line: 3, v: 4 }]);
+  const row = "WHERE id = -1 AND line = 3";
+  expect((await db.query(`SELECT * FROM c ${row}`)).tuples()).toEqual([[10, 3, 4]]);
+  // The key that the first forward ends at gets a forward of its own.
+  await db.execute(`UPDATE c SET line = 5 ${row}`);
+  expect(await resolved()).toEqual([
+    [10, 5],
+    [10, 5],
+    [10, 4],
+    [7, 3],
+  ]);
+  expect((await db.execute(`DELETE FROM c ${row}`)).affectedRows).toBe(1);
+});
+
+it("ends where keys that changed hands lead back to a key", async () => {
+  await db.execute("CREATE TABLE p (id INTEGER PRIMARY KEY)");
+  await db.execute(
+    "CREATE TABLE c (id INTEGER REFERENCES p (id), line INTEGER, PRIMARY KEY (id, line))",
+  );
+  await db.execute("INSERT INTO p VALUES (1), (2)");
+  await db.execute("INSERT INTO c VALUES (1, 3)");
+  await db.execute("UPDATE p SET id = 3 - id");
+  expect(await db.resolveKey("c", [1, 3])).toEqual([2, 3]);
+  await db.execute("DELETE FROM c");
+  await db.execute("DELETE FROM p WHERE id = 1");
+  await db.execute("UPDATE p SET id = 1 WHERE id = 2");
+  expect(
+    await db.resolveKeys("c", [
+      [1, 3],
+      [2, 3],
+    ]),
+  ).toEqual([
+    [1, 3],
+    [1, 3],
+  ]);
+});

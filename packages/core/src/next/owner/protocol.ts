@@ -487,7 +487,8 @@ export interface WriteRequest extends RequestHeader {
   readonly t: "write";
   readonly session: SessionId;
   readonly table: string;
-  readonly op: "insert" | "upsert" | "update" | "delete";
+  /** `merge` is `mergeKey`: `keys` holds two rows, the source and the target, and nothing else. */
+  readonly op: "insert" | "upsert" | "update" | "delete" | "merge";
   /**
    * Input column names, parallel to `columns`. For `delete`, the primary key columns only. For
    * `update`, the primary key columns plus the columns to set.
@@ -508,6 +509,20 @@ export interface WriteRequest extends RequestHeader {
   readonly returning: readonly string[] | null;
   readonly result: ResultRequest;
 }
+
+/** What a batch write asks for, apart from its transport. */
+export type BatchWrite = Pick<
+  WriteRequest,
+  | "table"
+  | "op"
+  | "names"
+  | "columns"
+  | "rowCount"
+  | "keys"
+  | "ignoreConflicts"
+  | "conflictWhere"
+  | "returning"
+>;
 
 /**
  * Subscribes to a query: the first reply is its result (`rows`/`done`, kept open), then `live`

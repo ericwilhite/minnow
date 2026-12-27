@@ -71,8 +71,14 @@ import {
   KEY_FORWARDS_TABLE,
   KEY_FORWARDS_TABLE_ID,
 } from "../access/key-forwards.js";
-import { ForwardView, forwardColumns, primaryIndex } from "./key-forwards.js";
-import { KeyMoves, withRows, type ForwardWriter, type MovingStatement } from "./key-moves.js";
+import {
+  ForwardView,
+  forwardColumns,
+  primaryIndex,
+  withRows,
+  type KeyRow,
+} from "./key-forwards.js";
+import { KeyMoves, type ForwardWriter, type MovingStatement } from "./key-moves.js";
 import {
   TransactionStateError,
   type CommitReceipt,
@@ -1631,6 +1637,7 @@ export class StatementImpl implements Statement {
   readonly readOnly: boolean;
   /** Row triggers run in batches (access/modify.ts `TableRowTriggers`). */
   readonly triggers: StatementOptions["triggers"];
+  readonly #skipsTriggers: boolean;
   /** Foreign-key actions that name a mode; null where they are the owner's to run. */
   readonly actions: ReferentialActions | null;
 
@@ -1643,7 +1650,7 @@ export class StatementImpl implements Statement {
 
   get firesTriggers(): boolean {
     // (With `refusal` there are none to fire.)
-    return this.triggers !== undefined || this.refusal !== null;
+    return this.triggers !== undefined || this.refusal !== null || this.#skipsTriggers;
   }
 
   get runsReferentialActions(): boolean {
@@ -1919,6 +1926,7 @@ export class StatementImpl implements Statement {
     this.triggers = options.triggers;
     this.actions = options.actions ?? null;
     this.#forwardingTime = options.forwardingTime;
+    this.#skipsTriggers = options.skipsTriggers === true;
     this.#start = tx.undo.length;
     this.#startCatalog = tx.catalog;
   }
@@ -2222,6 +2230,29 @@ export class StatementImpl implements Statement {
       ...(checkRead === undefined ? {} : { checkRead }),
     });
     return this.#track(view);
+  }
+
+  /** The row that has a primary key (equality bytes), or null. */
+  async rowOfKey(table: TableDef, key: Uint8Array): Promise<number | null> {
+    const found: number[] = [];
+    const view = this.current().internalTable(table.id);
+    const done = this.keyIndex(need(primaryIndex(table)), view).resolve(key, found);
+    if (done instanceof Promise) await done;
+    return found[0] ?? null;
+  }
+
+  /**
+   * Takes away the row that `mergeKey` merges into another, and records the forward. (`old`,
+   * `next`: the key columns of both.) It fires nothing, and its references do not count: the
+   * caller moves them next.
+   */
+  async takeMerged(table: TableDef, rowId: number, old: KeyRow, next: KeyRow): Promise<void> {
+    const waiting = this.parentChecks.length;
+    const removed = this.table(table.id).deleteRow(rowId);
+    if (removed instanceof Promise) await removed;
+    this.parentChecks.length = waiting;
+    const keys = this.moves?.changed(table, old, next, [rowId]) ?? null;
+    if (keys !== null) await this.moves?.moved(table, keys);
   }
 
   table(tableId: number, options: TableWriteOptions = {}): TableWriterImpl {
@@ -6808,6 +6839,13 @@ export class TableWriterImpl implements TableWriter {
     const keys = this.#keyColumnDefs();
     if (fired == null) return keys;
     return this.def.columns.filter((column) => fired.has(column.id) || keys.includes(column));
+  }
+
+  deleteRow(rowId: number): MaybePromise<void> {
+    return this.statement.guard(() => {
+      this.statement.beginMutation();
+      return this.#delete([rowId]);
+    });
   }
 
   /** Deletes current rows `rowIds` (≤ a chunk) and queues the keys they free for FK actions. */

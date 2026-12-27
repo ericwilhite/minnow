@@ -69,7 +69,7 @@ import { resultColumn } from "./api.js";
 import { assertSqlArgs, ProtocolClient, type ProtocolTask } from "./client.js";
 import { callResult, callTask, cancelledReason, type RequestBody } from "./client-call.js";
 import { clientCursor } from "./client-cursor.js";
-import { writeColumns } from "./client-input.js";
+import { writeColumns, type PreparedWriteColumns } from "./client-input.js";
 import { ClientClosedError } from "./errors.js";
 import { SessionLostError } from "../errors.js";
 import { storageUnresponsive } from "../storage-errors.js";
@@ -78,6 +78,7 @@ import { localClone, sharedMemoryRefusal } from "./local-clone.js";
 import { copyUint8Array, isSharedMemory, isUint8ArrayBrand } from "../buffer-brand.js";
 import {
   DEFAULT_RESULT_WINDOW_BYTES,
+  type BatchWrite,
   type WireUpsertConflictWhere,
   type WireValue,
   type ResolvedKeys,
@@ -369,6 +370,40 @@ function collectColumnTransfer(columns: readonly WireInputColumn[]): ArrayBuffer
   return [...buffers];
 }
 
+/** A write's rows as columns; `KeyedChanges` have the keys apart from the new values. */
+function preparedWrite(
+  op: BatchWrite["op"],
+  rows: WriteInput | KeyedChanges,
+): PreparedWriteColumns & { readonly keys?: readonly WireInputColumn[] } {
+  if (Array.isArray(rows) || !("keys" in rows)) return writeColumns(rows as WriteInput);
+  const { keys, changes } = rows as KeyedChanges;
+  const [first] = keys;
+  const width = Array.isArray(first) ? first.length : 1;
+  const columns: Record<string, Param[]> = {};
+  for (let c = 0; c < width; c++) columns[c] = [];
+  for (const key of keys) {
+    const values = (Array.isArray(key) ? key : [key]) as readonly KeyValue[];
+    if (values.length !== width) throw new TypeError("The keys have different numbers of values");
+    for (const [c, value] of values.entries()) required(columns[c]).push(value);
+  }
+  const named = writeColumns({ columns });
+  if (op === "merge" || keys.length === 0)
+    return {
+      names: [],
+      columns: [],
+      rowCount: keys.length,
+      transfer: named.transfer,
+      keys: named.columns,
+    };
+  const values = writeColumns({ columns: changes });
+  if (values.names.length === 0) throw new TypeError("changes names no column");
+  if (values.rowCount !== keys.length)
+    throw new TypeError(
+      `${String(keys.length)} keys have ${String(values.rowCount)} rows of changes`,
+    );
+  return { ...values, transfer: [...values.transfer, ...named.transfer], keys: named.columns };
+}
+
 /** `keys` with those the owner resolved in the form that a query returns. */
 function resolvedKeys(keys: readonly KeyInput[], { columns, parts }: ResolvedKeys): KeyInput[] {
   const current = [...keys];
@@ -576,9 +611,9 @@ class ClientSql implements SqlExecutor {
     return prepared;
   }
   private async write(
-    op: "insert" | "upsert" | "update" | "delete",
+    op: BatchWrite["op"],
     table: string,
-    rows: WriteInput,
+    rows: WriteInput | KeyedChanges,
     options: InsertOptions & UpsertOptions,
   ): Promise<Result> {
     this.check();
@@ -594,7 +629,7 @@ class ClientSql implements SqlExecutor {
         ? normalizeConflictWhere(options.conflictWhere)
         : undefined;
     // Refuses shared memory in what it reads, each property once (client-input.ts).
-    const prepared = writeColumns(rows);
+    const prepared = preparedWrite(op, rows);
     const rawBody = {
       t: "write" as const,
       session: this.session,
@@ -603,6 +638,7 @@ class ClientSql implements SqlExecutor {
       names: prepared.names,
       columns: prepared.columns,
       rowCount: prepared.rowCount,
+      ...(prepared.keys === undefined ? {} : { keys: prepared.keys }),
       returning: options.returning ?? null,
       ignoreConflicts: options.ignoreConflicts ?? false,
       ...(conflictWhere === undefined ? {} : { conflictWhere }),
@@ -621,7 +657,7 @@ class ClientSql implements SqlExecutor {
     // this call cannot change what is written.
     const input =
       prepared.transfer.length > 0 ? localClone(rawBody, prepared.transfer) : localClone(rawBody);
-    const wireTransfer = collectColumnTransfer(input.columns);
+    const wireTransfer = collectColumnTransfer([...input.columns, ...(input.keys ?? [])]);
     const task = this.shared.protocol.send(
       input,
       signal === undefined
@@ -649,7 +685,6 @@ class ClientSql implements SqlExecutor {
     rows: WriteInput | KeyedChanges,
     options: WriteOptions = {},
   ): Promise<Result> {
-    if (!Array.isArray(rows) && "keys" in rows) return notImplemented("update() by keys", rows);
     return this.write("update", table, rows, options);
   }
   delete(table: string, rows: WriteInput, options: WriteOptions = {}): Promise<Result> {
@@ -677,7 +712,9 @@ class ClientSql implements SqlExecutor {
     return resolvedKeys(args[1] as readonly KeyInput[], value as ResolvedKeys);
   }
   mergeKey(table: string, from: KeyInput, to: KeyInput, options?: CallOptions): Promise<void> {
-    return notImplemented("mergeKey", table, from, to, options);
+    return this.write("merge", table, { keys: [from, to], changes: {} }, options ?? {}).then(
+      () => undefined,
+    );
   }
 }
 export class MinnowDatabaseClient extends ClientSql implements MinnowClient {

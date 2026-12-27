@@ -91,6 +91,8 @@ export interface StatementOptions {
   readonly signal?: AbortSignal;
   /** Fires the row triggers of every table the statement writes, foreign-key actions included. */
   readonly triggers?: TableRowTriggers;
+  /** No row it writes fires a trigger (the target row of `mergeKey`). */
+  readonly skipsTriggers?: boolean;
   /** Runs the foreign-key actions that name a mode too. */
   readonly actions?: ReferentialActions | null;
   /** When it runs, for key forwards (`ForwardingClock.now`); absent, it reads the clock itself. */
@@ -168,7 +170,7 @@ export interface Statement {
    * may take long; `rules` validates new CHECKs. Later statements see the new catalog.
    */
   changeCatalog(change: CatalogChange): MaybePromise<{ readonly id: number | null }>;
-  /** The statement fires its row triggers itself (`StatementOptions.triggers`). */
+  /** The statement fires its row triggers itself, or skips them (`StatementOptions`). */
   readonly firesTriggers?: boolean;
   /** It runs explicit foreign-key actions itself too (`StatementOptions.actions`). */
   readonly runsReferentialActions?: boolean;

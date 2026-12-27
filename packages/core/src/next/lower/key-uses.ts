@@ -445,12 +445,21 @@ class Reader {
       );
   }
 
+  /** The parser keeps an ON that is one equality as its two sides. */
+  #joined(joins: CompiledQuery["joins"], names: Names): void {
+    for (const { on, left, right } of joins)
+      this.#chain(
+        on === undefined ? [{ kind: "condition", operator: "=", left, right }] : members(on, "and"),
+        EQUAL,
+        names,
+      );
+  }
+
   #block(block: CompiledQuery, outer: Names | null): void {
     const sources = [block.base, ...block.joins];
     const names: Names = { sources, outer };
     this.#sources(sources, outer);
-    for (const { on } of block.joins)
-      if (on !== undefined) this.#chain(members(on, "and"), EQUAL, names);
+    this.#joined(block.joins, names);
     this.#all(block.predicates, names);
     // A condition that is a grouped expression stays the expression that is grouped.
     const grouped = new Set(
@@ -533,8 +542,7 @@ class Reader {
       if (where !== undefined) this.#chain(members(where, "and"), EQUAL, names);
       for (const { expression } of assignments) value(expression);
     } else {
-      for (const { on } of statement.from?.joins ?? [])
-        if (on !== undefined) this.#chain(members(on, "and"), EQUAL, names);
+      this.#joined(statement.from?.joins ?? [], names);
       this.#all([...(statement.from?.predicates ?? []), ...statement.predicates], names);
       if (statement.kind === "update")
         for (const { expression } of statement.assignments) value(expression);

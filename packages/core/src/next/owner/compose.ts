@@ -24,6 +24,15 @@ import {
 import { ActionsTogetherError, StatementImpl, type RowLimit } from "../write/transaction.js";
 import { inspectReply, type OwnedAdminReply } from "./admin-reply.js";
 import { resolveKeys } from "./resolve-keys.js";
+import {
+  checkTarget,
+  mergeKeys,
+  referenceUpdates,
+  takeSource,
+  type MergedRows,
+  type MergeKeys,
+  type MergeUpdate,
+} from "./merge-keys.js";
 import { followBatchKeys, followKeys, followKeysBytes, keyLiteral } from "./follow-keys.js";
 import { batchInputMinimumBytes } from "../exec/batch-input.js";
 import { keyTypes } from "../write/key-forwards.js";
@@ -177,6 +186,7 @@ import type {
 import {
   DEFAULT_TRANSACTION_IDLE_TIMEOUT_MS,
   type TransactionState,
+  type BatchWrite,
   type WireColumnMeta,
   type WireUpsertConflictWhere,
   type WireValue,
@@ -322,6 +332,12 @@ interface StartedWrite {
   readonly usedSequence?: () => boolean;
   /** `NativeRun.refused`. */
   readonly refused?: () => boolean;
+}
+
+/** What is left of a `mergeKey` once the source row is gone. */
+interface Merged {
+  readonly rows: MergedRows;
+  readonly updates: readonly MergeUpdate[];
 }
 
 interface Followed {
@@ -2414,68 +2430,12 @@ class ComposedSession implements EngineSession {
         commits: false,
       };
     }
-    const start = (
-      tx: WriteTransaction,
-      { lowered: active, params: activeParams, input = batchInput }: Bound<LoweredModify>,
-    ): StartedWrite => {
-      const activeRoot = active.plan.root;
-      if (activeRoot.op !== "modify") throw new TypeError("Missing modification root");
-      if (!(activeRoot.kind === "merge" && rowHookTables(tx.catalog, activeRoot) !== null)) {
-        const reach = statementRuleReach(tx.catalog, activeRoot.tableId, activeRoot);
-        if (reach.triggers || reach.unsupportedReferentialActions)
-          return this.#startNative(active, activeParams, context, tx, input);
-      }
-      const rowRules = new StatementRules(
-        tx.catalog,
-        activeRoot.tableId,
-        this.#rules(() => tx.catalog),
-        activeRoot,
+    const start = (tx: WriteTransaction, bound: Bound<LoweredModify>): StartedWrite =>
+      this.#startModify(
+        tx,
+        batchInput === undefined ? bound : { input: batchInput, ...bound },
+        context,
       );
-      const statement = tx.statement({
-        forwardingTime: this.#runTime(context),
-        rules: (id) => rowRules.table(id),
-        targets: rowRules.targets,
-        signal: context.signal,
-      });
-      let execution: Execution;
-      let tables: readonly number[] | null = null;
-      try {
-        if (activeRoot.kind === "merge") tables = rowHookTables(tx.catalog, activeRoot);
-        if (tables !== null) this.#fireRowTriggers(statement, rowRules, active.plan, context);
-        execution = this.#execute(
-          active.plan,
-          activeParams,
-          context,
-          { snapshot: null, statement, rowRules },
-          "atCommit",
-          input,
-        );
-      } catch (error) {
-        rowHooksFor(statement)?.close();
-        statement.rollback();
-        throw error;
-      }
-      return {
-        executed: execution.executed.then((summary) => ({
-          command: active.command,
-          rowCount: summary.rowCount,
-          counts: countsOf(summary, active, statement.catalog),
-          tables: tables ?? active.writes,
-        })),
-        results: execution.results,
-        columns: active.columns,
-        catalogVersion: active.plan.catalogVersion,
-        acknowledge: () => {
-          execution.acknowledgeCommit();
-        },
-        holdings: () => execution.waitingHoldings?.() ?? { grants: [] },
-        usedSequence: () => execution.usedSequence?.() === true,
-        abort: (reason: unknown) => {
-          execution.cancel(reason);
-        },
-        settled: () => execution.settled?.() ?? execution.delivered,
-      };
-    };
     return this.#autocommit(
       lowered.columns,
       (tx) => {
@@ -2502,6 +2462,76 @@ class ComposedSession implements EngineSession {
       },
       context,
     );
+  }
+
+  /** Starts a modification of an autocommit transaction, on the path its triggers and rules need. */
+  #startModify(
+    tx: WriteTransaction,
+    { lowered: active, params: activeParams, input }: Bound<LoweredModify>,
+    context: RunContext,
+    firesTriggers = true,
+  ): StartedWrite {
+    const activeRoot = active.plan.root;
+    if (activeRoot.op !== "modify") throw new TypeError("Missing modification root");
+    if (
+      firesTriggers &&
+      !(activeRoot.kind === "merge" && rowHookTables(tx.catalog, activeRoot) !== null)
+    ) {
+      const reach = statementRuleReach(tx.catalog, activeRoot.tableId, activeRoot);
+      if (reach.triggers || reach.unsupportedReferentialActions)
+        return this.#startNative(active, activeParams, context, tx, input);
+    }
+    const rowRules = new StatementRules(
+      tx.catalog,
+      activeRoot.tableId,
+      this.#rules(() => tx.catalog),
+      activeRoot,
+    );
+    const statement = tx.statement({
+      forwardingTime: this.#runTime(context),
+      rules: (id) => rowRules.table(id),
+      targets: rowRules.targets,
+      signal: context.signal,
+      ...(firesTriggers ? {} : { skipsTriggers: true }),
+    });
+    let execution: Execution;
+    let tables: readonly number[] | null = null;
+    try {
+      if (activeRoot.kind === "merge") tables = rowHookTables(tx.catalog, activeRoot);
+      if (tables !== null) this.#fireRowTriggers(statement, rowRules, active.plan, context);
+      execution = this.#execute(
+        active.plan,
+        activeParams,
+        context,
+        { snapshot: null, statement, rowRules },
+        "atCommit",
+        input,
+      );
+    } catch (error) {
+      rowHooksFor(statement)?.close();
+      statement.rollback();
+      throw error;
+    }
+    return {
+      executed: execution.executed.then((summary) => ({
+        command: active.command,
+        rowCount: summary.rowCount,
+        counts: countsOf(summary, active, statement.catalog),
+        tables: tables ?? active.writes,
+      })),
+      results: execution.results,
+      columns: active.columns,
+      catalogVersion: active.plan.catalogVersion,
+      acknowledge: () => {
+        execution.acknowledgeCommit();
+      },
+      holdings: () => execution.waitingHoldings?.() ?? { grants: [] },
+      usedSequence: () => execution.usedSequence?.() === true,
+      abort: (reason: unknown) => {
+        execution.cancel(reason);
+      },
+      settled: () => execution.settled?.() ?? execution.delivered,
+    };
   }
 
   /** `#executeNativeOnTx` as an autocommit statement (`#autocommit`). */
@@ -3408,19 +3438,7 @@ class ComposedSession implements EngineSession {
     };
   }
 
-  write(
-    input: {
-      readonly table: string;
-      readonly op: "insert" | "upsert" | "update" | "delete";
-      readonly names: readonly string[];
-      readonly columns: readonly WireInputColumn[];
-      readonly rowCount: number;
-      readonly ignoreConflicts: boolean;
-      readonly conflictWhere?: WireUpsertConflictWhere | null;
-      readonly returning: readonly string[] | null;
-    },
-    context: RunContext,
-  ): Run {
+  write(input: BatchWrite, context: RunContext): Run {
     const owner = this.#owner();
     const run = this.#write(input, context);
     const outcome = run.done.catch((error: unknown) => {
@@ -3442,19 +3460,7 @@ class ComposedSession implements EngineSession {
     };
   }
 
-  #write(
-    input: {
-      readonly table: string;
-      readonly op: "insert" | "upsert" | "update" | "delete";
-      readonly names: readonly string[];
-      readonly columns: readonly WireInputColumn[];
-      readonly rowCount: number;
-      readonly ignoreConflicts: boolean;
-      readonly conflictWhere?: WireUpsertConflictWhere | null;
-      readonly returning: readonly string[] | null;
-    },
-    context: RunContext,
-  ): Run {
+  #write(input: BatchWrite, context: RunContext): Run {
     try {
       this.#checkUsable();
     } catch (error) {
@@ -3466,12 +3472,13 @@ class ComposedSession implements EngineSession {
     let lowered: LoweredModify;
     try {
       validateBatchWriteInput(input);
+      if (input.op === "merge") return this.#merge(input, context);
       lowered = this.#lowerBatchWrite(input, this.#catalog());
     } catch (error) {
       return failedRun(error);
     }
     if (this.#state === "open") this.#hasWrites = true;
-    const batchInput: BatchInput = { columns: input.columns, rowCount: input.rowCount };
+    const batchInput: BatchInput = { columns: inputColumns(input), rowCount: input.rowCount };
     return this.#modify(
       lowered,
       [],
@@ -3487,7 +3494,7 @@ class ComposedSession implements EngineSession {
 
   /** A batch update or delete by its rows' current keys; null when it can name no retired one. */
   #followedBatch(
-    input: BatchWritePayload,
+    input: BatchWrite,
     view: Snapshot,
     context: RunContext,
   ): Promise<Bound<LoweredModify>> | null {
@@ -3496,9 +3503,11 @@ class ComposedSession implements EngineSession {
     const { catalog } = view;
     const table = tableNamed(catalog, input.table);
     const primary = table.indexes.find(({ id }) => id === table.primaryKey);
-    const positions = (primary?.columnIds ?? []).map((id) =>
-      input.names.indexOf(need(table.columns.find((column) => column.id === id)).name),
-    );
+    const positions =
+      input.keys?.map((_, k) => input.names.length + k) ??
+      (primary?.columnIds ?? []).map((id) =>
+        input.names.indexOf(need(table.columns.find((column) => column.id === id)).name),
+      );
     // Without its key the write is refused, or has no rows.
     if (positions.length === 0 || positions.includes(-1)) return null;
     const follow = async (): Promise<Bound<LoweredModify>> => {
@@ -3508,10 +3517,11 @@ class ComposedSession implements EngineSession {
       const grant = await this.#followingGrant(bytes, view, true, signal);
       let kept = false;
       try {
+        const given = inputColumns(input);
         const keys = await followBatchKeys({
           table,
           keys: {
-            columns: positions.map((at) => need(input.columns[at])),
+            columns: positions.map((at) => need(given[at])),
             rowCount: input.rowCount,
           },
           forwards,
@@ -3520,8 +3530,16 @@ class ComposedSession implements EngineSession {
           grant,
           signal,
         });
-        const columns = input.columns.map((column, at) => keys?.[positions.indexOf(at)] ?? column);
-        const lowered = this.#lowerBatchWrite({ ...input, columns }, catalog);
+        const columns = given.map((column, at) => keys?.[positions.indexOf(at)] ?? column);
+        const written = input.names.length;
+        const lowered = this.#lowerBatchWrite(
+          {
+            ...input,
+            columns: columns.slice(0, written),
+            ...(input.keys === undefined ? {} : { keys: columns.slice(written) }),
+          },
+          catalog,
+        );
         if (keys === null) return { lowered, params: [] };
         kept = true;
         return {
@@ -3537,6 +3555,134 @@ class ComposedSession implements EngineSession {
       }
     };
     return follow();
+  }
+
+  /** `mergeKey` (merge-keys.ts). */
+  #merge(input: BatchWrite, context: RunContext): Run {
+    const start = (tx: WriteTransaction): StartedWrite => {
+      let running: StartedWrite | null = null;
+      let usedSequence = false;
+      const run = async (update: MergeUpdate) => {
+        context.signal.throwIfAborted();
+        const lowered = this.#engine.options.planner.lower(update.sql, {
+          catalog: tx.catalog,
+          statistics: this.#engine.statistics,
+          costs: this.#engine.options.costs ?? EXECUTOR_COSTS,
+          parameterTypes: update.types,
+        });
+        if (lowered.kind !== "modify") throw kindChanged();
+        const started = this.#startModify(
+          tx,
+          { lowered, params: update.params },
+          context,
+          !update.ofTarget,
+        );
+        running = started;
+        const done = await started.executed;
+        started.acknowledge();
+        await started.settled?.();
+        usedSequence ||= started.usedSequence?.() === true;
+        running = null;
+        return done;
+      };
+      const merge = async () => {
+        const table = tableNamed(tx.catalog, input.table);
+        const counts: Record<string, number> = {};
+        const tables = new Set<number>();
+        const merged = await this.#takeMergeSource(tx, table, input, context);
+        if (merged !== null) {
+          counts[table.name] = 1;
+          tables.add(table.id);
+          for (const update of merged.updates) {
+            const done = await run(update);
+            for (const [name, count] of Object.entries(done.counts ?? {}))
+              counts[name] = (counts[name] ?? 0) + count;
+            for (const id of done.tables) tables.add(id);
+          }
+          await this.#atStatement(tx, context, (statement) =>
+            checkTarget(statement, table, merged.rows),
+          );
+        }
+        return { command: "MERGE", rowCount: null, counts, tables: [...tables] };
+      };
+      return {
+        executed: merge(),
+        acknowledge: () => undefined,
+        abort: (reason) => running?.abort(reason),
+        settled: () => running?.settled?.() ?? Promise.resolve(),
+        usedSequence: () => usedSequence || running?.usedSequence?.() === true,
+      };
+    };
+    if (this.#state !== "open" || this.#tx === null) return this.#autocommit([], start, context);
+    this.#hasWrites = true;
+    const started = start(this.#tx);
+    const done = started.executed.then(({ command, counts }) => {
+      for (const [table, rows] of Object.entries(counts ?? {}))
+        this.#txCounts[table] = (this.#txCounts[table] ?? 0) + rows;
+      return { command, rowCount: null, counts, lsn: null };
+    });
+    return {
+      results: emptyStream(),
+      done: this.#abortOnFailure(done),
+      reachedCommit: false,
+      commits: false,
+    };
+  }
+
+  /** `work` as a statement of `tx`. */
+  async #atStatement<T>(
+    tx: WriteTransaction,
+    context: RunContext,
+    work: (statement: StatementImpl) => Promise<T>,
+  ): Promise<T> {
+    const statement = tx.statement({
+      forwardingTime: this.#runTime(context),
+      rules: this.#rules(() => statement.catalog),
+      signal: context.signal,
+    });
+    try {
+      if (!(statement instanceof StatementImpl))
+        throw new TypeError("mergeKey needs the native statement");
+      const done = await work(statement);
+      await statement.end();
+      return done;
+    } catch (error) {
+      statement.rollback();
+      throw error;
+    }
+  }
+
+  async #takeMergeSource(
+    tx: WriteTransaction,
+    table: TableDef,
+    input: BatchWrite,
+    context: RunContext,
+  ): Promise<Merged | null> {
+    const { signal } = context;
+    const types = keyTypes(table);
+    const columns = need(input.keys);
+    checkKeyWidth(table, columns.length);
+    return this.#atStatement(tx, context, async (statement) => {
+      const { view } = statement;
+      const grant = await this.#followingGrant(batchInputMinimumBytes(types), view, true, signal);
+      let keys: MergeKeys;
+      try {
+        keys = await mergeKeys({
+          table,
+          keys: { columns, rowCount: input.rowCount },
+          forwards: this.#writePath().keyForwards(view),
+          now: this.#runTime(context),
+          governor: this.#engine.options.governor,
+          grant,
+          signal,
+        });
+      } finally {
+        grant.close();
+      }
+      const rows = await takeSource(statement, table, keys);
+      if (rows === null) return null;
+      return { rows, updates: referenceUpdates(statement.catalog, table, rows) };
+    });
   }
 
   resolveKeys(
@@ -3599,19 +3745,7 @@ class ComposedSession implements EngineSession {
     }
   }
 
-  #lowerBatchWrite(
-    input: {
-      readonly table: string;
-      readonly op: "insert" | "upsert" | "update" | "delete";
-      readonly names: readonly string[];
-      readonly columns: readonly WireInputColumn[];
-      readonly rowCount: number;
-      readonly ignoreConflicts: boolean;
-      readonly conflictWhere?: WireUpsertConflictWhere | null;
-      readonly returning: readonly string[] | null;
-    },
-    catalog: CatalogView,
-  ): LoweredModify {
+  #lowerBatchWrite(input: BatchWrite, catalog: CatalogView): LoweredModify {
     const table = tableNamed(catalog, input.table);
     const returning = resolveBatchReturning(table, input.returning);
     if (input.op === "insert" || input.op === "upsert") {
@@ -3800,17 +3934,6 @@ function tableNamed(catalog: CatalogView, name: string): TableDef {
   return table;
 }
 
-interface BatchWritePayload {
-  readonly table: string;
-  readonly op: "insert" | "upsert" | "update" | "delete";
-  readonly names: readonly string[];
-  readonly columns: readonly WireInputColumn[];
-  readonly rowCount: number;
-  readonly ignoreConflicts: boolean;
-  readonly conflictWhere?: WireUpsertConflictWhere | null;
-  readonly returning: readonly string[] | null;
-}
-
 const BATCH_CONFLICT_OPERATORS = new Set<string>(["=", "<>", "<", "<=", ">", ">=", "is", "is not"]);
 
 const MAX_BATCH_WIRE_VALUE_DEPTH = 32;
@@ -3918,22 +4041,37 @@ function resolveBatchConflictWhere(
 }
 
 /** A `db.update()` with two rows for one stored row fails as `typedTable().update()` does. */
-function repeatedKeyRefusal(
-  error: unknown,
-  input: Pick<BatchWritePayload, "op" | "table">,
-): unknown {
+function repeatedKeyRefusal(error: unknown, input: Pick<BatchWrite, "op" | "table">): unknown {
   return error instanceof RepeatedTargetError && input.op === "update"
     ? new TypeError(`Duplicate key in update: two rows address the same row of ${input.table}`)
     : error;
 }
 
-function batchWriteCommand(raw: unknown): "INSERT" | "UPDATE" | "DELETE" {
+/** A batch write's columns as its plan reads them: the keys apart follow those of `names`. */
+const inputColumns = ({ columns, keys = [] }: BatchWrite): readonly WireInputColumn[] => [
+  ...columns,
+  ...keys,
+];
+
+/** Refuses keys that have another number of values than the table's primary key. */
+function checkKeyWidth(table: TableDef, width: number): void {
+  const primary = table.indexes.find(({ id }) => id === table.primaryKey);
+  if (primary === undefined)
+    throw new PlanningError(`table "${table.name}" has no primary key`, "42P10");
+  if (primary.columnIds.length !== width)
+    throw new TypeError(
+      `The primary key of "${table.name}" has ${String(primary.columnIds.length)} columns, not ${String(width)}`,
+    );
+}
+
+function batchWriteCommand(raw: unknown): "INSERT" | "UPDATE" | "DELETE" | "MERGE" {
   if (typeof raw !== "object" || raw === null) return "INSERT";
   const op = (raw as { op?: unknown }).op;
+  if (op === "merge") return "MERGE";
   return op === "delete" ? "DELETE" : op === "update" ? "UPDATE" : "INSERT";
 }
 
-function validateBatchWriteInput(raw: unknown): asserts raw is BatchWritePayload {
+function validateBatchWriteInput(raw: unknown): asserts raw is BatchWrite {
   if (typeof raw !== "object" || raw === null) throw new TypeError("Invalid batch write input");
   const input = raw as Record<string, unknown>;
   if (typeof input.table !== "string" || input.table.length === 0)
@@ -3942,7 +4080,8 @@ function validateBatchWriteInput(raw: unknown): asserts raw is BatchWritePayload
     input.op !== "insert" &&
     input.op !== "upsert" &&
     input.op !== "update" &&
-    input.op !== "delete"
+    input.op !== "delete" &&
+    input.op !== "merge"
   )
     throw new TypeError(`Invalid batch write op: ${String(input.op)}`);
   if (
@@ -3955,6 +4094,12 @@ function validateBatchWriteInput(raw: unknown): asserts raw is BatchWritePayload
     throw new TypeError("Batch write names and columns must be arrays");
   if (input.names.length !== input.columns.length)
     throw new TypeError("Batch write names and columns lengths must match");
+  if (input.op === "merge" ? !Array.isArray(input.keys) || input.rowCount !== 2 : false)
+    throw new TypeError("A merge names two rows");
+  if (input.keys !== undefined && !Array.isArray(input.keys))
+    throw new TypeError("Batch write keys must be an array");
+  if (input.keys !== undefined && input.op !== "update" && input.op !== "merge")
+    throw new TypeError("Batch write keys are only supported on update");
   if (typeof input.ignoreConflicts !== "boolean")
     throw new TypeError("Batch write ignoreConflicts must be a boolean");
   if (input.conflictWhere !== undefined && input.conflictWhere !== null) {
@@ -3975,7 +4120,7 @@ function validateBatchWriteInput(raw: unknown): asserts raw is BatchWritePayload
 
   const rows = input.rowCount;
   const validityWords = Math.ceil(rows / 32);
-  const columns = input.columns as unknown[];
+  const columns = [...(input.columns as unknown[]), ...((input.keys ?? []) as unknown[])];
   for (let i = 0; i < columns.length; i++) {
     const rawCol = columns[i];
     if (typeof rawCol !== "object" || rawCol === null)
@@ -4214,7 +4359,7 @@ function wireColumnLiteral(
 }
 
 function extractBatchKeyLookupTuples(
-  input: BatchWritePayload,
+  input: BatchWrite,
   primary: TableDef["indexes"][number],
   pkDefs: readonly ColumnDef[],
   pkInputPositions: readonly number[],
@@ -4225,7 +4370,8 @@ function extractBatchKeyLookupTuples(
 
   const tuples: ScalarExpr[][] = [];
   const singleCol = pkDefs.length === 1;
-  const singleColData = singleCol ? input.columns[pkInputPositions[0] ?? 0] : undefined;
+  const columns = inputColumns(input);
+  const singleColData = singleCol ? columns[pkInputPositions[0] ?? 0] : undefined;
   const seenI32 =
     singleCol && singleColData?.kind === "i32" && pkDefs[0]?.type.kind === "int32"
       ? new Set<number>()
@@ -4258,7 +4404,7 @@ function extractBatchKeyLookupTuples(
     const tuple: ScalarExpr[] = [];
     let hasNull = false;
     for (let i = 0; i < pkDefs.length; i++) {
-      const col = input.columns[pkInputPositions[i] ?? 0];
+      const col = columns[pkInputPositions[i] ?? 0];
       const def = pkDefs[i];
       if (col === undefined || def === undefined) return null;
       const lit = wireColumnLiteral(col, row, def);
@@ -4275,7 +4421,7 @@ function extractBatchKeyLookupTuples(
 }
 
 function buildKeyedBatchModify(
-  input: BatchWritePayload,
+  input: BatchWrite,
   table: TableDef,
   catalog: CatalogView,
   returning: ReturnType<typeof resolveBatchReturning>,
@@ -4363,7 +4509,9 @@ function buildKeyedBatchModify(
     };
   }
 
-  const pkInputPositions = pkDefs.map((pkDef) => {
+  if (input.keys !== undefined) checkKeyWidth(table, input.keys.length);
+  const pkInputPositions = pkDefs.map((pkDef, k) => {
+    if (input.keys !== undefined) return targets.length + k;
     const pos = targets.indexOf(pkDef);
     if (pos < 0)
       throw new PlanningError(
@@ -4373,10 +4521,14 @@ function buildKeyedBatchModify(
     return pos;
   });
 
-  const nonPkTargets =
-    op === "update" ? targets.filter((def) => !primary.columnIds.includes(def.id)) : [];
+  const assignedTargets =
+    op !== "update"
+      ? []
+      : input.keys !== undefined
+        ? targets
+        : targets.filter((def) => !primary.columnIds.includes(def.id));
   if (op === "update") {
-    for (const def of nonPkTargets) {
+    for (const def of assignedTargets) {
       if (def.generatedSql !== null || def.identityAlways === true)
         throw new PlanningError(`column "${def.name}" can only be updated to DEFAULT`, "428C9");
     }
@@ -4438,7 +4590,7 @@ function buildKeyedBatchModify(
     } else {
       const exprs: ScalarExpr[] = [];
       let ok = true;
-      for (const def of nonPkTargets) {
+      for (const def of assignedTargets) {
         const inputPos = targets.indexOf(def);
         const col = input.columns[inputPos];
         if (col === undefined) {
@@ -4463,7 +4615,11 @@ function buildKeyedBatchModify(
     const inputRel: Rel = {
       op: "input",
       id: 2,
-      output: targets.map((def) => ({ name: def.name, type: def.type, nullable: true })),
+      output: [...targets, ...(input.keys === undefined ? [] : pkDefs)].map((def) => ({
+        name: def.name,
+        type: def.type,
+        nullable: true,
+      })),
     };
 
     joinSource = {
@@ -4497,8 +4653,8 @@ function buildKeyedBatchModify(
 
   const assignedDefs: ColumnDef[] = [];
   if (op === "update") {
-    for (let i = 0; i < nonPkTargets.length; i++) {
-      const def = nonPkTargets[i];
+    for (let i = 0; i < assignedTargets.length; i++) {
+      const def = assignedTargets[i];
       if (def === undefined) continue;
       if (directUpdateExprs !== null) {
         const expr = directUpdateExprs[i];

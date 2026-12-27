@@ -17,11 +17,8 @@ import { KEY_FORWARDS_TABLE_ID, type ForwardingClock } from "../access/key-forwa
 import type { MaybePromise } from "../access/key-index.js";
 import { UniqueViolationError, uniqueViolationNames } from "../access/modify.js";
 import { yieldTask, taskClock } from "../task.js";
-import { coefficientAt, scaleAt, specialAt } from "../vector/vector.js";
 import type { FlatVector, Vector } from "../vector/vector.js";
 import { need } from "./bytes.js";
-import { gatherExactColumn, sourceSlot, type SourceSlot } from "./columns.js";
-import { layoutOf } from "../types.js";
 import {
   eachKey,
   encodeKeyValues,
@@ -34,6 +31,7 @@ import {
   primaryIndex,
   refTable,
   sameBytes,
+  withRows,
   type ForwardLedger,
   type KeyRow,
   type NewForward,
@@ -266,8 +264,8 @@ export class KeyMoves {
    */
   changed(
     table: TableDef,
-    old: readonly Vector[],
-    next: readonly Vector[],
+    old: KeyRow,
+    next: KeyRow,
     rowIds: readonly number[],
   ): ChangedKeys | null {
     const index = primaryIndex(table);
@@ -482,45 +480,3 @@ function keysOf(
 const pause = async (): Promise<void> => {
   if (taskClock.due()) await yieldTask();
 };
-
-/** The first `length` values of `vector`, with others in the rows `replaced` names. */
-export function withRows(
-  vector: Vector,
-  length: number,
-  replaced: ReadonlyMap<number, Vector>,
-): FlatVector {
-  const { type } = vector;
-  const at = (row: number, out: SourceSlot): void => {
-    const other = replaced.get(row);
-    if (other === undefined) sourceSlot(vector, row, out);
-    else sourceSlot(other, 0, out);
-  };
-  if (layoutOf(type) !== "decimal") return gatherExactColumn(type, length, at);
-  const validity = new Uint32Array(Math.ceil(length / 32));
-  const scales = new Uint16Array(length);
-  const specials = new Uint8Array(length);
-  const values = new Array<bigint>(length).fill(0n);
-  const slot: SourceSlot = { flat: null, index: -1 };
-  for (let row = 0; row < length; row++) {
-    at(row, slot);
-    const data = slot.flat?.data;
-    if (slot.index < 0 || data?.layout !== "decimal") continue;
-    validity[row >>> 5] = (validity[row >>> 5] ?? 0) | (1 << (row & 31));
-    scales[row] = scaleAt(data, slot.index);
-    specials[row] = specialAt(data, slot.index);
-    values[row] = coefficientAt(data, slot.index);
-  }
-  return {
-    form: "flat",
-    type,
-    length,
-    validity,
-    data: {
-      layout: "decimal",
-      scale: null,
-      scales,
-      coefficients: { repr: "wide", values },
-      specials,
-    },
-  };
-}
