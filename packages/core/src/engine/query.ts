@@ -7939,7 +7939,8 @@ class Parser {
 
   /**
    * The constant row count of a LIMIT, FETCH FIRST or OFFSET. PostgreSQL reads it as a bigint: a
-   * fraction rounds, and NULL is no bound (null here).
+   * fraction rounds, and NULL is no bound (null here). One past a bigint is infinite here:
+   * `#tailClauses` refuses it, as it does a negative one.
    */
   #rowCount(): number | null {
     if (this.#isKeyword("NULL")) {
@@ -7952,10 +7953,13 @@ class Parser {
     const token = this.#take("number");
     const count = Math.round(Number(token.text));
     // 2^63 - 1 and 2^63 are one double, so the digits decide between them.
-    if (count > 2 ** 63 || (count === 2 ** 63 && token.text !== "9223372036854775807"))
-      throw new TypeError("bigint out of range");
-    // No table holds more rows than the largest exact number. `#tailClauses` refuses a negative one.
-    return Math.min(count, Number.MAX_SAFE_INTEGER) * (negative ? -1 : 1);
+    const past =
+      count > 2 ** 63 ||
+      (count === 2 ** 63 &&
+        token.text !== "9223372036854775807" &&
+        !(negative && token.text === "9223372036854775808"));
+    // No table holds more rows than the largest exact number.
+    return (past ? Infinity : Math.min(count, Number.MAX_SAFE_INTEGER)) * (negative ? -1 : 1);
   }
 
   /** The standard fetch clause: FETCH FIRST|NEXT [n] ROW|ROWS ONLY, a spelling of LIMIT. */
@@ -8065,6 +8069,9 @@ class Parser {
     const tail: BlockTail = this.#isKeyword("OFFSET")
       ? { ...this.#offsetClause(), ...rowLimit() }
       : { ...rowLimit(), ...this.#offsetClause() };
+    // After both are read: FETCH FIRST NULL ROWS WITH TIES is refused before either range is.
+    if ([tail.limit, tail.offset].some((count) => Math.abs(count ?? 0) === Infinity))
+      throw new TypeError("bigint out of range");
     if (tail.offset !== undefined && tail.offset < 0)
       throw new TypeError("OFFSET must not be negative");
     if (tail.limit !== undefined && tail.limit < 0)

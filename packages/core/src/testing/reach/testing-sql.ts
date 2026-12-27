@@ -5701,7 +5701,7 @@ export const ROW_COUNT_REACH = [
     ].map((count) => `${clause} ${count}`),
   ),
   ...["LIMIT ALL", "LIMIT $1", "FETCH $1", "OFFSET $2", "OFFSET first", "TIES $1"],
-  ...["2201W", "2201X", "22003"],
+  ...["2201W", "2201X", "22003", "a NULL count before an OFFSET out of range"],
 ] as const;
 
 /** next/testing/aggregate-order-pglite.test.ts: each aggregate over each kind of input. */
