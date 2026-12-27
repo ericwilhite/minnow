@@ -571,6 +571,9 @@ written by 0.x or a beta are refused and left unchanged.
   right after a large write, could fail with `53200` while Minnow merged data in the background and still
   kept free memory for the next write. It now gets that memory. The message of a refusal names
   background work too, not only your own queries.
+- **Upserts of existing rows in wide tables (`@minnowdb/core`).** An upsert that updates its rows one by
+  one, such as one with `RETURNING`, could fail with `53200` on a table with many columns while plenty of
+  memory was free. It no longer does.
 - **Grouped aggregates over large text (`@minnowdb/core`).** Some `GROUP BY` queries with `max()` or
   `min()` over computed text asked for more memory than they need, and failed with `53200` under a small
   `memoryLimitBytes`. They now run. When a query like this can never fit, `err.overCap` is now `true`.

@@ -121,6 +121,17 @@ export function allocatableFree(grant: Grant): number {
   return Math.max(0, target.held - target.allocated);
 }
 
+/** Room in `pool` for `bytes` more when it takes no loan and no waiting; else false. */
+export async function offerPoolRoom(pool: Pool, grant: Grant, bytes: number): Promise<boolean> {
+  pool.settle();
+  const missing = bytes - pool.room;
+  if (missing <= 0) return true;
+  const free = allocatableFree(grant);
+  if (missing > free && !grant.tryGrow(missing - free)) return false;
+  await pool.need(bytes, grant);
+  return true;
+}
+
 /**
  * Ensures `pool` has room for `bytes` more, first trying non-blocking grant growth under the
  * cap and otherwise falling back to `pool.need` (private step loan). Surfaces typed
