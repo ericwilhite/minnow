@@ -497,14 +497,19 @@ export async function database(cap: number, store: Store = "memory") {
 export function writeFormPart(part: number, recorded: NonNullable<typeof reach>): void {
   reach = recorded;
   const committed = committedSeeds(SUITE, SEEDS);
+  let mine = 0;
   for (const seed of seedsFor(SUITE, SEEDS))
     for (let at = 0; at < DATABASES; at++) {
       // A seed that is not a committed one (a soak's) is split as the first one is.
       const unit = Math.max(0, committed.indexOf(seed)) * DATABASES + at;
       if (unit % PARTS !== part - 1) continue;
+      mine++;
       it(`every write statement finishes or is refused (seed ${String(seed)}, database ${String(at + 1)})`, () =>
         writeForms(seed, at, recorded));
     }
+  // One seed under `MINNOW_SEED` has fewer databases than there are files.
+  if (mine === 0)
+    it.skip(`part ${String(part)} has no database under MINNOW_SEED`, () => undefined);
 }
 
 /** Runs the forms of one database of `seed`. */

@@ -234,7 +234,8 @@ it("counts a shared account's partial reserve loan once, generated", async () =>
   const over: unknown[] = [],
     pending: unknown[] = [];
   let histories = 0;
-  for (const seed of seedsFor("next-loan-placement", [71101, 71102]))
+  const seeds = seedsFor("next-loan-placement", [71101, 71102]);
+  for (const seed of seeds)
     for (const [a, b, loanQuarters, inputQuarters, earlier] of fc.sample(
       fc.tuple(
         fc.integer({ min: 2, max: 5 }),
@@ -318,6 +319,6 @@ it("counts a shared account's partial reserve loan once, generated", async () =>
       cache.unregister();
       expect(g.usedBytes).toBe(0);
     }
-  expect(histories).toBe(200);
+  expect(histories).toBe(seeds.length * 100);
   expect({ over, pending }).toEqual({ over: [], pending: [] });
 });

@@ -1,6 +1,7 @@
 import fc from "fast-check";
 import { dataAddress } from "./reader.js";
 import { describe, expect, it } from "vitest";
+import { createReach } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { PageEncoding } from "../format/manifest.js";
 import { INT128_MAX, INT128_MIN } from "../vector/int128.js";
@@ -562,7 +563,9 @@ describe.each(SEEDS)("page codecs round-trip every value (seed %i)", (seed) => {
   });
 
   it("reached every page shape (runs last)", () => {
-    expect(REACH.filter((name) => !reached.has(name))).toEqual([]);
+    const reach = createReach<string>("page shapes", REACH);
+    reach.recordHistory(reached);
+    reach.assertReached();
   });
 });
 
