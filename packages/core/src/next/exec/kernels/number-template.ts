@@ -3,7 +3,7 @@
  * `9 0 . , S MI FM` and literal spaces. The template is parsed once; a row's rounded digits go
  * into a scratch buffer and are walked with the pattern, byte by byte, into the output.
  */
-import { roundDecimalCoefficient } from "../../types.js";
+import { roundDecimalCoefficient } from "../../numeric.js";
 import type { DecimalData } from "../../vector/vector.js";
 import { ExecutionError } from "../errors.js";
 import { writeSmall } from "./digits.js";

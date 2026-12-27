@@ -28,7 +28,7 @@ import {
   timestampFromDate,
   unixMillisFromTimestamp,
 } from "../temporal.js";
-import { numericInput } from "../types.js";
+import { numericInput } from "../numeric.js";
 import { copyUint8Array, isUint8ArrayBrand } from "../buffer-brand.js";
 import type { CallOptions, Param, Result, SqlExecutor } from "./api.js";
 import { refuseSharedView } from "./local-clone.js";

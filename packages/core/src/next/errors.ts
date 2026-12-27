@@ -188,3 +188,21 @@ export class OriginPersistenceRequiredError extends MinnowError {
   readonly code = "MINNOW_ORIGIN_PERSISTENCE_REQUIRED";
   override readonly name = "OriginPersistenceRequiredError";
 }
+
+/** Manifest metadata (root, group directory, group root) that cannot be what was written. */
+export class ManifestCorruptionError extends MinnowError {
+  readonly code: string = "MINNOW_MANIFEST_CORRUPT";
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "ManifestCorruptionError";
+  }
+}
+
+/** The write-ahead log lost or changed something it had acknowledged. */
+export class LogCorruptionError extends MinnowError {
+  readonly code = "MINNOW_LOG_CORRUPT";
+  constructor(message: string) {
+    super(message);
+    this.name = "LogCorruptionError";
+  }
+}

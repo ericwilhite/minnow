@@ -31,15 +31,9 @@ import { identityOptionsText } from "../../engine/catalog-ddl-sources.js";
 import { validateColumnDefault, type ColumnDefault } from "../../storage/types.js";
 import { dateMilliseconds } from "../../date-value.js";
 import { defaultLiteralSql, sqlDefaultSourceOf } from "../access/catalog-default-source.js";
-import {
-  ENUM_LABEL_LIMIT,
-  ENUM_LABEL_BYTES,
-  applyDecimalTypmod,
-  decimalToFloat,
-  floatToDecimal,
-  type PhysicalType,
-  type SqlTypeDescriptor,
-} from "../types.js";
+import { type PhysicalType, type SqlTypeDescriptor } from "../types.js";
+import { applyDecimalTypmod, decimalToFloat, floatToDecimal } from "../numeric.js";
+import { ENUM_LABEL_LIMIT, ENUM_LABEL_BYTES } from "../catalog-grammar.js";
 import { alwaysIdentity, foreignKeyActions } from "../../engine/catalog-ddl-sources.js";
 import type { ScalarExpr } from "../ir/ir.js";
 import type { AddedDefault } from "./lowerer.js";

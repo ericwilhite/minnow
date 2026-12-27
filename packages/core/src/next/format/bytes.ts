@@ -6,16 +6,8 @@
  * Every read checks bounds and ranges and throws `ManifestCorruptionError`, never a `RangeError`
  * from a typed array or `DataView`, so a damaged blob is a typed refusal, never a crash or a hang.
  */
-import { MinnowError } from "../../minnow-error.js";
-
-/** Manifest metadata (root, group directory, group root) that cannot be what was written. */
-export class ManifestCorruptionError extends MinnowError {
-  readonly code: string = "MINNOW_MANIFEST_CORRUPT";
-  constructor(message: string, options?: ErrorOptions) {
-    super(message, options);
-    this.name = "ManifestCorruptionError";
-  }
-}
+import { ManifestCorruptionError } from "../errors.js";
+export { ManifestCorruptionError };
 
 export function valid(condition: boolean, message: string): asserts condition {
   if (!condition) throw new ManifestCorruptionError(message);

@@ -43,10 +43,9 @@ import {
   INT32_MIN,
   INT64_MAX,
   INT64_MIN,
-  ENUM_LABEL_LIMIT,
-  ENUM_LABEL_BYTES,
   samePhysicalType,
 } from "../types.js";
+import { ENUM_LABEL_LIMIT, ENUM_LABEL_BYTES } from "../catalog-grammar.js";
 import type { PhysicalType } from "../types.js";
 import { resolveDependencies, tableUsesObject } from "../access/catalog-dependencies.js";
 import { mint } from "../../engine/minted-names.js";
