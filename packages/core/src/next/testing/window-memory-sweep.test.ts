@@ -177,19 +177,22 @@ for (const { cap, width, small, from, to, steps, always, others } of [
     always: UNSTREAMED,
     others: 0,
   },
-  // One test each: the sum adds every row of every frame, and takes most of a minute under load.
-  ...UNSTREAMED.map((name) => ({
-    cap: 64,
-    width: 120,
-    small: 5_000,
-    from: 130_000,
-    to: 160_000,
-    steps: 2,
-    always: [name],
-    others: 0,
-  })),
+  // One test a call and size: the sum adds every row of every frame, which takes minutes when
+  // coverage is measured.
+  ...UNSTREAMED.flatMap((name) =>
+    [130_000, 160_000].map((size) => ({
+      cap: 64,
+      width: 120,
+      small: 5_000,
+      from: size,
+      to: size,
+      steps: 1,
+      always: [name],
+      others: 0,
+    })),
+  ),
 ])
-  it(`finishes with the right rows at every size (${String(cap)} MiB, rows of ${String(width)} bytes, ${always.join(" and ")})`, async () => {
+  it(`finishes with the right rows at every size (${String(cap)} MiB, rows of ${String(width)} bytes, up to ${String(to)} rows, ${always.join(" and ")})`, async () => {
     const operators: WindowOperator[] = [];
     // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver
     const { finish } = WindowOperator.prototype;
@@ -211,7 +214,9 @@ for (const { cap, width, small, from, to, steps, always, others } of [
       for (let step = -1; step <= last; step++) {
         // Not a round number of rows, batches or pages.
         const target =
-          step < 0 ? small : Math.floor(from + ((to - from) * step) / last) + ((step * 379) % 1009);
+          step < 0
+            ? small
+            : Math.floor(from + ((to - from) * step) / Math.max(1, last)) + ((step * 379) % 1009);
         while (rows < target) {
           const next = Math.min(target, rows + 10_000);
           await db.execute(

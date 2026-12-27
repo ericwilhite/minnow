@@ -1,7 +1,13 @@
 /** Native, non-ending command checks over immutable accepted images and bounded index cursors.
  * Root funds the shared cursor step; image leases end before its progress callback. */
 import { linkSignals, ownedController, ownedSignal, withLinkedSignal } from "../signals.js";
-import type { CatalogView, ColumnDef, IndexDef, TableDef } from "../access/catalog.js";
+import {
+  supportIndexOf,
+  type CatalogView,
+  type ColumnDef,
+  type IndexDef,
+  type TableDef,
+} from "../access/catalog.js";
 import type { IndexCursor, IndexRangePlan } from "../access/key-index.js";
 import {
   ForeignKeyViolationError,
@@ -303,7 +309,7 @@ export class NativeCommandChecks {
       )
         invalid();
       const index = def.indexes.find((candidate) => candidate.id === fk.parentIndexId),
-        support = child.indexes.find((candidate) => candidate.id === fk.supportIndexId);
+        support = supportIndexOf(child, fk);
       if (!index) invalid();
       if (
         (!support && !fk.enforced) ||

@@ -6,6 +6,7 @@ import type { CommandToken, NativeRowHooks, RowImageRef } from "../access/statem
 import type { PhysicalPlan } from "../ir/ir.js";
 import type { FlatVector, Vector } from "../vector/vector.js";
 import type { ByteCharge } from "../vector/varlen.js";
+import { MemoryAdmissionError } from "../memory/governor.js";
 import type { BoundParameters, ExecuteRequest } from "../exec/executor.js";
 import { PlanStaleError, UnsupportedPlanError, type ExecutionError } from "../exec/errors.js";
 import type { TriggerBodyHost, TriggerBodyInput } from "../exec/trigger-body.js";
@@ -41,6 +42,8 @@ interface Frame {
   schemaVersion: number;
   from: number;
   count: number;
+  /** The command has recorded a row this input changes: it would refuse the same row again. */
+  targeted: boolean;
   terminal: ExecutionError | CardinalityViolationError | null;
   readonly old: RegistryImageLink[];
   readonly next: RegistryImageLink[];
@@ -129,6 +132,7 @@ export class NativeBodyHost implements TriggerBodyHost {
         schemaVersion: 0,
         from: 0,
         count: 0,
+        targeted: false,
         terminal: null,
         old: [],
         next: [],
@@ -213,6 +217,7 @@ export class NativeBodyHost implements TriggerBodyHost {
       pin = frame.view ?? invalid();
     if (root.op !== "modify") invalid();
     const rowId = this.#rowId(frame, vector, row);
+    frame.targeted = true;
     const repeated = await this.scope.commands.testAndSetTarget(
       command,
       root.tableId,
@@ -352,6 +357,90 @@ export class NativeBodyHost implements TriggerBodyHost {
   ): Promise<TriggerBodyInput> {
     return this.#spool({ ...request, body: null });
   }
+  /**
+   * Runs the query of `request` and spools its rows, none of which is applied yet. So a query that
+   * was refused memory can run again, once all it held is given back and what it needed is waited
+   * for (`#spool`).
+   */
+  async #produce(
+    request: Request & { parameters: BoundParameters },
+    frame: Frame,
+    program: NativeBodyProgram,
+    pin: SnapshotImpl,
+    query: PrepaidQueryGovernor,
+  ): Promise<Frame["terminal"]> {
+    const root = request.plan.root;
+    if (root.op !== "modify") invalid();
+    const preTargets = root.kind === "update" && root.onRepeat === "error" && !root.uniqueTargets;
+    return program.input.run(
+      {
+        inputView: pin,
+        parameters: request.parameters,
+        signal: request.signal,
+        metadata: this.scope.charge,
+        execution: { ...this.scope.execution, governor: query },
+        allowInvalidatedCatalog: true,
+        ...(preTargets
+          ? {
+              targets: {
+                charge: this.scope.charge,
+                visit: (v: Vector, row: number) => this.#target(frame, v, row),
+              },
+            }
+          : {
+              rows: () =>
+                this.scope.programs.rows(program, request.parameters.slots, pin, {
+                  ...this.scope.execution,
+                  signal: request.signal,
+                }),
+            }),
+      },
+      (capture) => {
+        let pending: Promise<void> | null = null;
+        return {
+          push: (batch, transfer) => {
+            pending = (async () => {
+              try {
+                for (let k = 0; k < (batch.selection?.count ?? batch.length); k++) {
+                  this.#identity(request, frame);
+                  pin.checkRead();
+                  const row = batch.selection?.rows[k] ?? k,
+                    locator = batch.columns[0];
+                  let rowId: number | null = null;
+                  if (root.kind !== "insert") {
+                    if (!locator) invalid();
+                    if (
+                      !preTargets &&
+                      !root.uniqueTargets &&
+                      !(await this.#target(frame, locator, row))
+                    )
+                      continue;
+                    rowId = this.#rowId(frame, locator, row);
+                  }
+                  const image = await this.scope.images.append(
+                    program.schema.id,
+                    null,
+                    { batch, row },
+                    capture,
+                  );
+                  this.#identity(request, frame);
+                  pin.checkRead();
+                  await this.#putRow(frame, image, rowId);
+                  pin.checkRead();
+                }
+              } finally {
+                transfer?.release();
+              }
+            })();
+            return "blocked";
+          },
+          ready: () => pending ?? Promise.resolve(),
+          finish: () => undefined,
+          abort: () => undefined,
+        };
+      },
+    );
+  }
   #spool(request: Request & { parameters: BoundParameters }): Promise<TriggerBodyInput> {
     const frame = this.#frame(request.command, true);
     if (frame.phase !== "idle" || this.#producer) invalid();
@@ -365,6 +454,7 @@ export class NativeBodyHost implements TriggerBodyHost {
     frame.view = pin;
     frame.from = this.#nextRow + 1;
     frame.count = 0;
+    frame.targeted = false;
     frame.phase = "source";
     const table =
       this.scope.statement.catalog.table(
@@ -376,79 +466,33 @@ export class NativeBodyHost implements TriggerBodyHost {
       let query: PrepaidQueryGovernor | null = null;
       try {
         this.#identity(request, frame);
-        query = new PrepaidQueryGovernor(this.scope.query);
         const root = request.plan.root;
         if (root.op !== "modify") invalid();
-        const preTargets =
-          root.kind === "update" && root.onRepeat === "error" && !root.uniqueTargets;
-        frame.terminal = await program.input.run(
-          {
-            inputView: pin,
-            parameters: request.parameters,
-            signal: request.signal,
-            metadata: this.scope.charge,
-            execution: { ...this.scope.execution, governor: query },
-            allowInvalidatedCatalog: true,
-            ...(preTargets
-              ? {
-                  targets: {
-                    charge: this.scope.charge,
-                    visit: (v: Vector, row: number) => this.#target(frame, v, row),
-                  },
-                }
-              : {
-                  rows: () =>
-                    this.scope.programs.rows(program, request.parameters.slots, pin, {
-                      ...this.scope.execution,
-                      signal: request.signal,
-                    }),
-                }),
-          },
-          (capture) => {
-            let pending: Promise<void> | null = null;
-            return {
-              push: (batch, transfer) => {
-                pending = (async () => {
-                  try {
-                    for (let k = 0; k < (batch.selection?.count ?? batch.length); k++) {
-                      this.#identity(request, frame);
-                      pin.checkRead();
-                      const row = batch.selection?.rows[k] ?? k,
-                        locator = batch.columns[0];
-                      let rowId: number | null = null;
-                      if (root.kind !== "insert") {
-                        if (!locator) invalid();
-                        if (
-                          !preTargets &&
-                          !root.uniqueTargets &&
-                          !(await this.#target(frame, locator, row))
-                        )
-                          continue;
-                        rowId = this.#rowId(frame, locator, row);
-                      }
-                      const image = await this.scope.images.append(
-                        program.schema.id,
-                        null,
-                        { batch, row },
-                        capture,
-                      );
-                      this.#identity(request, frame);
-                      pin.checkRead();
-                      await this.#putRow(frame, image, rowId);
-                      pin.checkRead();
-                    }
-                  } finally {
-                    transfer?.release();
-                  }
-                })();
-                return "blocked";
-              },
-              ready: () => pending ?? Promise.resolve(),
-              finish: () => undefined,
-              abort: () => undefined,
-            };
-          },
-        );
+        for (let floor = 0; ;) {
+          query = new PrepaidQueryGovernor(this.scope.query, floor);
+          try {
+            frame.terminal = await this.#produce(request, frame, program, pin, query);
+            break;
+          } catch (error) {
+            const needed = query.refusedBytes;
+            await query.close();
+            query = null;
+            // A second run would call a volatile function again, or meet its own targets.
+            if (
+              !(error instanceof MemoryAdmissionError) ||
+              needed <= floor ||
+              request.plan.volatile ||
+              frame.targeted
+            )
+              throw error;
+            // Twice as much each time, as far as a query may size itself, so that a value which
+            // grows step by step is not computed again for each of its steps.
+            floor = Math.max(needed, Math.min(2 * floor, this.scope.query.sizingBytes?.() ?? 0));
+            // The rows of the refused run stay in the spool; nothing reads them.
+            frame.from = this.#nextRow + 1;
+            frame.count = 0;
+          }
+        }
         await query.close();
         query = null;
         this.scope.releaseIdleStep();

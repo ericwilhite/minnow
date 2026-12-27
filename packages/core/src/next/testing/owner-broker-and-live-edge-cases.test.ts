@@ -274,9 +274,7 @@ describe("LiveStore decode headroom release and replacement iterator", () => {
       };
       await db.insert("wide", { columns: cols });
 
-      // A decode reserves headroom of 1,024 B a value. Kept, it would be about 84.5 MB for 3 stores
-      // of 2,500 rows and 11 columns, past the 64 MiB `CLIENT_LIVE_CAP`, so each decode must
-      // release what it did not use.
+      // Three stores of 2,500 rows and 11 columns, each counted near what its rows really take.
       const store1 = db.liveQuery<Record<string, unknown>>("SELECT * FROM wide ORDER BY id");
       const store2 = db.liveQuery<Record<string, unknown>>(
         "SELECT * FROM wide WHERE id <= 2500 ORDER BY id",
@@ -296,8 +294,8 @@ describe("LiveStore decode headroom release and replacement iterator", () => {
           const snap = s.getSnapshot();
           expect(snap.status === "error" ? snap.error : snap.status).toBe("ready");
           expect(snap.rows.length).toBe(rowCount);
-          // Far below the ~28 MB a store would keep with its headroom.
-          expect(s.usedBytes).toBeLessThan(12 * 1024 * 1024);
+          // 320 B a row: 11 columns of 8 B, their numbers, the row and its encoded values.
+          expect(s.usedBytes).toBeLessThan(320 * rowCount);
         }
       } finally {
         unsub1();

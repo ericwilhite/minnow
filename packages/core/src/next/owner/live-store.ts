@@ -12,28 +12,34 @@ import { keyChangeBytes } from "../access/key-changes.js";
 import { readKeyChanges } from "./live-keys.js";
 import { decodeResult } from "./result.js";
 import { captureLiveParams } from "./live-params.js";
-import { payloadBytes } from "./frame.js";
+import { sameLiveResult } from "../live/equal.js";
+import { liveMetadataBytes, liveResultBytes } from "./live-bytes.js";
+import { DeliveredRows } from "./live-source.js";
+import { LiveAccount } from "./live-account.js";
 import { LiveState, type LiveSnapshot } from "../live/state.js";
 import {
   LiveRows,
-  applyLiveRowsMeasured,
-  sameLiveValue,
+  HeldValues,
+  applyLiveRowSource,
+  clonedLiveRows,
   liveValueBytes,
-  measureLiveRows,
-  cloneLiveValue,
+  type Charge,
+  type LiveBudget,
   type LiveKeyOf,
+  type LiveRowSource,
   type RowsSnapshot,
 } from "../live/rows.js";
-import { MemoryAdmissionError } from "../memory-values.js";
+import { MemoryAdmissionError, deterministicAdmissionError } from "../memory-values.js";
 import { prepareLiveError } from "../live/errors.js";
-import { LIVE_ERROR_SCRATCH_BYTES } from "../live/constants.js";
+import { LIVE_ERROR_SCRATCH_BYTES, LIVE_REFUSAL_GRACE_MS } from "../live/constants.js";
 import {
   ClientClosedError,
   DatabaseReplacedError,
   fromWireError,
   defaultErrorRegistry,
 } from "./errors.js";
-const CLIENT_LIVE_CAP = 64 * 1048576;
+/** What one live query keeps before it has a result: itself, its state and its subscription. */
+const STORE_BYTES = 6144;
 const CLOSED_SNAPSHOT = Object.freeze({ status: "loading" as const, rows: Object.freeze([]) });
 // Shared pre-built abort reason so aborting from inside `LiveStore.#stop()` / `#loading()` never
 // captures a V8 stack frame whose receiver strongly retains the `LiveStore` via `#gcToken.abort`.
@@ -41,12 +47,10 @@ const LIVE_ABORT_REASON =
   typeof DOMException === "function"
     ? new DOMException("Live store stopped", "AbortError")
     : new Error("Live store stopped");
-const accounts = new WeakMap<ProtocolClient, { used: number }>();
 
 interface LiveStoreGcToken {
   closed: boolean;
-  readonly client: ProtocolClient;
-  readonly account: { used: number };
+  readonly account: LiveAccount;
   used: number;
   abort: AbortController | null;
 }
@@ -58,13 +62,9 @@ const liveStoreGc =
         token.closed = true;
         token.abort?.abort(LIVE_ABORT_REASON);
         token.abort = null;
-        if (token.used > 0) {
-          token.account.used = Math.max(0, token.account.used - token.used);
-          token.used = 0;
-          if (token.account.used === 0 && accounts.get(token.client) === token.account) {
-            accounts.delete(token.client);
-          }
-        }
+        const { used } = token;
+        token.used = 0;
+        if (used > 0) token.account.free(used);
       })
     : null;
 
@@ -74,6 +74,30 @@ function liveStoreClosedError(): ClientClosedError {
   return error;
 }
 
+/** A store's snapshot, its `Result` and their frozen lists. */
+const STORE_RESULT_BYTES = 2048;
+/** A row's places in the list of rows and in the decode's. */
+const ROW_PLACE_BYTES = 16;
+
+/** What a keyed snapshot says about rows that all stayed as they were. */
+function sameRows<R>(rows: readonly R[], version: number, reset: boolean): RowsSnapshot<R> {
+  return Object.freeze({
+    rows,
+    version,
+    reset,
+    changes: Object.freeze([]),
+    keyChanges: Object.freeze([]),
+    patch: Object.freeze(
+      reset
+        ? { type: "reset" as const, rows }
+        : {
+            type: "patch" as const,
+            retained: Int32Array.from(rows, (_, index) => index),
+            changedRows: Object.freeze([]),
+          },
+    ),
+  });
+}
 export interface LiveStoreOptions<R extends object> {
   readonly key?: LiveKeyOf<R>;
   readonly table?: string;
@@ -111,20 +135,25 @@ export type KeyedLiveStore<R extends object, K extends LiveKeyOf<R>> = Omit<
 export class LiveStore<R extends object = Row> {
   declare readonly $inferRow: R;
   static clientUsedBytes(client: ProtocolClient): number {
-    return accounts.get(client)?.used ?? 0;
+    return LiveAccount.usedBytes(client);
   }
   #used = 0;
-  readonly #budget = {
-    allocate: (bytes: number) => this.#allocate(bytes),
-    free: (bytes: number) => this.#free(bytes),
+  readonly #budget: LiveBudget = {
+    allocate: (bytes) => this.#allocate(bytes),
+    free: (bytes) => this.#free(bytes),
+    refusal: (label, bytes) => this.#refusal(label, bytes),
   };
   readonly #cap: number;
-  readonly #account: { used: number };
+  /** What all live queries of this client may keep, less the scratch their errors share. */
+  readonly #limit: number;
+  readonly #account: LiveAccount;
   readonly #gcToken: LiveStoreGcToken;
   readonly #state: LiveState<R>;
   #keyed: LiveRows<R> | null;
   #details: RowsSnapshot<R> | null = null;
   #result: Result | null = null;
+  /** The encoded form of `#result`, to compare the next one with. */
+  #input: ClientResult | null = null;
   #cell: LiveSnapshot<R> | null = null;
   #snapshot: LiveStoreSnapshot<R> | null = null;
   #handle: ClientLiveHandle | null = null;
@@ -134,6 +163,8 @@ export class LiveStore<R extends object = Row> {
   #closed = false;
   #replacement: DatabaseReplacedError | null = null;
   #starting = false;
+  /** While `refresh()` asks for the query to run again (`onLoading` comes in the same turn). */
+  #refreshing = false;
   #working = false;
   #resuming = false;
   #closing: Promise<void> | null = null;
@@ -141,8 +172,13 @@ export class LiveStore<R extends object = Row> {
   #stopScheduled = false;
   #work: Promise<void> = Promise.resolve();
   #retained = 0;
-  #unkeyedRowsBytes = 128;
-  #unkeyedRowBytes: readonly number[] = [];
+  readonly #values = new HeldValues();
+  /** What this live query keeps while no delivery is being installed. */
+  #settled = 0;
+  /** What it would have had to keep at the last refusal. */
+  #refused = 0;
+  /** The last refusal that ends when other live queries make room. */
+  #crowded: MemoryAdmissionError | null = null;
   #source = 0;
   #diagnostic = 0;
   #sql: string;
@@ -167,16 +203,16 @@ export class LiveStore<R extends object = Row> {
     };
     this.#sql = sql;
     this.#params = [];
-    this.#cap = memoryBytes ?? CLIENT_LIVE_CAP;
-    if (!Number.isSafeInteger(this.#cap) || this.#cap < 1024 || this.#cap > CLIENT_LIVE_CAP)
-      throw new RangeError("Live store memory must be between 1024 bytes and 64 MiB");
+    // Errors are prepared one at a time, so one scratch serves every live query of the client.
+    this.#limit = Math.max(0, client.liveMemoryBytes - LIVE_ERROR_SCRATCH_BYTES);
+    if (memoryBytes !== undefined && (!Number.isSafeInteger(memoryBytes) || memoryBytes < 1024))
+      throw new RangeError("Live store memory must be an integer of at least 1024 bytes");
+    this.#cap = Math.min(memoryBytes ?? this.#limit, this.#limit);
     if (maxRows !== undefined && (!Number.isSafeInteger(maxRows) || maxRows < 1))
       throw new RangeError("A live window needs a positive integer limit");
-    this.#account = accounts.get(client) ?? { used: 0 };
-    accounts.set(client, this.#account);
+    this.#account = LiveAccount.of(client);
     this.#gcToken = {
       closed: false,
-      client,
       account: this.#account,
       used: 0,
       abort: this.#abort,
@@ -184,16 +220,16 @@ export class LiveStore<R extends object = Row> {
     this.#state = LiveState.create<R>(this.#budget);
     try {
       this.#source =
-        LIVE_ERROR_SCRATCH_BYTES +
-        2048 +
-        6 * liveValueBytes([sql, typeof key === "symbol" ? key.description : key, table]);
+        STORE_BYTES +
+        2 * liveValueBytes([sql, typeof key === "symbol" ? key.description : key, table]);
       if (!this.#allocate(this.#source)) {
         const refusedBytes = this.#source;
         this.#source = 0;
         throw this.#refusal("live source", refusedBytes);
       }
       this.#params = captureLiveParams(params, (bytes) => {
-        const overlap = 6 * bytes;
+        // The store's copy, its subscription's, and the one a message carries.
+        const overlap = 3 * bytes;
         if (!this.#allocate(overlap)) throw this.#refusal("live source", overlap);
         this.#source += overlap;
       });
@@ -222,22 +258,29 @@ export class LiveStore<R extends object = Row> {
   #current(token = this.#token, signal?: AbortSignal): boolean {
     return !this.#closed && this.#replacement === null && token === this.#token && !signal?.aborted;
   }
-  #refusal(label: string, bytes: number, delta = bytes): MemoryAdmissionError {
-    if (this.#used + delta > this.#cap) {
-      return new MemoryAdmissionError(label, Math.max(bytes, this.#used + delta), this.#cap);
-    }
-    const available = Math.max(0, CLIENT_LIVE_CAP - this.#account.used);
-    return new MemoryAdmissionError(
+  /** The refusal of `bytes` more. Permanent when this live query could not have them alone. */
+  #refusal(label: string, bytes: number): MemoryAdmissionError {
+    this.#refused = this.#used + bytes;
+    if (this.#refused > this.#cap)
+      return deterministicAdmissionError(
+        label,
+        this.#refused,
+        this.#cap,
+        this.#cap < this.#limit
+          ? "needs more than this live query's memoryBytes: select fewer rows or columns, or raise it"
+          : "needs more than the page keeps for live queries: select fewer rows or columns, or raise memoryLimitBytes",
+      );
+    // The figures of the whole delivery, not those of its last step alone.
+    return (this.#crowded = new MemoryAdmissionError(
       label,
-      bytes,
-      available,
-      "needs memory other live queries keep: close unused live queries or retry",
-    );
+      this.#refused - this.#settled,
+      Math.max(0, this.#limit - this.#account.used + this.#used - this.#settled),
+      "needs memory other live queries keep: close those you no longer show, or select fewer rows or columns",
+    ));
   }
   #allocate(bytes: number): boolean {
     if (this.#closed || !Number.isSafeInteger(bytes) || bytes < 0) return false;
-    if (bytes > this.#cap - this.#used || bytes > CLIENT_LIVE_CAP - this.#account.used)
-      return false;
+    if (bytes > this.#cap - this.#used || bytes > this.#limit - this.#account.used) return false;
     this.#used += bytes;
     this.#gcToken.used = this.#used;
     this.#account.used += bytes;
@@ -246,9 +289,7 @@ export class LiveStore<R extends object = Row> {
   #free(bytes: number): void {
     this.#used -= bytes;
     this.#gcToken.used = this.#used;
-    this.#account.used -= bytes;
-    if (this.#account.used === 0 && accounts.get(this.client) === this.#account)
-      accounts.delete(this.client);
+    this.#account.free(bytes);
   }
   readonly getSnapshot = (): LiveStoreSnapshot<R> => {
     if (this.#closed) return CLOSED_SNAPSHOT;
@@ -339,7 +380,8 @@ export class LiveStore<R extends object = Row> {
     this.#abort = ownedController();
     this.#gcToken.abort = this.#abort;
     previous?.abort(LIVE_ABORT_REASON);
-    this.#state.loading();
+    // A query that is shown and only runs again keeps its rows and stays ready.
+    if (!this.#refreshing || this.#state.getSnapshot().status !== "ready") this.#state.loading();
   }
   #settle(): void {
     this.#wait?.resolve();
@@ -362,11 +404,10 @@ export class LiveStore<R extends object = Row> {
       diagnostic = this.#diagnostic;
     this.#keyed = null;
     this.#retained = 0;
-    this.#unkeyedRowsBytes = 128;
-    this.#unkeyedRowBytes = [];
     this.#diagnostic = 0;
     this.#details = null;
     this.#result = null;
+    this.#input = null;
     this.#cell = null;
     this.#snapshot = null;
     this.#stop();
@@ -435,7 +476,7 @@ export class LiveStore<R extends object = Row> {
           const token = this.#token,
             signal = controller.signal;
           this.#working = true;
-          const work = this.#accept(result, token, signal, delivery).finally(() => {
+          const work = this.#deliver(result, token, signal, delivery).finally(() => {
             this.#working = false;
           });
           this.#work = work.catch(() => undefined);
@@ -448,6 +489,42 @@ export class LiveStore<R extends object = Row> {
       this.#starting = false;
     }
   }
+  /**
+   * Installs a delivery, once other live queries leave the room for it. Its acknowledgement waits
+   * as long, so the owner sends no newer one meanwhile. Rows already shown stay: they are late,
+   * not wrong. A query that has none yet says after a while why it still loads.
+   */
+  async #deliver(
+    input: ClientResult,
+    token: number,
+    signal: AbortSignal,
+    delivery: Parameters<ClientLiveOptions["onResult"]>[3],
+  ): Promise<void> {
+    let late: ReturnType<typeof setTimeout> | null = null;
+    try {
+      for (;;) {
+        this.#settled = this.#used;
+        try {
+          await this.#accept(input, token, signal, delivery);
+          return;
+        } catch (error) {
+          // Not a refusal from inside the application's decoder: room on the page ends none.
+          if (error === null || error !== this.#crowded) throw error;
+          if (!this.#current(token, signal)) return;
+          late ??= setTimeout(() => {
+            if (!this.#current(token, signal)) return;
+            if (this.#input === null) this.#error(error);
+            else this.#settle();
+          }, LIVE_REFUSAL_GRACE_MS);
+          const needed = this.#refused - this.#settled;
+          await this.#account.room(this.#limit - needed, this.#input === null, signal);
+        }
+      }
+    } finally {
+      if (late !== null) clearTimeout(late);
+      this.#account.wake();
+    }
+  }
   async #accept(
     input: ClientResult,
     token: number,
@@ -455,57 +532,60 @@ export class LiveStore<R extends object = Row> {
     delivery: Parameters<ClientLiveOptions["onResult"]>[3],
   ): Promise<void> {
     if (!this.#current(token, signal)) return;
-    // Reserve decoding's vectors, strings, row objects and owned copies BEFORE materializing;
-    // excess headroom is returned once actual decoded `required` bytes are measured below.
+    if (
+      this.#input !== null &&
+      delivery.rekeys.every((run) => run.table !== this.#options.table) &&
+      sameLiveResult(this.#input, input)
+    ) {
+      this.#unchanged(input.summary.lsn ?? 0, delivery.reset);
+      if (this.#current(token)) this.#settle();
+      return;
+    }
+    const decode = this.#options.decode;
+    const result = decodeResult<R>(input);
+    // The frames are kept for the snapshot's `result`, the rows apart from them.
+    const count = liveResultBytes(input.columns, input.frames);
+    const kept =
+      STORE_RESULT_BYTES +
+      liveMetadataBytes(input.columns) +
+      2 * keyChangeBytes(delivery.rekeys) +
+      count.frames;
+    // A transform gets a copy of the frames of its own, and rows of it.
     let bytes =
-      4096 +
-      6 * liveValueBytes(input.columns) +
-      8 * keyChangeBytes(delivery.rekeys) +
-      input.frames.reduce(
-        (sum, frame) =>
-          sum + 32 * payloadBytes(frame) + frame.rowCount * (input.columns.length + 1) * 128,
-        0,
-      );
+      kept +
+      (decode === undefined
+        ? 0
+        : count.frames +
+          2 * (count.values + count.text + result.rowCount * count.row) +
+          count.work);
     if (!this.#allocate(bytes)) throw this.#refusal("live client decode", bytes);
     let retained = false;
     try {
-      const result = decodeResult<R>(input);
-      // Plugins may mutate their rows and binary views. The admitted copy is separate
-      // from the canonical Result and rebuilds its own dictionaries from complete frames.
-      const adapted =
-        this.#options.decode === undefined
-          ? result
-          : decodeResult<R>({
-              ...structuredClone({ columns: input.columns, frames: input.frames }),
-              summary: input.summary,
-            });
-      if (!this.#current(token, signal)) return;
-      const decode = this.#options.decode;
-      let rows: readonly R[];
-      if (decode === undefined) rows = result.rows();
-      else {
+      const last =
+        this.#input === null ? null : { input: this.#input, rows: this.#state.getSnapshot().rows };
+      let open: (charge: Charge) => LiveRowSource<R>;
+      if (decode === undefined) {
+        // Plain rows may stay the same objects over a reset; keyed ones never do.
+        const before = this.#keyed !== null && delivery.reset ? null : last;
+        open = (charge) =>
+          new DeliveredRows<R>(input, count, before, this.#options.key ?? null, charge);
+      } else {
+        // Plugins may mutate their rows and binary views. The admitted copy is separate
+        // from the canonical Result and rebuilds its own dictionaries from complete frames.
+        const adapted = decodeResult<R>({
+          ...structuredClone({ columns: input.columns, frames: input.frames }),
+          summary: input.summary,
+        });
         // Give the application decoder its own AbortSignal target rather than the store's owned
         // signal so nested queries never attach engine listeners to the decoder's target.
         const io = ioLink(signal);
+        let rows: readonly R[];
         try {
           rows = await decode(adapted, io.signal);
         } finally {
           io.release();
         }
-      }
-      if (!this.#current(token, signal)) return;
-      if (this.#options.maxRows !== undefined && rows.length > this.#options.maxRows)
-        throw new RangeError("Live query exceeded its window limit");
-      const measured = measureLiveRows(rows, decode === undefined);
-      const required =
-        4096 + 6 * measured.total + (this.#keyed === null ? 6 * this.#unkeyedRowsBytes : 0);
-      if (required > bytes) {
-        if (!this.#allocate(required - bytes))
-          throw this.#refusal("live transformed rows", required, required - bytes);
-        bytes = required;
-      } else if (required < bytes) {
-        this.#free(bytes - required);
-        bytes = required;
+        open = (charge) => clonedLiveRows(rows, this.#options.key ?? null, charge);
       }
       if (!this.#current(token, signal)) return;
       const version = input.summary.lsn ?? 0;
@@ -514,76 +594,54 @@ export class LiveStore<R extends object = Row> {
       const changes = delivery.rekeys
         .filter((run) => run.table === table)
         .flatMap((run) => readKeyChanges(run));
-      const install = () => {
+      const install = (held: number) => {
         this.#free(this.#diagnostic);
         this.#diagnostic = 0;
-        this.#free(this.#retained);
-        this.#retained = bytes;
+        this.#free(this.#retained + bytes - held);
+        this.#retained = held;
         // Canonical labels/values remain raw even when the adapter changes R.
         this.#result = result as unknown as Result;
+        this.#input = input;
         this.#cell = null;
         this.#snapshot = null;
       };
       if (this.#keyed !== null) {
         let previous = this.#keyed.getSnapshot();
-        const columns =
-          decode === undefined ? result.columns.map((column) => column.name) : undefined;
-        const reconciled = applyLiveRowsMeasured(this.#keyed, rows, version, {
+        const reconciled = applyLiveRowSource(this.#keyed, open, version, {
           reset,
           keyChanges: changes,
-          measured,
-          ...(columns === undefined ? {} : { columns }),
         });
         const unchanged = reconciled === previous;
         previous = null;
         if (unchanged) {
           // LiveRows reuses its snapshot on equal rows. A new canonical publication must
           // describe an identity transition, rather than re-emitting that old snapshot's diff.
-          const indices = new Int32Array(reconciled.rows.length);
-          for (let i = 0; i < indices.length; i++) indices[i] = i;
-          this.#details = Object.freeze({
-            ...reconciled,
-            version,
-            reset: false,
-            changes: Object.freeze([]),
-            keyChanges: Object.freeze([]),
-            patch: Object.freeze({
-              type: "patch" as const,
-              retained: indices,
-              changedRows: Object.freeze([]),
-            }),
-          });
+          this.#details = sameRows(reconciled.rows, version, false);
         } else this.#details = reconciled;
         if (!this.#current(token, signal)) return;
-        install();
+        install(kept);
         retained = true;
         this.#state.ready(this.#details.rows, version, this.#details.reset, true);
       } else {
         const previousSnap = this.#state.getSnapshot();
         const previous = previousSnap.rows;
-        const prevRowBytes = this.#unkeyedRowBytes;
-        const len = rows.length;
-        const ownedArr = new Array<R>(len);
-        const nextRowBytes = new Array<number>(len);
-        let nextRowsBytes = 128;
-        let allSame = len === previous.length;
+        const source = open((more) => {
+          if (!this.#allocate(more)) throw this.#refusal("live client decode", more);
+          bytes += more;
+        });
+        const len = source.length;
+        if (this.#options.maxRows !== undefined && len > this.#options.maxRows)
+          throw new RangeError("Live query exceeded its window limit");
+        const next = new Array<R>(len);
+        let same = 0;
         for (let i = 0; i < len; i++) {
-          const row = rows[i];
-          if (row === undefined) throw new TypeError("Sparse live result");
           const old = previous[i];
-          if (old !== undefined && sameLiveValue(old, row)) {
-            ownedArr[i] = old;
-            const rb = prevRowBytes[i] ?? measured.perRow[i] ?? 0;
-            nextRowBytes[i] = rb;
-            nextRowsBytes += 40 + rb;
-          } else {
-            allSame = false;
-            ownedArr[i] = cloneLiveValue(row);
-            const rb = measured.perRow[i] ?? 0;
-            nextRowBytes[i] = rb;
-            nextRowsBytes += 40 + rb;
-          }
+          const row = source.row(i, old, i);
+          next[i] = row;
+          if (row === old) same++;
         }
+        const delivered = source.finish();
+        const allSame = same === len && len === previous.length;
         if (!this.#current(token, signal)) return;
         const versionChanged = previousSnap.status === "ready" && previousSnap.version !== version;
         if (allSame && !delivery.reset && previousSnap.status === "ready" && !versionChanged) {
@@ -593,17 +651,32 @@ export class LiveStore<R extends object = Row> {
           if (this.#current(token)) this.#settle();
           return;
         }
-        const owned = allSame && !delivery.reset ? previous : Object.freeze(ownedArr);
-        install();
-        this.#unkeyedRowsBytes = nextRowsBytes;
-        this.#unkeyedRowBytes = nextRowBytes;
+        this.#values.install(delivered, next, [], (row) => source.measure(row));
+        install(kept + len * (source.rowBytes + ROW_PLACE_BYTES) + this.#values.bytes);
         retained = true;
-        this.#state.ready(owned, version, delivery.reset, versionChanged);
+        this.#state.ready(
+          allSame && !delivery.reset ? previous : Object.freeze(next),
+          version,
+          delivery.reset,
+          versionChanged,
+        );
       }
       if (this.#current(token)) this.#settle();
     } finally {
       if (!retained) this.#free(bytes);
     }
+  }
+  /**
+   * A result with the values of the last one. A ready snapshot stays as it is, its version too, and
+   * nobody is notified. After loading or an error the same rows are published again.
+   */
+  #unchanged(version: number, reset: boolean): void {
+    const { status, rows } = this.#state.getSnapshot();
+    if (status === "ready") return;
+    if (this.#keyed !== null) this.#details = sameRows(rows, version, reset);
+    this.#cell = null;
+    this.#snapshot = null;
+    this.#state.ready(rows, version, reset, true);
   }
   readonly refresh = (): Promise<void> => {
     if (this.#closed) return Promise.reject(liveStoreClosedError());
@@ -615,7 +688,14 @@ export class LiveStore<R extends object = Row> {
     this.#wait = { promise, resolve };
     try {
       if (this.#handle === null) this.#start();
-      else if (this.#state.getSnapshot().status !== "loading") this.#handle.refresh();
+      else if (this.#state.getSnapshot().status !== "loading") {
+        this.#refreshing = true;
+        try {
+          this.#handle.refresh();
+        } finally {
+          this.#refreshing = false;
+        }
+      }
     } catch (error) {
       this.#error(error);
     }
@@ -724,10 +804,9 @@ export class LiveStore<R extends object = Row> {
       this.#options = {};
       this.#replacement = null;
       this.#retained = 0;
-      this.#unkeyedRowsBytes = 128;
-      this.#unkeyedRowBytes = [];
       this.#details = null;
       this.#result = null;
+      this.#input = null;
       this.#state.close();
       this.#cell = null;
       this.#snapshot = null;
@@ -735,6 +814,7 @@ export class LiveStore<R extends object = Row> {
     this.#closed = true;
     this.#details = null;
     this.#result = null;
+    this.#input = null;
     this.#cell = null;
     this.#snapshot = null;
     this.#stop();

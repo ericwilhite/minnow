@@ -6050,6 +6050,22 @@ export const NAME_SCOPES_WIDE_REACH = [
   "RETURNING a column of a source",
 ] as const;
 
+/** next/testing/repeated-names-pglite.test.ts: statements that PostgreSQL and Minnow agree on. */
+export const REPEATED_NAMES_REACH = [
+  "refused",
+  "3 deep",
+  "4 deep",
+  "an outer column",
+  "a column without an alias",
+  "an alias that two of the queries around have",
+  "a CTE that reads an outer column",
+  "a subquery in FROM",
+  "a subquery in the select list",
+  "HAVING",
+  "*",
+  "t.*",
+] as const;
+
 /** next/testing/name-scopes-pglite.test.ts: live queries whose rows a write to a table changed. */
 export const NAME_SCOPES_LIVE_REACH = [
   "changed by INSERT",

@@ -43,6 +43,12 @@ Minnow does not cache query results: `db.query()` runs the query each time you c
 | `"ready"`   | `rows: readonly R[]`, `version`, `reset` | Latest committed snapshot is available (plus `changes` and `patch` when keyed, and `keyChanges`). |
 | `"error"`   | `rows`, `version`, `error: unknown`      | Query failed (for example, a table was dropped or a snapshot import replaced the database).       |
 
+## When a result does not change
+
+Your subscribers hear only of results that changed. After a commit that changes nothing your query selects, or a `store.refresh()` that finds the same result, `getSnapshot()` returns the same object with the same `rows` array, and no subscriber is called. So React does not render again.
+
+`version` is the commit that the current result came from. It does not advance for later commits that leave the result as it is.
+
 ## Keyed updates & structural sharing
 
 Pass `{ key: "order_id" }` (a column property name whose value is `string | number | boolean | bigint | Date`) when your rows have a stable ID. Minnow preserves object references for unchanged rows so UI lists only re-render rows that actually changed:
@@ -71,9 +77,9 @@ for await (const snap of pending) {
 
 ## Bounds, refresh, and failover
 
-- **Memory bounds:** Pass `maxRows` or `memoryBytes` in `liveQuery` options to bound how much memory a single subscription can retain.
+- **Memory bounds:** Pass `maxRows` or `memoryBytes` in `liveQuery` options to bound how much a single subscription can keep on the page. A result with more rows than `maxRows` is an error. `memoryBytes` counts the rows and the encoded result, and must leave room for the next result beside them: its encoded form and the rows that changed, not a second copy of every row. When every row changes at once, that is as much again. Without `memoryBytes`, one live query can use all of the page's memory for live queries.
 - **Many live queries at once:** You can open hundreds or thousands of live queries in one go. Minnow sends the first reads in batches, and the rest wait their turn. Up to 4,096 requests can be unfinished at a time. While a `cursor()` is open that limit is 256, and a live query past it gets a `RangeError`: call `store.refresh()` after you close the cursor. Live queries that are already open are never dropped by these limits.
-- **How many fit:** Even a small live query reserves about 20 KB, both on the page (64 MiB for all its live queries) and in the owner worker (a quarter of `memoryLimitBytes`, shared by all tabs). With the default settings that is room for about 2,500 small live queries, or about 1,000 when one commit changes all of them at once. Past it, a live query reports `MemoryAdmissionError`; close the ones you no longer show.
-- **Manual refresh:** Call `await store.refresh()` if you ever want to force an immediate re-evaluation.
+- **How many fit:** There is no fixed number: it depends on how much the results hold. Live queries keep memory in two places. The page keeps the rows you read, up to `memoryLimitBytes` for each tab. The owner worker keeps the last encoded result of each query, up to a quarter of `memoryLimitBytes` for all tabs together. A row costs about 100 bytes plus its values; a live query without rows costs about 8 KB on the page. When the page has no room for a new result, a live query that already shows rows keeps them, without an error, and catches up when another live query makes room. One that has no rows yet reports `MemoryAdmissionError` after five seconds with `err.overCap` `false`, and still loads by itself once there is room: close the live queries you no longer show. If `err.overCap` is `true`, that one result is too large by itself: select fewer rows or columns, or raise `memoryLimitBytes` (or `memoryBytes`, if you set it). See [memory of live queries](/docs/engine/memory#memory-of-live-queries).
+- **Manual refresh:** Call `await store.refresh()` to run the query again now. A `ready` live query stays `ready` with its rows meanwhile; the promise resolves when the new result is in place.
 - **Cross-tab & worker failover:** Live subscriptions survive owner-worker failover automatically — when a new tab takes over ownership, Minnow re-subscribes behind the scenes.
 - **Snapshot replacement:** If another tab imports a full portable snapshot (`importSnapshot`), live queries receive `DatabaseReplacedError` (`MINNOW_DATABASE_REPLACED`) so your app knows the entire dataset changed and can reload cleanly.

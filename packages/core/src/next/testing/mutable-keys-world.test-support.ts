@@ -6,7 +6,7 @@ import { vi } from "vitest";
 import type { KeyChange, KeyValue, Param, SqlExecutor } from "../owner/api.js";
 import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
-import { createLocalChannel, type LocalPort } from "../owner/local-port.js";
+import { createLocalChannel, type LocalPort } from "../owner/local-channel.js";
 import { openOwner, type Owner } from "../owner/native-boot.js";
 import { SimBackend, SimDisk } from "../storage/sim-disk.js";
 import {

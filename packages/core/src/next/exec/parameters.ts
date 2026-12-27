@@ -9,9 +9,9 @@ import {
   INT64_MIN,
   INT64_MAX,
   integerInput,
-  numericInput,
   type PhysicalType,
 } from "../types.js";
+import { numericInput } from "../numeric.js";
 import {
   TIMESTAMP_MIN,
   TIMESTAMP_END,

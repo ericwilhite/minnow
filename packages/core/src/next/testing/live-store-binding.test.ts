@@ -107,16 +107,11 @@ for (const seed of seedsFor("next-live-store-binding", [8890, 8891]))
               const beforeUnchanged = store.getSnapshot();
               await db.execute("UPDATE t SET hidden=hidden+1 WHERE id=2");
               await publicationTurn();
-              await until(() => store.getSnapshot() !== beforeUnchanged);
-              expect(store.getSnapshot()).toMatchObject({
-                status: "ready",
-                reset: false,
-                changes: [],
-                keyChanges: [],
-                patch: { type: "patch", changedRows: [], retained: Int32Array.of(0) },
-              });
+              await until(() => f.engine.live?.seenLsn === f.engine.live?.feed.probe());
+              await store.refresh();
+              expect(store.getSnapshot()).toBe(beforeUnchanged);
               expect(rekeyNotices).toBe(1);
-              reach.reach("unchanged delivery clears notices");
+              reach.reach("unchanged result repeats no notice");
               const afterGap = (await coalescing.next()).value;
               expect(afterGap).toMatchObject({
                 status: "ready",
@@ -157,7 +152,7 @@ for (const seed of seedsFor("next-live-store-binding", [8890, 8891]))
               refreshSettled = false;
             let releaseRefresh: (() => void) | undefined;
             let refreshing: Promise<void> | undefined;
-            const reentrant = new LiveStore(f.client, "SELECT id FROM t", [], {
+            const reentrant = new LiveStore(f.client, "SELECT id, random() AS other FROM t", [], {
               decode: async (result) => {
                 calls++;
                 if (calls === 1 && failDecode) throw new Error("first decode rejected");
@@ -249,13 +244,15 @@ for (const seed of seedsFor("next-live-store-binding", [8890, 8891]))
     reach.assertReached();
   }, 120000);
 
+/** Room for a live query and none for its 1,000-character result. */
+const SMALL_STORE_BYTES = 14_336;
 for (const seed of seedsFor("next-live-store-disposal", [8892, 8893]))
   it(`fences native store disposal and decode refusal seed=${String(seed)}`, async () => {
     const reach = createReach("native store disposal", LIVE_STORE_DISPOSAL_REACH);
     await fc.assert(
       fc.asyncProperty(
         fc.constantFrom("loading", "ready", "decode", "client", "activity", "capture"),
-        fc.constantFrom(65536, 131072, 2097152),
+        fc.constantFrom(SMALL_STORE_BYTES, 131072, 2097152),
         async (phase, memoryBytes) => {
           reach.beginHistory();
           const f = await setup();
@@ -322,15 +319,18 @@ for (const seed of seedsFor("next-live-store-disposal", [8892, 8893]))
           try {
             if (phase === "decode" || phase === "client") {
               await until(() => entered || store.getSnapshot().status === "error");
-              if (memoryBytes > 65536) expect(entered, "admitted decoder is reached").toBe(true);
+              if (memoryBytes > SMALL_STORE_BYTES)
+                expect(entered, "admitted decoder is reached").toBe(true);
               if (phase === "client") reach.reach("client teardown");
               closed = phase === "client" ? db.close() : store.close();
               release?.();
             } else {
               await until(() => store.getSnapshot().status !== "loading" || closed !== null);
-              if (memoryBytes > 65536 && phase !== "ready")
+              if (memoryBytes > SMALL_STORE_BYTES && phase !== "ready")
                 expect(store.getSnapshot().status).toBe("ready");
               if (phase === "loading" && store.getSnapshot().status === "ready") {
+                // Only a new connection shows a loaded query as loading again.
+                await f.changeOwner();
                 const a = store.refresh(),
                   b = store.refresh();
                 // A reentrant close may settle a immediately; neither refresh may restart a closed store.
@@ -372,7 +372,7 @@ for (const seed of seedsFor("next-live-store-disposal", [8892, 8893]))
           ["client", 2097152],
           ["activity", 2097152],
           ["capture", 2097152],
-          ["ready", 65536],
+          ["ready", SMALL_STORE_BYTES],
         ],
       },
     );
@@ -387,7 +387,8 @@ for (const seed of seedsFor("next-live-store-account", [8896, 8897]))
     await fc.assert(
       fc.asyncProperty(fc.constantFrom(8, 32, 128), async (width) => {
         reach.beginHistory();
-        const client = new ProtocolClient();
+        const limit = 32 * 1048576;
+        const client = new ProtocolClient({ liveMemoryBytes: limit });
         const stores: LiveStore[] = [];
         let refused = false;
         try {
@@ -429,7 +430,7 @@ for (const seed of seedsFor("next-live-store-account", [8896, 8897]))
             expect(LiveStore.clientUsedBytes(client)).toBe(0);
           }
           reach.reach("wide source metadata refused");
-          for (let i = 0; i < 4096; i++) {
+          for (let i = 0; i < 8192; i++) {
             try {
               stores.push(new LiveStore(client, "SELECT $1 v", ["x".repeat(width)]));
             } catch (error) {
@@ -439,10 +440,10 @@ for (const seed of seedsFor("next-live-store-account", [8896, 8897]))
             }
           }
           expect(stores.reduce((sum, store) => sum + store.usedBytes, 0)).toBeLessThanOrEqual(
-            64 * 1048576,
+            limit,
           );
           expect(stores.reduce((sum, store) => sum + store.usedBytes, 0)).toBeGreaterThan(
-            32 * 1048576,
+            limit - 1048576,
           );
           expect(refused).toBe(true);
           expect(client.liveCount).toBe(0);
@@ -546,7 +547,7 @@ for (const seed of seedsFor("next-live-store-capture", [8898, 8899]))
     reach.assertReached();
   }, 120000);
 
-it("advances unkeyed live query version while preserving frozen rows reference on no-op dependent write", async () => {
+it("keeps the snapshot of a result that a write to its table did not change", async () => {
   const f = await setup();
   try {
     const db = new MinnowDatabaseClient(f.client, { ready: Promise.resolve() });
@@ -569,23 +570,15 @@ it("advances unkeyed live query version while preserving frozen rows reference o
         { id: 2, v: 20 },
       ]);
 
-      // A write to a dependent table column not in the projection leaves rows equal,
-      // yet advances the committed snapshot version while preserving exact rows reference.
+      // A write to a column that the query does not select leaves its result, so its snapshot too.
       const beforeNotifications = notifications;
       await db.execute("UPDATE t SET hidden = hidden + 1 WHERE id = 1");
       await publicationTurn();
-      await until(() => {
-        const current = store.getSnapshot();
-        return current.status === "ready" && current.version > first.version;
-      });
+      await until(() => f.engine.live?.seenLsn === f.engine.live?.feed.probe());
+      await store.refresh();
       const afterNoOp = store.getSnapshot();
-      expect(afterNoOp.status).toBe("ready");
-      if (afterNoOp.status !== "ready") throw new Error("expected ready snapshot");
-      expect(afterNoOp.version).toBeGreaterThan(first.version);
-      expect(afterNoOp.rows).toBe(first.rows);
-      expect(afterNoOp.reset).toBe(false);
-      expect(afterNoOp.result?.rows()).toEqual(first.rows);
-      expect(notifications).toBeGreaterThan(beforeNotifications);
+      expect(afterNoOp).toBe(first);
+      expect(notifications).toBe(beforeNotifications);
 
       // An unrelated table write does not trigger a spurious delivery or snapshot change.
       const afterNoOpNotifications = notifications;

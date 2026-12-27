@@ -1011,7 +1011,7 @@
       "id": "expression.date-add",
       "status": "supported",
       "example": "SELECT joined + INTERVAL '1 month' AS next_month, joined - INTERVAL '2 days 3 hours' AS earlier FROM rows WHERE joined IS NOT NULL",
-      "notes": "INTERVAL added to or subtracted from a datetime. Months are calendar arithmetic, so 31 January plus a month clamps to the end of February."
+      "notes": "INTERVAL added to or subtracted from a datetime. Months are calendar arithmetic, so 31 January plus a month clamps to the end of February. date_add(value, interval) and date_subtract(value, interval) do the same and return a TIMESTAMPTZ. Their time zone argument is not supported."
     },
     {
       "id": "function.string-core",
@@ -1436,7 +1436,7 @@
       "id": "json.object",
       "status": "supported",
       "example": "SELECT JSON_OBJECT('a' VALUE 1, 'detail' VALUE JSON_OBJECT('name' VALUE 'Acme')) AS document",
-      "notes": "Defaults to NULL ON NULL and WITHOUT UNIQUE KEYS. NULL keys are rejected. JSON-producing arguments embed as documents rather than escaped strings; ordinary text remains a string. The explicit NULL/ABSENT and UNIQUE KEYS clauses are not supported. The result is a JSON value, in PostgreSQL's text form; cast it to JSONB for the canonical form."
+      "notes": "A pair is written 'k' VALUE v or 'k': v. Defaults to NULL ON NULL and WITHOUT UNIQUE KEYS. NULL keys are rejected. JSON-producing arguments embed as documents rather than escaped strings; ordinary text remains a string. The explicit NULL/ABSENT and UNIQUE KEYS clauses are not supported. The result is a JSON value, in PostgreSQL's text form; cast it to JSONB for the canonical form."
     },
     {
       "id": "json.array",
