@@ -165,39 +165,24 @@ export function randomTables(draw: Draw): Shaped[] {
     child,
     ...(draw.chance(0.6) ? [line, ...(draw.chance(0.6) ? [note] : [])] : []),
   ];
-  const text = follows(tables) && draw.chance(0.7);
+  const text = draw.chance(0.7);
   return tables.map((table) => ({
     ...table,
-    checked: compares(kindOf(table, sure(table.key[0]))),
-    mark:
-      text && kindOf(table, lastKey(table)).name !== "date"
-        ? "text"
-        : compares(kindOf(table, lastKey(table)))
-          ? "flag"
-          : "plain",
+    checked: true,
+    mark: text && kindOf(table, lastKey(table)).name !== "date" ? "text" : "flag",
   }));
 }
 
 /**
- * Whether the engine moves every reference in the statement itself. It does not yet for a NOT
- * ENFORCED one, nor for a table that references itself, nor for SET DEFAULT: it does those as a
- * trigger would. It refuses that beside a MERGE, beside a generated column that builds text, beside
- * a CHECK or generated column that compares a UUID or a NUMERIC, and beside NUMERIC arithmetic in
- * the statement (0A000).
+ * Whether a MERGE may change a key whatever then happens to the rows that refer to it. The engine
+ * still refuses it (0A000) beside an ON UPDATE action and beside a trigger on a table that follows.
  */
-const FOLLOWS_IN_THE_STATEMENT = false as boolean;
-const follows = (tables: readonly Shaped[]): boolean =>
-  FOLLOWS_IN_THE_STATEMENT ||
-  tables.every(
-    ({ name, logged, references }) =>
-      !logged &&
-      references.every(
-        ({ enforced, to, onUpdate, onDelete }) =>
-          enforced && to !== name && onUpdate !== "SET DEFAULT" && onDelete !== "SET DEFAULT",
-      ),
+const MERGE_FIRES_ACTIONS = false as boolean;
+const merges = (tables: readonly Shaped[]): boolean =>
+  MERGE_FIRES_ACTIONS ||
+  tables.every(({ logged, references }) =>
+    references.every(({ enforced, onUpdate }) => !logged && (!enforced || onUpdate === "FOLLOW")),
   );
-const compares = ({ name }: Kind): boolean =>
-  FOLLOWS_IN_THE_STATEMENT || (name !== "uuid" && name !== "numeric");
 
 // ── Steps ───────────────────────────────────────────────────────────────────────────────────
 /** What the steps need of the world they run in. */
@@ -681,7 +666,7 @@ export class History {
       "far",
     ] as const);
 
-    if (shape === "shift" && kind.step !== undefined && compares(kind) && group.length > 1) {
+    if (shape === "shift" && kind.step !== undefined && group.length > 1) {
       const from = sure(draw.one(group).at(-1));
       const prefix = start.slice(0, -1);
       const step = draw.chance(0.7) ? 1 : -1;
@@ -771,13 +756,7 @@ export class History {
       "case",
       "case",
       "FROM",
-      ...(follows(this.tables) &&
-      this.tables.every(({ references }) =>
-        references.every(({ onUpdate }) => FOLLOWS_IN_THE_STATEMENT || onUpdate === "FOLLOW"),
-      ) &&
-      table.key.every((column) => compares(kindOf(table, column)))
-        ? (["MERGE", "MERGE"] as const)
-        : []),
+      ...(merges(this.tables) ? (["MERGE", "MERGE"] as const) : []),
       ...(this.plain ? [] : (["batch"] as const)),
       ...(moves.length === 1 ? (["one", "one", "one"] as const) : []),
     ] as const);

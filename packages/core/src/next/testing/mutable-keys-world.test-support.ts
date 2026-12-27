@@ -26,7 +26,7 @@ export interface Shaped extends Table {
   readonly kinds: Readonly<Record<string, Kind>>;
   readonly indexed: boolean;
   /** The generated column: text built from the key, a flag for one key, or none of the key. */
-  readonly mark: "text" | "flag" | "plain";
+  readonly mark: "text" | "flag";
 }
 
 export const kindOf = (table: Shaped, column: string): Kind => table.kinds[column] ?? KINDS.integer;
@@ -43,13 +43,11 @@ export const lastKey = (table: Table): string => sure(table.key.at(-1));
 
 /** The generated column: it compares with a temporary key, and never follows one. */
 export const markOf = (table: Shaped, row: Row): string | number => {
-  if (table.mark === "plain") return sure(row.v) + 1;
   const n = sure(row[lastKey(table)]);
   if (table.mark === "flag") return n === -1 ? 1 : 0;
   return n === -1 ? "temporary" : `#${String(kindOf(table, lastKey(table)).js(n))}`;
 };
 const marking = (table: Shaped): string => {
-  if (table.mark === "plain") return "INTEGER GENERATED ALWAYS AS (v + 1) STORED";
   const last = lastKey(table);
   const temporary = `${last} = ${kindOf(table, last).literal(-1)}`;
   return table.mark === "flag"

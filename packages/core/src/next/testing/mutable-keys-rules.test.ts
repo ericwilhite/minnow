@@ -682,6 +682,41 @@ describe("swaps, shifts and keys that change hands", () => {
   });
 });
 
+describe.each([
+  ["a plain parent", "", false],
+  ["a parent that references itself", " REFERENCES p (id)", false],
+  ["a trigger on the child", "", true],
+] as const)("children keyed by their reference, beside %s", (_, self, trigger) => {
+  describe.each(["", " ON UPDATE CASCADE", " NOT ENFORCED"])("REFERENCES p (id)%s", (reference) => {
+    it.each([
+      ["swap", "CASE id WHEN 7 THEN 9 ELSE 7 END", [9, 7]],
+      ["shift", "id + 2", [9, 11]],
+    ] as const)("follow a %s", async (_name, next, [first, second]) => {
+      await run(
+        `CREATE TABLE p (id INTEGER PRIMARY KEY, up INTEGER${self})`,
+        `CREATE TABLE d (r INTEGER REFERENCES p (id)${reference}, line INTEGER, v INTEGER,
+          PRIMARY KEY (r, line))`,
+        "CREATE TABLE seen (v INTEGER, r INTEGER)",
+        ...(trigger
+          ? [
+              `CREATE TRIGGER t AFTER UPDATE ON d FOR EACH ROW BEGIN
+                INSERT INTO seen VALUES (NEW.v, NEW.r); END`,
+            ]
+          : []),
+        "INSERT INTO p VALUES (7, NULL), (9, 7)",
+        "INSERT INTO d VALUES (7, 3, 1), (9, 3, 2)",
+        `UPDATE p SET id = ${next}`,
+      );
+      const moved = [
+        [1, first],
+        [2, second],
+      ];
+      expect(await rows("SELECT v, r FROM d ORDER BY v")).toEqual(moved);
+      expect(await rows("SELECT v, r FROM seen ORDER BY v")).toEqual(trigger ? moved : []);
+    });
+  });
+});
+
 describe("a child key that contains its reference", () => {
   beforeEach(() =>
     run(
