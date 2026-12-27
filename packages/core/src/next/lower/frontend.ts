@@ -469,6 +469,12 @@ function bindQuotedIdentifiers(
     const sep = item.alias.indexOf(NUL);
     outputAliases.add(sep > 0 ? item.alias.slice(0, sep) : item.alias);
   }
+  /** The columns of the select list's `*` and `t.*`. */
+  let stars: readonly string[] | undefined;
+  const starOutputs = (): readonly string[] =>
+    (stars ??= plan.select.some((item) => item.expression.kind === "wildcard")
+      ? (blockOutputColumns(plan, columnsOf) ?? [])
+      : []);
   const visit = (
     expression: Expression,
     aliasMode: "none" | "fallback" | "prefer" = "none",
@@ -492,7 +498,11 @@ function bindQuotedIdentifiers(
         return;
       }
       const name = source.parts.at(-1) ?? "";
-      if (aliasMode === "prefer" && source.parts.length === 1 && outputAliases.has(name)) {
+      if (
+        aliasMode === "prefer" &&
+        source.parts.length === 1 &&
+        (outputAliases.has(name) || starOutputs().includes(name))
+      ) {
         return;
       }
       const matchAlias = (entry: typeof plan.base): boolean =>

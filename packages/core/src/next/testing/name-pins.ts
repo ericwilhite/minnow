@@ -77,6 +77,20 @@ export const NAME_PINS: Readonly<Record<string, readonly Pin[]>> = {
     "SELECT q.id, (SELECT max(y.c) FROM p, LATERAL (SELECT v FROM e WHERE e.k = p.k) x, LATERAL (SELECT x.v + p.id AS c) y WHERE p.id > q.id) FROM q",
     "SELECT q.id, EXISTS (SELECT 1 FROM p, LATERAL (SELECT v FROM e WHERE e.k = p.k) x WHERE p.id = q.id) FROM q",
   ],
+  "ORDER BY a quoted column of a star": [
+    'SELECT p.* FROM q JOIN p ON p.id = q.k ORDER BY "id" LIMIT 2',
+    'SELECT p.* FROM q JOIN p ON p.id = q.k ORDER BY "id" DESC, "a" LIMIT 1',
+    'SELECT DISTINCT p.* FROM q JOIN p ON p.id = q.k ORDER BY "id" DESC LIMIT 1',
+    'SELECT * FROM q JOIN p USING (id) ORDER BY "id" DESC LIMIT 2',
+    'SELECT z.* FROM q JOIN (SELECT p.* FROM p) z ON z.id = q.k ORDER BY "id" LIMIT 2',
+    'SELECT q.*, p."id" AS n FROM q JOIN p ON p.id = q.k ORDER BY "id" DESC LIMIT 2',
+    'SELECT id FROM q WHERE EXISTS (SELECT p.* FROM e JOIN p ON p.id = e.k ORDER BY "id" LIMIT 1)',
+    // Two outputs have the name.
+    'SELECT * FROM q JOIN p ON p.id = q.k ORDER BY "id" LIMIT 2',
+    'SELECT q.*, p."id" FROM q JOIN p ON p.id = q.k ORDER BY "id" LIMIT 2',
+    // An expression reads the tables, not the outputs.
+    'SELECT p.* FROM q JOIN p ON p.id = q.k ORDER BY "id" + 1 LIMIT 2',
+  ],
   "LATERAL sees what is to its left": [
     "SELECT p.id, x.a FROM p LEFT JOIN LATERAL (SELECT v AS a FROM e WHERE v < a ORDER BY v LIMIT 1) x ON true",
     "SELECT p.id, x.a FROM p, LATERAL (SELECT v AS a FROM e WHERE v < a) x",

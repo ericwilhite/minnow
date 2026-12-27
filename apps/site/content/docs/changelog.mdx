@@ -437,6 +437,9 @@ written by 0.x or a beta are refused and left unchanged.
   same column name, the CTE took the value from that table: `SELECT`, `UPDATE` and `DELETE` could
   match the wrong rows. It now reads the column that PostgreSQL reads. A CTE that names a table which
   only its reader has in `FROM` fails with `42P01` or `42703`.
+- **`ORDER BY` a quoted column of `*` (`@minnowdb/core`).** `SELECT p.* FROM c JOIN p ... ORDER BY "Id"`
+  failed with `42702` when `c` has an `"Id"` too. The name means the column of the select list, as it
+  does without quotes.
 - **Columns with a dot in the name (`@minnowdb/core`).** `CHECK` constraints and generated columns take
   such a quoted column (`"net.total" INT CHECK ("net.total" > 0)`), and so does `DISTINCT` over groups
   or windows. An unknown quoted name now fails with `42703` also when it has a space, and a `CHECK`
