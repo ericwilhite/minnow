@@ -387,6 +387,7 @@ for the semver and stored-format compatibility policy.
     `orders.total`. `MATCH`, `BM25`, `DISTINCT ON`, `percentile_cont()`, `percentile_disc()`, and
     `mode()` read the other one.
   - `row_to_json(q)` of a subquery `q` with a dot in its name, which left out columns.
+  - `SELECT DISTINCT ON (status) *, id AS n FROM orders`, which returned the column `n` twice.
   - `DELETE ... USING` and `UPDATE ... FROM` with a column list (`USING q AS z (a, b)`).
   - An inner join followed by a `FULL JOIN`, and filters that moved across a `FULL JOIN` or past
     `random()` or `nextval()`.
@@ -417,7 +418,8 @@ for the semver and stored-format compatibility policy.
   type, `NATURAL JOIN` works over subqueries and CTEs, `FETCH FIRST n ROWS WITH TIES` works with an ICU
   collation, and quotes and comments work in every definition and default. `QUOTE_LITERAL()` takes a
   value of any type, and an integer constant past `2^53` returns as a `bigint`.
-  `VALUES (NULL), (NULL), (3)` is a column of integers.
+  `VALUES (NULL), (NULL), (3)` is a column of integers. `DISTINCT ON`, and `DISTINCT` over groups or
+  windows, may return two columns of the same name.
 - **Columns with a dot in the name (`@minnowdb/core`).** `CHECK` constraints and generated columns take
   such a quoted column (`"net.total" INT CHECK ("net.total" > 0)`), and so does `DISTINCT` over groups
   or windows. An unknown quoted name now fails with `42703` also when it has a space, and a `CHECK`

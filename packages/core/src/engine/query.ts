@@ -8316,7 +8316,7 @@ class Parser {
       })),
     };
     const rowNumberAlias = mint("distinct on row");
-    const innerSelect: SelectItem[] = [...parts.select];
+    const innerSelect = withPrivateNames(parts.select);
     const aliased = new Map(
       parts.select
         .filter((item) => item.expression.kind !== "wildcard")
@@ -8342,12 +8342,17 @@ class Parser {
                 item.expression.kind !== "wildcard" &&
                 encodeQueryIdentity(item.expression) === encodeQueryIdentity(expression),
             );
-      let alias = output?.alias;
-      if (alias === undefined) {
-        alias = mint("distinct on order", index);
+      let target: Expression;
+      if (output === undefined) {
+        const alias = mint("distinct on order", index);
         innerSelect.push({ expression, alias });
+        target = { kind: "column", reference: alias };
+      } else {
+        target = columnNamed(output.alias);
+        // The output an expression is, whatever other output has its name.
+        if (name === undefined) resolvedOrderTargets.add(target);
       }
-      outerOrderBy.push({ ...order, expression: columnNamed(alias) });
+      outerOrderBy.push({ ...order, expression: target });
     });
     innerSelect.push({
       expression: {
@@ -8379,7 +8384,10 @@ class Parser {
         sql: "(distinct on)",
         base: parts.base,
         joins: parts.joins,
-        select: innerSelect.filter((item) => !late.has(item)),
+        select: innerSelect.filter((_, index) => {
+          const written = parts.select[index];
+          return written === undefined || !late.has(written);
+        }),
         distinct: false,
         predicates: parts.predicates,
         groupBy: parts.groupBy,
@@ -8390,10 +8398,12 @@ class Parser {
       this.nextDerivedSequence,
     );
     const outerAlias = mint("distinct on");
-    const outerSelect: SelectItem[] = parts.select.map((item) =>
+    const outerSelect: SelectItem[] = parts.select.map((item, index) =>
       item.expression.kind === "wildcard" || late.has(item)
         ? item
-        : rowSelectItem(item, { expression: columnNamed(item.alias) }),
+        : rowSelectItem(item, {
+            expression: { kind: "column", reference: innerSelect[index]?.alias ?? item.alias },
+          }),
     );
     return assembleBlock(
       {
@@ -13015,7 +13025,10 @@ function lowerSelectBlock(
     // DISTINCT over a grouped, aggregated, or windowed block applies to that block's output:
     // run the block as written inside a derived table and take the distinct rows of it,
     // carrying the ORDER BY and paging outward, which is where they act in PostgreSQL too.
-    const inner = assembleBlock({ ...parts, distinct: false, orderBy: [] }, nextSequence);
+    const inner = assembleBlock(
+      { ...parts, select: withPrivateNames(select), distinct: false, orderBy: [] },
+      nextSequence,
+    );
     delete inner.limit;
     delete inner.offset;
     delete inner.limitParameter;
@@ -13027,9 +13040,10 @@ function lowerSelectBlock(
         sql,
         base: source,
         joins: [],
-        select: inner.select.map((item) =>
+        select: inner.select.map((item, index) =>
           rowSelectItem(item, {
-            expression: columnNamed(item.alias),
+            expression: { kind: "column", reference: item.alias },
+            alias: select[index]?.alias ?? item.alias,
           }),
         ),
         distinct: true,
@@ -14436,21 +14450,9 @@ function assembleOrderByExpressionBlock(
     deferredDistinctOrderErrors.add(block);
     return block;
   }
-  // Once hidden columns exist, the visible projection is wrapped in a derived table. Visible
-  // output names such as `people.id` are legal result labels but are not legal internal column
-  // references there — the dot would be read as the vanished `people` source qualifier. Carry
-  // every visible value through a private dot-free name and restore its public label outside.
-  const visibleInner = parts.select.map((item, index) => {
-    const renamed = item.alias.includes(".");
-    const mapped = rowSelectItem(item, {
-      alias: renamed ? mint("order visible", index + 1) : item.alias,
-    });
-    if (renamed) {
-      const sep = item.alias.indexOf(NUL);
-      orderVisibleAliases.set(mapped, sep > 0 ? item.alias.slice(0, sep) : item.alias);
-    }
-    return mapped;
-  });
+  // Once hidden columns exist, the visible projection is wrapped in a derived table, which gives
+  // each output its own name back.
+  const visibleInner = withPrivateNames(parts.select);
   const visibleAlias = new Map(
     parts.select.map(
       (item, index) => [item.alias, visibleInner[index]?.alias ?? item.alias] as const,
@@ -14572,6 +14574,24 @@ export function transparentProjectionSource(
   }
   if (aliases.length === 0) return undefined;
   return { inner, aliases };
+}
+
+/**
+ * `select` for a block that another one wraps and reads by name. An output with a dot in its name
+ * gets a private name, because a reference would take the dot for a qualifier's. So does every
+ * output beside a `*`, which the wrapper's own `*` would otherwise return again. GROUP BY and
+ * ORDER BY still find them by the names they were written with.
+ */
+function withPrivateNames(select: readonly SelectItem[]): SelectItem[] {
+  const besideStar = select.some(({ expression }) => expression.kind === "wildcard");
+  return select.map((item, index) => {
+    if (item.expression.kind === "wildcard" || !(besideStar || item.alias.includes(".")))
+      return rowSelectItem(item, {});
+    const mapped = rowSelectItem(item, { alias: mint("order visible", index + 1) });
+    const sep = item.alias.indexOf(NUL);
+    orderVisibleAliases.set(mapped, sep > 0 ? item.alias.slice(0, sep) : item.alias);
+    return mapped;
+  });
 }
 
 /** Names a derived (subquery or expanded CTE) source under the shared sequence. */

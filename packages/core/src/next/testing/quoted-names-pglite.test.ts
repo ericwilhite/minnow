@@ -236,11 +236,14 @@ const FORMS: Record<(typeof QUOTED_NAME_FORMS)[number], (names: Names) => Statem
     `INSERT INTO ${u} (id, ${a}) VALUES (30, ${b})`,
     `INSERT INTO ${u} (id, ${a}) VALUES (30, ${u}.${b})`,
   ],
-  "DISTINCT over groups and windows": ({ t, a, b }) => [
+  "DISTINCT over groups and windows": ({ t, u, x, a, b }) => [
+    `SELECT DISTINCT ${t}.${a}, ${x}.${a}, count(*)::int FROM ${t} JOIN ${u} ${x} ON ${x}.${b} = ${t}.id GROUP BY ${t}.${a}, ${x}.${a} ORDER BY 1, 2`,
     `SELECT DISTINCT ${a}, max(${b}) FROM ${t} GROUP BY ${a} ORDER BY ${a}`,
     `SELECT DISTINCT ${a}, count(*) OVER (PARTITION BY ${t}.${a})::int AS ${b} FROM ${t} ORDER BY ${b}, ${a}`,
   ],
-  "DISTINCT ON": ({ t, a, b }) => [
+  "DISTINCT ON": ({ t, u, x, a, b, none }) => [
+    `SELECT DISTINCT ON (${t}.${a}) ${t}.${a}, ${x}.${a} FROM ${t} JOIN ${u} ${x} ON ${x}.${b} = ${t}.id ORDER BY ${t}.${a}, ${x}.${a} DESC`,
+    `SELECT DISTINCT ON (${a}) *, ${b} AS ${none} FROM ${t} ORDER BY ${a}, ${none} DESC, id`,
     `SELECT DISTINCT ON (${a}) ${a}, ${b} FROM ${t} ORDER BY ${t}.${a}, ${t}.${b} DESC`,
     `SELECT DISTINCT ON (${t}.${a} + 1) ${b} FROM ${t} ORDER BY ${a} + 1, ${b}`,
     `SELECT DISTINCT ON (${a}) id FROM ${t} ORDER BY ${b}, ${a}`,
