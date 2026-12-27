@@ -1860,6 +1860,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
   // fetch source keeps the logical column ordinals. Sizing walks the logical plan, so every
   // source column it names resolves there.
   const lateResultSources = new Map<number, number>();
+  const lateParamSorts: Array<Extract<Rel, { op: "sort" }>> = [];
   const sourceOf = (logical: number) => lateResultSources.get(logical) ?? logical;
   const ids = new Set<number>();
   // A terminal names-only projection forwards export ownership while retaining profile counts.
@@ -4258,11 +4259,11 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           const shape = groupTopNShape(rel);
           if (shape) groupTops.set(shape.aggregate.id, shape.spec);
         }
-        const late =
-          rel.op === "sort" && options.lateSort !== false && plan.parameters.length === 0
-            ? lateSortShape(rel)
-            : null;
-        if (late !== null && rel.op === "sort") return prepareLate(rel, late);
+        const late = rel.op === "sort" && options.lateSort !== false ? lateSortShape(rel) : null;
+        if (late !== null && rel.op === "sort") {
+          if (late.hasParamLimit) lateParamSorts.push(rel);
+          return prepareLate(rel, late);
+        }
         const child = prepare(rel.input),
           input = types(rel.input);
         const keys =
@@ -5256,6 +5257,15 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       }
     };
     visit(plan.root);
+    if (
+      fallback !== null &&
+      lateParamSorts.some((rel) => {
+        if (!active.has(rel.id)) return false;
+        const lim = runtime.bounds(rel).limit;
+        return lim === null || lim > BATCH_ROWS;
+      })
+    )
+      return fallback(runtime, sink);
     indexActive.set(runtime, active);
     // Query-local scalar key bounds. They are populated by complete sizing passes,
     // before any execution grant exists; no native vectors/grants are retained here.

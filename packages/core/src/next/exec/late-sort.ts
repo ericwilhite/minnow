@@ -1,8 +1,25 @@
-/** Conservative first late-materialization shape. Other sorts retain the ordinary recipe. */
+/** Late-materialization shape for wide Top-N sorts. Other sorts retain the ordinary recipe. */
 import type { Rel } from "../ir/ir.js";
-import { samePhysicalType } from "../types.js";
+import { samePhysicalType, type PhysicalType } from "../types.js";
 import { BATCH_ROWS } from "../vector/vector.js";
 import type { SortColumn } from "./sort-keys.js";
+
+const LATE_SORT_KEY_KINDS: ReadonlySet<PhysicalType["kind"]> = new Set([
+  "bool",
+  "int32",
+  "int64",
+  "float32",
+  "float64",
+  "date",
+  "time",
+  "timestamp",
+  "text",
+  "decimal",
+  "uuid",
+  "bytes",
+  "interval",
+  "enum",
+]);
 
 export interface LateSortShape {
   readonly scan: Extract<Rel, { op: "scan" }>;
@@ -10,16 +27,16 @@ export interface LateSortShape {
   readonly narrow: Extract<Rel, { op: "scan" }>;
   readonly keys: readonly SortColumn[];
   readonly locator: number;
+  readonly hasParamLimit: boolean;
 }
 
 export function lateSortShape(rel: Extract<Rel, { op: "sort" }>): LateSortShape | null {
-  if (
-    rel.withTies ||
-    rel.limit?.kind !== "const" ||
-    rel.limit.value < 1 ||
-    rel.limit.value > BATCH_ROWS
-  )
-    return null;
+  if (rel.withTies || rel.limit === null) return null;
+  const hasParamLimit = rel.limit.kind === "param";
+  if (!hasParamLimit) {
+    if (rel.limit.kind !== "const" || rel.limit.value < 1 || rel.limit.value > BATCH_ROWS)
+      return null;
+  }
   const project = rel.input;
   if (project.op !== "project" || project.input.op !== "scan") return null;
   const scan = project.input;
@@ -47,13 +64,7 @@ export function lateSortShape(rel: Extract<Rel, { op: "sort" }>): LateSortShape 
     keys: SortColumn[] = [];
   for (const key of rel.keys) {
     const expr = key.expr;
-    if (
-      expr.op !== "column" ||
-      !["bool", "int32", "int64", "float32", "float64", "date", "time", "timestamp"].includes(
-        expr.type.kind,
-      )
-    )
-      return null;
+    if (expr.op !== "column" || !LATE_SORT_KEY_KINDS.has(expr.type.kind)) return null;
     const field = scan.output[expr.index];
     if (!field || !samePhysicalType(field.type, expr.type)) return null;
     let at = indices.indexOf(expr.index);
@@ -79,5 +90,12 @@ export function lateSortShape(rel: Extract<Rel, { op: "sort" }>): LateSortShape 
     if (id === undefined) throw new TypeError("missing narrow scan column id");
     return id;
   });
-  return { scan, project, keys, locator, narrow: { ...scan, columns, output, emitLocator: true } };
+  return {
+    scan,
+    project,
+    keys,
+    locator,
+    hasParamLimit,
+    narrow: { ...scan, columns, output, emitLocator: true },
+  };
 }
