@@ -1,0 +1,48 @@
+/** The tab of an app on the MinnowDB built from this repository. */
+import { connectWorkerClient } from "@minnowdb/core/client";
+import type { MinnowDatabaseClient } from "@minnowdb/core/client";
+import { runTab } from "./page.js";
+
+declare const BUILD: string;
+declare const WORKER_URL: string;
+declare const BROKER_URL: string;
+declare const APP_VERSION: { readonly appVersion?: number; readonly minAppVersion?: number };
+let db: MinnowDatabaseClient | null = null;
+const client = () => {
+  if (db === null) throw new Error("the database is not open");
+  return db;
+};
+
+runTab({
+  build: BUILD,
+  async open(config, emit) {
+    db ??= connectWorkerClient({
+      database: config.db,
+      build: BUILD,
+      ...APP_VERSION,
+      locks: navigator.locks,
+      platform: { mobile: false },
+      createOwnerWorker: () => new Worker(WORKER_URL, { type: "module", name: config.store }),
+      openBroker: () => new SharedWorker(BROKER_URL, { type: "module" }).port,
+      context: () => ({
+        kind: "page",
+        visible: document.visibilityState === "visible",
+        platform: { mobile: false },
+        superseded: false,
+      }),
+      whenSuperseded: config.whenSuperseded ?? "reload",
+      onSuperseded: ({ reloading }) => emit("superseded", { reloading }),
+    });
+    await db.ready();
+    await db.execute("CREATE TABLE IF NOT EXISTS log (id TEXT NOT NULL)");
+  },
+  read: () => client().query("SELECT COUNT(*) AS c FROM log"),
+  insert: (id) => client().execute("INSERT INTO log (id) VALUES ($1)", [id]),
+  transaction: ([first, second], pause) =>
+    client().transaction(async (tx) => {
+      await tx.execute("INSERT INTO log (id) VALUES ($1)", [first]);
+      await pause();
+      await tx.execute("INSERT INTO log (id) VALUES ($1)", [second]);
+    }),
+  ids: async () => (await client().query("SELECT id FROM log")).rows().map((row) => String(row.id)),
+});

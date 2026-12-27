@@ -1,0 +1,159 @@
+/** The app of the upgrade suites (upgrade-tabs*.spec.ts) in one browser profile, and its checks. */
+import { expect, type BrowserContext, type Page } from "@playwright/test";
+import type { Report, TabConfig, TabHandle } from "../browser/upgrade-tabs/page.js";
+import { requireWorkerOpfs } from "./fixtures.js";
+import { Site, type Build } from "./upgrade-tabs-site.js";
+
+export type TabWindow = Window & { minnowTab?: TabHandle };
+
+/** `SupersededError` has no `effect`: its call was never sent, or its transaction never committed. */
+const promisesNothingStored = ({ name, effect }: Report): boolean =>
+  effect === "none" || name === "SupersededError";
+
+/** One app in one browser profile: its tabs, its deploys, and what they reported. */
+export class App {
+  readonly #pages = new Map<string, Page>();
+
+  private constructor(
+    readonly context: BrowserContext,
+    readonly site: Site,
+    readonly store: TabConfig["store"],
+  ) {}
+
+  static async start(
+    context: BrowserContext,
+    store: TabConfig["store"],
+    first: Build,
+  ): Promise<App> {
+    const app = new App(context, await Site.start(first), store);
+    const probe = await context.newPage();
+    await probe.goto(app.site.origin);
+    if (store === "opfs") await requireWorkerOpfs(probe);
+    await probe.close();
+    app.site.reports.length = 0;
+    return app;
+  }
+
+  async open(tab: string, config: Partial<TabConfig> = {}): Promise<Page> {
+    const page = await this.context.newPage();
+    this.#pages.set(tab, page);
+    const full: TabConfig = { store: this.store, db: "app", ...config };
+    const query = new URLSearchParams({ tab, config: JSON.stringify(full) });
+    await page.goto(`${this.site.origin}/?${query.toString()}`, { waitUntil: "commit" });
+    return page;
+  }
+
+  async close(tab: string): Promise<void> {
+    const page = this.#pages.get(tab);
+    this.#pages.delete(tab);
+    await page?.close();
+  }
+
+  /** Waits until `tab` was answered by `build`, and returns how long its load took to get there. */
+  async answers(tab: string, build: Build, timeout = 10_000): Promise<number> {
+    await expect
+      .poll(() => this.site.of(tab, "answer", build.id).length, {
+        timeout,
+        message: `${tab} is answered by ${build.id}`,
+      })
+      .toBeGreaterThan(0);
+    const answer = this.site.of(tab, "answer", build.id)[0];
+    const load = this.site.of(tab, "load", build.id).find(({ load }) => load === answer?.load);
+    return (answer?.t ?? 0) - (load?.t ?? 0);
+  }
+
+  /** Waits until each of `tabs` was answered later than `time`. */
+  async answersAfter(tabs: readonly string[], time: number): Promise<void> {
+    for (const tab of tabs)
+      await expect
+        .poll(() => this.site.of(tab, "answer").some(({ t }) => t > time), {
+          timeout: 10_000,
+          message: `${tab} is still answered`,
+        })
+        .toBe(true);
+  }
+
+  /** Builds whose owner worker was fetched, in order: who hosted the database. */
+  hosts(): string[] {
+    return this.site.workers.map(({ id }) => id);
+  }
+
+  reloads(tab: string): number {
+    return this.site.of(tab, "load").length - 1;
+  }
+
+  /** Writes that a page sent and never heard of again, though it went away by itself. */
+  unsettled(tab: string): string[] {
+    const settled = new Set(
+      this.site.reports
+        .filter(({ kind }) => kind === "ack" || kind === "error")
+        .flatMap(({ ids }) => ids ?? []),
+    );
+    const page = this.site.of(tab, "load")[0]?.load;
+    return this.site
+      .of(tab, "sent")
+      .filter(({ load }) => load === page)
+      .flatMap(({ ids }) => ids ?? [])
+      .filter((id) => !settled.has(id));
+  }
+
+  /** Writes that failed and may have been stored, as their errors say. */
+  uncertain(tab: string): string[] {
+    return this.site
+      .of(tab, "error")
+      .filter((report) => report.ids !== undefined && !promisesNothingStored(report))
+      .map(({ message }) => message ?? "");
+  }
+
+  /** What the tab's last read ended in. */
+  async refused(tab: string, reason: string): Promise<void> {
+    await expect
+      .poll(() => this.site.of(tab, "error").at(-1), { timeout: 10_000 })
+      .toMatchObject({ name: "SupersededError", reason });
+  }
+
+  acknowledged(builds: readonly Build[]): string[] {
+    const ids = new Set(builds.map(({ id }) => id));
+    return this.site.reports
+      .filter(({ kind, build }) => kind === "ack" && ids.has(build))
+      .flatMap((report) => report.ids ?? []);
+  }
+
+  /** Stops every tab's work and compares the store, read by `tab`, with what was acknowledged. */
+  async audit(tab: string, builds: readonly Build[]): Promise<void> {
+    for (const page of this.#pages.values())
+      await page.evaluate(() => (window as TabWindow).minnowTab?.stop());
+    const page = this.#pages.get(tab);
+    if (page === undefined) throw new Error(`no tab ${tab}`);
+    // The last write settles before the rows are read.
+    await page.waitForTimeout(300);
+    const stored = await page.evaluate(() => (window as TabWindow).minnowTab?.ids() ?? []);
+    const acknowledged = this.acknowledged(builds);
+    expect(acknowledged.length, "the tabs wrote something").toBeGreaterThan(0);
+    const present = new Set(stored);
+    expect(acknowledged.filter((id) => !present.has(id))).toEqual([]);
+    expect(stored.length, "no row is stored twice").toBe(present.size);
+    for (const { kind, ids } of this.site.reports)
+      if (kind === "sent" && ids?.length === 2)
+        expect(present.has(ids[0] ?? ""), "a transaction is whole").toBe(present.has(ids[1] ?? ""));
+    const denied = this.site.reports.filter(promisesNothingStored);
+    expect(
+      denied.flatMap(({ ids }) => ids ?? []).filter((id) => present.has(id)),
+      "a write reported as not stored is not there",
+    ).toEqual([]);
+  }
+}
+
+export async function withApp(
+  context: BrowserContext,
+  store: TabConfig["store"],
+  first: Build,
+  body: (app: App) => Promise<void>,
+): Promise<void> {
+  const app = await App.start(context, store, first);
+  try {
+    await body(app);
+  } finally {
+    app.site.close();
+  }
+}

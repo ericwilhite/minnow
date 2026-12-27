@@ -1,0 +1,138 @@
+/**
+ * One tab of the upgrade suite (browser-tests/upgrade-tabs.spec.ts), the same for every build of
+ * MinnowDB: `driver` adapts one build's client. It reads all the time, writes numbered rows, and
+ * reports each load, answer, acknowledged row, reload notice and error to the test's server by
+ * beacon, so what a closed or reloaded page saw is kept.
+ */
+export interface TabConfig {
+  readonly store: "opfs" | "indexeddb";
+  readonly db: string;
+  readonly work?: "idle" | "write" | "transaction";
+  readonly transactionMs?: number;
+  readonly whenSuperseded?: "reload" | "prompt";
+}
+
+export interface Report {
+  readonly t: number;
+  readonly tab: string;
+  readonly load: string;
+  readonly build: string;
+  readonly kind: "load" | "open" | "answer" | "sent" | "ack" | "superseded" | "error";
+  readonly ids?: readonly string[];
+  readonly reloading?: boolean;
+  readonly where?: string;
+  readonly name?: string;
+  readonly reason?: string;
+  /** What a failed call says of its write: `"none"` means that nothing was stored. */
+  readonly effect?: string;
+  readonly message?: string;
+}
+
+export type Emit = (kind: Report["kind"], detail?: Partial<Report>) => void;
+
+export interface Driver {
+  readonly build: string;
+  open(config: TabConfig, emit: Emit): Promise<void>;
+  read(): Promise<unknown>;
+  insert(id: string): Promise<unknown>;
+  /** Two rows in one transaction, with `pause` between them. */
+  transaction(ids: readonly [string, string], pause: () => Promise<void>): Promise<unknown>;
+  ids(): Promise<string[]>;
+}
+
+export interface TabHandle {
+  stop(): void;
+  ids(): Promise<string[]>;
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+export function failure(where: string, error: unknown): Partial<Report> {
+  const { name, reason, effect, message } = error as {
+    name?: string;
+    reason?: string;
+    effect?: string;
+    message?: string;
+  };
+  return {
+    where,
+    name: name ?? "unknown",
+    ...(reason === undefined ? {} : { reason }),
+    ...(effect === undefined ? {} : { effect }),
+    message: (message ?? String(error)).slice(0, 300),
+  };
+}
+
+export function runTab(driver: Driver): void {
+  const query = new URL(location.href).searchParams;
+  const tab = query.get("tab") ?? "";
+  const config = JSON.parse(query.get("config") ?? "{}") as TabConfig;
+  const load = crypto.randomUUID().slice(0, 8);
+  const emit: Emit = (kind, detail = {}) => {
+    const t = performance.timeOrigin + performance.now();
+    navigator.sendBeacon(
+      "/report",
+      JSON.stringify({ t, tab, load, build: driver.build, kind, ...detail }),
+    );
+  };
+  let stopped = false;
+  let sequence = 0;
+  const nextId = () => `${tab}.${load}.${String(++sequence)}`;
+  const attempt = async (ids: readonly string[], run: () => Promise<unknown>) => {
+    emit("sent", { ids });
+    try {
+      await run();
+      emit("ack", { ids });
+    } catch (error) {
+      emit("error", { ids, ...failure("write", error) });
+      await sleep(100);
+    }
+  };
+  const read = async () => {
+    while (!stopped) {
+      try {
+        await driver.read();
+        emit("answer");
+      } catch (error) {
+        emit("error", failure("read", error));
+      }
+      await sleep(50);
+    }
+  };
+  const write = async () => {
+    while (!stopped) {
+      if (config.work === "transaction") {
+        const ids = [nextId(), nextId()] as const;
+        await attempt(ids, () =>
+          driver.transaction(ids, () => sleep(config.transactionMs ?? 1_000)),
+        );
+      } else {
+        const id = nextId();
+        await attempt([id], () => driver.insert(id));
+      }
+      await sleep(10);
+    }
+  };
+  const handle: TabHandle = {
+    stop: () => {
+      stopped = true;
+    },
+    ids: () => driver.ids(),
+  };
+  (globalThis as { minnowTab?: TabHandle }).minnowTab = handle;
+  emit("load");
+  void (async () => {
+    for (;;) {
+      try {
+        await driver.open(config, emit);
+        break;
+      } catch (error) {
+        emit("error", failure("open", error));
+        await sleep(250);
+      }
+    }
+    emit("open");
+    void read();
+    if (config.work === "write" || config.work === "transaction") void write();
+  })();
+}

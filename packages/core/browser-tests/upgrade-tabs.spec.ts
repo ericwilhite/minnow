@@ -1,0 +1,271 @@
+/**
+ * Several tabs of one app across a deploy, in real browsers over real storage, with builds that
+ * differ in code and file URLs: this repository's build, the same build under other URLs, and
+ * later releases of it (its built modules with a version number raised).
+ *
+ * Authority: /docs/engine/workers, "A tab that is too old". An older tab goes on, or finishes what
+ * it accepted and reloads once, or only reports in "prompt" mode; no acknowledged row is lost or
+ * stored twice.
+ */
+import { expect } from "@playwright/test";
+import { test } from "./fixtures.js";
+import { withApp } from "./upgrade-tabs-app.js";
+import {
+  bundle,
+  LATER_ENGINE,
+  OTHER_PROTOCOL,
+  type Build,
+  type Later,
+} from "./upgrade-tabs-site.js";
+
+/** A later release that stores format 17 and still opens 16; the open raises it, nothing converts. */
+const LATER_FORMAT: readonly Later[] = [
+  {
+    module: String.raw`next/durable-format\.js$`,
+    replace: [
+      [/\bDURABLE_READER_VERSION\s*=\s*16\b/u, "DURABLE_READER_VERSION=17"],
+      [/\bDURABLE_WRITER_VERSION\s*=\s*16\b/u, "DURABLE_WRITER_VERSION=17"],
+      [/\brequireNativeReaderProfile\(DURABLE_READER_VERSION/gu, "requireNativeReaderProfile(16"],
+      [/\brequireNativeWriterProfile\(DURABLE_WRITER_VERSION/gu, "requireNativeWriterProfile(16"],
+      [/values:\s*\[DURABLE_READER_VERSION\]/gu, "values:[16,DURABLE_READER_VERSION]"],
+      [/values:\s*\[DURABLE_WRITER_VERSION\]/gu, "values:[16,DURABLE_WRITER_VERSION]"],
+    ],
+  },
+  {
+    module: String.raw`storage/owner-identity\.js$`,
+    replace: [
+      [/\bOLDEST_SUPPORTED_READER_VERSION\s*=\s*\w+/u, "OLDEST_SUPPORTED_READER_VERSION=16"],
+      [/\bOLDEST_SUPPORTED_WRITER_VERSION\s*=\s*\w+/u, "OLDEST_SUPPORTED_WRITER_VERSION=16"],
+    ],
+  },
+  {
+    module: String.raw`storage/upgrade\.js$`,
+    replace: [
+      [
+        /\basync function upgradeNativeStoreOnOpen\(/u,
+        "async function upgradeNativeStoreOnOpen(input){const report={from:16,to:17,steps:[]};openReports.set(input.session,report);return report}async function unusedUpgrade(",
+      ],
+    ],
+  },
+];
+let current: Build;
+let redeployed: Build;
+let newer: Build;
+let incompatible: Build;
+let laterFormat: Build;
+/** The same MinnowDB in versions 1, 2 and 3 of the app; the third works beside 2 and not beside 1. */
+let app1: Build;
+let app2: Build;
+let app3: Build;
+
+test.beforeAll(async () => {
+  [current, redeployed, newer, incompatible, laterFormat, app1, app2, app3] = await Promise.all([
+    bundle("current"),
+    bundle("redeployed"),
+    bundle("newer", [LATER_ENGINE]),
+    bundle("incompatible", [LATER_ENGINE, OTHER_PROTOCOL]),
+    bundle("later-format", [LATER_ENGINE, ...LATER_FORMAT]),
+    bundle("app-1", [], { appVersion: 1 }),
+    bundle("app-2", [], { appVersion: 2 }),
+    bundle("app-3", [], { appVersion: 3, minAppVersion: 2 }),
+  ]);
+});
+
+for (const store of ["opfs", "indexeddb"] as const) {
+  test(`${store}: a redeploy with other file URLs shares the database without a reload`, async ({
+    context,
+  }) => {
+    await withApp(context, store, current, async (app) => {
+      await app.open("old", { work: "write" });
+      await app.answers("old", current);
+      app.site.deploy(redeployed);
+      app.site.removed.add(current);
+      await app.open("new", { work: "write" });
+      await app.answers("new", redeployed);
+      expect(app.reloads("old")).toBe(0);
+      await app.audit("new", [current, redeployed]);
+    });
+  });
+
+  test(`${store}: a newer engine hosts while its tab is open, and the older tabs go on`, async ({
+    context,
+  }) => {
+    await withApp(context, store, current, async (app) => {
+      await app.open("old", { work: "write" });
+      await app.answers("old", current);
+      await app.open("other", { work: "transaction", transactionMs: 100 });
+      await app.answers("other", current);
+      app.site.deploy(newer);
+      await app.open("new", { work: "write" });
+      expect(await app.answers("new", newer)).toBeLessThan(5_000);
+      expect(app.hosts()).toEqual([current.id, newer.id]);
+      await app.answersAfter(["old", "other"], Date.now());
+      const closed = Date.now();
+      await app.close("new");
+      await app.answersAfter(["old", "other"], closed + 500);
+      expect(app.hosts()).toEqual([current.id, newer.id, current.id]);
+      expect([app.reloads("old"), app.reloads("other")]).toEqual([0, 0]);
+      expect(app.site.of("old", "superseded")).toEqual([]);
+      await app.audit("old", [current, newer]);
+    });
+  });
+
+  test(`${store}: an incompatible later release takes over; three old tabs reload once each`, async ({
+    context,
+  }) => {
+    await withApp(context, store, current, async (app) => {
+      const tabs = ["owner", "transactions", "writer"];
+      await app.open("owner", { work: "write" });
+      await app.answers("owner", current);
+      await app.open("transactions", { work: "transaction", transactionMs: 1_000 });
+      await app.open("writer", { work: "write" });
+      for (const tab of tabs) await app.answers(tab, current);
+      app.site.deploy(incompatible);
+      await app.open("new", { work: "write" });
+      await app.answers("new", incompatible);
+      for (const tab of tabs) {
+        await app.answers(tab, incompatible);
+        expect(app.unsettled(tab), `${tab} heard of each of its writes before it reloaded`).toEqual(
+          [],
+        );
+        expect(app.site.of(tab, "superseded")).toMatchObject([{ reloading: true }]);
+      }
+      await app.answersAfter([...tabs, "new"], Date.now() + 1_000);
+      expect(tabs.map((tab) => app.reloads(tab))).toEqual([1, 1, 1]);
+      await app.audit("new", [current, incompatible]);
+    });
+  });
+
+  test(`${store}: a stale cache that keeps serving a too old 1.x build makes no reload loop`, async ({
+    context,
+  }) => {
+    await withApp(context, store, current, async (app) => {
+      const tabs = ["owner", "other"];
+      for (const tab of tabs) {
+        await app.open(tab, { work: "write" });
+        await app.answers(tab, current);
+        app.site.stale.set(tab, current);
+      }
+      app.site.deploy(incompatible);
+      const page = await app.open("new", { work: "write" });
+      for (const tab of tabs)
+        await expect.poll(() => app.reloads(tab), { timeout: 10_000 }).toBeGreaterThan(0);
+      // Long enough for several rounds: a looping page reloads every few hundred milliseconds.
+      await page.waitForTimeout(3_000);
+      expect(
+        tabs.map((tab) => app.reloads(tab)),
+        "reloads of each old tab",
+      ).toEqual([1, 1]);
+      await app.answers("new", incompatible);
+      for (const tab of tabs) {
+        await app.refused(tab, "protocol");
+        expect(app.site.of(tab, "superseded")).toMatchObject([
+          { reloading: true },
+          { reloading: false },
+        ]);
+      }
+      await app.audit("new", [current, incompatible]);
+    });
+  });
+
+  test(`${store}: old tabs share a newer stored format until they must host it, then reload once`, async ({
+    context,
+  }) => {
+    await withApp(context, store, current, async (app) => {
+      const tabs = ["owner", "other"];
+      for (const tab of tabs) {
+        await app.open(tab, { work: "write" });
+        await app.answers(tab, current);
+      }
+      app.site.deploy(laterFormat);
+      await app.open("new", { work: "write" });
+      await app.answers("new", laterFormat);
+      await app.answersAfter(tabs, Date.now());
+      expect(tabs.map((tab) => app.reloads(tab))).toEqual([0, 0]);
+      app.site.stale.set("other", current);
+      await app.close("new");
+      await app.answers("owner", laterFormat);
+      // The stale tab may start the old build again and find the newer one hosting: both are fine.
+      await app.answersAfter(["owner"], Date.now() + 2_000);
+      expect(app.reloads("owner")).toBe(1);
+      expect(app.reloads("other")).toBeLessThanOrEqual(1);
+      expect(app.unsettled("owner")).toEqual([]);
+      await app.audit("owner", [current, laterFormat]);
+    });
+  });
+
+  test(`${store}: a form open in prompt mode is told of a later release and never reloads`, async ({
+    context,
+  }) => {
+    await withApp(context, store, current, async (app) => {
+      await app.open("old", { whenSuperseded: "prompt" });
+      await app.answers("old", current);
+      app.site.deploy(incompatible);
+      await app.open("new", { work: "write" });
+      await app.answers("new", incompatible);
+      await expect
+        .poll(() => app.site.of("old", "superseded"))
+        .toMatchObject([{ reloading: false }]);
+      await app.refused("old", "protocol");
+      expect(app.reloads("old")).toBe(0);
+    });
+  });
+
+  for (const owner of ["below", "allowed"] as const)
+    test(`${store}: a tab below minAppVersion reloads once, one at it goes on; the ${owner} one hosts`, async ({
+      context,
+    }) => {
+      await withApp(context, store, app1, async (app) => {
+        const builds = { below: app1, allowed: app2 };
+        const tabs =
+          owner === "below" ? (["below", "allowed"] as const) : (["allowed", "below"] as const);
+        for (const tab of tabs) {
+          app.site.deploy(builds[tab]);
+          await app.open(tab, { work: "write" });
+          await app.answers(tab, builds[tab]);
+        }
+        app.site.deploy(app1);
+        // Its transaction is open most of the time, so also when the new version comes.
+        await app.open("transaction", { work: "transaction", transactionMs: 1_000 });
+        await app.answers("transaction", app1);
+        app.site.deploy(app3);
+        await app.open("new", { work: "write" });
+        await app.answers("new", app3);
+        for (const tab of ["below", "transaction"]) {
+          await app.answers(tab, app3);
+          expect(app.unsettled(tab), `${tab} heard of each of its writes`).toEqual([]);
+          expect(app.uncertain(tab), `${tab} knows what was not written`).toEqual([]);
+          expect(app.site.of(tab, "superseded")).toMatchObject([{ reloading: true }]);
+        }
+        await app.answersAfter(["below", "allowed", "transaction", "new"], Date.now() + 1_000);
+        expect(["below", "allowed", "transaction"].map((tab) => app.reloads(tab))).toEqual([
+          1, 0, 1,
+        ]);
+        expect(app.site.of("allowed", "superseded")).toEqual([]);
+        await app.audit("allowed", [app1, app2, app3]);
+      });
+    });
+
+  test(`${store}: a tab below minAppVersion ends in SupersededError in prompt mode or from a stale cache`, async ({
+    context,
+  }) => {
+    await withApp(context, store, app1, async (app) => {
+      await app.open("prompt", { work: "write", whenSuperseded: "prompt" });
+      await app.open("stale", { work: "write" });
+      for (const tab of ["prompt", "stale"]) await app.answers(tab, app1);
+      app.site.stale.set("stale", app1);
+      app.site.deploy(app3);
+      const page = await app.open("new", { work: "write" });
+      await app.answers("new", app3);
+      await page.waitForTimeout(3_000);
+      expect(["prompt", "stale"].map((tab) => app.reloads(tab))).toEqual([0, 1]);
+      for (const tab of ["prompt", "stale"]) await app.refused(tab, "appVersion");
+      expect(app.site.of("prompt", "superseded")).toMatchObject([{ reloading: false }]);
+      expect(app.site.of("stale", "superseded")).toMatchObject([
+        { reloading: true },
+        { reloading: false },
+      ]);
+      await app.audit("new", [app1, app3]);
+    });
+  });
+}

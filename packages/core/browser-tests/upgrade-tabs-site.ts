@@ -1,0 +1,186 @@
+/* eslint-disable no-restricted-imports -- Node-only browser harness bundles the builds it serves. */
+/**
+ * The site of the upgrade suite: several builds of one app, each bundled with content-hashed
+ * worker and broker files as a bundler makes them, on one origin that can deploy another build,
+ * keep serving old files to a tab (a stale cache), or drop a build's files.
+ */
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { basename } from "node:path";
+import { fileURLToPath } from "node:url";
+import { build, type Plugin } from "esbuild";
+import type { Report } from "../browser/upgrade-tabs/page.js";
+
+export interface Build {
+  readonly id: string;
+  readonly page: string;
+  readonly worker: string;
+  readonly files: ReadonlyMap<string, Uint8Array>;
+}
+
+const source = (name: string) =>
+  fileURLToPath(new URL(`../browser/upgrade-tabs/${name}`, import.meta.url));
+
+/** Rewrites numbers in one built module: a later release of this build. */
+export interface Later {
+  /** An esbuild filter (Go syntax, no flags) naming the module's file. */
+  readonly module: string;
+  readonly replace: ReadonlyArray<readonly [RegExp, string]>;
+}
+
+/** The newest engine among the open tabs runs the database. */
+export const LATER_ENGINE: Later = {
+  module: String.raw`owner/engine-version\.js$`,
+  replace: [[/\bENGINE_VERSION\s*=\s*[\d_]+/u, "ENGINE_VERSION = 1_001_000"]],
+};
+/** No wire protocol in common with this build. */
+export const OTHER_PROTOCOL: Later = {
+  module: String.raw`owner/protocol\.js$`,
+  replace: [
+    [/\bPROTOCOL_VERSION\s*=\s*\d+/u, "PROTOCOL_VERSION = 1000"],
+    [/\bMIN_PROTOCOL_VERSION\s*=\s*\d+/u, "MIN_PROTOCOL_VERSION = 1000"],
+  ],
+};
+
+/** What a build of the app says of itself; every deploy raises `appVersion`. */
+export interface AppVersion {
+  readonly appVersion?: number;
+  readonly minAppVersion?: number;
+}
+
+function laterRelease(edits: readonly Later[], used: Set<Later>): Plugin {
+  return {
+    name: "later-release",
+    setup(bundler) {
+      for (const edit of edits)
+        bundler.onLoad({ filter: new RegExp(edit.module) }, async ({ path }) => {
+          const { readFile } = await import("node:fs/promises");
+          let contents = await readFile(path, "utf8");
+          for (const [from, to] of edit.replace) {
+            if (!from.test(contents)) throw new Error(`${path} no longer holds ${String(from)}`);
+            contents = contents.replace(from, to);
+          }
+          used.add(edit);
+          return { contents, loader: "js" };
+        });
+    },
+  };
+}
+
+/** Bundles one build. Two ids give two sets of file URLs, even for the same code. */
+export async function bundle(
+  id: string,
+  later: readonly Later[] = [],
+  app: AppVersion = {},
+): Promise<Build> {
+  const files = new Map<string, Uint8Array>();
+  const used = new Set<Later>();
+  const add = async (entry: string, define: Record<string, string> = {}) => {
+    const result = await build({
+      entryPoints: [source(entry)],
+      bundle: true,
+      minify: true,
+      format: "esm",
+      target: "es2022",
+      write: false,
+      outdir: "/",
+      entryNames: "[name]-[hash]",
+      banner: { js: `/* ${id} */` },
+      define,
+      plugins: [laterRelease(later, used)],
+    });
+    const output = result.outputFiles[0];
+    if (output === undefined) throw new Error(`esbuild wrote nothing for ${entry}`);
+    const url = `/assets/${id}/${basename(output.path)}`;
+    files.set(url, output.contents);
+    return url;
+  };
+  const worker = await add("new-worker.ts");
+  const broker = await add("new-broker.ts");
+  const page = await add("new-page.ts", {
+    BUILD: JSON.stringify(id),
+    WORKER_URL: JSON.stringify(worker),
+    BROKER_URL: JSON.stringify(broker),
+    APP_VERSION: JSON.stringify(app),
+  });
+  if (used.size !== later.length) throw new Error(`${id}: an edit's module was never bundled`);
+  return { id, page, worker, files };
+}
+
+export class Site {
+  readonly reports: Report[] = [];
+  /** Tabs a stale cache keeps on one build. */
+  readonly stale = new Map<string, Build>();
+  /** Builds whose files a deploy removed. */
+  readonly removed = new Set<Build>();
+  /** The builds whose worker file was served, in order. */
+  readonly workers: Build[] = [];
+  readonly #server: Server;
+  readonly #builds = new Set<Build>();
+  #current: Build;
+
+  private constructor(first: Build) {
+    this.#current = first;
+    this.#builds.add(first);
+    this.#server = createServer((request, response) => {
+      const url = new URL(request.url ?? "/", "http://site");
+      if (url.pathname === "/report") {
+        let body = "";
+        request.on("data", (chunk: Buffer) => (body += chunk.toString()));
+        request.on("end", () => {
+          this.reports.push(JSON.parse(body) as Report);
+          response.writeHead(204).end();
+        });
+        return;
+      }
+      if (url.pathname === "/") {
+        const served = this.stale.get(url.searchParams.get("tab") ?? "") ?? this.#current;
+        response
+          .writeHead(200, { "content-type": "text/html", "cache-control": "no-store" })
+          .end(`<!doctype html><script type="module" src="${served.page}"></script>`);
+        return;
+      }
+      for (const candidate of this.#builds) {
+        const file = this.removed.has(candidate) ? undefined : candidate.files.get(url.pathname);
+        if (file === undefined) continue;
+        if (url.pathname === candidate.worker) this.workers.push(candidate);
+        response
+          .writeHead(200, { "content-type": "text/javascript", "cache-control": "no-store" })
+          .end(file);
+        return;
+      }
+      response.writeHead(404).end();
+    });
+  }
+
+  static async start(first: Build): Promise<Site> {
+    const site = new Site(first);
+    await new Promise<void>((resolve) => site.#server.listen(0, "127.0.0.1", resolve));
+    return site;
+  }
+
+  get origin(): string {
+    return `http://127.0.0.1:${String((this.#server.address() as AddressInfo).port)}`;
+  }
+
+  deploy(next: Build): void {
+    this.#builds.add(next);
+    this.#current = next;
+  }
+
+  of(tab: string, kind: Report["kind"], buildId?: string): Report[] {
+    return this.reports
+      .filter(
+        (report) =>
+          report.tab === tab &&
+          report.kind === kind &&
+          (buildId === undefined || report.build === buildId),
+      )
+      .sort((a, b) => a.t - b.t);
+  }
+
+  close(): void {
+    this.#server.closeAllConnections();
+    this.#server.close();
+  }
+}

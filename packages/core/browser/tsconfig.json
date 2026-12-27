@@ -39,6 +39,7 @@
     "next-owner/resiliency-integrity-run.ts",
     "next-owner/resiliency-integrity-worker.ts",
     "next-write-bench-worker.ts",
+    "upgrade-tabs/*.ts",
     "format-v1-compat-run.ts",
     "format-v1-compat-worker.ts"
   ]
