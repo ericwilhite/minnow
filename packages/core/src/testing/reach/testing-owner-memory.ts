@@ -3080,6 +3080,7 @@ export const MUTABLE_KEYS_LIVE_REACH = [
   "transaction rolled back",
   "power loss",
   "told by the next owner",
+  "forwarding turned off",
 ] as const;
 
 /** next/testing/mutable-keys-off-pglite.test.ts: what PostgreSQL was asked with forwarding off. */
