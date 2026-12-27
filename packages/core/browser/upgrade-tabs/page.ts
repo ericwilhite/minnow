@@ -38,11 +38,14 @@ export interface Driver {
   /** Two rows in one transaction, with `pause` between them. */
   transaction(ids: readonly [string, string], pause: () => Promise<void>): Promise<unknown>;
   ids(): Promise<string[]>;
+  /** Opens a live query, as a component that appears now does; what it throws or shows. */
+  openLive?(): Promise<string>;
 }
 
 export interface TabHandle {
   stop(): void;
   ids(): Promise<string[]>;
+  openLive(): Promise<string>;
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -118,6 +121,7 @@ export function runTab(driver: Driver): void {
       stopped = true;
     },
     ids: () => driver.ids(),
+    openLive: async () => (await driver.openLive?.()) ?? "not supported",
   };
   (globalThis as { minnowTab?: TabHandle }).minnowTab = handle;
   emit("load");

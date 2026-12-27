@@ -9,7 +9,7 @@
  */
 import { expect } from "@playwright/test";
 import { test } from "./fixtures.js";
-import { withApp } from "./upgrade-tabs-app.js";
+import { withApp, type TabWindow } from "./upgrade-tabs-app.js";
 import {
   bundle,
   LATER_ENGINE,
@@ -266,6 +266,23 @@ for (const store of ["opfs", "indexeddb"] as const) {
         { reloading: false },
       ]);
       await app.audit("new", [app1, app3]);
+    });
+  });
+
+  // `useSyncExternalStore` calls `subscribe`: if that throws, React removes the page's whole tree,
+  // and with it the form that prompt mode is for.
+  test(`${store}: a live query opened in a superseded tab shows the error and does not throw`, async ({
+    context,
+  }) => {
+    await withApp(context, store, app1, async (app) => {
+      const page = await app.open("old", { whenSuperseded: "prompt" });
+      await app.answers("old", app1);
+      const openLive = () => page.evaluate(() => (window as TabWindow).minnowTab?.openLive());
+      expect(await openLive()).toBe("ready");
+      app.site.deploy(app3);
+      await app.open("new");
+      await app.refused("old", "appVersion");
+      expect(await openLive()).toBe("shows SupersededError");
     });
   });
 }

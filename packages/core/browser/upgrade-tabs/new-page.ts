@@ -45,4 +45,21 @@ runTab({
       await tx.execute("INSERT INTO log (id) VALUES ($1)", [second]);
     }),
   ids: async () => (await client().query("SELECT id FROM log")).rows().map((row) => String(row.id)),
+  openLive: () =>
+    new Promise((resolve) => {
+      const store = client().liveQuery("SELECT COUNT(*) AS c FROM log");
+      const settled = () => {
+        const snapshot = store.getSnapshot();
+        if (snapshot.status === "loading") return;
+        resolve(
+          snapshot.status === "error" ? `shows ${(snapshot.error as Error).name}` : snapshot.status,
+        );
+      };
+      try {
+        store.subscribe(settled);
+        settled();
+      } catch (error) {
+        resolve(`subscribe threw ${(error as Error).name}`);
+      }
+    }),
 });
