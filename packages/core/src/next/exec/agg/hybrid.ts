@@ -935,12 +935,21 @@ export class HybridAggregateOperator implements Operator {
     }
     this.#stack.push({ run: merged, level });
   }
+  /** Funds the finished groups' output, in smaller batches where the grant has no more room:
+   * saving the groups and restoring them by a sort costs more than either. */
+  async #prepareOutput(): Promise<boolean> {
+    const { signal } = this.#controller;
+    const fund = () =>
+      this.#workspace.prepare(this.#workspace.used + this.#hash.outputGrowthBytes(), signal);
+    if (await fund()) return true;
+    const room = this.#workspace.admitted - this.#workspace.used;
+    return this.#hash.shrinkOutput(room) && (await fund());
+  }
   async #endPass(): Promise<HashTape[]> {
     const runs = (await this.#parts?.finish()) ?? [];
     this.#releaseOutputRoom();
-    const peak = this.#workspace.used + this.#hash.outputGrowthBytes();
-    if (!this.shared.fixed && !(await this.#workspace.prepare(peak, this.#controller.signal))) {
-      await this.#evict(null, peak);
+    if (!this.shared.fixed && !(await this.#prepareOutput())) {
+      await this.#evict(null, this.#workspace.used + this.#hash.outputGrowthBytes());
       return [];
     }
     this.#workspace.keepFunded();

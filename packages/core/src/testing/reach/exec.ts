@@ -2113,6 +2113,7 @@ export const AGG_DICTIONARY_CONST_REACH = [
   "constant single_value",
   "tight compacting growth",
   "batch split on tight state",
+  "smaller output batches",
   "spilled dictionary groups",
   "zero balances",
 ] as const;
