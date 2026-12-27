@@ -514,3 +514,43 @@ for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03,
       await single.close();
     }
   });
+
+/** With key forwarding, as an application runs: onto keys no row had, the rows are PostgreSQL's. */
+const PINNED = [
+  ["ON UPDATE CASCADE", "UPDATE p SET id = id + 1000 WHERE id < 30"],
+  ["ON UPDATE SET NULL", "UPDATE p SET id = id + 1000 WHERE id < 30"],
+  ["ON UPDATE SET DEFAULT", "UPDATE p SET id = id + 1000 WHERE id BETWEEN 1 AND 30"],
+  ["ON UPDATE RESTRICT", "UPDATE p SET id = id + 1000 WHERE id < 30"],
+  ["ON UPDATE NO ACTION", "UPDATE p SET id = id + 1000 WHERE id >= 38"],
+  ["ON DELETE CASCADE", "DELETE FROM p WHERE id < 30"],
+] as const;
+for (const [actions, statement] of PINNED)
+  it(`with the default retention: ${actions}, ${statement}`, async () => {
+    const open = () => MinnowDatabase.open({ backend: new MemoryBackend() });
+    const [batched, writer, single] = [await open(), await open(), await open()];
+    const setup = [
+      "DROP TABLE IF EXISTS g, b, a, p, log CASCADE",
+      "CREATE TABLE p (id INT PRIMARY KEY, v INT)",
+      `CREATE TABLE a (id INT PRIMARY KEY, f INT DEFAULT 0 REFERENCES p (id) ${actions}, v INT)`,
+      "INSERT INTO p SELECT n, n FROM generate_series(0, 40) s(n)",
+      "INSERT INTO a (id, f, v) SELECT n * 3 + m, n, n FROM generate_series(1, 2) t(m), generate_series(0, 36) s(n) ORDER BY n, m",
+    ];
+    for (const sql of setup) {
+      if (!sql.startsWith("DROP"))
+        for (const on of [batched, writer, single]) await on.execute(sql);
+      await pg.exec(sql);
+    }
+    const expected = await outcome(pg.query(statement));
+    expect(await outcome(batched.execute(statement))).toEqual(expected);
+    expect(await onItsWriter(() => outcome(writer.execute(statement)))).toEqual(expected);
+    expect(await rowByRow(() => outcome(single.execute(statement)))).toEqual(expected);
+    for (const sql of ["SELECT * FROM p ORDER BY id", "SELECT * FROM a ORDER BY id"]) {
+      const { rows } = await pg.query<unknown[]>(sql, [], { rowMode: "array" });
+      for (const on of [batched, writer, single])
+        expect((await on.query(sql)).tuples(), sql).toEqual(rows);
+    }
+    for (const on of [batched, writer, single]) {
+      expect((await on.checkIntegrity()).ok).toBe(true);
+      await on.close();
+    }
+  });

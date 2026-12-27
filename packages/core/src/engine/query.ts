@@ -1882,7 +1882,7 @@ export function parseOperands(sql: string): ParsedOperands {
     const [first] = tokenize(text);
     const keyword =
       first?.kind === "identifier" && first.quoted !== true ? first.text.toUpperCase() : "";
-    const write = ["INSERT", "UPDATE", "DELETE", "MERGE"].includes(keyword)
+    const write = ["INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE"].includes(keyword)
       ? compileStatement(text)
       : keyword === "WITH"
         ? new Parser(tokenize(text)).parseStatementWithCtes()
@@ -9806,7 +9806,9 @@ class Parser {
       this.#expectPunctuation("(");
       if (this.#queryAhead()) {
         const block = this.#subqueryBody();
-        const items = left.kind === "list" ? undefined : constantValues(block);
+        // `parseOperands` reads what is written: a subquery's rows are no constants of the text.
+        const items =
+          left.kind === "list" || operandSpans !== null ? undefined : constantValues(block);
         const right: Expression =
           items === undefined ? { kind: "subquery", block } : { kind: "list", items };
         return { kind: "condition", operator, left, right };
