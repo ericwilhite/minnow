@@ -10,7 +10,7 @@
 import { afterAll, expect, it } from "vitest";
 import { seedsFor, mulberry32 } from "../../testing/seeds.js";
 import { createReach, LIVE_IDENTITY_REACH } from "../../testing/reach.js";
-import { LiveRows, type KeyChange } from "./rows.js";
+import { LiveRows, type RowKeyChange as KeyChange } from "./rows.js";
 
 interface Row {
   id: number;

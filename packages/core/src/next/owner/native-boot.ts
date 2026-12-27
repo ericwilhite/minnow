@@ -87,6 +87,9 @@ export function defaultMemoryLimitBytes(
   return DEFAULT_MEMORY_LIMIT_BYTES;
 }
 
+/** Default `keyForwardRetentionMs`: 10 days. */
+export const DEFAULT_KEY_FORWARD_RETENTION_MS = 864_000_000;
+
 export interface OwnerBootOptions {
   readonly backend: StorageBackend;
   /**
@@ -100,6 +103,13 @@ export interface OwnerBootOptions {
     readonly durability?: "strict" | "relaxed";
   };
   readonly transactionIdleTimeoutMs?: number;
+  /**
+   * How long an old primary key still names its row after a rekey or a merge, in milliseconds:
+   * 864,000,000 (10 days) by default. 0 turns forwarding off: old keys are neither recorded nor
+   * followed. The owner that runs a rekey uses its own value, and a stored forward keeps the expiry
+   * it was given, so every tab of an app must pass the same value.
+   */
+  readonly keyForwardRetentionMs?: number;
   readonly signal?: AbortSignal;
 }
 interface ResolvedNativeBootOptions {
@@ -109,6 +119,7 @@ interface ResolvedNativeBootOptions {
     readonly durability?: "strict" | "relaxed";
   };
   readonly transactionIdleTimeoutMs?: number;
+  readonly keyForwardRetentionMs: number;
   readonly signal?: AbortSignal;
 }
 function checkLease(lease: OwnerLease): void {
@@ -136,6 +147,13 @@ function resolveMemoryLimit(value: unknown): number {
     throw new RangeError("memoryLimitBytes must be a positive finite safe integer");
   return value;
 }
+function resolveKeyForwardRetention(value: unknown): number {
+  if (value === undefined) return DEFAULT_KEY_FORWARD_RETENTION_MS;
+  if (typeof value !== "number") throw new TypeError("keyForwardRetentionMs must be a number");
+  if (!Number.isSafeInteger(value) || value < 0)
+    throw new RangeError("keyForwardRetentionMs must be a non-negative safe integer");
+  return value;
+}
 function validate(options: Omit<OwnerBootOptions, "backend">): ResolvedNativeBootOptions {
   const memoryLimitBytes = resolveMemoryLimit(options.memoryLimitBytes);
   validateDurability(options.durability);
@@ -149,6 +167,7 @@ function validate(options: Omit<OwnerBootOptions, "backend">): ResolvedNativeBoo
   options.signal?.throwIfAborted();
   return {
     memoryLimitBytes,
+    keyForwardRetentionMs: resolveKeyForwardRetention(options.keyForwardRetentionMs),
     ...(options.durability === undefined ? {} : { durability: options.durability }),
     ...(indexeddb === undefined ? {} : { indexeddb }),
     ...(options.transactionIdleTimeoutMs === undefined
@@ -1139,6 +1158,9 @@ export async function startNativeOwnerHost(
     ...(durability === undefined ? {} : { durability }),
     ...(indexeddb === undefined ? {} : { indexeddb }),
     ...(idle === undefined ? {} : { transactionIdleTimeoutMs: idle }),
+    keyForwardRetentionMs: resolveKeyForwardRetention(
+      supplied.keyForwardRetentionMs ?? defaults.keyForwardRetentionMs,
+    ),
   }); // Refuse bad settings before the first mutation-authority acquisition.
   interface Fence {
     backend: StorageBackend;

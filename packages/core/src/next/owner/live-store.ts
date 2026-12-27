@@ -10,7 +10,7 @@ import {
 } from "./client.js";
 import { decodeLiveColumn } from "./live-column.js";
 import { scalarValue } from "./result-values.js";
-import type { KeyChange, LiveKey } from "../live/rows.js";
+import type { LiveKey, RowKeyChange } from "../live/rows.js";
 import { decodeResult } from "./result.js";
 import { captureLiveParams } from "./live-params.js";
 import { payloadBytes } from "./frame.js";
@@ -511,7 +511,7 @@ export class LiveStore<R extends object = Row> {
       if (!this.#current(token, signal)) return;
       const version = input.summary.lsn ?? 0;
       let reset = delivery.reset;
-      const changes: KeyChange[] = [];
+      const changes: RowKeyChange[] = [];
       for (const effect of delivery.keyChanges) {
         if (effect.table !== this.#options.table) continue;
         if (effect.columns.length !== 1) {
@@ -520,7 +520,7 @@ export class LiveStore<R extends object = Row> {
         }
         const column = effect.columns[0];
         if (column === undefined) throw new TypeError("Missing native rekey metadata");
-        const decode = (values: readonly Uint8Array[]): LiveKey => {
+        const decode = (values: readonly Uint8Array[]): Exclude<LiveKey, Date> => {
           const bytes = values[0];
           if (bytes === undefined) throw new TypeError("Missing native rekey column");
           const value = scalarValue(

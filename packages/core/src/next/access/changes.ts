@@ -31,6 +31,8 @@ export interface CommittedChange {
   readonly tables: readonly number[];
   readonly tableCount: number;
   readonly catalog: boolean;
+  /** Key changes were recorded (key-changes.ts); also true when `unknown`. */
+  readonly keyChanges: boolean;
   readonly replacement: boolean;
   /** Globally dirty, never an empty set of effects. */
   readonly unknown: boolean;
@@ -106,6 +108,7 @@ export class ChangeFeed {
     tables: this.#tables,
     tableCount: 0,
     catalog: false,
+    keyChanges: false,
     replacement: false,
     unknown: false,
   };
@@ -117,6 +120,7 @@ export class ChangeFeed {
     tables: this.#queuedTables,
     tableCount: 0,
     catalog: false,
+    keyChanges: false,
     replacement: false,
     unknown: false,
   };
@@ -126,6 +130,7 @@ export class ChangeFeed {
     tables: this.#dispatchTables,
     tableCount: 0,
     catalog: false,
+    keyChanges: false,
     replacement: false,
     unknown: false,
   };
@@ -232,6 +237,7 @@ export class ChangeFeed {
     this.#prepared = owner;
     this.#event.tableCount = 0;
     this.#event.catalog = this.#event.replacement = this.#event.unknown = false;
+    this.#event.keyChanges = false;
     for (const entry of undo) {
       if (entry.kind === "deletes") {
         const rekeys = entry.liveRekeys;
@@ -362,6 +368,7 @@ export class ChangeFeed {
       tables: number[];
       tableCount: number;
       catalog: boolean;
+      keyChanges: boolean;
       replacement: boolean;
       unknown: boolean;
     },
@@ -370,6 +377,7 @@ export class ChangeFeed {
     into.previousLsn = from.previousLsn;
     into.tableCount = from.tableCount;
     into.catalog = from.catalog;
+    into.keyChanges = from.keyChanges;
     into.replacement = from.replacement;
     into.unknown = from.unknown;
     for (let i = 0; i < from.tableCount; i++) into.tables[i] = from.tables[i] ?? 0;
@@ -393,6 +401,7 @@ export class ChangeFeed {
         from = this.#event;
       into.lsn = from.lsn;
       into.catalog ||= from.catalog;
+      into.keyChanges ||= from.keyChanges;
       into.replacement ||= from.replacement;
       into.unknown ||= from.unknown;
       for (let i = 0; i < from.tableCount; i++) {

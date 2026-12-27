@@ -1,0 +1,54 @@
+/**
+ * Key changes as stored forwards record them: the retired key of every rekeyed or merged row, in the
+ * order the statements ran.
+ *
+ * ## Ordinals
+ * Each recorded change has an ordinal: a positive safe integer, larger than every ordinal given
+ * before it. It is stored with the change and never given twice, also after the changes expired, after
+ * their table was dropped and after a reopen. A consumer keeps the largest ordinal it has delivered
+ * (its watermark) and asks for the changes after it. A database that never rekeyed is at ordinal 0.
+ * Ordinals belong to one `WritePath.databaseId`: after an import a consumer starts from `last()`.
+ *
+ * ## Order and coverage
+ * A page lists changes by ordinal and says through which ordinal it is complete at its snapshot.
+ * Changes expire. When some that a consumer had not seen are gone, the page says `gap`: the consumer
+ * goes on from `through` and reports nothing for the gap.
+ */
+import type { PhysicalType } from "../types.js";
+import type { MaybePromise } from "./key-index.js";
+import type { Snapshot } from "./snapshot.js";
+
+/** One rekey step or merge. Values are lossless one-row column encodings, in primary-key order. */
+export interface StoredKeyChange {
+  readonly ordinal: number;
+  readonly tableId: number;
+  /** The table's name at the snapshot. */
+  readonly table: string;
+  readonly columns: ReadonlyArray<{ readonly name: string; readonly type: PhysicalType }>;
+  readonly from: readonly Uint8Array[];
+  /** The key the statement gave the row, also when the row has moved again since. */
+  readonly to: readonly Uint8Array[];
+}
+
+export interface KeyChangePage {
+  /** The page is complete through this ordinal. */
+  readonly through: number;
+  /** True when more changes follow `through` at this snapshot. */
+  readonly more: boolean;
+  /** True when changes after the asked ordinal have expired: `changes` is empty. */
+  readonly gap: boolean;
+  readonly changes: readonly StoredKeyChange[];
+}
+
+export interface KeyChangeOptions {
+  /** Ends the page once its changes hold this many bytes; it always has at least one. */
+  readonly maxBytes?: number;
+  readonly signal?: AbortSignal;
+}
+
+/** Reads recorded key changes at a snapshot. The cost is the changes read, not those stored. */
+export interface KeyChanges {
+  /** The last ordinal given at the snapshot; 0 when there is none. */
+  last(snapshot: Snapshot): MaybePromise<number>;
+  after(snapshot: Snapshot, ordinal: number, options?: KeyChangeOptions): Promise<KeyChangePage>;
+}
