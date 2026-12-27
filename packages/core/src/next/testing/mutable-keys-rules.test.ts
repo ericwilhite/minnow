@@ -751,6 +751,28 @@ describe("a child key that contains its reference", () => {
     expect(await db.resolveKey("c", [-1, 2])).toEqual([9, 3]);
     expect(await rows("SELECT v FROM c WHERE id = -1 AND line = 2")).toEqual([[20]]);
   });
+
+  it("reaches the row that an upsert by the old key inserts after its parent was rekeyed again", async () => {
+    await run("DELETE FROM g", "DELETE FROM c", "UPDATE p SET id = 10 WHERE id = 9");
+    expect(
+      await db.resolveKeys("c", [
+        [-1, 2],
+        [9, 2],
+      ]),
+    ).toEqual([
+      [10, 2],
+      [10, 2],
+    ]);
+    for (const v of [5, 6])
+      await run(
+        `INSERT INTO c VALUES (-1, 2, ${String(v)}) ON CONFLICT (id, line) DO UPDATE SET v = excluded.v`,
+      );
+    await db.upsert("c", [{ id: -1, line: 2, v: 7 }]);
+    expect(await rows("SELECT * FROM c")).toEqual([[10, 2, 7]]);
+    expect(await rows("SELECT v FROM c WHERE id = -1 AND line = 2")).toEqual([[7]]);
+    await run("DELETE FROM c WHERE id = -1 AND line = 2");
+    expect(await rows("SELECT * FROM c")).toEqual([]);
+  });
 });
 
 describe("how long forwards last", () => {
