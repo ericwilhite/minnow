@@ -1011,7 +1011,7 @@
       "id": "expression.date-add",
       "status": "supported",
       "example": "SELECT joined + INTERVAL '1 month' AS next_month, joined - INTERVAL '2 days 3 hours' AS earlier FROM rows WHERE joined IS NOT NULL",
-      "notes": "INTERVAL added to or subtracted from a datetime. Months are calendar arithmetic, so 31 January plus a month clamps to the end of February."
+      "notes": "INTERVAL added to or subtracted from a datetime. Months are calendar arithmetic, so 31 January plus a month clamps to the end of February. date_add(value, interval) and date_subtract(value, interval) do the same and return a TIMESTAMPTZ. Their time zone argument is not supported."
     },
     {
       "id": "function.string-core",

@@ -242,6 +242,8 @@ const functionSpellings: ReadonlyMap<string, string> = new Map([
   ["CHAR_LENGTH", "LENGTH"],
   ["CHARACTER_LENGTH", "LENGTH"],
   ["POW", "POWER"],
+  // DATE_ADD is what the parser makes of `value ± INTERVAL '…'`, whose arguments are others.
+  ["DATE_ADD", "MINNOW_DATE_ADD"],
   // PostgreSQL's JSON spellings of the standard constructors and aggregate. jsonb and json
   // produce the same document text here, so both prefixes name one function.
   ["ARRAY_AGG", "JSON_ARRAYAGG"],
@@ -3875,6 +3877,8 @@ function datetimeTyped(expression: Expression): boolean {
     expression.name === "CURRENT_DATE" ||
     expression.name === "DATE_TRUNC" ||
     expression.name === "DATE_ADD" ||
+    expression.name === "MINNOW_DATE_ADD" ||
+    expression.name === "DATE_SUBTRACT" ||
     expression.name === "TO_TIMESTAMP" ||
     expression.name === "MAKE_TIMESTAMP"
   );
@@ -4865,6 +4869,8 @@ export function inferMergedExpressionType(
         : undefined;
     if (callName === "CURRENT_TIMESTAMP")
       return args.length <= 1 ? { tag: "timestamptz" } : undefined;
+    if (callName === "MINNOW_DATE_ADD" || callName === "DATE_SUBTRACT")
+      return { tag: "timestamptz" };
     if (callName === "TO_TIMESTAMP") {
       if (args.length === 1) return isNumericType(inferArg(0)) ? { tag: "timestamptz" } : undefined;
       return args.length === 2 && isTextOrUnknownArg(0) && isTextOrUnknownArg(1)
@@ -10727,6 +10733,7 @@ class Parser {
         name === "MINNOW_REGEX_MATCH" ||
         name === "MINNOW_LIKE_ESCAPE" ||
         name === "MINNOW_TIMESTAMP_TEXT" ||
+        upper === "MINNOW_DATE_ADD" ||
         name === "MINNOW_TO_CHAR_LOCAL"
       ) {
         throw new TypeError(`Unsupported function: ${identifier}`);
@@ -10803,7 +10810,7 @@ class Parser {
               : simple.maxArgs === Number.POSITIVE_INFINITY
                 ? `at least ${String(simple.minArgs)}`
                 : `${String(simple.minArgs)} to ${String(simple.maxArgs)}`;
-          throw new TypeError(`${name} takes ${range} argument${simple.maxArgs === 1 ? "" : "s"}`);
+          throw new TypeError(`${upper} takes ${range} argument${simple.maxArgs === 1 ? "" : "s"}`);
         }
         if (args.some((argument) => argument.kind === "wildcard")) {
           throw new TypeError(`${name} takes scalar arguments`);
