@@ -86,6 +86,9 @@ statement for something its own statement does not need.
   waits for the whole amount. What a step has then taken or waited for is not asked back as idle memory before
   the task that allocates it ends (`Grant.keepForStep`): a request in the queue asks at every
   release, also at one inside the step.
+  The query of a native trigger body cannot wait beside its prepaid source. It gives everything back,
+  waits for what it needed and runs again (`owner/body-host.ts`), unless it calls a volatile function
+  or has recorded a row to change: then it is refused.
 - **What is kept for the next write.** The writer keeps room for the next write's rows and for its
   commit. While no transaction is open and no write runs, both are idle, though a flush, a merge, a
   compaction or a log recycle runs: those use the metadata and merge credit. So a required step, and
