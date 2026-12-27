@@ -75,6 +75,7 @@ import {
   UnsupportedEncodingError,
   UnsupportedPlanError,
 } from "../errors.js";
+import type { Key } from "./api.js";
 export interface WireError {
   name: string;
   message: string;
@@ -435,6 +436,26 @@ export class OwnerUnreachableError extends MinnowError {
   }
 }
 
+/**
+ * `mergeKey` found no row for one of its keys, after following forwards. Nothing was written.
+ * SQLSTATE P0002, PostgreSQL's no_data_found.
+ */
+export class MissingKeyError extends MinnowError {
+  readonly code = "MINNOW_MISSING_KEY";
+  override readonly sqlState = "P0002";
+  override readonly name = "MissingKeyError";
+  readonly tableName: string;
+  readonly key: Key;
+  /** Which argument named no row. */
+  readonly argument: "from" | "to";
+  constructor(tableName: string, key: Key, argument: "from" | "to") {
+    super(`No row of "${tableName}" has the key that mergeKey was given as "${argument}"`);
+    this.tableName = tableName;
+    this.key = key;
+    this.argument = argument;
+  }
+}
+
 /** The client was closed; nothing more can be sent. */
 export class ClientClosedError extends MinnowError {
   readonly code = "MINNOW_CLIENT_CLOSED";
@@ -618,6 +639,7 @@ export const ownerErrorRegistry: ErrorRegistry = new Map<string, new (...args: n
   ["CancelledError", CancelledError],
   ["SupersededError", SupersededError],
   ["OwnerUnreachableError", OwnerUnreachableError],
+  ["MissingKeyError", MissingKeyError],
   ["ClientClosedError", ClientClosedError],
   ["TransactionIdleTimeoutError", TransactionIdleTimeoutError],
   ["InFailedTransactionError", InFailedTransactionError],

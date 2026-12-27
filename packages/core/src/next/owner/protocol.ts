@@ -495,6 +495,11 @@ export interface WriteRequest extends RequestHeader {
   readonly names: readonly string[];
   readonly columns: readonly WireInputColumn[];
   readonly rowCount: number;
+  /**
+   * For `update`: the primary keys of the rows to change, one input column per key column in key
+   * order. `names` may then hold key columns: they are new values.
+   */
+  readonly keys?: readonly WireInputColumn[];
   /** INSERT … ON CONFLICT DO NOTHING semantics for `insert`; ignored otherwise. */
   readonly ignoreConflicts: boolean;
   /** Conditional ON CONFLICT DO UPDATE WHERE predicate for `upsert`; ignored otherwise. */
@@ -513,6 +518,20 @@ export interface SubscribeRequest extends RequestHeader {
   readonly t: "subscribe";
   readonly text: string;
   readonly params: readonly WireValue[];
+}
+
+/**
+ * Opens a stream of key changes (rekeys and merges, every table), answered with
+ * `keyChangesOpened`, then `keyChanges` for each commit that recorded some. Ends with
+ * `cancel { close: true }` or `error`.
+ */
+export interface KeyChangesOpenRequest extends RequestHeader {
+  readonly t: "keyChangesOpen";
+  /**
+   * The last ordinal this client delivered from the same database: later changes that are still
+   * stored are sent first. Omit it to start with the next commit.
+   */
+  readonly after?: number;
 }
 
 /** Catalog and administration calls whose reply is a structured-clone `value`. */
@@ -814,6 +833,33 @@ export interface Live {
   readonly version: number;
   readonly columns: readonly WireColumnMeta[] | null;
   readonly frames: readonly FramePayload[];
+}
+
+/** One key change (access/key-changes.ts), values encoded as in a query result's columns. */
+export interface WireKeyChange {
+  readonly ordinal: number;
+  readonly table: string;
+  readonly columns: ReadonlyArray<{ readonly name: string; readonly type: PhysicalType }>;
+  readonly from: readonly Uint8Array[];
+  readonly to: readonly Uint8Array[];
+}
+
+/** The answer to `keyChangesOpen`: every change after `through` will be sent. */
+export interface KeyChangesOpened {
+  readonly t: "keyChangesOpened";
+  readonly seq: number;
+  readonly through: number;
+}
+
+/**
+ * Key changes in ordinal order, complete through `through`. In the turn of one commit it precedes
+ * the live results of that commit.
+ */
+export interface KeyChangesUpdate {
+  readonly t: "keyChanges";
+  readonly seq: number;
+  readonly through: number;
+  readonly changes: readonly WireKeyChange[];
 }
 
 export interface LiveEnded {

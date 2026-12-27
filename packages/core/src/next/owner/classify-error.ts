@@ -185,6 +185,7 @@ const RECORDED_CODE_CLASSIFICATIONS: ReadonlyMap<string, ErrorClassification> = 
     MINNOW_CHECK_VIOLATION: classifySqlState("23514"),
     MINNOW_CLOSED_SET_VIOLATION: classifySqlState("23514"),
     MINNOW_CARDINALITY_VIOLATION: classifySqlState("21000"),
+    MINNOW_MISSING_KEY: classifySqlState("P0002"),
     MINNOW_BATCH_TOO_LARGE: classifySqlState("54000"),
     MINNOW_MEMORY_ADMISSION: classifySqlState("53200"),
     MINNOW_CANCELLED: classifySqlState("57014"),

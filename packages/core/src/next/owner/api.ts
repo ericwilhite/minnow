@@ -63,6 +63,28 @@ export type Param = WireValue;
 
 export type Row = Record<string, Value>;
 
+/** One primary-key column's value, as a query returns it. */
+export type KeyValue = string | number | bigint | boolean | Uint8Array;
+/** A primary key: its column's value, or for a composite key one value per column in key order. */
+export type Key = KeyValue | readonly KeyValue[];
+/** A primary key as a caller names it: `Key`, where a date or time column also takes a `Date`. */
+export type KeyInput = KeyValue | Date | ReadonlyArray<KeyValue | Date>;
+
+/**
+ * One rekeyed or merged row: the key it had and the key that one statement gave it. A row rekeyed
+ * twice is two changes, in commit order. Values have the type a query returns for the key column.
+ */
+export interface KeyChange {
+  readonly table: string;
+  readonly from: Key;
+  readonly to: Key;
+}
+
+export interface KeyChangeOptions extends CallOptions {
+  /** Told of an error the listener throws, and of an error that ends the subscription. */
+  readonly onError?: (error: unknown) => void;
+}
+
 /** A validity bitmap: bit `i % 8` of byte `i >> 3`, set = valid (the `Uint32Array` words' bytes). */
 export type ValidityBytes = Uint8Array;
 
@@ -241,10 +263,33 @@ export interface SqlExecutor {
   prepare(sql: string, options?: CallOptions): Promise<PreparedStatement>;
   insert(table: string, rows: WriteInput, options?: InsertOptions): Promise<Result>;
   upsert(table: string, rows: WriteInput, options?: UpsertOptions): Promise<Result>;
-  /** Rows carry the primary key plus the columns to set. Two rows for one stored row are a `TypeError`. */
-  update(table: string, rows: WriteInput, options?: WriteOptions): Promise<Result>;
+  /**
+   * Rows carry the primary key plus the columns to set. To change primary keys, pass `KeyedChanges`:
+   * the rows' keys apart from the new values. Two entries for one stored row are a `TypeError`, also
+   * when one names it by a retired key.
+   */
+  update(table: string, rows: WriteInput | KeyedChanges, options?: WriteOptions): Promise<Result>;
   /** Rows carry the primary key columns only. */
   delete(table: string, keys: WriteInput, options?: WriteOptions): Promise<Result>;
+  /**
+   * The current key of the row that `key` names: the new key while a rekey or a merge of it is
+   * still forwarded (`keyForwardRetentionMs`), else `key`. The answer has the column's own type.
+   * A value the key cannot hold comes back unchanged. It does not say that a row exists: a forward
+   * outlives its row. On a transaction it also sees that transaction's own rekeys, so a caller can
+   * check a key before an INSERT, which refuses a retired one.
+   */
+  resolveKey(table: string, key: KeyInput, options?: CallOptions): Promise<KeyInput>;
+  /** `resolveKey` for many keys at one snapshot, in input order; repeated keys stay repeated. */
+  resolveKeys(table: string, keys: readonly KeyInput[], options?: CallOptions): Promise<KeyInput[]>;
+  /**
+   * Merges the row `from` into the existing row `to`, in one atomic write: every declared reference
+   * to `from` moves to `to`, the row `from` goes, and its key forwards to `to`. The row `to` keeps
+   * its values, except a reference of its own to `from`. Both keys follow forwards first. A repeat
+   * of a finished merge, and a merge of a row into itself, change nothing. The two rows fire no
+   * triggers and no ON DELETE action; rows that reference `from` fire their UPDATE triggers.
+   * Throws `MissingKeyError` when either row does not exist.
+   */
+  mergeKey(table: string, from: KeyInput, to: KeyInput, options?: CallOptions): Promise<void>;
 }
 
 export interface PreparedStatement {
@@ -281,6 +326,19 @@ export interface ColumnarInput {
         }
     >
   >;
+}
+
+/**
+ * Changes of rows named by their keys, for `update()`: `changes[column][i]` is the new value for the
+ * row `keys[i]`. A key column in `changes` rekeys the row; one call may swap or shift keys.
+ *
+ * ```ts
+ * await db.update("orders", { keys: [-1, -2], changes: { order_id: [900001, 900002] } });
+ * ```
+ */
+export interface KeyedChanges {
+  readonly keys: readonly KeyInput[];
+  readonly changes: ColumnarInput["columns"];
 }
 
 export interface WriteOptions extends CallOptions {
@@ -349,6 +407,18 @@ export interface MinnowClient extends SqlExecutor, SnapshotApi {
     params?: readonly Param[],
     options?: LiveStoreOptions<R>,
   ): LiveStore<R>;
+  /**
+   * Calls `listener` with every rekey and merge committed from now on, in any table and by any
+   * client, in commit order and each once. A change arrives no later than the live results of its
+   * commit. Several commits may arrive in one call. Await it before the first write to observe. The
+   * subscription outlives a reconnect and a change of owner, and then delivers what was committed
+   * meanwhile; it ends with the returned function or `close()`. Swaps and shifts retire no key and
+   * are not reported.
+   */
+  onKeyChanges(
+    listener: (changes: readonly KeyChange[]) => void,
+    options?: KeyChangeOptions,
+  ): Promise<() => Promise<void>>;
   /**
    * The schema catalog (tables, columns with stable ids, keys, constraints, views), as Kysely
    * introspection, devtools and schema tools read it.

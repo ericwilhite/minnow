@@ -42,6 +42,10 @@ import type {
   Cursor,
   CursorOptions,
   InsertOptions,
+  KeyChange,
+  KeyChangeOptions,
+  KeyInput,
+  KeyedChanges,
   Param,
   PreparedStatement,
   Result,
@@ -361,6 +365,10 @@ function collectColumnTransfer(columns: readonly WireInputColumn[]): ArrayBuffer
   return [...buffers];
 }
 
+/** A public method whose body is still to come. */
+const notImplemented = (method: string, ...args: readonly unknown[]): Promise<never> =>
+  Promise.reject(new Error(`${method} is not implemented yet (${String(args.length)} arguments)`));
+
 class ClientSql implements SqlExecutor {
   constructor(
     protected readonly shared: Shared,
@@ -613,11 +621,30 @@ class ClientSql implements SqlExecutor {
   upsert(table: string, rows: WriteInput, options: UpsertOptions = {}): Promise<Result> {
     return this.write("upsert", table, rows, options);
   }
-  update(table: string, rows: WriteInput, options: WriteOptions = {}): Promise<Result> {
+  update(
+    table: string,
+    rows: WriteInput | KeyedChanges,
+    options: WriteOptions = {},
+  ): Promise<Result> {
+    if (!Array.isArray(rows) && "keys" in rows) return notImplemented("update() by keys", rows);
     return this.write("update", table, rows, options);
   }
   delete(table: string, rows: WriteInput, options: WriteOptions = {}): Promise<Result> {
     return this.write("delete", table, rows, options);
+  }
+  async resolveKey(table: string, key: KeyInput, options: CallOptions = {}): Promise<KeyInput> {
+    const [current] = await this.resolveKeys(table, [key], options);
+    return current ?? key;
+  }
+  resolveKeys(
+    table: string,
+    keys: readonly KeyInput[],
+    options?: CallOptions,
+  ): Promise<KeyInput[]> {
+    return notImplemented("resolveKeys", table, keys, options);
+  }
+  mergeKey(table: string, from: KeyInput, to: KeyInput, options?: CallOptions): Promise<void> {
+    return notImplemented("mergeKey", table, from, to, options);
   }
 }
 export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
@@ -792,6 +819,12 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
         ),
       )
     ).value as SchemaCatalog;
+  }
+  onKeyChanges(
+    listener: (changes: readonly KeyChange[]) => void,
+    options?: KeyChangeOptions,
+  ): Promise<() => Promise<void>> {
+    return notImplemented("onKeyChanges", listener, options);
   }
   /** Detached caller-owned metadata, against the default SQL session's catalog. */
   async describeCatalog(options: CallOptions = {}): Promise<CatalogDescription> {

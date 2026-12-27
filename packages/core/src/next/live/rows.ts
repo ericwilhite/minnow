@@ -2,6 +2,7 @@ import { dateMilliseconds } from "../../date-value.js";
 /** Decoder-neutral result reconciliation. The live store binds this to its external store and lossless
  * result decoder. Explicit resets never invent identity continuity across a missing history.
  */
+import type { KeyChange } from "../owner/api.js";
 import type { ByteBudget } from "../storage/extents.js";
 import { liveBinaryCapacity, liveBinaryView } from "./binary.js";
 import { MemoryAdmissionError, bigintBytes, stringBytes } from "../memory-values.js";
@@ -10,13 +11,11 @@ export type LiveKey = string | number | boolean | bigint | Date;
 export type LiveKeyOf<R extends object> = {
   [K in keyof R]-?: R[K] extends LiveKey ? K : never;
 }[keyof R];
-export interface KeyChange {
+/** A key change as the reconciler reads it, with the row links a native source knows. */
+export interface RowKeyChange extends KeyChange {
   readonly kind?: "update" | "delete";
   readonly fromRowId?: number;
   readonly toRowId?: number;
-  readonly table: string;
-  readonly from: LiveKey | readonly LiveKey[];
-  readonly to: LiveKey | readonly LiveKey[];
 }
 export type RowChange<R> =
   | { readonly type: "insert"; readonly row: R; readonly index: number }
@@ -51,6 +50,7 @@ export interface RowsSnapshot<R> {
   readonly patch: RowsPatch<R>;
   readonly reset: boolean;
   readonly version: number;
+  /** Rekeys and merges committed since the previous result, in commit order. */
   readonly keyChanges: readonly KeyChange[];
 }
 
@@ -250,7 +250,7 @@ type FastApply = (
   version: number,
   delivery: {
     readonly reset?: boolean;
-    readonly keyChanges?: readonly KeyChange[];
+    readonly keyChanges?: readonly RowKeyChange[];
     readonly measured?: MeasuredLiveRows;
     readonly columns?: readonly string[];
   },
@@ -265,7 +265,7 @@ export function applyLiveRowsMeasured<R extends object>(
   version: number,
   delivery: {
     readonly reset?: boolean;
-    readonly keyChanges?: readonly KeyChange[];
+    readonly keyChanges?: readonly RowKeyChange[];
     readonly measured?: MeasuredLiveRows;
     readonly columns?: readonly string[];
   },
@@ -318,7 +318,7 @@ export class LiveRows<R extends object> {
   apply(
     input: readonly R[],
     version: number,
-    delivery: { readonly reset?: boolean; readonly keyChanges?: readonly KeyChange[] } = {},
+    delivery: { readonly reset?: boolean; readonly keyChanges?: readonly RowKeyChange[] } = {},
   ): RowsSnapshot<R> {
     return this.#apply(input, version, delivery);
   }
@@ -327,7 +327,7 @@ export class LiveRows<R extends object> {
     version: number,
     delivery: {
       readonly reset?: boolean;
-      readonly keyChanges?: readonly KeyChange[];
+      readonly keyChanges?: readonly RowKeyChange[];
       readonly measured?: MeasuredLiveRows;
       readonly columns?: readonly string[];
     },
