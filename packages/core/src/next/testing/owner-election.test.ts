@@ -6,7 +6,7 @@
  * across real tabs.
  */
 import fc from "fast-check";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   BARRIER_RESOLUTION_STATES,
   BROKER_RESTART_STATES,
@@ -27,6 +27,7 @@ import { OwnerConnector, type OwnerHandle, type StartOwner } from "../owner/conn
 import {
   BROKER_PROTOCOL,
   LIVENESS_IDLE_RELEASE_MS,
+  helloTiming,
   hostLockName,
   ownerLockName,
   skewChannelName,
@@ -3633,6 +3634,13 @@ describe("generated: tabs of different builds share one owner", () => {
    * newest build that is open hosts, and one that shares no protocol with an older one, or does
    * not work beside its version of the app, ends it.
    */
+  const { boundMs } = helloTiming;
+  beforeAll(() => {
+    helloTiming.boundMs = 1_000;
+  });
+  afterAll(() => {
+    helloTiming.boundMs = boundMs;
+  });
   const skew = fc.constantFrom(
     "one engine",
     "rising engines",

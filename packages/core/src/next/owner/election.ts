@@ -203,6 +203,11 @@ export const STEP_DOWN_DRAIN_MS = 500;
 /** How long a client waits for `welcome` before abandoning the connection and starting over. */
 export const HANDSHAKE_TIMEOUT_MS = 5_000;
 /**
+ * How long an owner keeps a connection that has not said `hello`: longer than its client waits for
+ * the answer. A tab that closed, or gave up, before the port reached it says nothing. Shorter in tests.
+ */
+export const helloTiming = { boundMs: 2 * HANDSHAKE_TIMEOUT_MS };
+/**
  * Short handshake probe timeout when the broker hands back a port to an owner already proven
  * silent past `SILENT_PROBES_LIMIT`: lets a live owner whose old port dropped welcome at once,
  * without spinning 3 × `HANDSHAKE_TIMEOUT_MS` (15 s) against a remote hung owner. It does not

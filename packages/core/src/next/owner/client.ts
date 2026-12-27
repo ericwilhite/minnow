@@ -110,7 +110,7 @@ import {
 } from "./sequence.js";
 import { recyclingFrame } from "./recycling-frame.js";
 import { ENGINE_VERSION } from "./engine-version.js";
-import { postOwnedMessage, type ProtocolPort } from "./local-port.js";
+import { leave, postOwnedMessage, type ProtocolPort } from "./local-port.js";
 
 /** Maximum SQL text length eligible for the client's idle session-0 column-metadata cache. */
 const MAX_CACHED_TEXT_SQL_LENGTH = 4096;
@@ -1128,11 +1128,11 @@ export class ProtocolClient {
 
   #open(port: ProtocolPort, signal?: AbortSignal): Promise<Welcome> {
     if (this.#replaced !== null) {
-      port.close();
+      leave(port);
       return Promise.reject(this.#replaced);
     }
     if (this.#superseded !== null) {
-      port.close();
+      leave(port);
       return Promise.reject(this.#superseded);
     }
     // Releases name the old connection's streams, which ended with it.
@@ -1158,7 +1158,7 @@ export class ProtocolClient {
       // Refuse before registering a listener on the signal, which would keep a closed client
       // reachable.
       this.#port = null;
-      port.close();
+      leave(port);
       const refused = new OwnerUnreachableError("the owner did not answer the handshake");
       // Formatted now: V8 keeps an unformatted stack's receivers, this client among them, for as
       // long as the caller keeps the error.
@@ -1170,7 +1170,7 @@ export class ProtocolClient {
         if (this.#port !== port || this.#welcome === null) return;
         this.#welcome = null;
         this.#port = null;
-        port.close();
+        leave(port);
         reject(formatted(new OwnerUnreachableError("the owner did not answer the handshake")));
       };
       ownedOrNone(signal)?.addEventListener("abort", onAbort, { once: true });

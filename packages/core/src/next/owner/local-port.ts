@@ -49,6 +49,12 @@ export interface ProtocolPort {
   close(): void;
 }
 
+/** Gives up a connection. Without the word, its owner would serve it until the owner ends. */
+export function leave(port: ProtocolPort): void {
+  port.postMessage({ t: "bye" });
+  port.close();
+}
+
 interface Delivery {
   readonly port: LocalPort;
   readonly data: unknown;

@@ -107,7 +107,7 @@ import {
   type SkewSignal,
 } from "./election.js";
 import { ChannelPort } from "./channel-port.js";
-import type { ProtocolPort } from "./local-port.js";
+import { leave, type ProtocolPort } from "./local-port.js";
 import { SilenceWatch } from "../silence.js";
 import {
   ClientClosedError,
@@ -893,8 +893,7 @@ export class OwnerConnector {
           !this.#client.gaveUp &&
           !this.#fresh
         ) {
-          answer.port.postMessage({ t: "bye" });
-          answer.port.close();
+          leave(answer.port);
           this.#status = "connected";
           this.#disarmUnresponsive();
           // The next deadline counts from now, with the backoff the rounds have reached: a resume
@@ -1266,8 +1265,7 @@ export class OwnerConnector {
       const abandon = () => {
         settle();
         // An owner that opened its end meanwhile ends the connection.
-        port.postMessage({ t: "bye" });
-        port.close();
+        leave(port);
       };
       const none = () => {
         abandon();
@@ -1420,8 +1418,7 @@ export class OwnerConnector {
       }
       // A second answer to a request already answered: its connection is not wanted.
       if (message.t === "port") {
-        message.port.postMessage({ t: "bye" });
-        message.port.close();
+        leave(message.port);
       }
     }
   }
