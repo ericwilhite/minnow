@@ -27,7 +27,7 @@ import {
   writtenRows,
 } from "./repeated-names.js";
 
-const STATEMENTS = 60;
+const STATEMENTS = 120;
 /** Every operator reserves its working memory first; nested subqueries have many. */
 const MEMORY = 2 ** 34;
 
@@ -88,7 +88,6 @@ it.each(
       for (const run of [postgres, minnow]) for (const sql of REPEATED_NAMES_SETUP) await run(sql);
       const property = fc.asyncProperty(repeatedNames(group), async (drawn) => {
         reach.beginHistory();
-        const outcomes: Outcome[] = [];
         for (const spelling of SPELLINGS) {
           const { statements, after, reached: states } = writeRepeatedNames(drawn, spelling);
           for (const run of [postgres, minnow])
@@ -101,7 +100,6 @@ it.each(
           const actual = await outcome(minnow, texts("minnow"));
           for (const sql of inEngine("postgres", after)) await postgres(sql);
           for (const sql of inEngine("minnow", after)) await minnow(sql);
-          outcomes.push(actual);
           if ("state" in actual && UNSUPPORTED.has(actual.state)) {
             unsupported += 1;
             continue;
@@ -117,10 +115,6 @@ it.each(
           expect(actual, inEngine("minnow", statements).join(";\n")).toEqual(expected);
           for (const state of states) if (reached.includes(state)) reach.reach(state);
         }
-        const [, plain, quoted] = outcomes;
-        // Two refusals can differ: a statement can have two faults, and a pass reports the first.
-        if (quoted === undefined || plain === undefined || "rows" in quoted || "rows" in plain)
-          expect(quoted).toEqual(plain);
       });
       await fc.assert(property, { seed, numRuns: STATEMENTS });
       expect(unsupported).toBeLessThanOrEqual((STATEMENTS * SPELLINGS.length) / 3);

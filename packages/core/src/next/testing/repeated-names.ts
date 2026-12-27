@@ -91,6 +91,8 @@ export interface Query {
 
 const JOINS = ["JOIN", "JOIN", "LEFT JOIN", ",", "USING", "LATERAL", "LEFT LATERAL"] as const;
 const ALIASES = ["p", "c", "Mix"] as const;
+const oneOf = <T>(values: readonly T[]): fc.Arbitrary<T> =>
+  fc.nat({ max: values.length - 1 }).map((index) => values[index] as T);
 const OUTPUTS = ["Id", "n", "N"] as const;
 
 const REFERENCES = {
@@ -154,7 +156,7 @@ function queries(depth: number): fc.Arbitrary<Query> {
     table: fc.nat({ max: 7 }),
     reads: fc.boolean(),
     alias: aliases,
-    join: fc.constantFrom(...JOINS),
+    join: oneOf(JOINS),
     on: fc.oneof({ weight: 4, arbitrary: compare }, { weight: 1, arbitrary: condition }),
     derived: some(7),
   });
@@ -260,19 +262,17 @@ export interface Drawn {
   readonly alias: number;
   readonly value: Reference;
 }
-/** A CTE is planned once for each reader, so a statement of many queries tests the planner's limits. */
-const MOST_QUERIES = 14;
-const queriesOf = (drawn: Drawn): number =>
-  writeRepeatedNames(drawn, "mixed").statements.reduce((count, statement) => {
-    const sql = typeof statement === "string" ? statement : statement.minnow;
-    return Math.max(count, sql.split("SELECT").length - 1);
-  }, 0);
+/** The queries of a statement to plan. More test the planner's limits, not its names. */
+const MOST_PLANNED = 16;
 export const repeatedNames = (group: PlaceGroup): fc.Arbitrary<Drawn> =>
   fc
     .record({
-      place: fc.constantFrom<Place>(...REPEATED_NAME_PLACES[group]),
+      place: oneOf<Place>(REPEATED_NAME_PLACES[group]),
       query: fc.oneof(
-        ...[1, 2, 3, 4].map(queries),
+        queries(1),
+        queries(2),
+        queries(3),
+        queries(4),
         readsFromInside,
         readsFromInsideOne,
         readsFromInsideOne,
@@ -280,7 +280,7 @@ export const repeatedNames = (group: PlaceGroup): fc.Arbitrary<Drawn> =>
       alias: aliases,
       value: reference,
     })
-    .filter((drawn) => queriesOf(drawn) <= MOST_QUERIES);
+    .filter((drawn) => writeRepeatedNames(drawn).planned <= MOST_PLANNED);
 
 /** One statement, or how each engine writes it. */
 export type Statement = string | { readonly minnow: string; readonly postgres: string };
@@ -288,6 +288,8 @@ export interface RepeatedNames {
   readonly statements: readonly Statement[];
   /** What removes the objects the statements made. */
   readonly after: readonly Statement[];
+  /** How many queries it has, with those of a CTE once more for each reader of it. */
+  readonly planned: number;
   /** What the statement is, for the declared reach. */
   readonly reached: ReadonlySet<string>;
 }
@@ -314,6 +316,8 @@ interface Cte {
   readonly reads: ReadonlySet<string>;
   /** How many sources read it. */
   uses: number;
+  /** How many queries are planned for each of them. */
+  readonly planned: number;
 }
 type Ctes = ReadonlyMap<string, Cte>;
 
@@ -326,6 +330,7 @@ const pick = <T>(values: readonly T[], at: number): T => {
 /** Writes what was drawn as SQL. */
 class Writer {
   readonly reached = new Set<string>();
+  planned = 0;
   /** The CTE of each source that reads one. */
   readonly #used: Cte[] = [];
   /** How many queries are around the one being written. */
@@ -406,6 +411,7 @@ class Writer {
     shape: "any" | "value" | "aggregate" | "named" = "any",
   ): { readonly sql: string; readonly columns: readonly string[] } {
     this.#depth += 1;
+    this.planned += 1;
     this.reached.add(`${String(this.#depth)} deep`);
     let cte: Cte | null = null;
     let prefix = "";
@@ -414,13 +420,20 @@ class Writer {
       const name = pick(ALIASES, query.cte.name);
       const reads = new Set<string>();
       const before = this.#used.length;
+      const planned = this.planned;
       this.#ctes.push({ around: outer, reads });
       const body = this.query(query.cte.query, outer, ctes, "named");
       this.#ctes.pop();
       prefix = `WITH ${this.name(name)} AS (${body.sql}) `;
       // The last one is the nearest.
       ctes = new Map([...ctes].filter(([other]) => other !== name));
-      cte = { columns: body.columns, around: outer, reads, uses: 0 };
+      cte = {
+        columns: body.columns,
+        around: outer,
+        reads,
+        uses: 0,
+        planned: this.planned - planned,
+      };
       inBody = this.#used.splice(before);
       ctes = new Map([...ctes, [name, cte]]);
     }
@@ -482,7 +495,7 @@ class Writer {
     }
     this.#depth -= 1;
     // Of a CTE that nothing reads, only the names and types are checked.
-    if (cte === null || cte.uses > 0) this.#used.push(...inBody);
+    if (cte === null || cte.uses > 0) for (const used of inBody) this.#used.push(used);
     else for (const other of inBody) other.uses -= 1;
     return { sql: cte === null || cte.uses > 0 ? prefix + sql : sql, columns };
   }
@@ -555,6 +568,7 @@ class Writer {
   #readsCte(cte: Cte | undefined, outer: Level | null): void {
     if (cte === undefined) return;
     cte.uses += 1;
+    this.planned += cte.planned;
     this.#used.push(cte);
     this.reached.add("a CTE");
     if (cte.reads.size === 0) return;
@@ -648,5 +662,5 @@ export function writeRepeatedNames(
   })();
   writer.reached.add(`place: ${place}`);
   if (writer.reached.has(BETWEEN)) writer.reached.add(`${BETWEEN}: ${place}`);
-  return { statements, after, reached: writer.reached };
+  return { statements, after, planned: writer.planned, reached: writer.reached };
 }
