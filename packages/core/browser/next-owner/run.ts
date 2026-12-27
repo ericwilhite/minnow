@@ -4,7 +4,8 @@
  * spec can drive several real tabs.
  */
 import { elapsedMicros } from "./clock.js";
-import { ProtocolClient, type ClientResult } from "../../dist/next/owner/client.js";
+import type { ClientResult } from "../../dist/next/owner/client.js";
+import { ExportClient } from "../../dist/next/testing/export-client.js";
 import {
   OwnerConnector,
   relayPageLifecycle,
@@ -16,7 +17,7 @@ import type { WireValue } from "../../dist/next/owner/protocol.js";
 
 interface Opened {
   readonly name: string;
-  readonly client: ProtocolClient;
+  readonly client: ExportClient;
   readonly connector: OwnerConnector;
   readonly state: {
     superseded: boolean;
@@ -80,7 +81,7 @@ export async function lockCalls(): Promise<{
 export async function open(name: string, options: OpenOptions = {}): Promise<{ hosting: boolean }> {
   const mobile = options.mobile ?? false;
   const state: Opened["state"] = { superseded: false, worker: null, stepDowns: [] };
-  const client = new ProtocolClient(
+  const client = new ExportClient(
     options.protocol === undefined ? {} : { protocol: options.protocol },
   );
   const connector = new OwnerConnector({
@@ -201,7 +202,7 @@ export async function closeBeforeReady(name: string): Promise<string> {
   );
   const connector = new OwnerConnector({
     database: name,
-    client: new ProtocolClient(),
+    client: new ExportClient(),
     locks: countedLocks,
     openBroker: null,
     startOwner: start,

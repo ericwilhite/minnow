@@ -1096,7 +1096,7 @@ describe("writeColumns client-side columnar packing", () => {
     async (transport) => {
       const owner = await publicOwner();
       const local = transport === "local channel" ? createLocalChannel() : null;
-      let protocol = owner.client;
+      let protocol: ProtocolClient = owner.client;
       if (local !== null) {
         protocol = new ProtocolClient();
         owner.server.accept(local.port2);

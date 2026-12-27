@@ -2,7 +2,7 @@ import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, OWNER_EXPORT_DATA_REACH } from "../../testing/reach.js";
-import { ProtocolClient, type ExportFrame } from "../owner/client.js";
+import { ExportClient, type ExportFrame } from "./export-client.js";
 import { OwnerServer } from "../owner/server.js";
 import { composeEngine } from "../owner/compose.js";
 import { PROTOCOL_VERSION } from "../owner/protocol.js";
@@ -60,7 +60,7 @@ for (const seed of seedsFor("owner-export-real-data", [0xb2ea, 0xb2eb]))
           });
           const server = new OwnerServer(engine, { ownerId: "real", epoch: 1, build: "test" });
           const ports = new MessageChannel(),
-            client = new ProtocolClient();
+            client = new ExportClient();
           const target = vi.spyOn(ResultSink.prototype, "terminalBatchTarget");
           server.accept(ports.port1);
           await client.connect(ports.port2);
@@ -192,7 +192,7 @@ for (const seed of seedsFor("owner-export-dictionaries", [0xb2ec, 0xb2ed]))
         reach.beginHistory();
         const governor = new Governor(8 * 1048576),
           pool = new ReturnPool(governor, 4 * 1048576);
-        const client = new ProtocolClient();
+        const client = new ExportClient();
         let target = 0,
           nextSent = false;
         const firstValues = [`a${String(salt)}`, `水${String(salt)}`],
@@ -298,7 +298,7 @@ for (const seed of seedsFor("owner-export-view-validation", [0xb2ee, 0xb2ef]))
     await fc.assert(
       fc.asyncProperty(fc.integer({ min: 2, max: 32 }), fc.boolean(), async (n, partialFirst) => {
         reach.beginHistory();
-        const client = new ProtocolClient();
+        const client = new ExportClient();
         const ports = peer((message, port) => {
           if (message.t !== "statement") return;
           const whole = new Int32Array(n),
@@ -349,7 +349,7 @@ for (const seed of seedsFor("owner-export-preconnect", [0xb2f0, 0xb2f1]))
     await fc.assert(
       fc.asyncProperty(fc.boolean(), async (close) => {
         reach.beginHistory();
-        const client = new ProtocolClient();
+        const client = new ExportClient();
         let statements = 0;
         const ports = peer((message, port) => {
           if (message.t === "statement") {

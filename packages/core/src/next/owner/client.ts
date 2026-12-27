@@ -109,32 +109,11 @@ import {
   isResendable,
   type StatementKind,
 } from "./sequence.js";
-import { recyclingFrame } from "./recycling-frame.js";
 import { ENGINE_VERSION } from "./engine-version.js";
 import { leave, postOwnedMessage, type ProtocolPort } from "./local-port.js";
 
 /** Maximum SQL text length eligible for the client's idle session-0 column-metadata cache. */
 const MAX_CACHED_TEXT_SQL_LENGTH = 4096;
-
-/** Dedicated views remain valid until release(), including across cancellation/reconnect.
- * release() is idempotent and detaches the frame's typed views permanently. Dictionaries have
- * independent compact storage, shared by this stream's handles, and are not relinquished here.
- */
-export interface ExportFrame {
-  readonly payload: FramePayload;
-  readonly dictionaries: StreamDictionaries;
-  release(): void;
-}
-
-export interface ExportStream {
-  readonly seq: number;
-  readonly columns: Promise<readonly WireColumnMeta[]>;
-  readonly frames: AsyncIterableIterator<ExportFrame>;
-  readonly done: Promise<StatementSummary>;
-  /** Stop iteration normally; only frames not yet handed to the consumer are relinquished. */
-  close(): void;
-  cancel(): void;
-}
 
 export interface ClientResult {
   readonly columns: readonly WireColumnMeta[];
@@ -390,10 +369,6 @@ class CursorQueue {
     });
     this.columns.catch(() => undefined);
   }
-}
-
-class ExportQueue extends CursorQueue {
-  readonly handles = new WeakMap<FramePayload, ExportFrame>();
 }
 
 export interface PreparedInfo {
@@ -1006,21 +981,7 @@ export class ProtocolClient {
             new OutcomeUnknownError("unresponsive", { cause: formatted(cause) }),
           );
           if (pending.cursor !== null) {
-            if (pending.cursor instanceof ExportQueue) {
-              const window =
-                "result" in pending.body
-                  ? pending.body.result.windowBytes
-                  : DEFAULT_RESULT_WINDOW_BYTES;
-              this.#discardExport(
-                pending.cursor,
-                pending.seq,
-                window,
-                pending.sentOn === this.#generation,
-              );
-              pending.cursor.rejectColumns(error);
-            } else {
-              this.#releaseFrames(pending, pending.cursor.frames.takeAll());
-            }
+            this.#releaseFrames(pending, pending.cursor.frames.takeAll());
             pending.cursor.error = error;
             pending.cursor.wake?.();
           }
@@ -1868,123 +1829,6 @@ export class ProtocolClient {
     if (signal.aborted) abort();
   }
 
-  /** Explicit columnar streaming export. Credits return on handout, buffers only on release. */
-  exportStream(
-    sql: string,
-    params: readonly WireValue[] = [],
-    options: { readonly windowBytes?: number; readonly session?: number } = {},
-  ): ExportStream {
-    const queue = new ExportQueue();
-    const window = options.windowBytes ?? DEFAULT_RESULT_WINDOW_BYTES;
-    const { seq, promise } = this.#request(
-      {
-        t: "statement",
-        session: options.session ?? 0,
-        text: sql,
-        prepared: null,
-        knownColumnsVersion: -1,
-        params,
-        result: { windowBytes: window, frameRows: null, wantRows: true, recycle: true },
-      },
-      queue,
-    );
-    const done = promise.then((result) => result.summary);
-    done.catch(() => undefined);
-    const stop = (cancel: boolean) => {
-      queue.stopped = true;
-      this.#discardExport(queue, seq, window);
-      if (cancel) queue.error = new CancelledError();
-      const pending = this.#pending.get(seq);
-      if (pending !== undefined && !pending.sent) {
-        this.#fail(pending, new CancelledError());
-        return;
-      }
-      this.cancel(seq, !cancel);
-      queue.wake?.();
-    };
-    let pulling = false;
-    const frames: AsyncIterableIterator<ExportFrame> = {
-      [Symbol.asyncIterator]() {
-        return this;
-      },
-      next: async (): Promise<IteratorResult<ExportFrame>> => {
-        if (pulling) throw new TypeError("Only one export next() may be pending");
-        pulling = true;
-        try {
-          for (;;) {
-            const frame = queue.frames.take();
-            if (frame !== undefined) {
-              const handle = queue.handles.get(frame);
-              if (!handle) throw new Error("Missing export frame handle");
-              queue.handles.delete(frame);
-              this.#queueRelease(seq, frame.sequence, payloadBytes(frame), window);
-              return { value: handle, done: false };
-            }
-            if (queue.error !== null)
-              throw queue.error instanceof SessionLostError && this.#replaced !== null
-                ? this.#replaced
-                : queue.error;
-            if (queue.stopped || queue.done !== null) return { value: undefined, done: true };
-            await new Promise<void>((resolve) => {
-              queue.wake = resolve;
-            });
-          }
-        } finally {
-          pulling = false;
-        }
-      },
-      return: () => {
-        stop(false);
-        return Promise.resolve({ value: undefined, done: true });
-      },
-    };
-    return {
-      seq,
-      columns: queue.columns,
-      frames,
-      done,
-      close: () => stop(false),
-      cancel: () => stop(true),
-    };
-  }
-
-  #discardExport(queue: ExportQueue, seq: number, window: number, credit = true): void {
-    for (const frame of queue.frames.takeAll()) {
-      const bytes = payloadBytes(frame);
-      queue.handles.get(frame)?.release();
-      queue.handles.delete(frame);
-      if (credit) this.#queueRelease(seq, frame.sequence, bytes, window);
-    }
-  }
-
-  #exportFrame(
-    frame: FramePayload,
-    ids: readonly number[],
-    dictionaries: StreamDictionaries,
-  ): ExportFrame {
-    const port = this.#port,
-      generation = this.#generation;
-    const handle = recyclingFrame(frame, ids, (buffers, transfer) => {
-      // A capability belongs to the connection that issued it. Never route it through reconnect.
-      if (
-        !this.#closed &&
-        port !== null &&
-        this.#port === port &&
-        this.#generation === generation
-      ) {
-        try {
-          port.postMessage({ t: "returnBuffers", through: frame.sequence, buffers }, transfer);
-          return;
-        } catch {
-          /* A lost return is disposal, never a reason to wait or replay on another owner. */
-        }
-      }
-      const live = transfer.filter((buffer) => buffer.byteLength > 0);
-      if (live.length > 0) structuredClone(null, { transfer: live });
-    });
-    return { ...handle, dictionaries };
-  }
-
   /**
    * Declares the liveness lock held, or about to be released (protocol.ts `liveness`). Remembered:
    * a held lock is announced again on every new connection, before its resends.
@@ -2793,16 +2637,7 @@ export class ProtocolClient {
     this.#settle(pending.seq);
     if (pending.abandoned) return; // The caller's original unknown outcome stays terminal.
     if (pending.cursor !== null) {
-      if (pending.cursor instanceof ExportQueue) {
-        const window =
-          "result" in pending.body ? pending.body.result.windowBytes : DEFAULT_RESULT_WINDOW_BYTES;
-        this.#discardExport(
-          pending.cursor,
-          pending.seq,
-          window,
-          pending.sentOn === this.#generation,
-        );
-      } else if (pending.cancelRequested) {
+      if (pending.cancelRequested) {
         // The caller aborted this cursor via AbortSignal: release any buffered unread frames now
         // so they do not stay pinned on the owner if the caller never calls cursor.close().
         const last = pending.cursor.frames.takeAll().at(-1);
@@ -3015,40 +2850,14 @@ export class ProtocolClient {
         // session-0 cursor whose reply does not say it holds the session ran outside a
         // transaction; one issued before a reply that said the session was idle is outside one
         // too, whatever a late reply says (#heldBy).
-        if (
-          pending.cursor !== null &&
-          !(pending.cursor instanceof ExportQueue) &&
-          pending.session !== null
-        ) {
+        if (pending.cursor !== null && pending.session !== null) {
           if (message.holdsSession !== true) {
             if (pending.session === 0) this.#unhold(pending.cursor);
           } else if (pending.session !== 0 || pending.seq > this.#session0.idleThrough)
             this.#hold(pending.cursor, pending.session);
         }
         try {
-          if (pending.cursor instanceof ExportQueue) {
-            const queue = pending.cursor;
-            if (message.frames.length !== (message.bufferIds?.length ?? 0))
-              throw new RangeError("Missing export frame capabilities");
-            for (let i = 0; i < message.frames.length; i++) {
-              const frame = message.frames[i];
-              const ids = message.bufferIds?.[i];
-              if (frame === undefined || ids === undefined)
-                throw new RangeError("Missing export frame");
-              pending.dictionaries.apply(frame, true);
-              queue.handles.set(frame, this.#exportFrame(frame, ids, pending.dictionaries));
-              queue.frames.push(frame);
-            }
-            if (pending.columns !== null || message.t === "done")
-              queue.resolveColumns(pending.columns ?? []);
-            if (queue.stopped) {
-              const window =
-                "result" in pending.body
-                  ? pending.body.result.windowBytes
-                  : DEFAULT_RESULT_WINDOW_BYTES;
-              this.#discardExport(queue, pending.seq, window);
-            }
-          } else for (const frame of message.frames) pending.dictionaries.apply(frame);
+          for (const frame of message.frames) pending.dictionaries.apply(frame);
         } catch (error) {
           // A frame out of order or a broken delta: fail this request, never the handler.
           this.cancel(message.seq);
@@ -3068,18 +2877,16 @@ export class ProtocolClient {
         }
         const last = message.frames.at(-1);
         if (pending.cursor !== null) {
-          if (!(pending.cursor instanceof ExportQueue)) {
-            if (!pending.cursor.stopped) {
-              for (const frame of message.frames) pending.cursor.frames.push(frame);
-            } else if (last !== undefined) {
-              // Frames that arrived after a stopped cursor (e.g. abort followed by close) will
-              // never be read by the caller: release them immediately on the owner.
-              const window =
-                "result" in pending.body
-                  ? pending.body.result.windowBytes
-                  : DEFAULT_RESULT_WINDOW_BYTES;
-              this.#queueRelease(message.seq, last.sequence, window, window);
-            }
+          if (!pending.cursor.stopped) {
+            for (const frame of message.frames) pending.cursor.frames.push(frame);
+          } else if (last !== undefined) {
+            // Frames that arrived after a stopped cursor (e.g. abort followed by close) will
+            // never be read by the caller: release them immediately on the owner.
+            const window =
+              "result" in pending.body
+                ? pending.body.result.windowBytes
+                : DEFAULT_RESULT_WINDOW_BYTES;
+            this.#queueRelease(message.seq, last.sequence, window, window);
           }
           if (message.frames.length > 0) pending.handedOut = true;
           if (message.t === "rows") this.#releaseWatermark(pending);
