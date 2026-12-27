@@ -3081,6 +3081,8 @@ export const MUTABLE_KEYS_LIVE_REACH = [
   "power loss",
   "told by the next owner",
   "forwarding turned off",
+  "more than eight keys retired in one commit",
+  "reset with key changes",
 ] as const;
 
 /** next/testing/mutable-keys-off-pglite.test.ts: what PostgreSQL was asked with forwarding off. */

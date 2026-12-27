@@ -42,21 +42,26 @@ it.each([
     "5,6 | 5,5,6 | 5",
   ],
 ] as const)("%s is whole or absent after a crash at any write", async (_, work, after) => {
-  /** The writes from the first of `work` on, and the state that a crash at one of them leaves. */
+  /** How many writes `work` makes, and the state that a crash at its write `at` leaves. */
   const attempt = async (
-    crash: "killAtStep" | "crashAtStep",
-    at: number | undefined,
-  ): Promise<{ readonly from: number; readonly to: number; readonly left: string }> => {
-    const disk = new SimDisk(at === undefined ? {} : { seed: at + 1, [crash]: at });
+    crash: "killAtStep" | "crashAtStep" | null,
+    at = 0,
+    seed = 1,
+  ): Promise<{ readonly writes: number; readonly left: string }> => {
+    // The disk reads the step of the crash at each write. It is set when `work` starts, as the
+    // statements before it do not make the same number of writes every time.
+    const options: { seed: number; killAtStep?: number; crashAtStep?: number } = { seed };
+    const disk = new SimDisk(options);
     const backend = new SimBackend(disk);
     const db = await MinnowDatabase.open({ backend });
     for (const sql of SETUP) await db.execute(sql);
     const from = disk.steps;
+    if (crash !== null) options[crash] = from + at;
     const answer = await work(db).then(
       () => "done",
       () => "failed",
     );
-    const to = disk.steps;
+    const writes = disk.steps - from;
     // What was answered is stored.
     if (disk.crashes === 0) disk.powerLoss();
     await db.close().catch(() => undefined);
@@ -66,15 +71,17 @@ it.each([
     expect(await again.checkIntegrity()).toMatchObject({ ok: true, brokenKeyForwards: [] });
     await again.close();
     if (answer === "done") expect(left).toBe(after);
-    return { from, to, left };
+    return { writes, left };
   };
-  const whole = await attempt("killAtStep", undefined);
+  const whole = await attempt(null);
   expect(whole.left).toBe(after);
-  expect(whole.to).toBeGreaterThan(whole.from);
+  expect(whole.writes).toBeGreaterThan(0);
   const left = new Set<string>();
-  for (let at = whole.from; at < whole.to; at++)
-    for (const crash of ["killAtStep", "crashAtStep"] as const)
-      left.add((await attempt(crash, at)).left);
+  for (let at = 0; at < whole.writes; at++) {
+    left.add((await attempt("killAtStep", at)).left);
+    // Chance decides how much of a write outlives a power loss.
+    for (let seed = 1; seed <= 6; seed++) left.add((await attempt("crashAtStep", at, seed)).left);
+  }
   expect([...left].sort()).toEqual([BEFORE, after].sort());
 });
 

@@ -682,6 +682,41 @@ describe("swaps, shifts and keys that change hands", () => {
   });
 });
 
+describe.each([
+  ["a plain parent", "", false],
+  ["a parent that references itself", " REFERENCES p (id)", false],
+  ["a trigger on the child", "", true],
+] as const)("children keyed by their reference, beside %s", (_, self, trigger) => {
+  describe.each(["", " ON UPDATE CASCADE", " NOT ENFORCED"])("REFERENCES p (id)%s", (reference) => {
+    it.each([
+      ["swap", "CASE id WHEN 7 THEN 9 ELSE 7 END", [9, 7]],
+      ["shift", "id + 2", [9, 11]],
+    ] as const)("follow a %s", async (_name, next, [first, second]) => {
+      await run(
+        `CREATE TABLE p (id INTEGER PRIMARY KEY, up INTEGER${self})`,
+        `CREATE TABLE d (r INTEGER REFERENCES p (id)${reference}, line INTEGER, v INTEGER,
+          PRIMARY KEY (r, line))`,
+        "CREATE TABLE seen (v INTEGER, r INTEGER)",
+        ...(trigger
+          ? [
+              `CREATE TRIGGER t AFTER UPDATE ON d FOR EACH ROW BEGIN
+                INSERT INTO seen VALUES (NEW.v, NEW.r); END`,
+            ]
+          : []),
+        "INSERT INTO p VALUES (7, NULL), (9, 7)",
+        "INSERT INTO d VALUES (7, 3, 1), (9, 3, 2)",
+        `UPDATE p SET id = ${next}`,
+      );
+      const moved = [
+        [1, first],
+        [2, second],
+      ];
+      expect(await rows("SELECT v, r FROM d ORDER BY v")).toEqual(moved);
+      expect(await rows("SELECT v, r FROM seen ORDER BY v")).toEqual(trigger ? moved : []);
+    });
+  });
+});
+
 describe("a child key that contains its reference", () => {
   beforeEach(() =>
     run(
@@ -715,6 +750,28 @@ describe("a child key that contains its reference", () => {
     await run("UPDATE c SET line = CASE line WHEN 2 THEN 3 ELSE 2 END");
     expect(await db.resolveKey("c", [-1, 2])).toEqual([9, 3]);
     expect(await rows("SELECT v FROM c WHERE id = -1 AND line = 2")).toEqual([[20]]);
+  });
+
+  it("reaches the row that an upsert by the old key inserts after its parent was rekeyed again", async () => {
+    await run("DELETE FROM g", "DELETE FROM c", "UPDATE p SET id = 10 WHERE id = 9");
+    expect(
+      await db.resolveKeys("c", [
+        [-1, 2],
+        [9, 2],
+      ]),
+    ).toEqual([
+      [10, 2],
+      [10, 2],
+    ]);
+    for (const v of [5, 6])
+      await run(
+        `INSERT INTO c VALUES (-1, 2, ${String(v)}) ON CONFLICT (id, line) DO UPDATE SET v = excluded.v`,
+      );
+    await db.upsert("c", [{ id: -1, line: 2, v: 7 }]);
+    expect(await rows("SELECT * FROM c")).toEqual([[10, 2, 7]]);
+    expect(await rows("SELECT v FROM c WHERE id = -1 AND line = 2")).toEqual([[7]]);
+    await run("DELETE FROM c WHERE id = -1 AND line = 2");
+    expect(await rows("SELECT * FROM c")).toEqual([]);
   });
 });
 
