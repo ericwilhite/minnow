@@ -195,7 +195,7 @@ it.each(seedsFor("next-shared-rows", [0x5a01, 0x5a02]))(
     // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver below
     const { append } = WorkQueue.prototype;
     let reads = 0,
-      written = false as boolean;
+      spilled = 0;
     /** The first batch of rows that finds no memory. */
     let full = Infinity;
     const batches = new WeakMap<WorkQueue, number>();
@@ -210,7 +210,7 @@ it.each(seedsFor("next-shared-rows", [0x5a01, 0x5a02]))(
     });
     vi.spyOn(CteRows.prototype, "read").mockImplementation(function (this: CteRows, ...args) {
       reads++;
-      if (this.spilledBytes > 0) written = true;
+      spilled += this.spilledBytes;
       return read.apply(this, args);
     });
     await fc.assert(
@@ -235,7 +235,7 @@ it.each(seedsFor("next-shared-rows", [0x5a01, 0x5a02]))(
             sql = `WITH n AS (${over}) ${sql}`;
           } else sql = `WITH m AS (${source}),n AS (${over}) ${sql}`;
           reads = 0;
-          written = false;
+          spilled = 0;
           full = memory;
           let result;
           try {
@@ -259,7 +259,8 @@ it.each(seedsFor("next-shared-rows", [0x5a01, 0x5a02]))(
           if (reads < 2) return;
           reach.reach(`${rows.name} kept`);
           if (how.hurried) reach.reach("stops and resumes");
-          if (written) reach.reach(memory === 0 ? "all on scratch pages" : "some on scratch pages");
+          if (spilled > 0)
+            reach.reach(memory === 0 ? "all on scratch pages" : "some on scratch pages");
         },
       ),
       {
