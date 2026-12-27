@@ -83,5 +83,8 @@ export const simpleScalarFunctionMeta: ReadonlyMap<string, SimpleScalarFunctionM
   ["TO_TIMESTAMP", { minArgs: 1, maxArgs: 2, returns: "datetime" }],
   ["MAKE_DATE", { minArgs: 3, maxArgs: 3, returns: "date" }],
   ["MAKE_TIMESTAMP", { minArgs: 6, maxArgs: 6, returns: "datetime" }],
+  /** `date_add(value, interval)` as written; a third argument names a time zone. */
+  ["MINNOW_DATE_ADD", { minArgs: 2, maxArgs: 3, returns: "datetime" }],
+  ["DATE_SUBTRACT", { minArgs: 2, maxArgs: 3, returns: "datetime" }],
   ["AGE", { minArgs: 2, maxArgs: 2, returns: "interval" }],
 ]);

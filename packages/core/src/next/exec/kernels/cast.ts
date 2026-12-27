@@ -23,13 +23,15 @@ import {
   INT64_MAX,
   INT64_MIN,
   MICROS_PER_DAY,
+  samePhysicalType,
+} from "../../types.js";
+import {
   applyDecimalTypmod,
   decimalToFloat,
   safeDecimalToFloat,
   floatToDecimal,
   roundDecimalCoefficient as roundCoefficient,
-  samePhysicalType,
-} from "../../types.js";
+} from "../../numeric.js";
 import { sqlTypeOf } from "../../ir/functions.js";
 import {
   DATE_NEG_INFINITY,

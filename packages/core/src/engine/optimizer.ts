@@ -11493,6 +11493,16 @@ function referencedOutputAliases(
     // except that unqualified multi-source references stay unprovable.
     visit(order.expression);
   }
+  // Lowering still binds these subqueries to the outputs of the source.
+  const checked: StructuredOuterRef[] = [];
+  for (const discarded of discardedExistsOf(block))
+    collectOutsideReferences(discarded, new Set(), [], checked);
+  for (const { reference, source: written, field } of checked) {
+    const [qualifier, column] = written?.parts ?? reference.split(".");
+    if (field?.qualifier === source.alias) return undefined;
+    if (column === undefined) referenced.add(qualifier ?? "");
+    else if (qualifier === source.alias) referenced.add(column);
+  }
   return state.provable ? referenced : undefined;
 }
 

@@ -59,6 +59,7 @@ import {
 } from "./snapshot-import-outcome.js";
 import { fullStorageTiming, notBefore } from "./full-storage-timing.js";
 import { OwnerServer, type ServerPort } from "./server.js";
+import { defaultMemoryLimitBytes } from "./memory-limit.js";
 import { MIN_PROTOCOL_VERSION, PROTOCOL_VERSION } from "./protocol.js";
 import {
   startOwnerHost,
@@ -67,25 +68,7 @@ import {
   type OwnerHostDeps,
   type StorageFullWatch,
 } from "./host.js";
-/** The default owner memory cap (256 MiB). Never an unbounded/null fallback. */
-export const DEFAULT_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
-
-/**
- * The owner memory cap when `memoryLimitBytes` is omitted. `DEFAULT_MEMORY_LIMIT_BYTES` unless the
- * platform reports a low-memory device (`navigator.deviceMemory`, in GiB; Chromium reports it in
- * windows and workers, rounded to 0.25–8): 64 MiB at 2 GiB or less, 128 MiB at 4 GiB or less, so a
- * phone keeps headroom for the page and the JavaScript heap. Without the report (Node, Firefox,
- * Safari) it is `DEFAULT_MEMORY_LIMIT_BYTES`.
- */
-export function defaultMemoryLimitBytes(
-  deviceMemory: unknown = (globalThis as { navigator?: { deviceMemory?: unknown } }).navigator
-    ?.deviceMemory,
-): number {
-  if (typeof deviceMemory !== "number" || !(deviceMemory > 0)) return DEFAULT_MEMORY_LIMIT_BYTES;
-  if (deviceMemory <= 2) return 64 * 1024 * 1024;
-  if (deviceMemory <= 4) return 128 * 1024 * 1024;
-  return DEFAULT_MEMORY_LIMIT_BYTES;
-}
+export { DEFAULT_MEMORY_LIMIT_BYTES, defaultMemoryLimitBytes } from "./memory-limit.js";
 
 /** Default `keyForwardRetentionMs`: 10 days. */
 export const DEFAULT_KEY_FORWARD_RETENTION_MS = 864_000_000;

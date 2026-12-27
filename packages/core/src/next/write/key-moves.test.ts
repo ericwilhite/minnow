@@ -1,5 +1,5 @@
 /**
- * Stored key forwards against a model of the documented rules (docs: guides/changing-keys): an old
+ * Stored key forwards against a model of the documented rules (docs: sql/changing-keys): an old
  * key leads to the row that held it, through later rekeys, swaps and shifts; a retired key is
  * refused; nothing undone is left; and all of it survives a flush, a crash and a reopen.
  */

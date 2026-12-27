@@ -319,6 +319,12 @@ export interface Grant {
    */
   onIdleRequest?(callback: (bytes: number) => void): void;
   /**
+   * The idle memory is not asked back until the task that runs now has ended: a step took or waited
+   * for it and allocates it as soon as its promise is seen. A request that comes meanwhile asks
+   * again after that. It is an end of its own, so a step that fails first keeps nothing.
+   */
+  keepForStep?(): void;
+  /**
    * Its growth may take other holders' idle memory. Only for work that ends by itself: a cursor
    * keeps what it holds until its caller reads on, and a write beside it would then be refused.
    */
@@ -1463,6 +1469,8 @@ class GrantImpl implements Grant {
   reclaiming: Promise<void> | null = null;
   idleRequest: ((bytes: number) => void) | null = null;
   takesIdle = false;
+  /** `keepForStep` until its timer runs: whether a request asked for the idle bytes meanwhile. */
+  stepKeep: { asked: boolean } | null = null;
   constructor(
     readonly governor: Governor,
     readonly label: string,
@@ -1526,6 +1534,7 @@ class GrantImpl implements Grant {
   growRequired(bytes: number): boolean {
     this.governor.assertMutable();
     const grew = this.#grow(bytes, true);
+    if (grew) this.keepForStep();
     this.settleGrowth();
     // A waiter that keeps this grant keeps these bytes too: its bound is judged again.
     if (grew) this.governor.creditMoved(this);
@@ -1601,6 +1610,16 @@ class GrantImpl implements Grant {
 
   onReclaimRequest(callback: (bytes: number, required?: boolean) => unknown): void {
     this.reclaim = callback;
+  }
+
+  keepForStep(): void {
+    if (this.closed || this.stepKeep !== null) return;
+    const keep: { asked: boolean } = { asked: false };
+    this.stepKeep = keep;
+    setTimeout(() => {
+      this.stepKeep = null;
+      if (keep.asked) this.release(0);
+    }, 0);
   }
 
   onIdleRequest(callback: (bytes: number) => void): void {
@@ -3954,6 +3973,10 @@ export class Governor implements MemoryGovernor {
   /** Reclaim is serialized per holder; two readers must never spill the same store concurrently. */
   #ask(grant: GrantImpl, bytes: number, required = false): void | Promise<void> {
     if (grant.reclaiming !== null) return grant.reclaiming;
+    if (grant.stepKeep !== null) {
+      grant.stepKeep.asked = true;
+      return;
+    }
     const work = grant.reclaim?.(bytes, required);
     if (!(work instanceof Promise)) return;
     const pending = work.then(
@@ -3988,7 +4011,9 @@ export class Governor implements MemoryGovernor {
     const grow = () => {
       check();
       const missing = grant.allocated + bytes - grant.held;
-      return missing <= 0 || (required ? grant.growRequired(missing) : grant.tryGrow(missing));
+      if (missing > 0) return required ? grant.growRequired(missing) : grant.tryGrow(missing);
+      if (required) grant.keepForStep();
+      return true;
     };
     if (grow()) return true;
     for (const holder of [...this.#grants]) {

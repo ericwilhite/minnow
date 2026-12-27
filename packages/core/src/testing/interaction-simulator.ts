@@ -475,9 +475,9 @@ export interface SimulationDriver {
   listedGap?(error: unknown): string | null;
   readonly faults?: SimulatedFaults;
   /**
-   * Whether a rekey leaves a forward from each key it retires. False is PostgreSQL's behaviour
-   * and Minnow 1.0's: the old key names nothing at once and may be inserted again. Default true
-   * for backward-compatible plan generation.
+   * Whether a rekey leaves a forward from each key it retires (docs: sql/changing-keys). False is
+   * PostgreSQL's behaviour, `keyForwardRetentionMs: 0`: the old key names nothing at once and may
+   * be inserted again. Default true.
    */
   readonly keyForwarding?: boolean;
   /**
@@ -527,6 +527,8 @@ export const INTERACTION_REACH_STATES = [
   "rekey-refused",
   /** A retired key read back on another connection. */
   "retired-key-read",
+  /** An upsert on another unique column that was refused for its retired key. */
+  "retired-key-proposed",
   /** An upsert refused on a unique value its conflict target does not cover. */
   "unique-refused",
   /** An accepted ADD or DROP COLUMN on a table holding rows. */
@@ -2340,8 +2342,8 @@ interface ModelTable {
   readonly definition: PlanTable;
   readonly rows: Map<number, PlanRow>;
   /**
-   * Retired key to the key its row moved to, one step per rekey, never rewritten. A retired key
-   * names the row at the end of its chain, stays reserved, and outlives the row it led to.
+   * Retired key to the key its row has now, or had when it was deleted: a rekey moves the ends
+   * that are at the row. A retired key stays reserved, and outlives the row it led to.
    */
   readonly forwards: Map<number, number>;
 }
@@ -2406,17 +2408,9 @@ class ShadowModel {
     }
   }
 
-  /** The current key a key names: itself, or the end of the chain of forwards it starts. */
+  /** The current key a key names: itself, or the key that its row moved to. */
   resolve(name: string, key: number): number {
-    const forwards = this.table(name).forwards;
-    let current = key;
-    const visited = new Set<number>([key]);
-    for (;;) {
-      const next = forwards.get(current);
-      if (next === undefined || visited.has(next)) return current;
-      visited.add(next);
-      current = next;
-    }
+    return this.table(name).forwards.get(key) ?? key;
   }
 
   /** The table whose key a column of `name` holds, if it holds one. */
@@ -2587,8 +2581,8 @@ class ShadowModel {
   /**
    * `UPDATE t SET id = <key>[, assignments] WHERE predicate`. Every matched row moves at once:
    * the new keys must be distinct, free of rows the statement does not move, and not retired.
-   * References to a moved row follow it, all at once, and each key no row holds any more
-   * forwards to the key its row moved to.
+   * References to a moved row follow it, all at once, and so do the keys it had before. Each key
+   * no row holds any more forwards to the key its row moved to.
    */
   rekey(
     name: string,
@@ -2653,10 +2647,14 @@ class ShadowModel {
       this.#restoreRows(saved);
       return refused(refusal);
     }
+    for (const [old, end] of table.forwards) {
+      const to = renamed.get(end);
+      if (to !== undefined) table.forwards.set(old, to);
+    }
     const retired: Array<readonly [number, number]> = [];
     for (const [from, to] of renamed) {
       if (targets.has(from)) continue;
-      // Without forwarding (PostgreSQL, 1.0) the retired key names nothing and is free again.
+      // Without forwarding (PostgreSQL) the retired key names nothing and is free again.
       if (this.keyForwarding) table.forwards.set(from, to);
       retired.push([from, to]);
     }
@@ -2774,8 +2772,9 @@ class ShadowModel {
    * `INSERT ... ON CONFLICT (target) DO UPDATE | DO NOTHING`. A row holding the proposal's
    * non-null target values is updated under its own key, the proposal's key ignored; with no such
    * row the proposal inserts, and any other collision is an error. A targetless `DO NOTHING`
-   * skips a proposal that collides on the key or on any unique constraint. A retired proposal
-   * key names the key its row moved to, whether or not that row still exists.
+   * skips a proposal that collides on the key or on any unique constraint. A retired proposal key
+   * (docs: sql/changing-keys) collides too, also when its row was deleted: the key is no target
+   * here, so it is not followed.
    */
   upsertUnique(
     name: string,
@@ -2784,10 +2783,7 @@ class ShadowModel {
     assignments: readonly UpsertAssignment[] | null,
   ): { count: number; refusal: Refusal } {
     const table = this.table(name);
-    // Like every INSERT ... ON CONFLICT, the proposal's key is followed through its forwards
-    // first: a retired key proposes the row at the key it moved to.
-    const resolved: PlanRow = { ...row, id: this.resolve(name, idOf(row)) };
-    const proposal = this.#stored(name, completeRow(table.definition, resolved));
+    const proposal = this.#stored(name, completeRow(table.definition, row));
     const holderOf = (columns: readonly string[]): PlanRow | undefined =>
       [...table.rows.values()].find((stored) =>
         columns.every((column) => {
@@ -2796,14 +2792,13 @@ class ShadowModel {
         }),
       );
     const inserted = (): { count: number; refusal: Refusal } => {
-      const refusal = this.insert(name, [resolved]);
+      const refusal = this.insert(name, [row]);
       return { count: refusal === undefined ? 1 : 0, refusal };
     };
     if (target === null) {
-      const id = idOf(proposal);
       const collides =
-        table.rows.has(id) ||
-        table.forwards.has(id) ||
+        table.forwards.has(idOf(row)) ||
+        table.rows.has(idOf(row)) ||
         this.uniqueSets(name).some((columns) => holderOf(columns) !== undefined);
       return collides ? { count: 0, refusal: undefined } : inserted();
     }
@@ -4532,6 +4527,7 @@ class PlanRunner {
     const columns = this.#model.columns(interaction.table);
     const before = this.#model.sorted(interaction.table);
     const sql = renderUpsertUnique(interaction, columns);
+    const retired = this.#model.table(interaction.table).forwards.has(idOf(interaction.row));
     const { count, refusal } = this.#model.upsertUnique(
       interaction.table,
       interaction.row,
@@ -4542,6 +4538,7 @@ class PlanRunner {
     const rowsBefore = `\n  model rows before: ${canonicalRows(before, columns)}`;
     if (refusal !== undefined) {
       this.#reach("unique-refused");
+      if (retired) this.#reach("retired-key-proposed");
       this.#expectRefusal(refusal, outcome, "upsert-arbiter: a refused upsert", rowsBefore);
     } else {
       if (outcome.error !== undefined) {

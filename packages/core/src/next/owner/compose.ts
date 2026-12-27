@@ -1807,7 +1807,13 @@ class ComposedSession implements EngineSession {
       throw error;
     }
     const summary = execution.summary;
-    if (uses !== null && (execution.state !== "executed" || summary?.rowCount === 0)) {
+    if (uses !== null && execution.state === "executed" && summary?.rowCount === 0) {
+      for (let frame = execution.results.poll(); frame; frame = execution.results.poll())
+        frame.release();
+      releasePin();
+      return null;
+    }
+    if (uses !== null && execution.state !== "executed") {
       execution.executed.catch(() => undefined);
       execution.cancel(new QueryCancelledError("The key is looked up as an old one"));
       void retiredWith(execution.executed, { execution }).finally(releasePin);
@@ -1948,7 +1954,7 @@ class ComposedSession implements EngineSession {
     return this.#planAt(text, catalog);
   }
 
-  // ---- Statements that name a row by an old key (docs: guides/changing-keys) ----
+  // ---- Statements that name a row by an old key (docs: sql/changing-keys) ----
 
   /** Whether the only key a query names is the primary key it looks its row up by. */
   #findsByKey({ plan }: LoweredQuery, { uses }: KeyUses, catalog: CatalogView): boolean {

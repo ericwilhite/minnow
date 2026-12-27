@@ -3,6 +3,7 @@
  * statement with hooks computes, fires, writes and returns one row before it looks at the next, as
  * PostgreSQL does.
  */
+import type { MaybePromise } from "../access/key-index.js";
 import type { Statement } from "../access/modify.js";
 import type { Grant } from "../memory/governor.js";
 import type { Vector } from "../vector/vector.js";
@@ -24,7 +25,7 @@ export interface RowTriggerHooks {
     event: RowHookEvent,
     oldRow: readonly Vector[] | null,
     newRow: readonly Vector[] | null,
-  ): void;
+  ): MaybePromise<void>;
   /** Runs the AFTER triggers noted, once every row is written. */
   flushAfter(): Promise<void>;
   /** What keeps that memory: the statement's own while it waits, like its query's grants. */

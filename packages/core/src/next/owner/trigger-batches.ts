@@ -127,6 +127,15 @@ export class FreeMemory implements ByteCharge {
   free(bytes: number): void {
     this.grant?.free(bytes);
   }
+  /** Takes over `credit`, which was waited for. */
+  add(credit: Grant, governor: MemoryGovernor): void {
+    if (this.grant === null) {
+      this.grant = credit;
+      return;
+    }
+    governor.transferCredit(credit, this.grant, credit.held);
+    credit.close();
+  }
   close(): void {
     const { grant } = this;
     this.grant = null;

@@ -2264,7 +2264,7 @@ export const CLOSED_DISK_FINGERPRINT_REACH = [
 
 export const LIVE_STORE_BINDING_REACH = [
   "captured options",
-  "unchanged delivery clears notices",
+  "unchanged result repeats no notice",
   "iterator start reset",
   "iterator gap reset",
   "iterator late reset",

@@ -28,6 +28,7 @@ import {
   type KeyForwards,
 } from "../access/key-forwards.js";
 import type { MaybePromise } from "../access/key-index.js";
+import { DURABLE_CODECS } from "../durable-format.js";
 import { StoreCorruptionError } from "../storage-errors.js";
 import { sha256 } from "../hash/sha256.js";
 import { xxHash32 } from "../hash/xxhash32.js";
@@ -56,7 +57,6 @@ import {
 import { readRowColumns } from "./rows.js";
 import type { SnapshotImpl, TableSnapshotImpl, ViewIndex } from "./view.js";
 
-const INLINE_KEY_BYTES = 200;
 /** The most forwards whose keys a statement holds to pass over the rows of a large batch. */
 export const FILTER_FORWARDS = 4096;
 /** Batches up to this many rows look their keys up one by one. */
@@ -105,9 +105,10 @@ const BYTES: PhysicalType = { kind: "bytes" };
 const INT64: PhysicalType = { kind: "int64" };
 
 /** What a ref holds after its table's id: a key, a long key's digest, or a spent one's ordinal. */
-const INLINE = 0;
-const DIGEST = 1;
-const SPENT = 2;
+const {
+  inlineKeyBytes: INLINE_KEY_BYTES,
+  refKind: { key: INLINE, digest: DIGEST, spent: SPENT },
+} = DURABLE_CODECS.keyForwards;
 /** (The ledger's ref has none.) */
 const refKind = (ref: Uint8Array): number => ref[4] ?? INLINE;
 

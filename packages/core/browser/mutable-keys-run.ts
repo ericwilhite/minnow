@@ -108,7 +108,7 @@ export class AppTab {
 
   /** Rows of a query, as plain values. */
   async rows(sql: string, params: readonly number[] = []): Promise<unknown[][]> {
-    return (await this.db.query(sql, params)).tuples() as unknown[][];
+    return (await this.db.query(sql, params)).tuples();
   }
   async run(sql: string, params: readonly number[] = []): Promise<number> {
     return (await this.db.execute(sql, params)).affectedRows ?? 0;

@@ -1,11 +1,13 @@
 /**
  * Differential tests for 1.0 temporal/calendar kernels against PGlite (UTC session):
  * EXTRACT/DATE_PART (date, time, timestamp, timestamptz, interval), date ± int4,
- * MAKE_DATE, MAKE_TIMESTAMP, AGE, DATE_TRUNC(text, interval), TO_CHAR, TO_DATE, TO_TIMESTAMP.
+ * MAKE_DATE, MAKE_TIMESTAMP, AGE, DATE_TRUNC(text, interval), DATE_ADD, DATE_SUBTRACT, TO_CHAR,
+ * TO_DATE, TO_TIMESTAMP.
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createReach } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MemoryBackend } from "../storage/memory-store.js";
@@ -343,6 +345,88 @@ describe("1.0 temporal & calendar kernels vs PGlite", () => {
         }),
     ).rejects.toThrow("0A000");
   });
+
+  it("matches PostgreSQL on DATE_ADD and DATE_SUBTRACT", async () => {
+    await expectSameText(`
+      SELECT
+        id,
+        CAST(date_add(tstz, iv) AS TEXT) AS a,
+        CAST(date_subtract(tstz, iv) AS TEXT) AS s,
+        CAST(date_add(ts, iv) AS TEXT) AS from_ts,
+        CAST(date_subtract(d, iv) AS TEXT) AS from_d,
+        CAST(date_add(d, '1 month') + INTERVAL '1 day' - INTERVAL '1 hour' AS TEXT) AS steps,
+        CAST(date_add(date_subtract(tstz, '1 month'), INTERVAL '1 month') AS TEXT) AS back
+      FROM events WHERE date_add(tstz, '1 day') > '2000-01-01' OR id = 4
+      ORDER BY date_subtract(tstz, iv), id
+    `);
+    await expectSameText("SELECT CAST(date_add('2024-01-31', '1 month') AS TEXT) AS a");
+    await expectSameText("SELECT date_subtract(NULL, INTERVAL '1 day') AS a");
+    for (const fn of ["date_add", "date_subtract"]) {
+      await expectSameSqlState(`SELECT ${fn}(1, INTERVAL '1 day')`, "42883");
+      await expectSameSqlState(`SELECT ${fn}('2024-01-31'::text, INTERVAL '1 day')`, "42883");
+      await expectSameSqlState(`SELECT ${fn}(now(), 5)`, "42883");
+      await expectSameSqlState(`SELECT ${fn}(now())`, "42883");
+      await expectSameSqlState(`SELECT ${fn}('no date', INTERVAL '1 day')`, "22007");
+      await expect(db.query(`SELECT ${fn}(now())`)).rejects.toThrow(
+        `${fn.toUpperCase()} takes 2 to 3 arguments`,
+      );
+      // PostgreSQL adds in the zone of the third argument.
+      await expect(db.query(`SELECT ${fn}(now(), '1 day', 'Europe/Warsaw')`)).rejects.toMatchObject(
+        {
+          sqlState: "0A000",
+          message: `${fn} with a time zone is not supported: every datetime is an instant in UTC`,
+        },
+      );
+    }
+    await expectSameSqlState(
+      "SELECT date_add(TIMESTAMPTZ '294276-12-31 00:00:00+00', INTERVAL '1 year')",
+      "22008",
+    );
+  });
+
+  it.each(seedsFor("temporal-date-add-pglite", [0xda7e]))(
+    "adds and subtracts intervals as PostgreSQL does (seed %i)",
+    async (seed) => {
+      const reach = createReach("date_add and date_subtract", [
+        ...["date_add", "date_subtract"],
+        ...["DATE", "TIMESTAMP", "TIMESTAMPTZ", "an untyped value"],
+        ...["a typed interval", "an untyped interval", "a month with fewer days"],
+      ]);
+      const part = (unit: string, most: number): fc.Arbitrary<string> =>
+        fc.integer({ min: -most, max: most }).map((count) => `${String(count)} ${unit}`);
+      const two = (value: number): string => String(value).padStart(2, "0");
+      await fc.assert(
+        fc.asyncProperty(
+          fc.constantFrom("date_add", "date_subtract"),
+          fc.constantFrom("DATE", "TIMESTAMP", "TIMESTAMPTZ", ""),
+          fc.integer({ min: 1900, max: 2150 }),
+          fc.integer({ min: 1, max: 12 }),
+          fc.constantFrom(1, 15, 28, 29, 30, 31),
+          fc.integer({ min: 0, max: 86_399 }),
+          fc.tuple(part("months", 30), part("days", 40), part("seconds", 200_000)),
+          fc.boolean(),
+          async (fn, type, year, month, day, second, interval, typed) => {
+            reach.beginHistory();
+            const last = new Date(Date.UTC(year, month, 0)).getUTCDate();
+            const hms = [second / 3600, (second / 60) % 60, second % 60].map(Math.floor).map(two);
+            const text = `${String(year)}-${two(month)}-${two(Math.min(day, last))}`;
+            const value = `${type} '${text}${type === "DATE" ? "" : ` ${hms.join(":")}`}'`;
+            const given = `${typed ? "INTERVAL " : ""}'${interval.join(" ")}'`;
+            await expectSameText(
+              `SELECT CAST(${fn}(${value}, ${given}) AS TEXT) AS f, CAST(x.v AS TEXT) AS v
+               FROM (SELECT ${fn}(${value}, ${given}) AS v) AS x
+               WHERE x.v = CAST(${value} AS TIMESTAMPTZ) ${fn === "date_add" ? "+" : "-"} CAST(${given} AS INTERVAL)`,
+            );
+            for (const state of [fn, type === "" ? "an untyped value" : type]) reach.reach(state);
+            reach.reach(typed ? "a typed interval" : "an untyped interval");
+            if (day > 28 && !interval[0].startsWith("0 ")) reach.reach("a month with fewer days");
+          },
+        ),
+        { seed, numRuns: 60 },
+      );
+      reach.assertReached();
+    },
+  );
 
   it.each(seedsFor("temporal-functions-pglite", [74129]))(
     "matches PGlite over randomized calendar operations (seed %i)",

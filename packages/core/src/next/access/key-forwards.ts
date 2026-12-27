@@ -1,6 +1,6 @@
 /**
  * The table of stored key forwards: one row for every retired primary key that still leads to the
- * row which held it (docs: guides/changing-keys).
+ * row which held it (docs: sql/changing-keys).
  *
  * ## A built-in table
  * Its definition and ids are part of the format, not of a database's catalog: `CatalogView.table`

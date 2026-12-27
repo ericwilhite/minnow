@@ -201,12 +201,30 @@ https://www.postgresql.org/docs/18/functions-math.html.
 ## Durable format registry and mixed-version fencing
 
 `durable-format.ts` is the canonical registry of durable wire identities (currently
-`DURABLE_READER_VERSION = 16`, `DURABLE_WRITER_VERSION = 16`, `MANIFEST_FORMAT_VERSION = 19`).
+`DURABLE_READER_VERSION = 17`, `DURABLE_WRITER_VERSION = 17`, `MANIFEST_FORMAT_VERSION = 19`).
 Root slots carry a checksummed pre-fence capability barrier (minimum reader, minimum writer, and
 manifest version) checked before native file creation or any epoch update. Unknown intact formats
 refuse rather than recovering as empty, and raw inner codecs inherit explicit versioned parents.
 Overflow-capable index runs are explicitly discriminated inside the manifest format while short-key
 data blocks keep their exact bytes.
+
+Changed primary keys are stored in one built-in table (id `0x7fffff00`, `format/built-in-tables.ts`,
+constants in `DURABLE_CODECS.keyForwards`), which has no catalog entry of its own. It exists from the
+first change of a key. Row 0 is a ledger: the last ordinal
+given, how far clean-up has been, and the last ordinal whose forward is gone (a subscriber that
+stopped before that one starts over). Every other row is one forward, and the byte after the table
+id in `fromRef` says which kind:
+
+| Kind | Name   | `fromRef` holds                      | Read by                            |
+| ---- | ------ | ------------------------------------ | ---------------------------------- |
+| 0    | key    | the encoded key (up to 200 bytes)    | lookups and the key change stream  |
+| 1    | digest | SHA-256 of a longer key              | the same; the full key is compared |
+| 2    | spent  | the ordinal; a row took the key back | the key change stream only         |
+
+A key that a row took back is not followed any more, but a subscriber that was away must still be
+told of the change, so its forward stays as spent until it expires. Clean-up treats all kinds
+alike. A kind that this build does not know is corruption: the read fails and `checkIntegrity`
+names it. A new kind needs a new reader version.
 
 The 1.0 release starts a new stored-format chain and refuses 0.x data without mutation rather than
 converting it. From the first released 1.0 format onward, every incompatible format bump requires

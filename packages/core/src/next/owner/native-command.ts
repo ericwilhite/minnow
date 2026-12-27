@@ -509,12 +509,16 @@ async function executeNativeCommandAttempt(
     const bound = await parameters.bind(paid.parameters, request.execution.statementTime);
 
     // What a rule builds has the size its row gives it: refused memory, it is computed again from
-    // the start with room for all it asked for (native-rows.ts).
+    // the start with room for all it asked for (native-rows.ts). A room that sufficed is held for the
+    // writer too, which computes the rule once more and cannot start again.
     let ruleRoom = prepared.ruleBytes,
       refusedRoom = 0;
     const ruleCharge: ByteCharge = {
       allocate(bytes) {
-        if (paid.rules.allocate(bytes)) return true;
+        if (paid.rules.allocate(bytes)) {
+          ruleRoom = Math.max(ruleRoom, paid.rules.allocated);
+          return true;
+        }
         refusedRoom = Math.max(refusedRoom, paid.rules.allocated + bytes);
         return false;
       },

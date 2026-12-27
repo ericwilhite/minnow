@@ -1,10 +1,13 @@
 /**
  * A child whose primary key holds its reference gets the key its parent gives it, also one it had
- * before. Only a retired key that a statement sets itself is refused (docs: guides/changing-keys).
+ * before. Only a retired key that a statement sets itself is refused (docs: sql/changing-keys).
  */
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { readSnapshotSummary } from "../format/snapshot.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MemoryBackend } from "../storage/memory-store.js";
+import { SimBackend, SimDisk } from "../storage/sim-disk.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 
 const TRIGGERS = {
   "no trigger": [],
@@ -150,3 +153,70 @@ it("a trigger body may name a key that its statement has just retired, or given 
   await run("UPDATE p SET r = 8 - r WHERE r IN (2, 6)");
   expect(await rows("SELECT * FROM lines")).toEqual(Array.from({ length: 4 }, () => [6, 1]));
 });
+
+it(
+  "expired forwards of every kind are cleared, however often that is interrupted",
+  async () => {
+    let now = Date.UTC(2026, 0, 1);
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const start = now;
+    /** Opens the database again after a crash at write `at` of `compact()`; null: after no crash. */
+    const attempt = async (at: number | null) => {
+      now = start;
+      const options: { seed: number; killAtStep?: number } = { seed: 1 };
+      const disk = new SimDisk(options);
+      const backend = new SimBackend(disk);
+      let store = await MinnowDatabase.open({ backend });
+      for (const sql of [
+        "CREATE TABLE p (r INT PRIMARY KEY)",
+        "CREATE TABLE c (r INT REFERENCES p (r), line INT, PRIMARY KEY (r, line))",
+        "INSERT INTO p VALUES (1), (2), (3), (8), (9)",
+        "INSERT INTO c VALUES (1, 1)",
+        swap,
+        swap,
+        "UPDATE p SET r = 4 WHERE r = 3",
+        "UPDATE p SET r = 5 WHERE r = 4",
+      ])
+        await store.execute(sql);
+      await store.mergeKey("p", 8, 9);
+      const stored = readSnapshotSummary(await store.exportSnapshot()).rowCount;
+      now += 11 * 86_400_000;
+      const from = disk.steps;
+      if (at !== null) options.killAtStep = from + at;
+      await store.compact().catch(() => undefined);
+      const writes = disk.steps - from;
+      await store.close().catch(() => undefined);
+      backend.restart();
+      store = await MinnowDatabase.open({ backend });
+      expect(await store.checkIntegrity()).toMatchObject({ ok: true });
+      await store.compact();
+      const left = readSnapshotSummary(await store.exportSnapshot()).rowCount;
+      // The five changes are gone, and only the record of how many there were stays.
+      expect(stored - left).toBe(FORWARDS);
+      expect((await store.query("SELECT * FROM p ORDER BY r")).tuples()).toEqual([
+        [1],
+        [2],
+        [5],
+        [9],
+      ]);
+      expect((await store.query("SELECT * FROM c")).tuples()).toEqual([[1, 1]]);
+      expect(await store.resolveKeys("p", [3, 4, 8])).toEqual([3, 4, 8]);
+      await store.execute("UPDATE p SET r = 3 WHERE r = 5");
+      expect(await store.resolveKey("p", 5)).toBe(3);
+      expect(await store.checkIntegrity()).toMatchObject({ ok: true });
+      await store.close();
+      return writes;
+    };
+    /** (1, 1), which was given back, and (2, 1) of the child; 3, 4 and 8 of the parent. */
+    const FORWARDS = 5;
+    try {
+      const writes = await attempt(null);
+      expect(writes).toBeGreaterThan(1);
+      // The clean-up comes first; then the tables are written anew, in many more writes.
+      for (let at = 0; at < writes; at += at < 40 ? 1 : 41) await attempt(at);
+    } finally {
+      clock.mockRestore();
+    }
+  },
+  heavyTestTimeout(60_000),
+);

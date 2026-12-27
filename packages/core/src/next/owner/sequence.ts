@@ -132,14 +132,11 @@ export function isResendable(
   request: { readonly t: Request["t"]; readonly session?: number; readonly op?: string },
   defaultSession: DefaultSessionView,
 ): boolean {
+  const idle =
+    request.session === 0 &&
+    defaultSession.transaction === "idle" &&
+    defaultSession.unresolvedControl === 0;
   switch (request.t) {
-    case "prepare":
-      return (
-        request.session === undefined ||
-        (request.session === 0 &&
-          defaultSession.transaction === "idle" &&
-          defaultSession.unresolvedControl === 0)
-      );
     case "subscribe":
     case "keyChangesOpen":
       return true;
@@ -152,23 +149,16 @@ export function isResendable(
       if (request.op === "migrate" || request.op === "reindex" || request.op === "compact")
         return false;
       // Inspection reads session 0 only when no transaction state can have changed.
-      return (
-        request.session === undefined ||
-        (request.session === 0 &&
-          defaultSession.transaction === "idle" &&
-          defaultSession.unresolvedControl === 0)
-      );
+      return request.session === undefined || idle;
+    case "prepare":
+      return request.session === undefined || idle;
     case "begin":
     case "commit":
     case "rollback":
       return false;
     case "statement":
     case "write":
-      return (
-        request.session === 0 &&
-        defaultSession.transaction === "idle" &&
-        defaultSession.unresolvedControl === 0
-      );
+      return idle;
   }
 }
 
@@ -178,10 +168,56 @@ export function isResendable(
  */
 export type StatementKind = PreparedStatementKind | "unknown";
 
-type Token =
-  | { readonly kind: "word"; readonly upper: string }
-  | { readonly kind: "semicolon" }
-  | { readonly kind: "other" };
+const BLANK = /\s+|--[^\n\r]*/uy;
+const WORD = /[A-Za-z_][A-Za-z0-9_]*/uy;
+const DOLLAR_TAG = /\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/uy;
+
+/** The index after what the sticky `pattern` matches at `index`: `index` when it does not. */
+function after(pattern: RegExp, sql: string, index: number): number {
+  pattern.lastIndex = index;
+  return pattern.test(sql) ? pattern.lastIndex : index;
+}
+
+/**
+ * The index after the closing `quote` of the text that starts at `index` (a doubled one is text),
+ * or -1 when nothing closes it.
+ */
+function quoteEnd(sql: string, quote: string, index: number): number {
+  for (;;) {
+    const end = sql.indexOf(quote, index);
+    if (end < 0) return end;
+    if (sql[end + 1] !== quote) return end + 1;
+    index = end + 2;
+  }
+}
+
+/** The same for an escape string, where a backslash escapes and another constant may continue it. */
+function escapeStringEnd(sql: string, index: number): number {
+  while (index < sql.length) {
+    const c = sql[index];
+    if (c === "\\" || (c === "'" && sql[index + 1] === "'")) index += 2;
+    else if (c === "'") {
+      const continued = quoteContinuation(sql, index + 1);
+      if (continued < 0) return index + 1;
+      index = continued + 1;
+    } else index++;
+  }
+  return -1;
+}
+
+/** The index after the bracketed comment that starts at `index`, or -1 when it stays open. */
+function commentEnd(sql: string, index: number): number {
+  let depth = 0;
+  while (index < sql.length) {
+    const opens = sql.startsWith("/*", index);
+    if (opens || sql.startsWith("*/", index)) {
+      depth += opens ? 1 : -1;
+      index += 2;
+      if (depth === 0) return index;
+    } else index++;
+  }
+  return -1;
+}
 
 /**
  * The front end's lexical rules (engine/query.ts `tokenize`, `normalizeSql`), as far as finding
@@ -189,86 +225,39 @@ type Token =
  * line (a line feed or a carriage return); bracketed comments, nested as the front end and
  * PostgreSQL nest them (`/* a /* b * / c * /` is one comment); string
  * literals `'…'` (`''` escapes), `E'…'` (backslash escapes) and `$tag$…$tag$`; quoted identifiers
- * `"…"`, which the front end routes like keywords when they spell one; bare identifiers. Returns
- * null for text the front end would refuse to lex (an unterminated literal or comment).
+ * `"…"`, which the front end routes like keywords when they spell one; bare identifiers.
+ *
+ * The tokens in order: a word or quoted identifier in upper case, anything else as null. Returns
+ * null for a text with a statement separator, and for one the front end would refuse to lex (an
+ * unterminated literal or comment).
  */
-function lex(sql: string): Token[] | null {
-  const tokens: Token[] = [];
+function lex(sql: string): Array<string | null> | null {
+  const tokens: Array<string | null> = [];
   let i = 0;
-  const n = sql.length;
-  while (i < n) {
+  while (i < sql.length) {
     const c = sql[i] ?? "";
-    if (/\s/u.test(c)) {
-      i++;
-    } else if ((c === "E" || c === "e") && sql[i + 1] === "'") {
-      i += 2;
-      for (;;) {
-        if (i >= n) return null;
-        const d = sql[i];
-        if (d === "'" && sql[i + 1] === "'") i += 2;
-        else if (d === "'") {
-          const continued = quoteContinuation(sql, i + 1);
-          if (continued >= 0) {
-            i = continued + 1;
-            continue;
-          }
-          i++;
-          break;
-        } else if (d === "\\") i += 2;
-        else i++;
-      }
-      tokens.push({ kind: "other" });
-    } else if (/[A-Za-z_]/u.test(c)) {
-      const begin = i++;
-      while (i < n && /[A-Za-z0-9_]/u.test(sql[i] ?? "")) i++;
-      tokens.push({ kind: "word", upper: sql.slice(begin, i).toUpperCase() });
-    } else if (c === "'" || c === '"') {
-      i++;
-      let text = "";
-      for (;;) {
-        if (i >= n) return null;
-        if (sql[i] === c && sql[i + 1] === c) {
-          text += c;
-          i += 2;
-        } else if (sql[i] === c) {
-          i++;
-          break;
-        } else text += sql[i++] ?? "";
-      }
-      tokens.push(c === '"' ? { kind: "word", upper: text.toUpperCase() } : { kind: "other" });
-    } else if (c === "$") {
-      const tag = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/u.exec(sql.slice(i));
-      if (tag !== null) {
-        const close = sql.indexOf(tag[0], i + tag[0].length);
-        if (close < 0) return null;
-        i = close + tag[0].length;
+    if (c === ";") return null;
+    let end = sql.startsWith("/*", i) ? commentEnd(sql, i) : after(BLANK, sql, i);
+    if (end === i) {
+      let word = "";
+      if (c === "'") end = quoteEnd(sql, c, i + 1);
+      else if (c === '"') {
+        end = quoteEnd(sql, c, i + 1);
+        word = sql.slice(i + 1, end - 1).replaceAll('""', '"');
+      } else if ((c === "E" || c === "e") && sql[i + 1] === "'") end = escapeStringEnd(sql, i + 2);
+      else if (c === "$") {
+        const tag = sql.slice(i, after(DOLLAR_TAG, sql, i));
+        const close = tag === "" ? i + 1 : sql.indexOf(tag, i + tag.length);
+        end = close < 0 ? close : close + tag.length;
       } else {
-        i++;
-        while (i < n && /\d/u.test(sql[i] ?? "")) i++;
+        end = after(WORD, sql, i);
+        word = sql.slice(i, end);
+        if (end === i) end++;
       }
-      tokens.push({ kind: "other" });
-    } else if (sql.startsWith("--", i)) {
-      i += 2;
-      while (i < n && sql[i] !== "\n" && sql[i] !== "\r") i++;
-    } else if (sql.startsWith("/*", i)) {
-      let depth = 0;
-      do {
-        if (i >= n) return null;
-        if (sql.startsWith("/*", i)) {
-          depth++;
-          i += 2;
-        } else if (sql.startsWith("*/", i)) {
-          depth--;
-          i += 2;
-        } else i++;
-      } while (depth > 0);
-    } else if (c === ";") {
-      tokens.push({ kind: "semicolon" });
-      i++;
-    } else {
-      tokens.push({ kind: "other" });
-      i++;
+      tokens.push(word === "" ? null : word.toUpperCase());
     }
+    if (end < 0) return null;
+    i = end;
   }
   return tokens;
 }
@@ -341,12 +330,9 @@ function classify(text: string): readonly [StatementKind, number] {
   return [kindOf(tokens), tokens?.length ?? 0];
 }
 
-function kindOf(tokens: Token[] | null): StatementKind {
+function kindOf(tokens: ReadonlyArray<string | null> | null): StatementKind {
   if (tokens === null) return "unknown";
-  if (tokens.some((token) => token.kind === "semicolon")) return "unknown";
-  const first = tokens[0];
-  if (first?.kind !== "word") return "other";
-  switch (first.upper) {
+  switch (tokens[0]) {
     case "BEGIN":
     case "START":
       return "begin";
@@ -359,10 +345,8 @@ function kindOf(tokens: Token[] | null): StatementKind {
       // ROLLBACK [WORK | TRANSACTION] TO [SAVEPOINT] name undoes to a savepoint; the front end
       // accepts only the bare spelling and refuses the others, but none of them ends the
       // transaction, so none is a rollback.
-      let next = tokens[1];
-      if (next?.kind === "word" && (next.upper === "WORK" || next.upper === "TRANSACTION"))
-        next = tokens[2];
-      return next?.kind === "word" && next.upper === "TO" ? "savepoint" : "rollback";
+      const next = tokens[1] === "WORK" || tokens[1] === "TRANSACTION" ? tokens[2] : tokens[1];
+      return next === "TO" ? "savepoint" : "rollback";
     }
     case "SAVEPOINT":
     case "RELEASE":

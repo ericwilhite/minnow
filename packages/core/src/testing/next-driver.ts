@@ -10,7 +10,7 @@ import type { Param } from "../next/owner/api.js";
 import { ProtocolClient } from "../next/owner/client.js";
 import { MinnowDatabase } from "../next/owner/database.js";
 import { MinnowDatabaseClient } from "../next/owner/database-client.js";
-import { createLocalChannel, type LocalPort } from "../next/owner/local-port.js";
+import { createLocalChannel, type LocalPort } from "../next/owner/local-channel.js";
 import { openOwner, type Owner } from "../next/owner/native-boot.js";
 import type { StorageBackend, StoreSession } from "../next/storage/contract.js";
 import { openIndexedDb } from "../next/storage/idb-like.js";
@@ -242,7 +242,6 @@ export async function createNextInteractionDriver(
   };
 
   return {
-    keyForwarding: false,
     dropColumnTakesOwnObjects: true,
     ...(faulty === null ? {} : { faults: faulty.faults }),
     open: async (id: number): Promise<SimulatedConnection> => {

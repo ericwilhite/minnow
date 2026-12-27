@@ -116,7 +116,7 @@ it.each([
   await db.close();
 });
 
-it("fires AFTER triggers from the native commands when their rows find no memory", async () => {
+it("fires AFTER triggers when no memory is free for their rows but what is waited for", async () => {
   const { db, run, same } = await both(
     ["CREATE TABLE src (id INT PRIMARY KEY)", "CREATE TABLE log (id INT)"],
     { name: "t", when: "AFTER INSERT ON src", body: "INSERT INTO log VALUES (NEW.id)" },
@@ -128,7 +128,8 @@ it("fires AFTER triggers from the native commands when their rows find no memory
     this: FreeMemory,
     bytes: number,
   ) {
-    return left-- > 0 && allocate.call(this, bytes);
+    const held = this.grant === null ? 0 : this.grant.held - this.grant.allocated;
+    return (left-- > 0 || held >= bytes) && allocate.call(this, bytes);
   });
   const answer = await run("INSERT INTO src SELECT g FROM generate_series(1, 200) g");
   expect(left).toBeLessThan(0);

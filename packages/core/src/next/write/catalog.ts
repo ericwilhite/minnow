@@ -4,6 +4,7 @@ import {
   validateCatalogMissing,
 } from "./catalog-values.js";
 import type { ByteBudget } from "../storage/extents.js";
+import { RESERVED_TABLE_IDS } from "../format/built-in-tables.js";
 import { ParseBudgetError } from "../format/manifest-codec.js";
 /**
  * The catalog the write path keeps (access/catalog.ts): immutable `Catalog` values, the DDL
@@ -43,10 +44,9 @@ import {
   INT32_MIN,
   INT64_MAX,
   INT64_MIN,
-  ENUM_LABEL_LIMIT,
-  ENUM_LABEL_BYTES,
   samePhysicalType,
 } from "../types.js";
+import { ENUM_LABEL_LIMIT, ENUM_LABEL_BYTES } from "../catalog-grammar.js";
 import type { PhysicalType } from "../types.js";
 import { resolveDependencies, tableUsesObject } from "../access/catalog-dependencies.js";
 import { mint } from "../../engine/minted-names.js";
@@ -1380,7 +1380,7 @@ function validateStoredCatalog(data: CatalogData): void {
       );
       seen.add(value.id);
     }
-    check(counter >= 1, `Invalid stored ${name} counter`);
+    check(counter >= 1 && counter <= RESERVED_TABLE_IDS, `Invalid stored ${name} counter`);
   };
   const names = (values: ReadonlyArray<{ readonly name: string }>) => {
     const seen = new Set<string>();
