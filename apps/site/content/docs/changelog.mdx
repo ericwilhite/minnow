@@ -405,6 +405,8 @@ written by 0.x or a beta are refused and left unchanged.
   page, also with joins, windows, JSON filters, and keyset paging, and computes subqueries for that page
   only. With an index on `(chat_id, sent_at)`, the newest 50 messages of a chat take about 3 ms in a
   table of a million rows, from 50 to 70 ms before.
+- **Large tables under memory pressure (`@minnowdb/core`).** Freeing a large cache to make room no longer
+  stops the database worker for a second or more. This showed on tables of about two million rows.
 - **Lookups (`@minnowdb/core`).** `min()` and `max()` read one end of an index, `count(*)` on an indexed
   condition reads no rows, and the newest row of each key reads a few entries. Long `IN` and
   `= ANY($1)` lists use the index when it helps, and a condition that matches most rows scans the table.
