@@ -126,6 +126,7 @@ class SelectedMemory implements MemorySegment {
   readonly kind = "memory";
   readonly liveRowCount: number;
   readonly mask: Picks;
+  readonly portableChunk?: NonNullable<MemorySegment["portableChunk"]>;
   constructor(
     readonly source: MemorySegment,
     readonly index: number,
@@ -133,9 +134,19 @@ class SelectedMemory implements MemorySegment {
   ) {
     this.liveRowCount = rows.length;
     this.mask = new Picks(rows, source.rowCount);
+    if (source.portableChunk !== undefined) {
+      const readPortable = source.portableChunk.bind(source);
+      this.portableChunk = (columnId, chunkIndex) => readPortable(columnId, chunkIndex);
+    }
   }
   get rowCount() {
     return this.source.rowCount;
+  }
+  get borrowing(): boolean | undefined {
+    return (this.source as MemorySegment & { readonly borrowing?: boolean }).borrowing;
+  }
+  endBorrow(): void {
+    (this.source as MemorySegment & { endBorrow?: () => void }).endBorrow?.();
   }
   chunk(...args: Parameters<MemorySegment["chunk"]>) {
     return this.source.chunk(...args);

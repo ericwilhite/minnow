@@ -1273,6 +1273,7 @@ export class TableScan implements BatchSource {
             }
           : undefined,
         filterCols,
+        !this.#options.emitLocator,
       );
     }
     const scan = this.#memoryScan;
