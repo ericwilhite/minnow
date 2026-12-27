@@ -1400,6 +1400,7 @@ export const REGEX_BYTES_REACH = [
   "word boundary",
   "newline-sensitive",
   "match past ASCII",
+  "program too long",
 ] as const;
 
 export const VALUE_COUNTS_REACH = [

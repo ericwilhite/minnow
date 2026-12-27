@@ -58,7 +58,12 @@ const SUITES: Suite[] = [
   },
   { name: "next-kysely-names", file: "packages/kysely/src/quoted-names-pglite.test.ts" },
   { name: "next-regex", file: "packages/core/src/next/testing/regex-pglite.test.ts" },
+  { name: "next-regex-bytes", file: "packages/core/src/next/exec/kernels/regex-bytes.test.ts" },
   { name: "next-row-count", file: "packages/core/src/next/testing/row-count-pglite.test.ts" },
+  {
+    name: "next-subquery-forms-live",
+    file: "packages/core/src/next/testing/subquery-forms-pglite.test.ts",
+  },
   {
     name: "next-catalog-expression-types",
     file: "packages/core/src/next/testing/catalog-expression-types.test.ts",
