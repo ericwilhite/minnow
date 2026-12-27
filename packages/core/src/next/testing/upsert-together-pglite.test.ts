@@ -193,3 +193,398 @@ it.each(seedsFor("next-upsert-together", [0xd201, 0xd202, 0xd203, 0xd204]))(
     }
   },
 );
+
+interface GeneratedShape {
+  readonly name: string;
+  readonly ddl: string;
+  readonly indexSql: string | null;
+  readonly genCol: string;
+  readonly inputKind: "text" | "numeric" | "jsonb";
+  readonly indexed: boolean;
+  readonly unique: boolean;
+  readonly check: boolean;
+  readonly triggers: boolean;
+  readonly sets: readonly string[];
+  readonly wheres: readonly string[];
+  readonly failSet: string;
+}
+
+const GENERATED_SHAPES: readonly GeneratedShape[] = [
+  {
+    name: "text-indexed-check",
+    ddl: "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL, a TEXT, b TEXT, n NUMERIC(9, 2), j JSONB, g TEXT GENERATED ALWAYS AS (CASE WHEN a IS NULL THEN coalesce(b, 'nil') ELSE a || '-' || coalesce(b, 'nil') END) STORED, CHECK (length(g) <= 24))",
+    indexSql: "CREATE INDEX idx_t_g ON t (g)",
+    genCol: "g",
+    inputKind: "text",
+    indexed: true,
+    unique: false,
+    check: true,
+    triggers: false,
+    sets: [
+      "a = excluded.a, v = t.v + excluded.v",
+      "b = excluded.b",
+      "a = excluded.a, b = excluded.b",
+      "a = CASE WHEN t.v > excluded.v THEN NULL ELSE excluded.a END, v = excluded.v",
+    ],
+    wheres: ["", " WHERE t.g <> excluded.g", " WHERE excluded.g LIKE 'a%'", " WHERE t.v % 2 = 0"],
+    failSet:
+      "a = CASE excluded.v WHEN 999 THEN repeat('x', 30) ELSE excluded.a END, v = CASE excluded.v WHEN 998 THEN 10 / (excluded.v - 998) ELSE excluded.v END",
+  },
+  {
+    name: "text-unique",
+    ddl: "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL, a TEXT, b TEXT, n NUMERIC(9, 2), j JSONB, g TEXT GENERATED ALWAYS AS (CASE WHEN a IS NULL THEN id::text || ':' || coalesce(b, 'nil') ELSE a || '-' || id::text END) STORED, UNIQUE (g))",
+    indexSql: null,
+    genCol: "g",
+    inputKind: "text",
+    indexed: true,
+    unique: true,
+    check: false,
+    triggers: false,
+    sets: [
+      "a = excluded.a, v = excluded.v",
+      "b = excluded.b, a = NULL",
+      "a = excluded.a, b = excluded.b",
+    ],
+    wheres: ["", " WHERE excluded.g <> t.g", " WHERE t.v % 2 = 0"],
+    // Forces a duplicate on UNIQUE (g) by setting row 2's a so g matches row 1's g.
+    failSet: "a = CASE WHEN excluded.v = 999 THEN 'dup' ELSE excluded.a END",
+  },
+  {
+    name: "numeric-indexed-check",
+    ddl: "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL, a TEXT, b TEXT, n NUMERIC(9, 2), j JSONB, total NUMERIC GENERATED ALWAYS AS (n + v) STORED, CHECK (total <= 1200))",
+    indexSql: "CREATE INDEX idx_t_total ON t (total)",
+    genCol: "total",
+    inputKind: "numeric",
+    indexed: true,
+    unique: false,
+    check: true,
+    triggers: false,
+    sets: ["v = t.v + excluded.v", "n = excluded.n", "v = excluded.v, n = t.n + excluded.n"],
+    wheres: ["", " WHERE excluded.total > t.total", " WHERE t.total < 500"],
+    failSet:
+      "v = CASE excluded.v WHEN 999 THEN 2000 WHEN 998 THEN NULL ELSE excluded.v END, n = excluded.n",
+  },
+  {
+    name: "jsonb-indexed-check",
+    ddl: "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL, a TEXT, b TEXT, n NUMERIC(9, 2), j JSONB, jtag TEXT GENERATED ALWAYS AS (coalesce(j->>'k', 'empty') || ':' || v::text) STORED, CHECK (length(jtag) <= 32))",
+    indexSql: "CREATE INDEX idx_t_jtag ON t (jtag)",
+    genCol: "jtag",
+    inputKind: "jsonb",
+    indexed: true,
+    unique: false,
+    check: true,
+    triggers: false,
+    sets: ["j = excluded.j", "v = excluded.v", "j = excluded.j, v = t.v + excluded.v"],
+    wheres: ["", " WHERE excluded.jtag <> t.jtag", " WHERE t.jtag LIKE 'k%'"],
+    failSet:
+      'j = CASE excluded.v WHEN 999 THEN \'{"k":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}\'::jsonb ELSE excluded.j END, v = CASE excluded.v WHEN 998 THEN 10 / (excluded.v - 998) ELSE excluded.v END',
+  },
+  {
+    name: "text-triggers-check",
+    ddl: "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL, a TEXT, b TEXT, n NUMERIC(9, 2), j JSONB, g TEXT GENERATED ALWAYS AS (CASE WHEN a IS NULL THEN coalesce(b, 'nil') ELSE a || '-' || coalesce(b, 'nil') END) STORED, CHECK (length(g) <= 24))",
+    indexSql: "CREATE INDEX idx_t_g ON t (g)",
+    genCol: "g",
+    inputKind: "text",
+    indexed: true,
+    unique: false,
+    check: true,
+    triggers: true,
+    sets: ["a = excluded.a, v = excluded.v", "b = excluded.b", "a = excluded.a, b = excluded.b"],
+    wheres: ["", " WHERE excluded.g <> t.g"],
+    failSet:
+      "a = CASE excluded.v WHEN 999 THEN repeat('x', 30) ELSE excluded.a END, v = CASE excluded.v WHEN 998 THEN NULL ELSE excluded.v END",
+  },
+];
+
+it.each(seedsFor("next-upsert-together-generated", [0xd211, 0xd212, 0xd213, 0xd214]))(
+  "computes generated columns in batches and matches PostgreSQL (seed %i)",
+  async (seed) => {
+    const random = mulberry32(seed);
+    const int = (low: number, high: number) => low + Math.floor(random() * (high - low + 1));
+    const pick = <T>(from: readonly T[]): T => from[int(0, from.length - 1)] as T;
+    const maybe = (value: string, type: string) => (random() < 0.15 ? `NULL::${type}` : value);
+
+    let reads: number[] = [];
+    let singleRowUpdates = 0;
+    let batchedUpdateRows = 0;
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- forwarded with its receiver
+    const { read, update } = TableWriterImpl.prototype;
+    vi.spyOn(TableWriterImpl.prototype, "read").mockImplementation(function (
+      this: TableWriterImpl,
+      locators,
+    ) {
+      reads.push(locators.length);
+      return read.call(this, locators);
+    });
+    vi.spyOn(TableWriterImpl.prototype, "update").mockImplementation(function (
+      this: TableWriterImpl,
+      batch,
+      written,
+      prefetched,
+    ) {
+      const count = batch.selection?.count ?? batch.length;
+      if (count === 1) singleRowUpdates += 1;
+      else if (count > 1) batchedUpdateRows += count;
+      return update.call(this, batch, written, prefetched);
+    });
+
+    for (const shape of GENERATED_SHAPES) {
+      const db = await MinnowDatabase.open({
+        backend: new MemoryBackend(),
+        memoryLimitBytes: 32 << 20,
+      });
+      const both = async (sql: string) => {
+        await db.execute(sql);
+        await pg.exec(sql);
+      };
+      const row = (id: number, v: number) =>
+        `(${[
+          id,
+          v,
+          maybe(`'a${String(int(0, 19))}'`, "TEXT"),
+          maybe(`'b${String(int(0, 19))}'`, "TEXT"),
+          maybe(`${String(int(-20, 60))}.${String(int(10, 99))}`, "NUMERIC"),
+          maybe(`'{"k":"k${String(int(0, 15))}"}'::jsonb`, "JSONB"),
+        ].join(", ")})`;
+      const columns = "(id, v, a, b, n, j)";
+      try {
+        await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+        await both(shape.ddl);
+        if (shape.indexSql !== null) await both(shape.indexSql);
+        if (shape.triggers) {
+          await both("CREATE TABLE audit (tag TEXT, id INT, g TEXT)");
+          await db.execute(
+            `CREATE TRIGGER trg_bi BEFORE INSERT ON t FOR EACH ROW BEGIN
+              INSERT INTO audit VALUES ('bi', NEW.id, NEW.a);
+            END`,
+          );
+          await db.execute(
+            `CREATE TRIGGER trg_ai AFTER INSERT ON t FOR EACH ROW BEGIN
+              INSERT INTO audit VALUES ('ai', NEW.id, NEW.g);
+            END`,
+          );
+          await db.execute(
+            `CREATE TRIGGER trg_bu BEFORE UPDATE ON t FOR EACH ROW BEGIN
+              INSERT INTO audit VALUES ('bu', OLD.id, OLD.g);
+            END`,
+          );
+          await db.execute(
+            `CREATE TRIGGER trg_au AFTER UPDATE ON t FOR EACH ROW BEGIN
+              INSERT INTO audit VALUES ('au', NEW.id, NEW.g);
+            END`,
+          );
+          await pg.exec(`
+            CREATE FUNCTION f_bi() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit VALUES ('bi', NEW.id, NEW.a); RETURN NEW; END $$;
+            CREATE FUNCTION f_ai() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit VALUES ('ai', NEW.id, NEW.g); RETURN NEW; END $$;
+            CREATE FUNCTION f_bu() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit VALUES ('bu', OLD.id, OLD.g); RETURN NEW; END $$;
+            CREATE FUNCTION f_au() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit VALUES ('au', NEW.id, NEW.g); RETURN NEW; END $$;
+            CREATE TRIGGER trg_bi BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f_bi();
+            CREATE TRIGGER trg_ai AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f_ai();
+            CREATE TRIGGER trg_bu BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f_bu();
+            CREATE TRIGGER trg_au AFTER UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f_au();
+          `);
+        }
+
+        const count = int(40, 100);
+        const seedRows = Array.from({ length: count }, (_, k) => row(k + 1, int(0, 200)));
+        const place = pick(["flushed groups", "memory", "both"] as const);
+        const cut = place === "both" ? count >>> 1 : count;
+        await both(`INSERT INTO t ${columns} VALUES ${seedRows.slice(0, cut).join(", ")}`);
+        if (place !== "memory") await db.compact();
+        if (cut < count)
+          await both(`INSERT INTO t ${columns} VALUES ${seedRows.slice(cut).join(", ")}`);
+
+        // Statement 0: guaranteed non-failing, no-RETURNING, partly conflicting batch with >= 2
+        // existing updates so the work counter asserts batched execution (RED on row-by-row).
+        for (let k = 0; k < 6; k++) {
+          reach.beginHistory();
+          const guaranteedBatch = k === 0 && !shape.triggers;
+          const returning = !guaranteedBatch && k === 1;
+          const failing = !guaranteedBatch && !returning && k === 4;
+          const repeatKey = !guaranteedBatch && !returning && !failing && k === 5;
+          const size = guaranteedBatch ? 24 : pick([6, 16, 40]);
+          const freshRate = guaranteedBatch ? 0.35 : pick([0, 0.4]);
+          const existingIds: number[] = [];
+          const freshIds: number[] = [];
+          const used = new Set<number>();
+          const baseFresh = 10_000 * (k + 1);
+          while (used.size < Math.min(size, count)) {
+            const wantFresh =
+              (guaranteedBatch && freshIds.length < 4) ||
+              (!guaranteedBatch && random() < freshRate);
+            const id = wantFresh ? baseFresh + int(1, 5000) : int(1, count);
+            if (used.has(id)) continue;
+            used.add(id);
+            if (id > count) freshIds.push(id);
+            else existingIds.push(id);
+          }
+          // Statement 0 uses 2 contiguous turns (updates first, then inserts) so even UNIQUE(g)
+          // tables update every existing row in one batch (and still exercise saving proposed
+          // generated values across the preceding update). Later statements interleave.
+          const keys: number[] = [];
+          if (guaranteedBatch) {
+            keys.push(...existingIds, ...freshIds);
+          } else {
+            const maxLen = Math.max(existingIds.length, freshIds.length);
+            for (let i = 0; i < maxLen; i++) {
+              const ex = existingIds[i];
+              const fr = freshIds[i];
+              if (k % 2 === 0) {
+                if (ex !== undefined) keys.push(ex);
+                if (fr !== undefined) keys.push(fr);
+              } else {
+                if (fr !== undefined) keys.push(fr);
+                if (ex !== undefined) keys.push(ex);
+              }
+            }
+          }
+          const firstExisting = existingIds[0];
+          if (repeatKey && firstExisting !== undefined) keys.push(firstExisting);
+
+          const set = failing && !shape.unique ? shape.failSet : pick(shape.sets);
+          const where = guaranteedBatch
+            ? ""
+            : k === 2
+              ? (shape.wheres[1] ?? "")
+              : pick(shape.wheres);
+          const bad = new Map<number, number>();
+          if (failing && !shape.unique) {
+            const idx1 = int(0, keys.length - 1);
+            bad.set(idx1, 999);
+            if (keys.length > 1) bad.set((idx1 + 1) % keys.length, 998);
+          }
+
+          const values = keys.map((id, at) => row(id, bad.get(at) ?? int(0, 200))).join(", ");
+          const retClause = returning ? ` RETURNING id, v, ${shape.genCol}::text` : "";
+          const sql = `INSERT INTO t ${columns} VALUES ${values} ON CONFLICT (id) DO UPDATE SET ${set}${where}${retClause}`;
+
+          reads = [];
+          singleRowUpdates = 0;
+          batchedUpdateRows = 0;
+          if (returning) {
+            const actual = await db.execute(sql).then(
+              (result) => ({ rows: result.tuples() }),
+              (error: unknown) => ({ error: (error as { sqlState?: string }).sqlState ?? error }),
+            );
+            const expected = await pg.query<unknown[]>(sql, [], { rowMode: "array" }).then(
+              (result) => ({ rows: result.rows }),
+              (error: unknown) => ({ error: (error as { code?: string }).code }),
+            );
+            expect(actual, sql).toEqual(expected);
+          } else {
+            const actual = await db.execute(sql).then(
+              ({ affectedRows }) => ({ affectedRows }),
+              (error: unknown) => ({ error: (error as { sqlState?: string }).sqlState ?? error }),
+            );
+            const expected = await pg.query(sql).then(
+              ({ affectedRows }) => ({ affectedRows }),
+              (error: unknown) => ({ error: (error as { code?: string }).code }),
+            );
+            expect(actual, sql).toEqual(expected);
+            if (guaranteedBatch && !("error" in expected)) {
+              // Work counter (RED on parent commit): generated-column batch DO UPDATE must not
+              // fall back to row-by-row updates.
+              expect(singleRowUpdates, `row-by-row fallback on ${shape.name}: ${sql}`).toBe(0);
+              expect(
+                batchedUpdateRows,
+                `no batched updates on ${shape.name}: ${sql}`,
+              ).toBeGreaterThanOrEqual(2);
+              expect(
+                reads.some((r) => r > 1),
+                `no batched read on ${shape.name}: ${sql}`,
+              ).toBe(true);
+            }
+          }
+
+          if (reads.some((r) => r > 1) && batchedUpdateRows > 1)
+            reach.reach("computed together, generated column");
+          if (shape.inputKind === "text") reach.reach("generated text input");
+          if (shape.inputKind === "numeric") reach.reach("generated numeric input");
+          if (shape.inputKind === "jsonb") reach.reach("generated jsonb input");
+          if (shape.indexed) reach.reach("generated column indexed");
+          if (shape.unique) reach.reach("generated column unique");
+          if (shape.check) reach.reach("generated column CHECK");
+          if (where.includes(shape.genCol)) reach.reach("generated column in ON CONFLICT WHERE");
+          if (returning) reach.reach("generated column RETURNING");
+          if (existingIds.length > 0 && freshIds.length > 0)
+            reach.reach("generated column partly conflicting");
+          if (shape.triggers) reach.reach("generated column triggers");
+
+          const all = `SELECT id, v, a, b, n::text, j::text, ${shape.genCol}::text FROM t ORDER BY id`;
+          expect((await db.query(all)).tuples(), sql).toEqual(
+            (await pg.query<unknown[]>(all, [], { rowMode: "array" })).rows,
+          );
+          if (shape.indexed) {
+            const probeId = existingIds[0] ?? 1;
+            const probeVal = (
+              await pg.query<{ gv: string | null }>(
+                `SELECT ${shape.genCol}::text AS gv FROM t WHERE id = $1`,
+                [probeId],
+              )
+            ).rows[0]?.gv;
+            if (probeVal !== null && probeVal !== undefined) {
+              const idxQuery =
+                shape.inputKind === "numeric"
+                  ? `SELECT id, ${shape.genCol}::text FROM t WHERE ${shape.genCol} = ${probeVal} ORDER BY id`
+                  : `SELECT id, ${shape.genCol}::text FROM t WHERE ${shape.genCol} = '${probeVal.replaceAll("'", "''")}' ORDER BY id`;
+              expect((await db.query(idxQuery)).tuples(), idxQuery).toEqual(
+                (await pg.query<unknown[]>(idxQuery, [], { rowMode: "array" })).rows,
+              );
+            }
+          }
+          if (shape.triggers) {
+            const auditSql = "SELECT tag, id, g FROM audit ORDER BY tag, id, g";
+            expect((await db.query(auditSql)).tuples(), sql).toEqual(
+              (await pg.query<unknown[]>(auditSql, [], { rowMode: "array" })).rows,
+            );
+          }
+        }
+      } finally {
+        await db.close();
+      }
+    }
+
+    // Explicit UNIQUE violation (23505) on a generated column updated in batch, plus arbiter on
+    // generated column (ON CONFLICT (g) DO UPDATE).
+    const db = await MinnowDatabase.open({
+      backend: new MemoryBackend(),
+      memoryLimitBytes: 32 << 20,
+    });
+    try {
+      await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+      const ddl =
+        "CREATE TABLE ug (id INT PRIMARY KEY, a TEXT, b TEXT, g TEXT GENERATED ALWAYS AS (CASE WHEN a IS NULL THEN b ELSE a || '-' || b END) STORED, UNIQUE (g))";
+      await db.execute(ddl);
+      await pg.exec(ddl);
+      const init = "INSERT INTO ug (id, a, b) VALUES (1, 'x', '1'), (2, 'y', '2'), (3, 'z', '3')";
+      await db.execute(init);
+      await pg.exec(init);
+
+      // Batch DO UPDATE colliding on UNIQUE (g) raises 23505 and leaves table untouched.
+      const dupSql =
+        "INSERT INTO ug (id, a, b) VALUES (1, 'x', '1'), (2, 'x', '1') ON CONFLICT (id) DO UPDATE SET a = excluded.a, b = excluded.b";
+      const actualDup = await db.execute(dupSql).then(
+        ({ affectedRows }) => ({ affectedRows }),
+        (error: unknown) => ({ error: (error as { sqlState?: string }).sqlState ?? error }),
+      );
+      const expectedDup = await pg.query(dupSql).then(
+        ({ affectedRows }) => ({ affectedRows }),
+        (error: unknown) => ({ error: (error as { code?: string }).code }),
+      );
+      expect(actualDup, dupSql).toEqual(expectedDup);
+      expect(actualDup).toEqual({ error: "23505" });
+
+      // ON CONFLICT on the generated UNIQUE key itself (DO NOTHING skips colliding generated key).
+      const arbSql =
+        "INSERT INTO ug (id, a, b) VALUES (10, 'x', '1'), (11, 'w', '4') ON CONFLICT (g) DO NOTHING";
+      await db.execute(arbSql);
+      await pg.exec(arbSql);
+      const checkSql = "SELECT id, a, b, g FROM ug ORDER BY id";
+      expect((await db.query(checkSql)).tuples()).toEqual(
+        (await pg.query<unknown[]>(checkSql, [], { rowMode: "array" })).rows,
+      );
+    } finally {
+      await db.close();
+    }
+  },
+);

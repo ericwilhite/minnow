@@ -5473,6 +5473,7 @@ export class TableWriterImpl implements TableWriter {
           }
           const source = need(sources[k]);
           if (
+            this.#referenced.size === 0 &&
             source.vector.form === "flat" &&
             layoutOf(column.type) !== "decimal" &&
             source.vector.length === source.rows.length &&

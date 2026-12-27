@@ -261,17 +261,20 @@ class Evaluator implements BoundTableRules {
     });
     try {
       const source = [value];
-      let active = 0;
-      for (let row = 0; row < batch.length; row++) {
-        this.options.signal?.throwIfAborted();
-        const take =
-          batch.selection === null ||
-          (active < batch.selection.count && batch.selection.rows[active] === row);
-        if (take) active++;
-        this.#one.rows[0] = row;
-        source[0] = take ? value : target;
-        if (store.append(source, this.#one.rows, 0, 1) !== 1)
+      if (batch.selection === null) {
+        if (store.append(source, null, 0, batch.length) !== batch.length)
           throw new ExpressionMemoryError(store.fixedBytes(batch.length));
+      } else {
+        let active = 0;
+        for (let row = 0; row < batch.length; row++) {
+          this.options.signal?.throwIfAborted();
+          const take = active < batch.selection.count && batch.selection.rows[active] === row;
+          if (take) active++;
+          this.#one.rows[0] = row;
+          source[0] = take ? value : target;
+          if (store.append(source, this.#one.rows, 0, 1) !== 1)
+            throw new ExpressionMemoryError(store.fixedBytes(batch.length));
+        }
       }
       const out = store.vectors()[0];
       if (!out) throw new TypeError("Missing generated result");

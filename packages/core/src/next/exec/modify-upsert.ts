@@ -2,7 +2,10 @@
 import type { TableDef } from "../access/catalog.js";
 import {
   CardinalityViolationError,
+  CheckViolationError,
+  ClosedSetViolationError,
   ConflictKind,
+  NotNullViolationError,
   type PrefetchedRows,
   type Statement,
 } from "../access/modify.js";
@@ -10,7 +13,7 @@ import type { TableSnapshot } from "../access/snapshot.js";
 import { VOLATILE_OR_SEQUENCE_FUNCTIONS } from "../ir/functions.js";
 import type { ScalarExpr } from "../ir/ir.js";
 import type { StatementRules } from "./statement-rules.js";
-import type { Grant } from "../memory/governor.js";
+import { MemoryAdmissionError, type Grant } from "../memory/governor.js";
 import { retryGuard } from "../memory/retry-guard.js";
 import type { PhysicalType } from "../types.js";
 import {
@@ -18,6 +21,7 @@ import {
   BATCH_TARGET_BYTES,
   newDictionaryId,
   type Batch,
+  type FlatVector,
   type Selection,
   type Vector,
 } from "../vector/vector.js";
@@ -63,8 +67,13 @@ const ROW_BY_ROW = 8;
 function analyzeConflictExprs(
   exprs: readonly ScalarExpr[],
   tableColumnCount: number,
-): { readonly oldColumns: ReadonlySet<number>; readonly hasVolatileOrSequence: boolean } {
+): {
+  readonly oldColumns: ReadonlySet<number>;
+  readonly excludedColumns: ReadonlySet<number>;
+  readonly hasVolatileOrSequence: boolean;
+} {
   const oldColumns = new Set<number>();
+  const excludedColumns = new Set<number>();
   let hasVolatileOrSequence = false;
   const visit = (item: unknown): void => {
     if (item === null || typeof item !== "object" || ArrayBuffer.isView(item)) return;
@@ -74,14 +83,17 @@ function analyzeConflictExprs(
     }
     if ("op" in item) {
       const expr = item as ScalarExpr;
-      if (expr.op === "column" && expr.index < tableColumnCount) oldColumns.add(expr.index);
-      else if (expr.op === "call" && VOLATILE_OR_SEQUENCE_FUNCTIONS.has(expr.fn))
+      if (expr.op === "column") {
+        if (expr.index < tableColumnCount) oldColumns.add(expr.index);
+        else if (expr.index < 2 * tableColumnCount)
+          excludedColumns.add(expr.index - tableColumnCount);
+      } else if (expr.op === "call" && VOLATILE_OR_SEQUENCE_FUNCTIONS.has(expr.fn))
         hasVolatileOrSequence = true;
     }
     for (const value of Object.values(item)) visit(value);
   };
   for (const expr of exprs) visit(expr);
-  return { oldColumns, hasVolatileOrSequence };
+  return { oldColumns, excludedColumns, hasVolatileOrSequence };
 }
 
 export function upsertMetadata(rel: ModifyRel): number {
@@ -310,8 +322,11 @@ function hasInvalidClosedSet(
 /** The rows an update writes, their values by assignment, and the rows it read. */
 interface Updates {
   readonly old: PrefetchedRows;
+  readonly read: readonly FlatVector[];
   readonly selection: Selection;
   readonly values: readonly Vector[];
+  readonly before: readonly Vector[];
+  readonly codes: Int32Array | null;
 }
 
 /** Bytes the values of `selection`, or all, take where they are written out one by one. */
@@ -365,6 +380,10 @@ export class UpsertWriter implements Operator {
   /** Positions of the old row's columns the update reads. */
   readonly #oldColumns: ReadonlySet<number>;
   readonly #assignmentPositions: readonly number[];
+  readonly #generatedPositions: readonly number[];
+  readonly #unassignedPositions: readonly number[];
+  readonly #readsExcludedGenerated: boolean;
+  readonly #proposedGen: ColumnStore | null;
   readonly #locator: ReturnType<CompileContext["arena"]["flat"]>;
   readonly #old: ColumnStore;
   readonly #assigned: ColumnStore;
@@ -436,7 +455,26 @@ export class UpsertWriter implements Operator {
     this.#assignmentPositions = assignments.map((assignment) =>
       table.columns.findIndex((column) => column.id === assignment.column),
     );
+    this.#generatedPositions = table.columns.flatMap((column, pos) =>
+      column.generatedSql !== null ? [pos] : [],
+    );
+    const assignedSet = new Set(this.#assignmentPositions);
+    this.#unassignedPositions = table.columns.flatMap((_, pos) =>
+      assignedSet.has(pos) ? [] : [pos],
+    );
     this.#updateIndexLimitSpecs = buildUpdateIndexLimitSpecs(table, this.#assignmentPositions);
+    this.#proposedGen =
+      rel.deferGenerated === true && this.#generatedPositions.length > 0
+        ? new ColumnStore(
+            this.#generatedPositions.map((pos) => {
+              const column = table.columns[pos];
+              if (column === undefined) throw new TypeError("Missing generated column");
+              return column.type;
+            }),
+            pool,
+            { chunkRows: BATCH_ROWS },
+          )
+        : null;
     this.#locator = context.arena.flat({ kind: "locator", tableId: table.id });
     this.#columnIds = table.columns.map((c) => c.id);
     this.#old = new ColumnStore(
@@ -480,11 +518,12 @@ export class UpsertWriter implements Operator {
       ...(conflict?.where ? [conflict.where] : []),
       ...assignments.map((a) => a.expr),
     ];
-    const { oldColumns, hasVolatileOrSequence } = analyzeConflictExprs(
+    const { oldColumns, excludedColumns, hasVolatileOrSequence } = analyzeConflictExprs(
       conflictExprs,
       table.columns.length,
     );
     this.#oldColumns = oldColumns;
+    this.#readsExcludedGenerated = this.#generatedPositions.some((pos) => excludedColumns.has(pos));
     this.#canBatchUpdate =
       !hasVolatileOrSequence && (context.params.pendingInitSlots?.size ?? 0) === 0;
   }
@@ -580,6 +619,7 @@ export class UpsertWriter implements Operator {
     this.signal.throwIfAborted();
     const { length } = proposed;
     const charge = { bytes: 0 };
+    const generated = this.rel.deferGenerated === true;
     try {
       let updates: Updates | null;
       try {
@@ -593,10 +633,84 @@ export class UpsertWriter implements Operator {
         this.#togetherRows = rows.length >>> 1;
         return false;
       }
-      const { selection, values, old } = updates;
+      const { selection, values, old, read, before, codes } = updates;
       if (selection.count === 0) return true;
+      let writeValues: readonly Vector[] = values;
+      let prevalidated = false;
+      if (generated) {
+        const scope = this.scope;
+        if (!scope) throw new TypeError("Generated upsert needs bound row rules");
+        const nextCols: Vector[] = new Array<Vector>(this.table.columns.length);
+        const words = Math.ceil(length / 32);
+        for (const at of this.#unassignedPositions) {
+          if (this.#oldColumns.has(at)) {
+            const existing = before[at];
+            if (existing === undefined) throw new TypeError("Missing old column");
+            nextCols[at] = existing;
+            continue;
+          }
+          const dictionary = read[at];
+          if (dictionary === undefined) throw new TypeError("Missing old column");
+          if (codes === null) {
+            nextCols[at] = dictionary;
+          } else {
+            const validity = dictionary.validity === null ? null : new Uint32Array(words);
+            if (validity !== null)
+              for (const [k, row] of rows.entries())
+                if (isValidSlot(dictionary, k)) setValidity(validity, row, true);
+            nextCols[at] = {
+              form: "dictionary",
+              type: dictionary.type,
+              length,
+              codes,
+              validity,
+              dictionary,
+              dictionaryId: newDictionaryId(),
+            };
+          }
+        }
+        for (let j = 0; j < this.#assignmentPositions.length; j++) {
+          const at = this.#assignmentPositions[j] ?? -1;
+          const value = values[j];
+          if (at < 0 || value === undefined) throw new TypeError("Missing conflict assignment");
+          nextCols[at] = value;
+        }
+        const prepareSelection = selection.count === length ? null : selection;
+        let completed: readonly Vector[];
+        try {
+          completed = await scope.prepare(
+            this.table.id,
+            { length, selection: prepareSelection, columns: nextCols },
+            true,
+            this.pool,
+            this.grant,
+            this.signal,
+          );
+        } catch (error) {
+          if (this.signal.aborted) throw error;
+          if (error instanceof ExpressionMemoryError) {
+            this.#togetherRows = rows.length >>> 1;
+            return false;
+          }
+          if (
+            rowValueError(error) ||
+            error instanceof CheckViolationError ||
+            error instanceof NotNullViolationError ||
+            error instanceof ClosedSetViolationError
+          )
+            return false;
+          throw error;
+        }
+        writeValues = this.#assignmentPositions.map((at) => {
+          const value = completed[at];
+          if (at < 0 || value === undefined)
+            throw new TypeError("Missing generated conflict assignment");
+          return value;
+        });
+        prevalidated = true;
+      }
       // The writer finds a key too long only once it has checked the values of every row.
-      if (this.#hasOversizedUpdatedIndexKey(values, selection, length)) return false;
+      if (this.#hasOversizedUpdatedIndexKey(writeValues, selection, length)) return false;
       const targets = this.#locator.vector;
       if (targets.data.layout !== "f64") throw new TypeError("Conflict locator layout");
       targets.length = length;
@@ -608,10 +722,13 @@ export class UpsertWriter implements Operator {
       }
       this.pool.trimStep();
       releaseIdle(this.grant);
-      // Not prevalidated: the writer adds the unassigned columns and checks the complete rows.
-      await this.#writeUpdates({ length, selection, columns: [targets, ...values] }, old);
+      const runUpdate = () =>
+        this.#writeUpdates({ length, selection, columns: [targets, ...writeValues] }, old);
+      if (prevalidated && this.scope) await this.scope.withPrevalidated(this.table.id, runUpdate);
+      else await runUpdate();
       return true;
     } finally {
+      if (generated) this.scope?.retire(this.table.id);
       this.pool.free(charge.bytes);
       this.context.arena.retireVarlen();
     }
@@ -636,12 +753,13 @@ export class UpsertWriter implements Operator {
     const read = await this.#update.read(locators);
     if (tooLarge(read, null)) return null;
     // Row k of what was read belongs where the row proposed for it is.
-    const codes = new Int32Array(length);
-    for (const [k, row] of rows.entries()) codes[row] = k;
+    const identity = rows.length === length;
+    const codes = identity ? null : new Int32Array(length);
+    if (codes !== null) for (const [k, row] of rows.entries()) codes[row] = k;
     const words = Math.ceil(length / 32);
     const bytes = read.reduce(
-      (sum, column) => sum + flatBytes(column) + 4 * words,
-      codes.byteLength,
+      (sum, column) => sum + flatBytes(column) + (codes === null ? 0 : 4 * words),
+      codes?.byteLength ?? 0,
     );
     await ensurePoolRoom(this.pool, this.grant, bytes, this.signal, this.#rowHost?.onRefuse);
     if (!this.pool.allocate(bytes)) throw new ExpressionMemoryError(bytes);
@@ -650,6 +768,10 @@ export class UpsertWriter implements Operator {
     for (const at of this.#oldColumns) {
       const dictionary = read[at];
       if (dictionary === undefined) throw new TypeError("Missing old column");
+      if (codes === null) {
+        before[at] = dictionary;
+        continue;
+      }
       const validity = dictionary.validity === null ? null : new Uint32Array(words);
       if (validity !== null)
         for (const [k, row] of rows.entries())
@@ -698,7 +820,7 @@ export class UpsertWriter implements Operator {
           for (const kernel of assignments)
             values.push(await this.#evaluate(kernel, input, selection));
         const old = { locators, columnIds: this.#columnIds, values: read };
-        return tooLarge(values, selection) ? null : { selection, values, old };
+        return tooLarge(values, selection) ? null : { selection, values, old, read, before, codes };
       },
     );
   }
@@ -945,8 +1067,7 @@ export class UpsertWriter implements Operator {
       this.#hooks === undefined &&
       batch.length <= this.#batchConflicts.kinds.length &&
       this.#project === null &&
-      !this.#updatesArbiter &&
-      !(this.rel.deferGenerated === true && conflict.action === "update");
+      !this.#updatesArbiter;
     if (!canTryBatch) {
       await this.#writeRowByRow(batch, conflict);
       return;
@@ -1051,7 +1172,72 @@ export class UpsertWriter implements Operator {
         this.#seenLocators.add(locator);
       } else repeats = true;
     }
-    const all: Batch = { length: batch.length, selection: null, columns: preparedAllCols };
+    const twoWrites = !repeats && (turns <= 2 || !this.#hasOrderSensitiveConstraints);
+    const insertsFirst = twoWrites && kinds[rowAt(0)] === ConflictKind.none;
+    const needsSavedProposedGen =
+      this.rel.deferGenerated === true &&
+      conflict.action === "update" &&
+      existing > 0 &&
+      (this.#readsExcludedGenerated || (inserts > 0 && !insertsFirst));
+    if (needsSavedProposedGen && this.#proposedGen !== null) {
+      const store = this.#proposedGen;
+      store.reset(true);
+      const genVectors = this.#generatedPositions.map((pos) => {
+        const vector = preparedTableCols[pos];
+        if (vector === undefined) throw new TypeError("Missing proposed generated column");
+        return vector;
+      });
+      try {
+        const need =
+          store.fixedBytes(batch.length) + genVectors.reduce((s, v) => s + flatBytes(flatOf(v)), 0);
+        await ensurePoolRoom(
+          this.pool,
+          this.grant,
+          need + 65536,
+          this.signal,
+          this.#rowHost?.onRefuse,
+        );
+        if (store.append(genVectors, null, 0, batch.length) !== batch.length)
+          throw new ExpressionMemoryError(need);
+      } catch (error) {
+        store.reset(true);
+        this.scope?.retire(this.table.id);
+        this.context.arena.retireVarlen();
+        if (
+          !this.signal.aborted &&
+          (error instanceof ExpressionMemoryError || error instanceof MemoryAdmissionError)
+        ) {
+          await this.#writeRowByRow(batch, conflict);
+          return;
+        }
+        throw error;
+      }
+      const saved = store.vectors();
+      const copiedTableCols = [...preparedTableCols];
+      for (let i = 0; i < this.#generatedPositions.length; i++) {
+        const pos = this.#generatedPositions[i];
+        const vector = saved[i];
+        if (pos === undefined || vector === undefined)
+          throw new TypeError("Missing saved generated column");
+        copiedTableCols[pos] = vector;
+      }
+      preparedTableCols = copiedTableCols;
+      preparedAllCols =
+        batch.columns.length === n
+          ? preparedTableCols
+          : [...preparedTableCols, ...batch.columns.slice(n)];
+      this.scope?.retire(this.table.id);
+    }
+    const retireUnusedProposedGen = (): void => {
+      if (!this.rel.deferGenerated || needsSavedProposedGen) return;
+      const liveCols = [...preparedAllCols];
+      for (const pos of this.#generatedPositions) {
+        const placeholder = batch.columns[pos];
+        if (placeholder !== undefined) liveCols[pos] = placeholder;
+      }
+      preparedAllCols = liveCols;
+      this.scope?.retire(this.table.id);
+    };
     const insert = async (count: number): Promise<void> => {
       if (count === 0) return;
       const rows = count === activeCount ? batch.selection : { rows: this.#insertRows, count };
@@ -1059,44 +1245,54 @@ export class UpsertWriter implements Operator {
       this.context.arena.retireVarlen();
     };
     const update = (count: number): Promise<void> =>
-      this.#updateRows(all, this.#existingRows.subarray(0, count));
+      this.#updateRows(
+        { length: batch.length, selection: null, columns: preparedAllCols },
+        this.#existingRows.subarray(0, count),
+      );
     this.#updatedLocators.clear();
-    if (conflict.action === "nothing") await insert(inserts);
-    else if (!repeats && (turns <= 2 || !this.#hasOrderSensitiveConstraints)) {
-      // No row's outcome depends on another one's: all inserts and all updates are two writes.
-      const insertsFirst = kinds[rowAt(0)] === ConflictKind.none;
-      if (insertsFirst) await insert(inserts);
-      await update(existing);
-      if (!insertsFirst) await insert(inserts);
-    } else {
-      // In the proposed order, rows of one outcome at a time. PostgreSQL refuses a second update
-      // of a row, before it asks WHERE; a row that WHERE left alone may be proposed again.
-      for (let k = 0; k < activeCount;) {
-        this.signal.throwIfAborted();
-        const first = rowAt(k);
-        const kind = kinds[first];
-        if (kind === ConflictKind.none) {
+    try {
+      if (conflict.action === "nothing") await insert(inserts);
+      else if (twoWrites) {
+        // No row's outcome depends on another one's: all inserts and all updates are two writes.
+        if (insertsFirst) await insert(inserts);
+        if (existing > 0) {
+          retireUnusedProposedGen();
+          await update(existing);
+        }
+        if (!insertsFirst) await insert(inserts);
+      } else {
+        // In the proposed order, rows of one outcome at a time. PostgreSQL refuses a second update
+        // of a row, before it asks WHERE; a row that WHERE left alone may be proposed again.
+        for (let k = 0; k < activeCount;) {
+          this.signal.throwIfAborted();
+          const first = rowAt(k);
+          const kind = kinds[first];
+          if (kind === ConflictKind.none) {
+            let count = 0;
+            for (; k < activeCount && kinds[rowAt(k)] === kind; k++)
+              this.#insertRows[count++] = rowAt(k);
+            await insert(count);
+            continue;
+          }
+          if (kind !== ConflictKind.existing || this.#updatedLocators.has(locators[first] ?? -1))
+            throw new CardinalityViolationError(this.table.id, first, "ON CONFLICT DO UPDATE");
           let count = 0;
-          for (; k < activeCount && kinds[rowAt(k)] === kind; k++)
-            this.#insertRows[count++] = rowAt(k);
-          await insert(count);
-          continue;
+          this.#seenLocators.clear();
+          for (; k < activeCount && kinds[rowAt(k)] === kind; k++) {
+            const row = rowAt(k);
+            const locator = locators[row] ?? -1;
+            if (this.#seenLocators.has(locator) || this.#updatedLocators.has(locator)) break;
+            this.#seenLocators.add(locator);
+            this.#existingRows[count++] = row;
+          }
+          retireUnusedProposedGen();
+          await update(count);
         }
-        if (kind !== ConflictKind.existing || this.#updatedLocators.has(locators[first] ?? -1))
-          throw new CardinalityViolationError(this.table.id, first, "ON CONFLICT DO UPDATE");
-        let count = 0;
-        this.#seenLocators.clear();
-        for (; k < activeCount && kinds[rowAt(k)] === kind; k++) {
-          const row = rowAt(k);
-          const locator = locators[row] ?? -1;
-          if (this.#seenLocators.has(locator) || this.#updatedLocators.has(locator)) break;
-          this.#seenLocators.add(locator);
-          this.#existingRows[count++] = row;
-        }
-        await update(count);
       }
+    } finally {
+      this.#proposedGen?.reset(true);
+      this.scope?.retire(this.table.id);
     }
-    this.scope?.retire(this.table.id);
   }
   finish() {
     const finish = () => this.#project?.finish() ?? this.output.finish();
@@ -1114,6 +1310,7 @@ export class UpsertWriter implements Operator {
     this.#project = null;
     this.#assigned.close();
     this.#old.close();
+    this.#proposedGen?.close();
     this.#table = null;
   }
 }
