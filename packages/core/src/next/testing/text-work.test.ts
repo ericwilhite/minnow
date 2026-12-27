@@ -68,6 +68,8 @@ it.each([
   "reverse(n)",
   "translate(n,'net','abc')",
   "md5(n)",
+  "repeat(n,3)",
+  "repeat(n,q%5)",
   "substring(n from '[0-9]+')",
   "regexp_replace(n,'^note ([0-9]+)$','\\1')",
   "regexp_replace(n,'[aeiou]','','g')",
