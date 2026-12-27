@@ -1031,11 +1031,11 @@ export class QueryRuntime {
         const { tableId } = item.value;
         if (this.#sourceRecipes?.has(tableId) === true) continue;
         const table = this.view.table(tableId, { budget: DENY_ALL });
-        const apply = (table: TableSnapshot): MaybePromise<boolean> => {
-          const work = install(tableId, table);
-          return work instanceof Promise ? work.then(next) : next();
-        };
-        return table instanceof Promise ? table.then(apply) : apply(table);
+        const work =
+          table instanceof Promise
+            ? table.then((loaded) => install(tableId, loaded))
+            : install(tableId, table);
+        if (work instanceof Promise) return work.then(next);
       }
       return changed;
     };
