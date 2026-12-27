@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   BARRIER_RESOLUTION_STATES,
   BROKER_RESTART_STATES,
+  OWNER_BUILD_STATES,
   OWNER_DISCOVERY_STATES,
   BROKER_REGISTRATION_STATES,
   LEDGER_RESOLUTION_STATES,
@@ -249,6 +250,8 @@ function tab(
     readonly brokerBoundMs?: number;
     readonly retryMs?: number;
     readonly canHost?: boolean;
+    /** The broker of this tab's build (default: the one all tabs share). */
+    readonly broker?: RestartingBroker;
   } = {},
 ): Tab {
   const locks = world.registry.context();
@@ -264,7 +267,7 @@ function tab(
     openBroker: () => {
       const { port1, port2 } = new MessageChannel();
       world.brokerPorts.set(client, (world.brokerPorts.get(client) ?? 0) + 1);
-      world.broker.accept(port1, port2);
+      (options.broker ?? world.broker).accept(port1, port2);
       // Count discovery: every `connect` this tab asks the broker.
       const serve = port1.onmessage;
       port1.onmessage = (event: MessageEvent) => {
@@ -313,6 +316,9 @@ function killTab(world: World, victim: Tab, owner: number | null): void {
   if (owner !== null) world.owners[owner]?.kill();
   victim.connector.close();
 }
+
+/** Element `index` of a list that is never empty, counted round. */
+const pick = <T>(list: readonly T[], index: number): T => list[index % list.length] as T;
 
 const value = async (client: ProtocolClient): Promise<unknown> =>
   (await client.query("SELECT * FROM t WHERE id = $1", [1])).rows()[0]?.[1];
@@ -410,7 +416,14 @@ describe("the broker's liveness check", () => {
   });
 });
 
-describe("owner death and resends", () => {
+describe.each([
+  ["a brokered port", false],
+  ["a channel to an owner on another broker", true],
+])("owner death and resends, over %s", (_, channel) => {
+  /** The tab that is not the owner's, reaching it the way this run is about. */
+  const second = (w: World) =>
+    tab(w, channel ? { broker: new RestartingBroker(w.registry.context()) } : {});
+
   it("replaces a killed host with a waiting client, which resends its in-flight write exactly once", async () => {
     const w = world();
     const gate = { held: false };
@@ -418,7 +431,7 @@ describe("owner death and resends", () => {
     await a.connector.start();
     await a.client.query("CREATE TABLE t (id INT PRIMARY KEY, n INT, name TEXT)");
     await a.client.query("INSERT INTO t VALUES ($1, $2, $3)", [1, 0, "x"]);
-    const b = tab(w);
+    const b = second(w);
     await b.connector.start();
     gate.held = true;
     const update = b.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1]);
@@ -450,7 +463,7 @@ describe("owner death and resends", () => {
     await a.connector.start();
     await a.client.query("CREATE TABLE t (id INT PRIMARY KEY, n INT, name TEXT)");
     await a.client.query("INSERT INTO t VALUES ($1, $2, $3)", [1, 0, "x"]);
-    const b = tab(w);
+    const b = second(w);
     await b.connector.start();
     await b.client.begin(1);
     await b.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1], { session: 1 });
@@ -467,7 +480,7 @@ describe("owner death and resends", () => {
     await a.connector.start();
     await a.client.query("CREATE TABLE t (id INT PRIMARY KEY, n INT, name TEXT)");
     await a.client.query("INSERT INTO t VALUES ($1, $2, $3)", [1, 0, "x"]);
-    const b = tab(w);
+    const b = second(w);
     await b.connector.start();
     await b.client.begin(1);
     await b.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1], { session: 1 });
@@ -2281,6 +2294,23 @@ describe("a broker replaced under its ports (WebKit 26.6, owner/webkit-sharedwor
     expect(d.client.ownerId).toBe(owner.ownerId);
   });
 
+  it("tabs of two other builds make the owner open one new broker port each, not one per question", async () => {
+    const w = world();
+    const { a, owner } = await hosted(w);
+    await until(() => w.broker.current?.registrations.get("db") === owner.ownerId, 1_000);
+    const before = w.brokerPorts.get(a.client) ?? 0;
+    const skew = new BroadcastChannel(skewChannelName("db"));
+    cleanups.push(() => {
+      skew.close();
+    });
+    for (let i = 0; i < 6; i++) {
+      const broker = `another build's ${String(i % 2)}`;
+      skew.postMessage({ t: "whoOwns", protocol: PROTOCOL_VERSION, broker });
+      await sleep(20);
+    }
+    expect((w.brokerPorts.get(a.client) ?? 0) - before).toBe(2);
+  });
+
   it("a stale owner (its host lock stolen) never registers again", async () => {
     const w = world();
     const { owner } = await hosted(w);
@@ -2647,7 +2677,7 @@ describe("generated: a broker restart at any point never strands a tab", () => {
               live.push(late);
               await late.connector.start();
               expect(late.client.ownerId).toBe(ownerId);
-              expect(w.broker.current?.registrations.get("db")).toBe(ownerId);
+              await until(() => w.broker.current?.registrations.get("db") === ownerId, 2_000);
               entered.add("broker died without a word");
             }
             // No second session from a duplicate: once unused handshakes ended, one connection per
@@ -3577,5 +3607,116 @@ describe("acknowledged registration survives independent loss", () => {
       reach.assertReached();
     },
     90_000,
+  );
+});
+
+describe("generated: tabs of builds with different broker URLs share one owner", () => {
+  /**
+   * Law (engine/workers.mdx "Different builds"): a SharedWorker is found by its script's URL, so
+   * each build has a broker of its own, and still every tab reaches the one owner, whichever tab
+   * closes or crashes and whichever broker is replaced. A write in flight then runs once.
+   */
+  const build = fc.nat(2);
+  const step = fc.oneof(
+    { weight: 4, arbitrary: fc.record({ t: fc.constant("open" as const), build }) },
+    {
+      weight: 3,
+      arbitrary: fc.record({ t: fc.constant("close" as const), tab: fc.nat(), kill: fc.boolean() }),
+    },
+    {
+      weight: 2,
+      arbitrary: fc.record({ t: fc.constant("closeHost" as const), kill: fc.boolean() }),
+    },
+    { weight: 3, arbitrary: fc.record({ t: fc.constant("write" as const), tab: fc.nat() }) },
+    {
+      weight: 1,
+      arbitrary: fc.record({ t: fc.constant("restart" as const), build, dropMs: fc.nat(60) }),
+    },
+    { weight: 1, arbitrary: fc.record({ t: fc.constant("crash" as const), build }) },
+  );
+
+  it.each(seedsFor("next-owner-builds", [0xb11d, 0xb11e]))(
+    "every tab reaches the one owner and every write runs once (seed %i)",
+    async (seed) => {
+      const reach = createReach("next-owner-builds", OWNER_BUILD_STATES, { minimum: 3 });
+      await fc.assert(
+        fc.asyncProperty(fc.array(step, { minLength: 6, maxLength: 14 }), async (steps) => {
+          const entered = new Set<string>();
+          const w = world();
+          const brokers = [0, 1, 2].map(() => new RestartingBroker(w.registry.context()));
+          type Open = Tab & { readonly build: number };
+          let tabs: Open[] = [];
+          const starts: Array<Promise<void>> = [];
+          const open = (of: number): Open => {
+            const broker = pick(brokers, of);
+            const opened = { ...tab(w, { brokerTimeoutMs: 30, retryMs: 300, broker }), build: of };
+            tabs.push(opened);
+            starts.push(opened.connector.start().catch(() => undefined));
+            return opened;
+          };
+          const hosting = () => tabs.find((t) => t.connector.hosting);
+          const ownerIndex = (of: Tab) =>
+            w.owners.findIndex((entry) => entry.host?.ownerId === of.client.ownerId);
+          const first = open(0);
+          await first.connector.start();
+          await first.client.query("CREATE TABLE t (id INT PRIMARY KEY, n INT, name TEXT)");
+          await first.client.query("INSERT INTO t VALUES ($1, $2, $3)", [1, 0, "x"]);
+          const writes: Array<{ readonly by: Open; readonly done: Promise<unknown> }> = [];
+          let mayHaveRun = 0;
+          for (const next of steps) {
+            if (next.t === "open") open(next.build);
+            else if (next.t === "write") {
+              const by = pick(tabs, next.tab);
+              writes.push({
+                by,
+                done: by.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1]),
+              });
+              writes.at(-1)?.done.catch(() => undefined);
+            } else if (next.t === "restart") void brokers[next.build]?.restart(next);
+            else if (next.t === "crash") {
+              if (brokers[next.build]?.current != null) brokers[next.build]?.crash();
+            } else if (tabs.length > 1) {
+              const victim = next.t === "closeHost" ? hosting() : pick(tabs, next.tab);
+              if (victim === undefined) continue;
+              const owned = victim.connector.hosting ? ownerIndex(victim) : null;
+              if (owned !== null && tabs.some((t) => t.build !== victim.build))
+                entered.add("the owner's tab goes, another build's stays");
+              tabs = tabs.filter((t) => t !== victim);
+              // A write of a tab that goes may have run or not.
+              const lost = writes.filter(({ by }) => by === victim);
+              mayHaveRun += lost.length;
+              for (const write of lost) writes.splice(writes.indexOf(write), 1);
+              if (next.kill) killTab(w, victim, owned);
+              else victim.connector.close();
+            }
+            await sleep(15);
+          }
+          await until(() => tabs.every((t) => t.connector.status === "connected"), 5_000);
+          const results = await Promise.all(writes.map(({ done }) => done.then(() => 1)));
+          const reader = pick(tabs, 0);
+          const seen = Number(await value(reader.client));
+          expect(seen).toBeGreaterThanOrEqual(results.length);
+          expect(seen).toBeLessThanOrEqual(results.length + mayHaveRun);
+          expect(new Set(tabs.map((t) => t.client.ownerId)).size).toBe(1);
+          const host = hosting();
+          expect(tabs.filter((t) => t.connector.hosting)).toHaveLength(1);
+          if (tabs.some((t) => t.build !== host?.build)) entered.add("a tab of another build");
+          if (host !== undefined && host.build !== 0) entered.add("a later build hosts");
+          if (new Set(tabs.map((t) => t.build)).size === 3) entered.add("three builds at once");
+          // One connection per tab, and no port to a broker for each time somebody asked.
+          const owner = w.owners[ownerIndex(reader)]?.host;
+          await until(() => owner?.server.stats.connections === tabs.length, 3_000);
+          const instances = brokers.reduce((sum, broker) => sum + broker.instances, 0);
+          for (const t of tabs)
+            expect(w.brokerPorts.get(t.client)).toBeLessThanOrEqual(8 + 3 * instances);
+          reach.recordHistory(entered);
+          for (const cleanup of cleanups.splice(0).reverse()) cleanup();
+          await Promise.all(starts);
+        }),
+        { seed, numRuns: 30 },
+      );
+      reach.assertReached();
+    },
+    200_000,
   );
 });

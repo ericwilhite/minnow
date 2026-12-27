@@ -101,7 +101,9 @@ export const db = connectWorkerClient({
 await db.ready();
 ```
 
-If your app only ever needs a single tab or runs inside an isolated test, you can skip the broker (`openBroker: null`) or open an in-memory database directly:
+This setup also works in browsers that have no SharedWorker, such as Samsung Internet. See [Without a shared broker](/docs/engine/workers#without-a-shared-broker).
+
+In a test, you can open an in-memory database directly:
 
 ```ts
 import { MinnowDatabase } from "@minnowdb/core";

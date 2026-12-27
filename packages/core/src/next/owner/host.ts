@@ -21,7 +21,8 @@ import { validateStoreName } from "../store-name.js";
  * 3. The host lock, stolen from the page that won the election: from now on the owner holds it.
  * 4. The protocol server; the host page's own client connects on `clientPort`.
  * 5. Arm registration with the broker (its instance announcement starts the acknowledged retry
- *    loop); answer on the skew channel, and send an `owner` announcement there,
+ *    loop); answer on the skew channel, serve the clients that share no broker with it and ask there
+ *    (`connect`), and send an `owner` announcement there,
  *    so clients of a previous owner reconnect at once. The registration is repeated whenever the
  *    broker port announces an instance id other than the last one seen (a replaced broker starts
  *    empty, election.ts "Reaching the owner"), but only while this owner holds both its locks and
@@ -58,7 +59,9 @@ import { OwnershipLostError, type OwnerLease } from "../storage/contract.js";
 import { acquireFenced, type HeldLock } from "../storage/fence.js";
 import {
   BROKER_PROTOCOL,
+  MIN_BROKER_PROTOCOL,
   brokerMismatchReason,
+  brokerVersionSupported,
   BROKER_REQUEST_TIMEOUT_MS,
   BROKER_REQUEST_BOUND_MS,
   STEP_DOWN_DRAIN_MS,
@@ -70,9 +73,11 @@ import {
   skewChannelName,
   type BrokerMessage,
   type LifecycleEvent,
+  type LinkAnswer,
   type Platform,
   type SkewSignal,
 } from "./election.js";
+import { ChannelPort } from "./channel-port.js";
 import type { OwnerEngine } from "./engine.js";
 import { OwnerUnreachableError, isFatalWriteFailure, toWireError } from "./errors.js";
 import {
@@ -557,6 +562,7 @@ async function startHost<F>(
   }
 
   const skew = openChannel(skewChannelName(database));
+  const brokersNamed = new Set<string>();
 
   let fenceClosing: Promise<FenceRelease> | null = null;
   const closeFence = () => {
@@ -708,10 +714,32 @@ async function startHost<F>(
     return stopped;
   };
 
+  /** Serves a client that shares no broker with this owner, on the channel it named. */
+  const serveLink = ({ v, link }: Extract<SkewSignal, { t: "connect" }>) => {
+    if (stopped !== null || typeof link !== "string") return;
+    const channel = openChannel(link);
+    if (channel === null) return;
+    const port = new ChannelPort(channel);
+    if (!brokerVersionSupported(v)) {
+      port.postMessage({
+        t: "versionMismatch",
+        v: BROKER_PROTOCOL,
+        supportedMin: MIN_BROKER_PROTOCOL,
+        supportedMax: BROKER_PROTOCOL,
+      } satisfies LinkAnswer);
+      port.close();
+      return;
+    }
+    server.accept(port);
+    port.postMessage({ t: "linked", v: BROKER_PROTOCOL, ownerId } satisfies LinkAnswer);
+  };
+
   if (skew !== null)
     skew.onmessage = (event: MessageEvent) => {
-      const signal = event.data as SkewSignal;
-      if (signal.t === "whoOwns") {
+      // Any page of the origin can post here: a message of another shape is not for this owner.
+      const signal = event.data as SkewSignal | null;
+      if (signal?.t === "connect") serveLink(signal);
+      else if (signal?.t === "whoOwns") {
         skew.postMessage({
           t: "owner",
           protocol,
@@ -719,22 +747,28 @@ async function startHost<F>(
           build: init.build,
           ownerId,
           epoch,
+          answer: true,
+          ...(broker === null ? { broker: null } : instance === null ? {} : { broker: instance }),
         } satisfies SkewSignal);
         // A client that a broker this owner never registered with turned away: this owner's own
         // broker may have died without a word (a crashed SharedWorker announces nothing on its
         // old ports). Ask the host page for a fresh port; whichever broker answers on it
-        // announces itself and gets a registration. The page opens one port per instance named.
+        // announces itself and gets a registration. Once per instance named: a client of
+        // another build names a broker this page's URL never reaches, each time it asks.
         if (
           typeof signal.broker === "string" &&
           instance !== null &&
           signal.broker !== instance &&
+          !brokersNamed.has(signal.broker) &&
           fenced()
-        )
+        ) {
+          brokersNamed.add(signal.broker);
           deps.post({ t: "minnow:reattachBroker", instance: signal.broker });
+        }
       }
       // Only a client that cannot talk to this owner (its oldest version is newer than this
       // owner's newest) supersedes it; an overlapping range negotiates instead.
-      else if (signal.t === "supersede" && (signal.minProtocol ?? signal.protocol) > protocol)
+      else if (signal?.t === "supersede" && (signal.minProtocol ?? signal.protocol) > protocol)
         void stop("superseded", true);
     };
 

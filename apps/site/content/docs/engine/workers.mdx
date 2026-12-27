@@ -8,7 +8,7 @@ In a real browser app, you want the database off the main thread **and** safe wh
 ## How multi-tab ownership works
 
 1. **One tab hosts the owner worker.** Tabs coordinate with browser Web Locks (`navigator.locks`) so exactly one dedicated Web Worker opens OPFS or IndexedDB storage for a database at any time.
-2. **Other tabs connect over a MessagePort.** The SharedWorker broker connects every tab directly to the owner worker. Non-owner tabs load only the lightweight client — zero engine or storage code runs in them.
+2. **Other tabs connect to that worker.** The SharedWorker broker gives every tab a direct MessagePort to the owner worker. A tab that cannot use the same broker [connects over a BroadcastChannel](#without-a-shared-broker) instead. Non-owner tabs load only the lightweight client — zero engine or storage code runs in them.
 3. **Failover is automatic.** If the hosting tab closes, reloads, steps down on a `freeze` lifecycle event, or its worker crashes, another tab automatically wins the lock, starts a fresh owner worker, replays the WAL, and reconnects every other tab. (If the OS freezes a tab abruptly without firing a `freeze` event, that tab holds its Web Lock until it thaws or is discarded.)
 4. **Writes are exactly-once across failovers.** An on-disk request ledger remembers recently committed sequences so an unanswered write retried during failover commits at most once.
 
@@ -40,9 +40,17 @@ Each build speaks a range of wire protocol versions, `[minProtocol, maxProtocol]
 
 A superseded tab cannot reach the database again until it reloads. If a user may leave an old tab open after you deploy, listen for `"superseded"` and reload the page or prompt the user to. Pass `build` in your connection options to label which build of your app each tab runs.
 
-## Single-tab / no-broker mode
+## Without a shared broker
 
-If you don't need multi-tab sharing (for example, inside an isolated worker or a browser extension background script), pass `openBroker: null`. If a second tab tries to open the same database while the first holds the lock without a broker, it refuses cleanly with `OwnerUnreachableError`.
+Tabs still share one database when they cannot reach the same SharedWorker. This happens when:
+
+- **The browser has no SharedWorker** (Samsung Internet, Opera Mobile, Safari on iOS 15). Keep the documented `openBroker`. Minnow sees that `SharedWorker` is missing and goes on without it. A wrong script URL or an error of your own in `openBroker` is still reported.
+- **Two builds of your app are open.** A bundler gives each build's broker file its own name, so each build has its own SharedWorker.
+- **You pass `openBroker: null`**, for example in an extension background script.
+
+The tab then asks the owner for a connection over a `BroadcastChannel`. Everything works as before: transactions, cursors, live queries, failover, and exactly-once writes. The difference is speed: a `BroadcastChannel` copies all data and cannot transfer it, so large results take longer. Prefer a broker where the browser has one.
+
+If the owner does not answer within 6 seconds (it hangs, or the browser has no `BroadcastChannel`), calls fail with `OwnerUnreachableError`.
 
 ## Try it in your browser
 

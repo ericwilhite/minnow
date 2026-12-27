@@ -52,10 +52,19 @@
  *   once, never by silence: a context on the other side of a broker format change fails fast
  *   (`OwnerUnreachableError` naming both versions) instead of after `BROKER_REQUEST_BOUND_MS`. The owner tab's own client skips the broker: it talks to
  *   its owner worker over a MessageChannel it creates.
- * - Without a broker (`openBroker: null`, or no SharedWorker on old Chrome Android) a context can
- *   host but cannot reach another host. It waits for a held host lock at most
- *   `NO_BROKER_HOST_WAIT_MS` (a stepping-down owner lets go within it), then fails with
- *   `OwnerUnreachableError` naming the missing broker. The broker entry is
+ * - Without a shared broker: no broker at all (`openBroker: null`, or a browser with no
+ *   SharedWorker, `sharedWorkerMissing`), or another one than the owner's. A SharedWorker is found
+ *   by its script's URL, and a bundler puts a content hash in it, so tabs of two builds may use
+ *   two brokers, and the owner registers only with its own. The client then asks the owner
+ *   itself: `SkewSignal` `connect` on the BroadcastChannel, naming a channel made for this
+ *   connection. The owner answers there with its id, and that channel carries the protocol
+ *   (`ChannelPort`). It needs no file of the other build. Every message is copied, so a brokered
+ *   port is faster and stays the first choice: an owner names its broker instance (`owner`), and
+ *   a client whose own broker that is waits for the registration instead.
+ *   The client asks only while another context holds the host lock, asks again when an owner
+ *   announces itself, and elects itself as soon as the lock is free. With no broker, no answer
+ *   within `NO_BROKER_HOST_WAIT_MS` (no BroadcastChannel, an owner that hangs or still starts) is
+ *   an `OwnerUnreachableError` naming the missing broker. The broker entry is
  *   `owner/entries/broker.ts`. An app may supply its own `Broker` (a service worker works, same
  *   round trip, probe table 3).
  *
@@ -152,14 +161,19 @@ export function brokerMismatchReason(supportedMin: unknown, supportedMax: unknow
  */
 export const STEP_DOWN_BOUND_MS = 3_000;
 /**
- * How long a context with no broker waits for a host lock that another context holds before it
- * fails with `OwnerUnreachableError`. Without a broker a context reaches only an owner it starts
- * itself, so the wait helps only while a holder steps down, which takes at most
- * `STEP_DOWN_BOUND_MS` unless slow storage still stores its relaxed commits; twice that leaves
- * scheduling margin. It bounds the wait for the lock alone, never this context's own owner startup
- * after the grant.
+ * How long a context with no broker waits while another context holds the host lock and does not
+ * answer, before it fails with `OwnerUnreachableError`. A live owner answers at once, so the wait
+ * helps while a holder steps down, which takes at most `STEP_DOWN_BOUND_MS` unless slow storage
+ * still stores its relaxed commits, or while it starts; twice the bound leaves scheduling margin.
+ * It never bounds this context's own owner startup after the grant.
  */
 export const NO_BROKER_HOST_WAIT_MS = 2 * STEP_DOWN_BOUND_MS;
+/**
+ * How long a client waits for an owner that is registered with another broker instance to register
+ * with the client's own (one that replaced a broker that died without a word), before it asks the
+ * owner itself. With two builds, whose brokers have different URLs, that never comes.
+ */
+export const OTHER_BROKER_WAIT_MS = 200;
 /** Maximum wait for owner tasks and engine close before proceeding to lease release. */
 export const STEP_DOWN_DRAIN_MS = 500;
 /** How long a client waits for `welcome` before abandoning the connection and starting over. */
@@ -197,6 +211,28 @@ export function openChannel(name: string): BroadcastChannel | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * An owner's first message on the channel a client named (`connect`): it serves the client there,
+ * or it cannot read the client's `v` and names what it reads.
+ */
+export type LinkAnswer =
+  | { readonly t: "linked"; readonly v: number; readonly ownerId: string }
+  | Extract<BrokerMessage, { readonly t: "versionMismatch" }>;
+
+/**
+ * Whether opening the broker failed only because this browser has no SharedWorker (Samsung
+ * Internet, Opera Mobile, Safari on iOS 15): then this context works without a broker. Any other
+ * failure, a bad script URL included, is the application's to see.
+ */
+export function sharedWorkerMissing(error: unknown): boolean {
+  return (
+    typeof SharedWorker === "undefined" &&
+    error instanceof Error &&
+    (error.name === "ReferenceError" || error.name === "TypeError") &&
+    error.message.includes("SharedWorker")
+  );
 }
 
 // --- Broker ------------------------------------------------------------------------------------
@@ -340,6 +376,10 @@ export type SkewSignal =
        * owner's; an older build that sends none is treated as epoch 0.
        */
       readonly epoch?: number;
+      /** The broker instance the owner registers with, null without a broker, absent if not known yet. */
+      readonly broker?: string | null;
+      /** This answers a `whoOwns`: no news to anyone else. */
+      readonly answer?: true;
     }
   /**
    * From a newer client: owners whose newest protocol is below the client's oldest
@@ -347,6 +387,13 @@ export type SkewSignal =
    * client's keeps owning: they can talk.
    */
   | { readonly t: "supersede"; readonly protocol: number; readonly minProtocol?: number }
+  /**
+   * From a client that shares no broker with the owner: the owner answers on the BroadcastChannel
+   * `link` (`LinkAnswer`) and serves it there. `v` is the client's `BROKER_PROTOCOL`, which
+   * covers the messages that make a connection, by a broker or by a channel, and the numbering
+   * of `ChannelPort`; the protocol's own range is in `hello`, as on any port.
+   */
+  | { readonly t: "connect"; readonly v: number; readonly link: string }
   /**
    * From the page hosting a hung owner: it terminated that worker, so a successor can start once
    * the browser has freed the worker's locks. Older builds ignore it.

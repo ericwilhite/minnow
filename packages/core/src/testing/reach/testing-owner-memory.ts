@@ -365,6 +365,14 @@ export const BROKER_RESTART_STATES = [
   "broker died without a word",
 ] as const;
 
+/** Tabs of builds whose brokers have different URLs (owner-election.test.ts). */
+export const OWNER_BUILD_STATES = [
+  "a tab of another build",
+  "a later build hosts",
+  "three builds at once",
+  "the owner's tab goes, another build's stays",
+] as const;
+
 /** Discovery must finish despite responsive negative replies, failed hellos or stuck startup. */
 export const OWNER_DISCOVERY_STATES = [
   "delayed event-loop turn",

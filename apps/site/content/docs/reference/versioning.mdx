@@ -67,4 +67,8 @@ Minnow 1.0 is tested in real browsers on CI:
 | **Safari / WebKit** (latest 2 versions) | OPFS (normal) & IndexedDB (private browsing) | Full support                        |
 | **Node.js**                             | `MemoryBackend` only                         | Supported for tests & build scripts |
 
+Browsers that have no `SharedWorker`, such as Samsung Internet and Opera Mobile, are not part of CI. The
+part that is different there is: tabs [share the database without a broker](/docs/engine/workers#without-a-shared-broker).
+CI runs that in the browsers above.
+
 See the [Changelog](/docs/changelog) for every release's changes and format impact.

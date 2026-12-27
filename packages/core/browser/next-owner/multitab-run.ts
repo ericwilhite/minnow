@@ -72,9 +72,28 @@ async function timed(run: () => Promise<{ rows?: unknown }>): Promise<Outcome> {
   }
 }
 
+/** The broker's script; a string names a build, whose script has a URL of its own. */
+function brokerUrl(build: string | boolean): URL {
+  const url = new URL("./multitab-broker-worker.ts", import.meta.url);
+  if (typeof build === "string") url.searchParams.set("build", build);
+  return url;
+}
+
+/** The median of `count` point reads, one after another (µs). */
+export async function pointReads(count: number): Promise<number> {
+  const taken: number[] = [];
+  const { db } = current();
+  for (let i = 0; i < count; i++) {
+    const start = performance.now();
+    await db.query("SELECT n FROM t WHERE id = 1");
+    taken.push(performance.now() - start);
+  }
+  return Math.round((taken.sort((a, b) => a - b)[count >> 1] ?? 0) * 1_000);
+}
+
 export async function open(
   name: string,
-  options: { store: Store; broker: boolean; settings?: Record<string, unknown> },
+  options: { store: Store; broker: boolean | string; settings?: Record<string, unknown> },
 ): Promise<Outcome & { hosting: boolean }> {
   const s: State = {
     db: null as unknown as MinnowDatabaseClient,
@@ -87,7 +106,7 @@ export async function open(
     locks: navigator.locks,
     openBroker: options.broker
       ? () =>
-          new SharedWorker(new URL("./multitab-broker-worker.ts", import.meta.url), {
+          new SharedWorker(brokerUrl(options.broker), {
             type: "module",
             name: "minnow-next-multitab-broker",
           }).port

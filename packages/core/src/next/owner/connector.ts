@@ -9,12 +9,16 @@ import { validateStoreName } from "../store-name.js";
  *    unanswered).
  * 2. `noOwner`: if this context may host (`canHost`), queue for the host lock; on the grant, start
  *    an owner (a page spawns the owner worker; a dedicated worker hosts in place) and connect to it
- *    over a MessageChannel. A `registered` announcement from the broker while queued means another
- *    context won: the queued request is aborted and step 1 runs again. A context that may not host
- *    waits for `registered`. With no broker, the queue for a lock another context holds is bounded
- *    by `NO_BROKER_HOST_WAIT_MS`, then `OwnerUnreachableError` (it could never reach that owner).
+ *    over a MessageChannel. A `registered` announcement from the broker, or the owner's own on the
+ *    BroadcastChannel (its broker may be another), while queued means another context won: the
+ *    queued request is aborted and step 1 runs again. A context that may not host waits for
+ *    `registered`. With no broker, step 1 asks the owner itself, over a
+ *    BroadcastChannel (`#askOwner`), and its `owner` announcement stands for `registered`. A
+ *    context that holds the host lock and does not answer is waited for `NO_BROKER_HOST_WAIT_MS`,
+ *    then `OwnerUnreachableError`.
  * 3. `unreachable` (a live host registered with another broker, or still starting): ask on the
- *    skew channel who owns, supersede it if it is older, then retry.
+ *    skew channel who owns, supersede it if it is older. An owner that names another broker than
+ *    ours is asked for a connection itself, as in step 2 without a broker. Else retry.
  * 4. Refused for `version`: a newer client asks the older owner to step aside (`supersede`) and
  *    retries; an older client is superseded (`onSuperseded`) and stops.
  *
@@ -78,6 +82,7 @@ import {
   HANDSHAKE_TIMEOUT_MS,
   LIVENESS_IDLE_RELEASE_MS,
   NO_BROKER_HOST_WAIT_MS,
+  OTHER_BROKER_WAIT_MS,
   STEP_DOWN_BOUND_MS,
   brokerMismatchReason,
   canHost,
@@ -86,12 +91,17 @@ import {
   compareProtocolRanges,
   hostLockName,
   openChannel,
+  randomId,
+  sharedWorkerMissing,
   skewChannelName,
   type BrokerMessage,
   type HostContext,
   type LifecycleEvent,
+  type LinkAnswer,
   type SkewSignal,
 } from "./election.js";
+import { ChannelPort } from "./channel-port.js";
+import type { ProtocolPort } from "./local-port.js";
 import { SilenceWatch } from "../silence.js";
 import {
   ClientClosedError,
@@ -159,7 +169,11 @@ export interface ConnectorOptions {
   readonly database: string;
   readonly client: ProtocolClient;
   readonly locks: WebLockManager;
-  /** A fresh port to the broker SharedWorker, or null where there is none. */
+  /**
+   * A fresh port to the broker SharedWorker, or null for none. In a browser that has no
+   * SharedWorker, `() => new SharedWorker(…).port` counts as null (`sharedWorkerMissing`).
+   * Without a broker, tabs reach the owner over a BroadcastChannel, which is slower.
+   */
   readonly openBroker: (() => MessagePort) | null;
   /** Starts an owner here, or null where this context never hosts. */
   readonly startOwner: StartOwner | null;
@@ -185,7 +199,7 @@ export interface ConnectorOptions {
    */
   readonly brokerBoundMs?: number;
   /**
-   * With no broker, how long to wait for a host lock another context holds before failing
+   * With no broker, how long to wait for a context that holds the host lock and does not answer
    * (default election.ts `NO_BROKER_HOST_WAIT_MS`).
    */
   readonly noBrokerHostWaitMs?: number;
@@ -231,6 +245,21 @@ interface Starting {
   lock: HeldLock | null;
 }
 
+type OwnerSignal = Extract<SkewSignal, { t: "owner" }>;
+
+/** What discovery found: a port to the live owner, none, or one the broker cannot reach. */
+type OwnerAnswer =
+  | { readonly t: "port"; readonly port: ProtocolPort; readonly ownerId: string }
+  | { readonly t: "noOwner" }
+  | { readonly t: "unreachable" };
+
+const noBrokerError = (): OwnerUnreachableError =>
+  new OwnerUnreachableError(
+    "no broker is configured and the host lock is held by an owner this context cannot " +
+      "reach: another tab's, or one this context started that has not let go yet; retry once " +
+      "it closes, or configure a broker",
+  );
+
 /** AbortSignal.reason is untyped at the platform boundary; preserve typed owner/close errors. */
 function attemptFailure(signal: AbortSignal | undefined): Error {
   const reason: unknown = signal?.reason;
@@ -240,6 +269,8 @@ function attemptFailure(signal: AbortSignal | undefined): Error {
 export class OwnerConnector {
   readonly #options: ConnectorOptions;
   readonly #client: ProtocolClient;
+  /** `ConnectorOptions.openBroker`; null once this browser proved to have no SharedWorker. */
+  #openBroker: ConnectorOptions["openBroker"];
   #status: ConnectorStatus = "connecting";
   #broker: MessagePort | null = null;
   /** Earlier broker ports, kept open until no request may still be answered on them. */
@@ -338,11 +369,12 @@ export class OwnerConnector {
   constructor(options: ConnectorOptions) {
     validateStoreName(options.database);
     this.#options = options;
+    this.#openBroker = options.openBroker;
     this.#announcements =
       options.announcements === false ? null : openChannel(skewChannelName(options.database));
     if (this.#announcements !== null)
       this.#announcements.onmessage = (event: MessageEvent) => {
-        void this.#announced(event.data as SkewSignal);
+        void this.#announced(event.data as SkewSignal | null);
       };
     this.#closedWait = new Promise<never>((_, reject) => {
       this.#rejectClosed = reject;
@@ -794,14 +826,36 @@ export class OwnerConnector {
       if (this.#hostedReset) {
         this.#hostedReset = false;
         // With a broker, asking it finds that owner again.
-        if (this.#options.openBroker === null && (await this.#attachHosted())) return;
+        if (this.#openBroker === null && (await this.#attachHosted())) return;
         continue;
       }
       const registeredEpoch = this.#registeredEpoch;
-      const answer =
-        this.#options.openBroker === null
-          ? ({ t: "noOwner" } as const)
-          : await this.#untilClosed(this.#ask());
+      let answer: OwnerAnswer;
+      try {
+        answer = await this.#untilClosed(
+          this.#openBroker === null ? this.#askOwner() : this.#ask(),
+        );
+      } catch (error) {
+        if (this.#openBroker === null || !sharedWorkerMissing(error)) throw error;
+        this.#openBroker = null;
+        continue;
+      }
+      if (answer.t === "unreachable") {
+        this.#deadOwnerId = null;
+        this.#deadOwnerSince = null;
+        if (this.#registeredEpoch !== registeredEpoch) continue;
+        const owner = await this.#untilClosed(this.#settleSkew());
+        if (this.#registeredEpoch !== registeredEpoch) continue;
+        // Registered with another broker (a build whose broker script has another URL), or, after
+        // a broker died without a word, about to register with this one.
+        const elsewhere = owner?.broker !== undefined && owner.broker !== this.#brokerInstance;
+        await this.#untilClosed(
+          this.#nextRegistration(elsewhere ? Math.min(retryMs, OTHER_BROKER_WAIT_MS) : retryMs),
+        );
+        if (!elsewhere || this.#registeredEpoch !== registeredEpoch) continue;
+        answer = await this.#untilClosed(this.#askOwner());
+        if (answer.t !== "port") continue;
+      }
       if (answer.t === "port") {
         // The same live owner we are still connected to: resume, never a new generation,
         // which would end the old one and roll its transactions back.
@@ -840,26 +894,16 @@ export class OwnerConnector {
           throw new OwnerUnreachableError("the database owner is not responding");
         continue;
       }
-      if (answer.t === "unreachable") {
-        this.#deadOwnerId = null;
-        this.#deadOwnerSince = null;
-        if (this.#registeredEpoch !== registeredEpoch) continue;
-        await this.#untilClosed(this.#settleSkew());
-        if (this.#registeredEpoch !== registeredEpoch) continue;
-        await this.#untilClosed(this.#nextRegistration(retryMs));
-        continue;
-      }
       // No live owner.
       this.#deadOwnerId = null;
       this.#deadOwnerSince = null;
+      if (this.#registeredEpoch !== registeredEpoch) continue;
       if (this.#options.startOwner === null || !canHost(this.#options.context())) {
-        if (this.#options.openBroker === null)
+        if (this.#openBroker === null)
           throw new OwnerUnreachableError("this context cannot host and has no broker");
-        if (this.#registeredEpoch !== registeredEpoch) continue;
         await this.#untilClosed(this.#nextRegistration(retryMs));
         continue;
       }
-      if (this.#registeredEpoch !== registeredEpoch) continue;
       if (await this.#host()) return;
     }
   }
@@ -872,7 +916,7 @@ export class OwnerConnector {
 
   /** Connects the client on `port`; false when it must try again (skew handled). */
   async #attach(
-    port: MessagePort,
+    port: ProtocolPort,
     handshakeTimeoutMs?: number,
     abortOnRegistration = false,
   ): Promise<boolean> {
@@ -996,19 +1040,16 @@ export class OwnerConnector {
     const signal = this.#attempt?.signal;
     ownedOrNone(signal)?.addEventListener("abort", onRegistered, { once: true });
     if (signal?.aborted) onRegistered();
-    // Without a broker, a host lock someone else keeps belongs to an owner this context cannot
-    // reach: wait only as long as a stepping-down owner takes to let go. This bounds the lock wait
-    // alone; startup after the grant keeps the whole-attempt budget.
-    const unreachable = new OwnerUnreachableError(
-      "no broker is configured and the host lock is held by an owner this context cannot " +
-        "reach: another tab's, or one this context started that has not let go yet; retry once " +
-        "it closes, or configure a broker",
-    );
+    // Without a broker, a host lock someone else keeps belongs to an owner that did not answer
+    // (`#askOwner`), or one that starts, whose announcement ends this wait: wait only as long as a
+    // stepping-down owner takes to let go. This bounds the lock wait alone; startup after the
+    // grant keeps the whole-attempt budget.
+    const unreachable = noBrokerError();
     const hostWait =
-      this.#options.openBroker === null
+      this.#openBroker === null
         ? setTimeout(() => {
             waiting.abort(unreachable);
-          }, this.#options.noBrokerHostWaitMs ?? NO_BROKER_HOST_WAIT_MS)
+          }, this.#noBrokerWaitMs())
         : undefined;
     let lock: HeldLock;
     try {
@@ -1045,7 +1086,7 @@ export class OwnerConnector {
     const own = this.#awaitOwnStartup();
     let brokerPort: MessagePort | null = null;
     try {
-      brokerPort = this.#options.openBroker?.() ?? null;
+      brokerPort = this.#openBroker?.() ?? null;
       this.#pace.started();
       handle = start({
         database,
@@ -1148,6 +1189,85 @@ export class OwnerConnector {
     return attached;
   }
 
+  // ---- without a shared broker ----
+
+  #noBrokerWaitMs(): number {
+    return this.#options.noBrokerHostWaitMs ?? NO_BROKER_HOST_WAIT_MS;
+  }
+
+  /**
+   * Asks the owner itself for a connection, on the database's channel (election.ts "Without a
+   * shared broker"). `noOwner` when nobody holds the host lock, or an owner registered meanwhile
+   * (the caller asks again). A holder that does not answer: `OwnerUnreachableError` without a
+   * broker, `noOwner` with one.
+   */
+  async #askOwner(): Promise<OwnerAnswer> {
+    const { database, locks } = this.#options;
+    if (this.#announcements === null || (await this.#hostHolder()) === null)
+      return { t: "noOwner" };
+    const signal = this.#attempt?.signal;
+    const link = `${skewChannelName(database)}:${randomId()}`;
+    const channel = signal?.aborted === true ? null : openChannel(link);
+    if (channel === null) return { t: "noOwner" };
+    const port = new ChannelPort(channel);
+    const watch = watchLock(locks, hostLockName(database));
+    return new Promise((resolve, reject) => {
+      const settle = () => {
+        clearTimeout(timer);
+        ownedSignal(watch.gone).removeEventListener("abort", none);
+        ownedOrNone(signal)?.removeEventListener("abort", none);
+        this.#registered = this.#registered.filter((wake) => wake !== none);
+        watch.stop();
+      };
+      const abandon = () => {
+        settle();
+        // An owner that opened its end meanwhile ends the connection.
+        port.postMessage({ t: "bye" });
+        port.close();
+      };
+      const none = () => {
+        abandon();
+        resolve({ t: "noOwner" });
+      };
+      const brokered = this.#openBroker !== null;
+      const timer = setTimeout(
+        () => {
+          if (brokered) {
+            none();
+            return;
+          }
+          abandon();
+          reject(noBrokerError());
+        },
+        brokered ? (this.#options.retryMs ?? 1_000) : this.#noBrokerWaitMs(),
+      );
+      this.#registered.push(none);
+      ownedSignal(watch.gone).addEventListener("abort", none, { once: true });
+      ownedOrNone(signal)?.addEventListener("abort", none, { once: true });
+      port.onmessage = (event: MessageEvent) => {
+        const answer = event.data as LinkAnswer | null;
+        if (answer?.t === "linked") {
+          settle();
+          resolve({ t: "port", port, ownerId: answer.ownerId });
+          return;
+        }
+        if (answer?.t !== "versionMismatch") return;
+        abandon();
+        reject(
+          new OwnerUnreachableError(
+            brokerMismatchReason(answer.supportedMin, answer.supportedMax) ??
+              "the owner refused this build's connection request",
+          ),
+        );
+      };
+      this.#announcements?.postMessage({
+        t: "connect",
+        v: BROKER_PROTOCOL,
+        link,
+      } satisfies SkewSignal);
+    });
+  }
+
   // ---- broker ----
 
   #brokerPort(): MessagePort {
@@ -1156,7 +1276,7 @@ export class OwnerConnector {
 
   /** Opens a new broker port and makes it the current one; the old one stays open until idle. */
   #freshBrokerPort(): MessagePort {
-    const open = this.#options.openBroker;
+    const open = this.#openBroker;
     if (open === null) throw new OwnerUnreachableError("no broker");
     const port = open();
     port.onmessage = (event: MessageEvent) => {
@@ -1169,7 +1289,7 @@ export class OwnerConnector {
 
   #pushFreshOwnerBroker(handle: OwnerHandle): void {
     if (handle.reattachBroker === undefined) return;
-    const open = this.#options.openBroker;
+    const open = this.#openBroker;
     if (open === null) return;
     let fresh: MessagePort;
     try {
@@ -1238,15 +1358,13 @@ export class OwnerConnector {
         this.#pushFreshOwnerBroker(ownerHandle);
       }
       // A replaced broker also lost every registration and everyone waiting for one.
-      this.#registeredEpoch++;
-      for (const wake of this.#registered.splice(0)) wake();
+      this.#wakeRegistered();
       this.#retryIfUnreachable();
       return;
     }
     if (message.t === "registered") {
       if (message.db !== this.#options.database) return;
-      this.#registeredEpoch++;
-      for (const wake of this.#registered.splice(0)) wake();
+      this.#wakeRegistered();
       this.#retryIfUnreachable();
       return;
     }
@@ -1290,11 +1408,7 @@ export class OwnerConnector {
    * with `OwnerUnreachableError`. Every attempt carries the same request id, so the broker
    * answers it once. Every timer ends with the request (answer, failure, `close()`).
    */
-  #ask(): Promise<
-    | { readonly t: "port"; readonly port: MessagePort; readonly ownerId: string }
-    | { readonly t: "noOwner" }
-    | { readonly t: "unreachable" }
-  > {
+  #ask(): Promise<OwnerAnswer> {
     const nonce = ++this.#nonce;
     const timeoutMs = this.#options.brokerTimeoutMs ?? BROKER_REQUEST_TIMEOUT_MS;
     const boundMs = this.#options.brokerBoundMs ?? BROKER_REQUEST_BOUND_MS;
@@ -1380,6 +1494,11 @@ export class OwnerConnector {
     });
   }
 
+  #wakeRegistered(): void {
+    this.#registeredEpoch++;
+    for (const wake of this.#registered.splice(0)) wake();
+  }
+
   /** Resolves on the next owner registration, or after `ms`. */
   #nextRegistration(ms: number): Promise<void> {
     return new Promise((resolve) => {
@@ -1410,55 +1529,57 @@ export class OwnerConnector {
     channel.close();
   }
 
-  /** Asks who owns; supersedes an older owner, or is superseded by a newer one. */
-  async #settleSkew(): Promise<void> {
+  /**
+   * Asks who owns: an owner this client can talk to, or null. Supersedes an older owner, or is
+   * superseded by a newer one.
+   */
+  async #settleSkew(): Promise<OwnerSignal | null> {
     const signal = this.#attempt?.signal;
-    if (signal === undefined) return;
+    if (signal === undefined) return null;
     this.#throwIfClosed();
     const channel = openChannel(skewChannelName(this.#options.database));
-    if (channel === null) return;
-    const owner = await new Promise<{ readonly min: number; readonly max: number } | null>(
-      (resolve) => {
-        let finished = false;
-        const finish = (owner: { readonly min: number; readonly max: number } | null) => {
-          if (finished) return;
-          finished = true;
-          clearTimeout(timer);
-          ownedSignal(signal).removeEventListener("abort", cancel);
-          this.#registered = this.#registered.filter((wake) => wake !== cancel);
-          channel.close();
-          resolve(owner);
-        };
-        const cancel = () => finish(null);
-        const timer = setTimeout(cancel, 200);
-        this.#registered.push(cancel);
-        // close() aborts the attempt synchronously. Cancelling its outer race alone would leave
-        // this timer and channel alive until the discovery timeout.
-        ownedSignal(signal).addEventListener("abort", cancel, { once: true });
-        if (signal.aborted) {
-          cancel();
-          return;
-        }
-        channel.onmessage = (event: MessageEvent) => {
-          const message = event.data as SkewSignal;
-          if (message.t === "owner")
-            finish({ min: message.minProtocol ?? message.protocol, max: message.protocol });
-        };
-        channel.postMessage({
-          t: "whoOwns",
-          protocol: this.#client.protocol,
-          broker: this.#brokerInstance,
-        } satisfies SkewSignal);
-      },
-    );
-    if (owner === null || signal.aborted || this.#status === "closed") return;
+    if (channel === null) return null;
+    const owner = await new Promise<OwnerSignal | null>((resolve) => {
+      let finished = false;
+      const finish = (owner: OwnerSignal | null) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        ownedSignal(signal).removeEventListener("abort", cancel);
+        this.#registered = this.#registered.filter((wake) => wake !== cancel);
+        channel.close();
+        resolve(owner);
+      };
+      const cancel = () => finish(null);
+      const timer = setTimeout(cancel, 200);
+      this.#registered.push(cancel);
+      // close() aborts the attempt synchronously. Cancelling its outer race alone would leave
+      // this timer and channel alive until the discovery timeout.
+      ownedSignal(signal).addEventListener("abort", cancel, { once: true });
+      if (signal.aborted) {
+        cancel();
+        return;
+      }
+      channel.onmessage = (event: MessageEvent) => {
+        const message = event.data as SkewSignal;
+        if (message.t === "owner") finish(message);
+      };
+      channel.postMessage({
+        t: "whoOwns",
+        protocol: this.#client.protocol,
+        broker: this.#brokerInstance,
+      } satisfies SkewSignal);
+    });
+    if (owner === null || signal.aborted || this.#status === "closed") return null;
     // Overlapping ranges can talk (the handshake negotiates): only a disjoint owner is skew.
     const relation = compareProtocolRanges(
       { min: this.#client.minProtocol, max: this.#client.protocol },
-      owner,
+      { min: owner.minProtocol ?? owner.protocol, max: owner.protocol },
     );
+    if (relation === "compatible") return owner;
     if (relation === "clientNewer") this.#supersedeOlderOwner();
-    else if (relation === "clientOlder") this.#superseded(owner.max);
+    else this.#superseded(owner.protocol);
+    return null;
   }
 
   #superseded(ownerProtocol: number): void {
@@ -1562,8 +1683,12 @@ export class OwnerConnector {
    * repeated or forged announcement leaves a live connection, and its transactions,
    * alone.
    */
-  async #announced(signal: SkewSignal): Promise<void> {
+  async #announced(signal: SkewSignal | null): Promise<void> {
+    if (signal === null) return;
     if (signal.t === "terminated") this.#ownerTerminated(signal.ownerId);
+    // A context that waits for an owner may have no broker, or another one than the owner's: then
+    // nothing but this tells it. An answer to `whoOwns` is no news: waking for it would ask again.
+    if (signal.t === "owner" && signal.answer !== true) this.#wakeRegistered();
     if (signal.t === "owner" || signal.t === "terminated") this.#retryIfUnreachable();
     if (signal.t !== "owner" || !this.#isConnected()) return;
     const current = this.#client.ownerId;

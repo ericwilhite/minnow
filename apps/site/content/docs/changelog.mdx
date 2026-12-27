@@ -214,6 +214,12 @@ written by 0.x or a beta are refused and left unchanged.
 
 ### Added
 
+- **Tabs share a database without a common SharedWorker (`@minnowdb/core`).** Two builds of an app open
+  at the same time, and tabs in a browser that has no `SharedWorker` (Samsung Internet, Opera Mobile),
+  now connect to the tab that runs the database over a `BroadcastChannel`. Before, the second tab failed
+  with `OwnerUnreachableError`, and in a browser without `SharedWorker` the documented setup failed in
+  the first tab too. No change to your code is needed. See
+  [Without a shared broker](/docs/engine/workers#without-a-shared-broker).
 - **`db.compact()` (`@minnowdb/core`).** `db.compact({ tableName, signal })` rewrites tables with many
   deleted rows, merges index data, empties the log, and shrinks the OPFS files after a large delete or
   `DROP TABLE`. Tables with a full-text index only get back row groups in which every row was deleted.
