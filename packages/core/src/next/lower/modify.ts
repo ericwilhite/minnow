@@ -14,7 +14,7 @@ import {
   referenceParts,
   rememberIdentifierSource,
 } from "../../engine/identifier-sources.js";
-import { separateAliases } from "../../engine/alias-scopes.js";
+import { bindCteScopes, separateAliases } from "../../engine/alias-scopes.js";
 import { mint, NUL } from "../../engine/minted-names.js";
 import { quoteSqlIdentifier } from "../../engine/sql-quote.js";
 import { chargeExactBytes, copyMeterActive, subtreeBytes } from "../../engine/copy-meter.js";
@@ -1152,9 +1152,10 @@ function separateMergeAliases(
     orderBy: [],
   };
   const { columns } = statementCatalog(builder.catalog, builder.ctes);
+  const columnsOf = (name: string): readonly string[] | undefined => columns.get(name);
   // The names alone in an ON mean what it can see, or the outer row.
   const separated = qualifyCorrelatedReferences(
-    separateAliases(plan, (name) => columns.get(name)),
+    separateAliases(bindCteScopes(plan, columnsOf), columnsOf),
     columns,
   );
   let at = 0;

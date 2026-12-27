@@ -432,6 +432,11 @@ written by 0.x or a beta are refused and left unchanged.
 - **Quoted names in nested subqueries (`@minnowdb/core`).** With `SELECT *` or `SELECT c.*`, a quoted
   column such as `p."Id"` failed with `42702` when two of the queries around it had a `p`. It is a
   column of the nearest one, as in PostgreSQL.
+- **A `WITH` inside a subquery (`@minnowdb/core`).** A CTE there may read a column of the queries
+  around its `WITH`. When a subquery read that CTE and a table in between had the same alias, or the
+  same column name, the CTE took the value from that table: `SELECT`, `UPDATE` and `DELETE` could
+  match the wrong rows. It now reads the column that PostgreSQL reads. A CTE that names a table which
+  only its reader has in `FROM` fails with `42P01` or `42703`.
 - **Columns with a dot in the name (`@minnowdb/core`).** `CHECK` constraints and generated columns take
   such a quoted column (`"net.total" INT CHECK ("net.total" > 0)`), and so does `DISTINCT` over groups
   or windows. An unknown quoted name now fails with `42703` also when it has a space, and a `CHECK`
