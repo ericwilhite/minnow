@@ -71,6 +71,7 @@
  */
 import { frameTransferList, flats } from "./frame-buffers.js";
 export { frameTransferList, FrameBufferError } from "./frame-buffers.js";
+import { Fifo } from "../fifo.js";
 import type { OutputColumn } from "../ir/ir.js";
 import { bigintBytes, type Grant } from "../memory/governor.js";
 import { BATCH_TARGET_BYTES, type Validity, type VectorData } from "../vector/vector.js";
@@ -210,7 +211,7 @@ export class ResultChannel implements ResultStream {
   #parked = false;
   /** Producer waits for a frame release outside `ready()` (`waitForRelease`). */
   #releaseWaits = 0;
-  readonly #queue: ResultFrame[] = [];
+  readonly #queue = new Fifo<ResultFrame>();
   #state: State = { kind: "open" };
   #outstanding = 0;
   #sequence = 0;
@@ -345,7 +346,7 @@ export class ResultChannel implements ResultStream {
 
   next(): Promise<ResultFrame | null> {
     if (this.#consumer !== null) return Promise.reject(new TypeError("next() is already pending"));
-    const frame = this.#queue.shift();
+    const frame = this.#queue.take();
     if (frame !== undefined) return Promise.resolve(frame);
     switch (this.#state.kind) {
       case "ended":
@@ -362,7 +363,7 @@ export class ResultChannel implements ResultStream {
 
   poll(): ResultFrame | null | undefined {
     if (this.#consumer !== null) throw new TypeError("next() is pending");
-    const frame = this.#queue.shift();
+    const frame = this.#queue.take();
     if (frame !== undefined) return frame;
     switch (this.#state.kind) {
       case "ended":
@@ -380,7 +381,7 @@ export class ResultChannel implements ResultStream {
     const wasOpen = this.#state.kind === "open";
     const error = new QueryCancelledError(reason);
     this.#state = { kind: "cancelled", error };
-    for (const frame of this.#queue.splice(0)) frame.release();
+    for (const frame of this.#queue.takeAll()) frame.release();
     const consumer = this.#consumer;
     this.#consumer = null;
     consumer?.reject(error);
@@ -436,7 +437,7 @@ export class ResultChannel implements ResultStream {
   }
 
   #maybeSettle(): void {
-    if (this.#settled || this.#queue.length > 0 || this.#outstanding > 0) return;
+    if (this.#settled || this.#queue.size > 0 || this.#outstanding > 0) return;
     if (this.#state.kind === "ended") {
       this.#settled = true;
       this.#settle.resolve();

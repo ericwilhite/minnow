@@ -29,8 +29,16 @@
  */
 import { ownedController } from "../signals.js";
 import { WindowCheckpoint, WINDOW_ORDINAL_BYTES } from "./window-checkpoint.js";
-import { slotOf, isValidSlot } from "./kernels/vectors.js";
+import { DeferredInitPlanError } from "./kernels/compile.js";
+import {
+  ExpressionMemoryError,
+  flatOf,
+  isValidSlot,
+  slotIndex,
+  slotOf,
+} from "./kernels/vectors.js";
 import { NumericOutOfRangeError, noRoom } from "./errors.js";
+import { expressionDataError } from "./expression-errors.js";
 import { MemoryAdmissionError } from "../memory-values.js";
 import { isFloat8Final, isVariance, WINDOW_FLOAT_STATE_BYTES } from "./window-float.js";
 import { bigintBytes, type Grant, type Loan } from "../memory/governor.js";
@@ -111,9 +119,11 @@ export interface WindowFunctionSpec {
   readonly fallback?: Vector | null;
   /** Current-row int4 offset, evaluated only when that output row is demanded. */
   readonly offsetValue?: (batch: Batch) => Vector;
+  /** The offset is not volatile: it may be evaluated for many rows at once. */
+  readonly plainOffset?: true;
   /** Evaluated only for DEFAULT_ROW positions of the current (sorted) input batch. */
   readonly defaultValue?: (batch: Batch) => Vector;
-  /** The default is a column: it cannot fail or have an effect, so it needs no order of its own. */
+  /** The default is not volatile: it may be evaluated for many rows at once. */
   readonly plainDefault?: true;
   /** Null: PostgreSQL's default frame. */
   readonly frame: Frame | null;
@@ -445,6 +455,11 @@ export function validateWindowSpec(spec: WindowSpec): void {
   }
 }
 
+/** Whether each offset must be evaluated after the rows before its own were consumed. */
+function ordersOffset(call: WindowFunctionSpec): boolean {
+  return call.offsetValue !== undefined && call.plainOffset !== true;
+}
+
 /** Whether each default must be evaluated after the rows before its own were consumed. */
 function ordersDefault(call: WindowFunctionSpec): boolean {
   return call.defaultValue !== undefined && call.plainDefault !== true;
@@ -493,6 +508,10 @@ function deferClose(grant: Grant): Grant {
 /** Output demand applies to evaluation, never to the blocking input sort. */
 interface WindowContext extends SortContext {
   readonly stopped?: () => boolean;
+  /** Gives back the variable-width buffers of the offset and default expressions. */
+  readonly retireVarlen?: () => void;
+  /** Runs a subquery that an offset or default turned out to read. */
+  readonly resolveInitPlan?: (slot: number) => Promise<void>;
 }
 
 /** `ROW_NUMBER() / RANK() / … OVER (PARTITION BY … ORDER BY … frame)` (see the module comment). */
@@ -1894,9 +1913,7 @@ class Evaluator implements Operator {
     this.#heldColumns = this.#allColumns.map((c) => (c === skip && c >= 0 ? -1 : c));
     this.#canStream = spec.functions.every((call) => streamable(spec, call) === null);
     this.#canFastSingleRow = spec.functions.every((call) => canFastSingleRowCall(spec.types, call));
-    this.#packs = spec.functions.every(
-      (call) => call.offsetValue === undefined && !ordersDefault(call),
-    );
+    this.#packs = spec.functions.every((call) => !ordersOffset(call) && !ordersDefault(call));
     this.#directPush = this.#packs && spec.functions.every((call) => !VALUE.has(call.fn));
     this.#needsPeers = spec.functions.some((call) => {
       if (
@@ -3445,6 +3462,9 @@ class Evaluator implements Operator {
       pool: this.pool,
       slice: this.slice,
       stopped: () => this.context.stopped?.() === true,
+      ...(this.context.resolveInitPlan === undefined
+        ? {}
+        : { resolveInitPlan: this.context.resolveInitPlan }),
       push: (columns, count) => this.#pushDense(columns, count),
       resultVector: (call, f, values, valid, big, count, divisors) => {
         const output = this.#outputs.value?.[f];
@@ -4141,26 +4161,58 @@ class Evaluator implements Operator {
       }
       return;
     }
-    // Offsets and defaults can throw or be volatile. Split scalar-offset rows and rows
-    // needing a lazy default, evaluating each after its preceding output is consumed.
-    // Other batches retain their normal vector path.
-    const splits = this.spec.functions.some(
-      (call, f) =>
-        call.offsetValue !== undefined ||
-        (ordersDefault(call) && scratch.targets[f]?.subarray(at, at + count).includes(DEFAULT_ROW)),
-    );
-    const alone = (row: number) =>
-      this.spec.functions.some(
-        (call, f) =>
-          call.offsetValue !== undefined ||
-          (ordersDefault(call) && scratch.targets[f]?.[at + row] === DEFAULT_ROW),
-      );
+    // A row with a volatile offset or default is evaluated alone, once the rows before it went
+    // down. Other rows are evaluated a range at a time. A range that fails starts over from one
+    // row, doubling: an error lands on its own row, and only if that row is asked for.
     let from = 0;
+    let most = count;
+    let retried = -1;
     while (from < count && !this.context.stopped?.()) {
-      let end = splits ? from + 1 : count;
-      if (splits && !alone(from)) while (end < count && !alone(end)) end++;
-      from += yield* this.#pushSome(held, scratch, at, from, end, n);
+      let end = Math.min(count, from + most);
+      if (!this.#packs) {
+        const last = end;
+        end = from + 1;
+        if (!this.#ordersRow(scratch, at + from))
+          while (end < last && !this.#ordersRow(scratch, at + end)) end++;
+      }
+      let gathers: Gather[];
+      try {
+        gathers = yield* this.#gathers(held, scratch, at, from, end, n);
+      } catch (error) {
+        const refused = error instanceof ExpressionMemoryError;
+        if (!refused && !(error instanceof DeferredInitPlanError) && !expressionDataError(error))
+          throw error;
+        // A lone row gets one more try, with the memory of what came before it given back.
+        if (
+          end - from === 1 &&
+          (!refused || retried === from || this.#ordersRow(scratch, at + from))
+        )
+          throw error;
+        if (refused) {
+          yield* this.#releasePacked();
+          if (this.context.stopped?.()) return;
+          this.context.retireVarlen?.();
+        }
+        retried = end - from === 1 ? from : -1;
+        most = 1;
+        continue;
+      }
+      const pushed = yield* this.#pushSome(held, scratch, at, from, end, n, gathers);
+      // Rows there was no room for are evaluated again: the next range is near what fits.
+      most = from + pushed < end ? 2 * pushed : Math.max(most, 2 * pushed);
+      from += pushed;
     }
+  }
+
+  /** Whether a row of the partition evaluates a volatile offset or default. */
+  #ordersRow(scratch: Scratch, row: number): boolean {
+    return this.spec.functions.some(
+      (call, f) =>
+        ordersOffset(call) ||
+        // A computed offset says only when it is evaluated whether the default is needed.
+        (ordersDefault(call) &&
+          (call.offsetValue !== undefined || scratch.targets[f]?.[row] === DEFAULT_ROW)),
+    );
   }
 
   /**
@@ -4175,9 +4227,9 @@ class Evaluator implements Operator {
     from: number,
     end: number,
     n: number,
+    gathers: readonly Gather[],
   ): SlicedJob<number> {
     const at = first + from;
-    const gathers = this.#gathers(held, scratch, first, from, end, n);
     const segment =
       from === 0
         ? null
@@ -4232,25 +4284,36 @@ class Evaluator implements Operator {
   }
 
   /** What each function that returns a row's value reads for held rows `from … end`. */
-  #gathers(
+  *#gathers(
     held: readonly Vector[],
     scratch: Scratch,
     first: number,
     from: number,
     end: number,
     n: number,
-  ): Gather[] {
+  ): SlicedJob<Gather[]> {
     const gathers: Gather[] = [];
-    const evaluate = (
+    const evaluate = function* (
+      this: Evaluator,
       expression: NonNullable<WindowFunctionSpec["defaultValue"]>,
       rows: Uint16Array,
       count: number,
-    ) =>
-      expression({
-        length: end,
-        columns: this.#withPartition([...held], end),
-        selection: { rows, count },
-      });
+    ): SlicedJob<Vector> {
+      for (;;)
+        try {
+          return expression({
+            length: end,
+            columns: this.#withPartition([...held], end),
+            selection: count === end ? null : { rows, count },
+          });
+        } catch (error) {
+          if (!(error instanceof DeferredInitPlanError) || end - from > 1) throw error;
+          // The subquery may raise an error: the rows before this one go down first.
+          yield* this.#pushPacked();
+          if (this.context.stopped?.() || this.context.resolveInitPlan === undefined) throw error;
+          yield this.context.resolveInitPlan(error.slot);
+        }
+    }.bind(this);
     for (let f = 0; f < this.spec.functions.length; f++) {
       const call = this.spec.functions[f];
       const output = this.#outputs.value?.[f];
@@ -4264,16 +4327,19 @@ class Evaluator implements Operator {
       const { ids } = output;
       const rows = new Uint16Array(ids.buffer, 0, BATCH_ROWS);
       if (call.offsetValue !== undefined) {
-        rows[0] = from;
-        const offset = evaluate(call.offsetValue, rows, 1);
-        const row = first + from;
-        const [flat, slot] = slotOf(offset, from);
-        if (!isValidSlot(offset, from)) targets[row] = NULL_ROW;
-        else {
-          if (flat.data.layout !== "i32") throw new TypeError("Window offset must be int4");
-          const amount = flat.data.values[slot] ?? 0;
+        for (let i = from; i < end; i++) rows[i - from] = i;
+        const offsets = yield* evaluate(call.offsetValue, rows, end - from);
+        const { data } = flatOf(offsets);
+        if (data.layout !== "i32") throw new TypeError("Window offset must be int4");
+        for (let i = from; i < end; i++) {
+          const row = first + i;
+          const amount = data.values[slotIndex(offsets, i)] ?? 0;
           const target = call.fn === "lag" ? row - amount : row + amount;
-          targets[row] = target >= 0 && target < n ? target : DEFAULT_ROW;
+          targets[row] = !isValidSlot(offsets, i)
+            ? NULL_ROW
+            : target >= 0 && target < n
+              ? target
+              : DEFAULT_ROW;
         }
       }
       let fallback: Vector | null = null;
@@ -4281,7 +4347,7 @@ class Evaluator implements Operator {
         let selected = 0;
         for (let i = from; i < end; i++)
           if (targets[first + i] === DEFAULT_ROW) rows[selected++] = i;
-        if (selected > 0) fallback = evaluate(call.defaultValue, rows, selected);
+        if (selected > 0) fallback = yield* evaluate(call.defaultValue, rows, selected);
       }
       for (let i = from; i < end; i++) {
         const target = targets[first + i] ?? NULL_ROW;
